@@ -206,10 +206,10 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
   - 一則訊息引用的 region 不多，用小的陣列記。
   - 三家都是「一個 handle 在一則訊息裡只能用一次」（`details.md`）。
 - **還沒 `Mapped` 的 lane**：
-  - `grant_lane` 數 `pending` 還在的 region，到 16 塊就不再給。
+  - 收到 `LaneWanted` 時數 `pending` 還在的 region，加上 `wanted` 裡排著的，到 16 塊（`MAX_UNMAPPED_LANE_REGIONS`）就不排。
+  - 只在這一處擋：region 只從 `wanted` 做出來，所以這一處同時限住還沒回的 region 和排著的要求。在 `grant_lane` 另外擋是多一處等價的檢查。一次讀進很多則 `LaneWanted` 時（socket 一次讀到的），它們在同一輪排進 `wanted`、輪結束時才做，所以只數 `pending` 擋不住。
   - renderer 收到 `LaneGranted` 就回 `Mapped`（`endpoint.rs`），所以守規矩的 renderer 同時還沒回的，只有路上的那幾塊。
   - 沒給的，送的那一方照今天沒有 lane 的 region 時的路：放進通道的 region 或訊息裡，由 Browser 轉送時複製（`endpoint.rs` 的 `Placing::place`），不等。
-  - `LaneWanted` 排進 `wanted` 的也照這個數擋。
 
 ### 失敗
 

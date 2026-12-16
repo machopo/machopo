@@ -8,7 +8,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 0 `bench.py ipc` 加三個 case（`upload-body`、`small-uploads`、`object-url-fetch`），量今天的 machopo 和 Chrome | ✅ | 2026-12-16 |
-| 1a `ipc` 的兩個放大：一則訊息提到同一塊 region 兩次是壞訊息；還沒 `Mapped` 的 lane 的 region 每條通道最多 16 塊 | | |
+| 1a `ipc` 的兩個放大：一則訊息提到同一塊 region 兩次是壞訊息；還沒 `Mapped` 的 lane 的 region 每條通道最多 16 塊 | ✅ | 2026-12-16 |
 | 1b 把手、renderer 寫的 ring 的池子（Verus）、訊息、IO thread 寫、放掉；TLA+、Miri、fuzz、`soundness.md` | | |
 | 1c 量 IO thread 每一輪掃 pipe 的成本；有差才改 | | |
 | 2a 上傳走把手 | | |
@@ -16,6 +16,13 @@
 | 2c 量和驗收、收尾 | | |
 
 ## 驗收
+
+### `ipc` 的兩個放大
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| 一則訊息裡同一塊 region 提到第二次是壞訊息（`RegionNamedTwice`），不管兩次的長度、隔多遠，複製出來的和交出去的都在那之前停；下一則訊息不受上一則影響；老實的一端寫的照常 | `cargo test -p ipc --test it -- codec::a_message_names_a_region_once`（複製出來的那條路）、`shared_buffer::a_message_names_a_region_once`（`SharedBuffer` 拿著的那條路，假的 child 對真的 host） |
+| 寫的對端還沒說 map 好的 lane 的 region，加上要了、還沒做的，每條通道最多 16 塊：一次讀進來 20 個 `LaneWanted` 只做 16 塊，下一輪再要也不做；每回一個 `Mapped`（讀的對端拿到那一塊）多做一塊；通道不斷 | `cargo test -p ipc --test it -- lanes::a_writer_has_no_more_than_sixteen_regions_it_hasnt_said_it_mapped`（假的寫的對端，20 則 `LaneWanted` 在同一個 packet 裡，照 socket 一次讀到的樣子） |
 
 ## 做過的檢查（2026-12-16 起，Fedora 45）
 
@@ -42,3 +49,20 @@
   | `upload-body` | MiB/s | 1715.8（1702.1–1743.9） | 692.3（677.2–711.9） | 0.40 |
   | `small-uploads` | µs | 376.0（350.0–390.0） | 1149.0（1118.0–1162.0） | 0.33 |
   | `object-url-fetch` | MiB/s | 1679.8（1662.3–1706.7） | 855.6（842.1–869.6） | 0.51 |
+
+### 1a：`ipc` 的兩個放大
+
+- **做法和 RFC 原本寫的不同的地方**：lane 的上限只在收到 `LaneWanted` 時擋一次，算還沒回 `Mapped` 的，加上 `wanted` 裡排著的。理由寫在 `README.md` 的「`ipc` 的兩個放大」。
+- **老實的一端不會一則訊息提兩次**：`Pool::put` 一段放一塊；轉交時同一塊已經有訊息在讀（`Relay::kept`），第二次就複製（`Placing::relay`、`place_from`）。
+- **mutation test**（`mutants-1a.toml`，測試指令 `cargo test -p ipc --test it -- codec:: shared_buffer:: lanes::`）：8 條全部抓到。
+  - `codec`：不擋、不記、只擋複製出來的、只擋拿著的。
+  - lane：不設上限、多一塊、不算這一輪排著的、map 好的也算。
+- `cargo test -p ipc`：全部通過。
+- **fuzz**（`python3 scripts/test.py ipc fuzz`，四個各 5 分鐘，開 ASan）：都沒有失敗。`region` 跑了 766,955 次，另外三個的次數被我過濾輸出時丟掉了，沒有記下來。
+- **Miri**（`python3 scripts/test.py ipc miri`，`-Zmiri-strict-provenance`）：核心的單元測試 73 個（1 個照設計跳過）、端點的整合測試 37 個，都通過。
+- **其他檢查**：
+  - `cargo fmt --check`；
+  - `cargo clippy -p ipc --all-targets -- -D warnings`；
+  - `sanity.py` 的 `unsafe`、`numerics`、`tests`、`boundary`、`spans`、`deps`、`tla`、`docs`。
+
+  `cargo test --workspace` 和整個 workspace 的 clippy 在第 1 階段做完時跑。

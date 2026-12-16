@@ -1,0 +1,57 @@
+# Step 1a: a region named twice in one message, and the lanes' regions not mapped.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "ipc", "--test", "it", "--", "codec::", "shared_buffer::", "lanes::"]
+timeout = 600
+
+# codec: a region once a message
+
+[[mutant]]
+name = "a region named twice is let through"
+file = "crates/ipc/src/codec.rs"
+from = '''        if self.resolving.named.contains(&number) {'''
+to = '''        if false && self.resolving.named.contains(&number) {'''
+
+[[mutant]]
+name = "the regions named aren't kept"
+file = "crates/ipc/src/codec.rs"
+from = '''        self.resolving.named.push(number);
+        if self.hold {'''
+to = '''        if self.hold {'''
+
+[[mutant]]
+name = "only regions copied out are checked"
+file = "crates/ipc/src/codec.rs"
+from = '''        if self.resolving.named.contains(&number) {'''
+to = '''        if !self.hold && self.resolving.named.contains(&number) {'''
+
+[[mutant]]
+name = "only regions held are checked"
+file = "crates/ipc/src/codec.rs"
+from = '''        if self.resolving.named.contains(&number) {'''
+to = '''        if self.hold && self.resolving.named.contains(&number) {'''
+
+# endpoint: the lanes' regions not mapped
+
+[[mutant]]
+name = "no cap on the regions not mapped"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            if lanes.unmapped() < MAX_UNMAPPED_LANE_REGIONS {'''
+to = '''            if true {'''
+
+[[mutant]]
+name = "one region past the cap"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            if lanes.unmapped() < MAX_UNMAPPED_LANE_REGIONS {'''
+to = '''            if lanes.unmapped() <= MAX_UNMAPPED_LANE_REGIONS {'''
+
+[[mutant]]
+name = "what is asked for this turn doesn't count"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        granted.saturating_add(self.wanted.len())'''
+to = '''        granted'''
+
+[[mutant]]
+name = "regions mapped still count"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            .filter(|region| region.pending.is_some())'''
+to = '''            .filter(|_| true)'''

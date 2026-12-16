@@ -240,6 +240,7 @@ pub fn decode<T: DeserializeOwned>(
         regions,
         depth: 0,
         bad: None,
+        named: Vec::new(),
     };
     let mut postcard = postcard::Deserializer::from_bytes(payload);
     let value = T::deserialize(De {
@@ -711,12 +712,17 @@ impl<C: ser::SerializeStructVariant> ser::SerializeStructVariant for Compound<'_
     }
 }
 
-/// What one `decode` reads through: the regions, how deep it is, and what
-/// was wrong, when it is more than "not this type".
+/// What one `decode` reads through: the regions, how deep it is, what
+/// was wrong, when it is more than "not this type", and the regions named
+/// so far.
 struct Resolving<'r> {
     regions: &'r mut dyn Resolve,
     depth: usize,
     bad: Option<BadMessage>,
+    /// Searched through for each region named: a message names only
+    /// regions the peer has (a number that isn't one ends the decoding),
+    /// and an honest one few of them.
+    named: Vec<u32>,
 }
 
 impl Resolving<'_> {
@@ -1161,6 +1167,15 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Run<'_, '_, V> {
         else {
             return Err(de::Error::custom("a region's number and a length"));
         };
+        // Once a message: a region named again would be copied out (or
+        // handed over) again, and given back as many times, all for the
+        // bytes of one.
+        if self.resolving.named.contains(&number) {
+            let bad = BadMessage::RegionNamedTwice { number };
+            self.resolving.bad.get_or_insert(bad);
+            return Err(de::Error::custom(bad));
+        }
+        self.resolving.named.push(number);
         if self.hold {
             return match self.resolving.regions.hold(number, len) {
                 Ok(()) => {

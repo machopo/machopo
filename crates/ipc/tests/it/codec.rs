@@ -380,6 +380,57 @@ fn a_region_that_isnt_the_peers_or_is_shorter_is_a_bad_message() {
 }
 
 #[test]
+fn a_message_names_a_region_once() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Two(Bytes, Bytes);
+    let (mut pool, mut table) = ends();
+    // What an honest end writes: each run in a region of its own.
+    let value = Two(pattern(64 * KIB, 1), pattern(64 * KIB, 2));
+    let honest = encoded(&value, &mut pool);
+    let mut expected = forged(&Forged::Region(1, 64 * KIB as u32));
+    expected.extend(forged(&Forged::Region(2, 64 * KIB as u32)));
+    assert_eq!(honest, expected);
+    assert_eq!(codec::decode::<Two>(&honest, &mut table), Ok(value));
+    assert_eq!(table.take_read(), [1, 2]);
+
+    // The same region twice: refused at the second, which isn't copied
+    // out, whatever length either says.
+    for (first, second) in [(64 * KIB as u32, 64 * KIB as u32), (1, 0)] {
+        let mut twice = forged(&Forged::Region(1, first));
+        twice.extend(forged(&Forged::Region(1, second)));
+        assert_eq!(
+            codec::decode::<Two>(&twice, &mut table),
+            Err(BadMessage::RegionNamedTwice { number: 1 })
+        );
+        assert_eq!(table.take_read(), [1]);
+    }
+    // However far apart.
+    assert_eq!((pool.released(1), pool.released(2)), (Ok(()), Ok(())));
+    let value = everything(pattern(64 * KIB, 3), pattern(64 * KIB, 4));
+    let payload = encoded(&value, &mut pool);
+    let (first, second) = (
+        forged(&Forged::Region(1, 64 * KIB as u32)),
+        forged(&Forged::Region(2, 64 * KIB as u32)),
+    );
+    let at = |run: &[u8]| {
+        payload
+            .windows(run.len())
+            .position(|window| window == run)
+            .unwrap()
+    };
+    let (at_first, at_second) = (at(&first), at(&second));
+    assert!(at_first < at_second, "the body's run comes first");
+    let mut again = payload.clone();
+    again.splice(at_second..at_second + second.len(), first.iter().copied());
+    assert_eq!(
+        codec::decode::<Everything>(&again, &mut table),
+        Err(BadMessage::RegionNamedTwice { number: 1 })
+    );
+    // One message's naming doesn't count for the next.
+    assert_eq!(codec::decode::<Everything>(&payload, &mut table), Ok(value));
+}
+
+#[test]
 fn a_payload_that_isnt_one_whole_value_is_a_bad_message() {
     let (mut pool, mut table) = ends();
     let value = everything(pattern(300, 1), pattern(100 * KIB, 2));

@@ -30,16 +30,22 @@ struct Tile {
 #[derive(Default)]
 struct Tiles(Vec<Tile>);
 
+/// A tile at destination 0, two at 1.
 impl Handler<Local> for Tiles {
     fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
-        self.0.push(message.decode()?);
+        if message.destination() == 0 {
+            self.0.push(message.decode()?);
+        } else {
+            let (first, second) = message.decode::<(Tile, Tile)>()?;
+            self.0.extend([first, second]);
+        }
         Ok(())
     }
 }
 
 fn config(host: bool) -> Config {
     Config {
-        destinations: 1,
+        destinations: 2,
         may_attach: host,
         peer_may_attach: !host,
         peer_may_open_pipes: !host,
@@ -571,34 +577,42 @@ fn a_region_its_taker_still_writes_isnt_the_peers_to_free() {
     );
 }
 
+/// What a child that isn't ours says to a host that is, which granted it
+/// `regions` regions of a tile's length (numbered from 0): the payload to
+/// `destination`. How the host's channel ended, if it did, and how many
+/// tiles it was handed.
+fn rogue_child_says(regions: usize, destination: u32, payload: &[u8]) -> (Option<Gone>, usize) {
+    let (host, child) = local::pair(None);
+    let (sender, _) = channel::channel(
+        child,
+        channel::Config {
+            destinations: 1,
+            may_attach: false,
+            peer_may_attach: true,
+            queue_limit: MAX_QUEUED_BYTES,
+        },
+    );
+    let mut host = End::new(host, config(true));
+    for _ in 0..regions {
+        host.link.grant_to_peer(TILE);
+    }
+    while host.turn() {}
+    sender.send(destination, payload, Vec::new()).unwrap();
+    while host.turn() {}
+    (host.gone, host.tiles.0.len())
+}
+
+/// A `Tile` as a child writes it: its name, then the bytes as the
+/// region's number and a length.
+fn tile(number: u8, len: u32) -> Vec<u8> {
+    let mut payload = vec![1, 1, number];
+    payload.extend(postcard::to_allocvec(&len).unwrap());
+    payload
+}
+
 #[test]
 fn a_message_names_only_regions_its_sender_was_given() {
-    // A child that isn't ours, to a host that is.
-    let says = |payload: Vec<u8>| {
-        let (host, child) = local::pair(None);
-        let (sender, _) = channel::channel(
-            child,
-            channel::Config {
-                destinations: 1,
-                may_attach: false,
-                peer_may_attach: true,
-                queue_limit: MAX_QUEUED_BYTES,
-            },
-        );
-        let mut host = End::new(host, config(true));
-        host.link.grant_to_peer(TILE);
-        while host.turn() {}
-        sender.send(0, &payload, Vec::new()).unwrap();
-        while host.turn() {}
-        (host.gone, host.tiles.0.len())
-    };
-    // A `Tile`: its name, then the bytes as the region's number and a
-    // length (the host's first region is number 0).
-    let tile = |number: u8, len: u32| {
-        let mut payload = vec![1, 1, number];
-        payload.extend(postcard::to_allocvec(&len).unwrap());
-        payload
-    };
+    let says = |payload: Vec<u8>| rogue_child_says(1, 0, &payload);
     assert_eq!(says(tile(0, TILE as u32)), (None, 1));
     assert_eq!(says(tile(0, 0)), (None, 1));
     assert_eq!(
@@ -618,4 +632,21 @@ fn a_message_names_only_regions_its_sender_was_given() {
             0
         )
     );
+}
+
+#[test]
+fn a_message_names_a_region_once() {
+    // Two tiles, each in a region of its own.
+    let two = [tile(0, TILE as u32), tile(1, TILE as u32)].concat();
+    assert_eq!(rogue_child_says(2, 1, &two), (None, 2));
+    // Both in one: the host would hand up two buffers over the one
+    // region, and be told twice that it may be written again.
+    let twice = BadMessage::RegionNamedTwice { number: 0 };
+    for second in [TILE as u32, 0] {
+        let one = [tile(0, TILE as u32), tile(0, second)].concat();
+        assert_eq!(
+            rogue_child_says(2, 1, &one),
+            (Some(Gone::BadMessage(twice)), 0)
+        );
+    }
 }

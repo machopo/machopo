@@ -55,6 +55,10 @@ pub enum BadMessage {
     OutsideRegion { number: u32, len: u32 },
     /// A region given back that nothing was sent in.
     RegionNotOut { number: u32 },
+    /// A region one message names more than once: what an honest end
+    /// puts in a region goes in one of its own, so a second naming would
+    /// only have it copied again, and given back twice.
+    RegionNamedTwice { number: u32 },
     /// A pipe this peer was never told of, or never opened.
     UnknownPipe { pipe: u32 },
     /// A pipe opened with a number not past every one before.
@@ -96,6 +100,9 @@ impl fmt::Display for BadMessage {
             }
             Self::RegionNotOut { number } => {
                 write!(f, "region {number} given back with nothing sent in it")
+            }
+            Self::RegionNamedTwice { number } => {
+                write!(f, "region {number} named twice in one message")
             }
             Self::UnknownPipe { pipe } => write!(f, "pipe {pipe}, which was never opened"),
             Self::PipeReopened { pipe } => {

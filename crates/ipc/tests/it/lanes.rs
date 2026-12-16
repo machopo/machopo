@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use ipc::core::channel::{self, Gone, MAX_QUEUED_BYTES};
+use ipc::core::channel::{self, Gone, MAX_QUEUED_BYTES, Transport};
 use ipc::core::control::{CONTROL_DESTINATION, Control};
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received};
@@ -687,6 +687,61 @@ fn a_writer_that_isnt_ours_gets_nothing_by_what_it_says() {
     while to_writer.turn() {}
     assert_eq!(to_writer.endpoint.mapped_regions(), 4);
     assert_eq!(to_writer.gone, None);
+}
+
+#[test]
+fn a_writer_has_no_more_than_sixteen_regions_it_hasnt_said_it_mapped() {
+    // A host that would grant far more by their bytes.
+    let (host, child) = local::pair(None);
+    let host_config = Config {
+        peer_region_limit: 64 * TILE,
+        ..config(true)
+    };
+    let mut to_writer = End::new(host, host_config);
+    let (host, child_end) = local::pair(None);
+    let (mut to_reader, mut reader) = (
+        End::new(host, config(true)),
+        End::new(child_end, config(false)),
+    );
+    to_writer.link.open_lane(LANE, &to_reader.link);
+    // What the writer says, framed by a channel of its own and written
+    // to the host's together: read in one turn, as a socket's are.
+    let (framed, written) = local::pair(None);
+    let writer = rogue(framed);
+    let say = |times: usize, said: &Control| {
+        for _ in 0..times {
+            control(&writer, said);
+        }
+        let mut packets = Vec::new();
+        let mut handles = Vec::new();
+        while let Some(event) = written.poll(&mut packets, &mut handles) {
+            assert!(matches!(event, Event::Read));
+        }
+        assert_eq!(child.write(&packets, &mut Vec::new()), Ok(packets.len()));
+    };
+    let wanted = Control::LaneWanted {
+        len: 64 * KIB as u32,
+        lane: LANE,
+    };
+    say(20, &wanted);
+    turn_all(&mut [&mut to_writer, &mut to_reader, &mut reader]);
+    assert_eq!(to_writer.endpoint.mapped_regions(), 16);
+    // Asked for again, in another turn: no more.
+    say(4, &wanted);
+    turn_all(&mut [&mut to_writer, &mut to_reader, &mut reader]);
+    assert_eq!(to_writer.endpoint.mapped_regions(), 16);
+    // Each it says it mapped (and its reader is handed) makes room for one
+    // more.
+    say(1, &Control::Mapped { number: 0 });
+    say(1, &Control::Mapped { number: 1 });
+    say(4, &wanted);
+    turn_all(&mut [&mut to_writer, &mut to_reader, &mut reader]);
+    assert_eq!(to_writer.endpoint.mapped_regions(), 18);
+    assert_eq!(reader.endpoint.mapped_regions(), 2);
+    assert_eq!(
+        (to_writer.gone, to_reader.gone, reader.gone),
+        (None, None, None)
+    );
 }
 
 #[test]

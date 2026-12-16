@@ -141,7 +141,7 @@ let memory = table.named(number, len)?;     // 只檢查、不讀：之後由拿
 - **一筆資料用一整塊**：訊息裡提到 region 時只有編號和長度，沒有位置。region 的長度是 64 KiB 起每次加倍、到 1 GiB 的那幾種（`class_len`）；資料放進最短的放得下的空塊。
 - **用著的不會再被寫**：`put`、`take` 之後那一塊是「出去了」，到 `released`（對方的訊息）或 `give_back`（拿走它的人自己還）才再用。還一塊沒出去的、或不是這個池子的，是壞訊息（`RegionNotOut`、`UnknownRegion`）。
 - **拿去寫的那一塊在交給訊息之前只屬於拿的人**：`take` 之後池子記著它被「拿著」，到 `lend`（訊息提到它了，從此和 `put` 的一樣由對方說讀完）或 `give_back` 為止。這段期間對方說它「讀完了」是壞訊息：沒有訊息提過它，放掉的話下一個拿的人會寫同一塊。
-- **收的一端只檢查兩件事**：編號在不在表裡（`UnknownRegion`）、長度有沒有超過那一塊（`OutsideRegion`）。內容一律複製到自己的記憶體才用：對方還能寫那一塊。
+- **收的一端只檢查三件事**：編號在不在表裡（`UnknownRegion`）、長度有沒有超過那一塊（`OutsideRegion`），和一則訊息裡有沒有提到同一塊兩次（`codec` 的 `RegionNamedTwice`：老實的一端一段內容放一塊，再提一次只會多複製一次、多還一次）。內容一律複製到自己的記憶體才用：對方還能寫那一塊。
 - **對方能寫的記憶體不變成 `&[u8]`**：只經過指標複製出來，`Table::read`（整段）、`copy_out`（一段，到給的 slice）、`chunks_out`（一段一段以值交出去）。這一端自己寫的 region，被拿著的期間可以是 slice（`bytes_mut`、`bytes`，`unsafe`，只有 `shared_buffer::Writer` 用）。
 - **總量有上限**：`Pool::new(limit)`，超過的 `add` 被拒絕。只有空的那一塊拿得走（`remove`）；`trim(keep)` 把空著的從最長的拿走，直到空著的合計不超過 `keep`（交出拿走的，給呼叫的人告訴對方）。
 - **管道的 ring**（`Rings`）：一條管道一塊 region，大小、選塊和上限都照 `Pool`，但沒有 `put`、`lend`、`released`，也不交出 slice。`take(len)` 之後那一塊是那條管道的，到 `give_back` 為止；這段期間對方在讀，這一端只經過 `write(number, sent, unread, bytes)` 的指標複製寫，寫在 `core::ring` 的 `write_runs` 說空的那幾段，放不下時什麼都不寫、回 `false`。`trim` 把空著的超過備用的量的拿走（`Pool::trim`）。
@@ -336,7 +336,7 @@ to_writer.close_lane(7);
 
 - **一塊 region 從建立起只屬於一條通道**，也就是一對對端：host 建、自己 map 成唯讀，可寫的 handle 給寫的對端，它回 `Mapped` 之後唯讀的 handle 才給讀的對端（Linux 上唯讀是整個檔案的，要等寫的先 map 好才能封）。讀的對端看它和 host 給的任何 region 一樣。
 - **host 轉送時自己判斷**：訊息裡的 region 的通道通向這條通道的對端就只帶編號，不然複製（上面那一條）。所以上層寫錯通道、對端換了，都只是多複製一次，不會把內容給錯人。但**寫進一條通道的內容，那條通道的讀者隨時看得到**：只有本來就要給它的訊息才能用 `send_in_lane` 指明那條通道，這一點是上層的責任。
-- **沒有空的 region 時**（還沒建、都還在被讀）：這則照一般的路送（host 複製），同時向 host 要一塊（`LaneWanted`），下一則用。算在 host 給這個對端寫的總量裡（`Config::peer_region_limit`）。
+- **沒有空的 region 時**（還沒建、都還在被讀）：這則照一般的路送（host 複製），同時向 host 要一塊（`LaneWanted`），下一則用。算在 host 給這個對端寫的總量裡（`Config::peer_region_limit`）。寫的對端還沒回 `Mapped` 的，加上要了、還沒做的，每條通道最多 16 塊（`MAX_UNMAPPED_LANE_REGIONS`）：host 在那之前替讀的對端拿著每一塊的 handle。老實的寫的對端收到就回，只有路上的那幾塊；超過的要求 host 不理，內容照樣走複製。
 - **寫的對端什麼時候能再寫一塊**：讀的對端放掉它（`Released` 給 host），host 才告訴寫的對端；host 複製走的，host 自己放掉時就告訴。
 - **關掉**：`close_lane`，或兩條通道的任何一條結束。讀的對端被告知拿掉 mapping（還在讀的那一份留到讀完），寫的對端回覆之後 host 也拿掉，額度還回去。通道的編號不重複用（要比這個端點開過的都大）。
 - `Platform::create_lane` 回 `None` 時（kernel 不給記憶體）`LaneWanted` 沒有回應，內容照樣走複製。

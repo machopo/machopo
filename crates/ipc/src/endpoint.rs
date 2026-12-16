@@ -1122,6 +1122,15 @@ struct LaneRegion<P: Platform> {
     reader_number: Option<u32>,
 }
 
+/// The most regions of lanes a peer may have been granted and not have
+/// said it mapped, counting those it asked for that are yet to be made:
+/// till it says so, each keeps a handle open at this end for the
+/// region's reader (a file descriptor on Linux). An honest peer answers
+/// each as it arrives, so it has only the few on their way; what it asks
+/// for past them isn't made, and its bytes go as they would with no
+/// region of the lane free (`Placing::place`).
+const MAX_UNMAPPED_LANE_REGIONS: usize = 16;
+
 /// The lanes an end's peer writes in, and their regions: the IO thread's.
 struct Lanes<P: Platform> {
     lanes: Vec<LaneTo<P>>,
@@ -1141,6 +1150,19 @@ impl<P: Platform> Lanes<P> {
             wanted: Vec::new(),
             last: None,
         }
+    }
+
+    /// The regions granted that the peer hasn't said it mapped, and those
+    /// asked for and yet to be made (at the end of the turn): no more than
+    /// [`MAX_UNMAPPED_LANE_REGIONS`], as only what is asked for is made,
+    /// and asking past it is let go.
+    fn unmapped(&self) -> usize {
+        let granted = self
+            .regions
+            .iter()
+            .filter(|region| region.pending.is_some())
+            .count();
+        granted.saturating_add(self.wanted.len())
     }
 
     /// The end the region `number` is relayed to and its number there, if
@@ -1809,9 +1831,12 @@ fn control<P: Platform>(
             }
             // Made at the end of this turn, if the lane is open (it may
             // have been closed since the peer asked) and the peer may
-            // have more.
+            // have more. Not asked for at all past the regions it has
+            // yet to map: nothing waits for the answer.
             let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
-            lanes.wanted.push((lane, len));
+            if lanes.unmapped() < MAX_UNMAPPED_LANE_REGIONS {
+                lanes.wanted.push((lane, len));
+            }
             Ok(())
         }
         Control::Mapped { number } => {
