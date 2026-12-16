@@ -1,7 +1,4 @@
 # Four WebSockets, each sent one message of 60 MiB but its last byte: the
-# browser holds each message until it is whole.
+# browser streams through a fixed read buffer and bounded data pipe, so its
+# memory stays flat.
 page = "websocket-messages-stalled.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "網路"

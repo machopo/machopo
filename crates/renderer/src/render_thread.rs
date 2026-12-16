@@ -951,7 +951,7 @@ impl RenderThread {
             to_browser.clone(),
             Rc::clone(&blob_readers),
             None,
-            Box::new(move || {
+            Arc::new(move || {
                 if let Some(scheduler) = ws_wake_scheduler.upgrade() {
                     scheduler.post_websocket_local_events();
                 }
@@ -1591,7 +1591,7 @@ impl RenderThread {
                 true
             }
             MainThreadTask::WebSocketLocalEvents => {
-                let ws_events = self.thread.websockets.borrow_mut().take_local_events();
+                let ws_events = self.thread.websockets.borrow_mut().drain_pending_events();
                 if let Some(engine) = self.engine.as_mut()
                     && !ws_events.is_empty()
                 {

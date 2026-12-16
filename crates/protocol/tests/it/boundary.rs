@@ -99,6 +99,10 @@ fn routed_and_to_sink_envelopes_fit_within_reserved_budget() {
         assert!(ClipboardPayload::IS_FULLY_BOUNDED);
         assert!(ClipboardPayload::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
         assert!(TextInputState::IS_FULLY_BOUNDED);
+        assert!(WebSocketHostRequest::IS_FULLY_BOUNDED);
+        assert!(WebSocketClientEvent::IS_FULLY_BOUNDED);
+        assert!(WebSocketHostRequest::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
+        assert!(WebSocketClientEvent::MAX_WIRE_LEN <= MAX_MESSAGE_WIRE_LEN);
         assert!(!Routed::<RendererMsg>::IS_FULLY_BOUNDED);
         assert!(!Routed::<RendererHostMsg>::IS_FULLY_BOUNDED);
     }

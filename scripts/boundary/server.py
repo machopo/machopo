@@ -22,8 +22,8 @@ What a page can ask for (the pages' helpers are in `tests/boundary/harness.js`):
 - `/bigheader?mib=N`: a response whose one header is N MiB long, sent
   until the browser stops reading.
 - `/ws?mib=N[&count=C][&stall]`: a WebSocket that sends C messages (1 if
-  not given) of N MiB, binary, then nothing; with `stall`, all but the
-  last byte of the first.
+  not given) of N MiB (`0` for empty binary frames), binary, then nothing;
+  with `stall`, all but the last byte of the first.
 - `/sink[?stall=NAME]`: a `POST`, whose body is counted and answered with
   its size; with `stall`, none of it is read until the switch NAME is on
   (`/flip?name=NAME`), so that the browser can't send it all (a minute
@@ -298,12 +298,25 @@ class Server:
         conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
         size = int(float(params.get("mib", "1")) * MIB)
-        for i in range(int(params.get("count", "1"))):
-            conn.sendall(websocket_header(size))
-            if "stall" in params and i == 0:
-                self._send_zeros(conn, size - 1)
-                break
-            self._send_zeros(conn, size)
+        count = int(params.get("count", "1"))
+        if size == 0:
+            frame = websocket_header(0)
+            batch_frames = 32768
+            batch = frame * batch_frames
+            left = count
+            while left > 0:
+                take = min(left, batch_frames)
+                data = batch if take == batch_frames else frame * take
+                conn.sendall(data)
+                self._count(sent=len(data))
+                left -= take
+        else:
+            for i in range(count):
+                conn.sendall(websocket_header(size))
+                if "stall" in params and i == 0:
+                    self._send_zeros(conn, size - 1)
+                    break
+                self._send_zeros(conn, size)
         wait_closed(conn)
         return False
 

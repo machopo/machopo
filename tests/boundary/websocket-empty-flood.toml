@@ -1,0 +1,4 @@
+# Four WebSockets each sent 50,000 empty frames while the page's thread is
+# busy: in-band headers and the renderer's count watermark bound browser memory
+# and deliver every message once the page resumes.
+page = "websocket-empty-flood.html"

@@ -15,9 +15,9 @@ use protocol::renderer::RendererMsg;
 use protocol::request::Responder;
 use protocol::retirement::{MAX_RETIRED_ENTRIES, RetiredOverflow, RetiredSet};
 use protocol::websocket::{
-    MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKETS_PER_RENDERER, WEBSOCKET_CHUNK_BYTES,
-    WebSocketClientEvent, WebSocketHostRequest, WebSocketMessageKind, is_valid_client_close,
-    is_valid_subprotocol_list,
+    BoundedWebSocketCloseReason, BoundedWebSocketProtocols, MAX_WEBSOCKET_MESSAGE_BYTES,
+    MAX_WEBSOCKETS_PER_RENDERER, WEBSOCKET_CHUNK_BYTES, WebSocketClientEvent, WebSocketHostRequest,
+    WebSocketMessageKind, is_valid_client_close, is_valid_subprotocol_list,
 };
 use renderer::RendererSender;
 use url::{Origin, Url};
@@ -74,11 +74,14 @@ impl WebSockets {
         answer: Responder<RendererSender>,
         worker: Option<WorkerToken>,
         raw_url: &str,
-        protocols: Vec<String>,
+        protocols: BoundedWebSocketProtocols,
         origin: Origin,
         top_frame_origin: Option<Origin>,
         trusted: protocol::network::TrustedParams,
     ) -> Result<(), BadMessageReason> {
+        let Ok(protocols) = protocols.decode() else {
+            return Err(BadMessageReason::InvalidWebSocketRequest);
+        };
         let socket_id = answer.id();
         let url = {
             let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -143,7 +146,7 @@ impl WebSockets {
     }
 
     /// Handles a post-open [`WebSocketHostRequest`] (`SendChunk`, `Close`,
-    /// `AddReceiveQuota`, `Abort`, `AckEpoch`, or `WorkerDone`).
+    /// `Abort`, `AckEpoch`, or `WorkerDone`).
     pub(crate) fn handle_existing(
         &self,
         request: WebSocketHostRequest,
@@ -565,7 +568,7 @@ impl WebSocketHost {
                 code,
                 reason,
             } => {
-                if !is_valid_client_close(code, &reason) {
+                if !is_valid_client_close(code, reason.as_str()) {
                     return Err(BadMessageReason::InvalidWebSocketRequest);
                 }
                 let Some(LiveSocket::Open(entry)) = self.active.get_mut(&socket_id) else {
@@ -579,20 +582,7 @@ impl WebSocketHost {
                     return Err(BadMessageReason::InvalidWebSocketRequest);
                 }
                 entry.client_closed = true;
-                entry.handle.close(code, reason);
-                Ok(())
-            }
-            WebSocketHostRequest::AddReceiveQuota { socket_id, bytes } => {
-                let Some(LiveSocket::Open(entry)) = self.active.get(&socket_id) else {
-                    return if self.is_retired(socket_id) {
-                        Ok(())
-                    } else {
-                        Err(BadMessageReason::InvalidWebSocketRequest)
-                    };
-                };
-                if !entry.handle.try_add_receive_quota(bytes) {
-                    return Err(BadMessageReason::InvalidWebSocketRequest);
-                }
+                entry.handle.close(code, reason.into_inner());
                 Ok(())
             }
             WebSocketHostRequest::Abort { socket_id } => {
@@ -626,7 +616,7 @@ fn answer_failed_with_epoch(
             failed: true,
             was_clean: false,
             code: 1006,
-            reason: String::new(),
+            reason: BoundedWebSocketCloseReason::default(),
             retire_epoch,
         },
     });
@@ -644,10 +634,10 @@ struct ToRenderer {
 }
 
 impl WebSocketEvents for ToRenderer {
-    fn event(&mut self, event: WebSocketClientEvent) {
+    fn event(&mut self, event: WebSocketClientEvent) -> bool {
         // None after a part the channel didn't take: the rest goes nowhere.
         let Some(answer) = self.answer.take() else {
-            return;
+            return false;
         };
         let worker = self.worker;
         if let WebSocketClientEvent::Closed {
@@ -693,9 +683,34 @@ impl WebSocketEvents for ToRenderer {
                     },
                 });
             }
+            true
         } else {
+            let socket_id = answer.id();
             let msg = move |_| RendererMsg::WebSocket { worker, event };
-            self.answer = answer.send_part(msg).ok();
+            match answer.send_part(msg) {
+                Ok(still_open) => {
+                    self.answer = Some(still_open);
+                    true
+                }
+                Err(_) => {
+                    // `Responder::send_part` already emitted `RequestFailed` on
+                    // `Refused` (e.g. `RING_LIMIT` reached for `Opened`'s data
+                    // pipe). Remove and retire `socket_id` now so racing client
+                    // requests are absorbed cleanly, and signal `net` to shut
+                    // down the underlying socket immediately.
+                    if let Some(host) = &self.host {
+                        let mut guard = host.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        if guard.active.remove(&socket_id).is_some() {
+                            // `try_retire` records `retired_overflowed` on overflow so the
+                            // next renderer IPC terminates cleanly.
+                            match guard.try_retire(worker, socket_id) {
+                                Ok(_) | Err(_) => {}
+                            }
+                        }
+                    }
+                    false
+                }
+            }
         }
     }
 
@@ -725,10 +740,12 @@ mod tests {
     }
 
     fn opened(socket_id: u64) -> WebSocketClientEvent {
+        let (_producer, data_pipe) = ipc::data_pipe::create(16);
         WebSocketClientEvent::Opened {
             socket_id,
-            protocol: String::new(),
-            extensions: String::new(),
+            protocol: protocol::websocket::BoundedWebSocketProtocol::default(),
+            extensions: protocol::websocket::BoundedWebSocketProtocol::default(),
+            data_pipe,
         }
     }
 
@@ -741,15 +758,15 @@ mod tests {
     fn a_sockets_events_answer_its_open() {
         let (to_renderer, _, renderer) = renderer::channel();
         let mut answered = socket_answer(&to_renderer, 1);
-        answered.event(opened(1));
-        answered.event(WebSocketClientEvent::Closed {
+        assert!(answered.event(opened(1)));
+        assert!(answered.event(WebSocketClientEvent::Closed {
             socket_id: 1,
             failed: false,
             was_clean: true,
             code: 1000,
-            reason: String::new(),
+            reason: BoundedWebSocketCloseReason::default(),
             retire_epoch: 0,
-        });
+        }));
         answered.event(opened(1));
         drop(answered);
         let sent = renderer.drain_browser_messages_for_testing();
@@ -777,7 +794,7 @@ mod tests {
         );
 
         let mut aborted = socket_answer(&to_renderer, 2);
-        aborted.event(opened(2));
+        assert!(aborted.event(opened(2)));
         aborted.aborted();
         drop(aborted);
         let sent = renderer.drain_browser_messages_for_testing();
@@ -796,7 +813,7 @@ mod tests {
         );
 
         let mut dropped = socket_answer(&to_renderer, 3);
-        dropped.event(opened(3));
+        assert!(dropped.event(opened(3)));
         drop(dropped);
         let sent = renderer.drain_browser_messages_for_testing();
         assert!(
@@ -884,7 +901,7 @@ mod tests {
             websockets.handle_existing(WebSocketHostRequest::Close {
                 socket_id: 1,
                 code: Some(1000),
-                reason: String::new(),
+                reason: BoundedWebSocketCloseReason::new(),
             }),
             Ok(())
         );
@@ -902,7 +919,7 @@ mod tests {
             websockets.handle_existing(WebSocketHostRequest::Close {
                 socket_id: 1,
                 code: Some(1000),
-                reason: String::new(),
+                reason: BoundedWebSocketCloseReason::new(),
             }),
             Err(BadMessageReason::InvalidWebSocketRequest)
         );
@@ -910,7 +927,7 @@ mod tests {
             websockets.handle_existing(WebSocketHostRequest::Close {
                 socket_id: 1001,
                 code: Some(1000),
-                reason: String::new(),
+                reason: BoundedWebSocketCloseReason::new(),
             }),
             Ok(())
         );
@@ -996,6 +1013,33 @@ mod tests {
         assert_eq!(
             websockets.retire_and_answer_failed(extra, worker_b),
             Err(BadMessageReason::InvalidWebSocketRequest)
+        );
+    }
+
+    #[test]
+    fn to_renderer_retires_socket_and_returns_false_when_send_part_fails() {
+        let websockets = WebSockets::default();
+        let (to_renderer, _, renderer) = renderer::channel();
+        // Mark the renderer closed so `send_part` fails as when a channel refuses
+        // or disconnects on `Opened` (e.g. `RING_LIMIT` reached).
+        renderer.close_for_testing();
+        {
+            let mut guard = websockets.0.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .active
+                .insert(42, LiveSocket::Opening { worker: None });
+        }
+        let mut sink = ToRenderer {
+            answer: Some(Responder::new(to_renderer, 42, RequestRoute::default())),
+            worker: None,
+            host: Some(websockets.clone()),
+        };
+        assert!(!sink.event(opened(42)));
+        assert_eq!(websockets.retired_count(), 1);
+        // Racing Abort/Close after retirement is absorbed cleanly, not BadMessage.
+        assert_eq!(
+            websockets.handle_existing(WebSocketHostRequest::Abort { socket_id: 42 }),
+            Ok(())
         );
     }
 }

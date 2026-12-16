@@ -110,6 +110,15 @@ impl WsTestServer {
                         };
                         while let Some(item) = ws.next().await {
                             match item {
+                                Ok(Message::Text(text)) if text.as_str() == "send-65m" => {
+                                    let mut payload = vec![0x5Au8; 65 * 1024 * 1024];
+                                    payload[0] = 0x11;
+                                    payload[32 * 1024 * 1024] = 0x77;
+                                    *payload.last_mut().unwrap() = 0xEE;
+                                    if ws.send(Message::Binary(payload.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 Ok(Message::Text(text)) => {
                                     if ws.send(Message::Text(text)).await.is_err() {
                                         break;
@@ -323,4 +332,31 @@ fn navigation_aborts_open_websocket_connection() {
     ws.disconnected_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("server observes WebSocket disconnect after navigation");
+}
+
+#[test]
+fn receives_single_inbound_message_larger_than_64_mib() {
+    let ws = WsTestServer::start(None);
+    let ws_url = format!("ws://{}/big", ws.addr);
+    let page = format!(
+        r#"<!DOCTYPE html><script>
+        const s = new WebSocket({ws_url:?});
+        s.binaryType = 'arraybuffer';
+        s.onopen = () => s.send('send-65m');
+        s.onmessage = (e) => {{
+          const view = new Uint8Array(e.data);
+          const summary = [
+            view.byteLength,
+            view[0],
+            view[32 * 1024 * 1024],
+            view[view.byteLength - 1],
+          ].join(':');
+          s.onclose = (ce) => testRunner.reportHarnessResults(summary + ':' + ce.wasClean + ':' + ce.code);
+          s.close(1000);
+        }};
+        s.onerror = () => testRunner.reportHarnessResults('error');
+        </script>"#
+    );
+    let http = http_server(&[("/", Route::ok("text/html", page))]);
+    assert_eq!(run_page(&http.url("/")), "68157440:17:119:238:true:1000");
 }

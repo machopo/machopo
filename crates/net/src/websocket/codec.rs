@@ -14,7 +14,8 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use protocol::websocket::{
-    MAX_WEBSOCKET_CLOSE_REASON_BYTES, WebSocketMessageKind, is_valid_wire_close_code,
+    MAX_WEBSOCKET_CLOSE_REASON_BYTES, MAX_WEBSOCKET_PIPE_SLICE_BYTES, WEBSOCKET_PIPE_HEADER_BYTES,
+    WebSocketMessageKind, encode_pipe_record_header, is_valid_wire_close_code,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -131,6 +132,29 @@ pub(crate) enum IncomingEvent {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PollBuffered {
     Event(IncomingEvent),
+    NeedMore,
+    Error(CodecError),
+}
+
+/// An inbound pipe-ready batch of in-band records or a control frame yielded
+/// by [`FrameReader::poll_next_pipe_or_control`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PipeOrControl {
+    /// One or more consecutive `[4-byte header][payload]` records encoded
+    /// straight from the fixed read buffer (total length `<= 64 KiB + 4` so
+    /// each batch fits comfortably inside a `128 KiB` data pipe).
+    DataBatch(Bytes),
+    /// Peer `Ping` payload (`len <= 125`).
+    Ping(Vec<u8>),
+    /// Peer `Pong` payload (`len <= 125`).
+    Pong(Vec<u8>),
+    /// Validated peer `Close` frame (`code == 1005` when empty).
+    Close { code: u16, reason: String },
+}
+
+enum BatchStep {
+    Appended,
+    Control(PipeOrControl),
     NeedMore,
     Error(CodecError),
 }
@@ -525,6 +549,7 @@ pub(crate) struct FrameReader {
     fragment_kind: Option<WebSocketMessageKind>,
     utf8: IncrementalUtf8,
     consecutive_empty_fragments: u32,
+    pending_error: Option<CodecError>,
 }
 
 impl FrameReader {
@@ -549,6 +574,7 @@ impl FrameReader {
             fragment_kind: None,
             utf8: IncrementalUtf8::default(),
             consecutive_empty_fragments: 0,
+            pending_error: None,
         }
     }
 
@@ -613,6 +639,143 @@ impl FrameReader {
         }
     }
 
+    /// Advances the `Header` state only: returns `Some(BatchStep)` when the
+    /// header itself yielded an immediate event (0-byte control/data), needed
+    /// more bytes, or errored; returns `None` after transitioning into
+    /// `ControlPayload` or `DataPayload` (or skipping an empty non-final
+    /// fragment).
+    fn advance_header(&mut self) -> Option<PollBuffered> {
+        let avail = self.buffered();
+        let (Some(&b0), Some(&b1)) = (avail.first(), avail.get(1)) else {
+            return Some(PollBuffered::NeedMore);
+        };
+        let fin = (b0 & 0x80) != 0;
+        let rsv = b0 & 0x70;
+        let opcode = b0 & 0x0F;
+        let masked = (b1 & 0x80) != 0;
+        let len7 = b1 & 0x7F;
+        // RFC 6455 §5.1 / §5.2: server frames must be unmasked and RSV bits
+        // must be 0 without negotiated extensions.
+        if rsv != 0 || masked {
+            return Some(PollBuffered::Error(CodecError::Protocol));
+        }
+        let (header_len, payload_len) = match len7 {
+            0..=125 => (2_usize, u64::from(len7)),
+            126 => {
+                let Some(ext) = avail.get(2..4) else {
+                    return Some(PollBuffered::NeedMore);
+                };
+                let Ok(arr): Result<[u8; 2], _> = ext.try_into() else {
+                    return Some(PollBuffered::Error(CodecError::Protocol));
+                };
+                let len16 = u16::from_be_bytes(arr);
+                // RFC 6455 §5.2 requires minimal length encoding.
+                if len16 < 126 {
+                    return Some(PollBuffered::Error(CodecError::Protocol));
+                }
+                (4_usize, u64::from(len16))
+            }
+            127 => {
+                let Some(ext) = avail.get(2..10) else {
+                    return Some(PollBuffered::NeedMore);
+                };
+                let Ok(arr): Result<[u8; 8], _> = ext.try_into() else {
+                    return Some(PollBuffered::Error(CodecError::Protocol));
+                };
+                let len64 = u64::from_be_bytes(arr);
+                if !(65_536..=MAX_FRAME_LEN_U64).contains(&len64) {
+                    return Some(PollBuffered::Error(CodecError::Protocol));
+                }
+                (10_usize, len64)
+            }
+            _ => return Some(PollBuffered::Error(CodecError::Protocol)),
+        };
+
+        match opcode {
+            OPCODE_CLOSE | OPCODE_PING | OPCODE_PONG => {
+                if !fin || payload_len > MAX_CONTROL_PAYLOAD_BYTES as u64 {
+                    return Some(PollBuffered::Error(CodecError::Protocol));
+                }
+                let Ok(expected) = usize::try_from(payload_len) else {
+                    return Some(PollBuffered::Error(CodecError::Protocol));
+                };
+                self.consume(header_len);
+                if expected == 0 {
+                    let ev = match opcode {
+                        OPCODE_CLOSE => IncomingEvent::Close {
+                            code: 1005,
+                            reason: String::new(),
+                        },
+                        OPCODE_PING => IncomingEvent::Ping(Vec::new()),
+                        _ => IncomingEvent::Pong(Vec::new()),
+                    };
+                    return Some(PollBuffered::Event(ev));
+                }
+                self.state = ReaderState::ControlPayload {
+                    opcode,
+                    expected,
+                    buf: [0_u8; MAX_CONTROL_PAYLOAD_BYTES],
+                    filled: 0,
+                };
+                None
+            }
+            OPCODE_CONTINUATION | OPCODE_TEXT | OPCODE_BINARY => {
+                let kind = match opcode {
+                    OPCODE_CONTINUATION => {
+                        let Some(kind) = self.fragment_kind else {
+                            return Some(PollBuffered::Error(CodecError::Protocol));
+                        };
+                        kind
+                    }
+                    OPCODE_TEXT => {
+                        if self.fragment_kind.is_some() {
+                            return Some(PollBuffered::Error(CodecError::Protocol));
+                        }
+                        WebSocketMessageKind::Text
+                    }
+                    _ => {
+                        if self.fragment_kind.is_some() {
+                            return Some(PollBuffered::Error(CodecError::Protocol));
+                        }
+                        WebSocketMessageKind::Binary
+                    }
+                };
+                self.consume(header_len);
+                self.fragment_kind = if fin { None } else { Some(kind) };
+                if payload_len == 0 {
+                    if fin {
+                        self.consecutive_empty_fragments = 0;
+                        if kind == WebSocketMessageKind::Text && self.utf8.finish().is_err() {
+                            return Some(PollBuffered::Error(CodecError::InvalidUtf8));
+                        }
+                        return Some(PollBuffered::Event(IncomingEvent::Data {
+                            kind,
+                            fin: true,
+                            bytes: Bytes::new(),
+                        }));
+                    }
+                    let Some(next_empty) = self.consecutive_empty_fragments.checked_add(1) else {
+                        return Some(PollBuffered::Error(CodecError::Protocol));
+                    };
+                    if next_empty > MAX_CONSECUTIVE_EMPTY_FRAGMENTS {
+                        return Some(PollBuffered::Error(CodecError::Protocol));
+                    }
+                    self.consecutive_empty_fragments = next_empty;
+                    None
+                } else {
+                    self.consecutive_empty_fragments = 0;
+                    self.state = ReaderState::DataPayload {
+                        remaining: payload_len,
+                        frame_fin: fin,
+                        kind,
+                    };
+                    None
+                }
+            }
+            _ => Some(PollBuffered::Error(CodecError::Protocol)),
+        }
+    }
+
     /// Synchronously advances the RFC 6455 parser on already-buffered bytes.
     ///
     /// Data slices are capped at `max_data_bytes` (clamped to at least 1 when
@@ -622,135 +785,8 @@ impl FrameReader {
         loop {
             match &mut self.state {
                 ReaderState::Header => {
-                    let avail = self.buffered();
-                    let (Some(&b0), Some(&b1)) = (avail.first(), avail.get(1)) else {
-                        return PollBuffered::NeedMore;
-                    };
-                    let fin = (b0 & 0x80) != 0;
-                    let rsv = b0 & 0x70;
-                    let opcode = b0 & 0x0F;
-                    let masked = (b1 & 0x80) != 0;
-                    let len7 = b1 & 0x7F;
-                    // RFC 6455 §5.1 / §5.2: server frames must be unmasked and
-                    // RSV bits must be 0 without negotiated extensions.
-                    if rsv != 0 || masked {
-                        return PollBuffered::Error(CodecError::Protocol);
-                    }
-                    let (header_len, payload_len) = match len7 {
-                        0..=125 => (2_usize, u64::from(len7)),
-                        126 => {
-                            let Some(ext) = avail.get(2..4) else {
-                                return PollBuffered::NeedMore;
-                            };
-                            let Ok(arr): Result<[u8; 2], _> = ext.try_into() else {
-                                return PollBuffered::Error(CodecError::Protocol);
-                            };
-                            let len16 = u16::from_be_bytes(arr);
-                            // RFC 6455 §5.2 requires minimal length encoding.
-                            if len16 < 126 {
-                                return PollBuffered::Error(CodecError::Protocol);
-                            }
-                            (4_usize, u64::from(len16))
-                        }
-                        127 => {
-                            let Some(ext) = avail.get(2..10) else {
-                                return PollBuffered::NeedMore;
-                            };
-                            let Ok(arr): Result<[u8; 8], _> = ext.try_into() else {
-                                return PollBuffered::Error(CodecError::Protocol);
-                            };
-                            let len64 = u64::from_be_bytes(arr);
-                            if !(65_536..=MAX_FRAME_LEN_U64).contains(&len64) {
-                                return PollBuffered::Error(CodecError::Protocol);
-                            }
-                            (10_usize, len64)
-                        }
-                        _ => return PollBuffered::Error(CodecError::Protocol),
-                    };
-
-                    match opcode {
-                        OPCODE_CLOSE | OPCODE_PING | OPCODE_PONG => {
-                            if !fin || payload_len > MAX_CONTROL_PAYLOAD_BYTES as u64 {
-                                return PollBuffered::Error(CodecError::Protocol);
-                            }
-                            let Ok(expected) = usize::try_from(payload_len) else {
-                                return PollBuffered::Error(CodecError::Protocol);
-                            };
-                            self.consume(header_len);
-                            if expected == 0 {
-                                let ev = match opcode {
-                                    OPCODE_CLOSE => IncomingEvent::Close {
-                                        code: 1005,
-                                        reason: String::new(),
-                                    },
-                                    OPCODE_PING => IncomingEvent::Ping(Vec::new()),
-                                    _ => IncomingEvent::Pong(Vec::new()),
-                                };
-                                return PollBuffered::Event(ev);
-                            }
-                            self.state = ReaderState::ControlPayload {
-                                opcode,
-                                expected,
-                                buf: [0_u8; MAX_CONTROL_PAYLOAD_BYTES],
-                                filled: 0,
-                            };
-                        }
-                        OPCODE_CONTINUATION | OPCODE_TEXT | OPCODE_BINARY => {
-                            let kind = match opcode {
-                                OPCODE_CONTINUATION => {
-                                    let Some(kind) = self.fragment_kind else {
-                                        return PollBuffered::Error(CodecError::Protocol);
-                                    };
-                                    kind
-                                }
-                                OPCODE_TEXT => {
-                                    if self.fragment_kind.is_some() {
-                                        return PollBuffered::Error(CodecError::Protocol);
-                                    }
-                                    WebSocketMessageKind::Text
-                                }
-                                _ => {
-                                    if self.fragment_kind.is_some() {
-                                        return PollBuffered::Error(CodecError::Protocol);
-                                    }
-                                    WebSocketMessageKind::Binary
-                                }
-                            };
-                            self.consume(header_len);
-                            self.fragment_kind = if fin { None } else { Some(kind) };
-                            if payload_len == 0 {
-                                if fin {
-                                    self.consecutive_empty_fragments = 0;
-                                    if kind == WebSocketMessageKind::Text
-                                        && self.utf8.finish().is_err()
-                                    {
-                                        return PollBuffered::Error(CodecError::InvalidUtf8);
-                                    }
-                                    return PollBuffered::Event(IncomingEvent::Data {
-                                        kind,
-                                        fin: true,
-                                        bytes: Bytes::new(),
-                                    });
-                                }
-                                let Some(next_empty) =
-                                    self.consecutive_empty_fragments.checked_add(1)
-                                else {
-                                    return PollBuffered::Error(CodecError::Protocol);
-                                };
-                                if next_empty > MAX_CONSECUTIVE_EMPTY_FRAGMENTS {
-                                    return PollBuffered::Error(CodecError::Protocol);
-                                }
-                                self.consecutive_empty_fragments = next_empty;
-                            } else {
-                                self.consecutive_empty_fragments = 0;
-                                self.state = ReaderState::DataPayload {
-                                    remaining: payload_len,
-                                    frame_fin: fin,
-                                    kind,
-                                };
-                            }
-                        }
-                        _ => return PollBuffered::Error(CodecError::Protocol),
+                    if let Some(done) = self.advance_header() {
+                        return done;
                     }
                 }
                 ReaderState::ControlPayload {
@@ -857,20 +893,83 @@ impl FrameReader {
         }
     }
 
-    /// Cancellation-safe poll for the next inbound frame slice or control
-    /// frame. Returns `Ok(None)` on clean transport EOF.
-    pub(crate) fn poll_next<S: AsyncRead + Unpin>(
+    /// Cancellation-safe poll for the next inbound data batch (formatted with
+    /// 4-byte in-band `data_pipe` record headers) or control frame.
+    ///
+    /// Consecutive data slices already buffered in the fixed `64 KiB` read
+    /// buffer are packed into a single [`PipeOrControl::DataBatch`] up to
+    /// `MAX_WEBSOCKET_PIPE_SLICE_BYTES + WEBSOCKET_PIPE_HEADER_BYTES` bytes so
+    /// high-frequency small messages amortize `data_pipe` lock/wake overhead
+    /// without waiting for additional socket reads or reordering control
+    /// frames. Returns `Ok(None)` on clean transport EOF.
+    pub(crate) fn poll_next_pipe_or_control<S: AsyncRead + Unpin>(
         &mut self,
         stream: &mut S,
-        max_data_bytes: usize,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<IncomingEvent>, ReadError>> {
+    ) -> Poll<Result<Option<PipeOrControl>, ReadError>> {
+        if let Some(err) = self.pending_error.take() {
+            return Poll::Ready(Err(ReadError::Codec(err)));
+        }
+        // Allow a full 64 KiB read-buffer slice plus its 4-byte record header
+        // (`65,540` bytes) in one batch so a full TCP read is never split into
+        // a 65,532-byte record followed by a tiny 4-byte orphan record; three
+        // full batches fit in the 256 KiB ring while `PipeRead` fires at 128 KiB.
+        const MAX_BATCH_BYTES: usize = MAX_WEBSOCKET_PIPE_SLICE_BYTES + WEBSOCKET_PIPE_HEADER_BYTES;
+        let mut batch: Vec<u8> = Vec::new();
         loop {
-            match self.next_buffered(max_data_bytes) {
-                PollBuffered::Event(ev) => return Poll::Ready(Ok(Some(ev))),
-                PollBuffered::Error(err) => return Poll::Ready(Err(ReadError::Codec(err))),
-                PollBuffered::NeedMore => {}
+            // If we already packed at least one data record and the next
+            // buffered header is a control frame (or error/incomplete), flush
+            // the data batch first so wire ordering is strictly preserved.
+            if !batch.is_empty() && matches!(self.state, ReaderState::Header) {
+                let avail = self.buffered();
+                let Some(&b0) = avail.first() else {
+                    return Poll::Ready(Ok(Some(PipeOrControl::DataBatch(Bytes::from(batch)))));
+                };
+                let opcode = b0 & 0x0F;
+                if matches!(opcode, OPCODE_CLOSE | OPCODE_PING | OPCODE_PONG) {
+                    return Poll::Ready(Ok(Some(PipeOrControl::DataBatch(Bytes::from(batch)))));
+                }
             }
+
+            let max_slice = if batch.is_empty() {
+                MAX_WEBSOCKET_PIPE_SLICE_BYTES
+            } else {
+                let room = MAX_BATCH_BYTES.saturating_sub(batch.len());
+                if room <= WEBSOCKET_PIPE_HEADER_BYTES {
+                    return Poll::Ready(Ok(Some(PipeOrControl::DataBatch(Bytes::from(batch)))));
+                }
+                room.saturating_sub(WEBSOCKET_PIPE_HEADER_BYTES)
+                    .min(MAX_WEBSOCKET_PIPE_SLICE_BYTES)
+            };
+
+            match self.next_buffered_into_batch(max_slice, &mut batch) {
+                BatchStep::Appended => {
+                    if batch.len() >= MAX_WEBSOCKET_PIPE_SLICE_BYTES {
+                        return Poll::Ready(Ok(Some(PipeOrControl::DataBatch(Bytes::from(batch)))));
+                    }
+                    continue;
+                }
+                BatchStep::Control(ctrl) => {
+                    debug_assert!(batch.is_empty());
+                    return Poll::Ready(Ok(Some(ctrl)));
+                }
+                BatchStep::Error(err) => {
+                    if !batch.is_empty() {
+                        // Flush already-validated slices before surfacing the
+                        // following frame's error so complete preceding messages
+                        // are delivered prior to `error` + `close`.
+                        self.pending_error = Some(err);
+                        return Poll::Ready(Ok(Some(PipeOrControl::DataBatch(Bytes::from(batch)))));
+                    }
+                    return Poll::Ready(Err(ReadError::Codec(err)));
+                }
+                BatchStep::NeedMore => {
+                    if !batch.is_empty() {
+                        return Poll::Ready(Ok(Some(PipeOrControl::DataBatch(Bytes::from(batch)))));
+                    }
+                }
+            }
+
             self.compact_for_read();
             let Some(dst) = self.buf.get_mut(self.tail..) else {
                 return Poll::Ready(Err(ReadError::Codec(CodecError::Protocol)));
@@ -891,6 +990,112 @@ impl FrameReader {
                         return Poll::Ready(Err(ReadError::Codec(CodecError::Protocol)));
                     };
                     self.tail = new_tail;
+                }
+            }
+        }
+    }
+
+    fn next_buffered_into_batch(
+        &mut self,
+        max_data_bytes: usize,
+        batch: &mut Vec<u8>,
+    ) -> BatchStep {
+        loop {
+            match self.state {
+                ReaderState::Header => {
+                    if let Some(done) = self.advance_header() {
+                        return match done {
+                            PollBuffered::NeedMore => BatchStep::NeedMore,
+                            PollBuffered::Error(err) => BatchStep::Error(err),
+                            PollBuffered::Event(IncomingEvent::Data { kind, fin, bytes }) => {
+                                let Some(header) =
+                                    encode_pipe_record_header(kind, fin, bytes.len())
+                                else {
+                                    return BatchStep::Error(CodecError::Protocol);
+                                };
+                                if batch.is_empty() {
+                                    batch.reserve(
+                                        WEBSOCKET_PIPE_HEADER_BYTES.saturating_add(bytes.len()),
+                                    );
+                                }
+                                batch.extend_from_slice(&header);
+                                batch.extend_from_slice(&bytes);
+                                BatchStep::Appended
+                            }
+                            PollBuffered::Event(IncomingEvent::Ping(payload)) => {
+                                BatchStep::Control(PipeOrControl::Ping(payload))
+                            }
+                            PollBuffered::Event(IncomingEvent::Pong(payload)) => {
+                                BatchStep::Control(PipeOrControl::Pong(payload))
+                            }
+                            PollBuffered::Event(IncomingEvent::Close { code, reason }) => {
+                                BatchStep::Control(PipeOrControl::Close { code, reason })
+                            }
+                        };
+                    }
+                }
+                ReaderState::DataPayload {
+                    remaining,
+                    frame_fin,
+                    kind,
+                } => {
+                    let avail_len = self.tail.saturating_sub(self.head);
+                    if avail_len == 0 {
+                        return BatchStep::NeedMore;
+                    }
+                    let rem_usize = usize::try_from(remaining).unwrap_or(usize::MAX);
+                    let limit = max_data_bytes.max(1);
+                    let take = avail_len.min(rem_usize).min(limit);
+                    let Some(src_end) = self.head.checked_add(take) else {
+                        return BatchStep::Error(CodecError::Protocol);
+                    };
+                    let Some(slice) = self.buf.get(self.head..src_end) else {
+                        return BatchStep::Error(CodecError::Protocol);
+                    };
+                    let new_remaining =
+                        remaining.saturating_sub(u64::try_from(take).unwrap_or(u64::MAX));
+                    let chunk_fin = new_remaining == 0 && frame_fin;
+                    if kind == WebSocketMessageKind::Text {
+                        if self.utf8.push(slice).is_err() {
+                            return BatchStep::Error(CodecError::InvalidUtf8);
+                        }
+                        if chunk_fin && self.utf8.finish().is_err() {
+                            return BatchStep::Error(CodecError::InvalidUtf8);
+                        }
+                    }
+                    let Some(header) = encode_pipe_record_header(kind, chunk_fin, take) else {
+                        return BatchStep::Error(CodecError::Protocol);
+                    };
+                    if batch.is_empty() {
+                        batch.reserve(WEBSOCKET_PIPE_HEADER_BYTES.saturating_add(take));
+                    }
+                    batch.extend_from_slice(&header);
+                    batch.extend_from_slice(slice);
+                    self.consume(take);
+                    if new_remaining == 0 {
+                        self.state = ReaderState::Header;
+                    } else if let ReaderState::DataPayload { remaining, .. } = &mut self.state {
+                        *remaining = new_remaining;
+                    }
+                    return BatchStep::Appended;
+                }
+                ReaderState::ControlPayload { .. } => {
+                    return match self.next_buffered(max_data_bytes) {
+                        PollBuffered::NeedMore => BatchStep::NeedMore,
+                        PollBuffered::Error(err) => BatchStep::Error(err),
+                        PollBuffered::Event(IncomingEvent::Ping(payload)) => {
+                            BatchStep::Control(PipeOrControl::Ping(payload))
+                        }
+                        PollBuffered::Event(IncomingEvent::Pong(payload)) => {
+                            BatchStep::Control(PipeOrControl::Pong(payload))
+                        }
+                        PollBuffered::Event(IncomingEvent::Close { code, reason }) => {
+                            BatchStep::Control(PipeOrControl::Close { code, reason })
+                        }
+                        PollBuffered::Event(IncomingEvent::Data { .. }) => {
+                            BatchStep::Error(CodecError::Protocol)
+                        }
+                    };
                 }
             }
         }
@@ -1581,6 +1786,46 @@ mod tests {
                     .collect();
                 assert_eq!(unmasked, payload);
             }
+        });
+    }
+
+    #[test]
+    fn poll_next_pipe_or_control_flushes_valid_batch_before_following_protocol_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Single TCP chunk: valid Text frame "test" followed immediately by
+            // reserved opcode 3 frame "LOL".
+            let wire = b"\x81\x04test\x83\x03LOL";
+            let mut buf = vec![0_u8; READ_BUFFER_BYTES];
+            buf[..wire.len()].copy_from_slice(wire);
+            let mut reader = FrameReader::with_initial_buffer(buf, 0, wire.len());
+            let (mut client, _server) = tokio::io::duplex(64);
+
+            let first =
+                std::future::poll_fn(|cx| reader.poll_next_pipe_or_control(&mut client, cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let PipeOrControl::DataBatch(batch) = first else {
+                panic!("expected DataBatch before protocol error, got {first:?}");
+            };
+            let hdr: [u8; WEBSOCKET_PIPE_HEADER_BYTES] =
+                batch[..WEBSOCKET_PIPE_HEADER_BYTES].try_into().unwrap();
+            assert_eq!(
+                protocol::websocket::decode_pipe_record_header(hdr),
+                Some((WebSocketMessageKind::Text, true, 4))
+            );
+            assert_eq!(&batch[WEBSOCKET_PIPE_HEADER_BYTES..], b"test");
+
+            let second =
+                std::future::poll_fn(|cx| reader.poll_next_pipe_or_control(&mut client, cx)).await;
+            assert!(matches!(
+                second,
+                Err(ReadError::Codec(CodecError::Protocol))
+            ));
         });
     }
 }

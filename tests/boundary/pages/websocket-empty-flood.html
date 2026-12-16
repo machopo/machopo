@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<title>WebSocket empty frame flood</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  let got = 0;
+  const target = 4 * 50000;
+  const all = new Promise((resolve, reject) => {
+    for (let i = 0; i < 4; i++) {
+      const socket = new WebSocket(OTHER.replace('http', 'ws') + '/ws?mib=0&count=50000');
+      socket.binaryType = 'arraybuffer';
+      socket.onmessage = (e) => {
+        if (e.data.byteLength !== 0) {
+          reject('non-empty:' + e.data.byteLength);
+          return;
+        }
+        if (++got === target) resolve(String(got));
+      };
+      socket.onerror = () => reject('error');
+    }
+  });
+  // Keep the page's thread busy while the empty frames flood in.
+  const until = performance.now() + 3000;
+  while (performance.now() < until);
+  await expect('4 WebSockets of 50000 empty messages', all, String(target), 30);
+  done();
+})();
+</script>

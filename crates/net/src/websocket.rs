@@ -13,13 +13,14 @@
 //! - rejects HTTP redirects and validates `Sec-WebSocket-Protocol` and
 //!   unsolicited `Sec-WebSocket-Extensions` strictly on `101`,
 //! - streams inbound frames through a fixed 64 KiB read buffer with incremental
-//!   RFC 6455 §8.1 UTF-8 validation and enforces credit-based flow control of
-//!   [`WEBSOCKET_FLOW_WINDOW_BYTES`] bytes by pausing reads whenever the budget
-//!   reaches zero.
+//!   RFC 6455 §8.1 UTF-8 validation directly into a per-connection `128 KiB`
+//!   `ipc::data_pipe` using 4-byte in-band record headers so socket reads pause
+//!   naturally whenever the pipe fills.
 
 mod codec;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -29,10 +30,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use protocol::BigBuffer;
+use ipc::data_pipe::{Closed as PipeClosed, Producer, TryWriteError};
 use protocol::network::TrustedParams;
 use protocol::websocket::{
-    WEBSOCKET_CHUNK_BYTES, WEBSOCKET_FLOW_WINDOW_BYTES, WebSocketClientEvent, WebSocketMessageKind,
+    BoundedWebSocketCloseReason, BoundedWebSocketProtocol, WEBSOCKET_DATA_PIPE_BYTES,
+    WEBSOCKET_FLOW_WINDOW_BYTES, WebSocketClientEvent, WebSocketMessageKind,
     is_valid_subprotocol_list,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -45,7 +47,7 @@ use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::http::{self, HeaderMap};
 use url::{Origin, Url};
 
-use self::codec::{FrameWriter, HandshakeError, IncomingEvent, ReadError};
+use self::codec::{FrameWriter, HandshakeError, PipeOrControl, ReadError};
 use crate::NetworkContextParams;
 use crate::cookies::CookieJar;
 use crate::host_mapping::{HostMapping, HostMappingRules};
@@ -183,7 +185,6 @@ pub(crate) struct SharedFlowState {
     opened: AtomicBool,
     terminated: AtomicBool,
     send_inflight: AtomicU32,
-    receive_inflight: AtomicU32,
 }
 
 /// Browser-side handle to one in-flight or open WebSocket connection hosted on
@@ -252,27 +253,6 @@ impl WebSocketHandle {
         let _ = self.commands.send(NetWsCommand::Close { code, reason });
     }
 
-    /// Attempts to release `bytes` of previously dispatched inbound payload
-    /// back to the connection task. Returns `false` if `bytes == 0` or exceeds
-    /// the unacknowledged inbound byte count.
-    pub fn try_add_receive_quota(&self, bytes: u32) -> bool {
-        if bytes == 0 {
-            return false;
-        }
-        if self
-            .flow
-            .receive_inflight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_sub(bytes)
-            })
-            .is_err()
-        {
-            return false;
-        }
-        let _ = self.commands.send(NetWsCommand::AddReceiveQuota(bytes));
-        true
-    }
-
     /// Immediately aborts the handshake or underlying socket.
     pub fn abort(&self) {
         let _ = self.commands.send(NetWsCommand::Abort);
@@ -304,7 +284,6 @@ pub(crate) enum NetWsCommand {
         code: Option<u16>,
         reason: String,
     },
-    AddReceiveQuota(u32),
     Abort,
 }
 
@@ -312,8 +291,11 @@ pub(crate) enum NetWsCommand {
 /// parts of its answer, `Closed` the last (Chromium's `WebSocket` holds its
 /// `WebSocketClient` remote the same way).
 pub trait WebSocketEvents: Send {
-    /// The connection's next event.
-    fn event(&mut self, event: WebSocketClientEvent);
+    /// Delivers the connection's next event. Returns `false` if the channel
+    /// refused the event (for example when `RING_LIMIT` prevented attaching
+    /// `Opened`'s data pipe) or the peer is gone, telling the transport task to
+    /// shut down its socket immediately.
+    fn event(&mut self, event: WebSocketClientEvent) -> bool;
 
     /// The connection ended without its `Closed`, as its owner aborted it
     /// or let go of its handle: no one waits for the rest.
@@ -321,8 +303,9 @@ pub trait WebSocketEvents: Send {
 }
 
 impl<F: FnMut(WebSocketClientEvent) + Send> WebSocketEvents for F {
-    fn event(&mut self, event: WebSocketClientEvent) {
+    fn event(&mut self, event: WebSocketClientEvent) -> bool {
         self(event);
+        true
     }
 }
 
@@ -387,12 +370,13 @@ pub(crate) fn emit_closed(
     code: u16,
     reason: String,
 ) {
-    on_event.event(WebSocketClientEvent::Closed {
+    let bounded_reason = BoundedWebSocketCloseReason::try_new(reason).unwrap_or_default();
+    let _ = on_event.event(WebSocketClientEvent::Closed {
         socket_id,
         failed,
         was_clean,
         code,
-        reason,
+        reason: bounded_reason,
         retire_epoch: 0,
     });
     flow.terminated.store(true, Ordering::Release);
@@ -513,7 +497,29 @@ async fn connect_tcp(rules: &HostMappingRules, host: &str, port: u16) -> io::Res
     };
     let mut last_err = None;
     for addr in addrs {
-        match TcpStream::connect(addr).await {
+        #[cfg(windows)]
+        let connected = {
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            };
+            match socket {
+                Ok(socket) => {
+                    // Windows defaults SO_RCVBUF to 64 KiB, which stalls high-throughput
+                    // streams on 15.6 ms TCP ticks whenever data_pipe backpressure briefly
+                    // pauses socket reads. Linux and macOS auto-tune SO_RCVBUF (setting it
+                    // explicitly disables kernel autotuning there), so only raise it on Windows.
+                    let _ = socket.set_recv_buffer_size(WEBSOCKET_FLOW_WINDOW_BYTES);
+                    socket.connect(addr).await
+                }
+                Err(err) => Err(err),
+            }
+        };
+        #[cfg(not(windows))]
+        let connected = TcpStream::connect(addr).await;
+
+        match connected {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
@@ -528,8 +534,27 @@ async fn wait_for_handshake_cancel(commands: &mut mpsc::UnboundedReceiver<NetWsC
     while let Some(cmd) = commands.recv().await {
         match cmd {
             NetWsCommand::Close { .. } | NetWsCommand::Abort => return,
-            NetWsCommand::SendChunk { .. } | NetWsCommand::AddReceiveQuota(_) => {}
+            NetWsCommand::SendChunk { .. } => {}
         }
+    }
+}
+
+type PipeWriteFuture = Pin<Box<dyn Future<Output = (Producer, Result<(), PipeClosed>)> + Send>>;
+
+enum PipeState {
+    /// Ready to accept the next batch synchronously via `try_write`.
+    Idle(Producer),
+    /// Waiting asynchronously for ring space while keeping commands (`SendChunk`,
+    /// `Close`, `Abort`) and `close_deadline` responsive without losing bytes.
+    Writing(PipeWriteFuture),
+    /// Producer dropped (either cleanly before `Closing`/`Closed` or because
+    /// the renderer dropped its `Consumer`).
+    Closed,
+}
+
+impl PipeState {
+    fn close(&mut self) {
+        *self = Self::Closed;
     }
 }
 
@@ -649,29 +674,39 @@ pub(crate) async fn run_connection(
 
     let pairs = header_pairs(&success.headers);
     cookies.set_from_response(&http_url, Some(&job.open.trusted), &pairs);
-    let Ok(protocol) = validate_handshake_response(&success.headers, &job.open.protocols) else {
+    let Ok(protocol) = validate_handshake_response(&success.headers, &job.open.protocols)
+        .and_then(|p| BoundedWebSocketProtocol::try_new(p).map_err(|_| ()))
+    else {
         let _ = stream.shutdown().await;
         emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
         return;
     };
 
+    let (pipe_producer, pipe_consumer) = ipc::data_pipe::create(WEBSOCKET_DATA_PIPE_BYTES);
     flow.opened.store(true, Ordering::Release);
-    on_event.event(WebSocketClientEvent::Opened {
+    if !on_event.event(WebSocketClientEvent::Opened {
         socket_id,
         protocol,
-        extensions: String::new(),
-    });
+        extensions: BoundedWebSocketProtocol::default(),
+        data_pipe: pipe_consumer,
+    }) {
+        drop(pipe_producer);
+        let _ = stream.shutdown().await;
+        flow.terminated.store(true, Ordering::Release);
+        return;
+    }
 
     let mut reader = success.reader;
     let mut writer = FrameWriter::new();
-    let mut receive_quota = WEBSOCKET_FLOW_WINDOW_BYTES;
+    let mut pipe_state = PipeState::Idle(pipe_producer);
     let mut pending_pong: Option<Vec<u8>> = None;
     let mut client_close_sent = false;
     let mut close_deadline: Option<Pin<Box<Sleep>>> = None;
 
     enum LoopStep {
         Command(Option<NetWsCommand>),
-        Incoming(Result<Option<IncomingEvent>, ReadError>),
+        PipeWriteDone(Producer, Result<(), PipeClosed>),
+        Incoming(Result<Option<PipeOrControl>, ReadError>),
         CloseTimeout,
     }
 
@@ -682,22 +717,28 @@ pub(crate) async fn run_connection(
             && let Some(pong_payload) = pending_pong.take()
             && writer.write_pong(&mut stream, &pong_payload).await.is_err()
         {
+            pipe_state.close();
             emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
             return;
         }
 
-        let can_read = receive_quota > 0;
-        let max_data_bytes = usize::try_from(receive_quota)
-            .unwrap_or(usize::MAX)
-            .min(WEBSOCKET_CHUNK_BYTES);
         let step = std::future::poll_fn(|cx| {
             if let Poll::Ready(cmd) = job.commands.poll_recv(cx) {
                 return Poll::Ready(LoopStep::Command(cmd));
             }
-            if can_read
-                && let Poll::Ready(incoming) = reader.poll_next(&mut stream, max_data_bytes, cx)
-            {
-                return Poll::Ready(LoopStep::Incoming(incoming));
+            match &mut pipe_state {
+                PipeState::Writing(fut) => {
+                    if let Poll::Ready((prod, res)) = fut.as_mut().poll(cx) {
+                        return Poll::Ready(LoopStep::PipeWriteDone(prod, res));
+                    }
+                }
+                PipeState::Idle(_) => {
+                    if let Poll::Ready(incoming) = reader.poll_next_pipe_or_control(&mut stream, cx)
+                    {
+                        return Poll::Ready(LoopStep::Incoming(incoming));
+                    }
+                }
+                PipeState::Closed => {}
             }
             if let Some(deadline) = close_deadline.as_mut()
                 && deadline.as_mut().poll(cx).is_ready()
@@ -711,6 +752,7 @@ pub(crate) async fn run_connection(
         match step {
             LoopStep::Command(cmd) => {
                 let Some(cmd) = cmd else {
+                    pipe_state.close();
                     let _ = stream.shutdown().await;
                     on_event.aborted();
                     return;
@@ -731,6 +773,7 @@ pub(crate) async fn run_connection(
                             .await
                             .is_err()
                         {
+                            pipe_state.close();
                             emit_closed(
                                 &flow,
                                 on_event,
@@ -748,10 +791,15 @@ pub(crate) async fn run_connection(
                                 Ordering::Relaxed,
                                 |current| Some(current.saturating_sub(len)),
                             );
-                            on_event.event(WebSocketClientEvent::SendAck {
+                            if !on_event.event(WebSocketClientEvent::SendAck {
                                 socket_id,
                                 bytes: len,
-                            });
+                            }) {
+                                pipe_state.close();
+                                let _ = stream.shutdown().await;
+                                flow.terminated.store(true, Ordering::Release);
+                                return;
+                            }
                         }
                     }
                     NetWsCommand::Close { code, reason } => {
@@ -765,6 +813,7 @@ pub(crate) async fn run_connection(
                             .await
                             .is_err()
                         {
+                            pipe_state.close();
                             emit_closed(
                                 &flow,
                                 on_event,
@@ -779,49 +828,68 @@ pub(crate) async fn run_connection(
                         close_deadline =
                             Some(Box::pin(tokio::time::sleep(CLOSE_HANDSHAKE_TIMEOUT)));
                     }
-                    NetWsCommand::AddReceiveQuota(bytes) => {
-                        receive_quota = receive_quota
-                            .saturating_add(bytes)
-                            .min(WEBSOCKET_FLOW_WINDOW_BYTES);
-                    }
                     NetWsCommand::Abort => {
+                        pipe_state.close();
                         let _ = stream.shutdown().await;
                         on_event.aborted();
                         return;
                     }
                 }
             }
-            LoopStep::Incoming(incoming) => match incoming {
-                Ok(Some(IncomingEvent::Data { kind, fin, bytes })) => {
-                    let take_u32 = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-                    if take_u32 > 0 {
-                        receive_quota = receive_quota.saturating_sub(take_u32);
-                        let _ = flow.receive_inflight.try_update(
-                            Ordering::Release,
-                            Ordering::Relaxed,
-                            |current| Some(current.saturating_add(take_u32)),
-                        );
-                    }
-                    on_event.event(WebSocketClientEvent::MessageChunk {
-                        socket_id,
-                        kind,
-                        fin,
-                        data: BigBuffer::from(bytes),
-                    });
+            LoopStep::PipeWriteDone(prod, res) => match res {
+                Ok(()) => {
+                    pipe_state = PipeState::Idle(prod);
                 }
-                Ok(Some(IncomingEvent::Ping(payload))) => {
+                Err(PipeClosed) => {
+                    drop(prod);
+                    pipe_state = PipeState::Closed;
+                }
+            },
+            LoopStep::Incoming(incoming) => match incoming {
+                Ok(Some(PipeOrControl::DataBatch(batch))) => {
+                    if let PipeState::Idle(mut prod) =
+                        std::mem::replace(&mut pipe_state, PipeState::Closed)
+                    {
+                        match prod.try_write(batch.clone()) {
+                            Ok(()) => {
+                                pipe_state = PipeState::Idle(prod);
+                            }
+                            Err(TryWriteError::Full) => {
+                                pipe_state = PipeState::Writing(Box::pin(async move {
+                                    let res = prod.write(batch).await;
+                                    (prod, res)
+                                }));
+                            }
+                            Err(TryWriteError::Closed) => {
+                                drop(prod);
+                                pipe_state = PipeState::Closed;
+                            }
+                        }
+                    }
+                }
+                Ok(Some(PipeOrControl::Ping(payload))) => {
                     if !client_close_sent {
                         pending_pong = Some(payload);
                     }
                 }
-                Ok(Some(IncomingEvent::Pong(_))) => {}
-                Ok(Some(IncomingEvent::Close { code, reason })) => {
+                Ok(Some(PipeOrControl::Pong(_))) => {}
+                Ok(Some(PipeOrControl::Close { code, reason })) => {
+                    // Drop the data pipe producer strictly before emitting
+                    // `Closing`/`Closed` so the renderer observes `Read::Done`
+                    // after every preceding message record.
+                    pipe_state.close();
                     if !client_close_sent {
-                        on_event.event(WebSocketClientEvent::Closing {
+                        let bounded = BoundedWebSocketCloseReason::try_new(reason.clone())
+                            .unwrap_or_default();
+                        if !on_event.event(WebSocketClientEvent::Closing {
                             socket_id,
                             code,
-                            reason: reason.clone(),
-                        });
+                            reason: bounded,
+                        }) {
+                            let _ = stream.shutdown().await;
+                            flow.terminated.store(true, Ordering::Release);
+                            return;
+                        }
                         let reply_code = (code != 1005).then_some(code);
                         let _ = writer.write_close(&mut stream, reply_code, &reason).await;
                         let _ = stream.shutdown().await;
@@ -830,6 +898,7 @@ pub(crate) async fn run_connection(
                     return;
                 }
                 Err(ReadError::Codec(err)) => {
+                    pipe_state.close();
                     if !client_close_sent {
                         let _ = writer
                             .write_close(&mut stream, Some(err.close_code()), "")
@@ -849,6 +918,7 @@ pub(crate) async fn run_connection(
                     return;
                 }
                 Ok(None) | Err(ReadError::Io) => {
+                    pipe_state.close();
                     emit_closed(
                         &flow,
                         on_event,
@@ -862,6 +932,7 @@ pub(crate) async fn run_connection(
                 }
             },
             LoopStep::CloseTimeout => {
+                pipe_state.close();
                 let _ = stream.shutdown().await;
                 emit_closed(
                     &flow,
@@ -1011,8 +1082,72 @@ mod tests {
         assert_eq!(validate_handshake_response(&no_conn, &[]), Err(()));
     }
 
+    use ipc::data_pipe::{Consumer, Read as PipeRead};
+    use protocol::websocket::{
+        WEBSOCKET_CHUNK_BYTES, WEBSOCKET_PIPE_HEADER_BYTES, decode_pipe_record_header,
+    };
+
+    /// Test helper reading one framed `[4B header][payload]` record from `pipe`.
+    fn read_pipe_record(
+        pipe: &mut Consumer,
+        timeout: Duration,
+    ) -> (WebSocketMessageKind, bool, Vec<u8>) {
+        let deadline = std::time::Instant::now() + timeout;
+        let read_exact = |pipe: &mut Consumer, n: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n);
+            while out.len() < n {
+                match pipe.read(n - out.len()) {
+                    PipeRead::Data(bytes) => out.extend_from_slice(&bytes),
+                    PipeRead::Empty => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out reading {n} bytes from data_pipe (got {})",
+                            out.len()
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    PipeRead::Done => panic!(
+                        "unexpected EOF reading {n} bytes from data_pipe (got {})",
+                        out.len()
+                    ),
+                }
+            }
+            out
+        };
+        let hdr: [u8; WEBSOCKET_PIPE_HEADER_BYTES] = read_exact(pipe, WEBSOCKET_PIPE_HEADER_BYTES)
+            .try_into()
+            .unwrap();
+        let (kind, fin, len) = decode_pipe_record_header(hdr).unwrap();
+        let payload = if len == 0 {
+            Vec::new()
+        } else {
+            read_exact(pipe, len)
+        };
+        (kind, fin, payload)
+    }
+
+    fn read_pipe_message(
+        pipe: &mut Consumer,
+        timeout: Duration,
+    ) -> (WebSocketMessageKind, Vec<u8>) {
+        let mut msg = Vec::new();
+        let mut msg_kind = None;
+        loop {
+            let (kind, fin, chunk) = read_pipe_record(pipe, timeout);
+            if let Some(prev) = msg_kind {
+                assert_eq!(prev, kind);
+            } else {
+                msg_kind = Some(kind);
+            }
+            msg.extend_from_slice(&chunk);
+            if fin {
+                return (kind, msg);
+            }
+        }
+    }
+
     #[test]
-    fn outbound_and_inbound_flow_accounting_rejects_overflow_and_zero() {
+    fn outbound_flow_accounting_rejects_overflow() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let flow = Arc::new(SharedFlowState::default());
         let handle = WebSocketHandle::new(tx, Arc::clone(&flow));
@@ -1031,16 +1166,6 @@ mod tests {
             true,
             Bytes::from_static(b"x"),
         ));
-        assert!(!handle.try_add_receive_quota(0));
-        assert!(!handle.try_add_receive_quota(1));
-        let _ = flow
-            .receive_inflight
-            .try_update(Ordering::Release, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(16))
-            });
-        assert!(!handle.try_add_receive_quota(17));
-        assert!(handle.try_add_receive_quota(16));
-        assert!(!handle.try_add_receive_quota(1));
     }
 
     #[test]
@@ -1140,17 +1265,19 @@ mod tests {
                 "sid=abc".to_owned(),
             )
         );
-        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        let mut data_pipe = match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             WebSocketClientEvent::Opened {
                 socket_id: 1,
                 protocol,
                 extensions,
+                data_pipe,
             } => {
-                assert_eq!(protocol, "superchat");
-                assert_eq!(extensions, "");
+                assert_eq!(protocol.as_str(), "superchat");
+                assert_eq!(extensions.as_str(), "");
+                data_pipe
             }
             other => panic!("expected Opened, got {other:?}"),
-        }
+        };
         let (cookie_tx, cookie_rx) = std_mpsc::channel();
         network.get_cookies_for_script(
             http_origin_url,
@@ -1181,27 +1308,15 @@ mod tests {
             Bytes::copy_from_slice(&full[split..]),
         ));
         let mut acked = 0u32;
-        let mut echoed = Vec::new();
-        while acked < full.len() as u32 || echoed.len() < full.len() {
+        while acked < full.len() as u32 {
             match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
                 WebSocketClientEvent::SendAck { bytes, .. } => acked += bytes,
-                WebSocketClientEvent::MessageChunk {
-                    kind: WebSocketMessageKind::Text,
-                    fin,
-                    data,
-                    ..
-                } => {
-                    let bytes = data.into_bytes();
-                    let len = bytes.len() as u32;
-                    echoed.extend_from_slice(&bytes);
-                    assert!(handle.try_add_receive_quota(len));
-                    if fin {
-                        assert_eq!(echoed, full);
-                    }
-                }
                 other => panic!("unexpected event: {other:?}"),
             }
         }
+        let (kind, echoed) = read_pipe_message(&mut data_pipe, Duration::from_secs(5));
+        assert_eq!(kind, WebSocketMessageKind::Text);
+        assert_eq!(echoed, full);
 
         handle.close(Some(1000), "bye".to_owned());
         match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -1211,9 +1326,10 @@ mod tests {
                 code: 1000,
                 reason,
                 ..
-            } => assert_eq!(reason, "bye"),
+            } => assert_eq!(reason.as_str(), "bye"),
             other => panic!("expected clean Closed(1000, bye), got {other:?}"),
         }
+        assert_eq!(data_pipe.read(16), PipeRead::Done);
     }
 
     #[test]
@@ -1308,9 +1424,8 @@ mod tests {
     }
 
     #[test]
-    fn ws_inbound_flow_control_chunks_at_256k_and_pauses_at_window() {
-        let extra: usize = 300 * 1024;
-        let payload: Vec<u8> = (0..(WEBSOCKET_FLOW_WINDOW_BYTES as usize + extra))
+    fn ws_inbound_data_pipe_backpressures_and_streams_multi_megabyte_payloads() {
+        let payload: Vec<u8> = (0..(WEBSOCKET_DATA_PIPE_BYTES * 8 + 7_777))
             .map(|i| (i % 251) as u8)
             .collect();
         let server_payload = payload.clone();
@@ -1346,63 +1461,22 @@ mod tests {
                 let _ = ev_tx.send(ev);
             }),
         );
-        assert!(matches!(
-            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            WebSocketClientEvent::Opened { .. }
-        ));
+        let mut data_pipe = match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            WebSocketClientEvent::Opened { data_pipe, .. } => data_pipe,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        assert_eq!(data_pipe.capacity(), WEBSOCKET_DATA_PIPE_BYTES);
+        // Pause briefly before reading to exercise the `PipeState::Writing`
+        // slow path when the 128 KiB ring fills up.
+        std::thread::sleep(Duration::from_millis(40));
 
-        let mut received = Vec::with_capacity(payload.len());
-        while received.len() < WEBSOCKET_FLOW_WINDOW_BYTES as usize {
-            match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-                WebSocketClientEvent::MessageChunk {
-                    kind: WebSocketMessageKind::Binary,
-                    fin,
-                    data,
-                    ..
-                } => {
-                    let bytes = data.into_bytes();
-                    assert!(bytes.len() <= WEBSOCKET_CHUNK_BYTES);
-                    assert!(!fin);
-                    received.extend_from_slice(&bytes);
-                }
-                other => panic!("unexpected event before window full: {other:?}"),
-            }
-        }
-        assert_eq!(received.len(), WEBSOCKET_FLOW_WINDOW_BYTES as usize);
-        assert!(
-            ev_rx.recv_timeout(Duration::from_millis(80)).is_err(),
-            "reader must stay paused while receive quota is exhausted"
-        );
-
-        assert!(handle.try_add_receive_quota(extra as u32));
-        let mut saw_fin = false;
-        while !saw_fin {
-            match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-                WebSocketClientEvent::MessageChunk {
-                    kind: WebSocketMessageKind::Binary,
-                    fin,
-                    data,
-                    ..
-                } => {
-                    let bytes = data.into_bytes();
-                    assert!(bytes.len() <= WEBSOCKET_CHUNK_BYTES);
-                    received.extend_from_slice(&bytes);
-                    saw_fin = fin;
-                }
-                other => panic!("unexpected event after replenishing quota: {other:?}"),
-            }
-        }
+        let (kind, received) = read_pipe_message(&mut data_pipe, Duration::from_secs(5));
+        assert_eq!(kind, WebSocketMessageKind::Binary);
         assert_eq!(received, payload);
-        assert!(handle.try_add_receive_quota(8));
-        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            WebSocketClientEvent::MessageChunk {
-                kind: WebSocketMessageKind::Binary,
-                fin: true,
-                data,
-                ..
-            } => assert_eq!(data.into_bytes().as_ref(), b"tail-msg"),
-            other => panic!("expected follow-up tail-msg after quota resume, got {other:?}"),
-        }
+
+        let (tail_kind, tail_msg) = read_pipe_message(&mut data_pipe, Duration::from_secs(5));
+        assert_eq!(tail_kind, WebSocketMessageKind::Binary);
+        assert_eq!(tail_msg, b"tail-msg");
         handle.abort();
     }
 
@@ -1486,26 +1560,17 @@ mod tests {
                 let _ = ev_tx.send(ev);
             }),
         );
-        assert!(matches!(
-            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            WebSocketClientEvent::Opened { .. }
-        ));
+        let mut data_pipe = match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            WebSocketClientEvent::Opened { data_pipe, .. } => data_pipe,
+            other => panic!("expected Opened, got {other:?}"),
+        };
         let mut got: usize = 0;
         while got < 256 * 1024 {
-            match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-                WebSocketClientEvent::MessageChunk {
-                    kind: WebSocketMessageKind::Binary,
-                    fin,
-                    data,
-                    ..
-                } => {
-                    assert!(!fin, "incomplete 10 MiB frame must not set fin");
-                    let bytes = data.into_bytes();
-                    assert!(bytes.iter().all(|&b| b == 0x5A));
-                    got += bytes.len();
-                }
-                other => panic!("expected streaming chunk, got {other:?}"),
-            }
+            let (kind, fin, bytes) = read_pipe_record(&mut data_pipe, Duration::from_secs(5));
+            assert_eq!(kind, WebSocketMessageKind::Binary);
+            assert!(!fin, "incomplete 10 MiB frame must not set fin");
+            assert!(bytes.iter().all(|&b| b == 0x5A));
+            got += bytes.len();
         }
         assert_eq!(got, 256 * 1024);
         let _ = hold_tx.send(());
@@ -1551,18 +1616,14 @@ mod tests {
                 let _ = ev_tx.send(ev);
             }),
         );
-        assert!(matches!(
-            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            WebSocketClientEvent::Opened { .. }
-        ));
-        assert!(matches!(
-            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            WebSocketClientEvent::MessageChunk {
-                kind: WebSocketMessageKind::Text,
-                fin: false,
-                ..
-            }
-        ));
+        let mut data_pipe = match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            WebSocketClientEvent::Opened { data_pipe, .. } => data_pipe,
+            other => panic!("expected Opened, got {other:?}"),
+        };
+        let (kind, fin, first_chunk) = read_pipe_record(&mut data_pipe, Duration::from_secs(5));
+        assert_eq!(kind, WebSocketMessageKind::Text);
+        assert!(!fin);
+        assert_eq!(first_chunk, b"ok");
         assert!(matches!(
             ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             WebSocketClientEvent::Closed {
@@ -1578,6 +1639,48 @@ mod tests {
         assert_eq!(pong_body, b"hi");
         assert_eq!(close_op, 0x8);
         assert_eq!(close_body, 1007_u16.to_be_bytes());
+    }
+
+    #[test]
+    fn ws_shuts_down_tcp_immediately_when_opened_is_refused() {
+        struct RefuseOpen(std_mpsc::Sender<()>);
+        impl WebSocketEvents for RefuseOpen {
+            fn event(&mut self, event: WebSocketClientEvent) -> bool {
+                assert!(matches!(event, WebSocketClientEvent::Opened { .. }));
+                let _ = self.0.send(());
+                false
+            }
+        }
+
+        let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        let (eof_tx, eof_rx) = std_mpsc::channel();
+        network.runtime_handle().spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let _ = read_ws_key_and_reply_101(&mut tcp).await;
+            let mut buf = [0_u8; 64];
+            let n = tcp.read(&mut buf).await.unwrap();
+            let _ = eof_tx.send(n);
+        });
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap().origin();
+        let (refused_tx, refused_rx) = std_mpsc::channel();
+        let handle = network.connect_websocket(
+            WebSocketOpenParams {
+                socket_id: 23,
+                url: Url::parse(&format!("ws://{addr}/refused")).unwrap(),
+                protocols: Vec::new(),
+                origin: origin.clone(),
+                top_frame_origin: Some(origin),
+                trusted: TrustedParams::default(),
+            },
+            Box::new(RefuseOpen(refused_tx)),
+        );
+        refused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(eof_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        assert!(handle.is_terminated());
     }
 
     #[test]
@@ -1673,24 +1776,19 @@ mod tests {
                 "same-site".to_owned(),
             )
         );
-        assert!(matches!(
-            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            WebSocketClientEvent::Opened { .. }
-        ));
+        let mut data_pipe = match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            WebSocketClientEvent::Opened { data_pipe, .. } => data_pipe,
+            other => panic!("expected Opened, got {other:?}"),
+        };
         assert!(handle.try_send_chunk(
             WebSocketMessageKind::Text,
             true,
             true,
             Bytes::from_static(b"tls-ok"),
         ));
-        loop {
-            if let WebSocketClientEvent::MessageChunk { data, .. } =
-                ev_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-            {
-                assert_eq!(data.into_bytes().as_ref(), b"tls-ok");
-                break;
-            }
-        }
+        let (kind, payload) = read_pipe_message(&mut data_pipe, Duration::from_secs(5));
+        assert_eq!(kind, WebSocketMessageKind::Text);
+        assert_eq!(payload, b"tls-ok");
         handle.abort();
     }
 
@@ -1773,8 +1871,9 @@ mod tests {
     struct Recorder(std_mpsc::Sender<Option<WebSocketClientEvent>>);
 
     impl WebSocketEvents for Recorder {
-        fn event(&mut self, event: WebSocketClientEvent) {
+        fn event(&mut self, event: WebSocketClientEvent) -> bool {
             let _ = self.0.send(Some(event));
+            true
         }
 
         fn aborted(&mut self) {

@@ -511,10 +511,9 @@ PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/indexed_db.rs": 73,
     "crates/protocol/src/input.rs": 4,
     "crates/protocol/src/network.rs": 29,
-    "crates/protocol/src/renderer.rs": 92,
+    "crates/protocol/src/renderer.rs": 90,
     "crates/protocol/src/viz.rs": 14,
     "crates/protocol/src/webdriver.rs": 26,
-    "crates/protocol/src/websocket.rs": 8,
 }
 
 # Audited Track 2b manual `impl MaxWireLen` outside `bounded.rs`:
@@ -807,7 +806,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/render_thread/network_agent.rs": 1,
     "crates/renderer/src/render_thread/overlay_agent.rs": 1,
     "crates/renderer/src/render_thread/page_agent.rs": 1,
-    "crates/renderer/src/websocket.rs": 10,
+    "crates/renderer/src/websocket.rs": 7,
     "crates/renderer/src/worker_thread.rs": 8,
     "crates/viz/src/thread.rs": 3,
     "crates/viz/src/wgpu_renderer.rs": 1,

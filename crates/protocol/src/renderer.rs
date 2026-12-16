@@ -1250,13 +1250,12 @@ pub enum RendererMsg {
         #[wire_len(legacy_unbounded)]
         event: crate::blob::BlobClientEvent,
     },
-    /// Asynchronous WebSocket lifecycle event or inbound chunk routed directly
-    /// to the worker thread when `worker` is `Some`, or to the renderer main
-    /// thread otherwise.
-    /// @boundary size=legacy-unbounded; auth=sub-protocol
+    /// Asynchronous WebSocket lifecycle notification routed directly to the
+    /// worker thread when `worker` is `Some`, or to the renderer main thread
+    /// otherwise. Inbound payloads stream through the data pipe on `Opened`.
+    /// @boundary size=bounded(128KiB+pipe); auth=sub-protocol
     WebSocket {
         worker: Option<crate::WorkerToken>,
-        #[wire_len(legacy_unbounded)]
         event: crate::websocket::WebSocketClientEvent,
     },
     /// Asynchronous `BroadcastChannel` delivery or local-attachment release
@@ -2658,8 +2657,8 @@ pub enum RendererHostMsg {
     /// Renderer-to-browser WebSocket command authorized on the IO thread
     /// against the renderer's trusted `(loader, worker)` binding without
     /// hopping through the UI thread.
-    /// @boundary size=legacy-unbounded; auth=sub-protocol
-    WebSocket(#[wire_len(legacy_unbounded)] crate::websocket::WebSocketHostRequest),
+    /// @boundary size=bounded(2MiB+128KiB); auth=sub-protocol
+    WebSocket(crate::websocket::WebSocketHostRequest),
     /// Renderer-to-browser `BroadcastChannel` command authorized on the IO
     /// thread against the renderer's trusted `(loader, worker)` binding
     /// without hopping through the UI thread.

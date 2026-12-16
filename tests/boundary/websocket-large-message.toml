@@ -1,0 +1,3 @@
+# One WebSocket receiving a 100 MiB binary message: streamed through the
+# bounded data pipe into the renderer without growing browser memory.
+page = "websocket-large-message.html"

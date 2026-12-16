@@ -6138,12 +6138,17 @@ pub(crate) mod tests {
     #[test]
     fn websocket_host_enforces_loader_authority_limits_utf8_and_bad_messages() {
         use protocol::websocket::{
-            MAX_WEBSOCKETS_PER_RENDERER, WEBSOCKET_CHUNK_BYTES, WebSocketClientEvent,
-            WebSocketHostRequest, WebSocketMessageKind,
+            BoundedWebSocketChunk, BoundedWebSocketCloseReason, BoundedWebSocketProtocols,
+            MAX_WEBSOCKETS_PER_RENDERER, WebSocketClientEvent, WebSocketHostRequest,
+            WebSocketMessageKind,
         };
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
         use std::time::Duration;
+
+        let empty_protocols = || BoundedWebSocketProtocols::try_encode(&Vec::new()).unwrap();
+        let empty_reason = BoundedWebSocketCloseReason::default;
+        let bounded_chunk = |bytes: Vec<u8>| BoundedWebSocketChunk::try_new(bytes).unwrap();
 
         let (mut host, forwarded, to_renderer) = io_thread_host();
         let next_bad = || {
@@ -6182,7 +6187,7 @@ pub(crate) mod tests {
                 loader: 999,
                 worker: None,
                 url: protocol::BoundedUrl::try_new("ws://127.0.0.1:9999/").unwrap(),
-                protocols: Vec::new(),
+                protocols: empty_protocols(),
             },
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::UnknownLoader));
@@ -6202,7 +6207,7 @@ pub(crate) mod tests {
                     loader: 1,
                     worker: None,
                     url: protocol::BoundedUrl::try_new(url).unwrap(),
-                    protocols,
+                    protocols: BoundedWebSocketProtocols::try_encode(&protocols).unwrap(),
                 },
             )));
             assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
@@ -6214,16 +6219,12 @@ pub(crate) mod tests {
                 socket_id: 404,
                 kind: WebSocketMessageKind::Text,
                 fin: true,
-                data: protocol::BigBuffer::default(),
+                data: BoundedWebSocketChunk::new(),
             },
             WebSocketHostRequest::Close {
                 socket_id: 404,
                 code: Some(1000),
-                reason: String::new(),
-            },
-            WebSocketHostRequest::AddReceiveQuota {
-                socket_id: 404,
-                bytes: 16,
+                reason: empty_reason(),
             },
             WebSocketHostRequest::Abort { socket_id: 404 },
         ] {
@@ -6269,7 +6270,7 @@ pub(crate) mod tests {
                 loader: 1,
                 worker: None,
                 url: protocol::BoundedUrl::try_new(format!("ws://{addr}/chat")).unwrap(),
-                protocols: Vec::new(),
+                protocols: empty_protocols(),
             },
         )));
         assert_eq!(
@@ -6281,33 +6282,26 @@ pub(crate) mod tests {
             other => panic!("expected Opened for socket 10, got {other:?}"),
         }
 
-        // Duplicate live socket ID, oversized chunk, invalid close arguments, and
-        // zero/excess receive quota all trigger InvalidWebSocketRequest.
+        // Duplicate live socket ID and invalid close arguments trigger InvalidWebSocketRequest
+        // (oversized chunks > 256 KiB and reasons > 123 B are now statically
+        // rejected at wire decode by `BoundedWebSocketChunk` / `BoundedWebSocketCloseReason`).
         host.on_message(routed(RendererHostMsg::WebSocket(
             WebSocketHostRequest::Open {
                 socket_id: 10,
                 loader: 1,
                 worker: None,
                 url: protocol::BoundedUrl::try_new(format!("ws://{addr}/dup")).unwrap(),
-                protocols: Vec::new(),
-            },
-        )));
-        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
-
-        host.on_message(routed(RendererHostMsg::WebSocket(
-            WebSocketHostRequest::SendChunk {
-                socket_id: 10,
-                kind: WebSocketMessageKind::Binary,
-                fin: true,
-                data: protocol::BigBuffer::from(vec![0u8; WEBSOCKET_CHUNK_BYTES + 1]),
+                protocols: empty_protocols(),
             },
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
 
         for (code, reason) in [
-            (Some(1001), String::new()),
-            (None, "no-code".to_owned()),
-            (Some(1000), "x".repeat(124)),
+            (Some(1001), empty_reason()),
+            (
+                None,
+                BoundedWebSocketCloseReason::try_new("no-code".to_owned()).unwrap(),
+            ),
         ] {
             host.on_message(routed(RendererHostMsg::WebSocket(
                 WebSocketHostRequest::Close {
@@ -6319,21 +6313,6 @@ pub(crate) mod tests {
             assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
         }
 
-        host.on_message(routed(RendererHostMsg::WebSocket(
-            WebSocketHostRequest::AddReceiveQuota {
-                socket_id: 10,
-                bytes: 0,
-            },
-        )));
-        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
-        host.on_message(routed(RendererHostMsg::WebSocket(
-            WebSocketHostRequest::AddReceiveQuota {
-                socket_id: 10,
-                bytes: 1,
-            },
-        )));
-        assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
-
         // Start a fragmented Text frame, then verify opcode switch, invalid UTF-8,
         // and Close before `fin` all report InvalidWebSocketRequest.
         host.on_message(routed(RendererHostMsg::WebSocket(
@@ -6341,7 +6320,7 @@ pub(crate) mod tests {
                 socket_id: 10,
                 kind: WebSocketMessageKind::Text,
                 fin: false,
-                data: protocol::BigBuffer::from(vec![0xE2]),
+                data: bounded_chunk(vec![0xE2]),
             },
         )));
         assert!(forwarded.try_recv().is_err());
@@ -6350,7 +6329,7 @@ pub(crate) mod tests {
                 socket_id: 10,
                 kind: WebSocketMessageKind::Binary,
                 fin: true,
-                data: protocol::BigBuffer::default(),
+                data: BoundedWebSocketChunk::new(),
             },
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
@@ -6359,7 +6338,7 @@ pub(crate) mod tests {
                 socket_id: 10,
                 kind: WebSocketMessageKind::Text,
                 fin: true,
-                data: protocol::BigBuffer::from(vec![0xFF]),
+                data: bounded_chunk(vec![0xFF]),
             },
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
@@ -6367,7 +6346,7 @@ pub(crate) mod tests {
             WebSocketHostRequest::Close {
                 socket_id: 10,
                 code: Some(1000),
-                reason: String::new(),
+                reason: empty_reason(),
             },
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
@@ -6383,7 +6362,7 @@ pub(crate) mod tests {
                 socket_id: 10,
                 kind: WebSocketMessageKind::Text,
                 fin: true,
-                data: protocol::BigBuffer::from(b"late".to_vec()),
+                data: bounded_chunk(b"late".to_vec()),
             },
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
@@ -6399,7 +6378,7 @@ pub(crate) mod tests {
                 loader: 1,
                 worker: None,
                 url: protocol::BoundedUrl::try_new(format!("ws://{silent_addr}/hold")).unwrap(),
-                protocols: Vec::new(),
+                protocols: empty_protocols(),
             },
         )));
         host.on_message(routed(RendererHostMsg::WebSocket(
@@ -6407,7 +6386,7 @@ pub(crate) mod tests {
                 socket_id: 100,
                 kind: WebSocketMessageKind::Binary,
                 fin: true,
-                data: protocol::BigBuffer::from(vec![1u8; 4]),
+                data: bounded_chunk(vec![1u8; 4]),
             },
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));
@@ -6428,7 +6407,7 @@ pub(crate) mod tests {
                 loader: 1,
                 worker: None,
                 url: protocol::BoundedUrl::try_new(format!("ws://{silent_addr}/overflow")).unwrap(),
-                protocols: Vec::new(),
+                protocols: empty_protocols(),
             },
         )));
         let overflow_epoch = loop {
@@ -6465,7 +6444,7 @@ pub(crate) mod tests {
             WebSocketHostRequest::Close {
                 socket_id: 101,
                 code: Some(1000),
-                reason: String::new(),
+                reason: empty_reason(),
             },
         )));
         assert!(forwarded.try_recv().is_err());
@@ -6481,7 +6460,7 @@ pub(crate) mod tests {
                 loader: 1,
                 worker: Some(worker_token),
                 url: protocol::BoundedUrl::try_new(format!("ws://{silent_addr}/raced")).unwrap(),
-                protocols: Vec::new(),
+                protocols: empty_protocols(),
             },
         )));
         assert!(forwarded.try_recv().is_err());
@@ -6489,7 +6468,7 @@ pub(crate) mod tests {
             WebSocketHostRequest::Close {
                 socket_id: racing_worker_socket,
                 code: Some(1000),
-                reason: String::new(),
+                reason: empty_reason(),
             },
         )));
         host.on_message(routed(RendererHostMsg::WebSocket(
@@ -6504,7 +6483,7 @@ pub(crate) mod tests {
             WebSocketHostRequest::Close {
                 socket_id: overflow_id,
                 code: Some(1000),
-                reason: String::new(),
+                reason: empty_reason(),
             },
         )));
         assert!(forwarded.try_recv().is_err());
@@ -6522,7 +6501,7 @@ pub(crate) mod tests {
             WebSocketHostRequest::Close {
                 socket_id: overflow_id,
                 code: Some(1000),
-                reason: String::new(),
+                reason: empty_reason(),
             },
         )));
         assert_eq!(next_bad(), Some(BadMessageReason::InvalidWebSocketRequest));

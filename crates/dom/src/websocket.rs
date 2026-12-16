@@ -121,9 +121,10 @@ pub enum WebSocketCommand {
         code: Option<u16>,
         reason: String,
     },
-    /// Releases inbound receive flow-control quota once a queued message task
-    /// runs on its owning execution context.
-    AddReceiveQuota {
+    /// Notifies the local `WebSocketManager` (same thread, zero IPC) that a
+    /// queued inbound message task has run, releasing its pending-event
+    /// watermark accounting.
+    MessageDelivered {
         socket_id: u64,
         bytes: u32,
     },
@@ -145,15 +146,17 @@ pub enum WebSocketEvent {
     },
     TextMessage {
         data: String,
-        /// Flow-control byte quota returned to the host when this task runs.
-        quota_bytes: u32,
+        /// Payload byte length released from pending-event backpressure when
+        /// this task runs.
+        byte_len: u32,
     },
     BinaryMessage {
         /// Raw frame bytes converted to `Blob` or `ArrayBuffer` at dispatch time
         /// according to the socket's live `binaryType`.
         data: Vec<u8>,
-        /// Flow-control byte quota returned to the host when this task runs.
-        quota_bytes: u32,
+        /// Payload byte length released from pending-event backpressure when
+        /// this task runs.
+        byte_len: u32,
     },
     Closing {
         code: u16,

@@ -384,14 +384,12 @@ pub(crate) fn run_task<H: ScriptHost>(host: &mut H, target: &Persistent<EventTar
                 });
             });
         }
-        WebSocketEvent::TextMessage { data, quota_bytes } => {
+        WebSocketEvent::TextMessage { data, byte_len } => {
             let prepared = host.mutate(|cx| {
-                if quota_bytes > 0 {
-                    cx.submit_websocket_command(WebSocketCommand::AddReceiveQuota {
-                        socket_id,
-                        bytes: quota_bytes,
-                    });
-                }
+                cx.submit_websocket_command(WebSocketCommand::MessageDelivered {
+                    socket_id,
+                    bytes: byte_len,
+                });
                 let ws = target.get(cx.gc);
                 cx.with_websocket_state(ws, |state| {
                     (state.ready_state == WebSocketReadyState::Open).then(|| state.origin.clone())
@@ -408,14 +406,12 @@ pub(crate) fn run_task<H: ScriptHost>(host: &mut H, target: &Persistent<EventTar
                 );
             }
         }
-        WebSocketEvent::BinaryMessage { data, quota_bytes } => {
+        WebSocketEvent::BinaryMessage { data, byte_len } => {
             let prepared = host.mutate(|cx| {
-                if quota_bytes > 0 {
-                    cx.submit_websocket_command(WebSocketCommand::AddReceiveQuota {
-                        socket_id,
-                        bytes: quota_bytes,
-                    });
-                }
+                cx.submit_websocket_command(WebSocketCommand::MessageDelivered {
+                    socket_id,
+                    bytes: byte_len,
+                });
                 let ws = target.get(cx.gc);
                 let info = cx.with_websocket_state(ws, |state| {
                     (state.ready_state == WebSocketReadyState::Open)
@@ -542,4 +538,165 @@ fn dispatch_message<H: ScriptHost>(
         Persistent::new(cx.gc, event)
     });
     dispatch(host, target_root, &event);
+}
+
+#[cfg(test)]
+mod tests {
+    use dom::{Dom, WebSocketCommand, WebSocketEvent};
+    use elise::Persistent;
+
+    use super::run_task;
+    use crate::typed::ScriptHost;
+    use crate::{ApiCx, FrameEngine, FrameId, Frames, RealmOrigin, WindowRoot};
+
+    struct NoFrames;
+
+    impl FrameEngine for NoFrames {
+        type Frame = ();
+        type Root = ();
+        const OPENS_WINDOWS: bool = false;
+    }
+
+    struct TestHost {
+        dom: Dom,
+    }
+
+    impl ScriptHost for TestHost {
+        type Engine = NoFrames;
+        type Value = ();
+        type Callback = ();
+        type Lifecycle = ();
+
+        fn with_frames<R>(&mut self, _: impl FnOnce(&mut Frames<NoFrames>, &mut Dom) -> R) -> R {
+            unreachable!()
+        }
+
+        fn script_stack(&mut self) -> Option<std::rc::Rc<str>> {
+            None
+        }
+
+        fn new_root_realms(&mut self) -> Option<()> {
+            None
+        }
+
+        fn create_window_realm(
+            &mut self,
+            _: bool,
+            _: bool,
+            _: Option<&WindowRoot>,
+            _: RealmOrigin,
+        ) -> ((), dom::NodeRoot) {
+            unreachable!()
+        }
+
+        fn realm_made(
+            &mut self,
+            _: &(),
+            _: FrameId,
+            _: bool,
+            _: crate::DevToolsFrameToken,
+            _: &dom::NodeRoot,
+        ) {
+        }
+
+        fn read<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
+            self.dom.read(|cx| f(&ApiCx::new(cx)))
+        }
+
+        fn mutate<R>(&mut self, f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>) -> R) -> R {
+            self.dom.mutate(|cx| f(&ApiCx::new(cx)))
+        }
+
+        fn mutate_storing<R>(
+            &mut self,
+            f: impl for<'gc> FnOnce(&ApiCx<'_, 'gc>, &mut dyn FnMut(&elise::JsEdge, ())) -> R,
+        ) -> R {
+            self.dom.mutate(|cx| f(&ApiCx::new(cx), &mut |_, ()| {}))
+        }
+
+        fn call_listener(&mut self, _: &Persistent<dom::Event>, _: usize) {}
+
+        fn call_timer(&mut self, _: &dom::GlobalRoot, _: &Persistent<dom::Timer>) {}
+
+        fn call_mutation_callback(
+            &mut self,
+            _: &Persistent<dom::MutationObserver>,
+            _: &[Persistent<dom::MutationRecord>],
+        ) {
+        }
+
+        fn match_validity_pattern(
+            &mut self,
+            _: &dom::NodeRoot,
+            _: &dom::PendingPattern,
+        ) -> dom::PatternOutcome {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn run_task_always_emits_message_delivered_including_zero_byte_messages() {
+        let mut host = TestHost { dom: Dom::new() };
+        let (target, socket_id) = host.dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let window = cx.create_window(doc);
+            let context = cx.window_context(window);
+            let (ws, id) = cx.create_websocket(
+                context,
+                "wss://example.test/".to_owned(),
+                "https://example.test".to_owned(),
+            );
+            cx.queue_websocket_event(
+                id,
+                WebSocketEvent::Opened {
+                    protocol: String::new(),
+                    extensions: String::new(),
+                },
+            );
+            cx.queue_websocket_event(
+                id,
+                WebSocketEvent::TextMessage {
+                    data: "hi".to_owned(),
+                    byte_len: 2,
+                },
+            );
+            cx.queue_websocket_event(
+                id,
+                WebSocketEvent::TextMessage {
+                    data: String::new(),
+                    byte_len: 0,
+                },
+            );
+            cx.queue_websocket_event(
+                id,
+                WebSocketEvent::BinaryMessage {
+                    data: Vec::new(),
+                    byte_len: 0,
+                },
+            );
+            (Persistent::new(cx.gc, ws), id)
+        });
+
+        for _ in 0..4 {
+            run_task(&mut host, &target);
+        }
+
+        assert_eq!(
+            host.dom.take_websocket_commands(),
+            vec![
+                WebSocketCommand::MessageDelivered {
+                    socket_id,
+                    bytes: 2,
+                },
+                WebSocketCommand::MessageDelivered {
+                    socket_id,
+                    bytes: 0,
+                },
+                WebSocketCommand::MessageDelivered {
+                    socket_id,
+                    bytes: 0,
+                },
+            ]
+        );
+    }
 }

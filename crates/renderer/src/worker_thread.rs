@@ -1715,7 +1715,7 @@ fn run(thread: WorkerThread) {
         to_browser.clone(),
         Rc::clone(&blob_readers),
         Some((WorkerToken::Dedicated(token), loader)),
-        Box::new(move || {
+        Arc::new(move || {
             if let Some(tasks) = ws_wake_tasks.upgrade() {
                 post_task(&tasks, WorkerTask::WebSocketLocalEvents);
             }
@@ -2026,7 +2026,7 @@ fn run_shared(thread: SharedWorkerThread) {
         to_browser.clone(),
         Rc::clone(&blob_readers),
         Some((WorkerToken::Shared(token), 0)),
-        Box::new(move || {
+        Arc::new(move || {
             if let Some(tasks) = ws_wake_tasks.upgrade() {
                 post_task(&tasks, WorkerTask::WebSocketLocalEvents);
             }
@@ -2601,7 +2601,7 @@ fn run_worker_loop(
                 }
             }
             WorkerTask::WebSocketLocalEvents => {
-                for (socket_id, ev) in websockets.borrow_mut().take_local_events() {
+                for (socket_id, ev) in websockets.borrow_mut().drain_pending_events() {
                     engine.queue_websocket_event(socket_id, ev);
                 }
             }
@@ -3530,7 +3530,7 @@ mod tests {
             to_browser,
             Rc::clone(&blob_readers),
             Some((worker, 1)),
-            Box::new(|| {}),
+            Arc::new(|| {}),
         );
         websockets
             .borrow_mut()

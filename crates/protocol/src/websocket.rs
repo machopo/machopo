@@ -1,37 +1,56 @@
-//! WebSocket IPC messages exchanged over the per-renderer control channel
-//! (Chromium's `services/network/public/mojom/websocket.mojom`).
+//! WebSocket IPC messages exchanged over the per-renderer control channel and
+//! per-connection inbound [`ipc::data_pipe`] (Chromium's
+//! `services/network/public/mojom/websocket.mojom`).
 //!
-//! All network sockets remain inside `net` / the browser process. Large
-//! message payloads are sliced into chunks of at most
-//! [`WEBSOCKET_CHUNK_BYTES`] bytes and governed by symmetric credit-based flow
-//! windows of [`WEBSOCKET_FLOW_WINDOW_BYTES`] bytes in each direction so a
-//! busy socket cannot starve other control messages or grow buffers without
-//! bound.
+//! All network sockets remain inside `net` / the browser process. Outbound
+//! payloads are sliced into chunks of at most [`WEBSOCKET_CHUNK_BYTES`] bytes
+//! and governed by a [`WEBSOCKET_FLOW_WINDOW_BYTES`] credit window (`SendChunk`
+//! / `SendAck`). Inbound payloads stream directly through a dedicated
+//! [`WEBSOCKET_DATA_PIPE_BYTES`] shared-memory `ipc::data_pipe` attached to
+//! [`WebSocketClientEvent::Opened`] with a 4-byte in-band record header so
+//! inbound bytes never queue on the control channel.
 
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BigBuffer, MaxWireLen, WorkerToken};
+use crate::{BoundedBigBuffer, BoundedString, BoundedWire, MaxWireLen, WorkerToken};
 
 /// Maximum live WebSocket connections permitted concurrently for a single
 /// renderer process (matches Chromium's `kMaxWebSocketsPerRenderProcess`).
 pub const MAX_WEBSOCKETS_PER_RENDERER: usize = 255;
 
-/// Maximum payload byte length carried by a single [`WebSocketHostRequest::SendChunk`]
-/// or [`WebSocketClientEvent::MessageChunk`] IPC message.
+/// Maximum payload byte length carried by a single
+/// [`WebSocketHostRequest::SendChunk`] IPC message.
 pub const WEBSOCKET_CHUNK_BYTES: usize = 256 * 1024;
 
-/// Maximum reassembled payload byte length of a single WebSocket message in
-/// either direction (matches `blob::MAX_INLINE_BLOB_UPLOAD_BYTES`).
+/// Maximum reassembled payload byte length of a single outbound WebSocket
+/// message (`ws.send`).
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Per-connection in-flight byte budget enforced independently for outbound
-/// (`SendChunk` / `SendAck`) and inbound (`MessageChunk` / `AddReceiveQuota`)
-/// traffic.
+/// Maximum reassembled payload byte length of a single inbound WebSocket
+/// message assembled inside the renderer (matches the subresource renderer
+/// limit).
+pub const MAX_INBOUND_WEBSOCKET_MESSAGE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Per-connection in-flight byte budget enforced for outbound
+/// (`SendChunk` / `SendAck`) traffic.
 pub const WEBSOCKET_FLOW_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
 
-/// Maximum UTF-8 byte length of a RFC 6455 close frame reason payload (125
+/// Shared-memory ring capacity for each WebSocket's inbound `ipc::data_pipe`
+/// (256 KiB, power-of-2 ring class holding four full 64 KiB framed batches so
+/// producer and consumer stay pipelined without ping-pong stalls).
+pub const WEBSOCKET_DATA_PIPE_BYTES: usize = 256 * 1024;
+
+/// Maximum payload byte length carried by one in-band record written by `net`
+/// into an inbound WebSocket `ipc::data_pipe` (64 KiB fixed read buffer).
+pub const MAX_WEBSOCKET_PIPE_SLICE_BYTES: usize = 64 * 1024;
+
+/// Byte length of the little-endian in-band record header preceding every
+/// payload slice inside an inbound WebSocket `ipc::data_pipe`.
+pub const WEBSOCKET_PIPE_HEADER_BYTES: usize = 4;
+
+/// Maximum UTF-8 byte length of an RFC 6455 close frame reason payload (125
 /// control-frame bytes minus the 2-byte status code).
 pub const MAX_WEBSOCKET_CLOSE_REASON_BYTES: usize = 123;
 
@@ -39,11 +58,75 @@ pub const MAX_WEBSOCKET_CLOSE_REASON_BYTES: usize = 123;
 /// `Sec-WebSocket-Protocol` request header accepted across IPC.
 pub const MAX_WEBSOCKET_PROTOCOLS_BYTES: usize = 64 * 1024;
 
+/// Wire byte budget for [`BoundedWebSocketProtocols`] (covers any valid
+/// `Sec-WebSocket-Protocol` list whose joined header fits within
+/// [`MAX_WEBSOCKET_PROTOCOLS_BYTES`], including per-element postcard length
+/// prefixes).
+pub const MAX_WEBSOCKET_PROTOCOLS_WIRE_BYTES: usize = 128 * 1024;
+
+/// Bounded pre-encoded `Sec-WebSocket-Protocol` list sent once during `Open`.
+pub type BoundedWebSocketProtocols = BoundedWire<Vec<String>, MAX_WEBSOCKET_PROTOCOLS_WIRE_BYTES>;
+
+/// Bounded outbound payload chunk (`<= WEBSOCKET_CHUNK_BYTES`).
+pub type BoundedWebSocketChunk = BoundedBigBuffer<WEBSOCKET_CHUNK_BYTES>;
+
+/// Bounded RFC 6455 close reason (`<= 123` UTF-8 bytes).
+pub type BoundedWebSocketCloseReason = BoundedString<MAX_WEBSOCKET_CLOSE_REASON_BYTES>;
+
+/// Bounded negotiated subprotocol or extensions header string (`<= 64 KiB`).
+pub type BoundedWebSocketProtocol = BoundedString<MAX_WEBSOCKET_PROTOCOLS_BYTES>;
+
 /// RFC 6455 data message opcode exposed across IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
 pub enum WebSocketMessageKind {
     Text,
     Binary,
+}
+
+/// Encodes the 4-byte little-endian in-band record header written into an
+/// inbound WebSocket `ipc::data_pipe`:
+/// - bit 31: `fin` (`1` marks the final slice of the WebSocket message)
+/// - bit 30: `kind` (`0` = `Text`, `1` = `Binary`)
+/// - bits 0..30: `chunk_len` (`0..=MAX_WEBSOCKET_PIPE_SLICE_BYTES`)
+///
+/// Returns `None` if `chunk_len > MAX_WEBSOCKET_PIPE_SLICE_BYTES`.
+#[must_use]
+pub fn encode_pipe_record_header(
+    kind: WebSocketMessageKind,
+    fin: bool,
+    chunk_len: usize,
+) -> Option<[u8; WEBSOCKET_PIPE_HEADER_BYTES]> {
+    if chunk_len > MAX_WEBSOCKET_PIPE_SLICE_BYTES {
+        return None;
+    }
+    let len_u32 = u32::try_from(chunk_len).ok()?;
+    let fin_bit: u32 = if fin { 1_u32 << 31 } else { 0 };
+    let kind_bit: u32 = match kind {
+        WebSocketMessageKind::Text => 0,
+        WebSocketMessageKind::Binary => 1_u32 << 30,
+    };
+    Some((fin_bit | kind_bit | len_u32).to_le_bytes())
+}
+
+/// Decodes a 4-byte little-endian in-band record header read from an inbound
+/// WebSocket `ipc::data_pipe`. Returns `None` if `chunk_len` exceeds
+/// [`MAX_WEBSOCKET_PIPE_SLICE_BYTES`].
+#[must_use]
+pub fn decode_pipe_record_header(
+    raw: [u8; WEBSOCKET_PIPE_HEADER_BYTES],
+) -> Option<(WebSocketMessageKind, bool, usize)> {
+    let word = u32::from_le_bytes(raw);
+    let fin = (word & (1_u32 << 31)) != 0;
+    let kind = if (word & (1_u32 << 30)) != 0 {
+        WebSocketMessageKind::Binary
+    } else {
+        WebSocketMessageKind::Text
+    };
+    let len = usize::try_from(word & 0x3FFF_FFFF).ok()?;
+    if len > MAX_WEBSOCKET_PIPE_SLICE_BYTES {
+        return None;
+    }
+    Some((kind, fin, len))
 }
 
 /// Renderer-to-browser WebSocket command authorized on the IO thread against
@@ -55,37 +138,32 @@ pub enum WebSocketHostRequest {
     /// Starts a WebSocket connection using the trusted security state bound to
     /// `(loader, worker)`. `socket_id` is the request's number: the
     /// connection's events are the parts of its answer, `Closed` the answer.
-    /// @boundary size=legacy-unbounded; reply=WebSocketClientEvent::Closed; retain=ws-conn; auth=loader-origin
+    /// @boundary size=bounded(2MiB+128KiB); reply=WebSocketClientEvent::Closed; retain=ws-conn; auth=loader-origin
     Open {
         socket_id: u64,
         loader: u64,
         worker: Option<WorkerToken>,
         url: crate::BoundedUrl,
-        #[wire_len(legacy_unbounded)]
-        protocols: Vec<String>,
+        protocols: BoundedWebSocketProtocols,
     },
     /// Appends a payload chunk (`data.len() <= WEBSOCKET_CHUNK_BYTES`) to the
     /// current outbound message. Every chunk consumes `data.len()` bytes from
     /// the outbound flow window until released by [`WebSocketClientEvent::SendAck`].
-    /// @boundary size=legacy-unbounded; retain=ws-conn; auth=renderer-scope
+    /// @boundary size=bounded(256KiB); retain=ws-conn; auth=renderer-scope
     SendChunk {
         socket_id: u64,
         kind: WebSocketMessageKind,
         fin: bool,
-        #[wire_len(legacy_unbounded)]
-        data: BigBuffer,
+        data: BoundedWebSocketChunk,
     },
     /// Initiates the RFC 6455 closing handshake after previously queued
     /// outbound messages finish transmitting.
-    /// @boundary size=legacy-unbounded; retain=ws-conn; auth=renderer-scope
+    /// @boundary size=bounded(123B); retain=ws-conn; auth=renderer-scope
     Close {
         socket_id: u64,
         code: Option<u16>,
-        #[wire_len(legacy_unbounded)]
-        reason: String,
+        reason: BoundedWebSocketCloseReason,
     },
-    /// Returns `bytes` of consumed inbound flow-control budget to the browser.
-    AddReceiveQuota { socket_id: u64, bytes: u32 },
     /// Immediately cancels an in-flight handshake or drops an open socket
     /// without waiting for a peer close frame (e.g. document unload or worker
     /// termination).
@@ -104,29 +182,20 @@ pub enum WebSocketHostRequest {
     WorkerDone { worker: WorkerToken },
 }
 
-/// Browser-to-renderer WebSocket lifecycle notification or inbound payload
-/// chunk.
-#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+/// Browser-to-renderer WebSocket lifecycle notification. Inbound message
+/// payloads stream out-of-band over the [`ipc::data_pipe::Consumer`] attached
+/// to [`WebSocketClientEvent::Opened`].
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
 #[wire_len(check_message_limit)]
 pub enum WebSocketClientEvent {
-    /// The opening handshake succeeded (`101 Switching Protocols`).
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// The opening handshake succeeded (`101 Switching Protocols`). Inbound
+    /// slices arrive through `data_pipe` using 4-byte in-band record headers.
+    /// @boundary size=bounded(128KiB+pipe); auth=browser->renderer
     Opened {
         socket_id: u64,
-        #[wire_len(legacy_unbounded)]
-        protocol: String,
-        #[wire_len(legacy_unbounded)]
-        extensions: String,
-    },
-    /// Delivers a slice (`data.len() <= WEBSOCKET_CHUNK_BYTES`) of an inbound
-    /// data message; `fin` marks the final slice of the message.
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
-    MessageChunk {
-        socket_id: u64,
-        kind: WebSocketMessageKind,
-        fin: bool,
-        #[wire_len(legacy_unbounded)]
-        data: BigBuffer,
+        protocol: BoundedWebSocketProtocol,
+        extensions: BoundedWebSocketProtocol,
+        data_pipe: ipc::data_pipe::Consumer,
     },
     /// Acknowledges that `bytes` of outbound payload were written to the
     /// underlying socket so the renderer may replenish its send window and
@@ -134,25 +203,23 @@ pub enum WebSocketClientEvent {
     SendAck { socket_id: u64, bytes: u32 },
     /// The peer sent a valid Close frame and the connection has entered the
     /// closing state.
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// @boundary size=bounded(123B); auth=browser->renderer
     Closing {
         socket_id: u64,
         code: u16,
-        #[wire_len(legacy_unbounded)]
-        reason: String,
+        reason: BoundedWebSocketCloseReason,
     },
     /// Terminal notification for `socket_id`. When `failed` is `true`, the
     /// renderer transitions `readyState` to `CLOSED`, dispatches `error`, and
     /// then dispatches `close`. `retire_epoch` is the per-thread monotonic
     /// retirement barrier epoch (`0` when no retirement barrier applies).
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// @boundary size=bounded(123B); auth=browser->renderer
     Closed {
         socket_id: u64,
         failed: bool,
         was_clean: bool,
         code: u16,
-        #[wire_len(legacy_unbounded)]
-        reason: String,
+        reason: BoundedWebSocketCloseReason,
         retire_epoch: u64,
     },
 }
@@ -277,5 +344,46 @@ mod tests {
         for forbidden in [0, 999, 1004, 1005, 1006, 1015, 5000] {
             assert!(!is_valid_wire_close_code(forbidden));
         }
+    }
+
+    #[test]
+    fn pipe_record_header_round_trips_and_rejects_oversized_slices() {
+        for kind in [WebSocketMessageKind::Text, WebSocketMessageKind::Binary] {
+            for fin in [false, true] {
+                for len in [0, 1, 64, 4096, MAX_WEBSOCKET_PIPE_SLICE_BYTES] {
+                    let encoded = encode_pipe_record_header(kind, fin, len).unwrap();
+                    assert_eq!(decode_pipe_record_header(encoded), Some((kind, fin, len)));
+                }
+                assert_eq!(
+                    encode_pipe_record_header(kind, fin, MAX_WEBSOCKET_PIPE_SLICE_BYTES + 1),
+                    None
+                );
+            }
+        }
+        let oversized = ((MAX_WEBSOCKET_PIPE_SLICE_BYTES as u32) + 1).to_le_bytes();
+        assert_eq!(decode_pipe_record_header(oversized), None);
+    }
+
+    #[test]
+    fn bounded_websocket_types_enforce_wire_limits() {
+        let protos = vec!["chat".to_owned(), "superchat".to_owned()];
+        let wire = BoundedWebSocketProtocols::try_encode(&protos).unwrap();
+        assert_eq!(wire.decode().unwrap(), protos);
+
+        // Max valid list of single-char tokens fits well within 128 KiB wire budget.
+        let many: Vec<String> = (0..10_000).map(|i| format!("p{i}")).collect();
+        assert!(BoundedWebSocketProtocols::try_encode(&many).is_ok());
+
+        // Over-limit protocols rejected cleanly.
+        let huge = vec!["a".repeat(MAX_WEBSOCKET_PROTOCOLS_WIRE_BYTES)];
+        assert!(BoundedWebSocketProtocols::try_encode(&huge).is_err());
+
+        // Close reason bounded at 123 bytes.
+        assert!(BoundedWebSocketCloseReason::try_new("a".repeat(123)).is_ok());
+        assert!(BoundedWebSocketCloseReason::try_new("a".repeat(124)).is_err());
+
+        // Outbound chunk bounded at 256 KiB.
+        assert!(BoundedWebSocketChunk::try_new(vec![0_u8; WEBSOCKET_CHUNK_BYTES]).is_ok());
+        assert!(BoundedWebSocketChunk::try_new(vec![0_u8; WEBSOCKET_CHUNK_BYTES + 1]).is_err());
     }
 }

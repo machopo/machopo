@@ -367,21 +367,21 @@ fn send_buffered_amount_binary_type_quota_and_close_semantics() {
             socket_id,
             WebSocketEvent::TextMessage {
                 data: "pong".to_owned(),
-                quota_bytes: 4,
+                byte_len: 4,
             },
         );
         cx.queue_websocket_event(
             socket_id,
             WebSocketEvent::BinaryMessage {
                 data: vec![1, 2, 3],
-                quota_bytes: 3,
+                byte_len: 3,
             },
         );
         cx.queue_websocket_event(
             socket_id,
             WebSocketEvent::BinaryMessage {
                 data: vec![4, 5],
-                quota_bytes: 2,
+                byte_len: 2,
             },
         );
     });
@@ -393,15 +393,15 @@ fn send_buffered_amount_binary_type_quota_and_close_semantics() {
     assert_eq!(
         *commands.borrow(),
         vec![
-            WebSocketCommand::AddReceiveQuota {
+            WebSocketCommand::MessageDelivered {
                 socket_id,
                 bytes: 4,
             },
-            WebSocketCommand::AddReceiveQuota {
+            WebSocketCommand::MessageDelivered {
                 socket_id,
                 bytes: 3,
             },
-            WebSocketCommand::AddReceiveQuota {
+            WebSocketCommand::MessageDelivered {
                 socket_id,
                 bytes: 2,
             },
@@ -457,7 +457,21 @@ fn send_buffered_amount_binary_type_quota_and_close_semantics() {
             socket_id,
             WebSocketEvent::TextMessage {
                 data: "suppressed".to_owned(),
-                quota_bytes: 10,
+                byte_len: 10,
+            },
+        );
+        cx.queue_websocket_event(
+            socket_id,
+            WebSocketEvent::TextMessage {
+                data: String::new(),
+                byte_len: 0,
+            },
+        );
+        cx.queue_websocket_event(
+            socket_id,
+            WebSocketEvent::BinaryMessage {
+                data: Vec::new(),
+                byte_len: 0,
             },
         );
         cx.queue_websocket_event(
@@ -482,10 +496,20 @@ fn send_buffered_amount_binary_type_quota_and_close_semantics() {
     engine.run_all_due_tasks();
     assert_eq!(
         *commands.borrow(),
-        vec![WebSocketCommand::AddReceiveQuota {
-            socket_id,
-            bytes: 10,
-        }]
+        vec![
+            WebSocketCommand::MessageDelivered {
+                socket_id,
+                bytes: 10,
+            },
+            WebSocketCommand::MessageDelivered {
+                socket_id,
+                bytes: 0,
+            },
+            WebSocketCommand::MessageDelivered {
+                socket_id,
+                bytes: 0,
+            },
+        ]
     );
     assert_eq!(
         read_log(&mut engine),
@@ -690,7 +714,7 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
             socket_id,
             WebSocketEvent::TextMessage {
                 data: "pong".to_owned(),
-                quota_bytes: 4,
+                byte_len: 4,
             },
         ));
         for number in tokens.take_due() {

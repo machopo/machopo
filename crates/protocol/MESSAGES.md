@@ -8,16 +8,16 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 78 | 46 | 26 |
+| `RendererMsg` | Browser -> Renderer | 78 | 46 | 25 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 24 |
+| `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 23 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
 | `BlobClientEvent` | Browser -> Renderer (Blob) | 2 | 2 | 1 |
-| `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 7 | 3 | 3 |
-| `WebSocketClientEvent` | Browser -> Renderer (WebSocket) | 5 | 4 | 4 |
+| `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 6 | 3 | 0 |
+| `WebSocketClientEvent` | Browser -> Renderer (WebSocket) | 4 | 3 | 0 |
 | `BroadcastChannelHostRequest` | Renderer -> Browser (BroadcastChannel) | 3 | 2 | 2 |
 | `BroadcastChannelEvent` | Browser -> Renderer (BroadcastChannel) | 2 | 1 | 1 |
 | `WebDriverCommand` | Browser -> Renderer (WebDriver) | 15 | 14 | 14 |
@@ -60,7 +60,7 @@
 | `ResourceComplete` | `legacy-unbounded` | for RendererHostMsg::FetchResource/FetchResourceSync/DedicatedWorkerCreated and RendererMsg::CreateSharedWorker | — | browser->renderer |
 | `IndexedDb` | `legacy-unbounded` | — | — | sub-protocol |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
-| `WebSocket` | `legacy-unbounded` | — | — | sub-protocol |
+| `WebSocket` | `bounded(128KiB+pipe)` | — | — | sub-protocol |
 | `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
 | `SyncResourceResponse` | `legacy-unbounded+pipe` | for RendererHostMsg::FetchResourceSync (sync) | — | browser->renderer |
 | `DedicatedWorkerScript` | `legacy-unbounded+pipe` | for RendererHostMsg::DedicatedWorkerCreated | — | browser->renderer |
@@ -198,7 +198,7 @@
 | `ForgetStorageAreas` | `fixed` | — | — | — |
 | `IndexedDb` | `legacy-unbounded` | — | — | sub-protocol |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
-| `WebSocket` | `legacy-unbounded` | — | — | sub-protocol |
+| `WebSocket` | `bounded(2MiB+128KiB)` | — | — | sub-protocol |
 | `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
 | `RevokeBlobUrl` | `bounded(2MiB)` | — | — | loader-origin |
 | `DidFinishLoad` | `bounded(256KiB)` | — | — | renderer-scope |
@@ -292,10 +292,9 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `Open` | `legacy-unbounded` | WebSocketClientEvent::Closed | ws-conn | loader-origin |
-| `SendChunk` | `legacy-unbounded` | — | ws-conn | renderer-scope |
-| `Close` | `legacy-unbounded` | — | ws-conn | renderer-scope |
-| `AddReceiveQuota` | `fixed` | — | — | — |
+| `Open` | `bounded(2MiB+128KiB)` | WebSocketClientEvent::Closed | ws-conn | loader-origin |
+| `SendChunk` | `bounded(256KiB)` | — | ws-conn | renderer-scope |
+| `Close` | `bounded(123B)` | — | ws-conn | renderer-scope |
 | `Abort` | `fixed` | — | — | — |
 | `AckEpoch` | `fixed` | — | — | — |
 | `WorkerDone` | `fixed` | — | — | — |
@@ -306,11 +305,10 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `Opened` | `legacy-unbounded` | — | — | browser->renderer |
-| `MessageChunk` | `legacy-unbounded` | — | — | browser->renderer |
+| `Opened` | `bounded(128KiB+pipe)` | — | — | browser->renderer |
 | `SendAck` | `fixed` | — | — | — |
-| `Closing` | `legacy-unbounded` | — | — | browser->renderer |
-| `Closed` | `legacy-unbounded` | — | — | browser->renderer |
+| `Closing` | `bounded(123B)` | — | — | browser->renderer |
+| `Closed` | `bounded(123B)` | — | — | browser->renderer |
 
 ## `BroadcastChannelHostRequest`（Renderer -> Browser (BroadcastChannel)）
 

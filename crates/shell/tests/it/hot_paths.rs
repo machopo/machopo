@@ -7,11 +7,17 @@
 //! browser's slices are on the same time line).
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::mpsc;
+use std::time::Duration;
 
+use futures_util::SinkExt as _;
 use net::test_server::Route;
 use serde_json::json;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::automation_pipe::{Browser, script, server};
 use crate::trace::{BEGIN, INSTANT, Trace, renderer_files, trace_file};
@@ -550,6 +556,97 @@ fn a_blob_url_registered_and_read() {
             "1 Send RendererHostMsg::RegisterBlobUrl [CrRendererMain]",
             "1 Send RendererMsg::ResourceComplete [NetworkService]",
             "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+        ]
+    );
+}
+
+/// Starts a loopback WebSocket server that immediately sends a single 1 MiB
+/// binary message upon accepting a connection and keeps it open until dropped.
+fn one_mib_websocket_server() -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
+    let (addr_tx, addr_rx) = mpsc::channel();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+            let _ = addr_tx.send(listener.local_addr().expect("ws addr"));
+            let mut conns = Vec::new();
+            loop {
+                let accepted = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = &mut shutdown_rx => break,
+                };
+                let Ok((tcp, _)) = accepted else {
+                    break;
+                };
+                let _ = tcp.set_nodelay(true);
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    continue;
+                };
+                if ws
+                    .send(Message::Binary(vec![0x5Au8; 1024 * 1024].into()))
+                    .await
+                    .is_ok()
+                {
+                    conns.push(ws);
+                }
+            }
+            drop(conns);
+        });
+    });
+    let addr = addr_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ws addr");
+    (addr, shutdown_tx)
+}
+
+/// Opening a WebSocket and receiving a 1 MiB binary message: one `Open` and
+/// one `Opened` (carrying the 256 KiB inbound `ipc::data_pipe`) cross the
+/// control channel, and zero control messages carry payload or receive quota.
+/// Across processes the 1 MiB payload is copied twice: into the pipe's 256 KiB
+/// ring on the browser IO thread and out of it on the renderer main thread;
+/// within one process, not at all.
+#[test]
+fn a_websocket_message() {
+    let (addr, _shutdown) = one_mib_websocket_server();
+    let routes = [("/", Route::ok("text/html", "<!DOCTYPE html>"))];
+    let body = between_marks(&format!(
+        "await new Promise((done, fail) => {{
+            const ws = new WebSocket('ws://{addr}/');
+            window._ws = ws;
+            ws.binaryType = 'arraybuffer';
+            ws.onmessage = (e) => {{
+                if (e.data.byteLength === 1048576) done();
+                else fail(e.data.byteLength);
+            }};
+            ws.onerror = () => fail('error');
+        }})"
+    ));
+    let counted = count("websocket-message", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::WebSocket [Chrome_IOThread]",
+            "1 Receive RendererMsg::WebSocket [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::WebSocket [CrRendererMain]",
+            "1 Send RendererHostMsg::WebSocket [CrRendererMain]",
+            "1 Send RendererMsg::WebSocket [NetworkService]",
+            "1 MiB ipc::CopyFromRing [CrRendererMain]",
+            "1 MiB ipc::CopyToRing [Chrome_IOThread]",
+            "1 ipc::NewRing of 256 KiB [NetworkService]",
+        ]
+    );
+    let counted = count("websocket-message", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::WebSocket [Chrome_IOThread]",
+            "1 Receive RendererMsg::WebSocket [CrRendererMain]",
+            "1 Send RendererHostMsg::WebSocket [CrRendererMain]",
+            "1 Send RendererMsg::WebSocket [NetworkService]",
         ]
     );
 }

@@ -1,6 +1,7 @@
 # RFC 0220 的進度：WebSocket 收訊息串流與背壓（B3）
 
 開始日期：2026-12-16
+完成日期：2026-12-16（Windows 11）
 
 ## 步驟
 
@@ -8,52 +9,57 @@
 | --- | --- | --- |
 | 第 0 階段：`bench.py ipc` WebSocket 基準與改前基線量測 | 完成 | 2026-12-16 |
 | 第 1 階段：`net` 純 safe Rust 串流 RFC 6455 codec 與最小 HTTP/1.1 `101` 握手 | 完成 | 2026-12-16 |
-| 第 2 階段：`protocol` 清光 `legacy_unbounded`（8 → 0）與端對端 `ipc::data_pipe` 串流接線、`hot_paths` 計數測試 | 未開始 | |
-| 第 3 階段：`tests/boundary` 壓力情境、WPT、`bench.py ipc` 對照驗收與文件收尾 | 未開始 | |
+| 第 2 階段：`protocol` 清光 `legacy_unbounded`（8 → 0）與端對端 `ipc::data_pipe` 串流接線、`hot_paths` 計數測試 | 完成 | 2026-12-16 |
+| 第 3 階段：`tests/boundary` 壓力情境、WPT、`bench.py ipc` 對照驗收與文件收尾 | 完成 | 2026-12-16 |
 
 ## 驗收
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
-| 第 0 階段改前效能基線 | 已完成（2026-12-16，Windows 11）：`scripts/bench/ipc/ipc_test.py` 18/18 通過；`python scripts/bench.py ipc --cases websocket-receive,websocket-small-messages` 量得 machopo（`46636888`，`perf`）與 Chrome 152 基線並記錄於下節 |
-| `net` 串流 RFC 6455 codec 固定 64 KiB 緩衝與協議合規 | 已完成（2026-12-16，Windows 11）：單元測試 22/22（`net` 合計 416/416）、`browser` 6/6、`shell` 5/5 通過；`mutants-stage1.toml` 18/18 caught；`clippy`、`fmt` 與全套 8 項 `sanity.py` 全過 |
-| 下行改走 `ipc::data_pipe`（128 KiB ring）並清光 `websocket.rs` `legacy_unbounded`（8 → 0） | `scripts/sanity.py` 全數通過（`websocket.rs` 自 `PROTOCOL_LEGACY_UNBOUNDED` 移除）、`scripts/protocol_overview.py --check` 通過、`hot_paths` 驗證收 1 MiB 訊息時控制通道 `RendererMsg` = 0 且 `ipc::Copy` = 2 次 |
-| renderer 1 GiB 單訊息上限、單一合併排程與雙水位線背壓 | 單元測試、雙模式跨行程整合測試與 mutation test 覆蓋 EOF/`Closing`/`Closed` 會合、`failed == true` 早棄、1 GiB 超限僅單線 `1006`、`RING_LIMIT` 滿載回失敗、雙水位線暫停與同執行緒 `MessageDelivered` 喚醒 |
-| Browser 記憶體壓力情境轉綠與零回歸 | `tests/boundary/websocket-messages-stalled.toml`、`websocket-messages-unread.toml` 與新增情境通過 `scripts/test.py boundary`；`scripts/test.py wpt` 跑完既有 `websockets/` 零回歸；`bench.py ipc` 與第 0 階段基線比較於 95% 信賴區間無顯著退化；`cargo test --workspace`、`clippy`、`fmt` 與 `sanity.py` 全過 |
+| `net` 純 safe Rust 串流 RFC 6455 codec 與最小 `101` 握手（固定 64 KiB 讀緩衝、增量 UTF-8、錯誤前沖刷前置批次） | `cargo test -p net websocket`（24/24 通過，全 `net` 418/418）：涵蓋單張 60 MiB 停頓／串流 frame、交錯 `Ping`/`Pong`/`Close`、16 種協議與 UTF-8 錯誤、1,024 連續空續片上限、`post-101 tail` 保留與 `events/018.html` 同封包錯誤前沖刷；突變測試 19/19 caught |
+| `protocol` 清光 `websocket.rs` `legacy_unbounded`（8 → 0）與邊界檢查 | `cargo test -p protocol`（110/110，含 `IS_FULLY_BOUNDED` 編譯期斷言與 6 支 `compile_fail` doctest）、`python scripts/protocol_overview.py --check`、`python scripts/sanity.py boundary`（移除 `websocket.rs` 整筆白名單、縮減 `renderer.rs` 92 → 90 與 `renderer/src/websocket.rs` `let_underscore_must_use` 10 → 7）；突變測試 3/3 caught |
+| 端對端 `ipc::data_pipe` 串流、renderer 1 GiB 上限、合併排程、雙水位線背壓與零 IPC `MessageDelivered` | `cargo test -p browser websocket`（7/7）、`cargo test -p dom_api websocket`、`cargo test -p dom_js --test it websocket::`（5/5）、`cargo test -p renderer websocket`（14/14）、`cargo test -p shell --test it -- websocket`（7/7，含 65 MiB 單訊息跨行程接收與 `hot_paths::a_websocket_message` 雙模式精確計數：控制通道 0 則 payload 訊息、跨行程 2 次 `ipc::Copy`、1 塊 256 KiB ring）；突變測試 19/19 caught |
+| Browser 記憶體壓力情境轉綠與大訊息／空 frame 洪峰防護 | `python scripts/test.py boundary websocket` 6/6 全過（`websocket-messages-stalled` +7 MiB、`websocket-messages-unread` +8 MiB、`websocket-large-message` 100 MiB +8 MiB、`websocket-empty-flood` 4×50,000 空 frame +8 MiB、`websocket-workers-churn` +11 MiB、`websockets-in-one-task` +10 MiB，0 unexpected）；`python scripts/test.py boundary --explore 20` 20/20 全過 |
+| WebSocket 規格相容性（本機 WPT `websockets/`） | `python scripts/test.py wpt websockets/`：2,331 項檢查（803 支測試、1,528 subtests），2,058 expected、273 skipped、**0 unexpected**（`OK`） |
+| 跨行程吞吐量與小訊息延遲基準（`bench.py ipc`） | `python scripts/bench/ipc/ipc_test.py` 18/18 通過；`python scripts/bench.py ipc --cases websocket-receive,websocket-small-messages` 與 `--against 46636888` 雙報告均顯著超越改前基線與 Chrome 152（見下節表格） |
+| 完整 workspace 建置、格式、Lint 與靜態規則 | `cargo test --workspace -- --test-threads=8`（70 suites、7,816 passed、0 failed、3 ignored）、`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）、`cargo fmt --check`、`python scripts/sanity.py` 全套 8 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`tla`、`docs`）全部通過 |
 
 ## 做過的檢查
 
-### 第 0 階段（2026-12-16，Windows 11）
+### 跨行程效能基準（2026-12-16，Windows 11，Intel CPUs 0–15，`perf` profile，3 runs × 10 timed iterations）
 
-- **改動範圍**：
-  - `scripts/bench/ipc/ipc.py` 新增本機 loopback WebSocket 測試伺服器（`TCP_NODELAY`、預建 frame／burst 零熱路徑配置）與兩項基準案例：`websocket-receive`（100 × 1 MiB binary `ArrayBuffer`，MiB/s）及 `websocket-small-messages`（1,000 × 64 B binary `ArrayBuffer` 突發，µs／則）。
-  - `scripts/bench/ipc/ipc_test.py` 補齊頁面／參數檢查、雙模式（multi-process 與 `--single-process`）與 Chrome 執行測試，以及少送 1 byte 的錯誤偵測測試。
-  - `docs/benchmarks.md` 同步更新 `bench.py ipc` 十項案例說明。
-- **改前基準量測**（`python scripts/bench.py ipc --cases websocket-receive,websocket-small-messages`，3 runs × 10 timed iterations，machopo `46636888a9cf` `perf` profile vs Chrome for Testing `152.0.7977.82`，Windows 11 Intel CPUs 0–15，renderers in processes of their own）：
+1. **改前基線 vs 改後最終版（各自對照 Chrome for Testing `152.0.7977.82`）**：
 
-| Case | Unit | machopo（改前） | Chrome 152 | machopo ÷ Chrome |
+| Case | Unit | machopo 改前（`46636888`） | machopo 改後（RFC 0220） | Chrome 152 | 改後 machopo ÷ Chrome |
+| --- | --- | --- | --- | --- | --- |
+| `websocket-receive`（100 × 1 MiB） | MiB/s | `532.7 (447.2–644.7)` | **`2853.1 (1644.7–3154.6)`** | `1366.8 (1060.4–1497.0)` | **`0.48`** |
+| `websocket-small-messages`（1,000 × 64 B） | µs | `5.95 (5.90–6.00)` | **`2.80 (2.70–2.90)`** | `6.90 (6.70–7.10)` | **`0.41`** |
+
+2. **同機交錯 A/B 比對（`python scripts/bench.py ipc --cases websocket-receive,websocket-small-messages --against 46636888`）**：
+
+| Case | Unit | against（`46636888a9cf`） | current（RFC 0220） | current ÷ against |
 | --- | --- | --- | --- | --- |
-| `websocket-receive` | MiB/s | `532.7 (447.2–644.7)` | `1280.7 (1079.9–1529.1)` | `2.40` |
-| `websocket-small-messages` | µs | `5.95 (5.90–6.00)` | `6.80 (6.70–7.00)` | `0.87` |
+| `websocket-receive` | MiB/s | `367.9 (335.7–432.3)` | **`2372.6 (1748.3–2976.2)`** | **`0.16`**（快 6.45×） |
+| `websocket-small-messages` | µs | `6.10 (6.00–6.20)` | **`2.75 (2.70–2.90)`** | **`0.45`**（快 2.22×） |
 
-- **跑過的檢查**：
-  - `python scripts/bench/ipc/ipc_test.py`：18/18 通過（涵蓋全部 10 項案例於 machopo multi-process、machopo `--single-process`、Chrome for Testing 及錯誤路徑）。
-  - `python scripts/sanity.py docs`：通過。
+- **效能除錯與微調紀錄**：
+  - 初版 `128 KiB` ring（256 KiB／輪）實測 `websocket-small-messages` 立即進步 2.2×（`5.95 → 2.70 µs`），但 `websocket-receive` 為 `442.1 MiB/s`；以 `MACHOPO_TRACE` 追蹤發現單次複製吞吐量可達 `2,800+ MiB/s`，95% 時間耗於 240 次 10–15 ms 靜默間隔，追查證實源自 Windows 預設 `64 KiB` `SO_RCVBUF` 在 `data_pipe` 短暫背壓停讀 socket 時觸發 15.6 ms loopback／window-update 停頓（`512 KiB` `SO_RCVBUF` 仍小於 1 MiB 訊息偶發停頓）。
+  - 最終將 `WEBSOCKET_DATA_PIPE_BYTES` 調為 `256 KiB`（每輪排空 `512 KiB`、大切片預留 `256 KiB` 雙緩衝四批 `64 KiB + 4 B`），並僅於 `#[cfg(windows)]` 對 `TcpSocket` 設 `SO_RCVBUF = 2 MiB`（Linux／macOS 保持核心自動調校），吞吐量躍升至 `2,372–2,853 MiB/s` 且 6 項壓力情境 Browser 記憶體成長均維持 `7–11 MiB`。
 
-### 第 1 階段（2026-12-16，Windows 11）
+### 找到並修補的規格問題
 
-- **改動範圍**：
-  - 新增 `crates/net/src/websocket/codec.rs`（純 safe Rust、零 `unsafe`、零 `Cargo.toml`/`Cargo.lock` 變動）：實作最小 HTTP/1.1 `101` 握手請求編碼與回應標頭解析（上限 `64 KiB`、最多 `256` 標頭、拒絕 HTTP/1.0 與 obs-fold、嚴格驗證單一 `Sec-WebSocket-Accept`、非 `101` 保留標頭供 `Set-Cookie`、完整保留 `\r\n\r\n` 後 `tail` 位元組）、固定 `64 KiB` 讀緩衝之可取消安全串流 `FrameReader`（不預留 frame 全長、RFC 6455 §5 標頭與最小長度檢查、交錯 `Ping`/`Pong`/`Close`、連續空續片 `1,024` 上限、RFC 6455 §8.1 3-byte 失敗即停 `IncrementalUtf8`），以及複用 `aws-lc-rs` CSPRNG 之固定 `64 KiB` 分塊遮罩 `FrameWriter`。
-  - 重寫 `crates/net/src/websocket.rs` 連線主迴圈全面切換至 `codec.rs`（移除 `tokio-tungstenite` 生產資料層與 `PendingInbound` 整包緩衝，保留單槽 `pending_pong` ≤ 125 B 與過渡 `MessageChunk` 出口供第 2 階段平滑切換 `ipc::data_pipe`）。
-- **新增測試**：
-  - `codec.rs` 單元測試 11 支（跨 4-byte 拆分與 surrogate 失敗即停 UTF-8、HTTP `101`/非 `101`/畸形標頭/CRLF 注入、`post-101 tail` 保留、單張 60 MiB frame 固定 64 KiB 緩衝串流、逐 byte 餵入之交錯 `Ping`/`Pong` 與跨片 UTF-8、16 種協議／UTF-8／Close 違規、1,024 連續空續片上限、30 次跨緩衝壓縮、空 Close `1005`、全長度級距 client 遮罩編碼）。
-  - `websocket.rs` 端對端新增 2 支（單張 10 MiB 未完成停頓 frame 立即串流首 256 KiB、分片途中交錯 `Ping` 回覆 `Pong` 與非法 UTF-8 失敗即停送 `Close(1007)`）。
-- **Mutation test**（`rfcs/0220-websocket-receive-flow-control/mutants-stage1.toml`，18 項）：
-  - 首輪 16/18 caught、2 missed：`allow-obs-fold-header` 屬等價突變（`HeaderName::from_bytes` 已嚴格拒收 `SP`/`HTAB`，遂移除冗餘條件並改為 `allow-too-many-handshake-headers`）；`skip-utf8-finish-on-data-fin` 揭露缺少單張非空 `fin=1` 文字 frame 尾端截斷多 byte UTF-8 測試，補測後複跑 2/2 caught，合計 **18/18 caught**，所有檔案均已還原。
-- **跑過的檢查**：
-  - `cargo test -p net`：207 unit + 209 it = 416/416 通過（含 `websocket` 22/22）。
-  - `cargo test -p browser websocket`：6/6 通過。
-  - `cargo test -p shell --test it -- websocket`：5/5 通過。
-  - `cargo clippy -p net --all-targets -- -D warnings`：0 警告通過。
-  - `cargo fmt --check`：通過。
-  - `python scripts/sanity.py` 全套 8 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`、`tla`）：全部通過。
+- **WPT `websockets/interfaces/WebSocket/events/018.html`（`?default` 與 `?wss`）**：伺服器在同一封包內先送合法 Text frame `"test"` 再緊接無效 opcode 3 frame `"LOL"`；原實作在 `codec.rs` 遇到非法標頭時直接回傳 `Err(CodecError::Protocol)` 覆蓋掉同輪剛驗證好的 `batch`，且 renderer 在 `failed == true` 的 `Closed` 直接丟棄 `entry.pipe`。修補為 `FrameReader::pending_error` 先沖刷已驗證 `DataBatch`、renderer `PendingClosed { failed, ... }` 於 `entry.pipe.is_some()` 時亦會合 `ReadInto::Done` 先派送完整前置訊息再發 `error` + `close`（未完分片仍丟棄；主動 `Abort` 仍立即丟棄），複跑全套 `websockets/` WPT 轉為 0 unexpected。
+
+### Mutation test 總結（合計 41/41 caught；暫存 TOML 已移除）
+
+- **第 1 階段（`net/src/websocket/codec.rs` 與 `websocket.rs`，18 項）**：首輪 16/18 caught；`allow-obs-fold-header` 屬等價突變（`HeaderName::from_bytes` 已嚴格拒收空白，移除冗餘條件並改測 `allow-too-many-handshake-headers`）；`skip-utf8-finish-on-data-fin` 揭露缺少單張非空 `fin=1` 尾端截斷多 byte UTF-8 測試，補測後 2/2 caught，合計 **18/18 caught**。
+- **第 2 階段（`protocol` 3、`net` 2、`browser` 2、`dom_api` 2、`renderer` 12，共 21 項）**：涵蓋 4-byte 標頭編解碼、有界協議驗證、`Opened` 被拒關 TCP、可取消 `PipeState::Writing`、Browser `RING_LIMIT` 退役、0-byte `MessageDelivered`、帶內解碼跨塊、1 GiB 超限單線 `1006`、雙水位線暫停與喚醒、EOF／`Closing`/`Closed` 雙向會合；**21/21 caught**。
+- **第 3 階段（`018.html` 順序修補，2 項）**：`net-drop-valid-batch-before-codec-error`（由 `poll_next_pipe_or_control_flushes_valid_batch_before_following_protocol_error` 抓到）與 `renderer-drop-valid-messages-on-failed-closed`（由 `failed_closed_drains_preceding_messages_while_abort_discards_immediately` 抓到）；**2/2 caught**。
+
+### 壓力情境、WPT 與全區回歸測試（2026-12-16，Windows 11）
+
+- **`python scripts/test.py boundary websocket`**：6/6 expected（0 unexpected），`websocket-messages-stalled`（+7 MiB）、`websocket-messages-unread`（+8 MiB）、`websocket-large-message`（100 MiB，+8 MiB）、`websocket-empty-flood`（4×50,000 空 frame，+8 MiB）、`websocket-workers-churn`（+11 MiB）、`websockets-in-one-task`（+10 MiB）。Chrome 參考跑法驗證 `websocket-empty-flood` 通過（+8 MiB），`websocket-large-message` 通過 100 MiB 驗證與記憶體檢查（+4 MiB，Windows Chrome 啟動 handle 數偶發高於 256 門檻）。
+- **`python scripts/test.py boundary --explore 20`**：20/20 通過（皆完成 3,000 步，Browser 成長 33–44 MiB）。
+- **`python scripts/test.py wpt websockets/`**：2,331 項檢查（803 支測試、1,528 subtests），2,058 expected、273 skipped、0 unexpected（`OK`）。
+- **`cargo test --workspace -- --test-threads=8`**：70 suites、7,816 passed、0 failed、3 ignored（全區 16 執行緒首輪曾出現兩支非 WebSocket 測試 `automation_pipe::discovery_tells_of_the_tabs` 與 `xhr::sync_xhr_worker_types_timeout_and_concurrent_async` 平行負載抖動，單獨複跑 2/2 通過且 8 執行緒全區 0 失敗）。
+- **`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、`python scripts/protocol_overview.py --check`、LF 換行檢查與 `python scripts/sanity.py` 全套 8 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`tla`、`docs`）**：全部通過。
