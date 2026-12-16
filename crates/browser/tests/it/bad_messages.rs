@@ -333,6 +333,22 @@ const CASES: &[Case] = &[
         comes: Comes::Refused(BadMessageReason::InvalidReferrer),
         then: nothing_else,
     },
+    Case {
+        name: "a ClosePort naming an unknown port id",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::ClosePort {
+            port: protocol::PortId([0xFA; 16]),
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidPortMessage),
+        then: nothing_else,
+    },
+    Case {
+        name: "a forged future AckPortEpoch",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::AckPortEpoch(999),
+        comes: Comes::Refused(BadMessageReason::InvalidPortMessage),
+        then: nothing_else,
+    },
 ];
 
 #[test]

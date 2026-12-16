@@ -58,6 +58,38 @@ struct Ports {
     releasing: HashMap<PortId, VecDeque<Vec<GuardedWireMessage>>>,
 }
 
+#[derive(Default)]
+struct RetireAckState {
+    /// Highest `retire_epoch` received via `RendererMsg::PortClosed`.
+    pending_epoch: u64,
+    /// Highest epoch already acknowledged via `RendererHostMsg::AckPortEpoch`.
+    acked_epoch: u64,
+    /// True while a [`PortEpochBarrier`] is traversing the main thread and
+    /// active worker threads.
+    barrier_in_flight: bool,
+}
+
+/// RAII barrier token posted to the main thread and every active worker thread
+/// when `RendererMsg::PortClosed` carries a non-zero `retire_epoch`.
+///
+/// Dropping the last clone proves every thread in the renderer process has
+/// finished whichever task was running when the IO thread removed the port from
+/// `bridged`, so no thread can still emit a `PostPortMessage`, `ClosePort`,
+/// `ReleasePort`, `RouteMessageEvent`, or `ConnectSharedWorker` naming a port
+/// retired at or before `epoch`.
+pub(crate) struct PortEpochBarrier {
+    bridge: Weak<PortBridge>,
+    epoch: u64,
+}
+
+impl Drop for PortEpochBarrier {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.bridge.upgrade() {
+            bridge.finish_retire_barrier(self.epoch);
+        }
+    }
+}
+
 pub(crate) struct PortBridge {
     /// None once the renderer has ended (`close`): the browser hears the
     /// renderer is gone as the last sender to it is dropped, and the
@@ -71,7 +103,14 @@ pub(crate) struct PortBridge {
     blobs: Mutex<Option<Arc<RendererBlobTransport>>>,
     /// The engine's, once there is one: no port exists before.
     codec: OnceLock<Arc<dyn MessageCodec>>,
+    /// Weak link to the renderer's scheduler for dispatching
+    /// [`PortEpochBarrier`] waves across the main thread and active workers.
+    scheduler: OnceLock<Weak<crate::task_queue::MainThreadScheduler>>,
     ports: Mutex<Ports>,
+    retire_state: Mutex<RetireAckState>,
+    /// Sender-side cap on the initial pre-queued burst drained in
+    /// [`PortBridge::export`], matching `protocol::renderer::PORT_QUEUE_LIMIT`.
+    export_queue_limit: usize,
     /// Itself, for the wakers it gives its ends.
     this: Weak<PortBridge>,
     /// The lane each port's message was sent in, in order (a test's: a
@@ -217,6 +256,13 @@ pub(crate) fn from_protocol(
     }
 }
 
+fn wire_queue_size(message: &TransferableMessage) -> usize {
+    let inline_blobs =
+        protocol::blob::serialized_blobs_inline_bytes_total(&message.blobs, usize::MAX)
+            .unwrap_or(usize::MAX);
+    message.size().saturating_add(inline_blobs)
+}
+
 impl PortBridge {
     /// `to_browser`: the renderer's own way to the browser (bound to no
     /// local root: the router's messages are the process's).
@@ -226,16 +272,40 @@ impl PortBridge {
         to_browser: BrowserSender,
         request_ids: Arc<protocol::request::RequestIds>,
     ) -> Arc<Self> {
+        Self::with_export_queue_limit(
+            to_browser,
+            request_ids,
+            protocol::renderer::PORT_QUEUE_LIMIT,
+        )
+    }
+
+    fn with_export_queue_limit(
+        to_browser: BrowserSender,
+        request_ids: Arc<protocol::request::RequestIds>,
+        export_queue_limit: usize,
+    ) -> Arc<Self> {
         let blobs = Arc::new(RendererBlobTransport::new(to_browser.clone(), request_ids));
         Arc::new_cyclic(|this| Self {
             to_browser: Mutex::new(Some(to_browser)),
             blobs: Mutex::new(Some(blobs)),
             codec: OnceLock::new(),
+            scheduler: OnceLock::new(),
             ports: Mutex::new(Ports::default()),
+            retire_state: Mutex::new(RetireAckState::default()),
+            export_queue_limit,
             this: this.clone(),
             #[cfg(test)]
             sent_in: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Attaches the renderer's scheduler so `PortClosed` retirement epochs are
+    /// acknowledged only after the main thread and every active worker thread
+    /// have crossed a barrier task.
+    pub(crate) fn set_scheduler(&self, scheduler: Weak<crate::task_queue::MainThreadScheduler>) {
+        if self.scheduler.set(scheduler).is_err() {
+            tracing::warn!("the port bridge has a scheduler already");
+        }
     }
 
     /// Returns this renderer's shared [`RendererBlobTransport`] while the
@@ -345,10 +415,14 @@ impl PortBridge {
     /// in order; and that the end is closed, once the port it is entangled
     /// with here is (and nothing more can be posted).
     fn flush(&self, id: PortId) {
+        self.flush_with_limit(id, None);
+    }
+
+    fn flush_with_limit(&self, id: PortId, max_bytes: Option<usize>) {
         let Some(bridged) = self.lock().bridged.get(&id).cloned() else {
             return;
         };
-        if !self.flush_bridged(id, &bridged) {
+        if !self.flush_bridged(id, &bridged, max_bytes) {
             return;
         }
         let removed = {
@@ -366,9 +440,9 @@ impl PortBridge {
         drop(removed);
     }
 
-    /// `flush`'s sending. Whether the port here is closed: seen before
-    /// what was posted is taken, so everything it posted has been sent.
-    fn flush_bridged(&self, id: PortId, bridged: &Bridged) -> bool {
+    /// `flush`'s sending. Returns `true` when the local end is closed or when
+    /// an initial export burst exceeded `max_bytes` and must close early.
+    fn flush_bridged(&self, id: PortId, bridged: &Bridged, max_bytes: Option<usize>) -> bool {
         let Some(codec) = self.codec.get() else {
             return false;
         };
@@ -377,8 +451,28 @@ impl PortBridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let closed = bridged.end.is_peer_closed();
+        let mut queued_bytes: usize = 0;
+        let mut over_limit = false;
         for message in bridged.end.drain() {
+            if over_limit {
+                // Drop remaining pre-queued messages without encoding or
+                // exporting nested ports once the burst already exceeded the
+                // browser's in-transit queue limit.
+                drop(message);
+                continue;
+            }
             let (message, guards) = to_protocol(codec.encode(message, self));
+            if let Some(limit) = max_bytes {
+                let next_total = queued_bytes.saturating_add(wire_queue_size(&message));
+                if next_total > limit {
+                    over_limit = true;
+                    let nested = message.ports;
+                    drop(guards);
+                    self.close_aborted_exported_ports(&nested);
+                    continue;
+                }
+                queued_bytes = next_total;
+            }
             let lane = bridged.lane.lock().unwrap_or_else(PoisonError::into_inner);
             self.send_in_lane(
                 RendererHostMsg::PostPortMessage { from: id, message },
@@ -389,7 +483,109 @@ impl PortBridge {
             // ordered browser channel so any `BlobHostRequest::Drop` follows.
             drop(guards);
         }
-        closed
+        closed || over_limit
+    }
+
+    /// Closes nested ports that were exported/released while encoding an
+    /// overflowing message or held inside a `releasing` batch dropped by
+    /// `PortClosed`.
+    fn close_aborted_exported_ports(&self, initial: &[PortId]) {
+        let mut queue: VecDeque<PortId> = initial.iter().copied().collect();
+        while let Some(nested) = queue.pop_front() {
+            let dropped = self.lock().releasing.remove(&nested);
+            if let Some(batches) = dropped {
+                for batch in batches {
+                    for (msg, guards) in batch {
+                        queue.extend(msg.ports);
+                        drop(guards);
+                    }
+                }
+            }
+            self.send(RendererHostMsg::ClosePort { port: nested });
+        }
+    }
+
+    fn on_port_closed(&self, port: PortId, retire_epoch: u64) {
+        let (bridged, dropped_releasing) = {
+            let mut ports = self.lock();
+            let bridged = ports.bridged.remove(&port);
+            let dropped_releasing = if retire_epoch > 0 {
+                ports.releasing.remove(&port)
+            } else {
+                None
+            };
+            (bridged, dropped_releasing)
+        };
+        // Dropping the bridge's end marks the peer closed while keeping any
+        // messages already queued on an `arriving` page end until `import()`
+        // takes it.
+        drop(bridged);
+        if let Some(batches) = dropped_releasing {
+            let mut nested = Vec::new();
+            for batch in batches {
+                for (msg, guards) in batch {
+                    nested.extend(msg.ports);
+                    drop(guards);
+                }
+            }
+            self.close_aborted_exported_ports(&nested);
+        }
+        if retire_epoch > 0 {
+            self.schedule_retire_barrier(retire_epoch);
+        }
+    }
+
+    fn schedule_retire_barrier(&self, retire_epoch: u64) {
+        let dispatch_epoch = {
+            let mut state = self
+                .retire_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if retire_epoch > state.pending_epoch {
+                state.pending_epoch = retire_epoch;
+            }
+            if state.barrier_in_flight || state.pending_epoch <= state.acked_epoch {
+                None
+            } else {
+                state.barrier_in_flight = true;
+                Some(state.pending_epoch)
+            }
+        };
+        if let Some(epoch) = dispatch_epoch {
+            self.dispatch_retire_barrier(epoch);
+        }
+    }
+
+    fn dispatch_retire_barrier(&self, epoch: u64) {
+        let token = Arc::new(PortEpochBarrier {
+            bridge: self.this.clone(),
+            epoch,
+        });
+        if let Some(scheduler) = self.scheduler.get().and_then(Weak::upgrade) {
+            scheduler.post_port_epoch_barrier(token);
+        }
+    }
+
+    fn finish_retire_barrier(&self, epoch: u64) {
+        let next_epoch = {
+            let mut state = self
+                .retire_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if epoch > state.acked_epoch {
+                state.acked_epoch = epoch;
+            }
+            if state.pending_epoch > state.acked_epoch {
+                Some(state.pending_epoch)
+            } else {
+                state.barrier_in_flight = false;
+                None
+            }
+        };
+        self.send(RendererHostMsg::AckPortEpoch(epoch));
+        if let Some(next) = next_epoch {
+            self.dispatch_retire_barrier(next);
+        }
     }
 
     /// A message that ships `ports` arrived: each is this renderer's from
@@ -425,12 +621,8 @@ impl PortBridge {
             RendererMsg::PortMessage { to, message } => {
                 self.on_port_message(*to, message.clone());
             }
-            RendererMsg::PortClosed { port } => {
-                let bridged = self.lock().bridged.remove(port);
-                // Dropping the bridge's end marks the peer closed while
-                // keeping any messages already queued on an `arriving` page
-                // end until `import()` takes it.
-                drop(bridged);
+            RendererMsg::PortClosed { port, retire_epoch } => {
+                self.on_port_closed(*port, *retire_epoch);
             }
             RendererMsg::PortLane {
                 port,
@@ -558,7 +750,7 @@ impl dom_api::PortBridge for PortBridge {
         };
         if let Some((id, bridged)) = moving {
             // What its port posted and wasn't sent yet goes first.
-            self.flush_bridged(id, &bridged);
+            self.flush_bridged(id, &bridged, None);
             let pending: Vec<_> = match self.codec.get() {
                 Some(codec) => end
                     .drain()
@@ -580,8 +772,10 @@ impl dom_api::PortBridge for PortBridge {
         let (port, peer) = (dom_api::new_port_id(), dom_api::new_port_id());
         self.send(RendererHostMsg::ExportPort { port, peer });
         self.hold(peer, end);
-        // What was posted to it before it left.
-        self.flush(peer);
+        // What was posted to it before it left, capped at the browser's
+        // in-transit queue limit so large pre-queued bursts close early
+        // instead of flooding the control channel.
+        self.flush_with_limit(peer, Some(self.export_queue_limit));
         port
     }
 
@@ -782,7 +976,10 @@ mod tests {
         // There: the end that stayed sees its other end closed.
         let (stays, _, peer) = exported(&bridge, &to_browser);
         assert!(!stays.is_peer_closed());
-        assert!(bridge.on_message(&RendererMsg::PortClosed { port: peer }));
+        assert!(bridge.on_message(&RendererMsg::PortClosed {
+            port: peer,
+            retire_epoch: 0,
+        }));
         assert!(stays.is_peer_closed());
         // The bridge says nothing of an end the router closed.
         drop(stays);
@@ -1037,7 +1234,10 @@ mod tests {
             to: id,
             message: wire("before-close", &[]),
         }));
-        assert!(bridge.on_message(&RendererMsg::PortClosed { port: id }));
+        assert!(bridge.on_message(&RendererMsg::PortClosed {
+            port: id,
+            retire_epoch: 0,
+        }));
         let page = bridge.import(id);
         assert!(page.is_peer_closed());
         assert_eq!(got(&page), ["before-close"]);
@@ -1369,5 +1569,196 @@ mod tests {
         assert!(degraded_bad.locked_to_agent_cluster);
         assert_eq!(degraded_bad.ports, vec![p1]);
         assert_eq!(degraded_bad.internal_port_count, 0);
+    }
+
+    #[test]
+    fn export_stops_early_and_closes_peer_past_export_queue_limit() {
+        let (to_browser_tx, to_browser) = crossbeam_channel::unbounded();
+        let bridge = PortBridge::with_export_queue_limit(to_browser_tx.into(), Arc::default(), 10);
+        bridge.set_codec(Arc::new(Bytes));
+
+        // Pre-queue 4 messages of 4 bytes each (16 bytes > limit 10), with a
+        // nested local port on the overflowing 3rd message.
+        let (stays, leaves) = PortEnd::pair();
+        let (nested_stays, nested_leaves) = PortEnd::pair();
+        let (skipped_stays, skipped_leaves) = PortEnd::pair();
+        stays
+            .post_from_bridge(posted("aaaa", Vec::new()))
+            .ok()
+            .unwrap();
+        stays
+            .post_from_bridge(posted("bbbb", Vec::new()))
+            .ok()
+            .unwrap();
+        stays
+            .post_from_bridge(posted("cccc", vec![nested_leaves]))
+            .ok()
+            .unwrap();
+        stays
+            .post_from_bridge(posted("dddd", vec![skipped_leaves]))
+            .ok()
+            .unwrap();
+
+        let _exported = bridge.export(leaves);
+        assert!(
+            stays.is_peer_closed(),
+            "local staying end must see peer closed immediately after early stop"
+        );
+        // The 4th message's nested port was dropped without encoding, closing its local peer.
+        assert!(skipped_stays.is_peer_closed());
+        drop(nested_stays);
+
+        let msgs = sent(&to_browser);
+        let posted_texts: Vec<String> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                RendererHostMsg::PostPortMessage { message, .. } => {
+                    Some(String::from_utf8(message.data.to_vec()).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            posted_texts,
+            ["aaaa", "bbbb"],
+            "only messages fitting within export_queue_limit may be sent: {msgs:?}"
+        );
+        let close_count = msgs
+            .iter()
+            .filter(|m| matches!(m, RendererHostMsg::ClosePort { .. }))
+            .count();
+        assert!(
+            close_count >= 2,
+            "both the overflowing nested port and the staying peer must send ClosePort: {msgs:?}"
+        );
+
+        // Live sends after export (not pre-queued) are NOT capped by `export_queue_limit`.
+        let (live_stays, live_leaves) = PortEnd::pair();
+        let _live = bridge.export(live_leaves);
+        let _ = sent(&to_browser);
+        for chunk in ["1111", "2222", "3333", "4444"] {
+            live_stays
+                .post_from_bridge(posted(chunk, Vec::new()))
+                .ok()
+                .unwrap();
+        }
+        assert!(!live_stays.is_peer_closed());
+        let live_sent: Vec<String> = sent(&to_browser)
+            .into_iter()
+            .filter_map(|m| match m {
+                RendererHostMsg::PostPortMessage { message, .. } => {
+                    Some(String::from_utf8(message.data.to_vec()).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(live_sent, ["1111", "2222", "3333", "4444"]);
+    }
+
+    #[test]
+    fn port_closed_retire_epoch_waits_for_main_and_worker_barrier_and_coalesces() {
+        let (to_browser_tx, to_browser) = crossbeam_channel::unbounded();
+        let (_to_main, _to_compositor, from_browser) = crate::channel();
+        let scheduler = Arc::clone(&from_browser.scheduler);
+        let bridge = PortBridge::new(to_browser_tx.into(), scheduler.request_ids());
+        bridge.set_codec(Arc::new(Bytes));
+        scheduler.set_port_bridge(Arc::clone(&bridge));
+
+        let worker_token = protocol::WorkerToken::Dedicated(
+            protocol::DedicatedWorkerToken::parse("00000000000000000000000000000011").unwrap(),
+        );
+        let worker_tasks = Arc::new(crate::worker_thread::WorkerScheduler::default());
+        scheduler.add_worker_route(worker_token, Arc::clone(&worker_tasks));
+
+        // Two retired `PortClosed` arrive while neither main thread nor worker
+        // thread has processed its barrier task yet.
+        assert!(bridge.on_message(&RendererMsg::PortClosed {
+            port: PortId([1; 16]),
+            retire_epoch: 3,
+        }));
+        assert!(bridge.on_message(&RendererMsg::PortClosed {
+            port: PortId([2; 16]),
+            retire_epoch: 5,
+        }));
+        assert!(
+            sent(&to_browser).is_empty(),
+            "AckPortEpoch must wait until both main and worker cross the barrier"
+        );
+
+        // Main thread finishes its barrier task first -> still waiting on worker.
+        let main_task = scheduler
+            .try_next(crate::task_queue::TaskQueues::ALL)
+            .expect("main thread barrier task queued");
+        drop(main_task);
+        assert!(
+            sent(&to_browser).is_empty(),
+            "AckPortEpoch must still wait for the active worker thread"
+        );
+
+        // Worker finishes wave 1 -> sends AckPortEpoch(3) and dispatches wave 2 (epoch 5).
+        let worker_task = worker_tasks
+            .try_next(|_| true)
+            .expect("worker barrier task queued");
+        drop(worker_task);
+        let wave1 = sent(&to_browser);
+        assert!(
+            matches!(wave1.as_slice(), [RendererHostMsg::AckPortEpoch(3)]),
+            "expected AckPortEpoch(3), got {wave1:?}"
+        );
+
+        // Wave 2 completes after both main and worker drain it -> sends AckPortEpoch(5).
+        drop(
+            scheduler
+                .try_next(crate::task_queue::TaskQueues::ALL)
+                .expect("wave 2 main barrier task"),
+        );
+        assert!(sent(&to_browser).is_empty());
+        drop(
+            worker_tasks
+                .try_next(|_| true)
+                .expect("wave 2 worker barrier task"),
+        );
+        let wave2 = sent(&to_browser);
+        assert!(
+            matches!(wave2.as_slice(), [RendererHostMsg::AckPortEpoch(5)]),
+            "expected AckPortEpoch(5), got {wave2:?}"
+        );
+
+        // `PortClosed` with non-zero `retire_epoch` also cleans up any orphaned
+        // `releasing` entry and closes nested ports held inside it.
+        let orphan = PortId([9; 16]);
+        let nested = PortId([10; 16]);
+        bridge
+            .lock()
+            .releasing
+            .entry(orphan)
+            .or_default()
+            .push_back(vec![(wire("orphaned", &[nested]), Vec::new())]);
+        assert!(bridge.on_message(&RendererMsg::PortClosed {
+            port: orphan,
+            retire_epoch: 7,
+        }));
+        assert!(!bridge.lock().releasing.contains_key(&orphan));
+        let orphan_close = sent(&to_browser);
+        assert!(
+            matches!(
+                orphan_close.as_slice(),
+                [RendererHostMsg::ClosePort { port }] if *port == nested
+            ),
+            "expected ClosePort(nested), got {orphan_close:?}"
+        );
+        drop(
+            scheduler
+                .try_next(crate::task_queue::TaskQueues::ALL)
+                .expect("wave 3 main"),
+        );
+        drop(worker_tasks.try_next(|_| true).expect("wave 3 worker"));
+        let wave3 = sent(&to_browser);
+        assert!(
+            matches!(wave3.as_slice(), [RendererHostMsg::AckPortEpoch(7)]),
+            "expected AckPortEpoch(7), got {wave3:?}"
+        );
+
+        scheduler.remove_worker_route(worker_token);
     }
 }

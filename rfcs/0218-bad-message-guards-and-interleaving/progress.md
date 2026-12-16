@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 階段：Referrer 兩端對齊 4,096 bytes（`Option<BoundedString<4096>>`＋9 處清洗）＋Compositor `MAX_RENDER_PASSES` 畫面外 cull 與降級攤平 | 已完成 | 2026-12-15 |
 | 第 2 階段：輕量 `RetiredSet<K>`＋`epoch` ack barrier、TLA+ 模型（`Retirement.tla`、`Frames.tla`）、Frame Race A／B／C、WebSocket 交錯與 Viz `SinkAuth` | 已完成 | 2026-12-15 |
-| 第 3 階段：MessagePort 64 MiB 超限溫和關閉（`RetiredSet`＋雙邊 `PortClosed`＋送端早停）＋修復 3 處巢狀 port transfer 與 `MAX_PENDING_RELEASES` bug | 待做 | |
+| 第 3 階段：MessagePort 64 MiB 超限溫和關閉（`RetiredSet`＋雙邊 `PortClosed`＋送端早停）＋修復 3 處巢狀 port transfer 與 `MAX_PENDING_RELEASES` bug | 已完成 | 2026-12-16 |
 | 第 4 階段：補齊剩餘 5 項實質缺口＋稽核其餘 13 種（`BAD_MESSAGE_LEGACY_PENDING_ALLOWED` 37→0）＋擴充 `random-actions.html` 與結案文件 | 待做 | |
 
 ## 驗收
@@ -23,6 +23,8 @@
 | WebSocket 改以每執行緒 `RetiredSet<u64>`（共享 per-renderer 全域上限）＋`AckEpoch`／`WorkerDone` 取代固定 1,024 筆 FIFO，補齊離線 worker／上限拒收 `Open` 退役、`LiveSocket::{Opening, Open}` 防鎖重入死鎖與跨 task 嚴格單調 `retire_epoch` | `cargo test -p browser --lib websocket`（含 `retired_overflow_enforces_global_cap_across_multiple_workers`）、`cargo test -p renderer --lib websocket`、`boundary` `websocket-workers-churn` 與 `websockets-in-one-task`、WPT `websockets/` |
 | `FrameLifecycle`（`crates/browser/src/frame_lifecycle.rs`）＋`crates/protocol/tla/Frames.tla`＋每行程 `AckFrameLifecycleEpoch` 合併回報與 `Hosted.retired_roots` 遷移，修齊 Race A／B／C、未 commit `SwapRemoteToLocal` 阻擋非預期 `javascript:` commit 與 `did_commit_on` 升格保留同 `speculative` host 較新提交 | `cargo test -p browser --lib`（`frame_lifecycle`、`frame_tree` 含 `speculative_promotion_preserves_newer_queued_commits_for_same_speculative_host`、`web_contents`）、`cargo test -p browser --test it site_per_process::`、`cargo test -p browser --test it fullscreen::`、`python scripts/test.py tla`、`boundary` `frame-churn`／`srcdoc-frame-removed`／`random-actions-1`／`random-actions-2`／`random-actions-2272246602`／`random-actions-2883829463` 與 `--explore 20` |
 | 15 項 Frame／WebSocket／Viz `BadMessageReason` 升格 `SenderChecked`（`BAD_MESSAGE_LEGACY_PENDING_ALLOWED` 36→21）、`crates/protocol/MESSAGES.md` 同步與 `docs/limitations.md`／`docs/architecture.md`／`crates/protocol/README.md` 更新 | `cargo test -p browser --lib bad_message`、`python scripts/protocol_overview.py --check`、`python scripts/sanity.py boundary`、`python scripts/sanity.py docs` |
+| `MessagePort` 退役生命週期（`PortClosed.retire_epoch`、固定大小行程級 `AckPortEpoch`、renderer 跨主執行緒＋全活躍 worker `PortEpochBarrier`、IO→UI FIFO 回收、`RetiredSet<PortId>` 滿額隔離單一肇事行程與嚴格拒絕未知 `PortId`）與 `PortRouting::claim_checked`／`gone_renderers` | `cargo test -p browser --lib port_router`、`cargo test -p browser --lib shared_worker`、`cargo test -p browser --test it bad_messages::`、`cargo test -p browser --test it site_per_process::`、`cargo test -p renderer --lib port_bridge` |
+| `PortBridge::export` 送端 64 MiB（`protocol::renderer::PORT_QUEUE_LIMIT`）預排早停與殘留巢狀 port 關閉、修復 3 處巢狀 `PortReleaseDone`／`PostPortMessage` 雙重轉交／已定居 peer 洩漏與 `MAX_PENDING_RELEASES` 溫和關閉、`InvalidPortMessage` 升格 `SenderChecked`（`BAD_MESSAGE_LEGACY_PENDING_ALLOWED` 21→20） | `cargo test -p renderer --lib port_bridge`、`cargo test -p browser --lib port_router`、`cargo test -p browser --lib bad_message`、`python scripts/protocol_overview.py --check`、`python scripts/sanity.py boundary`、`python scripts/sanity.py docs`、`boundary` `port-messages-past-the-limit` 與 `port-messages-queued`、WPT `webmessaging/` |
 
 ## 做過的檢查
 
@@ -55,3 +57,18 @@
 - WPT（`python scripts/test.py wpt --profile ci --processes 8 websockets/ html/semantics/embedded-content/the-iframe-element/`）：
   - `websockets/`：0 unexpected。
   - `html/semantics/embedded-content/the-iframe-element/`（880 tests、1,629 subtests）：無本階段退步；僅 6 項自先前既有 `.ini` 漂移（4 項 sandbox-download `UNEXPECTED-PASS`、1 項同源 `srcdoc` `<object>` 下載 `TIMEOUT` 與 1 項 `test_driver.bless()` `ClickIntercepted` `TIMEOUT`，經 `--processes 1` 重驗確認皆與本階段無關）。
+
+### 第 3 階段（2026-12-16）
+
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`：通過（0 警告）。
+- `python scripts/protocol_overview.py --check`、`python scripts/sanity.py` 全 8 項（`unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`、`tla`）、`python scripts/sanity_boundary_test.py`：全數通過。
+- 單元與整合測試：
+  - `cargo test --workspace -- --test-threads=8`：70 個測試套件，7,751 passed、0 failed、3 ignored（含 6 個 `protocol` doc-tests）。首次全量執行時，`shell --test it` 的 `blob_registry::truncated_file_blob_fails_cleanly_across_all_consumers` 再次於高並行負載下於本機測試 barrier socket 出現既有暫時性 `net::ERR_CONNECTION_RESET`（與本階段無關）；單跑 0.46 s 通過，後續完整重跑 `cargo test --workspace -- --test-threads=8` 全套件 0 失敗。
+  - 新增 7 項單元測試（`port_router` 4 項、`port_bridge` 2 項、`web_contents` 1 項）與 2 項 `bad_messages` fake-renderer 案例（未知 `PortId` 之 `ClosePort`、偽造未來 `AckPortEpoch(999)`）。
+- Mutation test（`python scripts/test.py mutate <scratch-spec> --keep-going`）：合計 17/17 caught（所有原檔皆已還原，無暫存 spec 留於 repo）：
+  - 涵蓋 `port_router.rs` 13 項（`ships`／`post`／`close`／`release` 退役吸收與未知 `PortId` 拒絕、`post` 清除 `carrier` 防雙重轉交、`MAX_PENDING_RELEASES` 溫和關閉、`PortReleaseDone` 接受 `carrier`／拒絕重複與自我巢狀／撤銷巢狀 port 的舊 lane、`ack` 拒絕偽造未來 epoch、`close_end` 回收已定居 peer、`PortRouting::claim_checked` 略過已離線 renderer）、`port_bridge.rs` 3 項（`export` 64 MiB 早停、`on_port_closed` 退役 barrier 與殘留 `releasing` 清理）與 `task_queue.rs` 1 項（barrier 必須涵蓋所有活躍 worker 執行緒）。首輪 16/16 有效突變皆 caught，第 17 項（`port_bridge_on_port_closed_skip_releasing_cleanup`）修正突變定義中的型別路徑後補跑 1/1 caught。
+- Boundary 壓力測試（`python scripts/test.py boundary`，`ci` profile，Windows）：
+  - 兩份目標情境 `port-messages-past-the-limit` 與 `port-messages-queued` 的 `renderer-gone:page:killed:InvalidPortMessage`、`renderer-gone:page:abnormal:QueueFull` 與 `not-done` 皆已消除，兩行程皆正常存活並以結束碼 0 退出（Browser 因轉送上限內前 3 則 16 MiB 訊息產生固定 112–148 MiB 共用記憶體池開銷，與 `port-messages-to-a-busy-frame`／`port-messages-unread` 相同且不隨訊息數成長，兩情境皆更新為 `memory_limit_mib = 256`、`limitation = "事件"` 並移除 `[expected.mac]` 平台差異）。
+  - 整套 68 份情境：67/68 符合預期（所有 port、stream、shared-worker 與 5 份 `random-actions-*` 皆通過／符合預期）；唯一非預期為與本階段無關的 `fetches-to-a-silent-server`（3,000 個並行未回應 `fetch()` 達 5,917 handles、Browser 記憶體峰值 278 MiB 略高於 256 MiB 上限），單獨複驗為 247 MiB（5,409 handles）符合預期。
+  - 全新 `--explore 20`：**`20 run, 0 unexpected`（20/20 pass，Browser 增長 13–20 MiB）**。
+- WPT（`python scripts/test.py wpt --profile ci --processes 8 webmessaging/`）：381 checks（136 tests、245 subtests、7 skipped），0 unexpected。

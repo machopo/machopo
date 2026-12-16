@@ -2520,9 +2520,14 @@ impl BrowserView {
                                 continue;
                             }
                             self.forget_replaced_renderer(tab);
-                            // Frame lifecycle epoch acks are internal browser
-                            // bookkeeping and not forwarded to automation observers.
-                            if matches!(msg, RendererHostMsg::AckFrameLifecycleEpoch(_)) {
+                            // Frame lifecycle and port retirement epoch acks are
+                            // internal browser bookkeeping and not forwarded to
+                            // automation observers.
+                            if matches!(
+                                msg,
+                                RendererHostMsg::AckFrameLifecycleEpoch(_)
+                                    | RendererHostMsg::AckPortEpoch(_)
+                            ) {
                                 continue;
                             }
                             // A child OOPIF renderer crashing leaves the main

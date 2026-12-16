@@ -645,6 +645,14 @@ impl RenderProcessHosts {
             RendererHostMsg::AckFrameLifecycleEpoch(epoch) => {
                 self.ack_frame_lifecycle_epoch(renderer, *epoch);
             }
+            RendererHostMsg::AckPortEpoch(epoch) => {
+                if let Some(hosted) = self.hosts.get(&renderer) {
+                    let _ = hosted
+                        .host
+                        .ports()
+                        .route(|router| router.ack(renderer, *epoch));
+                }
+            }
             RendererHostMsg::ScriptPaused { paused } => {
                 if let Some(hosted) = self.hosts.get_mut(&renderer) {
                     hosted.host.responsiveness_mut().script_paused(
@@ -656,6 +664,7 @@ impl RenderProcessHosts {
             }
             RendererHostMsg::RendererGone => {
                 let remove = if let Some(hosted) = self.hosts.get_mut(&renderer) {
+                    hosted.host.ports().forget_gone_renderer(renderer);
                     hosted.host.ended();
                     hosted.worker_ref_count = 0;
                     hosted.local_roots.is_empty()
@@ -1196,6 +1205,17 @@ impl RenderProcessHosts {
                 && (hosted.retired_roots_overflowed || *epoch > hosted.frame_lifecycle_epoch)
             {
                 return Route::Bad(hosted.tabs(), BadMessageReason::UnknownLocalRoot);
+            }
+            return Route::EveryTab;
+        }
+        if let RendererHostMsg::AckPortEpoch(epoch) = msg {
+            if let Some(hosted) = self.hosts.get(&renderer)
+                && !hosted
+                    .host
+                    .ports()
+                    .route(|router| router.ack(renderer, *epoch))
+            {
+                return Route::Bad(hosted.tabs(), BadMessageReason::InvalidPortMessage);
             }
             return Route::EveryTab;
         }

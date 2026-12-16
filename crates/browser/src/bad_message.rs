@@ -380,8 +380,9 @@ impl BadMessageReason {
             Self::PostMessageInvalidSourceOrigin => BadMessageGuard::LegacyPending {
                 note: "sender-side source-origin lock audit and regression test pending",
             },
-            Self::InvalidPortMessage => BadMessageGuard::LegacyPending {
-                note: "port queue overflow close-notification and transfer interleaving pending",
+            Self::InvalidPortMessage => BadMessageGuard::SenderChecked {
+                check: "PortBridge::export enforces PORT_QUEUE_LIMIT early stop, PortBridge acknowledges PortClosed epochs after a main-thread and active-worker barrier, and PortRouter retires closed/overflowed ports and accepts valid nested release-done transfers until UI-ordered AckPortEpoch",
+                test: "crates/browser/src/port_router.rs; crates/renderer/src/port_bridge.rs; crates/browser/src/web_contents.rs",
             },
             Self::RemoteMainFrameRequestOfSubframe => BadMessageGuard::CompromisedOnly {
                 note: "renderer only sends RouteCloseEvent/FocusPage for remote main-frame proxies",
@@ -552,7 +553,6 @@ mod tests {
         "InvalidBlobRequest",
         "InvalidBroadcastChannelRequest",
         "InvalidEventSourceRequest",
-        "InvalidPortMessage",
         "InvalidPostData",
         "NewTabOfSandboxedFrame",
         "PostMessageInvalidSourceOrigin",

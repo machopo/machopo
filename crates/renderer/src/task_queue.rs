@@ -105,6 +105,10 @@ pub(crate) enum MainThreadTask {
     /// (`dom::PortWaker`), which the DOM numbers as its tasks as this one
     /// ends, each a `DomTask` of its own.
     PortMessages,
+    /// Barrier task posted by `PortBridge` when `PortClosed` carries a
+    /// non-zero `retire_epoch`; dropping the handle signals that the main
+    /// thread has finished any in-flight task that could name retired ports.
+    PortEpochBarrier(Arc<crate::port_bridge::PortEpochBarrier>),
     /// From a dedicated worker thread: one or more placeholder `<canvas>`
     /// elements received a newer committed `OffscreenCanvas` frame
     /// (`Cx::apply_placeholder_frames`).
@@ -1024,8 +1028,26 @@ impl MainThreadScheduler {
     }
 
     /// The engine's (`ScriptEngine::set_devtools_queue`): the first one given.
-    pub(crate) fn set_port_bridge(&self, bridge: Arc<crate::port_bridge::PortBridge>) {
-        self.ports.get_or_init(|| bridge);
+    pub(crate) fn set_port_bridge(self: &Arc<Self>, bridge: Arc<crate::port_bridge::PortBridge>) {
+        bridge.set_scheduler(Arc::downgrade(self));
+        if self.ports.set(bridge).is_err() {
+            tracing::warn!("the scheduler has a port bridge already");
+        }
+    }
+
+    /// Posts `token` to every active worker thread and then to the main thread
+    /// so its `Drop` fires only after every thread in the renderer process has
+    /// finished the task that was running when `PortClosed` arrived.
+    pub(crate) fn post_port_epoch_barrier(&self, token: Arc<crate::port_bridge::PortEpochBarrier>) {
+        let workers: Vec<Arc<crate::worker_thread::WorkerScheduler>> =
+            self.lock_routes().values().cloned().collect();
+        for tasks in workers {
+            crate::worker_thread::post_task(
+                &tasks,
+                crate::worker_thread::WorkerTask::PortEpochBarrier(Arc::clone(&token)),
+            );
+        }
+        self.post_best_effort(TaskQueue::Browser, MainThreadTask::PortEpochBarrier(token));
     }
 
     pub(crate) fn port_bridge(&self) -> Option<&Arc<crate::port_bridge::PortBridge>> {
@@ -2031,6 +2053,7 @@ mod tests {
             MainThreadTask::Worker { id, .. } => format!("worker {id}"),
             MainThreadTask::SharedWorkerConnect { .. } => "shared worker connect".to_owned(),
             MainThreadTask::PortMessages => "ports".to_owned(),
+            MainThreadTask::PortEpochBarrier(_) => "port epoch barrier".to_owned(),
             MainThreadTask::PlaceholderFrames => "placeholder frames".to_owned(),
             MainThreadTask::DomTask { number } => format!("dom {number}"),
             MainThreadTask::Internal(task) => format!("internal {task:?}"),

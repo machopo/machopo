@@ -238,6 +238,10 @@ pub(crate) enum WorkerTask {
     /// From another thread: its DOM's message ports may have messages
     /// (`dom::PortWaker`), numbered as the task ends.
     PortMessages,
+    /// Barrier task posted by `PortBridge` when `PortClosed` carries a
+    /// non-zero `retire_epoch`; dropping the handle signals this worker has
+    /// finished any in-flight task that could name retired ports.
+    PortEpochBarrier(Arc<crate::port_bridge::PortEpochBarrier>),
     /// From any thread: its engine has platform tasks of a priority ready
     /// (V8's foreground tasks), in the queue of that priority.
     PlatformTasks(dom_api::PlatformTaskPriority),
@@ -297,7 +301,8 @@ impl WorkerTask {
             | Self::WebSocketLocalEvents
             | Self::EventSourceReadable { .. }
             | Self::EventSourceLocalEvents
-            | Self::BroadcastChannel(_) => WorkerQueue::Browser,
+            | Self::BroadcastChannel(_)
+            | Self::PortEpochBarrier(_) => WorkerQueue::Browser,
             Self::DomTask { .. } => WorkerQueue::Dom,
             Self::PortMessages
             | Self::CanvasEncoded { .. }
@@ -2530,6 +2535,7 @@ fn run_worker_loop(
             }
             // Each a task of the DOM's, numbered now (a token each).
             WorkerTask::PortMessages => engine.port_messages_arrived(),
+            WorkerTask::PortEpochBarrier(barrier) => drop(barrier),
             WorkerTask::CanvasEncoded { id, file } => engine.canvas_encoded(id, file),
             WorkerTask::ImageBitmapReady { id, bitmap } => {
                 engine.image_bitmap_ready(id, bitmap.map(|b| *b));

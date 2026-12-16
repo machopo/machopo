@@ -8937,14 +8937,20 @@ impl WebContents {
             );
         }
         // The ports it ships are the poster's to ship (each just exported,
-        // or given back), or the renderer isn't to be believed.
+        // given back, or retired in transit), or the renderer isn't to be
+        // believed. A stale UI-queued event from a renderer whose IO thread
+        // already ran `renderer_gone` is silently ignored.
         let ports = self.partition.ports().clone();
-        if !ports.ships(renderer, &message.ports) {
-            return self.received_bad_message_from(
-                hosts,
-                renderer,
-                BadMessageReason::InvalidPortMessage,
-            );
+        match ports.claim_checked(renderer, &message.ports) {
+            crate::port_router::ClaimResult::Claimed => {}
+            crate::port_router::ClaimResult::RendererGone => return,
+            crate::port_router::ClaimResult::Bad => {
+                return self.received_bad_message_from(
+                    hosts,
+                    renderer,
+                    BadMessageReason::InvalidPortMessage,
+                );
+            }
         }
         // Where it is delivered: none if it is dropped.
         let delivered = 'deliver: {
@@ -9424,6 +9430,19 @@ impl WebContents {
                             );
                         }
                     }
+                }
+            }
+            RendererHostMsg::AckPortEpoch(epoch) => {
+                if !self
+                    .partition
+                    .ports()
+                    .route(|router| router.ack(renderer, *epoch))
+                {
+                    self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidPortMessage,
+                    );
                 }
             }
             RendererHostMsg::NavigationCancellationWindowEnded { ids } => {
@@ -9999,6 +10018,7 @@ impl WebContents {
             // whether that renderer hosts its frames or not, and the
             // browser lets go of one no tab uses with it.
             RendererHostMsg::RendererGone => {
+                self.partition.ports().forget_gone_renderer(renderer);
                 if self.has_renderer(renderer) {
                     self.partition
                         .resolved_post_bodies()
@@ -11954,6 +11974,120 @@ mod tests {
         assert!(
             contents.is_crashed(),
             "forged future AckFrameLifecycleEpoch must kill renderer"
+        );
+
+        contents.shutdown(&mut hosts);
+    }
+
+    #[test]
+    fn route_message_event_absorbs_retired_port_ignores_gone_renderer_and_rejects_forged_ack() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+
+        let root_host = contents.frame_tree.root_host().clone();
+        let r_main = root_host.renderer_id();
+        let root_token = root_host.local_token;
+        let p_out = protocol::PortId([0x31; 16]);
+        let p_in = protocol::PortId([0x32; 16]);
+        let ports = contents.partition.ports().clone();
+
+        // Export a port pair and retire both ends via peer close (or overflow).
+        assert!(ports.route(|router| router.export(r_main, p_out, p_in)));
+        assert!(ports.route(|router| router.post(
+            r_main,
+            p_in,
+            protocol::renderer::TransferableMessage {
+                data: protocol::RelayBuffer::copy_from_slice(&vec![0u8; 32 << 20]),
+                ..Default::default()
+            }
+        )));
+        assert!(ports.route(|router| router.post(
+            r_main,
+            p_in,
+            protocol::renderer::TransferableMessage {
+                data: protocol::RelayBuffer::copy_from_slice(&vec![0u8; 33 << 20]),
+                ..Default::default()
+            }
+        )));
+
+        // Late `RouteMessageEvent` shipping retired `p_out` must NOT terminate `r_main`.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_main,
+            Some(root_token),
+            &RendererHostMsg::RouteMessageEvent {
+                source: Some(root_token),
+                source_origin: "null".to_owned(),
+                target: protocol::RemoteFrameToken([0xAA; 16]),
+                target_origin: None,
+                message: protocol::renderer::TransferableMessage {
+                    ports: vec![p_out],
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(
+            !contents.is_crashed(),
+            "retired port in late RouteMessageEvent must not kill renderer"
+        );
+
+        // Stale UI-queued `RouteMessageEvent` after IO-thread `renderer_gone`
+        // for a child renderer is silently ignored without reporting bad message.
+        let stale_renderer = RendererId(999);
+        ports.renderer_gone(stale_renderer);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            stale_renderer,
+            None,
+            &RendererHostMsg::RouteMessageEvent {
+                source: None,
+                source_origin: "null".to_owned(),
+                target: protocol::RemoteFrameToken([0xBB; 16]),
+                target_origin: None,
+                message: protocol::renderer::TransferableMessage {
+                    ports: vec![protocol::PortId([0xEE; 16])],
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(!contents.is_crashed());
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            stale_renderer,
+            None,
+            &RendererHostMsg::RendererGone,
+        );
+
+        // Valid `AckPortEpoch(2)` reclaims retired ports, and forged future
+        // `AckPortEpoch(999)` is rejected by both `hosts.route` and `WebContents`.
+        assert!(matches!(
+            hosts.route(r_main, None, &RendererHostMsg::AckPortEpoch(2)),
+            crate::Route::EveryTab
+        ));
+        assert!(matches!(
+            hosts.route(r_main, None, &RendererHostMsg::AckPortEpoch(999)),
+            crate::Route::Bad(_, BadMessageReason::InvalidPortMessage)
+        ));
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            r_main,
+            None,
+            &RendererHostMsg::AckPortEpoch(999),
+        );
+        assert!(
+            contents.is_crashed(),
+            "forged future AckPortEpoch must kill renderer"
         );
 
         contents.shutdown(&mut hosts);

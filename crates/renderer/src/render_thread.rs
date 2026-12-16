@@ -252,7 +252,7 @@ pub struct ScriptEngineFactory {
 /// have one, eagerly configuring its `MessageCodec` when `script_engine`
 /// provides one.
 pub(crate) fn install_port_bridge(
-    scheduler: &MainThreadScheduler,
+    scheduler: &Arc<MainThreadScheduler>,
     to_browser: BrowserSender,
     script_engine: ScriptEngineFactory,
 ) {
@@ -1645,6 +1645,10 @@ impl RenderThread {
                 if let Some(engine) = &mut self.engine {
                     engine.port_messages_arrived();
                 }
+                true
+            }
+            MainThreadTask::PortEpochBarrier(barrier) => {
+                drop(barrier);
                 true
             }
             MainThreadTask::PlaceholderFrames => {

@@ -230,8 +230,15 @@ impl SharedWorkerService {
             return Err(BadMessageReason::UnknownLoader);
         };
         let ports = launch.partition.ports().clone();
-        if !ports.claim(client.renderer, &[port]) {
-            return Err(BadMessageReason::InvalidPortMessage);
+        match ports.claim_checked(client.renderer, &[port]) {
+            crate::port_router::ClaimResult::Claimed => {}
+            crate::port_router::ClaimResult::RendererGone => {
+                answer.forget();
+                return Ok(());
+            }
+            crate::port_router::ClaimResult::Bad => {
+                return Err(BadMessageReason::InvalidPortMessage);
+            }
         }
         let waiting = PendingClient {
             client,
@@ -1626,7 +1633,7 @@ mod tests {
             ));
             assert!(
                 msgs.iter()
-                    .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == staying))
+                    .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == staying))
             );
         }
         assert_eq!(f.hosts.shared_worker_count(), 1);
@@ -1662,7 +1669,7 @@ mod tests {
             assert!(msgs.iter().any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id } if *client_id == cid)), "{url}");
             assert!(
                 msgs.iter()
-                    .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == staying)),
+                    .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == staying)),
                 "{url}"
             );
         }
@@ -1877,7 +1884,7 @@ mod tests {
         );
         assert!(
             m1.iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s3))
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == s3))
         );
         assert!(
             m2.iter()
@@ -1885,7 +1892,7 @@ mod tests {
         );
         assert!(
             m2.iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s4))
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == s4))
         );
 
         p.close();
@@ -2079,7 +2086,7 @@ mod tests {
         let msgs = f.drain_messages(r1);
         assert!(
             msgs.iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s2))
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == s2))
         );
         assert!(
             !msgs
@@ -2294,7 +2301,7 @@ mod tests {
         );
         assert!(
             msgs.iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == closed))
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == closed))
         );
         assert!(f.events.try_recv().is_err());
         p.close();
@@ -2804,7 +2811,7 @@ mod tests {
         );
         assert!(
             msgs.iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s2))
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == s2))
         );
 
         p.close();
@@ -2890,7 +2897,7 @@ mod tests {
         );
         assert!(
             msgs.iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s2))
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == s2))
         );
 
         // 3. Reverse: insecure client first -> `init.is_secure_context == false`,
@@ -2950,7 +2957,7 @@ mod tests {
         assert!(
             msgs_sec
                 .iter()
-                .any(|m| matches!(m, RendererMsg::PortClosed { port } if *port == s4))
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == s4))
         );
 
         // 4. `blob:` URL created by an insecure policy container yields

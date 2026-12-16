@@ -134,14 +134,15 @@
 ### 4. MessagePort 超限溫和關閉與 Transfer 交錯修復（決定 4A）
 
 - **`PortRouter` 整合 `RetiredSet<PortId>`**（`crates/browser/src/port_router.rs`）：
-  - 維持 `PORT_QUEUE_LIMIT = 64 << 20` 與 `SENDER_QUEUE_LIMIT = 256 << 20`。
-  - `close_end(id)` 同時通知 `port.home`（若存在且非主動關閉端）與 `peer.home` 送出 `PortClosed { port, epoch }`，並將該 `PortId` 寫入對應 renderer 的 `RetiredSet<PortId>`（待 renderer 收到 `PortClosed` 並 ack 後回收）。
-  - `ships(renderer, ports)` 與 carrier 處理（`RouteMessageEvent`、`PostPortMessage`、`ConnectSharedWorker`、`web_contents.rs`、`shared_worker.rs`）：區分「已退役（超限／對端關閉）的合法 `PortId`」與「從未核發／不屬此 renderer 的偽造 `PortId`」——前者不再判 `InvalidPortMessage`，改以已關閉端點交給對端（或靜默丟棄該筆殘留傳輸），後者維持 `InvalidPortMessage`。
-  - **送端提早截止**（`crates/renderer/src/port_bridge.rs`）：`PortBridge::export` 在 `flush(peer)` 累積送出量已超過 `PORT_QUEUE_LIMIT`（64 MiB）時提早停止無效灌水並關閉本地端點，減少無謂 IPC 拷貝。
+  - 維持 `PORT_QUEUE_LIMIT = 64 << 20`（抽至 `protocol::renderer::PORT_QUEUE_LIMIT` 兩端編譯期對齊）與 `SENDER_QUEUE_LIMIT = 256 << 20`。
+  - `close_end(id)` 同時通知所有仍受影響的 renderer（`port.home`、`port.carrier`、`port.held`、`port.pending_releases` 與 `peer.home`），對從 `ports` 移除的端點將 `PortId` 寫入對應 renderer 的 `RetiredSet<PortId>`（超限設 `retired_overflowed` 僅在肇事行程端觸發終止、不波及無辜對端），並於 `RendererMsg::PortClosed { port, retire_epoch }` 附帶單調 `retire_epoch`。
+  - **跨執行緒 Ack 屏障**：Renderer IO thread 收到非零 `retire_epoch` 立即移除 `bridged` 端點，再透過輕量 `Arc` 屏障對 main thread 與當下存活的 worker threads 各派一次空 task，全部過關後合併送出 `RendererHostMsg::AckPortEpoch(u64)`；Browser IO thread 順著同一條 IO → UI FIFO 佇列轉交 UI thread 執行 `router.ack(renderer, epoch)`，徹底消除兩端跨執行緒超車。
+  - **全面收緊未知 `PortId`**：`PostPortMessage`、`ReleasePort`、`PortReleaseDone`（含 `shipped` 內嵌 port 與防重複）、`ClosePort`、`RouteMessageEvent`（`ships`）與 `ConnectSharedWorker`（`claim`）全面統一以「在 `ports` 中或在 `retired[renderer]` 中」寬容交錯，未核發或已 ack 回收之偽造 `PortId` 一律判 `InvalidPortMessage`。
+  - **送端提早截止**（`crates/renderer/src/port_bridge.rs`）：`PortBridge::export` 初始排空預塞訊息時累計位元組數，達 `PORT_QUEUE_LIMIT`（64 MiB）即停止 `codec.encode` 與送出剩餘預塞訊息，關閉本地 `peer` 端點並送 `ClosePort`，避免把數百 MiB 必丟資料塞進控制通道。
   - **修復 3 處巢狀 port transfer 與 `MAX_PENDING_RELEASES` bug**：
-    1. `PortReleaseDone { port: X, pending }` 驗夾帶的巢狀 port `N` 時，合法接納 `N.held == Some(R)`（R 剛為 `pending` 內的 N 送出 `ReleasePort{N}`）與 `N.held == Some(Q)`（前手 Q 尚未完成 `PortReleaseDone{N}` 的合法競態，將 N 掛接至目標運送鏈而非判 `Action::Bad`）。
+    1. `PortReleaseDone { port: X, pending }` 驗夾帶的巢狀 port `N` 時，合法接納 `N.carrier == Some(R)`（`export(X)` 先呼叫 `export(N)` 送出 `ReleasePort{N}`／`ExportPort{N}`）、`N.home == Some(R)`（包含 `N.held == Some(Q)` 前手 Q 尚未完成 `PortReleaseDone{N}` 的合法競態，並於清除 `N.home` 時同步撤銷對 `R` 的 lane 授權）與已退役 `N`，防重複並將 `N` 掛接至目標運送鏈而非判 `Action::Bad`。
     2. `ReleasePort` 達 `MAX_PENDING_RELEASES = 64` 時，改為呼叫 `close_end` 溫和關閉該 port 並通知雙方，不再 `Action::Bad` 殺無辜轉移者。
-    3. IO thread `renderer_gone(R)` 與 UI thread 殘留 `RouteMessageEvent` 交錯時，已退場 renderer 的殘留事件直接忽略而不誤記 `InvalidPortMessage`。
+    3. IO thread `renderer_gone(R)` 與 UI thread 殘留 `RouteMessageEvent`／`ConnectSharedWorker` 交錯時，已離場 renderer 的殘留事件直接忽略而不誤記 `InvalidPortMessage`。
 
 ### 5. `BadMessageReason` 37 項 `LegacyPending` 全數清零（決定 5A）
 
@@ -240,6 +241,10 @@
    - **顯式合併 Ack 訊息（A）**：Frame 與 WebSocket 退役控制訊息附帶單調 `retire_epoch: u64`，renderer 處理後批次合併回報最高 epoch（Frame 走 `RendererHostMsg::AckFrameLifecycleEpoch(u64)`；WebSocket 因 main thread 與各 dedicated worker 獨立執行緒而按 `Option<WorkerToken>` 分桶走 `WebSocketHostRequest::AckEpoch { worker, epoch }` 與 `WorkerDone { worker }`），Viz `SinkAuth` 沿用 `CompositorFrameMetadata.embed_epoch` 隨幀捎帶。不選只捎帶於既有訊息（避免 churn 後靜止洩漏）。
    - **`RetiredSet` 高水位硬上限（A）**：每 renderer 每子系統上限 `MAX_RETIRED_ENTRIES = 65_536`（~2 MiB），達上限由 `try_retire` 回傳 `Err(RetiredOverflow)` 顯式結束 renderer，絕不靜默驅逐舊項。不選無上限。
    - **Race B `Speculative` 視窗語意（A）**：父端 `DidDetachFrame` 命中 `Speculative` 時取消導覽、退役 `new_local` 並移除節點；`DidChangeSrcDoc`／`DidChangeFramePolicy`／`DidChangeName` 直接更新該節點；子端 commit 前送達的交錯訊息（如 `OpenStorageArea`、`UpdateState`、`DidFocusFrame` 等）安全回空或靜默吸收。不選一律靜默忽略。
+8. **第 3 階段細部決定（2026-12-16 確認）**：
+   - **Port 退役跨執行緒 Ack 屏障（A）**：`RendererMsg::PortClosed` 附 `retire_epoch: u64`，新增固定長度 `RendererHostMsg::AckPortEpoch(u64)`；Renderer IO thread 收到非零 `retire_epoch` 立即移除 `bridged` 端點後透過輕量 `Arc` 屏障對 main thread 與當下存活的 worker threads 各派一次空 task，過關後合併送出 `AckPortEpoch`；Browser IO thread 順著同一條 IO → UI FIFO 轉交 UI thread 執行 `router.ack`，消除兩側跨執行緒超車。不選由 IO thread 直接回 ack 或直接回收。
+   - **送端 `PortBridge::export` 64 MiB 早停（A）**：將 `PORT_QUEUE_LIMIT`（64 MiB）抽至 `protocol` 兩端對齊，`export()` 初始排空預塞訊息達 64 MiB 即早停、丟棄剩餘未編碼本地訊息並關閉本地 `peer` 端點（不影響送達對端後的跨行程收發），讓 `port-messages-past-the-limit` 與 `port-messages-queued`（640 MiB）三平台皆不再因超限或 `QueueFull` 殺分頁。不選全量送出再由 Browser 丟棄。
+   - **未知 `PortId` 全面收緊（A）**：`PostPortMessage`、`ReleasePort`、`PortReleaseDone`（含 `shipped` 內嵌 port）、`ClosePort`、`RouteMessageEvent`（`ships`）與 `ConnectSharedWorker`（`claim`）統一僅寬容 `ports` 內與 `retired[renderer]` 內之合法交錯，未核發或已 ack 回收之偽造 `PortId` 一律判 `InvalidPortMessage`；另對 `renderer_gone(R)` 後排在 UI 佇列的殘留 `RouteMessageEvent`／`ConnectSharedWorker` 直接忽略。不選保留 `post`／`release`／`close` 靜默放行偽造 ID。
 
 ## 待決定
 

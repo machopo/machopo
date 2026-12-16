@@ -12,18 +12,19 @@
 //! forwards a window's message that ships ports) does that. No renderer is
 //! trusted: one acts only on the ends the table has with it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use protocol::PortId;
 use protocol::renderer::{RendererMsg, TransferableMessage};
 use protocol::request::RequestIds;
+use protocol::retirement::RetiredSet;
 
 use crate::RendererId;
 
 /// What one port's messages may hold of the browser's memory while they
 /// wait for it to arrive somewhere.
-pub(crate) const PORT_QUEUE_LIMIT: usize = 64 << 20;
+pub(crate) use protocol::renderer::PORT_QUEUE_LIMIT;
 /// What one renderer's messages may hold of it, over every port they wait
 /// for: many ports don't get past the first limit.
 pub(crate) const SENDER_QUEUE_LIMIT: usize = 256 << 20;
@@ -42,7 +43,9 @@ pub(crate) enum Action {
         Option<crate::storage_partition::ResolvedBlobs>,
     ),
     /// The end with the renderer has no other end any more (`PortClosed`).
-    Closed(RendererId, PortId),
+    /// When `.2 > 0`, the browser retired `.1` in `.0`'s `RetiredSet` at that
+    /// epoch until acknowledged via `RendererHostMsg::AckPortEpoch`.
+    Closed(RendererId, PortId, u64),
     /// The renderer gets no more of the end it gives back (`PortReleased`,
     /// with the request's number, which its answer's failure names).
     Released(RendererId, PortId, u64),
@@ -142,6 +145,28 @@ pub(crate) struct PortRouter {
     /// isn't taken for the one waited for. A renderer it wasn't given one
     /// of (a test's) is counted from 1 here.
     request_ids: HashMap<RendererId, Arc<RequestIds>>,
+    /// Per-renderer retired `PortId`s retained until the renderer sends
+    /// `RendererHostMsg::AckPortEpoch` past their retirement epoch.
+    retired: HashMap<RendererId, RetiredSet<PortId>>,
+    /// Renderers whose `RetiredSet<PortId>` hit `MAX_RETIRED_ENTRIES` without
+    /// acknowledging earlier `PortClosed` epochs; their next port operation or
+    /// ack terminates only that offending renderer (never an innocent peer).
+    retired_overflowed: HashSet<RendererId>,
+}
+
+/// Outcome of claiming ports from a UI-thread carrier message (`RouteMessageEvent`
+/// or `ConnectSharedWorker`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimResult {
+    /// Every port belonged to `renderer` (or was retired in transit) and has
+    /// been atomically claimed for handoff.
+    Claimed,
+    /// `renderer` already exited on the IO thread (`renderer_gone`), so this
+    /// stale UI-thread carrier message is silently ignored.
+    RendererGone,
+    /// `renderer` is live and named an unknown, duplicate, or unowned `PortId`
+    /// (or overflowed its retired-port table).
+    Bad,
 }
 
 impl Default for PortRouter {
@@ -158,7 +183,55 @@ impl PortRouter {
             port_limit,
             sender_limit,
             request_ids: HashMap::new(),
+            retired: HashMap::new(),
+            retired_overflowed: HashSet::new(),
         }
+    }
+
+    fn is_retired(&self, renderer: RendererId, port: PortId) -> bool {
+        self.retired
+            .get(&renderer)
+            .is_some_and(|set| set.contains(&port))
+    }
+
+    fn is_overflowed(&self, renderer: RendererId) -> bool {
+        self.retired_overflowed.contains(&renderer)
+    }
+
+    /// Retires `port` for `renderer` and returns its monotonic retirement
+    /// epoch. Returns `None` if `renderer`'s retired set overflowed (marking
+    /// `renderer` for termination on its next port call without killing peers).
+    fn retire_for(&mut self, renderer: RendererId, port: PortId) -> Option<u64> {
+        if self.retired_overflowed.contains(&renderer) {
+            return None;
+        }
+        match self.retired.entry(renderer).or_default().try_retire(port) {
+            Ok(epoch) => Some(epoch),
+            Err(_) => {
+                self.retired_overflowed.insert(renderer);
+                self.retired.remove(&renderer);
+                None
+            }
+        }
+    }
+
+    /// Reclaims retired `PortId`s for `renderer` up to `epoch`
+    /// (`RendererHostMsg::AckPortEpoch`). Rejects forged future epochs and
+    /// renderers whose retired table previously overflowed.
+    pub(crate) fn ack(&mut self, renderer: RendererId, epoch: u64) -> Vec<Action> {
+        if self.is_overflowed(renderer) {
+            return vec![Action::Bad(renderer)];
+        }
+        if epoch == 0 {
+            return Vec::new();
+        }
+        let Some(set) = self.retired.get_mut(&renderer) else {
+            return vec![Action::Bad(renderer)];
+        };
+        if set.ack(epoch).is_err() {
+            return vec![Action::Bad(renderer)];
+        }
+        Vec::new()
     }
 
     /// `ExportPort`: `renderer` made a pipe's ends the router's, `peer`
@@ -169,7 +242,13 @@ impl PortRouter {
         port: PortId,
         peer: PortId,
     ) -> Vec<Action> {
-        if port == peer || self.ports.contains_key(&port) || self.ports.contains_key(&peer) {
+        if self.is_overflowed(renderer)
+            || port == peer
+            || self.ports.contains_key(&port)
+            || self.ports.contains_key(&peer)
+            || self.is_retired(renderer, port)
+            || self.is_retired(renderer, peer)
+        {
             return vec![Action::Bad(renderer)];
         }
         let mut staying = Port::new(port);
@@ -183,19 +262,24 @@ impl PortRouter {
 
     /// Whether `renderer` may ship every one of `ports` in a message: each
     /// is on its way and its to ship (an end with a renderer has no
-    /// carrier), and none twice.
+    /// carrier) or recently retired for `renderer`, and none twice.
     pub(crate) fn ships(&self, renderer: RendererId, ports: &[PortId]) -> bool {
+        if self.is_overflowed(renderer) {
+            return false;
+        }
         ports.iter().enumerate().all(|(at, id)| {
-            self.ports
-                .get(id)
-                .is_some_and(|port| port.carrier == Some(renderer))
-                && !ports.iter().take(at).any(|before| before == id)
+            let valid = match self.ports.get(id) {
+                Some(port) => port.carrier == Some(renderer),
+                None => self.is_retired(renderer, *id),
+            };
+            valid && !ports.iter().take(at).any(|before| before == id)
         })
     }
 
     /// Atomically checks [`Self::ships`] for `renderer` and clears `carrier` on
-    /// every port in `ports` so the browser holds them while an asynchronous
-    /// handoff (such as fetching a shared worker's main script) runs.
+    /// every live port in `ports` so the browser holds them while an
+    /// asynchronous handoff (such as fetching a shared worker's main script or
+    /// forwarding `RouteMessageEvent`) runs.
     ///
     /// Once claimed, `renderer` can neither ship nor close those ends and
     /// `renderer_gone(renderer)` will not remove them directly; the caller must
@@ -231,25 +315,35 @@ impl PortRouter {
         message: TransferableMessage,
         blobs: Option<crate::storage_partition::ResolvedBlobs>,
     ) -> Vec<Action> {
-        if !message.check() {
+        if self.is_overflowed(renderer) || !message.check() {
             return vec![Action::Bad(renderer)];
         }
         let mut actions = Vec::new();
         let Some(port) = self.ports.get(&from) else {
-            // Closed since (the other end's renderer went): it hasn't
-            // heard yet. What the message ships goes with it.
-            if !self.ships(renderer, &message.ports) {
+            // Closed since (peer went or over limit) while in flight: absorb
+            // only if `from` is still in `renderer`'s `RetiredSet`, rejecting
+            // forged or already-reclaimed port IDs.
+            if !self.is_retired(renderer, from) || !self.claim(renderer, &message.ports) {
                 return vec![Action::Bad(renderer)];
             }
-            self.close_all(&message.ports, &mut actions);
+            self.close_all(&message.ports, None, &mut actions);
+            if self.is_overflowed(renderer) {
+                actions.push(Action::Bad(renderer));
+            }
             return actions;
         };
         // One it is giving back isn't with it any more.
-        if port.home != Some(renderer) || !self.ships(renderer, &message.ports) {
+        if port.home != Some(renderer) {
             return vec![Action::Bad(renderer)];
         }
         let to = port.peer;
+        if !self.claim(renderer, &message.ports) {
+            return vec![Action::Bad(renderer)];
+        }
         self.deliver(to, message, blobs, renderer, &mut actions);
+        if self.is_overflowed(renderer) {
+            actions.push(Action::Bad(renderer));
+        }
         actions
     }
 
@@ -264,7 +358,7 @@ impl PortRouter {
         actions: &mut Vec<Action>,
     ) {
         let Some(port) = self.ports.get_mut(&to) else {
-            self.close_all(&message.ports, actions);
+            self.close_all(&message.ports, None, actions);
             return;
         };
         // One being given back is its holder's till the renderer that
@@ -285,12 +379,14 @@ impl PortRouter {
         if port.queued.saturating_add(size) > self.port_limit
             || by_sender.saturating_add(size) > self.sender_limit
         {
-            // A pipe filling with what nobody takes: over, both ends.
+            // A pipe filling with what nobody takes: gracefully close both
+            // ends and retire them so in-flight sends and carrier messages
+            // from the sender are absorbed until `AckPortEpoch`.
             let peer = port.peer;
             actions.push(Action::OverLimit(sender));
-            self.close_all(&message.ports, actions);
-            self.close_end(to, actions);
-            self.close_end(peer, actions);
+            self.close_all(&message.ports, None, actions);
+            self.close_end(to, None, actions);
+            self.close_end(peer, None, actions);
             return;
         }
         port.queued = port.queued.saturating_add(size);
@@ -314,9 +410,11 @@ impl PortRouter {
     fn arrived(&mut self, renderer: RendererId, ports: &[PortId], actions: &mut Vec<Action>) {
         for &id in ports {
             let Some(port) = self.ports.get_mut(&id) else {
-                // Closed on its way: the renderer made an end for it as
-                // the message came, which hears so.
-                actions.push(Action::Closed(renderer, id));
+                // Closed on its way: the renderer made an end for it as the
+                // message came, so retire it for `renderer` and tell it closed
+                // so any immediate post/close racing with `PortClosed` absorbs.
+                let epoch = self.retire_for(renderer, id).unwrap_or(0);
+                actions.push(Action::Closed(renderer, id, epoch));
                 continue;
             };
             port.home = Some(renderer);
@@ -408,7 +506,7 @@ impl PortRouter {
         });
         let mut actions = Vec::new();
         if let Some(id) = failed {
-            self.close_end(id, &mut actions);
+            self.close_end(id, Some(renderer), &mut actions);
         }
         actions
     }
@@ -437,7 +535,9 @@ impl PortRouter {
             self.arrived(home, &shipped, actions);
         }
         if peer_gone {
-            actions.push(Action::Closed(home, id));
+            self.ports.remove(&id);
+            let epoch = self.retire_for(home, id).unwrap_or(0);
+            actions.push(Action::Closed(home, id, epoch));
         }
     }
 
@@ -454,24 +554,44 @@ impl PortRouter {
     /// not of the origin it was for): they are closed.
     pub(crate) fn dropped(&mut self, ports: &[PortId]) -> Vec<Action> {
         let mut actions = Vec::new();
-        self.close_all(ports, &mut actions);
+        for &id in ports {
+            if let Some(port) = self.ports.get_mut(&id) {
+                // Carrier already handed the port over before delivery failed.
+                port.carrier = None;
+            }
+        }
+        self.close_all(ports, None, &mut actions);
         actions
     }
 
     /// `ReleasePort`: `renderer` ships the end `port`, which is with it,
     /// in its next message.
     pub(crate) fn release(&mut self, renderer: RendererId, port: PortId) -> Vec<Action> {
+        if self.is_overflowed(renderer) {
+            return vec![Action::Bad(renderer)];
+        }
         let Some(found) = self.ports.get_mut(&port) else {
-            // Closed since: nothing comes for it, and what it gives back
-            // is dropped.
-            return vec![self.released(renderer, port)];
+            // Closed since while in flight: still answer `PortReleased` so the
+            // renderer drains its `releasing` entry cleanly; forged or already
+            // reclaimed port IDs are rejected.
+            if self.is_retired(renderer, port) {
+                return vec![self.released(renderer, port)];
+            }
+            return vec![Action::Bad(renderer)];
         };
         if found.home != Some(renderer) {
             return vec![Action::Bad(renderer)];
         }
         if found.held.is_some() {
             if found.pending_releases.len() >= MAX_PENDING_RELEASES {
-                return vec![Action::Bad(renderer)];
+                let peer = found.peer;
+                let mut actions = vec![Action::OverLimit(renderer)];
+                self.close_end(port, None, &mut actions);
+                self.close_end(peer, None, &mut actions);
+                if self.is_overflowed(renderer) {
+                    actions.push(Action::Bad(renderer));
+                }
+                return actions;
             }
             found.home = None;
             found.carrier = Some(renderer);
@@ -528,29 +648,47 @@ impl PortRouter {
             Option<crate::storage_partition::ResolvedBlobs>,
         )>,
     ) -> Vec<Action> {
-        if pending.iter().any(|(message, _)| !message.check()) {
+        if self.is_overflowed(renderer) || pending.iter().any(|(message, _)| !message.check()) {
             return vec![Action::Bad(renderer)];
         }
         let mut actions = Vec::new();
-        // The ports those shipped were this renderer's: on their way
-        // again, with their messages.
+        // The ports those shipped were this renderer's: either arrived at
+        // `renderer` while `port` was releasing (`home == Some(renderer)`,
+        // even if an earlier holder `Q` still holds them), already exported
+        // or released by `PortBridge::export` while draining `port`'s local
+        // queue (`carrier == Some(renderer)`), or closed/retired in flight.
         let shipped: Vec<PortId> = pending
             .iter()
             .flat_map(|(message, _)| message.ports.iter().copied())
             .collect();
-        let owned = shipped.iter().all(|id| {
-            self.ports
-                .get(id)
-                .is_none_or(|found| found.home == Some(renderer) && found.held.is_none())
+        let owned = shipped.iter().enumerate().all(|(at, id)| {
+            if *id == port || shipped.iter().take(at).any(|before| before == id) {
+                return false;
+            }
+            match self.ports.get(id) {
+                Some(nested) => nested.home == Some(renderer) || nested.carrier == Some(renderer),
+                None => self.is_retired(renderer, *id),
+            }
         });
-        let Some(found) = self.ports.get_mut(&port) else {
-            if !owned {
+        if !self.ports.contains_key(&port) {
+            if !self.is_retired(renderer, port) || !owned {
                 return vec![Action::Bad(renderer)];
             }
-            self.close_all(&shipped, &mut actions);
+            for id in &shipped {
+                if let Some(nested) = self.ports.get_mut(id) {
+                    nested.carrier = None;
+                }
+            }
+            self.close_all(&shipped, None, &mut actions);
+            if self.is_overflowed(renderer) {
+                actions.push(Action::Bad(renderer));
+            }
             return actions;
-        };
+        }
         // Not before it was told it gets no more (`PortReleased`).
+        let Some(found) = self.ports.get_mut(&port) else {
+            return vec![Action::Bad(renderer)];
+        };
         if found.held != Some(renderer) || found.leaving.is_some() || !owned {
             return vec![Action::Bad(renderer)];
         }
@@ -572,10 +710,26 @@ impl PortRouter {
             self.queued_by
                 .insert(renderer, by_sender.saturating_add(size));
         }
-        for id in &shipped {
-            if let Some(nested) = self.ports.get_mut(id) {
+        for &id in &shipped {
+            let peer_to_revoke = self.ports.get_mut(&id).and_then(|nested| {
+                let had_home = nested.home == Some(renderer);
                 nested.home = None;
                 nested.carrier = None;
+                nested.told = None;
+                had_home.then_some(nested.peer)
+            });
+            // If `nested` arrived directly at `renderer` without a separate
+            // `ReleasePort`, revoke any shared-memory lane pointing at
+            // `renderer` so the peer writes in no lane until `nested` lands.
+            if let Some(nested_peer) = peer_to_revoke
+                && let Some(writer) = self.ports.get_mut(&nested_peer).and_then(|other| {
+                    let writer = other.home.filter(|_| other.told == Some(renderer))?;
+                    other.told = None;
+                    Some(writer)
+                })
+            {
+                let request = self.next_request_id(writer);
+                actions.push(Action::Lane(writer, nested_peer, None, request));
             }
         }
         if let Some(next) = self
@@ -597,14 +751,20 @@ impl PortRouter {
 
     /// `ClosePort`: `renderer` closed the end `port`.
     pub(crate) fn close(&mut self, renderer: RendererId, port: PortId) -> Vec<Action> {
+        if self.is_overflowed(renderer) {
+            return vec![Action::Bad(renderer)];
+        }
         let Some(found) = self.ports.get(&port) else {
-            return Vec::new();
+            if self.is_retired(renderer, port) {
+                return Vec::new();
+            }
+            return vec![Action::Bad(renderer)];
         };
         if !found.concerns(renderer) {
             return vec![Action::Bad(renderer)];
         }
         let mut actions = Vec::new();
-        self.close_end(port, &mut actions);
+        self.close_end(port, Some(renderer), &mut actions);
         actions
     }
 
@@ -617,13 +777,17 @@ impl PortRouter {
             .map(|(&id, _)| id)
             .collect();
         let mut actions = Vec::new();
-        self.close_all(&ports, &mut actions);
+        self.close_all(&ports, Some(renderer), &mut actions);
+        // Clear any retired state (including peer entries closed above when
+        // `renderer` held both ends of a pipe) once all its ports are closed.
+        self.retired.remove(&renderer);
+        self.retired_overflowed.remove(&renderer);
         // Nothing is sent to one that is gone.
         actions.retain(|action| {
             !matches!(
                 action,
                 Action::Message(to, ..)
-                    | Action::Closed(to, _)
+                    | Action::Closed(to, ..)
                     | Action::Released(to, ..)
                     | Action::Lane(to, ..)
                     if *to == renderer
@@ -632,19 +796,41 @@ impl PortRouter {
         actions
     }
 
-    fn close_all(&mut self, ports: &[PortId], actions: &mut Vec<Action>) {
+    fn close_all(
+        &mut self,
+        ports: &[PortId],
+        initiator: Option<RendererId>,
+        actions: &mut Vec<Action>,
+    ) {
         for &id in ports {
-            self.close_end(id, actions);
+            self.close_end(id, initiator, actions);
         }
     }
 
-    /// The end `id` is closed: what waited for it is dropped (with what
-    /// those messages shipped), and the other end hears, now or as it
-    /// arrives.
-    fn close_end(&mut self, id: PortId, actions: &mut Vec<Action>) {
+    /// The end `id` is closed: every renderer still holding or carrying `id`
+    /// (other than `initiator`) has `id` retired and receives `PortClosed`,
+    /// what waited for it is dropped (with what those messages shipped), and
+    /// the other end hears, now or as it arrives.
+    fn close_end(&mut self, id: PortId, initiator: Option<RendererId>, actions: &mut Vec<Action>) {
         let Some(port) = self.ports.remove(&id) else {
             return;
         };
+        let mut affected: Vec<RendererId> = Vec::new();
+        for r in port
+            .home
+            .into_iter()
+            .chain(port.carrier)
+            .chain(port.held)
+            .chain(port.pending_releases)
+        {
+            if initiator != Some(r) && !affected.contains(&r) {
+                affected.push(r);
+            }
+        }
+        for r in affected {
+            let epoch = self.retire_for(r, id).unwrap_or(0);
+            actions.push(Action::Closed(r, id, epoch));
+        }
         for Queued {
             message,
             blobs,
@@ -652,7 +838,7 @@ impl PortRouter {
         } in port.queue
         {
             self.unqueue(sender, queued_byte_size(&message, blobs.as_ref()));
-            self.close_all(&message.ports, actions);
+            self.close_all(&message.ports, None, actions);
         }
         let Some(peer) = self.ports.get_mut(&port.peer) else {
             return;
@@ -661,13 +847,19 @@ impl PortRouter {
         peer.told = None;
         // Nobody is left to answer: the end that waited is given back.
         let give_back = peer.leaving.take().and(peer.held);
-        let closed = peer.home.filter(|_| peer.held.is_none());
+        let settled_home = if peer.held.is_none() && peer.queue.is_empty() {
+            peer.home
+        } else {
+            None
+        };
         if let Some(held) = give_back {
             let released = self.released(held, port.peer);
             actions.push(released);
         }
-        if let Some(home) = closed {
-            actions.push(Action::Closed(home, port.peer));
+        if let Some(home) = settled_home {
+            self.ports.remove(&port.peer);
+            let epoch = self.retire_for(home, port.peer).unwrap_or(0);
+            actions.push(Action::Closed(home, port.peer, epoch));
         }
     }
 
@@ -698,6 +890,10 @@ struct Routing {
     )>,
     /// The way to each renderer that is running.
     renderers: HashMap<RendererId, renderer::RendererSender>,
+    /// Renderers whose IO thread already executed [`PortRouting::renderer_gone`]
+    /// while earlier UI-thread carrier messages may still be queued ahead of
+    /// `RendererGone`; cleared when the UI thread processes `RendererGone`.
+    gone_renderers: HashSet<RendererId>,
     /// The lanes there are, by who writes and who reads, and the next
     /// one's number (never one used before).
     lanes: HashMap<(RendererId, RendererId), u32>,
@@ -733,6 +929,7 @@ impl PortRouting {
     ) {
         let mut routing = self.lock();
         routing.renderers.insert(renderer, to_renderer);
+        routing.gone_renderers.remove(&renderer);
         routing.router.request_ids.insert(renderer, request_ids);
     }
 
@@ -740,6 +937,7 @@ impl PortRouting {
     pub(crate) fn renderer_gone(&self, renderer: RendererId) {
         let mut routing = self.lock();
         routing.renderers.remove(&renderer);
+        routing.gone_renderers.insert(renderer);
         routing.router.request_ids.remove(&renderer);
         // What others wrote for it to read is nobody's now, and what it
         // wrote went with its channel.
@@ -756,6 +954,12 @@ impl PortRouting {
         });
         let actions = routing.router.renderer_gone(renderer);
         routing.act(actions);
+    }
+
+    /// Clears `renderer` from `gone_renderers` once the UI thread has
+    /// processed `RendererGone` (strictly after any queued carrier messages).
+    pub(crate) fn forget_gone_renderer(&self, renderer: RendererId) {
+        self.lock().gone_renderers.remove(&renderer);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Routing> {
@@ -792,14 +996,24 @@ impl PortRouting {
     }
 
     /// Whether `renderer` may ship `ports` in a message (`PortRouter::ships`).
+    #[cfg(test)]
     pub(crate) fn ships(&self, renderer: RendererId, ports: &[PortId]) -> bool {
         self.lock().router.ships(renderer, ports)
     }
 
     /// Atomically verifies and claims ownership of `ports` from `renderer`
-    /// (`PortRouter::claim`).
-    pub(crate) fn claim(&self, renderer: RendererId, ports: &[PortId]) -> bool {
-        self.lock().router.claim(renderer, ports)
+    /// (`PortRouter::claim`), distinguishing an already-exited renderer from
+    /// a live renderer shipping invalid port IDs.
+    pub(crate) fn claim_checked(&self, renderer: RendererId, ports: &[PortId]) -> ClaimResult {
+        let mut routing = self.lock();
+        if routing.gone_renderers.contains(&renderer) {
+            return ClaimResult::RendererGone;
+        }
+        if routing.router.claim(renderer, ports) {
+            ClaimResult::Claimed
+        } else {
+            ClaimResult::Bad
+        }
     }
 }
 
@@ -850,7 +1064,9 @@ impl Routing {
                         self.send(to, RendererMsg::PortMessage { to: port, message });
                     }
                 }
-                Action::Closed(to, port) => self.send(to, RendererMsg::PortClosed { port }),
+                Action::Closed(to, port, retire_epoch) => {
+                    self.send(to, RendererMsg::PortClosed { port, retire_epoch })
+                }
                 Action::Released(to, port, browser_request_id) => self.send(
                     to,
                     RendererMsg::PortReleased {
@@ -904,17 +1120,23 @@ mod tests {
         }
     }
 
-    /// `actions` with the requests' numbers left out (each renderer's
-    /// count's): what the tests of where things go look at.
+    /// `actions` with the requests' numbers and retirement epochs left out:
+    /// what the tests of where things go look at.
     fn unnumbered(actions: Vec<Action>) -> Vec<Action> {
         actions
             .into_iter()
             .map(|action| match action {
                 Action::Released(to, port, _) => Action::Released(to, port, 0),
                 Action::Lane(to, port, reader, _) => Action::Lane(to, port, reader, 0),
+                Action::Closed(to, port, _) => Action::Closed(to, port, 0),
                 action => action,
             })
             .collect()
+    }
+
+    /// `PortClosed` to `to` for `port`, its retirement epoch left out.
+    fn closed(to: RendererId, port: PortId) -> Action {
+        Action::Closed(to, port, 0)
     }
 
     /// `PortReleased` to `to` for `port`, its number left out.
@@ -922,11 +1144,11 @@ mod tests {
         Action::Released(to, port, 0)
     }
 
-    /// What a call asked for but the lanes' tellings: what the tests of
-    /// where messages go look at.
+    /// What a call asked for but the lanes' tellings, with retirement epochs
+    /// normalized: what the tests of where messages go look at.
     fn plain(mut actions: Vec<Action>) -> Vec<Action> {
         actions.retain(|action| !matches!(action, Action::Lane(..)));
-        actions
+        unnumbered(actions)
     }
 
     /// `release`, with the renderer that was told to stop writing for
@@ -1019,8 +1241,18 @@ mod tests {
         assert!(!router.ships(A, &[id(4)]));
         assert!(!router.ships(B, &[id(4), id(4)]));
         assert!(router.ships(B, &[id(4)]));
-        // One the router has never heard of is nobody's: nothing happens.
-        assert!(plain(router.close(C, id(7))).is_empty());
+        // One the router has never heard of (neither active nor retired) is
+        // rejected as a bad message across close/post/release/release_done.
+        assert_eq!(plain(router.close(C, id(7))), [Action::Bad(C)]);
+        assert_eq!(
+            plain(router.post(C, id(7), message("forged", &[]))),
+            [Action::Bad(C)]
+        );
+        assert_eq!(release(&mut router, C, id(7)), [Action::Bad(C)]);
+        assert_eq!(
+            plain(router.release_done(C, id(7), Vec::new())),
+            [Action::Bad(C)]
+        );
     }
 
     #[test]
@@ -1143,13 +1375,13 @@ mod tests {
     #[test]
     fn a_closed_end_tells_the_other_and_takes_its_messages_with_it() {
         let mut router = pipe();
-        assert_eq!(plain(router.close(B, id(2))), [Action::Closed(A, id(1))]);
-        // `A` hasn't heard yet: what it posts is dropped, with the port it
-        // ships, whose other end hears.
+        assert_eq!(plain(router.close(B, id(2))), [closed(A, id(1))]);
+        // `A` hasn't heard yet: what it posts is dropped (absorbed via
+        // `RetiredSet`), with the port it ships, whose other end hears.
         assert!(plain(router.export(A, id(4), id(3))).is_empty());
         assert_eq!(
             plain(router.post(A, id(1), message("late", &[id(4)]))),
-            [Action::Closed(A, id(3))]
+            [closed(A, id(3))]
         );
         assert!(plain(router.close(A, id(1))).is_empty());
         assert!(plain(router.close(A, id(3))).is_empty());
@@ -1162,11 +1394,10 @@ mod tests {
         assert!(plain(router.post(A, id(1), message("carrier", &[id(4)]))).is_empty());
         let mut actions = plain(router.dropped(&[id(2)]));
         actions.sort_by_key(|action| format!("{action:?}"));
-        assert_eq!(
-            actions,
-            [Action::Closed(A, id(1)), Action::Closed(A, id(3))]
-        );
-        assert_eq!(router.len(), 2);
+        assert_eq!(actions, [closed(A, id(1)), closed(A, id(3))]);
+        assert_eq!(router.len(), 0);
+        assert!(router.is_retired(A, id(1)));
+        assert!(router.is_retired(A, id(3)));
     }
 
     #[test]
@@ -1179,18 +1410,15 @@ mod tests {
         assert!(plain(router.close(A, id(1))).is_empty());
         assert_eq!(
             plain(router.arrived_at(B, &[id(2)])),
-            [sent(B, id(2), "last", &[]), Action::Closed(B, id(2)),]
+            [sent(B, id(2), "last", &[]), closed(B, id(2))]
         );
         // The message that shipped it went nowhere: the end that stayed
         // hears.
         let mut router = PortRouter::default();
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
-        assert_eq!(plain(router.dropped(&[id(2)])), [Action::Closed(A, id(1))]);
+        assert_eq!(plain(router.dropped(&[id(2)])), [closed(A, id(1))]);
         // An end that was closed before its message arrived.
-        assert_eq!(
-            plain(router.arrived_at(B, &[id(2)])),
-            [Action::Closed(B, id(2))]
-        );
+        assert_eq!(plain(router.arrived_at(B, &[id(2)])), [closed(B, id(2))]);
     }
 
     #[test]
@@ -1204,12 +1432,11 @@ mod tests {
         assert!(plain(router.post(A, id(5), message("kept", &[]))).is_empty());
         let mut actions = plain(router.renderer_gone(B));
         actions.sort_by_key(|action| format!("{action:?}"));
-        assert_eq!(
-            actions,
-            [Action::Closed(A, id(1)), Action::Closed(A, id(5)),]
-        );
+        assert_eq!(actions, [closed(A, id(1)), closed(A, id(5))]);
         assert!(router.queued_by.is_empty());
-        assert_eq!(router.len(), 2);
+        assert_eq!(router.len(), 0);
+        assert!(router.is_retired(A, id(1)));
+        assert!(router.is_retired(A, id(5)));
     }
 
     #[test]
@@ -1229,9 +1456,13 @@ mod tests {
         assert_eq!(router.queued_by.get(&A), Some(&PORT));
         assert_eq!(
             plain(router.post(A, id(1), big(1))),
-            [Action::OverLimit(A), Action::Closed(A, id(1)),]
+            [Action::OverLimit(A), closed(A, id(2)), closed(A, id(1))]
         );
         assert!(router.queued_by.is_empty());
+        // Both ends are retired for A so late posts and the in-flight carrier
+        // (`ships`/`claim`) absorb cleanly until A acknowledges the epoch.
+        assert!(router.ships(A, &[id(2)]));
+        assert!(plain(router.post(A, id(1), big(1))).is_empty());
         // What is taken no longer counts.
         let mut router = PortRouter::with_limits(PORT, SENDER);
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
@@ -1247,7 +1478,7 @@ mod tests {
         assert!(plain(router.export(A, id(201), id(202))).is_empty());
         assert_eq!(
             plain(router.post(A, id(202), big(1))),
-            [Action::OverLimit(A), Action::Closed(A, id(202)),]
+            [Action::OverLimit(A), closed(A, id(201)), closed(A, id(202))]
         );
         // The limits a browser runs with.
         let router = PortRouter::default();
@@ -1287,7 +1518,10 @@ mod tests {
         let mut router = PortRouter::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         assert!(router.close(A, id(1)).is_empty());
-        assert_eq!(router.arrived_at(B, &[id(2)]), [Action::Closed(B, id(2))]);
+        assert_eq!(
+            unnumbered(router.arrived_at(B, &[id(2)])),
+            [closed(B, id(2))]
+        );
     }
 
     #[test]
@@ -1370,11 +1604,12 @@ mod tests {
         assert!(router.request_failed(B, request + 1).is_empty());
         assert!(router.request_failed(A, request).is_empty());
         assert_eq!(
-            router.request_failed(B, request),
-            [Action::Closed(A, id(1))]
+            unnumbered(router.request_failed(B, request)),
+            [closed(A, id(1))]
         );
         assert!(router.request_failed(B, request).is_empty());
-        // `A`'s end stays till it closes it, and sends nowhere.
+        // `A`'s end is retired till it acknowledges, so late messages and close
+        // absorb cleanly.
         assert!(router.post(A, id(1), message("late", &[])).is_empty());
         assert!(router.close(A, id(1)).is_empty());
         assert_eq!(router.len(), 0);
@@ -1401,8 +1636,8 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            router.arrived_at(C, &[id(2)]),
-            [sent(C, id(2), "kept", &[]), Action::Closed(C, id(2))]
+            unnumbered(router.arrived_at(C, &[id(2)])),
+            [sent(C, id(2), "kept", &[]), closed(C, id(2))]
         );
     }
 
@@ -1447,12 +1682,12 @@ mod tests {
         let Some(&Action::Lane(_, _, None, serial)) = router.release(B, id(2)).first() else {
             panic!("A is told to stop");
         };
-        assert_eq!(router.renderer_gone(B), [Action::Closed(A, id(1))]);
+        assert_eq!(unnumbered(router.renderer_gone(B)), [closed(A, id(1))]);
         assert!(router.lane_left(A, serial).is_empty());
         // A renderer told to write for one that went has its end closed,
         // and is told to write for whoever the next pipe leads to.
         let mut router = pipe();
-        assert_eq!(router.renderer_gone(B), [Action::Closed(A, id(1))]);
+        assert_eq!(unnumbered(router.renderer_gone(B)), [closed(A, id(1))]);
         assert!(router.export(A, id(4), id(3)).is_empty());
         assert_eq!(
             unnumbered(router.arrived_at(C, &[id(4)])),
@@ -1581,9 +1816,10 @@ mod tests {
         assert!(router.export(A, id(4), id(3)).is_empty());
         assert!(router.claim(A, &[id(4)]));
         assert!(router.post(A, id(3), message("never", &[])).is_empty());
-        assert_eq!(router.dropped(&[id(4)]), [Action::Closed(A, id(3))]);
+        assert_eq!(unnumbered(router.dropped(&[id(4)])), [closed(A, id(3))]);
         assert!(!router.ports.contains_key(&id(4)));
-        assert!(router.ports[&id(3)].peer_gone);
+        assert!(!router.ports.contains_key(&id(3)));
+        assert!(router.is_retired(A, id(3)));
 
         // If A dies while `id(6)` is claimed, `id(6)` itself stays until caller calls `dropped`,
         // keeping its queued messages intact with `peer_gone = true`.
@@ -1668,11 +1904,40 @@ mod tests {
         }
         let overflow = RendererId(999);
         assert!(router.arrived_at(overflow, &[id(2)]).is_empty());
-        assert_eq!(router.release(overflow, id(2)), [Action::Bad(overflow)]);
+        // Exceeding `MAX_PENDING_RELEASES` gracefully closes both ends and
+        // notifies every affected renderer instead of terminating `overflow`.
+        let actions = plain(router.release(overflow, id(2)));
+        assert!(actions.contains(&Action::OverLimit(overflow)));
+        assert!(!actions.iter().any(|a| matches!(a, Action::Bad(_))));
+        assert!(actions.contains(&closed(overflow, id(2))));
+        assert!(actions.contains(&closed(A, id(1))));
+        assert!(actions.contains(&closed(B, id(2))));
+        assert!(!router.ports.contains_key(&id(2)));
+        assert!(!router.ports.contains_key(&id(1)));
+        // `overflow`'s immediately following carrier message still passes `ships`.
+        assert!(router.ships(overflow, &[id(2)]));
 
-        // If a queued pending-release renderer crashes, the port closes cleanly.
-        let mid = RendererId(105);
-        assert_eq!(router.renderer_gone(mid), [Action::Closed(A, id(1))]);
+        // If a queued pending-release renderer crashes, the port closes cleanly
+        // and notifies both `A` (peer) and the remaining holders/waiters.
+        let mut router = PortRouter::default();
+        assert!(router.export(A, id(2), id(1)).is_empty());
+        let _ = router.arrived_at(B, &[id(2)]);
+        let _ = router.release(B, id(2));
+        for i in 0..4u64 {
+            let hop = RendererId(100 + i);
+            assert!(router.arrived_at(hop, &[id(2)]).is_empty());
+            assert!(router.release(hop, id(2)).is_empty());
+        }
+        let mid = RendererId(102);
+        let gone = plain(router.renderer_gone(mid));
+        assert!(gone.contains(&closed(A, id(1))));
+        assert!(gone.contains(&closed(B, id(2))));
+        assert!(gone.contains(&closed(RendererId(100), id(2))));
+        assert!(
+            !gone
+                .iter()
+                .any(|a| matches!(a, Action::Closed(r, ..) if *r == mid))
+        );
         assert!(!router.ports.contains_key(&id(2)));
     }
 
@@ -1806,8 +2071,8 @@ mod tests {
         }])
         .unwrap();
         assert_eq!(
-            router.post_with_blobs(A, id(1), message("", &[]), Some(one_more)),
-            [Action::OverLimit(A), Action::Closed(A, id(1))]
+            plain(router.post_with_blobs(A, id(1), message("", &[]), Some(one_more))),
+            [Action::OverLimit(A), closed(A, id(2)), closed(A, id(1))]
         );
         assert_eq!(blobs.entry_count(), 0);
 
@@ -1830,5 +2095,202 @@ mod tests {
         assert_eq!(blobs.entry_count(), 1);
         routing.clear();
         assert_eq!(blobs.entry_count(), 0);
+    }
+
+    #[test]
+    fn retired_set_absorbs_until_ack_and_rejects_after_reclaim_or_forged_epoch() {
+        let mut router = PortRouter::with_limits(8, 64);
+        assert!(router.export(A, id(2), id(1)).is_empty());
+        assert!(router.post(A, id(1), message("12345678", &[])).is_empty());
+        let overflow = router.post(A, id(1), message("x", &[]));
+        let [
+            Action::OverLimit(A),
+            Action::Closed(A, p_out, e1),
+            Action::Closed(A, p_in, e2),
+        ] = overflow.as_slice()
+        else {
+            panic!("expected OverLimit + two retired Closed actions, got {overflow:?}");
+        };
+        assert_eq!((*p_out, *p_in), (id(2), id(1)));
+        assert!(*e1 > 0 && *e2 > *e1);
+
+        // Before `AckPortEpoch`, in-flight ops from `A` naming the retired ends
+        // are absorbed cleanly while reusing a retired ID in `export` is Bad.
+        assert!(router.ships(A, &[id(2)]));
+        assert!(router.post(A, id(1), message("late", &[])).is_empty());
+        assert_eq!(unnumbered(router.release(A, id(1))), [released(A, id(1))]);
+        assert!(router.release_done(A, id(1), Vec::new()).is_empty());
+        assert!(router.close(A, id(1)).is_empty());
+        assert_eq!(router.export(A, id(2), id(9)), [Action::Bad(A)]);
+        assert_eq!(router.export(A, id(9), id(1)), [Action::Bad(A)]);
+
+        // Forged future epoch on `A`, or non-zero epoch on untouched `B`, is Bad.
+        assert_eq!(router.ack(A, *e2 + 1), [Action::Bad(A)]);
+        assert_eq!(router.ack(B, 1), [Action::Bad(B)]);
+        assert!(router.ack(B, 0).is_empty());
+
+        // Valid `AckPortEpoch(e2)` reclaims both entries; any reuse afterwards is Bad.
+        assert!(router.ack(A, *e2).is_empty());
+        assert!(!router.ships(A, &[id(2)]));
+        assert_eq!(
+            router.post(A, id(1), message("after-ack", &[])),
+            [Action::Bad(A)]
+        );
+        assert_eq!(router.release(A, id(1)), [Action::Bad(A)]);
+        assert_eq!(router.release_done(A, id(1), Vec::new()), [Action::Bad(A)]);
+        assert_eq!(router.close(A, id(1)), [Action::Bad(A)]);
+    }
+
+    #[test]
+    fn retired_overflow_terminates_only_offending_renderer_not_innocent_peer() {
+        let mut router = PortRouter::default();
+        let make_id = |n: u64, side: u8| {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            bytes[8] = side;
+            PortId(bytes)
+        };
+        // Fill B's `RetiredSet` to capacity via legitimate closures by peer A
+        // while B never acknowledges any `PortClosed` epoch.
+        let cap = protocol::retirement::MAX_RETIRED_ENTRIES as u64;
+        for n in 0..=cap {
+            let p_b = make_id(n, 1);
+            let p_a = make_id(n, 2);
+            assert!(router.export(A, p_b, p_a).is_empty());
+            let _ = router.arrived_at(B, &[p_b]);
+            let actions = router.close(A, p_a);
+            assert!(
+                !actions.iter().any(|a| matches!(a, Action::Bad(_))),
+                "innocent peer A must never be terminated when B's retired set overflows"
+            );
+        }
+        // B's next port operation or ack terminates B alone.
+        assert!(!router.ships(B, &[]));
+        assert_eq!(router.ack(B, 0), [Action::Bad(B)]);
+        assert_eq!(router.close(B, make_id(0, 1)), [Action::Bad(B)]);
+        assert_eq!(
+            router.export(B, make_id(cap + 10, 1), make_id(cap + 10, 2)),
+            [Action::Bad(B)]
+        );
+        // Innocent peer A can still export new ports normally.
+        assert!(
+            router
+                .export(A, make_id(cap + 20, 1), make_id(cap + 20, 2))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn nested_port_release_done_accepts_released_carrier_and_previous_holder_and_rejects_dups_and_self()
+     {
+        // Case 1: `PortBridge::export(X)` drained an unread message carrying
+        // nested port `N` and sent `ReleasePort(N)` before `ReleasePort(X)`.
+        let mut router = pipe(); // X: 1 in A, 2 in B
+        assert!(router.export(A, id(4), id(3)).is_empty());
+        let _ = router.arrived_at(B, &[id(4)]); // N: 3 in A, 4 in B
+        // B releases N first (making `N.carrier = Some(B), N.home = None`), then X.
+        let _ = release(&mut router, B, id(4));
+        let _ = release(&mut router, B, id(2));
+        assert!(router.release_done(B, id(4), Vec::new()).is_empty());
+        // Returning `[msg carrying N]` inside `PortReleaseDone(X)` must succeed.
+        assert!(plain(router.release_done(B, id(2), vec![message("with-n", &[id(4)])])).is_empty());
+        assert_eq!(
+            plain(router.arrived_at(C, &[id(2)])),
+            [sent(C, id(2), "with-n", &[id(4)])]
+        );
+        assert_eq!(router.ports[&id(4)].home, Some(C));
+
+        // Case 2: previous holder `Q` still holds `N` (`N.held = Some(Q)`) when
+        // `B` receives `N` inside `X` and immediately returns `X` via `PortReleaseDone`.
+        const Q: RendererId = RendererId(10);
+        let mut router = pipe(); // X: 1 in A, 2 in B
+        assert!(router.export(A, id(6), id(5)).is_empty());
+        let _ = router.arrived_at(Q, &[id(6)]); // N: 5 in A, 6 in Q
+        let _ = release(&mut router, Q, id(6)); // Q holds N (`held = Some(Q)`)
+        let _ = router.arrived_at(B, &[id(6)]); // N arrived at B while held by Q
+        let _ = release(&mut router, B, id(2)); // B releases X
+        assert!(plain(router.release_done(B, id(2), vec![message("held-n", &[id(6)])])).is_empty());
+        assert_eq!(router.ports[&id(6)].held, Some(Q));
+        // Deliver X to C, then Q finishes releasing N -> N's pending message flushes to C!
+        assert_eq!(
+            plain(router.arrived_at(C, &[id(2)])),
+            [sent(C, id(2), "held-n", &[id(6)])]
+        );
+        assert_eq!(
+            plain(router.release_done(Q, id(6), vec![message("from-q", &[])])),
+            [sent(C, id(6), "from-q", &[])]
+        );
+
+        // Case 3: `N` arrived directly at `B` while `X` was releasing (so `A` was
+        // told to write to `B`'s lane for `N.peer`). Returning `N` in
+        // `PortReleaseDone(X)` revokes `A`'s lane to `B`.
+        let mut router = pipe(); // X: 1 in A, 2 in B
+        assert!(router.export(A, id(8), id(7)).is_empty());
+        let rel_x = router.release(B, id(2));
+        let serial = match rel_x.as_slice() {
+            [Action::Lane(A, _, None, s)] => *s,
+            other => panic!("expected lane teardown, got {other:?}"),
+        };
+        // A sends N inside X while A hasn't left lane -> N arrives at B and A gets a lane to B.
+        let arrived_actions = router.post(A, id(1), message("in-flight-n", &[id(8)]));
+        assert!(
+            arrived_actions
+                .iter()
+                .any(|a| matches!(a, Action::Lane(A, p, Some(B), _) if *p == id(7)))
+        );
+        let _ = router.lane_left(A, serial);
+        let done_actions = router.release_done(B, id(2), vec![message("in-flight-n", &[id(8)])]);
+        assert!(
+            done_actions
+                .iter()
+                .any(|a| matches!(a, Action::Lane(A, p, None, _) if *p == id(7))),
+            "returning a nested port whose peer had a lane to B must revoke that lane: {done_actions:?}"
+        );
+
+        // Case 4: security rejections (duplicate nested port, self-nesting, forged ID).
+        let mut router = pipe();
+        assert!(router.export(A, id(10), id(9)).is_empty());
+        let _ = router.arrived_at(B, &[id(10)]);
+        let _ = release(&mut router, B, id(2));
+        // Duplicate nested port
+        assert_eq!(
+            router.release_done(B, id(2), vec![message("dup", &[id(10), id(10)])]),
+            [Action::Bad(B)]
+        );
+        // Self-nesting (`port` inside its own `PortReleaseDone`)
+        assert_eq!(
+            router.release_done(B, id(2), vec![message("self", &[id(2)])]),
+            [Action::Bad(B)]
+        );
+        // Unknown forged nested port
+        assert_eq!(
+            router.release_done(B, id(2), vec![message("forged", &[id(99)])]),
+            [Action::Bad(B)]
+        );
+    }
+
+    #[test]
+    fn port_routing_claim_checked_ignores_already_gone_renderer_and_prevents_double_ship() {
+        let routing = PortRouting::default();
+        let (a_sender, _a_comp, _a_rx) = renderer::channel();
+        routing.renderer_started(A, a_sender, Arc::default());
+        assert!(routing.route(|r| r.export(A, id(2), id(1))));
+        assert!(routing.route(|r| r.export(A, id(4), id(3))));
+
+        // Double-shipping `id(4)` in two queued `PostPortMessage`s is rejected
+        // because the first `post` clears `id(4).carrier`.
+        assert!(routing.route(|r| r.post(A, id(1), message("ship-once", &[id(4)]))));
+        assert!(!routing.route(|r| r.post(A, id(1), message("ship-twice", &[id(4)]))));
+
+        // Simulate IO-thread `renderer_gone(A)` arriving before a stale
+        // UI-thread `RouteMessageEvent` carrying `id(2)`: must return
+        // `RendererGone` (not `Bad`) until UI calls `forget_gone_renderer(A)`.
+        routing.renderer_gone(A);
+        assert_eq!(
+            routing.claim_checked(A, &[id(2)]),
+            ClaimResult::RendererGone
+        );
+        routing.forget_gone_renderer(A);
+        assert_eq!(routing.claim_checked(A, &[id(2)]), ClaimResult::Bad);
     }
 }

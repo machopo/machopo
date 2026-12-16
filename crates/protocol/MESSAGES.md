@@ -10,7 +10,7 @@
 | --- | --- | ---: | ---: | ---: |
 | `RendererMsg` | Browser -> Renderer | 77 | 45 | 26 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 92 | 56 | 24 |
+| `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 24 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 5 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 7 |
@@ -137,6 +137,7 @@
 | `PortLaneLeft` | `fixed` | — | — | — |
 | `PortReleaseDone` | `legacy-unbounded` | for RendererMsg::PortReleased | port-router | port-owner |
 | `ClosePort` | `fixed` | — | — | — |
+| `AckPortEpoch` | `fixed` | — | — | — |
 | `DidChangeOpener` | `fixed` | — | — | — |
 | `RouteCloseEvent` | `fixed` | — | — | — |
 | `FocusPage` | `fixed` | — | — | — |

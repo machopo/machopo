@@ -492,6 +492,12 @@ impl TransferredArrayBuffer {
     }
 }
 
+/// Maximum byte total the browser's port router queues for one in-transit
+/// `MessagePort` end before gracefully closing both ends (`64 MiB`). Shared
+/// between the browser router and the renderer's `PortBridge::export` so
+/// pre-queued bursts stop early instead of flooding the control channel.
+pub const PORT_QUEUE_LIMIT: usize = 64 << 20;
+
 /// A `postMessage`'s message as it crosses processes (Blink's
 /// `TransferableMessage`): its serialization, the contents of each
 /// `ArrayBuffer` it transfers, how many ports it ships (no pipe follows
@@ -841,8 +847,13 @@ pub enum RendererMsg {
     },
     /// The port entangled with the one whose end here is `port` is closed
     /// (its renderer gone, or the pipe over its limit): no message comes
-    /// again. Process-level (`local_root: None`).
-    PortClosed { port: crate::PortId },
+    /// again. When `retire_epoch > 0`, the browser retired `port` in this
+    /// renderer's `RetiredSet` at `retire_epoch` until acknowledged via
+    /// `RendererHostMsg::AckPortEpoch`. Process-level (`local_root: None`).
+    PortClosed {
+        port: crate::PortId,
+        retire_epoch: u64,
+    },
     /// The router sends this renderer no more of `port`'s messages
     /// (`ReleasePort`): those that came before this did, which it gives
     /// back (`PortReleaseDone`). Process-level (`local_root: None`).
@@ -2050,6 +2061,12 @@ pub enum RendererHostMsg {
     /// The port whose end here is `port` is closed (`close()`, collected,
     /// its document gone): the port it is entangled with is told.
     ClosePort { port: crate::PortId },
+    /// Coalesced acknowledgement of `RendererMsg::PortClosed` retirement
+    /// epochs up to `.0` after the main thread and every active worker thread
+    /// have completed any in-flight task that could still reference retired
+    /// port IDs. Routed to the browser UI thread so it orders strictly behind
+    /// earlier `RouteMessageEvent` and `ConnectSharedWorker` handoffs.
+    AckPortEpoch(u64),
     /// `FrameHost::DidChangeOpener` with no opener: script in main frame
     /// `frame` set its window's `opener` to null. The browser forgets who
     /// opened the tab and tells the renderers that have its proxy.
@@ -2833,6 +2850,7 @@ impl RendererHostMsg {
                 | Self::PortReleaseDone { .. }
                 | Self::PortLaneLeft { .. }
                 | Self::ClosePort { .. }
+                | Self::AckPortEpoch(_)
         )
     }
 

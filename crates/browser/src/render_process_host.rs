@@ -694,6 +694,10 @@ pub struct RenderProcessHost {
     /// host, used on the UI thread when `unregister_shared_worker` drops a
     /// worker.
     broadcast_channels: crate::broadcast_channel::BroadcastChannelService,
+    /// Cross-process `MessagePort` router of the `StoragePartition` that
+    /// launched this host, used on the UI thread to process `AckPortEpoch` and
+    /// clear `gone_renderers` on `RendererGone`.
+    ports: crate::port_router::PortRouting,
     /// What the IO thread forwards (`Forwarding` as `u8`).
     forwarding: Arc<AtomicU8>,
     /// Handle to clear the IO thread's forward callback when this host itself
@@ -1564,6 +1568,7 @@ impl RenderProcessHost {
         // its channel is over (Chromium's `OnChannelError`), whether it
         // exited or crashed: nothing it sent can come after that.
         let ports = partition.ports().clone();
+        let host_ports = ports.clone();
         let host = |to_renderer: RendererSender| {
             let forwarding = forwarding.clone();
             let forward_cb = forward_cb.clone();
@@ -1755,6 +1760,7 @@ impl RenderProcessHost {
             network: host_network,
             indexed_db: host_indexed_db,
             broadcast_channels: host_broadcast_channels,
+            ports: host_ports,
             forwarding,
             clear_forward,
             loaders,
@@ -1765,6 +1771,11 @@ impl RenderProcessHost {
             script_engine: None,
             responsiveness: Responsiveness::default(),
         })
+    }
+
+    /// The process's shared `MessagePort` router.
+    pub(crate) fn ports(&self) -> &crate::port_router::PortRouting {
+        &self.ports
     }
 
     /// Grants `init.frame_sink_id` to this renderer process, sends

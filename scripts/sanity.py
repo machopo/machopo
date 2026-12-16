@@ -943,7 +943,7 @@ CROSS_PROCESS_CHANNEL_CALL = re.compile(
 
 # Shrink-only count of `BadMessageGuard::LegacyPending` entries in
 # `crates/browser/src/bad_message.rs` (excluding its `#[cfg(test)]` module).
-BAD_MESSAGE_LEGACY_PENDING_ALLOWED = 21
+BAD_MESSAGE_LEGACY_PENDING_ALLOWED = 20
 
 
 def browser_unbounded_channel_problems(
