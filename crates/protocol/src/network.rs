@@ -28,6 +28,19 @@ pub enum RequestDestination {
     Empty,
 }
 
+impl RequestDestination {
+    /// Whether Fetch / CSS / HTML permits a cross-origin referrer URL (such as
+    /// a cross-origin stylesheet or ES module URL) for this destination.
+    ///
+    /// Every other destination (`Empty`, `Worker`, `SharedWorker`, etc.) must
+    /// match the requesting loader's origin lock (or omit the referrer in
+    /// opaque contexts).
+    #[must_use]
+    pub const fn allows_cross_origin_referrer(self) -> bool {
+        matches!(self, Self::Style | Self::Image | Self::Font | Self::Script)
+    }
+}
+
 /// What a redirect does to a request (`network::mojom::RedirectMode`,
 /// Fetch's request redirect mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
@@ -134,11 +147,12 @@ pub struct ResourceRequest {
     /// goes by its `mode` and `credentials`.
     #[wire_len(legacy_unbounded)]
     pub initiator: Option<String>,
-    /// Candidate referrer URL before policy stripping (`None` represents
-    /// Fetch's `"no-referrer"`). Bounded to [`MAX_REFERRER_URL`] (4096 bytes)
-    /// on the wire; both renderer and browser sanitize oversized URLs down to
-    /// `origin + "/"` (W3C Referrer Policy §8.3 step 6).
-    pub referrer: Option<BoundedReferrerUrl>,
+    /// Candidate referrer URL sent by a renderer before browser authorization
+    /// and policy stripping (`None` represents Fetch's `"no-referrer"`).
+    /// Bounded to [`MAX_REFERRER_URL`] (4096 bytes) on the wire; the network
+    /// service never reads this unverified claim directly—the browser validates
+    /// and copies it into [`TrustedParams::referrer`].
+    pub referrer: Option<crate::Unverified<BoundedReferrerUrl>>,
     /// Request-level referrer policy (W3C Referrer Policy, Chromium's
     /// `ResourceRequest::referrer_policy`). [`ReferrerPolicy::Default`] falls
     /// back to [`TrustedParams::referrer_policy`].
@@ -227,6 +241,12 @@ pub struct TrustedParams {
     /// used by the network service when [`ResourceRequest::referrer_policy`]
     /// is [`ReferrerPolicy::Default`].
     pub referrer_policy: ReferrerPolicy,
+    /// Browser-verified candidate referrer URL (stripped of credentials and
+    /// fragment, bounded to [`MAX_REFERRER_URL`]). Populated only by the
+    /// browser—either computed directly for navigations/shared workers or
+    /// validated from [`ResourceRequest::referrer`]—and read exclusively by
+    /// `net`.
+    pub referrer: Option<BoundedReferrerUrl>,
 }
 
 /// Maximum byte length of a candidate referrer URL carried over IPC, matching
@@ -1578,5 +1598,32 @@ mod post_data_tests {
             decoded.is_err(),
             "BoundedReferrerUrl must reject 4097-byte wire string"
         );
+    }
+
+    #[test]
+    fn request_destination_cross_origin_referrer_allowlist() {
+        for allowed in [
+            RequestDestination::Style,
+            RequestDestination::Image,
+            RequestDestination::Font,
+            RequestDestination::Script,
+        ] {
+            assert!(
+                allowed.allows_cross_origin_referrer(),
+                "{allowed:?} should allow cross-origin referrer (CSS / module imports)"
+            );
+        }
+        for locked in [
+            RequestDestination::Empty,
+            RequestDestination::Document,
+            RequestDestination::Iframe,
+            RequestDestination::Worker,
+            RequestDestination::SharedWorker,
+        ] {
+            assert!(
+                !locked.allows_cross_origin_referrer(),
+                "{locked:?} must enforce renderer origin lock on referrer"
+            );
+        }
     }
 }

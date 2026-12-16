@@ -261,8 +261,9 @@ pub(crate) async fn load(
         .map_or(Default::default(), |trusted| trusted.referrer_policy);
     let mut current_policy = request.referrer_policy.or_fallback(trusted_policy);
     let mut current_referrer = request
-        .referrer
-        .as_deref()
+        .trusted
+        .as_ref()
+        .and_then(|trusted| trusted.referrer.as_deref())
         .and_then(|value| Url::parse(value).ok());
     match url.scheme() {
         "file" => return head(local(file::load(url).await)),

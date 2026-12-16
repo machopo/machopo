@@ -1182,6 +1182,23 @@ impl FrameTree {
         found
     }
 
+    /// Returns the `local_root` of `node`'s current or speculative host whose
+    /// local token is `local`, if any.
+    pub(crate) fn host_local_root_of(
+        &self,
+        node: FrameTreeNodeId,
+        local: LocalFrameToken,
+    ) -> Option<LocalFrameToken> {
+        let node = self.node(node)?;
+        if node.current.local_token == local {
+            return Some(node.current.local_root);
+        }
+        node.speculative
+            .as_ref()
+            .filter(|spec| spec.local_token == local)
+            .map(|spec| spec.local_root)
+    }
+
     /// Looks up `local` verifying that `renderer` owns that local frame (or
     /// owned it before a recent `SwapLocalToRemote`). Returns `None` if the
     /// token is unknown or belongs to a different renderer (spoofing).
@@ -1405,23 +1422,40 @@ impl FrameTree {
 
     /// Records that `DidFinishLoad` arrived for `navigation_id`, marking the
     /// matching frame's latest committed document as loaded.
-    /// The frame it is, if `renderer` has that document: another's word of
-    /// it (a renderer the frame left since, or one that never had it) marks
-    /// nothing.
+    /// The frame it is, if `renderer` (and `local_root`, when routed) has that
+    /// document: another's word of it (a renderer the frame left since, a
+    /// different local root in the same process, or one that never had it)
+    /// marks nothing.
     pub(crate) fn mark_navigation_loaded(
         &mut self,
         renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
         navigation_id: u64,
     ) -> Option<FrameTreeNodeId> {
         let root = self.root;
         let (id, node) = std::iter::once((root, &mut self.root_node))
             .chain(self.descendants.iter_mut().map(|(&id, node)| (id, node)))
             .find(|(_, node)| node.last_committed_navigation_id == Some(navigation_id))?;
-        if node.current.renderer_id() != renderer {
+        if node.current.renderer_id() != renderer
+            || local_root.is_some_and(|routed| routed != node.current.local_root)
+        {
             return None;
         }
         node.finished_load = true;
         Some(id)
+    }
+
+    /// Whether `navigation_id` is the latest committed navigation of the main
+    /// frame, owned by `renderer` and (when routed) its current main local root.
+    pub fn is_committed_main_navigation(
+        &self,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        navigation_id: u64,
+    ) -> bool {
+        self.root_node.current.renderer_id() == renderer
+            && local_root.is_none_or(|routed| routed == self.root_node.current.local_root)
+            && self.root_node.last_committed_navigation_id == Some(navigation_id)
     }
 
     /// Whether `frame` is loading (Chromium's `FrameTreeNode::IsLoading`):
@@ -1687,6 +1721,7 @@ impl FrameTree {
                 is_main_frame_navigation: false,
                 has_user_activation: false,
                 embedder_policy: Default::default(),
+                referrer: None,
                 referrer_policy: Default::default(),
             },
         }
@@ -1730,6 +1765,7 @@ impl FrameTree {
                 is_main_frame_navigation: true,
                 has_user_activation: false,
                 embedder_policy: Default::default(),
+                referrer: None,
                 referrer_policy: Default::default(),
             };
         };
@@ -4205,13 +4241,22 @@ mod tests {
         // does.
         let its_renderer = tree.renderer_id(child).unwrap();
         assert!(tree.is_loading(child));
-        assert_eq!(tree.mark_navigation_loaded(its_renderer, 99), None);
+        assert_eq!(tree.mark_navigation_loaded(its_renderer, None, 99), None);
         assert!(tree.has_pending_subframe_loads());
         let another = tree.renderer_id(tree.root()).unwrap();
         assert_ne!(another, its_renderer);
-        assert_eq!(tree.mark_navigation_loaded(another, 42), None);
+        assert_eq!(tree.mark_navigation_loaded(another, None, 42), None);
         assert!(tree.is_loading(child));
-        assert_eq!(tree.mark_navigation_loaded(its_renderer, 42), Some(child));
+        assert_eq!(
+            tree.mark_navigation_loaded(its_renderer, Some(tree.root_local_token()), 42),
+            None
+        );
+        assert!(tree.is_loading(child));
+        let child_root = tree.host(child).unwrap().local_root;
+        assert_eq!(
+            tree.mark_navigation_loaded(its_renderer, Some(child_root), 42),
+            Some(child)
+        );
         assert!(!tree.is_loading(child));
         assert!(!tree.has_pending_subframe_loads());
 
@@ -4944,5 +4989,38 @@ mod tests {
         );
         // Forged future epoch is rejected.
         assert!(tree.ack_frame_lifecycle_epoch_strict(r1, 3).is_err());
+    }
+
+    #[test]
+    fn is_committed_main_navigation_checks_renderer_local_root_and_navigation_id() {
+        let (mut tree, root) = tree_with(local(10));
+        let r1 = tree.renderer_id(root).unwrap();
+        let main_root = tree.root_local_token();
+
+        assert!(!tree.is_committed_main_navigation(r1, Some(main_root), 0));
+        assert!(!tree.is_committed_main_navigation(r1, Some(main_root), 7));
+
+        let origin = CommittedOrigin {
+            origin: url::Url::parse("https://a.test/").unwrap().origin(),
+            local: false,
+        };
+        tree.committing_on(
+            root,
+            main_root,
+            7,
+            "https://a.test/",
+            origin,
+            SandboxFlags::NONE,
+            PolicyContainer::default(),
+        );
+        tree.did_commit_on(root, main_root, 7, "https://a.test/")
+            .unwrap();
+
+        assert!(tree.is_committed_main_navigation(r1, Some(main_root), 7));
+        assert!(tree.is_committed_main_navigation(r1, None, 7));
+        assert!(!tree.is_committed_main_navigation(RendererId(r1.0 + 1), Some(main_root), 7));
+        assert!(!tree.is_committed_main_navigation(r1, Some(local(99)), 7));
+        assert!(!tree.is_committed_main_navigation(r1, Some(main_root), 8));
+        assert!(!tree.is_committed_main_navigation(r1, Some(main_root), u64::MAX));
     }
 }

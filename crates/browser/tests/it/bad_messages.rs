@@ -319,12 +319,12 @@ const CASES: &[Case] = &[
                 ResourceRequest::try_new(&cx.page().url, RequestDestination::Empty).unwrap();
             request.mode = RequestMode::Cors;
             request.initiator = Some(origin);
-            request.referrer = Some(
+            request.referrer = Some(protocol::Unverified::new(
                 protocol::network::BoundedReferrerUrl::try_new(
                     "https://elsewhere.test/spoof".to_owned(),
                 )
                 .expect("spoofed referrer fits wire bound"),
-            );
+            ));
             RendererHostMsg::FetchResource {
                 request_id: 1,
                 worker: None,
@@ -514,7 +514,7 @@ const CASES: &[Case] = &[
         from: At::Committed,
         sends: |cx| RendererHostMsg::RouteMessageEvent {
             source: Some(cx.page().frame),
-            source_origin: "https://elsewhere.test".to_owned(),
+            source_origin: protocol::Unverified::new("https://elsewhere.test".to_owned()),
             target: protocol::RemoteFrameToken([0xCC; 16]),
             target_origin: None,
             message: protocol::renderer::TransferableMessage::default(),

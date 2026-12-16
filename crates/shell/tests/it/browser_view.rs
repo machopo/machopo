@@ -2186,13 +2186,17 @@ fn only_the_tab_shown_has_a_dropdown() {
         SECOND,
         &RendererHostMsg::ShowPopupMenu {
             id: 1,
-            menu: menu.clone(),
+            menu: protocol::Unverified::new(menu.clone()),
         },
     );
     assert!(window.view.popup_menu().is_none());
-    window
-        .view
-        .on_renderer_message(TabId(0), &RendererHostMsg::ShowPopupMenu { id: 2, menu });
+    window.view.on_renderer_message(
+        TabId(0),
+        &RendererHostMsg::ShowPopupMenu {
+            id: 2,
+            menu: protocol::Unverified::new(menu),
+        },
+    );
     assert!(window.view.popup_menu().is_some());
     window.close();
 }
@@ -2257,7 +2261,7 @@ fn a_right_to_left_dropdown() {
     let mut shown = None;
     window.until(|msg| match msg {
         RendererHostMsg::ShowPopupMenu { menu, .. } => {
-            shown = Some(menu.clone());
+            shown = Some(menu.clone().verify_with(|m| m));
             true
         }
         _ => false,
@@ -2973,7 +2977,7 @@ fn popup_blocker_bubble_close_triggers_and_floating_sidebar_and_opaque() {
         tab0,
         &RendererHostMsg::ShowPopupMenu {
             id: 1,
-            menu: protocol::renderer::PopupMenu {
+            menu: protocol::Unverified::new(protocol::renderer::PopupMenu {
                 bounds: RectF::new(10.0, 10.0, 100.0, 24.0),
                 font_size: 13.0,
                 color: Color::BLACK,
@@ -2985,7 +2989,7 @@ fn popup_blocker_bubble_close_triggers_and_floating_sidebar_and_opaque() {
                     enabled: true,
                     rtl: false,
                 }],
-            },
+            }),
         },
     );
     assert!(!window.view.is_popup_bubble_open());
@@ -3786,6 +3790,80 @@ fn long_url_ui_truncation_and_unmodified_enter_navigates_full_url() {
         window.view.web_contents().visible_url(),
         Some(edited_url.as_str())
     );
+
+    window.close();
+}
+
+/// Spoofed `DidFinishLoad` / `ReftestWaitEnded` with an uncommitted
+/// `navigation_id` (even from the main renderer and main local root) are
+/// dropped by `BrowserView::on_contents_event`, and `BrowserView::ime_area()`
+/// stays strictly inside the tab's web-view bounds.
+#[test]
+fn spoofed_load_events_dropped_and_ime_area_clamped_to_web_view() {
+    let server = server(&[("/", "<!doctype html><title>ok</title><p>hi</p>")]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.load(&server.url("/"));
+
+    let tab = TabId(0);
+    let renderer = window.view.contents(tab).unwrap().renderer_id();
+    let main_root = window
+        .view
+        .contents(tab)
+        .unwrap()
+        .frame_tree()
+        .root_local_token();
+
+    // Uncommitted future navigation_id (u64::MAX) is dropped for both DidFinishLoad and ReftestWaitEnded.
+    let spoofed_load = window.view.on_contents_event(
+        Some(tab),
+        browser::ContentsEvent::Renderer {
+            renderer,
+            local_root: Some(main_root),
+            msg: RendererHostMsg::DidFinishLoad {
+                navigation_id: u64::MAX,
+                failed_subresources: protocol::FailedSubresourceList::new(),
+                reftest_wait: false,
+            },
+        },
+    );
+    assert!(
+        spoofed_load.is_empty(),
+        "spoofed DidFinishLoad must not be forwarded: {spoofed_load:?}"
+    );
+
+    let spoofed_reftest = window.view.on_contents_event(
+        Some(tab),
+        browser::ContentsEvent::Renderer {
+            renderer,
+            local_root: Some(main_root),
+            msg: RendererHostMsg::ReftestWaitEnded {
+                navigation_id: u64::MAX,
+                frame_token: Some(1),
+            },
+        },
+    );
+    assert!(
+        spoofed_reftest.is_empty(),
+        "spoofed ReftestWaitEnded must not be forwarded: {spoofed_reftest:?}"
+    );
+
+    // Out-of-viewport UpdateTextInputState caret is clamped inside the web-view slot.
+    let web_view = window.view.web_view_bounds(tab).expect("web view bounds");
+    window.view.on_renderer_message(
+        tab,
+        &RendererHostMsg::UpdateTextInputState(protocol::Unverified::new(
+            protocol::renderer::TextInputState {
+                editable: true,
+                ime_enabled: true,
+                caret_rect: Some(RectF::new(-500.0, -500.0, 5000.0, 5000.0)),
+            },
+        )),
+    );
+    let ime = window.view.ime_area().expect("ime area");
+    assert!(ime.x >= web_view.x);
+    assert!(ime.y >= web_view.y);
+    assert!(ime.right() <= web_view.right() + 0.01);
+    assert!(ime.bottom() <= web_view.bottom() + 0.01);
 
     window.close();
 }

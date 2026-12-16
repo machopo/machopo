@@ -1124,6 +1124,18 @@ impl NavigationController {
         navigation_id: u64,
         url: String,
     ) {
+        if !self
+            .pending
+            .get(&navigation_id)
+            .is_some_and(|pending| pending.frame == frame)
+        {
+            tracing::warn!(
+                navigation_id,
+                ?frame,
+                "a traversal within the document for another frame or no entry"
+            );
+            return;
+        }
         match self
             .pending
             .remove(&navigation_id)
@@ -3001,6 +3013,61 @@ mod tests {
                 .root()
                 .state_for(&origin)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn did_commit_history_same_document_rejects_wrong_frame_without_consuming_pending() {
+        let mut tree = new_tree();
+        let root = tree.root();
+        let child = tree
+            .add_child(
+                MAIN_LOCAL,
+                local(1),
+                "sub",
+                false,
+                protocol::sandbox::SandboxFlags::NONE,
+            )
+            .expect("child added");
+        let mut controller = NavigationController::default();
+
+        controller.did_start(1, root, NavigationType::NewEntry);
+        controller.did_commit(&tree, root, 1, "https://a.test/one".into());
+        controller.did_commit_same_document(&tree, root, "https://a.test/two".into(), false, None);
+        assert_eq!(controller.current_index(), Some(1));
+
+        // Pending same-document history traversal back to entry 0 belongs to `root`.
+        controller.did_start(9, root, NavigationType::HistoryIndex(0));
+
+        // A spoofed commit from `child` naming `root`'s `navigation_id` must NOT
+        // consume `pending`, advance `current`, or overwrite entry 0's URL.
+        controller.did_commit_history_same_document(
+            &tree,
+            child,
+            9,
+            "https://evil.test/spoof".into(),
+        );
+        assert_eq!(controller.current_index(), Some(1));
+        assert_eq!(
+            controller
+                .item_at(&tree, root, 0)
+                .map(|item| item.url.as_str()),
+            Some("https://a.test/one")
+        );
+
+        // The real `root` frame can still commit its pending traversal afterwards.
+        controller.did_commit_history_same_document(
+            &tree,
+            root,
+            9,
+            "https://a.test/one#restored".into(),
+        );
+        assert_eq!(controller.current_index(), Some(0));
+        assert_eq!(
+            controller
+                .item_at(&tree, root, 0)
+                .map(|item| item.url.as_str()),
+            Some("https://a.test/one#restored")
         );
     }
 }

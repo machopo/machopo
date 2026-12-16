@@ -607,6 +607,7 @@ mod tests {
             is_main_frame_navigation: false,
             has_user_activation: false,
             embedder_policy: Default::default(),
+            referrer: None,
             referrer_policy: Default::default(),
         }
     }
@@ -656,6 +657,7 @@ mod tests {
             is_main_frame_navigation: true,
             has_user_activation: false,
             embedder_policy: Default::default(),
+            referrer: None,
             referrer_policy: Default::default(),
         };
         let headers = [(

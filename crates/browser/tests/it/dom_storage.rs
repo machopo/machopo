@@ -138,15 +138,26 @@ fn open(context: &DomStorageContext, renderer: u64, key: &StorageKey) -> Option<
     Renderer::new(renderer).open(context, key)
 }
 
-/// Renderer `renderer`'s change, by its `Storage` 5 of a page.
-fn change(context: &DomStorageContext, renderer: u64, area: u64, made: StorageChange) {
+/// Renderer `renderer`'s change, by its `Storage` 5 of a page at `url`.
+fn change_at(
+    context: &DomStorageContext,
+    renderer: u64,
+    area: u64,
+    made: StorageChange,
+    url: &str,
+) {
     context.change(
         renderer,
         area,
         made,
         5,
-        protocol::BoundedUrl::try_new("https://a.example/page").unwrap(),
+        protocol::Unverified::new(protocol::BoundedUrl::try_new(url).unwrap()),
     );
+}
+
+/// Renderer `renderer`'s change, by its `Storage` 5 of a page at `https://a.example/page`.
+fn change(context: &DomStorageContext, renderer: u64, area: u64, made: StorageChange) {
+    change_at(context, renderer, area, made, "https://a.example/page");
 }
 
 fn set(key: &str, value: &str) -> StorageChange {
@@ -219,7 +230,14 @@ fn each_key_has_items_of_its_own() {
     for (index, key) in keys.iter().enumerate() {
         let area = open(&context, 1, key).unwrap();
         assert_eq!(area.items, items(&[]), "{key:?}");
-        change(&context, 1, area.area, set("k", &index.to_string()));
+        let page_url = format!("{}/page", key.origin().ascii_serialization());
+        change_at(
+            &context,
+            1,
+            area.area,
+            set("k", &index.to_string()),
+            &page_url,
+        );
     }
     for (index, key) in keys.iter().enumerate() {
         assert_eq!(
@@ -1053,7 +1071,13 @@ fn session_storage_clone_namespace_copies_snapshot_and_isolates_later_writes() {
         .area;
     change(&context, 1, area_a, set("k", "v1"));
     change(&context, 1, area_a, set("keep", "same"));
-    change(&context, 1, area_b, set("other", "origin"));
+    change_at(
+        &context,
+        1,
+        area_b,
+        set("other", "origin"),
+        "https://b.example/page",
+    );
 
     context.clone_namespace(TabId(1), TabId(2));
 

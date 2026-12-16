@@ -54,6 +54,12 @@ pub(crate) trait InputHost {
     fn local_root_for_sink(&self, sink: FrameSinkId) -> Option<LocalFrameToken>;
     fn frame_sink_for_local_root(&self, root: LocalFrameToken) -> Option<FrameSinkId>;
     fn is_local_root_live(&self, root: LocalFrameToken) -> bool;
+    /// Authoritative viewport size of `root` in CSS pixels (`None` when not
+    /// yet sized). Used to clamp untrusted renderer-reported hit-test
+    /// coordinates.
+    fn local_root_viewport_css(&self, _root: LocalFrameToken) -> Option<gfx::SizeF> {
+        None
+    }
     fn parent_local_root(&self, child_root: LocalFrameToken) -> Option<LocalFrameToken>;
     fn parent_local_root_and_proxy(
         &self,
@@ -542,10 +548,13 @@ impl InputRouter {
                 self.replay_queued(host, ask.events, now);
             }
             RemoteHitTestResult::Remote { remote, point } => {
-                let child = (point.x.is_finite() && point.y.is_finite())
-                    .then(|| host.remote_child_local_root(sender_root, remote))
-                    .flatten();
-                let Some(child_root) = child else {
+                let child = host.remote_child_local_root(sender_root, remote);
+                let verified = child.and_then(|child_root| {
+                    let child_vp = host.local_root_viewport_css(child_root);
+                    let clamped = crate::renderer_claim::clamp_local_point(point, child_vp)?;
+                    Some((child_root, child_vp, clamped))
+                });
+                let Some((child_root, child_vp, point)) = verified else {
                     self.dispatch_ask_head(
                         host,
                         &mut ask.events,
@@ -557,8 +566,24 @@ impl InputRouter {
                     return;
                 };
                 let child_sink = host.frame_sink_for_local_root(child_root);
-                if let Some(sub_target) =
-                    child_sink.and_then(|sink| self.hit_test.find_target_for_location(sink, point))
+                let viz_tab_to_child =
+                    child_sink.and_then(|sink| self.hit_test.transform_to_target(main_sink, sink));
+                // Prefer Viz's browser-authoritative transform of the actual
+                // tab-space input event when available so a compromised parent
+                // renderer cannot redirect a click to arbitrary coordinates
+                // inside a cross-origin child.
+                let resolved_point = viz_tab_to_child
+                    .and_then(|tx| {
+                        let tab_pt = ask.events.front().and_then(|queued| match queued {
+                            QueuedEvent::Input(ev) => event_point(ev),
+                            QueuedEvent::SyntheticLeave => None,
+                        })?;
+                        let mapped = tx.map_point_2d(tab_pt)?;
+                        crate::renderer_claim::clamp_point_to_viewport(mapped, child_vp)
+                    })
+                    .unwrap_or(point);
+                if let Some(sub_target) = child_sink
+                    .and_then(|sink| self.hit_test.find_target_for_location(sink, resolved_point))
                 {
                     let tab_to_sub = self
                         .hit_test
@@ -567,7 +592,7 @@ impl InputRouter {
                             let tab_to_child = fallback_tab_to_child(
                                 ask.queried_tab_to_target,
                                 ask.queried_point,
-                                point,
+                                resolved_point,
                             );
                             let combined = sub_target.tab_css_to_target_css.then(&tab_to_child);
                             if combined.0.iter().all(|v| v.is_finite()) {
@@ -604,16 +629,20 @@ impl InputRouter {
                         tab_to_sub,
                     );
                 } else {
-                    let tab_to_child = child_sink
-                        .and_then(|sink| self.hit_test.transform_to_target(main_sink, sink))
-                        .unwrap_or_else(|| {
-                            fallback_tab_to_child(
-                                ask.queried_tab_to_target,
-                                ask.queried_point,
-                                point,
-                            )
-                        });
-                    self.dispatch_ask_head(host, &mut ask.events, child_root, point, tab_to_child);
+                    let tab_to_child = viz_tab_to_child.unwrap_or_else(|| {
+                        fallback_tab_to_child(
+                            ask.queried_tab_to_target,
+                            ask.queried_point,
+                            resolved_point,
+                        )
+                    });
+                    self.dispatch_ask_head(
+                        host,
+                        &mut ask.events,
+                        child_root,
+                        resolved_point,
+                        tab_to_child,
+                    );
                 }
                 self.replay_queued(host, ask.events, now);
             }
@@ -1527,6 +1556,7 @@ mod tests {
         root_to_sink: HashMap<LocalFrameToken, FrameSinkId>,
         parents: HashMap<LocalFrameToken, LocalFrameToken>,
         remotes: HashMap<(LocalFrameToken, RemoteFrameToken), LocalFrameToken>,
+        viewports: HashMap<LocalFrameToken, gfx::SizeF>,
         sent_input: Vec<(LocalFrameToken, InputEvent)>,
         sent_hit_tests: Vec<(LocalFrameToken, u64, PointF)>,
         posted_acks: Vec<(Option<u64>, bool)>,
@@ -1552,6 +1582,7 @@ mod tests {
                 root_to_sink: HashMap::new(),
                 parents: HashMap::new(),
                 remotes: HashMap::new(),
+                viewports: HashMap::new(),
                 sent_input: Vec::new(),
                 sent_hit_tests: Vec::new(),
                 posted_acks: Vec::new(),
@@ -1596,6 +1627,10 @@ mod tests {
         ) {
             self.remotes.insert((parent, token), child);
         }
+
+        fn set_viewport(&mut self, root: LocalFrameToken, viewport: gfx::SizeF) {
+            self.viewports.insert(root, viewport);
+        }
     }
 
     impl InputHost for FakeHost {
@@ -1635,6 +1670,10 @@ mod tests {
                 .contains(&root)
                 .then(|| self.root_to_sink.get(&root).copied())
                 .flatten()
+        }
+
+        fn local_root_viewport_css(&self, root: LocalFrameToken) -> Option<gfx::SizeF> {
+            self.viewports.get(&root).copied()
         }
 
         fn is_local_root_live(&self, root: LocalFrameToken) -> bool {
@@ -1787,7 +1826,7 @@ mod tests {
             request_id,
             RemoteHitTestResult::Remote {
                 remote: REMOTE_B,
-                point: PointF::new(20.0, 25.0),
+                point: protocol::Unverified::new(PointF::new(20.0, 25.0)),
             },
             t0,
         );
@@ -1854,7 +1893,7 @@ mod tests {
             req_id,
             RemoteHitTestResult::Remote {
                 remote: REMOTE_B,
-                point: PointF::new(50.0, 20.0),
+                point: protocol::Unverified::new(PointF::new(50.0, 20.0)),
             },
             t0,
         );
@@ -1908,7 +1947,7 @@ mod tests {
             req_id,
             RemoteHitTestResult::Remote {
                 remote: REMOTE_C,
-                point: PointF::new(10.0, 20.0),
+                point: protocol::Unverified::new(PointF::new(10.0, 20.0)),
             },
             t0,
         );
@@ -2174,7 +2213,7 @@ mod tests {
             1,
             RemoteHitTestResult::Remote {
                 remote: REMOTE_B,
-                point: PointF::new(30.0, 20.0),
+                point: protocol::Unverified::new(PointF::new(30.0, 20.0)),
             },
             t0,
         );
@@ -2195,7 +2234,7 @@ mod tests {
             2,
             RemoteHitTestResult::Remote {
                 remote: REMOTE_C,
-                point: PointF::new(10.0, 10.0),
+                point: protocol::Unverified::new(PointF::new(10.0, 10.0)),
             },
             t0,
         );
@@ -2422,7 +2461,7 @@ mod tests {
             1,
             RemoteHitTestResult::Remote {
                 remote: REMOTE_B,
-                point: PointF::new(20.0, 20.0),
+                point: protocol::Unverified::new(PointF::new(20.0, 20.0)),
             },
             t0,
         );
@@ -2467,7 +2506,7 @@ mod tests {
             1,
             RemoteHitTestResult::Remote {
                 remote: REMOTE_B,
-                point: PointF::new(20.0, 20.0),
+                point: protocol::Unverified::new(PointF::new(20.0, 20.0)),
             },
             t0,
         );
@@ -2491,7 +2530,7 @@ mod tests {
             req_id,
             RemoteHitTestResult::Remote {
                 remote: REMOTE_C,
-                point: PointF::new(5.0, 5.0),
+                point: protocol::Unverified::new(PointF::new(5.0, 5.0)),
             },
             t0,
         );
@@ -3353,5 +3392,92 @@ mod tests {
         assert_eq!(host.sent_input.len(), 1);
         router.on_input_event_ack(&mut host, ROOT_A, None, None, None);
         assert_eq!(router.input_in_flight(), 0);
+    }
+
+    #[test]
+    fn ask_hit_test_prefers_viz_transform_and_clamps_unverified_remote_point() {
+        let mut host = FakeHost::new();
+        host.add_root(ROOT_B, SINK_B);
+        host.add_remote(ROOT_A, REMOTE_B, ROOT_B);
+        host.set_viewport(ROOT_B, gfx::SizeF::new(100.0, 80.0));
+        let mut router = InputRouter::default();
+        // Child B is at (50, 40) in tab coordinates (size 100x80) with ASK set.
+        router.set_hit_test_regions(snapshot_a_b(HitTestFlags::MINE.union(HitTestFlags::ASK)));
+        let t0 = Instant::now();
+
+        // 1. When Viz provides an authoritative transform for B, a lying parent
+        //    claiming (-9999, 9999) is ignored in favor of Viz's (70-50, 60-40) = (20, 20).
+        router.forward_input_event(&mut host, InputEvent::mouse_move(70.0, 60.0), t0);
+        let req_id = host.sent_hit_tests[0].1;
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            req_id,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_B,
+                point: protocol::Unverified::new(PointF::new(-9999.0, 9999.0)),
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_B, InputEvent::mouse_move(20.0, 20.0))]
+        );
+        router.on_input_event_ack(&mut host, ROOT_B, None, None, None);
+
+        // 2. When Viz has NO child region for B (fallback to parent's reported
+        //    point), out-of-viewport coordinates are clamped to B's viewport (100x80),
+        //    and NaN falls back to dispatching on parent A instead of forwarding NaN.
+        host.sent_input.clear();
+        host.sent_hit_tests.clear();
+        host.shown = vec![ROOT_B];
+        let parent_only: Arc<[AggregatedHitTestRegion]> = Arc::from([region(
+            SINK_A,
+            HitTestFlags::MINE,
+            RectF::new(0.0, 0.0, 400.0, 300.0),
+            Transform::IDENTITY,
+            0,
+        )]);
+        router.set_hit_test_regions(parent_only);
+
+        router.forward_input_event(&mut host, InputEvent::mouse_move(75.0, 65.0), t0);
+        let req_id = host.sent_hit_tests[0].1;
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            req_id,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_B,
+                point: protocol::Unverified::new(PointF::new(500.0, -30.0)),
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![(ROOT_B, InputEvent::mouse_move(100.0, 0.0))]
+        );
+        router.on_input_event_ack(&mut host, ROOT_B, None, None, None);
+
+        host.sent_input.clear();
+        host.sent_hit_tests.clear();
+        router.forward_input_event(&mut host, InputEvent::mouse_move(76.0, 66.0), t0);
+        let req_id = host.sent_hit_tests[0].1;
+        router.on_hit_test_result(
+            &mut host,
+            ROOT_A,
+            req_id,
+            RemoteHitTestResult::Remote {
+                remote: REMOTE_B,
+                point: protocol::Unverified::new(PointF::new(f32::NAN, 10.0)),
+            },
+            t0,
+        );
+        assert_eq!(
+            host.sent_input,
+            vec![
+                (ROOT_B, InputEvent::MouseLeave),
+                (ROOT_A, InputEvent::mouse_move(76.0, 66.0)),
+            ]
+        );
     }
 }

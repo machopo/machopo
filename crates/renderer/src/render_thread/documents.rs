@@ -778,7 +778,10 @@ impl ActiveRoot<'_> {
             let _ = self
                 .root
                 .to_browser
-                .send(RendererHostMsg::ScrollRectToVisibleInParent { rect, params });
+                .send(RendererHostMsg::ScrollRectToVisibleInParent {
+                    rect: protocol::Unverified::new(rect),
+                    params,
+                });
         }
     }
 
@@ -3014,10 +3017,10 @@ impl ActiveRoot<'_> {
         match menu {
             Some(menu) => {
                 let id = self.thread.scheduler.next_request_id();
-                let sent = self
-                    .root
-                    .to_browser
-                    .send(RendererHostMsg::ShowPopupMenu { id, menu });
+                let sent = self.root.to_browser.send(RendererHostMsg::ShowPopupMenu {
+                    id,
+                    menu: protocol::Unverified::new(menu),
+                });
                 self.root.popup = Some(ShownPopup { select, id });
                 // Not sent: it is canceled in a task of its own, as the
                 // browser's answer would come.
@@ -3228,7 +3231,7 @@ impl ActiveRoot<'_> {
             .map_or(RemoteHitTestResult::Local, |rf| {
                 RemoteHitTestResult::Remote {
                     remote: rf.token,
-                    point: child_point,
+                    point: protocol::Unverified::new(child_point),
                 }
             })
     }
@@ -3830,7 +3833,9 @@ impl ActiveRoot<'_> {
             if let Err(error) = self
                 .root
                 .to_browser
-                .send(RendererHostMsg::UpdateTextInputState(state))
+                .send(RendererHostMsg::UpdateTextInputState(
+                    protocol::Unverified::new(state),
+                ))
             {
                 tracing::debug!(?error, "UpdateTextInputState wasn't sent");
             }
@@ -4729,7 +4734,7 @@ impl ActiveRoot<'_> {
                 request.mode = RequestMode::Cors;
                 request.credentials = protocol::network::CredentialsMode::SameOrigin;
                 request.initiator = Some(request_origin);
-                request.referrer = referrer.clone();
+                request.referrer = referrer.clone().map(protocol::Unverified::new);
                 request.referrer_policy = referrer_policy;
                 let origin = dom_api::FetchOrigin {
                     loader,
@@ -5951,7 +5956,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         )]
         let _ = self.to_browser.send(RendererHostMsg::RouteMessageEvent {
             source: message.source,
-            source_origin: message.source_origin,
+            source_origin: protocol::Unverified::new(message.source_origin),
             target: message.target,
             target_origin: message.target_origin,
             message: wire,
@@ -7224,6 +7229,18 @@ impl dom_api::StorageHost for RendererStorageHost {
             }
             dom::StorageMutation::Clear => protocol::renderer::StorageChange::Clear,
         };
+        let url = protocol::BoundedUrl::try_new(change.url.as_str()).unwrap_or_else(|_| {
+            // Oversized document URLs (> 2 MiB, e.g. huge hash) degrade to
+            // `origin + "/"` (or `"about:blank"`) so browser-side origin
+            // authorization still passes without dropping a conforming write.
+            let degraded = url::Url::parse(&change.url)
+                .ok()
+                .filter(|parsed| parsed.origin().is_tuple())
+                .map(|parsed| format!("{}/", parsed.origin().ascii_serialization()));
+            degraded
+                .and_then(|s| protocol::BoundedUrl::try_new(s).ok())
+                .unwrap_or_else(|| protocol::BoundedUrl::try_new("about:blank").unwrap_or_default())
+        });
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
@@ -7232,7 +7249,7 @@ impl dom_api::StorageHost for RendererStorageHost {
             area: change.area,
             change: mutation,
             source: change.source,
-            url: protocol::BoundedUrl::try_new(change.url).unwrap_or_default(),
+            url: protocol::Unverified::new(url),
         });
     }
 }

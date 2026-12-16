@@ -333,6 +333,12 @@ PROTOCOL_ALLOWED = {
         "pub fn send_part(mut self, part: impl FnOnce(u64) -> W::Msg) -> Result<Self, SendError> {":
             "the answering side's `Responder` makes a part of its answer: a function's argument, not a message",
     },
+    "crates/protocol/src/unverified.rs": {
+        "pub fn verify_with<R>(self, check: impl FnOnce(T) -> R) -> R {":
+            "explicit verification callback unpacking `Unverified<T>` in-process: a function's argument, not a message",
+        "pub fn verify_ref<R>(&self, check: impl FnOnce(&T) -> R) -> R {":
+            "explicit verification callback inspecting `Unverified<T>` in-process: a function's argument, not a message",
+    },
 }
 
 # In `protocol`, bytes that aren't a `BigBuffer`: every run of bytes in a

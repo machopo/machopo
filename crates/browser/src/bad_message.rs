@@ -365,7 +365,7 @@ impl BadMessageReason {
                 note: "Fetch forbidden-request-header filter strips Referer before ResourceRequest creation",
             },
             Self::InvalidReferrer => BadMessageGuard::SenderChecked {
-                check: "renderer sanitizes every ResourceRequest.referrer via loader::sanitize_referrer_for_request (BoundedReferrerUrl 4096-byte cap + Empty origin-lock check)",
+                check: "renderer sanitizes every ResourceRequest.referrer via loader::sanitize_referrer_for_request (BoundedReferrerUrl 4096-byte cap + origin-lock check for non-cross-origin destinations)",
                 test: "crates/browser/tests/it/bad_messages.rs; crates/browser/tests/it/referrer.rs",
             },
             Self::CookiesOfOpaqueOrigin => BadMessageGuard::SenderChecked {

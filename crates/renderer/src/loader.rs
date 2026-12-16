@@ -366,22 +366,23 @@ impl BlobUrls {
 
 /// Sanitizes a candidate referrer URL before attaching it to an outgoing
 /// [`ResourceRequest`] (Chromium's `Referrer::SanitizeForRequest` plus
-/// strict origin-lock enforcement for [`RequestDestination::Empty`]):
+/// strict origin-lock enforcement for destinations that do not allow
+/// cross-origin referrers):
 /// - strips credentials/fragment and downgrades URLs past
 ///   [`protocol::network::MAX_REFERRER_URL`] to `origin + "/"`,
 /// - drops non-HTTP(S) / non-tuple URLs to `None`, and
-/// - for [`RequestDestination::Empty`] (`fetch()`, XHR, `sendBeacon`,
-///   `EventSource`), drops the referrer when `initiator` is opaque (`None`
-///   or `"null"`) or does not match the referrer's serialized tuple origin,
-///   keeping the renderer in lockstep with the browser's `InvalidReferrer`
-///   guard.
+/// - for destinations where [`RequestDestination::allows_cross_origin_referrer`]
+///   is `false` (`Empty`, `Worker`, `SharedWorker`, etc.), drops the referrer
+///   when `initiator` is opaque (`None` or `"null"`) or does not match the
+///   referrer's serialized tuple origin, keeping the renderer in lockstep with
+///   the browser's `InvalidReferrer` guard.
 pub(crate) fn sanitize_referrer_for_request(
     raw: Option<&str>,
     destination: RequestDestination,
     initiator: Option<&str>,
-) -> Option<protocol::network::BoundedReferrerUrl> {
+) -> Option<protocol::Unverified<protocol::network::BoundedReferrerUrl>> {
     let sanitized = protocol::network::sanitize_referrer_url(raw?)?;
-    if destination == RequestDestination::Empty {
+    if !destination.allows_cross_origin_referrer() {
         let lock = initiator?;
         let parsed = url::Url::parse(&sanitized).ok()?;
         let origin = parsed.origin();
@@ -389,7 +390,7 @@ pub(crate) fn sanitize_referrer_for_request(
             return None;
         }
     }
-    Some(sanitized)
+    Some(protocol::Unverified::new(sanitized))
 }
 
 /// The network service's request for a `fetch()`'s, or `None` when the URL
@@ -995,17 +996,21 @@ mod tests {
     fn sanitize_referrer_for_request_bounds_and_enforces_empty_origin_lock() {
         use protocol::network::MAX_REFERRER_URL;
 
+        let unwrap_ref = |v: Option<
+            protocol::Unverified<protocol::network::BoundedReferrerUrl>,
+        >| { v.map(|u| u.verify_with(|s| s.into_inner())) };
+
         // Long fragment is stripped before measuring the 4096-byte cap.
         let long_hash = format!(
             "https://user:pass@a.test/dir/page?q=1#{}",
             "h".repeat(64 * 1024)
         );
         assert_eq!(
-            sanitize_referrer_for_request(
+            unwrap_ref(sanitize_referrer_for_request(
                 Some(&long_hash),
                 RequestDestination::Empty,
                 Some("https://a.test"),
-            )
+            ))
             .as_deref(),
             Some("https://a.test/dir/page?q=1")
         );
@@ -1014,27 +1019,28 @@ mod tests {
         let prefix = "https://a.test/";
         let exact = format!("{prefix}{}", "p".repeat(MAX_REFERRER_URL - prefix.len()));
         assert_eq!(
-            sanitize_referrer_for_request(
+            unwrap_ref(sanitize_referrer_for_request(
                 Some(&exact),
                 RequestDestination::Empty,
                 Some("https://a.test"),
-            )
+            ))
             .as_deref(),
             Some(exact.as_str())
         );
         let over = format!("{exact}x");
         assert_eq!(
-            sanitize_referrer_for_request(
+            unwrap_ref(sanitize_referrer_for_request(
                 Some(&over),
                 RequestDestination::Empty,
                 Some("https://a.test"),
-            )
+            ))
             .as_deref(),
             Some("https://a.test/")
         );
 
-        // `Empty` rejects opaque or mismatched initiators; non-`Empty` allows
-        // cross-origin HTTP(S) referrers (e.g. external stylesheet/module).
+        // Non-cross-origin destinations (`Empty`, `Worker`, `SharedWorker`)
+        // reject opaque or mismatched initiators; `Script`/`Style`/`Image`/`Font`
+        // allow cross-origin HTTP(S) referrers (e.g. external stylesheet/module).
         assert_eq!(
             sanitize_referrer_for_request(
                 Some("https://a.test/page"),
@@ -1061,10 +1067,26 @@ mod tests {
         );
         assert_eq!(
             sanitize_referrer_for_request(
+                Some("https://other.test/page"),
+                RequestDestination::Worker,
+                Some("https://a.test"),
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_referrer_for_request(
+                Some("https://a.test/page"),
+                RequestDestination::Worker,
+                Some("null"),
+            ),
+            None
+        );
+        assert_eq!(
+            unwrap_ref(sanitize_referrer_for_request(
                 Some("https://cdn.test/mod.js#top"),
                 RequestDestination::Script,
                 Some("https://a.test"),
-            )
+            ))
             .as_deref(),
             Some("https://cdn.test/mod.js")
         );
@@ -1090,6 +1112,9 @@ mod tests {
             is_beacon: false,
         };
         let resource = fetch_resource_request(&req).unwrap();
-        assert_eq!(resource.referrer.as_deref(), Some("https://a.test/"));
+        assert_eq!(
+            unwrap_ref(resource.referrer).as_deref(),
+            Some("https://a.test/")
+        );
     }
 }

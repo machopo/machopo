@@ -71,6 +71,7 @@ pub mod renderer;
 pub mod request;
 pub mod retirement;
 pub mod sandbox;
+pub mod unverified;
 pub mod viz;
 pub mod webdriver;
 pub mod websocket;
@@ -92,6 +93,7 @@ pub use network::BoundedReferrerUrl;
 pub use protocol_macros::MaxWireLen;
 pub use relay_buffer::RelayBuffer;
 use serde::{Deserialize, Serialize};
+pub use unverified::Unverified;
 
 /// Identifies one tab in the browser (`WebContents`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]

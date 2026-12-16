@@ -2460,6 +2460,17 @@ impl BrowserView {
                                     | RendererHostMsg::TakeFocus { .. }
                                     | RendererHostMsg::AdvanceFocusIntoRemote { .. }
                                     | RendererHostMsg::DidAdvanceFocus { .. }
+                            ) || matches!(
+                                &msg,
+                                RendererHostMsg::DidFinishLoad { navigation_id, .. }
+                                    | RendererHostMsg::ReftestWaitEnded { navigation_id, .. }
+                                    if !self.contents(tab).is_some_and(|contents| {
+                                        contents.is_verified_main_navigation(
+                                            renderer,
+                                            Some(routed_root),
+                                            *navigation_id,
+                                        )
+                                    })
                             ) {
                                 Vec::new()
                             } else if is_main_root
@@ -2852,19 +2863,19 @@ impl BrowserView {
             self.popup_dirty = true;
         }
         if let Some(menu) = menu {
-            // Only the tab shown has one, over its web view.
+            // Only the tab shown has one, bounded strictly to its web view so
+            // renderer-supplied menu bounds cannot draw over browser chrome.
+            let web_view = self.web_view_bounds(tab);
             let anchor = self.web_view_to_window(tab, menu.bounds);
-            if let Some(anchor) = anchor.filter(|_| tab == self.tabs.active().tab()) {
+            if let (Some(web_view), Some(anchor)) =
+                (web_view, anchor.filter(|_| tab == self.tabs.active().tab()))
+            {
                 self.close_popup_bubble();
-                let window = SizeF::new(
-                    self.size.width as f32 / self.scale,
-                    self.size.height as f32 / self.scale,
-                );
                 self.popup = Some(PopupMenu::new(
                     tab,
                     menu,
                     anchor,
-                    window,
+                    web_view,
                     self.chrome.tree.text(),
                 ));
                 self.pressed_in_popup = false;
@@ -3146,12 +3157,7 @@ impl BrowserView {
         let caret = state
             .caret_rect
             .unwrap_or_else(|| RectF::new(0.0, 0.0, 1.0, 16.0));
-        Some(RectF::new(
-            slot.x + caret.x,
-            slot.y + caret.y,
-            caret.width.max(1.0),
-            caret.height.max(1.0),
-        ))
+        Some(clamp_caret_to_slot(slot, caret))
     }
 
     /// Returns the live `WebContents` whose main frame sink is `sink`, if any.
@@ -3486,6 +3492,35 @@ fn ui_button(button: MouseButton) -> ui::PointerButton {
     }
 }
 
+/// Clamps a page-space IME caret rect inside the tab's web-view `slot` in
+/// window CSS coordinates so a compromised renderer (or stale caret during a
+/// shrink resize) cannot position the OS IME candidate window over chrome.
+fn clamp_caret_to_slot(slot: RectF, caret: RectF) -> RectF {
+    let slot_w = slot.width.max(0.0);
+    let slot_h = slot.height.max(0.0);
+    let cx = if caret.x.is_finite() {
+        caret.x.clamp(0.0, slot_w)
+    } else {
+        0.0
+    };
+    let cy = if caret.y.is_finite() {
+        caret.y.clamp(0.0, slot_h)
+    } else {
+        0.0
+    };
+    let cw = if caret.width.is_finite() {
+        caret.width.clamp(1.0, (slot_w - cx).max(1.0))
+    } else {
+        1.0
+    };
+    let ch = if caret.height.is_finite() {
+        caret.height.clamp(1.0, (slot_h - cy).max(1.0))
+    } else {
+        1.0
+    };
+    RectF::new(slot.x + cx, slot.y + cy, cw, ch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3601,5 +3636,19 @@ mod tests {
         assert_eq!(on(&up, ctrl, false), Some(Command::PreviousTab));
         assert_eq!(on(&down, ctrl, true), None);
         assert_eq!(on(&down, ModifiersState::empty(), false), None);
+    }
+
+    #[test]
+    fn clamp_caret_to_slot_keeps_ime_inside_web_view() {
+        let slot = RectF::new(40.0, 80.0, 760.0, 520.0);
+        // Negative / chrome-overlapping caret is clamped to the slot's origin.
+        let neg = clamp_caret_to_slot(slot, RectF::new(-50.0, -70.0, 5000.0, 5000.0));
+        assert_eq!(neg, RectF::new(40.0, 80.0, 760.0, 520.0));
+        // Non-finite caret degrades safely inside the slot.
+        let nan = clamp_caret_to_slot(slot, RectF::new(f32::NAN, f32::INFINITY, f32::NAN, 16.0));
+        assert_eq!(nan, RectF::new(40.0, 80.0, 1.0, 16.0));
+        // In-bounds caret is translated verbatim into window coordinates.
+        let ok = clamp_caret_to_slot(slot, RectF::new(10.0, 20.0, 2.0, 18.0));
+        assert_eq!(ok, RectF::new(50.0, 100.0, 2.0, 18.0));
     }
 }

@@ -9,7 +9,7 @@
 
 use base::numerics::{clamp_ceil, clamp_floor, saturated_cast};
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
-use gfx::{Color, PointF, RectF, SizeF};
+use gfx::{Color, PointF, RectF};
 use protocol::TabId;
 use protocol::renderer::{MenuItem, MenuItemKind, PopupMenuResult};
 
@@ -66,13 +66,14 @@ pub struct PopupMenu {
 
 impl PopupMenu {
     /// `tab`'s select's dropdown, its items in `menu`, below `anchor` (the
-    /// select's border box) in a window `window` big, CSS px both.
-    /// Its text is laid out with `text`.
+    /// select's border box), constrained strictly within `bounds` (the tab's
+    /// web-view rectangle in window CSS px so page content can never draw over
+    /// browser chrome). Its text is laid out with `text`.
     pub fn new(
         tab: TabId,
         menu: protocol::renderer::PopupMenu,
         anchor: RectF,
-        window: SizeF,
+        bounds: RectF,
         text: &mut TextContexts,
     ) -> Self {
         let mut grouped = Vec::with_capacity(menu.items.len());
@@ -85,41 +86,74 @@ impl PopupMenu {
             }
             grouped.push(in_group && item.kind == MenuItemKind::Option);
         }
-        let probe = text.label("Xy", menu.font_size);
+        let font_size = if menu.font_size.is_finite() && menu.font_size > 0.0 {
+            menu.font_size.clamp(1.0, 128.0)
+        } else {
+            13.0
+        };
+        let bounds_x = if bounds.x.is_finite() { bounds.x } else { 0.0 };
+        let bounds_y = if bounds.y.is_finite() { bounds.y } else { 0.0 };
+        let bounds_w = if bounds.width.is_finite() {
+            bounds.width.max(1.0)
+        } else {
+            1.0
+        };
+        let bounds_h = if bounds.height.is_finite() {
+            bounds.height.max(1.0)
+        } else {
+            1.0
+        };
+        let bounds_right = bounds_x + bounds_w;
+        let bounds_bottom = bounds_y + bounds_h;
+        let anchor_x = anchor.x.clamp(bounds_x, bounds_right);
+        let anchor_y = anchor.y.clamp(bounds_y, bounds_bottom);
+        let anchor_right = anchor.right().clamp(anchor_x, bounds_right);
+        let anchor_bottom = anchor.bottom().clamp(anchor_y, bounds_bottom);
+        let anchor = RectF::new(
+            anchor_x,
+            anchor_y,
+            (anchor_right - anchor_x).max(0.0),
+            (anchor_bottom - anchor_y).max(0.0),
+        );
+        let probe = text.label("Xy", font_size);
         let row_height = probe.height().ceil() + 2.0 * PADDING_Y;
         let widest = menu
             .items
             .iter()
             .zip(&grouped)
             .map(|(item, grouped)| {
-                let layout = label(text, item, menu.font_size);
+                let layout = label(text, item, font_size);
                 layout.width() + if *grouped { GROUP_INDENT } else { 0.0 }
             })
             .fold(0.0f32, f32::max);
-        let width = (widest.ceil() + 2.0 * PADDING_X + 2.0 * BORDER).max(anchor.width);
+        let width = (widest.ceil() + 2.0 * PADDING_X + 2.0 * BORDER)
+            .max(anchor.width)
+            .min(bounds_w);
         let rows = menu.items.len().clamp(1, MAX_ROWS);
         let wanted = rows as f32 * row_height + 2.0 * BORDER;
-        // Below the select, or above it where there is more room; as high
-        // as there is room for.
-        let below = (window.height - anchor.bottom()).max(0.0);
-        let above = anchor.y.max(0.0);
-        let (y, height) = if wanted <= below || below >= above {
+        // Below the select, or above it where there is more room inside the
+        // web view; as high as there is room for without overlapping chrome.
+        let below = (bounds_bottom - anchor.bottom()).max(0.0);
+        let above = (anchor.y - bounds_y).max(0.0);
+        let (y, available_height) = if wanted <= below || below >= above {
             (
                 anchor.bottom(),
-                wanted.min(below.max(row_height + 2.0 * BORDER)),
+                wanted.min(below.max(row_height + 2.0 * BORDER).min(bounds_h)),
             )
         } else {
             let height = wanted.min(above);
             (anchor.y - height, height)
         };
-        let rows = clamp_floor::<usize>((height - 2.0 * BORDER) / row_height).clamp(1, rows);
-        let height = rows as f32 * row_height + 2.0 * BORDER;
+        let rows =
+            clamp_floor::<usize>((available_height - 2.0 * BORDER) / row_height).clamp(1, rows);
+        let height = (rows as f32 * row_height + 2.0 * BORDER).min(bounds_h);
+        let y = y.clamp(bounds_y, (bounds_bottom - height).max(bounds_y));
         let x = if menu.right_aligned {
             anchor.right() - width
         } else {
             anchor.x
         };
-        let x = x.min(window.width - width).max(0.0);
+        let x = x.min(bounds_right - width).max(bounds_x);
         let mut popup = Self {
             tab,
             highlighted: menu
@@ -128,7 +162,7 @@ impl PopupMenu {
                 .filter(|i| menu.items.get(*i).is_some_and(pickable)),
             items: menu.items,
             grouped,
-            font_size: menu.font_size,
+            font_size,
             color: menu.color,
             rect: RectF::new(x, y, width, height),
             row_height,
@@ -418,7 +452,7 @@ mod tests {
         }
     }
 
-    const WINDOW: SizeF = SizeF::new(800.0, 600.0);
+    const WINDOW: RectF = RectF::new(0.0, 0.0, 800.0, 600.0);
 
     fn popup(items: Vec<MenuItem>, selected: Option<u32>, anchor: RectF) -> PopupMenu {
         PopupMenu::new(
@@ -674,5 +708,57 @@ mod tests {
             .filter(|op| matches!(op, PaintOp::DrawGlyphs { .. }))
             .count();
         assert_eq!(glyphs, 2);
+    }
+
+    #[test]
+    fn popup_menu_stays_inside_web_view_bounds_and_never_overlaps_chrome() {
+        // Web view positioned below top toolbar (y=80) and right of sidebar (x=40).
+        let web_view = RectF::new(40.0, 80.0, 760.0, 520.0);
+        let items: Vec<MenuItem> = (0..10).map(|i| option(&format!("option {i}"))).collect();
+
+        // Even with negative/chrome-overlapping anchor and extreme font_size,
+        // the popup rect remains strictly inside `web_view`.
+        for (anchor, font_size, right_aligned) in [
+            (RectF::new(-50.0, -50.0, 200.0, 20.0), 500.0, false),
+            (RectF::new(0.0, 0.0, 120.0, 24.0), 0.0, false),
+            (RectF::new(750.0, 580.0, 300.0, 40.0), f32::NAN, true),
+            (RectF::new(100.0, 82.0, 2000.0, 20.0), 13.0, false),
+        ] {
+            let mut raw = menu(items.clone(), Some(0));
+            raw.font_size = font_size;
+            raw.right_aligned = right_aligned;
+            let p = PopupMenu::new(
+                TabId(1),
+                raw,
+                anchor,
+                web_view,
+                &mut TextContexts::new(true),
+            );
+            let rect = p.rect();
+            assert!(
+                rect.x >= web_view.x,
+                "popup left {} escaped web_view left {}",
+                rect.x,
+                web_view.x
+            );
+            assert!(
+                rect.y >= web_view.y,
+                "popup top {} overlapped top chrome (web_view.y = {})",
+                rect.y,
+                web_view.y
+            );
+            assert!(
+                rect.right() <= web_view.right() + 0.01,
+                "popup right {} exceeded web_view right {}",
+                rect.right(),
+                web_view.right()
+            );
+            assert!(
+                rect.bottom() <= web_view.bottom() + 0.01,
+                "popup bottom {} exceeded web_view bottom {}",
+                rect.bottom(),
+                web_view.bottom()
+            );
+        }
     }
 }

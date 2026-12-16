@@ -56,6 +56,7 @@ mod port_router;
 mod profile;
 mod render_process_host;
 mod renderer_budget;
+mod renderer_claim;
 mod shared_worker;
 pub mod shutdown;
 mod site_info;

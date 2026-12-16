@@ -174,7 +174,7 @@ struct QueuedChange {
     area: u64,
     change: StorageChange,
     source: u64,
-    url: BoundedUrl,
+    url: protocol::Unverified<BoundedUrl>,
     acked_pending: u32,
     bytes: usize,
 }
@@ -250,9 +250,9 @@ impl RendererWriteQueue {
         area: u64,
         change: StorageChange,
         source: u64,
-        url: BoundedUrl,
+        url: protocol::Unverified<BoundedUrl>,
         new_bytes: usize,
-    ) -> Result<(), (StorageChange, BoundedUrl)> {
+    ) -> Result<(), (StorageChange, protocol::Unverified<BoundedUrl>)> {
         match &change {
             StorageChange::Set { key, value } => {
                 let within_normal_quota =
@@ -431,8 +431,8 @@ impl RendererWriteQueue {
         area: u64,
         change: StorageChange,
         source: u64,
-        url: BoundedUrl,
-    ) -> Result<(), (StorageChange, BoundedUrl)> {
+        url: protocol::Unverified<BoundedUrl>,
+    ) -> Result<(), StorageChange> {
         let new_bytes = change_queue_bytes(&change, &url);
         if let Some(next_total) = self.fits_as_new(new_bytes, limits) {
             self.push_new(
@@ -480,18 +480,20 @@ impl RendererWriteQueue {
                 );
                 return Ok(());
             }
-            return self.try_coalesce_in_place(
-                last_barrier_seq,
-                limits,
-                area,
-                change,
-                source,
-                url,
-                new_bytes,
-            );
+            return self
+                .try_coalesce_in_place(
+                    last_barrier_seq,
+                    limits,
+                    area,
+                    change,
+                    source,
+                    url,
+                    new_bytes,
+                )
+                .map_err(|(change, _)| change);
         }
 
-        Err((change, url))
+        Err(change)
     }
 
     fn pop_front(&mut self) -> Option<QueuedChange> {
@@ -535,13 +537,13 @@ fn existing_change_coalescable(change: &StorageChange) -> bool {
     }
 }
 
-fn change_queue_bytes(change: &StorageChange, url: &BoundedUrl) -> usize {
+fn change_queue_bytes(change: &StorageChange, url: &protocol::Unverified<BoundedUrl>) -> usize {
     let payload = match change {
         StorageChange::Set { key, value } => key.len().saturating_add(value.len()),
         StorageChange::Remove { key } => key.len(),
         StorageChange::Clear => 0,
     };
-    payload.saturating_add(url.len())
+    payload.saturating_add(url.verify_ref(BoundedUrl::len))
 }
 
 enum NextTask {
@@ -932,7 +934,7 @@ impl DomStorageContext {
         area: u64,
         change: StorageChange,
         source: u64,
-        url: BoundedUrl,
+        url: protocol::Unverified<BoundedUrl>,
     ) {
         let rejected = {
             let mut guard = self
@@ -968,7 +970,7 @@ impl DomStorageContext {
                     self.shared.queue.cvar.notify_one();
                     None
                 }
-                Err((rejected_change, rejected_url)) => {
+                Err(rejected_change) => {
                     if was_empty {
                         guard.writes.remove(&renderer);
                     }
@@ -976,11 +978,11 @@ impl DomStorageContext {
                         .renderer_sinks
                         .get(&renderer)
                         .cloned()
-                        .map(|sink| (sink, rejected_change, rejected_url))
+                        .map(|sink| (sink, rejected_change))
                 }
             }
         };
-        if let Some((to_renderer, rejected_change, rejected_url)) = rejected {
+        if let Some((to_renderer, rejected_change)) = rejected {
             match rejected_change {
                 StorageChange::Set { key, .. } | StorageChange::Remove { key } => {
                     (to_renderer)(RendererMsg::StorageAreaChangeFailed {
@@ -996,7 +998,7 @@ impl DomStorageContext {
                         change: StorageChange::Clear,
                         old_value: None,
                         changed: false,
-                        url: rejected_url,
+                        url: BoundedUrl::default(),
                         source: Some(source),
                         acked_pending: 1,
                     });
@@ -1480,7 +1482,7 @@ impl LocalStorage {
         area: u64,
         change: StorageChange,
         source: u64,
-        url: BoundedUrl,
+        url: protocol::Unverified<BoundedUrl>,
         acked_pending: u32,
     ) {
         let Some(place) = self
@@ -1489,6 +1491,15 @@ impl LocalStorage {
             .and_then(|areas| areas.keys.get(&area))
             .cloned()
         else {
+            return;
+        };
+        let Some(url) = crate::renderer_claim::verify_storage_url(url, place.key.origin()) else {
+            tracing::warn!(
+                renderer,
+                area,
+                expected_origin = %place.key.origin().ascii_serialization(),
+                "dropping ChangeStorage with unauthorized URL claim"
+            );
             return;
         };
         let items = self.areas.entry(place.clone()).or_default();
@@ -1928,7 +1939,8 @@ mod tests {
             .open(1, to_renderer, place.clone())
             .expect("area opens")
             .area;
-        let url = BoundedUrl::try_new("https://coalesce.example/").unwrap();
+        let url =
+            protocol::Unverified::new(BoundedUrl::try_new("https://coalesce.example/").unwrap());
         let set = |k: &str, v: &str| StorageChange::Set {
             key: protocol::BoundedStorageString::try_new(k).unwrap(),
             value: protocol::BoundedStorageString::try_new(v).unwrap(),
@@ -2095,21 +2107,23 @@ mod tests {
                 .open(1, to_renderer.clone(), sess_b1.clone())
                 .unwrap()
                 .area;
-            let url = BoundedUrl::try_new("https://a.example/").unwrap();
+            let url = protocol::Unverified::new(BoundedUrl::try_new("https://a.example/").unwrap());
+            let url_b =
+                protocol::Unverified::new(BoundedUrl::try_new("https://b.example/").unwrap());
             let set = |k: &str, v: &str| StorageChange::Set {
                 key: protocol::BoundedStorageString::try_new(k).unwrap(),
                 value: protocol::BoundedStorageString::try_new(v).unwrap(),
             };
 
             storage.change(1, a_local, set("k1", "v1"), 1, url.clone(), 1);
-            storage.change(1, b_local, set("kb", "vb"), 1, url.clone(), 1);
+            storage.change(1, b_local, set("kb", "vb"), 1, url_b.clone(), 1);
             storage.commit(&sk_a.serialize().unwrap());
             storage.commit(&sk_b.serialize().unwrap());
             // Queue an uncommitted batch on `sk_a` as well.
             storage.change(1, a_local, set("k2", "pending"), 1, url.clone(), 1);
             storage.change(1, a_s1, set("s1", "tab1"), 1, url.clone(), 1);
             storage.change(1, a_s2, set("s2", "tab2"), 1, url.clone(), 1);
-            storage.change(1, b_s1, set("sb", "keep"), 1, url, 1);
+            storage.change(1, b_s1, set("sb", "keep"), 1, url_b, 1);
             msgs.lock().unwrap().clear();
 
             // Sanity-check in-memory items before clear.
@@ -2293,7 +2307,7 @@ mod tests {
 
     #[test]
     fn renderer_write_queue_coalesces_same_key_respects_clear_and_enforces_caps() {
-        let url = BoundedUrl::try_new("https://a.example/").unwrap();
+        let url = protocol::Unverified::new(BoundedUrl::try_new("https://a.example/").unwrap());
         let set = |k: &str, v: &str| StorageChange::Set {
             key: protocol::BoundedStorageString::try_new(k).unwrap(),
             value: protocol::BoundedStorageString::try_new(v).unwrap(),
@@ -2420,7 +2434,7 @@ mod tests {
 
     #[test]
     fn work_state_preempts_heavy_write_churn_for_open_and_blocks_gone_renderer_open() {
-        let url = BoundedUrl::try_new("https://a.example/").unwrap();
+        let url = protocol::Unverified::new(BoundedUrl::try_new("https://a.example/").unwrap());
         let key = StorageKey::first_party(&url::Url::parse("https://a.example/").unwrap().origin());
         let set = |k: &str, v: &str| StorageChange::Set {
             key: protocol::BoundedStorageString::try_new(k).unwrap(),
@@ -2526,5 +2540,100 @@ mod tests {
         ctx.close();
         assert!(ctx.closed_by(Instant::now() + Duration::from_secs(2)));
         assert!(sink_msgs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn change_rejects_cross_origin_and_invalid_urls_without_mutating_or_broadcasting() {
+        let ctx = DomStorageContext::new(&Profile::in_memory()).unwrap();
+        let origin = url::Url::parse("https://a.example/").unwrap().origin();
+        let key = StorageKey::of_frame(&origin, std::iter::empty());
+
+        let open_for = |renderer: u64, sink: Arc<Mutex<Vec<RendererMsg>>>| {
+            let (tx, rx) = crossbeam_channel::bounded::<Option<OpenedStorageArea>>(1);
+            ctx.open(
+                renderer,
+                Arc::new(move |msg| sink.lock().unwrap().push(msg)),
+                StorageKind::Local,
+                TabId(0),
+                key.clone(),
+                Box::new(move |opened| {
+                    let _ = tx.send(opened);
+                    Ok(())
+                }),
+            );
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .expect("storage area opens")
+        };
+
+        let sink1 = Arc::new(Mutex::new(Vec::new()));
+        let sink2 = Arc::new(Mutex::new(Vec::new()));
+        let opened1 = open_for(1, Arc::clone(&sink1));
+        let _opened2 = open_for(2, Arc::clone(&sink2));
+
+        let set_entry = |k: &str, v: &str| StorageChange::Set {
+            key: protocol::BoundedStorageString::try_new(k).unwrap(),
+            value: protocol::BoundedStorageString::try_new(v).unwrap(),
+        };
+
+        // Cross-origin, scheme-mismatch, javascript:, and unparseable URLs are refused.
+        for bad in [
+            "https://evil.example/page",
+            "http://a.example/page",
+            "javascript:alert(1)",
+            "about:crash",
+            "not-a-url",
+        ] {
+            let url = protocol::Unverified::new(BoundedUrl::try_new(bad).unwrap());
+            ctx.change(1, opened1.area, set_entry("spoof", bad), 1, url);
+        }
+
+        // Valid same-origin HTTP(S), same-origin blob:, about:blank, and about:srcdoc pass.
+        let valid_urls = [
+            "https://a.example/page",
+            "blob:https://a.example/11111111-2222-3333-4444-555555555555",
+            "about:blank",
+            "about:srcdoc",
+        ];
+        for (idx, valid) in valid_urls.iter().enumerate() {
+            let url = protocol::Unverified::new(BoundedUrl::try_new(*valid).unwrap());
+            ctx.change(
+                1,
+                opened1.area,
+                set_entry(&format!("k{idx}"), valid),
+                1,
+                url,
+            );
+        }
+
+        // Reopen on a third renderer to flush the storage thread and inspect persisted state.
+        let opened3 = open_for(3, Arc::new(Mutex::new(Vec::new())));
+        let items: Vec<(String, String)> = opened3
+            .items
+            .map(|wire| wire.decode().expect("decode opened storage items"))
+            .unwrap_or_default();
+        assert!(!items.iter().any(|(k, _)| k == "spoof"));
+        for (idx, valid) in valid_urls.iter().enumerate() {
+            let expected_key = format!("k{idx}");
+            assert!(
+                items.iter().any(|(k, v)| k == &expected_key && v == valid),
+                "expected {expected_key}={valid} to persist: {items:?}"
+            );
+        }
+
+        // Peer renderer received StorageAreaChanged broadcasts ONLY for the 4 valid URLs.
+        let broadcast_urls: Vec<String> = sink2
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|msg| match msg {
+                RendererMsg::StorageAreaChanged { url, .. } => Some(url.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(broadcast_urls, valid_urls);
+
+        ctx.close();
+        assert!(ctx.closed_by(Instant::now() + Duration::from_secs(2)));
     }
 }

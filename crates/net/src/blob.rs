@@ -521,8 +521,9 @@ pub(crate) fn respond(
         (mime::sniff(sample).to_owned(), None)
     });
     let effective_referrer = request
-        .referrer
-        .as_deref()
+        .trusted
+        .as_ref()
+        .and_then(|trusted| trusted.referrer.as_deref())
         .and_then(|src| url::Url::parse(src).ok())
         .zip(url::Url::parse(&request.url).ok())
         .and_then(|(src, dst)| {

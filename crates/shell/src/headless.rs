@@ -912,7 +912,8 @@ fn drive_with_partition(
                     }
                     _ => continue,
                 }
-                let is_main = local_root == Some(web_contents.frame_tree().root_local_token());
+                let is_main = renderer == web_contents.renderer_id()
+                    && local_root == Some(web_contents.frame_tree().root_local_token());
                 web_contents.on_renderer_message_for_root(&mut hosts, renderer, local_root, &msg);
                 match *msg {
                     RendererHostMsg::UpdateTitle(t) if is_main => title = Some(t.into_inner()),
@@ -920,7 +921,12 @@ fn drive_with_partition(
                         navigation_id,
                         failed_subresources: failed,
                         reftest_wait,
-                    } if is_main => {
+                    } if web_contents.is_verified_main_navigation(
+                        renderer,
+                        local_root,
+                        navigation_id,
+                    ) =>
+                    {
                         failed_subresources = failed.into_iter().map(String::from).collect();
                         if reftest_wait {
                             reftest_waiting =
@@ -935,7 +941,12 @@ fn drive_with_partition(
                     RendererHostMsg::ReftestWaitEnded {
                         navigation_id,
                         frame_token: Some(token),
-                    } if is_main => {
+                    } if web_contents.is_verified_main_navigation(
+                        renderer,
+                        local_root,
+                        navigation_id,
+                    ) =>
+                    {
                         reftest_waiting = None;
                         if frames_in_other_renderers(&web_contents) {
                             // Of every local root, as after a load: the
@@ -948,8 +959,14 @@ fn drive_with_partition(
                         }
                     }
                     RendererHostMsg::ReftestWaitEnded {
-                        frame_token: None, ..
-                    } if is_main => {
+                        navigation_id,
+                        frame_token: None,
+                    } if web_contents.is_verified_main_navigation(
+                        renderer,
+                        local_root,
+                        navigation_id,
+                    ) =>
+                    {
                         break Err("the renderer drew no frame for the loaded page".into());
                     }
                     RendererHostMsg::TestharnessResults {

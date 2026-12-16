@@ -332,13 +332,6 @@ impl SharedWorkerService {
             CredentialsMode::SameOrigin
         };
         resource_request.initiator = Some(origin_lock(&owner_params.origin));
-        resource_request.referrer = owner_params
-            .origin
-            .is_tuple()
-            .then_some(referrer)
-            .flatten()
-            .as_deref()
-            .and_then(protocol::network::sanitize_referrer_url);
         let mut trusted = if owner_params.origin.is_tuple() {
             owner_params.trusted.clone()
         } else {
@@ -346,6 +339,13 @@ impl SharedWorkerService {
         };
         trusted.embedder_policy = owner_params.policy_container.embedder_policy;
         trusted.referrer_policy = owner_params.policy_container.referrer_policy;
+        trusted.referrer = owner_params
+            .origin
+            .is_tuple()
+            .then_some(referrer)
+            .flatten()
+            .as_deref()
+            .and_then(protocol::network::sanitize_referrer_url);
         resource_request.trusted = Some(trusted);
 
         let is_blob = is_blob_url(parsed_url.as_str());

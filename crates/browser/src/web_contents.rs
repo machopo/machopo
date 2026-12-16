@@ -580,12 +580,32 @@ struct IdleFrameWait {
     is_main: bool,
 }
 
+/// Converts a [`VisualProperties`] viewport size from physical pixels to CSS
+/// pixels, returning `None` when the viewport has not yet been given a
+/// positive size.
+fn visual_properties_viewport_css(vp: VisualProperties) -> Option<SizeF> {
+    if vp.viewport_size.is_empty() {
+        return None;
+    }
+    let scale = if vp.device_scale_factor.is_finite() && vp.device_scale_factor > 0.0 {
+        vp.device_scale_factor
+    } else {
+        1.0
+    };
+    let physical = vp.viewport_size.to_f32();
+    let width = physical.width / scale;
+    let height = physical.height / scale;
+    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        .then_some(SizeF::new(width, height))
+}
+
 /// Stack-allocated [`InputHost`] adapter bridging [`InputRouter`] to
 /// `WebContents`'s [`FrameTree`] and UI event callback without cloning.
 struct WebContentsInputHost<'a> {
     tab: TabId,
     frame_sink_client_id: u32,
     frame_tree: &'a FrameTree,
+    main_visual_properties: VisualProperties,
     on_event: &'a Mutex<ContentsEventCallback>,
 }
 
@@ -647,6 +667,17 @@ impl InputHost for WebContentsInputHost<'_> {
         remote: RemoteFrameToken,
     ) -> Option<LocalFrameToken> {
         self.frame_tree.remote_child_local_root(parent_root, remote)
+    }
+
+    fn local_root_viewport_css(&self, root: LocalFrameToken) -> Option<SizeF> {
+        let vp = if root == self.frame_tree.root_local_token() {
+            self.main_visual_properties
+        } else {
+            self.frame_tree
+                .live_local_root_host(root)?
+                .visual_properties?
+        };
+        visual_properties_viewport_css(vp)
     }
 
     fn send_input_event(&mut self, root: LocalFrameToken, event: InputEvent) -> bool {
@@ -1056,11 +1087,14 @@ fn inherited_script_engine(
     None
 }
 
-/// A traversal within a document sent to `renderer` as its request
-/// `request`, navigation `navigation_id`.
+/// A traversal within a document sent to `renderer` (`local_root`, `frame` /
+/// `local_token`) as its request `request`, navigation `navigation_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SentTraversal {
     renderer: RendererId,
+    local_root: LocalFrameToken,
+    frame: FrameTreeNodeId,
+    local_token: LocalFrameToken,
     request: u64,
     navigation_id: u64,
 }
@@ -1472,6 +1506,7 @@ impl WebContents {
                 is_main_frame_navigation: false,
                 has_user_activation: false,
                 embedder_policy: Default::default(),
+                referrer: None,
                 referrer_policy: Default::default(),
             },
             policy_container: params.policy_container,
@@ -2047,10 +2082,10 @@ impl WebContents {
                 self.history_load(hosts, peers, frame, index, url, asked);
                 continue;
             }
-            let Some((local_frame, target_handle)) = self
+            let Some((local_frame, local_root, target_handle)) = self
                 .frame_tree
                 .host(frame)
-                .map(|host| (host.local_token, host.handle.clone()))
+                .map(|host| (host.local_token, host.local_root, host.handle.clone()))
             else {
                 continue;
             };
@@ -2074,6 +2109,9 @@ impl WebContents {
             let request = target_handle.next_request_id();
             let sent = SentTraversal {
                 renderer,
+                local_root,
+                frame,
+                local_token: local_frame,
                 request,
                 navigation_id,
             };
@@ -2154,14 +2192,45 @@ impl WebContents {
         }
     }
 
-    /// `renderer`'s answer to the traversal `navigation_id`: the traversal
-    /// taken out, if it was sent to that renderer (none of another's).
-    fn take_traversal(&mut self, renderer: RendererId, navigation_id: u64) -> bool {
-        let Some(at) = self
-            .same_document_traversals
-            .iter()
-            .position(|sent| sent.renderer == renderer && sent.navigation_id == navigation_id)
-        else {
+    /// `renderer`'s commit answer to the traversal `navigation_id` on
+    /// `(local_root, frame, local_token)`: removed only if all owning fields
+    /// match, so a spoofed frame or sibling local root cannot consume the real
+    /// frame's in-flight traversal.
+    fn take_traversal_for_frame(
+        &mut self,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        frame: FrameTreeNodeId,
+        local_token: LocalFrameToken,
+        navigation_id: u64,
+    ) -> bool {
+        let Some(at) = self.same_document_traversals.iter().position(|sent| {
+            sent.renderer == renderer
+                && sent.frame == frame
+                && sent.local_token == local_token
+                && sent.navigation_id == navigation_id
+                && local_root.is_none_or(|routed| sent.local_root == routed)
+        }) else {
+            return false;
+        };
+        self.same_document_traversals.swap_remove(at);
+        true
+    }
+
+    /// `renderer`'s failure answer (`SameDocumentNavigationFailed`) to the
+    /// traversal `navigation_id` on `local_root`: removed only if both
+    /// renderer and local root match.
+    fn take_traversal_for_root(
+        &mut self,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        navigation_id: u64,
+    ) -> bool {
+        let Some(at) = self.same_document_traversals.iter().position(|sent| {
+            sent.renderer == renderer
+                && sent.navigation_id == navigation_id
+                && local_root.is_none_or(|routed| sent.local_root == routed)
+        }) else {
             return false;
         };
         self.same_document_traversals.swap_remove(at);
@@ -4029,13 +4098,13 @@ impl WebContents {
             protocol::BoundedUrl::try_new(url.clone()).unwrap_or_else(|_| protocol::blocked_url());
         let mut request = ResourceRequest::new(bounded_url, destination);
         request.mode = protocol::network::RequestMode::Navigate;
-        request.referrer = nav_referrer
-            .as_deref()
-            .and_then(protocol::network::sanitize_referrer_url);
         request.referrer_policy = nav_request_policy;
         let mut trusted = self
             .frame_tree
             .navigation_params(frame, &url, asked.initiator);
+        trusted.referrer = nav_referrer
+            .as_deref()
+            .and_then(protocol::network::sanitize_referrer_url);
         if let Some(elsewhere) = asked
             .elsewhere
             .as_ref()
@@ -7359,6 +7428,7 @@ impl WebContents {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
             frame_tree: &self.frame_tree,
+            main_visual_properties: self.visual_properties,
             on_event: &self.launch.on_event,
         };
         self.input_router
@@ -7391,6 +7461,7 @@ impl WebContents {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
             frame_tree: &self.frame_tree,
+            main_visual_properties: self.visual_properties,
             on_event: &self.launch.on_event,
         };
         if hit_test.is_some() {
@@ -7421,6 +7492,7 @@ impl WebContents {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
             frame_tree: &self.frame_tree,
+            main_visual_properties: self.visual_properties,
             on_event: &self.launch.on_event,
         };
         self.input_router.tick_timeout(&mut host, Instant::now());
@@ -7488,9 +7560,58 @@ impl WebContents {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
             frame_tree: &self.frame_tree,
+            main_visual_properties: self.visual_properties,
             on_event: &self.launch.on_event,
         };
         self.input_router.pointer_left(&mut host);
+    }
+
+    /// Returns the CSS viewport size of `root`, if it is a live local root with
+    /// non-empty visual properties.
+    fn local_root_viewport_css(&self, root: LocalFrameToken) -> Option<SizeF> {
+        let vp = if root == self.frame_tree.root_local_token() {
+            self.visual_properties
+        } else {
+            self.frame_tree
+                .live_local_root_host(root)?
+                .visual_properties?
+        };
+        visual_properties_viewport_css(vp)
+    }
+
+    /// Whether `navigation_id` is the latest committed navigation of this tab's
+    /// main frame, sent by its owning renderer and (when routed) main local
+    /// root. Used by embedders to gate `DidFinishLoad` and `ReftestWaitEnded`.
+    pub fn is_verified_main_navigation(
+        &self,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        navigation_id: u64,
+    ) -> bool {
+        self.frame_tree
+            .is_committed_main_navigation(renderer, local_root, navigation_id)
+    }
+
+    /// Verifies that a main-frame-only message (`UpdateTitle`, `RequestClose`,
+    /// `RequestFocus`, `DidReceiveUserActivation`) came from this tab's main
+    /// local root. Terminates a renderer whose live non-main local root spoofs
+    /// a main-frame-only message while silently ignoring retired/racing roots.
+    fn verify_main_local_root(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+    ) -> bool {
+        if let Some(routed) = local_root {
+            if renderer == self.main_handle().id() && routed == self.frame_tree.root_local_token() {
+                return true;
+            }
+            if self.frame_tree.live_local_root_host(routed).is_some() {
+                self.received_bad_message_from(hosts, renderer, BadMessageReason::UnknownLocalRoot);
+            }
+            return false;
+        }
+        renderer == self.main_handle().id()
     }
 
     /// The cursor currently active for this tab, managed per local root
@@ -7516,15 +7637,19 @@ impl WebContents {
             .copied()
             .unwrap_or_default()
             .sanitized();
+        let tab_viewport = visual_properties_viewport_css(self.visual_properties);
         let caret_rect = state.caret_rect.and_then(|rect| {
             let host = WebContentsInputHost {
                 tab: self.tab,
                 frame_sink_client_id: self.frame_sink_client_id,
                 frame_tree: &self.frame_tree,
+                main_visual_properties: self.visual_properties,
                 on_event: &self.launch.on_event,
             };
-            self.input_router
-                .local_root_rect_in_tab(&host, focused, rect)
+            let mapped = self
+                .input_router
+                .local_root_rect_in_tab(&host, focused, rect)?;
+            crate::renderer_claim::clamp_rect_to_viewport(mapped, tab_viewport)
         });
         TextInputState {
             editable: state.editable,
@@ -7542,6 +7667,7 @@ impl WebContents {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
             frame_tree: &self.frame_tree,
+            main_visual_properties: self.visual_properties,
             on_event: &self.launch.on_event,
         };
         self.input_router
@@ -7578,6 +7704,7 @@ impl WebContents {
                 tab: self.tab,
                 frame_sink_client_id: self.frame_sink_client_id,
                 frame_tree: &self.frame_tree,
+                main_visual_properties: self.visual_properties,
                 on_event: &self.launch.on_event,
             };
             self.input_router
@@ -7593,6 +7720,7 @@ impl WebContents {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
             frame_tree: &self.frame_tree,
+            main_visual_properties: self.visual_properties,
             on_event: &self.launch.on_event,
         };
         self.input_router.on_all_local_roots_gone(&mut host);
@@ -8914,7 +9042,7 @@ impl WebContents {
         peers: &mut Peers<'_>,
         renderer: RendererId,
         source: Option<LocalFrameToken>,
-        source_origin: &str,
+        source_origin: &protocol::Unverified<String>,
         target: RemoteFrameToken,
         target_origin: Option<&str>,
         message: &protocol::renderer::TransferableMessage,
@@ -8934,27 +9062,13 @@ impl WebContents {
         };
         let mut checked_message = message.clone();
         checked_message.resolved_blobs_token = None;
-        let origin = if source_origin == "null" {
-            Some(url::Origin::new_opaque())
-        } else {
-            url::Url::parse(source_origin)
-                .ok()
-                .map(|url| url.origin())
-                .filter(|origin| origin.ascii_serialization() == source_origin)
+        let source_origin = match crate::renderer_claim::verify_post_message_source_origin(
+            source_origin,
+            hosts.host_by_id(renderer).and_then(|host| host.site_info()),
+        ) {
+            Ok(origin) => origin,
+            Err(reason) => return self.received_bad_message_from(hosts, renderer, reason),
         };
-        let allowed = origin.is_some_and(|origin| {
-            crate::site_info::allows_origin(
-                hosts.host_by_id(renderer).and_then(|host| host.site_info()),
-                &origin,
-            )
-        });
-        if !allowed {
-            return self.received_bad_message_from(
-                hosts,
-                renderer,
-                BadMessageReason::PostMessageInvalidSourceOrigin,
-            );
-        }
         if !checked_message.check() {
             return self.received_bad_message_from(
                 hosts,
@@ -9044,7 +9158,7 @@ impl WebContents {
                             host.handle.send(RendererMsg::PostMessageEvent {
                                 target: host.local_token,
                                 source,
-                                source_origin: source_origin.to_owned(),
+                                source_origin: source_origin.clone(),
                                 target_origin: target_origin.map(str::to_owned),
                                 message: out,
                             });
@@ -9140,22 +9254,27 @@ impl WebContents {
     ) {
         match msg {
             RendererHostMsg::DidReceiveUserActivation => {
-                if renderer == self.main_handle().id() {
+                if self.verify_main_local_root(hosts, renderer, local_root) {
                     self.main_frame_activated = true;
                 }
             }
             // To the renderer of the frame that embeds the sender's, which
             // knows the sender's frame by its proxy there.
             RendererHostMsg::ScrollRectToVisibleInParent { rect, params } => {
-                if let Some((parent_root, proxy)) = self
+                if let Some(sender) = self
                     .frame_tree
                     .resolve_sender_local_root(renderer, local_root)
-                    .and_then(|sender| self.frame_tree.parent_local_root_and_proxy(sender))
+                    && let Some((parent_root, proxy)) =
+                        self.frame_tree.parent_local_root_and_proxy(sender)
+                    && let Some(clamped_rect) = crate::renderer_claim::clamp_local_rect(
+                        *rect,
+                        self.local_root_viewport_css(sender),
+                    )
                     && let Some(host) = self.frame_tree.live_local_root_host(parent_root)
                 {
                     host.handle.send(RendererMsg::ScrollRectToVisible {
                         remote: proxy,
-                        rect: *rect,
+                        rect: clamped_rect,
                         params: *params,
                     });
                 }
@@ -9202,7 +9321,7 @@ impl WebContents {
                         BadMessageReason::InvalidTitle,
                     );
                 }
-                if renderer == self.main_handle().id() {
+                if self.verify_main_local_root(hosts, renderer, local_root) {
                     let title = title.as_str().to_owned();
                     self.title = title.clone();
                     self.controller.set_title(title);
@@ -9224,6 +9343,15 @@ impl WebContents {
                         );
                     }
                 };
+                if let Some(routed) = local_root
+                    && self.frame_tree.host_local_root_of(node, *frame) != Some(routed)
+                {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::UnknownLocalRoot,
+                    );
+                }
                 let previous_loader = self.frame_tree.current_loader(node);
                 let replaced =
                     match self
@@ -9287,13 +9415,6 @@ impl WebContents {
                     },
                     None => None,
                 };
-                // A traversal's answer, of one sent to this renderer
-                // alone (another's is nothing).
-                if let Some(id) = navigation_id
-                    && !self.take_traversal(renderer, *id)
-                {
-                    return;
-                }
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
                     Some(LocalLookup::Current(node)) => node,
                     Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => return,
@@ -9305,6 +9426,23 @@ impl WebContents {
                         );
                     }
                 };
+                if let Some(routed) = local_root
+                    && self.frame_tree.host_local_root_of(node, *frame) != Some(routed)
+                {
+                    return self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::UnknownLocalRoot,
+                    );
+                }
+                // A traversal's answer, of one sent to this renderer, local
+                // root, and frame alone (another's is silently ignored without
+                // consuming the real frame's traversal).
+                if let Some(id) = navigation_id
+                    && !self.take_traversal_for_frame(renderer, local_root, node, *frame, *id)
+                {
+                    return;
+                }
                 if !replace && navigation_id.is_none() {
                     let count = self.entries_heard.entry(renderer).or_insert(0);
                     *count = count.saturating_add(1);
@@ -9395,9 +9533,9 @@ impl WebContents {
                     self.replaced(navigation);
                 }
             }
-            // Of a traversal sent to this renderer alone.
+            // Of a traversal sent to this renderer and local root alone.
             RendererHostMsg::SameDocumentNavigationFailed { navigation_id } => {
-                if self.take_traversal(renderer, *navigation_id) {
+                if self.take_traversal_for_root(renderer, local_root, *navigation_id) {
                     self.same_document_navigation_failed(hosts, peers, *navigation_id);
                 }
             }
@@ -9609,7 +9747,7 @@ impl WebContents {
                 },
             ),
             RendererHostMsg::RequestClose => {
-                if renderer == self.main_handle().id() {
+                if self.verify_main_local_root(hosts, renderer, local_root) {
                     self.close_requested = true;
                 }
             }
@@ -9622,7 +9760,7 @@ impl WebContents {
             | RendererHostMsg::PortLaneLeft { .. }
             | RendererHostMsg::ClosePort { .. } => {}
             RendererHostMsg::RequestFocus => {
-                if renderer == self.main_handle().id() {
+                if self.verify_main_local_root(hosts, renderer, local_root) {
                     self.focus_requested = true;
                 }
             }
@@ -9707,24 +9845,34 @@ impl WebContents {
                     None => {}
                 }
                 self.popup_root = Some((sender_root, answer));
-                let bounds = {
+                let local_vp = self.local_root_viewport_css(sender_root);
+                let tab_vp = visual_properties_viewport_css(self.visual_properties);
+                let verified = {
                     let host = WebContentsInputHost {
                         tab: self.tab,
                         frame_sink_client_id: self.frame_sink_client_id,
                         frame_tree: &self.frame_tree,
+                        main_visual_properties: self.visual_properties,
                         on_event: &self.launch.on_event,
                     };
-                    self.input_router
-                        .local_root_rect_in_tab(&host, sender_root, menu.bounds)
+                    crate::renderer_claim::verify_popup_menu(
+                        menu.clone(),
+                        local_vp,
+                        |local_bounds| {
+                            self.input_router.local_root_rect_in_tab(
+                                &host,
+                                sender_root,
+                                local_bounds,
+                            )
+                        },
+                        tab_vp,
+                    )
                 };
-                match bounds {
-                    Some(bounds) => {
-                        self.popup_menu = Some(protocol::renderer::PopupMenu {
-                            bounds,
-                            ..menu.clone()
-                        });
+                match verified {
+                    Some(menu) => {
+                        self.popup_menu = Some(menu);
                     }
-                    // Nowhere to put it: the select hears it was dismissed.
+                    // Invalid bounds or nowhere to put it: the select hears it was dismissed.
                     None => self.popup_menu_closed(protocol::renderer::PopupMenuResult::Canceled {
                         by_press: false,
                     }),
@@ -9754,6 +9902,13 @@ impl WebContents {
                 if self.frame_tree.live_local_root_host(sender_root).is_none() {
                     return;
                 }
+                if sender_root != self.frame_tree.focused_local_root()
+                    && !self
+                        .pending_focus_advance
+                        .is_some_and(|pending| pending.target_root == sender_root)
+                {
+                    return;
+                }
                 // A traversal of its own: it replaces any going on (a Tab
                 // pressed again before the last one's landed).
                 if sender_root == self.frame_tree.root_local_token() {
@@ -9776,6 +9931,7 @@ impl WebContents {
                         tab: self.tab,
                         frame_sink_client_id: self.frame_sink_client_id,
                         frame_tree: &self.frame_tree,
+                        main_visual_properties: self.visual_properties,
                         on_event: &self.launch.on_event,
                     };
                     self.input_router.on_input_event_ack(
@@ -9796,6 +9952,7 @@ impl WebContents {
                         tab: self.tab,
                         frame_sink_client_id: self.frame_sink_client_id,
                         frame_tree: &self.frame_tree,
+                        main_visual_properties: self.visual_properties,
                         on_event: &self.launch.on_event,
                     };
                     self.input_router.on_hit_test_result(
@@ -9841,6 +9998,7 @@ impl WebContents {
                         tab: self.tab,
                         frame_sink_client_id: self.frame_sink_client_id,
                         frame_tree: &self.frame_tree,
+                        main_visual_properties: self.visual_properties,
                         on_event: &self.launch.on_event,
                     };
                     self.input_router.on_clipboard_paste_ack(
@@ -9879,7 +10037,9 @@ impl WebContents {
                     .frame_tree
                     .resolve_sender_local_root(renderer, local_root)
                 {
-                    let sanitized = state.sanitized();
+                    let local_vp = self.local_root_viewport_css(sender_root);
+                    let sanitized =
+                        crate::renderer_claim::verify_text_input_state(*state, local_vp);
                     self.text_input_states.insert(sender_root, sanitized);
                     if sender_root == self.frame_tree.focused_local_root() {
                         let mapped = self.text_input_state();
@@ -9995,9 +10155,9 @@ impl WebContents {
                 // A frame under a parent of another renderer: its iframe
                 // fires `load` there, before that renderer hears it stopped
                 // loading (so the parent's own `load` comes after).
-                if let Some(node) = self
-                    .frame_tree
-                    .mark_navigation_loaded(renderer, *navigation_id)
+                if let Some(node) =
+                    self.frame_tree
+                        .mark_navigation_loaded(renderer, local_root, *navigation_id)
                     && let Some(parent) = self
                         .frame_tree
                         .parent(node)
@@ -12055,7 +12215,7 @@ mod tests {
             Some(root_token),
             &RendererHostMsg::RouteMessageEvent {
                 source: Some(root_token),
-                source_origin: "null".to_owned(),
+                source_origin: protocol::Unverified::new("null".to_owned()),
                 target: protocol::RemoteFrameToken([0xAA; 16]),
                 target_origin: None,
                 message: protocol::renderer::TransferableMessage {
@@ -12079,7 +12239,7 @@ mod tests {
             None,
             &RendererHostMsg::RouteMessageEvent {
                 source: None,
-                source_origin: "null".to_owned(),
+                source_origin: protocol::Unverified::new("null".to_owned()),
                 target: protocol::RemoteFrameToken([0xBB; 16]),
                 target_origin: None,
                 message: protocol::renderer::TransferableMessage {
@@ -12461,14 +12621,14 @@ mod tests {
             .drain_detached_messages_for_testing();
         let show = |id| RendererHostMsg::ShowPopupMenu {
             id,
-            menu: protocol::renderer::PopupMenu {
+            menu: protocol::Unverified::new(protocol::renderer::PopupMenu {
                 bounds: gfx::RectF::new(0.0, 0.0, 100.0, 20.0),
                 font_size: 13.0,
                 color: gfx::Color::BLACK,
                 items: Vec::new(),
                 selected: None,
                 right_aligned: false,
-            },
+            }),
         };
         let accepted = protocol::renderer::PopupMenuResult::Accepted {
             index: 0,
@@ -12588,14 +12748,14 @@ mod tests {
             .drain_detached_messages_for_testing();
         let show = |id| RendererHostMsg::ShowPopupMenu {
             id,
-            menu: protocol::renderer::PopupMenu {
+            menu: protocol::Unverified::new(protocol::renderer::PopupMenu {
                 bounds: gfx::RectF::new(0.0, 0.0, 100.0, 20.0),
                 font_size: 13.0,
                 color: gfx::Color::BLACK,
                 items: Vec::new(),
                 selected: None,
                 right_aligned: false,
-            },
+            }),
         };
 
         contents.on_renderer_message_for_root(&mut hosts, renderer, Some(root), &show(1));
@@ -13557,6 +13717,480 @@ mod tests {
         assert_eq!(seen_names.lock().unwrap().as_slice(), [""]);
         assert_eq!(contents.frame_tree.name(root), Some(""));
 
+        contents.shutdown(&mut hosts);
+    }
+
+    /// Helper: installs a same-renderer child local root (`A -> B -> sub.A`
+    /// topology) under `contents` and returns `(renderer, main_root, child, child_root)`.
+    fn attach_same_renderer_child_local_root(
+        contents: &mut WebContents,
+        hosts: &mut RenderProcessHosts,
+    ) -> (
+        RendererId,
+        LocalFrameToken,
+        FrameTreeNodeId,
+        LocalFrameToken,
+    ) {
+        let parent_host = contents.frame_tree.root_host().clone();
+        let renderer = parent_host.renderer_id();
+        let main_root = parent_host.local_token;
+        let child = contents
+            .frame_tree
+            .add_child_from(
+                renderer,
+                main_root,
+                local_frame_token(),
+                &protocol::bounded_frame_name("child"),
+                false,
+                SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
+            )
+            .unwrap()
+            .unwrap();
+        let child_root = local_frame_token();
+        let child_host = FrameHost::new_local_root(
+            Rc::clone(&parent_host.site_instance),
+            hosts.host_by_id(renderer).unwrap().handle_for(child_root),
+            child_root,
+            FrameSinkId {
+                client_id: 1,
+                sink_id: 2,
+            },
+        )
+        .with_visual_properties(VisualProperties {
+            viewport_size: Size::new(200, 100),
+            device_scale_factor: 1.0,
+            local_surface_id: LocalSurfaceId::default(),
+            viewport_intersection: None,
+            throttled: false,
+            scrolling_disabled: false,
+        });
+        let _ = contents.frame_tree.set_speculative_host(child, child_host);
+        contents.frame_tree.committing_on(
+            child,
+            child_root,
+            100,
+            "https://a.example/sub",
+            CommittedOrigin {
+                origin: url::Url::parse("https://a.example/").unwrap().origin(),
+                local: false,
+            },
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .did_commit_on(child, child_root, 100, "https://a.example/sub")
+            .unwrap();
+        (renderer, main_root, child, child_root)
+    }
+
+    /// A sibling local root in the same renderer (`A -> B -> sub.A`) cannot
+    /// spoof main-frame-only messages (`UpdateTitle`, `RequestClose`,
+    /// `RequestFocus`, `DidReceiveUserActivation`) or commit the main frame's
+    /// local token from the child root's route.
+    #[test]
+    fn same_process_subframe_local_root_cannot_spoof_main_frame_messages() {
+        for msg in [
+            RendererHostMsg::UpdateTitle(protocol::BoundedTitle::try_new("spoof").unwrap()),
+            RendererHostMsg::RequestClose,
+            RendererHostMsg::RequestFocus,
+            RendererHostMsg::DidReceiveUserActivation,
+        ] {
+            let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+            let (renderer, _main_root, _child, child_root) =
+                attach_same_renderer_child_local_root(&mut contents, &mut hosts);
+            contents.on_renderer_message_for_root(&mut hosts, renderer, Some(child_root), &msg);
+            assert_eq!(contents.title(), "", "msg={msg:?}");
+            assert!(!contents.take_close_requested(), "msg={msg:?}");
+            assert!(!contents.take_focus_requested(), "msg={msg:?}");
+            assert!(!contents.main_frame_activated, "msg={msg:?}");
+            assert_eq!(
+                contents.crashed_info().and_then(|info| info.bad_message),
+                Some(BadMessageReason::UnknownLocalRoot),
+                "subframe local root spoofing {msg:?} must trigger UnknownLocalRoot"
+            );
+            contents.shutdown(&mut hosts);
+        }
+
+        // Cross-local-root DidCommitNavigation (child_root naming main_root token)
+        // triggers UnknownLocalRoot without mutating committed_url.
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let (renderer, main_root, _child, child_root) =
+            attach_same_renderer_child_local_root(&mut contents, &mut hosts);
+        let root = contents.frame_tree.root();
+        contents.frame_tree.committing_on(
+            root,
+            main_root,
+            5,
+            "https://a.example/",
+            CommittedOrigin {
+                origin: url::Url::parse("https://a.example/").unwrap().origin(),
+                local: false,
+            },
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(child_root),
+            &RendererHostMsg::DidCommitNavigation {
+                frame: main_root,
+                navigation_id: 5,
+                url: protocol::BoundedUrl::try_new("https://a.example/").unwrap(),
+            },
+        );
+        assert_eq!(contents.last_committed_url(), None);
+        assert_eq!(
+            contents.crashed_info().and_then(|info| info.bad_message),
+            Some(BadMessageReason::UnknownLocalRoot)
+        );
+        contents.shutdown(&mut hosts);
+    }
+
+    /// `SentTraversal` is bound to `(renderer, local_root, frame, local_token)`:
+    /// neither a sibling frame's `DidCommitSameDocumentNavigation` nor a sibling
+    /// local root's `SameDocumentNavigationFailed` can hijack or consume the
+    /// real frame's pending same-document traversal.
+    #[test]
+    fn same_document_traversal_rejects_cross_frame_and_cross_local_root_spoofing() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let (renderer, main_root, _child, child_root) =
+            attach_same_renderer_child_local_root(&mut contents, &mut hosts);
+        let root = contents.frame_tree.root();
+        let in_process_child_token = local_frame_token();
+        let _in_process_child = contents
+            .frame_tree
+            .add_child_from(
+                renderer,
+                main_root,
+                in_process_child_token,
+                &protocol::bounded_frame_name("same_proc"),
+                false,
+                SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
+            )
+            .unwrap()
+            .unwrap();
+
+        // Commit main frame at /one, push /two, and start a same-document traversal back to /one.
+        let origin_a = CommittedOrigin {
+            origin: url::Url::parse("https://a.example/").unwrap().origin(),
+            local: false,
+        };
+        contents.frame_tree.committing_on(
+            root,
+            main_root,
+            1,
+            "https://a.example/one",
+            origin_a,
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::DidCommitNavigation {
+                frame: main_root,
+                navigation_id: 1,
+                url: protocol::BoundedUrl::try_new("https://a.example/one").unwrap(),
+            },
+        );
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::DidCommitSameDocumentNavigation {
+                frame: main_root,
+                url: protocol::BoundedUrl::try_new("https://a.example/two").unwrap(),
+                replace: false,
+                state: None,
+                blobs: protocol::BoundedHistoryBlobs::new(),
+                resolved_blobs_token: None,
+                navigation_id: None,
+            },
+        );
+        let _ = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(contents.go_back(&mut hosts));
+        let nav_id = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing()
+            .into_iter()
+            .find_map(|(_, msg)| match msg {
+                RendererMsg::CommitSameDocumentNavigation { navigation_id, .. } => {
+                    Some(navigation_id)
+                }
+                _ => None,
+            })
+            .expect("browser sent CommitSameDocumentNavigation");
+
+        // 1. Sibling in-process child frame attempting to commit main's traversal
+        //    is ignored and does NOT consume the pending traversal.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::DidCommitSameDocumentNavigation {
+                frame: in_process_child_token,
+                url: protocol::BoundedUrl::try_new("https://a.example/spoof").unwrap(),
+                replace: false,
+                state: None,
+                blobs: protocol::BoundedHistoryBlobs::new(),
+                resolved_blobs_token: None,
+                navigation_id: Some(nav_id),
+            },
+        );
+        assert_eq!(contents.last_committed_url(), Some("https://a.example/two"));
+        assert_eq!(contents.same_document_traversals.len(), 1);
+
+        // 2. Sibling local root (`child_root`) attempting to fail main's traversal
+        //    via SameDocumentNavigationFailed is ignored and does NOT consume it.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(child_root),
+            &RendererHostMsg::SameDocumentNavigationFailed {
+                navigation_id: nav_id,
+            },
+        );
+        assert_eq!(contents.same_document_traversals.len(), 1);
+
+        // 3. The real main frame can still commit the traversal cleanly.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::DidCommitSameDocumentNavigation {
+                frame: main_root,
+                url: protocol::BoundedUrl::try_new("https://a.example/one").unwrap(),
+                replace: false,
+                state: None,
+                blobs: protocol::BoundedHistoryBlobs::new(),
+                resolved_blobs_token: None,
+                navigation_id: Some(nav_id),
+            },
+        );
+        assert_eq!(contents.last_committed_url(), Some("https://a.example/one"));
+        assert!(contents.same_document_traversals.is_empty());
+        contents.shutdown(&mut hosts);
+    }
+
+    /// `TakeFocus` is honored only for the currently focused local root (or the
+    /// target of an active `pending_focus_advance`), blocking unfocused local
+    /// roots from stealing or ejecting focus.
+    #[test]
+    fn take_focus_ignores_unfocused_local_roots() {
+        let (mut contents, mut hosts, events) = detached_tab(test_flags());
+        let (renderer, main_root, child, child_root) =
+            attach_same_renderer_child_local_root(&mut contents, &mut hosts);
+        let _ = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        while events.try_recv().is_ok() {}
+
+        // Focus is currently on main_root: child_root's TakeFocus is ignored.
+        assert_eq!(contents.frame_tree.focused_local_root(), main_root);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(child_root),
+            &RendererHostMsg::TakeFocus { reverse: false },
+        );
+        assert!(!contents.focus_advance_pending());
+        assert!(
+            hosts
+                .host_by_id(renderer)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+                .is_empty()
+        );
+
+        // Move focus to child_root: main_root's TakeFocus is now ignored (no ContentsEvent::TakeFocus).
+        contents.set_focused_frame(child, None, false);
+        assert_eq!(contents.frame_tree.focused_local_root(), child_root);
+        while events.try_recv().is_ok() {}
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::TakeFocus { reverse: false },
+        );
+        let mut saw_take_focus = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, ContentsEvent::TakeFocus { .. }) {
+                saw_take_focus = true;
+            }
+        }
+        assert!(
+            !saw_take_focus,
+            "unfocused main_root must not emit TakeFocus"
+        );
+
+        // Move focus back to main_root: main_root's TakeFocus is honored.
+        let root = contents.frame_tree.root();
+        contents.set_focused_frame(root, None, false);
+        while events.try_recv().is_ok() {}
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::TakeFocus { reverse: true },
+        );
+        let mut saw_reverse_take_focus = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, ContentsEvent::TakeFocus { reverse: true }) {
+                saw_reverse_take_focus = true;
+            }
+        }
+        assert!(saw_reverse_take_focus);
+        contents.shutdown(&mut hosts);
+    }
+
+    /// `ShowPopupMenu`, `UpdateTextInputState`, and `ScrollRectToVisibleInParent`
+    /// clamp untrusted geometry to the reporting local root and tab viewports
+    /// and reject non-finite coordinates.
+    #[test]
+    fn renderer_ui_geometry_claims_are_clamped_to_viewports() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        contents.visual_properties.viewport_size = Size::new(800, 600);
+        contents.visual_properties.device_scale_factor = 2.0; // CSS tab viewport: 400x300
+        let (renderer, main_root, child, child_root) =
+            attach_same_renderer_child_local_root(&mut contents, &mut hosts);
+        let proxy = protocol::RemoteFrameToken([0x55; 16]);
+        let root_si = Rc::clone(&contents.frame_tree.root_host().site_instance);
+        contents.frame_tree.insert_proxy(
+            child,
+            renderer,
+            crate::frame_tree::RemoteFrameProxy {
+                token: proxy,
+                site_instance: root_si,
+            },
+        );
+        let _ = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+
+        // 1. ShowPopupMenu clamps bounds to tab CSS viewport (400x300) and font_size to 128.0.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::ShowPopupMenu {
+                id: 1,
+                menu: protocol::Unverified::new(protocol::renderer::PopupMenu {
+                    bounds: gfx::RectF::new(-50.0, -40.0, 9999.0, 9999.0),
+                    font_size: 5000.0,
+                    color: gfx::Color::BLACK,
+                    items: Vec::new(),
+                    selected: None,
+                    right_aligned: false,
+                }),
+            },
+        );
+        let menu = contents.take_popup_menu().expect("clamped popup shown");
+        assert_eq!(menu.bounds, gfx::RectF::new(0.0, 0.0, 400.0, 300.0));
+        assert_eq!(menu.font_size, crate::renderer_claim::MAX_POPUP_FONT_SIZE);
+
+        // Non-finite popup bounds cancel the popup immediately.
+        let _ = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::ShowPopupMenu {
+                id: 2,
+                menu: protocol::Unverified::new(protocol::renderer::PopupMenu {
+                    bounds: gfx::RectF::new(f32::NAN, 0.0, 10.0, 10.0),
+                    font_size: 13.0,
+                    color: gfx::Color::BLACK,
+                    items: Vec::new(),
+                    selected: None,
+                    right_aligned: false,
+                }),
+            },
+        );
+        assert!(contents.take_popup_menu().is_none());
+        let sent = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        assert!(sent.iter().any(|(_, msg)| matches!(
+            msg,
+            RendererMsg::PopupMenuClosed {
+                id: 2,
+                result: protocol::renderer::PopupMenuResult::Canceled { by_press: false }
+            }
+        )));
+
+        // 2. UpdateTextInputState clamps caret_rect to tab viewport (400x300).
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::UpdateTextInputState(protocol::Unverified::new(TextInputState {
+                editable: true,
+                ime_enabled: true,
+                caret_rect: Some(gfx::RectF::new(-100.0, 290.0, 150.0, 50.0)),
+            })),
+        );
+        assert_eq!(
+            contents.text_input_state().caret_rect,
+            Some(gfx::RectF::new(0.0, 290.0, 50.0, 10.0))
+        );
+
+        // 3. ScrollRectToVisibleInParent clamps to child's 200x100 viewport and drops NaN.
+        let _ = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(child_root),
+            &RendererHostMsg::ScrollRectToVisibleInParent {
+                rect: protocol::Unverified::new(gfx::RectF::new(-20.0, 90.0, 500.0, 80.0)),
+                params: gfx::ScrollIntoViewParams {
+                    block: gfx::ScrollAlignment::Nearest,
+                    inline: gfx::ScrollAlignment::Nearest,
+                    nearest_only: false,
+                },
+            },
+        );
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(child_root),
+            &RendererHostMsg::ScrollRectToVisibleInParent {
+                rect: protocol::Unverified::new(gfx::RectF::new(f32::NAN, 0.0, 10.0, 10.0)),
+                params: gfx::ScrollIntoViewParams {
+                    block: gfx::ScrollAlignment::Nearest,
+                    inline: gfx::ScrollAlignment::Nearest,
+                    nearest_only: false,
+                },
+            },
+        );
+        let scrolled: Vec<gfx::RectF> = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .drain_detached_messages_for_testing()
+            .into_iter()
+            .filter_map(|(_, msg)| match msg {
+                RendererMsg::ScrollRectToVisible { rect, .. } => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolled, vec![gfx::RectF::new(0.0, 90.0, 200.0, 10.0)]);
         contents.shutdown(&mut hosts);
     }
 }

@@ -1802,10 +1802,11 @@ pub enum RemoteHitTestResult {
     Local,
     /// The point landed inside the content box of the live out-of-process
     /// child `<iframe>` identified by `remote`, at `point` in that child's CSS
-    /// pixel space.
+    /// pixel space (verified/clamped by the browser against the child's known
+    /// viewport bounds).
     Remote {
         remote: crate::RemoteFrameToken,
-        point: PointF,
+        point: crate::Unverified<PointF>,
     },
 }
 
@@ -2292,7 +2293,7 @@ pub enum RendererHostMsg {
     RouteMessageEvent {
         source: Option<crate::LocalFrameToken>,
         #[wire_len(legacy_unbounded)]
-        source_origin: String,
+        source_origin: crate::Unverified<String>,
         target: crate::RemoteFrameToken,
         #[wire_len(legacy_unbounded)]
         target_origin: Option<String>,
@@ -2315,7 +2316,7 @@ pub enum RendererHostMsg {
     ShowPopupMenu {
         id: u64,
         #[wire_len(legacy_unbounded)]
-        menu: PopupMenu,
+        menu: crate::Unverified<PopupMenu>,
     },
     /// The select whose list is shown went away (lost the focus, was
     /// removed, its document went), or its list closed on a press outside
@@ -2368,7 +2369,7 @@ pub enum RendererHostMsg {
     /// `scrollIntoView`, `focus()`, an automated click's scroll). The
     /// browser passes it on.
     ScrollRectToVisibleInParent {
-        rect: RectF,
+        rect: crate::Unverified<RectF>,
         params: gfx::ScrollIntoViewParams,
     },
     /// `LocalFrameHost::UpdateUserActivationState`: user input activated a
@@ -2651,7 +2652,7 @@ pub enum RendererHostMsg {
         area: u64,
         change: StorageChange,
         source: u64,
-        url: crate::BoundedUrl,
+        url: crate::Unverified<crate::BoundedUrl>,
     },
     /// The renderer has none of its areas any more (its DOM replaced by
     /// another engine's): the next `OpenLocalStorage` of a frame gives the
@@ -2754,7 +2755,7 @@ pub enum RendererHostMsg {
     /// availability, and caret rectangle (`WidgetHost::TextInputStateChanged`),
     /// sent only when the state changes after a task or rendering update.
     /// @boundary size=fixed; retain=tab-input-state; auth=renderer-scope
-    UpdateTextInputState(TextInputState),
+    UpdateTextInputState(crate::Unverified<TextInputState>),
     /// The answer to `RendererMsg::RequestIdleFrame`: the frame that went
     /// to Viz, if one did (its token, as an input's ack names its frame).
     /// @boundary size=fixed; reply=for RendererMsg::RequestIdleFrame; auth=renderer-scope

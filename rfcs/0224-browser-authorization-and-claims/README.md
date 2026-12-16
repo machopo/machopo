@@ -1,7 +1,7 @@
 # RFC 0224：編號和宣稱由 Browser 查（E1）
 
 - 開始日期：2026-12-17
-- 狀態：📝 草稿（6 條頂層設計決定皆已於 2026-12-17 確認）
+- 狀態：🚧 已排程：2026-12-17（第 1 階段實作中，進度見 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 E1（`roadmap.md` 的「軌道 E：授權」）。依賴 K2（[RFC 0205](../0205-boundary-stress-suite/README.md) 的假 renderer 測試骨架），與 E3（[RFC 0206](../0206-cross-origin-data-filtering/README.md)）成對構成性質 5（規則 8、9）的雙向防護。
 - 細節：[`details.md`](details.md)（現行程式碼逐項盤點、全部 19 列 `可（沒有測試）` 與額外 `Z5` 清單、設計選項分析與三家瀏覽器對照）
 
@@ -179,9 +179,14 @@
 5. **（`5A`）封鎖本機 `127.0.0.1` DevTools／WebDriver 管理 port**：於 `crates/net` 新增 `BlockedLoopbackPorts`（`AtomicBool` 快路徑＋`ip.to_canonical()` 判 `is_loopback() || is_unspecified()`），於 `url_loader.rs`、`http.rs`（直連＋`MappedHostResolver`）與 `websocket.rs::connect_tcp` 三處封鎖；同時註冊 `shell` 的 `DevToolsHttpHandler::port()` 與 `machopodriver` 經 `--block-loopback-port` 傳入的 WebDriver port；不擴大套用通用 Fetch bad port 至一般 HTTP 載入。不選只封 DevTools 忽略 `machopodriver`（`5B`）。
 6. **（`6A`）假 renderer 反面測試覆蓋**：沿用 K2 `FakeRenderer` 骨架於 `crates/browser/tests/it/` 新增 `authorization` 模組，逐列覆蓋 `inventory.md` 全部 19 列 `可（沒有測試）`、全部本次修復項目與剩餘 `Z5` 檢查，連同 `net`/`driver`/`shell` 測試隨 CI 執行；不建 TLA+／Verus 模型。不選略過既有 19 列（`6B`）。
 
+2026-12-17 確認（第 1 階段細部決定）：
+
+7. **（`1-1A`）`ChangeStorage.url` 合法口徑與違規處置**：合法口徑為 `parsed.origin() == *place.key.origin()`（涵蓋同源 HTTP(S) 與同源 `blob:`）或 `parsed.scheme() == "about" && matches!(parsed.path(), "blank" | "srcdoc")`（避免誤殺合法繼承同源的 `about:blank`/`about:srcdoc` iframe）；`DomStorageContext::change` 檢出違規 URL 時記 `warn!` 並直接拒寫且不廣播 `StorageAreaChanged`，不新接背景執行緒回 UI thread 的 `BadMessage` 管道。不選新增跨執行緒 `InvalidStorageUrl` 殺行程（`1-1B`）。
+8. **（`1-2A`）第 1 階段違規宣稱與歸屬檢查處置分級**：零新增 `BadMessageReason`、嚴格守住規則 4 不誤殺正常頁面：`ShowPopupMenu`／`UpdateTextInputState`／`ScrollRectToVisibleInParent`／`HitTestResult` 遇非有限值丟棄、其餘 clamp 至送訊 `local_root` 與 web view；`SentTraversal` 跨框／錯 `local_root`、`DidFinishLoad`／`ReftestWaitEnded` 過期或未知編號、`TakeFocus` 非焦點 root 一律靜默忽略（且不消耗正確 frame 的 pending 狀態）；`DidCommitNavigation` 與主框專屬訊息錯 `local_root` 沿用既有 `BadMessageReason::UnknownLocalRoot`（或 `CommitOfUnknownFrame`），非跨源 destination 跨站 referrer 沿用既有 `BadMessageReason::InvalidReferrer`。不選為座標越界或焦點競態新增 `BadMessageReason`（`1-2B`）。
+
 ## 待決定
 
-每階段開工前確認該段細部實作決定（例如第 1 階段各違規宣稱採靜默丟棄、clamp 或 `BadMessageReason` 分級；第 2 階段 `DevToolsSessionState`／`DevToolsMessage` 遇已卸載競態時是否沿用退役寬限期或靜默忽略）。
+第 2、3 階段開工前各自確認該段細部實作決定（第 2 階段：`DevToolsSessionState`／`DevToolsMessage` 遇已卸載競態時是否沿用退役寬限期或靜默忽略）。
 
 ## 之後的可能
 
