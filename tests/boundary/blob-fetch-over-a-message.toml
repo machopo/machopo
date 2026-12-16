@@ -1,12 +1,9 @@
-# `fetch()` of a `blob:` URL of 200 MiB that the page made in memory. Its
-# load would come by a pipe, as any body does; but registering the URL
-# puts the whole blob in the renderer's message to the browser, more than
-# one carries: the URL is never there, and the fetch fails.
+# `fetch()` of a `blob:` URL of 200 MiB that the page made in memory:
+# registering the URL carries none of the blob, which the browser pulls
+# into its blob storage; the load waits for it, and its body comes by a
+# pipe, as any body does.
 page = "blob-fetch-over-a-message.html"
 # A blob given a URL is the browser's to keep (as Chrome's blob storage,
-# which grows by 270 MiB here): its 200 MiB, and some.
-memory_limit_mib = 512
-
-[expected]
-result = ["page:a fetch of a blob: URL of 200 MiB"]
-limitation = "網路"
+# which grows by 270 MiB here): its 200 MiB, charged to the renderer's
+# share of 256 MiB, and the rings it is pulled and read through.
+memory_limit_mib = 320

@@ -227,12 +227,17 @@ fn messages_made_reach_what_takes_the_pages_loader() {
         .expect("a variant");
     let (_, partition) = shared();
     let page = page();
+    // Registered: found, even if its blob is broken (what a blob made up
+    // is, as what the renderer keeps can't be made here).
     let loads = |url: &str| {
         let request = ResourceRequest::try_new(url, RequestDestination::Document).unwrap();
-        partition.network().read_blob_url(&request, None).is_ok()
+        !matches!(
+            partition.network().read_blob_url(&request, None),
+            Err(err) if err.code == protocol::network::NetErrorCode::FileNotFound
+        )
     };
     let mut registered = 0;
-    for seed in 0..1000 {
+    for seed in 0..3000 {
         let mut renderer = FakeRenderer::new(partition.clone());
         renderer.commit(&page, COMMIT).expect("the page committed");
         let mut input = crate::message_generator::bytes(seed, 256);
@@ -253,9 +258,11 @@ fn messages_made_reach_what_takes_the_pages_loader() {
         }
         renderer.shutdown();
     }
-    // A blob URL of the page's origin is one URL in nine, and a message
-    // without a worker one in two: 20 of these 1000 register through the
-    // page's loader, 2 when every loader is made up (a small number now
-    // and then the page's).
-    assert!(registered >= 10, "{registered}");
+    // A blob URL of the page's origin is one URL in nine, a message
+    // without a worker one in two, and a blob a broken one one in three
+    // (one the renderer keeps can't be made here, and one of the browser's
+    // made up is refused): 28 of these 3000 register through the page's
+    // loader, 3 when every loader is made up (a small number now and then
+    // the page's).
+    assert!(registered >= 14, "{registered}");
 }

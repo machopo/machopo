@@ -232,21 +232,24 @@ impl BlobUrls {
         let Ok(bounded_url) = BoundedUrl::try_new(url) else {
             return;
         };
-        self.state
-            .borrow_mut()
-            .live
-            .insert(url.to_owned(), (owner, loader));
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::RegisterBlobUrl {
-            worker: None,
-            loader,
-            url: bounded_url,
-            mime_type: data.type_().to_owned(),
-            data: crate::blob::to_blob_url_data(data),
-        });
+        // Not sent (the browser is gone): nothing to revoke, and its
+        // getter let go.
+        if self
+            .to_browser
+            .send(RendererHostMsg::RegisterBlobUrl {
+                worker: None,
+                loader,
+                url: bounded_url,
+                mime_type: data.type_().to_owned(),
+                data: crate::blob::to_blob_url_data(data),
+            })
+            .is_ok()
+        {
+            self.state
+                .borrow_mut()
+                .live
+                .insert(url.to_owned(), (owner, loader));
+        }
     }
 
     /// Queues revocation of `url` on behalf of `loader`, even if another
@@ -790,6 +793,18 @@ mod tests {
     /// can revoke within the shared partition, while duplicate revokes from
     /// the same loader and loader 0 are suppressed; a frame's URLs are
     /// revoked when its document goes, the other frames' kept.
+    /// A URL whose registration wasn't sent (the browser is gone) isn't
+    /// live: its document going revokes nothing.
+    #[test]
+    fn a_blob_url_not_sent_is_not_live() {
+        let (to_browser, from_renderer) = crossbeam_channel::unbounded();
+        let urls = BlobUrls::new(to_browser.into());
+        drop(from_renderer);
+        let blob = dom::BlobData::from_shared(std::sync::Arc::from(&b"hi"[..]), String::new());
+        urls.register("blob:null/1", FrameId(1), 3, &blob);
+        assert!(urls.state.borrow().live.is_empty());
+    }
+
     #[test]
     fn blob_urls_are_registered_and_revoked() {
         let (to_browser, from_renderer) = crossbeam_channel::unbounded();
@@ -806,8 +821,13 @@ mod tests {
                     loader,
                     url,
                     mime_type,
-                    data: protocol::blob::BlobUrlData::Data(bytes),
-                } => (loader, url.into(), mime_type, bytes.to_vec()),
+                    data: protocol::blob::BlobUrlData::Getter(getter),
+                } => (
+                    loader,
+                    url.into(),
+                    mime_type,
+                    getter.own_bytes().unwrap().to_vec(),
+                ),
                 other => panic!("{other:?}"),
             })
             .collect();

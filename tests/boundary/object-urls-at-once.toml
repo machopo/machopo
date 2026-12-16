@@ -1,13 +1,9 @@
-# Ten blobs of 100 MiB, each given a URL: each URL's message carries its
-# whole blob to the browser, which keeps it outside the blobs' budget.
-# (In a debug build the ten queued at once were past what the renderer's
-# channel may have queued, and it ended itself; not on the ci build, with
-# ten, twenty or forty.)
+# Ten blobs of 100 MiB, each given a URL: each URL's message carries none
+# of its blob, which the browser pulls into its blob storage, charged to
+# the renderer's share of it first: two fit, the rest are broken (their
+# URLs load nothing), and the renderer goes on.
 page = "object-urls-at-once.html"
-# The browser may keep some of a page's blobs: Chrome keeps about 500 MiB
-# of these, and refuses the rest.
-memory_limit_mib = 768
-
-[expected]
-result = ["browser-memory"]
-limitation = "隔離"
+# The blobs the browser keeps for a renderer are 256 MiB at most (Chrome
+# keeps about 500 MiB of these, and refuses the rest), and the rings
+# they are pulled through 64 MiB.
+memory_limit_mib = 320

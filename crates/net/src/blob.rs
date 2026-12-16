@@ -16,17 +16,23 @@
 //! threads: the IO thread marks the URL revoked for loads in order with them,
 //! and the UI thread forgets it in order with the navigations asked for
 //! before.
+//!
+//! A blob the renderer keeps is pulled into the browser as its URL is
+//! registered: until it is here, the URL stands for a blob still coming,
+//! which a load waits for (Chromium's `BlobReader` waits for a blob still
+//! being built). The pull goes on while anyone wants the blob: a URL
+//! standing for it, or a load waiting for it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use tokio::sync::watch;
 
 use ipc::data_pipe::Consumer;
 use protocol::WorkerToken;
 use protocol::network::{
-    LoadResult, NetError, NetErrorCode, ResourceRequest, ResourceResponse, ResponseHead,
-    ResponseTainting, parse_single_range,
+    NetError, NetErrorCode, ResourceRequest, ResponseHead, ResponseTainting, parse_single_range,
 };
 use site::StorageKey;
 use url::Url;
@@ -81,6 +87,47 @@ impl BlobContent {
     }
 }
 
+/// What a registered URL has of its blob.
+#[derive(Clone)]
+pub(crate) enum Stored {
+    Ready(BlobContent),
+    /// Still coming: `Some` once it came. The entry holds a receiver, and
+    /// so does each load waiting for it; once none does, its pull stops.
+    Coming(watch::Receiver<Option<BlobContent>>),
+}
+
+impl Stored {
+    /// The blob, once it came: broken if its pull went without it.
+    pub(crate) async fn arrived(self) -> BlobContent {
+        match self {
+            Self::Ready(content) => content,
+            Self::Coming(mut coming) => coming
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|content| content.clone())
+                .unwrap_or(BlobContent::Broken),
+        }
+    }
+}
+
+/// The blob of a URL registered still to come ([`BlobUrlRegistry::register_coming`]):
+/// whoever pulls it gives it here. Its [`unwanted`](Self::unwanted) says
+/// once nothing wants it.
+pub(crate) struct Coming(watch::Sender<Option<BlobContent>>);
+
+impl Coming {
+    /// It came: to the loads waiting for it, and those to come.
+    pub(crate) fn arrived(self, content: BlobContent) {
+        self.0.send_replace(Some(content));
+    }
+
+    /// Once no URL stands for the blob and no load waits for it.
+    pub(crate) async fn unwanted(&self) {
+        self.0.closed().await;
+    }
+}
+
 /// Body produced when opening a `blob:` URL without forcing remote sources into
 /// memory on the caller's thread.
 pub enum StreamingBlobBody {
@@ -104,7 +151,7 @@ struct Entry {
     owner_worker: Option<WorkerToken>,
     partition: BlobPartition,
     mime_type: String,
-    content: BlobContent,
+    content: Stored,
     /// The policy container of the document or worker that made it, which a
     /// document or worker of it inherits (a top-level document its opener
     /// policy too).
@@ -186,6 +233,59 @@ impl BlobUrlRegistry {
         url: &str,
         mime_type: String,
         content: BlobContent,
+        policy_container: PolicyContainer,
+    ) -> Result<(), BlobUrlTaken> {
+        self.register_stored(
+            owner_renderer,
+            owner_worker,
+            partition,
+            url,
+            mime_type,
+            Stored::Ready(content),
+            policy_container,
+        )
+    }
+
+    /// [`Self::register_content`] of a blob still to come, which whoever
+    /// pulls it gives the [`Coming`]: `None` for a URL that doesn't parse,
+    /// which nothing stands for.
+    pub(crate) fn register_coming(
+        &self,
+        owner_renderer: u64,
+        owner_worker: Option<WorkerToken>,
+        partition: BlobPartition,
+        url: &str,
+        mime_type: String,
+        policy_container: PolicyContainer,
+    ) -> Result<Option<Coming>, BlobUrlTaken> {
+        if key(url).is_none() {
+            return Ok(None);
+        }
+        let (coming, stored) = watch::channel(None);
+        self.register_stored(
+            owner_renderer,
+            owner_worker,
+            partition,
+            url,
+            mime_type,
+            Stored::Coming(stored),
+            policy_container,
+        )?;
+        Ok(Some(Coming(coming)))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separates lifetime ownership (renderer/worker), partition authorisation, and blob payload"
+    )]
+    fn register_stored(
+        &self,
+        owner_renderer: u64,
+        owner_worker: Option<WorkerToken>,
+        partition: BlobPartition,
+        url: &str,
+        mime_type: String,
+        content: Stored,
         policy_container: PolicyContainer,
     ) -> Result<(), BlobUrlTaken> {
         let Some(key) = key(url) else {
@@ -276,28 +376,20 @@ impl BlobUrlRegistry {
             .retain(|_, entry| entry.owner_renderer != owner_renderer);
     }
 
-    /// Fetch's "scheme fetch" of the `blob:` URL `request` is for, from
-    /// `requester` (a subresource: only a URL in the same partition and not
-    /// revoked), or for a navigation (`None`): a network error unless it is a
-    /// `GET` of a matching URL; the blob, or the range of it a `Range` header
-    /// asks for.
-    pub(crate) fn load(
-        &self,
-        request: &ResourceRequest,
-        requester: Option<&BlobPartition>,
-    ) -> LoadResult {
-        self.load_inner(request, requester, true)
-    }
-
-    pub(crate) fn open(
+    /// The blob `request`'s URL stands for, and its type, looked up now (a
+    /// revoke after this doesn't reach it): for `requester` (a subresource:
+    /// only a URL in the same partition, and not revoked if
+    /// `check_revoked`), or for a navigation (`None`). A network error
+    /// unless it is a `GET` of a matching URL.
+    pub(crate) fn look_up(
         &self,
         request: &ResourceRequest,
         requester: Option<&BlobPartition>,
         check_revoked: bool,
-    ) -> Result<StreamingBlobResponse, NetError> {
+    ) -> Result<(String, Stored), NetError> {
         let not_found = || NetError::new(NetErrorCode::FileNotFound, request.url.clone());
         let key = key(&request.url).ok_or_else(not_found)?;
-        let (mime_type, content) = {
+        let found = {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = entries
                 .get(&key)
@@ -315,175 +407,195 @@ impl BlobUrlRegistry {
                 format!("{}: a blob URL takes only GET", request.url),
             ));
         }
-        if matches!(content, BlobContent::Broken) {
+        Ok(found)
+    }
+}
+
+/// Fetch's "scheme fetch" of a `blob:` URL ([`BlobUrlRegistry::look_up`]'s
+/// result): the response to `request` of the blob `content`, of
+/// `mime_type`: the blob, or the range of it a `Range` header asks for.
+pub(crate) fn respond(
+    request: &ResourceRequest,
+    mime_type: String,
+    content: BlobContent,
+) -> Result<StreamingBlobResponse, NetError> {
+    if matches!(content, BlobContent::Broken) {
+        return Err(NetError::new(
+            NetErrorCode::Failed,
+            format!("{}: blob is unreadable", request.url),
+        ));
+    }
+    // The response shares or streams the blob's bytes, whole or sliced.
+    let full_length = content.len();
+    let range = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+        .map(|(_, value)| value.as_str());
+    let (status, status_text, start, slice_len, content_range) = match range {
+        None => (200, "OK", 0_u64, full_length, None),
+        Some(value) => {
+            let invalid = || {
+                NetError::new(
+                    NetErrorCode::Failed,
+                    format!("{}: unsatisfiable range {value}", request.url),
+                )
+            };
+            let value: String = value.chars().filter(|c| !matches!(c, ' ' | '\t')).collect();
+            let (start, end) = match parse_single_range(&value).ok_or_else(invalid)? {
+                // The last `end` bytes.
+                (None, Some(suffix)) => (
+                    full_length.saturating_sub(suffix),
+                    full_length.saturating_sub(1),
+                ),
+                (Some(start), end) => {
+                    if start >= full_length {
+                        return Err(invalid());
+                    }
+                    // Not 0: `start` is below it (exact).
+                    let last = full_length.saturating_sub(1);
+                    (start, end.map_or(last, |end| end.min(last)))
+                }
+                (None, None) => return Err(invalid()),
+            };
+            if full_length == 0 {
+                return Err(invalid());
+            }
+            let slice_len = end
+                .checked_sub(start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(invalid)?;
+            (
+                206,
+                "Partial Content",
+                start,
+                slice_len,
+                Some(format!("bytes {start}-{end}/{full_length}")),
+            )
+        }
+    };
+    let (body, sniff_sample) = match content {
+        BlobContent::Bytes(bytes) => {
+            let end_exclusive = start.checked_add(slice_len).ok_or_else(|| {
+                NetError::new(
+                    NetErrorCode::Failed,
+                    format!("{}: range overflow", request.url),
+                )
+            })?;
+            let start_usize = usize::try_from(start).unwrap_or(bytes.len());
+            let end_usize = usize::try_from(end_exclusive).unwrap_or(bytes.len());
+            let sliced = bytes.slice(start_usize..end_usize);
+            let sample = sliced.clone();
+            (StreamingBlobBody::Bytes(sliced), Some(sample))
+        }
+        BlobContent::Source { source, offset, .. } => {
+            let read_offset = offset.checked_add(start).ok_or_else(|| {
+                NetError::new(
+                    NetErrorCode::Failed,
+                    format!("{}: range overflow", request.url),
+                )
+            })?;
+            let consumer = source.open_range(read_offset, slice_len).map_err(|err| {
+                NetError::new(NetErrorCode::Failed, format!("{}: {err}", request.url))
+            })?;
+            (StreamingBlobBody::Pipe(consumer), None)
+        }
+        BlobContent::Broken => {
             return Err(NetError::new(
                 NetErrorCode::Failed,
                 format!("{}: blob is unreadable", request.url),
             ));
         }
-        // The response shares or streams the blob's bytes, whole or sliced.
-        let full_length = content.len();
-        let range = request
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("range"))
-            .map(|(_, value)| value.as_str());
-        let (status, status_text, start, slice_len, content_range) = match range {
-            None => (200, "OK", 0_u64, full_length, None),
-            Some(value) => {
-                let invalid = || {
-                    NetError::new(
-                        NetErrorCode::Failed,
-                        format!("{}: unsatisfiable range {value}", request.url),
-                    )
-                };
-                let value: String = value.chars().filter(|c| !matches!(c, ' ' | '\t')).collect();
-                let (start, end) = match parse_single_range(&value).ok_or_else(invalid)? {
-                    // The last `end` bytes.
-                    (None, Some(suffix)) => (
-                        full_length.saturating_sub(suffix),
-                        full_length.saturating_sub(1),
-                    ),
-                    (Some(start), end) => {
-                        if start >= full_length {
-                            return Err(invalid());
-                        }
-                        // Not 0: `start` is below it (exact).
-                        let last = full_length.saturating_sub(1);
-                        (start, end.map_or(last, |end| end.min(last)))
-                    }
-                    (None, None) => return Err(invalid()),
-                };
-                if full_length == 0 {
-                    return Err(invalid());
-                }
-                let slice_len = end
-                    .checked_sub(start)
-                    .and_then(|d| d.checked_add(1))
-                    .ok_or_else(invalid)?;
-                (
-                    206,
-                    "Partial Content",
-                    start,
-                    slice_len,
-                    Some(format!("bytes {start}-{end}/{full_length}")),
-                )
-            }
-        };
-        let (body, sniff_sample) = match content {
-            BlobContent::Bytes(bytes) => {
-                let end_exclusive = start.checked_add(slice_len).ok_or_else(|| {
-                    NetError::new(
-                        NetErrorCode::Failed,
-                        format!("{}: range overflow", request.url),
-                    )
-                })?;
-                let start_usize = usize::try_from(start).unwrap_or(bytes.len());
-                let end_usize = usize::try_from(end_exclusive).unwrap_or(bytes.len());
-                let sliced = bytes.slice(start_usize..end_usize);
-                let sample = sliced.clone();
-                (StreamingBlobBody::Bytes(sliced), Some(sample))
-            }
-            BlobContent::Source { source, offset, .. } => {
-                let read_offset = offset.checked_add(start).ok_or_else(|| {
-                    NetError::new(
-                        NetErrorCode::Failed,
-                        format!("{}: range overflow", request.url),
-                    )
-                })?;
-                let consumer = source.open_range(read_offset, slice_len).map_err(|err| {
-                    NetError::new(NetErrorCode::Failed, format!("{}: {err}", request.url))
-                })?;
-                (StreamingBlobBody::Pipe(consumer), None)
-            }
-            BlobContent::Broken => {
-                return Err(NetError::new(
-                    NetErrorCode::Failed,
-                    format!("{}: blob is unreadable", request.url),
-                ));
-            }
-        };
-        let mut headers = vec![
-            ("content-length".to_owned(), slice_len.to_string()),
-            ("content-type".to_owned(), mime_type.clone()),
-        ];
-        if let Some(content_range) = content_range {
-            headers.push(("content-range".to_owned(), content_range));
-        }
-        // A blob of no type is sniffed inline when already resident; streaming
-        // entries avoid blocking the IO thread and fall back to sniffing empty.
-        let (essence, charset) = mime::parse_content_type(&mime_type).unwrap_or_else(|| {
-            let sample = sniff_sample.as_deref().unwrap_or(&[]);
-            (mime::sniff(sample).to_owned(), None)
+    };
+    let mut headers = vec![
+        ("content-length".to_owned(), slice_len.to_string()),
+        ("content-type".to_owned(), mime_type.clone()),
+    ];
+    if let Some(content_range) = content_range {
+        headers.push(("content-range".to_owned(), content_range));
+    }
+    // A blob of no type is sniffed inline when already resident; streaming
+    // entries avoid blocking the IO thread and fall back to sniffing empty.
+    let (essence, charset) = mime::parse_content_type(&mime_type).unwrap_or_else(|| {
+        let sample = sniff_sample.as_deref().unwrap_or(&[]);
+        (mime::sniff(sample).to_owned(), None)
+    });
+    let effective_referrer = request
+        .referrer
+        .as_deref()
+        .and_then(|src| url::Url::parse(src).ok())
+        .zip(url::Url::parse(&request.url).ok())
+        .and_then(|(src, dst)| {
+            let policy = request.referrer_policy.or_fallback(
+                request
+                    .trusted
+                    .as_ref()
+                    .map_or(Default::default(), |trusted| trusted.referrer_policy),
+            );
+            crate::referrer::determine_referrer(&src, &dst, policy)
         });
-        let effective_referrer = request
-            .referrer
-            .as_deref()
-            .and_then(|src| url::Url::parse(src).ok())
-            .zip(url::Url::parse(&request.url).ok())
-            .and_then(|(src, dst)| {
-                let policy = request.referrer_policy.or_fallback(
-                    request
-                        .trusted
-                        .as_ref()
-                        .map_or(Default::default(), |trusted| trusted.referrer_policy),
-                );
-                crate::referrer::determine_referrer(&src, &dst, policy)
-            });
-        Ok(StreamingBlobResponse {
-            head: ResponseHead {
-                url: request.url.as_str().to_owned(),
-                status,
-                status_text: status_text.to_owned(),
-                redirected: false,
-                tainting: ResponseTainting::Basic,
-                mime_type: essence,
-                charset,
-                headers,
-                // Timed by whoever loaded it.
-                timing: None,
-                remote_address: None,
-                protocol: "blob".to_owned(),
-                encoded_headers_length: 0,
-                was_fetched_via_cache: false,
-                effective_referrer,
-                permanent_redirect_url: None,
-            },
-            expected_len: slice_len,
-            body,
-        })
-    }
-
-    fn load_inner(
-        &self,
-        request: &ResourceRequest,
-        requester: Option<&BlobPartition>,
-        check_revoked: bool,
-    ) -> LoadResult {
-        let opened = self.open(request, requester, check_revoked)?;
-        match opened.body {
-            StreamingBlobBody::Bytes(bytes) => Ok(ResourceResponse {
-                head: opened.head,
-                encoded_body_length: 0,
-                body: bytes.into(),
-            }),
-            StreamingBlobBody::Pipe(_) => Err(NetError::new(
-                NetErrorCode::Failed,
-                format!(
-                    "{}: streaming blob URL requires async open_blob_url",
-                    request.url
-                ),
-            )),
-        }
-    }
+    Ok(StreamingBlobResponse {
+        head: ResponseHead {
+            url: request.url.as_str().to_owned(),
+            status,
+            status_text: status_text.to_owned(),
+            redirected: false,
+            tainting: ResponseTainting::Basic,
+            mime_type: essence,
+            charset,
+            headers,
+            // Timed by whoever loaded it.
+            timing: None,
+            remote_address: None,
+            protocol: "blob".to_owned(),
+            encoded_headers_length: 0,
+            was_fetched_via_cache: false,
+            effective_referrer,
+            permanent_redirect_url: None,
+        },
+        expected_len: slice_len,
+        body,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use protocol::network::{CrossOriginEmbedderPolicy, RequestDestination};
+    use protocol::network::{
+        CrossOriginEmbedderPolicy, LoadResult, RequestDestination, ResourceResponse,
+    };
 
     use super::*;
     use crate::cross_origin_opener_policy::CrossOriginOpenerPolicy;
+
+    impl BlobUrlRegistry {
+        /// [`Self::look_up`] and [`respond`], now, of a blob registered at
+        /// hand.
+        fn open(
+            &self,
+            request: &ResourceRequest,
+            requester: Option<&BlobPartition>,
+            check_revoked: bool,
+        ) -> Result<StreamingBlobResponse, NetError> {
+            let (mime_type, stored) = self.look_up(request, requester, check_revoked)?;
+            let Stored::Ready(content) = stored else {
+                panic!("{}: the blob is still coming", request.url)
+            };
+            respond(request, mime_type, content)
+        }
+
+        /// [`Self::open`] of a blob in memory, the whole response.
+        fn load(&self, request: &ResourceRequest, requester: Option<&BlobPartition>) -> LoadResult {
+            let opened = self.open(request, requester, true)?;
+            match opened.body {
+                StreamingBlobBody::Bytes(bytes) => Ok(ResourceResponse {
+                    head: opened.head,
+                    encoded_body_length: 0,
+                    body: bytes.into(),
+                }),
+                StreamingBlobBody::Pipe(_) => panic!("{}: not in memory", request.url),
+            }
+        }
+    }
 
     /// The policy container of the document that made `URL`.
     const MAKERS: PolicyContainer = PolicyContainer {

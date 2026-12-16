@@ -2523,7 +2523,7 @@ pub enum RendererHostMsg {
     /// Process-level (`local_root: None`).
     ScriptPaused { paused: bool },
     /// `BlobURLStore::Register` (`URL.createObjectURL`): `url` stands for
-    /// a blob of `bytes` and `mime_type` (its type, maybe empty), scoped to
+    /// the blob `data` of `mime_type` (its type, maybe empty), scoped to
     /// the creator's `StorageKey` (or opaque creator context) for subresources
     /// and available for navigations, until revoked or the renderer goes, or
     /// the worker that registered it (`worker`, its thread sending it; none:
@@ -2531,7 +2531,9 @@ pub enum RendererHostMsg {
     /// channel. Handled on the IO thread. Through `loader`, the loader of the
     /// document or worker whose realm made it: `url`'s origin is to be the
     /// loader's, or opaque (`BlobURLStoreImpl`'s store is bound to its
-    /// frame's origin), and no other renderer's URL.
+    /// frame's origin), and no other renderer's URL. A blob the renderer
+    /// keeps the browser pulls into its blob storage once, now, charged to
+    /// the renderer's blob budget; its loads wait for that.
     /// @boundary size=legacy-unbounded; retain=blob-registry; auth=loader-origin
     RegisterBlobUrl {
         worker: Option<crate::WorkerToken>,
@@ -2539,7 +2541,6 @@ pub enum RendererHostMsg {
         url: crate::BoundedUrl,
         #[wire_len(legacy_unbounded)]
         mime_type: String,
-        #[wire_len(legacy_unbounded)]
         data: crate::blob::BlobUrlData,
     },
     /// `localStorage` or `sessionStorage` (`kind`) first used in frame

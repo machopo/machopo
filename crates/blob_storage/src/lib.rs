@@ -43,7 +43,7 @@ use std::time::Instant;
 
 use base::budget::{Budget, Charge};
 use bytes::Bytes;
-use ipc::data_pipe::{self, Consumer};
+use ipc::data_pipe::{self, Consumer, Read, ReadInto};
 use protocol::blob::{
     BLOB_PIPE_CAPACITY_BYTES, BLOB_READ_CHUNK_BYTES, BlobError, BlobPartWire,
     DEFAULT_PARTITION_MEMORY_BUDGET_BYTES, MAX_BLOB_BYTE_LENGTH, MAX_BLOB_ITEMS,
@@ -337,6 +337,134 @@ impl Drop for BlobLease {
     }
 }
 
+/// Room in a [`BlobStorageContext`] for bytes still to come
+/// ([`BlobStorageContext::reserve_bytes_for`]): charged to a renderer's
+/// budget and to its partition's until the blob it is filled with takes the
+/// charge over, or until it is dropped.
+pub struct BytesReservation {
+    inner: Arc<Shared>,
+    len: u64,
+    /// The renderer's; `None` once a blob took it over, and with it the
+    /// partition's.
+    charge: Option<Charge>,
+}
+
+impl BytesReservation {
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// A blob of the bytes `consumer` gives, which are to be as many as
+    /// were reserved: read into room taken for all of them at once, so
+    /// copied once. [`BlobError::NotReadable`] if fewer or more come,
+    /// [`BlobError::OutOfMemory`] if the room can't be had. Dropped before
+    /// it is done (no one wants the blob), it lets `consumer` and the
+    /// reservation go.
+    pub async fn fill_from(self, mut consumer: Consumer) -> Result<BlobLease, BlobError> {
+        let len = usize::try_from(self.len).map_err(|_| BlobError::OutOfMemory)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| BlobError::OutOfMemory)?;
+        let readable = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::clone(&readable);
+        consumer.watch(move || wake.notify_one());
+        loop {
+            // Enabled before the read: what comes after it wakes the wait
+            // below.
+            let notified = readable.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let remaining = len.saturating_sub(bytes.len());
+            // No more than the room left goes into it, so it never grows
+            // (and copies what it has); a byte past it is a giver that
+            // gives more than it said.
+            let read = if remaining == 0 {
+                match consumer.read(1) {
+                    Read::Data(_) => return Err(BlobError::NotReadable),
+                    Read::Empty => ReadInto::Empty,
+                    Read::Done => ReadInto::Done,
+                }
+            } else {
+                consumer
+                    .read_into(&mut bytes, remaining)
+                    .map_err(|_| BlobError::OutOfMemory)?
+            };
+            match read {
+                ReadInto::Data(_) => {}
+                ReadInto::Empty => notified.await,
+                ReadInto::Done => break,
+            }
+        }
+        if bytes.len() != len {
+            return Err(BlobError::NotReadable);
+        }
+        self.fill(Bytes::from(bytes))
+    }
+
+    /// A blob of `data`, as long as was reserved, which takes the charges
+    /// over.
+    fn fill(mut self, data: Bytes) -> Result<BlobLease, BlobError> {
+        let items: Arc<[BlobItem]> = if data.is_empty() {
+            Arc::from(Vec::new())
+        } else {
+            Arc::from(vec![BlobItem::Bytes(data)])
+        };
+        let mut state = self.inner.lock();
+        if state.closed {
+            drop(state);
+            return Err(BlobError::ShuttingDown);
+        }
+        let Ok(id) = alloc_blob_id(&mut state) else {
+            drop(state);
+            return Err(BlobError::OutOfMemory);
+        };
+        state.entries.insert(
+            id,
+            BlobEntry {
+                total_refs: 1,
+                state: EntryState::Ready {
+                    items,
+                    logical_len: self.len,
+                    memory_bytes: self.len,
+                    _charge: self.charge.take(),
+                },
+            },
+        );
+        drop(state);
+        Ok(BlobLease {
+            inner: Arc::clone(&self.inner),
+            id,
+            logical_len: self.len,
+            broken_error: None,
+        })
+    }
+}
+
+impl Drop for BytesReservation {
+    fn drop(&mut self) {
+        // Not filled: the partition's is given back here, the renderer's
+        // as the charge goes.
+        if self.charge.take().is_some() {
+            let mut state = self.inner.lock();
+            state.total_memory_bytes = state.total_memory_bytes.saturating_sub(self.len);
+        }
+    }
+}
+
+impl fmt::Debug for BytesReservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BytesReservation")
+            .field("len", &self.len)
+            .field("filled", &self.charge.is_none())
+            .finish()
+    }
+}
+
 impl fmt::Debug for BlobLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlobLease")
@@ -622,6 +750,42 @@ impl BlobStorageContext {
             return self.register_items(Vec::new());
         }
         self.register_items_charged(vec![BlobItem::Bytes(data)], Some(charge_to))
+    }
+
+    /// Room for `len` bytes a renderer is to give (a `blob:` URL's blob it
+    /// keeps, which the browser pulls), charged before they come, as
+    /// [`Self::register_bytes_for`] charges what is at hand: to `charge_to`
+    /// (that renderer's) and to the partition's in-memory budget, past
+    /// either of which it fails with [`BlobError::OutOfMemory`] and nothing
+    /// is pulled (Chromium's `BlobMemoryController::ReserveMemoryQuota`,
+    /// before it asks the renderer). Given back as it is dropped, unless
+    /// [filled](BytesReservation::fill_from).
+    pub fn reserve_bytes_for(
+        &self,
+        len: u64,
+        charge_to: &Arc<Budget>,
+    ) -> Result<BytesReservation, BlobError> {
+        if len > self.inner.config.max_blob_byte_length {
+            return Err(BlobError::SizeOverflow);
+        }
+        let mut state = self.inner.lock();
+        if state.closed {
+            return Err(BlobError::ShuttingDown);
+        }
+        let next_memory = state
+            .total_memory_bytes
+            .checked_add(len)
+            .filter(|&sum| sum <= self.inner.config.partition_memory_budget_bytes)
+            .ok_or(BlobError::OutOfMemory)?;
+        let charge = charge_to
+            .try_charge(len)
+            .map_err(|_| BlobError::OutOfMemory)?;
+        state.total_memory_bytes = next_memory;
+        Ok(BytesReservation {
+            inner: Arc::clone(&self.inner),
+            len,
+            charge: Some(charge),
+        })
     }
 
     /// Registers an already-flat list of browser-internal [`BlobItem`]s.

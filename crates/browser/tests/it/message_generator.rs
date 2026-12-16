@@ -15,10 +15,11 @@
 //! picks its ports and actors from what it saw the same way; MojoLPM picks
 //! only the objects it holds, its tokens and URLs as raw as the rest).
 //!
-//! What only a channel's codec makes (a data pipe's end, a file) is left
-//! out: the `Option` it is in is `None`, or the sequence empty.
+//! What only a channel's codec makes (a data pipe's end, a file, a getter)
+//! is left out: the `Option` it is in is `None`, the sequence empty, or the
+//! enum another of its variants.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Visitor};
@@ -37,10 +38,11 @@ pub struct Context<'a> {
 /// or `None` if none can be: one of what only a channel makes is needed
 /// whatever is left out.
 pub fn generate<T: DeserializeOwned>(bytes: &[u8], context: &Context) -> Option<T> {
-    let mut left_out = BTreeSet::new();
+    let mut left_out = BTreeMap::new();
     // Each try leaves out the choice the last failed in, an `Option` or a
-    // sequence that need not be there, one not left out before: as many
-    // tries as a value has of what only a channel makes, at most.
+    // sequence that need not be there, one not left out before, or an
+    // enum's variant: as many tries as a value has of what only a channel
+    // makes, at most.
     for _ in 0..64 {
         let mut generator = Generator {
             bytes,
@@ -57,7 +59,7 @@ pub fn generate<T: DeserializeOwned>(bytes: &[u8], context: &Context) -> Option<
             Ok(value) => return Some(value),
             Err(Unmade) => {
                 let innermost = generator.open.last().copied()?;
-                left_out.insert(innermost);
+                *left_out.entry(innermost).or_insert(0) += 1;
             }
         }
     }
@@ -66,7 +68,7 @@ pub fn generate<T: DeserializeOwned>(bytes: &[u8], context: &Context) -> Option<
 
 /// A URL made from `bytes`, as a field named `url` is.
 pub fn url(bytes: &[u8], context: &Context) -> String {
-    let left_out = BTreeSet::new();
+    let left_out = BTreeMap::new();
     let mut generator = Generator {
         bytes,
         at: 0,
@@ -122,7 +124,9 @@ struct Generator<'a> {
     /// innermost last.
     open: Vec<usize>,
     /// The choices this try leaves out.
-    left_out: &'a BTreeSet<usize>,
+    /// The choices this try leaves out: an enum's, how many of its
+    /// variants.
+    left_out: &'a BTreeMap<usize, usize>,
 }
 
 impl Generator<'_> {
@@ -178,7 +182,8 @@ impl Generator<'_> {
         let choice = self.choices;
         self.choices = self.choices.saturating_add(1);
         let n = self.below(most.saturating_add(1));
-        (n > 0 && self.depth < MAX_DEPTH && !self.left_out.contains(&choice)).then_some((choice, n))
+        (n > 0 && self.depth < MAX_DEPTH && !self.left_out.contains_key(&choice))
+            .then_some((choice, n))
     }
 
     fn string(&mut self) -> String {
@@ -402,11 +407,23 @@ impl<'de> de::Deserializer<'de> for &mut Generator<'_> {
         let Some(len) = std::num::NonZeroUsize::new(variants.len()) else {
             return Err(Unmade);
         };
-        let variant = u32::try_from(self.below(len.get())).map_err(|_| Unmade)?;
-        visitor.visit_enum(Variant {
+        let choice = self.choices;
+        self.choices = self.choices.saturating_add(1);
+        let picked = self.below(len.get());
+        // The variants left out are the ones after the one picked: once
+        // they all are, it is the choice it is in that is.
+        let skipped = self.left_out.get(&choice).copied().unwrap_or(0);
+        if skipped >= len.get() {
+            return Err(Unmade);
+        }
+        let variant = u32::try_from((picked + skipped) % len).map_err(|_| Unmade)?;
+        self.open.push(choice);
+        let value = visitor.visit_enum(Variant {
             generator: self,
             variant,
-        })
+        })?;
+        self.open.pop();
+        Ok(value)
     }
     fn deserialize_identifier<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Unmade> {
         Err(Unmade)
@@ -668,7 +685,7 @@ fn every_message_a_renderer_sends_can_be_made() {
         page: Some("http://page.test/"),
     };
     let variants = variants::<RendererHostMsg>();
-    let mut made = BTreeSet::new();
+    let mut made = std::collections::BTreeSet::new();
     for variant in 0..variants.len() {
         for seed in 0..4 {
             let mut input = bytes(seed, 512);
@@ -688,7 +705,7 @@ fn the_numbers_a_renderer_names_back_are_named_as_the_browser_gave_them() {
     // these are named alike in what the browser sends a renderer and in
     // what a renderer sends back, or a fuzzer would stop finding them.
     use protocol::renderer::{RendererHostMsg, RendererMsg};
-    fn names<T: DeserializeOwned + serde::Serialize>() -> BTreeSet<&'static str> {
+    fn names<T: DeserializeOwned + serde::Serialize>() -> std::collections::BTreeSet<&'static str> {
         let given = Given::default();
         let context = Context {
             given: &given,

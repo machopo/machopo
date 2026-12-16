@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{TryRecvError, unbounded};
 use ipc::data_pipe::{self, Consumer};
 use net::{
     BlobContent, BlobPartition, BlobSource, LoadHandle, NetworkContext, NetworkContextParams,
@@ -187,4 +187,125 @@ fn a_blob_url_not_there_fails_without_a_response() {
             .is_err_and(|err| err.code == NetErrorCode::FileNotFound),
         "{result:?}"
     );
+}
+
+/// Says once it is dropped: a pull no one wants is.
+struct Dropped(crossbeam_channel::Sender<()>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Registers [`URL`] for a blob still coming, pulled as `pull` gives it:
+/// the receiver says once the pull is dropped, done or not.
+fn register_pulled(
+    network: &NetworkContext,
+    pull: tokio::sync::oneshot::Receiver<BlobContent>,
+) -> crossbeam_channel::Receiver<()> {
+    let (dropped_tx, dropped) = unbounded();
+    // Made here: dropped with the pull, whether it was polled or not.
+    let dropped_with = Dropped(dropped_tx);
+    network
+        .register_blob_url_pulled(
+            1,
+            None,
+            partition(),
+            URL,
+            "text/plain".into(),
+            async move {
+                let _dropped = dropped_with;
+                pull.await.unwrap_or(BlobContent::Broken)
+            },
+            net::policy_container::PolicyContainer::default(),
+        )
+        .unwrap();
+    dropped
+}
+
+/// A load of a blob still coming waits for it, and one asked for before
+/// a revoke still gets it: its pull goes on while that load waits, though
+/// no URL stands for the blob any more. One asked for after doesn't.
+#[test]
+fn a_load_of_a_blob_still_coming_waits_for_it_through_a_revoke() {
+    let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+    let (give, pull) = tokio::sync::oneshot::channel();
+    let dropped = register_pulled(&network, pull);
+    let request = ResourceRequest::try_new(URL, RequestDestination::Empty).unwrap();
+    let (tx, waiting) = unbounded();
+    let _handle = network.load_blob_url(
+        &request,
+        Some(&partition()),
+        crate::whole::whole(move |result| {
+            let _ = tx.send(result);
+        }),
+    );
+    network.revoke_blob_url(&partition(), URL);
+    network.forget_blob_url(&partition(), URL);
+    let after = answered(|done| {
+        network.load_blob_url(&request, Some(&partition()), crate::whole::whole(done))
+    });
+    assert_eq!(after.unwrap_err().code, NetErrorCode::FileNotFound);
+    assert!(waiting.try_recv().is_err(), "it waits");
+    assert_eq!(
+        dropped.try_recv(),
+        Err(TryRecvError::Empty),
+        "the pull goes on"
+    );
+    give.send(BlobContent::Bytes(Bytes::from_static(b"ab")))
+        .unwrap_or_else(|_| panic!("the pull is there"));
+    let response = waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(response.unwrap().body.as_bytes(), &b"ab"[..]);
+}
+
+/// The pull of a blob no one wants any more stops: once no URL stands for
+/// it (it was forgotten, or its renderer went) and no load waits for it.
+#[test]
+fn the_pull_of_a_blob_no_one_wants_stops() {
+    for renderer_went in [false, true] {
+        let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+        let (_give, pull) = tokio::sync::oneshot::channel();
+        let dropped = register_pulled(&network, pull);
+        network.revoke_blob_url(&partition(), URL);
+        assert_eq!(
+            dropped.try_recv(),
+            Err(TryRecvError::Empty),
+            "navigations may still load it"
+        );
+        if renderer_went {
+            network.revoke_blob_urls_of(1);
+        } else {
+            network.forget_blob_url(&partition(), URL);
+        }
+        dropped
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the pull stops");
+    }
+}
+
+/// A pull that goes without the blob (its renderer went, or gave too
+/// little) leaves it broken: the load waiting for it fails, and so do
+/// the loads after.
+#[test]
+fn a_blob_whose_pull_failed_is_broken() {
+    let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+    let (give, pull) = tokio::sync::oneshot::channel();
+    let _dropped = register_pulled(&network, pull);
+    let request = ResourceRequest::try_new(URL, RequestDestination::Empty).unwrap();
+    let (tx, waiting) = unbounded();
+    let _handle = network.load_blob_url(
+        &request,
+        Some(&partition()),
+        crate::whole::whole(move |result| {
+            let _ = tx.send(result);
+        }),
+    );
+    drop(give);
+    let failed = waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(failed.unwrap_err().code, NetErrorCode::Failed);
+    let after = answered(|done| {
+        network.load_blob_url(&request, Some(&partition()), crate::whole::whole(done))
+    });
+    assert_eq!(after.unwrap_err().code, NetErrorCode::Failed);
 }

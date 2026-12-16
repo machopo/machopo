@@ -499,6 +499,61 @@ fn an_upload() {
     );
 }
 
+/// A `blob:` URL of a blob of 1 MiB the page made, registered and read:
+/// its message doesn't carry the blob, which the browser pulls into its
+/// blob storage as the URL is registered, through a ring of its own that
+/// the renderer's IO thread writes; the load reads the blob storage, as
+/// any body comes. The blob is copied four times: into the ring and out
+/// of it, twice. Within one process the bytes are at hand, and only the
+/// pull's copy into the blob storage's is made, which isn't counted.
+#[test]
+fn a_blob_url_registered_and_read() {
+    let routes = [("/", Route::ok("text/html", "<!DOCTYPE html>"))];
+    let body = between_marks_after(
+        "const blob = new Blob([new Uint8Array(1 << 20)])",
+        "await (await fetch(URL.createObjectURL(blob))).arrayBuffer()",
+    );
+    let counted = count("blob-url", PROCESS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::RegisterBlobUrl [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceComplete [CrRendererMain]",
+            "1 Receive RendererMsg::ResourceResponseHead [Chrome_ChildIOThread]",
+            "1 Receive RendererMsg::ResourceResponseHead [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererHostMsg::RegisterBlobUrl [CrRendererMain]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+            // Read from the blob storage: out of the ring on the main
+            // thread; and pulled into it: out of the ring on the network
+            // service's.
+            "1 MiB ipc::CopyFromRing [CrRendererMain]",
+            "1 MiB ipc::CopyFromRing [NetworkService]",
+            "1 MiB ipc::CopyToRing [Chrome_ChildIOThread]",
+            "1 MiB ipc::CopyToRing [Chrome_IOThread]",
+            // The pull's, and the response's.
+            "2 ipc::NewRing of 512 KiB [NetworkService]",
+        ]
+    );
+    let counted = count("blob-url", THREADS, &routes, "/", MARKS, &body);
+    assert_eq!(
+        counted.lines(false, MIB),
+        [
+            "1 Receive RendererHostMsg::FetchResource [Chrome_IOThread]",
+            "1 Receive RendererHostMsg::RegisterBlobUrl [Chrome_IOThread]",
+            "1 Receive RendererMsg::ResourceComplete [CrRendererMain]",
+            "1 Receive RendererMsg::ResourceResponseHead [CrRendererMain]",
+            "1 Send RendererHostMsg::FetchResource [CrRendererMain]",
+            "1 Send RendererHostMsg::RegisterBlobUrl [CrRendererMain]",
+            "1 Send RendererMsg::ResourceComplete [NetworkService]",
+            "1 Send RendererMsg::ResourceResponseHead [NetworkService]",
+        ]
+    );
+}
+
 /// `document.cookie` read: the main thread waits for the browser's
 /// answer, which the network service's thread gives, every time (nothing
 /// is kept in the renderer). The browser's IO thread takes the question;

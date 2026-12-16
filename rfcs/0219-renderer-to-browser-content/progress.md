@@ -12,7 +12,7 @@
 | 1b 把手、renderer 寫的 ring 的池子（Verus）、訊息、IO thread 寫、放掉；TLA+、Miri、fuzz、`soundness.md` | ✅ | 2026-12-16 |
 | 1c 量 IO thread 每一輪掃 pipe 的成本；有差才改 | ✅ | 2026-12-16 |
 | 2a 上傳走把手 | ✅ | 2026-12-16 |
-| 2b `createObjectURL()` 走把手 | | |
+| 2b `createObjectURL()` 走把手 | ✅ | 2026-12-16 |
 | 2c 量和驗收、收尾 | | |
 
 ## 驗收
@@ -53,6 +53,17 @@
 | 表單的 `POST` 導覽照舊（Browser 留著 body，重新載入、上一頁時再送） | `cargo test -p browser --test it -- post_data_replay_and_redirect_clear` |
 | Browser 的記憶體：200 MiB 的上傳（頁面、worker、同步 XHR）、同時三個 100 MiB 的，Browser 多 2–3 MiB；同時 140 個停住的 8 MiB 上傳，ring 用完之後的是網路錯誤，伺服器讀了之後其餘的送完、下一個照常 | `python3 scripts/test.py boundary upload-over-a-message uploads-at-once sync-xhr-upload-over-a-message uploads-past-the-ring-limit` |
 | 熱路徑：`fetch()` 上傳 1 MiB 的訊息數、複製次數、ring | `cargo test -p shell --test it -- hot_paths::an_upload` |
+
+### `createObjectURL()` 走把手
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| 記憶體裡的 blob 登記時帶把手，不帶位元組；送不出去（Browser 不在了）的網址不記成在 | `cargo test -p renderer --lib -- loader::tests::blob_urls_are_registered_and_revoked loader::tests::a_blob_url_not_sent_is_not_live` |
+| Browser 照長度先扣 renderer 和 partition 的預算，扣不到的不拉；收齊之後扣的跟著 blob，少了、多了、拉到一半放手、關掉之後都退回 | `cargo test -p blob_storage --test it -- room_for_a_blob_still_to_come_is_charged_before_it_comes` |
+| 拉進 blob storage、讀得到，記在 renderer 的 blob 預算上，網址沒了才退回；超過預算的網址是壞掉的（網路錯誤）、不扣；空的不拉 | `cargo test -p browser --lib -- a_blob_urls_blob_is_pulled_charged_to_its_renderer` |
+| 還在拉的四種交錯：拉到一半有載入（等拉完）、拉到一半撤銷（撤銷之前的載入照樣讀完、之後的讀不到）、拉到一半 renderer 結束或網址被忘掉（沒有載入在等時停止拉）、拉失敗（在等的和之後的都是網路錯誤） | `cargo test -p net --test it -- blob_loads` |
+| Browser 的記憶體：200 MiB 的 blob 網址讀得到；十個 100 MiB 的網址，兩個放得進 renderer 的預算、其餘壞掉，renderer 照常；Browser 都多 203 MiB | `python3 scripts/test.py boundary object-urls-at-once blob-fetch-over-a-message` |
+| 熱路徑：登記並讀 1 MiB 的 blob 網址的訊息數、複製次數、ring | `cargo test -p shell --test it -- hot_paths::a_blob_url_registered_and_read` |
 
 ## 做過的檢查（2026-12-16 起，Fedora 45）
 
@@ -229,5 +240,32 @@
   - **fuzz**（`python3 scripts/test.py browser fuzz`，各 5 分鐘）：都沒有失敗，`renderer_message` 240,743 次、`compromised_renderer` 67,364 次；
   - **WPT**（`python3 scripts/test.py wpt fetch/ xhr/ FileAPI/ beacon/`）：1,179 個測試、11,012 個 subtest，沒有意外的結果。間歇的兩個原本就標在預期結果裡：`fetch/api/cors/cors-keepalive.any.html`（unload 時的 keepalive）、`xhr/send-content-type-string.htm`；
   - `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`；
+  - `sanity.py` 的八項；
+  - `python3 scripts/protocol_overview.py --check`。
+
+### 2b：`createObjectURL()` 走把手
+
+- **先扣、之後填入**：`blob_storage` 加了 `reserve_bytes_for`（照長度扣 renderer 和 partition 的預算）和 `BytesReservation::fill_from`（把 pipe 讀進一次配置好的一塊，剛好是預留的長度時變成 blob，扣的跟著它）。原本的 `register_bytes_for` 要位元組已經在手上，拉之前扣不到。
+- **「還在拉」的狀態**：`net` 的網址項目放一個 `tokio::sync::watch` 的接收端，載入在開始時（呼叫的 thread 上查表時）複製一個，在 network thread 上等它有值；拉的 task 同時等「沒有接收端了」（`Sender::closed`），先到的是它就停止拉、退回預算（第 12 條）。
+  - 原本同步的 `open` 和 `load` 只剩 `net` 自己的單元測試用，搬進測試模組。
+  - 只有測試在用的 `read_blob_url` 改成在 network thread 上等、讀完整個 body 再交給呼叫的 thread：拉進 blob storage 的 blob 以前它讀不到。
+- **送的結果**：renderer 的兩處 `RegisterBlobUrl`（document 和 worker）送不出去時不把網址記成在，`LET_UNDERSCORE_EXPECT_ALLOWED` 的 `loader.rs` 3 → 2、`worker_thread.rs` 9 → 8；`RegisterBlobUrl` 的 `data` 不再是 `legacy_unbounded`（`protocol/src/renderer.rs` 93 → 92）。`mime_type` 還是，所以 `MESSAGES.md` 的大小欄不變。
+- **假的 renderer 做的訊息**：`browser` 的訊息產生器做不出 getter（只有通道做得出），`RegisterBlobUrl` 選到 `Getter` 時整則做不出來。改成 enum 的 variant 也能略過（換下一個），和 `Option`、序列一樣。
+  - `messages_made_reach_what_takes_the_pages_loader` 算「登記到了」原本靠讀得到內容；現在做得出的只有 `Blob`（編的 id 被擋）和 `Broken`，改成算查得到的（壞掉的也算），seed 從 1,000 個加到 3,000 個：登記到 28 個，loader 都是編的時候 3 個（暫時讓產生器不選 Browser 給的量到），門檻 14。
+- **熱路徑**：登記並讀 1 MiB 的 blob 網址，renderer 是 process 時 4 則訊息、複製 4 次（拉進來、讀出去各寫進 ring、讀出來一次）、兩塊 512 KiB 的 ring；thread 模式拉進 blob storage 時複製一次（不經過 ring，不在數裡）。thread 模式少這一次要多一條「整塊在手上就直接拿」的路，只有 `--single-process` 用得到，不做。
+- **壓力測試**（`python3 scripts/test.py boundary`）：
+  - `blob-fetch-over-a-message` 之前登記送不出去、讀不到，現在通過，Browser 多 203 MiB；
+  - `object-urls-at-once` 之前 Browser 多到超過 768 MiB，現在通過，Browser 多 203 MiB：兩個 100 MiB 放得進 renderer 的 256 MiB，其餘壞掉；
+  - 兩個的記憶體上限都設成 320 MiB（renderer 的 blob 預算 256 MiB 加拉取的 ring 64 MiB），預期改成通過；
+  - 頁面沒有改：超過預算的網址讀不到由 browser 的單元測試檢查，Chrome 留多少看機器的記憶體，頁面檢查不了。
+- **mutation test**（`mutants-2b.toml`，每個 mutant 用會抓到它的那幾個測試）：16 個，16 個抓到。
+  - 沒列 mutant 的：拉的時候不等 pipe 有資料（`notified.await` 拿掉）只是空轉，結果一樣；空的網址不經過預留，經過的話扣 0，結果一樣。
+  - Browser 把拉失敗（`fill_from` 回錯）登記成 `Broken` 的那一個 `map_or` 沒有單元測試：測試裡的 getter 是 Browser 自己的，拉不會失敗。拉失敗之後網址怎麼樣由 `net` 的 `a_blob_whose_pull_failed_is_broken` 測，這一個對應靠審查。
+- **測試**：
+  - `cargo test -p protocol -p blob_storage -p net -p browser -p renderer` 1,490 個通過；
+  - `cargo test -p shell --test it -- blob fetch:: xhr:: hot_paths::` 68 個通過；
+  - **fuzz**（`python3 scripts/test.py browser fuzz`，各 5 分鐘）：都沒有失敗，`renderer_message` 245,191 次、`compromised_renderer` 61,740 次。fuzz 的 binary 也編訊息產生器，那裡的 `BTreeSet` 只剩測試用，編出一個沒用到的 import 的 warning，改成測試裡寫完整路徑；
+  - **WPT**（`python3 scripts/test.py wpt FileAPI/ fetch/ xhr/ workers/`）：1,499 個測試、12,449 個 subtest，沒有意外的結果。間歇的三個原本就標在預期結果裡：`fetch/api/cors/cors-keepalive.any.html`、`xhr/send-content-type-string.htm`、`workers/baseurl/alpha/xhr-in-moduleworker.html`；
+  - 改到的 crate 的 clippy（`-D warnings`）、`cargo fmt --check`；
   - `sanity.py` 的八項；
   - `python3 scripts/protocol_overview.py --check`。

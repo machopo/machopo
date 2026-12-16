@@ -72,7 +72,7 @@
 
 ## 新增或修改跨行程訊息的步驟
 
-1. **定義型別**：加上 `#[derive(MaxWireLen)]`（頂層訊息 enum 須帶 `#[wire_len(check_message_limit)]`），所有變長欄位改用有界容器或 `BoundedWire<T, MAX>`，不引入裸 `String`、`Vec<T>`、`Vec<u8>` 或新增 `#[wire_len(legacy_unbounded)]`。大小由頁面或伺服器決定的大內容改走 `ipc::data_pipe::Consumer` 或專用通道，不塞進單一訊息；renderer 送給 Browser、Browser 要的時候才讀的（上傳的 body）走 `ipc::getter::Getter`，位元組留在 renderer。
+1. **定義型別**：加上 `#[derive(MaxWireLen)]`（頂層訊息 enum 須帶 `#[wire_len(check_message_limit)]`），所有變長欄位改用有界容器或 `BoundedWire<T, MAX>`，不引入裸 `String`、`Vec<T>`、`Vec<u8>` 或新增 `#[wire_len(legacy_unbounded)]`。大小由頁面或伺服器決定的大內容改走 `ipc::data_pipe::Consumer` 或專用通道，不塞進單一訊息；renderer 送給 Browser、Browser 要的時候才讀的（上傳的 body、`blob:` 網址的 blob）走 `ipc::getter::Getter`，位元組留在 renderer。
 2. **補上標註與總覽**：若 variant 為非預設訊息，補上 `/// @boundary` 標註並執行 `python3 scripts/protocol_overview.py` 更新 `crates/protocol/MESSAGES.md`。
 3. **兩端檢查與送訊處理**：收端檢查的上限須在送端先檢查；若新增 `BadMessageReason`，於 `crates/browser/src/bad_message.rs` 的 `BadMessageReason::sender_guard()` 補齊對應分支（漏填即編不過）。五個邊界 crate（`browser`、`renderer`、`compositor`、`viz`、`protocol`）不得以 `let _ =` 丟棄送訊結果。
 4. **執行檢查**：

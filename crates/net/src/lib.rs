@@ -88,13 +88,14 @@ mod url_loader;
 mod websocket;
 
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Instant;
 
 use ipc::TimeTicks;
 use ipc::data_pipe;
 use protocol::network::{
     CompletionStatus, LoadResult, NetError, NetErrorCode, RedirectInfo, ResourceRequest,
-    ResponseHead, TrustedParams,
+    ResourceResponse, ResponseHead, TrustedParams,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -796,6 +797,56 @@ impl NetworkContext {
         )
     }
 
+    /// [`Self::register_blob_url_content`] of a blob still to come, which
+    /// `pull` gives (the browser pulling it from the renderer that keeps
+    /// it): a load of `url` waits for it. `pull` runs on the
+    /// `NetworkService` thread while anyone wants the blob, a URL standing
+    /// for it or a load waiting for it (one asked for before a revoke still
+    /// gets it); dropped once no one does.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "separates lifetime ownership (renderer/worker), partition authorisation, and blob payload"
+    )]
+    pub fn register_blob_url_pulled(
+        &self,
+        owner_renderer: u64,
+        owner_worker: Option<protocol::WorkerToken>,
+        partition: BlobPartition,
+        url: &str,
+        mime_type: String,
+        pull: impl Future<Output = BlobContent> + Send + 'static,
+        policy_container: policy_container::PolicyContainer,
+    ) -> Result<(), BlobUrlTaken> {
+        let Some(coming) = self.blob_urls.register_coming(
+            owner_renderer,
+            owner_worker,
+            partition,
+            url,
+            mime_type,
+            policy_container,
+        )?
+        else {
+            return Ok(());
+        };
+        self.runtime_handle.spawn(async move {
+            let content = {
+                let mut pull = std::pin::pin!(pull);
+                let mut unwanted = std::pin::pin!(coming.unwanted());
+                std::future::poll_fn(|cx| {
+                    if unwanted.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    pull.as_mut().poll(cx).map(Some)
+                })
+                .await
+            };
+            if let Some(content) = content {
+                coming.arrived(content);
+            }
+        });
+        Ok(())
+    }
+
     /// The policy container of the document or worker that made the `blob:`
     /// URL `url` (`register_blob_url`'s), which a document or worker of it
     /// inherits: an empty one for one no renderer registered.
@@ -833,20 +884,52 @@ impl NetworkContext {
         self.blob_urls.revoke_all_of(owner);
     }
 
-    /// Reads the `blob:` URL `request` is for, now, on the calling thread:
-    /// a blob in memory's, for `requester` (a subresource: only a URL in the
-    /// same partition and not revoked), or for a navigation (`None`); one in
-    /// the blob storage isn't read so.
+    /// Reads the `blob:` URL `request` is for, all of it, the calling
+    /// thread waiting (never the `NetworkService` thread's): for `requester`
+    /// (a subresource: only a URL in the same partition and not revoked as
+    /// it is looked up, now), or for a navigation (`None`); a blob still
+    /// coming is waited for.
     pub fn read_blob_url(
         &self,
         request: &ResourceRequest,
         requester: Option<&BlobPartition>,
     ) -> LoadResult {
         let start = ipc::TimeTicks::now();
-        self.blob_urls.load(request, requester).map(|mut response| {
-            response.head.timing = Some(url_loader::local_timing(start));
-            response
-        })
+        let found = self.blob_urls.look_up(request, requester, true);
+        let url = request.url.clone();
+        let request = request.clone();
+        let (read_tx, read_rx) = std::sync::mpsc::sync_channel(1);
+        self.runtime_handle.spawn(async move {
+            let read = async {
+                let (mime_type, stored) = found?;
+                let opened = blob::respond(&request, mime_type, stored.arrived().await)?;
+                let mut body =
+                    url_loader::Body::blob(&request.url, opened.body, opened.expected_len);
+                let mut bytes = Vec::new();
+                while let Some(piece) = body.next().await? {
+                    bytes.extend_from_slice(&piece);
+                }
+                Ok(ResourceResponse {
+                    head: opened.head,
+                    encoded_body_length: 0,
+                    body: bytes.into(),
+                })
+            };
+            // The caller is waiting, unless it went.
+            drop(read_tx.send(read.await));
+        });
+        read_rx
+            .recv()
+            .unwrap_or_else(|_| {
+                Err(NetError::new(
+                    NetErrorCode::Failed,
+                    format!("{url}: the network service is gone"),
+                ))
+            })
+            .map(|mut response| {
+                response.head.timing = Some(url_loader::local_timing(start));
+                response
+            })
     }
 
     /// Loads the `blob:` URL `request` is for as a load of any other scheme
@@ -886,15 +969,21 @@ impl NetworkContext {
         mut client: Box<dyn UrlLoaderClient>,
     ) -> LoadHandle {
         let start = ipc::TimeTicks::now();
-        let opened = self
-            .blob_urls
-            .open(request, requester, check_revoked)
+        let found = self.blob_urls.look_up(request, requester, check_revoked);
+        let request = request.clone();
+        let url = request.url.clone();
+        let task = self.runtime_handle.spawn(async move {
+            // A blob still coming is waited for.
+            let opened = match found {
+                Ok((mime_type, stored)) => {
+                    blob::respond(&request, mime_type, stored.arrived().await)
+                }
+                Err(err) => Err(err),
+            }
             .map(|mut opened| {
                 opened.head.timing = Some(url_loader::local_timing(start));
                 opened
             });
-        let url = request.url.clone();
-        let task = self.runtime_handle.spawn(async move {
             let status = match opened {
                 Ok(opened) => {
                     let body = url_loader::Body::blob(&url, opened.body, opened.expected_len);

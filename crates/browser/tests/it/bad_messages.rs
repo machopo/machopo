@@ -87,7 +87,9 @@ fn a_blob_url(cx: &Context, url: String) -> RendererHostMsg {
         loader: cx.page().loader,
         url: protocol::BoundedUrl::try_new(url).unwrap(),
         mime_type: "text/html".into(),
-        data: protocol::blob::BlobUrlData::Data(b"<script>steal()</script>".into()),
+        data: protocol::blob::BlobUrlData::Getter(ipc::getter::Getter::new(
+            bytes::Bytes::from_static(b"<script>steal()</script>"),
+        )),
     }
 }
 

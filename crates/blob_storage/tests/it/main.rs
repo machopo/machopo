@@ -1268,3 +1268,88 @@ fn a_renderers_blobs_are_charged_to_it_until_no_one_has_them() {
     drop(lease);
     assert_eq!((share1.used(), ctx.total_memory_bytes()), (0, 0));
 }
+
+/// Room for a blob a renderer keeps, still to come, is charged to its
+/// share and to the partition's before it comes, and nothing is reserved
+/// past either; the blob it is filled with takes the charges over, and
+/// room not filled (with fewer bytes or more, or let go of as they come)
+/// is given back.
+#[test]
+fn room_for_a_blob_still_to_come_is_charged_before_it_comes() {
+    let rt = TestRuntime::start();
+    let ctx = BlobStorageContext::with_config(
+        rt.handle(),
+        BlobStorageConfig {
+            partition_memory_budget_bytes: 16,
+            ..BlobStorageConfig::default()
+        },
+    );
+    let share = Arc::new(Budget::new(10));
+    let charged = |share: &Budget| (share.used(), ctx.total_memory_bytes());
+    assert_eq!(
+        ctx.reserve_bytes_for(11, &share).unwrap_err(),
+        BlobError::OutOfMemory
+    );
+    let another = budget();
+    let held = ctx.reserve_bytes_for(10, &another).expect("room");
+    assert_eq!(held.len(), 10);
+    assert_eq!(
+        ctx.reserve_bytes_for(7, &share).unwrap_err(),
+        BlobError::OutOfMemory
+    );
+    assert_eq!(charged(&share), (0, 10));
+    drop(held);
+    assert_eq!(charged(&another), (0, 0));
+
+    // Filled as the bytes come: the blob has the charges.
+    let reservation = ctx.reserve_bytes_for(5, &share).expect("room");
+    assert_eq!(charged(&share), (5, 5));
+    let (mut producer, consumer) = ipc::data_pipe::create(8);
+    producer.try_write(Bytes::from_static(b"he")).unwrap();
+    let filling = rt.handle().spawn(reservation.fill_from(consumer));
+    producer.try_write(Bytes::from_static(b"llo")).unwrap();
+    drop(producer);
+    let lease = rt.handle().block_on(filling).unwrap().expect("filled");
+    assert_eq!(lease.len(), 5);
+    assert_eq!(charged(&share), (5, 5));
+    assert_eq!(
+        drain_stream(ctx.read_range(&lease, 0, 5).unwrap()).unwrap(),
+        b"hello"
+    );
+    drop(lease);
+    assert_eq!(charged(&share), (0, 0));
+
+    // Fewer bytes, or more, than were reserved: given back.
+    for given in [&b"hell"[..], b"hello!"] {
+        let reservation = ctx.reserve_bytes_for(5, &share).expect("room");
+        let (mut producer, consumer) = ipc::data_pipe::create(8);
+        producer.try_write(Bytes::copy_from_slice(given)).unwrap();
+        drop(producer);
+        assert_eq!(
+            rt.handle()
+                .block_on(reservation.fill_from(consumer))
+                .unwrap_err(),
+            BlobError::NotReadable,
+            "{given:?}"
+        );
+        assert_eq!(charged(&share), (0, 0), "{given:?}");
+    }
+
+    // Let go of as the bytes come: given back, and the pipe let go.
+    let reservation = ctx.reserve_bytes_for(5, &share).expect("room");
+    let (mut producer, consumer) = ipc::data_pipe::create(8);
+    producer.try_write(Bytes::from_static(b"he")).unwrap();
+    let filling = rt.handle().spawn(reservation.fill_from(consumer));
+    filling.abort();
+    assert!(wait_until(Duration::from_secs(10), || {
+        producer.is_closed() && charged(&share) == (0, 0)
+    }));
+
+    // None once it closes.
+    ctx.close();
+    assert_eq!(
+        ctx.reserve_bytes_for(1, &share).unwrap_err(),
+        BlobError::ShuttingDown
+    );
+    rt.shutdown();
+}

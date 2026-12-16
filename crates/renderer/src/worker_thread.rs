@@ -1455,18 +1455,21 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         let Ok(bounded_url) = protocol::BoundedUrl::try_new(url) else {
             return;
         };
-        self.blob_urls.borrow_mut().insert(url.to_owned());
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::RegisterBlobUrl {
-            worker: Some(self.token),
-            loader: self.loader,
-            url: bounded_url,
-            mime_type: data.type_().to_owned(),
-            data: crate::blob::to_blob_url_data(data),
-        });
+        // Not sent (the browser is gone): nothing to revoke, and its
+        // getter let go.
+        if self
+            .to_browser
+            .send(RendererHostMsg::RegisterBlobUrl {
+                worker: Some(self.token),
+                loader: self.loader,
+                url: bounded_url,
+                mime_type: data.type_().to_owned(),
+                data: crate::blob::to_blob_url_data(data),
+            })
+            .is_ok()
+        {
+            self.blob_urls.borrow_mut().insert(url.to_owned());
+        }
     }
 
     /// At once: its loads asked for before it went already (a `fetch()` is

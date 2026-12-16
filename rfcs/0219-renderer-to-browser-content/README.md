@@ -123,7 +123,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
   - 更大的帶把手。Browser 把它包成 `net` 的 `BlobSource`，放進 `UploadBody`，每一次嘗試 `open_range` 一次，轉址和重試不用另外處理。
   - renderer 不再把 body 複製進 `BigBuffer`。
 - **blob 網址**：`RegisterBlobUrl` 帶記憶體裡的 blob 時改帶把手（第 3 條）。
-  - Browser 收到時拉一次，放進 blob storage（`register_bytes_for`，記在那個 renderer 的預算上）。
+  - Browser 收到時拉一次，放進 blob storage（`reserve_bytes_for` 先扣那個 renderer 和 partition 的預算，收齊後 `fill_from` 放進去，扣的跟著 blob）。
   - 拉完之前，`BlobUrlRegistry` 放一個「還在拉」的項目，讀的載入等它。
 - **`ipc` 的兩個放大**：
   - codec 拒絕一則訊息裡出現兩次的 region 編號（壞訊息）；
@@ -193,14 +193,15 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 - **renderer**：`to_blob_url_data` 對記憶體裡的 blob 改帶把手，不分大小；Browser 那邊的 blob 照舊帶參照。
 - **Browser 收到時**：
   - 先在 `BlobUrlRegistry` 放一個「還在拉」的項目，網址從這時起就在。`img.src = URL.createObjectURL(blob)` 會立刻讀。
-  - 照長度向那個 renderer 的 blob 預算（A1 的 `RendererBudget`）和 partition 的預算扣。扣不到的網址直接是 `Broken`，不拉。先扣還是收齊時才扣，第 2b 段看 `Budget` 的介面再定。
-  - 扣到的用把手拉一次，收齊後 `register_bytes_for`，項目換成 `BlobContent::Source`，放掉把手。
+  - 照長度向那個 renderer 的 blob 預算（A1 的 `RendererBudget`）和 partition 的預算先扣（第 11 條）。扣不到的網址直接是 `Broken`，不拉。
+  - 扣到的用把手拉一次，收齊後連同扣好的放進 blob storage，項目換成 `BlobContent::Source`，放掉把手。
   - 拉的過程中失敗（ring 用完、renderer 寫得比長度少、通道沒了）：項目換成 `Broken`，扣的退回。
 - **讀網址的載入**：
   - 項目還在拉時，等它換成 `Source` 或 `Broken`。Chromium 的 blob 在搬的時候，讀的人也等。
   - 之後和今天一樣從 blob storage 讀，不靠 renderer。
 - **撤銷和 renderer 結束**：
-  - 項目照今天拿掉；還在拉的那條 pipe 關掉，扣的退回。
+  - 項目照今天拿掉。已經在等的載入照樣等到拉完（第 12 條）；沒有載入在等時，還在拉的那條 pipe 關掉，扣的退回。
+  - renderer 結束時拉不完（位元組在 renderer 裡），在等的載入是網路錯誤。今天讀得完；只差在拉的那段時間，記進 `docs/limitations.md`。
   - 已經在讀的載入拿著自己的那一份 `BlobSource`，讀得完。這和今天 Browser 那邊的 blob 的網址一樣。
 - **送的結果**：拉的把手讓訊息很小，但送不出去（通道沒了）的時候還是不能丟掉結果。這一處從 `LET_UNDERSCORE_EXPECT_ALLOWED` 劃掉，送不出去時 renderer 不把網址記成在（規則 2）。
 
@@ -404,7 +405,7 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
      - 每個 `Blob` 一建立就拉進 Browser（`BlobRegistryImpl::Register` → `StartTransportation`）；
      - 預算是整個 profile 一份（64 位元桌面記憶體 2 GiB 加磁碟），超過的 blob 是 broken；
      - `object-urls-at-once` 實測 Chrome 留約 500 MiB 後拒絕。
-     - 搬的時候讀的人等：這是記憶，沒讀到。
+     - 搬的時候讀的人等（第 12 條讀到的）。
    - 和 Chromium 的差別：machopo 到 `createObjectURL()` 才拉（blob 平常留在 renderer），預算是每個 renderer 256 MiB。
    - Firefox 的子程序推給 parent，parent 立刻整份複製；WebKit 建 `Blob` 時就送。
 
@@ -488,12 +489,31 @@ renderer 自己開 pipe 的規則不變（還是不能），所以 pipe 的容�
 10. **`net` 送位元組的 body 時不複製**（2026-12-16，第 2a 段開始前）：
     - 第 9 條之後只有一段位元組的 body 直接把那塊 `Bytes` 給 reqwest（`Bytes` 的 clone 只加計數），`http.rs` 的 `to_vec()` 沒有了。每一次嘗試少複製一次，最多 64 KiB（導覽的表單 POST 最多 64 MiB）。
     - 不選留著：沒有新的機制可省，留著只是多一次複製。
+11. **blob 網址的預算在登記時照長度先扣**（2026-12-16，第 2b 段開始前）：
+    - 收到網址時照把手的長度向那個 renderer 的 blob 預算（256 MiB）和 partition 的（1 GiB）預留，扣不到的網址直接是 `Broken`，不拉。
+    - 拉完時把預留的交給 blob storage 的項目，跟著它直到沒有人拿著；拉失敗或沒有人要了，退回。
+    - `blob_storage` 加一個「預留、之後填入」的 API。
+
+    不選的：
+    - **收齊時才扣**（今天的 `register_bytes_for`）：拉的過程中的位元組不在預算裡。一個 renderer 同時可以拉 128 個（ring 的上限），合計不受 256 MiB 限制；超過預算的要拉完才知道，白拉一次。
+    - **邊拉邊扣**（`Charge::grow`）：長度一開始就知道，沒有好處；拉到一半才知道不夠；partition 的那一份一樣要新的 API。
+
+    對照（讀，`blob_storage_context.cc`、`blob_memory_controller.h`）：Chromium 先用 `CanReserveQuota` 檢查，不夠的 blob 直接是 `ERR_OUT_OF_MEMORY`，夠的用 `ReserveMemoryQuota` 預留，預留到了才向 renderer 要資料（`OnEnoughSpaceForTransport`）。Firefox 和 WebKit 的內容跟著訊息一起到，也沒有預算（`details.md`），沒有可以比的。
+12. **還在拉的時候撤銷，已經在等的載入照樣讀完**（2026-12-16，第 2b 段開始前）：
+    - 撤銷只拿掉網址。已經在等的載入等到拉完、讀得到；沒有載入在等了才停止拉、退回預算。
+    - 拉的狀態由網址的項目和在等的載入共用：在等的載入在不同的 task 上，各自拿著一個 `tokio::sync::watch` 的接收端，最後一個放掉時（`Sender::closed`）停止拉。
+
+    不選照原本的寫法（撤銷時關掉還在拉的 pipe，在等的載入是網路錯誤）：
+    - 規範在開始載入時就解析好 blob 網址，今天也讀得完；
+    - 清單裡的 WPT `FileAPI/url/url-with-fetch.any.js` 的「Revoke blob URL after calling fetch, fetch should succeed」在 `createObjectURL()` 之後立刻 `fetch()` 再撤銷，那時候一定還在拉，會失敗。
+
+    對照（讀，`blob_url_store_impl.cc`、`blob_url_registry.cc`、`blob_reader.cc`）：Chromium 的 `Revoke` 只拿掉網址的對應，載入拿著 blob；blob 還在建時讀的人等（`BlobReader::CalculateSize` 遇到 `IsBeingBuilt()` 就 `RunOnConstructionComplete`）。
 
 ## 待決定
 
 各段開始前：
 
-- 沒有。第 2b、2c 段開始前再列。
+- 沒有。第 2c 段開始前再列。
 
 ## 之後的可能
 

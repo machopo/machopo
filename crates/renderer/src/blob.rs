@@ -405,10 +405,13 @@ pub(crate) fn drop_unadopted_idb_event(
 }
 
 /// Serializes `data` for `RendererHostMsg::RegisterBlobUrl` without reading
-/// remote blob bytes back into the renderer.
+/// remote blob bytes back into the renderer: one this renderer keeps the
+/// browser pulls through a getter of the bytes it shares, not copied.
 pub(crate) fn to_blob_url_data(data: &BlobData) -> BlobUrlData {
     match data.backing() {
-        BlobBacking::InMemory { .. } => BlobUrlData::Data(data.shared_bytes().into()),
+        BlobBacking::InMemory { .. } => BlobUrlData::Getter(ipc::getter::Getter::new(
+            bytes::Bytes::from_owner(data.shared_bytes()),
+        )),
         BlobBacking::Remote { handle, range } => BlobUrlData::Blob {
             id: to_wire_id(handle.id()),
             offset: range.start,

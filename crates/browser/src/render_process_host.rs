@@ -3829,8 +3829,19 @@ impl IoThreadHost {
                     Ok(None) => {}
                     Ok(Some((policy_container, partition))) => {
                         let content = match data {
-                            protocol::blob::BlobUrlData::Data(bytes) => {
-                                Ok(net::BlobContent::Bytes(bytes.into_bytes()))
+                            protocol::blob::BlobUrlData::Getter(getter) => {
+                                let registered = self.register_pulled_blob_url(
+                                    worker,
+                                    partition,
+                                    &url,
+                                    mime_type,
+                                    getter,
+                                    policy_container,
+                                );
+                                if registered.is_err() {
+                                    (self.forward)(Err(BadMessageReason::BlobUrlTaken));
+                                }
+                                return;
                             }
                             protocol::blob::BlobUrlData::Blob { id, offset, len } => {
                                 let rid = ::blob_storage::RendererId(self.renderer_id);
@@ -4150,6 +4161,74 @@ impl IoThreadHost {
             }
             msg => self.forward_on(Routed { local_root, msg }),
         }
+    }
+
+    /// `url`'s blob, which the renderer keeps and `getter` reaches: pulled
+    /// once, now, into the blob storage (Chromium's blob registry pulls a
+    /// renderer's blob as it is made), charged first to the renderer's blob
+    /// budget and to its partition's, so that the browser never holds more
+    /// of it than they allow; past either, a broken blob, not pulled. Its
+    /// loads wait for it, and then read the blob storage, not the renderer.
+    fn register_pulled_blob_url(
+        &self,
+        worker: Option<WorkerToken>,
+        partition: net::BlobPartition,
+        url: &str,
+        mime_type: String,
+        getter: ipc::getter::Getter,
+        policy_container: net::policy_container::PolicyContainer,
+    ) -> Result<(), net::BlobUrlTaken> {
+        let len = getter.len();
+        let reserved = (len > 0)
+            .then(|| self.blobs.reserve_bytes_for(len, &self.budget.blobs))
+            .transpose();
+        let reservation = match reserved {
+            Ok(Some(reservation)) => reservation,
+            Ok(None) => {
+                return self.network.register_blob_url_content(
+                    self.renderer_id,
+                    worker,
+                    partition,
+                    url,
+                    mime_type,
+                    net::BlobContent::Bytes(bytes::Bytes::new()),
+                    policy_container,
+                );
+            }
+            Err(_) => {
+                return self.network.register_blob_url_content(
+                    self.renderer_id,
+                    worker,
+                    partition,
+                    url,
+                    mime_type,
+                    net::BlobContent::Broken,
+                    policy_container,
+                );
+            }
+        };
+        let blobs = self.blobs.clone();
+        // On the `NetworkService` thread, where the URL's loads wait.
+        let pull = async move {
+            let lease = match getter.read(0, len) {
+                Ok(consumer) => reservation.fill_from(consumer).await.ok(),
+                Err(_) => None,
+            };
+            lease.map_or(net::BlobContent::Broken, |lease| net::BlobContent::Source {
+                source: crate::storage_partition::blob_source_from_lease(&blobs, lease),
+                offset: 0,
+                len,
+            })
+        };
+        self.network.register_blob_url_pulled(
+            self.renderer_id,
+            worker,
+            partition,
+            url,
+            mime_type,
+            pull,
+            policy_container,
+        )
     }
 
     /// Validates and starts either an asynchronous `FetchResource` or a
@@ -5701,6 +5780,63 @@ pub(crate) mod tests {
         assert!(forwarded.try_recv().is_err());
     }
 
+    /// A `blob:` URL's blob the renderer keeps is pulled into the blob
+    /// storage as the URL is registered, charged to the renderer first:
+    /// its loads read what was pulled, and the charge is given back once
+    /// no URL stands for it. One past what the renderer has left is broken
+    /// and charges nothing; one of no bytes is pulled from no one.
+    #[test]
+    fn a_blob_urls_blob_is_pulled_charged_to_its_renderer() {
+        let (mut host, forwarded, _renderer) = io_thread_host();
+        let blobs = host.budget.blobs.clone();
+        let read = |host: &IoThreadHost, url: &str| {
+            let request = ResourceRequest::try_new(url, RequestDestination::Empty).unwrap();
+            host.network
+                .read_blob_url(&request, Some(&a_example_partition()))
+        };
+        let kept = "blob:https://a.example/kept";
+        host.on_message(routed(register_blob(None, kept)));
+        assert_eq!(read(&host, kept).unwrap().body.as_bytes(), &b"blob"[..]);
+        assert_eq!(blobs.used(), 4);
+        host.on_message(routed(RendererHostMsg::RevokeBlobUrl {
+            worker: None,
+            loader: 1,
+            url: protocol::BoundedUrl::try_new(kept).unwrap(),
+        }));
+        assert!(matches!(forwarded.try_recv(), Ok(Ok(_))), "to forget it");
+        assert_eq!(blobs.used(), 4, "navigations may still load it");
+        host.network.forget_blob_url(&a_example_partition(), kept);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while blobs.used() != 0 {
+            assert!(std::time::Instant::now() < deadline, "given back");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let left = blobs.try_charge(blobs.limit() - 3).unwrap();
+        let past = "blob:https://a.example/past";
+        host.on_message(routed(register_blob(None, past)));
+        assert_eq!(
+            read(&host, past).unwrap_err().code,
+            protocol::network::NetErrorCode::Failed
+        );
+        assert_eq!(blobs.used(), blobs.limit() - 3);
+        drop(left);
+
+        let empty = "blob:https://a.example/empty";
+        host.on_message(routed(RendererHostMsg::RegisterBlobUrl {
+            worker: None,
+            loader: 1,
+            url: protocol::BoundedUrl::try_new(empty).unwrap(),
+            mime_type: String::new(),
+            data: protocol::blob::BlobUrlData::Getter(
+                ipc::getter::Getter::new(bytes::Bytes::new()),
+            ),
+        }));
+        assert!(read(&host, empty).unwrap().body.is_empty());
+        assert_eq!(blobs.used(), 0);
+        assert!(forwarded.try_recv().is_err());
+    }
+
     #[test]
     fn blob_registry_register_read_stale_worker_bad_message_and_disconnect() {
         use ::blob_storage::RendererId as BlobRendererId;
@@ -6733,7 +6869,9 @@ pub(crate) mod tests {
             loader,
             url: protocol::BoundedUrl::try_new(url).unwrap(),
             mime_type: "text/plain".to_owned(),
-            data: protocol::blob::BlobUrlData::Data(b"blob".into()),
+            data: protocol::blob::BlobUrlData::Getter(ipc::getter::Getter::new(
+                bytes::Bytes::from_static(b"blob"),
+            )),
         }
     }
 

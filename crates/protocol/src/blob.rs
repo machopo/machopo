@@ -192,8 +192,23 @@ pub enum BlobDataWire {
     Broken,
 }
 
-/// Alias kept for `blob:` URL registration payloads sharing [`BlobDataWire`].
-pub type BlobUrlData = BlobDataWire;
+/// The blob a `blob:` URL stands for, as `RegisterBlobUrl` names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum BlobUrlData {
+    /// Bytes the renderer keeps, which the browser pulls once, as the URL
+    /// is registered, into its blob storage (Chromium's blob registry pulls
+    /// a renderer's blob as it is made): whatever their length, the
+    /// message is small.
+    Getter(ipc::getter::Getter),
+    /// Slice of an existing browser-managed blob granted to the caller.
+    Blob {
+        id: WireBlobId,
+        offset: u64,
+        len: u64,
+    },
+    /// Blob marked broken locally: its loads fail as a network error.
+    Broken,
+}
 
 /// `File`-specific metadata attached to a [`SerializedBlob`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
