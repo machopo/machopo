@@ -2200,7 +2200,7 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
          var acPre = new AbortController();
          var acImmortal = new AbortController();
          var sentinel = { reason: 'idle-abort' };
-         var rByob, rErr, rIdle, rPending, rCancel, rDangling;
+         var rByob, rErr, rIdle, rPending, rCancel, rImmortal, rDangling;
          fetch('/1').then(r => { rByob = r; });
          fetch('/2').then(r => { rErr = r; });
          fetch('/3', { signal: acIdle.signal }).then(r => { rIdle = r; });
@@ -2210,9 +2210,7 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
          fetch('/7', { mode: 'no-cors' });
          fetch('/8', { redirect: 'manual' });
          fetch('/9');
-         (() => {
-             fetch('/10', { signal: acImmortal.signal }).then(r => { void r.body; });
-         })();
+         fetch('/10', { signal: acImmortal.signal }).then(r => { rImmortal = r; void r.body; });
          fetch('/11').then(r => { rDangling = r; });
          acPre.abort('pre');",
     );
@@ -2233,7 +2231,8 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
     engine.fetch_response(ids[6], stream_resp(ResponseTainting::Opaque, 200, 107));
     engine.fetch_response(ids[7], stream_resp(ResponseTainting::Basic, 302, 108));
     engine.fetch_response(ids[8], stream_resp(ResponseTainting::Basic, 204, 109));
-    // Abandoned idle response tied to an immortal AbortController.
+    // Idle response tied to an immortal AbortController; kept rooted until the GC step
+    // below so aggressive GC flags (e.g. --gc-interval) do not collect it prematurely.
     engine.fetch_response(ids[9], stream_resp(ResponseTainting::Basic, 200, 110));
     engine.fetch_response(ids[10], stream_resp(ResponseTainting::Basic, 200, 111));
     assert_eq!(stream_state.borrow().cancels, vec![106, 107, 108, 109]);
@@ -2279,10 +2278,11 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
     assert!(!stream_state.borrow().cancels.contains(&101));
     assert!(!stream_state.borrow().cancels.contains(&102));
 
-    // Collect abandoned idle fetch response under a long-lived AbortController, then prune.
+    // Abandon the idle fetch response under a long-lived AbortController, collect it, then prune.
     exec(
         &mut engine,
-        "gc(); gc(); gc();
+        "rImmortal = null;
+         gc(); gc(); gc();
          new Blob().stream();
          acImmortal.abort('too-late');
          Promise.all([pByob, pErr, pIdle, pPending, pCancel]).then(() => {

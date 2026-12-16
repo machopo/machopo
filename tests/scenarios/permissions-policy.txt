@@ -10,4 +10,4 @@ navigate about:demo
 wait-loaded
 scroll-to #permissions-policy-demo
 click #pp-check-btn
-wait-text #pp-note "features=geolocation,screen-wake-lock,cross-origin-isolated,sync-xhr,ch-ua,ch-ua-mobile,ch-ua-platform,ch-ua-arch,ch-ua-bitness,ch-ua-full-version,ch-ua-full-version-list,ch-ua-model,ch-ua-platform-version,ch-ua-wow64,ch-ua-form-factors,ch-ua-high-entropy-values, allowRefl=true, framePol=false, child=false:NetworkError"
+wait-text #pp-note "features=geolocation,screen-wake-lock,cross-origin-isolated,sync-xhr,ch-ua,ch-ua-mobile,ch-ua-platform,ch-ua-arch,ch-ua-bitness,ch-ua-full-version,ch-ua-full-version-list,ch-ua-model,ch-ua-platform-version,ch-ua-wow64,ch-ua-form-factors,ch-ua-high-entropy-values,fullscreen, allowRefl=true, framePol=false, child=false:NetworkError"
