@@ -26,8 +26,8 @@
 
 use browser::WebContents;
 use net::cookies::{
-    CanonicalCookie, CookieDeletionFilter, CookiePartitionKey, CookieSameSite, CookieSourceScheme,
-    PartitionFilter, Time,
+    CanonicalCookie, CookieDeletionFilter, CookiePartitionKey, CookiePriority, CookieSameSite,
+    CookieSourceScheme, PartitionFilter, Time,
 };
 use protocol::automation::{Error, INVALID_PARAMS};
 use serde_json::{Value, json};
@@ -130,7 +130,7 @@ fn cookies_json(cookies: &[CanonicalCookie]) -> Vec<Value> {
 
 /// `cookie` as CDP's `Network.Cookie` (`BuildCookie`): `expires` in
 /// seconds since the epoch, -1 for a session cookie; `sameSite` only if it
-/// has one; every cookie of medium priority.
+/// has one; `priority` as `"Low"`, `"Medium"`, or `"High"`.
 pub(crate) fn cookie_json(cookie: &CanonicalCookie) -> Value {
     let mut json = json!({
         "name": cookie.name(),
@@ -142,7 +142,11 @@ pub(crate) fn cookie_json(cookie: &CanonicalCookie) -> Value {
         "httpOnly": cookie.is_http_only(),
         "secure": cookie.is_secure(),
         "session": !cookie.is_persistent(),
-        "priority": "Medium",
+        "priority": match cookie.priority() {
+            CookiePriority::Low => "Low",
+            CookiePriority::Medium => "Medium",
+            CookiePriority::High => "High",
+        },
         "sourceScheme": match cookie.source_scheme() {
             CookieSourceScheme::NonSecure => "NonSecure",
             CookieSourceScheme::Secure => "Secure",
@@ -244,6 +248,16 @@ fn cookie_from_params(params: &Value) -> Result<CanonicalCookie, Error> {
         "None" => CookieSameSite::NoRestriction,
         _ => CookieSameSite::Unspecified,
     };
+    let priority = match params.get("priority") {
+        None | Some(Value::Null) => CookiePriority::Medium,
+        Some(Value::String(value)) => match value.as_str() {
+            "Low" => CookiePriority::Low,
+            "Medium" => CookiePriority::Medium,
+            "High" => CookiePriority::High,
+            _ => return Err(invalid("priority: Low, Medium or High expected")),
+        },
+        Some(_) => return Err(invalid("priority: string expected")),
+    };
     let partition_key = match params.get("partitionKey") {
         Some(key)
             if !key
@@ -279,6 +293,7 @@ fn cookie_from_params(params: &Value) -> Result<CanonicalCookie, Error> {
         flag("httpOnly"),
         same_site,
         partition_key.as_ref(),
+        priority,
     )
     .map_err(|_| invalid("Sanitizing cookie failed"))
 }

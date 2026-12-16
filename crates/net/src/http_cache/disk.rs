@@ -215,6 +215,36 @@ impl DiskBackend {
         self.store.clear(done);
     }
 
+    /// Drops every indexed entry whose key matches `predicate` immediately so
+    /// subsequent loads miss at once, and deletes those keys plus any in-flight
+    /// `doomed_writing_keys` from disk in one transaction before calling `done`.
+    pub(crate) fn remove_matching(
+        &mut self,
+        mut predicate: impl FnMut(&str) -> bool,
+        doomed_writing_keys: Vec<String>,
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        let mut keys: Vec<String> = self
+            .index
+            .keys()
+            .filter(|key| predicate(key))
+            .cloned()
+            .collect();
+        for key in &keys {
+            self.forget(key);
+        }
+        for writing_key in doomed_writing_keys {
+            if !keys.iter().any(|existing| existing == &writing_key) {
+                keys.push(writing_key);
+            }
+        }
+        if keys.is_empty() {
+            done();
+            return;
+        }
+        self.store.remove_keys(keys, done);
+    }
+
     /// The store started over: none of what was known is there.
     pub(crate) fn razed(&mut self) {
         self.index.clear();

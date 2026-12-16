@@ -777,6 +777,9 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
             FrameNavigation::Reload => true,
             _ => false,
         };
+        if matches!(request.navigation, FrameNavigation::Close) {
+            flush_forwarded_window_messages(host, &document);
+        }
         let sent = host.with_frames(|frames, dom| {
             frames.navigate_with_referrer(
                 dom,
@@ -800,6 +803,39 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
                 cx.lend_layout(document.get(cx.gc), |layout| layout.schedule_frame());
             });
         }
+    }
+}
+
+/// Forwards any queued cross-process `window.postMessage`s from `document` and
+/// its same-process descendant documents before `FrameNavigation::Close` sends
+/// `RequestClose`, so `window.opener.postMessage(...); window.close()` delivers
+/// `RouteMessageEvent` ahead of tab teardown without running script.
+fn flush_forwarded_window_messages<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
+    let pending: Vec<crate::typed::RemoteWindowMessage> = host.mutate(|cx| {
+        let mut out = Vec::new();
+        for doc in crate::frame::documents_in_tree_order(cx, document.get(cx.gc)) {
+            let Some(window) = cx.window_of(doc) else {
+                continue;
+            };
+            let context = cx.window_context(window);
+            for msg in cx.take_forwarded_window_messages(context) {
+                let source = msg
+                    .source
+                    .filter(|&src| !cx.is_discarded(cx.window_document(src)))
+                    .map(|src| Persistent::new(cx.gc, src));
+                out.push(crate::typed::RemoteWindowMessage {
+                    source,
+                    target: Persistent::new(cx.gc, msg.target),
+                    origin: msg.origin.to_string(),
+                    target_origin: msg.target_origin,
+                    payload: msg.payload,
+                });
+            }
+        }
+        out
+    });
+    for message in pending {
+        host.forward_window_message(message);
     }
 }
 

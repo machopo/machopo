@@ -2266,6 +2266,12 @@ pub trait ScriptEngine: ParserHost {
         let _ = (area, key, value);
     }
 
+    /// Evicts loaded entries in the DOM's list of available images for `origin`
+    /// (invoked on `Clear-Site-Data: "cache"` / `"*"`).
+    fn clear_loaded_images_for_origin(&mut self, origin: &url::Origin) {
+        let _ = origin;
+    }
+
     /// Whether `frame`'s window's resize observers observe anything: the
     /// host's resize observer loop runs for its document only then.
     fn has_resize_observations(&mut self, frame: crate::FrameId) -> bool;

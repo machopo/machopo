@@ -61,6 +61,7 @@
 
 mod blob;
 mod blob_source;
+mod clear_site_data;
 pub mod client_hints;
 mod content_encoding;
 pub mod cookies;
@@ -87,7 +88,7 @@ pub mod test_server;
 mod url_loader;
 mod websocket;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -102,10 +103,11 @@ use tokio::task::AbortHandle;
 
 pub use blob::{BlobContent, BlobPartition, BlobUrlTaken};
 pub use blob_source::{BlobSource, UploadBody, UploadBodyPart};
+pub use clear_site_data::ClearSiteDataDelegate;
 pub use client_hints::{ClientHintContext, ClientHintPolicy, MAX_ACCEPT_CH_ORIGINS};
 pub use cookies::{
-    CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookieSameSite,
-    CookieSourceType, ExclusionReason, ParsedCookie, SameSiteCookieContext,
+    CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookiePriority,
+    CookieSameSite, CookieSourceType, ExclusionReason, ParsedCookie, SameSiteCookieContext,
     is_potentially_trustworthy,
 };
 pub use corp::blocks_navigation;
@@ -357,6 +359,9 @@ pub struct NetworkContext {
     cookie_store: Option<Arc<cookies::sqlite_persistent_cookie_store::CookieStoreThread>>,
     /// The HTTP cache's database's thread, the same.
     http_cache_store: Option<Arc<http_cache::sql_store::SqlStoreThread>>,
+    /// Optional browser-side delegate invoked when a response carries
+    /// `Clear-Site-Data` (`"storage"` or `"cache"` / `"*"`).
+    clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>>,
 }
 
 impl NetworkContext {
@@ -386,6 +391,9 @@ impl NetworkContext {
             }
             None => (http_cache::HttpCache::default(), None),
         };
+        let clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>> =
+            Arc::new(OnceLock::new());
+        let service_delegate = Arc::clone(&clear_site_data_delegate);
         let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("NetworkService".into())
@@ -445,6 +453,7 @@ impl NetworkContext {
                         let cookies = cookies.clone();
                         let cache = cache.clone();
                         let client_hints_config = client_hints_config.clone();
+                        let clear_site_data_delegate = Arc::clone(&service_delegate);
                         let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
                         if state.cancelled {
                             continue;
@@ -454,6 +463,7 @@ impl NetworkContext {
                             cookies,
                             cache,
                             client_hints_config,
+                            clear_site_data_delegate,
                             job.request,
                             job.upload_body,
                             job.client_hints,
@@ -473,7 +483,17 @@ impl NetworkContext {
             blob_urls: blob::BlobUrlRegistry::default(),
             cookie_store,
             http_cache_store,
+            clear_site_data_delegate,
         })
+    }
+
+    /// Installs the browser-side [`ClearSiteDataDelegate`] invoked when a
+    /// response carries `Clear-Site-Data`. Set once during partition setup;
+    /// subsequent calls are ignored.
+    pub fn set_clear_site_data_delegate(&self, delegate: Arc<dyn ClearSiteDataDelegate>) {
+        if self.clear_site_data_delegate.set(delegate).is_err() {
+            tracing::warn!("ClearSiteDataDelegate was already set on this NetworkContext");
+        }
     }
 
     /// Handle to the `NetworkService` thread's single-threaded Tokio runtime,
@@ -1025,6 +1045,7 @@ async fn run(
     cookies: cookies::CookieJar,
     cache: http_cache::HttpCache,
     client_hints_config: client_hints::ClientHintConfig,
+    clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>>,
     request: ResourceRequest,
     upload_body: Option<UploadBody>,
     client_hints: ClientHintContext,
@@ -1046,6 +1067,7 @@ async fn run(
             &cookies,
             &cache,
             &client_hints_config,
+            &clear_site_data_delegate,
             &client_hints,
             &request,
             upload_body,

@@ -11,6 +11,7 @@ use base::SequenceNumber;
 use url::Url;
 
 use super::canonical_cookie::CanonicalCookie;
+use super::cookie_constants::CookiePriority;
 use super::cookie_inclusion_status::{CookieInclusionStatus, ExclusionReason};
 use super::cookie_options::CookieOptions;
 use super::cookie_partition_key::CookiePartitionKey;
@@ -24,6 +25,13 @@ pub const DOMAIN_MAX_COOKIES: usize = 180;
 pub const DOMAIN_PURGE_COOKIES: usize = 30;
 /// What a key's purge leaves.
 const DOMAIN_PURGED_TO: usize = DOMAIN_MAX_COOKIES - DOMAIN_PURGE_COOKIES;
+/// Per-domain protected quotas per priority tier
+/// (`kDomainCookiesQuotaLow`, `kDomainCookiesQuotaMedium`,
+/// `kDomainCookiesQuotaHigh`): `30 + 50 + 70 = 150 = DOMAIN_PURGED_TO`, so at
+/// least one tier always exceeds its quota whenever a domain exceeds 150.
+pub const DOMAIN_COOKIES_QUOTA_LOW: usize = 30;
+pub const DOMAIN_COOKIES_QUOTA_MEDIUM: usize = 50;
+pub const DOMAIN_COOKIES_QUOTA_HIGH: usize = 70;
 /// The most unpartitioned cookies the jar has (`kMaxCookies`); past it,
 /// it is cut by [`PURGE_COOKIES`] more (`kPurgeCookies`), but for the
 /// cookies used in the last [`SAFE_FROM_GLOBAL_PURGE_DAYS`].
@@ -97,7 +105,7 @@ impl std::fmt::Debug for CookieMonster {
 
 /// The key `domain` (a cookie's, or a URL's host) is kept under
 /// (`CookieMonster::GetKey`).
-fn key(domain: &str) -> String {
+pub(crate) fn key(domain: &str) -> String {
     cookie_util::registrable_domain_of(domain)
         .unwrap_or_else(|| domain.strip_prefix('.').unwrap_or(domain))
         .to_owned()
@@ -296,17 +304,22 @@ impl CookieMonster {
 
     /// Cuts `key`'s unpartitioned cookies to [`DOMAIN_MAX_COOKIES`] less
     /// [`DOMAIN_PURGE_COOKIES`] once they are past it, then the jar's to
-    /// [`MAX_COOKIES`] less [`PURGE_COOKIES`] (`GarbageCollect`): the
-    /// expired first, then the least recently used, those not `Secure`
-    /// before those that are. The jar keeps those used in the last
-    /// [`SAFE_FROM_GLOBAL_PURGE_DAYS`].
-    ///
-    /// `Priority` isn't parsed: every cookie is of medium priority, so of
-    /// Chromium's six rounds of a key's purge only the two of medium ones
-    /// (not `Secure`, then any) have cookies, and the quota of medium ones
-    /// they leave (`kDomainCookiesQuotaMedium`, 50) never binds: the purge
-    /// stops at 150.
+    /// [`MAX_COOKIES`] less [`PURGE_COOKIES`] (`GarbageCollect`): the expired
+    /// first, then six priority- and `Secure`-tiered least-recently-used
+    /// rounds (Low non-secure, Low secure, Medium non-secure, High non-secure,
+    /// Medium secure, High secure) respecting each tier's protected quota
+    /// (`30 / 50 / 70`). The jar's global purge keeps those used in the last
+    /// [`SAFE_FROM_GLOBAL_PURGE_DAYS`] and does not distinguish `Priority`, as
+    /// in Chromium.
     fn garbage_collect(&mut self, now: Time, key: &str) {
+        const PURGE_ROUNDS: [(CookiePriority, usize, bool); 6] = [
+            (CookiePriority::Low, DOMAIN_COOKIES_QUOTA_LOW, true),
+            (CookiePriority::Low, DOMAIN_COOKIES_QUOTA_LOW, false),
+            (CookiePriority::Medium, DOMAIN_COOKIES_QUOTA_MEDIUM, true),
+            (CookiePriority::High, DOMAIN_COOKIES_QUOTA_HIGH, true),
+            (CookiePriority::Medium, DOMAIN_COOKIES_QUOTA_MEDIUM, false),
+            (CookiePriority::High, DOMAIN_COOKIES_QUOTA_HIGH, false),
+        ];
         let count = |monster: &Self| {
             monster.cookies.get(key).map_or(0, |entries| {
                 entries
@@ -321,9 +334,15 @@ impl CookieMonster {
             });
             let count = count(self);
             if count > DOMAIN_MAX_COOKIES {
-                let purge_goal = count.saturating_sub(DOMAIN_PURGED_TO);
-                let deleted = self.purge_least_recent(key, purge_goal, true);
-                self.purge_least_recent(key, purge_goal.saturating_sub(deleted), false);
+                let mut remaining = count.saturating_sub(DOMAIN_PURGED_TO);
+                for (priority, quota, protect_secure) in PURGE_ROUNDS {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let deleted =
+                        self.purge_least_recent(key, priority, quota, remaining, protect_secure);
+                    remaining = remaining.saturating_sub(deleted);
+                }
             }
         }
 
@@ -342,26 +361,38 @@ impl CookieMonster {
     }
 
     /// One of a key's purge's rounds (`PurgeLeastRecentMatches`): deletes
-    /// `key`'s least recently used unpartitioned cookies, at most
-    /// `purge_goal`, none `Secure` if `protect_secure_cookies`; how many.
+    /// `key`'s least recently used unpartitioned cookies of `priority`,
+    /// preserving at least `quota` cookies of that tier in total, at most
+    /// `purge_goal`, none `Secure` if `protect_secure_cookies`; returns how
+    /// many were deleted.
     fn purge_least_recent(
         &mut self,
         key: &str,
+        priority: CookiePriority,
+        quota: usize,
         purge_goal: usize,
         protect_secure_cookies: bool,
     ) -> usize {
         let Some(entries) = self.cookies.get(key) else {
             return 0;
         };
+        let tier_count = entries
+            .iter()
+            .filter(|e| !e.cookie.is_partitioned() && e.cookie.priority() == priority)
+            .count();
+        let allowed = purge_goal.min(tier_count.saturating_sub(quota));
+        if allowed == 0 {
+            return 0;
+        }
         let mut candidates: Vec<&Entry> = entries
             .iter()
-            .filter(|e| !e.cookie.is_partitioned())
+            .filter(|e| !e.cookie.is_partitioned() && e.cookie.priority() == priority)
             .filter(|e| !protect_secure_cookies || !e.cookie.is_secure())
             .collect();
         candidates.sort_by_key(|e| least_recently_used(e));
         let doomed: HashSet<u64> = candidates
             .into_iter()
-            .take(purge_goal)
+            .take(allowed)
             .map(|e| e.order)
             .collect();
         self.delete_where(key, |e| doomed.contains(&e.order))
@@ -541,7 +572,9 @@ impl CookieMonster {
             if cookie
                 .partition_key()
                 .is_some_and(|key| Some(key) != partition_key)
-                || !cookie.include_for_request_url(url, options).is_include()
+                || !cookie
+                    .include_for_request_url(url, options, now)
+                    .is_include()
             {
                 continue;
             }
@@ -603,6 +636,16 @@ impl CookieMonster {
         self.delete_matching(|cookie| {
             cookie.name() == name && cookie.domain() == domain && cookie.path() == path
         }) > 0
+    }
+
+    /// Deletes every cookie under registrable-domain key `key` that
+    /// `predicate` picks; returns how many were deleted.
+    pub(crate) fn delete_matching_for_key(
+        &mut self,
+        key: &str,
+        mut predicate: impl FnMut(&CanonicalCookie) -> bool,
+    ) -> usize {
+        self.delete_where(key, |entry| predicate(&entry.cookie))
     }
 
     /// Deletes every cookie `predicate` picks

@@ -1,7 +1,7 @@
 //! A `Set-Cookie` line taken apart (Chromium's `net::ParsedCookie`): its
 //! name and value, and its attributes, without judging them against a URL.
 
-use super::cookie_constants::CookieSameSite;
+use super::cookie_constants::{CookiePriority, CookieSameSite};
 use super::cookie_inclusion_status::ExclusionReason;
 
 /// The most a cookie's name and value can be together, in bytes
@@ -21,9 +21,8 @@ const WHITESPACE: [char; 2] = [' ', '\t'];
 /// name lowercased. A first pair without a `=` is a value without a name
 /// (`Set-Cookie: abc` is the nameless cookie `abc`). Of each attribute
 /// machopo knows (`Domain`, `Path`, `Expires`, `Max-Age`, `Secure`,
-/// `HttpOnly`, `SameSite`, `Partitioned`) the last one counts; others are
-/// kept, unused. `Priority`, Chromium's own, is one of those: it only
-/// matters for eviction.
+/// `HttpOnly`, `SameSite`, `Partitioned`, `Priority`) the last one counts;
+/// others are kept, unused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCookie {
     name: String,
@@ -39,6 +38,7 @@ pub struct ParsedCookie {
     http_only: bool,
     same_site: Option<usize>,
     partitioned: bool,
+    priority: Option<usize>,
 }
 
 /// HTTP's CTL: `%x00-1F` and `%x7F` (`HttpUtil::IsControlChar`), the tab
@@ -164,6 +164,7 @@ impl ParsedCookie {
             http_only: false,
             same_site: None,
             partitioned: false,
+            priority: None,
         };
         // `SetupAttributes`: the last of each wins.
         for (index, (name, _)) in cookie.attributes.iter().enumerate() {
@@ -176,6 +177,7 @@ impl ParsedCookie {
                 "httponly" => cookie.http_only = true,
                 "samesite" => cookie.same_site = Some(index),
                 "partitioned" => cookie.partitioned = true,
+                "priority" => cookie.priority = Some(index),
                 _ => {}
             }
         }
@@ -236,6 +238,13 @@ impl ParsedCookie {
 
     pub fn is_partitioned(&self) -> bool {
         self.partitioned
+    }
+
+    /// The last `Priority` attribute's value (`Priority`), defaulting to
+    /// [`CookiePriority::Medium`] when absent or unrecognized.
+    pub fn priority(&self) -> CookiePriority {
+        self.attribute(self.priority)
+            .map_or(CookiePriority::Medium, CookiePriority::from_attribute_value)
     }
 
     /// The attributes after the name and value, in order, their names

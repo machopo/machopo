@@ -2653,6 +2653,12 @@ impl ScriptEngine for V8Engine {
             .mutate(|cx| cx.storage_change_failed(area, key, value));
     }
 
+    fn clear_loaded_images_for_origin(&mut self, origin: &url::Origin) {
+        self.state()
+            .dom
+            .mutate(|cx| cx.clear_loaded_images_for_origin(origin));
+    }
+
     fn run_platform_tasks(&mut self, priority: dom_api::PlatformTaskPriority) -> bool {
         let _entry = bindings::trace::enter_script();
         self.data

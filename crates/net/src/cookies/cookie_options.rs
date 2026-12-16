@@ -12,9 +12,8 @@ pub enum SameSiteCookieContext {
     /// `CROSS_SITE`: only `SameSite=None` cookies.
     CrossSite,
     /// `SAME_SITE_LAX_METHOD_UNSAFE`: a top-level navigation to the site
-    /// with an unsafe method (`POST`): `None` cookies alone, as without
-    /// Lax-allowing-unsafe (Chromium's lets cookies without `SameSite` less
-    /// than two minutes old through too).
+    /// with an unsafe method (`POST`): `None` cookies and cookies without
+    /// `SameSite` created within two minutes (Lax-allowing-unsafe).
     SameSiteLaxMethodUnsafe,
     /// `SAME_SITE_LAX`: a top-level navigation to the site from another one,
     /// with a safe method: `Lax` cookies too. Enough to set any cookie.
@@ -24,10 +23,7 @@ pub enum SameSiteCookieContext {
 }
 
 /// What a cookie is read or written in (`net::CookieOptions`, the part
-/// machopo has). The default is script's, cross-site. There is no
-/// Lax-allowing-unsafe (Chromium's two minutes in which a cookie without
-/// `SameSite` goes with a top-level navigation of any method): `Lax` is
-/// `Lax`, the strict end RFC 6265bis permits.
+/// machopo has). The default is script's, cross-site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CookieOptions {
     /// Whether `HttpOnly` cookies are read and written: HTTP's, not script's

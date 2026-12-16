@@ -65,6 +65,7 @@ mod indexed_db;
 mod popover;
 /// The document parser's host, which `ScriptEngine` is.
 pub use ::html::parser::ParserHost;
+pub use ::url::Origin;
 pub use custom_elements::{
     LifecycleCallback, created as check_created_custom_element,
     failed_element as failed_custom_element, invoke_left_ce_reactions,

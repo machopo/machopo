@@ -78,6 +78,10 @@ enum Command<R> {
     ForgetClient {
         client: ClientId,
     },
+    DeleteForStorageKey {
+        storage_key: StorageKey,
+        done: Box<dyn FnOnce() + Send>,
+    },
     ReadBlobChunk {
         instance_id: DbInstanceId,
         blob_number: i64,
@@ -261,6 +265,24 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         self.send(Command::ForgetClient { client });
     }
 
+    /// Force-deletes every IndexedDB database, live/retired blob store, and
+    /// disk artifact for `storage_key`, invoking `done` after all resulting
+    /// abort/close events have been delivered to `on_event` (or immediately if
+    /// the background thread is closed).
+    pub fn delete_for_storage_key(&self, storage_key: StorageKey, done: Box<dyn FnOnce() + Send>) {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            done();
+            return;
+        }
+        if let Err(crossbeam_channel::SendError(Command::DeleteForStorageKey { done, .. })) = self
+            .shared
+            .to_thread
+            .send(Command::DeleteForStorageKey { storage_key, done })
+        {
+            done();
+        }
+    }
+
     /// Reads up to `max_len` bytes starting at `offset` from an active blob
     /// lease on the background thread (intended to run from a blocking worker).
     pub fn read_blob_chunk(
@@ -403,6 +425,13 @@ fn run_loop<R: Reply>(
                 error,
             } => engine.abort_transaction(client, transaction_id, error, &mut events),
             Command::ForgetClient { client } => engine.forget_client(client, &mut events),
+            Command::DeleteForStorageKey { storage_key, done } => {
+                engine.delete_for_storage_key(&storage_key, &mut events);
+                for targeted in events.drain(..) {
+                    on_event(targeted.client, targeted.event, targeted.reply);
+                }
+                done();
+            }
             Command::ReadBlobChunk {
                 instance_id,
                 blob_number,
@@ -424,7 +453,14 @@ fn run_loop<R: Reply>(
                 blob_number,
             } => engine.release_blob(instance_id, blob_number),
             Command::Flush(done) => drop(done),
-            Command::Close => break,
+            Command::Close => {
+                while let Ok(cmd) = rx.try_recv() {
+                    if let Command::DeleteForStorageKey { done, .. } = cmd {
+                        done();
+                    }
+                }
+                break;
+            }
         }
         for targeted in events.drain(..) {
             on_event(targeted.client, targeted.event, targeted.reply);

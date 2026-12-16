@@ -1,7 +1,7 @@
 # RFC 0221：Cookie 協定補齊與 `Clear-Site-Data`（`Lax-allowing-unsafe`、`Priority` 與跨儲存清除）
 
 - 開始日期：2026-12-16
-- 狀態：👍 已接受：2026-12-16
+- 狀態：✅ 已完成：2026-12-16（macOS Apple Silicon；驗收與測試結果見 [progress.md](progress.md)）
 - 細節：無
 
 ## 摘要
@@ -26,7 +26,7 @@
 3. 在 `crates/net` 實作 `Clear-Site-Data` 標頭解析（複用 `site::structured_headers::parse_list`）與安全閘控（僅可信網址 `is_potentially_trustworthy`、帶 `credentials` 且具備 `TrustedParams` 與 tuple origin 生效），於 `url_loader.rs` 每一跳（含 redirect 與 401 retry）在 `cookies.set_from_response` 之後、跟隨 redirect 或送出回應頭之前完成全部清除：
    - `"cookies"`：清除該 registrable domain（無則為 host）下符合分區隔離規則的 cookie（第一方清未分區＋當前同站分區；第三方僅清當前 `CookiePartitionKey` 分區，防止跨站登出 DoS），並連動清除該 origin 的 `Accept-CH`。
    - `"cache"`：於 `http_cache/key.rs` 補上 `A → B → A` 跨站祖先分區標記，清除 `HttpCache`（記憶體＋SQLite 磁碟＋進行中 `Recorder` 作廢）中匹配該 origin 與網路分區的項目；並透過 `ClearSiteDataDelegate` 與全有界 `RendererMsg::ClearMemoryCache` 廣播通知同 partition 存活 renderer 移除該 origin 已載入（`Loaded`）的 `dom::ImageCache` 與 `renderer::WebFontStore`（`FontResourceCache`）條目；同時連動清除該 origin 的 `Accept-CH`。
-   - `"clientHints"`：清除 `AcceptChStore` 中該 origin 的項目。
+   - `"clientHints"`：僅於第一方上下文（`!storage_key.is_third_party()`，與 Chromium `ClearSiteDataHandler` 一致）清除 `AcceptChStore` 中該 origin 的項目，防止第三方 iframe 洗掉頂層來源的 Client Hints 偏好。
    - `"storage"`：透過 `ClearSiteDataDelegate` 通知 `StoragePartition` 並行清除該 `StorageKey` 的 `DomStorageContext`（`localStorage` 記憶體＋立即刪 SQLite 列＋取消待寫 batch，`sessionStorage` 全分頁記憶體，並無事件清空存活 renderer 快取）與 `IndexedDbHost`（強制中止活躍／排隊交易、關閉存活連線、清除 staging、撤銷對應 `blob_instances` 並立即刪除磁碟 `db-*.sqlite` 與既有 `.deleted-*.sqlite` 退休檔及 `Catalog` 列）。
    - `"*"`：同時清除上述全部支援類型。
 4. 擴充 `crates/net`、`crates/indexed_db`、`crates/browser`、`crates/dom`、`crates/renderer`、`crates/shell` 單元與跨行程端對端測試（含 `mutation test`），並納管適用之 WPT `clear-site-data/` 測試與更新 `cookies/samesite/` 對應 metadata。
@@ -188,7 +188,7 @@
     2. `let Some(trusted) = request.trusted.as_ref()`（Browser 內部無 `TrustedParams` 請求跳過）；
     3. `crate::cookies::is_potentially_trustworthy(&wire_url)`（非可信 `http:` 跳過）；
     4. `wire_url.origin().is_tuple()`。
-  - 執行時機：在 `cookies.set_from_response(&wire_url, request.trusted.as_ref(), &raw.headers)` **之後**（401 Basic challenge retry 前後各自執行），且在跟隨 redirect 或組裝 `Response` 回交 `UrlLoaderClient` **之前** `.await` 至全部清除完成。
+  - 執行時機：在 `cookies.set_from_response(&wire_url, request.trusted.as_ref(), &raw.headers)` **之後**（401 Basic challenge retry 前後各自執行，且 401 retry 重送前會剝除舊 `Cookie` 標頭並重新向 `CookieJar` 取值，避免殘留已清除的 cookie），且在跟隨 redirect 或組裝 `Response` 回交 `UrlLoaderClient` **之前** `.await` 至全部清除完成。
   - 因此：
     - 同回應中 `Set-Cookie` 與 `Clear-Site-Data: "cookies"`／`"*"` 不論先後順序，cookie 皆會被清掉（通過 WPT `set-cookie-before-clear-*` 與 `set-cookie-after-clear-*`）。
     - 同回應中 `Cache-Control: max-age=...` 與 `Clear-Site-Data: "cache"`／`"*"` 不會寫入 cache（進行中的 `Recorder` 被作廢，通過 WPT `clear-cache.https.html` 前兩項）。
@@ -213,7 +213,7 @@
     - `MemoryBackend::remove_matching(&mut self, predicate)`：同步移除 `entries` 與 `by_use` 並扣減 `size`。
     - `DiskBackend::remove_matching(&mut self, predicate, done)`：同步從記憶體 `index` 移除全部匹配鍵並扣減 `size`（後續 load 立刻 cache miss），送 `Op::RemoveKeys(keys, done)` 到 `SqlStore` 執行緒，在單一 SQLite transaction 內批次刪除 `blobs` 與 `resources`（含 matching `writing`），完成後呼叫 `done()`。
 - **`AcceptChStore::clear_origin(&self, origin: &Origin)`**（`crates/net/src/client_hints.rs`）：
-  - 鎖定 `inner` 執行 `self.entries.remove(origin)`。
+  - 鎖定 `inner` 執行 `self.entries.remove(origin)`；僅在 `!storage_key.is_third_party()`（第一方上下文）呼叫，避免第三方嵌入頁清除頂層來源的 `Accept-CH` 偏好。
 
 #### 3.3 `net` ↔ `browser` 協調、`"storage"` 與記憶體資源快取清除
 
@@ -238,8 +238,8 @@
     - 若 `trusted.is_main_frame_navigation`：`StorageKey::first_party(&wire_url.origin())`。
     - 否則：若 `top_site = top_frame_site_at(&wire_url, trusted)` 存在（非 opaque），則 `ancestor_chain_bit = if site_for_cookies.is_first_party_schemeless(&wire_url) { SameSite } else { CrossSite }`，並以 `StorageKey::from_parts(wire_url.origin(), top_site, ancestor_chain_bit)`（於 `crates/site` 補一個精簡建構子）建出；若為 opaque 頂層或 opaque origin 則跳過（無持久 storage）。
   - `StoragePartition` 的 delegate 實作：
-    - `clear_storage`：使用 `Arc<AtomicUsize>` 計數器（初值 `2`）搭配 `Mutex<Option<Box<dyn FnOnce() + Send>>>`，並行送出 `dom_storage.clear_for_storage_key(key.clone(), on_one_done)` 與 `indexed_db.clear_for_storage_key(key, on_one_done)`，兩者皆完畢時呼叫外層 `done()`；若服務已關閉（channel disconnected）則立即呼叫 `on_one_done()` 確保永不掛死。
-    - `clear_memory_cache`：若 `origin.is_tuple()` 且可轉為 `BoundedUrl`，透過 `live_renderers.broadcast(RendererMsg::ClearMemoryCache { origin })` 推入同 partition 每個存活 renderer 的 FIFO `control_channel`（`SendError` 照既有規則忽略已斷線對端並記錄）。
+    - `clear_storage`：使用 RAII `ClearStoragePermit`（內含 `Arc<ClearStorageBarrier>`，初值 `2` 搭配 `Mutex<Option<Box<dyn FnOnce() + Send>>>`），並行送出 `dom_storage.clear_for_storage_key(key.clone(), ...)` 與 `indexed_db.clear_for_storage_key(key, ...)`，兩者皆完畢或任何一端因關閉而釋放 permit 時保證呼叫外層 `done()` 一次且永不掛死；`DomStorageContext` 與 `IndexedDbContext` 亦於關閉路徑主動檢查 `closed` 並排空未處理的清除回呼。
+    - `clear_memory_cache`：若 `origin.is_tuple()` 且可轉為 `BoundedUrl`，透過 `live_renderers.broadcast(|| RendererMsg::ClearMemoryCache { origin: origin.clone() })` 推入同 partition 每個存活 renderer 的 FIFO `control_channel`（`SendError` 照既有規則忽略已斷線對端並記錄）。
 - **存活 Renderer 記憶體快取清除（`crates/protocol`、`crates/browser`、`crates/dom`、`crates/renderer`）**：
   - `crates/protocol/src/renderer.rs` 新增全有界訊息變體（附 `/// @boundary size=bounded(2MiB); auth=browser->renderer`，零 `legacy_unbounded`）並重跑 `scripts/protocol_overview.py` 更新 `crates/protocol/MESSAGES.md`：
     ```rust
@@ -363,9 +363,13 @@
 6. **`http_cache/key.rs` 雙重分區（`A → B → A`）跨站祖先標記（選 4c-A）**：於 `crates/net/src/http_cache/key.rs` 補上跨站祖先位元（`x_`，約 15 行），修補 `A → B → A` 與第一方 `A` 的快取分區碰撞並完整通過 WPT `clear-cache-partitioning.tentative.https.html` 全部 10 項。不選 4c-B（維持舊格式並把 2 項 WPT 標為失敗）。
 7. **IndexedDB `Clear-Site-Data: "storage"` 活躍 `Blob` lease 刪檔策略（選 5A）**：於 `InstanceLocation::Retired` 記錄 `storage_key`，強制清除時先關閉並 `drop` 全部存活與退休的 SQLite 連線，立即撤銷對應 `blob_instances`（後續讀取回 `NotReadable`）並立即從磁碟刪除所有 `db-*.sqlite` 與既有 `.deleted-*.sqlite` 退休檔。不選 5B（改名退休保留檔案），確保登出後磁碟零敏感殘留。
 
+- **實作期間順帶修正的跨程序互動缺陷**：
+  - `url_loader.rs` 401 Basic challenge retry 先前沿用初始 `sent` 的舊 `Cookie` 標頭，實作第 2 階段整合測試時抓出 401 回應帶 `Clear-Site-Data: "cookies"` 後重送仍帶舊 cookie，已修正為重送前剝除舊 `Cookie` 標頭並重新向 `CookieJar` 取值。
+  - WPT `clear-site-data/clear-cache-partitioning.tentative.https.html` 第 6 個子測試揭露跨站 popup 連續呼叫 `window.opener.postMessage(...); window.close()` 時，因跨程序 `postMessage` 排進送出端任務佇列而 `window.close()` 立即送出 `RequestClose` 拆掉分頁導致訊息遺失。已在 `dom::CxMut::take_forwarded_window_messages` 與 `dom_api::history::flush_forwarded_window_messages` 於送出 `FrameNavigation::Close` 前無重入 JS 地沖刷佇列中的跨程序 `postMessage`（維持 `RouteMessageEvent` 嚴格先於 `RequestClose` 抵達 Browser），使該測試 10/10 全數通過（同時修復 OAuth popup 常見的 `opener.postMessage(...); window.close()` 流程）。
+
 ## 待決定
 
-無（若各階段實作過程浮現新的設計分歧，於該階段開工前補列確認）。
+無。
 
 ## 之後的可能
 

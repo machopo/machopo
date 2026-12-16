@@ -1438,6 +1438,10 @@ pub enum RendererMsg {
         key: crate::BoundedStorageString,
         value: Option<crate::BoundedStorageString>,
     },
+    /// Clears loaded in-memory resource caches (`ImageCache`, `FontResourceCache`)
+    /// for `origin` in response to `Clear-Site-Data: "cache"` / `"*"`.
+    /// @boundary size=bounded(2MiB); auth=browser->renderer
+    ClearMemoryCache { origin: crate::BoundedUrl },
     /// `UpdateVisualProperties`.
     UpdateVisualProperties(VisualProperties),
     /// Instructs an out-of-process descendant local root to stop loading its

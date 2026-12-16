@@ -4,7 +4,9 @@
 
 use url::Url;
 
-use super::cookie_constants::{CookiePrefix, CookieSameSite, CookieSourceScheme, CookieSourceType};
+use super::cookie_constants::{
+    CookiePrefix, CookiePriority, CookieSameSite, CookieSourceScheme, CookieSourceType,
+};
 use super::cookie_inclusion_status::{CookieInclusionStatus, ExclusionReason};
 use super::cookie_options::{CookieOptions, SameSiteCookieContext};
 use super::cookie_partition_key::CookiePartitionKey;
@@ -17,6 +19,13 @@ use super::time::Time;
 /// Chromium's `ValidateAndAdjustExpiryDate`, without its three hours for an
 /// insecure one, `kTimeLimitedInsecureCookies`, off by default).
 pub const MAX_EXPIRY_DAYS: i64 = 400;
+
+/// How long after creation a cookie without an explicit `SameSite` attribute is
+/// still sent on cross-site top-level unsafe navigations (Chromium's
+/// `kLaxAllowUnsafeMaxAge`, two minutes).
+pub const LAX_ALLOW_UNSAFE_MAX_AGE_SECS: i64 = 120;
+
+const LAX_ALLOW_UNSAFE_MAX_AGE_MICROS: i64 = LAX_ALLOW_UNSAFE_MAX_AGE_SECS * 1_000_000;
 
 /// A cookie (`net::CanonicalCookie`): made from a `Set-Cookie` line and the
 /// URL that set it with [`create`](Self::create), which checks what the line
@@ -40,6 +49,7 @@ pub struct CanonicalCookie {
     secure: bool,
     http_only: bool,
     same_site: CookieSameSite,
+    priority: CookiePriority,
     /// Its partition, if it is `Partitioned` (CHIPS) and was set by a
     /// request that had one: it goes only with requests of that partition,
     /// and is never the same cookie as one of its name, domain and path in
@@ -55,6 +65,7 @@ pub struct CanonicalCookie {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EffectiveSameSite {
     NoRestriction,
+    LaxModeAllowUnsafe,
     LaxMode,
     StrictMode,
 }
@@ -188,6 +199,7 @@ impl CanonicalCookie {
             secure: parsed.is_secure(),
             http_only: parsed.is_http_only(),
             same_site: parsed.same_site(),
+            priority: parsed.priority(),
             partition_key: partition_key.cloned(),
             source_scheme,
             source_port,
@@ -220,6 +232,7 @@ impl CanonicalCookie {
         http_only: bool,
         same_site: CookieSameSite,
         partition_key: Option<&CookiePartitionKey>,
+        priority: CookiePriority,
     ) -> Result<Self, CookieInclusionStatus> {
         let mut status = CookieInclusionStatus::default();
         // `ParseTokenString` and `ParseValueString`: what a line would
@@ -310,6 +323,7 @@ impl CanonicalCookie {
             secure,
             http_only,
             same_site,
+            priority,
             partition_key: partition_key.cloned(),
             source_scheme,
             source_port,
@@ -369,6 +383,7 @@ impl CanonicalCookie {
         secure: bool,
         http_only: bool,
         same_site: CookieSameSite,
+        priority: CookiePriority,
         partition_key: Option<CookiePartitionKey>,
         source_scheme: CookieSourceScheme,
         source_port: Option<u16>,
@@ -393,6 +408,7 @@ impl CanonicalCookie {
             secure,
             http_only,
             same_site,
+            priority,
             partition_key,
             source_scheme,
             source_port,
@@ -456,6 +472,10 @@ impl CanonicalCookie {
 
     pub fn same_site(&self) -> CookieSameSite {
         self.same_site
+    }
+
+    pub fn priority(&self) -> CookiePriority {
+        self.priority
     }
 
     /// Whether it is kept in a partition (`IsPartitioned`).
@@ -540,12 +560,27 @@ impl CanonicalCookie {
             && cookie_util::is_on_path(&secure_cookie.path, &self.path)
     }
 
-    /// Its SameSite as applied (`GetEffectiveSameSite`, with Chromium's
-    /// default, non-legacy, access semantics).
-    fn effective_same_site(&self) -> EffectiveSameSite {
+    /// Whether this cookie was created within [`LAX_ALLOW_UNSAFE_MAX_AGE_SECS`]
+    /// of `now` (`CookieBase::IsRecentlyCreated`). Rejects future creation
+    /// timestamps (`now < self.creation`) so clock skew cannot grant an
+    /// indefinite grace period.
+    fn is_recently_created(&self, now: Time) -> bool {
+        now >= self.creation
+            && now.saturating_micros_since(self.creation) <= LAX_ALLOW_UNSAFE_MAX_AGE_MICROS
+    }
+
+    /// Its SameSite as applied at `now` (`GetEffectiveSameSite`, with
+    /// Chromium's default two-minute Lax-allowing-unsafe grace period for
+    /// unspecified `SameSite`).
+    fn effective_same_site(&self, now: Time) -> EffectiveSameSite {
         match self.same_site {
-            // `Lax` by default, without Chromium's Lax-allowing-unsafe.
-            CookieSameSite::Unspecified => EffectiveSameSite::LaxMode,
+            CookieSameSite::Unspecified => {
+                if self.is_recently_created(now) {
+                    EffectiveSameSite::LaxModeAllowUnsafe
+                } else {
+                    EffectiveSameSite::LaxMode
+                }
+            }
             CookieSameSite::NoRestriction => EffectiveSameSite::NoRestriction,
             CookieSameSite::LaxMode => EffectiveSameSite::LaxMode,
             CookieSameSite::StrictMode => EffectiveSameSite::StrictMode,
@@ -589,11 +624,11 @@ impl CanonicalCookie {
         // get `Lax` ones, intentionally.
         let context = options.same_site_context;
         if context < SameSiteCookieContext::SameSiteLax {
-            match self.effective_same_site() {
+            match self.effective_same_site(self.creation) {
                 EffectiveSameSite::StrictMode => {
                     status.add_exclusion_reason(ExclusionReason::SameSiteStrict);
                 }
-                EffectiveSameSite::LaxMode => {
+                EffectiveSameSite::LaxMode | EffectiveSameSite::LaxModeAllowUnsafe => {
                     status.add_exclusion_reason(if self.same_site == CookieSameSite::Unspecified {
                         ExclusionReason::SameSiteUnspecifiedTreatedAsLax
                     } else {
@@ -606,15 +641,17 @@ impl CanonicalCookie {
         status
     }
 
-    /// Whether it is sent to `url`, in `options` (`IncludeForRequestURL`): `HttpOnly` only where `options` include
-    /// them, `Secure` only to a secure or trustworthy URL, to a host its
-    /// domain matches and a path on its path, by its SameSite and the
-    /// context's, and a `SameSite=None` one only if `Secure`. Expiry is the
-    /// store's to check.
+    /// Whether it is sent to `url`, in `options`, at `now` (`IncludeForRequestURL`):
+    /// `HttpOnly` only where `options` include them, `Secure` only to a secure
+    /// or trustworthy URL, to a host its domain matches and a path on its path,
+    /// by its SameSite and the context's (allowing recently created cookies
+    /// without `SameSite` on cross-site top-level unsafe navigations), and a
+    /// `SameSite=None` one only if `Secure`. Expiry is the store's to check.
     pub fn include_for_request_url(
         &self,
         url: &Url,
         options: &CookieOptions,
+        now: Time,
     ) -> CookieInclusionStatus {
         let mut status = CookieInclusionStatus::default();
         if self.http_only && !options.include_httponly {
@@ -635,9 +672,14 @@ impl CanonicalCookie {
             status.add_exclusion_reason(ExclusionReason::NotOnPath);
         }
         let context = options.same_site_context;
-        match self.effective_same_site() {
+        match self.effective_same_site(now) {
             EffectiveSameSite::StrictMode if context < SameSiteCookieContext::SameSiteStrict => {
                 status.add_exclusion_reason(ExclusionReason::SameSiteStrict);
+            }
+            EffectiveSameSite::LaxModeAllowUnsafe
+                if context < SameSiteCookieContext::SameSiteLaxMethodUnsafe =>
+            {
+                status.add_exclusion_reason(ExclusionReason::SameSiteUnspecifiedTreatedAsLax);
             }
             EffectiveSameSite::LaxMode if context < SameSiteCookieContext::SameSiteLax => {
                 status.add_exclusion_reason(if self.same_site == CookieSameSite::Unspecified {

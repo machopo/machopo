@@ -16,29 +16,63 @@
 //! A navigation's sites are its URL's at each hop: a main frame's both, a
 //! child frame's its own.
 
-use protocol::network::{RequestDestination, ResourceRequest};
+use protocol::network::{RequestDestination, ResourceRequest, TrustedParams};
 use site::Site;
-use url::Url;
+use url::{Origin, Url};
+
+/// The network partition a cache entry belongs to: top-level site, frame site,
+/// and whether a cross-site ancestor sits between them (`A -> B -> A` double
+/// partitioning, encoded as `x_` in the cache key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachePartition {
+    pub(crate) top_site: String,
+    pub(crate) frame_site: String,
+    pub(crate) cross_site_ancestor: bool,
+}
+
+/// Whether `trusted.site_for_cookies` matches `top_site` (first-party chain
+/// without a cross-site ancestor).
+fn trusted_site_for_cookies_matches(trusted: &TrustedParams, top_site: &str) -> bool {
+    trusted
+        .site_for_cookies
+        .as_deref()
+        .and_then(|site| Url::parse(site).ok())
+        .is_some_and(|url| Site::of_url(&url).serialize() == top_site)
+}
+
+/// The network partition of `request`'s hop to `url`; `None` when it has no
+/// site to be kept under (an opaque top-level frame or frame, or a request
+/// without trusted params).
+pub(crate) fn partition_for(request: &ResourceRequest, url: &Url) -> Option<CachePartition> {
+    let trusted = request.trusted.as_ref()?;
+    let url_site = Site::of_url(url);
+    if url_site.is_opaque() {
+        return None;
+    }
+    let (top_site, frame_site) = match request.destination {
+        RequestDestination::Document => (url_site.serialize(), url_site.serialize()),
+        RequestDestination::Iframe => (trusted.top_frame_site.clone()?, url_site.serialize()),
+        _ => (trusted.top_frame_site.clone()?, trusted.frame_site.clone()?),
+    };
+    let cross_site_ancestor = request.destination != RequestDestination::Document
+        && top_site == frame_site
+        && !trusted_site_for_cookies_matches(trusted, &top_site);
+    Some(CachePartition {
+        top_site,
+        frame_site,
+        cross_site_ancestor,
+    })
+}
 
 /// The key of `request`'s hop to `url`, sent with credentials or without;
 /// `None` when it has no site to be kept under (an opaque top-level frame
 /// or frame, or a request the browser gave no trusted params): such a load
 /// goes past the cache, as Chromium's transient keys do.
 pub(crate) fn cache_key(request: &ResourceRequest, url: &Url, credentials: bool) -> Option<String> {
+    let partition = partition_for(request, url)?;
     let trusted = request.trusted.as_ref()?;
     let url_site = Site::of_url(url);
-    if url_site.is_opaque() {
-        return None;
-    }
-    let (top, frame, subframe_document) = match request.destination {
-        RequestDestination::Document => (url_site.serialize(), url_site.serialize(), false),
-        RequestDestination::Iframe => (trusted.top_frame_site.clone()?, url_site.serialize(), true),
-        _ => (
-            trusted.top_frame_site.clone()?,
-            trusted.frame_site.clone()?,
-            false,
-        ),
-    };
+    let subframe_document = request.destination == RequestDestination::Iframe;
     // A main frame's navigation another site asked for (its initiator: none
     // for the browser's own, the address typed).
     let cross_site_navigation = request.destination == RequestDestination::Document
@@ -52,11 +86,50 @@ pub(crate) fn cache_key(request: &ResourceRequest, url: &Url, credentials: bool)
     let _ = spec.set_username("");
     let _ = spec.set_password(None);
     Some(format!(
-        "{}/0/_dk_{}{}{top} {frame} {spec}",
+        "{}/0/_dk_{}{}{}{} {} {spec}",
         u8::from(credentials),
         if subframe_document { "s_" } else { "" },
         if cross_site_navigation { "cn_" } else { "" },
+        if partition.cross_site_ancestor {
+            "x_"
+        } else {
+            ""
+        },
+        partition.top_site,
+        partition.frame_site,
     ))
+}
+
+/// Whether `cache_key` belongs to `origin` in `partition` (for selective
+/// `Clear-Site-Data: "cache"` eviction): covers both credentialed (`1/`) and
+/// uncredentialed (`0/`) variants as well as `s_` and `cn_` prefixes, while
+/// isolating different origins (including subdomains) and partitions
+/// (including `x_` cross-site ancestor double partitioning).
+pub(crate) fn key_matches(cache_key: &str, origin: &Origin, partition: &CachePartition) -> bool {
+    let Some(rest) = cache_key
+        .strip_prefix("1/0/_dk_")
+        .or_else(|| cache_key.strip_prefix("0/0/_dk_"))
+    else {
+        return false;
+    };
+    let rest = rest.strip_prefix("s_").unwrap_or(rest);
+    let rest = rest.strip_prefix("cn_").unwrap_or(rest);
+    let (cross_site_ancestor, rest) = match rest.strip_prefix("x_") {
+        Some(rest) => (true, rest),
+        None => (false, rest),
+    };
+    if cross_site_ancestor != partition.cross_site_ancestor {
+        return false;
+    }
+    let Some((top, rest)) = rest.split_once(' ') else {
+        return false;
+    };
+    let Some((frame, spec)) = rest.split_once(' ') else {
+        return false;
+    };
+    top == partition.top_site
+        && frame == partition.frame_site
+        && Url::parse(spec).is_ok_and(|url| url.origin() == *origin)
 }
 
 /// Whether the serialized origin `initiator` is of `site`, which isn't
@@ -81,6 +154,7 @@ mod tests {
 
     fn subresource(top: &str, frame: &str) -> Option<TrustedParams> {
         Some(TrustedParams {
+            site_for_cookies: (top == frame).then(|| top.to_owned()),
             top_frame_site: Some(top.to_owned()),
             frame_site: Some(frame.to_owned()),
             ..TrustedParams::default()
@@ -222,5 +296,91 @@ mod tests {
             cache_key(&iframe, &url("https://x.example/f.html"), true).as_deref(),
             Some("1/0/_dk_s_https://a.example https://x.example https://x.example/f.html")
         );
+    }
+
+    #[test]
+    fn aba_cross_site_ancestor_is_partitioned_and_key_matches_isolates_origin_and_partition() {
+        let first_party = request(
+            RequestDestination::Image,
+            subresource("https://a.example", "https://a.example"),
+        );
+        // A -> B -> A: top == frame == https://a.example, but site_for_cookies is None.
+        let aba_image = request(
+            RequestDestination::Image,
+            Some(TrustedParams {
+                site_for_cookies: None,
+                top_frame_site: Some("https://a.example".to_owned()),
+                frame_site: Some("https://a.example".to_owned()),
+                ..TrustedParams::default()
+            }),
+        );
+        let aba_iframe = request(
+            RequestDestination::Iframe,
+            Some(TrustedParams {
+                site_for_cookies: None,
+                top_frame_site: Some("https://a.example".to_owned()),
+                ..TrustedParams::default()
+            }),
+        );
+        let res = url("https://a.example/r.png");
+        let fp_key = cache_key(&first_party, &res, true).unwrap();
+        let fp_uncred = cache_key(&first_party, &res, false).unwrap();
+        let aba_key = cache_key(&aba_image, &res, true).unwrap();
+        let aba_iframe_key =
+            cache_key(&aba_iframe, &url("https://a.example/f.html"), true).unwrap();
+        assert_eq!(
+            fp_key,
+            "1/0/_dk_https://a.example https://a.example https://a.example/r.png"
+        );
+        assert_eq!(
+            aba_key,
+            "1/0/_dk_x_https://a.example https://a.example https://a.example/r.png"
+        );
+        assert_eq!(
+            aba_iframe_key,
+            "1/0/_dk_s_x_https://a.example https://a.example https://a.example/f.html"
+        );
+
+        let origin_a = res.origin();
+        let fp_part = partition_for(&first_party, &res).unwrap();
+        let aba_part = partition_for(&aba_image, &res).unwrap();
+        assert!(!fp_part.cross_site_ancestor);
+        assert!(aba_part.cross_site_ancestor);
+
+        assert!(key_matches(&fp_key, &origin_a, &fp_part));
+        assert!(key_matches(&fp_uncred, &origin_a, &fp_part));
+        assert!(key_matches(
+            "1/0/_dk_cn_https://a.example https://a.example https://a.example/doc",
+            &origin_a,
+            &fp_part
+        ));
+        assert!(key_matches(
+            "1/0/_dk_s_https://a.example https://a.example https://a.example/frame",
+            &origin_a,
+            &fp_part
+        ));
+        // Cross-site ancestor partition does not match first-party partition, and vice versa.
+        assert!(!key_matches(&aba_key, &origin_a, &fp_part));
+        assert!(!key_matches(&aba_iframe_key, &origin_a, &fp_part));
+        assert!(key_matches(&aba_key, &origin_a, &aba_part));
+        assert!(key_matches(&aba_iframe_key, &origin_a, &aba_part));
+        assert!(!key_matches(&fp_key, &origin_a, &aba_part));
+        // Subdomains and other origins in the same partition are not matched.
+        assert!(!key_matches(
+            "1/0/_dk_https://a.example https://a.example https://sub.a.example/r.png",
+            &origin_a,
+            &fp_part
+        ));
+        assert!(!key_matches(
+            "1/0/_dk_https://a.example https://a.example https://b.example/r.png",
+            &origin_a,
+            &fp_part
+        ));
+        // Other top-level/frame partitions are not matched.
+        assert!(!key_matches(
+            "1/0/_dk_https://b.example https://a.example https://a.example/r.png",
+            &origin_a,
+            &fp_part
+        ));
     }
 }

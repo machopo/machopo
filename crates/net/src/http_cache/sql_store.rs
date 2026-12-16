@@ -86,6 +86,7 @@ enum Op {
     /// makes, and was used then.
     UpdateHead(String, Box<StoredResponse>, u64, Time),
     Remove(String),
+    RemoveKeys(Vec<String>, Box<dyn FnOnce() + Send>),
     Touch(String, Time),
     Clear(Box<dyn FnOnce() + Send>),
     Close,
@@ -195,6 +196,16 @@ impl SqlStore {
         self.send(Op::Remove(key.to_owned()));
     }
 
+    /// Deletes every complete or in-flight entry in `keys` in one transaction,
+    /// then calls `done` (including immediately if the store thread has gone).
+    pub(crate) fn remove_keys(&self, keys: Vec<String>, done: impl FnOnce() + Send + 'static) {
+        if let Err(mpsc::SendError(Op::RemoveKeys(_, done))) =
+            self.ops.send(Op::RemoveKeys(keys, Box::new(done)))
+        {
+            done();
+        }
+    }
+
     /// The key's complete entry was used at `at`.
     pub(crate) fn touch(&self, key: &str, at: Time) {
         self.send(Op::Touch(key.to_owned(), at));
@@ -285,6 +296,27 @@ impl Store<'_> {
             Op::UpdateHead(key, head, size, at) => self.update_head(&key, &head, size, at),
             Op::Remove(key) => {
                 self.with(|db| delete_complete(db, &key));
+            }
+            Op::RemoveKeys(keys, done) => {
+                let mut abandoned = Vec::new();
+                for key in &keys {
+                    if let Some(writing) = self.writing.remove(key) {
+                        abandoned.push(writing.res_id);
+                    }
+                }
+                if !keys.is_empty() {
+                    self.with(|db| {
+                        let transaction = db.transaction()?;
+                        for res_id in &abandoned {
+                            delete_rows(&transaction, *res_id)?;
+                        }
+                        for key in &keys {
+                            delete_complete(&transaction, key)?;
+                        }
+                        transaction.commit()
+                    });
+                }
+                done();
             }
             Op::Touch(key, at) => {
                 self.with(|db| {

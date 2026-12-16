@@ -277,6 +277,44 @@ impl Catalog {
         }
     }
 
+    /// Removes every catalog entry for `storage_key` and returns their recorded
+    /// database filenames so the caller can unlink the backing SQLite files.
+    pub(crate) fn remove_for_storage_key(
+        &mut self,
+        storage_key: &str,
+    ) -> Result<Vec<String>, CatalogError> {
+        let mut attempt = 0_u8;
+        loop {
+            match self.remove_for_storage_key_once(storage_key) {
+                Ok(filenames) => return Ok(filenames),
+                Err(err) if attempt == 0 && sql::is_corrupt(&err) => {
+                    attempt = 1;
+                    self.recover_corrupt(&err)?;
+                }
+                Err(err) => return Err(CatalogError::Failed(err.to_string())),
+            }
+        }
+    }
+
+    fn remove_for_storage_key_once(
+        &mut self,
+        storage_key: &str,
+    ) -> Result<Vec<String>, sql::rusqlite::Error> {
+        let tx = self.db.connection().transaction()?;
+        let filenames = {
+            let mut stmt =
+                tx.prepare_cached("SELECT filename FROM databases WHERE storage_key = ?1")?;
+            let rows = stmt.query_map(params![storage_key], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "DELETE FROM databases WHERE storage_key = ?1",
+            params![storage_key],
+        )?;
+        tx.commit()?;
+        Ok(filenames)
+    }
+
     fn recover_corrupt(&mut self, cause: &sql::rusqlite::Error) -> Result<(), CatalogError> {
         tracing::warn!(%cause, dir = %self.dir.display(), "IndexedDB catalog corrupt: razing and rebuilding");
         self.db.raze()?;

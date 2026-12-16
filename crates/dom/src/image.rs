@@ -982,6 +982,30 @@ impl<'gc> Cx<'_, 'gc> {
         });
     }
 
+    /// Evicts every loaded entry in the list of available images whose resource
+    /// URL belongs to `origin` (for `Clear-Site-Data: "cache"` / `"*"`),
+    /// preserving in-flight `Loading` entries and images already held by active
+    /// `<img>` elements.
+    pub fn clear_loaded_images_for_origin(&self, origin: &url::Origin) {
+        if !origin.is_tuple() {
+            return;
+        }
+        let mut cache = self.changes.images.borrow_mut();
+        let ImageCache { entries, users, .. } = &mut *cache;
+        let doomed: Vec<ImageCacheKey> = entries
+            .iter()
+            .filter(|(key, entry)| {
+                matches!(entry, CacheEntry::Loaded(..))
+                    && url::Url::parse(&key.url).is_ok_and(|url| url.origin() == *origin)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in doomed {
+            entries.remove(&key);
+            users.remove(&key);
+        }
+    }
+
     fn queue_image_microtask(&self, element: NodeRef<'gc>) {
         let updates = &self.changes.image_updates;
         let list = match updates.take() {

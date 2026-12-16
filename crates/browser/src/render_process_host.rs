@@ -1578,7 +1578,7 @@ impl RenderProcessHost {
                 request_ids.clone(),
             );
             broadcast_channels.renderer_started(renderer_id, to_renderer.clone());
-            live_renderers.register(renderer_id);
+            live_renderers.register(renderer_id, to_renderer.clone());
             IoThreadHost {
                 ports: ports.clone(),
                 broadcast_channels: broadcast_channels.clone(),
@@ -6801,7 +6801,7 @@ pub(crate) mod tests {
         let network = NetworkContext::start(net::NetworkContextParams::default()).unwrap();
         let blobs = ::blob_storage::BlobStorageContext::new(network.runtime_handle());
         let live_renderers = crate::storage_partition::LiveRendererGate::default();
-        live_renderers.register(renderer_id);
+        live_renderers.register(renderer_id, to_renderer.clone());
         let broadcast_channels = crate::broadcast_channel::BroadcastChannelService::new(
             blobs.clone(),
             live_renderers.clone(),

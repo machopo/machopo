@@ -5,9 +5,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CookieSameSite {
     /// None, or one with a value it doesn't know (`Extended`, empty, ...):
-    /// treated as `Lax` (without Chromium's Lax-allowing-unsafe: two
-    /// minutes in which it goes with a top-level navigation of an unsafe
-    /// method too).
+    /// treated as `Lax`, with Chromium's two-minute Lax-allowing-unsafe window
+    /// for cross-site top-level navigations of unsafe methods.
     Unspecified,
     /// `SameSite=None`: sent cross-site as well; it has to be `Secure`.
     NoRestriction,
@@ -29,6 +28,32 @@ impl CookieSameSite {
             Self::StrictMode
         } else {
             Self::Unspecified
+        }
+    }
+}
+
+/// A cookie's eviction priority (`net::CookiePriority`): low-priority cookies
+/// are evicted before medium- and high-priority ones when a domain exceeds its
+/// quota.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CookiePriority {
+    Low = 0,
+    #[default]
+    Medium = 1,
+    High = 2,
+}
+
+impl CookiePriority {
+    /// The priority `value` (a `Priority` attribute's value) names, ASCII
+    /// case-insensitively (`StringToCookiePriority`); unknown values default
+    /// to [`Self::Medium`].
+    pub fn from_attribute_value(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("low") {
+            Self::Low
+        } else if value.eq_ignore_ascii_case("high") {
+            Self::High
+        } else {
+            Self::Medium
         }
     }
 }

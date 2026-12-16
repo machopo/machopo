@@ -230,6 +230,7 @@ enum InstanceLocation {
         filename: String,
     },
     Retired {
+        storage_key: String,
         filename: Option<String>,
         store: Option<RetiredStore>,
     },
@@ -416,7 +417,10 @@ impl<R: Reply> IndexedDbEngine<R> {
         }
         let live_coords = match self.blob_instances.get_mut(&instance_id) {
             Some(BlobInstance {
-                location: InstanceLocation::Retired { filename, store },
+                location:
+                    InstanceLocation::Retired {
+                        filename, store, ..
+                    },
                 ..
             }) => {
                 if store.is_none() {
@@ -523,7 +527,9 @@ impl<R: Reply> IndexedDbEngine<R> {
         let has_pending = !inst.state.pending_gc.is_empty();
         let high_water = inst.state.high_water_blob_number;
         match &mut inst.location {
-            InstanceLocation::Retired { filename, store } => {
+            InstanceLocation::Retired {
+                filename, store, ..
+            } => {
                 if all_released {
                     let fname = filename.take();
                     let opened = store.take();
@@ -1122,6 +1128,166 @@ impl<R: Reply> IndexedDbEngine<R> {
     /// Drops all connections, pending open/delete requests, and active/queued
     /// transactions belonging to `client`, suppressing outbound events aimed at
     /// that disconnected client while advancing waiters from other clients.
+    /// Force-deletes every IndexedDB database, open connection, pending
+    /// request, active/queued transaction, retired blob store, catalog row,
+    /// and SQLite file belonging to `storage_key` (invoked on
+    /// `Clear-Site-Data: "storage"` / `"*"`).
+    ///
+    /// Live and retired blob leases for `storage_key` are revoked immediately
+    /// so subsequent `read_blob_chunk` calls return `BlobError::NotReadable`
+    /// and all SQLite handles are closed before unlinking database files.
+    pub fn delete_for_storage_key(
+        &mut self,
+        storage_key: &StorageKey,
+        out: &mut Vec<TargetedEvent<R>>,
+    ) {
+        let Some(sk) = storage_key.serialize() else {
+            return;
+        };
+        let err = IdbError::Abort;
+        let mut filenames = BTreeSet::new();
+
+        // 1. Force-close and remove every loaded database slot for `sk`.
+        let matching_keys: Vec<DbKey> = self
+            .dbs
+            .keys()
+            .filter(|db_key| db_key.storage_key == sk)
+            .cloned()
+            .collect();
+        for db_key in matching_keys {
+            let Some(mut slot) = self.dbs.remove(&db_key) else {
+                continue;
+            };
+            filenames.insert(slot.filename.clone());
+            self.blob_instances.remove(&slot.instance_id);
+            match std::mem::replace(&mut slot.active_tx, ActiveTx::None) {
+                ActiveTx::None => {}
+                ActiveTx::ReadOnly(map) => {
+                    if let Some(store) = slot.store.as_mut() {
+                        let _ = store.end_read();
+                    }
+                    for (key, mut tx) in map {
+                        abort_razed(&mut tx, &err, out);
+                        self.tx_index.remove(&key);
+                    }
+                }
+                ActiveTx::Write(mut tx) => {
+                    if let Some(store) = slot.store.as_mut() {
+                        let _ = store.rollback_write();
+                    }
+                    abort_razed(&mut tx, &err, out);
+                    self.tx_index.remove(&tx.key());
+                }
+            }
+            while let Some(mut tx) = slot.pending_txs.pop_front() {
+                abort_razed(&mut tx, &err, out);
+                self.tx_index.remove(&tx.key());
+            }
+            if let Some(upgrade) = slot.active_upgrade.take() {
+                let request_id = RequestId(upgrade.reply.id());
+                answer(
+                    out,
+                    upgrade.client,
+                    upgrade.reply,
+                    IdbEvent::OpenError {
+                        request_id,
+                        error: err.clone(),
+                    },
+                );
+            }
+            for (conn_id_raw, conn) in slot.open_connections {
+                let connection_id = ConnectionId(conn_id_raw);
+                self.conn_index.remove(&connection_id);
+                emit(
+                    out,
+                    conn.client,
+                    IdbEvent::ConnectionClosed { connection_id },
+                );
+            }
+            while let Some(req) = slot.connection_queue.pop_front() {
+                let request_id = req.request_id();
+                let event = match req.kind {
+                    ConnRequestKind::Open { .. } => IdbEvent::OpenError {
+                        request_id,
+                        error: err.clone(),
+                    },
+                    ConnRequestKind::Delete => IdbEvent::DeleteError {
+                        request_id,
+                        error: err.clone(),
+                    },
+                };
+                answer(out, req.client, req.reply, event);
+            }
+            // Drop the SQLite handle strictly before unlinking the file.
+            drop(slot.store.take());
+        }
+
+        // 2. Evicted-but-live blob instances whose database slot was LRU-evicted.
+        let evicted_keys: Vec<DbKey> = self
+            .evicted_live_instances
+            .keys()
+            .filter(|db_key| db_key.storage_key == sk)
+            .cloned()
+            .collect();
+        for db_key in evicted_keys {
+            filenames.insert(filename_for(&db_key.storage_key, &db_key.encoded_name));
+            if let Some(evicted_id) = self.evicted_live_instances.remove(&db_key) {
+                self.blob_instances.remove(&evicted_id);
+            }
+        }
+
+        // 3. Revoke all remaining live and retired blob instances for `sk`,
+        // dropping any open read-only SQLite handles before unlinking files.
+        let doomed_instances: Vec<DbInstanceId> = self
+            .blob_instances
+            .iter()
+            .filter_map(|(&id, inst)| match &inst.location {
+                InstanceLocation::Live { db_key, .. } if db_key.storage_key == sk => Some(id),
+                InstanceLocation::Retired { storage_key, .. } if storage_key == &sk => Some(id),
+                _ => None,
+            })
+            .collect();
+        for id in doomed_instances {
+            if let Some(inst) = self.blob_instances.remove(&id) {
+                match inst.location {
+                    InstanceLocation::Live { filename, .. } => {
+                        filenames.insert(filename);
+                    }
+                    InstanceLocation::Retired {
+                        filename, store, ..
+                    } => {
+                        drop(store);
+                        if let Some(retired_name) = filename {
+                            filenames.insert(retired_name);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Remove catalog entries (only if the IndexedDB dir/catalog already
+        // exists, avoiding creating an empty directory for unused origins) and
+        // delete every backing and retired `.deleted-*.sqlite` file on disk.
+        if let Some(dir) = self.dir.clone() {
+            if (self.catalog.is_some() || dir.exists())
+                && let Ok(Some(catalog)) = self.ensure_catalog()
+                && let Ok(catalog_files) = catalog.remove_for_storage_key(&sk)
+            {
+                filenames.extend(catalog_files);
+            }
+            for filename in filenames {
+                if let Err(err) = remove_db_files(&dir, &filename) {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        %filename,
+                        %err,
+                        "failed to remove IndexedDB file during Clear-Site-Data"
+                    );
+                }
+            }
+        }
+    }
+
     pub fn forget_client(&mut self, client: ClientId, out: &mut Vec<TargetedEvent<R>>) {
         let mut affected = Vec::new();
         for (db_key, slot) in &self.dbs {
@@ -2461,6 +2627,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                     Ok(()) => {
                         if let Some(inst) = self.blob_instances.get_mut(&instance_id) {
                             inst.location = InstanceLocation::Retired {
+                                storage_key: db_key.storage_key.clone(),
                                 filename: Some(retired_name),
                                 store: None,
                             };
@@ -2471,6 +2638,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                             && !inst.state.detached.is_empty()
                         {
                             inst.location = InstanceLocation::Retired {
+                                storage_key: db_key.storage_key.clone(),
                                 filename: None,
                                 store: None,
                             };
@@ -2489,6 +2657,7 @@ impl<R: Reply> IndexedDbEngine<R> {
                 }
             } else if let Some(inst) = self.blob_instances.get_mut(&instance_id) {
                 inst.location = InstanceLocation::Retired {
+                    storage_key: db_key.storage_key.clone(),
                     filename: None,
                     store: old_store.map(|s| RetiredStore::InMemory(Box::new(s))),
                 };
@@ -2501,6 +2670,7 @@ impl<R: Reply> IndexedDbEngine<R> {
             && !inst.state.detached.is_empty()
         {
             inst.location = InstanceLocation::Retired {
+                storage_key: db_key.storage_key.clone(),
                 filename: None,
                 store: None,
             };

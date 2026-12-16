@@ -23,15 +23,19 @@ mod parsed_cookie;
 pub(crate) mod sqlite_persistent_cookie_store;
 mod time;
 
-pub use canonical_cookie::{CanonicalCookie, MAX_EXPIRY_DAYS};
-pub use cookie_constants::{CookieSameSite, CookieSourceScheme, CookieSourceType};
+pub use canonical_cookie::{CanonicalCookie, LAX_ALLOW_UNSAFE_MAX_AGE_SECS, MAX_EXPIRY_DAYS};
+pub use cookie_constants::{CookiePriority, CookieSameSite, CookieSourceScheme, CookieSourceType};
 pub use cookie_inclusion_status::{CookieInclusionStatus, ExclusionReason};
 pub use cookie_jar::{CookieDeletionFilter, PartitionFilter};
-pub(crate) use cookie_jar::{CookieJar, CookieManagerCall, ScriptCookies};
+pub(crate) use cookie_jar::{
+    CookieJar, CookieManagerCall, ScriptCookies, site_for_cookies_at, top_frame_site_at,
+};
 pub use cookie_monster::{
-    ACCESS_UPDATE_THRESHOLD_SECONDS, CookieMonster, DOMAIN_MAX_COOKIES, DOMAIN_PURGE_COOKIES,
-    MAX_COOKIES, PER_PARTITION_DOMAIN_MAX_COOKIE_BYTES, PER_PARTITION_DOMAIN_MAX_COOKIES,
-    PURGE_COOKIES, PersistentCookieStore, SAFE_FROM_GLOBAL_PURGE_DAYS,
+    ACCESS_UPDATE_THRESHOLD_SECONDS, CookieMonster, DOMAIN_COOKIES_QUOTA_HIGH,
+    DOMAIN_COOKIES_QUOTA_LOW, DOMAIN_COOKIES_QUOTA_MEDIUM, DOMAIN_MAX_COOKIES,
+    DOMAIN_PURGE_COOKIES, MAX_COOKIES, PER_PARTITION_DOMAIN_MAX_COOKIE_BYTES,
+    PER_PARTITION_DOMAIN_MAX_COOKIES, PURGE_COOKIES, PersistentCookieStore,
+    SAFE_FROM_GLOBAL_PURGE_DAYS,
 };
 pub use cookie_options::{CookieOptions, SameSiteCookieContext};
 pub use cookie_partition_key::CookiePartitionKey;

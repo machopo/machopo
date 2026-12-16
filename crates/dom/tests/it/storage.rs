@@ -294,3 +294,53 @@ fn a_clear_made_here_holds_back_anothers_changes() {
         assert_eq!(cx.storage_length(storage), 0);
     });
 }
+
+/// A browser-initiated silent clear (`Clear`, `changed = false`, `source = None`,
+/// as sent by `Clear-Site-Data: "storage"`) clears both `localStorage` and
+/// `sessionStorage` without queuing any `storage` event, while non-silent or
+/// non-clear browser notifications still ignore `sessionStorage`.
+#[test]
+fn browser_silent_clear_clears_session_and_local_without_storage_event() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let windows: Vec<_> = (0..2)
+            .map(|_| cx.create_window(cx.create_document(true)))
+            .collect();
+        let sess0 = cx.set_window_storage(
+            windows[0],
+            StorageKind::Session,
+            7,
+            Some(vec![("s".to_owned(), "1".to_owned())]),
+            QUOTA,
+        );
+        let sess1 = cx.set_window_storage(windows[1], StorageKind::Session, 7, None, QUOTA);
+        let local0 = cx.set_window_storage(
+            windows[0],
+            StorageKind::Local,
+            8,
+            Some(vec![("l".to_owned(), "2".to_owned())]),
+            QUOTA,
+        );
+
+        // Non-silent or sourced clears still do not apply to `sessionStorage`.
+        cx.storage_area_changed(7, StorageMutation::Clear, None, true, String::new(), None);
+        cx.storage_area_changed(
+            7,
+            StorageMutation::Clear,
+            None,
+            false,
+            String::new(),
+            Some(1),
+        );
+        assert_eq!(cx.storage_get(sess0, "s").as_deref(), Some("1"));
+        assert_eq!(events(cx, &windows), [vec![], vec![]]);
+
+        // Browser silent clear empties both areas with zero `storage` events.
+        cx.storage_area_changed(7, StorageMutation::Clear, None, false, String::new(), None);
+        cx.storage_area_changed(8, StorageMutation::Clear, None, false, String::new(), None);
+        assert_eq!(cx.storage_length(sess0), 0);
+        assert_eq!(cx.storage_length(sess1), 0);
+        assert_eq!(cx.storage_length(local0), 0);
+        assert_eq!(events(cx, &windows), [vec![], vec![]]);
+    });
+}

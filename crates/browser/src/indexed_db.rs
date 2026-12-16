@@ -464,6 +464,7 @@ impl IndexedDbHost {
         let staging: Arc<Mutex<StagingState>> = Arc::new(Mutex::new(StagingState::default()));
         let ctx_slot: Arc<Mutex<Option<Weak<IndexedDbContext>>>> = Arc::new(Mutex::new(None));
         let event_router = Arc::clone(&router);
+        let event_staging = Arc::clone(&staging);
         let event_blobs = blobs.clone();
         let event_live_renderers = live_renderers;
         let event_ctx_slot = Arc::clone(&ctx_slot);
@@ -481,6 +482,29 @@ impl IndexedDbHost {
                     // request failed.
                     return;
                 };
+                match &wire_event {
+                    IdbClientEvent::TransactionAbort { transaction_id, .. } => {
+                        let removed = event_staging
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .queues
+                            .remove(&(client, TransactionId(*transaction_id)));
+                        if let Some(queue) = removed {
+                            queue.forget();
+                        }
+                    }
+                    IdbClientEvent::ConnectionClosed { connection_id } => {
+                        event_router
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .version_changes
+                            .retain(|_, wait| {
+                                !(wait.client == client
+                                    && wait.connection == ConnectionId(*connection_id))
+                            });
+                    }
+                    _ => {}
+                }
                 let (counts, resolved) = collector.finish(&event_blobs);
                 let route = {
                     let guard = event_router.read().unwrap_or_else(|e| e.into_inner());
@@ -1042,6 +1066,14 @@ impl IndexedDbHost {
         for client in doomed {
             self.drop_client_staging_and_forget(client);
         }
+    }
+
+    /// Force-deletes every IndexedDB database, open connection, pending
+    /// request, live/retired blob store, and disk file for `storage_key`,
+    /// invoking `done` once all abort/close notifications have been dispatched
+    /// onto live renderer control channels.
+    pub fn clear_for_storage_key(&self, storage_key: StorageKey, done: Box<dyn FnOnce() + Send>) {
+        self.context.delete_for_storage_key(storage_key, done);
     }
 
     pub(crate) fn close(&self) {
@@ -2153,9 +2185,9 @@ mod tests {
             let blobs = BlobStorageContext::new(network.runtime_handle());
             let live_renderers = LiveRendererGate::default();
             let renderer_id = 7;
-            live_renderers.register(renderer_id);
             let host = IndexedDbHost::new(&profile, blobs.clone(), live_renderers.clone());
             let (to_renderer, _to_compositor, from_browser) = renderer::channel();
+            live_renderers.register(renderer_id, to_renderer.clone());
             let client = host
                 .register_client(renderer_id, None, 1, to_renderer.clone(), Arc::default())
                 .unwrap();

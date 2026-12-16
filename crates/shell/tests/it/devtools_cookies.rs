@@ -55,8 +55,11 @@ fn a_pages_cookies_read_set_and_deleted() {
     let server = server(&[(
         "/",
         Route::ok("text/html", "<!DOCTYPE html>page")
-            .with_header("Set-Cookie", "hidden=1; HttpOnly")
-            .with_header("Set-Cookie", "strict=2; SameSite=Strict; Max-Age=3600"),
+            .with_header("Set-Cookie", "hidden=1; HttpOnly; Priority=Low")
+            .with_header(
+                "Set-Cookie",
+                "strict=2; SameSite=Strict; Max-Age=3600; Priority=High",
+            ),
     )]);
     let url = server.url("/");
     let machopo = Machopo::start();
@@ -77,9 +80,11 @@ fn a_pages_cookies_read_set_and_deleted() {
     assert_eq!(hidden["session"], true);
     assert_eq!(hidden["expires"], -1.0);
     assert_eq!(hidden["size"], 7);
+    assert_eq!(hidden["priority"], "Low");
     assert!(hidden.get("sameSite").is_none(), "{hidden}");
     let strict = named(&cookies, "strict");
     assert_eq!(strict["sameSite"], "Strict");
+    assert_eq!(strict["priority"], "High");
     assert_eq!(strict["session"], false);
     assert!(strict["expires"].as_f64().unwrap() > 0.0);
     let other = ok(
@@ -104,10 +109,13 @@ fn a_pages_cookies_read_set_and_deleted() {
     ok(
         &mut page,
         "Network.setCookie",
-        json!({ "name": "only", "value": "4", "url": url, "httpOnly": true }),
+        json!({ "name": "only", "value": "4", "url": url, "httpOnly": true, "priority": "High" }),
     );
-    let set = named(&ok(&mut page, "Network.getCookies", json!({})), "set").clone();
+    let after_set = ok(&mut page, "Network.getCookies", json!({}));
+    let set = named(&after_set, "set").clone();
     assert_eq!(set["expires"].as_f64(), Some(expires as f64));
+    assert_eq!(set["priority"], "Medium");
+    assert_eq!(named(&after_set, "only")["priority"], "High");
     assert_eq!(
         evaluate(
             &mut page,
@@ -148,6 +156,16 @@ fn a_pages_cookies_read_set_and_deleted() {
         "Network.setCookie",
         json!({ "name": "a", "value": "1", "url": "ftp://example.com/" }),
     );
+    error(
+        &mut page,
+        "Network.setCookie",
+        json!({ "name": "a", "value": "1", "url": url, "priority": "Urgent" }),
+    );
+    error(
+        &mut page,
+        "Network.setCookie",
+        json!({ "name": "a", "value": "1", "url": url, "priority": 2 }),
+    );
     error(&mut page, "Network.deleteCookies", json!({ "name": "a" }));
 }
 
@@ -161,8 +179,8 @@ fn the_browsers_cookies_all_at_once() {
     let machopo = Machopo::start();
     let mut browser = machopo.connect_browser();
     let cookies = json!([
-        { "name": "a", "value": "1", "domain": "a.example", "secure": true },
-        { "name": "b", "value": "2", "domain": ".b.example", "path": "/p", "secure": true },
+        { "name": "a", "value": "1", "domain": "a.example", "secure": true, "priority": "Low" },
+        { "name": "b", "value": "2", "domain": ".b.example", "path": "/p", "secure": true, "priority": "High" },
         {
             "name": "c", "value": "3", "domain": "c.example", "secure": true,
             "partitionKey": { "topLevelSite": "https://top.example", "hasCrossSiteAncestor": true },
@@ -177,8 +195,11 @@ fn the_browsers_cookies_all_at_once() {
     assert_eq!(names(&all), ["a", "b", "c"]);
     // A domain without a dot: a host-only cookie of it.
     assert_eq!(named(&all, "a")["domain"], "a.example");
+    assert_eq!(named(&all, "a")["priority"], "Low");
     assert_eq!(named(&all, "b")["domain"], ".b.example");
     assert_eq!(named(&all, "b")["path"], "/p");
+    assert_eq!(named(&all, "b")["priority"], "High");
+    assert_eq!(named(&all, "c")["priority"], "Medium");
     assert_eq!(
         named(&all, "c")["partitionKey"],
         json!({ "topLevelSite": "https://top.example", "hasCrossSiteAncestor": true })
@@ -200,7 +221,7 @@ fn the_browsers_cookies_all_at_once() {
         json!({ "name": "s", "url": "https://s.example/" }),
     );
 
-    // One that makes no cookie: none set.
+    // One that makes no cookie (or has an invalid priority): none set.
     let bad = json!([
         { "name": "d", "value": "4", "domain": "d.example" },
         { "name": "e", "value": "5" },
@@ -209,6 +230,15 @@ fn the_browsers_cookies_all_at_once() {
         &mut browser,
         "Storage.setCookies",
         json!({ "cookies": bad }),
+    );
+    let bad_priority = json!([
+        { "name": "d", "value": "4", "domain": "d.example" },
+        { "name": "e", "value": "5", "domain": "e.example", "priority": "Invalid" },
+    ]);
+    error(
+        &mut browser,
+        "Storage.setCookies",
+        json!({ "cookies": bad_priority }),
     );
     assert_eq!(
         names(&ok(&mut browser, "Storage.getCookies", json!({}))),

@@ -3450,6 +3450,20 @@ impl RenderThread {
                     );
                 }
             }
+            RendererMsg::ClearMemoryCache { origin } => {
+                if let Ok(url) = url::Url::parse(origin.as_str()) {
+                    let origin = url.origin();
+                    if origin.is_tuple() {
+                        if let Some(engine) = self.engine.as_mut() {
+                            engine.clear_loaded_images_for_origin(&origin);
+                        }
+                        self.thread
+                            .web_fonts
+                            .borrow_mut()
+                            .clear_loaded_cache_for_origin(&origin);
+                    }
+                }
+            }
             RendererMsg::Shutdown => return false,
             RendererMsg::Unload => {
                 if let Some(engine) = self.engine.as_mut() {

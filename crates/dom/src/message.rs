@@ -749,6 +749,52 @@ impl<'gc> Cx<'_, 'gc> {
             stream_port_done,
         })
     }
+
+    /// Drains any queued cross-process `window.postMessage` entries from
+    /// `context` in FIFO order, leaving local messages untouched. Called
+    /// before a closing top-level window emits `RequestClose` so
+    /// `window.opener.postMessage(...); window.close()` delivers
+    /// `RouteMessageEvent` ahead of tab teardown.
+    pub fn take_forwarded_window_messages(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+    ) -> Vec<ForwardedMessage<'gc>> {
+        let Some(queue) = context.posted_messages.get(self.gc) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < queue.len() {
+            let Some(message) = queue.get(self.gc, index) else {
+                break;
+            };
+            if let Some(target) = message.forward_to.get(self.gc) {
+                let removed = queue.remove(self.gc, index);
+                if let Some(payload) = removed.payload.get().take() {
+                    out.push(ForwardedMessage {
+                        payload,
+                        origin: removed.origin.get().clone(),
+                        source: removed.source.get(self.gc),
+                        target,
+                        target_origin: removed.target_origin.take(),
+                    });
+                }
+            } else {
+                index = index.saturating_add(1);
+            }
+        }
+        out
+    }
+}
+
+/// A queued cross-process `window.postMessage` taken to forward ahead of a
+/// closing browsing context (`CxMut::take_forwarded_window_messages`).
+pub struct ForwardedMessage<'gc> {
+    pub payload: SerializedMessage,
+    pub origin: DomString,
+    pub source: Option<Gc<'gc, Window>>,
+    pub target: Gc<'gc, crate::RemoteWindow>,
+    pub target_origin: Option<String>,
 }
 
 impl<'gc> Cx<'_, 'gc> {

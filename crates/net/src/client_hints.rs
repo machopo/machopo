@@ -103,6 +103,16 @@ impl AcceptChStore {
             .update_from_response(url, headers);
     }
 
+    /// Clears persisted `Accept-CH` opt-ins for `origin` (invoked on
+    /// `Clear-Site-Data: "clientHints"`, `"cookies"`, `"cache"`, or `"*"`).
+    pub(crate) fn clear_origin(&self, origin: &Origin) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .remove(origin);
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.inner

@@ -583,6 +583,23 @@ impl WebFontStore {
         self.entries.len()
     }
 
+    /// Evicts completed (`Loaded` or `Failed`) cached font resources whose URL
+    /// belongs to `origin` (for `Clear-Site-Data: "cache"` / `"*"`), leaving
+    /// in-flight fetches/decodes and active `DocumentFontSet` snapshots intact.
+    pub(crate) fn clear_loaded_cache_for_origin(&mut self, origin: &url::Origin) {
+        if !origin.is_tuple() {
+            return;
+        }
+        self.entries.retain(|key, entry| {
+            let completed = matches!(
+                entry.state,
+                CacheEntryState::Loaded(_) | CacheEntryState::Failed
+            );
+            let same_origin = url::Url::parse(&key.url).is_ok_and(|url| url.origin() == *origin);
+            !(completed && same_origin)
+        });
+    }
+
     pub(crate) fn snapshot(&self, document: NodeId) -> Option<Arc<DocumentFontSet>> {
         self.documents.get(&document)?.snapshot.clone()
     }
@@ -2507,5 +2524,100 @@ mod tests {
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].runtime_id, 2);
         assert_eq!(remaining[1].runtime_id, 3);
+    }
+
+    #[test]
+    fn clear_loaded_cache_for_origin_evicts_completed_and_keeps_inflight_other_and_snapshot() {
+        let mut store = WebFontStore::default();
+        let root = LocalFrameToken([9; 16]);
+        let origin_a = FontOriginKey::Tuple("https://a.example".into());
+        let origin_b = FontOriginKey::Tuple("https://b.example".into());
+        let url_origin_a = url::Url::parse("https://a.example/").unwrap().origin();
+        let now = Instant::now();
+
+        // 1. Loaded font on origin A.
+        let d_loaded = doc(100);
+        store.sync_rules(
+            d_loaded,
+            parse_rules(r#"@font-face { font-family: LoadedA; src: url("loaded.ttf"); }"#),
+        );
+        let id_loaded = store.sync_css_connected(d_loaded)[0].runtime_id;
+        store.activate_faces(d_loaded, &[id_loaded], &origin_a, now, |_| None);
+        let q = store.take_queued_fetches_matching(|_| true);
+        assert!(store.mark_fetch_sent(&q[0].key, root, 900));
+        let dec = store.begin_decode(900).unwrap();
+        let _ = store.on_decoded(dec, Some(AHEM.to_vec()), now, |_| None);
+        assert!(store.snapshot(d_loaded).is_some());
+
+        // 2. Failed font on origin A.
+        let d_failed = doc(101);
+        store.sync_rules(
+            d_failed,
+            parse_rules(r#"@font-face { font-family: FailedA; src: url("failed.ttf"); }"#),
+        );
+        let id_failed = store.sync_css_connected(d_failed)[0].runtime_id;
+        store.activate_faces(d_failed, &[id_failed], &origin_a, now, |_| None);
+        let q = store.take_queued_fetches_matching(|_| true);
+        assert!(store.mark_fetch_sent(&q[0].key, root, 901));
+        let _ = store.on_request_failed(901, now, |_| None);
+
+        // 3. In-flight Fetching font on origin A.
+        let d_fetching = doc(102);
+        store.sync_rules(
+            d_fetching,
+            parse_rules(r#"@font-face { font-family: FetchingA; src: url("fetching.ttf"); }"#),
+        );
+        let id_fetching = store.sync_css_connected(d_fetching)[0].runtime_id;
+        store.activate_faces(d_fetching, &[id_fetching], &origin_a, now, |_| None);
+        let q = store.take_queued_fetches_matching(|_| true);
+        assert!(store.mark_fetch_sent(&q[0].key, root, 902));
+
+        // 4. Loaded font on origin B.
+        let d_other = doc(103);
+        let rules_b = parse_rules(
+            r#"@font-face { font-family: LoadedB; src: url("https://b.example/other.ttf"); }"#,
+        );
+        store.sync_rules(d_other, rules_b);
+        let id_other = store.sync_css_connected(d_other)[0].runtime_id;
+        store.activate_faces(d_other, &[id_other], &origin_b, now, |_| None);
+        let q = store.take_queued_fetches_matching(|_| true);
+        assert!(store.mark_fetch_sent(&q[0].key, root, 903));
+        let dec_b = store.begin_decode(903).unwrap();
+        let _ = store.on_decoded(dec_b, Some(AHEM.to_vec()), now, |_| None);
+        assert_eq!(store.cache_entry_count_for_testing(), 4);
+
+        // Opaque origin is a no-op.
+        store.clear_loaded_cache_for_origin(&url::Origin::new_opaque());
+        assert_eq!(store.cache_entry_count_for_testing(), 4);
+
+        // Clearing origin A evicts LoadedA and FailedA, keeps FetchingA and LoadedB.
+        store.clear_loaded_cache_for_origin(&url_origin_a);
+        assert_eq!(store.cache_entry_count_for_testing(), 2);
+        // Active document's snapshot remains usable.
+        assert!(store.snapshot(d_loaded).is_some());
+
+        // A new document requesting `loaded.ttf` on origin A must fetch again.
+        let d_refetch = doc(104);
+        store.sync_rules(
+            d_refetch,
+            parse_rules(r#"@font-face { font-family: RefetchA; src: url("loaded.ttf"); }"#),
+        );
+        let id_refetch = store.sync_css_connected(d_refetch)[0].runtime_id;
+        store.activate_faces(d_refetch, &[id_refetch], &origin_a, now, |_| None);
+        let refetches = store.take_queued_fetches_matching(|_| true);
+        assert_eq!(refetches.len(), 1);
+        assert_eq!(refetches[0].key.url, "https://a.example/loaded.ttf");
+
+        // A new document requesting `other.ttf` on origin B still hits cache.
+        let d_other2 = doc(105);
+        store.sync_rules(
+            d_other2,
+            parse_rules(
+                r#"@font-face { font-family: HitB; src: url("https://b.example/other.ttf"); }"#,
+            ),
+        );
+        let id_other2 = store.sync_css_connected(d_other2)[0].runtime_id;
+        store.activate_faces(d_other2, &[id_other2], &origin_b, now, |_| None);
+        assert!(store.take_queued_fetches_matching(|_| true).is_empty());
     }
 }

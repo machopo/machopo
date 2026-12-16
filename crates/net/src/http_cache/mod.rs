@@ -57,13 +57,19 @@ pub(crate) struct HttpCache {
     loading: Arc<Mutex<Option<Loaded>>>,
 }
 
+struct WritingKey {
+    waiting: Vec<oneshot::Sender<()>>,
+    doomed: bool,
+}
+
 #[derive(Default)]
 struct State {
     backend: Backend,
     /// The keys a load is going to the network for, each with the loads
-    /// waiting for it to be over: a later one waits, then looks again
-    /// (Chromium's `ActiveEntry` lets one transaction write at a time).
-    writing: HashMap<String, Vec<oneshot::Sender<()>>>,
+    /// waiting for it to be over and whether a selective clear doomed the
+    /// in-flight write: a later one waits, then looks again (Chromium's
+    /// `ActiveEntry` lets one transaction write at a time).
+    writing: HashMap<String, WritingKey>,
     /// How many times it was cleared (or its database started over): a
     /// response being written then is dropped once it is all there
     /// (Chromium dooms the active entries too).
@@ -145,12 +151,18 @@ impl HttpCache {
     /// has it, what tells once that one is over.
     pub(crate) fn begin(&self, key: &str) -> Result<Slot, oneshot::Receiver<()>> {
         let mut state = self.state();
-        if let Some(waiting) = state.writing.get_mut(key) {
+        if let Some(writing) = state.writing.get_mut(key) {
             let (tell, told) = oneshot::channel();
-            waiting.push(tell);
+            writing.waiting.push(tell);
             return Err(told);
         }
-        state.writing.insert(key.to_owned(), Vec::new());
+        state.writing.insert(
+            key.to_owned(),
+            WritingKey {
+                waiting: Vec::new(),
+                doomed: false,
+            },
+        );
         Ok(Slot {
             cache: self.clone(),
             key: key.to_owned(),
@@ -208,6 +220,40 @@ impl HttpCache {
         }
     }
 
+    /// Drops every stored and in-flight entry matching `origin` and `partition`
+    /// (for `Clear-Site-Data: "cache"` / `"*"`), leaving unrelated origins and
+    /// partitions (including their in-flight writes) intact; invokes `done`
+    /// once disk deletions have committed.
+    pub(crate) fn clear_for_origin_and_partition(
+        &self,
+        origin: &url::Origin,
+        partition: &key::CachePartition,
+        done: impl FnOnce() + Send + 'static,
+    ) {
+        let mut state = self.state();
+        let mut doomed_writing = Vec::new();
+        for (key, writing) in &mut state.writing {
+            if key::key_matches(key, origin, partition) {
+                writing.doomed = true;
+                doomed_writing.push(key.clone());
+            }
+        }
+        match &mut state.backend {
+            Backend::Memory(memory) => {
+                memory.remove_matching(|k| key::key_matches(k, origin, partition));
+                drop(state);
+                done();
+            }
+            Backend::Disk(disk) => {
+                disk.remove_matching(
+                    |k| key::key_matches(k, origin, partition),
+                    doomed_writing,
+                    done,
+                );
+            }
+        }
+    }
+
     /// The most a stored response may take.
     pub(crate) fn max_entry_size(&self) -> u64 {
         match &self.state().backend {
@@ -217,9 +263,10 @@ impl HttpCache {
     }
 
     fn end(&self, key: &str) {
-        let waiting = self.state().writing.remove(key).unwrap_or_default();
-        for tell in waiting {
-            let _ = tell.send(());
+        if let Some(writing) = self.state().writing.remove(key) {
+            for tell in writing.waiting {
+                let _ = tell.send(());
+            }
         }
     }
 
@@ -249,10 +296,13 @@ impl HttpCache {
 
     /// `key`'s response is all there: kept (in memory, `response`; on disk,
     /// what was written of it, `size` bytes), unless the cache was cleared
-    /// since `clears`.
+    /// since `clears` or this in-flight key was selectively doomed.
     fn finish_write(&self, key: &str, response: StoredResponse, size: u64, clears: u64) {
         let mut state = self.state();
-        if state.clears != clears {
+        if state.clears != clears || state.writing.get(key).is_none_or(|writing| writing.doomed) {
+            if let Backend::Disk(disk) = &state.backend {
+                disk.abandon(key);
+            }
             return;
         }
         match &mut state.backend {
@@ -522,5 +572,52 @@ mod tests {
         assert_eq!(cache.with_disk(|_| ()), None);
         record(&cache, "k", &[Bytes::from_static(b"ab")], true);
         assert_eq!(block_on(cache.get("k")).unwrap().body.concat(), b"ab");
+    }
+
+    #[test]
+    fn selective_clear_dooms_matching_recorder_without_affecting_unrelated_origins() {
+        let key_a = "1/0/_dk_https://a.example https://a.example https://a.example/x";
+        let key_b = "1/0/_dk_https://a.example https://a.example https://b.example/x";
+        let origin_a = url::Url::parse("https://a.example/").unwrap().origin();
+        let partition = key::CachePartition {
+            top_site: "https://a.example".to_owned(),
+            frame_site: "https://a.example".to_owned(),
+            cross_site_ancestor: false,
+        };
+
+        for on_disk_mode in [false, true] {
+            let (cache, _thread) = if on_disk_mode {
+                let dir = scratch("selective-recorder");
+                let (c, t) = on_disk(&dir);
+                (c, Some(t))
+            } else {
+                (HttpCache::default(), None)
+            };
+
+            let slot_a = cache.begin(key_a).ok().unwrap();
+            let slot_b = cache.begin(key_b).ok().unwrap();
+            let mut rec_a = Recorder::new(slot_a, head());
+            let mut rec_b = Recorder::new(slot_b, head());
+            rec_a.push(&Bytes::from_static(b"a1"));
+            rec_b.push(&Bytes::from_static(b"b1"));
+
+            let (done, cleared) = oneshot::channel();
+            cache.clear_for_origin_and_partition(&origin_a, &partition, move || {
+                let _ = done.send(());
+            });
+            block_on(cleared).unwrap();
+
+            rec_a.push(&Bytes::from_static(b"a2"));
+            rec_b.push(&Bytes::from_static(b"b2"));
+            rec_a.finish();
+            rec_b.finish();
+
+            assert_eq!(block_on(cache.get(key_a)), None, "on_disk={on_disk_mode}");
+            assert_eq!(
+                block_on(cache.get(key_b)).unwrap().body.concat(),
+                b"b1b2",
+                "on_disk={on_disk_mode}"
+            );
+        }
     }
 }

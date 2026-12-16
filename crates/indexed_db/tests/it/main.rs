@@ -4501,3 +4501,447 @@ fn schema_v2_orphan_sweep_retired_delete_startup_cleanup_and_lru_lazy_reopen() {
         Err(BlobError::ShuttingDown)
     );
 }
+
+#[test]
+fn delete_for_storage_key_aborts_work_revokes_blobs_and_unlinks_disk_without_touching_others() {
+    use protocol::blob::BlobError;
+
+    // 1. Unused disk profile: clearing an unknown StorageKey must not create a directory.
+    let unused = TempDir::new("csd-unused");
+    {
+        let mut engine: IndexedDbEngine =
+            IndexedDbEngine::new(Some(unused.path()), DEFAULT_MAX_IDLE_DBS);
+        let mut events = Vec::new();
+        engine.delete_for_storage_key(&origin_key("https://unused.example"), &mut events);
+        assert!(events.is_empty());
+        assert!(!unused.path().exists());
+    }
+
+    // 2. Populated disk profile with live DB, active + queued transactions,
+    //    active upgrade + queued open/delete, retired DB with blob lease, and
+    //    an unrelated second StorageKey.
+    let temp = TempDir::new("csd-full");
+    let sk_a = origin_key("https://a.example");
+    let sk_b = origin_key("https://b.example");
+    let c1 = ClientId(1);
+    let c2 = ClientId(2);
+    let mut engine = IndexedDbEngine::new(Some(temp.path()), DEFAULT_MAX_IDLE_DBS);
+    let mut events = Vec::new();
+
+    // Seed `sk_a` db1 with a blob and acquire a live blob ref.
+    let (conn_a1, _) =
+        open_and_upgrade(&mut engine, c1, &sk_a, s("db1"), Some(1), 1, |e, tx, ev| {
+            e.submit_op(
+                c1,
+                tx,
+                2,
+                TxOp::CreateObjectStore {
+                    store_id: 1,
+                    name: s("blobs"),
+                    key_path: None,
+                    auto_increment: false,
+                },
+                ev,
+            );
+            e.submit_op(
+                c1,
+                tx,
+                3,
+                TxOp::Put {
+                    store_id: 1,
+                    record: RecordInput {
+                        key: Some(k_num(1.0)),
+                        value: b"live".to_vec(),
+                        blobs: vec![BlobInput {
+                            content_type: "text/plain".to_owned(),
+                            file: None,
+                            data: b"live-blob-bytes".to_vec(),
+                        }],
+                        index_keys: vec![],
+                        no_overwrite: false,
+                    },
+                },
+                ev,
+            );
+        });
+    engine.begin_transaction(
+        c1,
+        conn_a1,
+        10,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    events.clear();
+    let live_blob = match run_op(
+        &mut engine,
+        c1,
+        TransactionId(10),
+        11,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    )
+    .unwrap()
+    {
+        TxOpResult::OptionalValue(Some(v)) => v.blobs[0].clone(),
+        other => panic!("expected blob record, got {other:?}"),
+    };
+    engine.commit_transaction(c1, TransactionId(10), &mut events);
+    events.clear();
+    assert_eq!(
+        engine.read_blob_chunk(
+            live_blob.instance_id,
+            live_blob.blob_number.unwrap(),
+            live_blob.size,
+            0,
+            4
+        ),
+        Ok(b"live".to_vec())
+    );
+
+    // Seed `sk_a` retired DB (`db_ret`) that is deleted while a blob lease stays alive,
+    // producing a `.deleted-*.sqlite` entry in `blob_instances`.
+    let (conn_ret, _) = open_and_upgrade(
+        &mut engine,
+        c1,
+        &sk_a,
+        s("db_ret"),
+        Some(1),
+        20,
+        |e, tx, ev| {
+            e.submit_op(
+                c1,
+                tx,
+                21,
+                TxOp::CreateObjectStore {
+                    store_id: 1,
+                    name: s("blobs"),
+                    key_path: None,
+                    auto_increment: false,
+                },
+                ev,
+            );
+            e.submit_op(
+                c1,
+                tx,
+                22,
+                TxOp::Put {
+                    store_id: 1,
+                    record: RecordInput {
+                        key: Some(k_num(1.0)),
+                        value: b"ret".to_vec(),
+                        blobs: vec![BlobInput {
+                            content_type: "text/plain".to_owned(),
+                            file: None,
+                            data: b"retired-blob".to_vec(),
+                        }],
+                        index_keys: vec![],
+                        no_overwrite: false,
+                    },
+                },
+                ev,
+            );
+        },
+    );
+    engine.begin_transaction(
+        c1,
+        conn_ret,
+        23,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    events.clear();
+    let retired_blob = match run_op(
+        &mut engine,
+        c1,
+        TransactionId(23),
+        24,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    )
+    .unwrap()
+    {
+        TxOpResult::OptionalValue(Some(v)) => v.blobs[0].clone(),
+        other => panic!("expected retired blob record, got {other:?}"),
+    };
+    engine.commit_transaction(c1, TransactionId(23), &mut events);
+    engine.close_connection(c1, conn_ret, &mut events);
+    engine.delete_database(c1, 25, &sk_a, s("db_ret"), &mut events);
+    events.clear();
+    assert_eq!(
+        engine.read_blob_chunk(
+            retired_blob.instance_id,
+            retired_blob.blob_number.unwrap(),
+            retired_blob.size,
+            0,
+            7
+        ),
+        Ok(b"retired".to_vec())
+    );
+
+    // Start an active readwrite transaction AND a queued readwrite transaction on `db1`.
+    engine.begin_transaction(
+        c1,
+        conn_a1,
+        30,
+        IdbTransactionMode::ReadWrite,
+        vec![1],
+        &mut events,
+    );
+    engine.begin_transaction(
+        c1,
+        conn_a1,
+        31,
+        IdbTransactionMode::ReadWrite,
+        vec![1],
+        &mut events,
+    );
+    events.clear();
+
+    // Open `db2` with an unfinished active upgrade plus queued open & delete behind it.
+    engine.open_database(c1, 40, &sk_a, s("db2"), Some(1), &mut events);
+    let upgrade_tx = match &events[0].event {
+        IdbEvent::UpgradeNeeded { transaction_id, .. } => *transaction_id,
+        other => panic!("expected UpgradeNeeded, got {other:?}"),
+    };
+    engine.open_database(c2, 41, &sk_a, s("db2"), Some(2), &mut events);
+    engine.delete_database(c2, 42, &sk_a, s("db2"), &mut events);
+    events.clear();
+
+    // Seed unrelated `sk_b` with a database and blob that must survive intact.
+    let (conn_b, _) = open_and_upgrade(
+        &mut engine,
+        c2,
+        &sk_b,
+        s("keep"),
+        Some(1),
+        50,
+        |e, tx, ev| {
+            e.submit_op(
+                c2,
+                tx,
+                51,
+                TxOp::CreateObjectStore {
+                    store_id: 1,
+                    name: s("s"),
+                    key_path: None,
+                    auto_increment: false,
+                },
+                ev,
+            );
+            e.submit_op(
+                c2,
+                tx,
+                52,
+                TxOp::Put {
+                    store_id: 1,
+                    record: RecordInput {
+                        key: Some(k_num(1.0)),
+                        value: b"stay".to_vec(),
+                        blobs: vec![BlobInput {
+                            content_type: "text/plain".to_owned(),
+                            file: None,
+                            data: b"b-blob".to_vec(),
+                        }],
+                        index_keys: vec![],
+                        no_overwrite: false,
+                    },
+                },
+                ev,
+            );
+        },
+    );
+    engine.begin_transaction(
+        c2,
+        conn_b,
+        53,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    events.clear();
+    let blob_b = match run_op(
+        &mut engine,
+        c2,
+        TransactionId(53),
+        54,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+    )
+    .unwrap()
+    {
+        TxOpResult::OptionalValue(Some(v)) => v.blobs[0].clone(),
+        other => panic!("expected sk_b blob, got {other:?}"),
+    };
+    engine.commit_transaction(c2, TransactionId(53), &mut events);
+    events.clear();
+
+    // Execute `delete_for_storage_key` on `sk_a`.
+    engine.delete_for_storage_key(&sk_a, &mut events);
+
+    // Every active/queued transaction, active upgrade, queued open/delete, and
+    // live connection of `sk_a` was aborted/closed.
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::TransactionAbort {
+            transaction_id: TransactionId(30),
+            error: IdbError::Abort
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::TransactionAbort {
+            transaction_id: TransactionId(31),
+            error: IdbError::Abort
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::TransactionAbort {
+            transaction_id,
+            error: IdbError::Abort
+        } if transaction_id == upgrade_tx
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::OpenError {
+            request_id: RequestId(40),
+            error: IdbError::Abort
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::OpenError {
+            request_id: RequestId(41),
+            error: IdbError::Abort
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::DeleteError {
+            request_id: RequestId(42),
+            error: IdbError::Abort
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::ConnectionClosed { connection_id } if connection_id == conn_a1
+    )));
+
+    // Both live and retired `sk_a` blobs are revoked immediately; release is a safe no-op.
+    assert_eq!(
+        engine.read_blob_chunk(
+            live_blob.instance_id,
+            live_blob.blob_number.unwrap(),
+            live_blob.size,
+            0,
+            1
+        ),
+        Err(BlobError::NotReadable)
+    );
+    assert_eq!(
+        engine.read_blob_chunk(
+            retired_blob.instance_id,
+            retired_blob.blob_number.unwrap(),
+            retired_blob.size,
+            0,
+            1
+        ),
+        Err(BlobError::NotReadable)
+    );
+    engine.release_blob(live_blob.instance_id, live_blob.blob_number.unwrap());
+    engine.release_blob(retired_blob.instance_id, retired_blob.blob_number.unwrap());
+
+    // `sk_a` has no databases left; `sk_b`'s database and blob stay readable.
+    events.clear();
+    engine.databases(c1, 60, &sk_a, &mut events);
+    assert!(matches!(
+        events.pop().map(|e| e.event),
+        Some(IdbEvent::DatabasesResult {
+            request_id: RequestId(60),
+            result: Ok(ref list),
+        }) if list.is_empty()
+    ));
+    assert_eq!(
+        engine.read_blob_chunk(
+            blob_b.instance_id,
+            blob_b.blob_number.unwrap(),
+            blob_b.size,
+            0,
+            6
+        ),
+        Ok(b"b-blob".to_vec())
+    );
+    // Only `sk_b`'s single db file remains on disk (no `.deleted-*.sqlite` left for `sk_a`).
+    assert_eq!(db_file_names(&temp.path()).len(), 1);
+    let leftover_retired: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(".deleted-"))
+        .collect();
+    assert!(
+        leftover_retired.is_empty(),
+        "leftover retired files: {leftover_retired:?}"
+    );
+
+    // 3. `IndexedDbContext::delete_for_storage_key` delivers events BEFORE `done`
+    //    and still invokes `done` after `close()`.
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let order_ev = Arc::clone(&order);
+    let upgrade_slot = Arc::new(Mutex::new(None));
+    let upgrade_capture = Arc::clone(&upgrade_slot);
+    let ctx = IndexedDbContext::new(
+        None,
+        Arc::new(move |_, ev, _| match ev {
+            IdbEvent::UpgradeNeeded { transaction_id, .. } => {
+                *upgrade_capture.lock().unwrap() = Some(transaction_id);
+            }
+            IdbEvent::ConnectionClosed { .. } => {
+                order_ev.lock().unwrap().push("closed");
+            }
+            _ => {}
+        }),
+    );
+    ctx.open_database(c1, 1, sk_a.clone(), s("ctx_db"), Some(1));
+    assert!(ctx.flush());
+    let ctx_upgrade_tx = upgrade_slot
+        .lock()
+        .unwrap()
+        .expect("upgrade transaction started");
+    ctx.commit_transaction(c1, ctx_upgrade_tx);
+    assert!(ctx.flush());
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let order_done = Arc::clone(&order);
+    ctx.delete_for_storage_key(
+        sk_a.clone(),
+        Box::new(move || {
+            order_done.lock().unwrap().push("done");
+            let _ = done_tx.send(());
+        }),
+    );
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("done fired");
+    assert_eq!(*order.lock().unwrap(), vec!["closed", "done"]);
+
+    ctx.close();
+    assert!(ctx.closed_by(Instant::now() + Duration::from_secs(2)));
+    let (done2_tx, done2_rx) = crossbeam_channel::bounded(1);
+    ctx.delete_for_storage_key(
+        sk_a,
+        Box::new(move || {
+            let _ = done2_tx.send(());
+        }),
+    );
+    done2_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("done fires immediately after close");
+}

@@ -102,6 +102,19 @@ impl MemoryBackend {
         }
     }
 
+    /// Drops every entry whose key matches `predicate`.
+    pub(crate) fn remove_matching(&mut self, mut predicate: impl FnMut(&str) -> bool) {
+        let matching: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|key| predicate(key))
+            .cloned()
+            .collect();
+        for key in matching {
+            self.remove(&key);
+        }
+    }
+
     /// Drops every entry (`DoomAllEntries`).
     pub(crate) fn clear(&mut self) {
         self.entries.clear();

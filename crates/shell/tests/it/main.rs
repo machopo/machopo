@@ -15,6 +15,7 @@ mod blob_registry;
 mod broadcast_channel;
 mod browser_view;
 mod canvas;
+mod clear_site_data;
 mod clipboard;
 mod css_animations;
 mod devtools;

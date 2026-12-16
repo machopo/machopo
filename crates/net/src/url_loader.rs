@@ -199,6 +199,9 @@ pub(crate) async fn load(
     cookies: &crate::cookies::CookieJar,
     cache: &crate::http_cache::HttpCache,
     client_hints_config: &crate::client_hints::ClientHintConfig,
+    clear_site_data_delegate: &std::sync::OnceLock<
+        std::sync::Arc<dyn crate::clear_site_data::ClearSiteDataDelegate>,
+    >,
     client_hints: &crate::client_hints::ClientHintContext,
     request: &ResourceRequest,
     mut upload_body: Option<crate::blob_source::UploadBody>,
@@ -429,10 +432,23 @@ pub(crate) async fn load(
         .await?;
         // A redirect's or 401 challenge's cookies are kept too, before it is
         // followed, retried, or refused by CORS (Chromium's `URLRequestHttpJob`
-        // keeps them before its checks).
+        // keeps them before its checks). `Clear-Site-Data` runs immediately
+        // after `Set-Cookie` and before any redirect/retry/response delivery so
+        // same-response cookies and cacheable entries never survive a clear.
         if credentials {
             cookies.set_from_response(&wire_url, request.trusted.as_ref(), &raw.headers);
         }
+        crate::clear_site_data::apply(
+            request,
+            &wire_url,
+            credentials,
+            &raw.headers,
+            cookies,
+            cache,
+            client_hints_config,
+            clear_site_data_delegate,
+        )
+        .await;
         // Per Fetch §4.5 ("HTTP-network-or-cache fetch"), URL credentials are
         // only turned into `Authorization: Basic` in response to a `401` Basic
         // challenge, never preemptively, and an explicit author `Authorization`
@@ -453,6 +469,14 @@ pub(crate) async fn load(
         {
             drop(raw);
             let mut retry_headers = sent;
+            // Refresh `Cookie` after the 401 response's `Set-Cookie` and
+            // `Clear-Site-Data` processing before re-sending the hop.
+            retry_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+            if let Some(cookie) =
+                cookies.cookie_header(&wire_url, request.trusted.as_ref(), &method)
+            {
+                retry_headers.push(("cookie".to_owned(), cookie));
+            }
             retry_headers.push(("authorization".to_owned(), auth_value));
             raw = crate::http_cache::transaction::send(
                 cache,
@@ -471,6 +495,17 @@ pub(crate) async fn load(
             if credentials {
                 cookies.set_from_response(&wire_url, request.trusted.as_ref(), &raw.headers);
             }
+            crate::clear_site_data::apply(
+                request,
+                &wire_url,
+                credentials,
+                &raw.headers,
+                cookies,
+                cache,
+                client_hints_config,
+                clear_site_data_delegate,
+            )
+            .await;
         }
         url = wire_url;
         if let Some(cors) = &cors {

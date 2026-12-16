@@ -126,6 +126,10 @@ enum Task {
         from: TabId,
         to: TabId,
     },
+    ClearForStorageKey {
+        key: StorageKey,
+        done: Box<dyn FnOnce() + Send>,
+    },
     /// machopo is ending: what is left is written, and the thread ends.
     Close,
 }
@@ -171,6 +175,12 @@ impl DomStorageContext {
             .spawn(move || {
                 let _end: Sender<()> = end;
                 LocalStorage::new(profile, options).run(&tasks);
+                while let Ok(task) = tasks.try_recv() {
+                    if let Task::ClearForStorageKey { done, .. } = task {
+                        done();
+                    }
+                }
+                drop(tasks);
             })?;
         Ok(Self {
             shared: Arc::new(Shared {
@@ -248,6 +258,26 @@ impl DomStorageContext {
     /// for the window were sent here before this).
     pub fn clone_namespace(&self, from: TabId, to: TabId) {
         self.send(Task::CloneNamespace { from, to });
+    }
+
+    /// Clears `localStorage` (memory, pending batch, and SQLite rows) and every
+    /// tab's `sessionStorage` for `key`, notifies live renderers that opened
+    /// matching areas (without firing `storage` events), and then invokes
+    /// `done` (or immediately if the background thread has stopped).
+    pub fn clear_for_storage_key(&self, key: StorageKey, done: Box<dyn FnOnce() + Send>) {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            done();
+            return;
+        }
+        let Some(to_thread) = &self.shared.to_thread else {
+            done();
+            return;
+        };
+        if let Err(crossbeam_channel::SendError(Task::ClearForStorageKey { done, .. })) =
+            to_thread.send(Task::ClearForStorageKey { key, done })
+        {
+            done();
+        }
     }
 
     /// Closes the database as machopo ends, whichever handles are still
@@ -493,6 +523,10 @@ impl LocalStorage {
                 }
                 Task::ForgetNamespace { namespace } => self.forget_namespace(namespace),
                 Task::CloneNamespace { from, to } => self.clone_namespace(from, to),
+                Task::ClearForStorageKey { key, done } => {
+                    self.clear_for_storage_key(&key);
+                    done();
+                }
                 // Closed as machopo ends, the handles still about: the same.
                 Task::Close => {
                     self.commit_all();
@@ -683,6 +717,50 @@ impl LocalStorage {
             .collect();
         for (place, stored) in copies {
             self.areas.insert(place, stored);
+        }
+    }
+
+    /// Clears `localStorage` and every tab's `sessionStorage` for `key`,
+    /// cancels pending batched writes, immediately deletes persisted rows from
+    /// SQLite (when a database already exists or is open), and pushes
+    /// `StorageAreaChanged { Clear, changed: false, source: None }` onto every
+    /// live renderer that opened a matching area.
+    fn clear_for_storage_key(&mut self, key: &StorageKey) {
+        for (place, stored) in &mut self.areas {
+            if &place.key == key {
+                stored.clear();
+            }
+        }
+        if let Some(serialized) = key.serialize() {
+            self.batches.remove(&serialized);
+            let db_exists_on_disk = self
+                .profile
+                .dir()
+                .is_some_and(|dir| dir.join(DATABASE).exists());
+            if self.database.is_some() || db_exists_on_disk {
+                let connection = self.database().connection();
+                if let Err(error) = connection.execute(
+                    "DELETE FROM items WHERE storage_key = ?1",
+                    params![serialized],
+                ) {
+                    tracing::warn!(%error, "couldn't clear localStorage");
+                }
+            }
+        }
+        let empty_url = BoundedUrl::new();
+        for areas in self.renderers.values() {
+            for (place, &area_id) in &areas.by_key {
+                if &place.key == key {
+                    (areas.to_renderer)(RendererMsg::StorageAreaChanged {
+                        area: area_id,
+                        change: StorageChange::Clear,
+                        old_value: None,
+                        changed: false,
+                        url: empty_url.clone(),
+                        source: None,
+                    });
+                }
+            }
         }
     }
 
@@ -990,5 +1068,197 @@ mod tests {
             storage.read(&place),
             BTreeMap::from([("after".to_owned(), "kept".to_owned())])
         );
+    }
+
+    #[test]
+    fn clear_for_storage_key_clears_local_disk_session_and_notifies_silently() {
+        let dir =
+            std::env::temp_dir().join(format!("machopo-dom-storage-csd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sk_a =
+            StorageKey::first_party(&url::Url::parse("https://a.example/").unwrap().origin());
+        let sk_b =
+            StorageKey::first_party(&url::Url::parse("https://b.example/").unwrap().origin());
+        let db_path = dir.join(DATABASE);
+
+        // 1. Clearing on a fresh disk profile does NOT create an empty SQLite file.
+        {
+            let mut empty = LocalStorage::new(
+                Profile::open(dir.clone()).unwrap(),
+                CommitOptions::default(),
+            );
+            empty.clear_for_storage_key(&sk_a);
+            assert!(!db_path.exists());
+        }
+
+        // 2. Populated profile with committed + uncommitted localStorage and
+        //    multi-tab sessionStorage across two StorageKeys.
+        let msgs: Arc<std::sync::Mutex<Vec<RendererMsg>>> = Arc::default();
+        let capture = Arc::clone(&msgs);
+        let to_renderer: ToRenderer = Arc::new(move |msg| {
+            capture.lock().unwrap().push(msg);
+        });
+        let local_a = AreaKey {
+            namespace: None,
+            key: sk_a.clone(),
+        };
+        let local_b = AreaKey {
+            namespace: None,
+            key: sk_b.clone(),
+        };
+        let sess_a1 = AreaKey {
+            namespace: Some(TabId(1)),
+            key: sk_a.clone(),
+        };
+        let sess_a2 = AreaKey {
+            namespace: Some(TabId(2)),
+            key: sk_a.clone(),
+        };
+        let sess_b1 = AreaKey {
+            namespace: Some(TabId(1)),
+            key: sk_b.clone(),
+        };
+
+        {
+            let mut storage = LocalStorage::new(
+                Profile::open(dir.clone()).unwrap(),
+                CommitOptions::default(),
+            );
+            let a_local = storage
+                .open(1, to_renderer.clone(), local_a.clone())
+                .unwrap()
+                .area;
+            let b_local = storage
+                .open(1, to_renderer.clone(), local_b.clone())
+                .unwrap()
+                .area;
+            let a_s1 = storage
+                .open(1, to_renderer.clone(), sess_a1.clone())
+                .unwrap()
+                .area;
+            let a_s2 = storage
+                .open(1, to_renderer.clone(), sess_a2.clone())
+                .unwrap()
+                .area;
+            let b_s1 = storage
+                .open(1, to_renderer.clone(), sess_b1.clone())
+                .unwrap()
+                .area;
+            let url = BoundedUrl::try_new("https://a.example/").unwrap();
+            let set = |k: &str, v: &str| StorageChange::Set {
+                key: protocol::BoundedStorageString::try_new(k).unwrap(),
+                value: protocol::BoundedStorageString::try_new(v).unwrap(),
+            };
+
+            storage.change(1, a_local, set("k1", "v1"), 1, url.clone());
+            storage.change(1, b_local, set("kb", "vb"), 1, url.clone());
+            storage.commit(&sk_a.serialize().unwrap());
+            storage.commit(&sk_b.serialize().unwrap());
+            // Queue an uncommitted batch on `sk_a` as well.
+            storage.change(1, a_local, set("k2", "pending"), 1, url.clone());
+            storage.change(1, a_s1, set("s1", "tab1"), 1, url.clone());
+            storage.change(1, a_s2, set("s2", "tab2"), 1, url.clone());
+            storage.change(1, b_s1, set("sb", "keep"), 1, url);
+            msgs.lock().unwrap().clear();
+
+            // Sanity-check in-memory items before clear.
+            assert_eq!(
+                storage.areas[&sess_a1].items.get("s1").map(String::as_str),
+                Some("tab1")
+            );
+            assert_eq!(
+                storage.areas[&sess_a2].items.get("s2").map(String::as_str),
+                Some("tab2")
+            );
+            assert_eq!(
+                storage.areas[&sess_b1].items.get("sb").map(String::as_str),
+                Some("keep")
+            );
+
+            storage.clear_for_storage_key(&sk_a);
+
+            // In-memory local + both tabs' sessionStorage cleared; pending batch dropped.
+            assert!(storage.areas[&local_a].items.is_empty());
+            assert!(storage.areas[&sess_a1].items.is_empty());
+            assert!(storage.areas[&sess_a2].items.is_empty());
+            assert!(storage.read(&local_a).is_empty());
+            assert!(!storage.batches.contains_key(&sk_a.serialize().unwrap()));
+            // `sk_b` stayed intact in memory and on disk.
+            assert_eq!(
+                storage.areas[&local_b].items,
+                BTreeMap::from([("kb".to_owned(), "vb".to_owned())])
+            );
+            assert_eq!(
+                storage.read(&local_b),
+                BTreeMap::from([("kb".to_owned(), "vb".to_owned())])
+            );
+            assert_eq!(
+                storage.areas[&sess_b1].items,
+                BTreeMap::from([("sb".to_owned(), "keep".to_owned())])
+            );
+
+            // Renderers received silent clears (`changed: false, source: None`) for
+            // all three `sk_a` areas and none for `sk_b`.
+            let cleared_areas: std::collections::BTreeSet<u64> = msgs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|msg| match msg {
+                    RendererMsg::StorageAreaChanged {
+                        area,
+                        change: StorageChange::Clear,
+                        changed: false,
+                        source: None,
+                        ..
+                    } => *area,
+                    other => panic!("unexpected renderer message: {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                cleared_areas,
+                std::collections::BTreeSet::from([a_local, a_s1, a_s2])
+            );
+            assert!(!cleared_areas.contains(&b_local));
+            assert!(!cleared_areas.contains(&b_s1));
+        }
+
+        // Reopen from disk: `sk_a` is gone immediately on disk, `sk_b` survives.
+        {
+            let mut reopened = LocalStorage::new(
+                Profile::open(dir.clone()).unwrap(),
+                CommitOptions::default(),
+            );
+            assert!(reopened.read(&local_a).is_empty());
+            assert_eq!(
+                reopened.read(&local_b),
+                BTreeMap::from([("kb".to_owned(), "vb".to_owned())])
+            );
+        }
+
+        // 3. `DomStorageContext::clear_for_storage_key` runs `done` normally and
+        //    still runs `done` immediately once closed.
+        let ctx = DomStorageContext::new(&Profile::in_memory()).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        ctx.clear_for_storage_key(
+            sk_a.clone(),
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        ctx.close();
+        assert!(ctx.closed_by(Instant::now() + Duration::from_secs(2)));
+        let (tx2, rx2) = crossbeam_channel::bounded(1);
+        ctx.clear_for_storage_key(
+            sk_a,
+            Box::new(move || {
+                let _ = tx2.send(());
+            }),
+        );
+        rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

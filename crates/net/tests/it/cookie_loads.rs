@@ -212,8 +212,10 @@ fn same_origin_credentials_go_to_the_initiators_origin_alone() {
 
 /// `SameSite` by the context: a main frame's navigation from another site
 /// gets `Lax` and unspecified ones with a safe method, not `Strict`; with
-/// an unsafe one, `None` ones alone (no Lax-allowing-unsafe). The
-/// browser's own navigation (no initiator) gets them all.
+/// an unsafe one, `None` ones plus recently created unspecified ones (the
+/// two-minute Lax-allowing-unsafe grace period), still excluding explicit
+/// `Lax` and `Strict`. The browser's own navigation (no initiator) gets
+/// them all.
 #[test]
 fn same_site_by_the_requests_context() {
     let (network, server) = (network(), server());
@@ -240,7 +242,7 @@ fn same_site_by_the_requests_context() {
     let mut posted = request(a("/echo"), Some(navigation(Some("b.localhost"))));
     posted.method = "POST".to_owned();
     load(&network, posted);
-    assert_eq!(sent(&server, "/echo"), "none");
+    assert_eq!(sent(&server, "/echo"), "none unspecified");
     load(&network, request(a("/echo"), Some(navigation(None))));
     assert_eq!(sent(&server, "/echo"), "lax none strict unspecified");
     // A subresource of a same-site page from another site's initiator:
@@ -625,6 +627,7 @@ fn the_browsers_cookie_calls() {
             http_only,
             CookieSameSite::StrictMode,
             None,
+            net::cookies::CookiePriority::Medium,
         )
         .unwrap()
     };

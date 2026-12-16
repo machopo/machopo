@@ -439,7 +439,11 @@ impl<'gc> Cx<'_, 'gc> {
         source: Option<u64>,
     ) {
         let known = self.with_area(area, |entry| {
-            if entry.kind != Some(StorageKind::Local) {
+            let clear_session = entry.kind == Some(StorageKind::Session)
+                && matches!(mutation, StorageMutation::Clear)
+                && source.is_none()
+                && !changed;
+            if entry.kind != Some(StorageKind::Local) && !clear_session {
                 return false;
             }
             if source.is_some() {

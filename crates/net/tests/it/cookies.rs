@@ -5,9 +5,10 @@
 
 use net::cookies::{
     CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookiePartitionKey,
-    CookieSameSite, CookieSourceScheme, CookieSourceType, ExclusionReason,
-    MAX_COOKIE_ATTRIBUTE_VALUE_SIZE, MAX_COOKIE_NAME_PLUS_VALUE_SIZE, ParsedCookie,
-    SameSiteCookieContext, Time, parse_cookie_expiration_time,
+    CookiePriority, CookieSameSite, CookieSourceScheme, CookieSourceType, ExclusionReason,
+    LAX_ALLOW_UNSAFE_MAX_AGE_SECS, MAX_COOKIE_ATTRIBUTE_VALUE_SIZE,
+    MAX_COOKIE_NAME_PLUS_VALUE_SIZE, ParsedCookie, SameSiteCookieContext, Time,
+    parse_cookie_expiration_time,
 };
 use site::{AncestorChainBit, Site};
 use url::Url;
@@ -1229,20 +1230,141 @@ fn same_site_when_sending() {
     assert_eq!(line(&mut jar, SameSiteCookieContext::CrossSite), "none=3");
 }
 
-/// No Lax-allowing-unsafe (Chromium's two minutes in which a cookie
-/// without `SameSite` goes with a top-level navigation of any method): a
-/// cross-site navigation of an unsafe method gets `SameSite=None` cookies
-/// alone, however new the others.
+/// Chromium's `Lax-allowing-unsafe` grace period: a cookie without an
+/// explicit `SameSite` attribute is sent on cross-site top-level unsafe
+/// navigations for two minutes (`LAX_ALLOW_UNSAFE_MAX_AGE_SECS`) after
+/// creation, while explicit `SameSite=Lax` / `SameSite=Strict` cookies and
+/// `CrossSite` subresources are never covered. Setting a cookie in
+/// `SameSiteLaxMethodUnsafe` is still refused, clock skew (`now < creation`)
+/// does not grant the grace period, same-value overwrites preserve the
+/// original creation time, and different-value overwrites reset it.
 #[test]
-fn an_unsafe_navigation_gets_no_lax_cookies() {
+fn lax_allowing_unsafe_sends_recent_unspecified_cookies() {
     let unsafe_navigation = in_context(SameSiteCookieContext::SameSiteLaxMethodUnsafe);
+    let cross_site = in_context(SameSiteCookieContext::CrossSite);
     let mut jar = Jar::new();
-    jar.set("https://example.com/", "default=1");
+    // Created at t=1..4.
+    jar.set("https://example.com/", "strict=1; SameSite=Strict");
     jar.set("https://example.com/", "lax=2; SameSite=Lax");
     jar.set("https://example.com/", "none=3; SameSite=None; Secure");
+    jar.set("https://example.com/", "default=4");
+    let created_at = jar.now;
+
+    // 0s, 119s, and exactly 120s after creation: unspecified is included.
+    for delta in [
+        0,
+        LAX_ALLOW_UNSAFE_MAX_AGE_SECS - 1,
+        LAX_ALLOW_UNSAFE_MAX_AGE_SECS,
+    ] {
+        jar.now = created_at + delta;
+        assert_eq!(
+            jar.line_with("https://example.com/", &unsafe_navigation),
+            "none=3; default=4",
+            "delta={delta}"
+        );
+    }
+
+    // CrossSite subresource never gets Lax-allowing-unsafe even at 0s.
+    jar.now = created_at;
+    assert_eq!(jar.line_with("https://example.com/", &cross_site), "none=3");
+
+    // Setting an unspecified cookie in SameSiteLaxMethodUnsafe is still rejected.
+    assert_eq!(
+        jar.refused("https://example.com/", "blocked=1", &unsafe_navigation),
+        [SameSiteUnspecifiedTreatedAsLax]
+    );
+
+    // Clock skew (now < creation): grace period does not apply.
+    jar.now = created_at - 1;
     assert_eq!(
         jar.line_with("https://example.com/", &unsafe_navigation),
         "none=3"
+    );
+
+    // 121s after creation: grace period has expired.
+    jar.now = created_at + LAX_ALLOW_UNSAFE_MAX_AGE_SECS + 1;
+    assert_eq!(
+        jar.line_with("https://example.com/", &unsafe_navigation),
+        "none=3"
+    );
+
+    // Re-setting the same value keeps the original creation time, so the
+    // grace period stays expired.
+    jar.set("https://example.com/", "default=4; Max-Age=3600");
+    assert_eq!(
+        jar.line_with("https://example.com/", &unsafe_navigation),
+        "none=3"
+    );
+
+    // Overwriting with a different value creates a new timestamp and restarts
+    // the 2-minute window.
+    jar.set("https://example.com/", "default=5");
+    let reset_at = jar.now;
+    assert_eq!(
+        jar.line_with("https://example.com/", &unsafe_navigation),
+        "none=3; default=5"
+    );
+    jar.now = reset_at + LAX_ALLOW_UNSAFE_MAX_AGE_SECS;
+    assert_eq!(
+        jar.line_with("https://example.com/", &unsafe_navigation),
+        "none=3; default=5"
+    );
+    jar.now = reset_at + LAX_ALLOW_UNSAFE_MAX_AGE_SECS + 1;
+    assert_eq!(
+        jar.line_with("https://example.com/", &unsafe_navigation),
+        "none=3"
+    );
+}
+
+#[test]
+fn parsed_cookie_priority() {
+    assert_eq!(parsed("a=b").priority(), CookiePriority::Medium);
+    assert_eq!(parsed("a=b; Priority=Low").priority(), CookiePriority::Low);
+    assert_eq!(parsed("a=b; priority=LOW").priority(), CookiePriority::Low);
+    assert_eq!(
+        parsed("a=b; Priority=Medium").priority(),
+        CookiePriority::Medium
+    );
+    assert_eq!(
+        parsed("a=b; PRIORITY=hiGh").priority(),
+        CookiePriority::High
+    );
+    assert_eq!(parsed("a=b; Priority=").priority(), CookiePriority::Medium);
+    assert_eq!(
+        parsed("a=b; Priority=Urgent").priority(),
+        CookiePriority::Medium
+    );
+    // Last attribute wins, including resetting back to default on unknown value.
+    assert_eq!(
+        parsed("a=b; Priority=Low; Priority=High").priority(),
+        CookiePriority::High
+    );
+    assert_eq!(
+        parsed("a=b; Priority=High; Priority=Unknown").priority(),
+        CookiePriority::Medium
+    );
+    assert_eq!(
+        parsed("a=b; Priority=Unknown; Priority=Low").priority(),
+        CookiePriority::Low
+    );
+    // An oversized Priority attribute value is ignored like any oversized attribute.
+    let huge = format!(
+        "a=b; Priority=High; Priority={}",
+        "x".repeat(MAX_COOKIE_ATTRIBUTE_VALUE_SIZE + 1)
+    );
+    assert_eq!(parsed(&huge).priority(), CookiePriority::High);
+
+    assert_eq!(
+        created("https://example.com/", "a=b; Priority=High").priority(),
+        CookiePriority::High
+    );
+    assert_eq!(
+        created("https://example.com/", "a=b; Priority=Low").priority(),
+        CookiePriority::Low
+    );
+    assert_eq!(
+        created("https://example.com/", "a=b").priority(),
+        CookiePriority::Medium
     );
 }
 
@@ -1336,6 +1458,7 @@ fn sanitized(
         false,
         CookieSameSite::LaxMode,
         partition,
+        CookiePriority::Medium,
     )
     .map_err(|status| status.exclusion_reasons().to_vec())
 }
@@ -1457,4 +1580,28 @@ fn a_cookie_from_its_parts() {
     )
     .unwrap();
     assert_eq!(cookie.partition_key(), Some(&partition));
+    assert_eq!(cookie.priority(), CookiePriority::Medium);
+
+    for priority in [
+        CookiePriority::Low,
+        CookiePriority::Medium,
+        CookiePriority::High,
+    ] {
+        let cookie = CanonicalCookie::create_sanitized(
+            &url("https://a.example"),
+            "n",
+            "v",
+            "",
+            "",
+            at(0),
+            Some(at(60)),
+            true,
+            false,
+            CookieSameSite::LaxMode,
+            None,
+            priority,
+        )
+        .unwrap();
+        assert_eq!(cookie.priority(), priority);
+    }
 }

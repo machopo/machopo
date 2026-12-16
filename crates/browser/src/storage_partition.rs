@@ -2,8 +2,9 @@
 //! `StoragePartition`): its network context (the cookies, the blob URLs),
 //! its `localStorage`, and its per-origin content settings.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
@@ -12,13 +13,21 @@ use base::budget::Budget;
 use blob_storage::{BlobLease, BlobStorageContext, CapabilityError, RendererId};
 use bytes::Bytes;
 use ipc::data_pipe::Consumer;
-use net::{BlobSource, NetworkContext, NetworkContextParams, UploadBody, UploadBodyPart};
+use net::{
+    BlobSource, ClearSiteDataDelegate, NetworkContext, NetworkContextParams, UploadBody,
+    UploadBodyPart,
+};
 use protocol::BigBuffer;
 use protocol::blob::{
     BlobDataWire, BlobError, MAX_BLOB_BYTE_LENGTH, MAX_BLOB_ITEMS, MAX_INLINE_BLOB_UPLOAD_BYTES,
     SerializedBlob, WireBlobId, WireFileInfo, serialized_blobs_valid,
 };
+use protocol::control_channel::SendError;
 use protocol::network::{BodyPart, RequestBody, RequestBodyPart, request_body_inline_bytes_total};
+use protocol::renderer::RendererMsg;
+use renderer::RendererSender;
+use site::StorageKey;
+use url::Origin;
 
 /// Maximum inline byte size kept directly inside a [`ResolvedBlob`] for
 /// `postMessage`, `MessagePort`, and `history.state` (single IPC hop without
@@ -377,20 +386,41 @@ impl ResolvedBlobStore {
 /// Global lock order: `PortRouting` / `BroadcastChannelService` ->
 /// `LiveRendererGate` -> `BlobStorageContext`.
 #[derive(Clone, Default)]
-pub(crate) struct LiveRendererGate(Arc<RwLock<HashSet<u64>>>);
+pub(crate) struct LiveRendererGate(Arc<RwLock<HashMap<u64, RendererSender>>>);
 
 impl LiveRendererGate {
-    pub(crate) fn register(&self, renderer_id: u64) {
+    pub(crate) fn register(&self, renderer_id: u64, to_renderer: RendererSender) {
         self.0
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(renderer_id);
+            .insert(renderer_id, to_renderer);
     }
 
     pub(crate) fn unregister_and_forget(&self, renderer_id: u64, blobs: &BlobStorageContext) {
         let mut guard = self.0.write().unwrap_or_else(PoisonError::into_inner);
         guard.remove(&renderer_id);
         blobs.forget_renderer(RendererId(renderer_id));
+    }
+
+    /// Sends a message produced by `make_msg` onto every live renderer's FIFO
+    /// control channel outside the lock (used by `Clear-Site-Data: "cache"` /
+    /// `"*"` before the response continues).
+    pub(crate) fn broadcast(&self, mut make_msg: impl FnMut() -> RendererMsg) {
+        let senders: Vec<RendererSender> = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for sender in senders {
+            match sender.send(None, make_msg()) {
+                Ok(()) | Err(SendError::Gone) => {}
+                Err(SendError::Refused) => {
+                    tracing::debug!("broadcast message refused by renderer control channel");
+                }
+            }
+        }
     }
 
     /// Exports `resolved` to `renderer_id` while pinning its membership in the
@@ -408,7 +438,7 @@ impl LiveRendererGate {
             return Some(send(Vec::new()));
         };
         let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        if !guard.contains(&renderer_id) {
+        if !guard.contains_key(&renderer_id) {
             return None;
         }
         let target = RendererId(renderer_id);
@@ -613,7 +643,13 @@ impl StoragePartition {
             blobs.clone(),
             live_renderers.clone(),
         );
+        let dom_storage = DomStorageContext::new(profile)?;
         let indexed_db = IndexedDbHost::new(profile, blobs.clone(), live_renderers.clone());
+        network.set_clear_site_data_delegate(Arc::new(PartitionClearSiteDataDelegate {
+            dom_storage: dom_storage.clone(),
+            indexed_db: indexed_db.clone(),
+            live_renderers: live_renderers.clone(),
+        }));
         Ok(Self {
             id: StoragePartitionId(STORAGE_PARTITION_IDS.get_next()),
             network,
@@ -622,7 +658,7 @@ impl StoragePartition {
             test_blobs: TestBlobRegistry::default(),
             resolved_post_bodies: ResolvedPostBodies::default(),
             resolved_blobs: ResolvedBlobStore::default(),
-            dom_storage: DomStorageContext::new(profile)?,
+            dom_storage,
             indexed_db,
             ports,
             broadcast_channels,
@@ -781,6 +817,66 @@ impl StoragePartition {
         }
         for what in late {
             shutdown::gave_up(what, "being written", start.elapsed());
+        }
+    }
+}
+
+/// Partition-scoped [`ClearSiteDataDelegate`] bridging `NetworkContext`'s
+/// `Clear-Site-Data` handling onto `DomStorageContext`, `IndexedDbHost`, and
+/// live renderers' in-memory resource caches.
+struct PartitionClearSiteDataDelegate {
+    dom_storage: DomStorageContext,
+    indexed_db: IndexedDbHost,
+    live_renderers: LiveRendererGate,
+}
+
+/// Countdown barrier invoking `done` once every backend's completion guard has
+/// run or dropped (guaranteeing `Clear-Site-Data` never hangs on shutdown).
+struct ClearStorageBarrier {
+    remaining: AtomicUsize,
+    done: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+struct ClearStoragePermit(Arc<ClearStorageBarrier>);
+
+impl Drop for ClearStoragePermit {
+    fn drop(&mut self) {
+        if self.0.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(done) = self
+                .0
+                .done
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
+            done();
+        }
+    }
+}
+
+impl ClearSiteDataDelegate for PartitionClearSiteDataDelegate {
+    fn clear_storage(&self, storage_key: StorageKey, done: Box<dyn FnOnce() + Send>) {
+        let barrier = Arc::new(ClearStorageBarrier {
+            remaining: AtomicUsize::new(2),
+            done: Mutex::new(Some(done)),
+        });
+        let dom_permit = ClearStoragePermit(Arc::clone(&barrier));
+        let idb_permit = ClearStoragePermit(barrier);
+        self.dom_storage
+            .clear_for_storage_key(storage_key.clone(), Box::new(move || drop(dom_permit)));
+        self.indexed_db
+            .clear_for_storage_key(storage_key, Box::new(move || drop(idb_permit)));
+    }
+
+    fn clear_memory_cache(&self, origin: Origin) {
+        if !origin.is_tuple() {
+            return;
+        }
+        if let Ok(origin) = protocol::BoundedUrl::try_new(origin.ascii_serialization()) {
+            self.live_renderers
+                .broadcast(|| RendererMsg::ClearMemoryCache {
+                    origin: origin.clone(),
+                });
         }
     }
 }
@@ -963,7 +1059,8 @@ mod tests {
         let network = test_network();
         let blobs = BlobStorageContext::new(network.runtime_handle());
         let gate = LiveRendererGate::default();
-        gate.register(7);
+        let (to_renderer, _to_compositor, _from_browser) = renderer::channel();
+        gate.register(7, to_renderer);
 
         let lease = blobs
             .register_bytes(Bytes::from_static(b"payload"))
@@ -1099,5 +1196,65 @@ mod tests {
             resolved.is_err(),
             "broken lease must produce ResolvedPostBody Err(())"
         );
+    }
+
+    #[test]
+    fn live_renderer_gate_broadcast_and_clear_site_data_delegate_deliver_and_complete() {
+        let network = test_network();
+        let blobs = BlobStorageContext::new(network.runtime_handle());
+        let gate = LiveRendererGate::default();
+        let (to_r1, _c1, from_b1) = renderer::channel();
+        let (to_r2, _c2, from_b2) = renderer::channel();
+        gate.register(1, to_r1);
+        gate.register(2, to_r2);
+        gate.unregister_and_forget(2, &blobs);
+
+        let origin = url::Url::parse("https://clear.example/").unwrap().origin();
+        let dom_storage = DomStorageContext::new(&Profile::in_memory()).unwrap();
+        let indexed_db = IndexedDbHost::new(&Profile::in_memory(), blobs, gate.clone());
+        let delegate = PartitionClearSiteDataDelegate {
+            dom_storage: dom_storage.clone(),
+            indexed_db: indexed_db.clone(),
+            live_renderers: gate,
+        };
+
+        // Opaque origin does not broadcast anything.
+        delegate.clear_memory_cache(url::Origin::new_opaque());
+        assert!(from_b1.drain_browser_messages_for_testing().is_empty());
+
+        // Tuple origin broadcasts `ClearMemoryCache` to live renderer 1 only.
+        delegate.clear_memory_cache(origin.clone());
+        let received = from_b1.drain_browser_messages_for_testing();
+        assert_eq!(received.len(), 1);
+        assert!(matches!(
+            &received[0],
+            (None, RendererMsg::ClearMemoryCache { origin }) if origin.as_str() == "https://clear.example"
+        ));
+        assert!(from_b2.drain_browser_messages_for_testing().is_empty());
+
+        // `clear_storage` completes once both backends finish.
+        let sk = StorageKey::first_party(&origin);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        delegate.clear_storage(
+            sk.clone(),
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("storage clear barrier completes");
+
+        // Even after both backends close, the barrier still invokes `done` cleanly.
+        dom_storage.close();
+        indexed_db.close();
+        let (tx2, rx2) = crossbeam_channel::bounded(1);
+        delegate.clear_storage(
+            sk,
+            Box::new(move || {
+                let _ = tx2.send(());
+            }),
+        );
+        rx2.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("storage clear barrier completes after shutdown");
     }
 }

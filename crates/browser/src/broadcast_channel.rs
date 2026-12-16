@@ -404,7 +404,8 @@ mod tests {
         id: u64,
     ) -> Receiver<(Option<WorkerToken>, BroadcastChannelEvent)> {
         let (tx, rx) = crossbeam_channel::unbounded();
-        live.register(id);
+        let (to_renderer, _to_compositor, _from_browser) = renderer::channel();
+        live.register(id, to_renderer);
         service.register_sink(id, DeliverySink::Test(tx));
         rx
     }

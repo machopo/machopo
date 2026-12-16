@@ -254,8 +254,8 @@ pub use lists::{
     DomTokenList, NodeList, StyleTarget,
 };
 pub use message::{
-    MessageChannel, MessageEventData, MessageEventInit, MessagePort, PostedMessage,
-    SerializedMessage, StoredSerializedValue, TakenMessage,
+    ForwardedMessage, MessageChannel, MessageEventData, MessageEventInit, MessagePort,
+    PostedMessage, SerializedMessage, StoredSerializedValue, TakenMessage,
 };
 pub use message_pipe::{PortEnd, PortWaker};
 pub use mutation::{MutationKind, MutationObserver, MutationRecord, ObserveOptions};

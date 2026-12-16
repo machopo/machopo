@@ -8,7 +8,7 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 77 | 45 | 26 |
+| `RendererMsg` | Browser -> Renderer | 78 | 46 | 26 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 24 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
@@ -80,6 +80,7 @@
 | `RequestFailed` | `fixed` | for any RendererHostMsg request, in its answer's place | — | browser->renderer |
 | `StorageAreaChanged` | `bounded(48MiB)` | — | — | browser->renderer |
 | `StorageAreaChangeFailed` | `bounded(32MiB)` | — | — | browser->renderer |
+| `ClearMemoryCache` | `bounded(2MiB)` | — | — | browser->renderer |
 | `UpdateVisualProperties` | `fixed` | — | — | — |
 | `StopFrameLoading` | `fixed` | — | — | — |
 | `UpdateScreenRects` | `fixed` | — | — | — |

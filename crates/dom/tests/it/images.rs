@@ -1432,3 +1432,54 @@ fn stale_inflight_response_with_different_cors_or_origin_does_not_settle_request
         ));
     });
 }
+
+#[test]
+fn clear_loaded_images_for_origin_evicts_matching_loaded_and_keeps_inflight_active_and_other_origins()
+ {
+    let mut dom = crate::run::dom();
+    let (doc_root, active_img, inflight_img) = dom.mutate(|cx| {
+        let document = window_document(cx);
+        let a_loaded = img(cx, document, "loaded.png");
+        let a_loading = img(cx, document, "inflight.png");
+        let other = img(cx, document, "https://other.test/keep.png");
+        run_updates(cx);
+        cx.image_fetched("https://example.test/loaded.png", Some(image(10)), true);
+        cx.image_fetched("https://other.test/keep.png", Some(image(20)), false);
+        assert_eq!(shows(cx, a_loaded), Some(10));
+        assert_eq!(shows(cx, other), Some(20));
+        assert_eq!(shows(cx, a_loading), None);
+        (cx.root(document), cx.root(a_loaded), cx.root(a_loading))
+    });
+    assert_eq!(
+        fetched_urls(&dom),
+        [
+            "https://example.test/loaded.png",
+            "https://example.test/inflight.png",
+            "https://other.test/keep.png",
+        ]
+    );
+
+    let origin_a = url::Url::parse("https://example.test/").unwrap().origin();
+    dom.mutate(|cx| {
+        // Opaque origin is a no-op and must not evict tuple origins.
+        cx.clear_loaded_images_for_origin(&url::Origin::new_opaque());
+        cx.clear_loaded_images_for_origin(&origin_a);
+
+        // Active `<img>` keeps showing its already-held decoded image.
+        assert_eq!(shows(cx, active_img.get(cx.gc)), Some(10));
+
+        // New `<img>` for the cleared origin misses the memory cache and re-fetches.
+        let doc = doc_root.get(cx.gc);
+        let refetch = img(cx, doc, "loaded.png");
+        // New `<img>` for another origin still hits the memory cache without fetching.
+        let other_hit = img(cx, doc, "https://other.test/keep.png");
+        run_updates(cx);
+        assert_eq!(shows(cx, refetch), None);
+        assert_eq!(shows(cx, other_hit), Some(20));
+
+        // In-flight `Loading` entry for the cleared origin still settles when its response arrives.
+        cx.image_fetched("https://example.test/inflight.png", Some(image(30)), true);
+        assert_eq!(shows(cx, inflight_img.get(cx.gc)), Some(30));
+    });
+    assert_eq!(fetched_urls(&dom), ["https://example.test/loaded.png"]);
+}

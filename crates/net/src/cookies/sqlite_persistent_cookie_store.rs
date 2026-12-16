@@ -14,7 +14,9 @@ use sql::rusqlite::{self, params};
 use tokio::sync::oneshot;
 
 use super::canonical_cookie::CanonicalCookie;
-use super::cookie_constants::{CookieSameSite, CookieSourceScheme, CookieSourceType};
+use super::cookie_constants::{
+    CookiePriority, CookieSameSite, CookieSourceScheme, CookieSourceType,
+};
 use super::cookie_monster::PersistentCookieStore;
 use super::cookie_partition_key::CookiePartitionKey;
 use super::time::Time;
@@ -25,13 +27,13 @@ use crate::database_thread::DatabaseThread;
 const DATABASE: &str = "Cookies";
 
 /// Each version of the schema, from the one before. Chromium's columns,
-/// but for `encrypted_value` (values are kept as they are), `priority`
-/// (not parsed: every cookie is of medium priority), `has_expires` and
+/// but for `encrypted_value` (values are kept as they are), `has_expires` and
 /// `is_persistent` (only persistent cookies are written) and
 /// `last_update_utc`. A cookie is its name, domain, path and partition,
 /// as the jar has one of each; times are microseconds since the Unix
 /// epoch (Chromium's, since 1601).
-const MIGRATIONS: &[&str] = &["CREATE TABLE cookies (
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE cookies (
         creation_utc INTEGER NOT NULL,
         host_key TEXT NOT NULL,
         top_frame_site_key TEXT NOT NULL,
@@ -48,7 +50,9 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE cookies (
         source_port INTEGER NOT NULL,
         source_type INTEGER NOT NULL,
         UNIQUE (host_key, top_frame_site_key, has_cross_site_ancestor, name, path)
-    );"];
+    );",
+    "ALTER TABLE cookies ADD COLUMN priority INTEGER NOT NULL DEFAULT 1;",
+];
 
 /// When the batched changes are written (Chromium's `kCommitInterval` and
 /// `kCommitAfterBatchSize`): `interval` after the first of a batch, or as
@@ -269,7 +273,7 @@ fn load(
     let mut statement = connection.prepare(
         "SELECT creation_utc, host_key, top_frame_site_key, has_cross_site_ancestor, name, value, \
          path, expires_utc, is_secure, is_httponly, last_access_utc, samesite, source_scheme, \
-         source_port, source_type FROM cookies",
+         source_port, source_type, priority FROM cookies",
     )?;
     let rows = statement.query_map([], |row| {
         let site: String = row.get(2)?;
@@ -290,6 +294,7 @@ fn load(
                 row.get(8).ok()?,
                 row.get(9).ok()?,
                 same_site_from_storage(row.get(11).ok()?)?,
+                priority_from_storage(row.get(15).ok()?)?,
                 partition_key,
                 source_scheme_from_storage(row.get(12).ok()?)?,
                 source_port_from_storage(row.get(13).ok()?)?,
@@ -364,8 +369,8 @@ fn add(
     transaction.execute(
         "INSERT OR REPLACE INTO cookies (creation_utc, host_key, top_frame_site_key, \
          has_cross_site_ancestor, name, value, path, expires_utc, is_secure, is_httponly, \
-         last_access_utc, samesite, source_scheme, source_port, source_type) VALUES (?1, ?2, ?3, \
-         ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+         last_access_utc, samesite, source_scheme, source_port, source_type, priority) VALUES \
+         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             cookie.creation_date().unix_micros(),
             row.host_key,
@@ -383,6 +388,7 @@ fn add(
             source_scheme_to_storage(cookie.source_scheme()),
             cookie.source_port().map_or(-1, i64::from),
             source_type_to_storage(cookie.source_type()),
+            priority_to_storage(cookie.priority()),
         ],
     )
 }
@@ -405,6 +411,23 @@ fn same_site_from_storage(value: i64) -> Option<CookieSameSite> {
         0 => CookieSameSite::NoRestriction,
         1 => CookieSameSite::LaxMode,
         2 => CookieSameSite::StrictMode,
+        _ => return None,
+    })
+}
+
+fn priority_to_storage(priority: CookiePriority) -> i64 {
+    match priority {
+        CookiePriority::Low => 0,
+        CookiePriority::Medium => 1,
+        CookiePriority::High => 2,
+    }
+}
+
+fn priority_from_storage(value: i64) -> Option<CookiePriority> {
+    Some(match value {
+        0 => CookiePriority::Low,
+        1 => CookiePriority::Medium,
+        2 => CookiePriority::High,
         _ => return None,
     })
 }
@@ -517,12 +540,12 @@ mod tests {
         assert!(loaded.is_empty());
         let one = cookie(
             "https://www.a.example/p/q",
-            "one=1; Domain=a.example; Path=/p; Max-Age=3600; Secure; HttpOnly; SameSite=Strict",
+            "one=1; Domain=a.example; Path=/p; Max-Age=3600; Secure; HttpOnly; SameSite=Strict; Priority=High",
             None,
         );
         let mut two = cookie(
             "http://localhost:8080/",
-            "two=2; Max-Age=3600; SameSite=Lax",
+            "two=2; Max-Age=3600; SameSite=Lax; Priority=Low",
             None,
         );
         let in_partition = cookie(
@@ -555,7 +578,11 @@ mod tests {
             store.delete_cookie(&gone);
         }
         let (_, thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
-        assert_eq!(sorted(loaded), [one, two, in_partition]);
+        let loaded = sorted(loaded);
+        assert_eq!(loaded, [one, two, in_partition]);
+        assert_eq!(loaded[0].priority(), CookiePriority::High);
+        assert_eq!(loaded[1].priority(), CookiePriority::Low);
+        assert_eq!(loaded[2].priority(), CookiePriority::Medium);
         drop(thread);
         let mut database = Database::open(Some(&dir), DATABASE).unwrap();
         let rows: i64 = database
@@ -623,6 +650,7 @@ mod tests {
             // but where that is what makes it none.
             for (name, column, value) in [
                 ("same_site", "samesite", "7"),
+                ("priority", "priority", "9"),
                 ("scheme", "source_scheme", "0"),
                 ("type", "source_type", "0"),
                 ("port", "source_port", "70000"),
@@ -663,6 +691,49 @@ mod tests {
             )
             .unwrap();
         assert_eq!(expired, 0);
+    }
+
+    /// A v1 database (without the `priority` column) migrates to v2 on open,
+    /// backfilling existing rows with `Medium` priority and persisting new
+    /// priorities afterwards.
+    #[test]
+    fn a_v1_database_migrates_priority_to_medium() {
+        let dir = scratch("v1-migrate");
+        let now = Time::now().unix_micros();
+        let expires = Time::now().saturating_add_seconds(3600).unix_micros();
+        {
+            let mut database = Database::open(Some(&dir), DATABASE).unwrap();
+            database.migrate(&MIGRATIONS[..1]).unwrap();
+            database
+                .connection()
+                .execute(
+                    "INSERT INTO cookies (\
+                        creation_utc, host_key, top_frame_site_key, has_cross_site_ancestor, \
+                        name, value, path, expires_utc, is_secure, is_httponly, \
+                        last_access_utc, samesite, source_scheme, source_port, source_type\
+                    ) VALUES (?1, 'a.example', '', 0, 'legacy', '1', '/', ?2, 1, 0, ?1, -1, 2, 443, 1)",
+                    params![now, expires],
+                )
+                .unwrap();
+        }
+        {
+            let (mut store, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].name(), "legacy");
+            assert_eq!(loaded[0].priority(), CookiePriority::Medium);
+            store.add_cookie(&cookie(
+                "https://a.example/",
+                "fresh=2; Max-Age=3600; Priority=High",
+                None,
+            ));
+        }
+        let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let loaded = sorted(loaded);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name(), "fresh");
+        assert_eq!(loaded[0].priority(), CookiePriority::High);
+        assert_eq!(loaded[1].name(), "legacy");
+        assert_eq!(loaded[1].priority(), CookiePriority::Medium);
     }
 
     /// A database that can't be opened has no cookies, and the store

@@ -255,7 +255,7 @@ fn options(context: SameSiteCookieContext) -> CookieOptions {
 /// The site of the top-level frame of a hop to `url`: a main frame
 /// navigation's, its URL's at each hop (its `IsolationInfo` is redone at a
 /// redirect); another request's, the browser's. None if it is opaque.
-fn top_frame_site_at(url: &Url, trusted: &TrustedParams) -> Option<Site> {
+pub(crate) fn top_frame_site_at(url: &Url, trusted: &TrustedParams) -> Option<Site> {
     let site = if trusted.is_main_frame_navigation {
         Site::of_url(url)
     } else {
@@ -267,7 +267,7 @@ fn top_frame_site_at(url: &Url, trusted: &TrustedParams) -> Option<Site> {
 /// The site a hop to `url` is first party to: a main frame navigation's,
 /// its URL's at each hop (Chromium's `RedirectInfo::new_site_for_cookies`);
 /// another request's, the browser's, as it was.
-fn site_for_cookies_at(url: &Url, trusted: &TrustedParams) -> SiteForCookies {
+pub(crate) fn site_for_cookies_at(url: &Url, trusted: &TrustedParams) -> SiteForCookies {
     if trusted.is_main_frame_navigation {
         return SiteForCookies::of_site(Site::of_url(url));
     }
@@ -543,6 +543,40 @@ impl CookieJar {
                 let _ = monster.set_canonical_cookie(cookie, url, &options);
             }
         }
+    }
+
+    /// Clears cookies for `url`'s registrable domain in response to
+    /// `Clear-Site-Data: "cookies"` / `"*"` (W3C Clear-Site-Data §4.2.1,
+    /// Chromium's `BrowsingDataRemoverImpl::RemoveImpl` cookie deletion with
+    /// CHIPS partition isolation):
+    /// - In a first-party context (`site_for_cookies.is_first_party_schemeless(url)`),
+    ///   deletes every unpartitioned cookie under `url`'s registrable domain
+    ///   plus partitioned cookies belonging to the hop's partition key.
+    /// - In a third-party context, deletes only partitioned cookies belonging
+    ///   to the hop's partition key, leaving unpartitioned first-party cookies
+    ///   and other partitions untouched.
+    pub(crate) async fn clear_site_data(&self, url: &Url, trusted: &TrustedParams) {
+        self.wait_for_load().await;
+        let Some(host) = url.host_str() else {
+            return;
+        };
+        let hop = Hop::new(url, trusted);
+        let first_party = hop.site_for_cookies.is_first_party_schemeless(url);
+        let target_key = super::cookie_monster::key(host);
+        let partition_key = hop.partition_key.as_ref();
+        if !first_party && partition_key.is_none() {
+            return;
+        }
+        self.monster()
+            .delete_matching_for_key(&target_key, |cookie| {
+                let in_hop_partition =
+                    partition_key.is_some() && cookie.partition_key() == partition_key;
+                if first_party {
+                    !cookie.is_partitioned() || in_hop_partition
+                } else {
+                    in_hop_partition
+                }
+            });
     }
 }
 

@@ -10,6 +10,7 @@
 )]
 
 mod blob_loads;
+mod clear_site_data;
 mod client;
 mod client_hints;
 mod content_encoding;

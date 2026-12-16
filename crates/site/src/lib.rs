@@ -190,6 +190,30 @@ impl StorageKey {
         Self::of_frame(origin, [])
     }
 
+    /// Builds a storage key from its explicit parts (`StorageKey::Create`),
+    /// enforcing [`of_frame`](Self::of_frame)'s invariant that opaque origins,
+    /// opaque top-level sites, or cross-site origins always use
+    /// [`AncestorChainBit::CrossSite`].
+    pub fn from_parts(
+        origin: Origin,
+        top_level_site: Site,
+        ancestor_chain_bit: AncestorChainBit,
+    ) -> Self {
+        let ancestor_chain_bit = if origin.is_tuple()
+            && !top_level_site.is_opaque()
+            && Site::of(&origin) == top_level_site
+        {
+            ancestor_chain_bit
+        } else {
+            AncestorChainBit::CrossSite
+        };
+        Self {
+            origin,
+            top_level_site,
+            ancestor_chain_bit,
+        }
+    }
+
     pub fn origin(&self) -> &Origin {
         &self.origin
     }
@@ -528,6 +552,39 @@ mod tests {
         assert_eq!(
             sanitize_referrer_url("https://a.example/longer/path", origin.len() - 1),
             None
+        );
+    }
+
+    #[test]
+    fn storage_key_from_parts_matches_of_frame_invariants() {
+        let a = Url::parse("https://a.example/").unwrap().origin();
+        let b = Url::parse("https://b.example/").unwrap().origin();
+        let site_a = Site::of(&a);
+        let site_b = Site::of(&b);
+
+        assert_eq!(
+            StorageKey::from_parts(a.clone(), site_a.clone(), AncestorChainBit::SameSite),
+            StorageKey::first_party(&a)
+        );
+        assert_eq!(
+            StorageKey::from_parts(a.clone(), site_a.clone(), AncestorChainBit::CrossSite),
+            StorageKey::of_frame(&a, [&b, &a])
+        );
+        // Cross-site origin is forced to CrossSite even if SameSite is passed.
+        let cross = StorageKey::from_parts(b.clone(), site_a.clone(), AncestorChainBit::SameSite);
+        assert_eq!(cross, StorageKey::of_frame(&b, [&a]));
+        assert_eq!(cross.ancestor_chain_bit(), AncestorChainBit::CrossSite);
+
+        // Opaque origin or top-level site is forced to CrossSite.
+        let opaque = Origin::new_opaque();
+        let opaque_site = Site::of(&opaque);
+        assert_eq!(
+            StorageKey::from_parts(opaque, site_b, AncestorChainBit::SameSite).ancestor_chain_bit(),
+            AncestorChainBit::CrossSite
+        );
+        assert_eq!(
+            StorageKey::from_parts(a, opaque_site, AncestorChainBit::SameSite).ancestor_chain_bit(),
+            AncestorChainBit::CrossSite
         );
     }
 }

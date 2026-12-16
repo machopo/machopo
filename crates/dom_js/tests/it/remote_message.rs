@@ -718,3 +718,85 @@ fn cross_process_image_bitmap_and_offscreen_canvas_transfer_and_limits() {
         "off:321x9007199254740991;bmp:3x2:3x2;err:1;err:1;err:0;err:0;err:0;err:0"
     );
 }
+
+#[test]
+fn window_close_flushes_queued_remote_post_message_before_request_close() {
+    #[derive(Clone, Default)]
+    struct OrderedClient(Rc<RefCell<Vec<&'static str>>>);
+
+    impl FrameClient for OrderedClient {
+        fn child_frame_created(&mut self, _: &dom_api::ChildFrameMade<'_>, _: &dom::Dom) {}
+        fn child_document_created(&mut self, _: DevToolsFrameToken, _: dom::NodeId) {}
+        fn frame_detached(&mut self, _: FrameToken) {}
+        fn navigate(&mut self, asked: &dom_api::NavigationAsked<'_>, _: &dom::Dom) -> Option<u64> {
+            if matches!(asked.navigation, dom::FrameNavigation::Close) {
+                self.0.borrow_mut().push("close");
+            }
+            None
+        }
+        fn navigate_child(
+            &mut self,
+            _: &dom_api::ChildNavigationAsked<'_>,
+            _: &dom::Dom,
+        ) -> Option<u64> {
+            None
+        }
+        fn route_message_event(&mut self, _: RoutedMessage) {
+            self.0.borrow_mut().push("route");
+        }
+    }
+
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let opener_page = engine.create_page();
+    engine.create_remote_frame(RemoteFrameInit {
+        token: TOP,
+        devtools_token: DevToolsFrameToken(TOP.0),
+        page: opener_page,
+        parent: None,
+        previous_sibling: None,
+        is_main_frame: true,
+        replication: FrameReplicationState::default(),
+    });
+    let popup_page = engine.create_page();
+    let popup_token = dom_api::new_frame_token();
+    let popup_root =
+        engine.create_local_root(popup_page, popup_token, DevToolsFrameToken(popup_token.0));
+    engine.configure_local_root(
+        popup_root,
+        true,
+        None,
+        FrameReplicationState::default(),
+        None,
+    );
+    engine.set_opened_by_script(popup_root);
+    engine.set_frame_opener(
+        FrameToken::Local(popup_token),
+        Some(FrameToken::Remote(TOP)),
+    );
+    let client = OrderedClient::default();
+    engine
+        .local_root(popup_root)
+        .expect("popup local root")
+        .set_frame_client(Box::new(client.clone()));
+    engine
+        .create_window(popup_root, "https://b.test/popup", Instant::now())
+        .expect("popup window");
+
+    assert_eq!(
+        eval(
+            &mut engine,
+            popup_root,
+            "(globalThis.localFired = 0, addEventListener('message', () => localFired++), \
+              window.postMessage('self', '*'), window.opener.postMessage('bye', '*'), \
+              window.close(), localFired)"
+        ),
+        "0"
+    );
+    // Remote postMessage was flushed strictly before `FrameNavigation::Close`,
+    // while local `window.postMessage` remained queued (no re-entrant JS).
+    assert_eq!(*client.0.borrow(), vec!["route", "close"]);
+    // Subsequent task turn delivers the local message once and does not duplicate `route`.
+    engine.run_all_due_tasks();
+    assert_eq!(*client.0.borrow(), vec!["route", "close"]);
+    assert_eq!(eval(&mut engine, popup_root, "localFired"), "1");
+}

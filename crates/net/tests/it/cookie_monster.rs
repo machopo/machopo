@@ -1,12 +1,12 @@
 //! The cookie jar's partitions, its limits and what it tells its store,
-//! against what Chromium's `CookieMonster` does (with every cookie of
-//! medium priority: `Priority` isn't parsed).
+//! against what Chromium's `CookieMonster` does.
 
 use std::sync::{Arc, Mutex};
 
 use net::cookies::{
     CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookiePartitionKey,
-    CookieSourceType, DOMAIN_MAX_COOKIES, MAX_COOKIES, PER_PARTITION_DOMAIN_MAX_COOKIES,
+    CookieSourceType, DOMAIN_COOKIES_QUOTA_HIGH, DOMAIN_COOKIES_QUOTA_LOW,
+    DOMAIN_COOKIES_QUOTA_MEDIUM, DOMAIN_MAX_COOKIES, MAX_COOKIES, PER_PARTITION_DOMAIN_MAX_COOKIES,
     PersistentCookieStore, SameSiteCookieContext, Time,
 };
 use site::{AncestorChainBit, Site};
@@ -233,6 +233,146 @@ fn a_keys_secure_cookies_go_last() {
     }
     let kept = [names("p", 0..5), names("s", 20..170)].concat();
     assert_eq!(jar.names(300), sorted(kept));
+}
+
+/// A domain purge follows Chromium's six priority- and `Secure`-tiered
+/// rounds while respecting each tier's protected quota (`30 / 50 / 70`):
+/// Low non-secure, Low secure, Medium non-secure, High non-secure, Medium
+/// secure, and High secure.
+#[test]
+fn a_keys_purge_follows_priority_and_secure_rounds() {
+    // Low secure cookies go before Medium non-secure cookies, while Low's
+    // 30-cookie quota is protected before spilling into Medium non-secure.
+    let mut jar = Jar::new();
+    // 10 Low non-secure, 35 Low secure (45 Low total -> 15 over quota of 30).
+    for i in 0..10 {
+        jar.set(
+            100 + i,
+            "https://a.example/",
+            &format!("ln{i}=1; Priority=Low"),
+            None,
+        );
+    }
+    for i in 0..35 {
+        jar.set(
+            200 + i,
+            "https://a.example/",
+            &format!("ls{i}=1; Secure; Priority=Low"),
+            None,
+        );
+    }
+    // 80 Medium non-secure (30 over quota of 50), 56 High secure (under quota of 70).
+    // Total = 45 + 80 + 56 = 181 -> must purge 31 cookies:
+    //   Round 1 (Low non-secure): 10 deleted (Low becomes 35, remaining 21)
+    //   Round 2 (Low secure): 5 deleted (Low hits quota 30, remaining 16)
+    //   Round 3 (Medium non-secure): 16 deleted (Medium becomes 64, remaining 0)
+    for i in 0..56 {
+        jar.set(
+            i,
+            "https://a.example/",
+            &format!("hs{i}=1; Secure; Priority=High"),
+            None,
+        );
+    }
+    for i in 0..80 {
+        jar.set(
+            300 + i,
+            "https://a.example/",
+            &format!("mn{i}=1; Priority=Medium"),
+            None,
+        );
+    }
+    let kept = [names("hs", 0..56), names("ls", 5..35), names("mn", 16..80)].concat();
+    assert_eq!(kept.len(), 150);
+    assert_eq!(jar.names(1000), sorted(kept));
+
+    // High non-secure cookies go before Medium secure cookies (Round 4 before
+    // Round 5), then Medium secure (Round 5), then High secure (Round 6).
+    let mut jar = Jar::new();
+    // 30 Low secure (at quota 30 -> untouched).
+    for i in 0..DOMAIN_COOKIES_QUOTA_LOW {
+        jar.set(
+            i64::try_from(i).unwrap(),
+            "https://a.example/",
+            &format!("ls{i}=1; Secure; Priority=Low"),
+            None,
+        );
+    }
+    // 60 Medium secure (10 over quota 50).
+    for i in 0..(DOMAIN_COOKIES_QUOTA_MEDIUM + 10) {
+        jar.set(
+            100 + i64::try_from(i).unwrap(),
+            "https://a.example/",
+            &format!("ms{i}=1; Secure; Priority=Medium"),
+            None,
+        );
+    }
+    // 15 High non-secure + 76 High secure = 91 High (21 over quota 70).
+    // Total = 30 + 60 + 91 = 181 -> must purge 31 cookies:
+    //   Rounds 1-2 (Low): 0 (at quota 30)
+    //   Round 3 (Medium non-secure): 0 (none)
+    //   Round 4 (High non-secure): 15 deleted (High becomes 76, remaining 16)
+    //   Round 5 (Medium secure): 10 deleted (Medium hits quota 50, remaining 6)
+    //   Round 6 (High secure): 6 deleted (High hits quota 70, remaining 0)
+    for i in 0..76 {
+        jar.set(
+            200 + i,
+            "https://a.example/",
+            &format!("hs{i}=1; Secure; Priority=High"),
+            None,
+        );
+    }
+    for i in 0..15 {
+        jar.set(
+            400 + i,
+            "https://a.example/",
+            &format!("hn{i}=1; Priority=High"),
+            None,
+        );
+    }
+    let kept = [
+        names("ls", 0..DOMAIN_COOKIES_QUOTA_LOW),
+        names("ms", 10..(DOMAIN_COOKIES_QUOTA_MEDIUM + 10)),
+        names("hs", 6..76),
+    ]
+    .concat();
+    assert_eq!(
+        kept.len(),
+        DOMAIN_COOKIES_QUOTA_LOW + DOMAIN_COOKIES_QUOTA_MEDIUM + DOMAIN_COOKIES_QUOTA_HIGH
+    );
+    assert_eq!(jar.names(1000), sorted(kept));
+
+    // When only High non-secure + High secure exceed quota and Medium secure is
+    // also over quota, High non-secure (even newer!) is purged before Medium secure.
+    let mut jar = Jar::new();
+    for i in 0..80 {
+        jar.set(
+            i,
+            "https://a.example/",
+            &format!("ms{i}=1; Secure; Priority=Medium"),
+            None,
+        );
+    }
+    for i in 0..70 {
+        jar.set(
+            100 + i,
+            "https://a.example/",
+            &format!("hs{i}=1; Secure; Priority=High"),
+            None,
+        );
+    }
+    // 31 High non-secure, newest of all -> High total 101 (31 over quota 70).
+    // Round 4 deletes all 31 High non-secure; Round 5 is never needed!
+    for i in 0..31 {
+        jar.set(
+            500 + i,
+            "https://a.example/",
+            &format!("hn{i}=1; Priority=High"),
+            None,
+        );
+    }
+    let kept = [names("ms", 0..80), names("hs", 0..70)].concat();
+    assert_eq!(jar.names(1000), sorted(kept));
 }
 
 /// Past 3300 unpartitioned cookies, the jar's are cut to 3000: the least
