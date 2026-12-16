@@ -1,0 +1,8 @@
+# Twenty concurrent 32 MiB IndexedDB reads (640 MiB total): per-renderer result
+# window flow control paces reads without triggering QueueFull or growing
+# browser memory linearly with the read count.
+page = "indexeddb-concurrent-large-reads.html"
+# Persistent channel shared-memory regions and encode/decode buffers for the
+# 32 MiB seed write and 48 MiB in-flight result window plus SQLite working set
+# settle around ~290 MiB regardless of how many reads run (Chrome's grows ~2 MiB).
+memory_limit_mib = 384

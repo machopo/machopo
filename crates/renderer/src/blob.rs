@@ -339,7 +339,8 @@ pub(crate) fn idb_not_sent(request: &protocol::indexed_db::IdbHostRequest) -> Op
         | IdbHostRequest::AbortTransaction { transaction_id, .. } => (transaction_id, None),
         IdbHostRequest::AckVersionChange { .. }
         | IdbHostRequest::CloseConnection { .. }
-        | IdbHostRequest::ForgetScope { .. } => return None,
+        | IdbHostRequest::ForgetScope { .. }
+        | IdbHostRequest::AckResults { .. } => return None,
     };
     Some(IdbNotSent { id, abort })
 }

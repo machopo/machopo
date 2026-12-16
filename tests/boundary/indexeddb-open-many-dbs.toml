@@ -1,0 +1,9 @@
+# Opening 300 distinct IndexedDB databases without closing them: active
+# connection and open-database limits cap OS file handles and refuse excess
+# opens cleanly with QuotaExceededError rather than exhausting descriptors.
+# (Chrome has no 256-connection cap and grows by > 1,100 handles on Windows
+# across 300 open databases, failing browser-files while all page checks pass.)
+page = "indexeddb-open-many-dbs.html"
+# Up to 256 simultaneously open SQLite database files plus catalog and journal
+# handles grow by ~340 handles on Windows.
+files_limit = 512

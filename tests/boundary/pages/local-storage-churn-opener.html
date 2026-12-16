@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<title>localStorage churn opener tab</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  // Open localStorage immediately while the first tab is churning heavy writes.
+  let hot = localStorage.getItem('hot');
+  const deadline = performance.now() + 5000;
+  while (!(typeof hot === 'string' && hot.length >= 1024 * 1024) && performance.now() < deadline) {
+    await sleep(20);
+    hot = localStorage.getItem('hot');
+  }
+  if (typeof hot === 'string' && hot.length >= 1024 * 1024) {
+    localStorage.setItem('opener_done', 'yes');
+  } else {
+    localStorage.setItem('opener_done', 'missing');
+  }
+})();
+</script>

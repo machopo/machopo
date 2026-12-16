@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<title>IndexedDB many stores metadata limit</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const dbName = 'meta-limit-' + Math.random();
+
+  // Version 1: create one store and persist a sentinel record.
+  await expect('create baseline v1 database', new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbName, 1);
+    req.onupgradeneeded = () => {
+      const store = req.result.createObjectStore('keep');
+      store.put('sentinel-ok', 'k');
+    };
+    req.onsuccess = () => { req.result.close(); resolve('ok'); };
+    req.onerror = () => reject(req.error);
+  }), 'ok', 20);
+
+  // Version 2: try adding 1,100 stores with 4 KiB names (~4.4 MiB metadata).
+  // Succeeds on browsers without a schema cap or rejects cleanly with
+  // QuotaExceededError / AbortError without corrupting v1.
+  await expect('oversized v2 schema upgrade settles cleanly', new Promise(resolve => {
+    const pad = 's'.repeat(4096);
+    const req = indexedDB.open(dbName, 2);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      try {
+        for (let i = 0; i < 1100; i++) {
+          db.createObjectStore(pad + '-' + i);
+        }
+      } catch (err) {
+        if (err && err.name === 'QuotaExceededError') {
+          try { req.transaction.abort(); } catch (_) {}
+        } else {
+          resolve('threw:' + (err ? err.name : 'unknown'));
+        }
+      }
+    };
+    req.onsuccess = () => { req.result.close(); resolve('ok'); };
+    req.onerror = () => {
+      const name = req.error ? req.error.name : 'UnknownError';
+      if (name === 'QuotaExceededError' || name === 'AbortError') {
+        resolve('ok');
+      } else {
+        resolve('error:' + name);
+      }
+    };
+  }), 'ok', 30);
+
+  // Existing v1 data remains readable and databases() succeeds.
+  await expect('reopen keeps baseline data and databases() works', (async () => {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(dbName);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const val = await new Promise((resolve, reject) => {
+      const tx = db.transaction('keep', 'readonly');
+      const get = tx.objectStore('keep').get('k');
+      get.onsuccess = () => resolve(get.result);
+      get.onerror = () => reject(get.error);
+    });
+    db.close();
+    const list = await indexedDB.databases();
+    const found = list.some(info => info.name === dbName);
+    return val === 'sentinel-ok' && found ? 'ok' : 'bad:' + val + ':' + found;
+  })(), 'ok', 20);
+
+  done();
+})();
+</script>

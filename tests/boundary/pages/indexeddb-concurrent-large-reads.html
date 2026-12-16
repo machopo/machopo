@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<title>IndexedDB concurrent large reads</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const SIZE = 32 * MIB;
+  const COUNT = 20;
+  const dbName = 'concurrent-reads-' + Math.random();
+  const db = await new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbName, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('blobs');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+
+  // Seed one 32 MiB Uint8Array record.
+  await expect('seed 32 MiB record', new Promise((resolve, reject) => {
+    const data = new Uint8Array(SIZE);
+    data[0] = 0x5a;
+    data[SIZE - 1] = 0xa5;
+    const tx = db.transaction('blobs', 'readwrite');
+    tx.objectStore('blobs').put(data, 'k');
+    tx.oncomplete = () => resolve('stored');
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('aborted'));
+  }), 'stored', 30);
+
+  // Issue 20 concurrent 32 MiB get() calls (640 MiB total in flight) and
+  // release each returned buffer immediately after checking length and bytes.
+  await expect('20 concurrent 32 MiB reads finish', new Promise((resolve, reject) => {
+    let ok = 0;
+    const tx = db.transaction('blobs', 'readonly');
+    const store = tx.objectStore('blobs');
+    for (let i = 0; i < COUNT; i++) {
+      const req = store.get('k');
+      req.onsuccess = () => {
+        const v = req.result;
+        if (v instanceof Uint8Array && v.byteLength === SIZE && v[0] === 0x5a && v[SIZE - 1] === 0xa5) {
+          ok++;
+        }
+      };
+      req.onerror = () => reject(req.error);
+    }
+    tx.oncomplete = () => resolve(String(ok));
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('aborted'));
+  }), String(COUNT), 45);
+
+  db.close();
+  done();
+})();
+</script>

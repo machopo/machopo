@@ -1,0 +1,5 @@
+# Heavy localStorage churn (repeated 1 MiB overwrites of a hot key plus many
+# small keys) concurrent with opening a second tab's storage area: per-renderer
+# write queues stay bounded, same-key churn coalesces under pressure without
+# rolling back, and OpenStorageArea is never starved.
+page = "local-storage-heavy-churn-and-open.html"

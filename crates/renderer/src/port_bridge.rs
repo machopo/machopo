@@ -363,6 +363,24 @@ impl PortBridge {
         }
     }
 
+    /// Sends a batched `IdbHostRequest::AckResults` directly from the renderer
+    /// IO thread (or in-process delivery thread) without hopping through the
+    /// main thread.
+    pub(crate) fn send_idb_ack(&self, bytes: u32) {
+        let to_browser = self
+            .to_browser
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(to_browser) = to_browser
+            && let Err(err) = to_browser.send(RendererHostMsg::IndexedDb(
+                protocol::indexed_db::IdbHostRequest::AckResults { bytes },
+            ))
+        {
+            tracing::debug!(?err, bytes, "IndexedDB result ack was not sent");
+        }
+    }
+
     /// The renderer has ended: nothing more is sent, and the ends the
     /// bridge held are let go.
     pub(crate) fn close(&self) {

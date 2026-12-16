@@ -12,7 +12,9 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use protocol::blob::BlobError;
-use protocol::indexed_db::{IdbKeyPath, IdbString, IdbTransactionMode, IdbWireIndexKey};
+use protocol::indexed_db::{
+    IDB_ACK_BATCH_BYTES, IdbKeyPath, IdbString, IdbTransactionMode, IdbWireIndexKey,
+};
 use site::StorageKey;
 
 use crate::{
@@ -311,6 +313,7 @@ struct BarrierCommand {
 enum NextWork<R> {
     Control(ControlCommand<R>),
     Renderer(RendererCommand<R>),
+    PumpEngine,
     Barrier(BarrierKind),
 }
 
@@ -322,6 +325,7 @@ struct WorkState<R> {
     renderers: HashMap<u64, RendererQueue<R>>,
     active_renderers: VecDeque<u64>,
     paused_renderers: HashSet<u64>,
+    paused_generation: u64,
     client_renderers: HashMap<ClientId, u64>,
     closed: bool,
     handles_dropped: bool,
@@ -337,6 +341,7 @@ impl<R> WorkState<R> {
             renderers: HashMap::new(),
             active_renderers: VecDeque::new(),
             paused_renderers: HashSet::new(),
+            paused_generation: 0,
             client_renderers: HashMap::new(),
             closed: false,
             handles_dropped: false,
@@ -397,19 +402,44 @@ impl<R> WorkState<R> {
         None
     }
 
-    fn pop_next(&mut self) -> Option<NextWork<R>> {
+    fn pop_next(
+        &mut self,
+        engine_runnable: bool,
+        prefer_engine_pump: &mut bool,
+    ) -> Option<NextWork<R>> {
         if let Some(ctrl) = self.control.pop_front() {
             return Some(NextWork::Control(ctrl));
         }
         if let Some(barrier_seq) = self.barriers.front().map(|b| b.seq) {
+            if *prefer_engine_pump && engine_runnable {
+                *prefer_engine_pump = false;
+                return Some(NextWork::PumpEngine);
+            }
             if let Some(cmd) = self.pop_renderer_work(Some(barrier_seq)) {
+                *prefer_engine_pump = true;
                 return Some(NextWork::Renderer(cmd));
+            }
+            if engine_runnable {
+                *prefer_engine_pump = false;
+                return Some(NextWork::PumpEngine);
             }
             if let Some(barrier) = self.barriers.pop_front() {
                 return Some(NextWork::Barrier(barrier.kind));
             }
         }
-        self.pop_renderer_work(None).map(NextWork::Renderer)
+        if *prefer_engine_pump && engine_runnable {
+            *prefer_engine_pump = false;
+            return Some(NextWork::PumpEngine);
+        }
+        if let Some(cmd) = self.pop_renderer_work(None) {
+            *prefer_engine_pump = true;
+            return Some(NextWork::Renderer(cmd));
+        }
+        if engine_runnable {
+            *prefer_engine_pump = false;
+            return Some(NextWork::PumpEngine);
+        }
+        None
     }
 
     fn drain_remaining_delete_barriers(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
@@ -436,10 +466,23 @@ impl<R> WorkQueue<R> {
         }
     }
 
-    fn recv_next(&self) -> Option<NextWork<R>> {
+    fn recv_next(
+        &self,
+        engine: &mut IndexedDbEngine<R>,
+        synced_paused_gen: &mut u64,
+        prefer_engine_pump: &mut bool,
+    ) -> Option<NextWork<R>>
+    where
+        R: Reply,
+    {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if let Some(work) = guard.pop_next() {
+            if guard.paused_generation != *synced_paused_gen {
+                engine.sync_paused_renderers(&guard.paused_renderers);
+                *synced_paused_gen = guard.paused_generation;
+            }
+            let engine_runnable = engine.has_runnable_deferred_work();
+            if let Some(work) = guard.pop_next(engine_runnable, prefer_engine_pump) {
                 return Some(work);
             }
             if guard.handles_dropped {
@@ -571,8 +614,9 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
         self.shared.queue.cvar.notify_one();
     }
 
-    /// Pauses or resumes dequeuing of `renderer_id`'s per-renderer work queue
-    /// without affecting high-priority control commands or other renderers.
+    /// Pauses or resumes dequeuing and in-engine op execution for
+    /// `renderer_id` without affecting high-priority control commands or other
+    /// renderers.
     pub fn set_renderer_paused(&self, renderer_id: u64, paused: bool) {
         let mut guard = self
             .shared
@@ -581,8 +625,11 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if paused {
-            guard.paused_renderers.insert(renderer_id);
+            if guard.paused_renderers.insert(renderer_id) {
+                guard.paused_generation = guard.paused_generation.wrapping_add(1);
+            }
         } else if guard.paused_renderers.remove(&renderer_id) {
+            guard.paused_generation = guard.paused_generation.wrapping_add(1);
             self.shared.queue.cvar.notify_one();
         }
     }
@@ -1226,8 +1273,13 @@ fn wire_index_key_bytes(key: &IdbWireIndexKey) -> usize {
 }
 
 fn run_loop<R: Reply>(mut engine: IndexedDbEngine<R>, queue: &WorkQueue<R>, on_event: OnEvent<R>) {
+    engine.set_result_yield_bytes(Some(IDB_ACK_BATCH_BYTES));
     let mut events = Vec::new();
-    while let Some(work) = queue.recv_next() {
+    let mut synced_paused_gen = 0_u64;
+    let mut prefer_engine_pump = false;
+    while let Some(work) =
+        queue.recv_next(&mut engine, &mut synced_paused_gen, &mut prefer_engine_pump)
+    {
         events.clear();
         match work {
             NextWork::Control(ctrl) => match ctrl {
@@ -1354,6 +1406,9 @@ fn run_loop<R: Reply>(mut engine: IndexedDbEngine<R>, queue: &WorkQueue<R>, on_e
                     connection_id,
                 } => engine.close_connection(client, connection_id, &mut events),
             },
+            NextWork::PumpEngine => {
+                let _ = engine.pump_deferred_work(&mut events);
+            }
             NextWork::Barrier(barrier) => match barrier {
                 BarrierKind::DeleteForStorageKey { storage_key, done } => {
                     engine.delete_for_storage_key(&storage_key, &mut events);

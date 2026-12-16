@@ -1,0 +1,6 @@
+# Upgrading an IndexedDB database with more than 1,024 object stores and > 4 MiB
+# of schema metadata: fails cleanly with QuotaExceededError without corrupting
+# the existing database or breaking subsequent opens and databases().
+# (Chrome has no 1,024-store cap and grows by ~430 OS handles on Windows while
+# creating 1,100 stores, failing browser-files while all page checks pass.)
+page = "indexeddb-many-stores-metadata.html"

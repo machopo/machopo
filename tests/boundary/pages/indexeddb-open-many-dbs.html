@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<title>IndexedDB open many databases</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const TOTAL = 300;
+  const prefix = 'many-db-' + Math.random() + '-';
+  const openOne = name => new Promise(resolve => {
+    const req = indexedDB.open(name, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('s')) {
+        req.result.createObjectStore('s');
+      }
+    };
+    req.onsuccess = () => resolve({ ok: true, db: req.result });
+    req.onerror = () => resolve({ ok: false, name: req.error ? req.error.name : 'UnknownError' });
+  });
+
+  const held = [];
+  let quotaRejected = 0;
+  let unexpected = [];
+
+  await expect('300 opens settle cleanly without unexpected errors', (async () => {
+    for (let i = 0; i < TOTAL; i++) {
+      const res = await openOne(prefix + i);
+      if (res.ok) {
+        held.push(res.db);
+      } else if (res.name === 'QuotaExceededError') {
+        quotaRejected++;
+      } else {
+        unexpected.push(res.name);
+      }
+    }
+    if (unexpected.length > 0) return 'unexpected:' + unexpected[0];
+    if (held.length < 256) return 'too-few-opened:' + held.length;
+    if (held.length + quotaRejected !== TOTAL) return 'mismatch';
+    return 'ok';
+  })(), 'ok', 45);
+
+  for (const db of held) db.close();
+  held.length = 0;
+
+  await expect('opening a database after closing all held connections succeeds', (async () => {
+    const res = await openOne(prefix + 'after-close');
+    if (!res.ok) return 'failed:' + res.name;
+    res.db.close();
+    return 'ok';
+  })(), 'ok', 20);
+
+  done();
+})();
+</script>

@@ -380,6 +380,70 @@ pub struct MainThreadScheduler {
     /// The bodies collected where they arrive, for loads whose threads
     /// take them whole: what the browser sends of them stops here.
     bodies: BodyCollector,
+    /// Batched credit accumulator for variable-sized `IdbClientEvent` payloads
+    /// read on the renderer IO thread (or in-process delivery thread), flushed
+    /// back to the browser as `IdbHostRequest::AckResults`.
+    idb_ack: Mutex<IdbAckBatcher>,
+}
+
+/// Batches per-renderer IndexedDB result-window acknowledgments on the
+/// renderer IO thread so large results (`>= 1 MiB`) return credit immediately
+/// while small results coalesce up to 64 messages per control message.
+pub(crate) struct IdbAckBatcher {
+    max_bytes: usize,
+    max_count: usize,
+    pending_bytes: usize,
+    pending_count: usize,
+}
+
+impl Default for IdbAckBatcher {
+    fn default() -> Self {
+        Self::new(
+            protocol::indexed_db::IDB_ACK_BATCH_BYTES,
+            protocol::indexed_db::IDB_ACK_BATCH_COUNT,
+        )
+    }
+}
+
+impl IdbAckBatcher {
+    pub(crate) fn new(max_bytes: usize, max_count: usize) -> Self {
+        Self {
+            max_bytes,
+            max_count,
+            pending_bytes: 0,
+            pending_count: 0,
+        }
+    }
+
+    /// Records `charge` bytes from one delivered `IdbClientEvent`, returning
+    /// the ack byte count to send immediately when either the byte or message
+    /// threshold is reached.
+    pub(crate) fn record(&mut self, charge: usize) -> Option<u32> {
+        if charge == 0 {
+            return None;
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(charge);
+        self.pending_count = self.pending_count.saturating_add(1);
+        if self.pending_bytes >= self.max_bytes || self.pending_count >= self.max_count {
+            self.take_ack()
+        } else {
+            None
+        }
+    }
+
+    fn take_ack(&mut self) -> Option<u32> {
+        if self.pending_bytes == 0 {
+            self.pending_count = 0;
+            return None;
+        }
+        let max_u32 = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        let chunk = self.pending_bytes.min(max_u32);
+        self.pending_bytes = self.pending_bytes.saturating_sub(chunk);
+        if self.pending_bytes == 0 {
+            self.pending_count = 0;
+        }
+        u32::try_from(chunk).ok()
+    }
 }
 
 /// Whether a task for an engine's platform tasks ready waits in its
@@ -1344,6 +1408,22 @@ impl RendererSender {
         // message that ships ports: the bridge makes their pipes before
         // the router's next message for one of them can come.
         let bridge = scheduler.port_bridge();
+        // Account for variable-sized IndexedDB results on the IO / delivery
+        // thread before routing so even events for a just-exited worker return
+        // their window credit and never stall other contexts in this renderer.
+        if let RendererMsg::IndexedDb { event, .. } = &msg {
+            let charge = event.window_charge_bytes();
+            if charge > 0 {
+                let ack = scheduler
+                    .idb_ack
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record(charge);
+                if let (Some(bytes), Some(bridge)) = (ack, bridge) {
+                    bridge.send_idb_ack(bytes);
+                }
+            }
+        }
         // A port's message is the bridge's to let go of as soon as it has
         // read it.
         let msg = match (msg, &bridge) {
@@ -2709,5 +2789,65 @@ mod tests {
             taken(scheduler, TaskQueues::ALL),
             [NORMAL, "dom 3", LOW, LOW]
         );
+    }
+
+    #[test]
+    fn idb_ack_batcher_flushes_at_thresholds_and_routes_through_scheduler() {
+        let mut batcher = IdbAckBatcher::new(1_024, 3);
+        assert_eq!(batcher.record(0), None);
+        assert_eq!(batcher.record(400), None);
+        assert_eq!(batcher.record(400), None);
+        // 3rd small message hits the count threshold (3) before reaching 1,024 bytes.
+        assert_eq!(batcher.record(100), Some(900));
+        assert_eq!(batcher.record(100), None);
+        // Crossing the byte threshold flushes accumulated bytes immediately.
+        assert_eq!(batcher.record(924), Some(1_024));
+
+        // End-to-end delivery through `MainThreadScheduler::route_locally` sends
+        // `IdbHostRequest::AckResults` even when the target worker has already exited.
+        let (sender, _compositor, receiver) = channel();
+        let (to_browser_tx, to_browser_rx) = crossbeam_channel::unbounded();
+        let bridge = crate::port_bridge::PortBridge::new(
+            to_browser_tx.into(),
+            receiver.scheduler.request_ids(),
+        );
+        receiver.scheduler.set_port_bridge(bridge);
+
+        let large = protocol::indexed_db::BoundedIdbOpResult::try_encode(
+            &protocol::indexed_db::IdbWireOpResult::OptionalValue(Some(
+                protocol::indexed_db::IdbWireValue {
+                    value: protocol::BigBuffer::from(vec![
+                        b'x';
+                        protocol::indexed_db::IDB_ACK_BATCH_BYTES
+                    ]),
+                    blobs: Vec::new(),
+                },
+            )),
+        )
+        .unwrap();
+        let expected_bytes = u32::try_from(large.wire_len()).unwrap();
+        sender
+            .send(
+                None,
+                RendererMsg::IndexedDb {
+                    worker: Some(WorkerToken::Dedicated(DedicatedWorkerToken([7_u8; 16]))),
+                    scope_id: 0,
+                    event: protocol::indexed_db::IdbClientEvent::OpResult {
+                        transaction_id: 1,
+                        request_id: 2,
+                        result: Ok(large),
+                    },
+                },
+            )
+            .unwrap();
+        let routed = to_browser_rx
+            .try_recv()
+            .expect("AckResults sent directly on delivery");
+        assert!(matches!(
+            routed.msg,
+            protocol::renderer::RendererHostMsg::IndexedDb(
+                protocol::indexed_db::IdbHostRequest::AckResults { bytes }
+            ) if bytes == expected_bytes
+        ));
     }
 }

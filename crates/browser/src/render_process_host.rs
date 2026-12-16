@@ -4326,6 +4326,10 @@ impl IoThreadHost {
                 }
                 return;
             }
+            IdbHostRequest::AckResults { bytes } => {
+                self.indexed_db.ack_results(self.renderer_id, *bytes);
+                return;
+            }
             IdbHostRequest::Databases { source, .. }
             | IdbHostRequest::Open { source, .. }
             | IdbHostRequest::DeleteDatabase { source, .. }
@@ -5790,6 +5794,15 @@ pub(crate) mod tests {
             IdbHostRequest::ForgetScope { scope_id: 9 },
         )));
         assert!(!host.idb_scopes.contains_key(&IdbScopeKey::Document(9)));
+
+        // AckResults (even after scope teardown or with large credit) never triggers BadMessage
+        // and does not alter scope bindings.
+        let scopes_before = host.idb_scopes.len();
+        host.on_message(routed(RendererHostMsg::IndexedDb(
+            IdbHostRequest::AckResults { bytes: 1_048_576 },
+        )));
+        assert!(forwarded.try_recv().is_err());
+        assert_eq!(host.idb_scopes.len(), scopes_before);
         host.indexed_db.close();
     }
 

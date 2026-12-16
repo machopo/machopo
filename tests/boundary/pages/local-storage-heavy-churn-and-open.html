@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<title>localStorage heavy churn and open</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  localStorage.clear();
+  const payload = 'a'.repeat(1024 * 1024);
+  const openerReady = new Promise(resolve => {
+    addEventListener('storage', event => {
+      if (event.key === 'opener_done' && event.newValue === 'yes') resolve('yes');
+    });
+  });
+
+  // Start heavy same-key 1 MiB churn (> 32 MiB total) and concurrently open
+  // a second tab that opens localStorage right in the middle of the storm.
+  localStorage.setItem('hot', payload + '0');
+  tab('local-storage-churn-opener.html');
+  for (let i = 1; i <= 120; i++) {
+    localStorage.setItem('hot', payload + i);
+    if (i % 30 === 0) await sleep(0);
+  }
+  for (let i = 0; i < 300; i++) {
+    localStorage.setItem('small_' + i, String(i));
+  }
+
+  await expect('second tab opened localStorage without starving', openerReady, 'yes', 20);
+  await expect('hot key kept final value without rollback',
+    Promise.resolve(String(localStorage.getItem('hot').endsWith('120'))), 'true', 10);
+  done();
+})();
+</script>

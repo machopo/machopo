@@ -12,7 +12,7 @@
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 22 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 2 |
-| `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 10 | 7 | 0 |
+| `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
 | `BlobClientEvent` | Browser -> Renderer (Blob) | 2 | 2 | 1 |
@@ -246,6 +246,7 @@
 | `CommitTransaction` | `fixed` | — | — | — |
 | `AbortTransaction` | `bounded(512B)` | — | — | loader-origin |
 | `ForgetScope` | `fixed` | — | — | — |
+| `AckResults` | `fixed` | — | — | renderer-scope |
 
 ## `IdbClientEvent`（Browser -> Renderer (IndexedDB)）
 

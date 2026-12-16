@@ -5852,3 +5852,198 @@ fn context_per_renderer_bounded_queue_pause_hook_and_overflow_isolation() {
     ctx.close();
     assert!(ctx.closed_by(Instant::now() + Duration::from_secs(2)));
 }
+
+#[test]
+fn engine_yields_on_large_results_and_respects_per_renderer_pause() {
+    let sk = origin_key("https://yield-pause.example");
+    let c1 = ClientId(1);
+    let c2 = ClientId(2);
+    let mut engine = IndexedDbEngine::new(None, 4);
+    engine.set_client_renderer(c1, 10);
+    engine.set_client_renderer(c2, 20);
+    engine.set_result_yield_bytes(Some(32 * 1024));
+
+    let (conn1, upg_tx) = open_and_start_upgrade(&mut engine, c1, 1, &sk, s("bigdb"), Some(1));
+    run_op(
+        &mut engine,
+        c1,
+        upg_tx,
+        2,
+        TxOp::CreateObjectStore {
+            store_id: 1,
+            name: s("items"),
+            key_path: None,
+            auto_increment: false,
+        },
+    )
+    .unwrap();
+    let payload = vec![b'P'; 64 * 1024];
+    run_op(
+        &mut engine,
+        c1,
+        upg_tx,
+        3,
+        TxOp::Put {
+            store_id: 1,
+            record: RecordInput {
+                key: Some(k_num(1.0)),
+                value: payload.clone(),
+                blobs: Vec::new(),
+                index_keys: Vec::new(),
+                no_overwrite: false,
+            },
+        },
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    engine.commit_transaction(c1, upg_tx, &mut events);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, IdbEvent::OpenSuccess { .. }))
+    );
+
+    // Open a second connection for renderer 20 on the same database.
+    events.clear();
+    engine.open_database(c2, 10, &sk, s("bigdb"), Some(1), &mut events);
+    let IdbEvent::OpenSuccess {
+        connection_id: conn2,
+        ..
+    } = events[0].event
+    else {
+        panic!("expected OpenSuccess for c2, got {events:?}");
+    };
+
+    // Park a write transaction so both readonly transactions queue behind it.
+    let write_tx = TransactionId(100);
+    events.clear();
+    engine.begin_transaction(
+        c1,
+        conn1,
+        write_tx.0,
+        IdbTransactionMode::ReadWrite,
+        vec![1],
+        &mut events,
+    );
+
+    let r1_tx = TransactionId(101);
+    engine.begin_transaction(
+        c1,
+        conn1,
+        r1_tx.0,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    for req_id in [201_u64, 202, 203] {
+        engine.submit_op(
+            c1,
+            r1_tx,
+            req_id,
+            TxOp::Get {
+                source: QuerySource::ObjectStore { store_id: 1 },
+                range: IdbKeyRange::only(k_num(1.0)),
+            },
+            &mut events,
+        );
+    }
+    engine.commit_transaction(c1, r1_tx, &mut events);
+
+    let r2_tx = TransactionId(102);
+    engine.begin_transaction(
+        c2,
+        conn2,
+        r2_tx.0,
+        IdbTransactionMode::ReadOnly,
+        vec![1],
+        &mut events,
+    );
+    engine.submit_op(
+        c2,
+        r2_tx,
+        301,
+        TxOp::Get {
+            source: QuerySource::ObjectStore { store_id: 1 },
+            range: IdbKeyRange::only(k_num(1.0)),
+        },
+        &mut events,
+    );
+    engine.commit_transaction(c2, r2_tx, &mut events);
+    assert!(events.is_empty());
+
+    // Committing `write_tx` starts the shared readonly snapshot and yields after
+    // emitting the first 64 KiB result (>= 32 KiB yield threshold).
+    engine.commit_transaction(c1, write_tx, &mut events);
+    let op_results: Vec<RequestId> = events
+        .iter()
+        .filter_map(|e| match e.event {
+            IdbEvent::OpResult { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(op_results, vec![RequestId(201)]);
+    assert!(engine.has_runnable_deferred_work());
+
+    // Pause renderer 10: renderer 20's queued Get still runs and commits cleanly,
+    // after which renderer 10's remaining ops remain paused (not runnable).
+    engine.set_renderer_paused(10, true);
+    events.clear();
+    assert!(engine.pump_deferred_work(&mut events));
+    assert!(events.iter().any(|e| {
+        e.client == c2
+            && matches!(
+                e.event,
+                IdbEvent::OpResult {
+                    request_id: RequestId(301),
+                    result: Ok(_),
+                    ..
+                }
+            )
+    }));
+    assert!(events.iter().any(|e| {
+        e.client == c2
+            && matches!(
+                e.event,
+                IdbEvent::TransactionComplete {
+                    transaction_id
+                } if transaction_id == r2_tx
+            )
+    }));
+    assert!(
+        !events.iter().any(|e| e.client == c1),
+        "paused renderer 10 must not execute while paused: {events:?}"
+    );
+    assert!(!engine.has_runnable_deferred_work());
+
+    // Resume renderer 10: deferred work yields one 64 KiB result at a time and
+    // commits `r1_tx` once the last op finishes.
+    engine.set_renderer_paused(10, false);
+    assert!(engine.has_runnable_deferred_work());
+    events.clear();
+    assert!(engine.pump_deferred_work(&mut events));
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0].event,
+        IdbEvent::OpResult {
+            request_id: RequestId(202),
+            result: Ok(_),
+            ..
+        }
+    ));
+
+    events.clear();
+    assert!(engine.pump_deferred_work(&mut events));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::OpResult {
+            request_id: RequestId(203),
+            result: Ok(_),
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e.event,
+        IdbEvent::TransactionComplete { transaction_id } if transaction_id == r1_tx
+    )));
+    assert!(!engine.has_runnable_deferred_work());
+}

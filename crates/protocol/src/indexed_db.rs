@@ -69,6 +69,22 @@ pub const MAX_IDB_OP_WIRE_BYTES: usize = 68 * 1024 * 1024;
 /// `OpResult` (68 MiB: 64 MiB logical payload plus 4 MiB wire/struct overhead).
 pub const MAX_IDB_RESULT_WIRE_BYTES: usize = 68 * 1024 * 1024;
 
+/// Per-renderer in-flight IndexedDB result byte window (48 MiB). Combined with
+/// `StorageAreaOpened` (`<= 16 MiB` logical quota), IndexedDB and Web Storage
+/// stay within the 64 MiB control-channel budget. When `in_flight_bytes == 0`,
+/// a single larger result (up to 68 MiB wire / 64 MiB logical payload) is
+/// still dispatched so large reads never deadlock.
+pub const IDB_RESULT_WINDOW_BYTES: usize = 48 * 1024 * 1024;
+
+/// Renderer IO-thread byte threshold for batching
+/// [`IdbHostRequest::AckResults`] replies (1 MiB, strictly below
+/// [`IDB_RESULT_WINDOW_BYTES`] so a paused renderer can always drain its window).
+pub const IDB_ACK_BATCH_BYTES: usize = 1024 * 1024;
+
+/// Renderer IO-thread message count threshold for batching
+/// [`IdbHostRequest::AckResults`] replies for small variable-sized results.
+pub const IDB_ACK_BATCH_COUNT: usize = 64;
+
 /// Cross-process IndexedDB database name (raw UTF-16 code units, capped at
 /// [`MAX_IDB_NAME_UTF16_UNITS`]).
 pub type BoundedIdbName = BoundedVec<u16, MAX_IDB_NAME_UTF16_UNITS>;
@@ -1545,6 +1561,10 @@ pub enum IdbHostRequest {
     },
     /// Unregisters one unloaded document scope and aborts its active handles.
     ForgetScope { scope_id: u64 },
+    /// Returns in-flight result-window credit to the browser once the renderer
+    /// IO thread has read one or more variable-sized [`IdbClientEvent`]s.
+    /// @boundary size=fixed; auth=renderer-scope
+    AckResults { bytes: u32 },
 }
 
 /// Browser-to-renderer asynchronous IndexedDB reply or lifecycle event.
@@ -1622,6 +1642,40 @@ pub enum IdbClientEvent {
     ConnectionClosed {
         connection_id: u64,
     },
+}
+
+impl IdbClientEvent {
+    /// Returns the exact wire-payload byte charge counted against the
+    /// per-renderer [`IDB_RESULT_WINDOW_BYTES`] flow-control window.
+    ///
+    /// Both the browser sender and renderer IO-thread receiver call this
+    /// function so credit charged on send and credit returned via
+    /// [`IdbHostRequest::AckResults`] match 1:1. Fixed-size lifecycle and error
+    /// events carry 0 charge.
+    #[must_use]
+    pub fn window_charge_bytes(&self) -> usize {
+        match self {
+            Self::OpResult {
+                result: Ok(wire), ..
+            } => wire.wire_len(),
+            Self::OpenSuccess { metadata, .. } | Self::UpgradeNeeded { metadata, .. } => {
+                metadata.wire_len()
+            }
+            Self::DatabasesResult {
+                result: Ok(wire), ..
+            } => wire.wire_len(),
+            Self::OpResult { result: Err(_), .. }
+            | Self::DatabasesResult { result: Err(_), .. }
+            | Self::VersionChange { .. }
+            | Self::Blocked { .. }
+            | Self::OpenError { .. }
+            | Self::DeleteSuccess { .. }
+            | Self::DeleteError { .. }
+            | Self::TransactionComplete { .. }
+            | Self::TransactionAbort { .. }
+            | Self::ConnectionClosed { .. } => 0,
+        }
+    }
 }
 
 fn normalize_zero(value: f64) -> f64 {
@@ -2112,6 +2166,100 @@ mod tests {
         assert_eq!(
             advance_key_generator(1, f64::INFINITY),
             KEY_GENERATOR_EXHAUSTED
+        );
+    }
+
+    #[test]
+    fn client_event_window_charge_matches_variable_wire_lengths() {
+        let op_res =
+            BoundedIdbOpResult::try_encode(&IdbWireOpResult::OptionalValue(Some(IdbWireValue {
+                value: BigBuffer::from(vec![b'z'; 4_096]),
+                blobs: Vec::new(),
+            })))
+            .unwrap();
+        let op_len = op_res.wire_len();
+        assert!(op_len >= 4_096);
+        assert_eq!(
+            IdbClientEvent::OpResult {
+                transaction_id: 1,
+                request_id: 2,
+                result: Ok(op_res),
+            }
+            .window_charge_bytes(),
+            op_len
+        );
+        assert_eq!(
+            IdbClientEvent::OpResult {
+                transaction_id: 1,
+                request_id: 2,
+                result: Err(IdbWireError::NotFound),
+            }
+            .window_charge_bytes(),
+            0
+        );
+
+        let meta = BoundedIdbMetadata::try_encode(&IdbDatabaseMetadata {
+            name: IdbString::from_utf8("db"),
+            version: 1,
+            next_store_id: 1,
+            next_index_id: 1,
+            object_stores: Vec::new(),
+        })
+        .unwrap();
+        let meta_len = meta.wire_len();
+        assert!(meta_len > 0);
+        assert_eq!(
+            IdbClientEvent::OpenSuccess {
+                request_id: 1,
+                connection_id: 1,
+                metadata: meta.clone(),
+            }
+            .window_charge_bytes(),
+            meta_len
+        );
+        assert_eq!(
+            IdbClientEvent::UpgradeNeeded {
+                request_id: 1,
+                connection_id: 1,
+                transaction_id: 2,
+                old_version: 0,
+                new_version: 1,
+                metadata: meta,
+            }
+            .window_charge_bytes(),
+            meta_len
+        );
+
+        let dbs = BoundedIdbDatabases::try_encode(&vec![IdbDatabaseInfo {
+            name: IdbString::from_utf8("db"),
+            version: 1,
+        }])
+        .unwrap();
+        let dbs_len = dbs.wire_len();
+        assert!(dbs_len > 0);
+        assert_eq!(
+            IdbClientEvent::DatabasesResult {
+                request_id: 1,
+                result: Ok(dbs),
+            }
+            .window_charge_bytes(),
+            dbs_len
+        );
+        assert_eq!(
+            IdbClientEvent::DatabasesResult {
+                request_id: 1,
+                result: Err(IdbWireError::Security),
+            }
+            .window_charge_bytes(),
+            0
+        );
+        assert_eq!(
+            IdbClientEvent::TransactionComplete { transaction_id: 1 }.window_charge_bytes(),
+            0
+        );
+        assert_eq!(
+            IdbClientEvent::ConnectionClosed { connection_id: 1 }.window_charge_bytes(),
+            0
         );
     }
 }

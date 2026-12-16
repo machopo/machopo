@@ -27,11 +27,11 @@ use protocol::blob::{
 };
 use protocol::control_channel::SendError;
 use protocol::indexed_db::{
-    BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbOpResult, EncodedIdbKey, IdbClientEvent,
-    IdbHostRequest, IdbKeyPath, IdbKeyRange, IdbString, IdbWireCursorEntry, IdbWireError,
-    IdbWireIndexBackfillEntry, IdbWireIndexKeys, IdbWireOp, IdbWireOpResult, IdbWireQuerySource,
-    IdbWireRecord, IdbWireResolvedIndexKeys, IdbWireValue, MAX_IDB_NAME_UTF16_UNITS,
-    MAX_IDB_SCOPE_STORES, MAX_IPC_PAYLOAD_BYTES,
+    BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbOpResult, EncodedIdbKey,
+    IDB_RESULT_WINDOW_BYTES, IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbKeyRange, IdbString,
+    IdbWireCursorEntry, IdbWireError, IdbWireIndexBackfillEntry, IdbWireIndexKeys, IdbWireOp,
+    IdbWireOpResult, IdbWireQuerySource, IdbWireRecord, IdbWireResolvedIndexKeys, IdbWireValue,
+    MAX_IDB_NAME_UTF16_UNITS, MAX_IDB_SCOPE_STORES, MAX_IPC_PAYLOAD_BYTES,
 };
 use protocol::renderer::RendererMsg;
 use protocol::request::{RequestIds, RequestRoute, Responder};
@@ -98,7 +98,8 @@ impl IdbAnswer {
             | IdbHostRequest::CloseConnection { .. }
             | IdbHostRequest::CommitTransaction { .. }
             | IdbHostRequest::AbortTransaction { .. }
-            | IdbHostRequest::ForgetScope { .. } => return None,
+            | IdbHostRequest::ForgetScope { .. }
+            | IdbHostRequest::AckResults { .. } => return None,
         };
         let way = match (request, id) {
             (IdbHostRequest::SubmitOp { .. }, 0) => AnswerWay::Backfill(to_renderer.clone()),
@@ -541,15 +542,111 @@ impl Default for RouterState {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct RendererWindow {
+    in_flight_bytes: usize,
+    paused: bool,
+}
+
+struct ResultWindowInner {
+    window_bytes: usize,
+    renderers: HashMap<u64, RendererWindow>,
+}
+
+/// Per-renderer in-flight IndexedDB result byte window.
+///
+/// Lock order: always acquired before `IndexedDbContext`'s internal queue lock
+/// (`set_renderer_paused`) so pause/resume transitions are serialized without
+/// reordering races.
+struct ResultWindowState {
+    inner: Mutex<ResultWindowInner>,
+}
+
+impl ResultWindowState {
+    fn new(window_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(ResultWindowInner {
+                window_bytes,
+                renderers: HashMap::new(),
+            }),
+        }
+    }
+
+    fn charge(&self, renderer_id: u64, bytes: usize, context: Option<&IndexedDbContext>) {
+        if bytes == 0 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = guard.window_bytes;
+        let entry = guard.renderers.entry(renderer_id).or_default();
+        entry.in_flight_bytes = entry.in_flight_bytes.saturating_add(bytes);
+        if !entry.paused && entry.in_flight_bytes >= limit {
+            entry.paused = true;
+            if let Some(ctx) = context {
+                ctx.set_renderer_paused(renderer_id, true);
+            }
+        }
+    }
+
+    fn release(&self, renderer_id: u64, bytes: usize, context: Option<&IndexedDbContext>) {
+        if bytes == 0 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = guard.window_bytes;
+        let mut remove = false;
+        if let Some(entry) = guard.renderers.get_mut(&renderer_id) {
+            if bytes > entry.in_flight_bytes {
+                tracing::debug!(
+                    renderer_id,
+                    acked_bytes = bytes,
+                    in_flight_bytes = entry.in_flight_bytes,
+                    "IndexedDB result ack exceeded tracked in-flight bytes"
+                );
+            }
+            entry.in_flight_bytes = entry.in_flight_bytes.saturating_sub(bytes);
+            if entry.paused && entry.in_flight_bytes < limit {
+                entry.paused = false;
+                if let Some(ctx) = context {
+                    ctx.set_renderer_paused(renderer_id, false);
+                }
+            }
+            remove = entry.in_flight_bytes == 0 && !entry.paused;
+        }
+        if remove {
+            guard.renderers.remove(&renderer_id);
+        }
+    }
+
+    fn forget_renderer(&self, renderer_id: u64, context: &IndexedDbContext) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.renderers.remove(&renderer_id)
+            && entry.paused
+        {
+            context.set_renderer_paused(renderer_id, false);
+        }
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self, renderer_id: u64) -> (usize, bool) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .renderers
+            .get(&renderer_id)
+            .map_or((0, false), |entry| (entry.in_flight_bytes, entry.paused))
+    }
+}
+
 /// Per-`StoragePartition` wrapper owning the background [`IndexedDbContext`]
-/// thread, the `ClientId -> RendererSender` return table, and per-transaction
-/// FIFO blob pre-fetch queues.
+/// thread, the `ClientId -> RendererSender` return table, per-renderer result
+/// flow-control window, and per-transaction FIFO blob pre-fetch queues.
 #[derive(Clone)]
 pub struct IndexedDbHost {
     context: Arc<IndexedDbContext>,
     blobs: BlobStorageContext,
     router: Arc<RwLock<RouterState>>,
     staging: Arc<Mutex<StagingState>>,
+    result_window: Arc<ResultWindowState>,
     ctx_slot: Arc<Mutex<Option<Weak<IndexedDbContext>>>>,
 }
 
@@ -561,12 +658,23 @@ impl IndexedDbHost {
         blobs: BlobStorageContext,
         live_renderers: LiveRendererGate,
     ) -> Self {
+        Self::with_result_window(profile, blobs, live_renderers, IDB_RESULT_WINDOW_BYTES)
+    }
+
+    fn with_result_window(
+        profile: &Profile,
+        blobs: BlobStorageContext,
+        live_renderers: LiveRendererGate,
+        result_window_bytes: usize,
+    ) -> Self {
         let dir = profile.dir().map(|path| path.join(DIRNAME));
         let router: Arc<RwLock<RouterState>> = Arc::new(RwLock::new(RouterState::default()));
         let staging: Arc<Mutex<StagingState>> = Arc::new(Mutex::new(StagingState::default()));
+        let result_window = Arc::new(ResultWindowState::new(result_window_bytes));
         let ctx_slot: Arc<Mutex<Option<Weak<IndexedDbContext>>>> = Arc::new(Mutex::new(None));
         let event_router = Arc::clone(&router);
         let event_staging = Arc::clone(&staging);
+        let event_window = Arc::clone(&result_window);
         let event_blobs = blobs.clone();
         let event_live_renderers = live_renderers;
         let event_ctx_slot = Arc::clone(&ctx_slot);
@@ -654,7 +762,14 @@ impl IndexedDbHost {
                                     },
                                 );
                         }
-                        deliver_event(client, &route, answer.take(), ctx.as_deref(), wire_event);
+                        deliver_event(
+                            client,
+                            &route,
+                            answer.take(),
+                            ctx.as_deref(),
+                            &event_window,
+                            wire_event,
+                        );
                     }
                     PreparedEvent::OpResult {
                         transaction_id,
@@ -669,6 +784,7 @@ impl IndexedDbHost {
                                 &route,
                                 answer.take(),
                                 ctx.as_deref(),
+                                &event_window,
                                 IdbClientEvent::OpResult {
                                     transaction_id,
                                     request_id,
@@ -678,6 +794,7 @@ impl IndexedDbHost {
                             return;
                         }
                         let export_blobs_ref = event_blobs.clone();
+                        let export_window = Arc::clone(&event_window);
                         event_live_renderers.export_blobs_and_send(
                             route.renderer_id,
                             &event_blobs,
@@ -713,6 +830,7 @@ impl IndexedDbHost {
                                     &route,
                                     answer.take(),
                                     ctx.as_deref(),
+                                    &export_window,
                                     IdbClientEvent::OpResult {
                                         transaction_id,
                                         request_id,
@@ -736,6 +854,7 @@ impl IndexedDbHost {
             blobs,
             router,
             staging,
+            result_window,
             ctx_slot,
         }
     }
@@ -1012,7 +1131,7 @@ impl IndexedDbHost {
                 | IdbHostRequest::SubmitOp { .. },
                 None,
             )
-            | (IdbHostRequest::ForgetScope { .. }, _) => {}
+            | (IdbHostRequest::ForgetScope { .. } | IdbHostRequest::AckResults { .. }, _) => {}
         }
     }
 
@@ -1054,7 +1173,8 @@ impl IndexedDbHost {
             | IdbHostRequest::CloseConnection { .. }
             | IdbHostRequest::CommitTransaction { .. }
             | IdbHostRequest::AbortTransaction { .. }
-            | IdbHostRequest::ForgetScope { .. } => {
+            | IdbHostRequest::ForgetScope { .. }
+            | IdbHostRequest::AckResults { .. } => {
                 // `IdbAnswer::of` makes none for these.
                 answer.forget();
                 return;
@@ -1316,6 +1436,15 @@ impl IndexedDbHost {
         }
     }
 
+    /// Returns `bytes` of result-window credit acknowledged by `renderer_id`'s
+    /// IO thread and resumes its IndexedDB scheduling once `in_flight_bytes`
+    /// drops below the per-renderer window limit.
+    pub(crate) fn ack_results(&self, renderer_id: u64, bytes: u32) {
+        let acked = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.result_window
+            .release(renderer_id, acked, Some(self.context.as_ref()));
+    }
+
     /// Unregisters every execution context owned by `renderer_id`.
     pub(crate) fn forget_renderer(&self, renderer_id: u64) {
         let doomed: Vec<ClientId> = {
@@ -1340,6 +1469,8 @@ impl IndexedDbHost {
         for client in doomed {
             self.drop_client_staging_and_forget(client);
         }
+        self.result_window
+            .forget_renderer(renderer_id, self.context.as_ref());
     }
 
     /// Force-deletes every IndexedDB database, open connection, pending
@@ -1650,13 +1781,22 @@ fn fill_op_result_blobs(
 
 /// Sends `event` to `client`: as the answer to the request `answer` is, or,
 /// without one, as a notification or a part of an `open`'s answer.
+///
+/// Charges `result_window` strictly before sending (and refunds on send error)
+/// so an immediate `AckResults` from the renderer IO thread never underflows
+/// ahead of accounting.
 fn deliver_event(
     client: ClientId,
     route: &ClientRoute,
     answer: Option<IdbAnswer>,
     context: Option<&IndexedDbContext>,
+    result_window: &ResultWindowState,
     event: IdbClientEvent,
 ) {
+    let charge = event.window_charge_bytes();
+    if charge > 0 {
+        result_window.charge(route.renderer_id, charge, context);
+    }
     let Some(answer) = answer else {
         let upgrade = match &event {
             IdbClientEvent::UpgradeNeeded { transaction_id, .. } => Some(*transaction_id),
@@ -1670,6 +1810,9 @@ fn deliver_event(
                 event,
             },
         );
+        if sent.is_err() && charge > 0 {
+            result_window.release(route.renderer_id, charge, context);
+        }
         match (sent, upgrade, context) {
             // A renderer that never hears of the upgrade would wait on its
             // `open` for good: the upgrade's abort answers it.
@@ -1693,7 +1836,11 @@ fn deliver_event(
         IdbClientEvent::OpenSuccess { connection_id, .. } => Some(*connection_id),
         _ => None,
     };
-    if answer.try_respond(event) == Err(SendError::Refused)
+    let sent = answer.try_respond(event);
+    if sent.is_err() && charge > 0 {
+        result_window.release(route.renderer_id, charge, context);
+    }
+    if sent == Err(SendError::Refused)
         && let (Some(connection_id), Some(context)) = (opened, context)
     {
         // The renderer was told the `open` failed: no one holds the
@@ -3889,5 +4036,258 @@ mod tests {
         }
 
         h.shutdown();
+    }
+
+    #[test]
+    fn result_window_pauses_at_limit_resumes_on_ack_and_allows_single_oversized_result() {
+        let profile = Profile::in_memory();
+        let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+        let blobs = BlobStorageContext::new(network.runtime_handle());
+        let live_renderers = LiveRendererGate::default();
+        let window_limit = 4_096_usize;
+        let host = IndexedDbHost::with_result_window(
+            &profile,
+            blobs.clone(),
+            live_renderers.clone(),
+            window_limit,
+        );
+
+        let r1 = 10_u64;
+        let r2 = 20_u64;
+        let (to_r1, _comp1, from_r1) = renderer::channel();
+        let (to_r2, _comp2, from_r2) = renderer::channel();
+        live_renderers.register(r1, to_r1.clone());
+        live_renderers.register(r2, to_r2.clone());
+        let c1 = host
+            .register_client(r1, None, 1, to_r1.clone(), Arc::default())
+            .unwrap();
+        let c2 = host
+            .register_client(r2, None, 1, to_r2.clone(), Arc::default())
+            .unwrap();
+        let sk =
+            StorageKey::first_party(&url::Url::parse("https://window.example/").unwrap().origin());
+
+        let mut q1 = VecDeque::new();
+        let mut q2 = VecDeque::new();
+        let drain_into = |from: &renderer::RendererReceiver, q: &mut VecDeque<IdbClientEvent>| {
+            for (_, msg) in from.drain_browser_messages_for_testing() {
+                if let RendererMsg::IndexedDb { event, .. } = msg {
+                    q.push_back(event);
+                }
+            }
+        };
+        let recv_event = |from: &renderer::RendererReceiver,
+                          q: &mut VecDeque<IdbClientEvent>|
+         -> IdbClientEvent {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                drain_into(from, q);
+                if let Some(event) = q.pop_front() {
+                    return event;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for IndexedDB event"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let dispatch_for =
+            |client: ClientId, renderer_id: u64, to: &RendererSender, req: IdbHostRequest| {
+                let answer = IdbAnswer::of(&req, None, 1, to);
+                let decoded_op = decode_submit_op(&req).unwrap();
+                host.dispatch(
+                    client,
+                    renderer_id,
+                    sk.clone(),
+                    req,
+                    decoded_op,
+                    Vec::new(),
+                    answer,
+                );
+            };
+
+        // Create database with one store and seed 2 KiB + 6 KiB records.
+        let src = IdbSource::Document {
+            loader: 1,
+            scope_id: 1,
+        };
+        dispatch_for(
+            c1,
+            r1,
+            &to_r1,
+            IdbHostRequest::Open {
+                source: src,
+                request_id: 1,
+                name: protocol::indexed_db::BoundedIdbName::try_new(IdbString::from_utf8("win").0)
+                    .unwrap(),
+                version: Some(1),
+            },
+        );
+        let upg = recv_event(&from_r1, &mut q1);
+        let upg_charge = upg.window_charge_bytes();
+        let IdbClientEvent::UpgradeNeeded {
+            connection_id: conn,
+            transaction_id: upg_tx,
+            ..
+        } = upg
+        else {
+            panic!("expected UpgradeNeeded, got {upg:?}");
+        };
+        host.ack_results(r1, u32::try_from(upg_charge).unwrap());
+
+        dispatch_for(
+            c1,
+            r1,
+            &to_r1,
+            IdbHostRequest::SubmitOp {
+                source: src,
+                transaction_id: upg_tx,
+                request_id: 2,
+                op: protocol::indexed_db::BoundedIdbOp::try_encode(&IdbWireOp::CreateObjectStore {
+                    store_id: 1,
+                    name: IdbString::from_utf8("s"),
+                    key_path: None,
+                    auto_increment: false,
+                })
+                .unwrap(),
+            },
+        );
+        let ev = recv_event(&from_r1, &mut q1);
+        host.ack_results(r1, u32::try_from(ev.window_charge_bytes()).unwrap());
+
+        dispatch_for(
+            c1,
+            r1,
+            &to_r1,
+            put_request(upg_tx, 3, 1.0, &[b'a'; 2_048], Vec::new()),
+        );
+        let ev = recv_event(&from_r1, &mut q1);
+        host.ack_results(r1, u32::try_from(ev.window_charge_bytes()).unwrap());
+
+        dispatch_for(
+            c1,
+            r1,
+            &to_r1,
+            put_request(upg_tx, 4, 2.0, &[b'b'; 6_144], Vec::new()),
+        );
+        let ev = recv_event(&from_r1, &mut q1);
+        host.ack_results(r1, u32::try_from(ev.window_charge_bytes()).unwrap());
+
+        dispatch_for(
+            c1,
+            r1,
+            &to_r1,
+            IdbHostRequest::CommitTransaction {
+                source: src,
+                transaction_id: upg_tx,
+            },
+        );
+        let _tx_done = recv_event(&from_r1, &mut q1);
+        let open_ok = recv_event(&from_r1, &mut q1);
+        host.ack_results(r1, u32::try_from(open_ok.window_charge_bytes()).unwrap());
+        assert_eq!(host.result_window.snapshot(r1), (0, false));
+
+        // Issue 3 sequential `Get`s of the 2 KiB value: the first two fill and cross
+        // the 4 KiB window, pausing `r1` before the 3rd executes.
+        dispatch_for(
+            c1,
+            r1,
+            &to_r1,
+            IdbHostRequest::BeginTransaction {
+                source: src,
+                connection_id: conn,
+                transaction_id: 10,
+                mode: protocol::indexed_db::IdbTransactionMode::ReadOnly,
+                scope: protocol::indexed_db::BoundedIdbScope::try_new(vec![1]).unwrap(),
+            },
+        );
+        let get_op = |req_id: u64, key: f64| IdbHostRequest::SubmitOp {
+            source: src,
+            transaction_id: 10,
+            request_id: req_id,
+            op: protocol::indexed_db::BoundedIdbOp::try_encode(&IdbWireOp::Get {
+                source: IdbWireQuerySource::ObjectStore { store_id: 1 },
+                range: IdbKeyRange::only(
+                    protocol::indexed_db::IdbKey::Number(key).encode().unwrap(),
+                ),
+            })
+            .unwrap(),
+        };
+        dispatch_for(c1, r1, &to_r1, get_op(11, 1.0));
+        let ev1 = recv_event(&from_r1, &mut q1);
+        let c1_bytes = ev1.window_charge_bytes();
+        assert!(c1_bytes >= 2_048);
+
+        dispatch_for(c1, r1, &to_r1, get_op(12, 1.0));
+        let ev2 = recv_event(&from_r1, &mut q1);
+        let c2_bytes = ev2.window_charge_bytes();
+        assert!(c1_bytes + c2_bytes >= window_limit);
+        assert_eq!(host.result_window.snapshot(r1), (c1_bytes + c2_bytes, true));
+
+        // 3rd Get arrives while `r1` is paused; `r2` continues unblocked and `flush()`
+        // completes without running `r1`'s 3rd Get.
+        dispatch_for(c1, r1, &to_r1, get_op(13, 1.0));
+        dispatch_for(
+            c2,
+            r2,
+            &to_r2,
+            IdbHostRequest::Databases {
+                source: src,
+                request_id: 99,
+            },
+        );
+        let r2_ev = recv_event(&from_r2, &mut q2);
+        assert!(matches!(
+            r2_ev,
+            IdbClientEvent::DatabasesResult {
+                request_id: 99,
+                result: Ok(_),
+            }
+        ));
+        assert!(host.context.flush());
+        drain_into(&from_r1, &mut q1);
+        assert!(
+            q1.is_empty(),
+            "paused renderer must not receive 3rd Get before AckResults: {q1:?}"
+        );
+
+        // Acknowledging the first two results drops in-flight below limit and resumes `r1`.
+        host.ack_results(r1, u32::try_from(c1_bytes + c2_bytes).unwrap());
+        let ev3 = recv_event(&from_r1, &mut q1);
+        assert!(matches!(
+            ev3,
+            IdbClientEvent::OpResult {
+                request_id: 13,
+                result: Ok(_),
+                ..
+            }
+        ));
+        host.ack_results(r1, u32::try_from(ev3.window_charge_bytes()).unwrap());
+        assert_eq!(host.result_window.snapshot(r1), (0, false));
+
+        // Single result larger than the 4 KiB window (6 KiB) still executes when
+        // `in_flight == 0` (no deadlock), pauses `r1`, and over-ack saturates cleanly.
+        dispatch_for(c1, r1, &to_r1, get_op(14, 2.0));
+        let big = recv_event(&from_r1, &mut q1);
+        assert!(big.window_charge_bytes() > window_limit);
+        assert_eq!(
+            host.result_window.snapshot(r1),
+            (big.window_charge_bytes(), true)
+        );
+        host.ack_results(r1, u32::MAX);
+        assert_eq!(host.result_window.snapshot(r1), (0, false));
+
+        // Re-filling and forgetting `r1` clears its paused window entry cleanly.
+        dispatch_for(c1, r1, &to_r1, get_op(15, 2.0));
+        let _big2 = recv_event(&from_r1, &mut q1);
+        assert!(host.result_window.snapshot(r1).1);
+        host.forget_renderer(r1);
+        assert_eq!(host.result_window.snapshot(r1), (0, false));
+
+        host.close();
+        assert!(host.closed_by(Instant::now() + Duration::from_secs(5)));
+        blobs.close();
+        drop(network);
     }
 }

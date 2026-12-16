@@ -3,7 +3,7 @@
 //! creation-ordered transaction scheduling with shared `readonly` snapshots,
 //! client disconnect cleanup, and idle file-backed LRU eviction.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use protocol::blob::BlobError;
@@ -330,6 +330,8 @@ pub struct IndexedDbEngine<R = u64> {
     conn_index: HashMap<ConnectionId, (ClientId, u64, DbKey)>,
     client_renderers: HashMap<ClientId, u64>,
     renderer_conn_counts: HashMap<u64, usize>,
+    paused_renderers: HashSet<u64>,
+    result_yield_bytes: Option<usize>,
     tx_index: HashMap<TxKey, DbKey>,
     next_conn_id: u64,
     next_upgrade_tx_id: u64,
@@ -369,6 +371,8 @@ impl<R: Reply> IndexedDbEngine<R> {
             conn_index: HashMap::new(),
             client_renderers: HashMap::new(),
             renderer_conn_counts: HashMap::new(),
+            paused_renderers: HashSet::new(),
+            result_yield_bytes: None,
             tx_index: HashMap::new(),
             next_conn_id: 1,
             next_upgrade_tx_id: UPGRADE_TX_ID_BASE.saturating_add(1),
@@ -381,10 +385,58 @@ impl<R: Reply> IndexedDbEngine<R> {
     }
 
     /// Associates `client` with its owning `renderer_id` so per-renderer
-    /// connection limits account across all frames and workers hosted in the
-    /// same renderer process. Unregistered clients default to renderer `0`.
+    /// connection limits and result-window pauses account across all frames and
+    /// workers hosted in the same renderer process. Unregistered clients
+    /// default to renderer `0`.
     pub fn set_client_renderer(&mut self, client: ClientId, renderer_id: u64) {
         self.client_renderers.insert(client, renderer_id);
+    }
+
+    /// Pauses or resumes in-engine transaction op execution for `renderer_id`.
+    /// Aborts and commits with no remaining queued ops still complete while
+    /// paused so locks and resources release cleanly.
+    pub fn set_renderer_paused(&mut self, renderer_id: u64, paused: bool) {
+        if paused {
+            self.paused_renderers.insert(renderer_id);
+        } else {
+            self.paused_renderers.remove(&renderer_id);
+        }
+    }
+
+    pub(crate) fn sync_paused_renderers(&mut self, paused: &HashSet<u64>) {
+        self.paused_renderers.clone_from(paused);
+    }
+
+    /// Configures a per-turn emitted-result byte threshold after which
+    /// `pump_db` yields control back to the caller so outbound events can be
+    /// delivered and flow-control pause state updated before reading further
+    /// queued ops.
+    pub fn set_result_yield_bytes(&mut self, bytes: Option<usize>) {
+        self.result_yield_bytes = bytes;
+    }
+
+    /// Returns `true` when at least one database has deferred transaction work
+    /// (from a prior yield or a newly unpaused renderer) that can make progress
+    /// now.
+    #[must_use]
+    pub fn has_runnable_deferred_work(&self) -> bool {
+        self.dbs.values().any(|slot| {
+            slot_has_runnable_work(slot, &self.client_renderers, &self.paused_renderers)
+        })
+    }
+
+    /// Advances one database that has runnable deferred transaction work,
+    /// returning `true` if a database was pumped.
+    pub fn pump_deferred_work(&mut self, out: &mut Vec<TargetedEvent<R>>) -> bool {
+        let target = self.dbs.iter().find_map(|(key, slot)| {
+            slot_has_runnable_work(slot, &self.client_renderers, &self.paused_renderers)
+                .then(|| key.clone())
+        });
+        let Some(db_key) = target else {
+            return false;
+        };
+        self.pump_db(&db_key, out);
+        true
     }
 
     /// Returns the number of currently open IndexedDB connections owned by
@@ -1536,9 +1588,13 @@ impl<R: Reply> IndexedDbEngine<R> {
     fn pump_db(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) {
         loop {
             let mut progressed = false;
+            let mut yielded = false;
 
-            if self.advance_transactions(db_key, out) {
+            if self.advance_transactions(db_key, out, &mut yielded) {
                 progressed = true;
+            }
+            if yielded {
+                break;
             }
             if self.reap_closing_connections(db_key) {
                 progressed = true;
@@ -1554,7 +1610,12 @@ impl<R: Reply> IndexedDbEngine<R> {
         self.finalize_if_idle(db_key);
     }
 
-    fn advance_transactions(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) -> bool {
+    fn advance_transactions(
+        &mut self,
+        db_key: &DbKey,
+        out: &mut Vec<TargetedEvent<R>>,
+        yielded: &mut bool,
+    ) -> bool {
         let mut progressed = false;
 
         // Abort queued transactions before starting them so they never hold a
@@ -1583,14 +1644,35 @@ impl<R: Reply> IndexedDbEngine<R> {
 
         // Start waiting transactions in FIFO creation order, grouping contiguous
         // `readonly` transactions behind one shared SQLite read snapshot.
+        // Skip starting a transaction whose renderer is currently paused on
+        // queued reads so it does not acquire a SQLite lock while stalled.
         loop {
             let next_mode = self
                 .dbs
                 .get(db_key)
                 .and_then(|slot| {
-                    slot.pending_txs
-                        .front()
-                        .map(|tx| (tx.mode, &slot.active_tx))
+                    let front = slot.pending_txs.front()?;
+                    let can_start = match (&slot.active_tx, front.mode) {
+                        (ActiveTx::None, IdbTransactionMode::ReadWrite) => !tx_blocked_by_pause(
+                            front,
+                            &self.client_renderers,
+                            &self.paused_renderers,
+                        ),
+                        (ActiveTx::None, IdbTransactionMode::ReadOnly) => slot
+                            .pending_txs
+                            .iter()
+                            .take_while(|tx| tx.mode == IdbTransactionMode::ReadOnly)
+                            .any(|tx| {
+                                !tx_blocked_by_pause(
+                                    tx,
+                                    &self.client_renderers,
+                                    &self.paused_renderers,
+                                )
+                            }),
+                        (ActiveTx::ReadOnly(_), IdbTransactionMode::ReadOnly) => true,
+                        _ => false,
+                    };
+                    can_start.then_some((front.mode, &slot.active_tx))
                 })
                 .map(|(mode, active)| {
                     (
@@ -1670,10 +1752,10 @@ impl<R: Reply> IndexedDbEngine<R> {
             ActiveTx::Write(_) => 2_u8,
         });
         match active_kind {
-            Some(1) if self.drive_active_readonly(db_key, out) => {
+            Some(1) if self.drive_active_readonly(db_key, out, yielded) => {
                 progressed = true;
             }
-            Some(2) if self.drive_active_write(db_key, out) => {
+            Some(2) if self.drive_active_write(db_key, out, yielded) => {
                 progressed = true;
             }
             _ => {}
@@ -1682,11 +1764,17 @@ impl<R: Reply> IndexedDbEngine<R> {
         progressed
     }
 
-    fn drive_active_readonly(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) -> bool {
+    fn drive_active_readonly(
+        &mut self,
+        db_key: &DbKey,
+        out: &mut Vec<TargetedEvent<R>>,
+        yielded: &mut bool,
+    ) -> bool {
         let mut progressed = false;
         let mut corrupt_msg: Option<String> = None;
         let mut finished: Vec<(ConnectionId, TxKey)> = Vec::new();
         let mut end_snapshot = false;
+        let mut emitted_bytes = 0_usize;
 
         if let Some(slot) = self.dbs.get_mut(db_key) {
             let DbSlot {
@@ -1718,71 +1806,84 @@ impl<R: Reply> IndexedDbEngine<R> {
                     progressed = true;
                     continue;
                 }
-                while let Some(QueuedOp { reply, op }) = tx.queued_ops.pop_front() {
-                    progressed = true;
-                    let request_id = RequestId(reply.id());
-                    let mut deferred_gc = Vec::new();
-                    let exec_res = authorize_op(tx.mode, &tx.scope, &op)
-                        .map_err(StoreError::Idb)
-                        .and_then(|()| {
-                            let active_map = self
-                                .blob_instances
-                                .get(&instance_id)
-                                .map(|inst| &inst.state.active);
-                            let is_active =
-                                |num: i64| active_map.is_some_and(|m| m.contains_key(&num));
-                            store.execute_op(
-                                instance_id,
-                                op,
-                                &mut tx.cursors,
-                                &is_active,
-                                &mut deferred_gc,
-                            )
-                        });
-                    match exec_res {
-                        Ok(result) => {
-                            record_op_blobs(
-                                &mut self.blob_instances,
-                                instance_id,
-                                (db_key, name, filename),
-                                store.next_blob_number(),
-                                deferred_gc,
-                                &result,
-                            );
-                            answer(
+                let paused =
+                    is_client_paused(tx.client, &self.client_renderers, &self.paused_renderers);
+                if !paused {
+                    while let Some(QueuedOp { reply, op }) = tx.queued_ops.pop_front() {
+                        progressed = true;
+                        let request_id = RequestId(reply.id());
+                        let mut deferred_gc = Vec::new();
+                        let exec_res = authorize_op(tx.mode, &tx.scope, &op)
+                            .map_err(StoreError::Idb)
+                            .and_then(|()| {
+                                let active_map = self
+                                    .blob_instances
+                                    .get(&instance_id)
+                                    .map(|inst| &inst.state.active);
+                                let is_active =
+                                    |num: i64| active_map.is_some_and(|m| m.contains_key(&num));
+                                store.execute_op(
+                                    instance_id,
+                                    op,
+                                    &mut tx.cursors,
+                                    &is_active,
+                                    &mut deferred_gc,
+                                )
+                            });
+                        match exec_res {
+                            Ok(result) => {
+                                emitted_bytes = emitted_bytes
+                                    .saturating_add(tx_op_result_payload_bytes(&result));
+                                record_op_blobs(
+                                    &mut self.blob_instances,
+                                    instance_id,
+                                    (db_key, name, filename),
+                                    store.next_blob_number(),
+                                    deferred_gc,
+                                    &result,
+                                );
+                                answer(
+                                    out,
+                                    tx.client,
+                                    reply,
+                                    IdbEvent::OpResult {
+                                        transaction_id: tx.transaction_id,
+                                        request_id,
+                                        result: Ok(result),
+                                    },
+                                );
+                                if self
+                                    .result_yield_bytes
+                                    .is_some_and(|limit| emitted_bytes >= limit)
+                                {
+                                    *yielded = true;
+                                    break;
+                                }
+                            }
+                            Err(StoreError::Idb(err)) => answer(
                                 out,
                                 tx.client,
                                 reply,
                                 IdbEvent::OpResult {
                                     transaction_id: tx.transaction_id,
                                     request_id,
-                                    result: Ok(result),
+                                    result: Err(err),
                                 },
-                            );
-                        }
-                        Err(StoreError::Idb(err)) => answer(
-                            out,
-                            tx.client,
-                            reply,
-                            IdbEvent::OpResult {
-                                transaction_id: tx.transaction_id,
-                                request_id,
-                                result: Err(err),
-                            },
-                        ),
-                        // The transaction's abort, as the database is
-                        // razed, answers it with the rest.
-                        Err(StoreError::Corrupt(msg)) => {
-                            reply.forget();
-                            corrupt_msg = Some(msg);
-                            break;
+                            ),
+                            // The transaction's abort, as the database is
+                            // razed, answers it with the rest.
+                            Err(StoreError::Corrupt(msg)) => {
+                                reply.forget();
+                                corrupt_msg = Some(msg);
+                                break;
+                            }
                         }
                     }
                 }
                 if corrupt_msg.is_some() {
                     break;
                 }
-                if tx.commit_requested {
+                if tx.queued_ops.is_empty() && tx.commit_requested {
                     let event = IdbEvent::TransactionComplete {
                         transaction_id: tx.transaction_id,
                     };
@@ -1790,6 +1891,9 @@ impl<R: Reply> IndexedDbEngine<R> {
                     finished.push((tx.connection_id, key));
                     map.remove(&key);
                     progressed = true;
+                }
+                if *yielded {
+                    break;
                 }
             }
             if corrupt_msg.is_none() && map.is_empty() {
@@ -1822,7 +1926,12 @@ impl<R: Reply> IndexedDbEngine<R> {
         progressed
     }
 
-    fn drive_active_write(&mut self, db_key: &DbKey, out: &mut Vec<TargetedEvent<R>>) -> bool {
+    fn drive_active_write(
+        &mut self,
+        db_key: &DbKey,
+        out: &mut Vec<TargetedEvent<R>>,
+        yielded: &mut bool,
+    ) -> bool {
         enum Finish {
             Continue,
             Commit,
@@ -1831,6 +1940,7 @@ impl<R: Reply> IndexedDbEngine<R> {
         }
 
         let mut progressed = false;
+        let mut emitted_bytes = 0_usize;
         let finish = {
             let Some(slot) = self.dbs.get_mut(db_key) else {
                 return false;
@@ -1851,79 +1961,93 @@ impl<R: Reply> IndexedDbEngine<R> {
                 Finish::Abort(err)
             } else {
                 let mut outcome = Finish::Continue;
-                while tx.awaiting_backfill.is_none()
-                    && let Some(QueuedOp { reply, op }) = tx.queued_ops.pop_front()
-                {
-                    progressed = true;
-                    let request_id = RequestId(reply.id());
-                    let scan_store_id = matches!(tx.mode, IdbTransactionMode::VersionChange)
-                        .then_some(&op)
-                        .and_then(|op| match op {
-                            TxOp::ScanStoreRecords { store_id } => Some(*store_id),
-                            _ => None,
-                        });
-                    let mut deferred_gc = Vec::new();
-                    let exec_res = authorize_op(tx.mode, &tx.scope, &op)
-                        .map_err(StoreError::Idb)
-                        .and_then(|()| {
-                            let active_map = self
-                                .blob_instances
-                                .get(&instance_id)
-                                .map(|inst| &inst.state.active);
-                            let is_active =
-                                |num: i64| active_map.is_some_and(|m| m.contains_key(&num));
-                            store.execute_op(
-                                instance_id,
-                                op,
-                                &mut tx.cursors,
-                                &is_active,
-                                &mut deferred_gc,
-                            )
-                        });
-                    match exec_res {
-                        Ok(result) => {
-                            record_op_blobs(
-                                &mut self.blob_instances,
-                                instance_id,
-                                (db_key, name, filename),
-                                store.next_blob_number(),
-                                deferred_gc,
-                                &result,
-                            );
-                            if let Some(store_id) = scan_store_id {
-                                tx.awaiting_backfill = Some(store_id);
+                let paused =
+                    is_client_paused(tx.client, &self.client_renderers, &self.paused_renderers);
+                if !paused {
+                    while tx.awaiting_backfill.is_none()
+                        && let Some(QueuedOp { reply, op }) = tx.queued_ops.pop_front()
+                    {
+                        progressed = true;
+                        let request_id = RequestId(reply.id());
+                        let scan_store_id = matches!(tx.mode, IdbTransactionMode::VersionChange)
+                            .then_some(&op)
+                            .and_then(|op| match op {
+                                TxOp::ScanStoreRecords { store_id } => Some(*store_id),
+                                _ => None,
+                            });
+                        let mut deferred_gc = Vec::new();
+                        let exec_res = authorize_op(tx.mode, &tx.scope, &op)
+                            .map_err(StoreError::Idb)
+                            .and_then(|()| {
+                                let active_map = self
+                                    .blob_instances
+                                    .get(&instance_id)
+                                    .map(|inst| &inst.state.active);
+                                let is_active =
+                                    |num: i64| active_map.is_some_and(|m| m.contains_key(&num));
+                                store.execute_op(
+                                    instance_id,
+                                    op,
+                                    &mut tx.cursors,
+                                    &is_active,
+                                    &mut deferred_gc,
+                                )
+                            });
+                        match exec_res {
+                            Ok(result) => {
+                                emitted_bytes = emitted_bytes
+                                    .saturating_add(tx_op_result_payload_bytes(&result));
+                                record_op_blobs(
+                                    &mut self.blob_instances,
+                                    instance_id,
+                                    (db_key, name, filename),
+                                    store.next_blob_number(),
+                                    deferred_gc,
+                                    &result,
+                                );
+                                if let Some(store_id) = scan_store_id {
+                                    tx.awaiting_backfill = Some(store_id);
+                                }
+                                answer(
+                                    out,
+                                    tx.client,
+                                    reply,
+                                    IdbEvent::OpResult {
+                                        transaction_id: tx.transaction_id,
+                                        request_id,
+                                        result: Ok(result),
+                                    },
+                                );
+                                if self
+                                    .result_yield_bytes
+                                    .is_some_and(|limit| emitted_bytes >= limit)
+                                {
+                                    *yielded = true;
+                                    break;
+                                }
                             }
-                            answer(
+                            Err(StoreError::Idb(err)) => answer(
                                 out,
                                 tx.client,
                                 reply,
                                 IdbEvent::OpResult {
                                     transaction_id: tx.transaction_id,
                                     request_id,
-                                    result: Ok(result),
+                                    result: Err(err),
                                 },
-                            );
-                        }
-                        Err(StoreError::Idb(err)) => answer(
-                            out,
-                            tx.client,
-                            reply,
-                            IdbEvent::OpResult {
-                                transaction_id: tx.transaction_id,
-                                request_id,
-                                result: Err(err),
-                            },
-                        ),
-                        // The transaction's abort, as the database is
-                        // razed, answers it with the rest.
-                        Err(StoreError::Corrupt(msg)) => {
-                            reply.forget();
-                            outcome = Finish::Corrupt(msg);
-                            break;
+                            ),
+                            // The transaction's abort, as the database is
+                            // razed, answers it with the rest.
+                            Err(StoreError::Corrupt(msg)) => {
+                                reply.forget();
+                                outcome = Finish::Corrupt(msg);
+                                break;
+                            }
                         }
                     }
                 }
                 if matches!(outcome, Finish::Continue)
+                    && tx.queued_ops.is_empty()
                     && tx.awaiting_backfill.is_none()
                     && tx.commit_requested
                 {
@@ -3420,5 +3544,117 @@ fn end_tx<R>(tx: &mut TxState<R>, out: &mut Vec<TargetedEvent<R>>, event: IdbEve
     match tx.reply.take() {
         Some(reply) => answer(out, tx.client, reply, event),
         None => emit(out, tx.client, event),
+    }
+}
+
+fn is_client_paused(
+    client: ClientId,
+    client_renderers: &HashMap<ClientId, u64>,
+    paused_renderers: &HashSet<u64>,
+) -> bool {
+    let renderer_id = client_renderers.get(&client).copied().unwrap_or(0);
+    paused_renderers.contains(&renderer_id)
+}
+
+fn tx_blocked_by_pause<R>(
+    tx: &TxState<R>,
+    client_renderers: &HashMap<ClientId, u64>,
+    paused_renderers: &HashSet<u64>,
+) -> bool {
+    tx.abort_requested.is_none()
+        && !tx.queued_ops.is_empty()
+        && is_client_paused(tx.client, client_renderers, paused_renderers)
+}
+
+fn slot_has_runnable_work<R>(
+    slot: &DbSlot<R>,
+    client_renderers: &HashMap<ClientId, u64>,
+    paused_renderers: &HashSet<u64>,
+) -> bool {
+    if slot
+        .open_connections
+        .values()
+        .any(|conn| conn.close_pending && conn.tx_count == 0)
+    {
+        return true;
+    }
+    if slot
+        .pending_txs
+        .iter()
+        .any(|tx| tx.abort_requested.is_some())
+    {
+        return true;
+    }
+    match &slot.active_tx {
+        ActiveTx::ReadOnly(map) => map.values().any(|tx| {
+            tx.abort_requested.is_some()
+                || (!tx.queued_ops.is_empty()
+                    && !is_client_paused(tx.client, client_renderers, paused_renderers))
+                || (tx.queued_ops.is_empty() && tx.commit_requested)
+        }),
+        ActiveTx::Write(tx) => {
+            tx.abort_requested.is_some()
+                || (tx.awaiting_backfill.is_none()
+                    && !tx.queued_ops.is_empty()
+                    && !is_client_paused(tx.client, client_renderers, paused_renderers))
+                || (tx.queued_ops.is_empty()
+                    && tx.awaiting_backfill.is_none()
+                    && tx.commit_requested)
+        }
+        ActiveTx::None => {
+            if slot.store.is_none() {
+                return false;
+            }
+            let Some(front) = slot.pending_txs.front() else {
+                return false;
+            };
+            match front.mode {
+                IdbTransactionMode::ReadWrite => {
+                    !tx_blocked_by_pause(front, client_renderers, paused_renderers)
+                }
+                IdbTransactionMode::ReadOnly => slot
+                    .pending_txs
+                    .iter()
+                    .take_while(|tx| tx.mode == IdbTransactionMode::ReadOnly)
+                    .any(|tx| !tx_blocked_by_pause(tx, client_renderers, paused_renderers)),
+                IdbTransactionMode::VersionChange => false,
+            }
+        }
+    }
+}
+
+fn tx_op_result_payload_bytes(result: &TxOpResult) -> usize {
+    match result {
+        TxOpResult::Unit
+        | TxOpResult::Count(_)
+        | TxOpResult::ObjectStoreCreated(_)
+        | TxOpResult::IndexCreated(_)
+        | TxOpResult::OptionalValue(None)
+        | TxOpResult::OptionalRecord(None)
+        | TxOpResult::OptionalKey(None)
+        | TxOpResult::Cursor(None) => 0,
+        TxOpResult::Key(key) | TxOpResult::OptionalKey(Some(key)) => key.as_bytes().len(),
+        TxOpResult::OptionalValue(Some(val)) => val.value.len(),
+        TxOpResult::OptionalRecord(Some(rec)) => {
+            rec.key.as_bytes().len().saturating_add(rec.value.len())
+        }
+        TxOpResult::Values(vals) => vals
+            .iter()
+            .map(|val| val.value.len())
+            .fold(0_usize, usize::saturating_add),
+        TxOpResult::Records(recs) => recs
+            .iter()
+            .map(|rec| rec.key.as_bytes().len().saturating_add(rec.value.len()))
+            .fold(0_usize, usize::saturating_add),
+        TxOpResult::Keys(keys) => keys
+            .iter()
+            .map(|key| key.as_bytes().len())
+            .fold(0_usize, usize::saturating_add),
+        TxOpResult::Cursor(Some(cur)) => cur
+            .key
+            .as_bytes()
+            .len()
+            .saturating_add(cur.primary_key.as_bytes().len())
+            .saturating_add(cur.value.as_ref().map_or(0, Vec::len)),
     }
 }

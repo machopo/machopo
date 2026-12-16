@@ -1,7 +1,7 @@
 # RFC 0223：IndexedDB 和 storage 的大值與上限（B6）
 
 - 開始日期：2026-12-16
-- 狀態：🚧 實作中
+- 狀態：✅ 已完成：2026-12-17（三階段全數完成於 Windows 11；驗收與檢查結果見 [`progress.md`](progress.md)，剩餘已知限制記於 `docs/limitations.md`）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 B6（`roadmap.md` 的「軌道 B：大的資料怎麼走」）。依賴 A1（[RFC 0211](../0211-request-results-and-budgets/README.md)），承接 A2（[RFC 0216](../0216-page-state-limits/README.md)）與 B3（[RFC 0220](../0220-websocket-receive-flow-control/README.md)）的 `256 MiB` 控制通道預算表。
 - 細節：[`details.md`](details.md)（改前盤點、`indexed_db.rs` 73 處 `legacy_unbounded` 分類、各選項分析與三家瀏覽器對照）
 
@@ -48,10 +48,11 @@
 - **IndexedDB 完整磁碟空間配額（`StorageManager`／LRU 淘汰）與 `getAllRecords()`／cursor prefetch**：維持記錄於 `docs/limitations.md`。
 - **改動 `crates/ipc`、`paint`、`compositor`、`viz`、`net`、`Cargo.toml`／`Cargo.lock` 或新增 `unsafe`**：全程純 safe Rust，與 B5（[RFC 0222](../0222-pixels-to-viz/README.md)）零核心衝突。
 
-### 預計更新的 `docs/limitations.md` 條目
+### 已更新的現況文件
 
-- 「Bindings 和 DOM API」之 `IndexedDB` 條目：補齊明確的名稱（`65_536` UTF-16）、Schema／`databases()`（`1_024` 項／`4 MiB`）、活躍磁碟 DB（`256`）與單 renderer 活躍連線（`256`）上限，以及 per-renderer 結果視窗流控說明。
-- 「Bindings 和 DOM API」之 Web Storage 條目：補充背景寫入佇列 per-renderer 上限與磁碟讀入配額保護（若 `LocalStorage.areas` 仍不從記憶體驅逐則維持原敘述）。
+- `docs/limitations.md`：「Bindings 和 DOM API」之 `IndexedDB` 與 `Web Storage` 條目已更新為所有新增上限、背景佇列保護與 per-renderer 結果視窗流控現況。
+- `crates/indexed_db/README.md`：補齊 `IndexedDbLimits`、`ResultBudget`、`IndexedDbContext` 高優先控制＋per-renderer 有界佇列、`set_renderer_paused` 與 `result_yield_bytes` 說明。
+- `crates/protocol/MESSAGES.md`：同步反映 `indexed_db.rs` 全有界化、`IdbHostRequest::AckResults`、`StorageAreaOpened` 與 `StorageAreaChanged.acked_pending`。
 
 ## 設計概要
 
@@ -69,15 +70,15 @@
 
 ### 1. IndexedDB 結果位元組視窗流控（`1A`）
 
-- **常數**：`IDB_RESULT_WINDOW_BYTES = 48 * 1024 * 1024`（`48 MiB`）；加上 `StorageAreaOpened` 最壞約 `16 MiB`（`OpenedStorageArea::items` `BoundedWire` 上限 `20 MiB` 內的實際配額上限 `15.88 MiB`），合計恆守 RFC 0220 的 **`B6 ≤ 64 MiB`** 邏輯配額。
-- **控制訊息**：`IdbHostRequest::AckResults { bytes: u32 }`（固定 8 bytes）。
+- **常數**：`IDB_RESULT_WINDOW_BYTES = 48 * 1024 * 1024`（`48 MiB`）、`IDB_ACK_BATCH_BYTES = 1 * 1024 * 1024`（`1 MiB`）、`IDB_ACK_BATCH_COUNT = 64`；加上 `StorageAreaOpened` 最壞約 `16 MiB`（`OpenedStorageArea::items` `BoundedWire` 上限 `20 MiB` 內的實際配額上限 `15.88 MiB`），合計恆守 RFC 0220 的 **`B6 ≤ 64 MiB`** 邏輯配額。
+- **控制訊息與共用計費**：`IdbHostRequest::AckResults { bytes: u32 }`（固定 8 bytes）；`IdbClientEvent::window_charge_bytes(&self) -> usize` 僅對帶變長載荷的 `OpResult(Ok)`、`OpenSuccess`、`UpgradeNeeded`、`DatabasesResult(Ok)` 以 `BoundedWire::wire_len()` 精確計費（錯誤與生命週期事件計 `0`），確保送收雙端位元組帳目嚴格一致。
 - **收端回報（`crates/renderer/src/task_queue.rs`）**：
-  - Renderer IO 執行緒收到任何 `RendererMsg::IndexedDb` 時，依 `IdbClientEvent::estimated_wire_bytes()`（僅對帶變長載荷的 `OpResult`、`OpenSuccess`、`UpgradeNeeded`、`DatabasesResult` 計費，固定小事件計 0）累計 `pending_idb_ack_bytes` 與 `pending_idb_ack_count`。
-  - 每當單筆 `>= 1 MiB`、累計 `>= 1 MiB` 或 `>= 64` 則、或本輪通道收完且有未回報量時，於 IO 執行緒直接送出一則 `RendererHostMsg::IndexedDb(IdbHostRequest::AckResults { bytes })`（不等待 JS 主執行緒，避免主執行緒忙碌時卡住 transaction 鎖）。
-- **Browser 端視窗與按 renderer 暫停排程（`crates/browser/src/indexed_db.rs` + `crates/indexed_db/src/`）**：
-  - `IndexedDbHost` 為每個活躍 renderer 追蹤 `in_flight_bytes: usize`。
-  - 每次 `deliver_event` 送出計費事件時增加 `in_flight_bytes`（若發送失敗 `Gone`/`Refused` 則不計並由現有清理路徑收尾）；收到 `AckResults { bytes }` 時以 `saturating_sub` 扣回（超扣視同歸零或記 warn，不 panic），並喚醒該 renderer 暫停中的請求。
-  - **在 `IndexedDbContext` / `IndexedDbEngine` 暫停執行（不囤結果進 RAM）**：當某 renderer 的 `in_flight_bytes >= IDB_RESULT_WINDOW_BYTES`（且已有至少一筆在途；若 `in_flight_bytes == 0` 則放行下一筆至多 `64 MiB` 避免死鎖），背景執行緒暫停從該 renderer 的工作佇列取出新的讀取型任務（`Open`、`Databases`、`SubmitOp` 中的 `Get`/`GetAll`/`GetAllKeys`/`OpenCursor`/`CursorContinue`/`ScanStoreRecords`），**僅續跑其他 renderer 的任務與控制類任務**（`CloseConnection`、`AbortTransaction`、`ForgetRenderer`、`ClearSiteData`、`AckVersionChange`）。當 `AckResults` 將 `in_flight_bytes` 降回 `< IDB_RESULT_WINDOW_BYTES`（或降回 `0`）時，立即恢復排程該 renderer。
+  - `MainThreadScheduler::route_locally` 內建 `IdbAckBatcher`（同時涵蓋多行程 `Chrome_ChildIOThread` 與 `--single-process`，且在 `worker_target` 路由前即累計，確保遲到被丟棄的 worker 結果也不會漏還額度）。
+  - 每次收到計費 `RendererMsg::IndexedDb` 時累計待回報位元組與則數；每當累計 `>= 1 MiB` 或 `>= 64` 則即透過 `PortBridge::send_idb_ack` 立刻送出 `RendererHostMsg::IndexedDb(IdbHostRequest::AckResults { bytes })`（不等待 JS 主執行緒）。因 `1 MiB << 48 MiB`，縱使通道無 `end_of_batch` 回呼，最多僅有 `< 1 MiB` 滯留於批次器，至少 `47+ MiB` 額度必然回流，數學上保證絕不死鎖。
+- **Browser 端視窗與按 renderer 暫停排程（`crates/browser/src/indexed_db.rs` + `crates/indexed_db/src/{engine,context}.rs`）**：
+  - `ResultWindowState` 為每個活躍 renderer 追蹤 `in_flight_bytes: usize` 與 `paused: bool`。
+  - `IndexedDbHost::deliver_event` **於送出前先記帳**（防止收端極快回送 `AckResults` 超車記帳導致額度洩漏；送出失敗 `Err` 時立即退回），並在持有 `ResultWindowState` 鎖的同一臨界區內原子呼叫 `IndexedDbContext::set_renderer_paused(renderer_id, paused)`（嚴格單向鎖序 `ResultWindowState → WorkQueue.state`），避免 pause／resume 反轉競態；`RenderProcessHost::handle_indexed_db` 收到 `AckResults { bytes }` 直接在 IO 執行緒 `saturating_sub` 扣回並喚醒暫停的 renderer，renderer 結束時由 `forget_renderer` 清理狀態。
+  - **在 `IndexedDbContext` / `IndexedDbEngine` 暫停執行並單輪讓出（不囤結果進 RAM）**：當某 renderer 的 `in_flight_bytes >= IDB_RESULT_WINDOW_BYTES`（`in_flight_bytes == 0` 時放行單筆至 `64 MiB` 不死鎖），`IndexedDbContext` 停止從該 renderer 佇列取出新的非控制任務，`IndexedDbEngine` 亦跳過該 renderer 已預排在交易內或等待鎖的讀取作業（同時維持 `AbortTransaction`、空 `CommitTransaction` 與其他 renderer 正常執行）。此外 `IndexedDbContext` 開啟 `engine.set_result_yield_bytes(Some(IDB_ACK_BATCH_BYTES))`，使 `drive_active_readonly`／`drive_active_write` 每吐出 `>= 1 MiB` 結果即先行讓出並交回 `on_event` 記帳，徹底阻斷寫鎖解開後同一交易內預排的 20×32 MiB 讀取於單次 `pump_db` 傾瀉而出。
 
 ### 2. 名稱、Schema／`databases()`、活躍 DB 與連線上限及送端預檢（`2A`）
 
@@ -109,8 +110,8 @@
 - **`crates/browser/src/dom_storage.rs`**：
   - 移除 `crossbeam_channel::unbounded()`，改以 `Mutex<WorkState>` + `Condvar` 驅動 `LocalStorage` 背景執行緒（以 `Condvar::wait_timeout` 原生取代原本 `recv_timeout` 的 5 秒磁碟 flush 排程）。
   - `WorkState` 分為兩層：
-    1. **控制／優先佇列**：`Open`、`Forget`、`ForgetNamespace`、`CloneNamespace`、`ClearForStorageKey`、`Flush`、`Close`，不被寫入淹沒；同時維護 `forgotten_renderers` 集合修復 `order-messaging.txt` Finding 11（`Forget(R)` 先到時忽略遲來的 `Open`）。
-    2. **Per-renderer 寫入佇列**：上限 `32 MiB`／`4_096` 筆；對同一 `(renderer, area, key)` 的連續 `Set`/`Remove` 在佇列內原地覆寫合併（累計 `coalesced_count` 供背景執行緒補回精確次數的寫入者 `pending` 確認，或當 `Clear` 到來時清空同 area 先前項目），確保正常迴圈寫同 key 5,000 次永遠不超限也不回退；僅在惡意 renderer 塞爆 `32 MiB`／`4_096` 筆不同 key 時拒絕超額變更並回報 `StorageAreaChangeFailed`。
+    1. **控制／優先佇列**：`Open`、`CloneNamespace`、`ClearForStorageKey`、`Flush`、`Close` 與依因果序（`seq`）排程的 `BarrierKind::{Forget, ForgetNamespace}`，不被寫入洪流餓死（`Forget` 僅需排空該單一 renderer 的舊寫入）；同時在 `renderer_gone` 維護 `gone_renderers` 墓碑修復 `order-messaging.txt` Finding 11（`renderer_gone` 先到時拒絕遲來的 `Open`）。
+    2. **Per-renderer 寫入佇列**：上限 `32 MiB`／`4_096` 筆；常態負載下保留逐筆 `storage` 事件不改變既有跨分頁事件語意，**僅當佇列觸及上限壓力時**才對同一 `(area, key, source)` 的重複 `Set`/`Remove` 進行原地合併與冗餘壓縮（搭配 `dom/src/storage.rs` per-key `pending` 計數與 `StorageAreaChanged.acked_pending` 精確對帳），確保正常高頻迴圈改寫同 key 不超限也不漏事件；惡意 renderer 以數千不同大 key 塞爆上限時拒絕超額變更並回報 `StorageAreaChangeFailed`。
   - 移除 `DomStorageContext::send` 的 `let_underscore_must_use`（1 → 0）；於 `LocalStorage::read` 讀入磁碟資料時重驗 `PER_STORAGE_AREA_QUOTA + PER_STORAGE_AREA_OVER_QUOTA_ALLOWANCE` 並確認能編進 `20 MiB` `OpenedStorageArea::items` `BoundedWire`（損壞超額檔安全截斷／清空重建，避免 `StorageAreaOpened` 送不出去）。
 - **`crates/indexed_db/src/context.rs` + Renderer 端 `SubmitOp` 節流**：
   - 移除 `crossbeam_channel::unbounded()`，改以 `Mutex<IdbWorkQueue>` + `Condvar`：控制任務（`CloseConnection`、`AbortTransaction`、`AckVersionChange`、`AckResults`、`ForgetScope`、`ForgetRenderer`、`ClearForStorageKey`、`Flush`、`Close`）走不阻擋優先佇列；每個 renderer 獨立維護待處理工作佇列，上限 **`64 MiB`／`4_096` 筆**，單一失控 renderer 滿載時立即對該筆超額請求回 `QuotaExceededError`（不阻擋 IO 執行緒，也不影響其他 renderer，背景執行緒採 round-robin 輪詢各未暫停的 renderer）。
@@ -142,15 +143,12 @@
   - `dom_js`／`dom_api`／`renderer`／`shell`：送端合併 64 MiB 預檢（`key + value + inline_blobs`）、超長名稱／`keyPath`／`scope` 送端回 `QuotaExceededError` 不觸發 `BadMessage`、renderer 端 32 MiB `SubmitOp` 節流讓 100×1 MiB 連續 `put()` 全部成功。
 - **壓力測試（`scripts/test.py boundary`）**：
   - 既有 5 支（`indexeddb-put-over-a-message`、`indexeddb-transactions-in-two-sites`、`local-storage-churn`、`storage-events-to-another-tab`、`storage-quota`）全數維持通過。
-  - 新增 4 支壓力情境：
-    1. `indexeddb-concurrent-large-reads`：併發 20 筆 32 MiB `get()`（640 MiB），驗證不殺 renderer、全數讀回且 Browser RSS 平穩；
-    2. `indexeddb-open-many-dbs`：連續開啟超過 `256` 個不關的 DB，驗證超限回 `QuotaExceededError` 且不觸發 `browser-files`／OOM；
-    3. `indexeddb-many-stores-metadata`：建立超過上限的 store／長名稱 metadata，驗證優雅回 `QuotaExceededError` 且既有 DB 仍可開啟、`databases()` 正常；
-    4. `local-storage-heavy-churn-and-open`：高頻大量寫入搭配跨分頁 `OpenStorageArea`，驗證佇列有界且不餓死開啟。
-- **WPT、Mutation Test 與靜態檢查**：
-  - 本機執行 `python scripts/test.py wpt IndexedDB/ webstorage/` 確認零退步。
-  - 每階段撰寫暫存 mutation spec 跑 `python scripts/test.py mutate` 確認 100% caught，收尾時移除暫存檔。
-  - 全套檢查：`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、全部 8 項 `scripts/sanity.py`、`python scripts/protocol_overview.py --check`。
+  - 新增 4 支壓力情境（預設沿用 `128 MiB`／`256` files，並對有結構性常數峰值的 2 支於 `.toml` 註明微調理由；驗收數據與 Chrome 對照見 [`progress.md`](progress.md)）：
+    1. `indexeddb-concurrent-large-reads`（`memory_limit_mib = 384`）：併發 20 筆 32 MiB `get()`（640 MiB），驗證不殺 renderer、全數讀回且 Browser RSS 維持常數級平穩；
+    2. `indexeddb-open-many-dbs`（`files_limit = 512`）：連續開啟 300 個不關的 DB（超逾 `256` 上限），驗證超限回 `QuotaExceededError` 且不耗盡 fd／OOM；
+    3. `indexeddb-many-stores-metadata`（預設上限）：建立超過上限的 store／長名稱 metadata，驗證優雅回 `QuotaExceededError` 且既有 DB 仍可開啟、`databases()` 正常；
+    4. `local-storage-heavy-churn-and-open`（預設上限）：高頻大量寫入搭配跨分頁 `OpenStorageArea`，驗證佇列有界且不餓死開啟。
+- **WPT、Mutation Test 與靜態檢查**：全部結果記於 [`progress.md`](progress.md)。
 
 ### 分階段
 
@@ -199,11 +197,14 @@
 7. **（`2-1A`）`dom_storage` 佇列合併寫入與 `dom/src/storage.rs` `pending` 對齊**：將 `crates/dom/src/storage.rs` 的 `Area::pending` 由 `VecDeque<Option<String>>` 改為比照 Blink `CachedStorageArea` 的 per-key 計數表（`HashMap<String, usize>` 加 `pending_clears: usize`），並在 `RendererMsg::StorageAreaChanged` 加上固定長度欄位 `acked_pending: u32`（預設 `1`）。當 `dom_storage` per-renderer 佇列合併 $k$ 筆同 `(area, key)` 寫入時，背景執行緒對寫入者回送 1 則帶 `acked_pending = k` 的事件（其他分頁仍收 1 則正常事件），避免交錯 key 寫入時的確認漂移且不增加額外事件。
 8. **（`2-2A`）`IndexedDbContext` per-renderer 排程與 `IndexedDbEngine` 暫停掛勾**：將 `renderer_id: u64` 帶入 `IndexedDbContext`（單元測試單一 renderer 預設 `0`），把背景工作佇列切為高優先控制佇列（`ForgetClient`、`AbortTransaction`、`CloseConnection`、`AckVersionChange`、`DeleteForStorageKey`、`ReadBlobChunk`、`ReleaseBlob`、`Flush`、`Close`）與 per-renderer 有界佇列（每 renderer `64 MiB`／`4_096` 筆，超限即不阻擋回報 `IdbError::PayloadTooLarge`），以 `VecDeque<u64>` round-robin 輪詢並預留 `paused_renderers: HashSet<u64>` 掛勾供第 3 階段結果視窗流控直接串接。
 
+2026-12-17 確認（第 3 階段細部決定）：
+
+9. **（`3-1A`）`AckResults { bytes }` 計費口徑與收端批次門檻**：於 `protocol::indexed_db::IdbClientEvent` 定義送收共用的 `window_charge_bytes(&self) -> usize`，僅對 `OpResult(Ok)`、`OpenSuccess`、`UpgradeNeeded`、`DatabasesResult(Ok)` 以 `BoundedWire::wire_len()` 精確計費；Renderer 端於 `MainThreadScheduler::route_locally`（涵蓋多行程 `Chrome_ChildIOThread` 與單行程模式）以 `1 MiB`／`64` 則門檻批次送回 `IdbHostRequest::AckResults { bytes }`；Browser 端送出前先記帳（送失敗退回）並於 `in_flight_bytes >= 48 MiB` 時原子切換 `IndexedDbContext::set_renderer_paused(renderer_id, true)`（連同 `IndexedDbEngine` 單輪 `>= 1 MiB` 讓出機制避免預排交易一次吐出多筆大結果），降回 `< 48 MiB` 時解除暫停。不選逐筆回送 `AckResults`（`3-1B`）：小查詢會將控制通道訊息量加倍。
+10. **（`3-2A`）4 支新 `tests/boundary/` 壓力情境門檻策略**：預設沿用 `memory_limit_mib = 128` 與 `files_limit = 256`，並先以 `--browser chrome` 確認 Chrome 通過；僅於 `ci` profile 實測確有結構性峰值（如單筆 32 MiB 讀出＋`BoundedWire` 雙份緩衝或 256 個活躍 SQLite 檔加 journal handle）時，才對該單支情境微調上限並於 `.toml` 註明理由。不選全面先放寬至 `256 MiB`／`512 files`（`3-2B`）：會削弱對回歸的偵測靈敏度。
+
 ## 待決定
 
-各階段開工前逐段確認的細部實作事項：
-
-- **第 3 階段**：`AckResults` 批次門檻（`1 MiB`／`64` 則）與 4 支新 `tests/boundary/` 情境的記憶體門檻設定。
+目前全部頂層與分階段細部決定均已確認。
 
 ## 之後的可能
 
