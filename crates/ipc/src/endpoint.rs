@@ -1687,7 +1687,7 @@ impl<P: Platform> Endpoint<P> {
                 let room = pipes.room(pipe);
                 if room == 0 {
                     // Out of room, or closed by its reader.
-                    break (pipes.open_pipes().any(|open| open == pipe), false);
+                    break (pipes.is_open(pipe), false);
                 }
                 match source.read(room) {
                     Read::Data(bytes) => {

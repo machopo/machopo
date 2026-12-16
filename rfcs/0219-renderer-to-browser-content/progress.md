@@ -10,7 +10,7 @@
 | 0 `bench.py ipc` 加三個 case（`upload-body`、`small-uploads`、`object-url-fetch`），量今天的 machopo 和 Chrome | ✅ | 2026-12-16 |
 | 1a `ipc` 的兩個放大：一則訊息提到同一塊 region 兩次是壞訊息；還沒 `Mapped` 的 lane 的 region 每條通道最多 16 塊 | ✅ | 2026-12-16 |
 | 1b 把手、renderer 寫的 ring 的池子（Verus）、訊息、IO thread 寫、放掉；TLA+、Miri、fuzz、`soundness.md` | ✅ | 2026-12-16 |
-| 1c 量 IO thread 每一輪掃 pipe 的成本；有差才改 | | |
+| 1c 量 IO thread 每一輪掃 pipe 的成本；有差才改 | ✅ | 2026-12-16 |
 | 2a 上傳走把手 | | |
 | 2b `createObjectURL()` 走把手 | | |
 | 2c 量和驗收、收尾 | | |
@@ -138,4 +138,40 @@
 - **其他檢查**：
   - `cargo fmt`；
   - `cargo clippy -p ipc -p protocol --all-targets -- -D warnings`；
+  - `sanity.py` 的 `unsafe`、`numerics`、`tests`、`boundary`、`spans`、`deps`、`tla`、`docs`。
+
+### 1c：IO thread 每一輪掃 pipe 的成本
+
+- **怎麼量**：獨立的 microbenchmark，量完就刪了，沒有放進 repo。
+  - 兩個端點接在一對真的通道上（Linux 的 `Channel::pair`），各有一個 `IoLoop`、各在一條 thread 上，`perf` profile。
+  - host 先開 N 條閒著的管道：來源沒有資料，child 拿著讀的一端不讀，每條的 ring 64 KiB。
+  - 之後量兩件事：
+    - 5,000 次一來一回的小訊息（每一則讓兩端的 IO thread 各轉一輪），取中位數；
+    - 一條 256 MiB 的下載：寫的一端一次 64 KiB，讀的一端用 `read_into`。
+  - 每個 N 輪流跑 7 次，取中位數，括號是最小和最大。
+- **結果**：開著的管道的額度原本是線性搜尋，IO thread 每一輪是「在餵的條數 × 開著的條數」。量到有差（第 4 條），改成照編號找。
+  - 改法是二分搜尋：開著的管道本來就照編號遞增加進去，只要關掉時保持其餘的順序（`Vec::remove`，不用 `swap_remove`），沒有多一個要維護的索引。
+  - 一來一回的時間在 1,000 條時多出約 123 µs，3,000 條時是它的 8.5 倍，是平方的。改了之後是線性的，每條閒著的管道每一輪約 15 ns。
+
+  | 閒著的管道 | 下載，改之前（MiB/s） | 下載，改之後 | 一來一回，改之前（µs） | 一來一回，改之後 |
+  | --- | --- | --- | --- | --- |
+  | 0 | 18,713.5（10,123.2–19,697.5） | 18,099.7（11,520.9–19,841.0） | 5.5（5.1–10.3） | 4.8（4.1–11.0） |
+  | 100 | 15,806.6（11,247.8–17,591.5） | 17,823.7（12,554.4–18,789.3） | 6.6（6.1–9.1） | 5.7（5.0–11.6） |
+  | 300 | 10,767.9（8,445.1–11,953.5） | 15,417.6（10,223.6–16,765.3） | 19.8（19.5–27.4） | 9.1（8.4–10.1） |
+  | 1,000 | 2,914.4（2,637.6–2,987.5） | 11,086.7（7,337.8–11,455.1） | 128.8（127.8–163.0） | 19.5（19.2–42.7） |
+  | 3,000 | 417.3（403.7–424.7） | 5,880.2（5,434.6–6,061.8） | 1,050.1（1,039.6–1,062.2） | 54.4（54.0–55.1） |
+
+  0 條的那一列只開著下載的那一條，兩種找法做的事一樣，前後的差是每次量之間的差。
+- **剩下的不改**：每一輪對每一條在餵的管道讀一次來源（拿一次它的鎖）、找一次額度。
+  - 要拿掉這一段，得改成只餵有動靜的管道（Mojo 的做法：每條管道一個 watcher），是一個新的機制。
+  - 一個 renderer 開著的管道受 ring 的上限限制：256 MiB，每條至少 64 KiB，最多 4,096 條。1,000 條時每一輪多 15 µs。
+- **mutation test**（`mutants-1c.toml`，測試指令 `cargo test -p ipc --lib --test it -- core::pipe pipe_fuzz endpoint getter pipe_in_message data_pipe`）：5 條全部抓到。
+  - 三處關掉時打亂順序（`swap_remove`）：新的 `a_pipe_is_found_by_its_number_whichever_went_before_it`；
+  - 沒空間時把管道從在餵的拿掉、關掉的管道繼續餵：端點的測試。
+- `cargo test -p ipc`：lib 111 個、整合測試 146 個，都通過。
+- **fuzz**：`pipe`、`endpoint` 各 5 分鐘（開 ASan），都沒有失敗，`pipe` 373,991 次、`endpoint` 408,754 次。這一段沒有 `unsafe` 的改動，沒有跑 Miri。
+- **第 1 階段做完的檢查**：
+  - `cargo test --workspace`：70 個測試 binary，7,776 個通過，2 個照設計跳過；
+  - `cargo fmt --check`；
+  - `cargo clippy --workspace --all-targets -- -D warnings`；
   - `sanity.py` 的 `unsafe`、`numerics`、`tests`、`boundary`、`spans`、`deps`、`tla`、`docs`。
