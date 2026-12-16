@@ -1,11 +1,17 @@
 //! `PaintArtifactCompositor`: which paint chunks go into which compositor
 //! layer.
 //!
-//! Only scroll containers and canvases become layers of their own: a
-//! container, so the compositor moves its content by the scroll offset
-//! without painting or rastering it again; a canvas (Blink's foreign layer
-//! of a composited canvas), so a draw on it changes only its texture. Each
-//! one only where the compositor can draw it by itself ([`can_be_layer`]):
+//! Scroll containers become layers of their own (as do out-of-process
+//! frames, and the boxes [`PendingLayer`] lists): a container, so the
+//! compositor moves its content by the scroll offset without painting or
+//! rastering it again. A canvas doesn't: it is painted into the layer it
+//! is in, its snapshot an image, so a draw on it rasters again the tiles
+//! it covers, and what goes to Viz is tiles, whatever the size of the
+//! canvas or how many there are (Blink's canvas drawn on the CPU while Viz
+//! composites on the GPU, on Linux and Windows: `IsComposited()` false). A
+//! layer of its own would carry its whole bitmap to Viz each time it
+//! changed, however small it is shown.
+//! Each one only where the compositor can draw it by itself ([`can_be_layer`]):
 //! its space not flattened, under no opacity (the compositor draws no
 //! group), and its clips ones it draws without a render surface; a
 //! container also has to be one the user can scroll.
@@ -13,9 +19,8 @@
 //! such as an animation, Blink doesn't composite them either.
 //!
 //! The chunks go into layers in paint order, a new layer each time a chunk
-//! is under a different composited container than the one before, and
-//! around a canvas's chunk: what is painted before a container (or canvas),
-//! its content, and what is painted after it.
+//! is under a different composited container than the one before: what is
+//! painted before a container, its content, and what is painted after it.
 //! Later content that overlaps the container is thus above it; no overlap
 //! testing merges layers back (Blink's `PendingLayer` merging).
 //!
@@ -26,7 +31,7 @@
 
 use std::ops::Range;
 
-use compositor_paint::{DisplayItemList, PaintOp};
+use compositor_paint::DisplayItemList;
 use gfx::{NodeId, RectF, SizeF, Transform};
 
 /// The grid, in device pixels, that the bounds of a layer of what is
@@ -76,22 +81,10 @@ pub struct PendingLayer {
     /// pixels like what is painted in it, so its content lands on the
     /// pixel grid in the layer as in the document.
     pub bounds: RectF,
-    /// A canvas's layer: its one chunk is the canvas's item, which the
-    /// compositor draws from the canvas's bitmap (a texture layer), not
-    /// from the item.
-    pub canvas: Option<CanvasLayer>,
     /// An out-of-process `<iframe>`'s layer: its one chunk is the remote
     /// frame's item, which the compositor draws as a `SurfaceLayer` (Blink's
     /// foreign layer of a `RemoteFrameView`).
     pub remote_frame: Option<RemoteFrameLayer>,
-}
-
-/// What a canvas's layer is of: the element, and where its item is.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CanvasLayer {
-    pub element: NodeId,
-    /// Its chunk's: the layer's space and clip are its own.
-    pub state: PropertyTreeState,
 }
 
 /// What a remote frame's layer is of: the `<iframe>` element, where its item
@@ -143,33 +136,6 @@ pub fn composited_scrollers(trees: &PropertyTrees) -> Vec<bool> {
                 .is_some_and(|node| node.user_can_scroll() && can_be_layer(trees, node.transform))
         })
         .collect()
-}
-
-/// The canvas whose layer `chunk` is, if it is a canvas's chunk that can be
-/// a layer: its bitmap no wider or taller than `max_texture_size`. One
-/// bigger is drawn in its chunk's layer's tiles, as Blink draws a canvas it
-/// has no shared image for (`Canvas2DResourceProvider` past
-/// `max_texture_size`): decided here, as the chunk goes into a layer.
-fn canvas_layer(
-    artifact: &PaintArtifact,
-    trees: &PropertyTrees,
-    chunk: usize,
-    max_texture_size: u32,
-) -> Option<CanvasLayer> {
-    let chunk = &artifact.chunks[chunk];
-    let item = &artifact.items[chunk.items.start];
-    let state = chunk.state;
-    let fits = match &item.op {
-        PaintOp::DrawImage { image, .. } => image
-            .decoded
-            .is_some_and(|size| size.width <= max_texture_size && size.height <= max_texture_size),
-        _ => false,
-    };
-    (item.kind == DisplayItemKind::Canvas && fits && can_be_layer(trees, state.transform))
-        .then_some(CanvasLayer {
-            element: item.client?,
-            state,
-        })
 }
 
 /// The remote `<iframe>` whose layer `chunk` is, if it is a remote frame's
@@ -377,16 +343,14 @@ fn enclosing_snap(rect: RectF, dsf: f32) -> RectF {
 /// the opaque layer everything else is over, as big as the `document`. A
 /// container's is its padding box, as big as what scrolls in it; another
 /// is the union of what its chunks paint, in the document and out to
-/// [`LAYER_GRID`]. A canvas is a layer of its own if its bitmap fits a
-/// texture of `max_texture_size` ([`canvas_layer`]).
+/// [`LAYER_GRID`].
 pub fn layerize(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
     document: SizeF,
-    max_texture_size: u32,
 ) -> Vec<PendingLayer> {
     let composited = composited_scrollers(trees);
-    layerize_with(artifact, trees, document, max_texture_size, &composited)
+    layerize_with(artifact, trees, document, &composited)
 }
 
 /// [`layerize`], the containers that are layers `composited` (by scroll
@@ -395,7 +359,6 @@ pub fn layerize_with(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
     document: SizeF,
-    max_texture_size: u32,
     composited: &[bool],
 ) -> Vec<PendingLayer> {
     let scroller_of = composited_scroller_of(trees, composited);
@@ -410,7 +373,6 @@ pub fn layerize_with(
         chunks: 0..0,
         effect: EffectNodeId(0),
         bounds: RectF::default(),
-        canvas: None,
         remote_frame: None,
     }];
     for (index, chunk) in artifact.chunks.iter().enumerate() {
@@ -420,7 +382,6 @@ pub fn layerize_with(
         let perspective_clip =
             perspective.map(|p| outer_clip_for_perspective(trees, chunk.state.clip, p));
         let fixed = trees.is_fixed(chunk.state.transform);
-        let canvas = canvas_layer(artifact, trees, index, max_texture_size);
         let remote_frame = remote_frame_layer(artifact, trees, index);
         #[expect(
             clippy::arithmetic_side_effects,
@@ -434,8 +395,6 @@ pub fn layerize_with(
                     && last.perspective == perspective
                     && last.perspective_clip == perspective_clip
                     && last.fixed == fixed
-                    && last.canvas.is_none()
-                    && canvas.is_none()
                     && last.remote_frame.is_none()
                     && remote_frame.is_none() =>
             {
@@ -453,7 +412,6 @@ pub fn layerize_with(
                 chunks: index..next,
                 effect: EffectNodeId(0),
                 bounds: RectF::default(),
-                canvas,
                 remote_frame,
             }),
         }
@@ -463,9 +421,9 @@ pub fn layerize_with(
     let dsf = artifact.device_scale_factor;
     let root = TransformNodeId(0);
     for (index, layer) in layers.iter_mut().enumerate() {
-        // A canvas's or remote frame's: its item's rect, in its own space
-        // (snapped already).
-        if layer.canvas.is_some() || layer.remote_frame.is_some() {
+        // A remote frame's: its item's rect, in its own space (snapped
+        // already).
+        if layer.remote_frame.is_some() {
             layer.bounds =
                 artifact.items[artifact.chunks[layer.chunks.start].items.start].visual_rect;
             continue;
@@ -520,7 +478,7 @@ pub fn layerize_with(
 /// For each effect, whether it is handed to the compositor (Blink's
 /// effects `Layerizer::DecompositeEffect` doesn't paint into a layer): one
 /// whose chunks are in two layers or more, which only the compositor can
-/// draw as a group, or in a canvas's (a texture, with no effect painted
+/// draw as a group, or in a remote frame's (a surface, with no effect painted
 /// in); and one with a filter whose output clip isn't around its layer's
 /// clip (a scroller's layer, of a filter on the scroller): painted in, it
 /// would be cut by the clips the compositor puts on the layer, where it
@@ -568,7 +526,7 @@ fn handed_effects(
                         Some(at) if at != index => handed[effect.0] = true,
                         Some(_) => {}
                     }
-                    if layer.canvas.is_some() || layer.remote_frame.is_some() {
+                    if layer.remote_frame.is_some() {
                         handed[effect.0] = true;
                     }
                 }
@@ -1093,13 +1051,10 @@ fn snap_out(rect: RectF, grid: f32) -> RectF {
 }
 
 impl PendingLayer {
-    /// The space the layer's content is in: a canvas's or remote frame's own,
-    /// its sticky box's translation, its container's scroll translation, or
-    /// the root's.
+    /// The space the layer's content is in: a remote frame's own, its
+    /// sticky box's translation, its container's scroll translation, or the
+    /// root's.
     pub fn transform(&self, trees: &PropertyTrees) -> TransformNodeId {
-        if let Some(canvas) = self.canvas {
-            return canvas.state.transform;
-        }
         if let Some(remote_frame) = self.remote_frame {
             return remote_frame.state.transform;
         }
@@ -1113,14 +1068,12 @@ impl PendingLayer {
             .map_or(TransformNodeId(0), |s| trees.scroll(s).scroll_translation)
     }
 
-    /// The clip the compositor applies to the whole layer: a canvas's or
-    /// remote frame's own (and so all around it), the ancestor clip outside a
-    /// promoted perspective layer, the one its sticky box is under, its
-    /// container's overflow clip, or none.
+    /// The clip the compositor applies to the whole layer: a remote frame's
+    /// own (and so all around it), the ancestor clip outside a promoted
+    /// perspective layer, the one its sticky box is under, its container's
+    /// overflow clip, or none.
     pub fn clip(&self, trees: &PropertyTrees) -> ClipNodeId {
-        let base = if let Some(canvas) = self.canvas {
-            canvas.state.clip
-        } else if let Some(remote_frame) = self.remote_frame {
+        let base = if let Some(remote_frame) = self.remote_frame {
             remote_frame.state.clip
         } else if let Some(clip) = self.perspective_clip {
             clip

@@ -1,0 +1,5 @@
+# One canvas of 8192x8192, as big as a texture Viz takes, filled with a
+# gradient every frame: 256 MiB of pixels in the renderer, of which only
+# the tiles it covers on the screen go to the browser's Viz.
+page = "canvas-of-8192-every-frame.html"
+timeout = 90

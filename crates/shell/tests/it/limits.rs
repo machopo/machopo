@@ -25,11 +25,10 @@ fn rgb(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 3] {
     [pixels[at], pixels[at + 1], pixels[at + 2]]
 }
 
-/// A canvas wider than a texture Viz takes is drawn into its layer's
-/// tiles, as Blink draws one it can't composite, rather than handed to the
-/// GPU, which can't take it; one that fits is a layer of its own. Both
-/// look the same: red on the left, green on the right, scaled into their
-/// boxes.
+/// A canvas is drawn into its layer's tiles whatever its size: one wider
+/// than any texture Viz takes too, which no layer of its own could be.
+/// Both look the same: red on the left, green on the right, scaled into
+/// their boxes.
 #[test]
 fn a_canvas_too_big_for_a_texture() {
     for width in [16_385, 8_192] {

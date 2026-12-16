@@ -25,7 +25,3 @@ mod stacking;
 mod svg;
 mod tables;
 mod theme;
-
-/// Viz's texture limit, `protocol::viz::MAX_TEXTURE_SIZE`: the biggest
-/// canvas that is a layer of its own.
-pub const MAX_TEXTURE_SIZE: u32 = 8192;

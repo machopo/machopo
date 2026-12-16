@@ -1,8 +1,8 @@
 //! Paint's output into the compositor's layers (the end of Blink's
 //! `PaintArtifactCompositor`, and its `PropertyTreeManager`): each pending
-//! layer becomes a `PictureLayer`, or a canvas's a `TextureLayer` of its
-//! bitmap, and the paint property tree nodes the layers are under become
-//! the compositor's. A layer keeps its id from one
+//! layer becomes a `PictureLayer` (or a remote frame's a `SurfaceLayer`),
+//! and the paint property tree nodes the layers are under become the
+//! compositor's. A layer keeps its id from one
 //! paint to the next, with what it painted, so the compositor rasters again
 //! only what changed (Blink's `RasterInvalidator`).
 
@@ -12,8 +12,7 @@ use std::sync::Arc;
 use compositor::{
     ClipNode, ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerId, LayerProperties,
     PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId, ScrollTreeNode,
-    StickyPositionConstraint, StickyRegions, SurfaceLayer, TextureLayer, TransformNode,
-    TransformNodeId,
+    StickyPositionConstraint, StickyRegions, SurfaceLayer, TransformNode, TransformNodeId,
 };
 use compositor_paint::{DisplayItemList, PaintOp};
 use gfx::{Color, SizeF};
@@ -81,7 +80,7 @@ fn layer_keys(
         .iter()
         .enumerate()
         .map(|(index, layer)| {
-            if layer.canvas.is_some() || layer.remote_frame.is_some() {
+            if layer.remote_frame.is_some() {
                 return None;
             }
             let scroller = layer.scroller.map(|s| trees.scroll(s).element);
@@ -136,19 +135,14 @@ pub(crate) struct StickyBoxes {
 
 /// `blink::PaintArtifactCompositor`, across paints of a document: each
 /// layer's id, what it last painted, and the display list made of it.
+#[derive(Default)]
 pub(crate) struct PaintArtifactCompositor {
     layers: HashMap<LayerKey, KeptLayer>,
     /// The keys of the layers in `layers` by their places.
     places: HashMap<LayerPlace, LayerKey>,
-    /// The canvases that are layers, by element: each keeps its layer's id
-    /// while it is one.
-    canvases: HashMap<gfx::NodeId, LayerId>,
     /// The remote frames that are surface layers, by `<iframe>` element: each
     /// keeps its layer's id while it is one.
     remote_frames: HashMap<gfx::NodeId, LayerId>,
-    /// The biggest canvas that is a layer of its own: the texture Viz
-    /// takes (smaller in tests).
-    max_texture_size: u32,
     /// The mask layers of the path clips the compositor draws, by clip:
     /// each keeps its id, and its display list, while its paths and bounds
     /// are the same (nothing to raster again).
@@ -158,23 +152,6 @@ pub(crate) struct PaintArtifactCompositor {
 /// A path clip's mask layer: its id, the paths and bounds it was made of,
 /// and its display list.
 type Mask = (LayerId, Arc<[gfx::Path]>, gfx::RectF, Arc<DisplayItemList>);
-
-impl Default for PaintArtifactCompositor {
-    fn default() -> Self {
-        Self {
-            layers: HashMap::new(),
-            places: HashMap::new(),
-            canvases: HashMap::new(),
-            remote_frames: HashMap::new(),
-            max_texture_size: protocol::viz::MAX_TEXTURE_SIZE,
-            masks: HashMap::new(),
-        }
-    }
-}
-
-/// A canvas's bitmap as a layer shows it: its snapshot, and whether it is
-/// opaque (`alpha: false`); `None` if it shows nothing.
-pub(crate) type CanvasSnapshot<'a> = &'a dyn Fn(gfx::NodeId) -> Option<(gfx::ImageData, bool)>;
 
 /// An attached remote `<iframe>`'s Viz [`SurfaceId`] and optional activation
 /// synchronization deadline in frames, or `None` if no live surface is
@@ -190,11 +167,7 @@ impl PaintArtifactCompositor {
     /// scroll hit test `region` and the frames' `attribution` for input.
     /// The first layer is the document's own, opaque. A layer that was
     /// there last time ([`LayerKey`], or else [`LayerPlace`]) keeps its id,
-    /// and says what to raster again; a new one is rastered whole. A
-    /// canvas's layer
-    /// shows its bitmap as `canvases` has it now (not its display item's,
-    /// which may be one kept from an earlier paint); one that shows
-    /// nothing is left out.
+    /// and says what to raster again; a new one is rastered whole.
     #[expect(
         clippy::too_many_arguments,
         reason = "each is a part of what paint made that the compositor's trees take"
@@ -210,11 +183,9 @@ impl PaintArtifactCompositor {
         remote_ask: &gfx::NodeIdHashSet,
         sticky: &StickyBoxes,
         is_main_frame: bool,
-        canvases: CanvasSnapshot<'_>,
         remote_frames: RemoteFrameSurface<'_>,
     ) -> (Vec<Layer>, PropertyTrees) {
-        let pending =
-            paint::layerize_with(artifact, trees, document, self.max_texture_size, composited);
+        let pending = paint::layerize_with(artifact, trees, document, composited);
         let effects = paint::composited_effects(trees, &pending);
         let mut manager =
             PropertyTreeManager::new(trees, composited, sticky, artifact.device_scale_factor);
@@ -238,7 +209,6 @@ impl PaintArtifactCompositor {
                 *taken = last_places.get(place).and_then(|key| last.remove(key));
             }
         }
-        let mut last_canvases = std::mem::take(&mut self.canvases);
         let mut last_remote_frames = std::mem::take(&mut self.remote_frames);
         let mut last_masks = std::mem::take(&mut self.masks);
         let mut layers = Vec::with_capacity(pending.len());
@@ -253,20 +223,6 @@ impl PaintArtifactCompositor {
                     fixed: layer.fixed,
                     blend_mode: BlendMode::SrcOver,
                 };
-                if let Some(canvas) = layer.canvas {
-                    let (snapshot, opaque) = canvases(canvas.element)?;
-                    let id = last_canvases
-                        .remove(&canvas.element)
-                        .unwrap_or_else(LayerId::next);
-                    self.canvases.insert(canvas.element, id);
-                    return Some(Layer::Texture(TextureLayer {
-                        id,
-                        bounds: SizeF::new(bounds.width, bounds.height),
-                        snapshot,
-                        contents_opaque: opaque,
-                        properties,
-                    }));
-                }
                 if let Some(remote) = layer.remote_frame {
                     let (surface_id, deadline_in_frames) = remote_frames(remote.element)?;
                     let id = last_remote_frames
@@ -424,11 +380,6 @@ impl PaintArtifactCompositor {
                 blend_mode: BlendMode::DstIn,
             },
         })
-    }
-
-    /// The layer the canvas `element` is, if the last update made it one.
-    pub(crate) fn canvas_layer(&self, element: gfx::NodeId) -> Option<LayerId> {
-        self.canvases.get(&element).copied()
     }
 
     /// The surface layer the remote `<iframe>` `element` is, if the last
@@ -870,16 +821,20 @@ mod tests {
         compositor: &mut PaintArtifactCompositor,
         html: &str,
     ) -> (Vec<PictureLayer>, PropertyTrees) {
-        let (layers, trees) = compose_with(compositor, html, &|_| None, &|_| None);
+        let (layers, trees) = compose_with(compositor, html, &|_| None);
         let pictures = layers
             .into_iter()
             .map(|layer| match layer {
                 Layer::Picture(layer) => layer,
-                Layer::Texture(_) | Layer::Surface(_) => panic!("no canvas or surface here"),
+                Layer::Surface(_) => panic!("no surface here"),
             })
             .collect();
         (pictures, trees)
     }
+
+    /// A canvas's snapshot as paint asks for it; `None` if it shows
+    /// nothing.
+    type CanvasSnapshot<'a> = &'a dyn Fn(gfx::NodeId) -> Option<gfx::ImageData>;
 
     /// The canvases' snapshots as paint asks for them.
     struct Painted<'a>(CanvasSnapshot<'a>);
@@ -890,19 +845,17 @@ mod tests {
         }
 
         fn canvas(&self, element: gfx::NodeId) -> Option<gfx::ImageData> {
-            (self.0)(element).map(|(snapshot, _)| snapshot)
+            (self.0)(element)
         }
     }
 
-    /// [`compose`], the canvases painted with what `painted` says and
-    /// shown in their layers with what `canvases` says.
+    /// [`compose`], the canvases painted with what `painted` says.
     fn compose_with(
         compositor: &mut PaintArtifactCompositor,
         html: &str,
         painted: CanvasSnapshot<'_>,
-        canvases: CanvasSnapshot<'_>,
     ) -> (Vec<Layer>, PropertyTrees) {
-        compose_layers(compositor, html, painted, canvases, None)
+        compose_layers(compositor, html, painted, None)
     }
 
     /// [`compose_with`], the containers that are layers `layers` (by scroll
@@ -913,7 +866,6 @@ mod tests {
         compositor: &mut PaintArtifactCompositor,
         html: &str,
         painted: CanvasSnapshot<'_>,
-        canvases: CanvasSnapshot<'_>,
         layers: Option<Vec<bool>>,
     ) -> (Vec<Layer>, PropertyTrees) {
         let (mut tree, _, mut text) = crate::testing::box_tree(html);
@@ -969,7 +921,6 @@ mod tests {
             &remote_ask,
             &sticky,
             true,
-            canvases,
             &|_| None,
         )
     }
@@ -1134,7 +1085,6 @@ mod tests {
                <div style='width: 100px; height: 50px; overflow: auto'><div style='height: 300px'></div></div>
                <div style='height: 300px'></div>
              </div>",
-            &|_| None,
             &|_| None,
             Some(vec![false, true, false, true, false]),
         );
@@ -1388,119 +1338,37 @@ mod tests {
         )
     }
 
-    /// A canvas that can be a layer is a `TextureLayer` of its bitmap as it
-    /// is now, over its content box, between the layers of what is painted
-    /// before and after it. It keeps its id while it is one; scaled to
-    /// nothing it is painted into the page, and is no layer.
+    /// A canvas is painted into the layer it is in, between what is
+    /// painted before and after it, its snapshot an image there as paint
+    /// has it: no layer of its own, whatever the size of its bitmap (past
+    /// the biggest texture Viz takes too), turned or scaled to nothing.
     #[test]
-    fn a_canvas_is_a_texture_layer_of_its_snapshot_that_keeps_its_id() {
-        let element = std::cell::Cell::new(None);
-        let old = gfx::ImageData::decoded(gfx::Size::new(1, 1), vec![0, 0, 0, 255]);
-        let new = gfx::ImageData::decoded(gfx::Size::new(1, 1), vec![0, 0, 255, 255]);
-        let painted = |canvas| {
-            element.set(Some(canvas));
-            Some((old.clone(), false))
-        };
-        let mut compositor = PaintArtifactCompositor::default();
-        let (layers, _) = compose_with(&mut compositor, &canvas_page(""), &painted, &|_| {
-            Some((new.clone(), true))
-        });
-        let element = element.get().expect("the canvas was painted");
-        assert_eq!(layers.len(), 3, "{layers:?}");
-        assert!(matches!(layers[0], Layer::Picture(_)));
-        assert!(matches!(layers[2], Layer::Picture(_)));
-        let Layer::Texture(texture) = &layers[1] else {
-            panic!("{:?}", layers[1]);
-        };
-        // The bitmap now, not the one painted.
-        assert_eq!(texture.snapshot.id, new.id);
-        assert!(texture.contents_opaque);
-        assert_eq!(texture.bounds, SizeF::new(20.0, 10.0));
-        assert_eq!(texture.properties.origin, gfx::PointF::new(6.0, 16.0));
-        assert_eq!(compositor.canvas_layer(element), Some(texture.id));
-        let id = texture.id;
-
-        let (again, _) = compose_with(&mut compositor, &canvas_page(""), &painted, &|_| {
-            Some((old.clone(), false))
-        });
-        assert_eq!(again[1].id(), id);
-        assert_eq!(compositor.canvas_layer(element), Some(id));
-
-        let (flattened, _) = compose_with(
-            &mut compositor,
-            &canvas_page("transform: scale(0, 1)"),
-            &painted,
-            &|_| Some((old.clone(), false)),
-        );
-        assert!(
-            flattened
-                .iter()
-                .all(|layer| matches!(layer, Layer::Picture(_)))
-        );
-        assert_eq!(compositor.canvas_layer(element), None);
-    }
-
-    /// A canvas whose bitmap is wider or taller than a texture Viz takes is
-    /// no layer: its bitmap is drawn in the page's layer, as painted. One
-    /// as big as the texture is a layer.
-    #[test]
-    fn a_canvas_too_big_for_a_texture_is_painted_into_the_page() {
-        for (size, layer) in [
-            (gfx::Size::new(4, 4), true),
-            (gfx::Size::new(5, 1), false),
-            (gfx::Size::new(1, 5), false),
+    fn a_canvas_is_painted_into_the_layer_it_is_in() {
+        let too_big = protocol::viz::MAX_TEXTURE_SIZE + 1;
+        for (style, size) in [
+            ("", gfx::Size::new(1, 1)),
+            ("", gfx::Size::new(too_big, 1)),
+            ("transform: rotate(10deg)", gfx::Size::new(1, 1)),
+            ("transform: scale(0, 1)", gfx::Size::new(1, 1)),
         ] {
             let pixels = vec![0; gfx::Size::checked_byte_size(size).unwrap()];
             let snapshot = gfx::ImageData::decoded(size, pixels);
-            let mut compositor = PaintArtifactCompositor {
-                max_texture_size: 4,
-                ..Default::default()
-            };
             let (layers, _) = compose_with(
-                &mut compositor,
-                &canvas_page(""),
-                &|_| Some((snapshot.clone(), false)),
-                &|_| Some((snapshot.clone(), false)),
+                &mut PaintArtifactCompositor::default(),
+                &canvas_page(style),
+                &|_| Some(snapshot.clone()),
             );
-            let textures = layers
-                .iter()
-                .filter(|layer| matches!(layer, Layer::Texture(_)))
-                .count();
-            assert_eq!(textures, usize::from(layer), "{size:?}: {layers:?}");
-            let drawn = layers.iter().any(|layer| {
-                let Layer::Picture(picture) = layer else {
-                    return false;
-                };
-                picture.display_list.ops().iter().any(|op| {
-                    matches!(op, compositor_paint::PaintOp::DrawImage { image, .. } if image.id == snapshot.id)
-                })
-            });
-            assert_eq!(drawn, !layer, "{size:?}");
+            let [Layer::Picture(picture)] = &layers[..] else {
+                panic!("{style} {size:?}: {layers:?}");
+            };
+            assert!(
+                picture.display_list.ops().iter().any(|op| matches!(
+                    op,
+                    compositor_paint::PaintOp::DrawImage { image, .. } if image.id == snapshot.id
+                )),
+                "{style} {size:?}"
+            );
         }
-    }
-
-    /// A canvas that shows nothing by the time its layer is made (reset
-    /// after it was painted) has no layer.
-    #[test]
-    fn a_canvas_that_shows_nothing_has_no_layer() {
-        let snapshot = gfx::ImageData::decoded(gfx::Size::new(1, 1), vec![0, 0, 0, 255]);
-        let element = std::cell::Cell::new(None);
-        let mut compositor = PaintArtifactCompositor::default();
-        let (layers, _) = compose_with(
-            &mut compositor,
-            &canvas_page(""),
-            &|canvas| {
-                element.set(Some(canvas));
-                Some((snapshot.clone(), false))
-            },
-            &|_| None,
-        );
-        assert!(
-            layers
-                .iter()
-                .all(|layer| matches!(layer, Layer::Picture(_)))
-        );
-        assert_eq!(compositor.canvas_layer(element.get().unwrap()), None);
     }
 
     /// A sticky box the compositor moves: its translation node has layout's
@@ -1523,14 +1391,13 @@ mod tests {
              </div>
              <div style='height: 2000px'></div>",
             &|_| None,
-            &|_| None,
             Some(vec![false]),
         );
         let layers: Vec<PictureLayer> = layers
             .into_iter()
             .map(|layer| match layer {
                 Layer::Picture(layer) => layer,
-                Layer::Texture(_) | Layer::Surface(_) => panic!("no canvas or surface here"),
+                Layer::Surface(_) => panic!("no surface here"),
             })
             .collect();
         let sticky: Vec<(TransformNodeId, StickyPositionConstraint)> = trees
@@ -1651,7 +1518,6 @@ mod tests {
             &remote_ask,
             &sticky,
             false,
-            &|_| None,
             &|node| (node == iframe).then_some((surface_id, None)),
         );
         let pic = layers
@@ -1688,7 +1554,6 @@ mod tests {
             &remote_ask,
             &sticky,
             true,
-            &|_| None,
             &|node| (node == iframe).then_some((surface_id, None)),
         );
         let pic2 = layers2
@@ -1743,7 +1608,6 @@ mod tests {
                 &Default::default(),
                 &StickyBoxes::default(),
                 true,
-                &|_| None,
                 &|_| None,
             )
         };

@@ -365,6 +365,56 @@ onload = () => {
     assert_eq!(pixel(15, 15), [0, 255, 0, 255], "at its new width");
 }
 
+/// A canvas drawn again once it is on the screen, and one whose control
+/// went to an `OffscreenCanvas` on the main thread, its frame committed
+/// again: each painted again into the page's tiles, the new pixels shown
+/// in place of the ones drawn before. Both are red once loaded; the press,
+/// which goes once the loaded page is drawn, turns them lime.
+#[test]
+fn drawn_again_once_shown() {
+    let url = site(
+        "again",
+        r#"<!DOCTYPE html>
+<body style="margin: 0">
+<canvas id=c width=10 height=10 style="display: block"></canvas>
+<canvas id=p width=10 height=10 style="display: block"></canvas>
+<script>
+const ctx = document.getElementById('c').getContext('2d');
+const placeholder = document.getElementById('p').transferControlToOffscreen().getContext('2d');
+const fill = color => {
+  for (const context of [ctx, placeholder]) {
+    context.fillStyle = color;
+    context.fillRect(0, 0, 10, 10);
+  }
+};
+onload = () => fill('red');
+onmousedown = () => fill('lime');
+</script>"#,
+    );
+    let button = protocol::input::MouseButton::Left;
+    let press = protocol::input::InputEvent::MouseDown {
+        x: 50.0,
+        y: 50.0,
+        button,
+        buttons: button.buttons_bit(),
+        modifiers: protocol::input::Modifiers::NONE,
+        click_count: 1,
+    };
+    let loaded = headless::render(&url, SIZE, 1.0, true).expect("drawn");
+    let frame = headless::render_after_input(&url, SIZE, 1.0, true, &[press]).expect("drawn");
+    for (name, frame, want) in [
+        ("loaded", &loaded, [255, 0, 0, 255]),
+        ("pressed", &frame, [0, 255, 0, 255]),
+    ] {
+        let pixel = |x: usize, y: usize| {
+            let i = (y * SIZE.width as usize + x) * 4;
+            <[u8; 4]>::try_from(&frame.pixels[i..i + 4]).unwrap()
+        };
+        assert_eq!(pixel(5, 5), want, "{name}: the canvas");
+        assert_eq!(pixel(5, 15), want, "{name}: the placeholder");
+    }
+}
+
 /// `getImageData` reads what was drawn (the bitmap on the canvas raster
 /// thread: the main thread waits for its snapshot), what `putImageData`
 /// wrote over it after, and after the second read, the bitmap taken back

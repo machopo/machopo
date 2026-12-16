@@ -10,7 +10,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 0 `bench.py ipc` 加 canvas 的 case，量今天的 machopo 和 Chrome | ✅ | 2026-12-16 |
-| 1a canvas 一律畫進 tile：拿掉 `canvas_layer`、`TextureLayer`、`create_from`；canvas 相關的 reftest 和 WPT | | |
+| 1a canvas 一律畫進 tile：拿掉 `canvas_layer`、`TextureLayer`、`create_from`；canvas 相關的 reftest 和 WPT | ✅ | 2026-12-16 |
 | 1b tile 拿不到 region 時等；`CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile；送的結果不丟 | | |
 | 1c headless 的 process renderer 給 shared image；拿掉帶在 frame 裡的像素 | | |
 | 2a 預算一個 process 一份（renderer 和 Viz） | | |
@@ -22,6 +22,11 @@
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
+| canvas 畫進它所在的 layer，不論大小、樣式 | `cargo test -p paint --test it layerize::a_canvas`；`cargo test -p renderer --lib a_canvas_is_painted_into_the_layer_it_is_in` |
+| 畫過的 canvas（包括 `transferControlToOffscreen()` 的）重畫它蓋到的 tile | `cargo test -p renderer --lib a_drawn_canvas_is_painted_again_in_its_layer`；`cargo test -p shell --test it canvas::drawn_again_once_shown` |
+| 很多 canvas 每個畫面重畫，renderer 不被結束 | `python3 scripts/test.py boundary canvases-every-frame` |
+| 8,192² 的 canvas 每個畫面重畫，畫得出來 | `python3 scripts/test.py boundary canvas-of-8192-every-frame` |
+| 一個畫面重畫一個 canvas：和重畫一塊 tile 一樣的訊息和複製 | `cargo test -p shell --test it hot_paths::a_canvas_drawn_ten_frames` |
 
 ## 做過的檢查
 
@@ -78,3 +83,65 @@
   | `canvases-shown-small` | CPU ms／畫面 | 67.1 | 29.2 | 2.30 |
   | `canvas-one-to-one` | ms／畫面 | 16.7（16.7–16.7） | 16.7（16.7–16.7） | 1.00 |
   | `canvas-one-to-one` | CPU ms／畫面 | 4.67 | 3.87 | 1.21 |
+
+### 1a：canvas 一律畫進 tile（2026-12-16，Linux）
+
+- **拿掉的**：
+  - `paint`：`CanvasLayer`、`PendingLayer::canvas`、`canvas_layer` 和 `layerize` 的 `max_texture_size` 參數；
+  - `compositor`：`TextureLayer`、`LayerImpl::Texture`、`SnapshotPixels`、`SharedImages::create_from`；
+  - `renderer`：canvas 的 texture 換快照（`swap_canvas_textures`、`FrameView::take_canvas_textures` 的 span）；快照的「不透明」只剩 `dom` 匯出 bitmap 時用，renderer 不再帶著。
+- **改的**：`FrameView::canvases_drawn` 一律把 canvas 標成要重畫、要 paint：它的 item 換成新的快照，raster invalidation 只蓋 canvas 的範圍。`transferControlToOffscreen()` 的 canvas 也走同一條路（`apply_placeholder_frames` 記成畫過）。
+- **測試**：
+  - `paint` 的 `layerize`：
+    - canvas 當 layer 的 4 個測試換成 2 個：`a_canvas_is_painted_into_the_layer_it_is_in` 在 8 種樣式下（沒有、opacity、blur、平移、斜切、放大、縮成 0、圓角的 overflow）只有一個 layer、在 root 的 effect 和 transform；`a_canvas_in_a_scroller_layer_is_painted_into_it`。
+    - 原本用 canvas 當「能自己帶 clip 的 layer」的 4 個 clip 和 effect 的測試改用捲動容器，預期不變、都通過。先試過換成 out-of-process 的 iframe，不行：remote frame 的 layer 帶不了非軸對齊的 clip（`layer_can_bear`），`an_effects_group_is_around_its_layers_clips` 得到多一個 `AxisAlignment`。
+  - `compositor`：拿掉 texture layer 的 5 個測試和 `create_from` 的 1 個。
+  - `renderer`：`compositing` 的 3 個 canvas 測試換成 `a_canvas_is_painted_into_the_layer_it_is_in`（一般的、超過 `MAX_TEXTURE_SIZE` 的、轉 10 度的、壓扁的，都是 picture layer 裡的一個 `DrawImage`）；`frame_view` 的測試改名 `a_drawn_canvas_is_painted_again_in_its_layer`，看重畫的範圍只有 canvas。
+  - `shell`：
+    - 新的 `canvas::drawn_again_once_shown`：一般的 canvas 和 `transferControlToOffscreen()` 的 canvas 在 load 時畫紅色；按一下（headless 在載入的畫面畫出來之後才送輸入）畫綠色，畫面上是綠色。
+    - 新的 `hot_paths::a_canvas_drawn_ten_frames`：每個畫面重畫一個 100×100 的 canvas，和 `ten_frames` 一樣每個畫面 5 則、像素複製 1 次。`docs/hot-paths.md` 加了這一列。
+    - `limits::a_canvas_too_big_for_a_texture` 沒改，現在兩種寬度都畫進 tile。
+  - 量測工具：`speedometer_test.py` 的 span 清單拿掉 `FrameView::take_canvas_textures`。
+  - 7 個 reftest 的標題和註解原本寫 canvas 是 layer，改成現在的行為；預期結果不變。
+- **壓力測試**（`test.py boundary`，`ci` profile）：
+  - `canvases-every-frame` 的預期改成通過（原本是 renderer 的佇列滿、被結束，intermittent）：Browser 長了 3 MiB，renderer 1,672 MiB。macOS 原本的預期（Browser 的記憶體超過上限）一起拿掉：原因是 Viz 收了 24 張快照，現在只收 tile。這一段沒有在 macOS 上跑。
+  - 新的 `canvas-of-8192-every-frame`：一個 8,192² 的 canvas 每個畫面畫一次漸層，30 個畫面。通過：Browser 長了 9 MiB，renderer 1,392 MiB。之前這個大小是 layer，快照 256 MiB，超過一則訊息的上限，畫不出來。
+  - Chrome（`--browser chrome`）兩個都通過：8,192² 的 renderer 1,188 MiB；24 個的 1,704 MiB。
+  - 8,192² 的 renderer 多的記憶體：raster 第一次用一張快照時把它整張複製成 pixmap（`raster/src/vello_backend.rs` 的 `decoded`），每個畫面一張新的快照就多 256 MiB。寫 RFC 時的實測已經看到這次複製（`details.md` 的「canvas 當 layer 和畫進 tile（第 1 條）」），是選 C 時算進去的代價。
+- **reftest 和 WPT**：
+  - machopo 自己的 reftest 全部跑（`python3 scripts/test.py reftest`）：168 個都和預期一樣，沒有非預期的通過。
+  - WPT 的 `html/canvas/` 和 `html/semantics/embedded-content/the-canvas-element/`：1,539 個測試（3,379 個檢查），都和預期一樣，1 個是停用的。
+- **不穩定的測試，找到原因**（都是計數或時間窗的假設在極端負載下不成立，不是多送了訊息）：
+  - 方法：24 個核都跑忙迴圈，同時跑 `shell` 的 `canvas::`、`hot_paths::`、`limits::`（32 個），各 3 次。
+  - 新的測試原本數「載入後畫了 3 個畫面」（紅、綠、拿掉 `reftest-wait`），加壓時每次只數到 2：
+    - `frames_drawn_after_load` 從「收到 `DidFinishLoad` 之後要的那個畫面」之後算起；
+    - 負載下這個來回比頁面等的兩個 rAF 慢，紅色那一個畫面就不在數裡。
+    - 改成用輸入排先後，不數畫面：headless 在載入的畫面畫出來之後才送輸入。改了之後加壓 3 次都通過。
+  - `canvas::a_draw_asks_for_a_frame`（原本就有）：加壓時 3 次裡壞 2 到 3 次，載入後只數到 1 個畫面，要 2 個。
+    - 把第二個 timer 從 600 ms 拉到 3 秒還是 1 個，所以不是兩個畫面合併，是 100 ms 的那一畫落在 load 的那個畫面裡。
+    - 和這一段無關：load 的那個畫面裡還沒有 canvas 的內容。
+    - RFC 0109 記過它在加壓時 453 次壞 3 次（那時是多一個畫面）。
+  - `hot_paths::ten_frames`（原本就有，沒有 canvas）：加壓時多數到一次 `SharedImagePixelsReturned` 和 `ipc::CopyFromSharedBuffer`，是時間窗開始之前那個畫面的 tile，GPU thread 晚了才複製。
+  - 新的 `hot_paths::a_canvas_drawn_ten_frames`：加壓時多 1 到 2 個 `DidNotProduceFrame`（和多的 `BeginFrame` 或少的 `SubmitCompositorFrame`）：main thread 趕不上一個 vsync，Viz 多送了一個 `BeginFrame`。
+  - 不加壓時同一組連跑 5 次都通過。第一次跑時 `a_draw_asks_for_a_frame` 和 `ten_frames` 壞過一次，那時同時在跑 `sanity.py`。
+- **mutation test**（`mutate-1a.toml`，5 個，全部抓到）：
+  - `renderer` 的 `a_drawn_canvas_is_painted_again_in_its_layer` 抓到：畫過的 canvas 沒有標成要重畫；沒有要 paint；留著舊的快照。
+  - `shell` 的 `canvas::drawn_again_once_shown` 抓到：沒有標成要重畫（載入的畫面上 canvas 是白的，手動套一次確認原因）；`transferControlToOffscreen()` 的 canvas 沒有快照。
+- `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 都通過。
+- **情境**：畫面上看不出差別，用現有的：`python3 scripts/test.py scenarios canvas offscreen-canvas`（`canvas`、`canvas-animation`、`offscreen-canvas`）都通過。
+- **量測工具的測試**（拿掉了一個 trace 的 span）：`blink_perf_test.py` 46 個（1 個跳過）、`census_test.py` 5 個通過；`raster_test.py` 的兩個和 `speedometer_test.py` 的一個失敗，和 RFC 0205、0211 在 `main` 上記的同樣三個，和這一段無關。
+- **量測**（`python3 scripts/bench.py ipc --cases canvases-shown-small,canvas-one-to-one`，3 次輪流；machopo 是 `34f7378a` 加上這一段沒 commit 的改動，`perf`）：和第 0 段的基準在同一台機器上，但不是輪流跑的；正式的比較在第 2d 段用 `--against`。
+  - 顯示得小的：每個畫面 45.2 → 38.8 ms，CPU 67.1 → 48.3 ms（少 28%）。Chrome 28.8 ms、30.2 CPU ms。
+  - 1:1 的：照樣 60 fps（16.7 ms），CPU 4.67 → 6.93 ms（多 2.3 ms，多的是 compositor 重新 raster canvas 蓋到的 tile，和快照第一次被 raster 用時整張複製）。Chrome 3.83 CPU ms。
+  - 和寫 RFC 時的實測一致：C 在顯示得小的少 28–29%，1:1 多 2.4–3.1 ms。
+
+  | Case | 單位 | machopo | Chrome | machopo ÷ Chrome |
+  | --- | --- | --- | --- | --- |
+  | `canvases-shown-small` | ms／畫面 | 38.8（38.7–38.8） | 28.8（28.7–29.0） | 1.35 |
+  | `canvases-shown-small` | CPU ms／畫面 | 48.3 | 30.2 | 1.60 |
+  | `canvas-one-to-one` | ms／畫面 | 16.7（16.7–16.7） | 16.7（16.6–16.7） | 1.00 |
+  | `canvas-one-to-one` | CPU ms／畫面 | 6.93 | 3.83 | 1.81 |
+- **其他測試**：
+  - `cargo test -p paint -p compositor -p renderer -p viz -p protocol`：都通過（paint 12 + 400、compositor 208、renderer 299、viz 175 等）。
+  - `cargo test -p shell --test it -- canvas:: hot_paths:: limits::`：32 個都通過。
+  - `cargo fmt --check`；`cargo clippy -p paint -p compositor -p renderer -p viz -p protocol -p shell --all-targets -- -D warnings`（`PaintArtifactCompositor` 少了一個欄位之後，`Default` 改成 derive）。

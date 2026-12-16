@@ -1227,6 +1227,67 @@ fn ten_frames() {
     );
 }
 
+/// Ten frames of a canvas drawn every frame: the same five messages a
+/// frame as a box moved, and the one tile under the canvas copied once
+/// onto the GPU. The canvas is painted into the page's layer, so only the
+/// tile it covers is rastered again; none of its bitmap goes to Viz.
+#[test]
+fn a_canvas_drawn_ten_frames() {
+    let page = "<!DOCTYPE html><body style='margin: 0'>\
+        <canvas id=c width=100 height=100 style='display: block'></canvas>";
+    let routes = [("/", Route::ok("text/html", page))];
+    // Two colors, so the tile isn't one color (which goes to Viz as its
+    // color, not its pixels).
+    let body = r"return new Promise(resolve => {
+        let n = 0;
+        const ctx = document.getElementById('c').getContext('2d');
+        function frame() {
+            ctx.fillStyle = `rgb(${n * 10}, 0, 0)`;
+            ctx.fillRect(0, 0, 100, 50);
+            ctx.fillStyle = 'blue';
+            ctx.fillRect(0, 50, 100, 50);
+            if (n == 5) performance.mark('before');
+            if (n == 15) { performance.mark('after'); resolve(true); return; }
+            n++;
+            requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+    });";
+    let main_frame = "ProxyMain::BeginMainFrame";
+    let edges = (
+        Edge::Snapped {
+            mark: "before",
+            snap: main_frame,
+        },
+        Edge::Snapped {
+            mark: "after",
+            snap: main_frame,
+        },
+    );
+    let counted = count("canvas-frames", PROCESS, &routes, "/", edges, body);
+    assert_eq!(
+        counted.lines(true, TILES),
+        [
+            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [Chrome_IOThread]",
+            "10 Receive CompositorFrameSinkMsg::CreateSharedImage [VizCompositorThread]",
+            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [Chrome_IOThread]",
+            "10 Receive CompositorFrameSinkMsg::DestroySharedImage [VizCompositorThread]",
+            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [Chrome_IOThread]",
+            "10 Receive CompositorFrameSinkMsg::SubmitCompositorFrame [VizCompositorThread]",
+            "10 Receive CompositorMsg::BeginFrame [Chrome_ChildIOThread]",
+            "10 Receive CompositorMsg::BeginFrame [Compositor]",
+            "10 Receive CompositorMsg::SharedImagePixelsReturned [Chrome_ChildIOThread]",
+            "10 Receive CompositorMsg::SharedImagePixelsReturned [Compositor]",
+            "10 Send CompositorFrameSinkMsg::CreateSharedImage [Compositor]",
+            "10 Send CompositorFrameSinkMsg::DestroySharedImage [Compositor]",
+            "10 Send CompositorFrameSinkMsg::SubmitCompositorFrame [Compositor]",
+            "10 Send CompositorMsg::BeginFrame [VizCompositorThread]",
+            "10 Send CompositorMsg::SharedImagePixelsReturned [CrGpuMain]",
+            "10 tiles ipc::CopyFromSharedBuffer [CrGpuMain]",
+        ]
+    );
+}
+
 /// A mouse press the browser's UI thread sends the page, which listens
 /// for it: the event to the compositor, which hands it to the main thread
 /// and answers; the main thread tells the browser of the user's

@@ -20,7 +20,7 @@ use crate::synced_scroll_offset::SyncedScrollOffset;
 use crate::{
     ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerProperties, LayerTreeFrameSink,
     LayerTreeSettings, PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId,
-    ScrollOffsets, SurfaceLayer, SwapPromise, TextureLayer,
+    ScrollOffsets, SurfaceLayer, SwapPromise,
 };
 
 /// Outcome of [`LayerTreeHostImpl::scroll_from`]: whether any scroller moved
@@ -413,18 +413,9 @@ impl PictureLayerImpl {
     }
 }
 
-/// `cc::TextureLayerImpl`: a texture layer, and its snapshot as a resource
-/// once it is made (on the GPU, if there is one).
-struct TextureLayerImpl {
-    layer: TextureLayer,
-    /// With its shared image, as a tile's.
-    resource: Option<(TransferableResource, Option<crate::ClientSharedImage>)>,
-}
-
 /// `cc::LayerImpl`'s kinds.
 enum LayerImpl {
     Picture(PictureLayerImpl),
-    Texture(TextureLayerImpl),
     Surface(SurfaceLayer),
 }
 
@@ -432,7 +423,6 @@ impl LayerImpl {
     fn id(&self) -> crate::LayerId {
         match self {
             Self::Picture(layer) => layer.layer.id,
-            Self::Texture(layer) => layer.layer.id,
             Self::Surface(layer) => layer.id,
         }
     }
@@ -440,7 +430,6 @@ impl LayerImpl {
     fn bounds(&self) -> SizeF {
         match self {
             Self::Picture(layer) => layer.layer.bounds,
-            Self::Texture(layer) => layer.layer.bounds,
             Self::Surface(layer) => layer.bounds,
         }
     }
@@ -448,19 +437,16 @@ impl LayerImpl {
     fn properties(&self) -> LayerProperties {
         match self {
             Self::Picture(layer) => layer.layer.properties,
-            Self::Texture(layer) => layer.layer.properties,
             Self::Surface(layer) => layer.properties,
         }
     }
 
     /// Its content's physical pixels per CSS px along each axis: its
-    /// tiles', or a snapshot's / surface's, at the device's.
+    /// tiles', or a surface's, at the device's.
     fn contents_scale(&self, device_scale_factor: f32) -> Vector2dF {
         match self {
             Self::Picture(layer) => layer.tiling.contents_scale,
-            Self::Texture(_) | Self::Surface(_) => {
-                Vector2dF::new(device_scale_factor, device_scale_factor)
-            }
+            Self::Surface(_) => Vector2dF::new(device_scale_factor, device_scale_factor),
         }
     }
 }
@@ -607,16 +593,6 @@ thread_local! {
     static TILE_PIXELS: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::default();
 }
 
-/// A canvas's snapshot's pixels as the bytes of a message: the snapshot's
-/// own, shared.
-struct SnapshotPixels(Arc<dyn AsRef<[u8]> + Send + Sync>);
-
-impl AsRef<[u8]> for SnapshotPixels {
-    fn as_ref(&self) -> &[u8] {
-        (*self.0).as_ref()
-    }
-}
-
 /// What a tile came out as: of one color, or its pixels, put on the GPU
 /// (then not kept) if there is one, by the thread that rastered it.
 enum Rastered {
@@ -708,20 +684,6 @@ impl LayerTreeHostImpl {
                             _ => PictureLayerTiling::new(size, contents_scale, tile_size),
                         };
                         LayerImpl::Picture(PictureLayerImpl { layer, tiling })
-                    }
-                    // The same snapshot keeps its resource: it is put on the
-                    // GPU once (`TextureLayer::SetNeedsDisplay` gives a new
-                    // one).
-                    Layer::Texture(layer) => {
-                        let resource = match last {
-                            Some(LayerImpl::Texture(last))
-                                if last.layer.snapshot == layer.snapshot =>
-                            {
-                                last.resource.clone()
-                            }
-                            _ => None,
-                        };
-                        LayerImpl::Texture(TextureLayerImpl { layer, resource })
                     }
                     Layer::Surface(layer) => LayerImpl::Surface(layer),
                 }
@@ -835,13 +797,6 @@ impl LayerTreeHostImpl {
                     }
                     is.layer.invalidation.as_deref().unwrap_or(&all)
                 }
-                // A new snapshot: all of it.
-                (LayerImpl::Texture(was), LayerImpl::Texture(is)) => {
-                    if was.layer.snapshot == is.layer.snapshot {
-                        continue;
-                    }
-                    &all
-                }
                 // A new embedded surface id, fallback, or background color.
                 (LayerImpl::Surface(was), LayerImpl::Surface(is)) => {
                     if was == is {
@@ -940,9 +895,6 @@ impl LayerTreeHostImpl {
                             !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..)))
                         });
                     }
-                    // Its snapshot is put on the new GPU at the next
-                    // `prepare_tiles`.
-                    LayerImpl::Texture(layer) => layer.resource = None,
                     LayerImpl::Surface(_) => {}
                 }
             }
@@ -971,7 +923,7 @@ impl LayerTreeHostImpl {
                 .iter()
                 .filter_map(|layer| match layer {
                     LayerImpl::Picture(layer) => Some(layer),
-                    LayerImpl::Texture(_) | LayerImpl::Surface(_) => None,
+                    LayerImpl::Surface(_) => None,
                 })
                 .flat_map(|layer| layer.tiling.tiles.values())
                 .filter(|t| t.draw_info.is_some())
@@ -1460,46 +1412,6 @@ impl LayerTreeHostImpl {
         {
             let layer = match layer {
                 LayerImpl::Picture(layer) => layer,
-                // A snapshot not on the GPU yet: put there (once for each),
-                // or kept as pixels where there is no GPU. A canvas drawn on
-                // another thread is waited for (Viz waits on the resource's
-                // sync token); one whose pixels never came has no resource,
-                // and isn't drawn.
-                LayerImpl::Texture(layer) => {
-                    if layer.resource.is_none() && layer.layer.snapshot.wait_ready() {
-                        let snapshot = &layer.layer.snapshot;
-                        let size = snapshot
-                            .decoded
-                            .expect("a texture layer's snapshot is decoded");
-                        let id = ResourceId(self.resource_ids.get_next());
-                        // By a message, the snapshot's own pixels shared
-                        // with Viz, not copied.
-                        let image = self.settings.shared_images.as_ref().map(|images| {
-                            images.create_from(
-                                size,
-                                bytes::Bytes::from_owner(SnapshotPixels(snapshot.bytes.clone())),
-                            )
-                        });
-                        let shared_image = image
-                            .as_ref()
-                            .map(|image| protocol::viz::SharedImage::from_mailbox(image.mailbox()));
-                        let pixels = match shared_image {
-                            Some(_) => protocol::BigBuffer::new(),
-                            None => protocol::BigBuffer::copy_from_slice(snapshot.as_bytes()),
-                        };
-                        layer.resource = Some((
-                            TransferableResource {
-                                id,
-                                size,
-                                format: ResourceFormat::Rgba8Premul,
-                                pixels,
-                                shared_image,
-                            },
-                            image,
-                        ));
-                    }
-                    continue;
-                }
                 LayerImpl::Surface(_) => continue,
             };
             // The interest rect in the layer's own space: its bounds there,
@@ -2645,7 +2557,7 @@ impl Drawing<'_> {
 
     /// Appends the quads of `group` (of `self.groups`), front to back, to
     /// `out`, drawn from `target`: its layers' (`PictureLayerImpl::
-    /// AppendQuads`, `TextureLayerImpl::AppendQuads`), and a quad for each
+    /// AppendQuads`, `SurfaceLayerImpl::AppendQuads`), and a quad for each
     /// render surface in it, whose pass goes into `passes` first. What it
     /// draws, in `target`'s pixels.
     fn draw_group(
@@ -2874,48 +2786,6 @@ impl Drawing<'_> {
         };
         let layer = match layer {
             LayerImpl::Picture(layer) => layer,
-            // `TextureLayerImpl::AppendQuads`: one quad, the snapshot
-            // scaled bilinearly into the layer's bounds (whole pixels
-            // where it is only moved, as its place is).
-            LayerImpl::Texture(layer) => {
-                let (resource, _) = layer.resource.as_ref()?;
-                let bounds = layer.layer.bounds;
-                let size = SizeF::new(bounds.width * scale, bounds.height * scale);
-                let rect = if to_target.as_translation().is_some() {
-                    RectF::new(0.0, 0.0, size.width.round(), size.height.round())
-                } else {
-                    RectF::from_size(size)
-                };
-                let drawn = cut_to(rect);
-                if drawn.is_empty() || drawn.intersect(&visible).is_empty() {
-                    return None;
-                }
-                // All of the snapshot, or the part the cut leaves.
-                let texels = resource.size.to_f32();
-                let tex_coord_rect = if drawn == rect {
-                    RectF::from_size(texels)
-                } else {
-                    let (across, down) = (texels.width / rect.width, texels.height / rect.height);
-                    RectF::new(
-                        (drawn.x - rect.x) * across,
-                        (drawn.y - rect.y) * down,
-                        drawn.width * across,
-                        drawn.height * down,
-                    )
-                };
-                out.states.push(state(rect));
-                resources.push(resource.clone());
-                quads.push(DrawQuad {
-                    rect: drawn,
-                    shared_quad_state: index,
-                    material: Material::Texture {
-                        resource_id: resource.id,
-                        tex_coord_rect,
-                        nearest_neighbor: false,
-                    },
-                });
-                return Some((map_rect(&to_target, drawn), clip_rect));
-            }
             // `SurfaceLayerImpl::AppendQuads`: one `SurfaceDrawQuad` in the
             // layer's bounds. Never crop `quad.rect` with `clips.in_layer`
             // because `SurfaceAggregator` shifts the child by `(rect.x, rect.y)`;
@@ -4314,7 +4184,7 @@ mod tests {
                         .values()
                         .filter(|t| t.draw_info.is_none())
                         .count(),
-                    LayerImpl::Texture(_) | LayerImpl::Surface(_) => 0,
+                    LayerImpl::Surface(_) => 0,
                 })
                 .sum::<usize>();
             assert_eq!(tiles, 0, "every tile has what it is drawn with");
@@ -5781,189 +5651,6 @@ mod tests {
         assert!(frames.lock().unwrap().is_empty());
     }
 
-    /// A canvas's layer of `snapshot`, at (10, 20), 4×2 CSS px.
-    fn texture_layer(snapshot: gfx::ImageData) -> crate::TextureLayer {
-        crate::TextureLayer {
-            id: LayerId(7),
-            bounds: SizeF::new(4.0, 2.0),
-            snapshot,
-            contents_opaque: false,
-            properties: LayerProperties {
-                origin: gfx::PointF::new(10.0, 20.0),
-                ..Default::default()
-            },
-        }
-    }
-
-    fn snapshot(pixel: [u8; 4]) -> gfx::ImageData {
-        gfx::ImageData::decoded(Size::new(2, 1), [pixel, pixel].concat())
-    }
-
-    /// The document, white, then `texture` over it. The document's tiles
-    /// are rastered once: the display list is the same each time.
-    fn with_texture(host: &mut LayerTreeHost<SingleThreadProxy>, texture: crate::TextureLayer) {
-        let document = PictureLayer {
-            id: LayerId(1),
-            bounds: SizeF::new(100.0, 100.0),
-            display_list: solid(100.0, 100.0, Color::WHITE),
-            contents_opaque: true,
-            background_color: Color::WHITE,
-            invalidation: Some(Arc::from([])),
-            properties: Default::default(),
-        };
-        host.set_layers(
-            [crate::Layer::from(document), crate::Layer::from(texture)],
-            PropertyTrees::default(),
-        );
-    }
-
-    /// The texture quad of `frame` (the front one), and its resource.
-    fn texture_quad(
-        frame: &CompositorFrame,
-    ) -> (protocol::viz::DrawQuad, protocol::viz::TransferableResource) {
-        let pass = frame.root_pass().unwrap();
-        let quad = pass.quad_list[0];
-        let Material::Texture { resource_id, .. } = quad.material else {
-            panic!("not a texture: {:?}", quad.material);
-        };
-        let resource = frame
-            .resource_list
-            .iter()
-            .find(|r| r.id == resource_id)
-            .unwrap()
-            .clone();
-        (quad, resource)
-    }
-
-    /// A texture layer is one quad over what is under it, its snapshot
-    /// scaled bilinearly into its bounds in device pixels.
-    #[test]
-    fn a_texture_layer_is_one_bilinear_quad_of_its_snapshot_over_the_layers_before() {
-        let (mut host, frames) = host();
-        with_texture(&mut host, texture_layer(snapshot([0, 0, 255, 255])));
-        host.set_viewport_rect_and_scale(Size::new(100, 100), 2.0, LocalSurfaceId::default());
-        assert_eq!(host.composite(), Some(1));
-        let frames = frames.lock().unwrap();
-        let (quad, resource) = texture_quad(&frames[0]);
-        let pass = frames[0].root_pass().unwrap();
-        assert_eq!(drawn_at(pass, &quad), RectF::new(20.0, 40.0, 8.0, 4.0));
-        assert_eq!(
-            quad.material,
-            Material::Texture {
-                resource_id: resource.id,
-                tex_coord_rect: RectF::new(0.0, 0.0, 2.0, 1.0),
-                nearest_neighbor: false,
-            }
-        );
-        assert_eq!(resource.size, Size::new(2, 1));
-        assert_eq!(&*resource.pixels, &[0, 0, 255, 255, 0, 0, 255, 255]);
-        // The document's tiles are behind it, only moved to whole pixels:
-        // drawn 1:1 (from the nearest texels, Viz finds).
-        assert!(pass.quad_list[1..].iter().all(|q| {
-            let state = pass.shared_quad_state_list[q.shared_quad_state];
-            let moved = state.quad_to_target_transform.as_translation();
-            matches!(
-                q.material,
-                Material::Texture { .. } | Material::SolidColor { .. }
-            ) && moved.is_some_and(|at| at.x.fract() == 0.0 && at.y.fract() == 0.0)
-        }));
-    }
-
-    /// A canvas drawn on another thread: its snapshot is waited for before
-    /// it is put on the GPU (Viz waiting on the sync token); one whose
-    /// pixels never come has no quad.
-    #[test]
-    fn a_texture_layer_waits_for_its_snapshots_pixels() {
-        let (mut host, frames) = host();
-        let (pending, filler) = gfx::ImageData::pending(Size::new(2, 1));
-        let fill = std::thread::spawn(move || {
-            // Late enough that the upload is waiting by then.
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            filler.fill(Arc::new([0, 0, 255, 255].repeat(2)));
-        });
-        with_texture(&mut host, texture_layer(pending));
-        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
-        assert_eq!(host.composite(), Some(1));
-        fill.join().unwrap();
-        let (never, filler) = gfx::ImageData::pending(Size::new(2, 1));
-        drop(filler);
-        with_texture(&mut host, texture_layer(never));
-        host.composite();
-        let frames = frames.lock().unwrap();
-        let (_, resource) = texture_quad(&frames[0]);
-        assert_eq!(&*resource.pixels, &[0, 0, 255, 255, 0, 0, 255, 255]);
-        // None drawn where the layer is (its bounds at 10,20).
-        let last = frames.last().unwrap().root_pass().unwrap();
-        assert!(
-            last.quad_list
-                .iter()
-                .all(|q| drawn_at(last, q) != RectF::new(10.0, 20.0, 4.0, 2.0)),
-            "{:?}",
-            last.quad_list
-        );
-    }
-
-    /// The same snapshot keeps its resource, and rasters nothing; a new one
-    /// gets a new resource and damages only the layer, leaving the
-    /// document's tiles as they are.
-    #[test]
-    fn a_texture_layer_puts_each_snapshot_on_the_gpu_once() {
-        let gpu = FakeGpu::default();
-        let (mut host, frames) = host_with(Some(gpu.images.clone()));
-        let blue = snapshot([0, 0, 255, 255]);
-        with_texture(&mut host, texture_layer(blue.clone()));
-        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
-        host.composite();
-        let made = gpu.made();
-        // Committed again with the same snapshot: nothing made.
-        with_texture(&mut host, texture_layer(blue));
-        host.composite();
-        assert_eq!(gpu.made(), made);
-        // A new snapshot: one new shared image, the layer's.
-        with_texture(&mut host, texture_layer(snapshot([255, 0, 0, 255])));
-        host.composite();
-        assert_eq!(gpu.made(), made + 1);
-        let frames = frames.lock().unwrap();
-        let (_, first) = texture_quad(&frames[0]);
-        let (_, kept) = texture_quad(&frames[1]);
-        let (_, new) = texture_quad(&frames[2]);
-        assert_eq!(kept.id, first.id);
-        assert_ne!(new.id, first.id);
-        assert!(new.shared_image.is_some() && new.pixels.is_empty());
-        // The second frame changed nothing; the third only the layer.
-        assert_eq!(damage(&frames[1]), RectF::default());
-        assert_eq!(damage(&frames[2]), RectF::new(10.0, 20.0, 4.0, 2.0));
-        // The document's tile resources are the same in all three.
-        let tiles = |frame: &CompositorFrame| {
-            frame.root_pass().unwrap().quad_list[1..]
-                .iter()
-                .filter_map(|q| match q.material {
-                    Material::Texture { resource_id, .. } => Some(resource_id),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(tiles(&frames[2]), tiles(&frames[0]));
-    }
-
-    /// The GPU lost, a texture layer's snapshot is put on the new one.
-    #[test]
-    fn a_texture_layer_is_put_on_a_new_gpu() {
-        let gpu = FakeGpu::default();
-        let (mut host, frames) = host_with(Some(gpu.images.clone()));
-        with_texture(&mut host, texture_layer(snapshot([0, 0, 255, 255])));
-        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
-        host.composite();
-        let made = gpu.made();
-        host.did_lose_layer_tree_frame_sink();
-        host.composite();
-        assert!(gpu.made() > made);
-        let frames = frames.lock().unwrap();
-        let (_, before) = texture_quad(&frames[0]);
-        let (_, after) = texture_quad(frames.last().unwrap());
-        assert_ne!(after.id, before.id);
-    }
-
     /// `bounds` of `list` alone, under a node of `matrix`, in a 200x200
     /// viewport at 1x.
     fn under(
@@ -6004,7 +5691,7 @@ mod tests {
     fn picture(host: &LayerTreeHost<SingleThreadProxy>, index: usize) -> &super::PictureLayerImpl {
         match &host.host_impl().active_tree.as_ref().unwrap().layers[index] {
             LayerImpl::Picture(layer) => layer,
-            LayerImpl::Texture(_) | LayerImpl::Surface(_) => panic!("not a picture layer"),
+            LayerImpl::Surface(_) => panic!("not a picture layer"),
         }
     }
 
@@ -6440,22 +6127,6 @@ mod tests {
         host.composite();
         let prepared = host.host_impl().tiles_prepared();
         assert_eq!((prepared.rastered, prepared.over_budget), (1, 1));
-    }
-
-    /// A new snapshot damages the texture layer's bounds at the device's
-    /// scale.
-    #[test]
-    fn a_texture_layers_damage_is_at_the_devices_scale() {
-        let (mut host, frames) = host();
-        with_texture(&mut host, texture_layer(snapshot([0, 0, 255, 255])));
-        host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
-        host.composite();
-        with_texture(&mut host, texture_layer(snapshot([255, 0, 0, 255])));
-        host.composite();
-        assert_eq!(
-            damage(&frames.lock().unwrap()[1]),
-            RectF::new(20.0, 40.0, 8.0, 4.0)
-        );
     }
 
     /// An effect after the root (`parent` its index), in the document's
@@ -7089,7 +6760,7 @@ mod tests {
             host.composite();
             let tiles = match &host.host_impl().active_tree.as_ref().unwrap().layers[1] {
                 LayerImpl::Picture(layer) => layer.tiling.tiles.len(),
-                LayerImpl::Texture(_) | LayerImpl::Surface(_) => panic!("a picture layer"),
+                LayerImpl::Surface(_) => panic!("a picture layer"),
             };
             assert_eq!(tiles > 0, made, "sigma {sigma}");
         }

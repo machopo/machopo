@@ -1559,7 +1559,7 @@ mod tests {
             frame(
                 vec![
                     solid(RED, RectF::new(1.0, 1.0, 2.0, 2.0)),
-                    // Sampled bilinearly (a canvas's layer).
+                    // Sampled bilinearly (a turned layer's tile).
                     bilinear(texture(1, RectF::new(0.0, 0.0, 8.0, 8.0))),
                 ],
                 vec![resource(1)],

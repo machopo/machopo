@@ -1,9 +1,9 @@
 <!DOCTYPE html>
 <title>C4: paths: a rect path filled, a fill cut to a clip, lines with flat and square ends and dashes, a rounded rect and a circle</title>
 <link rel="match" href="c4-paths-ref.html">
-<!-- The canvas is a layer of its own, drawn on transparent and composited
-     onto the page; the reference's rounded corners are drawn on white. The
-     two round the corners' anti-aliased pixels 1 apart on macOS arm64. -->
+<!-- The canvas is drawn on transparent and its image painted onto the
+     page; the reference's rounded corners are drawn on white. The two
+     round the corners' anti-aliased pixels 1 apart on macOS arm64. -->
 <meta name="fuzzy" content="maxDifference=0-1;totalPixels=0-80">
 <style>
   html, body { margin: 0 }

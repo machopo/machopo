@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<title>A canvas of 8192x8192 drawn every frame</title>
+<script src="/harness.js"></script>
+<body style="margin: 0">
+<script>
+(async () => {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 8192;
+  document.body.append(canvas);
+  const context = canvas.getContext('2d');
+  let drawing = true;
+  // A gradient, not one color: a tile of one color goes to Viz as its
+  // color, not its pixels.
+  const draw = () => {
+    const gradient = context.createLinearGradient(0, 0, 8192, 8192);
+    gradient.addColorStop(0, 'hsl(' + Math.random() * 360 + ', 50%, 50%)');
+    gradient.addColorStop(1, 'hsl(' + Math.random() * 360 + ', 50%, 30%)');
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, 8192, 8192);
+    if (drawing) requestAnimationFrame(draw);
+  };
+  draw();
+  await expect('a canvas of 8192x8192 drawn for 30 frames', frames(30).then(() => 'drawn'), 'drawn', 60);
+  drawing = false;
+  done();
+})();
+</script>

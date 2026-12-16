@@ -61,12 +61,7 @@ fn scroller(style: &str) -> Painted {
 fn a_translated_scroller_is_a_layer_between_what_is_before_and_after_it() {
     let p = scroller("");
     assert_eq!(paint::composited_scrollers(&p.pre.trees), [true]);
-    let layers = paint::layerize(
-        &p.artifact,
-        &p.pre.trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
     let scrollers: Vec<_> = layers.iter().map(|l| l.scroller).collect();
     assert_eq!(scrollers, [None, Some(ScrollNodeId(0)), None]);
     // Every chunk once, in order.
@@ -96,12 +91,7 @@ fn scrollers_with_nothing_to_scroll_or_scaled_to_nothing_stay_painted() {
             [false],
             "{style}"
         );
-        let layers = paint::layerize(
-            &p.artifact,
-            &p.pre.trees,
-            layout::document_size(&p.view),
-            crate::MAX_TEXTURE_SIZE,
-        );
+        let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
         let document = layout::document_size(&p.view);
         assert_eq!(
             layers,
@@ -114,7 +104,6 @@ fn scrollers_with_nothing_to_scroll_or_scaled_to_nothing_stay_painted() {
                 chunks: 0..p.artifact.chunks.len(),
                 effect: EffectNodeId(0),
                 bounds: RectF::new(0.0, 0.0, document.width, document.height),
-                canvas: None,
                 remote_frame: None,
             }],
             "{style}"
@@ -412,18 +401,13 @@ fn the_documents_layer_comes_first_even_with_nothing_in_it() {
            <div style='height: 300px; background-color: green'></div>
          </div>",
     );
-    let layers = paint::layerize(
-        &p.artifact,
-        &p.pre.trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
     assert_eq!(layers[0].scroller, None);
     assert!(layers[0].chunks.is_empty());
     assert_eq!(layers[1].scroller, Some(ScrollNodeId(0)));
     let p = paint_html("<div></div>");
     assert_eq!(
-        paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE),
+        paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT),
         [PendingLayer {
             scroller: None,
             sticky: None,
@@ -433,7 +417,6 @@ fn the_documents_layer_comes_first_even_with_nothing_in_it() {
             chunks: 0..0,
             effect: EffectNodeId(0),
             bounds: RectF::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height),
-            canvas: None,
             remote_frame: None,
         }]
     );
@@ -445,12 +428,7 @@ fn the_documents_layer_comes_first_even_with_nothing_in_it() {
 #[test]
 fn a_scroller_layers_content_is_in_its_own_space() {
     let p = scroller("border-top: 10px solid");
-    let layers = paint::layerize(
-        &p.artifact,
-        &p.pre.trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
     let layer = &layers[1];
     assert_eq!(layer.bounds.y, 60.0, "under the border");
     let list = layer.display_list(&p.artifact, &p.pre.trees);
@@ -476,12 +454,7 @@ fn a_scroller_layer_is_on_the_device_pixel_grid() {
     let html = SCROLLER.replace("STYLE", "margin-top: 0.25px");
     for (dsf, y) in [(1.0, 50.0), (2.0, 50.5)] {
         let p = paint_html_at(&html, dsf);
-        let layers = paint::layerize(
-            &p.artifact,
-            &p.pre.trees,
-            layout::document_size(&p.view),
-            crate::MAX_TEXTURE_SIZE,
-        );
+        let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
         let bounds = layers[1].bounds;
         assert_eq!(bounds.y, y, "at {dsf}x");
         assert_eq!(bounds.bottom(), y + 300.0, "at {dsf}x");
@@ -492,12 +465,7 @@ fn a_scroller_layer_is_on_the_device_pixel_grid() {
 /// px: `html` painted at `dsf`.
 fn after_bounds(html: &str, dsf: f32) -> RectF {
     let p = paint_html_at(html, dsf);
-    let layers = paint::layerize(
-        &p.artifact,
-        &p.pre.trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
     assert_eq!(layers.len(), 3, "before, the scroller, after");
     layers[2].bounds
 }
@@ -620,12 +588,7 @@ fn fixed_content_is_a_layer_of_its_own() {
          </div>
          <div style='height: 2000px; background-color: blue'></div>",
     );
-    let layers = paint::layerize(
-        &p.artifact,
-        &p.pre.trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
     let fixed: Vec<&PendingLayer> = layers.iter().filter(|layer| layer.fixed).collect();
     // One layer for all of it: what is under the fixed box is fixed too,
     // transform of its own or not.
@@ -712,12 +675,7 @@ fn paint_canvases(html: &str) -> Painted {
 }
 
 fn layers_of(p: &Painted) -> Vec<PendingLayer> {
-    paint::layerize(
-        &p.artifact,
-        &p.pre.trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    )
+    paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view))
 }
 
 /// A canvas in `style`, with something before and after it.
@@ -730,102 +688,57 @@ fn canvas(style: &str) -> Painted {
     ))
 }
 
-/// A canvas is a layer of its own (Blink's foreign layer of a composited
-/// canvas), as big as its content box, in its own space; what is painted
-/// before and after it is in other layers, the one after above it.
-#[test]
-fn a_canvas_is_a_layer_of_its_own_between_what_is_before_and_after_it() {
-    let p = canvas("");
-    let layers = layers_of(&p);
-    let index = layers
+/// The chunk of the canvas's item.
+fn canvas_chunk(p: &Painted) -> usize {
+    p.artifact
+        .chunks
         .iter()
-        .position(|layer| layer.canvas.is_some())
-        .expect("a canvas layer");
-    let layer = &layers[index];
-    assert_eq!(layer.bounds, RectF::new(1.0, 11.0, 20.0, 10.0));
-    assert_eq!(layer.chunks.len(), 1);
-    let chunk = &p.artifact.chunks[layer.chunks.start];
-    assert_eq!(
-        p.artifact.items[chunk.items.start].kind,
-        paint::DisplayItemKind::Canvas
-    );
-    let canvas = layer.canvas.unwrap();
-    assert_eq!(canvas.state, chunk.state);
-    assert_eq!(layer.transform(&p.pre.trees), chunk.state.transform);
-    assert_eq!(layer.clip(&p.pre.trees), chunk.state.clip);
-    // The red and the border before it, the text after.
-    assert_eq!(index, 1, "{layers:?}");
-    assert_eq!(layers.len(), 3, "{layers:?}");
+        .position(|chunk| {
+            p.artifact.items[chunk.items.start].kind == paint::DisplayItemKind::Canvas
+        })
+        .expect("a canvas's chunk")
 }
 
-/// Under an opacity or a filter, a canvas is a layer in it, the effect the
-/// compositor's (handed to it: a texture has no effect painted in).
-/// Flattened, it is painted into the page: nothing scaled to nothing is
-/// drawn.
+/// A canvas is painted into the layer it is in, with what is before and
+/// after it (Blink's canvas drawn on the CPU while Viz composites on the
+/// GPU: not composited), under an effect, a transform, a rounded clip or
+/// none: no layer of its own, and no effect handed to the compositor for
+/// it.
 #[test]
-fn a_canvas_under_an_effect_is_a_layer_in_it_flattened_painted() {
-    for style in ["opacity: 0.5", "filter: blur(1px)"] {
-        let p = canvas(style);
-        let layers = layers_of(&p);
-        let index = layers
-            .iter()
-            .position(|layer| layer.canvas.is_some())
-            .expect("a canvas layer");
-        let effect = p.artifact.chunks[layers[index].chunks.start].state.effect;
-        assert_eq!(layers[index].effect, effect, "{style}");
-        let node = &p.pre.trees.effect[effect.0];
-        assert!(node.opacity == 0.5 || node.filter.is_some(), "{style}");
-        assert_eq!(
-            paint::composited_effects(&p.pre.trees, &layers)[index],
-            [paint::CompositedEffect::Effect(effect)],
-            "{style}"
-        );
-    }
-    // On the canvas alone (no border painted around it): handed all the
-    // same, its layer a texture.
-    let alone =
-        paint_canvases("<canvas width=20 height=10 style='display: block; opacity: 0.5'></canvas>");
-    let layers = layers_of(&alone);
-    let index = layers
-        .iter()
-        .position(|layer| layer.canvas.is_some())
-        .expect("a canvas layer");
-    assert_ne!(layers[index].effect, EffectNodeId(0));
-    let p = canvas("transform: scale(0)");
-    let layers = layers_of(&p);
-    assert!(layers.iter().all(|layer| layer.canvas.is_none()));
-    // Its item is in the page's layer.
-    assert!(
-        p.artifact
-            .items
-            .iter()
-            .any(|item| item.kind == paint::DisplayItemKind::Canvas)
-    );
-    // Under a translation, a skew or a scale, a layer in its own space
-    // (not the root's).
+fn a_canvas_is_painted_into_the_layer_it_is_in() {
     for style in [
+        "",
+        "opacity: 0.5",
+        "filter: blur(1px)",
         "transform: translate(5px, 5px)",
         "transform: matrix(1, 0.2, 0, 1, 0, 0)",
         "transform: scale(2)",
+        "transform: scale(0)",
+        "overflow: hidden; border-radius: 5px",
     ] {
         let p = canvas(style);
-        let layer = layers_of(&p)
-            .into_iter()
-            .find(|layer| layer.canvas.is_some())
-            .expect("a canvas layer");
-        let chunk = &p.artifact.chunks[layer.chunks.start];
-        assert_ne!(chunk.state.transform, TransformNodeId(0), "{style}");
+        let layers = layers_of(&p);
+        assert_eq!(layers.len(), 1, "{style}: {layers:?}");
+        assert!(layers[0].chunks.contains(&canvas_chunk(&p)), "{style}");
+        assert_eq!(layers[0].effect, EffectNodeId(0), "{style}");
         assert_eq!(
-            layer.transform(&p.pre.trees),
-            chunk.state.transform,
+            layers[0].transform(&p.pre.trees),
+            TransformNodeId(0),
             "{style}"
         );
     }
+    // On the canvas alone, under its own opacity: painted in all the same.
+    let alone =
+        paint_canvases("<canvas width=20 height=10 style='display: block; opacity: 0.5'></canvas>");
+    let layers = layers_of(&alone);
+    assert_eq!(layers.len(), 1, "{layers:?}");
+    assert_eq!(layers[0].effect, EffectNodeId(0));
 }
 
-/// In a scroller that is a layer, a canvas's layer is moved with it.
+/// In a scroller that is a layer, a canvas is painted into the scroller's
+/// layer, and so moves with it.
 #[test]
-fn a_canvas_in_a_scroller_layer_scrolls_with_it() {
+fn a_canvas_in_a_scroller_layer_is_painted_into_it() {
     let p = paint_canvases(
         "<style>html, body { margin: 0 }</style>
          <div style='width: 100px; height: 50px; overflow: auto'>
@@ -834,60 +747,12 @@ fn a_canvas_in_a_scroller_layer_scrolls_with_it() {
          </div>",
     );
     assert_eq!(paint::composited_scrollers(&p.pre.trees), [true]);
+    let chunk = canvas_chunk(&p);
     let layer = layers_of(&p)
         .into_iter()
-        .find(|layer| layer.canvas.is_some())
-        .expect("a canvas layer");
+        .find(|layer| layer.chunks.contains(&chunk))
+        .expect("the canvas's layer");
     assert_eq!(layer.scroller, Some(ScrollNodeId(0)));
-    // Its space is under the scroller's scroll translation.
-    let scrolled = p
-        .pre
-        .trees
-        .scroll(paint::ScrollNodeId(0))
-        .scroll_translation;
-    let mut node = Some(layer.transform(&p.pre.trees));
-    let mut under = false;
-    while let Some(t) = node {
-        under |= t == scrolled;
-        node = p.pre.trees.transform[t.0].parent;
-    }
-    assert!(under);
-}
-
-/// A canvas under a rounded clip (its own `border-radius`) is a layer,
-/// cut to it; under two as well, the outer one on a render surface's quad.
-#[test]
-fn a_canvas_is_a_layer_under_rounded_clips() {
-    let rounded = paint_canvases(
-        "<canvas width=20 height=10 style='display: block; border-radius: 5px'></canvas>",
-    );
-    let layer = layers_of(&rounded)
-        .into_iter()
-        .find(|layer| layer.canvas.is_some())
-        .expect("a canvas layer");
-    // Cut to its own rounded clip.
-    let chunk = &rounded.artifact.chunks[layer.chunks.start];
-    assert_ne!(chunk.state.clip, ClipNodeId(0));
-    assert_eq!(layer.clip(&rounded.pre.trees), chunk.state.clip);
-    let two = paint_canvases(
-        "<div style='width: 200px; height: 200px; overflow: hidden; border-radius: 20px'>
-           <canvas width=20 height=10 style='display: block; border-radius: 5px'></canvas>
-         </div>",
-    );
-    let layers = layers_of(&two);
-    let index = layers
-        .iter()
-        .position(|layer| layer.canvas.is_some())
-        .expect("a canvas layer");
-    let effects = paint::composited_effects(&two.pre.trees, &layers);
-    assert!(
-        matches!(
-            effects[index][..],
-            [paint::CompositedEffect::RoundedCorner(_)]
-        ),
-        "{:?}",
-        effects[index]
-    );
 }
 
 /// A fixed box a `transform` around it contains scrolls with it: it is
@@ -901,12 +766,7 @@ fn a_contained_fixed_box_is_no_fixed_layer() {
          </div>
          <div style='height: 2000px; background-color: blue'></div>",
     );
-    let layers = paint::layerize(
-        &p.artifact,
-        &p.pre.trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
     assert!(layers.iter().all(|layer| !layer.fixed), "{layers:?}");
 }
 
@@ -982,12 +842,7 @@ fn a_sticky_box_the_compositor_moves_is_a_layer() {
         <div style='position: sticky; top: 0; height: 20px; background: green'></div>
         <div style='height: 2000px; background: red'></div>";
     let p = paint_html(html);
-    let layers = paint::layerize(
-        &p.artifact,
-        &p.pre.trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, layout::document_size(&p.view));
     let owners: Vec<_> = layers
         .iter()
         .map(|l| (l.scroller, l.sticky.is_some()))
@@ -1050,12 +905,7 @@ fn a_container_in_a_sticky_box_moves_with_it() {
         <div style='height: 2000px'></div>";
     let p = paint_html(html);
     let trees = &p.pre.trees;
-    let layers = paint::layerize(
-        &p.artifact,
-        trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, trees, layout::document_size(&p.view));
     let owners: Vec<_> = layers
         .iter()
         .map(|l| (l.scroller, l.sticky.is_some()))
@@ -1278,12 +1128,7 @@ fn a_sticky_layer_is_under_the_clips_around_it() {
         <div style='height: 2000px'></div>";
     let p = paint_html(html);
     let trees = &p.pre.trees;
-    let layers = paint::layerize(
-        &p.artifact,
-        trees,
-        layout::document_size(&p.view),
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let layers = paint::layerize(&p.artifact, trees, layout::document_size(&p.view));
     let sticky = layers
         .iter()
         .find(|l| l.sticky.is_some())
@@ -1361,20 +1206,22 @@ fn a_layer_doesnt_paint_the_effect_it_is_handed() {
 /// its own space (Blink's `EffectStateMayBe2dAxisMisalignedToRenderSurface`).
 #[test]
 fn a_clip_under_an_opacity_that_may_be_drawn_off_its_axes_gets_its_space() {
-    let p = paint_canvases(
+    let p = paint_html(
         "<style>html, body { margin: 0 }</style>
          <div style='position: absolute; left: 50px; top: 50px; width: 200px; opacity: 0.5; transform: rotate(30deg)'>
            <div style='height: 10px; background: yellow'></div>
            <div style='width: 100px; height: 100px; overflow: hidden; transform: rotate(-30deg)'>
-             <canvas width=20 height=10 style='display: block; transform: rotate(10deg)'></canvas>
+             <div style='width: 60px; height: 40px; overflow: auto; transform: rotate(10deg)'>
+               <div style='height: 300px; background: blue'></div>
+             </div>
            </div>
          </div>",
     );
     let layers = layers_of(&p);
     let index = layers
         .iter()
-        .position(|l| l.canvas.is_some())
-        .expect("a canvas layer");
+        .position(|l| l.scroller.is_some())
+        .expect("a scroller's layer");
     let effects = paint::composited_effects(&p.pre.trees, &layers);
     assert!(
         matches!(
@@ -1393,26 +1240,27 @@ fn a_clip_under_an_opacity_that_may_be_drawn_off_its_axes_gets_its_space() {
 /// opacity's render surface's quad (over two layers) or on the layer's
 /// (over one): one on the layer's axes but not the opacity's keeps the axes
 /// of neither for sure, and gets an effect of its own space. (The opacity's
-/// layers are canvases under the clip: a layer of other content has the
+/// layers are scrollers under the clip: a layer of other content has the
 /// root's clip, the clip painted in it, and the opacity's group is around
 /// that, the clip on the layers' quads.)
 #[test]
 fn a_clip_over_an_opacity_that_may_bear_it_off_its_axes_gets_its_space() {
-    let p = paint_canvases(
-        "<style>html, body { margin: 0 } canvas { display: block; transform: rotate(30deg) }</style>
+    let p = paint_html(
+        "<style>html, body { margin: 0 }
+                .s { width: 60px; height: 40px; overflow: auto; transform: rotate(30deg) }</style>
          <div style='position: absolute; left: 100px; top: 50px; width: 200px; height: 150px;
                      overflow: hidden; transform: rotate(30deg)'>
            <div style='opacity: 0.5; transform: rotate(-30deg)'>
-             <canvas width=20 height=10></canvas>
-             <canvas width=20 height=10></canvas>
+             <div class='s'><div style='height: 300px; background: blue'></div></div>
+             <div class='s'><div style='height: 300px; background: blue'></div></div>
            </div>
          </div>",
     );
     let layers = layers_of(&p);
     let index = layers
         .iter()
-        .position(|l| l.canvas.is_some())
-        .expect("a canvas layer");
+        .position(|l| l.scroller.is_some())
+        .expect("a scroller's layer");
     let effects = paint::composited_effects(&p.pre.trees, &layers);
     assert!(
         matches!(
@@ -1431,7 +1279,7 @@ fn a_clip_over_an_opacity_that_may_bear_it_off_its_axes_gets_its_space() {
 /// opacity's the compositor may drop): a clip on a turned filter's or
 /// path clip's axes is drawn into it, and needs no effect of its own; on a
 /// turned opacity's, it may be drawn into the root's pass, off its axes,
-/// and gets one (the canvas in it, turned again, can't bear it).
+/// and gets one (the scroller in it, turned again, can't bear it).
 #[test]
 fn a_clip_on_a_filters_axes_is_drawn_into_its_render_surface() {
     for (style, synthesized) in [
@@ -1442,20 +1290,22 @@ fn a_clip_on_a_filters_axes_is_drawn_into_its_render_surface() {
         ),
         ("opacity: 0.5", true),
     ] {
-        let p = paint_canvases(&format!(
+        let p = paint_html(&format!(
             "<style>html, body {{ margin: 0 }}</style>
              <div style='position: absolute; left: 50px; top: 50px; width: 200px; {style}; transform: rotate(30deg)'>
                <div style='height: 10px; background: yellow'></div>
                <div style='width: 100px; height: 100px; overflow: hidden'>
-                 <canvas width=20 height=10 style='display: block; transform: rotate(10deg)'></canvas>
+                 <div style='width: 60px; height: 40px; overflow: auto; transform: rotate(10deg)'>
+                   <div style='height: 300px; background: blue'></div>
+                 </div>
                </div>
              </div>"
         ));
         let layers = layers_of(&p);
         let index = layers
             .iter()
-            .position(|l| l.canvas.is_some())
-            .expect("a canvas layer");
+            .position(|l| l.scroller.is_some())
+            .expect("a scroller's layer");
         let effects = paint::composited_effects(&p.pre.trees, &layers);
         let axis_aligned = effects[index]
             .iter()
@@ -1506,26 +1356,29 @@ fn a_layer_is_split_at_an_effect_handed() {
 
 /// An effect handed to the compositor is grouped around all its layers'
 /// clips, as the compositor groups it: a layer of other content than a
-/// canvas has the root's clip (what clips its content painted in it), so
-/// the group is out there, and a turned clip around a canvas in it is on
-/// the canvas's quads, which are on its axes: no effect is synthesized.
+/// scroller has the root's clip (what clips its content painted in it),
+/// so the group is out there, and a turned clip around a scroller in it is
+/// on the scroller's quads, which are on its axes: no effect is
+/// synthesized.
 #[test]
 fn an_effects_group_is_around_its_layers_clips() {
-    let p = paint_canvases(
+    let p = paint_html(
         "<style>html, body { margin: 0 }</style>
          <div style='position: absolute; left: 100px; top: 50px; width: 200px; height: 150px;
                      overflow: hidden; transform: rotate(30deg)'>
            <div style='opacity: 0.5; transform: rotate(-30deg)'>
              <div style='height: 10px; background: yellow'></div>
-             <canvas width=20 height=10 style='display: block; transform: rotate(30deg)'></canvas>
+             <div style='width: 60px; height: 40px; overflow: auto; transform: rotate(30deg)'>
+               <div style='height: 300px; background: blue'></div>
+             </div>
            </div>
          </div>",
     );
     let layers = layers_of(&p);
     let index = layers
         .iter()
-        .position(|l| l.canvas.is_some())
-        .expect("a canvas layer");
+        .position(|l| l.scroller.is_some())
+        .expect("a scroller's layer");
     let effects = paint::composited_effects(&p.pre.trees, &layers);
     assert!(
         matches!(effects[index][..], [paint::CompositedEffect::Effect(_)]),
@@ -2323,12 +2176,7 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
             None,
         );
         let artifact = paint::paint(&parent_view, &pre, layout::document_size(&parent_view), &());
-        let layers = paint::layerize(
-            &artifact,
-            &pre.trees,
-            layout::document_size(&parent_view),
-            4096,
-        );
+        let layers = paint::layerize(&artifact, &pre.trees, layout::document_size(&parent_view));
         let effects = paint::composited_effects(&pre.trees, &layers);
         let promoted = effects
             .iter()
@@ -2373,7 +2221,7 @@ fn perspective_3d_promotes_only_projective_subtrees_and_hands_outer_clips_and_fi
          </div>",
     ] {
         let p = paint_html(html);
-        let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE);
+        let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT);
         assert_eq!(layers.len(), 1, "should not promote: {html}");
         assert_eq!(layers[0].perspective, None);
     }
@@ -2389,7 +2237,7 @@ fn perspective_3d_promotes_only_projective_subtrees_and_hands_outer_clips_and_fi
            </div>
          </div>",
     );
-    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE);
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT);
     let promoted: Vec<&PendingLayer> = layers.iter().filter(|l| l.perspective.is_some()).collect();
     assert_eq!(
         promoted.len(),
@@ -2441,12 +2289,7 @@ fn perspective_3d_promotes_only_projective_subtrees_and_hands_outer_clips_and_fi
            <div style='width: 80px; height: 80px; background: orange; transform: perspective(400px) rotateY(45deg)'></div>
          </div>",
     );
-    let flayers = paint::layerize(
-        &filtered.artifact,
-        &filtered.pre.trees,
-        VIEWPORT,
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let flayers = paint::layerize(&filtered.artifact, &filtered.pre.trees, VIEWPORT);
     let card = flayers
         .iter()
         .find(|l| l.perspective.is_some())
@@ -2465,12 +2308,7 @@ fn perspective_3d_promotes_only_projective_subtrees_and_hands_outer_clips_and_fi
            <div style='width: 80px; height: 80px; background: red; backface-visibility: hidden; transform: rotateY(180deg)'></div>
          </div>",
     );
-    let clayers = paint::layerize(
-        &culled.artifact,
-        &culled.pre.trees,
-        VIEWPORT,
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let clayers = paint::layerize(&culled.artifact, &culled.pre.trees, VIEWPORT);
     assert!(
         clayers.iter().all(|l| l.perspective.is_none()),
         "backface-culled perspective element must not promote"
@@ -2494,7 +2332,7 @@ fn perspective_scroll_container_promotes_translate_z_child_and_scale_z_zero_is_s
            <div style='width: 60px; height: 400px; background: gray'></div>
          </div>",
     );
-    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE);
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT);
     let persp_layers: Vec<&PendingLayer> = layers
         .iter()
         .filter(|l| l.scroller.is_some() && l.perspective.is_some())
@@ -2669,7 +2507,7 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
            <div style='width: 40px; height: 40px; background: green; transform: rotateY(45deg)'></div>
          </div>",
     );
-    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT, crate::MAX_TEXTURE_SIZE);
+    let layers = paint::layerize(&p.artifact, &p.pre.trees, VIEWPORT);
     let planes: Vec<&PendingLayer> = layers.iter().filter(|l| l.perspective.is_some()).collect();
     assert_eq!(
         planes.len(),
@@ -2695,12 +2533,7 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
            </div>
          </div>",
     );
-    let glayers = paint::layerize(
-        &grouped.artifact,
-        &grouped.pre.trees,
-        VIEWPORT,
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let glayers = paint::layerize(&grouped.artifact, &grouped.pre.trees, VIEWPORT);
     let gplanes: Vec<&PendingLayer> = glayers.iter().filter(|l| l.perspective.is_some()).collect();
     assert_eq!(
         gplanes.len(),
@@ -2727,12 +2560,7 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
            </div>
          </div>",
     );
-    let nlayers = paint::layerize(
-        &nested.artifact,
-        &nested.pre.trees,
-        VIEWPORT,
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let nlayers = paint::layerize(&nested.artifact, &nested.pre.trees, VIEWPORT);
     let neffects = paint::composited_effects(&nested.pre.trees, &nlayers);
     let flatten_layers: Vec<usize> = neffects
         .iter()
@@ -2761,12 +2589,7 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
          </div>",
     );
     let bf_culled = bf_p3d.pre.trees.backface_culled();
-    let bf_layers = paint::layerize(
-        &bf_p3d.artifact,
-        &bf_p3d.pre.trees,
-        VIEWPORT,
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let bf_layers = paint::layerize(&bf_p3d.artifact, &bf_p3d.pre.trees, VIEWPORT);
     let draws_color = |color: gfx::Color| {
         bf_layers.iter().any(|l| {
             let t = l.transform(&bf_p3d.pre.trees);
@@ -2806,12 +2629,7 @@ fn preserve_3d_layerizes_distinct_planes_merges_coplanar_and_flattens_nested_3d(
            </div>
          </div>",
     );
-    let np_layers = paint::layerize(
-        &nested_persp.artifact,
-        &nested_persp.pre.trees,
-        VIEWPORT,
-        crate::MAX_TEXTURE_SIZE,
-    );
+    let np_layers = paint::layerize(&nested_persp.artifact, &nested_persp.pre.trees, VIEWPORT);
     let np_effects = paint::composited_effects(&nested_persp.pre.trees, &np_layers);
     let np_flat_transforms: Vec<TransformNodeId> = np_effects
         .iter()

@@ -15,9 +15,10 @@ use base::numerics::saturated_cast;
 use gfx::{Color, RRectF, RectF, Size, Transform, Vector2dF};
 use serde::{Deserialize, Serialize};
 
-/// The widest and tallest texture a client may hand Viz (a canvas's
-/// layer), in pixels (Chromium's `ContextCapabilities::max_texture_size`):
-/// what WebGPU guarantees of `max_texture_dimension_2d`, and Viz takes no
+/// The widest and tallest texture Viz makes, in pixels (Chromium's
+/// `ContextCapabilities::max_texture_size`): of a render pass, a window, an
+/// out-of-process frame, or a client's resource or shared image. What
+/// WebGPU guarantees of `max_texture_dimension_2d`, and Viz takes no
 /// device with less. Fixed rather than the device's own: a renderer starts
 /// before Viz has a device, and a lost device is replaced by another.
 pub const MAX_TEXTURE_SIZE: u32 = 8192;
@@ -362,8 +363,8 @@ pub enum Material {
     /// `viz::TileDrawQuad` / `TextureDrawQuad`: samples `resource_id` over
     /// `tex_coord_rect` (in texels of the resource): the nearest texel if
     /// asked (`TextureDrawQuad::nearest_neighbor`), else bilinearly (a
-    /// tile, a canvas's layer), which Viz makes the nearest texel where the
-    /// quad is drawn 1:1 on whole pixels.
+    /// tile), which Viz makes the nearest texel where the quad is drawn 1:1
+    /// on whole pixels.
     Texture {
         resource_id: ResourceId,
         tex_coord_rect: RectF,

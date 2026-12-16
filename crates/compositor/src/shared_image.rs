@@ -178,14 +178,6 @@ impl SharedImages {
         self.send_create(mailbox, size, pixels)
     }
 
-    /// `pixels`, someone else's to keep (a canvas's snapshot), as a shared
-    /// image of `size`: shared with Viz while it puts them on the GPU, not
-    /// copied.
-    pub fn create_from(self: &Arc<Self>, size: Size, pixels: Bytes) -> ClientSharedImage {
-        let mailbox = Mailbox(self.mailboxes.get_next());
-        self.send_create(mailbox, size, pixels.into())
-    }
-
     fn send_create(
         self: &Arc<Self>,
         mailbox: Mailbox,
@@ -218,8 +210,8 @@ impl SharedImages {
     }
 }
 
-/// A shared image the compositor made, held by what shows it (a tile, a
-/// canvas's layer): cloned, it is the same one, and Viz is told it is done
+/// A shared image the compositor made, held by what shows it (a tile):
+/// cloned, it is the same one, and Viz is told it is done
 /// with (`DestroySharedImage`) when the last holder lets go.
 #[derive(Clone)]
 pub struct ClientSharedImage(Arc<Owned>);
@@ -372,22 +364,5 @@ mod tests {
         let (images, _sent) = super::tests::images();
         drop(images.take_buffer(8));
         assert_eq!(images.buffers_made(), 1);
-    }
-
-    /// Pixels kept elsewhere go to Viz shared too, and into no pool.
-    #[test]
-    fn pixels_of_someone_elses_are_shared_not_pooled() {
-        let (images, sent) = images();
-        let pixels = Bytes::from_static(&[1, 2, 3, 4]);
-        let image = images.create_from(Size::new(1, 1), pixels.clone());
-        match &sent.lock().unwrap()[0] {
-            CompositorFrameSinkMsg::CreateSharedImage { pixels: sent, .. } => {
-                assert_eq!(sent.as_bytes().unwrap().as_ptr(), pixels.as_ptr());
-            }
-            other => panic!("{other:?}"),
-        }
-        images.pixels_returned(image.mailbox());
-        assert_eq!(images.buffers_made(), 0);
-        assert_ne!(images.take_buffer(4).pixels().as_ptr(), pixels.as_ptr());
     }
 }

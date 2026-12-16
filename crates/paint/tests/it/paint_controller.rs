@@ -216,8 +216,8 @@ impl Page {
         // The controller's, after the last as the compositor paints it,
         // taking whole the chunks painted as they were; and painting
         // everything's, compared item by item.
-        let layers = paint::layerize(&artifact, &pre.trees, document, crate::MAX_TEXTURE_SIZE);
-        let fresh_layers = paint::layerize(&fresh, &pre.trees, document, crate::MAX_TEXTURE_SIZE);
+        let layers = paint::layerize(&artifact, &pre.trees, document);
+        let fresh_layers = paint::layerize(&fresh, &pre.trees, document);
         let uncached = PaintedLayer::new(&fresh, &pre.trees, &fresh_layers[0]);
         let (cached, invalidation) = match &self.layer {
             Some((old_cached, old_uncached)) => {

@@ -186,7 +186,6 @@ FRAME_STEPS = {
     "LayerTreeHost::DoUpdateLayers": "ProxyMain::BeginMainFrame",
     "ProxyMain::BeginMainFrame::commit": "ProxyMain::BeginMainFrame",
     "MouseEventManager::RecomputeMouseHoverState": "ProxyMain::BeginMainFrame",
-    "FrameView::take_canvas_textures": "LocalFrameView::UpdateLifecyclePhases",
     "paint::main_thread_scroll_hit_test_region": "LocalFrameView::UpdateLifecyclePhases",
     "PaintArtifactCompositor::Update": "LocalFrameView::UpdateLifecyclePhases",
     "FrameView::set_wheel_event_handler_region": "LocalFrameView::UpdateLifecyclePhases",

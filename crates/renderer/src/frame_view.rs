@@ -145,13 +145,10 @@ pub(crate) struct FrameView {
     images_came: bool,
     /// How many times it was pre-painted (`pre_paints`).
     pre_paints: u64,
-    /// Each canvas's snapshot as it was last drawn (`canvases_drawn`), and
-    /// whether it is opaque: what paint draws, and a canvas's layer shows
-    /// (the snapshots are in the DOM, which paint doesn't reach).
-    canvases: HashMap<NodeId, (gfx::ImageData, bool)>,
-    /// The canvases that are layers and drew since the last paint: their
-    /// layers take their new snapshots without a paint.
-    canvas_textures: Vec<NodeId>,
+    /// Each canvas's snapshot as it was last drawn (`canvases_drawn`): what
+    /// paint draws (the snapshots are in the DOM, which paint doesn't
+    /// reach).
+    canvases: HashMap<NodeId, gfx::ImageData>,
     /// Whether this view's local root is the tab's top-level main frame (as
     /// opposed to an out-of-process subframe local root, which paints onto a
     /// transparent canvas).
@@ -364,7 +361,7 @@ struct FrameImages<'a> {
     svg: &'a SvgImages,
     device_scale_factor: f32,
     missing: RefCell<Vec<(u64, SizeF, Option<NodeId>)>>,
-    canvases: &'a HashMap<NodeId, (gfx::ImageData, bool)>,
+    canvases: &'a HashMap<NodeId, gfx::ImageData>,
     remote_frames: &'a HashMap<NodeId, RemoteFramePaintState>,
     /// Each frame's selected text, the tree's.
     selected: Vec<&'a HashMap<NodeId, paint::TextSelection>>,
@@ -408,9 +405,7 @@ impl paint::BackgroundImages for FrameImages<'_> {
     }
 
     fn canvas(&self, element: NodeId) -> Option<gfx::ImageData> {
-        self.canvases
-            .get(&element)
-            .map(|(snapshot, _)| snapshot.clone())
+        self.canvases.get(&element).cloned()
     }
 
     fn remote_frame(&self, element: NodeId) -> Option<paint::RemoteFramePaint> {
@@ -496,7 +491,6 @@ impl FrameView {
             images_came: false,
             pre_paints: 0,
             canvases: HashMap::new(),
-            canvas_textures: Vec::new(),
             is_main_frame: true,
             remote_frames: HashMap::new(),
             remote_attachments: Vec::new(),
@@ -1879,17 +1873,6 @@ impl FrameView {
             || self.output.is_none()
             || sticky != self.painted_sticky)
         {
-            trace_event::in_scope(
-                trace_event::trace_event!("FrameView::take_canvas_textures"),
-                || {
-                    swap_canvas_textures(
-                        std::mem::take(&mut self.canvas_textures),
-                        &self.compositor,
-                        &self.canvases,
-                        &mut self.output,
-                    );
-                },
-            );
             swap_remote_surfaces(
                 std::mem::take(&mut self.remote_surfaces_updated),
                 &self.compositor,
@@ -2004,7 +1987,6 @@ impl FrameView {
                     &remote_ask,
                     &sticky_boxes,
                     self.is_main_frame,
-                    &|canvas| self.canvases.get(&canvas).cloned(),
                     &|owner| match self.remote_frames.get(&owner) {
                         Some(RemoteFramePaintState::Live(Some(state))) => {
                             Some((state.surface_id, state.deadline_in_frames))
@@ -2030,28 +2012,23 @@ impl FrameView {
         self.composited = composited;
         self.composited_origins = composited_origins;
         self.paint_dirty = false;
-        self.canvas_textures.clear();
         self.remote_surfaces_updated.clear();
     }
 
     /// The canvases drawn before this frame (the renderer flushed them):
     /// each one's new snapshot, none for one that shows nothing (reset,
-    /// transparent). One that is a layer, with a snapshot, takes it in its
-    /// layer without a paint (Blink's `TextureLayer` of an accelerated
-    /// canvas); the others are painted again.
-    pub(crate) fn canvases_drawn(&mut self, drawn: Vec<(NodeId, Option<(gfx::ImageData, bool)>)>) {
+    /// transparent). Each is painted again, its snapshot an image in the
+    /// layer it is in, so the tiles it covers are rastered again (Blink's
+    /// canvas drawn on the CPU while Viz composites on the GPU, not
+    /// composited).
+    pub(crate) fn canvases_drawn(&mut self, drawn: Vec<(NodeId, Option<gfx::ImageData>)>) {
         for (canvas, snapshot) in drawn {
-            let layer = snapshot.is_some() && self.compositor.canvas_layer(canvas).is_some();
             match snapshot {
                 Some(snapshot) => self.canvases.insert(canvas, snapshot),
                 None => self.canvases.remove(&canvas),
             };
-            if layer {
-                self.canvas_textures.push(canvas);
-            } else {
-                self.paint_controller.invalidate([canvas]);
-                self.paint_dirty = true;
-            }
+            self.paint_controller.invalidate([canvas]);
+            self.paint_dirty = true;
         }
     }
 
@@ -3245,17 +3222,17 @@ impl Frame {
     /// Draws what `canvas`'s context recorded onto its bitmap, or sends it
     /// to the canvas raster thread, as `flush` says (`canvas::flush_data`);
     /// nothing for an element with no context. Its new snapshot, if it has
-    /// one, and whether it is opaque.
+    /// one.
     pub(crate) fn flush_canvas(
         &mut self,
         cx: &Cx<'_, '_>,
         canvas: NodeId,
         flush: canvas::CanvasFlush,
         items: &mut Vec<crate::canvas_raster::Item>,
-    ) -> Option<(gfx::ImageData, bool)> {
+    ) -> Option<gfx::ImageData> {
         let element = cx.node_by_id(canvas)?;
         if let Some(snapshot) = cx.canvas_placeholder_snapshot(element) {
-            return snapshot.image;
+            return snapshot.image.map(|(image, _)| image);
         }
         if let Some(context) = cx.canvas_context(element) {
             let settings = cx.canvas_context_settings(context);
@@ -3263,7 +3240,6 @@ impl Frame {
             return cx.with_canvas_data(context, |data| {
                 crate::canvas::flush_data(data, settings, flush, raster, items);
                 data.snapshot(canvas::background(settings))
-                    .map(|snapshot| (snapshot, !settings.alpha))
             });
         }
         let renderer = cx.canvas_bitmap_renderer(element)?;
@@ -3284,14 +3260,14 @@ impl Frame {
                         })
                 }
             })?;
-        Some((snapshot, !alpha))
+        Some(snapshot)
     }
 
     /// Before a frame is painted: draws the canvases with something
     /// recorded (or reset) that are in the frame's document, and gives the
-    /// view their snapshots, to be painted again or swapped into their
-    /// layers; the others (not in a document, or in another) keep their
-    /// recordings until script reads their pixels, or records too much.
+    /// view their snapshots, to be painted again; the others (not in a
+    /// document, or in another) keep their recordings until script reads
+    /// their pixels, or records too much.
     /// What is for the thread goes as one batch, with the bitmaps no
     /// context holds any more let go of; the snapshots of canvases that are
     /// gone too.
@@ -4390,51 +4366,6 @@ impl dom_api::FrameLayout for Frame {
     }
 }
 
-/// Not painted again: the same layers, the textures of `drawn` (canvases
-/// that drew, `FrameView::canvases_drawn`) with their new snapshots.
-fn swap_canvas_textures(
-    drawn: Vec<NodeId>,
-    compositor: &compositing::PaintArtifactCompositor,
-    snapshots: &HashMap<NodeId, (gfx::ImageData, bool)>,
-    output: &mut Option<Arc<PaintOutput>>,
-) {
-    if drawn.is_empty() {
-        return;
-    }
-    let Some(last) = output.clone() else {
-        return;
-    };
-    let textures: HashMap<compositor::LayerId, (gfx::ImageData, bool)> = drawn
-        .into_iter()
-        .filter_map(|canvas| {
-            Some((
-                compositor.canvas_layer(canvas)?,
-                snapshots.get(&canvas)?.clone(),
-            ))
-        })
-        .collect();
-    let layers = last
-        .layers
-        .iter()
-        .map(|layer| match layer {
-            Layer::Texture(texture) => match textures.get(&texture.id) {
-                Some((snapshot, opaque)) => Layer::Texture(compositor::TextureLayer {
-                    snapshot: snapshot.clone(),
-                    contents_opaque: *opaque,
-                    ..texture.clone()
-                }),
-                None => layer.clone(),
-            },
-            Layer::Picture(_) | Layer::Surface(_) => layer.clone(),
-        })
-        .collect();
-    *output = Some(Arc::new(PaintOutput {
-        layers,
-        property_trees: last.property_trees.clone(),
-        canvas_background: last.canvas_background,
-    }));
-}
-
 /// Reads each remote `<iframe>`'s `scrolling` attribute (`"no"` / `"noscroll"` /
 /// `"off"`) from `dom`.
 fn read_scrolling_disabled(dom: &Dom, owners: &[NodeId]) -> Vec<bool> {
@@ -4489,7 +4420,7 @@ fn swap_remote_surfaces(
                 }),
                 None => layer.clone(),
             },
-            Layer::Picture(_) | Layer::Texture(_) => layer.clone(),
+            Layer::Picture(_) => layer.clone(),
         })
         .collect();
     *output = Some(Arc::new(PaintOutput {
@@ -5654,12 +5585,13 @@ mod tests {
         assert!(!page.view.remove_child(FrameId(2)));
     }
 
-    /// A canvas that is a layer and is drawn on takes its new snapshot in
-    /// its layer without a paint (Blink's `TextureLayer` of a composited
-    /// canvas); one that isn't (scaled to nothing) is painted again; one that
-    /// is gone is let go of.
+    /// A canvas drawn on is painted again, its new snapshot an image in the
+    /// layer it is in (no layer of its own): the layer is invalidated where
+    /// the canvas is, so only the tiles it covers are rastered again.
+    /// Scaled to nothing, it is painted all the same. One that is gone is
+    /// let go of.
     #[test]
-    fn a_canvas_layer_takes_its_new_snapshot_without_a_paint() {
+    fn a_drawn_canvas_is_painted_again_in_its_layer() {
         use compositor_paint::{PaintFlags, PaintOp};
         use gfx::{Affine, Color};
 
@@ -5699,65 +5631,68 @@ mod tests {
                         &mut items,
                     );
                     data.snapshot(canvas::background(settings))
-                        .map(|snapshot| (snapshot, false))
                 })
             });
             raster.send(items, true);
             snapshot
         };
-        let texture = |output: &PaintOutput| {
-            output.layers.iter().find_map(|layer| match layer {
-                Layer::Texture(texture) => Some(texture.snapshot.clone()),
-                Layer::Picture(_) | Layer::Surface(_) => None,
-            })
-        };
+        // Each picture layer's invalidation, and the images it draws.
         let pictures = |output: &PaintOutput| {
             output
                 .layers
                 .iter()
                 .filter_map(|layer| layer.as_picture())
-                .map(|picture| picture.display_list.clone())
+                .map(|picture| {
+                    let images: Vec<u64> = picture
+                        .display_list
+                        .ops()
+                        .iter()
+                        .filter_map(|op| match op {
+                            PaintOp::DrawImage { image, .. } => Some(image.id),
+                            _ => None,
+                        })
+                        .collect();
+                    (picture.invalidation.clone(), images)
+                })
                 .collect::<Vec<_>>()
         };
         let red = fill(&mut page.dom, Color::rgb(255, 0, 0));
         page.view.canvases_drawn(vec![(canvas, red)]);
         let first = page.update(SIZE, 1.0);
-        let red = texture(&first).expect("the canvas is a layer");
+        let red = page.view.canvases[&canvas].id;
+        let first = pictures(&first);
+        assert_eq!(first.len(), 1, "no layer of its own: {first:?}");
+        assert_eq!(first[0].1, [red]);
 
         let blue = fill(&mut page.dom, Color::rgb(0, 0, 255));
         page.view.canvases_drawn(vec![(canvas, blue)]);
-        assert!(!page.view.paint_dirty);
-        let second = page.update(SIZE, 1.0);
-        let blue = texture(&second).expect("still a layer");
-        assert_ne!(blue.id, red.id);
-        assert!(blue.wait_ready());
-        assert_eq!(&blue.as_bytes()[..4], [0, 0, 255, 255]);
-        // Nothing painted again: the same display lists.
-        let (before, after) = (pictures(&first), pictures(&second));
-        assert_eq!(before.len(), after.len());
-        assert!(before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(page.view.paint_dirty, "painted again");
+        let second = pictures(&page.update(SIZE, 1.0));
+        let blue = page.view.canvases[&canvas].id;
+        assert_ne!(blue, red);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0].1, [blue]);
+        // Rastered again only where the canvas is: its content box.
+        assert_eq!(
+            second[0].0.as_deref(),
+            Some(&[RectF::new(1.0, 0.0, 2.0, 1.0)][..])
+        );
 
-        // Scaled to nothing across, painted into the page: painted again,
-        // with the snapshot.
+        // Scaled to nothing across: painted again all the same.
         page.dom.mutate(|cx| {
             let wrapper = cx.parent(cx.node_by_id(canvas).unwrap()).unwrap();
             cx.set_attribute(wrapper, "style", "transform: scale(0, 1)");
         });
-        let third = page.update(SIZE, 1.0);
-        assert!(texture(&third).is_none(), "scaled to nothing, no layer");
+        page.update(SIZE, 1.0);
         let green = fill(&mut page.dom, Color::rgb(0, 128, 0));
         page.view.canvases_drawn(vec![(canvas, green)]);
         assert!(page.view.paint_dirty, "painted again");
-        let fourth = page.update(SIZE, 1.0);
-        let drawn: Vec<u64> = pictures(&fourth)
+        let fourth = pictures(&page.update(SIZE, 1.0));
+        let drawn: Vec<u64> = fourth
             .iter()
-            .flat_map(|list| list.ops().to_vec())
-            .filter_map(|op| match op {
-                PaintOp::DrawImage { image, .. } => Some(image.id),
-                _ => None,
-            })
+            .flat_map(|(_, images)| images.clone())
             .collect();
-        assert_eq!(drawn, [page.view.canvases[&canvas].0.id]);
+        assert_eq!(drawn, [page.view.canvases[&canvas].id]);
 
         page.view.forget_canvases(|id| id == canvas);
         assert!(page.view.canvases.is_empty());

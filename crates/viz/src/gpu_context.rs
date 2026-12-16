@@ -408,8 +408,8 @@ impl GpuContext {
             })?;
         let info = adapter.get_info();
         tracing::info!(adapter = ?info, generation, "viz: using adapter");
-        // Clients make textures up to this (a canvas's layer), and the
-        // device would fail one past its own limit.
+        // Render passes, windows and out-of-process frames are made up to
+        // this, and the device would fail a texture past its own limit.
         let max_texture = adapter.limits().max_texture_dimension_2d;
         if max_texture < MAX_TEXTURE_SIZE {
             return Err(format!(
@@ -490,8 +490,8 @@ impl GpuContext {
             u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1),
         );
         // A quad drawn 1:1 is sampled at the nearest texel, which keeps
-        // it pixel exact; one scaled or turned (a canvas's layer, a
-        // turned layer's tiles) bilinearly.
+        // it pixel exact; one scaled or turned (a turned layer's tiles)
+        // bilinearly.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("viz nearest"),
             ..Default::default()

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use base::AtomicSequenceNumber;
 use compositor_paint::DisplayItemList;
 
-use gfx::{Color, ImageData, PointF, RectF, SizeF};
+use gfx::{Color, PointF, RectF, SizeF};
 use protocol::viz::SurfaceRange;
 
 use crate::{ClipNodeId, EffectNodeId, TransformNodeId};
@@ -47,31 +47,11 @@ pub struct PictureLayer {
     pub properties: LayerProperties,
 }
 
-/// `cc::TextureLayer`: a layer whose content is an image the embedder
-/// draws itself, a canvas's bitmap (Blink's foreign layer of a composited
-/// canvas). The impl side puts it on the GPU once per snapshot and draws it
-/// as one texture quad, scaled into its bounds.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TextureLayer {
-    pub id: LayerId,
-    /// Layer size in CSS px: the canvas's content box. The snapshot is
-    /// scaled into it, bilinearly (Blink's `kLow` filter quality).
-    pub bounds: SizeF,
-    /// What it shows: decoded pixels (`ImageData::decoded`). A new one
-    /// (another id) is put on the GPU again; the same one isn't.
-    pub snapshot: ImageData,
-    /// An opaque canvas's (`alpha: false`, Blink's
-    /// `SetContentsOpaque(is_opaque_)`): every pixel opaque.
-    pub contents_opaque: bool,
-    pub properties: LayerProperties,
-}
-
 /// A layer of the document, in paint order with the others (`cc::Layer`'s
 /// kinds that paint or the browser UI makes).
 #[derive(Debug, Clone)]
 pub enum Layer {
     Picture(PictureLayer),
-    Texture(TextureLayer),
     Surface(SurfaceLayer),
 }
 
@@ -79,7 +59,6 @@ impl Layer {
     pub fn id(&self) -> LayerId {
         match self {
             Self::Picture(layer) => layer.id,
-            Self::Texture(layer) => layer.id,
             Self::Surface(layer) => layer.id,
         }
     }
@@ -87,7 +66,6 @@ impl Layer {
     pub fn bounds(&self) -> SizeF {
         match self {
             Self::Picture(layer) => layer.bounds,
-            Self::Texture(layer) => layer.bounds,
             Self::Surface(layer) => layer.bounds,
         }
     }
@@ -95,7 +73,6 @@ impl Layer {
     pub fn properties(&self) -> LayerProperties {
         match self {
             Self::Picture(layer) => layer.properties,
-            Self::Texture(layer) => layer.properties,
             Self::Surface(layer) => layer.properties,
         }
     }
@@ -104,7 +81,7 @@ impl Layer {
     pub fn as_picture(&self) -> Option<&PictureLayer> {
         match self {
             Self::Picture(layer) => Some(layer),
-            Self::Texture(_) | Self::Surface(_) => None,
+            Self::Surface(_) => None,
         }
     }
 }
@@ -112,12 +89,6 @@ impl Layer {
 impl From<PictureLayer> for Layer {
     fn from(layer: PictureLayer) -> Self {
         Self::Picture(layer)
-    }
-}
-
-impl From<TextureLayer> for Layer {
-    fn from(layer: TextureLayer) -> Self {
-        Self::Texture(layer)
     }
 }
 

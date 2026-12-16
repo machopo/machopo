@@ -40,7 +40,7 @@ fn painted_view(view: &Arc<BoxFragment>) -> Vec<PaintedLayer> {
     let pre = paint::pre_paint(&view, &Default::default(), 1.0);
     let document = layout::document_size(&view);
     let artifact = Arc::new(paint::paint(&view, &pre, document, &()));
-    paint::layerize(&artifact, &pre.trees, document, crate::MAX_TEXTURE_SIZE)
+    paint::layerize(&artifact, &pre.trees, document)
         .iter()
         .map(|layer| PaintedLayer::new(&artifact, &pre.trees, layer))
         .collect()

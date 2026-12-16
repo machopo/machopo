@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html class="reftest-wait">
-<title>C3: a canvas that is a layer: its bitmap scaled into its box, drawn on again in a later frame, under opacity (painted into the page), and in a scroller that is scrolled, cut to it</title>
+<title>C3: a canvas painted into its layer: its bitmap scaled into its box, drawn on again in a later frame, under opacity, and in a scroller that is scrolled, cut to it</title>
 <link rel="match" href="c3-layer-ref.html">
 <style>
   html, body { margin: 0 }
@@ -27,7 +27,8 @@
   fill("faded", "lime");
   fill("scrolled", "lime");
   document.getElementById("scroller").scrollTop = 40;
-  // Drawn on once it is on screen: only its layer changes.
+  // Drawn on once it is on screen: painted again, and the tiles it
+  // covers rastered again.
   requestAnimationFrame(() => requestAnimationFrame(() => {
     fill("later", "lime");
     requestAnimationFrame(() => requestAnimationFrame(() => {

@@ -55,7 +55,7 @@ mod synced_scroll_offset;
 
 pub use begin_frame_observers::{BeginFrameNotify, BeginFrameRegistrar, BeginFrameSubscription};
 pub use frame_sink::LayerTreeFrameSink;
-pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer, TextureLayer};
+pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer};
 pub use layer_tree_host::{
     DEFAULT_BEGIN_IMPL_FRAME_DEADLINE, DocumentId, LayerTreeHost, LayerTreeSettings,
 };

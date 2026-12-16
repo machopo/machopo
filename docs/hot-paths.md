@@ -46,6 +46,7 @@ renderer 和 Browser、Viz、network service 之間常走的路：一個子資�
 | 路 | machopo | Chromium | 測試 |
 | --- | --- | --- | --- |
 | 一個畫面，重畫一塊 tile（`requestAnimationFrame` 每次移動一個元素） | 5 則：`BeginFrame`（Viz 的 thread → renderer 的 IO thread → compositor），`CreateSharedImage`（新的 tile）、`DestroySharedImage`（放掉舊的）、`SubmitCompositorFrame`（compositor → Browser 的 IO thread → Viz），`SharedImagePixelsReturned`（GPU 的 thread → renderer 的 IO thread → compositor）。tile 的像素畫在通道的共用記憶體裡，GPU 的 thread 複製 1 次到 GPU 的 staging buffer（256 KiB）。thread 模式：一樣的 5 則，不經過 IO thread；像素那一次複製一樣有，但不是 `ipc` 的，不在數裡 | 3 則：`OnBeginFrame`、`SubmitCompositorFrame`、`DidReceiveCompositorFrameAck`（用完的 resource 跟著 ack 回來；沒有 frame 在等時才另外送 `ReclaimResources`）。Viz 的 thread 直接送到 compositor thread（`DirectReceiver`），不經過 IO thread。tile 從 `ResourcePool` 重複用，只重畫變了的範圍（`TryAcquireResourceForPartialRaster`），不每個畫面建新的、放掉舊的。raster 在 GPU process：命令寫在共用記憶體的 command buffer，一次 flush 一則 `FlushDeferredRequests`，沒有像素的複製 | `ten_frames`（十個畫面，每種乘 10） |
+| 一個畫面，重畫一個 canvas（`requestAnimationFrame` 每次在 100×100 的 canvas 上畫） | 和重畫一塊 tile 一樣的 5 則、像素複製 1 次：canvas 畫進它所在的 layer，它蓋到的 tile 重新 raster，送給 Viz 的只有 tile，canvas 的 bitmap 不經過 Viz。canvas 在 renderer 的 canvas raster thread 上畫，不是訊息 | 用 CPU 畫的 canvas（Linux、Windows 上 Viz 用 GPU 合成時）同上一列：它是 picture layer 裡的一張圖。用 GPU 畫的（Chrome 的預設）是自己的 `TextureLayer`：2D 的命令寫進 command buffer、在 GPU process 畫，frame 帶它的 shared image，沒有像素的複製 | `a_canvas_drawn_ten_frames`（十個畫面，每種乘 10） |
 
 ## 輸入
 
