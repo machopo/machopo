@@ -1065,14 +1065,14 @@ def finish_profile(pipe: "CdpPipe", session: str, path: Path, page_clock: dict) 
 def run_in_chrome(server: Server, url: str, timeout: float, trace: Path | None = None,
                   cpu_profile: Path | None = None,
                   categories: tuple[str, ...] = CHROME_TRACE_CATEGORIES, binary: Path | None = None,
-                  wrapper: list[str] | None = None, arguments: tuple[str, ...] = ()) -> dict:
+                  wrapper: list[str] | None = None, arguments: tuple[str, ...] = (), marked: bool = False) -> dict:
     """`url` in a new headless Chrome: what its page posted (`{"body"}`), or
     why there is nothing (`{"error"}`). With `trace`, Chrome records a trace
     of `categories` from before the page loads until it has posted (or the
     run gave up), written there (`save_trace`). With `cpu_profile`, DevTools' `Profiler`
     samples its script from the navigation until it has posted, written
     there (`open_profiled`). `binary`, `wrapper`: as `ChromePipe`'s;
-    `arguments`, more of Chrome's."""
+    `arguments`, more of Chrome's. With `marked`, as `run_in_machopo`'s."""
     profile = tempfile.mkdtemp(prefix="machopo-speedometer-chrome-")
     server.forget()
     chrome = ChromePipe([
@@ -1093,7 +1093,7 @@ def run_in_chrome(server: Server, url: str, timeout: float, trace: Path | None =
                 chrome.open(url)
         except RuntimeError as e:
             return {"error": str(e)}
-        body = server.take(timeout, chrome.process)
+        body, cpu = take_marked(server, timeout, chrome.process, marked)
         if cpu_profile and body is not None:
             try:
                 finish_profile(chrome, session, cpu_profile, page_clock)
@@ -1106,9 +1106,8 @@ def run_in_chrome(server: Server, url: str, timeout: float, trace: Path | None =
             except RuntimeError as e:
                 print(f"  Chrome's trace: {e}")
         if body is not None:
-            return {"body": body}
-        return {"error": f"Chrome ended (exit status {chrome.process.returncode})"
-                if chrome.process.poll() is not None else f"no report in {timeout:.0f} s"}
+            return {"body": body, **({"cpu": cpu} if marked else {})}
+        return {"error": ended("Chrome", chrome.process, timeout)}
     finally:
         chrome.close()
         shutil.rmtree(profile, ignore_errors=True)
@@ -1239,7 +1238,8 @@ def renderers_are_threads(rev: str) -> bool:
 
 
 def run_in_machopo(server: Server, binary: Path, url: str, timeout: float, log, trace: Path | None = None,
-               samples: Path | None = None, cpu_profile: Path | None = None, env: dict | None = None) -> dict:
+               samples: Path | None = None, cpu_profile: Path | None = None, env: dict | None = None,
+               marked: bool = False) -> dict:
     """`url` in a new `machopo --remote-debugging-pipe --headless`: what its page posted
     (`{"body"}`, and machopo's `peak_memory` by then as `memory` when nothing
     wraps it, and its processes then as `processes`, `machopo_processes`),
@@ -1247,7 +1247,10 @@ def run_in_machopo(server: Server, binary: Path, url: str, timeout: float, log, 
     trace there (`MACHOPO_TRACE`; each renderer process its own beside it,
     `renderer_trace`); with `samples`, `perf` samples it into that file
     (`sampler`); with `cpu_profile`, DevTools' `Profiler` as in Chrome
-    (`run_in_chrome`); `env`, more of machopo's environment."""
+    (`run_in_chrome`); `env`, more of machopo's environment. With `marked`,
+    the page posts `MARK` before what it times, taken here
+    (`take_marked`): the CPU time of the browser's processes then and at
+    its report go in `cpu`."""
     server.forget()
     if trace:
         # A renderer's trace of an earlier run would be taken for this one's.
@@ -1268,7 +1271,7 @@ def run_in_machopo(server: Server, binary: Path, url: str, timeout: float, log, 
                 machopo.open(url)
         except RuntimeError as e:
             return {"error": str(e)}
-        body = server.take(timeout, machopo.process)
+        body, cpu = take_marked(server, timeout, machopo.process, marked)
         if cpu_profile and body is not None:
             try:
                 finish_profile(machopo, session, cpu_profile, page_clock)
@@ -1282,11 +1285,86 @@ def run_in_machopo(server: Server, binary: Path, url: str, timeout: float, log, 
             # A wrapper's process is the sampler's, not machopo's.
             by_process = None if wrapper else memory_by_process(machopo.process.pid, processes)
             return {"body": body, "memory": by_process and by_process["total"], "memory_by_process": by_process,
-                    "processes": processes}
-        return {"error": f"machopo ended (exit status {machopo.process.returncode})" if machopo.process.poll() is not None
-                else f"no report in {timeout:.0f} s"}
+                    "processes": processes, **({"cpu": cpu} if marked else {})}
+        return {"error": ended("machopo", machopo.process, timeout)}
     finally:
         machopo.close()
+
+
+# What a marked page posts where what it times begins (`take_marked`):
+# its harness's `JSON.stringify({ mark: true })`.
+MARK = b'{"mark":true}'
+
+
+def take_marked(server: Server, timeout: float, process: subprocess.Popen,
+                marked: bool) -> tuple[bytes | None, list[float | None]]:
+    """The page's report (`None` if it doesn't come in `timeout` seconds of
+    each wait, or `process`, its browser, ends first); and, when it is
+    `marked`, the CPU time of the browser's processes (`process_tree_cpu`)
+    as `MARK` came and as its report came, `[before, after]`, each `None`
+    where it isn't read. A page that reports before its mark (it failed
+    first) has its report taken, and no CPU time."""
+    body = server.take(timeout, process)
+    before = after = None
+    if marked and body == MARK:
+        before = process_tree_cpu(process.pid)
+        body = server.take(timeout, process)
+        if body is not None and before is not None:
+            after = process_tree_cpu(process.pid)
+    return body, [before, after]
+
+
+def ended(browser: str, process: subprocess.Popen, timeout: float) -> str:
+    """Why the page's report didn't come: its browser ended, or it took
+    longer than `timeout` seconds."""
+    if process.poll() is not None:
+        return f"{browser} ended (exit status {process.returncode})"
+    return f"no report in {timeout:.0f} s"
+
+
+def process_tree_cpu(root: int) -> float | None:
+    """The CPU time, s (user and system), of process `root` and every
+    process under it, as Linux's `/proc` tells it; `None` elsewhere (no
+    other platform's is read yet). A process that has ended isn't counted:
+    between two of these, only the processes alive at both are compared
+    fully."""
+    if not sys.platform.startswith("linux"):
+        return None
+    stats = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                stats[int(entry)] = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                # Ended since it was listed.
+                continue
+    return linux_tree_cpu(stats, root, os.sysconf("SC_CLK_TCK"))
+
+
+def linux_tree_cpu(stats: dict[int, str], root: int, ticks: int) -> float:
+    """The CPU time, s, of `root` and the processes under it, from each
+    process's `/proc/<pid>/stat` (`stats`, by pid): its `utime` and `stime`,
+    in `ticks` a second. A process's name, in parentheses, can hold spaces
+    and parentheses itself: its fields are read after the last `)`."""
+    parents, used = {}, {}
+    for pid, stat in stats.items():
+        fields = stat.rsplit(")", 1)[-1].split()
+        if len(fields) < 13:
+            continue
+        parents[pid] = int(fields[1])
+        used[pid] = int(fields[11]) + int(fields[12])
+    children = collections.defaultdict(list)
+    for pid, parent in parents.items():
+        children[parent].append(pid)
+    total, todo, seen = 0, [root], set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        total += used.get(pid, 0)
+        todo.extend(children.get(pid, ()))
+    return total / ticks
 
 
 def peak_memory(pid: int) -> int | None:

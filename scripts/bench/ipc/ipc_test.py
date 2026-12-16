@@ -95,6 +95,25 @@ class PageTests(unittest.TestCase):
         # The uploads go to the server's sink.
         for text in (upload, uploads):
             self.assertIn(f"fetch(`{ipc.SINK_PATH}?", text)
+        canvases = {"canvases-shown-small": (3, 400, 300, 20, 15), "canvas-one-to-one": (1, 640, 480, 640, 480)}
+        with mock.patch.object(ipc, "CANVASES", canvases), mock.patch.object(ipc, "FRAMES", 7), \
+                mock.patch.object(ipc, "WARMUP", 3):
+            small = self.get("/case/canvases-shown-small")[1].decode()
+            one = self.get("/case/canvas-one-to-one")[1].decode()
+        self.assertIn("const FRAMES = 7;\nconst [COUNT, W, H, CW, CH] = [3, 400, 300, 20, 15];", small)
+        self.assertIn("const [COUNT, W, H, CW, CH] = [1, 640, 480, 640, 480];", one)
+        # A random hue, a percentage CSS takes (not `%(`'s leftovers).
+        self.assertIn("`hsl(${60 + Math.random() * 240}, 50%, 50%)`", one)
+
+    def test_the_canvas_cases_mark_where_their_timing_begins(self):
+        with mock.patch.object(ipc, "WARMUP", 3):
+            for case in ipc.CASES:
+                text = self.get(f"/case/{case}")[1].decode()
+                marked = "if (i === 3) await report({ mark: true });" in text
+                self.assertEqual(marked, case in ipc.MARKED, case)
+        self.assertEqual(ipc.MARKED, {"canvases-shown-small", "canvas-one-to-one"})
+        # What the page posts is what the runner takes for the mark.
+        self.assertEqual(json.dumps({"mark": True}, separators=(",", ":")).encode(), common.MARK)
 
     def test_the_bodies_are_as_long_as_their_paths_say(self):
         status, body, kind = self.get("/bytes/1000")
@@ -147,6 +166,70 @@ class ResultTests(unittest.TestCase):
         self.assertTrue(ipc.result({"body": b"<html>"})["error"].startswith("not JSON"))
         self.assertEqual(ipc.result({"error": "no report in 120 s"}), {"error": "no report in 120 s"})
 
+    def test_the_cpu_time_a_frame(self):
+        values = [1.0] * ipc.ITERATIONS
+        got = {"body": json.dumps({"values": values}).encode(), "cpu": [2.5, 4.0]}
+        # 1.5 s over 300 frames.
+        self.assertEqual(ipc.result(got, 300), {"values": values, "cpu": 5.0})
+        # Not read (not Linux, or no mark came), or not a marked case: no CPU time.
+        for cpu, frames in (([None, None], 300), ([2.5, None], 300), ([2.5, 4.0], None)):
+            self.assertEqual(ipc.result({**got, "cpu": cpu}, frames), {"values": values}, (cpu, frames))
+        self.assertEqual(ipc.result({"body": got["body"]}, 300), {"values": values})
+
+    def test_each_side_runs_its_case_marked_or_not(self):
+        # Each side's run is asked for the mark only for a canvas case, and
+        # its CPU time is over every timed frame: 6 iterations of 5.
+        values = [1.0] * 6
+        posted = {"body": json.dumps({"values": values}).encode(), "cpu": [1.0, 1.6]}
+        with mock.patch.object(ipc, "ITERATIONS", 6), mock.patch.object(ipc, "FRAMES", 5), \
+                mock.patch.object(common, "run_in_machopo", return_value=posted) as machopo, \
+                mock.patch.object(common, "run_in_chrome", return_value=posted) as chrome:
+            for browser, runner in (("machopo", machopo), ("Chrome", chrome)):
+                got = ipc.run_case("canvas-one-to-one", browser, Path("machopo"), mock.Mock(), 1, None)
+                self.assertEqual(got["values"], values)
+                self.assertAlmostEqual(got["cpu"], 20.0)
+                self.assertTrue(runner.call_args.kwargs["marked"], browser)
+                got = ipc.run_case("fetch-body", browser, Path("machopo"), mock.Mock(), 1, None)
+                self.assertEqual(got, {"values": values})
+                self.assertFalse(runner.call_args.kwargs["marked"], browser)
+
+
+class CpuTests(unittest.TestCase):
+    """The CPU time of a browser's processes, from Linux's `/proc`."""
+
+    @staticmethod
+    def stat(pid: int, name: str, parent: int, utime: int, stime: int) -> str:
+        # The fields after the name: state, ppid, then 9 more before utime.
+        return f"{pid} ({name}) S {parent} 1 1 0 -1 4194560 100 0 0 0 {utime} {stime} 0 0 20 0 1 0"
+
+    def test_a_process_and_those_under_it(self):
+        stats = {
+            1: self.stat(1, "init", 0, 1000, 1000),
+            10: self.stat(10, "machopo", 1, 100, 50),
+            # Names with spaces and parentheses: read after the last `)`.
+            11: self.stat(11, "Renderer (a) b)", 10, 30, 20),
+            12: self.stat(12, "x", 11, 5, 5),
+            # Another process's, not under it.
+            20: self.stat(20, "other", 1, 999, 999),
+        }
+        self.assertEqual(common.linux_tree_cpu(stats, 10, 100), 2.1)
+        self.assertEqual(common.linux_tree_cpu(stats, 11, 100), 0.6)
+        # Gone (or never there): nothing.
+        self.assertEqual(common.linux_tree_cpu(stats, 30, 100), 0.0)
+        # One whose stat is cut short isn't counted, nor are those under it.
+        self.assertEqual(common.linux_tree_cpu({**stats, 11: "11 (Renderer) S 10"}, 10, 100), 1.5)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "read from Linux's /proc only")
+    def test_this_process(self):
+        import os
+        import time
+        before = common.process_tree_cpu(os.getpid())
+        deadline = time.process_time() + 0.05
+        while time.process_time() < deadline:
+            pass
+        after = common.process_tree_cpu(os.getpid())
+        self.assertGreater(after, before)
+
 
 class ReportTests(unittest.TestCase):
     """The reports' tables."""
@@ -177,6 +260,20 @@ class ReportTests(unittest.TestCase):
         self.assertIn("## Not compared\n\n- `post-message`: Chrome: no report in 120 s\n- `script`: machopo: not run",
                       text)
         self.assertIn("2 runs each", text)
+
+    def test_the_cpu_time_a_frame_a_row_of_its_own(self):
+        by_case = {
+            "canvas-one-to-one": {"machopo": [{"values": [16.7], "cpu": 8.0}, {"values": [16.7], "cpu": 8.0}],
+                                  "Chrome": [{"values": [16.7], "cpu": 4.0}]},
+            # A run without it (not Linux): no row.
+            "canvases-shown-small": {"machopo": [{"values": [40.0], "cpu": 60.0}],
+                                     "Chrome": [{"values": [30.0]}]},
+        }
+        text = ipc.write_report(by_case, self.env, 2).read_text(encoding="utf-8")
+        self.assertIn("| `canvas-one-to-one` | ms | 16.7 | 16.7 | 1.00 |\n"
+                      "| `canvas-one-to-one` | CPU ms | 8.00 | 4.00 | 2.00 |", text)
+        self.assertIn("| `canvases-shown-small` | ms | 40.0 | 30.0 | 1.33 |", text)
+        self.assertNotIn("| `canvases-shown-small` | CPU ms", text)
 
     def test_two_versions(self):
         by_case = {"cookie-round-trip": {"against": [{"values": [20.0]}], "current": [{"values": [30.0]}]}}
@@ -226,12 +323,17 @@ class RunTests(unittest.TestCase):
     of their own, then threads) and Chrome for Testing."""
 
     # Each iteration a millisecond or more: one of 0.1 ms (the timer's
-    # resolution) can be timed 0, which isn't a value.
+    # resolution) can be timed 0, which isn't a value. The canvas cases'
+    # timed frames, 60, take 90 ms of CPU or more (1.5 ms a frame, the
+    # least either browser took): Linux counts it in hundredths of a
+    # second, and 6 frames' could be counted 0.
     SIZES = {"FETCH_BYTES": 1024 * 1024, "SCRIPT_BYTES": 1024 * 1024, "MESSAGE_BYTES": 4 * 1024 * 1024,
              "SMALL_SCRIPTS": 20, "MEDIUM_SCRIPTS": 4, "ROUND_TRIPS": 50, "WAITS": 100,
              "WS_RECEIVE_COUNT": 4, "WS_RECEIVE_BYTES": 256 * 1024, "WS_SMALL_COUNT": 500, "WS_SMALL_BYTES": 64,
              "WARMUP": 1, "ITERATIONS": 2, "LOADING_SCRIPT_BYTES": 1024 * 1024, "UPLOAD_BYTES": 1024 * 1024,
-             "SMALL_UPLOADS": 10, "SMALL_UPLOAD_BYTES": 64 * 1024, "OBJECT_URL_BYTES": 1024 * 1024}
+             "SMALL_UPLOADS": 10, "SMALL_UPLOAD_BYTES": 64 * 1024, "OBJECT_URL_BYTES": 1024 * 1024,
+             "FRAMES": 30,
+             "CANVASES": {"canvases-shown-small": (2, 256, 256, 16, 16), "canvas-one-to-one": (1, 300, 200, 300, 200)}}
 
     @classmethod
     def setUpClass(cls):
@@ -255,6 +357,11 @@ class RunTests(unittest.TestCase):
         for case, runs in by_case.items():
             got = runs[side][0]
             self.assertEqual(len(got.get("values", [])), 2, (case, side, got))
+            # The canvas cases' CPU time a frame, where it is read.
+            if case in ipc.MARKED and sys.platform.startswith("linux"):
+                self.assertGreater(got.get("cpu", 0), 0, (case, side, got))
+            else:
+                self.assertNotIn("cpu", got, (case, side))
 
     def test_each_case_in_machopo(self):
         self.assert_values(self.run_all({"machopo": self.binary}), "machopo")
@@ -329,6 +436,28 @@ class RunTests(unittest.TestCase):
                             ("object-url-fetch", f"Error: {blob - 1} bytes, not {blob}")):
             got = by_case[case]["machopo"][0]
             self.assertTrue(got.get("error", "").startswith(error), (case, got))
+
+    def test_a_canvas_not_drawn_or_a_page_failing_before_its_mark_is_an_error(self):
+        # The canvases are never drawn; the page fails before its mark (its
+        # report, not a mark, comes first: taken as its report, at once);
+        # a frame doesn't come after the one before.
+        one, small = (ipc.SCRIPTS[case] for case in ("canvas-one-to-one", "canvases-shown-small"))
+        for scripts, errors in (
+            ({"canvas-one-to-one": one.replace("context.fillRect(0, 0, W, H);", ""),
+              "canvases-shown-small": small.replace("async function setup() {",
+                                                    "async function setup() {\n  throw new Error('no setup');")},
+             {"canvas-one-to-one": "Error: the canvas is 0, 0, 0, 0", "canvases-shown-small": "Error: no setup"}),
+            ({"canvas-one-to-one": one.replace("new Promise(resolve => requestAnimationFrame(resolve))",
+                                               "Promise.resolve(0)")},
+             {"canvas-one-to-one": "Error: a frame at 0, after one at 0"}),
+        ):
+            for case, script in scripts.items():
+                self.assertNotEqual(script, ipc.SCRIPTS[case], case)
+            with mock.patch.dict(ipc.SCRIPTS, scripts), contextlib.redirect_stdout(io.StringIO()):
+                by_case = ipc.run_cases(list(scripts), {"machopo": self.binary}, 1, 60)
+            for case, error in errors.items():
+                got = by_case[case]["machopo"][0]
+                self.assertTrue(got.get("error", "").startswith(error), (case, got))
 
     def test_a_cookie_read_back_otherwise_is_an_error(self):
         # Another cookie the page has: what it reads isn't what it wrote.

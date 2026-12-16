@@ -2,7 +2,7 @@
 """`bench.py ipc`: how fast what crosses machopo's process boundary crosses
 it, against Chrome for Testing.
 
-Thirteen cases (`CASES`), each a page of its own:
+Fifteen cases (`CASES`), each a page of its own:
 
 - `fetch-body`: a large `fetch()` body (`FETCH_BYTES`) from the network to
   the page, `arrayBuffer()` read whole: MiB/s.
@@ -46,6 +46,16 @@ Thirteen cases (`CASES`), each a page of its own:
 - `websocket-small-messages`: `WS_SMALL_COUNT` small binary WebSocket
   messages (`WS_SMALL_BYTES` each) received as `ArrayBuffer`s in a burst:
   µs a message.
+- `canvases-shown-small`, `canvas-one-to-one`: canvases (`CANVASES`: how
+  many, their bitmaps' size and the size they are shown at) each filled
+  with a gradient of a random hue every frame, `FRAMES` frames an
+  iteration: ms a frame, and the CPU time of all the browser's processes
+  a frame (what crosses to the GPU, and what drawing it costs, past the
+  page's own). The first shows large bitmaps small (only what is shown
+  need cross), the second one bitmap as large as the window, 1:1 (both
+  browsers keep up with the display: the CPU time is what differs). A
+  gradient, not one color: a tile of one color crosses as its color, not
+  its pixels.
 
 The frame of another site is the same server's at `localhost`, the page's
 at `127.0.0.1`: in machopo each site's renderer is a process of its own,
@@ -54,7 +64,10 @@ as in Chrome with its site isolation.
 Each case runs in a new browser (`machopo --remote-debugging-pipe
 --headless`, the perf profile; Chrome for Testing headless): the page
 runs it `WARMUP` times untimed, then `ITERATIONS` times, each timed with
-`performance.now()`, and posts the values. Each browser runs every case
+`performance.now()`, and posts the values. A case in `MARKED` posts once
+more, before the first timed iteration: the browser's processes' CPU time
+then and at its report (`common.process_tree_cpu`; Linux only) gives its
+CPU time a frame. Each browser runs every case
 `--runs` times, taking turns. The results go to `target/bench/ipc/ipc.md`
 (and `ipc.json`): each case's values in all of a browser's runs, their
 median (95% interval), and machopo's time over Chrome's.
@@ -107,6 +120,15 @@ UPLOAD_BYTES = 64 * MIB
 SMALL_UPLOADS = 50
 SMALL_UPLOAD_BYTES = 256 * 1024
 OBJECT_URL_BYTES = 64 * MIB
+# The canvas cases': how many canvases, their bitmap's width and height,
+# and the CSS width and height they are shown at. The window is
+# `common.WINDOW`, 1200x900.
+CANVASES = {
+    "canvases-shown-small": (8, 2048, 2048, 32, 32),
+    "canvas-one-to-one": (1, 1200, 900, 1200, 900),
+}
+# Frames an iteration of the canvas cases: 0.5 s at 60 Hz.
+FRAMES = 30
 ROUND_TRIPS = 500
 WAITS = 1000
 WS_RECEIVE_COUNT = 100
@@ -118,7 +140,7 @@ ITERATIONS = 10
 
 # Each case's unit, and whether more of it is better (a rate) or less (a
 # time).
-UNITS = {"MiB/s": "more", "µs": "less"}
+UNITS = {"MiB/s": "more", "µs": "less", "ms": "less", "CPU ms": "less"}
 
 CASES = {
     "fetch-body": "MiB/s",
@@ -134,7 +156,13 @@ CASES = {
     "object-url-fetch": "MiB/s",
     "websocket-receive": "MiB/s",
     "websocket-small-messages": "µs",
+    "canvases-shown-small": "ms",
+    "canvas-one-to-one": "ms",
 }
+
+# The cases whose page marks where its timing starts, for the browser's
+# CPU time from there to its report.
+MARKED = set(CANVASES)
 
 # Where the pages upload to: the server reads what comes, keeps none of
 # it, and answers how many bytes it got.
@@ -153,7 +181,7 @@ const MIB = 1024 * 1024;
 async function main() {
   await setup();
   const values = [];
-  for (let i = 0; i < %(warmup)d + %(iterations)d; i++) {
+  for (let i = 0; i < %(warmup)d + %(iterations)d; i++) {%(mark)s
     const start = performance.now();
     await iteration(i);
     const ms = performance.now() - start;
@@ -166,6 +194,56 @@ function report(result) {
   return fetch("%(results)s", { method: "POST", body: JSON.stringify(result) });
 }
 main().then(values => report({ values }), e => report({ error: String((e && e.stack) || e) }));
+"""
+
+# A marked case's harness, before its first timed iteration: the browser
+# reads its CPU time as this arrives.
+MARK = """
+    if (i === %(warmup)d) await report({ mark: true });"""
+
+# What the canvas cases share: `COUNT` canvases of `W` x `H`, shown at
+# `CW` x `CH`, side by side; each filled with a gradient of a random hue
+# in each of `FRAMES` animation frames an iteration. Each frame must come
+# after the one before (none skipped over, none run twice). What was drawn
+# is read back once, untimed: Chrome takes a canvas read back again and
+# again for one to draw on the CPU.
+CANVAS = """
+const FRAMES = %(frames)d;
+const [COUNT, W, H, CW, CH] = %(canvases)s;
+const contexts = [];
+async function setup() {
+  document.documentElement.style.overflow = "hidden";
+  document.body.style.margin = "0";
+  for (let k = 0; k < COUNT; k++) {
+    const canvas = document.createElement("canvas");
+    canvas.width = W;
+    canvas.height = H;
+    canvas.style.cssText = `display: block; float: left; width: ${CW}px; height: ${CH}px`;
+    document.body.append(canvas);
+    contexts.push(canvas.getContext("2d"));
+  }
+}
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+let last = -Infinity;
+async function iteration() {
+  for (let f = 0; f < FRAMES; f++) {
+    const time = await frame();
+    if (!(time > last)) throw new Error(`a frame at ${time}, after one at ${last}`);
+    last = time;
+    for (const context of contexts) {
+      const gradient = context.createLinearGradient(0, 0, W, H);
+      gradient.addColorStop(0, `hsl(${60 + Math.random() * 240}, 50%%, 50%%)`);
+      gradient.addColorStop(1, `hsl(${60 + Math.random() * 240}, 50%%, 30%%)`);
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, W, H);
+    }
+  }
+}
+function finish() {
+  const [r, g, b, a] = contexts[COUNT - 1].getImageData(W >> 1, H >> 1, 1, 1).data;
+  if (a !== 255 || r + g + b === 0) throw new Error(`the canvas is ${r}, ${g}, ${b}, ${a}`);
+}
+const value = ms => ms / FRAMES;
 """
 
 # A frame of another site that answers each message: with its size, if it
@@ -451,6 +529,8 @@ const N = %(ws_small_bytes)d;
 """ + WITH_WS + """
 const value = ms => ms * 1000 / COUNT;
 """,
+    "canvases-shown-small": CANVAS,
+    "canvas-one-to-one": CANVAS,
 }
 
 
@@ -466,8 +546,10 @@ def page(case: str, other: str, ws: str) -> str:
         "object_url_bytes": OBJECT_URL_BYTES, "sink": SINK_PATH,
         "ws_receive_count": WS_RECEIVE_COUNT, "ws_receive_bytes": WS_RECEIVE_BYTES,
         "ws_small_count": WS_SMALL_COUNT, "ws_small_bytes": WS_SMALL_BYTES,
+        "frames": FRAMES, "canvases": json.dumps(list(CANVASES.get(case, ()))),
     }
-    harness = HARNESS % {"warmup": WARMUP, "iterations": ITERATIONS, "results": RESULTS_PATH}
+    mark = MARK % {"warmup": WARMUP} if case in MARKED else ""
+    harness = HARNESS % {"warmup": WARMUP, "iterations": ITERATIONS, "results": RESULTS_PATH, "mark": mark}
     return ('<!DOCTYPE html><meta charset="utf-8"><title>' + case + "</title><body><script>"
             + SCRIPTS[case] % sizes + harness + "</script>\n")
 
@@ -659,9 +741,12 @@ class Server(common.Server):
         return None, ""
 
 
-def result(got: dict) -> dict:
+def result(got: dict, frames: int | None = None) -> dict:
     """What a run gave: the page's `values`, or why there are none
-    (`error`)."""
+    (`error`). With the CPU time its browser's processes took between the
+    page's mark and its report (`got`'s `cpu`, read where it can be), and
+    the `frames` its timed iterations drew, the CPU time a frame, ms, as
+    `cpu`."""
     if "error" in got:
         return {"error": got["error"]}
     try:
@@ -674,15 +759,20 @@ def result(got: dict) -> dict:
     if not isinstance(values, list) or len(values) != ITERATIONS or not all(
             isinstance(v, (int, float)) and v > 0 for v in values):
         return {"error": f"not {ITERATIONS} values: {values!r}"}
+    before, after = got.get("cpu") or (None, None)
+    if frames and before is not None and after is not None:
+        return {"values": values, "cpu": (after - before) * 1000 / frames}
     return {"values": values}
 
 
 def run_case(case: str, browser: str, binary: Path | None, server: Server, timeout: float, log) -> dict:
     """Case `case` once, in a new `browser` (`machopo`, `binary`, or `Chrome`)."""
     url = server.url(f"/case/{case}")
+    marked = case in MARKED
+    frames = ITERATIONS * FRAMES if marked else None
     if browser == "Chrome":
-        return result(common.run_in_chrome(server, url, timeout))
-    return result(common.run_in_machopo(server, binary, url, timeout, log))
+        return result(common.run_in_chrome(server, url, timeout, marked=marked), frames)
+    return result(common.run_in_machopo(server, binary, url, timeout, log, marked=marked), frames)
 
 
 def run_cases(cases: list[str], sides: dict[str, Path | None], runs: int, timeout: float) -> dict[str, dict]:
@@ -701,8 +791,9 @@ def run_cases(cases: list[str], sides: dict[str, Path | None], runs: int, timeou
                         browser = "Chrome" if side == "Chrome" else "machopo"
                         got = run_case(case, browser, binary, server, timeout, log)
                         by_case[case][side].append(got)
+                        cpu = f", {got['cpu']:.1f} CPU ms" if "cpu" in got else ""
                         print(f"  {case}: " + (got["error"].splitlines()[0] if "error" in got else
-                                               f"{common.median(got['values']):.1f} {CASES[case]}"), flush=True)
+                                               f"{common.median(got['values']):.1f} {CASES[case]}{cpu}"), flush=True)
     finally:
         server.close()
     return by_case
@@ -739,7 +830,9 @@ def interval_text(values: list[float]) -> str:
 def table(by_case: dict[str, dict], sides: tuple[str, str], over: tuple[str, str]) -> tuple[list[str], list[str]]:
     """The rows of each case: its unit, each side's values in all its runs
     (median and 95% interval), and one side's time over the other's
-    (`over`); and the cases with nothing to compare, with why."""
+    (`over`); the same of its CPU time a frame, a row of its own, when every
+    run of both sides read it; and the cases with nothing to compare, with
+    why."""
     lines = [f"| Case | Unit | {sides[0]} | {sides[1]} | {over[0]}'s time ÷ {over[1]}'s |",
              "| --- | --- | --- | --- | --- |"]
     invalid = []
@@ -753,6 +846,11 @@ def table(by_case: dict[str, dict], sides: tuple[str, str], over: tuple[str, str
         medians = [common.median(values[side]) for side in over]
         lines.append(f"| `{case}` | {unit} | {interval_text(values[sides[0]])} | {interval_text(values[sides[1]])} "
                      f"| {time_ratio(unit, *medians):.2f} |")
+        if all("cpu" in got for side in sides for got in runs[side]):
+            cpu = {side: [got["cpu"] for got in runs[side]] for side in sides}
+            medians = [common.median(cpu[side]) for side in over]
+            lines.append(f"| `{case}` | CPU ms | {interval_text(cpu[sides[0]])} | {interval_text(cpu[sides[1]])} "
+                         f"| {time_ratio('CPU ms', *medians):.2f} |")
     return lines, invalid
 
 

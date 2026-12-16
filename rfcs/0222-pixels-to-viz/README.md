@@ -1,7 +1,7 @@
 # RFC 0222：給 Viz 的像素（B5）
 
 - 開始日期：2026-12-16
-- 狀態：📝 草稿
+- 狀態：🚧 已排程：2026-12-16（進度在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 B5（`roadmap.md` 的「軌道 B：大的資料怎麼走」）。依賴 A1（[RFC 0211](../0211-request-results-and-budgets/README.md)）和 K2（[RFC 0205](../0205-boundary-stress-suite/README.md)）。
 - 細節：[`details.md`](details.md)（今天的程式、實測、三家的做法、讀了哪些原始碼）
 
@@ -312,11 +312,18 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
 
    對照（讀原始碼，`details.md` 的「上限和超過時看到的」）：Chromium 建不出 shared image 時拆掉那個 client 的整條 channel，renderer 當成 context lost 重建，因為記憶體不夠失去 5 次就重開 GPU process；WebKit 超過 web process 的帳時結束那個 web process，canvas 的 buffer 建不出來時是空白的；Firefox 退回軟體繪圖。
 
+6. **`bench.py ipc` 加兩個 canvas 的 case，量每個畫面的時間和 CPU**（2026-12-16，第 0 段開始前，兩題分開確認）：
+   - 兩頁：`canvases-shown-small`（8 個 2,048² 的 canvas 顯示成 32 px：看傳了多少）、`canvas-one-to-one`（一個 1,200×900 的 canvas 1:1：看 1:1 多花的 CPU）。每個畫面畫一次隨機色相的漸層，tile 不會是單色（單色的不送像素，會偏向新的做法）。
+   - 量每個畫面的時間，和整個瀏覽器所有 process 每個畫面的 CPU：頁面在開始計時和結束時各通知一次，工具在這兩個時間點讀 CPU。CPU 先只在 Linux 量（讀 `/proc`；machopo 的 `SystemInfo.getProcessInfo` 不給 `cpuTime`），其他平台只量時間。CPU 只量這兩個 case。
+
+   不選的：
+   - **第 1 條實測的五頁全加**：`small24` 和 `small8` 同一類、只是更慢；`full2048`、`quad` 和 `viewport` 同一類。
+   - **只量時間**：1:1 的頁面兩邊都是 60 fps（每個畫面 16.7 ms），量不出差別；目標 7 的「1:1 多的 CPU」要另外看 trace。
+
 ## 待決定
 
 各段開始前：
 
-- 0：`bench.py ipc` 用第 1 條實測的哪幾頁。
 - 1b：等 region 的機制放在 `ipc` 的哪一層（`Link` 的方法，或 compositor 等 `ipc` 的通知）；region 池子的大小（一開始幾塊、上限是不是還和訊息共用每條通道 64 MiB）；送給 Viz 失敗時怎麼辦。
 - 2a：預算在 local root 之間怎麼分（例如看得到的 tile 先拿）。
 - 2b：超過 process 的上限在哪裡查（Browser 收 renderer 訊息的 IO thread，或 Viz）；一個畫面裡被拒絕好幾次時，context lost 怎麼合併。
