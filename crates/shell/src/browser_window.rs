@@ -243,6 +243,13 @@ impl BrowserWindow {
             .send(VizMsg::Display(DisplayMsg::SetBackgroundColor(color)));
     }
 
+    /// Blocks web-originated HTTP(S) and WebSocket requests targeting `port`
+    /// on loopback or unspecified addresses within this window's storage
+    /// partition (e.g., the local DevTools HTTP/WebSocket server port).
+    pub fn block_loopback_port(&self, port: u16) {
+        self.partition.network().block_loopback_port(port);
+    }
+
     /// Stops the tabs' renderers and the Viz thread, waiting for Viz, and
     /// closes the profile, what the tabs stored written: machopo may then
     /// end at once, its destructors not run.

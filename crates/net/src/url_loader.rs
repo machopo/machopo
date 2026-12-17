@@ -310,6 +310,14 @@ pub(crate) async fn load(
         // HTTP transport, and `ResponseHead.url` so credentials never leak.
         let hop_basic_auth = basic_auth_header(&url);
         let wire_url = strip_credentials(&url);
+        // Reject blocked local control-server ports before checking the HTTP
+        // cache (covers initial loads and redirects alike).
+        if transport.blocks_url_host(&wire_url) {
+            return Err(NetError::new(
+                NetErrorCode::BlockedByClient,
+                format!("{wire_url}: blocked loopback port"),
+            ));
+        }
         let hop_referer = current_referrer.as_ref().and_then(|source| {
             crate::referrer::determine_referrer(source, &wire_url, current_policy)
         });

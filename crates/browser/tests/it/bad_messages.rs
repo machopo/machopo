@@ -474,13 +474,16 @@ const CASES: &[Case] = &[
         from: At::Committed,
         sends: |_| RendererHostMsg::DevToolsSessionState {
             session: "s1".to_owned(),
-            state: protocol::renderer::DevToolsSessionState {
-                agents: vec![(
-                    "Overlay".to_owned(),
-                    "x".repeat(protocol::renderer::DevToolsSessionState::MAX_BYTES + 1),
-                )],
-                engine: None,
-            },
+            state: protocol::renderer::DevToolsSessionState::try_encode(
+                &protocol::renderer::DevToolsSessionStatePayload {
+                    agents: vec![(
+                        "Overlay".to_owned(),
+                        "x".repeat(protocol::renderer::DevToolsSessionState::MAX_BYTES + 1),
+                    )],
+                    engine: None,
+                },
+            )
+            .expect("within wire budget"),
         },
         comes: Comes::Refused(BadMessageReason::DevToolsSessionStateTooLarge),
         then: nothing_else,

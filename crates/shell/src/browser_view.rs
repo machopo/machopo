@@ -2473,25 +2473,30 @@ impl BrowserView {
                                     })
                             ) {
                                 Vec::new()
-                            } else if is_main_root
-                            || matches!(
-                                msg,
-                                RendererHostMsg::DidCommitNavigation { .. }
-                                    | RendererHostMsg::DidCommitSameDocumentNavigation { .. }
-                            )
-                            // What the renderer of a frame's session says
-                            // of it: no other renderer's is passed on.
-                            || matches!(
-                                &msg,
-                                RendererHostMsg::DevToolsMessage { session, .. }
-                                    if self.contents(tab).is_some_and(|contents| {
-                                        contents.devtools_session_is_at(
+                            } else if let RendererHostMsg::DevToolsMessage { session, .. } = &msg {
+                                // Every local root (including the main root)
+                                // must own `session` and not be replying to a
+                                // browser-internal breakpoint replay.
+                                let forward = self.contents_mut(tab).is_some_and(|contents| {
+                                    !contents.take_last_devtools_message_swallowed()
+                                        && contents.devtools_session_is_at(
                                             session,
                                             renderer,
                                             Some(routed_root),
                                         )
-                                    })
-                            ) {
+                                });
+                                if forward {
+                                    vec![(tab, msg)]
+                                } else {
+                                    Vec::new()
+                                }
+                            } else if is_main_root
+                                || matches!(
+                                    msg,
+                                    RendererHostMsg::DidCommitNavigation { .. }
+                                        | RendererHostMsg::DidCommitSameDocumentNavigation { .. }
+                                )
+                            {
                                 vec![(tab, msg)]
                             } else {
                                 Vec::new()
@@ -3033,26 +3038,40 @@ impl BrowserView {
     }
 
     /// When the event loop is to wake next, if it is to: an `ASK`'s or a
-    /// paste's timeout, the fullscreen exit hint bubble, or a renderer's
-    /// deadline.
+    /// paste's timeout, the fullscreen exit hint bubble, a cross-site swap
+    /// fallback surface timeout, or a renderer's deadline.
     pub fn next_deadline(&self) -> Option<Instant> {
         let hangs = self
             .tabs
             .iter()
             .chain(self.others.iter())
             .filter_map(|contents| contents.next_hang_deadline(&self.hosts));
+        let fallbacks = self
+            .tabs
+            .iter()
+            .chain(self.others.iter())
+            .filter_map(WebContents::next_fallback_deadline);
         self.next_ask_deadline()
             .into_iter()
             .chain(self.fullscreen_bubble_until)
             .chain(hangs)
+            .chain(fallbacks)
             .min()
     }
 
-    /// What is due at `now`: the fullscreen exit hint bubble, an `ASK` or
-    /// paste that timed out, and the renderers that haven't answered in time.
-    /// Whether why a renderer isn't responding changed, for automation to tell.
+    /// What is due at `now`: the fullscreen exit hint bubble, expired
+    /// cross-site swap fallback surfaces, an `ASK` or paste that timed out,
+    /// and the renderers that haven't answered in time. Whether why a renderer
+    /// isn't responding changed, for automation to tell.
     pub fn tick(&mut self, now: Instant) -> bool {
         self.tick_fullscreen_bubble(now);
+        let mut fallback_cleared = false;
+        for contents in self.tabs.iter_mut().chain(self.others.iter_mut()) {
+            fallback_cleared |= contents.tick_fallback_sink(now);
+        }
+        if fallback_cleared {
+            self.update();
+        }
         self.tick_input_routers();
         self.check_responsiveness(now)
     }

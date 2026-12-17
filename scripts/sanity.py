@@ -524,6 +524,9 @@ PROTOCOL_BOUNDED_WIRE_INNER_TYPES = {
         "IdbWireOp": "carried inside BoundedIdbOp",
         "IdbWireOpResult": "carried inside BoundedIdbOpResult",
     },
+    "crates/protocol/src/renderer.rs": {
+        "DevToolsSessionStatePayload": "carried inside DevToolsSessionState (BoundedWire)",
+    },
 }
 
 # Root cross-process message enums that must carry `#[wire_len(check_message_limit)]`
@@ -548,7 +551,7 @@ PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/font.rs": 4,
     "crates/protocol/src/input.rs": 4,
     "crates/protocol/src/network.rs": 29,
-    "crates/protocol/src/renderer.rs": 86,
+    "crates/protocol/src/renderer.rs": 82,
     "crates/protocol/src/webdriver.rs": 26,
 }
 

@@ -10,6 +10,7 @@
 )]
 
 mod blob_loads;
+mod blocked_loopback;
 mod clear_site_data;
 mod client;
 mod client_hints;

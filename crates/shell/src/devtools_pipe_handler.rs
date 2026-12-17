@@ -286,10 +286,10 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
     let server = match &options.remote_debugging {
         Some(remote) => {
             let post = clients_tx.clone();
-            Some(
-                DevToolsHttpHandler::start(remote, move |event| post.send(event).is_ok())
-                    .map_err(|e| format!("--remote-debugging-port: {e}"))?,
-            )
+            let server = DevToolsHttpHandler::start(remote, move |event| post.send(event).is_ok())
+                .map_err(|e| format!("--remote-debugging-port: {e}"))?;
+            browser.block_loopback_port(server.port());
+            Some(server)
         }
         None => None,
     };

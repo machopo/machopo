@@ -61,6 +61,7 @@
 
 mod blob;
 mod blob_source;
+mod blocked_loopback;
 mod clear_site_data;
 pub mod client_hints;
 mod content_encoding;
@@ -309,6 +310,9 @@ pub struct NetworkContextParams {
     /// (`NetworkContextParams::http_cache_max_size`); 0: as Chromium's
     /// `PreferredCacheSize` makes of what its disk has free.
     pub http_cache_max_size: u64,
+    /// Loopback TCP ports blocked from web-originated HTTP(S) and WebSocket
+    /// requests (e.g., local DevTools or WebDriver control servers).
+    pub blocked_loopback_ports: Vec<u16>,
 }
 
 impl Default for NetworkContextParams {
@@ -322,6 +326,7 @@ impl Default for NetworkContextParams {
             data_directory: None,
             http_cache_directory: None,
             http_cache_max_size: 0,
+            blocked_loopback_ports: Vec::new(),
         }
     }
 }
@@ -362,6 +367,9 @@ pub struct NetworkContext {
     /// Optional browser-side delegate invoked when a response carries
     /// `Clear-Site-Data` (`"storage"` or `"cache"` / `"*"`).
     clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>>,
+    /// Loopback ports blocked from web-originated HTTP(S) and WebSocket
+    /// requests; updated dynamically when local control servers bind port 0.
+    blocked_loopback: blocked_loopback::BlockedLoopbackPorts,
 }
 
 impl NetworkContext {
@@ -394,6 +402,9 @@ impl NetworkContext {
         let clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>> =
             Arc::new(OnceLock::new());
         let service_delegate = Arc::clone(&clear_site_data_delegate);
+        let blocked_loopback =
+            blocked_loopback::BlockedLoopbackPorts::from_ports(&params.blocked_loopback_ports);
+        let service_blocked_loopback = blocked_loopback.clone();
         let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("NetworkService".into())
@@ -409,8 +420,10 @@ impl NetworkContext {
                     .expect("tokio runtime for the network service");
                 let _ = handle_tx.send(runtime.handle().clone());
                 runtime.block_on(async move {
-                    let transport = http::HttpTransport::new(&params);
-                    let websockets = websocket::WebSocketContext::new(&params);
+                    let transport =
+                        http::HttpTransport::new(&params, service_blocked_loopback.clone());
+                    let websockets =
+                        websocket::WebSocketContext::new(&params, service_blocked_loopback);
                     let client_hints_config = client_hints::ClientHintConfig::new(&params);
                     // The context's cookies and HTTP cache, which its
                     // loads share.
@@ -484,7 +497,15 @@ impl NetworkContext {
             cookie_store,
             http_cache_store,
             clear_site_data_delegate,
+            blocked_loopback,
         })
+    }
+
+    /// Blocks web-originated HTTP(S) and WebSocket requests targeting `port`
+    /// on loopback or unspecified addresses (including via DNS rebinding or
+    /// IPv4-mapped IPv6). Ignores port `0`.
+    pub fn block_loopback_port(&self, port: u16) {
+        self.blocked_loopback.block(port);
     }
 
     /// Installs the browser-side [`ClearSiteDataDelegate`] invoked when a

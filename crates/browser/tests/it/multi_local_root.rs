@@ -400,7 +400,7 @@ impl SharedBrowser {
 
     fn send_cdp(&mut self, tab: TabId, session: &str, id: i64, method: &str, params: Value) {
         let msg = json!({ "id": id, "method": method, "params": params }).to_string();
-        self.tab(tab)
+        self.tab_mut(tab)
             .devtools_message(session, msg, false)
             .expect("the command is sent");
     }

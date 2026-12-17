@@ -84,6 +84,7 @@ type HandshakeLockMap = HashMap<(String, u16), Weak<AsyncMutex<()>>>;
 
 struct WebSocketContextInner {
     rules: HostMappingRules,
+    blocked_loopback: crate::blocked_loopback::BlockedLoopbackPorts,
     user_agent: String,
     additional_trust_anchors: Vec<Vec<u8>>,
     tls_config: OnceLock<Result<Arc<rustls::ClientConfig>, String>>,
@@ -93,10 +94,14 @@ struct WebSocketContextInner {
 }
 
 impl WebSocketContext {
-    pub(crate) fn new(params: &NetworkContextParams) -> Self {
+    pub(crate) fn new(
+        params: &NetworkContextParams,
+        blocked_loopback: crate::blocked_loopback::BlockedLoopbackPorts,
+    ) -> Self {
         Self {
             inner: Arc::new(WebSocketContextInner {
                 rules: params.host_resolver_rules.clone(),
+                blocked_loopback,
                 user_agent: params.user_agent.clone(),
                 additional_trust_anchors: params.additional_trust_anchors.clone(),
                 tls_config: OnceLock::new(),
@@ -483,7 +488,18 @@ fn prepare_urls(raw: &Url) -> Option<(bool, Url, Url, String, String, u16)> {
     Some((is_tls, ws_wire, http_url, unbracketed, host_header, port))
 }
 
-async fn connect_tcp(rules: &HostMappingRules, host: &str, port: u16) -> io::Result<TcpStream> {
+async fn connect_tcp(
+    rules: &HostMappingRules,
+    blocked_loopback: &crate::blocked_loopback::BlockedLoopbackPorts,
+    host: &str,
+    port: u16,
+) -> io::Result<TcpStream> {
+    if blocked_loopback.contains_port(port) && crate::blocked_loopback::is_localhost_domain(host) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "blocked loopback port",
+        ));
+    }
     let mapped = rules.map(host);
     let addrs: Vec<SocketAddr> = match mapped {
         Some(HostMapping::Address(ip)) => vec![SocketAddr::new(ip, port)],
@@ -495,6 +511,15 @@ async fn connect_tcp(rules: &HostMappingRules, host: &str, port: u16) -> io::Res
         }
         None => tokio::net::lookup_host((host, port)).await?.collect(),
     };
+    if addrs
+        .iter()
+        .any(|addr| blocked_loopback.blocks_ip_port(addr.ip(), port))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "blocked loopback port",
+        ));
+    }
     let mut last_err = None;
     for addr in addrs {
         #[cfg(windows)]
@@ -617,9 +642,14 @@ pub(crate) async fn run_connection(
     let handshake = async move {
         let _permit = host_lock.lock_owned().await;
         tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let tcp = connect_tcp(&ctx.inner.rules, &unbracketed_host, port)
-                .await
-                .map_err(|_| HandshakeError::Transport)?;
+            let tcp = connect_tcp(
+                &ctx.inner.rules,
+                &ctx.inner.blocked_loopback,
+                &unbracketed_host,
+                port,
+            )
+            .await
+            .map_err(|_| HandshakeError::Transport)?;
             let mut stream = if is_tls {
                 let tls_cfg = ctx.tls_config().map_err(|err| {
                     tracing::error!(error = %err, "WebSocket TLS configuration failed");

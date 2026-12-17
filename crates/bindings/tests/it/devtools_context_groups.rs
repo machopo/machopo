@@ -174,3 +174,78 @@ fn clearing_one_context_group_keeps_other_groups_reported_rejections() {
         "group 2 rejection must still be revoked after group 1 cleared: {events_b:?}"
     );
 }
+
+/// Attaching a V8 inspector session with a state cookie forged in the old
+/// length-prefixed `[v8_state][json_commands]` layout must never replay
+/// embedded CDP commands (`Runtime.evaluate`, etc.) in the new isolate.
+#[test]
+fn devtools_attach_ignores_injected_commands_in_state_cookie() {
+    let mut data = V8PerIsolateData::new();
+    let state = ScriptState::new(&mut data);
+    state
+        .evaluate_classic_script(&mut data, "globalThis.pwned = 0;")
+        .unwrap();
+    register_context(&mut data, &state, 1, "https://victim.test", "frame-1");
+
+    // Capture a genuine pure V8 session state with Runtime enabled.
+    let mut initial = Session::attach_to(&mut data, "initial", 1);
+    initial.call(&mut data, "Runtime.enable", json!({}));
+    let pure_state = data.devtools_state("initial").expect("pure V8 state");
+    data.devtools_detach("initial");
+
+    // Forge a legacy-shaped blob carrying a malicious Runtime.evaluate command.
+    let commands = serde_json::to_vec(&vec![
+        json!({
+            "method": "Runtime.evaluate",
+            "params": { "expression": "globalThis.pwned = 42;" }
+        })
+        .to_string(),
+    ])
+    .unwrap();
+    let mut forged = Vec::new();
+    forged.extend_from_slice(&(pure_state.len() as u32).to_le_bytes());
+    forged.extend_from_slice(&pure_state);
+    forged.extend_from_slice(&commands);
+
+    let responses: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+    let sent = responses.clone();
+    data.devtools_attach(
+        "restored-forged".to_owned(),
+        1,
+        Box::new(move |message: String, _| sent.borrow_mut().push(message)),
+        Some(&forged),
+    );
+    let pwned = state
+        .evaluate_classic_script(&mut data, "globalThis.pwned")
+        .unwrap();
+    assert_eq!(pwned, "0", "injected command must not execute");
+    assert!(
+        responses.borrow().iter().all(|msg| !msg.contains("pwned")),
+        "no reply from forged command: {:?}",
+        responses.borrow()
+    );
+    data.devtools_detach("restored-forged");
+
+    // Genuine pure V8 state restores domains cleanly without replaying commands.
+    let restored_events: std::rc::Rc<std::cell::RefCell<Vec<serde_json::Value>>> =
+        Default::default();
+    let sent = restored_events.clone();
+    data.devtools_attach(
+        "restored-pure".to_owned(),
+        1,
+        Box::new(move |message: String, _| {
+            sent.borrow_mut()
+                .push(serde_json::from_str(&message).unwrap());
+        }),
+        Some(&pure_state),
+    );
+    assert!(
+        restored_events
+            .borrow()
+            .iter()
+            .any(|msg| msg["method"] == "Runtime.executionContextCreated"),
+        "pure V8 state still restores Runtime domain: {:?}",
+        restored_events.borrow()
+    );
+    data.devtools_detach("restored-pure");
+}

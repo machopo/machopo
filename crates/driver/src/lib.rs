@@ -66,14 +66,55 @@ impl Server {
     }
 }
 
+/// Appends `--block-loopback-port <port>` to `options.binary_args` so web pages
+/// loaded inside the spawned `machopo` cannot reach this WebDriver server over
+/// loopback or DNS rebinding.
+fn with_blocked_driver_port(mut options: Options, port: u16) -> Options {
+    if port != 0 {
+        options.binary_args.push("--block-loopback-port".into());
+        options.binary_args.push(port.to_string());
+    }
+    options
+}
+
 /// Serves WebDriver on `listener` (bound to 127.0.0.1: WebDriver drives a
 /// browser, and isn't for the network).
 pub fn start(listener: TcpListener, options: Options) -> std::io::Result<Server> {
     let addr = listener.local_addr()?;
+    let options = with_blocked_driver_port(options, addr.port());
     let (commands, receiver) = crossbeam_channel::unbounded();
     std::thread::Builder::new()
         .name("WebDriverDispatcher".into())
         .spawn(move || session::dispatch(receiver, options))?;
     let http = http::serve(listener, addr, commands)?;
     Ok(Server { addr, http })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn appends_block_loopback_port_for_nonzero_driver_port() {
+        let opts = Options {
+            binary: PathBuf::from("machopo"),
+            binary_args: vec!["--test-fonts".into()],
+        };
+        let updated = with_blocked_driver_port(opts, 4444);
+        assert_eq!(
+            updated.binary_args,
+            vec!["--test-fonts", "--block-loopback-port", "4444"]
+        );
+
+        let zero = with_blocked_driver_port(
+            Options {
+                binary: PathBuf::from("machopo"),
+                binary_args: vec![],
+            },
+            0,
+        );
+        assert!(zero.binary_args.is_empty());
+    }
 }

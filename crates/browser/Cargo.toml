@@ -40,12 +40,12 @@ crossbeam-channel.workspace = true
 getrandom.workspace = true
 # Hit-test queries over Viz's aggregated hit-test snapshots (`InputRouter`).
 viz.workspace = true
+# Browser-side DevTools URL breakpoint tracking across renderer swaps.
+serde_json.workspace = true
 
 [dev-dependencies]
 # The tests pick the renderer's script engine.
 dom_js.workspace = true
-# DevTools' messages, which the tests read and write.
-serde_json.workspace = true
 # The IDs in what the browser sends a renderer the tests speak for, read
 # from the messages' `Serialize`.
 serde.workspace = true

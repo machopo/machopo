@@ -187,6 +187,10 @@ Options:
                       Pages of these origins (comma-separated, or *) may
                       connect too, as Chrome's switch; by default no page
                       may but Chrome's DevTools' own.
+  --block-loopback-port PORT
+                      Block web requests (HTTP/HTTPS/WebSocket, including DNS
+                      rebinding to loopback/unspecified addresses) to loopback
+                      TCP PORT (1..=65535). Repeatable up to 64 ports.
   -h, --help          Print this help.
 
 Environment (a renderer in a process of its own is given these, the other
@@ -251,6 +255,9 @@ enum Command {
     Run(Box<Args>),
 }
 
+/// Maximum number of `--block-loopback-port` flags accepted on the CLI.
+const MAX_BLOCKED_LOOPBACK_PORTS: usize = 64;
+
 #[derive(Debug, PartialEq)]
 struct Args {
     url: String,
@@ -277,6 +284,8 @@ struct Args {
     allow_third_party_modules: bool,
     /// `--remote-debugging-port` and `--remote-allow-origins`.
     remote_debugging: Option<devtools_http_handler::Options>,
+    /// `--block-loopback-port` ports blocked from web requests to loopback.
+    blocked_loopback_ports: Vec<u16>,
     /// `--user-data-dir`.
     user_data_dir: Option<PathBuf>,
 }
@@ -334,6 +343,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut allow_third_party_modules = false;
     let mut remote_debugging_port = None;
     let mut remote_allow_origins = None;
+    let mut blocked_loopback_ports = Vec::new();
     let mut user_data_dir = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -435,6 +445,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             "--remote-allow-origins" => {
                 remote_allow_origins = Some(value("--remote-allow-origins")?);
             }
+            "--block-loopback-port" => {
+                let v = value("--block-loopback-port")?;
+                let port = v.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
+                    format!("--block-loopback-port wants a port, 1 to 65535, not {v:?}")
+                })?;
+                if blocked_loopback_ports.len() >= MAX_BLOCKED_LOOPBACK_PORTS {
+                    return Err(format!(
+                        "--block-loopback-port accepts at most {MAX_BLOCKED_LOOPBACK_PORTS} ports"
+                    ));
+                }
+                blocked_loopback_ports.push(port);
+            }
             "--user-data-dir" => {
                 let v = value("--user-data-dir")?;
                 if v.is_empty() {
@@ -519,6 +541,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         no_sandbox,
         allow_third_party_modules,
         remote_debugging,
+        blocked_loopback_ports,
         user_data_dir,
         pipe: pipe.then_some(PipeArgs {
             headless,
@@ -532,9 +555,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
 }
 
 /// The network service's settings `--remote-debugging-pipe`'s options ask
-/// for: the rules parsed, the certificates read.
-fn network_params(pipe: &PipeArgs) -> Result<NetworkContextParams, String> {
+/// for: the rules parsed, the certificates read, and blocked loopback ports.
+fn network_params(
+    pipe: &PipeArgs,
+    blocked_loopback_ports: &[u16],
+) -> Result<NetworkContextParams, String> {
     let mut params = NetworkContextParams::default();
+    params
+        .blocked_loopback_ports
+        .extend_from_slice(blocked_loopback_ports);
     if let Some(rules) = &pipe.host_resolver_rules {
         params.host_resolver_rules =
             HostMappingRules::parse(rules).map_err(|e| format!("--host-resolver-rules: {e}"))?;
@@ -800,43 +829,46 @@ fn main() -> ExitCode {
         }
     };
     let result = match (&args.pipe, pipe) {
-        (Some(args_pipe), Some(pipe)) => match network_params(args_pipe) {
-            Ok(network) if !args_pipe.headless => window::run(window::Options {
-                url: args.url,
-                ui_layout: UiLayout::Horizontal,
-                ui_theme: Some(ColorMode::Light),
-                test_fonts: args.test_fonts,
-                num_raster_threads: args.num_raster_threads,
-                num_style_threads: args.num_style_threads,
-                process_per_tab: args.process_per_tab,
-                pipe: Some((network, pipe)),
-                remote_debugging: args.remote_debugging,
-                profile,
-                scale: args.window_scale,
-            }),
-            Ok(network) => devtools_pipe_handler::run(
-                pipe,
-                devtools_pipe_handler::Options {
-                    scale: args_pipe.scale,
+        (Some(args_pipe), Some(pipe)) => {
+            match network_params(args_pipe, &args.blocked_loopback_ports) {
+                Ok(network) if !args_pipe.headless => window::run(window::Options {
+                    url: args.url,
+                    ui_layout: UiLayout::Horizontal,
+                    ui_theme: Some(ColorMode::Light),
                     test_fonts: args.test_fonts,
-                    network,
                     num_raster_threads: args.num_raster_threads,
                     num_style_threads: args.num_style_threads,
                     process_per_tab: args.process_per_tab,
+                    pipe: Some((network, pipe)),
                     remote_debugging: args.remote_debugging,
+                    blocked_loopback_ports: Vec::new(),
                     profile,
-                    hang_timeouts: args_pipe.hang_timeout.map(|limit| browser::HangTimeouts {
-                        input: limit,
-                        commit: limit,
-                    }),
-                    ..Default::default()
-                },
-            ),
-            Err(e) => {
-                eprintln!("machopo: {e}");
-                return ExitCode::from(2);
+                    scale: args.window_scale,
+                }),
+                Ok(network) => devtools_pipe_handler::run(
+                    pipe,
+                    devtools_pipe_handler::Options {
+                        scale: args_pipe.scale,
+                        test_fonts: args.test_fonts,
+                        network,
+                        num_raster_threads: args.num_raster_threads,
+                        num_style_threads: args.num_style_threads,
+                        process_per_tab: args.process_per_tab,
+                        remote_debugging: args.remote_debugging,
+                        profile,
+                        hang_timeouts: args_pipe.hang_timeout.map(|limit| browser::HangTimeouts {
+                            input: limit,
+                            commit: limit,
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                Err(e) => {
+                    eprintln!("machopo: {e}");
+                    return ExitCode::from(2);
+                }
             }
-        },
+        }
         _ => window::run(window::Options {
             url: args.url,
             ui_layout: args.ui_layout,
@@ -847,6 +879,7 @@ fn main() -> ExitCode {
             process_per_tab: args.process_per_tab,
             pipe: None,
             remote_debugging: args.remote_debugging,
+            blocked_loopback_ports: args.blocked_loopback_ports,
             profile,
             scale: args.window_scale,
         }),
@@ -1275,7 +1308,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            network_params(&bad)
+            network_params(&bad, &[])
                 .unwrap_err()
                 .starts_with("--host-resolver-rules: ")
         );
@@ -1284,7 +1317,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            network_params(&missing)
+            network_params(&missing, &[])
                 .unwrap_err()
                 .starts_with("no-such.pem: ")
         );
@@ -1304,6 +1337,7 @@ mod tests {
             "--num-raster-threads",
             "--num-style-threads",
             "--user-data-dir",
+            "--block-loopback-port",
             "--no-sandbox",
             "--allow-third-party-modules",
             "--help",
@@ -1321,5 +1355,43 @@ mod tests {
         ] {
             assert!(help.contains(var), "{var}");
         }
+    }
+
+    #[test]
+    fn block_loopback_port_cli_validation() {
+        let parsed = run(&[
+            "--block-loopback-port",
+            "4444",
+            "--block-loopback-port=9222",
+        ]);
+        assert_eq!(parsed.blocked_loopback_ports, vec![4444, 9222]);
+
+        let params = network_params(&PipeArgs::default(), &parsed.blocked_loopback_ports).unwrap();
+        assert_eq!(params.blocked_loopback_ports, vec![4444, 9222]);
+
+        for bad in ["0", "-1", "65536", "abc"] {
+            assert!(
+                parse(&["--block-loopback-port", bad])
+                    .unwrap_err()
+                    .contains("1 to 65535"),
+                "{bad}"
+            );
+        }
+        assert!(
+            parse(&["--block-loopback-port"])
+                .unwrap_err()
+                .contains("needs a value")
+        );
+
+        let mut too_many = Vec::new();
+        for port in 1..=(MAX_BLOCKED_LOOPBACK_PORTS + 1) {
+            too_many.push("--block-loopback-port".to_owned());
+            too_many.push(port.to_string());
+        }
+        assert!(
+            parse_args(too_many)
+                .unwrap_err()
+                .contains("at most 64 ports")
+        );
     }
 }

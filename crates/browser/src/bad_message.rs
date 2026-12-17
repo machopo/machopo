@@ -395,8 +395,9 @@ impl BadMessageReason {
                 check: "the process's compositor gives its local roots' tiles images and bytes up to TILE_IMAGES_PER_PROCESS and its tile memory, half of Viz's limits; the visible tiles of one take the room of another's prepainted ones till it lets them go, and the active tree's tiles go before the pending tree's are rastered",
                 test: "crates/compositor/src/layer_tree_host_impl.rs; crates/compositor/src/proxy_main.rs",
             },
-            Self::UnknownFrameSink => BadMessageGuard::CompromisedOnly {
-                note: "SinkAuth::owned grants each FrameSinkId before CreateLocalRoot/NewWindowCreated and retains it for the host lifetime; only a compromised renderer can name an ungranted FrameSinkId",
+            Self::UnknownFrameSink => BadMessageGuard::SenderChecked {
+                check: "SinkAuth::owned grants each FrameSinkId before CreateLocalRoot/NewWindowCreated and moves it to retired_owned on local-root release (silently dropping in-flight ToSink messages) until AckFrameLifecycleEpoch after CompositorTask::Shutdown reclaims it",
+                test: "crates/renderer/src/render_thread.rs; crates/compositor/src/proxy_main.rs; crates/browser/src/render_process_host.rs",
             },
             Self::UnknownLocalRoot => BadMessageGuard::SenderChecked {
                 check: "DestroyLocalRoot holds AckFrameLifecycleEpoch behind a compositor FIFO barrier after CompositorTask::Shutdown so compositor InputEventAck/VisualStateReady/IdleFrameReady always precede retired_roots reclamation",

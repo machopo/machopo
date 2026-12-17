@@ -300,20 +300,52 @@ pub struct HistoryEntryParams {
     pub entries_heard: u64,
 }
 
-/// What a DevTools session has on in a renderer, as the renderer wrote it
-/// (Chromium's `blink::mojom::DevToolsSessionState`, the session's state
-/// cookie): the browser keeps it without reading it, and gives it to the
-/// next renderer the session is attached to, which goes on from there.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
-pub struct DevToolsSessionState {
+/// Decoded payload of [`DevToolsSessionState`]: each renderer agent's JSON
+/// settings keyed by domain name plus the script engine inspector's opaque
+/// session state bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevToolsSessionStatePayload {
     /// The renderer's own agents' (`Page`, `Network`, `Log`, `DOM`, `CSS`,
     /// `Overlay`), each by its domain, as JSON.
-    #[wire_len(legacy_unbounded)]
     pub agents: Vec<(String, String)>,
     /// The script engine's inspector's, as the engine wrote it (V8's
     /// session state).
-    #[wire_len(legacy_unbounded)]
     pub engine: Option<BigBuffer>,
+}
+
+impl DevToolsSessionStatePayload {
+    /// The bytes it takes, as counted against
+    /// [`DevToolsSessionState::MAX_BYTES`].
+    pub fn bytes(&self) -> usize {
+        self.agents
+            .iter()
+            .map(|(domain, state)| domain.len().saturating_add(state.len()))
+            .fold(0, usize::saturating_add)
+            .saturating_add(self.engine.as_ref().map_or(0, |engine| engine.len()))
+    }
+
+    /// Whether the entry count and byte total both stay within
+    /// [`DevToolsSessionState`]'s limits.
+    pub fn is_within_limits(&self) -> bool {
+        self.agents.len() <= DevToolsSessionState::MAX_AGENTS
+            && self.bytes() <= DevToolsSessionState::MAX_BYTES
+    }
+}
+
+/// Pre-encoded wire budget for [`DevToolsSessionState`]:
+/// [`DevToolsSessionState::MAX_BYTES`] plus framing overhead for agent entries
+/// and postcard length prefixes.
+pub const MAX_DEVTOOLS_SESSION_STATE_WIRE_BYTES: usize =
+    DevToolsSessionState::MAX_BYTES.saturating_add(64 * 1024);
+
+/// What a DevTools session has on in a renderer, as the renderer wrote it
+/// (Chromium's `blink::mojom::DevToolsSessionState`, the session's state
+/// cookie): the browser checks its size and agent-entry limits without
+/// interpreting agent/engine internals, and gives it to the next renderer
+/// the session is attached to, which goes on from there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct DevToolsSessionState {
+    payload: crate::BoundedWire<DevToolsSessionStatePayload, MAX_DEVTOOLS_SESSION_STATE_WIRE_BYTES>,
 }
 
 impl DevToolsSessionState {
@@ -321,13 +353,34 @@ impl DevToolsSessionState {
     /// agents' switches and settings and V8's take.
     pub const MAX_BYTES: usize = 1 << 20;
 
-    /// The bytes it takes, as counted against [`Self::MAX_BYTES`].
-    pub fn bytes(&self) -> usize {
-        self.agents
-            .iter()
-            .map(|(domain, state)| domain.len().saturating_add(state.len()))
-            .fold(0, usize::saturating_add)
-            .saturating_add(self.engine.as_ref().map_or(0, |engine| engine.len()))
+    /// Maximum number of `(domain, state_json)` agent entries permitted in a
+    /// single session state snapshot.
+    pub const MAX_AGENTS: usize = 64;
+
+    /// Encodes `payload` into a wire-bounded [`DevToolsSessionState`].
+    pub fn try_encode(
+        payload: &DevToolsSessionStatePayload,
+    ) -> Result<Self, crate::WireBudgetError> {
+        let payload = crate::BoundedWire::try_encode(payload)?;
+        Ok(Self { payload })
+    }
+
+    /// Decodes the inner payload without checking logical size/entry limits.
+    pub fn decode(&self) -> Result<DevToolsSessionStatePayload, ipc::core::frame::BadMessage> {
+        self.payload.decode()
+    }
+
+    /// Decodes the inner payload and verifies both [`Self::MAX_AGENTS`] and
+    /// [`Self::MAX_BYTES`]. Returns `None` if decoding fails or either limit is
+    /// exceeded.
+    pub fn decode_validated(&self) -> Option<DevToolsSessionStatePayload> {
+        let decoded = self.decode().ok()?;
+        decoded.is_within_limits().then_some(decoded)
+    }
+
+    /// Length in bytes of the pre-encoded wire payload.
+    pub fn wire_len(&self) -> usize {
+        self.payload.wire_len()
     }
 }
 
@@ -1511,7 +1564,6 @@ pub enum RendererMsg {
     DevToolsAttach {
         #[wire_len(legacy_unbounded)]
         session: String,
-        #[wire_len(legacy_unbounded)]
         state: Option<DevToolsSessionState>,
     },
     /// The browser's `session` has gone.
@@ -2797,7 +2849,6 @@ pub enum RendererHostMsg {
     DevToolsSessionState {
         #[wire_len(legacy_unbounded)]
         session: String,
-        #[wire_len(legacy_unbounded)]
         state: DevToolsSessionState,
     },
     /// Reports an attached out-of-process child `<iframe>`'s content-box
@@ -3043,5 +3094,52 @@ mod tests {
         assert_eq!(normalize_screen_color_depth(30), 30);
         assert_eq!(normalize_screen_color_depth(32), 24);
         assert_eq!(normalize_screen_color_depth(300), 24);
+    }
+
+    #[test]
+    fn devtools_session_state_enforces_wire_and_agent_limits() {
+        const { assert!(<DevToolsSessionState as crate::MaxWireLen>::IS_FULLY_BOUNDED) };
+
+        let valid = DevToolsSessionState::try_encode(&DevToolsSessionStatePayload {
+            agents: vec![("Page".to_owned(), "{}".to_owned())],
+            engine: Some(BigBuffer::from(vec![1, 2, 3])),
+        })
+        .expect("small payload encodes");
+        let decoded = valid.decode_validated().expect("valid payload");
+        assert_eq!(decoded.agents.len(), 1);
+        assert_eq!(decoded.engine.as_deref(), Some(&[1, 2, 3][..]));
+
+        // Too many agent entries (> MAX_AGENTS) fits in wire budget but fails validation.
+        let too_many_agents = DevToolsSessionState::try_encode(&DevToolsSessionStatePayload {
+            agents: (0..=DevToolsSessionState::MAX_AGENTS)
+                .map(|i| (format!("D{i}"), "{}".to_owned()))
+                .collect(),
+            engine: None,
+        })
+        .expect("65 small entries fit in wire budget");
+        assert!(too_many_agents.decode_validated().is_none());
+
+        // Exceeding MAX_BYTES by 1 fits in wire budget (so browser can raise
+        // DevToolsSessionStateTooLarge) but fails logical validation.
+        let over_max_bytes = DevToolsSessionState::try_encode(&DevToolsSessionStatePayload {
+            agents: vec![(
+                "Overlay".to_owned(),
+                "x".repeat(DevToolsSessionState::MAX_BYTES + 1),
+            )],
+            engine: None,
+        })
+        .expect("MAX_BYTES + 1 fits in wire budget");
+        assert!(over_max_bytes.decode_validated().is_none());
+
+        // Exceeding wire budget is rejected at encoding time.
+        let over_wire = DevToolsSessionState::try_encode(&DevToolsSessionStatePayload {
+            agents: Vec::new(),
+            engine: Some(BigBuffer::from(vec![
+                0u8;
+                MAX_DEVTOOLS_SESSION_STATE_WIRE_BYTES
+                    + 1
+            ])),
+        });
+        assert!(over_wire.is_err());
     }
 }

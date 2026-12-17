@@ -1735,6 +1735,18 @@ impl RendererReceiver {
         out
     }
 
+    /// Drains currently queued DevTools tasks sent from the browser without
+    /// blocking, for tests that stand in for a renderer.
+    pub fn drain_devtools_tasks_for_testing(&self) -> Vec<dom_api::DevToolsQueued> {
+        let mut out = Vec::new();
+        while let Some(task) = self.scheduler.try_next(TaskQueues::DEVTOOLS) {
+            if let MainThreadTask::DevTools(queued) = task {
+                out.push(queued);
+            }
+        }
+        out
+    }
+
     /// What the browser sends worker `token` is kept for its thread from
     /// now on ([`drain_worker_messages_for_testing`](Self::drain_worker_messages_for_testing)
     /// takes it), for tests that stand in for a renderer: else it is

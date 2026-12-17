@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use dom_api::{DevToolsQueued, EngineSettings, ScriptEngine};
 use protocol::control_channel::BrowserSender;
-use protocol::renderer::{DevToolsSessionState, RendererHostMsg, RendererMsg};
+use protocol::renderer::{
+    DevToolsSessionState, DevToolsSessionStatePayload, RendererHostMsg, RendererMsg,
+};
 use protocol::{FrameToken, LocalFrameToken};
 use url::Url;
 
@@ -370,10 +372,11 @@ impl ActiveRoot<'_> {
         self.thread
             .devtools_views
             .attach_session(session.clone(), self.root.token);
+        let decoded = state.and_then(|state| state.decode_validated());
         if let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
             && let Some(mut lr) = engine.local_root(root)
         {
-            let engine_state = state.as_ref().and_then(|state| state.engine.as_deref());
+            let engine_state = decoded.as_ref().and_then(|state| state.engine.as_deref());
             lr.devtools_attach(
                 session.clone(),
                 devtools_send(&self.root.to_browser, &self.root.devtools_states, &session),
@@ -384,7 +387,7 @@ impl ActiveRoot<'_> {
             .devtools_sessions
             .retain(|known| *known != session);
         self.root.devtools_sessions.push(session.clone());
-        let Some(state) = state else {
+        let Some(state) = decoded else {
             return;
         };
         let agent_state = |domain: &str| {
@@ -1149,7 +1152,7 @@ pub(super) fn secure_context(
 /// script is paused, as the agents are (`Rc`).
 pub(super) struct SessionStates {
     to_browser: BrowserSender,
-    told: RefCell<HashMap<String, DevToolsSessionState>>,
+    told: RefCell<HashMap<String, DevToolsSessionStatePayload>>,
 }
 
 impl SessionStates {
@@ -1163,32 +1166,42 @@ impl SessionStates {
     /// `session` has `engine` and `agents` on now: the browser hears, if it
     /// is other than it last heard.
     fn tell(&self, session: &str, engine: Option<Vec<u8>>, agents: Vec<(String, String)>) {
-        let state = DevToolsSessionState {
+        let payload = DevToolsSessionStatePayload {
             agents,
             engine: engine.map(Into::into),
         };
-        if state.bytes() > DevToolsSessionState::MAX_BYTES {
+        if !payload.is_within_limits() {
             tracing::warn!(
                 session,
-                bytes = state.bytes(),
+                bytes = payload.bytes(),
+                agents = payload.agents.len(),
                 limit = DevToolsSessionState::MAX_BYTES,
-                "DevTools session state exceeds MAX_BYTES; keeping last valid snapshot"
+                max_agents = DevToolsSessionState::MAX_AGENTS,
+                "DevTools session state exceeds limits; keeping last valid snapshot"
             );
             return;
         }
         let mut told = self.told.borrow_mut();
-        if told.get(session) == Some(&state) {
+        if told.get(session) == Some(&payload) {
             return;
         }
+        let Ok(state) = DevToolsSessionState::try_encode(&payload) else {
+            tracing::warn!(
+                session,
+                bytes = payload.bytes(),
+                "DevTools session state exceeds wire budget; keeping last valid snapshot"
+            );
+            return;
+        };
         #[expect(
             clippy::let_underscore_must_use,
             reason = "legacy unhandled send result"
         )]
         let _ = self.to_browser.send(RendererHostMsg::DevToolsSessionState {
             session: session.to_owned(),
-            state: state.clone(),
+            state,
         });
-        told.insert(session.to_owned(), state);
+        told.insert(session.to_owned(), payload);
     }
 
     /// `session` has `engine` on in the engine's inspector now, the agents
@@ -1205,7 +1218,7 @@ impl SessionStates {
     }
 
     /// `session` went on from `state`, which the browser has.
-    fn restored(&self, session: &str, state: DevToolsSessionState) {
+    fn restored(&self, session: &str, state: DevToolsSessionStatePayload) {
         self.told.borrow_mut().insert(session.to_owned(), state);
     }
 
@@ -1328,7 +1341,7 @@ mod tests {
         assert!(matches!(
             &first[0],
             RendererHostMsg::DevToolsSessionState { session, state }
-                if session == "s1" && state.agents.len() == 1
+                if session == "s1" && state.decode().is_ok_and(|p| p.agents.len() == 1)
         ));
 
         // Oversized state (> 1 MiB) is skipped without sending or clobbering `told`.
@@ -1354,7 +1367,10 @@ mod tests {
         assert!(matches!(
             &resumed[0],
             RendererHostMsg::DevToolsSessionState { session, state }
-                if session == "s1" && state.engine.as_deref() == Some(&[1, 2, 3][..])
+                if session == "s1"
+                    && state
+                        .decode()
+                        .is_ok_and(|p| p.engine.as_deref() == Some(&[1, 2, 3][..]))
         ));
     }
 }

@@ -69,8 +69,13 @@ impl HangTimeouts {
 pub(crate) struct Responsiveness {
     /// What it has left unanswered past the deadline, by tab.
     overdue: Vec<(TabId, Overdue)>,
-    /// Its script is paused at a breakpoint, as it last said.
-    paused: bool,
+    /// The renderer's DevTools detach epoch at the moment it was allowed to
+    /// pause script. While `Some(epoch)` matches the host's current detach
+    /// epoch and at least one DevTools session remains attached, waits are
+    /// not counted; once the last DevTools session detaches (bumping the
+    /// epoch), the pause expires even if the renderer never sends
+    /// `ScriptPaused { paused: false }`.
+    paused_epoch: Option<u64>,
     /// When its script last ran again after a pause: what it was asked
     /// before waits from then.
     resumed_at: Option<Instant>,
@@ -87,10 +92,25 @@ impl Responsiveness {
     }
 
     /// When a wait that began at `since` counts from: not at all while its
-    /// script is paused, and from when it ran again after one.
-    pub(crate) fn counted_from(&self, since: Instant) -> Option<Instant> {
-        if self.paused {
-            return None;
+    /// script is paused under a live DevTools session of the same attachment
+    /// epoch, and from when it ran again (or when the last DevTools session
+    /// detached) after a pause.
+    pub(crate) fn counted_from_with_session(
+        &self,
+        since: Instant,
+        has_devtools_session: bool,
+        current_detach_epoch: u64,
+        last_devtools_detached_at: Option<Instant>,
+    ) -> Option<Instant> {
+        if let Some(paused_epoch) = self.paused_epoch {
+            if has_devtools_session && paused_epoch == current_detach_epoch {
+                return None;
+            }
+            let effective_resume = match (self.resumed_at, last_devtools_detached_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            return Some(effective_resume.map_or(since, |resumed| since.max(resumed)));
         }
         Some(self.resumed_at.map_or(since, |resumed| since.max(resumed)))
     }
@@ -111,14 +131,22 @@ impl Responsiveness {
         was != self.unresponsive()
     }
 
-    /// Its script paused at a breakpoint, or ran again, at `now`: what it
-    /// left unanswered isn't counted while it is paused.
-    pub(crate) fn script_paused(&mut self, renderer: RendererId, paused: bool, now: Instant) {
+    /// Its script paused at a breakpoint (under DevTools `detach_epoch`), or
+    /// ran again, at `now`: what it left unanswered isn't counted while it is
+    /// paused.
+    pub(crate) fn script_paused(
+        &mut self,
+        renderer: RendererId,
+        paused: bool,
+        detach_epoch: u64,
+        now: Instant,
+    ) {
         let was = self.unresponsive();
-        self.paused = paused;
         if paused {
+            self.paused_epoch = Some(detach_epoch);
             self.overdue.clear();
         } else {
+            self.paused_epoch = None;
             self.resumed_at = Some(now);
         }
         self.log_change(renderer, was);
@@ -168,15 +196,33 @@ mod tests {
     fn what_a_paused_renderer_leaves_unanswered_counts_from_when_it_runs_again() {
         let mut state = Responsiveness::default();
         let t0 = Instant::now();
-        assert_eq!(state.counted_from(t0), Some(t0));
+        assert_eq!(state.counted_from_with_session(t0, true, 0, None), Some(t0));
         state.set_overdue(R, TabId(1), &[Overdue::Input]);
-        state.script_paused(R, true, t0);
+        state.script_paused(R, true, 0, t0);
         assert_eq!(state.unresponsive(), None, "paused, it isn't counted");
-        assert_eq!(state.counted_from(t0), None);
+        assert_eq!(state.counted_from_with_session(t0, true, 0, None), None);
+        // If the last DevTools session detaches without ScriptPaused(false),
+        // hang detection resumes from the detach instant (and stays resumed
+        // even if a new session later attaches at the bumped epoch).
+        let detached = t0 + Duration::from_secs(30);
+        assert_eq!(
+            state.counted_from_with_session(t0, false, 1, Some(detached)),
+            Some(detached)
+        );
+        assert_eq!(
+            state.counted_from_with_session(t0, true, 1, Some(detached)),
+            Some(detached)
+        );
         let resumed = t0 + Duration::from_secs(60);
-        state.script_paused(R, false, resumed);
-        assert_eq!(state.counted_from(t0), Some(resumed));
+        state.script_paused(R, false, 0, resumed);
+        assert_eq!(
+            state.counted_from_with_session(t0, true, 0, None),
+            Some(resumed)
+        );
         let later = resumed + Duration::from_secs(1);
-        assert_eq!(state.counted_from(later), Some(later));
+        assert_eq!(
+            state.counted_from_with_session(later, true, 0, None),
+            Some(later)
+        );
     }
 }

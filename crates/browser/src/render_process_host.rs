@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use base::AtomicSequenceNumber;
 use bytes::Bytes;
@@ -178,17 +179,88 @@ struct ParentEmbedAuth {
     overflowed: bool,
 }
 
+/// Decision returned by [`SinkAuth::validate_message`] on the IO thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SinkDecision {
+    /// Forward the validated message to Viz.
+    Forward,
+    /// Silently drop an in-flight message targeting a recently retired sink
+    /// without forwarding to Viz or terminating the renderer.
+    DropRetired,
+}
+
 /// The `FrameSinkId`s granted by the browser to a renderer process's local
 /// roots and the child surfaces each local root sink is authorized to embed.
 #[derive(Default)]
 pub(crate) struct SinkAuth {
     owned: HashSet<FrameSinkId>,
+    /// Mapping from each live local root token in this renderer process to its
+    /// granted `FrameSinkId`, so releasing the local root retires the matching
+    /// sink under the same `frame_lifecycle_epoch`.
+    local_root_sinks: HashMap<LocalFrameToken, FrameSinkId>,
+    /// Recently retired sinks awaiting `AckFrameLifecycleEpoch(epoch)` after
+    /// `DestroyLocalRoot` -> `CompositorTask::Shutdown`. While present,
+    /// in-flight `ToSink` messages are silently dropped on the IO thread
+    /// instead of reaching Viz or false-killing an honest compositor.
+    retired_owned: protocol::retirement::RetiredSet<FrameSinkId>,
+    retired_owned_overflowed: bool,
     embeds: HashMap<FrameSinkId, ParentEmbedAuth>,
 }
 
 impl SinkAuth {
     pub(crate) fn add_owned(&mut self, sink: FrameSinkId) {
         self.owned.insert(sink);
+        let _ = self.retired_owned.remove(&sink);
+    }
+
+    pub(crate) fn add_local_root_sink(&mut self, local_root: LocalFrameToken, sink: FrameSinkId) {
+        self.local_root_sinks.insert(local_root, sink);
+        self.add_owned(sink);
+    }
+
+    /// Moves `sink` out of `owned` into `retired_owned` and revokes all of its
+    /// embed grants. When `epoch` is `Some(e)`, the sink is reclaimed once the
+    /// renderer sends `AckFrameLifecycleEpoch(>= e)`; when `None` (process
+    /// teardown with no `DestroyLocalRoot` ack expected), it stays retired for
+    /// the remainder of the unloading process's life so in-flight frames are
+    /// dropped without reaching Viz.
+    pub(crate) fn retire_owned(&mut self, sink: FrameSinkId, epoch: Option<u64>) {
+        if !self.owned.remove(&sink) {
+            return;
+        }
+        self.revoke_all_embeds(sink);
+        let retired = match epoch {
+            Some(0) => Err(protocol::retirement::RetiredOverflow {
+                len: self.retired_owned.len(),
+                capacity: self.retired_owned.capacity(),
+            }),
+            Some(epoch) => self.retired_owned.try_retire_at_with(epoch, sink, ()),
+            None => self.retired_owned.try_retire(sink).map(|_| ()),
+        };
+        if retired.is_err() {
+            self.retired_owned_overflowed = true;
+        }
+    }
+
+    pub(crate) fn retire_local_root_sink(
+        &mut self,
+        local_root: LocalFrameToken,
+        epoch: Option<u64>,
+    ) {
+        if let Some(sink) = self.local_root_sinks.remove(&local_root) {
+            self.retire_owned(sink, epoch);
+        }
+    }
+
+    /// Reclaims sinks retired at or before `epoch` once the renderer has
+    /// acknowledged `DestroyLocalRoot` after shutting down its compositor.
+    pub(crate) fn ack_retired_owned(&mut self, epoch: u64) {
+        if self.retired_owned_overflowed {
+            return;
+        }
+        let _ = self.retired_owned.ack_up_to(epoch);
+        self.embeds
+            .retain(|sink, _| self.owned.contains(sink) || self.retired_owned.contains(sink));
     }
 
     pub(crate) fn grant_embed(
@@ -242,8 +314,14 @@ impl SinkAuth {
         &mut self,
         frame_sink_id: FrameSinkId,
         msg: &CompositorFrameSinkMsg,
-    ) -> Result<(), BadMessageReason> {
+    ) -> Result<SinkDecision, BadMessageReason> {
+        if self.retired_owned_overflowed {
+            return Err(BadMessageReason::UnknownFrameSink);
+        }
         if !self.owned.contains(&frame_sink_id) {
+            if self.retired_owned.contains(&frame_sink_id) {
+                return Ok(SinkDecision::DropRetired);
+            }
             return Err(BadMessageReason::UnknownFrameSink);
         }
         if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {
@@ -276,7 +354,7 @@ impl SinkAuth {
                 }
             }
         }
-        Ok(())
+        Ok(SinkDecision::Forward)
     }
 }
 
@@ -286,22 +364,26 @@ pub(crate) type ViewSinks = Arc<Mutex<SinkAuth>>;
 
 /// Validates a renderer's `ToSink` message before forwarding to Viz: first
 /// validates the `CompositorFrameSinkMsg` payload, then verifies the named
-/// `FrameSinkId` was granted to this renderer and every embedded
+/// `FrameSinkId` was granted to this renderer (returning `Ok(None)` to drop
+/// in-flight messages for a recently retired sink) and every embedded
 /// `Material::Surface` matches an authorized (or recently revoked in-flight)
 /// `(child_sink, embed_token)` pair.
 fn check_frame_sink(
     view_sinks: &ViewSinks,
     to_sink: ToSink,
-) -> Result<(FrameSinkId, CompositorFrameSinkMsg), BadMessageReason> {
+) -> Result<Option<(FrameSinkId, CompositorFrameSinkMsg)>, BadMessageReason> {
     to_sink
         .msg
         .check(true)
         .map_err(BadMessageReason::FrameSink)?;
-    view_sinks
+    match view_sinks
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .validate_message(to_sink.frame_sink_id, &to_sink.msg)?;
-    Ok((to_sink.frame_sink_id, to_sink.msg))
+        .validate_message(to_sink.frame_sink_id, &to_sink.msg)?
+    {
+        SinkDecision::Forward => Ok(Some((to_sink.frame_sink_id, to_sink.msg))),
+        SinkDecision::DropRetired => Ok(None),
+    }
 }
 
 /// The browser's IO thread for its renderer processes (`BrowserThread::IO`):
@@ -352,13 +434,17 @@ impl Handler<Channel> for ChannelHost {
                 // message, and Viz never has it. Embedded child surfaces must
                 // match an authorized `(child_sink, embed_token)` pair.
                 match check_frame_sink(&self.view_sinks, to_sink) {
-                    Ok((frame_sink_id, msg)) => {
+                    Ok(Some((frame_sink_id, msg))) => {
                         // Viz gone: the browser is ending.
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "legacy unhandled send result"
                         )]
                         let _ = self.viz.send(VizMsg::FrameSink(frame_sink_id, msg));
+                    }
+                    Ok(None) => {
+                        // In-flight frame for a retired local root sink: drop
+                        // silently without forwarding to Viz.
                     }
                     Err(reason) => {
                         tracing::warn!(?reason, "a renderer's message to Viz was refused");
@@ -437,6 +523,68 @@ fn log_unsent(sent: Result<(), SendError>, what: &'static str) {
     }
 }
 
+/// Shared counter of live DevTools sessions attached to a single
+/// [`RenderProcessHost`], mirrored between the host and its [`RendererHandle`]s.
+///
+/// Tracks the live count plus a monotonic `detach_epoch` / `last_detached_at`
+/// recorded whenever the count drops to zero so `Responsiveness` can invalidate
+/// an unresumed `ScriptPaused { paused: true }` as soon as the last DevTools
+/// session detaches.
+#[derive(Default)]
+struct DevToolsSessionCounter {
+    count: AtomicUsize,
+    detach_epoch: AtomicU64,
+    last_detached_at: Mutex<Option<Instant>>,
+}
+
+impl DevToolsSessionCounter {
+    fn has_session(&self) -> bool {
+        self.count.load(Ordering::Acquire) > 0
+    }
+
+    fn detach_epoch(&self) -> u64 {
+        self.detach_epoch.load(Ordering::Acquire)
+    }
+
+    fn last_detached_at(&self) -> Option<Instant> {
+        *self
+            .last_detached_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// RAII token for one attached DevTools session on a [`RenderProcessHost`].
+/// Dropping it decrements the host's live session count and advances its
+/// detach epoch when the last session detaches.
+pub(crate) struct DevToolsSessionAttachment {
+    counter: Arc<DevToolsSessionCounter>,
+}
+
+impl Drop for DevToolsSessionAttachment {
+    fn drop(&mut self) {
+        let prev = self
+            .counter
+            .count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        if prev == 1 {
+            *self
+                .counter
+                .last_detached_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            let _updated = self.counter.detach_epoch.try_update(
+                Ordering::Release,
+                Ordering::Relaxed,
+                |epoch| Some(epoch.saturating_add(1)),
+            );
+        }
+    }
+}
+
 /// Lightweight handle bound to one local root hosted inside a
 /// [`RenderProcessHost`]. Allows a `WebContents` to send local-root-scoped
 /// messages without borrowing [`RenderProcessHosts`].
@@ -451,6 +599,10 @@ pub struct RendererHandle {
     /// a DevTools command before the first commit can materialize a JS engine
     /// in the renderer, locking it to `ScriptEngineKind::JavaScript`.
     devtools_commanded: Arc<AtomicBool>,
+    /// Live DevTools sessions attached to this renderer process (shared with
+    /// [`RenderProcessHost`] so `ScriptPaused` is accepted only while a
+    /// session is attached).
+    devtools_sessions: Arc<DevToolsSessionCounter>,
     /// The numbers of the browser's requests of this renderer (its host's).
     request_ids: Arc<RequestIds>,
 }
@@ -552,6 +704,20 @@ impl RendererHandle {
         self.file_access.store(may, Ordering::Relaxed);
     }
 
+    /// Registers one live DevTools session attached to this renderer process
+    /// until the returned [`DevToolsSessionAttachment`] is dropped.
+    pub(crate) fn attach_devtools_session(&self) -> DevToolsSessionAttachment {
+        let _updated =
+            self.devtools_sessions
+                .count
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    Some(n.saturating_add(1))
+                });
+        DevToolsSessionAttachment {
+            counter: Arc::clone(&self.devtools_sessions),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn detached_for_testing(renderer_id: u64, local_root: LocalFrameToken) -> Self {
         Self::channel_for_testing(renderer_id, local_root).0
@@ -571,6 +737,7 @@ impl RendererHandle {
                 to_compositor,
                 file_access: Arc::new(AtomicBool::new(false)),
                 devtools_commanded: Arc::new(AtomicBool::new(false)),
+                devtools_sessions: Arc::default(),
                 request_ids: Arc::default(),
             },
             from_browser,
@@ -660,6 +827,7 @@ pub struct RenderProcessHost {
     to_compositor: CompositorSender,
     file_access: Arc<AtomicBool>,
     devtools_commanded: Arc<AtomicBool>,
+    devtools_sessions: Arc<DevToolsSessionCounter>,
     /// The IO thread closed the renderer's channel for what waited for it
     /// past the queue's limit: set by the IO thread before it forwards
     /// `RendererGone`, read once as this hears it. Shared as the other
@@ -1529,6 +1697,7 @@ impl RenderProcessHost {
         let host_broadcast_channels = broadcast_channels.clone();
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
+        let devtools_sessions = Arc::new(DevToolsSessionCounter::default());
         let queue_full = Arc::new(AtomicBool::new(false));
         let budget = RendererBudget::new();
         let request_ids = Arc::new(RequestIds::default());
@@ -1726,6 +1895,7 @@ impl RenderProcessHost {
             to_compositor,
             file_access,
             devtools_commanded,
+            devtools_sessions,
             queue_full,
             budget,
             request_ids,
@@ -1798,9 +1968,33 @@ impl RenderProcessHost {
             view_sinks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .add_owned(frame_sink_id);
+                .add_local_root_sink(local_root, frame_sink_id);
         }
         self.handle_for(local_root)
+    }
+
+    /// Retires the `FrameSinkId` owned by `local_root` so the IO thread stops
+    /// forwarding frames for it to Viz immediately, keeping it in
+    /// `retired_owned` until `AckFrameLifecycleEpoch(epoch)` reclaims it.
+    pub(crate) fn retire_local_root_sink(&self, local_root: LocalFrameToken, epoch: Option<u64>) {
+        if let Some(view_sinks) = &self.view_sinks {
+            view_sinks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retire_local_root_sink(local_root, epoch);
+        }
+    }
+
+    /// Reclaims `SinkAuth::retired_owned` entries retired at or before `epoch`
+    /// once the renderer acknowledges `DestroyLocalRoot` after compositor
+    /// shutdown.
+    pub(crate) fn ack_retired_sinks(&self, epoch: u64) {
+        if let Some(view_sinks) = &self.view_sinks {
+            view_sinks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ack_retired_owned(epoch);
+        }
     }
 
     /// Authorizes `parent` (owned by this renderer) to embed `child` with
@@ -1858,8 +2052,26 @@ impl RenderProcessHost {
             to_compositor: self.to_compositor.clone(),
             file_access: self.file_access.clone(),
             devtools_commanded: self.devtools_commanded.clone(),
+            devtools_sessions: self.devtools_sessions.clone(),
             request_ids: self.request_ids.clone(),
         }
+    }
+
+    /// Whether at least one DevTools session is currently attached to any
+    /// local root hosted by this renderer process.
+    pub(crate) fn has_devtools_session(&self) -> bool {
+        self.devtools_sessions.has_session()
+    }
+
+    /// Monotonic counter incremented whenever this renderer's live DevTools
+    /// session count drops to zero.
+    pub(crate) fn devtools_detach_epoch(&self) -> u64 {
+        self.devtools_sessions.detach_epoch()
+    }
+
+    /// When this renderer's live DevTools session count last dropped to zero.
+    pub(crate) fn last_devtools_detached_at(&self) -> Option<Instant> {
+        self.devtools_sessions.last_detached_at()
     }
 
     /// Tells the renderer to destroy `local_root` while the process stays
@@ -2158,6 +2370,14 @@ impl RenderProcessHost {
         self.detached
             .as_ref()
             .map(|(_, receiver)| receiver.drain_browser_messages_for_testing())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_detached_devtools_for_testing(&self) -> Vec<renderer::DevToolsQueued> {
+        self.detached
+            .as_ref()
+            .map(|(_, receiver)| receiver.drain_devtools_tasks_for_testing())
             .unwrap_or_default()
     }
 
@@ -9156,7 +9376,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             ok,
-            Ok((sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true))) if sink == granted
+            Ok(Some((sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true)))) if sink == granted
         ));
 
         let ungranted = check_frame_sink(
@@ -10109,6 +10329,114 @@ pub(crate) mod tests {
             }
             other => panic!("expected forwarded DidCommitSameDocumentNavigation, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sink_auth_retires_owned_sink_drops_inflight_and_rejects_post_ack() {
+        let root_a = LocalFrameToken([0x11; 16]);
+        let root_b = LocalFrameToken([0x22; 16]);
+        let sink_a = FrameSinkId {
+            client_id: 3,
+            sink_id: 1,
+        };
+        let sink_b = FrameSinkId {
+            client_id: 3,
+            sink_id: 2,
+        };
+        let mut auth = SinkAuth::default();
+        auth.add_local_root_sink(root_a, sink_a);
+        auth.add_local_root_sink(root_b, sink_b);
+        let sinks: ViewSinks = Arc::new(Mutex::new(auth));
+
+        // Active sinks forward to Viz.
+        assert!(matches!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: sink_a,
+                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+                }
+            ),
+            Ok(Some((sink, _))) if sink == sink_a
+        ));
+
+        // Retiring root_a at epoch 1 drops in-flight frames silently (never
+        // forwarding to Viz, never bad-messaging) while keeping root_b active.
+        sinks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retire_local_root_sink(root_a, Some(1));
+        assert!(matches!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: sink_a,
+                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+                }
+            ),
+            Ok(None)
+        ));
+        assert!(matches!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: sink_b,
+                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+                }
+            ),
+            Ok(Some((sink, _))) if sink == sink_b
+        ));
+        // Malformed payloads are still rejected even for a retired sink.
+        assert!(matches!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: sink_a,
+                    msg: CompositorFrameSinkMsg::CreateSharedImage {
+                        mailbox: protocol::viz::Mailbox(1),
+                        size: gfx::Size::new(2, 2),
+                        pixels: protocol::RegionBuffer::from(bytes::Bytes::from(vec![0; 1])),
+                    },
+                }
+            ),
+            Err(BadMessageReason::FrameSink(_))
+        ));
+
+        // Once AckFrameLifecycleEpoch(1) arrives, sink_a is reclaimed and any
+        // further message naming it triggers BadMessageReason::UnknownFrameSink.
+        sinks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ack_retired_owned(1);
+        assert_eq!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: sink_a,
+                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+                }
+            )
+            .err(),
+            Some(BadMessageReason::UnknownFrameSink)
+        );
+
+        // Process-teardown retirement (epoch = None, e.g. last root leaving or
+        // entering fallback_sink) immediately stops forwarding to Viz without
+        // false-killing in-flight frames.
+        sinks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retire_local_root_sink(root_b, None);
+        assert!(matches!(
+            check_frame_sink(
+                &sinks,
+                ToSink {
+                    frame_sink_id: sink_b,
+                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+                }
+            ),
+            Ok(None)
+        ));
     }
 }
 

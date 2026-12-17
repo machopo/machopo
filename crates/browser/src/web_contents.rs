@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,7 +51,8 @@ use crate::navigation_request::{
 };
 use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::render_process_host::{
-    CommitParams, CommittedDocument, LocalRootInit, RendererHandle, RenderersEnding, is_file_url,
+    CommitParams, CommittedDocument, DevToolsSessionAttachment, LocalRootInit, RendererHandle,
+    RenderersEnding, is_file_url,
 };
 use crate::site_info::{self, SiteInfo};
 use crate::site_instance::{
@@ -450,6 +451,10 @@ pub struct WebContents {
     /// (`RenderFrameDevToolsAgentHost`'s sessions and their state
     /// cookies): attached to every renderer the tab has, going on from it.
     devtools_sessions: Vec<DevToolsSession>,
+    /// Set by `on_renderer_message_for_root_with` when the last processed
+    /// `RendererHostMsg::DevToolsMessage` was a reply to a browser-initiated
+    /// URL breakpoint replay and must not be forwarded to external clients.
+    last_devtools_message_swallowed: bool,
     /// Another renderer took the tab's place since the embedder last asked
     /// (`take_renderer_replaced`): what its UI keeps of the one before
     /// (its cursor, the pointer's capture, its dropdown) is that one's.
@@ -499,10 +504,12 @@ pub struct WebContents {
     /// The session history's length the renderers with the main frame's
     /// proxy were last told (`send_remote_main_frame_state`).
     told_history_length: u32,
-    /// The surface of the renderer before (including its [`EmbedToken`]), whose
-    /// last frame shows till the tab's renderer's first does
-    /// (`TakeFallbackContentFrom`): kept from Viz's forgetting till then.
-    fallback_sink: Option<SurfaceId>,
+    /// The surface of the renderer before (including its [`EmbedToken`]) and
+    /// its expiration deadline, whose last frame shows till the tab's
+    /// renderer's first frame arrives or [`Self::FALLBACK_SINK_TIMEOUT`]
+    /// elapses (`TakeFallbackContentFrom`): kept from Viz's forgetting till
+    /// then, while its `FrameSinkId` is already retired in `SinkAuth`.
+    fallback_sink: Option<(SurfaceId, Instant)>,
     /// Viz has had a frame of the tab's renderer's sink
     /// (`ContentsEvent::FirstFrame`): it may stand for the page as another
     /// renderer takes its place.
@@ -984,6 +991,168 @@ fn sanitize_child_geometry(
     }
 }
 
+/// Maximum number of saved `Debugger.setBreakpointByUrl` commands kept per
+/// DevTools session for cross-renderer replay.
+const MAX_URL_BREAKPOINTS: usize = 256;
+
+/// Maximum number of in-flight client `Debugger.setBreakpointByUrl` requests
+/// awaiting their `breakpointId` answer per DevTools session.
+const MAX_PENDING_URL_BREAKPOINTS: usize = 64;
+
+/// Client-originated `Debugger.*` commands that change the browser's saved
+/// URL breakpoint set for a DevTools session.
+enum ParsedDebuggerCommand {
+    SetBreakpointByUrl { call_id: i32, command: String },
+    RemoveBreakpoint { breakpoint_id: String },
+    Disable,
+}
+
+/// Browser-tracked URL breakpoints for one DevTools session.
+///
+/// V8's `V8InspectorSession::state()` does not serialize URL breakpoints
+/// (`V8DebuggerAgentImpl::m_urlBreakpoints`). Tracking client-originated
+/// `Debugger.setBreakpointByUrl` commands in the browser rather than inside the
+/// renderer-written state cookie lets the browser replay only explicit
+/// client-requested breakpoints across renderer swaps without allowing a
+/// compromised renderer to inject arbitrary CDP commands into the next
+/// renderer.
+#[derive(Default)]
+struct BrowserUrlBreakpoints {
+    /// Client `Debugger.setBreakpointByUrl` calls awaiting V8's `breakpointId`,
+    /// oldest first (`<= MAX_PENDING_URL_BREAKPOINTS`).
+    asked: VecDeque<(i32, String)>,
+    /// Active `(breakpointId, {"method":"Debugger.setBreakpointByUrl","params":...})`
+    /// entries in insertion order (`<= MAX_URL_BREAKPOINTS`).
+    set: VecDeque<(String, String)>,
+    /// Negative call IDs currently in flight for browser-initiated replays on
+    /// the current renderer; their replies are swallowed before reaching the
+    /// external DevTools client.
+    restoring: Vec<i32>,
+    /// Next negative call ID to allocate for browser-initiated replays.
+    next_restore_id: i32,
+}
+
+impl BrowserUrlBreakpoints {
+    fn parse_client_command(message: &str) -> Option<ParsedDebuggerCommand> {
+        if !message.contains("Debugger.") {
+            return None;
+        }
+        let command: serde_json::Value = serde_json::from_str(message).ok()?;
+        let method = command.get("method")?.as_str()?;
+        match method {
+            "Debugger.setBreakpointByUrl" => {
+                let call_id = command
+                    .get("id")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|id| i32::try_from(id).ok())?;
+                let params = command
+                    .get("params")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let saved = serde_json::json!({
+                    "method": "Debugger.setBreakpointByUrl",
+                    "params": params,
+                });
+                Some(ParsedDebuggerCommand::SetBreakpointByUrl {
+                    call_id,
+                    command: saved.to_string(),
+                })
+            }
+            "Debugger.removeBreakpoint" => {
+                let breakpoint_id = command
+                    .get("params")
+                    .and_then(|params| params.get("breakpointId"))
+                    .and_then(serde_json::Value::as_str)?
+                    .to_owned();
+                Some(ParsedDebuggerCommand::RemoveBreakpoint { breakpoint_id })
+            }
+            "Debugger.disable" => Some(ParsedDebuggerCommand::Disable),
+            _ => None,
+        }
+    }
+
+    fn apply_client_command(&mut self, parsed: ParsedDebuggerCommand) {
+        match parsed {
+            ParsedDebuggerCommand::SetBreakpointByUrl { call_id, command } => {
+                self.asked.retain(|(existing, _)| *existing != call_id);
+                if self.asked.len() >= MAX_PENDING_URL_BREAKPOINTS {
+                    let _ = self.asked.pop_front();
+                }
+                self.asked.push_back((call_id, command));
+            }
+            ParsedDebuggerCommand::RemoveBreakpoint { breakpoint_id } => {
+                self.set.retain(|(known, _)| known != &breakpoint_id);
+            }
+            ParsedDebuggerCommand::Disable => {
+                self.set.clear();
+                self.asked.clear();
+            }
+        }
+    }
+
+    /// Processes an authorized `RendererHostMsg::DevToolsMessage` from the
+    /// renderer currently owning this session. Returns `true` if `message` is
+    /// the reply to a browser-initiated breakpoint replay (and must be
+    /// swallowed rather than forwarded to the DevTools client).
+    fn answered(&mut self, message: &str) -> bool {
+        if self.asked.is_empty() && self.restoring.is_empty() {
+            return false;
+        }
+        let Ok(answer) = serde_json::from_str::<serde_json::Value>(message) else {
+            return false;
+        };
+        let Some(call_id) = answer
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|id| i32::try_from(id).ok())
+        else {
+            return false;
+        };
+        if let Some(pos) = self.asked.iter().position(|(id, _)| *id == call_id)
+            && let Some((_, command)) = self.asked.remove(pos)
+            && let Some(id) = answer
+                .get("result")
+                .and_then(|result| result.get("breakpointId"))
+                .and_then(serde_json::Value::as_str)
+        {
+            self.set.retain(|(known, _)| known != id);
+            if self.set.len() >= MAX_URL_BREAKPOINTS {
+                let _ = self.set.pop_front();
+            }
+            self.set.push_back((id.to_owned(), command));
+        }
+        if self.restoring.contains(&call_id) {
+            self.restoring.retain(|&id| id != call_id);
+            return true;
+        }
+        false
+    }
+
+    /// Replays all saved `Debugger.setBreakpointByUrl` commands to `handle`
+    /// under fresh negative call IDs so their replies are swallowed.
+    fn replay_to(&mut self, session_id: &str, handle: &RendererHandle) {
+        self.restoring.clear();
+        for (_, command) in &self.set {
+            let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(command) else {
+                continue;
+            };
+            self.next_restore_id = if self.next_restore_id <= i32::MIN.saturating_add(1) {
+                -1
+            } else {
+                self.next_restore_id.saturating_sub(1)
+            };
+            let id = self.next_restore_id;
+            obj.insert("id".to_owned(), id.into());
+            self.restoring.push(id);
+            handle.send(RendererMsg::DevToolsMessage {
+                session: session_id.to_owned(),
+                message: serde_json::Value::Object(obj).to_string(),
+                interrupt: false,
+            });
+        }
+    }
+}
+
 /// A DevTools session of the browser's attached to the tab, or to a frame
 /// of it whose document is in a renderer of its own (Chromium's
 /// `RenderFrameDevToolsAgentHost` is one for each local root).
@@ -994,6 +1163,12 @@ struct DevToolsSession {
     frame: Option<(FrameTreeNodeId, LocalFrameToken)>,
     /// What it has on in the renderer, as that last told.
     state: Option<DevToolsSessionState>,
+    /// RAII registration on the attached renderer's `RenderProcessHost` so
+    /// `ScriptPaused` is only honored while at least one session is attached.
+    attachment: Option<DevToolsSessionAttachment>,
+    /// Client-requested `Debugger.setBreakpointByUrl` breakpoints replayed
+    /// across renderer swaps by the browser.
+    url_breakpoints: BrowserUrlBreakpoints,
 }
 
 /// A frame of the tab's whose document is in a renderer of its own: a
@@ -1381,6 +1556,7 @@ impl WebContents {
             launch,
             input_router: InputRouter::default(),
             devtools_sessions: Vec::new(),
+            last_devtools_message_swallowed: false,
             renderer_replaced: false,
             opener: None,
             opened_by_script: false,
@@ -1582,6 +1758,7 @@ impl WebContents {
             launch,
             input_router: InputRouter::default(),
             devtools_sessions: Vec::new(),
+            last_devtools_message_swallowed: false,
             renderer_replaced: false,
             opener: Some(opened_by),
             opened_by_script: true,
@@ -1770,13 +1947,18 @@ impl WebContents {
         }
     }
 
+    /// Maximum duration a cross-site process-swap fallback surface is kept
+    /// alive in Viz before being invalidated if the new renderer stalls before
+    /// its first frame (matches Chromium's 4-second paint-holding timeout).
+    pub const FALLBACK_SINK_TIMEOUT: Duration = Duration::from_secs(4);
+
     /// Acceptable [`SurfaceRange`] for embedding this tab's main surface:
     /// starts at [`fallback_surface_id`](Self::fallback_surface_id) during a
     /// cross-site process swap, otherwise allows fallback to earlier active
     /// versions under the same `(FrameSinkId, EmbedToken)` during resizes.
     pub fn surface_range(&self) -> SurfaceRange {
         let end = self.surface_id();
-        let start = self.fallback_sink.or_else(|| {
+        let start = self.fallback_surface_id().or_else(|| {
             let lsid = end.local_surface_id;
             (lsid.parent_sequence_number > 0 || lsid.child_sequence_number > 0).then_some(
                 SurfaceId {
@@ -1797,7 +1979,27 @@ impl WebContents {
     /// a renderer of another site has taken the tab's place and the page
     /// before may stay shown (`SurfaceRange`'s start).
     pub fn fallback_surface_id(&self) -> Option<SurfaceId> {
-        self.fallback_sink
+        self.fallback_sink.map(|(surface, _)| surface)
+    }
+
+    /// When the active cross-site swap fallback surface expires, if one is
+    /// currently held, so the event loop wakes to call
+    /// [`Self::tick_fallback_sink`].
+    pub fn next_fallback_deadline(&self) -> Option<Instant> {
+        self.fallback_sink.map(|(_, deadline)| deadline)
+    }
+
+    /// Clears the cross-site swap fallback surface and invalidates its old
+    /// `FrameSinkId` in Viz once its [`Self::FALLBACK_SINK_TIMEOUT`] deadline
+    /// has elapsed. Returns `true` if a fallback surface was cleared.
+    pub fn tick_fallback_sink(&mut self, now: Instant) -> bool {
+        if let Some((_, deadline)) = self.fallback_sink
+            && now >= deadline
+        {
+            self.forget_fallback();
+            return true;
+        }
+        false
     }
 
     /// The URL to show the tab at (`WebContents::GetVisibleURL`): that of
@@ -3761,7 +3963,9 @@ impl WebContents {
         // nothing): what showed in its place goes too.
         self.forget_fallback();
         if keep_drawn && self.sink_drawn {
-            self.fallback_sink = Some(old_surface);
+            let now = Instant::now();
+            let deadline = now.checked_add(Self::FALLBACK_SINK_TIMEOUT).unwrap_or(now);
+            self.fallback_sink = Some((old_surface, deadline));
         } else {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -3797,11 +4001,18 @@ impl WebContents {
         // The DevTools sessions, before anything the new renderer loads
         // (Chromium reattaches them as the navigation is ready to commit,
         // `RenderFrameDevToolsAgentHost::UpdateFrameHost`).
-        for session in self.devtools_sessions.iter().filter(|s| s.frame.is_none()) {
-            self.main_handle().send(RendererMsg::DevToolsAttach {
+        let main_handle = self.main_handle().clone();
+        for session in self
+            .devtools_sessions
+            .iter_mut()
+            .filter(|s| s.frame.is_none())
+        {
+            session.attachment = Some(main_handle.attach_devtools_session());
+            main_handle.send(RendererMsg::DevToolsAttach {
                 session: session.id.clone(),
                 state: session.state.clone(),
             });
+            session.url_breakpoints.replay_to(&session.id, &main_handle);
         }
         for request_id in visual_state_callers {
             self.request_visual_state(request_id);
@@ -6164,7 +6375,7 @@ impl WebContents {
 
     /// Viz forgets the sink shown in the tab's renderer's place, if one is.
     fn forget_fallback(&mut self) {
-        if let Some(fallback) = self.fallback_sink.take() {
+        if let Some((fallback, _)) = self.fallback_sink.take() {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "legacy unhandled send result"
@@ -7971,10 +8182,13 @@ impl WebContents {
     /// one before was.
     pub fn devtools_attach(&mut self, session: &str) {
         self.devtools_sessions.retain(|known| known.id != session);
+        let attachment = self.main_handle().attach_devtools_session();
         self.devtools_sessions.push(DevToolsSession {
             id: session.to_owned(),
             frame: None,
             state: None,
+            attachment: Some(attachment),
+            url_breakpoints: BrowserUrlBreakpoints::default(),
         });
         self.main_handle().send(RendererMsg::DevToolsAttach {
             session: session.to_owned(),
@@ -8033,17 +8247,20 @@ impl WebContents {
             return false;
         };
         self.devtools_sessions.retain(|known| known.id != session);
-        self.devtools_sessions.push(DevToolsSession {
-            id: session.to_owned(),
-            frame: Some((node, root)),
-            state: None,
-        });
-        if let Some(host) = self.frame_tree.live_local_root_host(root) {
+        let attachment = self.frame_tree.live_local_root_host(root).map(|host| {
             host.handle.send(RendererMsg::DevToolsAttach {
                 session: session.to_owned(),
                 state: None,
             });
-        }
+            host.handle.attach_devtools_session()
+        });
+        self.devtools_sessions.push(DevToolsSession {
+            id: session.to_owned(),
+            frame: Some((node, root)),
+            state: None,
+            attachment,
+            url_breakpoints: BrowserUrlBreakpoints::default(),
+        });
         true
     }
 
@@ -8076,17 +8293,34 @@ impl WebContents {
     /// frame's renderer has gone ([`SendError::Gone`]), or the channel
     /// refused it ([`SendError::Refused`]); no answer comes then.
     pub fn devtools_message(
-        &self,
+        &mut self,
         session: &str,
         message: String,
         interrupt: bool,
     ) -> Result<(), SendError> {
+        let parsed = BrowserUrlBreakpoints::parse_client_command(&message);
         let handle = self.devtools_handle(session).ok_or(SendError::Gone)?;
         handle.try_send(RendererMsg::DevToolsMessage {
             session: session.to_owned(),
             message,
             interrupt,
-        })
+        })?;
+        if let Some(parsed) = parsed
+            && let Some(kept) = self
+                .devtools_sessions
+                .iter_mut()
+                .find(|known| known.id == session)
+        {
+            kept.url_breakpoints.apply_client_command(parsed);
+        }
+        Ok(())
+    }
+
+    /// Whether the last `RendererHostMsg::DevToolsMessage` processed for this
+    /// tab was a reply to a browser-initiated URL breakpoint replay and must
+    /// not be forwarded to external DevTools clients.
+    pub fn take_last_devtools_message_swallowed(&mut self) -> bool {
+        std::mem::take(&mut self.last_devtools_message_swallowed)
     }
 
     /// Whether `renderer`'s local root `local_root` is where `session` is
@@ -8146,10 +8380,12 @@ impl WebContents {
             match next {
                 Some(host) => {
                     session.frame = Some((node, host.local_root));
+                    session.attachment = Some(host.handle.attach_devtools_session());
                     host.handle.send(RendererMsg::DevToolsAttach {
                         session: session.id.clone(),
                         state: session.state.clone(),
                     });
+                    session.url_breakpoints.replay_to(&session.id, &host.handle);
                 }
                 None => ended.push(session.id.clone()),
             }
@@ -10189,8 +10425,26 @@ impl WebContents {
             }
             // For the test harness, and for automated checks.
             RendererHostMsg::ReftestWaitEnded { .. }
-            | RendererHostMsg::TestharnessResults { .. }
-            | RendererHostMsg::DevToolsMessage { .. } => {}
+            | RendererHostMsg::TestharnessResults { .. } => {}
+            RendererHostMsg::DevToolsMessage { session, message } => {
+                self.last_devtools_message_swallowed = false;
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    let root_token = self.frame_tree.root_local_token();
+                    if let Some(kept) = self.devtools_sessions.iter_mut().find(|known| {
+                        known.id == *session
+                            && match known.frame {
+                                None => sender_root == root_token,
+                                Some((_, root)) => sender_root == root,
+                            }
+                    }) {
+                        self.last_devtools_message_swallowed =
+                            kept.url_breakpoints.answered(message);
+                    }
+                }
+            }
             RendererHostMsg::WebDriverReply { request_id, result } => {
                 if let Some(sender_root) = self
                     .frame_tree
@@ -10252,14 +10506,20 @@ impl WebContents {
             // The IO thread's, which it keeps.
             RendererHostMsg::RequestFailed { .. } => {}
             RendererHostMsg::DevToolsSessionState { session, state } => {
-                if state.bytes() > DevToolsSessionState::MAX_BYTES {
+                if state.decode_validated().is_none() {
                     return self.received_bad_message_from(
                         hosts,
                         renderer,
                         BadMessageReason::DevToolsSessionStateTooLarge,
                     );
                 }
-                // One detached since is the renderer's no more.
+                // Only the local root where `session` is currently attached
+                // may update its stored state cookie; stale or cross-frame
+                // updates are silently ignored to tolerate live re-attach
+                // races.
+                if !self.devtools_session_is_at(session, renderer, local_root) {
+                    return;
+                }
                 if let Some(kept) = self
                     .devtools_sessions
                     .iter_mut()
@@ -12475,7 +12735,13 @@ mod tests {
         assert_eq!(contents.next_hang_deadline(&hosts), None);
         assert!(!contents.check_responsiveness(&mut hosts, deadline + limit));
 
-        // Paused at a breakpoint: not counted.
+        // Without an attached DevTools session, ScriptPaused(true) is ignored
+        // so a renderer cannot silence hang detection unilaterally.
+        hosts.handle_process_message(main, &RendererHostMsg::ScriptPaused { paused: true });
+        assert_eq!(hosts.unresponsive_for(tab), Some(Overdue::Input));
+
+        // Paused at a breakpoint with an attached DevTools session: not counted.
+        contents.devtools_attach("hang-session");
         hosts.handle_process_message(main, &RendererHostMsg::ScriptPaused { paused: true });
         assert_eq!(hosts.unresponsive_for(tab), None);
         assert_eq!(contents.next_hang_deadline(&hosts), None);
@@ -12484,6 +12750,7 @@ mod tests {
         // Going on, counted from then.
         let resumed = Instant::now();
         hosts.handle_process_message(main, &RendererHostMsg::ScriptPaused { paused: false });
+        contents.devtools_detach("hang-session");
         let deadline = contents
             .next_hang_deadline(&hosts)
             .expect("an ack waited for");
@@ -12842,7 +13109,12 @@ mod tests {
                 embed_token: EmbedToken([0xaa; 16]),
             },
         };
-        contents.fallback_sink = Some(fallback);
+        let now = Instant::now();
+        contents.fallback_sink = Some((
+            fallback,
+            now.checked_add(WebContents::FALLBACK_SINK_TIMEOUT)
+                .unwrap_or(now),
+        ));
         assert_eq!(
             contents.surface_range(),
             SurfaceRange::new(Some(fallback), after_second)
@@ -14191,6 +14463,417 @@ mod tests {
             })
             .collect();
         assert_eq!(scrolled, vec![gfx::RectF::new(0.0, 90.0, 200.0, 10.0)]);
+        contents.shutdown(&mut hosts);
+    }
+
+    /// `DevToolsSessionState` updates are accepted only from the local root
+    /// where `session` is attached, silently ignored from any other root, and
+    /// terminate the sender if `MAX_AGENTS` / `MAX_BYTES` is exceeded.
+    #[test]
+    fn devtools_session_state_requires_owning_local_root_and_agent_limit() {
+        use protocol::renderer::DevToolsSessionStatePayload;
+
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let (renderer, main_root, child, child_root) =
+            attach_same_renderer_child_local_root(&mut contents, &mut hosts);
+        let child_devtools_id = contents
+            .frame_tree
+            .devtools_token(child)
+            .unwrap()
+            .to_string();
+
+        contents.devtools_attach("main-s");
+        assert!(contents.devtools_attach_frame("child-s", &child_devtools_id));
+
+        let mk_state = |domain: &str, json: &str| {
+            DevToolsSessionState::try_encode(&DevToolsSessionStatePayload {
+                agents: vec![(domain.to_owned(), json.to_owned())],
+                engine: None,
+            })
+            .unwrap()
+        };
+
+        // Owning roots can set their own session states.
+        let main_state = mk_state("Page", r#"{"main":true}"#);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::DevToolsSessionState {
+                session: "main-s".to_owned(),
+                state: main_state.clone(),
+            },
+        );
+        let child_state = mk_state("Network", r#"{"child":true}"#);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(child_root),
+            &RendererHostMsg::DevToolsSessionState {
+                session: "child-s".to_owned(),
+                state: child_state.clone(),
+            },
+        );
+
+        // Cross-root overwrites are silently ignored without killing the sender.
+        let spoofed = mk_state("Page", r#"{"spoofed":true}"#);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(child_root),
+            &RendererHostMsg::DevToolsSessionState {
+                session: "main-s".to_owned(),
+                state: spoofed.clone(),
+            },
+        );
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::DevToolsSessionState {
+                session: "child-s".to_owned(),
+                state: spoofed,
+            },
+        );
+        assert!(!contents.is_crashed());
+        assert_eq!(
+            contents
+                .devtools_sessions
+                .iter()
+                .find(|s| s.id == "main-s")
+                .and_then(|s| s.state.clone()),
+            Some(main_state)
+        );
+        assert_eq!(
+            contents
+                .devtools_sessions
+                .iter()
+                .find(|s| s.id == "child-s")
+                .and_then(|s| s.state.clone()),
+            Some(child_state)
+        );
+
+        // Exceeding MAX_AGENTS (65 entries) is a bad message.
+        let too_many = DevToolsSessionState::try_encode(&DevToolsSessionStatePayload {
+            agents: (0..=DevToolsSessionState::MAX_AGENTS)
+                .map(|i| (format!("A{i}"), "{}".to_owned()))
+                .collect(),
+            engine: None,
+        })
+        .unwrap();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            renderer,
+            Some(main_root),
+            &RendererHostMsg::DevToolsSessionState {
+                session: "main-s".to_owned(),
+                state: too_many,
+            },
+        );
+        assert!(contents.is_crashed());
+        contents.shutdown(&mut hosts);
+    }
+
+    /// `ScriptPaused { paused: true }` is ignored without an attached DevTools
+    /// session, honored while attached, and automatically invalidated as soon
+    /// as the last DevTools session detaches (even if the renderer never sends
+    /// `ScriptPaused { paused: false }`).
+    #[test]
+    fn script_paused_requires_live_devtools_session_and_resumes_on_detach() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let tab = TabId(0);
+        let limit = hosts.hang_timeouts().input;
+
+        contents.forward_input_event(InputEvent::mouse_move(1.0, 1.0));
+        let deadline = contents.next_hang_deadline(&hosts).expect("wait armed");
+
+        // Reach overdue state first, then verify an unattached renderer cannot
+        // clear overdue or pre-arm a pause by sending ScriptPaused(true).
+        assert!(contents.check_responsiveness(&mut hosts, deadline));
+        assert_eq!(hosts.unresponsive_for(tab), Some(Overdue::Input));
+        hosts.handle_process_message(main, &RendererHostMsg::ScriptPaused { paused: true });
+        assert_eq!(
+            hosts.unresponsive_for(tab),
+            Some(Overdue::Input),
+            "unattached ScriptPaused(true) must not clear overdue state"
+        );
+        assert!(hosts.counted_from(main, Instant::now()).is_some());
+
+        // Attaching a DevTools session must not retroactively honor a prior
+        // unattached ScriptPaused(true); only a ScriptPaused(true) sent while
+        // attached pauses hang detection.
+        contents.devtools_attach("s1");
+        assert!(
+            hosts.counted_from(main, Instant::now()).is_some(),
+            "prior unattached ScriptPaused(true) must not activate upon attach"
+        );
+        hosts.handle_process_message(main, &RendererHostMsg::ScriptPaused { paused: true });
+        assert_eq!(hosts.unresponsive_for(tab), None);
+        assert_eq!(contents.next_hang_deadline(&hosts), None);
+
+        // Detaching the last session resumes hang counting even without
+        // ScriptPaused(false).
+        let detached_at = Instant::now();
+        contents.devtools_detach("s1");
+        let resumed_deadline = contents
+            .next_hang_deadline(&hosts)
+            .expect("hang timer resumed after detach");
+        assert!(resumed_deadline >= detached_at + limit);
+
+        // Re-attaching a new session does not resurrect the stale pause.
+        contents.devtools_attach("s2");
+        assert!(contents.next_hang_deadline(&hosts).is_some());
+        assert!(contents.check_responsiveness(&mut hosts, resumed_deadline));
+        assert_eq!(hosts.unresponsive_for(tab), Some(Overdue::Input));
+
+        contents.devtools_detach("s2");
+        contents.shutdown(&mut hosts);
+    }
+
+    /// Client-requested `Debugger.setBreakpointByUrl` commands are tracked by
+    /// the browser, replayed with negative call IDs on renderer swap (with
+    /// replies swallowed), dropped on `removeBreakpoint` / `disable`, and
+    /// bounded by `MAX_URL_BREAKPOINTS` and `MAX_PENDING_URL_BREAKPOINTS`.
+    #[test]
+    fn browser_url_breakpoints_replay_across_swap_and_swallow_replies() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let first_renderer = contents.renderer_id();
+        let first_root = contents.frame_tree.root_local_token();
+        contents.devtools_attach("s1");
+
+        // Client sets a URL breakpoint; renderer replies with breakpointId.
+        contents
+            .devtools_message(
+                "s1",
+                serde_json::json!({
+                    "id": 7,
+                    "method": "Debugger.setBreakpointByUrl",
+                    "params": { "url": "https://a.test/app.js", "lineNumber": 3 }
+                })
+                .to_string(),
+                false,
+            )
+            .unwrap();
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            first_renderer,
+            Some(first_root),
+            &RendererHostMsg::DevToolsMessage {
+                session: "s1".to_owned(),
+                message: serde_json::json!({
+                    "id": 7,
+                    "result": { "breakpointId": "1:3:0:https://a.test/app.js", "locations": [] }
+                })
+                .to_string(),
+            },
+        );
+        assert!(
+            !contents.take_last_devtools_message_swallowed(),
+            "client reply must be forwarded"
+        );
+
+        // Swap to a fresh renderer: browser sends DevToolsAttach + negative-ID replay.
+        let replaced = contents.replace_renderer(
+            &mut hosts,
+            &mut Peers::none(),
+            None,
+            false,
+            BrowsingInstanceId::new(),
+        );
+        if let Some(Some(old)) = replaced {
+            old.abandon();
+        }
+        let second_renderer = contents.renderer_id();
+        let second_root = contents.frame_tree.root_local_token();
+        assert_ne!(second_renderer, first_renderer);
+        let sent = hosts
+            .host_by_id(second_renderer)
+            .unwrap()
+            .drain_detached_devtools_for_testing();
+        let replayed: Vec<serde_json::Value> = sent
+            .iter()
+            .filter_map(|queued| match queued {
+                renderer::DevToolsQueued::Message { session, message } if session == "s1" => {
+                    serde_json::from_str(message).ok()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replayed.len(), 1, "{replayed:?}");
+        assert_eq!(replayed[0]["method"], "Debugger.setBreakpointByUrl");
+        assert_eq!(replayed[0]["params"]["url"], "https://a.test/app.js");
+        let restore_id = replayed[0]["id"].as_i64().unwrap();
+        assert!(restore_id < 0);
+
+        // Renderer's reply to the negative restore ID is swallowed by the browser.
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            second_renderer,
+            Some(second_root),
+            &RendererHostMsg::DevToolsMessage {
+                session: "s1".to_owned(),
+                message: serde_json::json!({
+                    "id": restore_id,
+                    "result": { "breakpointId": "1:3:0:https://a.test/app.js", "locations": [] }
+                })
+                .to_string(),
+            },
+        );
+        assert!(
+            contents.take_last_devtools_message_swallowed(),
+            "negative-ID restore reply must be swallowed"
+        );
+
+        // Removing the breakpoint stops future replays.
+        contents
+            .devtools_message(
+                "s1",
+                serde_json::json!({
+                    "id": 8,
+                    "method": "Debugger.removeBreakpoint",
+                    "params": { "breakpointId": "1:3:0:https://a.test/app.js" }
+                })
+                .to_string(),
+                false,
+            )
+            .unwrap();
+        let replaced = contents.replace_renderer(
+            &mut hosts,
+            &mut Peers::none(),
+            None,
+            false,
+            BrowsingInstanceId::new(),
+        );
+        if let Some(Some(old)) = replaced {
+            old.abandon();
+        }
+        let third_renderer = contents.renderer_id();
+        let sent_third = hosts
+            .host_by_id(third_renderer)
+            .unwrap()
+            .drain_detached_devtools_for_testing();
+        assert!(
+            !sent_third
+                .iter()
+                .any(|queued| matches!(queued, renderer::DevToolsQueued::Message { .. })),
+            "removed breakpoint must not replay: {sent_third:?}"
+        );
+
+        // Caps bound both pending and saved URL breakpoints.
+        let mut bp = BrowserUrlBreakpoints::default();
+        for i in 1..=(MAX_PENDING_URL_BREAKPOINTS + 10) {
+            let parsed = BrowserUrlBreakpoints::parse_client_command(
+                &serde_json::json!({
+                    "id": i,
+                    "method": "Debugger.setBreakpointByUrl",
+                    "params": { "url": format!("https://a.test/{i}.js"), "lineNumber": 0 }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            bp.apply_client_command(parsed);
+        }
+        assert_eq!(bp.asked.len(), MAX_PENDING_URL_BREAKPOINTS);
+        for i in 1..=(MAX_URL_BREAKPOINTS + 10) {
+            let parsed = BrowserUrlBreakpoints::parse_client_command(
+                &serde_json::json!({
+                    "id": i,
+                    "method": "Debugger.setBreakpointByUrl",
+                    "params": { "url": format!("https://b.test/{i}.js"), "lineNumber": 0 }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            bp.apply_client_command(parsed);
+            assert!(
+                !bp.answered(
+                    &serde_json::json!({
+                        "id": i,
+                        "result": { "breakpointId": format!("bp-{i}") }
+                    })
+                    .to_string()
+                )
+            );
+        }
+        assert_eq!(bp.set.len(), MAX_URL_BREAKPOINTS);
+        // Debugger.disable clears all saved breakpoints.
+        bp.apply_client_command(
+            BrowserUrlBreakpoints::parse_client_command(
+                r#"{"id":999,"method":"Debugger.disable","params":{}}"#,
+            )
+            .unwrap(),
+        );
+        assert!(bp.set.is_empty());
+
+        contents.shutdown(&mut hosts);
+    }
+
+    /// A cross-site swap fallback surface expires after `FALLBACK_SINK_TIMEOUT`
+    /// (4 seconds) via `next_fallback_deadline` / `tick_fallback_sink` and
+    /// sends `VizMsg::InvalidateFrameSinkId` for the old sink.
+    #[test]
+    fn fallback_sink_expires_after_four_seconds_and_invalidates_viz_sink() {
+        let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let old_sink = contents.main_frame_sink_id();
+        contents.first_frame(old_sink);
+        assert_eq!(contents.next_fallback_deadline(), None);
+
+        let before_swap = Instant::now();
+        let replaced = contents.replace_renderer(
+            &mut hosts,
+            &mut Peers::none(),
+            None,
+            true,
+            BrowsingInstanceId::new(),
+        );
+        if let Some(Some(old)) = replaced {
+            old.abandon();
+        }
+        // Drain registration messages sent during swap.
+        let swap_msgs: Vec<VizMsg> = viz_rx.try_iter().collect();
+        assert!(
+            !swap_msgs
+                .iter()
+                .any(|m| matches!(m, VizMsg::InvalidateFrameSinkId(s) if *s == old_sink)),
+            "old sink stays alive in Viz while fallback is held"
+        );
+        let deadline = contents
+            .next_fallback_deadline()
+            .expect("fallback deadline armed");
+        assert!(deadline >= before_swap + WebContents::FALLBACK_SINK_TIMEOUT);
+        assert_eq!(
+            contents.fallback_surface_id().map(|s| s.frame_sink_id),
+            Some(old_sink)
+        );
+
+        // Before deadline: fallback remains active.
+        assert!(!contents.tick_fallback_sink(deadline - Duration::from_millis(1)));
+        assert!(contents.fallback_surface_id().is_some());
+        assert!(viz_rx.try_recv().is_err());
+
+        // At deadline: fallback clears and invalidates the old sink in Viz.
+        assert!(contents.tick_fallback_sink(deadline));
+        assert_eq!(contents.fallback_surface_id(), None);
+        assert_eq!(contents.next_fallback_deadline(), None);
+        assert!(
+            viz_rx
+                .try_iter()
+                .any(|m| matches!(m, VizMsg::InvalidateFrameSinkId(s) if s == old_sink)),
+            "expiring fallback must invalidate old sink in Viz"
+        );
         contents.shutdown(&mut hosts);
     }
 }

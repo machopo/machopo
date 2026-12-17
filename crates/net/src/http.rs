@@ -17,6 +17,7 @@ use protocol::network::{LoadTiming, NetError, NetErrorCode, TimeSpan};
 use url::Url;
 
 use crate::NetworkContextParams;
+use crate::blocked_loopback::BlockedLoopbackPorts;
 use crate::content_encoding;
 use crate::host_mapping::{HostMapping, HostMappingRules};
 use crate::http_cache;
@@ -68,10 +69,16 @@ pub(crate) struct HttpTransport {
     /// The rules the client's resolver has, for the hosts it is never
     /// asked about.
     rules: HostMappingRules,
+    /// Shared loopback port blocklist checked before cache lookup, on literal
+    /// IPs, and after DNS resolution.
+    blocked_loopback: BlockedLoopbackPorts,
 }
 
 impl HttpTransport {
-    pub(crate) fn new(params: &NetworkContextParams) -> Self {
+    pub(crate) fn new(
+        params: &NetworkContextParams,
+        blocked_loopback: BlockedLoopbackPorts,
+    ) -> Self {
         let mut builder = reqwest::Client::builder()
             // `URLLoader` follows redirects itself.
             .redirect(reqwest::redirect::Policy::none())
@@ -91,6 +98,7 @@ impl HttpTransport {
         builder = builder
             .dns_resolver(Arc::new(MappedHostResolver {
                 rules: params.host_resolver_rules.clone(),
+                blocked_loopback: blocked_loopback.clone(),
             }))
             .connector_layer(ConnectTiming);
         if !params.additional_trust_anchors.is_empty() {
@@ -110,7 +118,14 @@ impl HttpTransport {
         Self {
             client,
             rules: params.host_resolver_rules.clone(),
+            blocked_loopback,
         }
+    }
+
+    /// Early check for literal loopback/unspecified IPs and `localhost` /
+    /// `*.localhost` on a blocked port before HTTP cache lookup.
+    pub(crate) fn blocks_url_host(&self, url: &Url) -> bool {
+        self.blocked_loopback.blocks_url_host(url)
     }
 
     /// Builds a `reqwest::Request` mirroring [`Self::send`] parameters so a
@@ -205,11 +220,23 @@ impl HttpTransport {
                 format!("{host}: not found (host mapping rules)"),
             ));
         }
+        // Literal IP hosts bypass `MappedHostResolver` in reqwest/hyper; check
+        // blocked loopback ports explicitly before connecting.
+        if self.blocked_loopback.blocks_literal_ip(url) {
+            return Err(NetError::new(
+                NetErrorCode::BlockedByClient,
+                format!("{url}: blocked loopback port"),
+            ));
+        }
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| NetError::new(NetErrorCode::Failed, format!("{method}: {e}")))?;
         let request_start = TimeTicks::now();
+        let initial_connecting = Connecting {
+            target_port: url.port_or_known_default(),
+            ..Connecting::default()
+        };
         let (response, connecting) = CONNECTING
-            .scope(RefCell::new(Connecting::default()), async {
+            .scope(RefCell::new(initial_connecting), async {
                 loop {
                     let request =
                         Self::build_request(client, method.clone(), url, accept, headers, body);
@@ -504,6 +531,7 @@ fn head_length(status_text: &str, headers: &[(String, String)]) -> u64 {
 struct Connecting {
     dns: Option<TimeSpan>,
     connect: Option<TimeSpan>,
+    target_port: Option<u16>,
 }
 
 tokio::task_local! {
@@ -641,31 +669,64 @@ fn is_unexpected_eof(err: &reqwest::Error) -> bool {
     false
 }
 
+/// Marker error returned by [`MappedHostResolver`] when a domain resolves to a
+/// loopback or unspecified address on a blocked port so [`code_from_sources`]
+/// maps it to [`NetErrorCode::BlockedByClient`].
+#[derive(Debug)]
+struct BlockedLoopbackPortError {
+    host: String,
+    port: u16,
+}
+
+impl std::fmt::Display for BlockedLoopbackPortError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}: blocked loopback port", self.host, self.port)
+    }
+}
+
+impl std::error::Error for BlockedLoopbackPortError {}
+
 /// Chromium's `MappedHostResolver`: a host the rules map resolves to their
 /// address, or fails; any other goes to the system, as reqwest's default
 /// resolver would (`getaddrinfo` on a blocking thread). Each lookup is
 /// timed for the request whose connection asked.
 struct MappedHostResolver {
     rules: HostMappingRules,
+    blocked_loopback: BlockedLoopbackPorts,
 }
 
 impl reqwest::dns::Resolve for MappedHostResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let mapping = self.rules.map(name.as_str());
         let host = name.as_str().to_owned();
+        let blocked_loopback = self.blocked_loopback.clone();
+        // Read target port synchronously while inside the request's
+        // `CONNECTING` task-local scope in case the pool polls the returned
+        // future on a background task.
+        let target_port = CONNECTING
+            .try_with(|connecting| connecting.borrow().target_port)
+            .ok()
+            .flatten();
         Box::pin(async move {
             let start = TimeTicks::now();
             // Port 0: the connector puts the URL's port on each address.
-            let addrs: reqwest::dns::Addrs = match mapping {
-                Some(HostMapping::Address(ip)) => Box::new(std::iter::once(SocketAddr::new(ip, 0))),
+            let resolved: Vec<SocketAddr> = match mapping {
+                Some(HostMapping::Address(ip)) => vec![SocketAddr::new(ip, 0)],
                 Some(HostMapping::NotFound) => {
                     return Err(format!("{host}: not found (host mapping rules)").into());
                 }
-                None => {
-                    let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
-                    Box::new(addrs.collect::<Vec<_>>().into_iter())
-                }
+                None => tokio::net::lookup_host((host.as_str(), 0)).await?.collect(),
             };
+            if let Some(port) = target_port
+                && resolved
+                    .iter()
+                    .any(|addr| blocked_loopback.blocks_ip_port(addr.ip(), port))
+            {
+                let err: Box<dyn std::error::Error + Send + Sync> =
+                    Box::new(BlockedLoopbackPortError { host, port });
+                return Err(err);
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(resolved.into_iter());
             let end = TimeTicks::now();
             record(|connecting| connecting.dns = Some(TimeSpan { start, end }));
             Ok(addrs)
@@ -695,6 +756,9 @@ fn net_error(url: &Url, err: &reqwest::Error) -> NetError {
 fn code_from_sources(err: &reqwest::Error) -> Option<NetErrorCode> {
     let mut source = err.source();
     while let Some(e) = source {
+        if e.downcast_ref::<BlockedLoopbackPortError>().is_some() {
+            return Some(NetErrorCode::BlockedByClient);
+        }
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
             match io.kind() {
                 std::io::ErrorKind::ConnectionRefused => {
@@ -799,6 +863,7 @@ mod tests {
         let connecting = Connecting {
             dns: Some(span(o, 2, 5)),
             connect: Some(span(o, 1, 9)),
+            target_port: None,
         };
         assert_eq!(
             connection_timing(connecting),
@@ -812,6 +877,7 @@ mod tests {
         let connecting = Connecting {
             dns: None,
             connect: Some(span(o, 1, 9)),
+            target_port: None,
         };
         assert_eq!(connection_timing(connecting), (None, Some(span(o, 1, 9))));
     }
@@ -824,6 +890,7 @@ mod tests {
         let connecting = Connecting {
             dns: Some(span(o, 2, 5)),
             connect: None,
+            target_port: None,
         };
         assert_eq!(connection_timing(connecting), (None, None));
     }

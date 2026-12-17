@@ -2349,6 +2349,7 @@ impl AutomationSession {
         }
         let discovering = self.discovering();
         let mut newly_crashed = Vec::new();
+        let mut live_tabs = Vec::new();
         for contents in view.tabs() {
             let tab = contents.tab();
             for client in &discovering {
@@ -2420,7 +2421,7 @@ impl AutomationSession {
                 }
             }
             if !crashed {
-                self.forward_to_renderer(contents);
+                live_tabs.push(tab);
                 // Input that went to a renderer the tab's has replaced is
                 // no longer in flight, and no ack comes for it; a focus
                 // traversal ends as the renderers say (or go).
@@ -2482,6 +2483,11 @@ impl AutomationSession {
                         }),
                     );
                 }
+            }
+        }
+        for tab in live_tabs {
+            if let Some(contents) = browser.view_mut().contents_mut(tab) {
+                self.forward_to_renderer(contents);
             }
         }
         for client in &discovering {
@@ -2582,7 +2588,7 @@ impl AutomationSession {
     /// that may run the page's script fails, the document it was for being
     /// no more ([`TARGET_CLOSED`]); the others go to this renderer, in the
     /// order they came (Chromium's `DevToolsSession::AttachToAgent`).
-    fn forward_to_renderer(&mut self, contents: &WebContents) {
+    fn forward_to_renderer(&mut self, contents: &mut WebContents) {
         let tab = contents.tab();
         let renderer = contents.renderer_id();
         let mut waiting: Vec<(u64, (String, i32))> = self
@@ -3363,7 +3369,7 @@ impl AutomationSession {
         command: &Command,
         name: &str,
         params: &Value,
-        browser: &BrowserWindow,
+        browser: &mut BrowserWindow,
     ) -> Dispatched {
         let Some(session) = &command.session_id else {
             return Dispatched::Now(Err(Error::new(
@@ -3377,7 +3383,7 @@ impl AutomationSession {
         else {
             return Dispatched::Now(Err(no_session()));
         };
-        let Some(contents) = browser.view().contents(tab) else {
+        let Some(contents) = browser.view_mut().contents_mut(tab) else {
             return Dispatched::Now(Err(no_target()));
         };
         // Chromium holds it till the tab is loaded again, then fails it so

@@ -1,7 +1,7 @@
 # RFC 0224：編號和宣稱由 Browser 查（E1）
 
 - 開始日期：2026-12-17
-- 狀態：🚧 已排程：2026-12-17（第 1 階段實作中，進度見 [`progress.md`](progress.md)）
+- 狀態：🚧 已排程：2026-12-17（第 2 階段完成待審核，進度見 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 E1（`roadmap.md` 的「軌道 E：授權」）。依賴 K2（[RFC 0205](../0205-boundary-stress-suite/README.md) 的假 renderer 測試骨架），與 E3（[RFC 0206](../0206-cross-origin-data-filtering/README.md)）成對構成性質 5（規則 8、9）的雙向防護。
 - 細節：[`details.md`](details.md)（現行程式碼逐項盤點、全部 19 列 `可（沒有測試）` 與額外 `Z5` 清單、設計選項分析與三家瀏覽器對照）
 
@@ -184,9 +184,16 @@
 7. **（`1-1A`）`ChangeStorage.url` 合法口徑與違規處置**：合法口徑為 `parsed.origin() == *place.key.origin()`（涵蓋同源 HTTP(S) 與同源 `blob:`）或 `parsed.scheme() == "about" && matches!(parsed.path(), "blank" | "srcdoc")`（避免誤殺合法繼承同源的 `about:blank`/`about:srcdoc` iframe）；`DomStorageContext::change` 檢出違規 URL 時記 `warn!` 並直接拒寫且不廣播 `StorageAreaChanged`，不新接背景執行緒回 UI thread 的 `BadMessage` 管道。不選新增跨執行緒 `InvalidStorageUrl` 殺行程（`1-1B`）。
 8. **（`1-2A`）第 1 階段違規宣稱與歸屬檢查處置分級**：零新增 `BadMessageReason`、嚴格守住規則 4 不誤殺正常頁面：`ShowPopupMenu`／`UpdateTextInputState`／`ScrollRectToVisibleInParent`／`HitTestResult` 遇非有限值丟棄、其餘 clamp 至送訊 `local_root` 與 web view；`SentTraversal` 跨框／錯 `local_root`、`DidFinishLoad`／`ReftestWaitEnded` 過期或未知編號、`TakeFocus` 非焦點 root 一律靜默忽略（且不消耗正確 frame 的 pending 狀態）；`DidCommitNavigation` 與主框專屬訊息錯 `local_root` 沿用既有 `BadMessageReason::UnknownLocalRoot`（或 `CommitOfUnknownFrame`），非跨源 destination 跨站 referrer 沿用既有 `BadMessageReason::InvalidReferrer`。不選為座標越界或焦點競態新增 `BadMessageReason`（`1-2B`）。
 
+2026-12-17 確認（第 2 階段細部決定）：
+
+9. **（`2-1A`）`DevToolsSessionState`／`DevToolsMessage` 歸屬不符處置與轉發邊界**：`DevToolsSessionState` 先驗 `BoundedWire` 大小上限（超限維持 `BadMessageReason::DevToolsSessionStateTooLarge`），再查 `devtools_session_is_at(session, renderer, local_root)`，未附著或非所屬 `(renderer, local_root)` 一律靜默忽略（避免同一 `session` ID 重附他框時舊活框在途訊息觸發規則 4 誤殺）；`BrowserView::on_contents_event` 拔除 `is_main_root` 短路，所有 local root（含主框）的 `DevToolsMessage` 一律須通過 `devtools_session_is_at` 且不為 Browser 內部重送回覆才對外轉發。不選殺行程加 `ContentsEvent::DevToolsMessage`（`2-1B`）。
+10. **（`2-2A`）`ScriptPaused` 附著計數與 Browser 端 `Debugger.setBreakpointByUrl` 記帳**：在 `RenderProcessHost`／`RendererHandle` 加上 `devtools_sessions: Arc<AtomicUsize>`，由 `WebContents::DevToolsSession` 內建 RAII guard 自動維護（attach +1、detach／換頁／drop 自動 -1，歸零時解除暫停），`RenderProcessHosts::handle_process_message` 僅於 `has_devtools_session()` 為真時接受 `ScriptPaused { paused: true }`，不改公開 `devtools_attach`/`detach` 簽章；`WebContents::devtools_message` 改為 `&mut self` 追蹤來自外部 client 的 `Debugger.setBreakpointByUrl`／`removeBreakpoint`／`disable`（上限每 session 256 筆中斷點、64 筆待回覆），換 renderer 後以負數 `id` 重送並在 `WebContents` 端吞掉內部回覆。不選改全部 attach/detach 簽章或放進 `shell`（`2-2B`）。
+11. **（`2-3A`）`SinkAuth::owned` 退休回收與 `fallback_sink` 4 秒逾時**：`SinkAuth` 新增 `retired_owned: RetiredSet<FrameSinkId>`，直接複用既有 `frame_lifecycle_epoch` 與 `AckFrameLifecycleEpoch(epoch)`（與 `DestroyLocalRoot` 的 `CompositorTask::Shutdown` FIFO 屏障同步回收，零新增 IPC 訊息）；換出／銷毀／進入 `fallback_sink` 當下立即呼叫 `retire_owned`，IO 執行緒對 `retired_owned` 內的 `ToSink` 安靜丟棄、不轉送 Viz 且不誤殺在途合法舊幀。`WebContents::fallback_sink` 改存 `Option<(SurfaceId, Instant)>`（`FALLBACK_SINK_TIMEOUT = 4s`），以 `next_fallback_deadline`／`tick_fallback_sink` 併入 `BrowserView::next_deadline`／`tick` 與 `headless` 迴圈，新站 `FirstFrame` 或 4 秒到期即送 `VizMsg::InvalidateFrameSinkId`。不選新增 `AckSinkEpoch` 或無 epoch 回收（`2-3B`）。
+12. **（`2-4A`）`BlockedLoopbackPorts` 錯誤碼、多筆解析結果與 CLI 註冊**：三處攔截（`url_loader.rs` 查快取前與重導向、`http.rs` 字面值 IP ＋ `MappedHostResolver` 經 `CONNECTING` 讀取 port、`websocket.rs::connect_tcp`）統一回傳既有 `NetErrorCode::BlockedByClient`（WebSocket 回連線失敗），封鎖集為空時由 `AtomicBool` 無鎖跳過；多筆 DNS 解析結果只要任一筆命中 `is_loopback_or_unspecified(ip.to_canonical()) && blocked.contains(port)` 即整次拒連；`shell` 於 `DevToolsHttpHandler::start` 成功後即時呼叫 `block_loopback_port(handler.port())`，`machopodriver` 取得實際監聽 port 後啟動 `machopo` 時附加 `--block-loopback-port <port>`（支援重複指定、上限 64 個、驗證 `1..=65535` 並寫入 `--help`）。不選過濾單筆位址或新增 `NetErrorCode` variant（`2-4B`）。
+
 ## 待決定
 
-第 2、3 階段開工前各自確認該段細部實作決定（第 2 階段：`DevToolsSessionState`／`DevToolsMessage` 遇已卸載競態時是否沿用退役寬限期或靜默忽略）。
+第 3 階段開工前確認該段細部實作決定。
 
 ## 之後的可能
 

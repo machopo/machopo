@@ -655,11 +655,20 @@ impl RenderProcessHosts {
             }
             RendererHostMsg::ScriptPaused { paused } => {
                 if let Some(hosted) = self.hosts.get_mut(&renderer) {
-                    hosted.host.responsiveness_mut().script_paused(
-                        renderer,
-                        *paused,
-                        Instant::now(),
-                    );
+                    if *paused && !hosted.host.has_devtools_session() {
+                        tracing::debug!(
+                            ?renderer,
+                            "ignoring ScriptPaused(true) with no attached DevTools session"
+                        );
+                    } else {
+                        let detach_epoch = hosted.host.devtools_detach_epoch();
+                        hosted.host.responsiveness_mut().script_paused(
+                            renderer,
+                            *paused,
+                            detach_epoch,
+                            Instant::now(),
+                        );
+                    }
                 }
             }
             RendererHostMsg::RendererGone => {
@@ -993,11 +1002,16 @@ impl RenderProcessHosts {
     }
 
     /// When `renderer`'s wait that began at `since` counts from: none while
-    /// its script is paused, or once it has gone from the table.
+    /// its script is paused under an attached DevTools session, or once it has
+    /// gone from the table.
     pub(crate) fn counted_from(&self, renderer: RendererId, since: Instant) -> Option<Instant> {
-        self.host_by_id(renderer)?
-            .responsiveness()
-            .counted_from(since)
+        let host = self.host_by_id(renderer)?;
+        host.responsiveness().counted_from_with_session(
+            since,
+            host.has_devtools_session(),
+            host.devtools_detach_epoch(),
+            host.last_devtools_detached_at(),
+        )
     }
 
     pub(crate) fn is_overdue(&self, renderer: RendererId, tab: TabId, kind: Overdue) -> bool {
@@ -1136,16 +1150,20 @@ impl RenderProcessHosts {
                 {
                     hosted.retired_roots_overflowed = true;
                 }
+                hosted.host.retire_local_root_sink(local_root, Some(epoch));
                 hosted.host.destroy_local_root(local_root, swap, epoch);
             }
             return None;
         }
-        let removed = self
+        let host = self
             .hosts
             .remove(&instance.renderer)
             .map(|hosted| hosted.host);
+        if removed && let Some(ref host) = host {
+            host.retire_local_root_sink(local_root, None);
+        }
         self.prune_origin_agent_clusters();
-        removed
+        host
     }
 
     /// Allocates the next monotonic frame lifecycle retirement epoch for
@@ -1182,6 +1200,7 @@ impl RenderProcessHosts {
             && epoch <= hosted.frame_lifecycle_epoch
         {
             let _ = hosted.retired_roots.ack_up_to(epoch);
+            hosted.host.ack_retired_sinks(epoch);
         }
     }
 

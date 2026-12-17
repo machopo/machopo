@@ -69,6 +69,7 @@ mod worker_thread;
 
 pub use child_process::{ChildExit, ChildInit, QUEUE_FULL_EXIT, run_child_process};
 pub use compositor::CompositorSender;
+pub use dom_api::DevToolsQueued;
 pub use render_thread::{
     MainThreadTerminator, NEW_CONTENT_RENDERING_DELAY, ParserBudget, RendererEndpoints,
     RendererFlags, ScriptEngineFactory, SystemFontSource, spawn_renderer_main_thread,

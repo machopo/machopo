@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use browser::ContentsEvent;
 use crossbeam_channel::Receiver;
 use net::test_server::Route;
-use protocol::renderer::{DevToolsSessionState, RendererHostMsg};
+use protocol::renderer::{DevToolsSessionState, DevToolsSessionStatePayload, RendererHostMsg};
 use serde_json::{Value, json};
 
 use crate::navigation::{TIMEOUT, TestTab, in_memory, next_message, server, tab_in};
@@ -95,6 +95,8 @@ fn states(seen: &[RendererHostMsg]) -> Vec<&DevToolsSessionState> {
 /// A state's `domain`, as its agent wrote it.
 fn agent(state: &DevToolsSessionState, domain: &str) -> Option<Value> {
     state
+        .decode()
+        .expect("valid DevToolsSessionState")
         .agents
         .iter()
         .find(|(of, _)| of == domain)
@@ -218,7 +220,10 @@ fn the_engines_state_comes_before_the_answer() {
     });
     let told = states(&seen);
     assert_eq!(told.len(), 1, "{seen:?}");
-    assert!(told[0].engine.is_some(), "{seen:?}");
+    assert!(
+        told[0].decode().expect("valid state").engine.is_some(),
+        "{seen:?}"
+    );
     assert!(agent(told[0], "Network").is_some(), "{seen:?}");
     web_contents.navigate("about:crash");
     web_contents.navigate(server.url("/b"));
@@ -276,7 +281,7 @@ fn every_agent_goes_on_in_a_new_renderer() {
         assert!(told_before_answer(&seen, id), "{method}: {seen:?}");
         last = Some(told[0].clone());
     }
-    let last = last.unwrap();
+    let last = last.unwrap().decode().expect("valid state");
     let domains: Vec<&str> = last
         .agents
         .iter()
@@ -431,13 +436,14 @@ fn an_answer_given_later_is_sent_once() {
 fn a_sessions_state_too_large_is_a_bad_message() {
     let (mut web_contents, _host_rx) = tab_in(in_memory());
     web_contents.devtools_attach(SESSION);
-    let state = DevToolsSessionState {
+    let state = DevToolsSessionState::try_encode(&DevToolsSessionStatePayload {
         agents: vec![(
             "Page".to_owned(),
             "x".repeat(DevToolsSessionState::MAX_BYTES),
         )],
         engine: None,
-    };
+    })
+    .expect("within wire budget");
     web_contents.on_renderer_message(&RendererHostMsg::DevToolsSessionState {
         session: SESSION.to_owned(),
         state,

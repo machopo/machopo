@@ -307,6 +307,8 @@ struct App {
     automating: Option<Automating>,
     /// `--remote-debugging-port`'s settings.
     remote_debugging: Option<devtools_http_handler::Options>,
+    /// `--block-loopback-port` ports merged into the window's network context.
+    blocked_loopback_ports: Vec<u16>,
     /// Once the window is up, if something drives it or it serves remote
     /// debugging.
     session: Option<AutomationSession>,
@@ -402,7 +404,10 @@ impl App {
             attrs = attrs.with_no_redirection_bitmap(true);
         }
         let pipe = self.automating.as_ref().and_then(|a| a.pending.as_ref());
-        let network = pipe.cloned().unwrap_or_default();
+        let mut network = pipe.cloned().unwrap_or_default();
+        network
+            .blocked_loopback_ports
+            .extend(&self.blocked_loopback_ports);
         let automation = pipe.is_some();
         if automation {
             // Nothing covers it: a window hidden has no frames to read back.
@@ -730,6 +735,7 @@ impl App {
             proxy.send_event(ShellEvent::DevTools(event)).is_ok()
         })
         .map_err(|e| format!("--remote-debugging-port: {e}"))?;
+        running.browser.block_loopback_port(server.port());
         self.devtools = Some(server);
         Ok(())
     }
@@ -1312,6 +1318,7 @@ pub struct Options {
     /// gives, and the pipe's ends: the pipe drives the window.
     pub pipe: Option<(NetworkContextParams, Pipe)>,
     pub remote_debugging: Option<devtools_http_handler::Options>,
+    pub blocked_loopback_ports: Vec<u16>,
     pub profile: browser::Profile,
     /// `--scale`: the device scale factor in place of the screen's (as
     /// Chromium's `--force-device-scale-factor`), the window that many
@@ -1335,6 +1342,7 @@ pub fn run(options: Options) -> Result<(), String> {
         process_per_tab,
         pipe,
         remote_debugging,
+        blocked_loopback_ports,
         profile,
         scale,
     } = options;
@@ -1365,6 +1373,7 @@ pub fn run(options: Options) -> Result<(), String> {
             done: false,
         }),
         remote_debugging,
+        blocked_loopback_ports,
         session: None,
         devtools: None,
         resized: None,

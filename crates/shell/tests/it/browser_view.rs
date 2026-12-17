@@ -3867,3 +3867,109 @@ fn spoofed_load_events_dropped_and_ime_area_clamped_to_web_view() {
 
     window.close();
 }
+
+/// `BrowserView::on_contents_event` refuses `DevToolsMessage` from the main
+/// local root when `session` is not attached to that root (no `is_main_root`
+/// bypass), swallows browser-internal URL breakpoint replay replies, and
+/// `BrowserView::next_deadline()` / `tick()` expire cross-site fallback sinks.
+#[test]
+fn main_root_cannot_spoof_devtools_message_and_fallback_sink_ticks_out() {
+    let srv = server(&[
+        ("/", "<!doctype html><title>ok</title><p>hi</p>"),
+        ("/two", "<!doctype html><title>two</title><p>two</p>"),
+    ]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.load(&srv.url("/"));
+
+    let tab = TabId(0);
+    let renderer = window.view.contents(tab).unwrap().renderer_id();
+    let main_root = window
+        .view
+        .contents(tab)
+        .unwrap()
+        .frame_tree()
+        .root_local_token();
+
+    // Unattached / foreign session spoofed from main_root is dropped.
+    let spoofed = window.view.on_contents_event(
+        Some(tab),
+        browser::ContentsEvent::Renderer {
+            renderer,
+            local_root: Some(main_root),
+            msg: RendererHostMsg::DevToolsMessage {
+                session: "subframe-session".to_owned(),
+                message: r#"{"id":1,"result":{"spoofed":true}}"#.to_owned(),
+            },
+        },
+    );
+    assert!(
+        spoofed.is_empty(),
+        "main_root must not bypass devtools_session_is_at: {spoofed:?}"
+    );
+
+    // Attached main-root session passes its normal replies through.
+    window
+        .view
+        .contents_mut(tab)
+        .unwrap()
+        .devtools_attach("main-session");
+    let legit = window.view.on_contents_event(
+        Some(tab),
+        browser::ContentsEvent::Renderer {
+            renderer,
+            local_root: Some(main_root),
+            msg: RendererHostMsg::DevToolsMessage {
+                session: "main-session".to_owned(),
+                message: r#"{"id":1,"result":{}}"#.to_owned(),
+            },
+        },
+    );
+    assert_eq!(legit.len(), 1, "owned DevToolsMessage must be forwarded");
+
+    // Mark user activation on the drawn page, then navigate cross-site to
+    // `localhost` so `replace_renderer` arms `fallback_sink`.
+    window.view.on_contents_event(
+        Some(tab),
+        browser::ContentsEvent::Renderer {
+            renderer,
+            local_root: Some(main_root),
+            msg: RendererHostMsg::DidReceiveUserActivation,
+        },
+    );
+    let cross_site = srv.url_for_host("localhost", "/two");
+    window.view.navigate(&cross_site);
+    let wait_deadline = Instant::now() + TIMEOUT;
+    while window
+        .view
+        .contents(tab)
+        .unwrap()
+        .next_fallback_deadline()
+        .is_none()
+    {
+        assert!(
+            Instant::now() < wait_deadline,
+            "cross-site navigation should arm fallback_sink"
+        );
+        if let Ok((ev_tab, ev)) = window.host.recv_timeout(Duration::from_millis(50)) {
+            window.view.on_contents_event(ev_tab, ev);
+        }
+    }
+    let deadline = window
+        .view
+        .contents(tab)
+        .unwrap()
+        .next_fallback_deadline()
+        .expect("cross-site swap armed fallback deadline");
+    assert!(
+        window.view.next_deadline().is_some_and(|d| d <= deadline),
+        "BrowserView::next_deadline must include fallback_sink deadline"
+    );
+    window.view.tick(deadline);
+    assert_eq!(
+        window.view.contents(tab).unwrap().fallback_surface_id(),
+        None,
+        "BrowserView::tick(deadline) must expire fallback_sink"
+    );
+
+    window.close();
+}
