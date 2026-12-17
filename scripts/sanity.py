@@ -543,13 +543,23 @@ PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/input.rs": 4,
     "crates/protocol/src/network.rs": 29,
     "crates/protocol/src/renderer.rs": 86,
-    "crates/protocol/src/viz.rs": 12,
     "crates/protocol/src/webdriver.rs": 26,
 }
 
 # Audited Track 2b manual `impl MaxWireLen` outside `bounded.rs`:
 # maps `(relative_path, TypeName)` to audit note + worst-case unit test name.
-PROTOCOL_MANUAL_MAX_WIRE_LEN: dict[tuple[str, str], str] = {}
+PROTOCOL_MANUAL_MAX_WIRE_LEN: dict[tuple[str, str], str] = {
+    ("crates/protocol/src/viz.rs", "CompositorFrame"):
+        "its quads, shared quad states, passes and resources up to `check`'s joint limits; "
+        "`a_frame_at_every_limit_is_as_long_as_its_bound`",
+    ("crates/protocol/src/viz.rs", "CompositorRenderPass"):
+        "a pass alone with all of a frame's quads and states (`check`'s limits are the frame's); "
+        "`a_frame_at_every_limit_is_as_long_as_its_bound`",
+    ("crates/protocol/src/viz.rs", "CompositorFrameMetadata"):
+        "`check`'s limit of activation dependencies; `a_frame_at_every_limit_is_as_long_as_its_bound`",
+    ("crates/protocol/src/viz.rs", "HitTestRegionList"):
+        "`check`'s limit of hit-test regions; `a_frame_at_every_limit_is_as_long_as_its_bound`",
+}
 
 CFG_TEST_MOD = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
 ITEM_DECL = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|fn|impl|const|static|type|trait|mod|use)\b(?:\s+(\w+))?")

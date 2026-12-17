@@ -15,7 +15,8 @@
 //! - **Track 2 (joint-budget or recursive values)**: [`BoundedWire`] (pre-encoded
 //!   wire payload bounded as a whole, e.g. recursive JSON/WebDriver values) or
 //!   an audited manual `impl MaxWireLen` backed by a worst-case unit test for
-//!   zero-copy region-bearing types (e.g. `CompositorFrame`).
+//!   values sent every frame whose lists' limits are the receiver's check's,
+//!   counted together (e.g. `CompositorFrame`'s quads, whichever pass).
 
 use std::fmt;
 use std::marker::PhantomData;

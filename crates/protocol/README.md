@@ -37,7 +37,7 @@
 當上限不在單一欄位、而在跨欄位總和或遞迴深度時，依路徑性質二選一：
 
 1. **`BoundedWire<T, MAX_WIRE>`（預編碼封裝）**：於建構時以 `postcard` 編碼並確認位元組數不超過 `MAX_WIRE`，反序列化時同樣檢查上限與巢狀深度。適合遞迴結構或中小型複合資料。
-2. **經審計的手寫 `impl MaxWireLen`**：僅保留給必須維持零複製或進入共享記憶體 region 的熱路徑複合結構；須登記於 `scripts/sanity.py` 的 `PROTOCOL_MANUAL_MAX_WIRE_LEN` 審計清單，並撰寫以真實 `ipc::codec::encode(..., NoRegions)` 驗證最壞線材長度的單元測試。
+2. **經審計的手寫 `impl MaxWireLen`**：僅保留給每個畫面都送、不能先編碼一次的熱路徑複合結構，上限由收的一方的檢查定（`viz::CompositorFrame`：quad 和 shared quad state 不論在哪個 render pass 一起算，各個個數由 `CompositorFrameSinkMsg::check` 查，上限是個數乘上各自的大小，每個 pass 除了 quad 以外的部分照最多的 pass 數算）；須登記於 `scripts/sanity.py` 的 `PROTOCOL_MANUAL_MAX_WIRE_LEN` 審計清單，並撰寫以真實 `ipc::codec::encode(..., NoRegions)` 驗證最壞線材長度的單元測試（每個個數放到上限、每個元素最長，編碼後的長度等於算出來的上限，struct literal 寫出每個欄位，新的欄位不算進去就編譯不過）。
 3. **多段位元組接成一塊、各段只帶長度**：多段位元組的合計有上限時（`network::RequestBody`：上傳的 body 放在訊息裡的合計最多 64 KiB），把它們接成一塊 `BoundedBigBuffer`，各段只帶自己的長度，解碼時（`#[serde(try_from)]`）檢查各段的長度加起來正好是那一塊，不然解不出來。derive 出來的上限就是那一塊加上段數乘一段的上限，不是段數乘一塊。
 
 ## 精簡邊界標註與 `MESSAGES.md`

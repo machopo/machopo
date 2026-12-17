@@ -8,6 +8,7 @@
 use std::sync::{Arc, Weak};
 
 use crate::MaxWireLen;
+use crate::bounded::{checked_add, checked_mul, varint_max_len};
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
 use crate::message_name::Named;
 use base::numerics::saturated_cast;
@@ -394,33 +395,63 @@ pub struct DrawQuad {
 
 /// `viz::CompositorRenderPass`. Quads are ordered front-to-back, as in
 /// Chromium, so renderers draw them in reverse.
-#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositorRenderPass {
     pub id: RenderPassId,
     pub output_rect: RectF,
     pub damage_rect: RectF,
-    #[wire_len(legacy_unbounded)]
     pub shared_quad_state_list: Vec<SharedQuadState>,
-    #[wire_len(legacy_unbounded)]
     pub quad_list: Vec<DrawQuad>,
     /// What the pass drew goes through these, one after the other, before
     /// a quad draws it (`CompositorRenderPass::filters`, cc's
     /// `FilterOperations`), in the pass's pixels: the compositor scales
     /// them into its space (Chromium's `filters_scale`). The root's are
     /// ignored.
-    #[wire_len(legacy_unbounded)]
     pub filters: Vec<FilterOperation>,
     /// Filters applied to what was already drawn behind a quad drawing this
     /// pass, inside [`Self::backdrop_filter_bounds`]
     /// (`CompositorRenderPass::backdrop_filters`), in the pass's pixels.
     /// The root's are ignored.
-    #[wire_len(legacy_unbounded)]
     pub backdrop_filters: Vec<FilterOperation>,
     /// The region in this pass's coordinate space where
     /// [`Self::backdrop_filters`] takes effect: the element's border box
     /// with its rounded corners (`CompositorRenderPass::backdrop_filter_bounds`).
     /// `None`, empty, or non-finite bounds leave the backdrop unfiltered.
     pub backdrop_filter_bounds: Option<RRectF>,
+}
+
+/// The wire length of a list of at most `max_len` elements of at most
+/// `element` bytes: its length, then each (postcard's sequence, as a
+/// [`crate::BoundedVec`]'s).
+const fn list_max_wire_len(max_len: usize, element: usize) -> usize {
+    checked_add(varint_max_len(max_len), checked_mul(max_len, element))
+}
+
+/// A render pass on the wire but its quads and shared quad states: what
+/// each of a frame's passes takes, its lists' lengths as long as a frame's
+/// quads can make them.
+const RENDER_PASS_MAX_WIRE_LEN_BUT_QUADS: usize = {
+    let filters = list_max_wire_len(MAX_FILTERS, FilterOperation::MAX_WIRE_LEN);
+    let mut len = RenderPassId::MAX_WIRE_LEN;
+    len = checked_add(len, checked_mul(2, RectF::MAX_WIRE_LEN));
+    len = checked_add(len, varint_max_len(MAX_QUADS.saturating_add(1)));
+    len = checked_add(len, varint_max_len(MAX_QUADS));
+    len = checked_add(len, checked_mul(2, filters));
+    checked_add(len, <Option<RRectF>>::MAX_WIRE_LEN)
+};
+
+/// A frame's quads and shared quad states, those of all its passes.
+const QUADS_MAX_WIRE_LEN: usize = checked_add(
+    checked_mul(MAX_QUADS, DrawQuad::MAX_WIRE_LEN),
+    checked_mul(MAX_QUADS.saturating_add(1), SharedQuadState::MAX_WIRE_LEN),
+);
+
+/// Audited by hand, as its lists' limits are a frame's
+/// ([`CompositorFrame::check`]), not each pass's: a pass alone in its frame,
+/// with all of the frame's quads and states and the most filters. Every
+/// field is counted: the worst-case test builds a pass of all of them.
+impl MaxWireLen for CompositorRenderPass {
+    const MAX_WIRE_LEN: usize = checked_add(RENDER_PASS_MAX_WIRE_LEN_BUT_QUADS, QUADS_MAX_WIRE_LEN);
 }
 
 /// `cc::FilterOperation`, those CSS `filter` makes: what a render pass drew
@@ -466,7 +497,7 @@ impl FilterOperation {
 pub const MAX_FILTERS: usize = 32;
 
 /// `viz::CompositorFrameMetadata`.
-#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositorFrameMetadata {
     pub device_scale_factor: f32,
     /// Monotonic per sink; lets the client match presentation feedback.
@@ -481,7 +512,6 @@ pub struct CompositorFrameMetadata {
     /// Child surfaces that must activate at or newer than the named
     /// `LocalSurfaceId` (within the same `EmbedToken`) before this frame
     /// activates (`viz::CompositorFrameMetadata::activation_dependencies`).
-    #[wire_len(legacy_unbounded)]
     pub activation_dependencies: Vec<SurfaceId>,
     /// Maximum `BeginFrame` ticks Viz waits for `activation_dependencies`
     /// before forcing activation (`0` activates immediately; default
@@ -491,6 +521,23 @@ pub struct CompositorFrameMetadata {
     /// `SinkAuth` so retired `(child_sink, embed_token)` grants are reclaimed
     /// only after the compositor activates a frame that no longer embeds them.
     pub embed_epoch: u64,
+}
+
+/// Audited by hand, as its list's limit is [`CompositorFrame::check`]'s:
+/// at most [`MAX_ACTIVATION_DEPENDENCIES`]. Every field is counted: the
+/// worst-case test builds metadata of all of them.
+impl MaxWireLen for CompositorFrameMetadata {
+    const MAX_WIRE_LEN: usize = {
+        let mut len = f32::MAX_WIRE_LEN;
+        len = checked_add(len, u64::MAX_WIRE_LEN);
+        len = checked_add(len, checked_mul(2, Color::MAX_WIRE_LEN));
+        len = checked_add(
+            len,
+            list_max_wire_len(MAX_ACTIVATION_DEPENDENCIES, SurfaceId::MAX_WIRE_LEN),
+        );
+        len = checked_add(len, u32::MAX_WIRE_LEN);
+        checked_add(len, u64::MAX_WIRE_LEN)
+    };
 }
 
 impl Default for CompositorFrameMetadata {
@@ -569,13 +616,22 @@ pub struct HitTestRegion {
 /// `regions` are ordered front-to-back (topmost child surface first). Omitted
 /// (`None` on [`CompositorFrame`]) when the frame has no hittable child
 /// surfaces.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HitTestRegionList {
     pub flags: HitTestFlags,
     /// Bounds of this surface in its own physical pixel space.
     pub bounds: RectF,
-    #[wire_len(legacy_unbounded)]
     pub regions: Vec<HitTestRegion>,
+}
+
+/// Audited by hand, as its list's limit is [`CompositorFrame::check`]'s:
+/// at most [`MAX_HIT_TEST_REGIONS`]. Every field is counted: the
+/// worst-case test builds a list of all of them.
+impl MaxWireLen for HitTestRegionList {
+    const MAX_WIRE_LEN: usize = checked_add(
+        checked_add(HitTestFlags::MAX_WIRE_LEN, RectF::MAX_WIRE_LEN),
+        list_max_wire_len(MAX_HIT_TEST_REGIONS, HitTestRegion::MAX_WIRE_LEN),
+    );
 }
 
 /// One node in Viz's flattened pre-order hit-test tree
@@ -602,19 +658,38 @@ pub struct AggregatedHitTestRegion {
 }
 
 /// `viz::CompositorFrame`. The last render pass is the root.
-#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositorFrame {
-    #[wire_len(legacy_unbounded)]
     pub metadata: CompositorFrameMetadata,
-    #[wire_len(legacy_unbounded)]
     pub resource_list: Vec<TransferableResource>,
-    #[wire_len(legacy_unbounded)]
     pub render_pass_list: Vec<CompositorRenderPass>,
     /// Optional per-frame hit-test regions for embedded child surfaces; `None`
     /// when the frame embeds no hittable child surfaces. Boxed so frames
     /// without embedded surfaces pay only a single pointer width.
-    #[wire_len(legacy_unbounded)]
     pub hit_test: Option<Box<HitTestRegionList>>,
+}
+
+/// Audited by hand, as its lists' limits are joint
+/// ([`CompositorFrame::check`]'s): its quads and shared quad states are
+/// counted together, whichever passes they are in, and each pass but for
+/// them. A frame `check` refuses may be longer: a compositor sends none
+/// (it keeps to the limits, and debug builds check before they send), and
+/// the browser's IO thread passes Viz none. Every field is counted: the
+/// worst-case test builds a frame of all of them, every count at its limit.
+impl MaxWireLen for CompositorFrame {
+    const MAX_WIRE_LEN: usize = {
+        let mut len = CompositorFrameMetadata::MAX_WIRE_LEN;
+        len = checked_add(
+            len,
+            list_max_wire_len(MAX_RESOURCES, TransferableResource::MAX_WIRE_LEN),
+        );
+        len = checked_add(
+            len,
+            list_max_wire_len(MAX_RENDER_PASSES, RENDER_PASS_MAX_WIRE_LEN_BUT_QUADS),
+        );
+        len = checked_add(len, QUADS_MAX_WIRE_LEN);
+        checked_add(len, <Option<Box<HitTestRegionList>>>::MAX_WIRE_LEN)
+    };
 }
 
 impl CompositorFrame {
@@ -694,6 +769,14 @@ impl Default for SharedImageLimits {
 /// The most render passes a frame may have (Viz draws the last).
 pub const MAX_RENDER_PASSES: usize = 1024;
 
+/// The most resources a frame may have: as many shared images as a client
+/// process may have in Viz (more, and some draw nothing). A compositor's
+/// frame has a tile with pixels one, and it keeps no more of those than
+/// half of this.
+pub const MAX_RESOURCES: usize = SHARED_IMAGES_PER_CLIENT;
+
+const _: () = assert!(TILE_IMAGES_PER_PROCESS <= MAX_RESOURCES);
+
 /// What makes a client's message to Viz wrong whatever Viz holds (Chromium's
 /// checks as the mojo traits read a `CompositorFrame`, and as
 /// `SharedImageStub` validates a shared image's pixels): the client's bad
@@ -708,6 +791,8 @@ pub enum InvalidFrameSinkMsg {
     EmptyOutput,
     /// More than [`MAX_RENDER_PASSES`].
     TooManyRenderPasses,
+    /// More than [`MAX_RESOURCES`].
+    TooManyResources,
     /// More than [`MAX_QUADS`] in all the passes.
     TooManyQuads,
     /// More shared quad states than [`MAX_QUADS`] and one (a layer's clip
@@ -790,6 +875,9 @@ impl CompositorFrame {
         }
         if self.render_pass_list.len() > MAX_RENDER_PASSES {
             return Err(InvalidFrameSinkMsg::TooManyRenderPasses);
+        }
+        if self.resource_list.len() > MAX_RESOURCES {
+            return Err(InvalidFrameSinkMsg::TooManyResources);
         }
         let (mut quads, mut states) = (0_usize, 0_usize);
         for pass in &self.render_pass_list {
@@ -935,10 +1023,9 @@ impl CompositorFrame {
 pub enum CompositorFrameSinkMsg {
     /// A frame, in answer to a `BeginFrame` (the browser's own UI submits
     /// without one).
-    /// @boundary size=legacy-unbounded; retain=viz-surface; auth=view-sinks
+    /// @boundary size=bounded(89MiB); retain=viz-surface; auth=view-sinks
     SubmitCompositorFrame {
         local_surface_id: LocalSurfaceId,
-        #[wire_len(legacy_unbounded)]
         frame: CompositorFrame,
     },
     /// Whether the client wants `BeginFrame`s (`SetNeedsBeginFrame`): it has
@@ -1296,7 +1383,6 @@ pub enum NoRegion {
 #[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct ToSink {
     pub frame_sink_id: FrameSinkId,
-    #[wire_len(legacy_unbounded)]
     pub msg: CompositorFrameSinkMsg,
 }
 
@@ -1514,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_has_so_many_passes_quads_and_states_at_most() {
+    fn a_frame_has_so_many_passes_resources_quads_and_states_at_most() {
         let mut frame = page();
         frame.render_pass_list = (0..MAX_RENDER_PASSES as u64)
             .map(|id| pass_of(id, 1, Vec::new()))
@@ -1524,6 +1610,19 @@ mod tests {
             .render_pass_list
             .push(pass_of(MAX_RENDER_PASSES as u64, 1, Vec::new()));
         refused(&frame, InvalidFrameSinkMsg::TooManyRenderPasses);
+
+        // Resources, those its quads draw among them.
+        let mut frame = page();
+        frame.resource_list = (0..MAX_RESOURCES as u64)
+            .map(|id| resource(id, Size::new(2, 2), id))
+            .collect();
+        assert_eq!(frame.check(false), Ok(()));
+        frame.resource_list.push(resource(
+            MAX_RESOURCES as u64,
+            Size::new(2, 2),
+            MAX_RESOURCES as u64,
+        ));
+        refused(&frame, InvalidFrameSinkMsg::TooManyResources);
 
         // Quads of every pass, together.
         let mut frame = page();
@@ -1546,6 +1645,129 @@ mod tests {
             .shared_quad_state_list
             .push(SharedQuadState::default());
         refused(&frame, InvalidFrameSinkMsg::TooManySharedQuadStates);
+    }
+
+    fn wire_len<T: Serialize>(value: &T) -> usize {
+        let mut wire = Vec::new();
+        ipc::codec::encode(value, &mut ipc::codec::NoRegions, &mut wire).unwrap();
+        wire.len()
+    }
+
+    /// The longest a surface id is: its numbers at their most.
+    fn longest_surface() -> SurfaceId {
+        SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: u32::MAX,
+                sink_id: u32::MAX,
+            },
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: u32::MAX,
+                child_sequence_number: u32::MAX,
+                embed_token: EmbedToken([u8::MAX; 16]),
+            },
+        }
+    }
+
+    fn longest_range() -> SurfaceRange {
+        SurfaceRange {
+            start: Some(longest_surface()),
+            end: longest_surface(),
+        }
+    }
+
+    /// The hand-written bounds of a frame and its parts are what a frame
+    /// with every list at the most `check` lets it have, and every element
+    /// at its longest, takes: each field is counted, and none twice. The
+    /// literals name every field, so one added fails to build here till
+    /// it is counted. A frame's passes but its root have no quads, so
+    /// their lists' lengths take a byte each, not the most a frame's quads
+    /// can make them.
+    #[test]
+    fn a_frame_at_every_limit_is_as_long_as_its_bound() {
+        let quad = DrawQuad {
+            rect: RectF::default(),
+            shared_quad_state: usize::MAX,
+            material: Material::Surface {
+                surface_range: longest_range(),
+                default_background_color: Color::WHITE,
+            },
+        };
+        let rrect = RRectF {
+            rect: RectF::default(),
+            radii: [gfx::SizeF::default(); 4],
+        };
+        let state = SharedQuadState {
+            quad_to_target_transform: Transform::IDENTITY,
+            quad_layer_rect: Some(RectF::default()),
+            clip_rect: Some(RectF::default()),
+            rounded_clip: Some(rrect),
+            opacity: 1.0,
+            blend_mode: BlendMode::SrcOver,
+            sorting_context_id: u32::MAX,
+        };
+        let filter = FilterOperation::ColorMatrix([0.0; 20]);
+        let resource = TransferableResource {
+            id: ResourceId(u64::MAX),
+            size: Size::new(u32::MAX, u32::MAX),
+            format: ResourceFormat::Rgba8Premul,
+            shared_image: SharedImage::from_mailbox(Mailbox(u64::MAX)),
+        };
+        let region = HitTestRegion {
+            surface_range: longest_range(),
+            flags: HitTestFlags::ASK,
+            rect: RectF::default(),
+            transform: Transform::IDENTITY,
+            sorting_context_id: u32::MAX,
+        };
+        assert_eq!(wire_len(&quad), DrawQuad::MAX_WIRE_LEN);
+        assert_eq!(wire_len(&state), SharedQuadState::MAX_WIRE_LEN);
+        assert_eq!(wire_len(&filter), FilterOperation::MAX_WIRE_LEN);
+        assert_eq!(wire_len(&resource), TransferableResource::MAX_WIRE_LEN);
+        assert_eq!(wire_len(&region), HitTestRegion::MAX_WIRE_LEN);
+
+        let metadata = CompositorFrameMetadata {
+            device_scale_factor: 1.0,
+            frame_token: u64::MAX,
+            root_background_color: Color::WHITE,
+            gutter_color: Color::WHITE,
+            activation_dependencies: vec![longest_surface(); MAX_ACTIVATION_DEPENDENCIES],
+            deadline_in_frames: u32::MAX,
+            embed_epoch: u64::MAX,
+        };
+        assert_eq!(wire_len(&metadata), CompositorFrameMetadata::MAX_WIRE_LEN);
+        let hit_test = HitTestRegionList {
+            flags: HitTestFlags::ASK,
+            bounds: RectF::default(),
+            regions: vec![region; MAX_HIT_TEST_REGIONS],
+        };
+        assert_eq!(wire_len(&hit_test), HitTestRegionList::MAX_WIRE_LEN);
+        let pass = |quads: usize, states: usize| CompositorRenderPass {
+            id: RenderPassId(u64::MAX),
+            output_rect: RectF::default(),
+            damage_rect: RectF::default(),
+            shared_quad_state_list: vec![state; states],
+            quad_list: vec![quad; quads],
+            filters: vec![filter; MAX_FILTERS],
+            backdrop_filters: vec![filter; MAX_FILTERS],
+            backdrop_filter_bounds: Some(rrect),
+        };
+        let root = pass(MAX_QUADS, MAX_QUADS + 1);
+        assert_eq!(wire_len(&root), CompositorRenderPass::MAX_WIRE_LEN);
+
+        let mut render_pass_list = vec![pass(0, 0); MAX_RENDER_PASSES - 1];
+        render_pass_list.push(root);
+        let frame = CompositorFrame {
+            metadata,
+            resource_list: vec![resource; MAX_RESOURCES],
+            render_pass_list,
+            hit_test: Some(Box::new(hit_test)),
+        };
+        let empty_lists = (MAX_RENDER_PASSES - 1)
+            * (varint_max_len(MAX_QUADS + 1) - 1 + varint_max_len(MAX_QUADS) - 1);
+        assert_eq!(
+            wire_len(&frame) + empty_lists,
+            CompositorFrame::MAX_WIRE_LEN
+        );
     }
 
     /// A mask (a quad blended `DstIn`) is only in a pass that isn't the

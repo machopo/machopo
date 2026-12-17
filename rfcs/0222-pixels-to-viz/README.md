@@ -147,7 +147,7 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
 
 ### `CompositorFrame` 的上限（`protocol`）
 
-- 照 K1 定的，`CompositorFrame` 寫審計過的手寫 `impl MaxWireLen`：上限是 `CompositorFrameSinkMsg::check` 查的各個個數（render pass、quad、shared quad state、filter、activation 的相依、hit test 的區域）乘上各自的大小。
+- 照 K1 定的，`CompositorFrame` 寫審計過的手寫 `impl MaxWireLen`：上限是 `CompositorFrameSinkMsg::check` 查的各個個數（render pass、quad、shared quad state、filter、activation 的相依、hit test 的區域，和 2c 加的 resource，「已決定的事項」第 10 條）乘上各自的大小。
 - 拿掉像素之後，`viz.rs` 的 14 處 `legacy_unbounded` 都換成有上限的型別或這個 impl，`sanity.py` 的 `PROTOCOL_LEGACY_UNBOUNDED` 的 `viz.rs` 到 0。
 
 ### 失敗
@@ -354,17 +354,23 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
       - 理由：renderer 收到之前，同一個畫面剩下的 tile 還在路上，每一張都會被拒絕；不合併的話，renderer 丟掉、重畫好幾次。不用改協定。被攻破、不刪 image 的 renderer 不會再收到，但照樣被拒絕。
       - 不選的：**每批訊息送一次**：renderer 處理第一次之前可能收到好幾次，白畫好幾輪。**context lost 和 `CreateSharedImage` 帶代號，Viz 不收舊的**：最精確，但要改協定。
       - 對照（讀原始碼）：Chromium 第一次失敗就停掉整條 channel，之後的訊息都不處理，等 renderer 建新的連線；「歸零才再送」近似它。Firefox、WebKit 沒有對應的合併。
-      - 代價（記進 `docs/limitations.md`）：合計一直是滿的時（實際上多半是獨立顯示卡的記憶體不夠），renderer 每重畫一次就被拒絕一次。Chromium 因為記憶體不夠失去 5 次就重開 GPU process；machopo 的 Viz 在 Browser 裡，沒有對應的做法。
+      - 代價（記進 `docs/limitations.md`）：合計一直是滿的時（實際上多半是獨立顯示卡的記憶體不夠），renderer 每重畫一次就被拒絕一次。Chromium 的 GPU process 在 context lost 第五次、或和上一次隔不到五秒時重開自己（不論原因，`gpu/ipc/service/gpu_channel_manager.cc` 的 `OnContextLost`；2b 做時讀到，原本寫成「記憶體不夠失去 5 次」）；machopo 的 Viz 在 Browser 裡，沒有對應的做法。
    3. **renderer 也算 image 的張數**：2a 的共用帳加上張數，`assign_tile_memory` 和算位元組一樣，到上限就不再放（一塊 tile 一張，單色的不算）。renderer 的上限是 Viz 的一半（32,768），和位元組一樣留兩倍的餘地，第 5 條的「守規矩的 renderer 碰不到」才成立，超過仍是壞訊息。
       - 理由：compositor 只限制一個畫面的 quad 數（`MAX_QUADS`，262,144），不限 layer 和 tile 的數目：很多小的、不是單色的合成 layer，位元組遠低於預算，張數也會超過 65,536。
       - 不選的：**張數超過時不當壞訊息（context lost 或只拒絕那一張）**：簡單，但這種頁面一直重畫或少了 tile。
       - 對照（讀原始碼）：Chromium 的 cc 照位元組和張數一起算（`cc/tiles/tile_manager.cc` 的 `MemoryUsage::Exceeds` 兩個都查，張數的上限預設是 `kDefaultNumResourcesLimit`，10,000,000）；WebKit 每個 web process 的 canvas 張數有上限（加速的 5,000、全部 50,000，`RemoteSharedResourceCache.cpp`），超過時建不出來或改用不加速的，不結束 process。
 
+10. **第 2c 段的兩題**（2026-12-17，2c 開始前，一起列出，使用者回「都照建議」）：照現在的上限，`CompositorFrame` 的最壞長度約 93 MB（quad 27 MB、shared quad state 58 MB、render pass 5 MB、resource 2 MB），一則訊息最多 134 MB，現有的上限都不用動。
+    1. **一個 frame 最多 65,536 個 resource**（`MAX_RESOURCES`，和一個 process 在 Viz 最多的 shared image 張數一樣）：超過的 frame 一定有 resource 畫不出東西；守規矩的 compositor 一塊 tile 一個，最多 32,768，編譯期檢查。
+       - 不選的：**`MAX_QUADS`（262,144）**：沒有 quad 畫的 resource 沒用，但比較鬆（8 MB）。**不限**：最壞長度算不出來，違反規則 1。
+       - 對照（讀原始碼）：三家都不限個數，只限一則訊息的長度。Chromium 讀 frame 時只查結構（`services/viz/public/cpp/compositing/compositor_frame_mojom_traits.cc`、`compositor_render_pass_mojom_traits.cc`：有 pass、root 的輸出不空、quad 有 shared quad state；shared quad state 跟著它的第一個 quad 序列化），mojo 那一層的上限這次沒找到現在的數字（舊的 `Configuration::max_message_num_bytes` 已經不在）；Firefox 的 display list 是一塊 `ByteBuf`，IPC 一則最多 256 MiB（`ipc/chromium/src/chrome/common/ipc_channel.h` 的 `kMaximumMessageSize`）；WebKit 超過 4 KiB 的放進共用記憶體（`Source/WebKit/Platform/IPC/unix/ConnectionUnix.cpp`），沒找到總長度的上限，解 vector 時只防不可信的長度一次配太多（`ArgumentCoders.h`）。
+    2. **手寫 `impl MaxWireLen`，欄位照舊是 `Vec`**：frame、render pass、metadata、hit test 的清單四個型別各寫一個，上限是 `CompositorFrameSinkMsg::check` 查的個數乘上各自的大小；一個測試把每個個數都放到上限，`check` 過、編碼後不超過算出來的；四個登記在 `sanity.py` 的 `PROTOCOL_MANUAL_MAX_WIRE_LEN`。
+       - 理由：個數照舊只在 `check` 一處查，壞訊息的原因照舊；改動只在 `protocol`。和 Chromium 一樣讀的時候查，不靠型別。
+       - 不選的：**上限各自獨立的清單換成 `BoundedVec`**（filter、backdrop filter、activation 的相依、hit test 的區域），只有彼此牽連的手寫：型別擋得多、手寫的只要兩個，但建 frame 的地方要改約 150 處（大多是測試），這幾項變成解碼失敗，壞訊息的原因比現在籠統。
+
 ## 待決定
 
-各段開始前：
-
-- 2c：`CompositorFrame` 各個個數的上限。
+各段開始前：沒有了。
 
 ## 之後的可能
 

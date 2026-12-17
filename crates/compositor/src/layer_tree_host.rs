@@ -59,7 +59,9 @@ pub struct LayerTreeSettings {
     pub tile_memory_limit: u64,
     /// How many tiles with pixels (each a shared image) are kept, by all of
     /// the process's local roots together, as their bytes are (cc's
-    /// `ManagedMemoryPolicy::num_resources_limit`).
+    /// `ManagedMemoryPolicy::num_resources_limit`). A frame has a resource
+    /// a tile with pixels drawn: no more than `protocol::viz::MAX_RESOURCES`
+    /// while this is no more.
     pub tile_image_limit: usize,
 }
 

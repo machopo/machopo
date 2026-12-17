@@ -15,7 +15,7 @@
 | 1c headless 的 process renderer 給 shared image；拿掉帶在 frame 裡的像素 | ✅ | 2026-12-16 |
 | 2a 預算一個 process 一份（renderer 和 Viz） | ✅ | 2026-12-17 |
 | 2b Viz 拒絕：超過 process 的上限是壞訊息；合計滿了、GPU 配不出來時 context lost | ✅ | 2026-12-17 |
-| 2c `CompositorFrame` 的手寫 `impl MaxWireLen`，`viz.rs` 的 `legacy_unbounded` 到 0 | | |
+| 2c `CompositorFrame` 的手寫 `impl MaxWireLen`，`viz.rs` 的 `legacy_unbounded` 到 0 | ✅ | 2026-12-17 |
 | 2d 量和驗收、收尾 | | |
 
 ## 驗收
@@ -37,6 +37,7 @@
 | 一個 renderer 有很多 local root、各有每個畫面重畫的 canvas | `python3 scripts/test.py boundary canvases-in-frames-of-one-site-every-frame` |
 | Viz 拒絕的 shared image：超過 process 的上限是壞訊息、只說一次；合計滿了或 GPU 配不出記憶體是 context lost，一個 process 一次，到它的 image 都刪掉 | `cargo test -p viz --lib -- a_client_process_past_its_limits_is_told_a_bad_message_once with_no_memory_a_client_process_loses_its_context the_thread_tells_a_client_of_an_image_not_made a_failure_for_an_image_made_again_is_the_old_ones`；`cargo test -p shell --lib headless_tells_a_client_of_a_shared_image_not_made` |
 | renderer 聽到 Viz 說的：context lost 時整個 process 的 tile 重建，壞訊息時它被結束 | `cargo test -p browser --test it viz_tells_the_renderer_process_of_images_not_made` |
+| `CompositorFrame` 的線材長度有上限（`check` 查的個數乘上各自的大小），一個 frame 最多 `MAX_RESOURCES` 個 resource；`viz.rs` 沒有 `legacy_unbounded` | `cargo test -p protocol --lib -- a_frame_at_every_limit_is_as_long_as_its_bound a_frame_has_so_many_passes_resources_quads_and_states_at_most`；`python3 scripts/sanity.py boundary` |
 | renderer 的 tile 張數不超過 Viz 的一半；同時到 deadline 的 local root（context lost 時等著 main frame 的）一個接一個分預算 | `cargo test -p compositor --lib -- tiles_with_pixels_are_no_more_than_the_image_limit local_roots_drawn_at_one_deadline_share_the_tile_memory commit_deadline_preempted_by_scroll_hide_and_context_lost` |
 
 ## 做過的檢查
@@ -417,3 +418,28 @@
     | `frame-churn-quiet` | 4 MiB | 231 MiB |
 
   - 沒有跑的：量測工具的測試（renderer 的啟動沒有改）。
+
+### 2c：`CompositorFrame` 的上限（2026-12-17，Linux）
+
+- **改的**：
+  - `protocol`：
+    - `MAX_RESOURCES`（65,536，`SHARED_IMAGES_PER_CLIENT`），`check` 多一條 `TooManyResources`；`TILE_IMAGES_PER_PROCESS <= MAX_RESOURCES` 編譯期檢查。
+    - `CompositorFrame`、`CompositorRenderPass`、`CompositorFrameMetadata`、`HitTestRegionList` 改成手寫的 `MaxWireLen`，欄位照舊是 `Vec`：
+      - quad 和 shared quad state 不論在哪個 pass 一起算（`MAX_QUADS`、`MAX_QUADS + 1`）。
+      - 每個 pass 除了 quad 以外的部分照 `MAX_RENDER_PASSES` 算，兩個清單的長度照一個 frame 的 quad 最多能讓它多長算，filter 兩組各 `MAX_FILTERS`。
+      - 一個 pass 單獨的上限是它拿著整個 frame 的 quad。
+    - `CompositorFrame` 的上限是 92,869,148 bytes（88.6 MiB），一則訊息最多 134,217,711。`SubmitCompositorFrame` 標成 `size=bounded(89MiB)`，`MESSAGES.md` 重新產生。
+    - `viz.rs` 的 12 處 `legacy_unbounded` 都拿掉（RFC 寫的 14 處，1b、1c 已經少了兩處），`sanity.py` 的 `PROTOCOL_LEGACY_UNBOUNDED` 拿掉 `viz.rs` 那一行，四個 impl 登記在 `PROTOCOL_MANUAL_MAX_WIRE_LEN`。
+  - 送的一方不另外查 resource 的個數：一個 frame 一塊有像素的 tile 一個 resource，不超過 `tile_image_limit`（只有預設值 `TILE_IMAGES_PER_PROCESS` 和一個測試會設它）。寫在 `LayerTreeSettings::tile_image_limit` 和 `BadMessageReason::FrameSink` 的說明裡。
+- **測試**：
+  - `a_frame_at_every_limit_is_as_long_as_its_bound`：每個元素最長（先查每一種的編碼正好是它的 `MAX_WIRE_LEN`），每個清單到上限，metadata、hit test 的清單、單獨一個 pass 的編碼正好等於手寫的上限。frame 的除了 root 以外的 pass 沒有 quad，兩個長度各少 2 bytes，加回去也正好相等。struct literal 寫出每個欄位，新的欄位沒算進去就編譯不過。跑 0.23 秒（frame 編碼約 93 MB）。
+  - `a_frame_has_so_many_passes_resources_quads_and_states_at_most`（原本的 `..._passes_quads_and_states_at_most`）加 resource：65,536 個可以，65,537 個是 `TooManyResources`。
+- **mutation test**（`mutate-2c.toml`，15 個）：都抓到。手寫上限的每一項各拿掉或改小一個，和 `check` 的 resource 上限。
+- **文件**：
+  - `docs/architecture.md`：「Process 的邊界」第 6 條加 resource 的上限，和這幾個個數就是 frame 的線材長度上限。
+  - `crates/protocol/README.md`：手寫 `impl MaxWireLen` 的適用情況改成「每個畫面都送、上限由收的一方的檢查定」，說明 `CompositorFrame` 怎麼算、測試怎麼驗。`bounded.rs` 開頭的說明跟著改。
+- **其他測試**：
+  - `cargo test -p protocol -p compositor -p viz -p browser -p shell -p renderer`：`browser` 263 + 400、`compositor` 217、`protocol` 89 + 20、`renderer` 299、`viz` 181、`shell` 126 + 14 都通過。
+  - `shell` 的整合測試 1,071 個失敗 1 個：`clear_site_data::clear_site_data_wildcard_clears_all_storage_and_live_renderer_caches_multi_process`，第二次開同一個 profile 的資料夾時 `InUse`，占用的是測試自己的 process。和 `docs/test-gaps.md` 記著的 `dom_storage`、`blob_registry` 那兩個是同一個原因（關閉時不等拿著 profile 的背景 thread），這一步沒有動到。單獨跑 5 次都通過，記進那一列。
+  - `sanity.py` 的 boundary、numerics、docs 和 `sanity_boundary_test.py` 都通過；`protocol_overview.py --check` 在重新產生 `MESSAGES.md` 之後通過。
+  - `cargo fmt --check`、`cargo clippy -p protocol -p compositor -p viz -p browser -p shell -p renderer --all-targets -- -D warnings`：通過。

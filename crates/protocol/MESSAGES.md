@@ -11,7 +11,7 @@
 | `RendererMsg` | Browser -> Renderer | 78 | 46 | 23 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 22 |
-| `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 1 |
+| `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
@@ -224,7 +224,7 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `SubmitCompositorFrame` | `legacy-unbounded` | — | viz-surface | view-sinks |
+| `SubmitCompositorFrame` | `bounded(89MiB)` | — | viz-surface | view-sinks |
 | `SetNeedsBeginFrame` | `fixed` | — | — | — |
 | `DidNotProduceFrame` | `fixed` | — | — | — |
 | `CreateSharedImage` | `region(256KiB)` | — | viz-surface | view-sinks |

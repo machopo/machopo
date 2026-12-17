@@ -1,0 +1,106 @@
+# Step 2c: a frame has so many resources at most, and its wire length is
+# bounded by hand from the counts the receiver's check allows: every term
+# of the four hand-written bounds, and the resource limit.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "--lib"]
+timeout = 900
+
+[[mutant]]
+name = "a frame of any number of resources can be right"
+file = "crates/protocol/src/viz.rs"
+from = '''        if self.resource_list.len() > MAX_RESOURCES {
+            return Err(InvalidFrameSinkMsg::TooManyResources);
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "a list's length takes nothing"
+file = "crates/protocol/src/viz.rs"
+from = '''    checked_add(varint_max_len(max_len), checked_mul(max_len, element))'''
+to = '''    checked_mul(max_len, element)'''
+
+[[mutant]]
+name = "a pass's damage rect isn't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''    len = checked_add(len, checked_mul(2, RectF::MAX_WIRE_LEN));'''
+to = '''    len = checked_add(len, RectF::MAX_WIRE_LEN);'''
+
+[[mutant]]
+name = "a pass's states' length isn't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''    len = checked_add(len, varint_max_len(MAX_QUADS.saturating_add(1)));
+'''
+to = ''''''
+
+[[mutant]]
+name = "a pass's backdrop filters aren't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''    len = checked_add(len, checked_mul(2, filters));'''
+to = '''    len = checked_add(len, filters);'''
+
+[[mutant]]
+name = "a pass's backdrop bounds aren't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''    checked_add(len, <Option<RRectF>>::MAX_WIRE_LEN)
+};'''
+to = '''    len
+};'''
+
+[[mutant]]
+name = "a frame has as many states as quads"
+file = "crates/protocol/src/viz.rs"
+from = '''    checked_mul(MAX_QUADS.saturating_add(1), SharedQuadState::MAX_WIRE_LEN),'''
+to = '''    checked_mul(MAX_QUADS, SharedQuadState::MAX_WIRE_LEN),'''
+
+[[mutant]]
+name = "a pass alone isn't counted its quads"
+file = "crates/protocol/src/viz.rs"
+from = '''    const MAX_WIRE_LEN: usize = checked_add(RENDER_PASS_MAX_WIRE_LEN_BUT_QUADS, QUADS_MAX_WIRE_LEN);'''
+to = '''    const MAX_WIRE_LEN: usize = RENDER_PASS_MAX_WIRE_LEN_BUT_QUADS;'''
+
+[[mutant]]
+name = "the metadata's gutter color isn't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''        len = checked_add(len, checked_mul(2, Color::MAX_WIRE_LEN));'''
+to = '''        len = checked_add(len, Color::MAX_WIRE_LEN);'''
+
+[[mutant]]
+name = "the metadata's embed epoch isn't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''        len = checked_add(len, u32::MAX_WIRE_LEN);
+        checked_add(len, u64::MAX_WIRE_LEN)'''
+to = '''        checked_add(len, u32::MAX_WIRE_LEN)'''
+
+[[mutant]]
+name = "a hit-test list's flags aren't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''        checked_add(HitTestFlags::MAX_WIRE_LEN, RectF::MAX_WIRE_LEN),'''
+to = '''        RectF::MAX_WIRE_LEN,'''
+
+[[mutant]]
+name = "a frame's resources aren't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''        len = checked_add(
+            len,
+            list_max_wire_len(MAX_RESOURCES, TransferableResource::MAX_WIRE_LEN),
+        );'''
+to = ''''''
+
+[[mutant]]
+name = "a frame's passes are counted as one"
+file = "crates/protocol/src/viz.rs"
+from = '''            list_max_wire_len(MAX_RENDER_PASSES, RENDER_PASS_MAX_WIRE_LEN_BUT_QUADS),'''
+to = '''            list_max_wire_len(1, RENDER_PASS_MAX_WIRE_LEN_BUT_QUADS),'''
+
+[[mutant]]
+name = "a frame's quads aren't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''        len = checked_add(len, QUADS_MAX_WIRE_LEN);
+        checked_add(len, <Option<Box<HitTestRegionList>>>::MAX_WIRE_LEN)'''
+to = '''        checked_add(len, <Option<Box<HitTestRegionList>>>::MAX_WIRE_LEN)'''
+
+[[mutant]]
+name = "a frame's hit test isn't counted"
+file = "crates/protocol/src/viz.rs"
+from = '''        len = checked_add(len, QUADS_MAX_WIRE_LEN);
+        checked_add(len, <Option<Box<HitTestRegionList>>>::MAX_WIRE_LEN)'''
+to = '''        checked_add(len, QUADS_MAX_WIRE_LEN)'''

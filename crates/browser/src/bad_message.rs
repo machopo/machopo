@@ -388,7 +388,7 @@ impl BadMessageReason {
                 test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/font_data.rs",
             },
             Self::FrameSink(_) => BadMessageGuard::SenderChecked {
-                check: "compositor culls off-screen groups and flattens overflow passes to stay within MAX_RENDER_PASSES; SinkAuth retains revoked embed grants in RetiredSet until CompositorFrameMetadata.embed_epoch acknowledges revocation",
+                check: "compositor culls off-screen groups and flattens overflow passes to stay within MAX_RENDER_PASSES; a frame's resources are its tiles with pixels, no more than TILE_IMAGES_PER_PROCESS, which is no more than MAX_RESOURCES (asserted at compile time); SinkAuth retains revoked embed grants in RetiredSet until CompositorFrameMetadata.embed_epoch acknowledges revocation",
                 test: "crates/compositor/src/layer_tree_host_impl.rs; crates/browser/src/render_process_host.rs; crates/protocol/tla/Retirement.tla",
             },
             Self::SharedImagesPastLimit => BadMessageGuard::SenderChecked {
