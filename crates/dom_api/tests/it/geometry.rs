@@ -68,6 +68,9 @@ pub(crate) struct Fake {
     /// Optional explicit style overrides per node for testing `offsetParent`
     /// containing-block rules (`transform-style: preserve-3d`, `overflow`, etc.).
     pub(crate) style_overrides: HashMap<NodeId, ComputedStyle>,
+    /// When true, `computed_style` defaults HTML block tags (`p`, `div`, `h1`..`h6`,
+    /// `ul`, `ol`, `li`, `blockquote`, `pre`) to `Display::Block`.
+    pub(crate) html_block_display: bool,
 }
 
 impl FrameLayout for Fake {
@@ -164,6 +167,28 @@ impl FrameLayout for Fake {
         };
         let display = if self.contents.contains(&id) {
             computed_style::Display::Contents
+        } else if self.html_block_display
+            && cx.qualified_name(node).is_some_and(|qn| {
+                qn.namespace() == dom::names::HTML_NAMESPACE
+                    && matches!(
+                        qn.local(),
+                        dom::names::local::P
+                            | dom::names::local::DIV
+                            | dom::names::local::H1
+                            | dom::names::local::H2
+                            | dom::names::local::H3
+                            | dom::names::local::H4
+                            | dom::names::local::H5
+                            | dom::names::local::H6
+                            | dom::names::local::UL
+                            | dom::names::local::OL
+                            | dom::names::local::LI
+                            | dom::names::local::BLOCKQUOTE
+                            | dom::names::local::PRE
+                    )
+            })
+        {
+            computed_style::Display::Block
         } else {
             ComputedStyle::default().display
         };
@@ -433,6 +458,7 @@ pub(crate) fn page(quirks: bool, children: &[&str]) -> (TestDom, Vec<Rc<NodeRoot
         text_lines: HashMap::new(),
         revealed_offsets: Vec::new(),
         style_overrides: HashMap::new(),
+        html_block_display: false,
     })));
     (dom, nodes, log)
 }

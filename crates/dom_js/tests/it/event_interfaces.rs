@@ -303,6 +303,40 @@ fn input_events_are_made_and_read() {
                  catch (err) { err instanceof TypeError }",
                 "true",
             ),
+            // Input Events Level 2: `dataTransfer` and `getTargetRanges()`.
+            (
+                "var d0 = new InputEvent('beforeinput'); \
+                 var r0a = d0.getTargetRanges(), r0b = d0.getTargetRanges(); \
+                 [d0.dataTransfer === null, Array.isArray(r0a), r0a.length, r0a !== r0b].join()",
+                "true,true,0,true",
+            ),
+            (
+                "var dt = new DataTransfer(); dt.setData('text/plain', 'hello'); \
+                 var t = document.createTextNode('abcdef'); \
+                 var sr1 = new StaticRange({ startContainer: t, startOffset: 1, endContainer: t, endOffset: 3 }); \
+                 var sr2 = new StaticRange({ startContainer: t, startOffset: 4, endContainer: t, endOffset: 5 }); \
+                 var ev = new InputEvent('beforeinput', { inputType: 'insertFromPaste', dataTransfer: dt, targetRanges: [sr1, sr2] }); \
+                 gc(); \
+                 var tr = ev.getTargetRanges(); \
+                 [ev.dataTransfer === dt, ev.dataTransfer.getData('text/plain'), tr.length, tr[0] === sr1, tr[1] === sr2, tr[0].startOffset, tr[1].endOffset].join()",
+                "true,hello,2,true,true,1,5",
+            ),
+            // Passing a live `Range` to `targetRanges` or a plain object to `dataTransfer` throws TypeError.
+            (
+                "try { new InputEvent('beforeinput', { targetRanges: [document.createRange()] }); 'ok' } \
+                 catch (err) { err instanceof TypeError }",
+                "true",
+            ),
+            (
+                "try { new InputEvent('beforeinput', { dataTransfer: {} }); 'ok' } \
+                 catch (err) { err instanceof TypeError }",
+                "true",
+            ),
+            (
+                "try { InputEvent.prototype.getTargetRanges.call(new UIEvent('u')); 'ok' } \
+                 catch (err) { err instanceof TypeError }",
+                "true",
+            ),
         ],
     );
 }

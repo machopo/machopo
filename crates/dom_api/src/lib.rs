@@ -54,6 +54,7 @@ mod child_node;
 mod clipboard;
 mod collection;
 mod computed_style;
+mod content_editable;
 mod controls;
 mod cookie;
 mod css_namespace;

@@ -2755,6 +2755,22 @@ impl<F: DictFront> DictHandle<F> for Option<ShadowRootListArg<F::Node>> {
     }
 }
 
+/// An init dictionary's `sequence<StaticRange>` (`InputEventInit.targetRanges`),
+/// validated to hold `dom::Range` wrappers here and narrowed to `StaticRange`
+/// via `Cx::is_static_range` inside the constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticRangeListArg<N>(pub Vec<N>);
+
+impl<F: DictFront> DictHandle<F> for Option<StaticRangeListArg<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(Some(
+            front
+                .dict_objects::<dom::Range>(dict, member, "StaticRange")?
+                .map(StaticRangeListArg),
+        ))
+    }
+}
+
 /// Taken `(CSSOMString or BufferSource)` argument prior to copying bytes.
 pub enum FontFaceSourceTaken<A> {
     Text(String),

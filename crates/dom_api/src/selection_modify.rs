@@ -125,6 +125,43 @@ pub(crate) fn modify_selection<'gc>(
     );
 }
 
+/// Computes the ordered `(start, end)` boundary points that extending
+/// `selection` by `(direction, granularity)` would cover, without mutating
+/// `selection` (used by `content_editable` deletion to compute `beforeinput`
+/// `targetRanges` and grapheme / word / line deletion spans). When
+/// `layout_only` is `true`, returns `None` if no layout visual lines are
+/// available so the caller can run its structural DOM-step fallback.
+pub(crate) fn compute_extend_range<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    selection: Gc<'gc, Selection>,
+    direction: ModifyDirection,
+    granularity: ModifyGranularity,
+    layout_only: bool,
+) -> Option<(BoundaryPoint<'gc>, BoundaryPoint<'gc>)> {
+    if layout_only {
+        let (anchor, _) = crate::selection::composed_anchor_and_focus(cx, selection)?;
+        let doc = cx.selection_document(selection);
+        let scope = cx.editing_host_of(anchor.0);
+        let has_lines = cx
+            .with_layout(doc, |layout| layout.visual_lines(cx, doc, scope))
+            .flatten()
+            .is_some_and(|lines| !lines.is_empty());
+        if !has_lines {
+            return None;
+        }
+    }
+    let (s, e, _, _, _) = compute_modify(
+        cx,
+        selection,
+        ModifyAlter::Extend,
+        direction,
+        granularity,
+        None,
+        None,
+    )?;
+    Some((s, e))
+}
+
 /// Handles keyboard navigation keys (`Arrow*`, `Home`, `End`, `PageUp`,
 /// `PageDown` with platform modifiers) when focus is inside a `contenteditable`
 /// region (reusing the same `EditCommand` table as `<textarea>`).

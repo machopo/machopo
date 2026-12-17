@@ -89,6 +89,17 @@ impl<'gc> Cx<'_, 'gc> {
         self.editable_from(node).is_some()
     }
 
+    /// Whether `node` is richly editable (`contenteditable="true"` rather than
+    /// `"plaintext-only"`), matching Blink's `IsRichlyEditablePosition`.
+    pub fn is_richly_editable(&self, node: NodeRef<'gc>) -> bool {
+        if !self.has_seen_content_editable() {
+            return false;
+        }
+        self.editable_from(node)
+            .and_then(|el| self.content_editable(el))
+            == Some(ContentEditable::True)
+    }
+
     /// The element whose `contenteditable` makes `node` editable (it, or an
     /// ancestor), if it is.
     fn editable_from(&self, node: NodeRef<'gc>) -> Option<NodeRef<'gc>> {

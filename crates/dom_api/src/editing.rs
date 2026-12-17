@@ -91,6 +91,22 @@ pub(crate) fn navigation_command_for(key: &str, modifiers: u16, mac: bool) -> Op
     }
 }
 
+/// Maps a DOM `keydown` (`key`, `modifiers`, `mac`) to a deletion
+/// [`EditCommand`] for `contenteditable` regions (reusing the same platform
+/// keybinding table as `<textarea>`).
+pub(crate) fn delete_command_for(key: &str, modifiers: u16, mac: bool) -> Option<EditCommand> {
+    let cmd = editing_command_for(key, modifiers, mac, true)?;
+    match cmd {
+        EditCommand::DeleteBackward
+        | EditCommand::DeleteForward
+        | EditCommand::DeleteWordBackward
+        | EditCommand::DeleteWordForward
+        | EditCommand::DeleteLineBackward
+        | EditCommand::DeleteLineForward => Some(cmd),
+        _ => None,
+    }
+}
+
 /// A keyboard editing or navigation command in a text control or editing host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditCommand {
@@ -725,7 +741,7 @@ fn fire_composition_event<H: ScriptHost>(
 
 /// A trusted `textInput` (the legacy `TextEvent`, cancelable) with `data`:
 /// whether nobody canceled it.
-fn fire_text_input<H: ScriptHost>(host: &mut H, element: &NodeRoot, data: &str) -> bool {
+pub(crate) fn fire_text_input<H: ScriptHost>(host: &mut H, element: &NodeRoot, data: &str) -> bool {
     fire_ui(
         host,
         element,
@@ -1435,7 +1451,7 @@ pub(crate) fn handle_cut<H: ScriptHost>(
         return modified.then_some(custom_text);
     }
     if !is_field {
-        return None;
+        return crate::content_editable::handle_cut(host, target, preferred_x);
     }
     let selected = host.read(|cx| {
         let node = target.get(cx.gc);
@@ -1501,10 +1517,13 @@ pub(crate) fn handle_paste<H: ScriptHost>(
     if raw.is_empty() {
         return;
     }
-    let (editable, is_textarea, room) = host.read(|cx| {
+    let (is_field, editable, is_textarea, room) = host.read(|cx| {
         let node = target.get(cx.gc);
-        if !is_text_field(cx, node) || !is_mutable(cx, node) || !cx.is_connected(node) {
-            return (false, false, None);
+        if !is_text_field(cx, node) {
+            return (false, false, false, None);
+        }
+        if !is_mutable(cx, node) || !cx.is_connected(node) {
+            return (true, false, false, None);
         }
         let current = cx.editable_text_selection(node).unwrap_or_default();
         let room = max_length(cx, node).map(|max| {
@@ -1513,8 +1532,12 @@ pub(crate) fn handle_paste<H: ScriptHost>(
             let unselected = length.saturating_sub(current.end.saturating_sub(current.start));
             max.saturating_sub(unselected)
         });
-        (true, cx.is_textarea(node), room)
+        (true, true, cx.is_textarea(node), room)
     });
+    if !is_field {
+        crate::content_editable::handle_paste(host, target, raw, preferred_x);
+        return;
+    }
     if !editable {
         return;
     }

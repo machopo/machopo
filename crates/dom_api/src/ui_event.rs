@@ -8,9 +8,9 @@
 
 use base::numerics::saturated_cast;
 use dom::{
-    DomString, Event, EventFlags, InputEventInfo, KeyboardEventInfo, MouseEventInfo, NodeKind,
-    NodeRef, PointerEventInfo, PointerEventLists, TargetRef, WheelEventInfo, Window, modifiers,
-    names,
+    DataTransfer, DomString, Event, EventFlags, InputEventInfo, KeyboardEventInfo, MouseEventInfo,
+    NodeKind, NodeRef, PointerEventInfo, PointerEventLists, Range, TargetRef, WheelEventInfo,
+    Window, modifiers, names,
 };
 use elise::Gc;
 use gfx::{ElementBox, PointF};
@@ -20,7 +20,8 @@ use crate::interfaces::{
     UIEventInit, WheelEventInit,
 };
 use crate::typed::{
-    DomStr, FiniteDouble, NullableStr, OpFront, PointerEventListArg, RelatedTarget, ViewObject,
+    DomStr, FiniteDouble, NullableStr, OpFront, PointerEventListArg, RelatedTarget,
+    StaticRangeListArg, ViewObject,
 };
 use crate::{ApiCx, ApiError};
 
@@ -360,13 +361,30 @@ pub(crate) fn construct_pointer_event<'gc, O: OpFront>(
 }
 
 /// `new InputEvent(type, eventInitDict)`, its init's `view` a window or
-/// null.
+/// null, optional `dataTransfer`, and optional `targetRanges` (`StaticRange`s).
 pub(crate) fn construct_input_event<'gc, O: OpFront>(
     op: &mut O,
     cx: &ApiCx<'_, 'gc>,
     event_type: &str,
     init: &InputEventInit<O::Node>,
 ) -> Result<Gc<'gc, Event>, ApiError> {
+    let data_transfer = init
+        .dataTransfer
+        .as_ref()
+        .map(|handle| op.object::<DataTransfer>(cx, &handle.0));
+    let mut target_ranges = Vec::new();
+    if let Some(StaticRangeListArg(handles)) = &init.targetRanges {
+        target_ranges.reserve(handles.len());
+        for handle in handles {
+            let item = op.object::<Range>(cx, handle);
+            if !cx.is_static_range(item) {
+                return Err(ApiError::type_error(
+                    "Failed to read the 'targetRanges' property: Failed to convert value to 'StaticRange'.",
+                ));
+            }
+            target_ranges.push(item);
+        }
+    }
     let event = cx.create_event(
         names::intern(event_type),
         EventFlags {
@@ -383,7 +401,13 @@ pub(crate) fn construct_input_event<'gc, O: OpFront>(
         input_type: DomString::new(&init.inputType),
         is_composing: init.isComposing,
     };
-    cx.set_input_event_data(event, init_view(op, cx, &init.view), &info);
+    cx.set_input_event_data_with_extras(
+        event,
+        init_view(op, cx, &init.view),
+        &info,
+        data_transfer,
+        &target_ranges,
+    );
     Ok(event)
 }
 
@@ -912,6 +936,29 @@ pub(crate) fn input_is_composing<'gc>(
     this: Gc<'gc, Event>,
 ) -> Result<bool, ApiError> {
     Ok(input(cx, this).is_composing)
+}
+
+pub(crate) fn input_data_transfer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<Option<Gc<'gc, DataTransfer>>, ApiError> {
+    let data = cx.input_event_data(this).expect("`this` is an input event");
+    Ok(cx.input_event_data_transfer(data))
+}
+
+/// `InputEvent.prototype.getTargetRanges()` (Input Events Level 2; Blink's
+/// `InputEvent::getTargetRanges`): returns the static target ranges during
+/// dispatch of trusted events, empty after trusted dispatch finishes, and
+/// preserves script-provided `targetRanges` on untrusted events.
+pub(crate) fn input_target_ranges<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Event>,
+) -> Result<Vec<Gc<'gc, Range>>, ApiError> {
+    if cx.event_flags(this).trusted && !cx.event_state(this).dispatching {
+        return Ok(Vec::new());
+    }
+    let data = cx.input_event_data(this).expect("`this` is an input event");
+    Ok(cx.input_event_target_ranges(data))
 }
 
 /// UI Events' modifier key names, `getModifierState`'s (Blink's

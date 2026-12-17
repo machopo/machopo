@@ -1253,3 +1253,138 @@ fn textarea_vertical_navigation_preserves_preferred_x_and_visual_home_end() {
     press(&mut page, "PageUp", dom::modifiers::SHIFT);
     assert_eq!(state(&page, &area).1, "0,8,backward");
 }
+
+#[test]
+fn contenteditable_core_editing_in_dom_api() {
+    let mut page = editing_page();
+    let ce = page.other.clone();
+    let html_of = |page: &mut Page, node: &Rc<NodeRoot>| -> String {
+        let Ok(crate::Ret::Str(s)) = call(
+            &mut page.dom,
+            node,
+            "Element",
+            "innerHTML",
+            MemberKind::Getter,
+            &[],
+        ) else {
+            panic!("innerHTML getter");
+        };
+        s.to_str().into_owned()
+    };
+    fake(&page.dom, |f| f.html_block_display = true);
+    let set_html = |page: &mut Page, node: &Rc<NodeRoot>, html: &'static str| {
+        call(
+            &mut page.dom,
+            node,
+            "Element",
+            "innerHTML",
+            MemberKind::Setter,
+            &[Arg::Str(html)],
+        )
+        .unwrap();
+    };
+
+    // 1. Typing, NBSP rebalancing, and Shift+Enter placeholder cleanup.
+    page.dom
+        .mutate(|cx| cx.set_attribute(ce.get(cx.gc), "contenteditable", "true"));
+    focus(&mut page, &ce);
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((ce.get(cx.gc), 0), (ce.get(cx.gc), 0));
+        cx.set_selection(sel, Some(r), false);
+    });
+    type_text(&mut page, "a ");
+    assert_eq!(html_of(&mut page, &ce), "a&nbsp;");
+    type_text(&mut page, "b");
+    assert_eq!(html_of(&mut page, &ce), "a b");
+    press_key(&mut page, key("Enter", "\r", dom::modifiers::SHIFT));
+    assert_eq!(html_of(&mut page, &ce), "a b<br><br>");
+    type_text(&mut page, "z");
+    assert_eq!(html_of(&mut page, &ce), "a b<br>z");
+
+    // 2. Paragraph split cloning inline format & stripping `id`, then Backspace merge.
+    set_html(&mut page, &ce, "<p id=\"p1\"><b>hello</b></p>");
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let p = cx.first_child(ce.get(cx.gc)).unwrap();
+        let b = cx.first_child(p).unwrap();
+        let t = cx.first_child(b).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((t, 3), (t, 3));
+        cx.set_selection(sel, Some(r), false);
+    });
+    press_key(&mut page, key("Enter", "\r", 0));
+    assert_eq!(
+        html_of(&mut page, &ce),
+        "<p id=\"p1\"><b>hel</b></p><p><b>lo</b></p>"
+    );
+    press(&mut page, "Backspace", 0);
+    assert_eq!(
+        html_of(&mut page, &ce),
+        "<p id=\"p1\"><b>hel</b><b>lo</b></p>"
+    );
+
+    // 3. Heading end Enter creates `<div>`, empty `<li>` exits list.
+    set_html(&mut page, &ce, "<h1>Hi</h1>");
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let h1 = cx.first_child(ce.get(cx.gc)).unwrap();
+        let t = cx.first_child(h1).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((t, 2), (t, 2));
+        cx.set_selection(sel, Some(r), false);
+    });
+    press_key(&mut page, key("Enter", "\r", 0));
+    assert_eq!(html_of(&mut page, &ce), "<h1>Hi</h1><div><br></div>");
+
+    set_html(&mut page, &ce, "<ul><li>a</li><li><br></li><li>b</li></ul>");
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let ul = cx.first_child(ce.get(cx.gc)).unwrap();
+        let li2 = cx.next_sibling(cx.first_child(ul).unwrap()).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((li2, 0), (li2, 0));
+        cx.set_selection(sel, Some(r), false);
+    });
+    press_key(&mut page, key("Enter", "\r", 0));
+    assert_eq!(
+        html_of(&mut page, &ce),
+        "<ul><li>a</li></ul><div><br></div><ul><li>b</li></ul>"
+    );
+
+    // 4. Atomic `contenteditable="false"` whole-node deletion + cross-paragraph range delete.
+    set_html(
+        &mut page,
+        &ce,
+        "ab<span contenteditable=\"false\">NO</span>cd",
+    );
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let t2 = cx.last_child(ce.get(cx.gc)).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((t2, 0), (t2, 0));
+        cx.set_selection(sel, Some(r), false);
+    });
+    press(&mut page, "Backspace", 0);
+    assert_eq!(html_of(&mut page, &ce), "abcd");
+
+    // 5. `plaintext-only` Enter does not split blocks.
+    page.dom
+        .mutate(|cx| cx.set_attribute(ce.get(cx.gc), "contenteditable", "plaintext-only"));
+    set_html(&mut page, &ce, "xy");
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let t = cx.first_child(ce.get(cx.gc)).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((t, 1), (t, 1));
+        cx.set_selection(sel, Some(r), false);
+    });
+    press_key(&mut page, key("Enter", "\r", 0));
+    assert_eq!(html_of(&mut page, &ce), "x<br>y");
+
+    // 6. Canceling `beforeinput` blocks typing in `contenteditable`.
+    cancel(&mut page, "beforeinput", 20);
+    type_text(&mut page, "Q");
+    assert_eq!(html_of(&mut page, &ce), "x<br>y");
+}

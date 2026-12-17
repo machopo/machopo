@@ -779,6 +779,7 @@ impl EventHandler {
                 cx.focused_element(cx.document_of(target))
                     .is_some_and(|focused| Gc::ptr_eq(focused, target))
                     && crate::hyperlink::is_hyperlink(cx, target)
+                    && !cx.is_editable(target)
             })
         {
             crate::activation::simulated_click(host, &target, true, input.modifiers);
@@ -826,6 +827,19 @@ impl EventHandler {
         if input.down
             && not_canceled
             && crate::selection_modify::handle_contenteditable_keydown(
+                host,
+                document,
+                &input.key,
+                input.modifiers,
+                input.mac,
+                &mut self.preferred_x,
+            )
+        {
+            return KeyResult::Done;
+        }
+        if input.down
+            && not_canceled
+            && crate::content_editable::handle_keydown(
                 host,
                 document,
                 &input.key,
@@ -890,7 +904,14 @@ impl EventHandler {
                 || crate::menu_list::keypress(host, &target, &input.text)
                 || crate::list_box::keypress(host, &target, &input.text)
                 || {
-                    let typed = crate::editing::type_text(host, &target, &input.text);
+                    let typed = crate::editing::type_text(host, &target, &input.text)
+                        || crate::content_editable::type_text(
+                            host,
+                            document,
+                            &target,
+                            &input.text,
+                            input.modifiers,
+                        );
                     if typed {
                         self.preferred_x = None;
                     }

@@ -13,7 +13,7 @@ use std::cell::Cell;
 use elise::{Erased, Gc, GcObject, LocalExternal, Member};
 
 use crate::event::Event;
-use crate::{Cx, DomString, TargetRef, Window, sites};
+use crate::{Cx, DataTransfer, DomString, Range, TargetRef, Window, sites};
 
 /// The modifier keys an event says were down (UI Events' `ctrlKey` and the
 /// others, `getModifierState`'s names), a bit each.
@@ -96,6 +96,14 @@ pub struct PointerEventData {
     predicted: Member<PointerEventListNode>,
 }
 
+/// One node of an `InputEvent`'s GC-traced `targetRanges` chain (avoids
+/// storing `Persistent` handles inside a `GcObject`).
+#[derive(GcObject)]
+pub struct StaticRangeListNode {
+    range: Member<Range>,
+    next: Member<StaticRangeListNode>,
+}
+
 /// An `InputEvent`'s data, its `UIEvent`'s too.
 #[derive(GcObject)]
 pub struct InputEventData {
@@ -104,6 +112,8 @@ pub struct InputEventData {
     data: LocalExternal<Option<DomString>>,
     input_type: LocalExternal<DomString>,
     is_composing: Cell<bool>,
+    data_transfer: Member<DataTransfer>,
+    target_ranges: Member<StaticRangeListNode>,
 }
 
 /// A `TextEvent`'s data (the legacy `textInput`'s), its `UIEvent`'s too.
@@ -352,13 +362,28 @@ impl<'gc> Cx<'_, 'gc> {
         self.set_mouse_event_data(event, view, mouse, related_target);
     }
 
-    /// Makes `event` an `InputEvent` of `view` and `info`.
+    /// Makes `event` an `InputEvent` of `view` and `info` (no `dataTransfer`
+    /// and empty `targetRanges`).
     pub fn set_input_event_data(
         &self,
         event: Gc<'gc, Event>,
         view: Option<Gc<'gc, Window>>,
         info: &InputEventInfo,
     ) {
+        self.set_input_event_data_with_extras(event, view, info, None, &[]);
+    }
+
+    /// Makes `event` an `InputEvent` of `view`, `info`, optional
+    /// `data_transfer`, and `target_ranges` (`StaticRange` sequence).
+    pub fn set_input_event_data_with_extras(
+        &self,
+        event: Gc<'gc, Event>,
+        view: Option<Gc<'gc, Window>>,
+        info: &InputEventInfo,
+        data_transfer: Option<Gc<'gc, DataTransfer>>,
+        target_ranges: &[Gc<'gc, Range>],
+    ) {
+        let target_ranges = self.alloc_static_range_list(target_ranges);
         let data = self.gc.alloc_in(
             &sites::OTHER,
             InputEventDataInit {
@@ -367,9 +392,42 @@ impl<'gc> Cx<'_, 'gc> {
                 data: LocalExternal::new(info.data.clone()),
                 input_type: LocalExternal::new(info.input_type.clone()),
                 is_composing: Cell::new(info.is_composing),
+                data_transfer,
+                target_ranges,
             },
         );
         event.data.set(self.gc, Some(data.erase()));
+    }
+
+    fn alloc_static_range_list(
+        &self,
+        ranges: &[Gc<'gc, Range>],
+    ) -> Option<Gc<'gc, StaticRangeListNode>> {
+        let mut head = None;
+        for &item in ranges.iter().rev() {
+            head = Some(self.gc.alloc_in(
+                &sites::OTHER,
+                StaticRangeListNodeInit {
+                    range: Some(item),
+                    next: head,
+                },
+            ));
+        }
+        head
+    }
+
+    fn collect_static_range_list(
+        &self,
+        mut head: Option<Gc<'gc, StaticRangeListNode>>,
+    ) -> Vec<Gc<'gc, Range>> {
+        let mut out = Vec::new();
+        while let Some(node) = head {
+            if let Some(range) = node.range.get(self.gc) {
+                out.push(range);
+            }
+            head = node.next.get(self.gc);
+        }
+        out
     }
 
     /// Makes `event` a `PointerEvent` of `view`, `mouse`, `related_target`,
@@ -591,6 +649,19 @@ impl<'gc> Cx<'_, 'gc> {
             input_type: data.input_type.get().clone(),
             is_composing,
         }
+    }
+
+    /// An `InputEvent`'s `dataTransfer`, if any.
+    pub fn input_event_data_transfer(
+        &self,
+        data: Gc<'gc, InputEventData>,
+    ) -> Option<Gc<'gc, DataTransfer>> {
+        data.data_transfer.get(self.gc)
+    }
+
+    /// An `InputEvent`'s `targetRanges` (`StaticRange` sequence).
+    pub fn input_event_target_ranges(&self, data: Gc<'gc, InputEventData>) -> Vec<Gc<'gc, Range>> {
+        self.collect_static_range_list(data.target_ranges.get(self.gc))
     }
 
     /// Makes `event` a `KeyboardEvent` of `view` and `info`.

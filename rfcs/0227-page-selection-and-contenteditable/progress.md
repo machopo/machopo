@@ -48,12 +48,19 @@
 - Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `dom`／`layout`／`renderer`／`dom_api` 關鍵邏輯的 mutant）：12/12 caught（100%）
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 共 702 份文件）：全數通過
 
-## 第 4 階段：`contenteditable` 核心文字與結構編輯（待開始）
+## 第 4 階段：`contenteditable` 核心文字與結構編輯（✅ 完成，2026-12-17）
 
-- [ ] 確認第 4 階段細部決定
-- [ ] `InputEvent.getTargetRanges()` 與 `dataTransfer`
-- [ ] `plaintext-only`／`true` 打字、NBSP 空白保護、Enter 拆段／`Shift+Enter` `<br>`、跨節點 Backspace/Delete 與段落合併、`contenteditable="false"` 原子保護、純文字剪下貼上
-- [ ] 第 4 階段測試與 mutation test
+- [x] 確認第 4 階段細部決定（`4-1A`、`4-2A`、`4-3A`）
+- [x] `InputEvent` Level 2：`dom::InputEventData` 補齊 `data_transfer: Member<DataTransfer>` 與 `target_ranges: Member<StaticRangeListNode>`（零 `Persistent`、零 `dom_wasm` WIT 擴張）、`InputEventInit` / `InputEvent.dataTransfer` / `InputEvent.getTargetRanges()`（trusted `beforeinput` 附帶實際目標 `[StaticRange]`，派發後與 `input`／表單控制項回傳 `[]`；untrusted 建構驗證 `StaticRange` 否則拋 `TypeError`；`insertFromPaste` 依 Blink `IsRichlyEditablePosition` 分流 `data` 與 `ReadOnly -> Protected` `dataTransfer`）
+- [x] `dom_api::content_editable` 核心編輯引擎（集中式 DOM 變更原語 `edit_replace_text`／`edit_insert_node`／`edit_remove_node` 預留第 5 階段 Undo/Redo 掛鉤）：`plaintext-only`／`true` 打字、`white-space` 感知 NBSP 邊緣與連續空白保護及內部單空白自動還原、Enter 拆段（複製 inline 祖先與剝除 cloned `id`、`<h1>`–`<h6>` 尾端建 `<div>`、空 `<li>` 退出清單、`<pre>` 插 `\n`、`plaintext-only` 依 `white-space` 插 `\n` 或 `<br>`）與 `Shift+Enter` `<br>` + placeholder `<br>` 管理、跨節點 Backspace/Delete（沿用 `selection_modify::compute_extend_range` 支援字元／詞／行首尾刪除、`NoLayout` 結構 fallback、同結構根內相容區塊合併與空塊 placeholder `<br>` 維護）、`contenteditable="false"` 原子保護、純文字剪下／貼上（沿用 `ClipboardToken`／`ClipboardEvent` 與排版感知複製文字）、可編輯 `<a href>` 按 Enter 改走編輯而非導覽，以及 `webdriver::send_keys` 巢狀 `contenteditable` 支援
+- [x] 第 4 階段單元測試／整合測試、mutation test 與 `uievents/` + `selection/` + `html/editing/` WPT 收斂
+
+### 做過的檢查（第 4 階段，2026-12-17）
+
+- `cargo test --workspace -- --test-threads=8`：71 suites，8,037 passed，0 failed，3 ignored（含新增 `dom_api::content_editable` 2 個單元測試、`dom_api::editing::contenteditable_core_editing_in_dom_api`、`shell::clipboard::contenteditable_editing_beforeinput_cut_paste_and_atomic_protection` 9 項端對端情境，並擴充 `dom_js::event_interfaces::input_events_are_made_and_read` 驗證 `InputEvent` Level 2 與 GC 安全）
+- `python3 scripts/test.py wpt --processes 8 uievents/ selection/ html/editing/`：34,885 checks（34,644 subtests，241 tests），34,883 expected，2 skipped，0 unexpected（移除 7 份全綠 `.ini` 檔：`selection/` 2 份與 `uievents/textInput/` 5 份，淨增 12 個通過檢查含 2 份 `TIMEOUT -> OK`）
+- Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `dom`／`dom_api`／`dom_js`／`shell` 關鍵邏輯的 mutant）：12/12 caught（100%）；初次執行時抓出案例 9 中 `getSelection().collapse(...)` 將焦點移回外層 host 導致 `<a href>` 守門未被測到的測試漏失，補強後 12/12 全數攔截
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過
 
 ## 第 5 階段：`contenteditable` 系統 IME、有界 DOM Undo/Redo 與全案收尾（待開始）
 

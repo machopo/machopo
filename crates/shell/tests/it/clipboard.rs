@@ -715,7 +715,7 @@ fn cross_shadow_mouse_drag_and_copy() {
     let mut h = ClipboardHarness::new(false);
     let mods = h.shortcut_mods();
     h.load_html(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <style>html, body { margin: 0; font: 16px/20px monospace; } div { margin: 0; }</style>
 <div id="row">AB<span id="openHost"></span>CD<span id="closedHost"></span>EF</div>
 <script>
@@ -723,7 +723,7 @@ const oh = document.getElementById('openHost').attachShadow({ mode: 'open' });
 oh.innerHTML = '<span>12</span>';
 const ch = document.getElementById('closedHost').attachShadow({ mode: 'closed' });
 ch.innerHTML = '<span>34</span>';
-</script>"#,
+</script>"##,
     );
     let rect = h.eval_string("(() => { const r = row.getBoundingClientRect(); return `${r.left},${r.top},${r.right}`; })()");
     let p: Vec<f32> = rect.split(',').map(|s| s.parse().unwrap()).collect();
@@ -755,4 +755,241 @@ ch.innerHTML = '<span>34</span>';
         ClipboardHarness::key_event(false, "c", "", mods),
     ]);
     assert_eq!(h.clipboard.get().as_deref(), Some("AB12CD34EF"));
+}
+
+#[test]
+fn contenteditable_editing_beforeinput_cut_paste_and_atomic_protection() {
+    let mut h = ClipboardHarness::new(false);
+    let mods = h.shortcut_mods();
+    let word_mods = Modifiers {
+        ctrl: true,
+        ..Modifiers::NONE
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+
+    h.load_html(
+        r##"<!DOCTYPE html>
+<style>html, body { margin: 0; font: 16px/20px monospace; }</style>
+<div id="ed" contenteditable="true"></div>
+<div id="rich" contenteditable="true"><p id="p1"><b>hello</b></p></div>
+<div id="headingHost" contenteditable="true"><h1>Title</h1></div>
+<div id="listHost" contenteditable="true"><ul><li>one</li><li><br></li><li>two</li></ul></div>
+<div id="atomHost" contenteditable="true">ab<span id="atom" contenteditable="false">LOCKED</span>cd</div>
+<div id="plainNormal" contenteditable="plaintext-only">ab</div>
+<div id="plainPre" contenteditable="plaintext-only" style="white-space: pre-wrap">ab</div>
+<div id="cutHost" contenteditable="true"><p>first</p><p>second</p></div>
+<div id="linkHost" contenteditable="true"><a id="edLink" href="#navigated">link</a></div>
+<script>
+window.events = [];
+window.cancelNextBeforeInput = false;
+window.lastBeforeInput = null;
+window.dtDuringPaste = null;
+window.dtAfterPaste = null;
+document.addEventListener('beforeinput', (e) => {
+  const ranges = e.getTargetRanges();
+  window.lastBeforeInput = e;
+  window.events.push({
+    kind: 'beforeinput',
+    type: e.inputType,
+    data: e.data,
+    hasDt: e.dataTransfer !== null,
+    dtText: e.dataTransfer ? e.dataTransfer.getData('text/plain') : null,
+    rangesLen: ranges.length,
+    r0: ranges[0] ? [ranges[0].startOffset, ranges[0].endOffset, ranges[0].collapsed] : null,
+  });
+  if (e.inputType === 'insertFromPaste' && e.dataTransfer) {
+    window.dtDuringPaste = e.dataTransfer.getData('text/plain');
+  }
+  if (window.cancelNextBeforeInput) {
+    window.cancelNextBeforeInput = false;
+    e.preventDefault();
+  }
+});
+document.addEventListener('input', (e) => {
+  window.events.push({
+    kind: 'input',
+    type: e.inputType,
+    data: e.data,
+    hasDt: e.dataTransfer !== null,
+    rangesLen: e.getTargetRanges().length,
+  });
+});
+</script>"##,
+    );
+
+    let type_char = |ch: &str| {
+        vec![
+            ClipboardHarness::key_event(true, ch, ch, Modifiers::NONE),
+            ClipboardHarness::key_event(false, ch, "", Modifiers::NONE),
+        ]
+    };
+    let key = |k: &str, text: &str, m: Modifiers| {
+        vec![
+            ClipboardHarness::key_event(true, k, text, m),
+            ClipboardHarness::key_event(false, k, "", m),
+        ]
+    };
+
+    // 1. Typing + NBSP edge protection + automatic interior space restoration + cancelable beforeinput.
+    h.eval_string("(() => { ed.focus(); getSelection().collapse(ed, 0); return 'ok'; })()");
+    h.send_inputs_and_wait(type_char("a"));
+    h.send_inputs_and_wait(type_char(" "));
+    assert_eq!(
+        h.eval_string("JSON.stringify(ed.textContent)"),
+        "\"a\u{00A0}\""
+    );
+    // Trusted beforeinput getTargetRanges() returns [] after dispatch completes.
+    assert_eq!(
+        h.eval_string("String(window.lastBeforeInput.getTargetRanges().length)"),
+        "0"
+    );
+    h.send_inputs_and_wait(type_char("b"));
+    assert_eq!(
+        h.eval_string("JSON.stringify(ed.textContent)"),
+        "\"a b\"",
+        "typing visible char after trailing NBSP must restore regular ASCII space"
+    );
+    // Double space preserves both spaces with NBSP + space.
+    h.send_inputs_and_wait(type_char(" "));
+    h.send_inputs_and_wait(type_char(" "));
+    h.send_inputs_and_wait(type_char("c"));
+    assert_eq!(
+        h.eval_string("JSON.stringify(ed.textContent)"),
+        "\"a b\u{00A0} c\""
+    );
+    // Canceling beforeinput blocks mutation and suppresses `input`.
+    h.eval_string(
+        "(() => { window.events = []; window.cancelNextBeforeInput = true; return 'ok'; })()",
+    );
+    h.send_inputs_and_wait(type_char("Z"));
+    assert_eq!(
+        h.eval_string("JSON.stringify(ed.textContent)"),
+        "\"a b\u{00A0} c\""
+    );
+    assert_eq!(h.eval_string("String(window.events.length)"), "1");
+    assert_eq!(
+        h.eval_string("JSON.stringify([window.events[0].kind, window.events[0].type, window.events[0].rangesLen])"),
+        "[\"beforeinput\",\"insertText\",1]"
+    );
+
+    // 2. Shift+Enter (`insertLineBreak`) inserts `<br>` + placeholder `<br>`, and typing removes placeholder.
+    h.eval_string("(() => { window.events = []; return 'ok'; })()");
+    h.send_inputs_and_wait(key("Enter", "\r", shift));
+    assert_eq!(
+        h.eval_string("ed.querySelectorAll('br').length.toString()"),
+        "2"
+    );
+    assert_eq!(
+        h.eval_string("JSON.stringify(window.events.map(e => [e.kind, e.type, e.rangesLen]))"),
+        "[[\"beforeinput\",\"insertLineBreak\",1],[\"input\",\"insertLineBreak\",0]]"
+    );
+    h.send_inputs_and_wait(type_char("x"));
+    assert_eq!(
+        h.eval_string("ed.innerHTML"),
+        "a b&nbsp; c<br>x",
+        "typing after Shift+Enter must consume the trailing placeholder <br>"
+    );
+
+    // 3. Enter inside `<p id=p1><b>hel|lo</b></p>` splits inline & block without duplicating id,
+    //    and Backspace at start of second `<p>` merges them back!
+    h.eval_string("(() => { rich.focus(); getSelection().collapse(p1.firstChild.firstChild, 3); return 'ok'; })()");
+    h.send_inputs_and_wait(key("Enter", "\r", Modifiers::NONE));
+    assert_eq!(
+        h.eval_string("rich.innerHTML"),
+        "<p id=\"p1\"><b>hel</b></p><p><b>lo</b></p>"
+    );
+    h.send_inputs_and_wait(key("Backspace", "", Modifiers::NONE));
+    assert_eq!(
+        h.eval_string("rich.innerHTML"),
+        "<p id=\"p1\"><b>hel</b><b>lo</b></p>"
+    );
+    // Word deletion (`Ctrl+Backspace`) reports non-collapsed targetRange and deletes word.
+    h.eval_string("(() => { window.events = []; rich.innerHTML = '<p>hello world</p>'; getSelection().collapse(rich.firstChild.firstChild, 11); return 'ok'; })()");
+    h.send_inputs_and_wait(key("Backspace", "", word_mods));
+    assert_eq!(
+        h.eval_string("JSON.stringify(rich.textContent)"),
+        "\"hello\u{00A0}\""
+    );
+    assert_eq!(
+        h.eval_string("JSON.stringify([window.events[0].type, window.events[0].r0])"),
+        "[\"deleteWordBackward\",[6,11,false]]"
+    );
+
+    // 4. Enter at end of `<h1>` creates a `<div>`, and Enter in empty `<li>` exits the list.
+    h.eval_string("(() => { headingHost.focus(); getSelection().collapse(headingHost.firstChild.firstChild, 5); return 'ok'; })()");
+    h.send_inputs_and_wait(key("Enter", "\r", Modifiers::NONE));
+    assert_eq!(
+        h.eval_string("headingHost.innerHTML"),
+        "<h1>Title</h1><div><br></div>"
+    );
+    h.eval_string("(() => { listHost.focus(); getSelection().collapse(listHost.querySelectorAll('li')[1], 0); return 'ok'; })()");
+    h.send_inputs_and_wait(key("Enter", "\r", Modifiers::NONE));
+    assert_eq!(
+        h.eval_string("listHost.innerHTML"),
+        "<ul><li>one</li></ul><div><br></div><ul><li>two</li></ul>"
+    );
+
+    // 5. `contenteditable="false"` atomic deletion (whole span removed, never mutated internally).
+    h.eval_string("(() => { atomHost.focus(); getSelection().collapse(atomHost.lastChild, 0); return 'ok'; })()");
+    h.send_inputs_and_wait(key("Backspace", "", Modifiers::NONE));
+    assert_eq!(h.eval_string("atomHost.innerHTML"), "abcd");
+
+    // 6. `plaintext-only` Enter: `<br>` in `white-space: normal`, `\n` in `white-space: pre-wrap`.
+    h.eval_string("(() => { plainNormal.focus(); getSelection().collapse(plainNormal.firstChild, 1); return 'ok'; })()");
+    h.send_inputs_and_wait(key("Enter", "\r", Modifiers::NONE));
+    assert_eq!(h.eval_string("plainNormal.innerHTML"), "a<br>b");
+
+    h.eval_string("(() => { plainPre.focus(); getSelection().collapse(plainPre.firstChild, 1); return 'ok'; })()");
+    h.send_inputs_and_wait(key("Enter", "\r", Modifiers::NONE));
+    assert_eq!(h.eval_string("plainPre.innerHTML"), "a\nb");
+
+    // 7. Cut across paragraphs (`deleteByCut`) copies rendered text, deletes & merges paragraphs.
+    h.clipboard.set("stale");
+    h.eval_string("(() => { window.events = []; cutHost.focus(); const r = document.createRange(); r.setStart(cutHost.firstChild.firstChild, 2); r.setEnd(cutHost.lastChild.firstChild, 3); const s = getSelection(); s.removeAllRanges(); s.addRange(r); return 'ok'; })()");
+    h.send_inputs_and_wait(key("x", "", mods));
+    assert_eq!(h.clipboard.get().as_deref(), Some("rst\n\nsec"));
+    assert_eq!(h.eval_string("cutHost.innerHTML"), "<p>fiond</p>");
+    assert_eq!(
+        h.eval_string("JSON.stringify(window.events.map(e => [e.kind, e.type, e.rangesLen]))"),
+        "[[\"beforeinput\",\"deleteByCut\",1],[\"input\",\"deleteByCut\",0]]"
+    );
+
+    // 8. Paste multi-line into `contenteditable="true"` (`data === null`, ReadOnly -> Protected `dataTransfer`)
+    //    vs `plaintext-only` (`data === text`, `dataTransfer === null`).
+    h.clipboard.set("L1\r\nL2");
+    h.eval_string("(() => { window.events = []; window.dtDuringPaste = null; cutHost.focus(); getSelection().collapse(cutHost.firstChild.firstChild, 2); return 'ok'; })()");
+    h.send_inputs_and_wait(key("v", "", mods));
+    assert_eq!(
+        h.eval_string("cutHost.innerHTML"),
+        "<p>fiL1</p><p>L2ond</p>"
+    );
+    assert_eq!(
+        h.eval_string("JSON.stringify([window.events[0].data, window.events[0].hasDt, window.dtDuringPaste, window.lastBeforeInput.dataTransfer.getData('text/plain'), window.events[1].data])"),
+        "[null,true,\"L1\\nL2\",\"\",null]"
+    );
+
+    h.eval_string("(() => { window.events = []; plainPre.focus(); getSelection().collapse(plainPre.firstChild, 0); return 'ok'; })()");
+    h.send_inputs_and_wait(key("v", "", mods));
+    assert_eq!(h.eval_string("plainPre.innerHTML"), "L1\nL2a\nb");
+    assert_eq!(
+        h.eval_string(
+            "JSON.stringify([window.events[0].data, window.events[0].hasDt, window.events[1].data])"
+        ),
+        "[\"L1\\nL2\",false,\"L1\\nL2\"]"
+    );
+
+    // 9. Enter on a focused editable `<a href>` edits instead of navigating the link.
+    h.eval_string(
+        "(() => { getSelection().collapse(edLink.firstChild, 2); edLink.focus(); return 'ok'; })()",
+    );
+    assert_eq!(h.eval_string("document.activeElement.id"), "edLink");
+    h.send_inputs_and_wait(key("Enter", "\r", Modifiers::NONE));
+    assert_eq!(h.eval_string("location.hash"), "");
+    assert_eq!(
+        h.eval_string("linkHost.innerHTML"),
+        "<a id=\"edLink\" href=\"#navigated\">li</a><div><a href=\"#navigated\">nk</a></div>"
+    );
 }

@@ -62,14 +62,14 @@ use crate::typed::{
     RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii,
     ScreenOrientationObject, Sequence, Serialized, ShadowRootListArg, SharedWorkerObject,
     SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables,
-    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
-    StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject,
-    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
-    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
-    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
-    WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
-    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
-    XhrResponse, XhrUploadObject,
+    StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject, StringOrNumber,
+    StringPairs, StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject,
+    TextEventObject, TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg,
+    ToggleSourceObject, TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise,
+    UaLowEntropyJson, UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject,
+    VisualViewportObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
+    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
+    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
@@ -940,15 +940,15 @@ crate::declare! {
         repeat: bool = false,
     }
 
-    // What editing fires (`beforeinput`, `input`); no `dataTransfer` or
-    // `getTargetRanges()` (no `DataTransfer`, `StaticRange` or editing
-    // yet).
+    // Input Events Level 2 (`beforeinput`, `input`).
     interface InputEvent : UIEvent [type = InputEventObject] {
         #[front]
         constructor(r#type: DomString, eventInitDict?: InputEventInit) = ui_event::construct_input_event;
         attribute data: Option<DomString>, get = ui_event::input_data;
         attribute isComposing: bool, get = ui_event::input_is_composing;
         attribute inputType: DomString, get = ui_event::input_type;
+        attribute dataTransfer: Option<DataTransfer>, get = ui_event::input_data_transfer;
+        method getTargetRanges() -> Sequence<StaticRange> = ui_event::input_target_ranges;
     }
 
     // The legacy `textInput`'s (Blink's `TextEvent`): no constructor,
@@ -989,7 +989,6 @@ crate::declare! {
         data: String = String::new(),
     }
 
-    // No `dataTransfer` or `targetRanges` yet.
     #[expect(non_snake_case, reason = "WebIDL's member names")]
     dictionary InputEventInit {
         bubbles: bool = false,
@@ -999,8 +998,10 @@ crate::declare! {
         view: Option<ViewObject<T::Node>> = None,
         which: u32 = 0,
         data: Option<String> = None,
+        dataTransfer: Option<DataTransferObject<T::Node>> = None,
         inputType: String = String::new(),
         isComposing: bool = false,
+        targetRanges: Option<StaticRangeListArg<T::Node>> = None,
     }
 
     // No constructor yet: its dictionary has an `any` member.

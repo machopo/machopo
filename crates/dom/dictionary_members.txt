@@ -47,6 +47,7 @@ ctrlKey
 currentTime
 d
 data
+dataTransfer
 delegatesFocus
 deltaMode
 deltaX
@@ -177,6 +178,7 @@ submitter
 subtree
 tangentialPressure
 targetOrigin
+targetRanges
 tiltX
 tiltY
 timelineTime
