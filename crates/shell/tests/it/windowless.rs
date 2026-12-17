@@ -51,6 +51,7 @@ fn run_with_options(
         out: Some(dir.join("out")),
         mac,
         block_popups: None,
+        storage_access_prompts: None,
     };
     windowless::run(&scenario, &context, options)
 }

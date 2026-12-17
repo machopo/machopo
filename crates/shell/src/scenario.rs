@@ -37,6 +37,10 @@ pub struct WindowSettings {
     /// Whether unprompted popups are blocked (`block-popups=on|off`); `None`
     /// keeps automation's default (allowed).
     pub block_popups: Option<bool>,
+    /// Whether interactive Storage Access permission prompts are enabled
+    /// (`storage-access-prompts=on|off`); `None` keeps automation's fail-closed
+    /// default.
+    pub storage_access_prompts: Option<bool>,
 }
 
 impl Scenario {
@@ -237,9 +241,18 @@ fn window(rest: &str, settings: &mut WindowSettings) -> Result<(), String> {
                     return Err(format!("`block-popups` is `on` or `off`, not {value:?}"));
                 }
             },
+            "storage-access-prompts" => match value {
+                "on" => settings.storage_access_prompts = Some(true),
+                "off" => settings.storage_access_prompts = Some(false),
+                _ => {
+                    return Err(format!(
+                        "`storage-access-prompts` is `on` or `off`, not {value:?}"
+                    ));
+                }
+            },
             _ => {
                 return Err(format!(
-                    "unknown setting `{name}`: scale, size, caret-blink or block-popups"
+                    "unknown setting `{name}`: scale, size, caret-blink, block-popups or storage-access-prompts"
                 ));
             }
         }
@@ -479,21 +492,24 @@ fn name_argument(rest: &str) -> Result<String, String> {
     }
 }
 
-/// Whether `host` is a name under `.test` (the top-level domain kept for
-/// testing, which no real host has): lowercase labels of letters, digits
-/// and `-`, at least one before `test`.
+/// Whether `host` is a name under `.test` or `.localhost` (test-only domains
+/// mapped to loopback): lowercase labels of letters, digits and `-`, at least
+/// one before the suffix. `.localhost` subdomains are also potentially
+/// trustworthy origins for secure-context scenarios.
 fn is_test_host(host: &str) -> bool {
-    host.strip_suffix(".test").is_some_and(|name| {
-        !name.is_empty()
-            && name.split('.').all(|label| {
-                !label.is_empty()
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
-    })
+    host.strip_suffix(".test")
+        .or_else(|| host.strip_suffix(".localhost"))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name.split('.').all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+        })
 }
 
 fn numbers<const N: usize>(rest: &str) -> Result<[f32; N], String> {
@@ -1065,6 +1081,7 @@ mod tests {
                 size: Some((640.0, 480.5)),
                 caret_blink: Some(std::time::Duration::from_millis(250)),
                 block_popups: Some(true),
+                storage_access_prompts: None,
             }
         );
         assert_eq!(

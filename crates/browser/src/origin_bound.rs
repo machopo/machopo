@@ -279,6 +279,7 @@ mod tests {
             was_fetched_via_cache: false,
             effective_referrer: None,
             permanent_redirect_url: None,
+            activate_storage_access_load: false,
         };
         RedirectInfo {
             new_url: "https://a.test/dest".to_owned(),

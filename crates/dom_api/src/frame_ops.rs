@@ -270,6 +270,8 @@ pub fn frames_gone<H: FrameHost>(
 ) -> Vec<LocalFrame<H::Engine>> {
     let (reject_fs, mut resolve_fs) =
         host.with_frames(|frames, _| frames.take_pending_fullscreen_promises_for_frames(gone));
+    let (sa_has, sa_req) =
+        host.with_frames(|frames, _| frames.take_pending_storage_access_promises_for_frames(gone));
     let removed = host.with_frames(|frames, _| frames.take_gone(local_root, direct, gone));
     let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
     host.mutate(|cx| {
@@ -285,6 +287,18 @@ pub fn frames_gone<H: FrameHost>(
     }
     if !resolve_fs.is_empty() {
         host.settle_promises(&resolve_fs, None);
+    }
+    if !sa_has.is_empty() {
+        host.settle_promises(
+            &sa_has,
+            Some(crate::ApiError::dom(crate::ExceptionName::InvalidState)),
+        );
+    }
+    if !sa_req.is_empty() {
+        host.settle_promises(
+            &sa_req,
+            Some(crate::ApiError::dom(crate::ExceptionName::NotAllowed)),
+        );
     }
     host.terminate_workers(&documents);
     host.with_frames(|frames, _| {

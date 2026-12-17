@@ -74,10 +74,19 @@ pub(crate) struct OopifTab {
     hold_lifecycle_acks: bool,
     held_lifecycle_acks: Vec<(RendererId, Option<LocalFrameToken>, RendererHostMsg)>,
     acked_lifecycle_epoch: HashMap<RendererId, u64>,
+    pub(crate) storage_access_prompts: Vec<(String, String)>,
+    pub(crate) storage_access_dismissed: usize,
 }
 
 impl OopifTab {
     pub(crate) fn start(launcher: RendererLauncher) -> Self {
+        Self::start_with_partition(launcher, site_partition())
+    }
+
+    pub(crate) fn start_with_partition(
+        launcher: RendererLauncher,
+        partition: StoragePartition,
+    ) -> Self {
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
         let viz_log = Arc::new(Mutex::new(VizLog::default()));
         let pump_log = Arc::clone(&viz_log);
@@ -171,7 +180,7 @@ impl OopifTab {
             launcher,
             viz_tx.clone(),
             None,
-            site_partition(),
+            partition,
             Box::new(move |tab, ev| {
                 let _ = events_tx.send((tab, ev));
             }),
@@ -195,6 +204,8 @@ impl OopifTab {
             hold_lifecycle_acks: false,
             held_lifecycle_acks: Vec::new(),
             acked_lifecycle_epoch: HashMap::new(),
+            storage_access_prompts: Vec::new(),
+            storage_access_dismissed: 0,
         }
     }
 
@@ -292,6 +303,18 @@ impl OopifTab {
                 }
                 None
             }
+            ContentsEvent::StorageAccessPrompt {
+                embedded_site,
+                top_level_site,
+            } => {
+                self.storage_access_prompts
+                    .push((embedded_site, top_level_site));
+                None
+            }
+            ContentsEvent::StorageAccessPromptDismissed => {
+                self.storage_access_dismissed += 1;
+                None
+            }
             event => {
                 self.contents.on_navigation_event(&mut self.hosts, event);
                 None
@@ -331,7 +354,7 @@ impl OopifTab {
             .clone()
     }
 
-    fn shutdown(mut self) {
+    pub(crate) fn shutdown(mut self) {
         assert!(self.contents.shutdown(&mut self.hosts).join());
         assert!(
             self.hosts.is_empty(),

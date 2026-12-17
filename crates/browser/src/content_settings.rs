@@ -3,13 +3,14 @@
 //! and persisted to the profile's `ContentSettings` SQLite database on a
 //! dedicated writer thread when the profile is on disk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender};
+use site::Site;
 use sql::Database;
 use sql::rusqlite::params;
 
@@ -24,13 +25,85 @@ const SETTING_POPUPS: &str = "popups";
 /// Stored integer value for `CONTENT_SETTING_ALLOW`.
 const VALUE_ALLOW: i64 = 1;
 
+/// Stored integer value for `CONTENT_SETTING_BLOCK`.
+const VALUE_DENY: i64 = 2;
+
+/// Lifetime of an explicit Storage Access `Allow` grant (Chromium's
+/// `kStorageAccessAPIExplicitPermissionLifetime`, 30 days).
+pub const STORAGE_ACCESS_EXPLICIT_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 /// Schema migrations for `ContentSettings`, indexed by `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &["CREATE TABLE content_settings (
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE content_settings (
         origin TEXT NOT NULL,
         setting TEXT NOT NULL,
         value INTEGER NOT NULL,
         PRIMARY KEY (origin, setting)
-    ) WITHOUT ROWID;"];
+    ) WITHOUT ROWID;",
+    "CREATE TABLE storage_access_grants (
+        embedded_site TEXT NOT NULL,
+        top_level_site TEXT NOT NULL,
+        decision INTEGER NOT NULL,
+        expires_at_secs INTEGER,
+        PRIMARY KEY (embedded_site, top_level_site)
+    ) WITHOUT ROWID;",
+];
+
+/// Persisted Storage Access decision for an `(embedded_site, top_level_site)`
+/// pair (Chromium's `ContentSettingsType::STORAGE_ACCESS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageAccessDecision {
+    /// No stored decision (or an `Allow` grant has expired): prompt the user.
+    Prompt,
+    /// Explicitly allowed (expires after [`STORAGE_ACCESS_EXPLICIT_LIFETIME`]).
+    Allow,
+    /// Explicitly denied (persists until manually changed or cleared).
+    Deny,
+}
+
+/// One active Storage Access entry under a top-level site, for UI display and
+/// revocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageAccessEntry {
+    /// Serialized schemeful embedded site (e.g. `"https://idp.example"`).
+    pub embedded_site: String,
+    /// Current non-prompt decision (`Allow` or `Deny`).
+    pub decision: StorageAccessDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoredGrant {
+    decision: StorageAccessDecision,
+    expires_at_secs: Option<i64>,
+}
+
+impl StoredGrant {
+    fn effective_at(self, now_secs: i64) -> StorageAccessDecision {
+        match self.decision {
+            StorageAccessDecision::Allow => {
+                if self.expires_at_secs.is_some_and(|exp| now_secs < exp) {
+                    StorageAccessDecision::Allow
+                } else {
+                    StorageAccessDecision::Prompt
+                }
+            }
+            StorageAccessDecision::Deny => StorageAccessDecision::Deny,
+            StorageAccessDecision::Prompt => StorageAccessDecision::Prompt,
+        }
+    }
+}
+
+fn unix_secs(now: SystemTime) -> i64 {
+    now.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+fn expiry_secs(now: SystemTime, lifetime: Duration) -> i64 {
+    let delta = i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX);
+    unix_secs(now).saturating_add(delta)
+}
 
 /// The profile's per-origin content settings (Chromium's
 /// `HostContentSettingsMap`). Clones share the same in-memory table and
@@ -43,6 +116,9 @@ pub struct ContentSettings {
 struct Shared {
     /// Serialized tuple origins currently allowed to open unprompted popups.
     allowed_popups: RwLock<HashSet<String>>,
+    /// Persisted Storage Access grants keyed by
+    /// `(embedded_site.serialize(), top_level_site.serialize())`.
+    storage_access: RwLock<HashMap<(String, String), StoredGrant>>,
     /// Disk writer thread, present only for disk-backed profiles whose database
     /// opened successfully.
     writer: Option<Writer>,
@@ -86,6 +162,12 @@ enum WriteTask {
         setting: &'static str,
         allow: bool,
     },
+    SetStorageAccess {
+        embedded_site: String,
+        top_level_site: String,
+        grant: Option<StoredGrant>,
+    },
+    ClearStorageAccess,
     /// Shutdown signal: finish queued writes, close the database, and exit.
     Close,
 }
@@ -96,10 +178,15 @@ impl ContentSettings {
     /// asynchronously on a dedicated thread. An in-memory profile keeps
     /// settings in memory only and spawns no thread.
     pub fn new(profile: &Profile) -> std::io::Result<Self> {
+        Self::new_at(profile, SystemTime::now())
+    }
+
+    fn new_at(profile: &Profile, now: SystemTime) -> std::io::Result<Self> {
         let Some(dir) = profile.dir() else {
             return Ok(Self {
                 shared: Arc::new(Shared {
                     allowed_popups: RwLock::new(HashSet::new()),
+                    storage_access: RwLock::new(HashMap::new()),
                     writer: None,
                 }),
             });
@@ -116,6 +203,7 @@ impl ContentSettings {
                 return Ok(Self {
                     shared: Arc::new(Shared {
                         allowed_popups: RwLock::new(HashSet::new()),
+                        storage_access: RwLock::new(HashMap::new()),
                         writer: None,
                     }),
                 });
@@ -123,6 +211,7 @@ impl ContentSettings {
         };
 
         let allowed_popups = load_allowed_popups(&mut database);
+        let storage_access = load_storage_access_grants(&mut database, unix_secs(now));
         let (to_thread, tasks) = crossbeam_channel::unbounded();
         let (end, ended) = crossbeam_channel::bounded(0);
         let thread = std::thread::Builder::new()
@@ -135,6 +224,7 @@ impl ContentSettings {
         Ok(Self {
             shared: Arc::new(Shared {
                 allowed_popups: RwLock::new(allowed_popups),
+                storage_access: RwLock::new(storage_access),
                 writer: Some(Writer {
                     to_thread: Some(to_thread),
                     thread: Some(thread),
@@ -201,6 +291,179 @@ impl ContentSettings {
         true
     }
 
+    /// Returns the persisted Storage Access decision for
+    /// `(embedded_site, top_level_site)` at the current wall-clock time.
+    ///
+    /// Opaque sites always return [`StorageAccessDecision::Prompt`].
+    pub fn storage_access_decision(
+        &self,
+        embedded_site: &Site,
+        top_level_site: &Site,
+    ) -> StorageAccessDecision {
+        self.storage_access_decision_at(embedded_site, top_level_site, SystemTime::now())
+    }
+
+    /// Deterministic-clock variant of [`storage_access_decision`](Self::storage_access_decision).
+    pub fn storage_access_decision_at(
+        &self,
+        embedded_site: &Site,
+        top_level_site: &Site,
+        now: SystemTime,
+    ) -> StorageAccessDecision {
+        if embedded_site.is_opaque() || top_level_site.is_opaque() {
+            return StorageAccessDecision::Prompt;
+        }
+        let key = (embedded_site.serialize(), top_level_site.serialize());
+        let grants = self
+            .shared
+            .storage_access
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        grants
+            .get(&key)
+            .copied()
+            .map_or(StorageAccessDecision::Prompt, |grant| {
+                grant.effective_at(unix_secs(now))
+            })
+    }
+
+    /// Updates the persisted Storage Access decision for
+    /// `(embedded_site, top_level_site)`.
+    ///
+    /// - [`StorageAccessDecision::Allow`] records an explicit grant expiring in
+    ///   [`STORAGE_ACCESS_EXPLICIT_LIFETIME`] (30 days).
+    /// - [`StorageAccessDecision::Deny`] records an explicit block without expiry.
+    /// - [`StorageAccessDecision::Prompt`] deletes any stored decision.
+    ///
+    /// Returns `false` without mutating state if either site is opaque.
+    pub fn set_storage_access(
+        &self,
+        embedded_site: &Site,
+        top_level_site: &Site,
+        decision: StorageAccessDecision,
+    ) -> bool {
+        self.set_storage_access_at(embedded_site, top_level_site, decision, SystemTime::now())
+    }
+
+    /// Deterministic-clock variant of [`set_storage_access`](Self::set_storage_access).
+    pub fn set_storage_access_at(
+        &self,
+        embedded_site: &Site,
+        top_level_site: &Site,
+        decision: StorageAccessDecision,
+        now: SystemTime,
+    ) -> bool {
+        if embedded_site.is_opaque() || top_level_site.is_opaque() {
+            return false;
+        }
+        let embedded = embedded_site.serialize();
+        let top = top_level_site.serialize();
+        let key = (embedded.clone(), top.clone());
+        let grant = match decision {
+            StorageAccessDecision::Prompt => None,
+            StorageAccessDecision::Allow => Some(StoredGrant {
+                decision: StorageAccessDecision::Allow,
+                expires_at_secs: Some(expiry_secs(now, STORAGE_ACCESS_EXPLICIT_LIFETIME)),
+            }),
+            StorageAccessDecision::Deny => Some(StoredGrant {
+                decision: StorageAccessDecision::Deny,
+                expires_at_secs: None,
+            }),
+        };
+        // Hold the write lock while enqueueing so concurrent updates arrive at
+        // the writer thread in the exact order applied to memory.
+        let mut grants = self
+            .shared
+            .storage_access
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let should_write = match grant {
+            Some(stored) => {
+                grants.insert(key, stored);
+                true
+            }
+            None => grants.remove(&key).is_some(),
+        };
+        if should_write
+            && let Some(writer) = &self.shared.writer
+            && let Some(to_thread) = &writer.to_thread
+            && let Err(error) = to_thread.send(WriteTask::SetStorageAccess {
+                embedded_site: embedded,
+                top_level_site: top,
+                grant,
+            })
+        {
+            tracing::warn!(%error, "couldn't enqueue storage access setting update");
+        }
+        true
+    }
+
+    /// Removes every stored Storage Access grant and denial (both in memory and
+    /// on disk), leaving other content settings (such as popups) untouched.
+    pub fn clear_storage_access_grants(&self) {
+        let mut grants = self
+            .shared
+            .storage_access
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if grants.is_empty() {
+            return;
+        }
+        grants.clear();
+        if let Some(writer) = &self.shared.writer
+            && let Some(to_thread) = &writer.to_thread
+            && let Err(error) = to_thread.send(WriteTask::ClearStorageAccess)
+        {
+            tracing::warn!(%error, "couldn't enqueue storage access grant clear");
+        }
+    }
+
+    /// Lists all active (`Allow` and `Deny`, excluding expired) Storage Access
+    /// entries recorded under `top_level_site`, sorted by `embedded_site`.
+    pub fn storage_access_entries_for_top_site(
+        &self,
+        top_level_site: &Site,
+    ) -> Vec<StorageAccessEntry> {
+        self.storage_access_entries_for_top_site_at(top_level_site, SystemTime::now())
+    }
+
+    /// Deterministic-clock variant of
+    /// [`storage_access_entries_for_top_site`](Self::storage_access_entries_for_top_site).
+    pub fn storage_access_entries_for_top_site_at(
+        &self,
+        top_level_site: &Site,
+        now: SystemTime,
+    ) -> Vec<StorageAccessEntry> {
+        if top_level_site.is_opaque() {
+            return Vec::new();
+        }
+        let target_top = top_level_site.serialize();
+        let now_secs = unix_secs(now);
+        let grants = self
+            .shared
+            .storage_access
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<StorageAccessEntry> = grants
+            .iter()
+            .filter_map(|((embedded, top), grant)| {
+                if top != &target_top {
+                    return None;
+                }
+                let decision = grant.effective_at(now_secs);
+                if decision == StorageAccessDecision::Prompt {
+                    return None;
+                }
+                Some(StorageAccessEntry {
+                    embedded_site: embedded.clone(),
+                    decision,
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| a.embedded_site.cmp(&b.embedded_site));
+        entries
+    }
+
     /// Signals the writer thread to finish queued writes and close its
     /// database without waiting; [`closed_by`](Self::closed_by) waits.
     pub fn close(&self) {
@@ -230,6 +493,12 @@ impl ContentSettings {
     }
 }
 
+impl net::StorageAccessPolicy for ContentSettings {
+    fn is_storage_access_allowed(&self, embedded_site: &Site, top_frame_site: &Site) -> bool {
+        self.storage_access_decision(embedded_site, top_frame_site) == StorageAccessDecision::Allow
+    }
+}
+
 fn load_allowed_popups(database: &mut Database) -> HashSet<String> {
     let loaded = database
         .connection()
@@ -244,6 +513,58 @@ fn load_allowed_popups(database: &mut Database) -> HashSet<String> {
     loaded.unwrap_or_else(|error| {
         tracing::warn!(%error, "couldn't read content settings");
         HashSet::new()
+    })
+}
+
+fn load_storage_access_grants(
+    database: &mut Database,
+    now_secs: i64,
+) -> HashMap<(String, String), StoredGrant> {
+    if let Err(error) = database.connection().execute(
+        "DELETE FROM storage_access_grants \
+         WHERE decision = ?1 AND (expires_at_secs IS NULL OR expires_at_secs <= ?2)",
+        params![VALUE_ALLOW, now_secs],
+    ) {
+        tracing::warn!(%error, "couldn't prune expired storage access grants");
+    }
+    let loaded = database
+        .connection()
+        .prepare(
+            "SELECT embedded_site, top_level_site, decision, expires_at_secs \
+             FROM storage_access_grants",
+        )
+        .and_then(|mut statement| {
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            let mut grants = HashMap::new();
+            for row in rows {
+                let (embedded_site, top_level_site, raw_decision, expires_at_secs) = row?;
+                let grant = match raw_decision {
+                    VALUE_ALLOW => StoredGrant {
+                        decision: StorageAccessDecision::Allow,
+                        expires_at_secs,
+                    },
+                    VALUE_DENY => StoredGrant {
+                        decision: StorageAccessDecision::Deny,
+                        expires_at_secs: None,
+                    },
+                    _ => continue,
+                };
+                if grant.effective_at(now_secs) != StorageAccessDecision::Prompt {
+                    grants.insert((embedded_site, top_level_site), grant);
+                }
+            }
+            Ok(grants)
+        });
+    loaded.unwrap_or_else(|error| {
+        tracing::warn!(%error, "couldn't read storage access grants");
+        HashMap::new()
     })
 }
 
@@ -269,6 +590,48 @@ fn run_writer(mut database: Database, tasks: &Receiver<WriteTask>) {
                 };
                 if let Err(error) = result {
                     tracing::warn!(%error, "couldn't write content settings");
+                }
+            }
+            WriteTask::SetStorageAccess {
+                embedded_site,
+                top_level_site,
+                grant,
+            } => {
+                let result = match grant {
+                    Some(stored) => {
+                        let raw_decision = match stored.decision {
+                            StorageAccessDecision::Allow => VALUE_ALLOW,
+                            StorageAccessDecision::Deny => VALUE_DENY,
+                            StorageAccessDecision::Prompt => continue,
+                        };
+                        database.connection().execute(
+                            "INSERT OR REPLACE INTO storage_access_grants \
+                             (embedded_site, top_level_site, decision, expires_at_secs) \
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                embedded_site,
+                                top_level_site,
+                                raw_decision,
+                                stored.expires_at_secs
+                            ],
+                        )
+                    }
+                    None => database.connection().execute(
+                        "DELETE FROM storage_access_grants \
+                         WHERE embedded_site = ?1 AND top_level_site = ?2",
+                        params![embedded_site, top_level_site],
+                    ),
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error, "couldn't write storage access grant");
+                }
+            }
+            WriteTask::ClearStorageAccess => {
+                if let Err(error) = database
+                    .connection()
+                    .execute("DELETE FROM storage_access_grants", [])
+                {
+                    tracing::warn!(%error, "couldn't clear storage access grants");
                 }
             }
             WriteTask::Close => return,
@@ -394,6 +757,7 @@ mod tests {
         let settings = ContentSettings {
             shared: Arc::new(Shared {
                 allowed_popups: RwLock::new(HashSet::new()),
+                storage_access: RwLock::new(HashMap::new()),
                 writer: Some(Writer {
                     to_thread: Some(to_thread),
                     thread: Some(thread),
@@ -411,5 +775,212 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(release);
+    }
+
+    fn site(raw: &str) -> Site {
+        Site::of_url(&url::Url::parse(raw).unwrap())
+    }
+
+    #[test]
+    fn storage_access_decisions_expire_reject_opaque_and_implement_policy() {
+        use net::StorageAccessPolicy;
+
+        let settings = ContentSettings::new(&Profile::in_memory()).unwrap();
+        let idp = site("https://sub.idp.example/login");
+        let idp_root = site("https://idp.example/");
+        let news = site("https://www.news.example/article");
+        let other = site("https://other.example/");
+        let opaque = Site::of(&url::Origin::new_opaque());
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        // Opaque sites always fail closed and never mutate state.
+        assert!(!settings.set_storage_access_at(&opaque, &news, StorageAccessDecision::Allow, t0));
+        assert!(!settings.set_storage_access_at(&idp, &opaque, StorageAccessDecision::Allow, t0));
+        assert_eq!(
+            settings.storage_access_decision_at(&opaque, &news, t0),
+            StorageAccessDecision::Prompt
+        );
+        assert_eq!(
+            settings.storage_access_decision_at(&idp, &opaque, t0),
+            StorageAccessDecision::Prompt
+        );
+        assert!(
+            settings
+                .storage_access_entries_for_top_site_at(&opaque, t0)
+                .is_empty()
+        );
+
+        // Schemeful site equivalence: sub.idp.example matches idp.example.
+        assert!(settings.set_storage_access_at(&idp, &news, StorageAccessDecision::Allow, t0));
+        assert_eq!(
+            settings.storage_access_decision_at(&idp_root, &news, t0),
+            StorageAccessDecision::Allow
+        );
+        assert_eq!(
+            settings.storage_access_decision_at(&idp_root, &other, t0),
+            StorageAccessDecision::Prompt
+        );
+        // Just before 30 days: still allowed.
+        let before_expiry = t0 + STORAGE_ACCESS_EXPLICIT_LIFETIME - Duration::from_secs(1);
+        assert_eq!(
+            settings.storage_access_decision_at(&idp_root, &news, before_expiry),
+            StorageAccessDecision::Allow
+        );
+        // At 30 days: expired back to Prompt.
+        let at_expiry = t0 + STORAGE_ACCESS_EXPLICIT_LIFETIME;
+        assert_eq!(
+            settings.storage_access_decision_at(&idp_root, &news, at_expiry),
+            StorageAccessDecision::Prompt
+        );
+        assert!(
+            settings
+                .storage_access_entries_for_top_site_at(&news, at_expiry)
+                .is_empty()
+        );
+
+        // Deny does not expire.
+        let ads = site("https://ads.example/");
+        assert!(settings.set_storage_access_at(&ads, &news, StorageAccessDecision::Deny, t0));
+        let far_future = t0 + STORAGE_ACCESS_EXPLICIT_LIFETIME * 10;
+        assert_eq!(
+            settings.storage_access_decision_at(&ads, &news, far_future),
+            StorageAccessDecision::Deny
+        );
+
+        // Entries for top site are sorted by embedded_site and exclude expired rows.
+        assert_eq!(
+            settings.storage_access_entries_for_top_site_at(&news, before_expiry),
+            vec![
+                StorageAccessEntry {
+                    embedded_site: "https://ads.example".to_owned(),
+                    decision: StorageAccessDecision::Deny,
+                },
+                StorageAccessEntry {
+                    embedded_site: "https://idp.example".to_owned(),
+                    decision: StorageAccessDecision::Allow,
+                },
+            ]
+        );
+
+        // StorageAccessPolicy uses live wall-clock decisions.
+        assert!(settings.set_storage_access(&idp, &news, StorageAccessDecision::Allow));
+        assert!(settings.is_storage_access_allowed(&idp_root, &news));
+        assert!(!settings.is_storage_access_allowed(&ads, &news));
+        assert!(!settings.is_storage_access_allowed(&idp_root, &other));
+
+        // Prompt resets a single pair; clear_storage_access_grants wipes all without touching popups.
+        let popup_origin = origin("https://news.example/");
+        assert!(settings.set_popup_allowed(&popup_origin, true));
+        assert!(settings.set_storage_access(&idp, &news, StorageAccessDecision::Prompt));
+        assert!(!settings.is_storage_access_allowed(&idp_root, &news));
+        settings.clear_storage_access_grants();
+        assert_eq!(
+            settings.storage_access_decision(&ads, &news),
+            StorageAccessDecision::Prompt
+        );
+        assert!(settings.is_popup_allowed(&popup_origin));
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2_and_persists_and_prunes_storage_access_grants() {
+        let temp = scratch("storage-access-v1-to-v2");
+        let dir = temp.path();
+        let popup_origin = origin("https://pop.example/");
+        let idp = site("https://idp.example/");
+        let ads = site("https://ads.example/");
+        let news = site("https://news.example/");
+
+        // Seed a v1 database manually (only `content_settings` table, user_version = 1).
+        {
+            let mut db = Database::open(Some(dir), DATABASE).unwrap();
+            db.migrate(&MIGRATIONS[..1]).unwrap();
+            db.connection()
+                .execute(
+                    "INSERT INTO content_settings (origin, setting, value) VALUES (?1, ?2, ?3)",
+                    params![
+                        popup_origin.ascii_serialization(),
+                        SETTING_POPUPS,
+                        VALUE_ALLOW
+                    ],
+                )
+                .unwrap();
+        }
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // Open with v2 migrations: popup setting survives; write Allow + Deny grants.
+        {
+            let profile = Profile::open(dir).unwrap();
+            let settings = ContentSettings::new_at(&profile, t0).unwrap();
+            assert!(settings.is_popup_allowed(&popup_origin));
+            assert!(settings.set_storage_access_at(&idp, &news, StorageAccessDecision::Allow, t0));
+            assert!(settings.set_storage_access_at(&ads, &news, StorageAccessDecision::Deny, t0));
+            settings.close();
+            assert!(settings.closed_by(Instant::now() + Duration::from_secs(5)));
+        }
+
+        // Reopen before expiry: both Allow and Deny are restored.
+        {
+            let profile = Profile::open(dir).unwrap();
+            let t1 = t0 + Duration::from_secs(3600);
+            let settings = ContentSettings::new_at(&profile, t1).unwrap();
+            assert!(settings.is_popup_allowed(&popup_origin));
+            assert_eq!(
+                settings.storage_access_decision_at(&idp, &news, t1),
+                StorageAccessDecision::Allow
+            );
+            assert_eq!(
+                settings.storage_access_decision_at(&ads, &news, t1),
+                StorageAccessDecision::Deny
+            );
+            settings.close();
+            assert!(settings.closed_by(Instant::now() + Duration::from_secs(5)));
+        }
+
+        // Reopen after 30 days: Allow is pruned from disk and memory; Deny persists.
+        {
+            let profile = Profile::open(dir).unwrap();
+            let t_expired = t0 + STORAGE_ACCESS_EXPLICIT_LIFETIME + Duration::from_secs(1);
+            let settings = ContentSettings::new_at(&profile, t_expired).unwrap();
+            assert_eq!(
+                settings.storage_access_decision_at(&idp, &news, t_expired),
+                StorageAccessDecision::Prompt
+            );
+            assert_eq!(
+                settings.storage_access_decision_at(&ads, &news, t_expired),
+                StorageAccessDecision::Deny
+            );
+            settings.close();
+            assert!(settings.closed_by(Instant::now() + Duration::from_secs(5)));
+        }
+        // Verify the expired Allow row was physically pruned from SQLite on open
+        // (reopening at an earlier clock `t0` must not resurrect it).
+        {
+            let profile = Profile::open(dir).unwrap();
+            let settings = ContentSettings::new_at(&profile, t0).unwrap();
+            assert_eq!(
+                settings.storage_access_decision_at(&idp, &news, t0),
+                StorageAccessDecision::Prompt
+            );
+            assert_eq!(
+                settings.storage_access_decision_at(&ads, &news, t0),
+                StorageAccessDecision::Deny
+            );
+            // Clear all storage access grants and verify persistence.
+            settings.clear_storage_access_grants();
+            settings.close();
+            assert!(settings.closed_by(Instant::now() + Duration::from_secs(5)));
+        }
+
+        {
+            let profile = Profile::open(dir).unwrap();
+            let settings = ContentSettings::new_at(&profile, t0).unwrap();
+            assert_eq!(
+                settings.storage_access_decision_at(&ads, &news, t0),
+                StorageAccessDecision::Prompt
+            );
+            assert!(settings.is_popup_allowed(&popup_origin));
+            settings.close();
+            assert!(settings.closed_by(Instant::now() + Duration::from_secs(5)));
+        }
     }
 }

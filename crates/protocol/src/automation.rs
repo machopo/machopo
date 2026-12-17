@@ -206,6 +206,13 @@ pub enum Method {
     /// `Machopo.setBlockPopups`: overrides popup blocking for every tab in
     /// the window (existing and opened later), even in automation mode.
     MachopoSetBlockPopups(SetBlockPopups),
+    /// `Machopo.setStorageAccessPrompts`: overrides whether interactive
+    /// Storage Access permission prompts are enabled in this window (even in
+    /// automation mode, for scenario testing).
+    MachopoSetStorageAccessPrompts(SetStorageAccessPrompts),
+    /// `Machopo.setStorageAccessPermission`: sets or resets Storage Access
+    /// grants in `ContentSettings` and synchronizes live tab state.
+    MachopoSetStorageAccessPermission(SetStorageAccessPermission),
     /// `Machopo.executeScript`: WebDriver's Execute (Async) Script in the
     /// session's tab; `{value}` once the script settles.
     MachopoExecuteScript(ExecuteScript),
@@ -292,6 +299,8 @@ impl Method {
             Method::MachopoGetRendererBudgets => "Machopo.getRendererBudgets",
             Method::MachopoCaptureWindow(_) => "Machopo.captureWindow",
             Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
+            Method::MachopoSetStorageAccessPrompts(_) => "Machopo.setStorageAccessPrompts",
+            Method::MachopoSetStorageAccessPermission(_) => "Machopo.setStorageAccessPermission",
             Method::MachopoExecuteScript(_) => "Machopo.executeScript",
             Method::MachopoFindElements(_) => "Machopo.findElements",
             Method::MachopoGetElementRect(_) => "Machopo.getElementRect",
@@ -339,6 +348,8 @@ impl Method {
             }
             Method::MachopoCaptureWindow(p) => serde_json::to_value(p),
             Method::MachopoSetBlockPopups(p) => serde_json::to_value(p),
+            Method::MachopoSetStorageAccessPrompts(p) => serde_json::to_value(p),
+            Method::MachopoSetStorageAccessPermission(p) => serde_json::to_value(p),
             Method::MachopoExecuteScript(p) => serde_json::to_value(p),
             Method::MachopoFindElements(p) => serde_json::to_value(p),
             Method::MachopoGetElementRect(p)
@@ -413,6 +424,12 @@ impl Method {
             "Machopo.getRendererBudgets" => none(params, Method::MachopoGetRendererBudgets)?,
             "Machopo.captureWindow" => Method::MachopoCaptureWindow(typed(params)?),
             "Machopo.setBlockPopups" => Method::MachopoSetBlockPopups(typed(params)?),
+            "Machopo.setStorageAccessPrompts" => {
+                Method::MachopoSetStorageAccessPrompts(typed(params)?)
+            }
+            "Machopo.setStorageAccessPermission" => {
+                Method::MachopoSetStorageAccessPermission(typed(params)?)
+            }
             "Machopo.executeScript" => Method::MachopoExecuteScript(typed(params)?),
             "Machopo.findElements" => Method::MachopoFindElements(typed(params)?),
             "Machopo.getElementRect" => Method::MachopoGetElementRect(typed(params)?),
@@ -712,6 +729,33 @@ pub struct CaptureWindow {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetBlockPopups {
     pub enabled: bool,
+}
+
+/// `Machopo.setStorageAccessPrompts`'s: whether interactive Storage Access
+/// permission prompts are enabled in this window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetStorageAccessPrompts {
+    pub enabled: bool,
+}
+
+/// `Machopo.setStorageAccessPermission`'s: sets a Storage Access decision for
+/// an `(embedded_site, top_level_site)` pair (either explicit or derived from
+/// the current browsing context `frame`), or clears all stored grants when
+/// `reset` is `true`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetStorageAccessPermission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_level_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
 }
 
 /// `Machopo.executeScript`'s: WebDriver's `script` and `args` (its JSON, with

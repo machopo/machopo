@@ -2039,7 +2039,9 @@ impl AutomationSession {
             | ContentsEvent::ReadClipboard { .. }
             | ContentsEvent::WriteClipboard { .. }
             | ContentsEvent::TextInputStateChanged(_)
-            | ContentsEvent::FullscreenChanged(_) => {}
+            | ContentsEvent::FullscreenChanged(_)
+            | ContentsEvent::StorageAccessPrompt { .. }
+            | ContentsEvent::StorageAccessPromptDismissed => {}
             // Nothing says what the page shows: what waited for it fails,
             // as one whose renderer went.
             ContentsEvent::VisualStateFailed { request_id } => {
@@ -3664,6 +3666,109 @@ impl AutomationSession {
                 browser
                     .view_mut()
                     .set_block_popups_override(Some(params.enabled));
+                Dispatched::Now(Ok(json!({})))
+            }
+            Method::MachopoSetStorageAccessPrompts(params) => {
+                browser
+                    .view_mut()
+                    .set_storage_access_prompts_override(Some(params.enabled));
+                Dispatched::Now(Ok(json!({})))
+            }
+            Method::MachopoSetStorageAccessPermission(params) => {
+                let target_tab = match &command.session_id {
+                    Some(session) => {
+                        let Some(attached) = self.session_of(client, session) else {
+                            return Dispatched::Now(Err(no_session()));
+                        };
+                        attached.tab
+                    }
+                    None => tab,
+                };
+                if params.reset {
+                    if let Some(target_contents) = browser.view().contents(target_tab) {
+                        target_contents
+                            .content_settings()
+                            .clear_storage_access_grants();
+                    }
+                    browser.view_mut().clear_all_storage_access();
+                    return Dispatched::Now(Ok(json!({})));
+                }
+                let decision = match params.state.as_deref() {
+                    Some("granted") => browser::StorageAccessDecision::Allow,
+                    Some("denied") => browser::StorageAccessDecision::Deny,
+                    Some("prompt") => browser::StorageAccessDecision::Prompt,
+                    _ => {
+                        return Dispatched::Now(Err(Error::new(
+                            INVALID_PARAMS,
+                            "state must be \"granted\", \"denied\", or \"prompt\"",
+                        )));
+                    }
+                };
+                let pair = match (&params.embedded_site, &params.top_level_site) {
+                    (Some(embedded_raw), Some(top_raw)) => {
+                        let Ok(embedded_url) = url::Url::parse(embedded_raw) else {
+                            return Dispatched::Now(Err(Error::new(
+                                INVALID_PARAMS,
+                                "embeddedSite must be an absolute URL",
+                            )));
+                        };
+                        let Ok(top_url) = url::Url::parse(top_raw) else {
+                            return Dispatched::Now(Err(Error::new(
+                                INVALID_PARAMS,
+                                "topLevelSite must be an absolute URL",
+                            )));
+                        };
+                        let embedded = browser::Site::of_url(&embedded_url);
+                        let top = browser::Site::of_url(&top_url);
+                        if embedded.is_opaque() || top.is_opaque() {
+                            return Dispatched::Now(Err(Error::new(
+                                INVALID_PARAMS,
+                                "embeddedSite and topLevelSite must not be opaque",
+                            )));
+                        }
+                        Some((embedded, top))
+                    }
+                    (None, None) => {
+                        let Some(target_contents) = browser.view().contents(target_tab) else {
+                            return Dispatched::Now(Err(no_target()));
+                        };
+                        let frame_origin = match target_contents
+                            .frame_origin_for_webdriver(params.frame.as_deref())
+                        {
+                            Ok(origin) => origin,
+                            Err(err) => return Dispatched::Now(Err(err.into())),
+                        };
+                        match (frame_origin, target_contents.top_level_site()) {
+                            (Some(origin), Some(top_site)) => {
+                                let embedded = browser::Site::of(&origin);
+                                if embedded.is_opaque() || embedded == top_site {
+                                    None
+                                } else {
+                                    Some((embedded, top_site))
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => {
+                        return Dispatched::Now(Err(Error::new(
+                            INVALID_PARAMS,
+                            "embeddedSite and topLevelSite must both be provided or both omitted",
+                        )));
+                    }
+                };
+                if let Some((embedded, top_site)) = pair {
+                    if let Some(target_contents) = browser.view().contents(target_tab) {
+                        let _ = target_contents
+                            .content_settings()
+                            .set_storage_access(&embedded, &top_site, decision);
+                    }
+                    if decision != browser::StorageAccessDecision::Allow {
+                        browser
+                            .view_mut()
+                            .revoke_storage_access_for_site(&embedded, &top_site);
+                    }
+                }
                 Dispatched::Now(Ok(json!({})))
             }
             other => Dispatched::Now(Err(Error::new(

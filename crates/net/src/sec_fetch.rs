@@ -11,7 +11,7 @@
 use protocol::network::{RequestDestination, RequestMode, ResourceRequest};
 use url::{Origin, Url};
 
-use crate::cookies::is_potentially_trustworthy;
+use crate::cookies::{StorageAccessStatus, is_potentially_trustworthy};
 
 /// The relation between a request's initiator / prior hops and the target URL
 /// (`Sec-Fetch-Site`, ordered from strictest to loosest).
@@ -108,6 +108,7 @@ pub(crate) fn add_headers(
     request: &ResourceRequest,
     url_chain: &[Url],
     target: &Url,
+    storage_access: Option<StorageAccessStatus>,
     headers: &mut Vec<(String, String)>,
 ) {
     if !is_potentially_trustworthy(target) {
@@ -134,6 +135,12 @@ pub(crate) fn add_headers(
     {
         headers.push(("Sec-Fetch-User".to_owned(), "?1".to_owned()));
     }
+    if let Some(status) = storage_access {
+        headers.push((
+            "Sec-Fetch-Storage-Access".to_owned(),
+            status.header_value().to_owned(),
+        ));
+    }
 }
 
 /// Appends the Fetch Metadata headers for a WebSocket opening handshake whose
@@ -142,6 +149,7 @@ pub(crate) fn add_headers(
 pub(crate) fn add_websocket_headers(
     initiator: &Origin,
     http_target: &Url,
+    storage_access: Option<StorageAccessStatus>,
     headers: &mut Vec<(String, String)>,
 ) {
     if !is_potentially_trustworthy(http_target) {
@@ -155,6 +163,12 @@ pub(crate) fn add_websocket_headers(
     headers.push(("Sec-Fetch-Dest".to_owned(), "websocket".to_owned()));
     headers.push(("Sec-Fetch-Mode".to_owned(), "websocket".to_owned()));
     headers.push(("Sec-Fetch-Site".to_owned(), site.to_owned()));
+    if let Some(status) = storage_access {
+        headers.push((
+            "Sec-Fetch-Storage-Access".to_owned(),
+            status.header_value().to_owned(),
+        ));
+    }
 }
 
 /// Appends the `Sec-Fetch-*` headers for a CORS preflight `OPTIONS` request to
@@ -199,7 +213,7 @@ mod tests {
         let chain: Vec<Url> = chain.iter().map(|s| url(s)).collect();
         let target = url(target);
         let mut headers = Vec::new();
-        add_headers(request, &chain, &target, &mut headers);
+        add_headers(request, &chain, &target, None, &mut headers);
         headers
     }
 
@@ -498,6 +512,57 @@ mod tests {
         // Non-trustworthy target gets no headers.
         let mut insecure = Vec::new();
         add_preflight_headers(&request, &[], &url("http://b.example/api"), &mut insecure);
+        assert!(insecure.is_empty());
+    }
+
+    #[test]
+    fn storage_access_header_emits_for_trustworthy_targets_only() {
+        let req =
+            ResourceRequest::try_new("https://idp.example/api", RequestDestination::Empty).unwrap();
+        for (status, expected) in [
+            (StorageAccessStatus::None, "none"),
+            (StorageAccessStatus::Inactive, "inactive"),
+            (StorageAccessStatus::Active, "active"),
+        ] {
+            let mut headers = Vec::new();
+            add_headers(
+                &req,
+                &[],
+                &url("https://idp.example/api"),
+                Some(status),
+                &mut headers,
+            );
+            assert_eq!(header(&headers, "Sec-Fetch-Storage-Access"), Some(expected));
+
+            let mut ws = Vec::new();
+            add_websocket_headers(
+                &url("https://news.example").origin(),
+                &url("https://idp.example/ws"),
+                Some(status),
+                &mut ws,
+            );
+            assert_eq!(header(&ws, "Sec-Fetch-Storage-Access"), Some(expected));
+        }
+
+        // Omitted when status is None or target is not potentially trustworthy.
+        let mut first_party = Vec::new();
+        add_headers(
+            &req,
+            &[],
+            &url("https://idp.example/api"),
+            None,
+            &mut first_party,
+        );
+        assert_eq!(header(&first_party, "Sec-Fetch-Storage-Access"), None);
+
+        let mut insecure = Vec::new();
+        add_headers(
+            &req,
+            &[],
+            &url("http://idp.example/api"),
+            Some(StorageAccessStatus::Active),
+            &mut insecure,
+        );
         assert!(insecure.is_empty());
     }
 }

@@ -631,9 +631,14 @@ impl StoragePartition {
     /// the profile's folder if it has one, its HTTP cache in the profile's
     /// cache folder (`ProfileImpl`'s `GetUserCacheDirectory`).
     pub fn new(profile: &Profile, network: NetworkContextParams) -> std::io::Result<Self> {
+        let content_settings = ContentSettings::new(profile)?;
+        let storage_access_policy = network
+            .storage_access_policy
+            .or_else(|| Some(Arc::new(content_settings.clone())));
         let network = NetworkContext::start(NetworkContextParams {
             data_directory: profile.dir().map(std::path::Path::to_path_buf),
             http_cache_directory: profile.cache_dir().map(|dir| dir.join(CACHE_DIRNAME)),
+            storage_access_policy,
             ..network
         })?;
         let blobs = BlobStorageContext::new(network.runtime_handle());
@@ -662,7 +667,7 @@ impl StoragePartition {
             indexed_db,
             ports,
             broadcast_channels,
-            content_settings: ContentSettings::new(profile)?,
+            content_settings,
         })
     }
 

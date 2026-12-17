@@ -70,6 +70,7 @@ pub fn run_file(
         out: out.map(Path::to_owned),
         mac,
         block_popups: None,
+        storage_access_prompts: None,
     };
     run(&scenario, &context, options)
 }
@@ -187,6 +188,9 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
     let (done_tx, done) = unbounded();
     let context = Context {
         block_popups: context.block_popups.or(scenario.window.block_popups),
+        storage_access_prompts: context
+            .storage_access_prompts
+            .or(scenario.window.storage_access_prompts),
         ..context.clone()
     };
     let ended = std::thread::scope(|scope| {

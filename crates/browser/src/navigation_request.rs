@@ -119,6 +119,9 @@ pub(crate) struct NavigationRequest {
     /// Serialized initiator origin kept alongside `post_data` so reloads and
     /// back/forward traversals preserve the request `Origin` header.
     pub(crate) post_initiator: Option<String>,
+    /// Origin eligible for same-origin child-frame self-navigation Storage
+    /// Access inheritance; cleared permanently if any redirect changes origin.
+    pub(crate) storage_access_inherit_origin: Option<url::Origin>,
 }
 
 /// A navigation's commit, ready but held till its cancellation window

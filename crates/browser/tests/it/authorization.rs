@@ -353,6 +353,8 @@ impl DetachedWorld {
             | ContentsEvent::NavigationAbortedNoContent { .. }
             | ContentsEvent::CspViolation { .. }
             | ContentsEvent::FullscreenChanged(_)
+            | ContentsEvent::StorageAccessPrompt { .. }
+            | ContentsEvent::StorageAccessPromptDismissed
             | ContentsEvent::TakeFocus { .. } => {}
             other => {
                 if let Some(tab_id) = tab

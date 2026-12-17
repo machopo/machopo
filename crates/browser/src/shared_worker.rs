@@ -1427,6 +1427,7 @@ mod tests {
                 was_fetched_via_cache: false,
                 effective_referrer: None,
                 permanent_redirect_url: None,
+                activate_storage_access_load: false,
             },
             encoded_body_length: body.len() as u64,
             body: body.as_bytes().to_vec().into(),

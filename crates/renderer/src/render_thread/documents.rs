@@ -3459,6 +3459,23 @@ impl ActiveRoot<'_> {
         self.send_harness_results();
     }
 
+    /// Applies `RendererMsg::StorageAccessResult` from the browser.
+    pub(super) fn handle_storage_access_result(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        granted: bool,
+        consume_activation: bool,
+    ) {
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        engine.handle_storage_access_result(root, request_id, frame, granted, consume_activation);
+        self.tell_activation_consumed();
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
     /// Applies `RendererMsg::ExitFullscreen` from the browser.
     pub(super) fn handle_exit_fullscreen(
         &mut self,
@@ -6107,6 +6124,39 @@ impl dom_api::FrameClient for RendererFrameClient {
     }
 
     fn defers_fullscreen_events_to_begin_main_frame(&self) -> bool {
+        true
+    }
+
+    fn has_storage_access(&mut self, request_id: u64, frame: LocalFrameToken) -> bool {
+        if self
+            .to_browser
+            .send(RendererHostMsg::HasStorageAccess { request_id, frame })
+            .is_err()
+        {
+            tracing::debug!("browser channel closed before HasStorageAccess");
+            return false;
+        }
+        true
+    }
+
+    fn request_storage_access(
+        &mut self,
+        request_id: u64,
+        frame: LocalFrameToken,
+        has_user_activation: bool,
+    ) -> bool {
+        if self
+            .to_browser
+            .send(RendererHostMsg::RequestStorageAccess {
+                request_id,
+                frame,
+                has_user_activation,
+            })
+            .is_err()
+        {
+            tracing::debug!("browser channel closed before RequestStorageAccess");
+            return false;
+        }
         true
     }
 

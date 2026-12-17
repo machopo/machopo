@@ -29,8 +29,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use gfx::{PointF, RectF, Size};
 use protocol::automation::{
     self, Bounds, CaptureResult, CaptureWindow, Command as AutomationCommand, Error, FindElements,
-    Message, Method, Navigate, QueryElement, QueryResult, SetBlockPopups, SetWindowBounds,
-    SwitchToFrame, WindowInput,
+    Message, Method, Navigate, QueryElement, QueryResult, SetBlockPopups, SetStorageAccessPrompts,
+    SetWindowBounds, SwitchToFrame, WindowInput,
 };
 use protocol::viz::CopyOutputResult;
 use protocol::webdriver::ELEMENT_KEY;
@@ -40,10 +40,9 @@ use winit::keyboard::ModifiersState;
 use crate::scenario::{Command, Platform, Step, Target};
 
 /// The host mapping (`--host-resolver-rules`) a scenario's browser has:
-/// every name under `.test` is this machine, where `navigate-site`'s server
-/// is. No real host is under `.test`, so nothing else a scenario loads
-/// changes.
-pub const SITE_HOST_RULES: &str = "MAP *.test 127.0.0.1";
+/// every name under `.test` and `.localhost` is this machine, where
+/// `navigate-site`'s server is.
+pub const SITE_HOST_RULES: &str = "MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1";
 
 /// How long a wait may take, until a scenario's `timeout` says otherwise.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -173,6 +172,9 @@ pub struct Context {
     /// Optional popup blocker override (`Machopo.setBlockPopups`) applied
     /// before stepping (`None` leaves automation's default: allowed).
     pub block_popups: Option<bool>,
+    /// Optional interactive Storage Access prompts override
+    /// (`Machopo.setStorageAccessPrompts`) applied before stepping.
+    pub storage_access_prompts: Option<bool>,
 }
 
 /// The scenario's half: runs `steps`, through `client`. Blocks until done.
@@ -192,6 +194,14 @@ pub fn run(steps: &[Step], context: &Context, client: &Client) -> Result<(), Fai
             .call(
                 Method::MachopoSetBlockPopups(SetBlockPopups { enabled }),
                 "the window didn't apply block-popups",
+            )
+            .map_err(|message| Failure { line: 0, message })?;
+    }
+    if let Some(enabled) = context.storage_access_prompts {
+        runner
+            .call(
+                Method::MachopoSetStorageAccessPrompts(SetStorageAccessPrompts { enabled }),
+                "the window didn't apply storage-access-prompts",
             )
             .map_err(|message| Failure { line: 0, message })?;
     }

@@ -1886,6 +1886,12 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         unreachable!("a front end binding a member giving a promise makes it")
     }
+    /// A new promise resolved with boolean `value`.
+    fn finish_resolved_bool(&mut self, value: bool) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = value;
+        unreachable!("a front end binding a member giving a promise makes it")
+    }
     /// A new promise resolved with a new `ArrayBuffer` of the bytes (its
     /// own: no copy), or (`view`) a `Uint8Array` of one.
     fn finish_resolved_bytes(&mut self, bytes: Vec<u8>, view: bool) {
@@ -3636,6 +3642,11 @@ pub trait ScriptHost {
     fn settle_promises(&mut self, promises: &[u64], error: Option<ApiError>) {
         let _ = (promises, error);
         unreachable!("a host running image tasks settles their promises")
+    }
+
+    /// Resolves pending promise `promise` with boolean `value`.
+    fn resolve_promise_bool(&mut self, promise: u64, value: bool) {
+        let _ = (promise, value);
     }
 
     /// HTML's upgrade's construction: `definition`'s constructor
@@ -10207,6 +10218,72 @@ impl RetType for PendingPromiseOfUndefined {
     #[inline(always)]
     fn finish<F: Front>(front: &mut F, promise: u64) {
         front.finish_pending_promise(promise, false);
+    }
+}
+
+/// Outcome of a `Promise<boolean>` method that may settle immediately
+/// (`Resolved`) or asynchronously later via `ScriptHost::resolve_promise_bool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingBool {
+    Resolved(bool),
+    Pending(u64),
+}
+
+/// WebIDL's `Promise<boolean>` settled immediately or asynchronously later.
+pub struct PendingPromiseOfBool;
+
+impl RetType for PendingPromiseOfBool {
+    const DESC: TypeDesc = TypeDesc::Promise("boolean");
+    type Ret<'gc> = PendingBool;
+    no_prepared!();
+    type Pending<F: FrontTypes> = PendingBool;
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, value: PendingBool) -> PendingBool {
+        value
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, value: PendingBool) {
+        match value {
+            PendingBool::Resolved(b) => front.finish_resolved_bool(b),
+            PendingBool::Pending(id) => front.finish_pending_promise(id, false),
+        }
+    }
+}
+
+/// Outcome of a `Promise<undefined>` method that may settle immediately
+/// (`Resolved`) or asynchronously later via `ScriptHost::settle_promises`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingUndefined {
+    Resolved,
+    Pending(u64),
+}
+
+/// WebIDL's `Promise<undefined>` settled immediately or asynchronously later.
+pub struct PendingOrResolvedUndefined;
+
+impl RetType for PendingOrResolvedUndefined {
+    const DESC: TypeDesc = TypeDesc::Promise("undefined");
+    type Ret<'gc> = PendingUndefined;
+    no_prepared!();
+    type Pending<F: FrontTypes> = PendingUndefined;
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        value: PendingUndefined,
+    ) -> PendingUndefined {
+        value
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, value: PendingUndefined) {
+        match value {
+            PendingUndefined::Resolved => front.finish_resolved_undefined(),
+            PendingUndefined::Pending(id) => front.finish_pending_promise(id, false),
+        }
     }
 }
 

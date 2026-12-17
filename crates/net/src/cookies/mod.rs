@@ -21,6 +21,7 @@ mod cookie_partition_key;
 mod cookie_util;
 mod parsed_cookie;
 pub(crate) mod sqlite_persistent_cookie_store;
+mod storage_access;
 mod time;
 
 pub use canonical_cookie::{CanonicalCookie, LAX_ALLOW_UNSAFE_MAX_AGE_SECS, MAX_EXPIRY_DAYS};
@@ -28,7 +29,8 @@ pub use cookie_constants::{CookiePriority, CookieSameSite, CookieSourceScheme, C
 pub use cookie_inclusion_status::{CookieInclusionStatus, ExclusionReason};
 pub use cookie_jar::{CookieDeletionFilter, PartitionFilter};
 pub(crate) use cookie_jar::{
-    CookieJar, CookieManagerCall, ScriptCookies, site_for_cookies_at, top_frame_site_at,
+    CookieJar, CookieManagerCall, ScriptCookies, StorageAccessHopKind, site_for_cookies_at,
+    top_frame_site_at,
 };
 pub use cookie_monster::{
     ACCESS_UPDATE_THRESHOLD_SECONDS, CookieMonster, DOMAIN_COOKIES_QUOTA_HIGH,
@@ -46,5 +48,9 @@ pub use parsed_cookie::{
 };
 pub use sqlite_persistent_cookie_store::{
     CookieCryptoDelegate, CookieCryptoInit, CookieValueCrypto,
+};
+pub use storage_access::StorageAccessPolicy;
+pub(crate) use storage_access::{
+    ActivateStorageAccess, StorageAccessStatus, parse_activate_storage_access,
 };
 pub use time::Time;

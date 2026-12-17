@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 78 | 46 | 23 |
+| `RendererMsg` | Browser -> Renderer | 79 | 47 | 23 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 93 | 56 | 22 |
+| `RendererHostMsg` | Renderer -> Browser | 95 | 58 | 22 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -103,6 +103,7 @@
 | `EnterFullscreen` | `fixed` | none | — | browser->renderer |
 | `FullscreenRejected` | `fixed` | none | — | browser->renderer |
 | `ExitFullscreen` | `fixed` | none | — | browser->renderer |
+| `StorageAccessResult` | `fixed` | for RendererHostMsg::HasStorageAccess/RequestStorageAccess | — | browser->renderer |
 | `Shutdown` | `fixed` | — | — | — |
 | `Unload` | `fixed` | — | — | — |
 | `Crash` | `fixed` | — | — | — |
@@ -171,6 +172,8 @@
 | `RequestFullscreen` | `fixed` | RendererMsg::EnterFullscreen/FullscreenRejected | frame-tree | renderer-frame |
 | `ExitFullscreen` | `fixed` | RendererMsg::ExitFullscreen | frame-tree | renderer-frame |
 | `DidExitFullscreenLocal` | `fixed` | none | frame-tree | renderer-frame |
+| `HasStorageAccess` | `fixed` | RendererMsg::StorageAccessResult | frame-tree | renderer-frame |
+| `RequestStorageAccess` | `fixed` | RendererMsg::StorageAccessResult | frame-tree | renderer-frame |
 | `DidReceiveUserActivation` | `fixed` | — | — | — |
 | `UpdateTitle` | `bounded(12KiB)` | — | frame-tree | renderer-scope |
 | `FetchResource` | `legacy-unbounded` | RendererMsg::ResourceResponse/ResourceResponseHead | loader-table | loader-origin |

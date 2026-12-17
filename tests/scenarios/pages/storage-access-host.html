@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Storage Access Host</title>
+<style>
+  body {
+    font-family: sans-serif;
+    margin: 24px;
+    background: #eef6ff;
+    color: #1f2328;
+  }
+  iframe {
+    width: 680px;
+    height: 220px;
+    border: 1px solid #b6c9e0;
+    border-radius: 8px;
+    background: #ffffff;
+  }
+</style>
+<h1>Storage Access Host (a.localhost)</h1>
+<iframe id="idp"></iframe>
+<script>
+  document.getElementById("idp").src =
+    "http://b.localhost:" + location.port + "/storage-access-embed.html";
+</script>

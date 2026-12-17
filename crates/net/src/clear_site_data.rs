@@ -147,6 +147,8 @@ pub(crate) async fn apply(
     request: &ResourceRequest,
     url: &Url,
     credentials: bool,
+    url_chain: &[Url],
+    retry_activated: bool,
     headers: &[(String, String)],
     cookies: &CookieJar,
     cache: &HttpCache,
@@ -172,7 +174,14 @@ pub(crate) async fn apply(
     }
     let storage_key = storage_key_for_hop(url, trusted);
     if types.cookies {
-        cookies.clear_site_data(url, trusted).await;
+        let hop_kind = if request.mode == protocol::network::RequestMode::Navigate {
+            crate::cookies::StorageAccessHopKind::Navigate
+        } else {
+            crate::cookies::StorageAccessHopKind::Subresource
+        };
+        cookies
+            .clear_site_data(url, trusted, url_chain, retry_activated, hop_kind)
+            .await;
     }
     // Client Hints opt-ins are stored unpartitioned per top-level origin, so
     // only first-party contexts may clear them (matching Chromium's

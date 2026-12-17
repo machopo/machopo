@@ -1,0 +1,65 @@
+# Storage Access API omnibox indicator, floating permission bubble (horizontal
+# and sidebar layouts), Escape dismissal without persisting Deny, clicking Allow
+# to unlock third-party SameSite=None cookies in a cross-site OOPIF, and live
+# revocation from the manage-mode bubble.
+window size=800x600 storage-access-prompts=on
+navigate-site b.localhost pages/storage-access-seed.html
+wait-loaded
+wait-title "Storage Access Seed"
+wait-text #status "seeded:sa_token=demo42"
+navigate-site a.localhost pages/storage-access-host.html
+wait-loaded
+wait-title "Storage Access Host"
+frame #idp
+wait-text #status "has=false|cookie="
+# Clicking Request Storage Access in the cross-site iframe auto-opens the
+# horizontal omnibox permission prompt bubble.
+capture before-prompt
+click #request-btn
+expect-differs before-prompt
+screenshot prompt-horizontal
+# Pressing Escape dismisses the prompt once without persisting Deny.
+key Escape
+wait-text #status "err:NotAllowedError"
+# Requesting again re-opens the prompt; verify Sidebar layout placement too.
+capture before-reprompt
+click #request-btn
+expect-differs before-reprompt
+key primary+shift+,
+capture sidebar-before-bubble
+click-at 236 59
+expect-differs sidebar-before-bubble
+screenshot prompt-sidebar
+key primary+shift+,
+# Re-open the pending prompt in horizontal layout and click Allow at (740, 196).
+capture before-allow
+click-at 778 54
+expect-differs before-allow
+click-at 740 196
+wait-text #status "has=true|cookie=sa_token=demo42"
+# Click the omnibox indicator to inspect manage mode, then toggle Allowed -> Blocked
+# at (716, 154) and confirm live revocation takes effect immediately.
+capture before-manage
+click-at 778 54
+expect-differs before-manage
+screenshot manage-allowed
+capture before-toggle
+click-at 716 154
+expect-differs before-toggle
+screenshot manage-blocked
+key Escape
+click #check-btn
+wait-text #status "has=false|cookie="
+# Toggling Blocked -> Allowed again in manage mode does not silently resurrect
+# the revoked per-document flag until the iframe explicitly requests access.
+capture before-reallow-open
+click-at 778 54
+expect-differs before-reallow-open
+capture before-reallow
+click-at 716 154
+expect-differs before-reallow
+key Escape
+click #check-btn
+wait-text #status "has=false|cookie="
+click #request-btn
+wait-text #status "has=true|cookie=sa_token=demo42"

@@ -1232,6 +1232,7 @@ pub(crate) fn opaque_context(trusted: &TrustedParams) -> TrustedParams {
         site_for_cookies: None,
         frame_site: None,
         initiator: Some("null".to_owned()),
+        has_storage_access: false,
         ..trusted.clone()
     }
 }
@@ -2262,6 +2263,22 @@ impl RenderProcessHost {
         }
     }
 
+    /// Updates document `loader`'s per-document Storage Access grant bit in
+    /// place (`TrustedParams::has_storage_access`) so subsequent subresources,
+    /// `document.cookie`, `navigator.cookieEnabled`, WebSockets, and newly
+    /// created Dedicated Workers immediately observe grants and revocations.
+    pub(crate) fn set_loader_storage_access(&self, loader: u64, granted: bool) {
+        if let Some(params) = self
+            .loaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .params
+            .get_mut(&loader)
+        {
+            params.trusted.has_storage_access = granted;
+        }
+    }
+
     /// Registers a standalone loader for browser-owned `SharedWorker` `token`
     /// before `RendererMsg::CreateSharedWorker` is sent. `outside_origin` is
     /// the creator's origin so opaque `data:` module shared workers can issue
@@ -2978,6 +2995,13 @@ pub(crate) struct CommittedDocument {
     pub(crate) post_data: Option<protocol::network::PostData>,
     /// Serialized initiator origin paired with `post_data`.
     pub(crate) post_initiator: Option<String>,
+    /// Whether the final response carried a verified
+    /// `Activate-Storage-Access: load` header on an eligible iframe load.
+    pub(crate) activate_storage_access_load: bool,
+    /// Preserved origin for same-origin child-frame self-navigation Storage
+    /// Access inheritance (`None` unless the frame already held Storage Access
+    /// and stayed same-origin across every redirect hop).
+    pub(crate) storage_access_inherit_origin: Option<url::Origin>,
 }
 
 impl CommittedDocument {
@@ -3001,6 +3025,8 @@ impl CommittedDocument {
             is_post: false,
             post_data: None,
             post_initiator: None,
+            activate_storage_access_load: false,
+            storage_access_inherit_origin: None,
         }
     }
 
@@ -5421,6 +5447,7 @@ pub(crate) mod tests {
                     was_fetched_via_cache: false,
                     effective_referrer: None,
                     permanent_redirect_url: None,
+                    activate_storage_access_load: false,
                 },
                 encoded_body_length: 0,
                 body: Vec::new().into(),
@@ -7336,6 +7363,7 @@ pub(crate) mod tests {
             was_fetched_via_cache: false,
             effective_referrer: None,
             permanent_redirect_url: None,
+            activate_storage_access_load: false,
         };
         RendererMsg::ReceivedRedirect {
             request_id,

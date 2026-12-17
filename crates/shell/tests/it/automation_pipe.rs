@@ -4706,6 +4706,226 @@ fn set_block_popups_applies_to_existing_and_new_tabs() {
     assert!(browser.end().success());
 }
 
+/// `Machopo.setStorageAccessPermission` grants, revokes, and resets Storage
+/// Access for cross-site iframes (both frame-derived and explicit site pairs),
+/// and rejects invalid states or mismatched site arguments.
+#[test]
+fn set_storage_access_permission_and_reset_via_automation_pipe() {
+    let seed = r#"<!DOCTYPE html><title>seed</title><script>
+document.cookie = "p_cookie=ok; Path=/; Secure; SameSite=None";
+</script><p id="s">done</p>"#;
+    let embed = r#"<!DOCTYPE html><title>embed</title><p id="out">init</p><script>
+window.check = async (doRequest) => {
+  const out = document.getElementById('out');
+  if (doRequest) {
+    try {
+      await document.requestStorageAccess();
+    } catch (e) {
+      out.textContent = 'err:' + e.name;
+      return;
+    }
+  }
+  const has = await document.hasStorageAccess();
+  out.textContent = has + '|' + document.cookie;
+};
+</script>"#;
+    let host = r#"<!DOCTYPE html><title>host</title><iframe id="f"></iframe><script>
+document.getElementById('f').src = 'http://b.localhost:' + location.port + '/embed';
+</script>"#;
+    let srv = server(&[
+        ("/seed", Route::ok("text/html", seed)),
+        ("/embed", Route::ok("text/html", embed)),
+        ("/host", Route::ok("text/html", host)),
+    ]);
+    let mut browser = Browser::start_with(&["--host-resolver-rules=MAP *.localhost 127.0.0.1"]);
+    let session = browser.attach();
+
+    // Seed SameSite=None; Secure cookie on b.localhost first-party.
+    browser.navigate(&session, &srv.url_for_host("b.localhost", "/seed"));
+    browser.navigate(&session, &srv.url_for_host("a.localhost", "/host"));
+
+    // Resolve child iframe DevTools frame id via Machopo.switchToFrame.
+    let deadline = Instant::now() + TIMEOUT;
+    let child_frame = loop {
+        if let Ok(res) = browser.call(
+            Some(&session),
+            "Machopo.switchToFrame",
+            json!({ "index": 0 }),
+        ) && let Some(id) = res["value"].as_str()
+        {
+            break id.to_owned();
+        }
+        assert!(Instant::now() < deadline, "child iframe did not mount");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // Wait until iframe script defines window.check.
+    let wait_exec = |browser: &mut Browser, script: &str| -> String {
+        browser
+            .call(
+                Some(&session),
+                "Machopo.executeScript",
+                json!({
+                    "frame": child_frame,
+                    "script": script,
+                    "args": [],
+                    "async": true,
+                }),
+            )
+            .unwrap()["value"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    };
+    let deadline = Instant::now() + TIMEOUT;
+    while browser
+        .call(
+            Some(&session),
+            "Machopo.executeScript",
+            json!({
+                "frame": child_frame,
+                "script": "return typeof window.check === 'function';",
+                "args": [],
+                "async": false,
+            }),
+        )
+        .ok()
+        .and_then(|v| v["value"].as_bool())
+        != Some(true)
+    {
+        assert!(Instant::now() < deadline, "child iframe script not ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Invalid params are rejected cleanly.
+    let bad_state = browser
+        .call(
+            Some(&session),
+            "Machopo.setStorageAccessPermission",
+            json!({ "frame": child_frame, "state": "invalid" }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_state.code, protocol::automation::INVALID_PARAMS);
+
+    let half_pair = browser
+        .call(
+            Some(&session),
+            "Machopo.setStorageAccessPermission",
+            json!({ "embeddedSite": "http://b.localhost", "state": "granted" }),
+        )
+        .unwrap_err();
+    assert_eq!(half_pair.code, protocol::automation::INVALID_PARAMS);
+
+    // Default headless state rejects without gesture.
+    assert_eq!(
+        wait_exec(
+            &mut browser,
+            "const cb = arguments[0]; window.check(true).then(() => cb(document.getElementById('out').textContent));",
+        ),
+        "err:NotAllowedError"
+    );
+
+    // Grant via frame-derived Machopo.setStorageAccessPermission -> gestureless resolve + cookie!
+    browser
+        .call(
+            Some(&session),
+            "Machopo.setStorageAccessPermission",
+            json!({ "frame": child_frame, "state": "granted" }),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_exec(
+            &mut browser,
+            "const cb = arguments[0]; window.check(true).then(() => cb(document.getElementById('out').textContent));",
+        ),
+        "true|p_cookie=ok"
+    );
+
+    // Revoke via explicit site pair ("denied") -> live iframe immediately loses access.
+    browser
+        .call(
+            Some(&session),
+            "Machopo.setStorageAccessPermission",
+            json!({
+                "embeddedSite": "http://b.localhost",
+                "topLevelSite": "http://a.localhost",
+                "state": "denied"
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_exec(
+            &mut browser,
+            "const cb = arguments[0]; window.check(false).then(() => cb(document.getElementById('out').textContent));",
+        ),
+        "false|"
+    );
+
+    // Re-granting ContentSettings alone must NOT silently resurrect the live
+    // iframe's revoked per-document activation until it calls requestStorageAccess().
+    browser
+        .call(
+            Some(&session),
+            "Machopo.setStorageAccessPermission",
+            json!({ "frame": child_frame, "state": "granted" }),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_exec(
+            &mut browser,
+            "const cb = arguments[0]; window.check(false).then(() => cb(document.getElementById('out').textContent));",
+        ),
+        "false|"
+    );
+    assert_eq!(
+        wait_exec(
+            &mut browser,
+            "const cb = arguments[0]; window.check(true).then(() => cb(document.getElementById('out').textContent));",
+        ),
+        "true|p_cookie=ok"
+    );
+    browser
+        .call(
+            Some(&session),
+            "Machopo.setStorageAccessPermission",
+            json!({ "reset": true }),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_exec(
+            &mut browser,
+            "const cb = arguments[0]; window.check(false).then(() => cb(document.getElementById('out').textContent));",
+        ),
+        "false|"
+    );
+    assert_eq!(
+        wait_exec(
+            &mut browser,
+            "const cb = arguments[0]; window.check(true).then(() => cb(document.getElementById('out').textContent));",
+        ),
+        "err:NotAllowedError"
+    );
+    // Confirm `reset: true` also cleared the live tab's per-document flag:
+    // re-granting ContentSettings must keep `hasStorageAccess()` false until
+    // the iframe explicitly requests access again.
+    browser
+        .call(
+            Some(&session),
+            "Machopo.setStorageAccessPermission",
+            json!({ "frame": child_frame, "state": "granted" }),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_exec(
+            &mut browser,
+            "const cb = arguments[0]; window.check(false).then(() => cb(document.getElementById('out').textContent));",
+        ),
+        "false|"
+    );
+
+    assert!(browser.end().success());
+}
+
 /// `Page.navigate` to an HTTP `204` or `205` response returns
 /// `errorText: "net::ERR_ABORTED"`, leaves the current document intact, and
 /// lets `Machopo.waitForLoad` finish promptly without hanging.

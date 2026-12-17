@@ -613,9 +613,23 @@ pub(crate) async fn run_connection(
         return;
     }
 
+    let sa_status = cookies.storage_access_status(
+        &http_url,
+        Some(&job.open.trusted),
+        &[],
+        false,
+        crate::cookies::StorageAccessHopKind::WebSocket,
+    );
     let cookie_header = {
         cookies.wait_for_load().await;
-        cookies.cookie_header(&http_url, Some(&job.open.trusted), "GET")
+        cookies.cookie_header(
+            &http_url,
+            Some(&job.open.trusted),
+            "GET",
+            &[],
+            false,
+            crate::cookies::StorageAccessHopKind::WebSocket,
+        )
     };
     let request_target = match ws_wire.query() {
         Some(query) => format!("{}?{query}", ws_wire.path()),
@@ -623,7 +637,7 @@ pub(crate) async fn run_connection(
     };
     let key = generate_key();
     let mut fetch_metadata = Vec::new();
-    sec_fetch::add_websocket_headers(&job.open.origin, &http_url, &mut fetch_metadata);
+    sec_fetch::add_websocket_headers(&job.open.origin, &http_url, sa_status, &mut fetch_metadata);
     let Ok(request_bytes) = codec::encode_handshake_request(
         &request_target,
         &host_header,
@@ -692,7 +706,14 @@ pub(crate) async fn run_connection(
         Ok(Ok(pair)) => pair,
         Ok(Err(HandshakeError::Http(headers))) => {
             let pairs = header_pairs(&headers);
-            cookies.set_from_response(&http_url, Some(&job.open.trusted), &pairs);
+            cookies.set_from_response(
+                &http_url,
+                Some(&job.open.trusted),
+                &pairs,
+                &[],
+                false,
+                crate::cookies::StorageAccessHopKind::WebSocket,
+            );
             emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
             return;
         }
@@ -703,7 +724,14 @@ pub(crate) async fn run_connection(
     };
 
     let pairs = header_pairs(&success.headers);
-    cookies.set_from_response(&http_url, Some(&job.open.trusted), &pairs);
+    cookies.set_from_response(
+        &http_url,
+        Some(&job.open.trusted),
+        &pairs,
+        &[],
+        false,
+        crate::cookies::StorageAccessHopKind::WebSocket,
+    );
     let Ok(protocol) = validate_handshake_response(&success.headers, &job.open.protocols)
         .and_then(|p| BoundedWebSocketProtocol::try_new(p).map_err(|_| ()))
     else {

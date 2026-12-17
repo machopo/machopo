@@ -409,6 +409,9 @@ fn a_guest_gets_the_plain_members() {
                     "onfullscreenchange",
                     "onfullscreenerror",
                     "onfullscreenerror",
+                    // Storage Access API (Promise-returning, JS-only).
+                    "hasStorageAccess",
+                    "requestStorageAccess",
                 ],
                 "DocumentType" | "CharacterData" => &["before", "after", "replaceWith"],
                 // The constructors (the caller's realm's document).

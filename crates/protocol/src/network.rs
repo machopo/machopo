@@ -247,6 +247,13 @@ pub struct TrustedParams {
     /// validated from [`ResourceRequest::referrer`]—and read exclusively by
     /// `net`.
     pub referrer: Option<BoundedReferrerUrl>,
+    /// Whether the initiating document or worker currently holds an active
+    /// per-document Storage Access grant (`Document::hasStorageAccess` /
+    /// `CookieSettingOverrides::kStorageAccessGrantEligible`). Populated only
+    /// by the browser; unlocks unpartitioned `SameSite=None; Secure` cookies
+    /// on same-site hops while the underlying `(embedded_site, top_frame_site)`
+    /// grant remains valid.
+    pub has_storage_access: bool,
 }
 
 /// Maximum byte length of a candidate referrer URL carried over IPC, matching
@@ -996,6 +1003,11 @@ pub struct ResponseHead {
     /// `EventSource` to update its reconnection target URL per HTML §9.2.2.
     #[wire_len(legacy_unbounded)]
     pub permanent_redirect_url: Option<String>,
+    /// Set by `net` when a third-party iframe navigation carrying a valid
+    /// Storage Access grant (`Sec-Fetch-Storage-Access: inactive` or `active`)
+    /// received `Activate-Storage-Access: load`, instructing the browser to
+    /// initialize the committed document with `has_storage_access = true`.
+    pub activate_storage_access_load: bool,
 }
 
 /// A response with the whole of its body, for those who take it in one

@@ -37,10 +37,12 @@ use crate::error::Failure;
 pub enum MachopoRoute {
     /// `POST /session/{sessionId}/machopo/cookies/clear`.
     ClearCookies,
+    /// `POST /session/{sessionId}/machopo/permissions/reset`.
+    ResetPermissions,
 }
 
 /// The command of a [`MachopoRoute`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MachopoCommand {
     /// Deletes every cookie of the session's browser, of every site and
     /// partition (CDP's `Network.clearBrowserCookies`): WPT's runner does
@@ -48,6 +50,9 @@ pub enum MachopoCommand {
     /// (`WebTestControlHost::ResetBrowserAfterWebTest`). WebDriver's Delete
     /// All Cookies deletes the current document's alone.
     ClearCookies,
+    /// Resets all stored Storage Access permissions and active per-document
+    /// grants across the session's browser between WPT tests.
+    ResetPermissions,
 }
 
 impl WebDriverExtensionRoute for MachopoRoute {
@@ -60,6 +65,7 @@ impl WebDriverExtensionRoute for MachopoRoute {
     ) -> WebDriverResult<WebDriverCommand<MachopoCommand>> {
         Ok(WebDriverCommand::Extension(match self {
             Self::ClearCookies => MachopoCommand::ClearCookies,
+            Self::ResetPermissions => MachopoCommand::ResetPermissions,
         }))
     }
 }
@@ -91,11 +97,18 @@ impl Routes {
         Self(
             standard_routes::<MachopoRoute>()
                 .into_iter()
-                .chain([(
-                    Method::POST,
-                    "/session/{sessionId}/machopo/cookies/clear",
-                    Route::Extension(MachopoRoute::ClearCookies),
-                )])
+                .chain([
+                    (
+                        Method::POST,
+                        "/session/{sessionId}/machopo/cookies/clear",
+                        Route::Extension(MachopoRoute::ClearCookies),
+                    ),
+                    (
+                        Method::POST,
+                        "/session/{sessionId}/machopo/permissions/reset",
+                        Route::Extension(MachopoRoute::ResetPermissions),
+                    ),
+                ])
                 .map(|(method, path, route)| {
                     let segments = path
                         .split('/')
@@ -457,5 +470,51 @@ mod tests {
             ok.starts_with("HTTP/1.1 200 ") && ok.contains(r#""ready":true"#),
             "valid request without Origin must succeed: {ok}"
         );
+    }
+
+    #[test]
+    fn set_permission_route_parses_storage_access_and_rejects_invalid_arguments() {
+        let (route, params) = Routes::new()
+            .find(&Method::POST, "/session/s1/permissions")
+            .expect("permissions route exists");
+        assert!(matches!(route, Route::SetPermission));
+        assert_eq!(params["sessionId"], "s1");
+
+        let (reset_route, _) = Routes::new()
+            .find(&Method::POST, "/session/s1/machopo/permissions/reset")
+            .expect("reset permissions route exists");
+        assert!(matches!(
+            reset_route,
+            Route::Extension(MachopoRoute::ResetPermissions)
+        ));
+
+        for state in ["granted", "denied", "prompt"] {
+            let body = serde_json::json!({
+                "descriptor": { "name": "storage-access" },
+                "state": state,
+            })
+            .to_string();
+            let msg = WebDriverMessage::from_http(route.clone(), &params, &body, false)
+                .expect("valid permissions payload");
+            assert!(matches!(
+                msg.command,
+                WebDriverCommand::SetPermission(ref p) if p.descriptor.name == "storage-access"
+            ));
+        }
+
+        for bad in [
+            r#"{}"#,
+            r#"{"descriptor":{"name":"storage-access"},"state":"allow"}"#,
+            r#"{"descriptor":{"name":42},"state":"granted"}"#,
+            r#"{"descriptor":"storage-access","state":"granted"}"#,
+        ] {
+            let err = WebDriverMessage::from_http(route.clone(), &params, bad, false)
+                .expect_err("invalid body must fail");
+            assert_eq!(
+                err.error,
+                ErrorStatus::InvalidArgument,
+                "bad body {bad} must return invalid argument"
+            );
+        }
     }
 }

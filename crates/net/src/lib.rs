@@ -110,7 +110,8 @@ pub use client_hints::{ClientHintContext, ClientHintPolicy, MAX_ACCEPT_CH_ORIGIN
 pub use cookies::{
     CanonicalCookie, CookieCryptoDelegate, CookieCryptoInit, CookieInclusionStatus, CookieMonster,
     CookieOptions, CookiePriority, CookieSameSite, CookieSourceType, CookieValueCrypto,
-    ExclusionReason, ParsedCookie, SameSiteCookieContext, is_potentially_trustworthy,
+    ExclusionReason, ParsedCookie, SameSiteCookieContext, StorageAccessPolicy,
+    is_potentially_trustworthy,
 };
 pub use corp::blocks_navigation;
 pub use file::{file_path, file_url};
@@ -311,6 +312,10 @@ pub struct NetworkContextParams {
     /// `data_directory`, persistent cookies fail closed to in-memory-only so
     /// plaintext cookie values are never written to disk.
     pub cookie_crypto: Option<Arc<dyn CookieCryptoDelegate>>,
+    /// Read-only Storage Access grant lookup (`ContentSettingsType::STORAGE_ACCESS`),
+    /// injected by `browser`. `None` fails closed (all third-party sites are
+    /// treated as ungranted).
+    pub storage_access_policy: Option<Arc<dyn StorageAccessPolicy>>,
     /// The HTTP cache's folder (`NetworkContextFilePaths::
     /// http_cache_directory`): responses are kept in its `Cache` database,
     /// made with the folder if it isn't there. None: in memory alone.
@@ -340,6 +345,13 @@ impl std::fmt::Debug for NetworkContextParams {
                     .as_ref()
                     .map(|_| "<CookieCryptoDelegate>"),
             )
+            .field(
+                "storage_access_policy",
+                &self
+                    .storage_access_policy
+                    .as_ref()
+                    .map(|_| "<StorageAccessPolicy>"),
+            )
             .field("http_cache_directory", &self.http_cache_directory)
             .field("http_cache_max_size", &self.http_cache_max_size)
             .field("blocked_loopback_ports", &self.blocked_loopback_ports)
@@ -357,6 +369,7 @@ impl Default for NetworkContextParams {
             additional_trust_anchors: Vec::new(),
             data_directory: None,
             cookie_crypto: None,
+            storage_access_policy: None,
             http_cache_directory: None,
             http_cache_max_size: 0,
             blocked_loopback_ports: Vec::new(),
@@ -474,7 +487,7 @@ impl NetworkContext {
                     let client_hints_config = client_hints::ClientHintConfig::new(&params);
                     // The context's cookies and HTTP cache, which its
                     // loads share.
-                    let cookies = cookies::CookieJar::new(store);
+                    let cookies = cookies::CookieJar::new(store, params.storage_access_policy);
                     while let Some(job) = rx.recv().await {
                         let job = match job {
                             Job::Load(load) => load,

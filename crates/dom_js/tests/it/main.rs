@@ -92,6 +92,7 @@ mod selections;
 mod send_beacon;
 mod shadow_dom;
 mod shared_memory;
+mod storage_access;
 mod streams;
 mod strings;
 mod style_sheets;

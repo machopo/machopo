@@ -3390,6 +3390,21 @@ impl RenderThread {
                     active.handle_exit_fullscreen(request_id, generation, frame, clear_all);
                 }
             }
+            RendererMsg::StorageAccessResult {
+                request_id,
+                frame,
+                granted,
+                consume_activation,
+            } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.handle_storage_access_result(
+                        request_id,
+                        frame,
+                        granted,
+                        consume_activation,
+                    );
+                }
+            }
             // A request of the main thread's failed, which isn't a call:
             // the request's own table says what it was, and its failure is
             // what the browser would have sent for it.

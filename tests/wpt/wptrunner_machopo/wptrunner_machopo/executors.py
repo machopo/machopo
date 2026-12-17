@@ -30,6 +30,12 @@ class ClearsCookies:
                 # A browser that has gone is restarted for the next
                 # test, with no cookies.
                 self.logger.warning(f"clearing the cookies: {error}")
+            try:
+                self.protocol.webdriver.send_session_command(
+                    "POST", "machopo/permissions/reset", {}
+                )
+            except Exception as error:
+                self.logger.warning(f"resetting permissions: {error}")
 
 
 class MachopoTestharnessExecutor(ClearsCookies, WebDriverTestharnessExecutor):

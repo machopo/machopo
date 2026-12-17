@@ -2340,6 +2340,11 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.resolve(undefined.into());
     }
 
+    pub(crate) fn finish_resolved_bool(&mut self, value: bool) {
+        let boolean = v8::Boolean::new(self.scope.scope(), value);
+        self.resolve(boolean.into());
+    }
+
     pub(crate) fn finish_resolved_bytes(&mut self, bytes: Vec<u8>, view: bool) {
         let len = bytes.len();
         let scope = self.scope.scope();
@@ -3472,6 +3477,19 @@ fn build_rejection_reason<'s>(
         }
     }
     tc.exception()
+}
+
+pub(crate) fn resolve_promise_bool(scope: &mut Scope<'_, '_, '_>, promise: u64, value: bool) {
+    if crate::listeners::stopped(scope.scope()) {
+        return;
+    }
+    let Some(resolver) = scope.state_mut().0.when_defined.remove(&promise) else {
+        return;
+    };
+    let scope = scope.scope();
+    let resolver = v8::Local::new(scope, resolver);
+    let val = v8::Boolean::new(scope, value);
+    resolver.resolve(scope, val.into());
 }
 
 pub(crate) fn settle_promises(

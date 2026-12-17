@@ -46,6 +46,8 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 
 網址列右側的 popup blocker 圖示與浮動氣泡（網頁沒有使用者手勢而開窗被擋下，或當頁已切換為「一律允許」時出現，Horizontal 與 Sidebar 共用）：點擊圖示開啟或收合氣泡（不搶走網址列輸入焦點，游標維持箭頭）；氣泡開著時點連結以獨立前景分頁重開並自清單移除（上限 25 筆，超過以滾輪捲動並顯示其餘筆數）、可為頂層 tuple origin 切換「一律允許／繼續封鎖」（寫入 profile 的 `ContentSettings` 資料庫；opaque origin 隱藏切換選項）；按 Esc、點擊氣泡外區域、切換或關閉分頁、切換版面、視窗改大小或失去 focus、主框架跨文件導覽、開啟 `<select>` 下拉清單或 renderer 當掉時關閉；收合側邊欄浮出期間指標移進氣泡不會讓側邊欄縮回。
 
+網址列右側的 Storage Access 圖示與浮動氣泡（跨站 iframe 呼叫 `document.requestStorageAccess()` 產生待決權限提示，或當前頂層站已記錄過第三方 Cookie 允許／封鎖決策時出現，與 popup blocker 圖示並列於 Horizontal 與 Sidebar 共用）：有待決提示時圖示右下角顯示強調色圓點並自動展開詢問氣泡（不搶走網頁焦點），提供「Allow」（允許 30 天）與「Block」（持續封鎖）；按 Esc、點擊氣泡外區域或關閉按鈕會當次取消提示（不寫入永久封鎖）。平時點擊圖示可展開管理模式清單，檢視目前頂層站下的所有第三方站台授權、即時切換「Allowed／Blocked」（改為封鎖立即撤銷存活分頁的授權）或點 `×` 移除紀錄回復為提示狀態；切換或關閉分頁、切換版面、視窗改大小或失去 focus、主框架跨文件導覽、開啟 `<select>` 下拉清單或 renderer 當掉時關閉，收合側邊欄浮出期間指標移進氣泡同樣不會讓側邊欄縮回。
+
 網頁進入 DOM 全螢幕（`Element.requestFullscreen()`）時：分頁列、工具列與側邊欄（含浮出側邊欄）全面隱藏，網頁鋪滿視窗（圓角歸零），關閉開啟中的下拉清單與 popup blocker 氣泡，並於互動真視窗頂部中央顯示 3 秒自動隱藏的固定深色半透明退出提示氣泡（`"Press Esc to exit full screen"`，獨立圖層疊在網頁之上、滑鼠穿透、不搶焦點；自動化模式關閉）。全螢幕期間按單次實體 `Escape`（忽略長按重複）由 Browser 端強制攔截並直接退出全螢幕，不送往網頁（網頁無法取消）；切換或關閉分頁、主框架跨文件導覽或透過系統手勢離開 OS 全螢幕時同步退出。
 
 **網址列**（有 focus 時）
@@ -137,6 +139,8 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | `Machopo.scrollIntoViewIfNeeded` | 把 `frame` 裡的元素捲進畫面（在它的 frame 裡，再把外面每一層 iframe 捲進來，到它的 renderer 最上面那一層為止），畫出捲完的 frame 之後回答 |
 | `Machopo.captureWindow` | 下一個顯示了目前狀態的 frame（`now: true` 是下一個畫出來的），整個視窗：寬、高（physical px）和 base64 的 RGBA |
 | `Machopo.setBlockPopups` | 覆寫整個視窗（現有與之後開啟的分頁）是否封鎖無手勢彈出視窗（`enabled`），供自動化情境驗證 popup blocker |
+| `Machopo.setStorageAccessPrompts` | 覆寫整個視窗（現有與之後開啟的分頁）是否啟用互動式 Storage Access 權限氣泡（`enabled`；自動化模式預設關閉採 fail-closed），供情境驗證權限氣泡 |
+| `Machopo.setStorageAccessPermission` | 設定或重置 Storage Access 權限（`reset: true` 清除全部持久化與存活分頁授權；否則接受 `state` 為 `"granted"` / `"denied"` / `"prompt"`，可顯式給成對 `embeddedSite` + `topLevelSite` 或依當前 session／`frame` 自動推導，改為非 `"granted"` 時立即撤銷存活分頁授權） |
 | `Machopo.executeScript` | session 的分頁的 top-level 文件（或 `frame` 的文件）裡，`script` 當成 async 函式的本體，用 `args`（WebDriver 的 JSON，參照換回元素和 window）呼叫；`async: true` 時最後多一個函式，第一次被呼叫時 settle。settle 之後回答 JSON clone 的值，reject 是 `javascript error` |
 | `Machopo.findElements` | `using`（`css selector`、`tag name`）和 `value` 找到的元素，從文件或 `element` 開始，照樹的順序；`querySelectorAll` 的 selector 錯了是 `invalid selector`，`link text`、`partial link text`、`xpath` 是 `unsupported operation`，不認得的方式是 `invalid argument` |
 | `Machopo.getElementRect`、`Machopo.getElementTagName` | 元素的 `getBoundingClientRect()` 加上捲動的位移（CSS px）；qualified name（不轉大寫） |

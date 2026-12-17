@@ -1,7 +1,7 @@
 # RFC 0228：Storage Access API 與第三方 Cookie 授權例外
 
 - 開始日期：2026-12-17
-- 狀態：👍 已接受：2026-12-17
+- 狀態：✅ 已完成：2026-12-17（驗收與實測結果見 [progress.md](progress.md)）
 - 細節：無
 
 ## 摘要
@@ -142,11 +142,15 @@ pub(crate) enum StorageAccessStatus {
 
 1. 若為第一方（`site_for_cookies.is_first_party_schemeless(url)`）或 `top_frame_site` 為空／opaque，不適用第三方解鎖（第一方本來就允許，也不送 `Sec-Fetch-Storage-Access`）。
 2. 若為第三方（`!site_for_cookies.is_first_party_schemeless(url)` 且 `top_frame_site` 非 opaque）：
-   - 計算 `hop_site = Site::of_url(url)`，查詢 `has_grant = policy.is_some_and(|p| p.is_storage_access_allowed(&hop_site, &top_site))`；
-   - 計算呼方文件是否對 `hop_site` 具備 active 資格：`caller_eligible = trusted.has_storage_access && initiator_site == Some(&hop_site)`（或該跳正處於合法的 `Activate-Storage-Access: retry` 重試狀態）；
+   - 計算 `hop_site = Site::of_url(url)`，查詢 `has_grant = hop_site == top_site || policy.is_some_and(|p| p.is_storage_access_allowed(&hop_site, &top_site))`（`A → B → A` 依 W3C §4.2 不需持久化授權即具 grant，但仍須先呼叫 `requestStorageAccess()` 啟用）；
+   - 依請求跳類型 `StorageAccessHopKind` 計算 `caller_eligible`（對齊 WPT `requestStorageAccess-cross-origin-fetch`、`requestStorageAccess-cross-origin-iframe-navigation-relax` 與 `requestStorageAccess-web-socket`）：
+     - `Subresource`：嚴格同源（`initiator_url.origin() == target_origin` 且整個 `url_chain` 維持同源）；
+     - `Navigate`：信任 Browser 端驗證過的 `trusted.has_storage_access`（允許同站跨源父框架發起的同源子框架導覽保留啟用，跨站父框架導覽或轉址則由 Browser 清除）；
+     - `WebSocket`：採跨 port 的 `(scheme, host)` 比對（符合 WPT 由 `https://host:8443` 開啟 `wss://host:8889` 的規格）；
+     - 或是該跳正處於合法的 `Activate-Storage-Access: retry` 重試狀態；
    - 若 `!has_grant` → `StorageAccessStatus::None`；
-   - 若 `has_grant && caller_eligible` → `StorageAccessStatus::Active`；
-   - 若 `has_grant && !caller_eligible` → `StorageAccessStatus::Inactive`。
+   - 若 `has_grant && (retry_activated || (trusted.has_storage_access && caller_eligible && chain_same_origin))` → `StorageAccessStatus::Active`；
+   - 其餘具授權情境 → `StorageAccessStatus::Inactive`。
 3. `CookieJar::accessible(cookie, url, site_for_cookies, storage_access_active)`：
    - 回傳 `cookie.is_partitioned() || site_for_cookies.is_first_party_schemeless(url) || storage_access_active`。
    - **重要**：`SameSite` 規則完全不放寬（`context_for_request` / `context_for_response` / `context_for_script` 仍依 `site_for_cookies` 計算為 `CrossSite`），因此 `storage_access_active == true` 時只會收送 `SameSite=None; Secure` 未分區 Cookie，絕不外洩 `SameSite=Lax` 或 `SameSite=Strict` Cookie。
@@ -154,18 +158,19 @@ pub(crate) enum StorageAccessStatus {
 
 #### `Sec-Fetch-Storage-Access` 與 `Activate-Storage-Access`（`crates/net/src/sec_fetch.rs`、`url_loader.rs`、`http_cache/vary.rs`）
 
-- **`Sec-Fetch-Storage-Access`**：
+- **`Sec-Fetch-Storage-Access` 與 `Origin`**：
   - 僅於目標 URL 為 potentially trustworthy、非第一方（`!site_for_cookies.is_first_party_schemeless(target)`）、且 `request.credentials == CredentialsMode::Include` 時送出（CORS preflight `OPTIONS` 不帶 credentials 故不送；WebSocket 握手為帶 credentials 之請求亦照算）：
     - `StorageAccessStatus::None` → `"none"`
     - `StorageAccessStatus::Inactive` → `"inactive"`
     - `StorageAccessStatus::Active` → `"active"`
+  - 依 W3C Storage Access Headers §3.1，凡送出 `Sec-Fetch-Storage-Access: inactive` 或 `active` 之請求（含 `no-cors` GET）均附掛 `Origin` 標頭，並於後續跨源轉址依 Fetch 規則污染為 `Origin: null`。
   - HTTP cache `Vary`：既有的 `http_cache/request_headers.rs` 與 `vary.rs` 直接比對請求標頭清單，確保附掛 `Sec-Fetch-Storage-Access` 發生於查 HTTP cache **之前**，即可自動遵守 `Vary: Sec-Fetch-Storage-Access`。
 - **`Activate-Storage-Access` 回應標頭解析與處理**：
-  - 僅在該跳送出 `Sec-Fetch-Storage-Access: inactive`（代表 `(hop_site, top_site)` 確實持有有效授權）時檢視回應的 `Activate-Storage-Access`（Structured Fields item，嚴格解析不 panic）：
-    - **`load`**（僅適用於 `RequestDestination::Iframe` 導覽最終回應）：設 `ResponseHead::activate_storage_access_load = true`，Browser commit 時自動替該子 frame 文件設 `has_storage_access = true`。
+  - 僅在該跳送出 `Sec-Fetch-Storage-Access: inactive`（或經 `retry` 升格為 `active`，代表 `(hop_site, top_site)` 確實持有有效授權）時檢視回應的 `Activate-Storage-Access`（Structured Fields item，嚴格解析不 panic）：
+    - **`load`**（僅適用於 `RequestDestination::Iframe` 導覽最終非 `204`/`205` 回應）：設 `ResponseHead::activate_storage_access_load = true`，Browser commit 時自動替該子 frame 文件設 `has_storage_access = true`。
     - **`retry; allowed-origin=<string|*>`**（適用於非 preflight 且尚未重試過的請求，含 subresource、`fetch`、XHR、iframe 導覽；每筆載入最多重試一次防止無限迴圈）：
-      - 驗證 `allowed-origin` 參數等於 `request.trusted.initiator`（序列化 origin）或 token `*`；
-      - 驗證通過時，丟棄本次無 Cookie 回應（不交給呼叫端、不重複觸發重定向計數），將該跳升格為 `active` 狀態重送一次（若重送途中發生跨站 redirect，立即清除重試升格狀態重新依目標站判定）。
+      - 驗證 `allowed-origin` 參數等於未受轉址污染的 `request.trusted.initiator`（序列化 origin，省略時預設為目標自身 origin）或 token `*`；
+      - 驗證通過時，丟棄本次無 Cookie 回應（不交給呼叫端、不重複觸發重定向計數），繞過 HTTP cache 以 `active` 狀態重送一次；同源 redirect 延續 `sa_retry_active`，跨源 redirect 立即清除 `sa_retry_active` 並重新依目標判定。
   - 當該跳送出的是 `none` 或第一方未送出該標頭時，完全忽略任何 `Activate-Storage-Access` 回應標頭。
 
 ### 3. 全有界 IPC、DOM API 與 Browser 權威狀態機
@@ -177,23 +182,24 @@ pub(crate) enum StorageAccessStatus {
   - `RequestStorageAccess { frame: LocalFrameToken, request_id: u64, has_user_activation: bool }`
 - `RendererMsg` 新增：
   - `StorageAccessResult { frame: LocalFrameToken, request_id: u64, granted: bool, consume_activation: bool }`
-- `CommitNavigation` 新增 `has_storage_access: bool`（通知 renderer 該新文件初始狀態；僅供內部參考，安全判定仍在 Browser）。
+- （實作精簡：不額外在 `CommitNavigation` 加冗餘的 `has_storage_access` 欄位，因 `hasStorageAccess()`、`requestStorageAccess()`、`document.cookie`、`navigator.cookieEnabled` 與所有網路請求皆直接由 Browser 權威狀態判定，renderer 無需本地快取。）
 - 上述欄位皆為固定長度純值，編譯期通過 `MaxWireLen` 與 `IS_FULLY_BOUNDED`。
 
-#### `crates/dom`、`crates/dom_api`、`crates/dom_js`、`crates/renderer`
+#### `crates/dom_api`、`crates/dom_js`、`crates/renderer`
 
-- 於 `crates/dom_api/src/interfaces.rs` 的 `Document` 新增兩個僅對 JS 暴露的 Promise 方法：
+- 於 `crates/dom_api/src/interfaces.rs` 的 `Document` 新增兩個僅對 JS 暴露的 Promise 方法（`dom_wasm` 零 WIT 變動）：
   - `hasStorageAccess() -> Promise<bool>`
   - `requestStorageAccess() -> Promise<undefined>`
-- `dom` 在 `DocumentData` 維護 `pending_storage_access: Vec<PendingStorageAccess>`（以遞增 `request_id: u64` 對應 Promise resolver，文件 unload / discard 時安全清除不洩漏）。
-- **前置檢查（照 W3C Storage Access API §4）**：
+- `dom_api::Frames` 維護 `pending_storage_access_requests: BTreeMap<u64, PendingStorageAccessRequest>`（以遞增 `request_id: u64` 對應 Promise 編號，frame detach／commit／銷毀時自動 reject 並清除不洩漏）。
+- **前置檢查（對齊 W3C Storage Access API §4 與官方 WPT）**：
   - `hasStorageAccess()`：
-    - 非 fully active、opaque origin、或 `!is_secure_context` → 直接以 `false` resolve（不發 IPC）；
-    - 否則發 `HasStorageAccess` 詢問 Browser（Browser 確認該 frame 屬發送 renderer、回傳「是否為第一方非 opaque 且未遭阻擋，或 `frame.has_storage_access && policy_still_allowed`」）。
+    - 非 fully active → 直接以 `InvalidStateError` reject（不發 IPC，對齊 WPT `hasStorageAccess-non-fully-active.sub.https.window.js`）；
+    - opaque origin 或 `!is_secure_context` → 直接以 `false` resolve（不發 IPC）；
+    - 否則發 `HasStorageAccess` 詢問 Browser（Browser 確認該 frame 屬發送 renderer、回傳「是否為第一方非 opaque 安全上下文，或 `has_storage_access && (frame_site == top_site || policy_still_allowed)`」）。
   - `requestStorageAccess()`：
-    - 非 fully active → 直接以 `InvalidStateError`（或 W3C 規範之 `NotAllowedError`，照 WPT `requestStorageAccess-non-fully-active.sub.https.window.js` 對齊）reject；
+    - 非 fully active → 直接以 `InvalidStateError` reject（先於非安全檢查，對齊 WPT）；
     - `!is_secure_context` 或 opaque origin → 直接以 `NotAllowedError` reject；
-    - 文件為 sandboxed 且未帶 `allow-storage-access-by-user-activation`（`SandboxFlags::STORAGE_ACCESS_BY_USER_ACTIVATION` 仍置位）→ 若非同站直接以 `NotAllowedError` reject（Browser 端同樣獨立重驗 `FrameTree::sandbox(node)`，不信任 renderer！）；
+    - 子 frame 為 sandboxed 且未帶 `allow-storage-access-by-user-activation`（`SandboxFlags::STORAGE_ACCESS_BY_USER_ACTIVATION` 仍置位）→ 直接以 `NotAllowedError` reject（Browser 端同樣獨立重驗 `FrameTree::sandbox(node)`，不信任 renderer！）；
     - 否則讀取當前 window 的 `has_transient_user_activation`（不先消耗，避免已有授權時誤耗手勢）並送出 `RequestStorageAccess { frame, request_id, has_user_activation }`。
   - 收到 `StorageAccessResult { frame, request_id, granted, consume_activation }`：
     - 若 `consume_activation` 為真，呼叫該 window 的 `consume_transient_user_activation()`；
@@ -201,25 +207,27 @@ pub(crate) enum StorageAccessStatus {
 
 #### `crates/browser` 權威狀態機與繼承（`frame_tree.rs`、`web_contents.rs`、`render_process_host.rs`）
 
-- `FrameHost` 新增 `has_storage_access: bool`（預設 `false`）。
-- `IoThreadHost` 暴露 `set_loader_storage_access(renderer: RendererId, loader_id: u64, granted: bool)`，由 UI 執行緒於授權完成（或氣泡撤銷）時同步更新對應 `LoaderParams.trusted.has_storage_access`。
+- `FrameTreeNode`（及待 commit 之 `Committing`）新增 `has_storage_access: bool`（預設 `false`）。
+- `RenderProcessHost` 暴露 `set_loader_storage_access(loader_id: u64, granted: bool)`，由 UI 執行緒於授權完成（或氣泡撤銷）時同步更新對應 `LoaderParams.trusted.has_storage_access`。
 - **Browser 端處理 `HasStorageAccess`**：
-  - 驗權 `frame` 屬於發送 renderer 且活著（否則依 `FrameLifecycle` 規則處理退休／`BadMessage`）；
+  - 驗權 `frame` 屬於發送 renderer 與對應 local root（退休 token 靜默忽略；偽造或跨 local root 送 `BadMessageReason::InvalidStorageAccessRequest`）；
   - 若為非 opaque 安全上下文且第一方（`SiteForCookies` 為第一方）→ 回傳 `true`；
-  - 若為第三方 → 回傳 `host.has_storage_access && content_settings.is_storage_access_allowed(&frame_site, &top_site)`。
+  - 若為第三方（含 `A → B → A`）→ 回傳 `frame_tree.has_storage_access(node) && (frame_site == top_site || content_settings.is_storage_access_allowed(&frame_site, &top_site))`。
 - **Browser 端處理 `RequestStorageAccess`**：
   - 驗權 `frame`、非 opaque tuple origin、`is_secure_context`；
-  - 若為第一方（`SiteForCookies` 為第一方，例如頂層頁或純同站 `A → A`）→ 直接回 `granted: true, consume_activation: false`（不需手勢、不跳提示）；
-  - 否則（跨站或 `A → B → A`）：
-    - 驗證 `!sandbox.contains(SandboxFlags::STORAGE_ACCESS_BY_USER_ACTIVATION)`，否則回 `granted: false, consume_activation: false`；
+  - 若為頂層頁 → 直接回 `granted: true, consume_activation: false`；
+  - 子 frame 獨立重驗 `!sandbox.contains(SandboxFlags::STORAGE_ACCESS_BY_USER_ACTIVATION)`，否則回 `granted: false, consume_activation: false`；
+  - 若為第一方（`SiteForCookies` 為第一方，例如純同站 `A → A`）→ 直接回 `granted: true, consume_activation: false`（不需手勢、不跳提示）；
+  - 若為 `A → B → A`（`frame_site == top_site` 但跨站祖先鏈使 `SiteForCookies` 為空）：依 W3C §4.2 不需手勢與持久化授權，直接啟用該文件 `has_storage_access = true` 並更新 `LoaderParams`，回 `granted: true, consume_activation: false`；
+  - 否則（真正的跨站第三方 `B` 嵌於 `A`）：
     - 查詢 `ContentSettings::storage_access_decision(&frame_site, &top_site)`：
-      - `Allow` → 立即開啟 `host.has_storage_access = true` 並同步更新 `IoThreadHost` 的 `LoaderParams`，回 `granted: true, consume_activation: false`（不消耗手勢、不跳提示）；
-      - `Deny` → 若 `!has_user_activation` 亦直接拒絕，回 `granted: false, consume_activation: false`（避免洩漏「已被拒絕」與「缺手勢」之時序差異，W3C 規範建議直接 reject）；
+      - `Allow` → 立即開啟 `has_storage_access = true` 並同步更新 `LoaderParams`，回 `granted: true, consume_activation: false`（不消耗手勢、不跳提示）；
+      - `Deny` → 直接回 `granted: false, consume_activation: false`（不消耗手勢、不再提示）；
       - `Prompt`（尚未決定）：
-        - 若 `!has_user_activation` → 直接回 `granted: false, consume_activation: false`；
-        - 若 `has_user_activation` → 記為該分頁待決請求（同一 `(frame, embedded_site, top_site)` 合併，上限有界防洪水），發出 `ContentsEvent::StorageAccessPrompt { embedded_site, top_level_site }` 給 `shell`（若 embedder 為 headless／無提示處理器或呼叫 `respond_storage_access_prompt(false)` 則拒絕）。使用者在氣泡點選「允許／拒絕」時：寫入 `ContentSettings`、若允許則同步更新 `FrameHost` 與 `LoaderParams`，並對所有待決請求回送 `StorageAccessResult { granted, consume_activation: true }`。
+        - 若 `!has_user_activation` 或 `!storage_access_prompt_enabled`（無頭／自動化 fail-closed）→ 直接回 `granted: false, consume_activation: false`；
+        - 若 `has_user_activation` 且互動提示啟用 → 記為該分頁待決請求（同 `(embedded_site, top_site)` 合併，上限 64 防洪水），發出 `ContentsEvent::StorageAccessPrompt { embedded_site, top_level_site }` 給 `shell`。使用者在氣泡點選「允許／封鎖／關閉（Dismiss）」時：Allow/Deny 寫入 `ContentSettings`（Dismiss 不寫入永久 Deny）、Allow 同步更新 `FrameTreeNode` 與 `LoaderParams`，並對所有待決請求回送 `StorageAccessResult { granted, consume_activation: true }`。
 - **同源導覽與 Dedicated Worker 繼承**：
-  - `NavigationRequest`：子 frame 自身發起的導覽（`initiator_frame == target_frame`）若當前 `host.has_storage_access == true` 且導覽目標與原文件**同源**（含 `location.reload()`），於導覽請求的 `TrustedParams` 帶入 `has_storage_access = true`；每跳 redirect 若轉離原 origin 則立即清為 `false`；commit 時若最終同源保留或回應帶有 `ResponseHead::activate_storage_access_load == true`（且目標站仍具 `Allow` 授權），新 `FrameHost` 與新 `LoaderParams` 設 `has_storage_access = true`。
+  - `NavigationRequest`：子 frame 自身發起的導覽，或同站父框架發起的子 frame 導覽（`initiator_frame == target_frame` 或 `Site::of(initiator_origin) == frame_site`，對齊 WPT `requestStorageAccess-cross-origin-iframe-navigation-relax`），若當前 `host.has_storage_access == true` 且導覽目標與原文件**同源**（含 `location.reload()`），於導覽請求的 `TrustedParams` 帶入 `has_storage_access = true`；每跳 redirect 若轉離原 origin 則立即清為 `false`；commit 時若最終同源保留或回應帶有 `ResponseHead::activate_storage_access_load == true`（且目標站仍具 `Allow` 授權），新 `FrameHost` 與新 `LoaderParams` 設 `has_storage_access = true`。跨站父框架發起的導覽一律清除 `has_storage_access`。
   - `DedicatedWorkerHost`：文件建立 Dedicated Worker 時，從該文件的 `LoaderParams` 繼承 `trusted.has_storage_access` 至 worker 的 `LoaderParams`（不回溯修改既有 worker）。
 - **使用者於氣泡撤銷授權**：
   - `ContentSettings::set_storage_access(..., Deny / Prompt)` 立即生效於 `net::StorageAccessPolicy`，同時掃描該分頁 `FrameTree` 清除符合 `(embedded_site, top_level_site)` 之 `FrameHost.has_storage_access` 與 `LoaderParams`（使後續 `document.hasStorageAccess()` 與請求立刻反映撤銷）。
@@ -238,12 +246,13 @@ pub(crate) enum StorageAccessStatus {
 
 #### 自動化、WebDriver 與 WPT（`crates/protocol/src/automation.rs`、`crates/shell/src/automation_session.rs`、`crates/driver/`、`tests/wpt/wptrunner_machopo/`）
 
-- `protocol::automation` 新增 `Machopo.setStorageAccessPermission`：
-  - 參數：`{ embeddedSite?: string, topLevelSite?: string, state: "granted" | "denied" | "prompt" }`（省略站台或傳 `reset: true` 時清除全部授權）。
-  - 行為：直接更新 `StoragePartition::content_settings()`（並於改為 `denied`/`prompt` 時同步清掉既有分頁對應的 `has_storage_access`）；同時記錄「測試權限覆寫」供無頭自動化時面對 `"prompt"` 確定性拒絕（不卡死等待人工點擊）。
-- `crates/driver`（`machopodriver`）實作標準 W3C WebDriver 端點 `POST /session/{sessionId}/permissions`：
-  - 解析 `{ descriptor: { name }, state }`：當 `name == "storage-access"` 且 `state` 為 `"granted"` / `"denied"` / `"prompt"` 時，取當前 browsing context 的 URL 與頂層文件 URL 算出 `(embedded_site, top_level_site)`（若在頂層則依規範處理跨站預設覆寫或當前 origin），經 `Machopo.setStorageAccessPermission` 套用；不支援的權限名稱或無效狀態回標準 `invalid argument`。
-- `tests/wpt/wptrunner_machopo/wptrunner_machopo/executors.py`：於每支測試結束清 cookie 時一併呼叫 `machopo/permissions/reset`（或 `Machopo.setStorageAccessPermission { reset: true }`）防止授權狀態污染下一支測試。
+- `protocol::automation` 新增 `Machopo.setStorageAccessPermission` 與 `Machopo.setStorageAccessPrompts`：
+  - `Machopo.setStorageAccessPermission`：`{ frame?, embeddedSite?, topLevelSite?, state?: "granted" | "denied" | "prompt", reset?: bool }`。`reset: true` 清除全部持久化授權與所有存活分頁的 `has_storage_access`；否則支援顯式成對 `(embeddedSite, topLevelSite)` 或由目前 session／`frame` 自動推導站對並寫入 `ContentSettings`（設為非 `"granted"` 時同步撤銷所有存活分頁對應的 `has_storage_access`）；不合法 `state` 或只給半對站台均回 `INVALID_PARAMS`。
+  - `Machopo.setStorageAccessPrompts`：`{ enabled: bool }`，供自動化情境透過 `window storage-access-prompts=on|off` 覆寫自動化預設的 fail-closed，驗證互動氣泡流程。
+- `crates/driver`（`machopodriver`）實作標準 W3C WebDriver 端點 `POST /session/{sessionId}/permissions`（直接接用 `webdriver` crate 內建 `Route::SetPermission`／`WebDriverCommand::SetPermission`）與擴充端點 `POST /session/{sessionId}/machopo/permissions/reset`：
+  - 驗證 `descriptor.name == "storage-access"`（其餘回 `invalid argument`），將 `"granted"` / `"denied"` / `"prompt"` 連同當前 browsing context `frame` 轉發至 `Machopo.setStorageAccessPermission`。
+- `tests/wpt/wptrunner_machopo/wptrunner_machopo/executors.py`：於每支測試結束清 cookie 後緊接著呼叫 `POST machopo/permissions/reset` 防止授權狀態污染下一支測試。
+- WPT 納管說明：19 份核心 `storage-access-api/` 測試（含 `storage-access-headers.tentative.https.sub.window.js`、`idlharness.window.js`、`requestStorageAccess-web-socket`、`requestStorageAccess-dedicated-worker`、`requestStorageAccess-cross-origin-fetch`、`requestStorageAccess-cross-origin-iframe-navigation*` 等）零 `.ini` 全數通過並納入 `tests/wpt/include.txt`；另 4 支跨站 OOPIF 測試（`requestStorageAccess-{cross-site-iframe,nested-cross-site-iframe,ABA,sandboxed-iframe-allow-storage-access}`）因跨行程新子 frame 於父端首拍 `BeginFrame` 送出 `SubframeGeometry` 前 viewport 為 `0×0` 導致 `test_driver.bless()` 觸發 `element click intercepted`（`--single-process` 下全過），故暫留 `browser` 整合測試直接涵蓋並記於 [docs/test-gaps.md](../../docs/test-gaps.md)。
 
 ### 測試
 

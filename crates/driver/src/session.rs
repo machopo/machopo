@@ -47,14 +47,14 @@ use protocol::automation::{
     DispatchMouseEvent, ElementClickPointParams, ElementParams, EventKind, ExecuteScript,
     FindElements, FrameParams, GetTargetInfo, Method, NamedElementParams, Navigate,
     NavigateToHistoryEntry, Reload, SendKeysParams, SetDiscoverTargets, SetLifecycleEventsEnabled,
-    SetWindowBounds, SwitchToFrame, TargetParams, WindowState,
+    SetStorageAccessPermission, SetWindowBounds, SwitchToFrame, TargetParams, WindowState,
 };
 use serde_json::{Map, Value, json};
 use webdriver::capabilities::{BrowserCapabilities, Capabilities, CapabilitiesMatching};
 use webdriver::command::{
     ActionsParameters, AddCookieParameters, JavascriptCommandParameters, LocatorParameters,
-    NewSessionParameters, TimeoutsParameters, WebDriverCommand, WebDriverMessage,
-    WindowRectParameters,
+    NewSessionParameters, SetPermissionParameters, SetPermissionState, TimeoutsParameters,
+    WebDriverCommand, WebDriverMessage, WindowRectParameters,
 };
 use webdriver::common::{Cookie, Date, FrameId};
 use webdriver::error::{ErrorStatus, WebDriverResult};
@@ -350,6 +350,15 @@ impl Dispatcher {
                 session
                     .page_call("Network.clearBrowserCookies", json!({}))?
                     .map_err(|message| Failure::new(ErrorStatus::UnknownError, message))?;
+                Ok(WebDriverResponse::Void)
+            }
+            WebDriverCommand::Extension(MachopoCommand::ResetPermissions) => {
+                session.reset_storage_access_permissions()?;
+                Ok(WebDriverResponse::Void)
+            }
+            WebDriverCommand::SetPermission(params) => {
+                let state = storage_access_permission_state(&params)?;
+                session.set_storage_access_permission(state)?;
                 Ok(WebDriverResponse::Void)
             }
             WebDriverCommand::GetElementProperty(element, name) => {
@@ -1085,6 +1094,31 @@ impl Session {
             .expect("no deadline to pass"))
     }
 
+    /// Sets the `storage-access` permission for the current browsing context
+    /// (`POST /session/{sessionId}/permissions`).
+    fn set_storage_access_permission(&mut self, state: &str) -> Result<()> {
+        let method = Method::MachopoSetStorageAccessPermission(SetStorageAccessPermission {
+            frame: self.frame(),
+            embedded_site: None,
+            top_level_site: None,
+            state: Some(state.to_owned()),
+            reset: false,
+        });
+        let _ = self.webdriver_until(method, None)?;
+        Ok(())
+    }
+
+    /// Resets all stored Storage Access permissions and active grants across
+    /// the session's browser (`POST /session/{sessionId}/machopo/permissions/reset`).
+    fn reset_storage_access_permissions(&mut self) -> Result<()> {
+        let method = Method::MachopoSetStorageAccessPermission(SetStorageAccessPermission {
+            reset: true,
+            ..SetStorageAccessPermission::default()
+        });
+        let _ = self.webdriver_until(method, None)?;
+        Ok(())
+    }
+
     /// [`webdriver`](Self::webdriver), giving up at `deadline`: `None`.
     fn webdriver_until(
         &mut self,
@@ -1478,8 +1512,26 @@ fn webdriver_cookie(cookie: &Value) -> Cookie {
     }
 }
 
+/// Validates a W3C WebDriver `Set Permission` payload, accepting only
+/// `"storage-access"` and returning the wire state string.
+fn storage_access_permission_state(params: &SetPermissionParameters) -> Result<&'static str> {
+    if params.descriptor.name != "storage-access" {
+        return Err(Failure::new(
+            ErrorStatus::InvalidArgument,
+            format!("unsupported permission name: {:?}", params.descriptor.name),
+        ));
+    }
+    Ok(match params.state {
+        SetPermissionState::Granted => "granted",
+        SetPermissionState::Denied => "denied",
+        SetPermissionState::Prompt => "prompt",
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use webdriver::command::SetPermissionDescriptor;
+
     use super::*;
 
     #[test]
@@ -1489,5 +1541,30 @@ mod tests {
         let parts: Vec<usize> = a.split('-').map(str::len).collect();
         assert_eq!(parts, [8, 4, 4, 4, 12]);
         assert_eq!(a.as_bytes()[14], b'4');
+    }
+
+    #[test]
+    fn set_permission_accepts_storage_access_and_rejects_other_names() {
+        for (state, expected) in [
+            (SetPermissionState::Granted, "granted"),
+            (SetPermissionState::Denied, "denied"),
+            (SetPermissionState::Prompt, "prompt"),
+        ] {
+            let params = SetPermissionParameters {
+                descriptor: SetPermissionDescriptor {
+                    name: "storage-access".into(),
+                },
+                state,
+            };
+            assert_eq!(storage_access_permission_state(&params).unwrap(), expected);
+        }
+        let unsupported = SetPermissionParameters {
+            descriptor: SetPermissionDescriptor {
+                name: "geolocation".into(),
+            },
+            state: SetPermissionState::Granted,
+        };
+        let err = storage_access_permission_state(&unsupported).unwrap_err();
+        assert_eq!(err.error.as_ref(), "invalid argument");
     }
 }

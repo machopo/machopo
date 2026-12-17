@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Storage Access Seed</title>
+<style>
+  body {
+    font-family: sans-serif;
+    margin: 24px;
+    background: #f6f8fa;
+    color: #1f2328;
+  }
+</style>
+<h1>Storage Access Seed (b.localhost)</h1>
+<p id="status">pending</p>
+<script>
+  document.cookie = "sa_token=demo42; Path=/; Secure; SameSite=None";
+  document.getElementById("status").textContent = "seeded:" + document.cookie;
+</script>

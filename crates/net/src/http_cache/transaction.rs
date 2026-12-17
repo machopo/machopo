@@ -57,6 +57,10 @@ pub(crate) struct Hop<'a> {
     pub(crate) accept: &'a str,
     pub(crate) headers: &'a [(String, String)],
     pub(crate) body: Option<OutgoingBody<'a>>,
+    /// Force skipping any cached response for this hop without modifying the
+    /// outgoing `Cache-Control`/`Pragma` wire headers (used by
+    /// `Activate-Storage-Access: retry`).
+    pub(crate) bypass_cache: bool,
 }
 
 /// Sends `hop` of `request` through `cache` over `transport`: the response,
@@ -73,6 +77,9 @@ pub(crate) async fn send(
         .then_some(DEFAULT_READ_TIMEOUT);
     let asked = request.load_flags;
     let mut flags = asked;
+    if hop.bypass_cache {
+        flags.bypass_cache = true;
+    }
     match header_flag(hop.headers) {
         Some(HeaderFlag::Disable) => flags.disable_cache = true,
         Some(HeaderFlag::Bypass) => flags.bypass_cache = true,

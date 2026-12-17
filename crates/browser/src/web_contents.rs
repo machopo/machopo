@@ -31,9 +31,13 @@ use protocol::{
 };
 use renderer::RendererSender;
 
+use net::StorageAccessPolicy;
 use net::cross_origin_opener_policy::CrossOriginOpenerPolicy;
+use protocol::sandbox::SandboxFlags;
+use site::Site;
 
 use crate::bad_message::BadMessageReason;
+use crate::content_settings::{ContentSettings, StorageAccessDecision, StorageAccessEntry};
 use crate::cross_origin_opener_policy::{self, CrossOriginOpenerPolicyStatus};
 use crate::debug_urls::{DebugUrl, debug_url};
 use crate::frame_tree::{
@@ -230,6 +234,27 @@ pub enum ContentsEvent {
     /// (`WebContentsDelegate::EnterFullscreenModeForTab` /
     /// `ExitFullscreenModeForTab`).
     FullscreenChanged(bool),
+    /// A third-party embedded document requested Storage Access
+    /// (`Document.prototype.requestStorageAccess()`) and awaits an explicit
+    /// user decision via [`WebContents::respond_storage_access_prompt`].
+    StorageAccessPrompt {
+        embedded_site: String,
+        top_level_site: String,
+    },
+    /// Any previously emitted [`Self::StorageAccessPrompt`] was resolved or
+    /// cancelled (navigation, frame detach, crash, or revocation).
+    StorageAccessPromptDismissed,
+}
+
+/// User decision answering a pending [`ContentsEvent::StorageAccessPrompt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageAccessPromptResponse {
+    /// Persist a 30-day Allow grant, activate waiting documents, and resolve.
+    Allow,
+    /// Persist a Deny decision and reject waiting documents.
+    Deny,
+    /// Reject waiting documents once without persisting Deny.
+    Dismiss,
 }
 
 /// A navigation's load's client (`NavigationURLLoaderImpl`), on the network
@@ -542,6 +567,29 @@ pub struct WebContents {
     /// Authoritative per-tab cross-process fullscreen coordinator
     /// (`WebContentsImpl` / `FullscreenController`).
     fullscreen: FullscreenCoordinator,
+    /// Whether this tab's embedder handles interactive
+    /// [`ContentsEvent::StorageAccessPrompt`] bubbles (`false` fails closed
+    /// immediately for headless/automation/unit-test tabs without UI).
+    storage_access_prompt_enabled: bool,
+    /// Currently pending Storage Access prompt awaiting a user decision.
+    pending_storage_access_prompt: Option<PendingStorageAccessPrompt>,
+}
+
+/// Maximum number of concurrent `requestStorageAccess()` calls coalesced onto
+/// one active tab prompt.
+const MAX_PENDING_STORAGE_ACCESS_PROMPTS: usize = 64;
+
+struct PendingStorageAccessPrompt {
+    embedded_site: Site,
+    top_level_site: Site,
+    waiters: Vec<PendingStorageAccessWaiter>,
+}
+
+struct PendingStorageAccessWaiter {
+    node: FrameTreeNodeId,
+    renderer: RendererId,
+    frame: LocalFrameToken,
+    request_id: u64,
 }
 
 /// Maximum UI `BeginFrame` ticks to hold interactive resize backpressure
@@ -1579,6 +1627,8 @@ impl WebContents {
             pending_focus_advance: None,
             text_input_states: HashMap::new(),
             fullscreen: FullscreenCoordinator::new(),
+            storage_access_prompt_enabled: false,
+            pending_storage_access_prompt: None,
         })
     }
 
@@ -1681,6 +1731,7 @@ impl WebContents {
                 )),
                 is_main_frame_navigation: false,
                 has_user_activation: false,
+                has_storage_access: false,
                 embedder_policy: Default::default(),
                 referrer: None,
                 referrer_policy: Default::default(),
@@ -1781,6 +1832,8 @@ impl WebContents {
             pending_focus_advance: None,
             text_input_states: HashMap::new(),
             fullscreen: FullscreenCoordinator::new(),
+            storage_access_prompt_enabled: false,
+            pending_storage_access_prompt: None,
         };
         Some((contents, initial_loader))
     }
@@ -3936,6 +3989,7 @@ impl WebContents {
         if self.fullscreen.clear_without_ipc() {
             self.post(ContentsEvent::FullscreenChanged(false));
         }
+        self.dismiss_storage_access_prompt_without_ipc();
         // The replaced renderer, unloading, answers nothing more: what each
         // caller waits for is asked of the new one below, once its local
         // root is made. A frame drawn from now on shows what is on the
@@ -4276,6 +4330,7 @@ impl WebContents {
                     is_post: false,
                     post_data: None,
                     post_initiator: None,
+                    storage_access_inherit_origin: None,
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(before);
@@ -4313,6 +4368,41 @@ impl WebContents {
         let mut trusted = self
             .frame_tree
             .navigation_params(frame, &url, asked.initiator);
+        // Same-site-initiated (including self-initiated) same-origin child-frame
+        // navigation / reload inherits per-document Storage Access while the
+        // grant remains active and not sandboxed out.
+        let mut storage_access_inherit_origin: Option<url::Origin> = None;
+        if !main_frame
+            && self.frame_tree.has_storage_access(frame)
+            && !self
+                .frame_tree
+                .pending_sandbox(frame)
+                .contains(SandboxFlags::STORAGE_ACCESS_BY_USER_ACTIVATION)
+            && let Some(current_origin) = self.frame_tree.origin(frame)
+            && current_origin.is_tuple()
+            && url::Url::parse(&url)
+                .ok()
+                .is_some_and(|target| target.origin() == *current_origin)
+        {
+            let frame_site = Site::of(current_origin);
+            let same_site_initiator = asked
+                .initiator
+                .and_then(|init| self.frame_tree.origin(init))
+                .is_some_and(|init_origin| Site::of(init_origin) == frame_site);
+            let top_site = self.frame_tree.origin(self.frame_tree.root()).map(Site::of);
+            if same_site_initiator
+                && let Some(top_site) = top_site
+                && !top_site.is_opaque()
+                && (frame_site == top_site
+                    || self
+                        .partition
+                        .content_settings()
+                        .is_storage_access_allowed(&frame_site, &top_site))
+            {
+                trusted.has_storage_access = true;
+                storage_access_inherit_origin = Some(current_origin.clone());
+            }
+        }
         trusted.referrer = nav_referrer
             .as_deref()
             .and_then(protocol::network::sanitize_referrer_url);
@@ -4410,6 +4500,7 @@ impl WebContents {
             is_post,
             post_data: nav_post_data,
             post_initiator,
+            storage_access_inherit_origin,
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(before),
@@ -6051,6 +6142,26 @@ impl WebContents {
         params.set_is_secure_context(document.policy_container.is_web_secure_context);
         loader_params.policy_container = document.policy_container;
         loader_params.permissions_policy = Arc::new(permissions_policy.clone());
+        let commit_has_storage_access = frame != self.frame_tree.root()
+            && origin.origin.is_tuple()
+            && document.policy_container.is_web_secure_context
+            && !sandbox.contains(SandboxFlags::STORAGE_ACCESS_BY_USER_ACTIVATION)
+            && (document.activate_storage_access_load
+                || document.storage_access_inherit_origin.as_ref() == Some(&origin.origin))
+            && self
+                .frame_tree
+                .origin(self.frame_tree.root())
+                .map(Site::of)
+                .is_some_and(|top_site| {
+                    let frame_site = Site::of(&origin.origin);
+                    !top_site.is_opaque()
+                        && (frame_site == top_site
+                            || self
+                                .partition
+                                .content_settings()
+                                .is_storage_access_allowed(&frame_site, &top_site))
+                });
+        loader_params.trusted.has_storage_access = commit_has_storage_access;
         let requested_label = crate::frame_tree::serialize_origin(&loader_params.origin);
         let loader = match hosts
             .host(&target_site)
@@ -6088,6 +6199,12 @@ impl WebContents {
             navigation_id,
             target_handle.id(),
             loader,
+        );
+        self.frame_tree.set_committing_storage_access(
+            frame,
+            local_frame,
+            navigation_id,
+            commit_has_storage_access,
         );
         self.frame_tree.set_committing_permissions_policy(
             frame,
@@ -6354,6 +6471,8 @@ impl WebContents {
             | ContentsEvent::WriteClipboard { .. }
             | ContentsEvent::TextInputStateChanged(_)
             | ContentsEvent::FullscreenChanged(_)
+            | ContentsEvent::StorageAccessPrompt { .. }
+            | ContentsEvent::StorageAccessPromptDismissed
             | ContentsEvent::Renderer { .. }
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
@@ -6415,6 +6534,15 @@ impl WebContents {
         }
         if let Some(next_policy) = net::referrer::parse_header(&redirect.response.headers) {
             navigation.request_referrer_policy = next_policy;
+        }
+        // Any cross-origin redirect cancels same-origin Storage Access
+        // inheritance permanently for this navigation.
+        if let Some(expected_origin) = &navigation.storage_access_inherit_origin
+            && url::Url::parse(&redirect.new_url)
+                .ok()
+                .is_none_or(|next_url| next_url.origin() != *expected_origin)
+        {
+            navigation.storage_access_inherit_origin = None;
         }
         // Each step of a top-level navigation's redirects is compared with
         // the one before (Chromium's `EnforceCOOP` as it redirects); a
@@ -6735,6 +6863,7 @@ impl WebContents {
             is_post,
             post_data,
             post_initiator,
+            storage_access_inherit_origin,
             ..
         } = navigation;
         let source = CommitSource {
@@ -6962,6 +7091,8 @@ impl WebContents {
             is_post,
             post_data,
             post_initiator,
+            activate_storage_access_load: head.activate_storage_access_load,
+            storage_access_inherit_origin,
         };
         commit_params.set_opener_policy_swap(
             opener_policy
@@ -8571,6 +8702,441 @@ impl WebContents {
     fn on_fullscreen_frames_gone(&mut self, gone: &[FrameTreeNodeId]) {
         let transition = self.fullscreen.frames_gone(gone);
         self.apply_fullscreen_transition(transition);
+        self.dismiss_storage_access_prompt_for_frames(gone);
+    }
+
+    /// Enables or disables interactive [`ContentsEvent::StorageAccessPrompt`]
+    /// bubbles on this tab. Disabled by default so headless and automation
+    /// callers fail closed immediately instead of stalling on an unanswered
+    /// prompt.
+    pub fn set_storage_access_prompt_enabled(&mut self, enabled: bool) {
+        self.storage_access_prompt_enabled = enabled;
+    }
+
+    /// Returns this tab's profile [`ContentSettings`].
+    pub fn content_settings(&self) -> &ContentSettings {
+        self.partition.content_settings()
+    }
+
+    /// Returns the non-opaque schemeful site of the top-level document, if any.
+    pub fn top_level_site(&self) -> Option<Site> {
+        let origin = self.frame_tree.origin(self.frame_tree.root())?;
+        let site = Site::of(origin);
+        (!site.is_opaque()).then_some(site)
+    }
+
+    /// Lists active (`Allow` / `Deny`) Storage Access entries recorded for the
+    /// active top-level document's site, sorted by `embedded_site`.
+    pub fn storage_access_entries_for_top_site(&self) -> Vec<StorageAccessEntry> {
+        let Some(top_site) = self.top_level_site() else {
+            return Vec::new();
+        };
+        self.partition
+            .content_settings()
+            .storage_access_entries_for_top_site(&top_site)
+    }
+
+    /// Resolves the origin of the WebDriver browsing context named by `frame`
+    /// (`None` for the top-level frame, or a child frame's DevTools token).
+    pub fn frame_origin_for_webdriver(
+        &self,
+        frame: Option<&str>,
+    ) -> Result<Option<url::Origin>, WebDriverError> {
+        let node = match frame {
+            None => self.frame_tree.root(),
+            Some(id) => protocol::DevToolsFrameToken::parse(id)
+                .and_then(|token| self.frame_tree.node_of_devtools(token))
+                .ok_or_else(|| {
+                    WebDriverError::new(
+                        protocol::webdriver::ErrorKind::NoSuchWindow,
+                        format!("no frame {id:?}"),
+                    )
+                })?,
+        };
+        Ok(self.frame_tree.origin(node).cloned())
+    }
+
+    /// Returns `(embedded_site, top_level_site)` if this tab currently has an
+    /// unanswered Storage Access prompt.
+    pub fn pending_storage_access_prompt(&self) -> Option<(String, String)> {
+        self.pending_storage_access_prompt
+            .as_ref()
+            .map(|p| (p.embedded_site.serialize(), p.top_level_site.serialize()))
+    }
+
+    /// Answers the tab's pending [`ContentsEvent::StorageAccessPrompt`], if
+    /// any: persists `Allow` (30 days) or `Deny` (permanent) into
+    /// [`ContentSettings`], updates live frame/loader state on `Allow`, and
+    /// replies to every coalesced waiting renderer.
+    pub fn respond_storage_access_prompt(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        response: StorageAccessPromptResponse,
+    ) {
+        let Some(pending) = self.pending_storage_access_prompt.take() else {
+            return;
+        };
+        let granted = match response {
+            StorageAccessPromptResponse::Allow => {
+                let _ = self.partition.content_settings().set_storage_access(
+                    &pending.embedded_site,
+                    &pending.top_level_site,
+                    StorageAccessDecision::Allow,
+                );
+                true
+            }
+            StorageAccessPromptResponse::Deny => {
+                let _ = self.partition.content_settings().set_storage_access(
+                    &pending.embedded_site,
+                    &pending.top_level_site,
+                    StorageAccessDecision::Deny,
+                );
+                false
+            }
+            StorageAccessPromptResponse::Dismiss => false,
+        };
+        let top_still_matches = self
+            .frame_tree
+            .origin(self.frame_tree.root())
+            .is_some_and(|origin| Site::of(origin) == pending.top_level_site);
+        for waiter in pending.waiters {
+            let still_eligible = granted
+                && top_still_matches
+                && self.frame_tree.host(waiter.node).is_some_and(|host| {
+                    !host.crashed
+                        && host.renderer_id() == waiter.renderer
+                        && host.local_token == waiter.frame
+                })
+                && self
+                    .frame_tree
+                    .origin(waiter.node)
+                    .is_some_and(|origin| Site::of(origin) == pending.embedded_site)
+                && !self
+                    .frame_tree
+                    .sandbox(waiter.node)
+                    .contains(SandboxFlags::STORAGE_ACCESS_BY_USER_ACTIVATION);
+            if still_eligible {
+                self.activate_frame_storage_access(hosts, waiter.node);
+            }
+            if let Some(host) = self.frame_tree.host(waiter.node)
+                && !host.crashed
+                && host.renderer_id() == waiter.renderer
+                && host.local_token == waiter.frame
+            {
+                host.handle.send(RendererMsg::StorageAccessResult {
+                    request_id: waiter.request_id,
+                    frame: waiter.frame,
+                    granted: still_eligible,
+                    consume_activation: true,
+                });
+            }
+        }
+        self.post(ContentsEvent::StorageAccessPromptDismissed);
+    }
+
+    /// Revokes active per-document Storage Access on every child frame in this
+    /// tab matching `(embedded_site, top_level_site)` and updates their
+    /// `LoaderParams` immediately.
+    pub fn revoke_storage_access_for_site(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        embedded_site: &Site,
+        top_level_site: &Site,
+    ) {
+        for (renderer, loader) in self
+            .frame_tree
+            .clear_storage_access_for_site(embedded_site, top_level_site)
+        {
+            if let Some(host) = hosts.host_by_id(renderer) {
+                host.set_loader_storage_access(loader, false);
+            }
+        }
+        if self
+            .pending_storage_access_prompt
+            .as_ref()
+            .is_some_and(|p| {
+                p.embedded_site == *embedded_site && p.top_level_site == *top_level_site
+            })
+        {
+            self.respond_storage_access_prompt(hosts, StorageAccessPromptResponse::Dismiss);
+        }
+    }
+
+    /// Clears active per-document Storage Access across every child frame in
+    /// this tab (used when resetting all Storage Access grants).
+    pub fn clear_all_storage_access_in_tab(&mut self, hosts: &RenderProcessHosts) {
+        for (renderer, loader) in self.frame_tree.clear_all_storage_access() {
+            if let Some(host) = hosts.host_by_id(renderer) {
+                host.set_loader_storage_access(loader, false);
+            }
+        }
+        if self.pending_storage_access_prompt.is_some() {
+            self.respond_storage_access_prompt(hosts, StorageAccessPromptResponse::Dismiss);
+        }
+    }
+
+    fn activate_frame_storage_access(&mut self, hosts: &RenderProcessHosts, node: FrameTreeNodeId) {
+        self.frame_tree.set_has_storage_access(node, true);
+        if let Some((renderer, loader)) = self.frame_tree.current_loader(node)
+            && let Some(host) = hosts.host_by_id(renderer)
+        {
+            host.set_loader_storage_access(loader, true);
+        }
+    }
+
+    fn dismiss_storage_access_prompt_without_ipc(&mut self) {
+        if self.pending_storage_access_prompt.take().is_some() {
+            self.post(ContentsEvent::StorageAccessPromptDismissed);
+        }
+    }
+
+    fn dismiss_storage_access_prompt_for_frames(&mut self, gone: &[FrameTreeNodeId]) {
+        if gone.is_empty() || self.pending_storage_access_prompt.is_none() {
+            return;
+        }
+        let root_gone = gone.contains(&self.frame_tree.root());
+        if root_gone {
+            if let Some(pending) = self.pending_storage_access_prompt.take() {
+                for waiter in pending.waiters {
+                    if !gone.contains(&waiter.node)
+                        && let Some(host) = self.frame_tree.host(waiter.node)
+                        && !host.crashed
+                        && host.renderer_id() == waiter.renderer
+                        && host.local_token == waiter.frame
+                    {
+                        host.handle.send(RendererMsg::StorageAccessResult {
+                            request_id: waiter.request_id,
+                            frame: waiter.frame,
+                            granted: false,
+                            consume_activation: false,
+                        });
+                    }
+                }
+                self.post(ContentsEvent::StorageAccessPromptDismissed);
+            }
+            return;
+        }
+        let emptied = if let Some(pending) = self.pending_storage_access_prompt.as_mut() {
+            pending.waiters.retain(|w| !gone.contains(&w.node));
+            pending.waiters.is_empty()
+        } else {
+            false
+        };
+        if emptied {
+            self.pending_storage_access_prompt = None;
+            self.post(ContentsEvent::StorageAccessPromptDismissed);
+        }
+    }
+
+    /// Validates that a Storage Access IPC from `(renderer, local_root)` names
+    /// a live committed frame belonging to that exact local root.
+    fn resolve_storage_access_sender_frame(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        frame: LocalFrameToken,
+    ) -> Option<FrameTreeNodeId> {
+        match self.frame_tree.lookup_local(renderer, frame) {
+            Some(LocalLookup::Current(node)) => {
+                let host = self.frame_tree.host(node)?;
+                if local_root.is_some_and(|routed| routed != host.local_root) {
+                    self.received_bad_message_from(
+                        hosts,
+                        renderer,
+                        BadMessageReason::InvalidStorageAccessRequest,
+                    );
+                    return None;
+                }
+                if host.crashed {
+                    return None;
+                }
+                Some(node)
+            }
+            Some(LocalLookup::Retired) => None,
+            Some(LocalLookup::Speculative(_)) | None => {
+                self.received_bad_message_from(
+                    hosts,
+                    renderer,
+                    BadMessageReason::InvalidStorageAccessRequest,
+                );
+                None
+            }
+        }
+    }
+
+    /// Answers `RendererHostMsg::HasStorageAccess` from the authoritative
+    /// `FrameTree` and `ContentSettings` state.
+    fn handle_has_storage_access(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        request_id: u64,
+        frame: LocalFrameToken,
+    ) {
+        let Some(node) =
+            self.resolve_storage_access_sender_frame(hosts, renderer, local_root, frame)
+        else {
+            return;
+        };
+        let secure = self.frame_tree.policy_container(node).is_web_secure_context;
+        let origin = self.frame_tree.origin(node).cloned();
+        let top_origin = self.frame_tree.origin(self.frame_tree.root()).cloned();
+        let granted = match (secure, origin, top_origin) {
+            (true, Some(origin), Some(top_origin)) if origin.is_tuple() => {
+                if self.frame_tree.is_first_party_for_cookies(node) {
+                    true
+                } else {
+                    let frame_site = Site::of(&origin);
+                    let top_site = Site::of(&top_origin);
+                    !top_site.is_opaque()
+                        && self.frame_tree.has_storage_access(node)
+                        && (frame_site == top_site
+                            || self
+                                .partition
+                                .content_settings()
+                                .is_storage_access_allowed(&frame_site, &top_site))
+                }
+            }
+            _ => false,
+        };
+        if let Some(host) = self.frame_tree.host(node)
+            && !host.crashed
+        {
+            host.handle.send(RendererMsg::StorageAccessResult {
+                request_id,
+                frame,
+                granted,
+                consume_activation: false,
+            });
+        }
+    }
+
+    /// Authorizes, prompts, or rejects `RendererHostMsg::RequestStorageAccess`.
+    fn handle_request_storage_access(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        request_id: u64,
+        frame: LocalFrameToken,
+        has_user_activation: bool,
+    ) {
+        let Some(node) =
+            self.resolve_storage_access_sender_frame(hosts, renderer, local_root, frame)
+        else {
+            return;
+        };
+        let send_reply = |tree: &FrameTree, granted: bool, consume_activation: bool| {
+            if let Some(host) = tree.host(node)
+                && !host.crashed
+            {
+                host.handle.send(RendererMsg::StorageAccessResult {
+                    request_id,
+                    frame,
+                    granted,
+                    consume_activation,
+                });
+            }
+        };
+
+        let secure = self.frame_tree.policy_container(node).is_web_secure_context;
+        let Some(origin) = self.frame_tree.origin(node).cloned() else {
+            send_reply(&self.frame_tree, false, false);
+            return;
+        };
+        if !secure || !origin.is_tuple() {
+            send_reply(&self.frame_tree, false, false);
+            return;
+        }
+        if node == self.frame_tree.root() {
+            send_reply(&self.frame_tree, true, false);
+            return;
+        }
+        if self
+            .frame_tree
+            .sandbox(node)
+            .contains(SandboxFlags::STORAGE_ACCESS_BY_USER_ACTIVATION)
+        {
+            send_reply(&self.frame_tree, false, false);
+            return;
+        }
+        if self.frame_tree.is_first_party_for_cookies(node) {
+            send_reply(&self.frame_tree, true, false);
+            return;
+        }
+        let Some(top_origin) = self.frame_tree.origin(self.frame_tree.root()).cloned() else {
+            send_reply(&self.frame_tree, false, false);
+            return;
+        };
+        let frame_site = Site::of(&origin);
+        let top_site = Site::of(&top_origin);
+        if top_site.is_opaque() {
+            send_reply(&self.frame_tree, false, false);
+            return;
+        }
+        // Same-site in a cross-site ancestor chain (A -> B -> A): per W3C
+        // Storage Access API §4.2, resolves without user gesture or prompt.
+        if frame_site == top_site {
+            self.activate_frame_storage_access(hosts, node);
+            send_reply(&self.frame_tree, true, false);
+            return;
+        }
+
+        match self
+            .partition
+            .content_settings()
+            .storage_access_decision(&frame_site, &top_site)
+        {
+            StorageAccessDecision::Allow => {
+                self.activate_frame_storage_access(hosts, node);
+                send_reply(&self.frame_tree, true, false);
+            }
+            StorageAccessDecision::Deny => {
+                send_reply(&self.frame_tree, false, false);
+            }
+            StorageAccessDecision::Prompt => {
+                if !has_user_activation || !self.storage_access_prompt_enabled {
+                    send_reply(&self.frame_tree, false, false);
+                    return;
+                }
+                let waiter = PendingStorageAccessWaiter {
+                    node,
+                    renderer,
+                    frame,
+                    request_id,
+                };
+                match self.pending_storage_access_prompt.as_mut() {
+                    Some(existing)
+                        if existing.embedded_site == frame_site
+                            && existing.top_level_site == top_site =>
+                    {
+                        if existing.waiters.len() >= MAX_PENDING_STORAGE_ACCESS_PROMPTS {
+                            send_reply(&self.frame_tree, false, false);
+                        } else {
+                            existing.waiters.push(waiter);
+                        }
+                    }
+                    Some(_) => {
+                        send_reply(&self.frame_tree, false, false);
+                    }
+                    None => {
+                        let embedded = frame_site.serialize();
+                        let top = top_site.serialize();
+                        self.pending_storage_access_prompt = Some(PendingStorageAccessPrompt {
+                            embedded_site: frame_site,
+                            top_level_site: top_site,
+                            waiters: vec![waiter],
+                        });
+                        self.post(ContentsEvent::StorageAccessPrompt {
+                            embedded_site: embedded,
+                            top_level_site: top,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Resolves the token by which `parent` names its direct child `child`
@@ -9547,6 +10113,23 @@ impl WebContents {
                     local_root,
                     *frame,
                     *generation,
+                );
+            }
+            RendererHostMsg::HasStorageAccess { request_id, frame } => {
+                self.handle_has_storage_access(hosts, renderer, local_root, *request_id, *frame);
+            }
+            RendererHostMsg::RequestStorageAccess {
+                request_id,
+                frame,
+                has_user_activation,
+            } => {
+                self.handle_request_storage_access(
+                    hosts,
+                    renderer,
+                    local_root,
+                    *request_id,
+                    *frame,
+                    *has_user_activation,
                 );
             }
             RendererHostMsg::UpdateTitle(title) => {
@@ -11260,6 +11843,7 @@ impl WebContents {
         if self.fullscreen.clear_without_ipc() {
             self.post(ContentsEvent::FullscreenChanged(false));
         }
+        self.dismiss_storage_access_prompt_without_ipc();
         if self
             .frame_tree
             .navigation(root)

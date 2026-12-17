@@ -70,7 +70,9 @@ mod webdriver_router;
 mod websocket;
 
 pub use bad_message::{BadMessageGuard, BadMessageReason};
-pub use content_settings::ContentSettings;
+pub use content_settings::{
+    ContentSettings, STORAGE_ACCESS_EXPLICIT_LIFETIME, StorageAccessDecision, StorageAccessEntry,
+};
 pub use cookie_crypto::{
     failing_cookie_crypto, mock_cookie_crypto, mock_cookie_crypto_with_key, system_cookie_crypto,
 };
@@ -97,11 +99,13 @@ pub use renderer::{
     RendererFlags, ScriptEngineFactory, run_child_process,
 };
 pub use renderer_budget::{BudgetItem, BudgetReading, RendererBudgetReading};
+pub use site::Site;
 pub use site_instance::{BrowsingInstanceId, RenderProcessHosts, Route, SiteInstance};
 pub use storage_partition::StoragePartition;
 pub use user_agent::{UserAgentMetadata, user_agent, user_agent_metadata};
 pub use web_contents::{
     BlockedPopup, ContentsEvent, ContentsEventCallback, FrameTarget, InitiatedElsewhere,
     InitiatorState, MAX_BLOCKED_POPUPS, MAX_RESIZE_BACKPRESSURE_FRAMES, MAX_TITLE_CHARS,
-    NavigationStarted, NewWindowParams, OpenUrlParams, Peers, WebContents,
+    NavigationStarted, NewWindowParams, OpenUrlParams, Peers, StorageAccessPromptResponse,
+    WebContents,
 };

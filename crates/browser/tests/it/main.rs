@@ -34,5 +34,6 @@ mod renderer_message_fuzz;
 mod renderer_process;
 mod request_results;
 mod site_per_process;
+mod storage_access;
 mod visible_url;
 mod window_open;

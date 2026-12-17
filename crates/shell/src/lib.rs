@@ -35,6 +35,7 @@ pub mod sad_tab;
 pub mod scenario;
 pub mod shutdown_signals;
 pub mod sidebar;
+pub mod storage_access_bubble;
 pub mod system_colors;
 pub mod tab_strip;
 pub mod tab_strip_model;

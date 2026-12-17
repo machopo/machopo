@@ -7612,3 +7612,32 @@ html/dom/elements/the-innertext-and-outertext-properties/
 # OOPIF coordination). Out-of-scope timeout tests (Keyboard Lock, `<object>`,
 # empty `<video>`/`<frameset>` crashtests) are disabled in `metadata/`.
 fullscreen/
+
+# Storage Access API (`Document.prototype.hasStorageAccess()` /
+# `requestStorageAccess()`) and Storage Access HTTP Headers
+# (`Sec-Fetch-Storage-Access` / `Activate-Storage-Access`). Excludes Storage
+# Access Beyond Cookies (`storage-access-beyond-cookies.*`),
+# `storage-access-permission` (requires `navigator.permissions`),
+# `storageAccess.testdriver` (`test_driver.set_storage_access`), and the four
+# cross-site iframe `test_driver.bless()` tests that race OOPIF initial
+# viewport geometry before the parent's first paint (covered in browser
+# integration tests).
+storage-access-api/hasStorageAccess.sub.https.window.js
+storage-access-api/hasStorageAccess-ABA.sub.https.window.js
+storage-access-api/hasStorageAccess-insecure.sub.window.js
+storage-access-api/idlharness.window.js
+storage-access-api/requestStorageAccess.sub.https.window.js
+storage-access-api/requestStorageAccess-cross-origin-fetch.sub.https.window.js
+storage-access-api/requestStorageAccess-cross-origin-iframe-navigation.sub.https.window.js
+storage-access-api/requestStorageAccess-cross-origin-iframe-navigation-relax.sub.https.window.js
+storage-access-api/requestStorageAccess-cross-site-fetch.sub.https.window.js
+storage-access-api/requestStorageAccess-cross-site-sibling-iframes.sub.https.window.js
+storage-access-api/requestStorageAccess-dedicated-worker.sub.https.window.js
+storage-access-api/requestStorageAccess-insecure.sub.window.js
+storage-access-api/requestStorageAccess-nested-cross-origin-iframe.sub.https.window.js
+storage-access-api/requestStorageAccess-nested-same-origin-iframe.sub.https.window.js
+storage-access-api/requestStorageAccess-non-fully-active.sub.https.window.js
+storage-access-api/requestStorageAccess-same-site-iframe.sub.https.window.js
+storage-access-api/requestStorageAccess-sandboxed-iframe-no-storage-access.sub.https.window.js
+storage-access-api/requestStorageAccess-web-socket.sub.https.window.js
+storage-access-api/storage-access-headers.tentative.https.sub.window.js

@@ -27,6 +27,10 @@ use crate::sidebar::{
     NewTabRow, SidebarBackdrop, SidebarEdge, SidebarEdgeProps, SidebarPanel, SidebarPanelProps,
     SidebarTab, SidebarTabProps,
 };
+use crate::storage_access_bubble::{
+    self, StorageAccessBubble, StorageAccessBubbleState, StorageAccessButton,
+    StorageAccessButtonProps, StorageAccessIndicator,
+};
 use crate::tab_strip::{TabStrip, TabStripProps};
 use crate::theme::{BrowserTheme, ColorMode, SizeToken};
 use crate::toolbar::{self, Button, NavButton, NavButtonProps, ToolbarRow};
@@ -64,6 +68,19 @@ pub enum UiMessage {
     SetPopupAllowed(bool),
     /// A blocked popup row inside the bubble was clicked to reopen it.
     OpenBlockedPopup(usize),
+    /// The address field's Storage Access icon was clicked.
+    ToggleStorageAccessBubble,
+    /// The Storage Access bubble's close button was clicked.
+    CloseStorageAccessBubble,
+    /// The user clicked Allow or Block on a pending Storage Access prompt.
+    RespondStorageAccess(browser::StorageAccessPromptResponse),
+    /// The user toggled an existing site's Storage Access decision in manage mode.
+    SetStorageAccessAllowed {
+        embedded_site: String,
+        allowed: bool,
+    },
+    /// The user removed an existing site's Storage Access decision (back to Prompt).
+    ClearStorageAccessEntry(String),
 }
 
 /// Which way the UI is laid out.
@@ -112,6 +129,10 @@ pub struct UiState {
     pub popup_indicator: PopupIndicator,
     /// Open popup blocker bubble snapshot, or `None` when closed.
     pub popup_bubble: Option<PopupBubbleState>,
+    /// State of the trailing Storage Access icon inside the address field.
+    pub storage_access_indicator: StorageAccessIndicator,
+    /// Open Storage Access permission/management bubble snapshot, or `None` when closed.
+    pub storage_access_bubble: Option<StorageAccessBubbleState>,
     /// Tab fullscreen active: hides browser chrome and expands the web view
     /// to fill the window with square corners (`radius = 0`).
     pub fullscreen: bool,
@@ -140,6 +161,8 @@ impl Default for UiState {
             sidebar_floating: false,
             popup_indicator: PopupIndicator::Hidden,
             popup_bubble: None,
+            storage_access_indicator: StorageAccessIndicator::Hidden,
+            storage_access_bubble: None,
             fullscreen: false,
             fullscreen_bubble: false,
         }
@@ -205,6 +228,12 @@ pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         )
         .children(first_web_view(state, None))
         .children(state.popup_bubble.as_ref().map(describe_bubble))
+        .children(
+            state
+                .storage_access_bubble
+                .as_ref()
+                .map(storage_access_bubble::describe_bubble),
+        )
         .children(
             state
                 .fullscreen_bubble
@@ -375,42 +404,69 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         .children(state.popup_bubble.as_ref().map(describe_bubble))
         .children(
             state
+                .storage_access_bubble
+                .as_ref()
+                .map(storage_access_bubble::describe_bubble),
+        )
+        .children(
+            state
                 .fullscreen_bubble
                 .then(|| fullscreen_bubble::describe_bubble(state.width)),
         )
 }
 
 /// The address field element shared by horizontal and sidebar layouts, with
-/// its trailing popup blocker button mounted inside the pill when active.
+/// its trailing page-action buttons (Storage Access and popup blocker) mounted
+/// inside the pill when active.
 fn omnibox_element(state: &UiState, theme: &BrowserTheme, mut style: Style) -> Element<BrowserUi> {
-    let show_indicator = state.popup_indicator != PopupIndicator::Hidden;
+    let show_storage_access = state.storage_access_indicator != StorageAccessIndicator::Hidden;
+    let show_popup = state.popup_indicator != PopupIndicator::Hidden;
+    let button_count: u8 = match (show_storage_access, show_popup) {
+        (false, false) => 0,
+        (true, false) | (false, true) => 1,
+        (true, true) => 2,
+    };
     let button_size = theme.size(SizeToken::OmniboxActionButton);
     let action_inset = theme.size(SizeToken::OmniboxActionInset);
-    let trailing_inset = if show_indicator {
-        button_size + action_inset + 4.0
-    } else {
-        0.0
+    const ICON_GAP: f32 = 2.0;
+    let trailing_inset = match button_count {
+        0 => 0.0,
+        1 => button_size + action_inset + 4.0,
+        _ => 2.0 * button_size + ICON_GAP + action_inset + 4.0,
     };
-    if show_indicator {
+    if button_count > 0 {
         style.flex_direction = FlexDirection::Row;
         style.justify_content = JustifyContent::FLEX_END;
         style.align_items = AlignItems::CENTER;
+        style.gap = Size {
+            width: length(ICON_GAP),
+            height: length(0.0),
+        };
         style.padding.right = length(action_inset);
     }
-    let indicator = show_indicator.then(|| {
+    let button_style = Style {
+        flex_shrink: 0.0,
+        size: Size {
+            width: length(button_size),
+            height: length(button_size),
+        },
+        ..Style::default()
+    };
+    let storage_access_indicator = show_storage_access.then(|| {
+        Element::new::<StorageAccessButton>(StorageAccessButtonProps {
+            indicator: state.storage_access_indicator,
+            active: state.storage_access_bubble.is_some(),
+        })
+        .name("storage-access-indicator")
+        .style(button_style.clone())
+    });
+    let popup_indicator = show_popup.then(|| {
         Element::new::<PopupBlockedButton>(PopupBlockedButtonProps {
             indicator: state.popup_indicator,
             active: state.popup_bubble.is_some(),
         })
         .name("popup-indicator")
-        .style(Style {
-            flex_shrink: 0.0,
-            size: Size {
-                width: length(button_size),
-                height: length(button_size),
-            },
-            ..Style::default()
-        })
+        .style(button_style)
     });
     Element::new::<Omnibox>(OmniboxProps {
         url: state.url.clone(),
@@ -419,7 +475,8 @@ fn omnibox_element(state: &UiState, theme: &BrowserTheme, mut style: Style) -> E
     })
     .name("omnibox")
     .style(style)
-    .children(indicator)
+    .children(storage_access_indicator)
+    .children(popup_indicator)
 }
 
 /// The UI as `state` says it is laid out.
@@ -722,6 +779,16 @@ impl Chrome {
         self.tree.find("popup-bubble")
     }
 
+    /// The trailing Storage Access icon inside the address field, while shown.
+    pub fn storage_access_indicator_view(&self) -> Option<ViewId<StorageAccessButton>> {
+        self.tree.find("storage-access-indicator")
+    }
+
+    /// The floating Storage Access bubble root, while open.
+    pub fn storage_access_bubble_view(&self) -> Option<ViewId<StorageAccessBubble>> {
+        self.tree.find("storage-access-bubble")
+    }
+
     /// The floating fullscreen exit hint bubble, while visible.
     pub fn fullscreen_bubble_view(&self) -> Option<ViewId<FullscreenBubble>> {
         self.tree.find("fullscreen-bubble")
@@ -752,6 +819,27 @@ impl Chrome {
     /// outer shadow padding) in window CSS px.
     pub fn popup_bubble_card_rect(&self) -> Option<RectF> {
         let id = self.popup_bubble_view()?;
+        let bounds = self.tree.absolute_bounds(id)?;
+        Some(bounds.inset(SHADOW_MARGIN))
+    }
+
+    /// The trailing Storage Access icon's rect in window CSS px, while shown.
+    pub fn storage_access_indicator_rect(&self) -> Option<RectF> {
+        if self.state.fullscreen
+            || (self.state.layout == UiLayout::Sidebar
+                && self.state.sidebar_collapsed
+                && !self.state.sidebar_floating)
+        {
+            return None;
+        }
+        let id = self.storage_access_indicator_view()?;
+        self.tree.absolute_bounds(id)
+    }
+
+    /// The open Storage Access bubble's visible card rect (excluding transparent
+    /// outer shadow padding) in window CSS px.
+    pub fn storage_access_bubble_card_rect(&self) -> Option<RectF> {
+        let id = self.storage_access_bubble_view()?;
         let bounds = self.tree.absolute_bounds(id)?;
         Some(bounds.inset(SHADOW_MARGIN))
     }

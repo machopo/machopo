@@ -61,6 +61,7 @@ fn document(origin: &str, site: &str, embedder: CrossOriginEmbedderPolicy) -> Tr
         initiator: Some(origin.to_owned()),
         is_main_frame_navigation: false,
         has_user_activation: false,
+        has_storage_access: false,
         embedder_policy: embedder,
         referrer: None,
         referrer_policy: Default::default(),

@@ -310,6 +310,27 @@ pub trait FrameClient {
         false
     }
 
+    /// Queries the browser for whether local `frame`'s active document
+    /// currently has Storage Access (`RendererHostMsg::HasStorageAccess`).
+    /// Returns `true` when handled asynchronously by a browser coordinator.
+    fn has_storage_access(&mut self, request_id: u64, frame: crate::LocalFrameToken) -> bool {
+        let _ = (request_id, frame);
+        false
+    }
+
+    /// Requests Storage Access from the browser on behalf of local `frame`
+    /// (`RendererHostMsg::RequestStorageAccess`). Returns `true` when handled
+    /// asynchronously by a browser coordinator.
+    fn request_storage_access(
+        &mut self,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        has_user_activation: bool,
+    ) -> bool {
+        let _ = (request_id, frame, has_user_activation);
+        false
+    }
+
     /// Parent focused remote child `target` (`FocusRemoteFrame`). Nothing by
     /// default.
     fn focus_remote_frame(&mut self, target: crate::RemoteFrameToken) {
@@ -1803,6 +1824,19 @@ pub trait ScriptEngine: ParserHost {
     /// document during `BeginMainFrame`, then performs a microtask checkpoint.
     fn run_fullscreen_steps(&mut self, frame: crate::FrameId) {
         let _ = frame;
+    }
+
+    /// Applies `RendererMsg::StorageAccessResult` on `frame` inside `root`,
+    /// then performs a microtask checkpoint.
+    fn handle_storage_access_result(
+        &mut self,
+        root: crate::FrameId,
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        granted: bool,
+        consume_activation: bool,
+    ) {
+        let _ = (root, request_id, frame, granted, consume_activation);
     }
 
     /// Whether any frame inside local root `root` has queued `fullscreenchange`

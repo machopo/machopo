@@ -553,6 +553,7 @@ pub(crate) fn respond(
             was_fetched_via_cache: false,
             effective_referrer,
             permanent_redirect_url: None,
+            activate_storage_access_load: false,
         },
         expected_len: slice_len,
         body,

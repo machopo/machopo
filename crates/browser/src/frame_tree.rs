@@ -309,6 +309,9 @@ struct FrameTreeNode {
     /// (`RemoteFrameLoading`), for which proxy: none while it has no proxy
     /// there, or since a new one was made (which starts as loading there).
     told_loading: Option<(RemoteFrameToken, bool)>,
+    /// Authoritative per-document Storage Access activation bit (W3C Storage
+    /// Access API, Chromium's `RenderFrameHostImpl` storage access grant).
+    has_storage_access: bool,
 }
 
 /// A navigation sent to commit: which host (`local_token`) it was sent to,
@@ -323,6 +326,7 @@ struct Committing {
     policy_container: PolicyContainer,
     permissions_policy: PermissionsPolicy,
     loader: Option<(RendererId, u64)>,
+    has_storage_access: bool,
     /// The commit as the browser's request of the renderer it was sent to:
     /// its failure names it by this.
     request: Option<(RendererId, u64)>,
@@ -418,6 +422,7 @@ impl FrameTreeNode {
             current_loader: None,
             finished_load: false,
             told_loading: None,
+            has_storage_access: false,
         }
     }
 
@@ -1720,6 +1725,7 @@ impl FrameTree {
                 initiator: Some(serialize_origin(origin)),
                 is_main_frame_navigation: false,
                 has_user_activation: false,
+                has_storage_access: false,
                 embedder_policy: Default::default(),
                 referrer: None,
                 referrer_policy: Default::default(),
@@ -1764,6 +1770,7 @@ impl FrameTree {
                 initiator,
                 is_main_frame_navigation: true,
                 has_user_activation: false,
+                has_storage_access: false,
                 embedder_policy: Default::default(),
                 referrer: None,
                 referrer_policy: Default::default(),
@@ -1774,6 +1781,8 @@ impl FrameTree {
         params.initiator = initiator;
         // Not the parent's: the frame's, its URL's at each hop.
         params.frame_site = None;
+        // Child iframe navigations never inherit the parent's Storage Access.
+        params.has_storage_access = false;
         params
     }
 
@@ -2109,6 +2118,7 @@ impl FrameTree {
                 policy_container,
                 permissions_policy: default_policy,
                 loader: None,
+                has_storage_access: false,
                 request: None,
                 begin: None,
                 sent_at: Instant::now(),
@@ -2227,6 +2237,108 @@ impl FrameTree {
         self.node(frame)?.current_loader
     }
 
+    /// Whether `frame`'s currently committed document is in a first-party
+    /// cookie context (non-opaque origin and every ancestor is same-site).
+    pub(crate) fn is_first_party_for_cookies(&self, frame: FrameTreeNodeId) -> bool {
+        let Some(node) = self.node(frame) else {
+            return false;
+        };
+        if !node.origin.is_tuple() {
+            return false;
+        }
+        let ancestors: Vec<&url::Origin> =
+            self.ancestors(frame).map(|(_, origin)| origin).collect();
+        SiteForCookies::of_frame(&node.origin, ancestors.iter().copied())
+            .site()
+            .is_some()
+    }
+
+    /// Whether `frame`'s currently committed document holds an active
+    /// per-document Storage Access grant.
+    pub fn has_storage_access(&self, frame: FrameTreeNodeId) -> bool {
+        self.node(frame).is_some_and(|node| node.has_storage_access)
+    }
+
+    /// Updates `frame`'s currently committed document Storage Access bit.
+    pub(crate) fn set_has_storage_access(&mut self, frame: FrameTreeNodeId, granted: bool) {
+        if let Some(node) = self.node_mut(frame) {
+            node.has_storage_access = granted;
+        }
+    }
+
+    /// Records the initial per-document Storage Access activation bit on an
+    /// already recorded committing navigation entry on `frame`.
+    pub(crate) fn set_committing_storage_access(
+        &mut self,
+        frame: FrameTreeNodeId,
+        local_token: LocalFrameToken,
+        navigation_id: u64,
+        has_storage_access: bool,
+    ) {
+        if let Some(node) = self.node_mut(frame)
+            && let Some(entry) =
+                node.committing.iter_mut().rev().find(|sent| {
+                    sent.navigation_id == navigation_id && sent.local_token == local_token
+                })
+        {
+            entry.has_storage_access = has_storage_access;
+        }
+    }
+
+    /// Clears `has_storage_access` on every child frame (and pending commit)
+    /// whose `(embedded_site, top_level_site)` matches, returning every
+    /// affected `(renderer, loader)` so the caller can clear `LoaderParams`.
+    pub(crate) fn clear_storage_access_for_site(
+        &mut self,
+        embedded_site: &Site,
+        top_level_site: &Site,
+    ) -> Vec<(RendererId, u64)> {
+        if Site::of(&self.root_node.origin) != *top_level_site {
+            return Vec::new();
+        }
+        let mut loaders = Vec::new();
+        for node in self.descendants.values_mut() {
+            if Site::of(&node.origin) == *embedded_site {
+                node.has_storage_access = false;
+                if let Some(loader) = node.current_loader {
+                    loaders.push(loader);
+                }
+            }
+            for entry in &mut node.committing {
+                if Site::of(&entry.origin.origin) == *embedded_site {
+                    entry.has_storage_access = false;
+                    if let Some(loader) = entry.loader {
+                        loaders.push(loader);
+                    }
+                }
+            }
+        }
+        loaders
+    }
+
+    /// Clears `has_storage_access` on every child frame (and pending commit) in
+    /// this tab, returning every affected `(renderer, loader)`.
+    pub(crate) fn clear_all_storage_access(&mut self) -> Vec<(RendererId, u64)> {
+        let mut loaders = Vec::new();
+        for node in self.descendants.values_mut() {
+            if node.has_storage_access {
+                node.has_storage_access = false;
+                if let Some(loader) = node.current_loader {
+                    loaders.push(loader);
+                }
+            }
+            for entry in &mut node.committing {
+                if entry.has_storage_access {
+                    entry.has_storage_access = false;
+                    if let Some(loader) = entry.loader {
+                        loaders.push(loader);
+                    }
+                }
+            }
+        }
+        loaders
+    }
+
     /// Convenience wrapper recording a commit sent to `frame`'s `current` host.
     #[cfg(test)]
     pub(crate) fn committing(
@@ -2315,80 +2427,97 @@ impl FrameTree {
             }
         };
 
-        let (origin, sandbox, policy_container, permissions_policy, committed_loader, parent) = {
+        let (
+            origin,
+            sandbox,
+            policy_container,
+            permissions_policy,
+            committed_loader,
+            committed_storage_access,
+            parent,
+        ) = {
             let Some(node) = self.node_mut(frame) else {
                 return Err(BadMessageReason::CommitOfUnknownFrame);
             };
-            let (origin, sandbox, policy_container, permissions_policy, committed_loader) =
-                if navigation_id == protocol::renderer::RENDERER_COMMIT {
-                    let javascript = url
-                        .split_once(':')
-                        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("javascript"));
-                    if is_speculative || node.parent.is_none() || !javascript {
-                        return Err(BadMessageReason::CommitOfNoNavigation);
-                    }
-                    // A `javascript:` URL's document is sandboxed as the one it
-                    // replaces, and has its policy container and permissions
-                    // policy (Chromium's frame keeps its `PolicyContainerHost`).
-                    (
-                        CommittedOrigin::opaque(),
-                        node.sandbox,
-                        node.policy_container,
-                        node.permissions_policy.clone(),
-                        None,
-                    )
-                } else {
-                    let Some(at) = node.committing.iter().position(|sent| {
-                        sent.navigation_id == navigation_id && sent.local_token == local_token
-                    }) else {
-                        return Err(BadMessageReason::CommitOfNoNavigation);
-                    };
-                    if node.committing.get(at).is_some_and(|sent| sent.url != url) {
-                        return Err(BadMessageReason::CommitOfAnotherUrl);
-                    }
-                    let mut sent = node.committing.remove(at);
-                    // What the renderer asked for commits: the commit
-                    // answered it, or its frame goes with the swap.
-                    if let Some(begin) = sent.begin.take() {
-                        begin.commits();
-                    }
-                    if is_speculative {
-                        // The speculative host is taking over: discard any
-                        // uncommitted navigations for the old host as well as
-                        // older skipped commits for `local_token`, while
-                        // preserving newer commits already queued on the same
-                        // reused speculative host (`SwapRemoteToLocal` followed
-                        // immediately by another same-process navigation).
-                        let mut idx = 0usize;
-                        node.committing.retain(|entry| {
-                            let keep = idx >= at && entry.local_token == local_token;
-                            idx = idx.saturating_add(1);
-                            keep
-                        });
-                    } else {
-                        // Drop entries sent to this same host before `at`, while
-                        // keeping any concurrent speculative host's commit intact.
-                        let mut idx = 0usize;
-                        node.committing.retain(|entry| {
-                            let keep = idx >= at || entry.local_token != local_token;
-                            idx = idx.saturating_add(1);
-                            keep
-                        });
-                    }
-                    (
-                        sent.origin,
-                        sent.sandbox,
-                        sent.policy_container,
-                        sent.permissions_policy,
-                        sent.loader,
-                    )
+            let (
+                origin,
+                sandbox,
+                policy_container,
+                permissions_policy,
+                committed_loader,
+                committed_storage_access,
+            ) = if navigation_id == protocol::renderer::RENDERER_COMMIT {
+                let javascript = url
+                    .split_once(':')
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("javascript"));
+                if is_speculative || node.parent.is_none() || !javascript {
+                    return Err(BadMessageReason::CommitOfNoNavigation);
+                }
+                // A `javascript:` URL's document is sandboxed as the one it
+                // replaces, and has its policy container and permissions
+                // policy (Chromium's frame keeps its `PolicyContainerHost`).
+                (
+                    CommittedOrigin::opaque(),
+                    node.sandbox,
+                    node.policy_container,
+                    node.permissions_policy.clone(),
+                    None,
+                    false,
+                )
+            } else {
+                let Some(at) = node.committing.iter().position(|sent| {
+                    sent.navigation_id == navigation_id && sent.local_token == local_token
+                }) else {
+                    return Err(BadMessageReason::CommitOfNoNavigation);
                 };
+                if node.committing.get(at).is_some_and(|sent| sent.url != url) {
+                    return Err(BadMessageReason::CommitOfAnotherUrl);
+                }
+                let mut sent = node.committing.remove(at);
+                // What the renderer asked for commits: the commit
+                // answered it, or its frame goes with the swap.
+                if let Some(begin) = sent.begin.take() {
+                    begin.commits();
+                }
+                if is_speculative {
+                    // The speculative host is taking over: discard any
+                    // uncommitted navigations for the old host as well as
+                    // older skipped commits for `local_token`, while
+                    // preserving newer commits already queued on the same
+                    // reused speculative host (`SwapRemoteToLocal` followed
+                    // immediately by another same-process navigation).
+                    let mut idx = 0usize;
+                    node.committing.retain(|entry| {
+                        let keep = idx >= at && entry.local_token == local_token;
+                        idx = idx.saturating_add(1);
+                        keep
+                    });
+                } else {
+                    // Drop entries sent to this same host before `at`, while
+                    // keeping any concurrent speculative host's commit intact.
+                    let mut idx = 0usize;
+                    node.committing.retain(|entry| {
+                        let keep = idx >= at || entry.local_token != local_token;
+                        idx = idx.saturating_add(1);
+                        keep
+                    });
+                }
+                (
+                    sent.origin,
+                    sent.sandbox,
+                    sent.policy_container,
+                    sent.permissions_policy,
+                    sent.loader,
+                    sent.has_storage_access,
+                )
+            };
             (
                 origin,
                 sandbox,
                 policy_container,
                 permissions_policy,
                 committed_loader,
+                committed_storage_access,
                 node.parent,
             )
         };
@@ -2414,6 +2543,7 @@ impl FrameTree {
             node.url = Some(url.to_owned());
             node.committed_real_load |= crate::loader::about_path(url) != Some("blank");
             node.current_loader = committed_loader;
+            node.has_storage_access = committed_storage_access;
             if navigation_id != protocol::renderer::RENDERER_COMMIT {
                 node.last_committed_navigation_id = Some(navigation_id);
                 node.finished_load = false;
@@ -3613,6 +3743,7 @@ mod tests {
             is_post: false,
             post_data: None,
             post_initiator: None,
+            storage_access_inherit_origin: None,
             cancellation_window: false,
             held: None,
         };
@@ -4119,6 +4250,7 @@ mod tests {
                 is_post: false,
                 post_data: None,
                 post_initiator: None,
+                storage_access_inherit_origin: None,
             };
         assert!(
             tree.set_navigation(root, make_nav(10, 1, local(0), 7))
@@ -4780,6 +4912,7 @@ mod tests {
             is_post: false,
             post_data: None,
             post_initiator: None,
+            storage_access_inherit_origin: None,
             cancellation_window: false,
             held: None,
         };

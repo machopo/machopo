@@ -509,7 +509,9 @@ fn drive_with_partition(
                 | ContentsEvent::HitTestRegions(_)
                 | ContentsEvent::TakeFocus { .. }
                 | ContentsEvent::TextInputStateChanged(_)
-                | ContentsEvent::FullscreenChanged(_) => Event::Other,
+                | ContentsEvent::FullscreenChanged(_)
+                | ContentsEvent::StorageAccessPrompt { .. }
+                | ContentsEvent::StorageAccessPromptDismissed => Event::Other,
                 event => Event::Navigation(Box::new(event)),
             });
         }),

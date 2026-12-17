@@ -27,6 +27,7 @@ mod referrer;
 mod request_groups;
 mod resend;
 mod sec_fetch;
+mod storage_access;
 mod timing;
 mod whole;
 

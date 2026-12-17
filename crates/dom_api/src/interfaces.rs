@@ -50,22 +50,23 @@ use crate::typed::{
     OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
     OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16, OptionalInterface,
     OptionalNullableU32, OptionalPath2dOrString, OptionalString, OptionalTimingArg,
-    OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise, PendingPromise,
-    PendingPromiseOfUndefined, PerformanceEntryObject, PerformanceMarkObject,
-    PerformanceMeasureObject, PerformanceNavigationObject, PerformanceObject,
-    PerformanceObserverCallback, PerformanceTimingObject, PointerEventListArg, PointerEventObject,
-    PointerEventSequence, PopStateEventObject, PopoverSourceObject, PositionCallback,
-    PositionErrorCallback, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation,
-    PromiseOfAny, PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
-    PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderError,
-    ReaderResult, Records, RelatedTarget, RenderingContext, RequestInfo, ResizeObserverCallback,
-    Rest, RoundRectRadii, ScreenOrientationObject, Sequence, Serialized, SharedWorkerObject,
-    SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables,
-    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
-    StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject,
-    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
-    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
-    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
+    OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
+    PendingOrResolvedUndefined, PendingPromise, PendingPromiseOfBool, PendingPromiseOfUndefined,
+    PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
+    PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
+    PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
+    PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
+    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace,
+    PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject,
+    RadioNodeListObject, RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget,
+    RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii,
+    ScreenOrientationObject, Sequence, Serialized, SharedWorkerObject, SharedWorkerOptionsArg,
+    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
+    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
+    SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler,
+    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
+    U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
+    Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
     WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
     WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
     XhrResponse, XhrUploadObject,
@@ -81,9 +82,9 @@ use crate::{
     indexed_db, inner_text, intersection_observer, location, markup, media_query_list, menu_list,
     message, mutation_observer, navigator, node, parent_node, performance, permissions_policy,
     popover, query, range, reflect, request, resize_observer, response, screen, script, scroll,
-    select, selection, shadow_root, slot, storage, svg, svg_geometry, table, text_control,
-    text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock, websocket,
-    window, window_or_worker_global_scope, worker, xhr,
+    select, selection, shadow_root, slot, storage, storage_access, svg, svg_geometry, table,
+    text_control, text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock,
+    websocket, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -2690,6 +2691,12 @@ crate::declare! {
         attribute onfullscreenchange: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENCHANGE }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENCHANGE }>;
         #[front]
         attribute onfullscreenerror: EventHandler, get = handlers::document_handler::<{ event_type::FULLSCREENERROR }>, set = handlers::set_document_handler::<_, { event_type::FULLSCREENERROR }>;
+
+        // Storage Access API (W3C Storage Access API).
+        #[calls_script]
+        method hasStorageAccess() -> PendingPromiseOfBool = storage_access::has_storage_access;
+        #[calls_script]
+        method requestStorageAccess() -> PendingOrResolvedUndefined = storage_access::request_storage_access;
     }
 
     interface DocumentType : Node [DocumentType] {

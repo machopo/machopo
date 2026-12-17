@@ -155,6 +155,7 @@ onload = () => {
         out: Some(dir.join("out")),
         mac: false,
         block_popups: None,
+        storage_access_prompts: None,
     };
     windowless::run(&scenario, &context, &Options::default())
         .expect("top-level resize fires window before visualViewport");

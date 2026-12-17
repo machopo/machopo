@@ -1050,6 +1050,10 @@ impl<'d> Front for TestFront<'d> {
         self.ret = Some(Ret::Undefined);
     }
 
+    fn finish_resolved_bool(&mut self, value: bool) {
+        self.ret = Some(Ret::Bool(value));
+    }
+
     fn finish_strings(&mut self, strings: Vec<DomString>) {
         self.ret = Some(Ret::Strings(strings));
     }

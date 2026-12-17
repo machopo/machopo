@@ -145,6 +145,25 @@ pub struct Frames<E: FrameEngine> {
     pending_fullscreen_exits: BTreeMap<u64, PendingFullscreenExit>,
     /// Latest browser-issued fullscreen generation per local frame.
     fullscreen_generations: BTreeMap<FrameId, u64>,
+    next_storage_access_request_id: SequenceNumber<u64>,
+    pending_storage_access_requests: BTreeMap<u64, PendingStorageAccessRequest>,
+}
+
+/// Kind of in-flight Storage Access IPC request awaiting
+/// `RendererMsg::StorageAccessResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StorageAccessRequestKind {
+    Has,
+    Request,
+}
+
+/// An in-flight `Document.hasStorageAccess()` or `requestStorageAccess()`
+/// awaiting browser authorization.
+pub(crate) struct PendingStorageAccessRequest {
+    pub(crate) frame: FrameId,
+    pub(crate) document: NodeRoot,
+    pub(crate) promise: u64,
+    pub(crate) kind: StorageAccessRequestKind,
 }
 
 /// An in-flight `Element.requestFullscreen()` awaiting browser authorization.
@@ -183,6 +202,8 @@ impl<E: FrameEngine> Frames<E> {
             pending_fullscreen_requests: BTreeMap::new(),
             pending_fullscreen_exits: BTreeMap::new(),
             fullscreen_generations: BTreeMap::new(),
+            next_storage_access_request_id: SequenceNumber::starting_at(1),
+            pending_storage_access_requests: BTreeMap::new(),
         }
     }
 
@@ -1122,6 +1143,137 @@ impl<E: FrameEngine> Frames<E> {
         (reject, resolve)
     }
 
+    /// Sends `HasStorageAccess` to the browser when a browser `FrameClient`
+    /// is attached, saving the pending request under its assigned `request_id`.
+    /// Returns `false` in standalone `dom_js` hosts.
+    pub(crate) fn has_storage_access(
+        &mut self,
+        dom: &Dom,
+        document: &NodeRoot,
+        promise: u64,
+    ) -> bool {
+        let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some((frame_id, local_root, token)) = self.of_document(dom, doc_id).and_then(|frame| {
+            Some((
+                frame.id,
+                self.local_root_of(dom, frame.id)?,
+                self.token(dom, frame.id)?,
+            ))
+        }) else {
+            return false;
+        };
+        let request_id = self.next_storage_access_request_id.get_next();
+        let handled = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+            .is_some_and(|client| client.has_storage_access(request_id, token));
+        if handled {
+            self.pending_storage_access_requests.insert(
+                request_id,
+                PendingStorageAccessRequest {
+                    frame: frame_id,
+                    document: document.clone(),
+                    promise,
+                    kind: StorageAccessRequestKind::Has,
+                },
+            );
+        }
+        handled
+    }
+
+    /// Sends `RequestStorageAccess` to the browser when a browser `FrameClient`
+    /// is attached, saving the pending request under its assigned `request_id`.
+    /// Returns `false` in standalone `dom_js` hosts.
+    pub(crate) fn request_storage_access(
+        &mut self,
+        dom: &Dom,
+        document: &NodeRoot,
+        promise: u64,
+        has_user_activation: bool,
+    ) -> bool {
+        let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some((frame_id, local_root, token)) = self.of_document(dom, doc_id).and_then(|frame| {
+            Some((
+                frame.id,
+                self.local_root_of(dom, frame.id)?,
+                self.token(dom, frame.id)?,
+            ))
+        }) else {
+            return false;
+        };
+        let request_id = self.next_storage_access_request_id.get_next();
+        let handled = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+            .is_some_and(|client| {
+                client.request_storage_access(request_id, token, has_user_activation)
+            });
+        if handled {
+            self.pending_storage_access_requests.insert(
+                request_id,
+                PendingStorageAccessRequest {
+                    frame: frame_id,
+                    document: document.clone(),
+                    promise,
+                    kind: StorageAccessRequestKind::Request,
+                },
+            );
+        }
+        handled
+    }
+
+    /// Pops a pending Storage Access request matching `(root, frame, request_id)`.
+    pub(crate) fn take_pending_storage_access(
+        &mut self,
+        dom: &Dom,
+        root: FrameId,
+        frame: LocalFrameToken,
+        request_id: u64,
+    ) -> Option<PendingStorageAccessRequest> {
+        let frame_id = self.of_token(dom, frame)?;
+        if self.local_root_of(dom, frame_id) != Some(root) {
+            return None;
+        }
+        let pending = self.pending_storage_access_requests.remove(&request_id)?;
+        if pending.frame != frame_id {
+            self.pending_storage_access_requests
+                .insert(request_id, pending);
+            return None;
+        }
+        Some(pending)
+    }
+
+    /// Drains pending Storage Access promise IDs belonging to any frame in
+    /// `gone`, returning `(has_promises, request_promises)` so callers can
+    /// reject them before dropping realms.
+    pub(crate) fn take_pending_storage_access_promises_for_frames(
+        &mut self,
+        gone: &[FrameId],
+    ) -> (Vec<u64>, Vec<u64>) {
+        if gone.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut has = Vec::new();
+        let mut reqs = Vec::new();
+        self.pending_storage_access_requests.retain(|_, req| {
+            if gone.contains(&req.frame) {
+                match req.kind {
+                    StorageAccessRequestKind::Has => has.push(req.promise),
+                    StorageAccessRequestKind::Request => reqs.push(req.promise),
+                }
+                false
+            } else {
+                true
+            }
+        });
+        (has, reqs)
+    }
+
+    fn clear_storage_access_for_frame(&mut self, frame: FrameId) {
+        self.pending_storage_access_requests
+            .retain(|_, req| req.frame != frame);
+    }
+
     fn clear_fullscreen_for_frame(&mut self, frame: FrameId) {
         self.pending_fullscreen_requests
             .retain(|_, req| req.frame != frame);
@@ -1300,6 +1452,7 @@ impl<E: FrameEngine> Frames<E> {
     /// realm stayed (the initial `about:blank`'s window reused).
     pub fn set(&mut self, mut frame: LocalFrame<E>) -> Option<E::Frame> {
         self.clear_fullscreen_for_frame(frame.id);
+        self.clear_storage_access_for_frame(frame.id);
         match self.frames.get_mut(&frame.id) {
             Some(old) => {
                 frame.navigation = old.navigation.take();
@@ -1364,6 +1517,7 @@ impl<E: FrameEngine> Frames<E> {
     fn remove_ids(&mut self, gone: &[FrameId]) -> Vec<LocalFrame<E>> {
         for &id in gone {
             self.clear_fullscreen_for_frame(id);
+            self.clear_storage_access_for_frame(id);
         }
         in_order(gone)
             .into_iter()

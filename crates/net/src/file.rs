@@ -60,6 +60,7 @@ pub(crate) async fn load(url: Url) -> Result<Response, NetError> {
             was_fetched_via_cache: false,
             effective_referrer: None,
             permanent_redirect_url: None,
+            activate_storage_access_load: false,
         },
         body,
     })

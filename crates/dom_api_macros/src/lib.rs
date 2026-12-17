@@ -1424,7 +1424,9 @@ const BUFFER_TYPES: &[&str] = &[
 /// Every `dom_api::typed` return type whose `TypeDesc` is `TypeDesc::Promise(_)`.
 const PROMISE_TYPES: &[&str] = &[
     "PendingPromise",
+    "PendingPromiseOfBool",
     "PendingPromiseOfUndefined",
+    "PendingOrResolvedUndefined",
     "Promise",
     "PromiseEdge",
     "PromiseOfAnimation",

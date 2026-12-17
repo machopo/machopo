@@ -445,6 +445,7 @@ impl TabFactory for WindowTabs {
         .map_err(|e| format!("failed to start renderer: {e}"))?;
         if !self.flags.automation {
             contents.enable_interactive_ask_timeout();
+            contents.set_storage_access_prompt_enabled(true);
         }
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
@@ -478,6 +479,7 @@ impl TabFactory for WindowTabs {
         .ok_or_else(|| "opener renderer is gone".to_owned())?;
         if !self.flags.automation {
             contents.enable_interactive_ask_timeout();
+            contents.set_storage_access_prompt_enabled(true);
         }
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),

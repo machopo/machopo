@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Storage Access Embed</title>
+<style>
+  body {
+    font-family: sans-serif;
+    margin: 16px;
+    background: #ffffff;
+    color: #1f2328;
+  }
+  button {
+    padding: 8px 14px;
+    margin-right: 8px;
+    border-radius: 6px;
+    border: 1px solid #d0d7de;
+    background: #f6f8fa;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  #status {
+    margin-top: 12px;
+    font-family: monospace;
+  }
+</style>
+<h2>Embedded Identity Frame (b.localhost)</h2>
+<button id="request-btn" type="button">Request Storage Access</button>
+<button id="check-btn" type="button">Check Status</button>
+<p id="status">loading</p>
+<script>
+  const statusEl = document.getElementById("status");
+  async function updateStatus() {
+    const has = await document.hasStorageAccess();
+    statusEl.textContent = "has=" + has + "|cookie=" + document.cookie;
+  }
+  document.getElementById("request-btn").addEventListener("click", async () => {
+    statusEl.textContent = "requesting";
+    try {
+      await document.requestStorageAccess();
+      await updateStatus();
+    } catch (e) {
+      statusEl.textContent = "err:" + e.name;
+    }
+  });
+  document.getElementById("check-btn").addEventListener("click", () => {
+    updateStatus();
+  });
+  updateStatus();
+</script>

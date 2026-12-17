@@ -1795,6 +1795,10 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_resolved_undefined());
     }
 
+    fn finish_resolved_bool(&mut self, value: bool) {
+        self.with_scoped(|scoped| scoped.finish_resolved_bool(value));
+    }
+
     fn finish_resolved_bytes(&mut self, bytes: Vec<u8>, view: bool) {
         self.with_scoped(|scoped| scoped.finish_resolved_bytes(bytes, view));
     }

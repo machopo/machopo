@@ -1684,6 +1684,17 @@ pub enum RendererMsg {
         frame: crate::LocalFrameToken,
         clear_all: bool,
     },
+    /// Answer to `RendererHostMsg::HasStorageAccess` or
+    /// `RendererHostMsg::RequestStorageAccess` for `frame`. When
+    /// `consume_activation` is true, the renderer consumes transient user
+    /// activation on the frame's page before settling the promise.
+    /// @boundary size=fixed; reply=for RendererHostMsg::HasStorageAccess/RequestStorageAccess; auth=browser->renderer
+    StorageAccessResult {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        granted: bool,
+        consume_activation: bool,
+    },
     /// Orderly shutdown of the renderer main thread.
     Shutdown,
     /// The tab's next document commits in another renderer (a navigation
@@ -2458,6 +2469,23 @@ pub enum RendererHostMsg {
     DidExitFullscreenLocal {
         frame: crate::LocalFrameToken,
         generation: u64,
+    },
+    /// Queries whether `frame`'s active document currently has Storage Access
+    /// (`Document.prototype.hasStorageAccess()`). Answered with
+    /// `RendererMsg::StorageAccessResult`.
+    /// @boundary size=fixed; reply=RendererMsg::StorageAccessResult; retain=frame-tree; auth=renderer-frame
+    HasStorageAccess {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+    },
+    /// Requests unpartitioned cookie Storage Access on behalf of `frame`'s
+    /// active document (`Document.prototype.requestStorageAccess()`). Answered
+    /// with `RendererMsg::StorageAccessResult`.
+    /// @boundary size=fixed; reply=RendererMsg::StorageAccessResult; retain=frame-tree; auth=renderer-frame
+    RequestStorageAccess {
+        request_id: u64,
+        frame: crate::LocalFrameToken,
+        has_user_activation: bool,
     },
     /// The top-level document has sticky activation, the user having
     /// acted on it or a frame in it (Chromium's

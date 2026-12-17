@@ -19,8 +19,9 @@ use super::cookie_monster::CookieMonster;
 use super::cookie_monster::PersistentCookieStore;
 use super::cookie_options::{CookieOptions, SameSiteCookieContext};
 use super::cookie_partition_key::CookiePartitionKey;
-use super::cookie_util::parse_cookie_expiration_time;
+use super::cookie_util::{is_potentially_trustworthy, parse_cookie_expiration_time};
 use super::sqlite_persistent_cookie_store::Loaded;
+use super::storage_access::{StorageAccessPolicy, StorageAccessStatus};
 use super::time::Time;
 
 /// The network context's cookie jar, and its policy. Clones share the jar:
@@ -34,6 +35,9 @@ pub(crate) struct CookieJar {
     /// without one); `loading` has them until then.
     loaded: Arc<tokio::sync::OnceCell<()>>,
     loading: Arc<Mutex<Option<Loaded>>>,
+    /// Persisted Storage Access grants injected by `browser` (`None` fails
+    /// closed, treating every third-party site as ungranted).
+    storage_access_policy: Option<Arc<dyn StorageAccessPolicy>>,
 }
 
 /// The `SameSite` context of a hop of a request to `url`, of `method`
@@ -238,10 +242,18 @@ fn header_value(line: &str) -> String {
 /// with third-party cookies blocked): a first party's (schemeless, as
 /// Chromium's third-party check is) always; a third party's only if it is
 /// partitioned (it goes only with requests of the top-level site it was
-/// set in). Chromium lets a third party's through by default; machopo
-/// doesn't, as Safari doesn't.
-fn accessible(cookie: &CanonicalCookie, url: &Url, site_for_cookies: &SiteForCookies) -> bool {
-    cookie.is_partitioned() || site_for_cookies.is_first_party_schemeless(url)
+/// set in), or if Storage Access is active on this hop (which still keeps
+/// `SameSiteCookieContext::CrossSite`, so only `SameSite=None; Secure`
+/// unpartitioned cookies are unlocked).
+fn accessible(
+    cookie: &CanonicalCookie,
+    url: &Url,
+    site_for_cookies: &SiteForCookies,
+    storage_access_active: bool,
+) -> bool {
+    cookie.is_partitioned()
+        || site_for_cookies.is_first_party_schemeless(url)
+        || storage_access_active
 }
 
 /// The options cookies of a hop are read or written in.
@@ -302,10 +314,29 @@ impl Hop {
     }
 }
 
+/// Kind of network hop evaluated for per-document Storage Access activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StorageAccessHopKind {
+    /// HTTP subresource (`fetch`, XHR, images, scripts): requires exact
+    /// same-origin initiator `(scheme, host, port)` and same-origin chain.
+    Subresource,
+    /// Browser-authorized child-frame navigation: `trusted.has_storage_access`
+    /// is only set after the browser verifies a same-site initiator and
+    /// same-origin target; subsequent redirects still require a same-origin chain.
+    Navigate,
+    /// WebSocket handshake (`ws:`/`wss:`): matches `(normalized scheme, host)`
+    /// across ports because WebSocket servers commonly run on a distinct port
+    /// from the document origin while sharing cookies by host.
+    WebSocket,
+}
+
 impl CookieJar {
     /// A jar: empty, or, given a store, its persistent cookies written to
     /// it and the ones it had loaded in once they come.
-    pub(crate) fn new(store: Option<(Box<dyn PersistentCookieStore>, Loaded)>) -> Self {
+    pub(crate) fn new(
+        store: Option<(Box<dyn PersistentCookieStore>, Loaded)>,
+        storage_access_policy: Option<Arc<dyn StorageAccessPolicy>>,
+    ) -> Self {
         let (monster, loading) = match store {
             Some((store, loaded)) => (CookieMonster::with_store(store), Some(loaded)),
             None => (CookieMonster::new(), None),
@@ -314,6 +345,86 @@ impl CookieJar {
             monster: Arc::new(Mutex::new(monster)),
             loaded: Arc::default(),
             loading: Arc::new(Mutex::new(loading)),
+            storage_access_policy,
+        }
+    }
+
+    /// Computes the per-hop Storage Access status for a request to `url` with
+    /// `trusted` params (`None` when first-party, non-trustworthy, or either
+    /// `top_frame_site` or `url`'s site is opaque — no
+    /// `Sec-Fetch-Storage-Access` header is emitted in those cases).
+    ///
+    /// Any cross-site prior hop in `url_chain` clears per-document activation
+    /// (`trusted.has_storage_access`) so a cross-site redirect bounce cannot
+    /// retain `Active` status without an explicit server retry.
+    pub(crate) fn storage_access_status(
+        &self,
+        url: &Url,
+        trusted: Option<&TrustedParams>,
+        url_chain: &[Url],
+        retry_activated: bool,
+        hop_kind: StorageAccessHopKind,
+    ) -> Option<StorageAccessStatus> {
+        let trusted = trusted?;
+        if !is_potentially_trustworthy(url) {
+            return None;
+        }
+        let site_for_cookies = site_for_cookies_at(url, trusted);
+        if site_for_cookies.is_first_party_schemeless(url) {
+            return None;
+        }
+        let top_site = top_frame_site_at(url, trusted)?;
+        let hop_site = Site::of_url(url);
+        if hop_site.is_opaque() {
+            return None;
+        }
+        let granted = hop_site == top_site
+            || self
+                .storage_access_policy
+                .as_deref()
+                .is_some_and(|policy| policy.is_storage_access_allowed(&hop_site, &top_site));
+        if !granted {
+            return Some(StorageAccessStatus::None);
+        }
+        if retry_activated {
+            return Some(StorageAccessStatus::Active);
+        }
+        let target_origin = url.origin();
+        let initiator_ok = match hop_kind {
+            StorageAccessHopKind::Navigate => true,
+            StorageAccessHopKind::Subresource => {
+                target_origin.is_tuple()
+                    && trusted
+                        .initiator
+                        .as_deref()
+                        .and_then(|raw| Url::parse(raw).ok())
+                        .is_some_and(|initiator_url| initiator_url.origin() == target_origin)
+            }
+            StorageAccessHopKind::WebSocket => {
+                let url::Origin::Tuple(target_scheme, target_host, _) = &target_origin else {
+                    return Some(StorageAccessStatus::Inactive);
+                };
+                trusted
+                    .initiator
+                    .as_deref()
+                    .and_then(|raw| Url::parse(raw).ok())
+                    .is_some_and(|initiator_url| {
+                        matches!(
+                            initiator_url.origin(),
+                            url::Origin::Tuple(ref s, ref h, _)
+                                if s == target_scheme && h == target_host
+                        )
+                    })
+            }
+        };
+        let chain_same_origin = target_origin.is_tuple()
+            && url_chain
+                .iter()
+                .all(|prior| prior.origin() == target_origin);
+        if trusted.has_storage_access && initiator_ok && chain_same_origin {
+            Some(StorageAccessStatus::Active)
+        } else {
+            Some(StorageAccessStatus::Inactive)
         }
     }
 
@@ -354,9 +465,15 @@ impl CookieJar {
         url: &Url,
         trusted: Option<&TrustedParams>,
         method: &str,
+        url_chain: &[Url],
+        retry_activated: bool,
+        hop_kind: StorageAccessHopKind,
     ) -> Option<String> {
         let trusted = trusted?;
         let hop = Hop::new(url, trusted);
+        let storage_access_active = self
+            .storage_access_status(url, Some(trusted), url_chain, retry_activated, hop_kind)
+            .is_some_and(StorageAccessStatus::is_active);
         let context = context_for_request(url, &hop.site_for_cookies, trusted, method);
         let cookies = self.monster().get_cookie_list_with_options(
             url,
@@ -366,7 +483,7 @@ impl CookieJar {
         );
         let cookies: Vec<CanonicalCookie> = cookies
             .into_iter()
-            .filter(|cookie| accessible(cookie, url, &hop.site_for_cookies))
+            .filter(|cookie| accessible(cookie, url, &hop.site_for_cookies, storage_access_active))
             .collect();
         (!cookies.is_empty()).then(|| header_value(&CanonicalCookie::build_cookie_line(&cookies)))
     }
@@ -451,7 +568,17 @@ impl CookieJar {
             }
             ScriptCookies::Enabled { url, trusted, done } => {
                 let site_for_cookies = site_for_cookies_at(&url, &trusted);
-                done(site_for_cookies.is_first_party_schemeless(&url));
+                let enabled = site_for_cookies.is_first_party_schemeless(&url)
+                    || self
+                        .storage_access_status(
+                            &url,
+                            Some(&trusted),
+                            &[],
+                            false,
+                            StorageAccessHopKind::Subresource,
+                        )
+                        .is_some_and(StorageAccessStatus::is_active);
+                done(enabled);
             }
         }
     }
@@ -461,6 +588,15 @@ impl CookieJar {
     /// partition, but `HttpOnly` ones and those the policy keeps from it.
     fn cookies_for_script(&self, url: &Url, trusted: &TrustedParams) -> String {
         let hop = Hop::new(url, trusted);
+        let storage_access_active = self
+            .storage_access_status(
+                url,
+                Some(trusted),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource,
+            )
+            .is_some_and(StorageAccessStatus::is_active);
         let options = CookieOptions {
             include_httponly: false,
             ..options(context_for_script(url, &hop.site_for_cookies))
@@ -473,7 +609,7 @@ impl CookieJar {
         );
         let cookies: Vec<CanonicalCookie> = cookies
             .into_iter()
-            .filter(|cookie| accessible(cookie, url, &hop.site_for_cookies))
+            .filter(|cookie| accessible(cookie, url, &hop.site_for_cookies, storage_access_active))
             .collect();
         CanonicalCookie::build_cookie_line(&cookies)
     }
@@ -484,6 +620,15 @@ impl CookieJar {
     /// from script there.
     fn set_from_script(&self, url: &Url, trusted: &TrustedParams, line: &str) {
         let hop = Hop::new(url, trusted);
+        let storage_access_active = self
+            .storage_access_status(
+                url,
+                Some(trusted),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource,
+            )
+            .is_some_and(StorageAccessStatus::is_active);
         let options = CookieOptions {
             include_httponly: false,
             ..options(context_for_script(url, &hop.site_for_cookies))
@@ -497,7 +642,7 @@ impl CookieJar {
             CookieSourceType::Script,
         );
         if let Ok(cookie) = cookie
-            && accessible(&cookie, url, &hop.site_for_cookies)
+            && accessible(&cookie, url, &hop.site_for_cookies, storage_access_active)
         {
             let _ = self.monster().set_canonical_cookie(cookie, url, &options);
         }
@@ -514,11 +659,17 @@ impl CookieJar {
         url: &Url,
         trusted: Option<&TrustedParams>,
         headers: &[(String, String)],
+        url_chain: &[Url],
+        retry_activated: bool,
+        hop_kind: StorageAccessHopKind,
     ) {
         let Some(trusted) = trusted else {
             return;
         };
         let hop = Hop::new(url, trusted);
+        let storage_access_active = self
+            .storage_access_status(url, Some(trusted), url_chain, retry_activated, hop_kind)
+            .is_some_and(StorageAccessStatus::is_active);
         let options = options(context_for_response(url, &hop.site_for_cookies, trusted));
         let server_time = headers
             .iter()
@@ -536,7 +687,7 @@ impl CookieJar {
                 CookieSourceType::Http,
             );
             if let Ok(cookie) = cookie
-                && accessible(&cookie, url, &hop.site_for_cookies)
+                && accessible(&cookie, url, &hop.site_for_cookies, storage_access_active)
             {
                 // A cookie the context or the jar refuses is dropped, as
                 // Chromium's (it tells DevTools why; machopo doesn't yet).
@@ -550,28 +701,39 @@ impl CookieJar {
     /// Chromium's `BrowsingDataRemoverImpl::RemoveImpl` cookie deletion with
     /// CHIPS partition isolation):
     /// - In a first-party context (`site_for_cookies.is_first_party_schemeless(url)`),
-    ///   deletes every unpartitioned cookie under `url`'s registrable domain
-    ///   plus partitioned cookies belonging to the hop's partition key.
-    /// - In a third-party context, deletes only partitioned cookies belonging
-    ///   to the hop's partition key, leaving unpartitioned first-party cookies
-    ///   and other partitions untouched.
-    pub(crate) async fn clear_site_data(&self, url: &Url, trusted: &TrustedParams) {
+    ///   or a third-party context with active Storage Access, deletes every
+    ///   unpartitioned cookie under `url`'s registrable domain plus
+    ///   partitioned cookies belonging to the hop's partition key.
+    /// - In an ungranted third-party context, deletes only partitioned cookies
+    ///   belonging to the hop's partition key, leaving unpartitioned
+    ///   first-party cookies and other partitions untouched.
+    pub(crate) async fn clear_site_data(
+        &self,
+        url: &Url,
+        trusted: &TrustedParams,
+        url_chain: &[Url],
+        retry_activated: bool,
+        hop_kind: StorageAccessHopKind,
+    ) {
         self.wait_for_load().await;
         let Some(host) = url.host_str() else {
             return;
         };
         let hop = Hop::new(url, trusted);
-        let first_party = hop.site_for_cookies.is_first_party_schemeless(url);
+        let first_party_or_active = hop.site_for_cookies.is_first_party_schemeless(url)
+            || self
+                .storage_access_status(url, Some(trusted), url_chain, retry_activated, hop_kind)
+                .is_some_and(StorageAccessStatus::is_active);
         let target_key = super::cookie_monster::key(host);
         let partition_key = hop.partition_key.as_ref();
-        if !first_party && partition_key.is_none() {
+        if !first_party_or_active && partition_key.is_none() {
             return;
         }
         self.monster()
             .delete_matching_for_key(&target_key, |cookie| {
                 let in_hop_partition =
                     partition_key.is_some() && cookie.partition_key() == partition_key;
-                if first_party {
+                if first_party_or_active {
                     !cookie.is_partitioned() || in_hop_partition
                 } else {
                     in_hop_partition
@@ -606,6 +768,7 @@ mod tests {
             initiator: Some("https://a.example".to_owned()),
             is_main_frame_navigation: false,
             has_user_activation: false,
+            has_storage_access: false,
             embedder_policy: Default::default(),
             referrer: None,
             referrer_policy: Default::default(),
@@ -617,7 +780,7 @@ mod tests {
     #[test]
     fn a_hop_waits_for_the_databases_cookies() {
         let (send, loaded) = oneshot::channel();
-        let jar = CookieJar::new(Some((Box::new(NoStore), loaded)));
+        let jar = CookieJar::new(Some((Box::new(NoStore), loaded)), None);
         let url = Url::parse("https://a.example/").unwrap();
         let mut context = Context::from_waker(Waker::noop());
         let mut waiting = pin!(jar.wait_for_load());
@@ -634,8 +797,15 @@ mod tests {
         send.send(vec![cookie]).unwrap();
         assert!(waiting.as_mut().poll(&mut context).is_ready());
         assert_eq!(
-            jar.cookie_header(&url, Some(&first_party()), "GET")
-                .as_deref(),
+            jar.cookie_header(
+                &url,
+                Some(&first_party()),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            )
+            .as_deref(),
             Some("a=1")
         );
         assert!(pin!(jar.wait_for_load()).poll(&mut context).is_ready());
@@ -647,7 +817,7 @@ mod tests {
     /// that site's requests.
     #[test]
     fn a_navigations_partition_is_its_hops() {
-        let jar = CookieJar::new(None);
+        let jar = CookieJar::new(None, None);
         let url = Url::parse("https://a.example/").unwrap();
         let from_b = TrustedParams {
             site_for_cookies: Some("https://b.example".to_owned()),
@@ -656,6 +826,7 @@ mod tests {
             initiator: None,
             is_main_frame_navigation: true,
             has_user_activation: false,
+            has_storage_access: false,
             embedder_policy: Default::default(),
             referrer: None,
             referrer_policy: Default::default(),
@@ -664,10 +835,24 @@ mod tests {
             "set-cookie".to_owned(),
             "chip=1; Secure; Partitioned".to_owned(),
         )];
-        jar.set_from_response(&url, Some(&from_b), &headers);
+        jar.set_from_response(
+            &url,
+            Some(&from_b),
+            &headers,
+            &[],
+            false,
+            StorageAccessHopKind::Navigate,
+        );
         assert_eq!(
-            jar.cookie_header(&url, Some(&first_party()), "GET")
-                .as_deref(),
+            jar.cookie_header(
+                &url,
+                Some(&first_party()),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            )
+            .as_deref(),
             Some("chip=1")
         );
     }
@@ -677,11 +862,499 @@ mod tests {
     #[test]
     fn nothing_to_wait_for_without_a_database() {
         let mut context = Context::from_waker(Waker::noop());
-        let jar = CookieJar::new(None);
+        let jar = CookieJar::new(None, None);
         assert!(pin!(jar.wait_for_load()).poll(&mut context).is_ready());
         let (send, loaded) = oneshot::channel::<Vec<CanonicalCookie>>();
         drop(send);
-        let jar = CookieJar::new(Some((Box::new(NoStore), loaded)));
+        let jar = CookieJar::new(Some((Box::new(NoStore), loaded)), None);
         assert!(pin!(jar.wait_for_load()).poll(&mut context).is_ready());
+    }
+
+    struct TogglePolicy {
+        allowed: std::sync::atomic::AtomicBool,
+        embedded: Site,
+        top: Site,
+    }
+
+    impl StorageAccessPolicy for TogglePolicy {
+        fn is_storage_access_allowed(&self, embedded_site: &Site, top_frame_site: &Site) -> bool {
+            self.allowed.load(std::sync::atomic::Ordering::Relaxed)
+                && embedded_site == &self.embedded
+                && top_frame_site == &self.top
+        }
+    }
+
+    fn third_party_idp(initiator: &str, has_storage_access: bool) -> TrustedParams {
+        TrustedParams {
+            site_for_cookies: None,
+            top_frame_site: Some("https://news.example".to_owned()),
+            frame_site: Some("https://idp.example".to_owned()),
+            initiator: Some(initiator.to_owned()),
+            is_main_frame_navigation: false,
+            has_user_activation: false,
+            has_storage_access,
+            embedder_policy: Default::default(),
+            referrer: None,
+            referrer_policy: Default::default(),
+        }
+    }
+
+    #[test]
+    fn storage_access_unlocks_only_samesite_none_and_respects_revocation() {
+        let idp_url = Url::parse("https://idp.example/api").unwrap();
+        let news_url = Url::parse("https://news.example/").unwrap();
+        let policy = Arc::new(TogglePolicy {
+            allowed: std::sync::atomic::AtomicBool::new(false),
+            embedded: Site::of_url(&idp_url),
+            top: Site::of_url(&news_url),
+        });
+        let jar = CookieJar::new(
+            None,
+            Some(Arc::clone(&policy) as Arc<dyn StorageAccessPolicy>),
+        );
+
+        // Seed SameSite=None, SameSite=Lax, and SameSite=Strict unpartitioned cookies
+        // on idp.example as first-party.
+        let idp_first_party = TrustedParams {
+            site_for_cookies: Some("https://idp.example".to_owned()),
+            top_frame_site: Some("https://idp.example".to_owned()),
+            frame_site: Some("https://idp.example".to_owned()),
+            initiator: Some("https://idp.example".to_owned()),
+            ..TrustedParams::default()
+        };
+        jar.set_from_response(
+            &idp_url,
+            Some(&idp_first_party),
+            &[
+                (
+                    "set-cookie".to_owned(),
+                    "none_c=1; Secure; SameSite=None".to_owned(),
+                ),
+                (
+                    "set-cookie".to_owned(),
+                    "lax_c=2; Secure; SameSite=Lax".to_owned(),
+                ),
+                (
+                    "set-cookie".to_owned(),
+                    "strict_c=3; Secure; SameSite=Strict".to_owned(),
+                ),
+            ],
+            &[],
+            false,
+            StorageAccessHopKind::Subresource,
+        );
+
+        let active_params = third_party_idp("https://idp.example", true);
+        let inactive_params = third_party_idp("https://idp.example", false);
+        let cross_init_active = third_party_idp("https://news.example", true);
+        let same_site_cross_origin_init = third_party_idp("https://sub.idp.example", true);
+
+        // First-party never emits a Storage Access status.
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&idp_first_party),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            None
+        );
+        // Without a grant: status is None even if has_storage_access is true.
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&active_params),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::None)
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &idp_url,
+                Some(&active_params),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            None
+        );
+
+        // Grant enabled.
+        policy
+            .allowed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&inactive_params),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Inactive)
+        );
+        // Cross-site initiator stays Inactive on subresources even when has_storage_access is true.
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&cross_init_active),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Inactive)
+        );
+        // Same-site cross-origin initiator stays Inactive on subresources, but
+        // is Active on browser-authorized child iframe navigations.
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&same_site_cross_origin_init),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Inactive)
+        );
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&same_site_cross_origin_init),
+                &[],
+                false,
+                StorageAccessHopKind::Navigate
+            ),
+            Some(StorageAccessStatus::Active)
+        );
+        // WebSocket handshakes on another port of the same host inherit active Storage Access.
+        let idp_ws_port = Url::parse("https://idp.example:8889/echo").unwrap();
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_ws_port,
+                Some(&active_params),
+                &[],
+                false,
+                StorageAccessHopKind::WebSocket
+            ),
+            Some(StorageAccessStatus::Active)
+        );
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_ws_port,
+                Some(&same_site_cross_origin_init),
+                &[],
+                false,
+                StorageAccessHopKind::WebSocket
+            ),
+            Some(StorageAccessStatus::Inactive)
+        );
+        // Cross-site redirect hop in url_chain downgrades Active to Inactive.
+        let evil = Url::parse("https://evil.example/bounce").unwrap();
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&active_params),
+                &[evil],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Inactive)
+        );
+        // Cross-origin same-site redirect hop downgrades Active to Inactive
+        // (per-document Storage Access activation is origin-scoped).
+        let sub_idp = Url::parse("https://sub.idp.example/step").unwrap();
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&active_params),
+                &[sub_idp],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Inactive)
+        );
+        // Same-origin redirect chain stays Active.
+        let same_origin_step = Url::parse("https://idp.example/step").unwrap();
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&active_params),
+                &[same_origin_step],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Active)
+        );
+        // Retry upgrades Inactive to Active for this hop.
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&inactive_params),
+                &[],
+                true,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Active)
+        );
+        // Only SameSite=None; Secure is sent; Lax and Strict remain blocked.
+        assert_eq!(
+            jar.cookie_header(
+                &idp_url,
+                Some(&active_params),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            )
+            .as_deref(),
+            Some("none_c=1")
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &idp_url,
+                Some(&inactive_params),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            None
+        );
+        // Script access (`document.cookie` and `navigator.cookieEnabled`).
+        assert_eq!(jar.cookies_for_script(&idp_url, &active_params), "none_c=1");
+        assert_eq!(jar.cookies_for_script(&idp_url, &inactive_params), "");
+        jar.set_from_script(&idp_url, &active_params, "from_js=9; Secure; SameSite=None");
+        jar.set_from_script(
+            &idp_url,
+            &active_params,
+            "blocked_lax=8; Secure; SameSite=Lax",
+        );
+        let js_cookies = jar.cookies_for_script(&idp_url, &active_params);
+        assert!(js_cookies.contains("from_js=9"), "{js_cookies}");
+        assert!(!js_cookies.contains("blocked_lax=8"), "{js_cookies}");
+
+        let enabled_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slot = Arc::clone(&enabled_active);
+        jar.answer_script(ScriptCookies::Enabled {
+            url: idp_url.clone(),
+            trusted: active_params.clone(),
+            done: Box::new(move |v| slot.store(v, std::sync::atomic::Ordering::Relaxed)),
+        });
+        assert!(enabled_active.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Immediate revocation takes effect without waiting for document reload.
+        policy
+            .allowed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            jar.storage_access_status(
+                &idp_url,
+                Some(&active_params),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::None)
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &idp_url,
+                Some(&active_params),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            None
+        );
+        let enabled_after_revoke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let slot = Arc::clone(&enabled_after_revoke);
+        jar.answer_script(ScriptCookies::Enabled {
+            url: idp_url.clone(),
+            trusted: active_params.clone(),
+            done: Box::new(move |v| slot.store(v, std::sync::atomic::Ordering::Relaxed)),
+        });
+        assert!(!enabled_after_revoke.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Non-trustworthy remote HTTP never gets a Storage Access status.
+        let insecure = Url::parse("http://idp.example/api").unwrap();
+        assert_eq!(
+            jar.storage_access_status(
+                &insecure,
+                Some(&active_params),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clear_site_data_with_active_storage_access_clears_unpartitioned_cookies() {
+        let idp_url = Url::parse("https://idp.example/logout").unwrap();
+        let news_url = Url::parse("https://news.example/").unwrap();
+        let policy = Arc::new(TogglePolicy {
+            allowed: std::sync::atomic::AtomicBool::new(true),
+            embedded: Site::of_url(&idp_url),
+            top: Site::of_url(&news_url),
+        });
+        let jar = CookieJar::new(None, Some(policy));
+        let idp_fp = TrustedParams {
+            site_for_cookies: Some("https://idp.example".to_owned()),
+            top_frame_site: Some("https://idp.example".to_owned()),
+            frame_site: Some("https://idp.example".to_owned()),
+            initiator: Some("https://idp.example".to_owned()),
+            ..TrustedParams::default()
+        };
+        jar.set_from_response(
+            &idp_url,
+            Some(&idp_fp),
+            &[(
+                "set-cookie".to_owned(),
+                "sid=1; Secure; SameSite=None".to_owned(),
+            )],
+            &[],
+            false,
+            StorageAccessHopKind::Subresource,
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Inactive third-party clear must NOT clear unpartitioned cookies.
+        let inactive = third_party_idp("https://idp.example", false);
+        rt.block_on(jar.clear_site_data(
+            &idp_url,
+            &inactive,
+            &[],
+            false,
+            StorageAccessHopKind::Subresource,
+        ));
+        assert_eq!(
+            jar.cookie_header(
+                &idp_url,
+                Some(&idp_fp),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            )
+            .as_deref(),
+            Some("sid=1")
+        );
+
+        // Active third-party clear DOES clear unpartitioned cookies.
+        let active = third_party_idp("https://idp.example", true);
+        rt.block_on(jar.clear_site_data(
+            &idp_url,
+            &active,
+            &[],
+            false,
+            StorageAccessHopKind::Subresource,
+        ));
+        assert_eq!(
+            jar.cookie_header(
+                &idp_url,
+                Some(&idp_fp),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn aba_nested_frame_is_inactive_until_activated_without_persisted_grant() {
+        // A -> B -> A: site_for_cookies is null, top_frame_site == hop_site, no persisted grant.
+        let jar = CookieJar::new(None, None);
+        let a_url = Url::parse("https://a.example/frame").unwrap();
+        let a_fp = TrustedParams {
+            site_for_cookies: Some("https://a.example".to_owned()),
+            top_frame_site: Some("https://a.example".to_owned()),
+            frame_site: Some("https://a.example".to_owned()),
+            initiator: Some("https://a.example".to_owned()),
+            ..TrustedParams::default()
+        };
+        jar.set_from_response(
+            &a_url,
+            Some(&a_fp),
+            &[
+                (
+                    "set-cookie".to_owned(),
+                    "none_c=1; Secure; SameSite=None".to_owned(),
+                ),
+                (
+                    "set-cookie".to_owned(),
+                    "lax_c=2; Secure; SameSite=Lax".to_owned(),
+                ),
+            ],
+            &[],
+            false,
+            StorageAccessHopKind::Subresource,
+        );
+
+        let aba_inactive = TrustedParams {
+            site_for_cookies: None,
+            top_frame_site: Some("https://a.example".to_owned()),
+            frame_site: Some("https://a.example".to_owned()),
+            initiator: Some("https://a.example".to_owned()),
+            has_storage_access: false,
+            ..TrustedParams::default()
+        };
+        assert_eq!(
+            jar.storage_access_status(
+                &a_url,
+                Some(&aba_inactive),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Inactive)
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &a_url,
+                Some(&aba_inactive),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            None
+        );
+
+        let aba_active = TrustedParams {
+            has_storage_access: true,
+            ..aba_inactive
+        };
+        assert_eq!(
+            jar.storage_access_status(
+                &a_url,
+                Some(&aba_active),
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            ),
+            Some(StorageAccessStatus::Active)
+        );
+        assert_eq!(
+            jar.cookie_header(
+                &a_url,
+                Some(&aba_active),
+                "GET",
+                &[],
+                false,
+                StorageAccessHopKind::Subresource
+            )
+            .as_deref(),
+            Some("none_c=1")
+        );
     }
 }

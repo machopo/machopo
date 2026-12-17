@@ -252,7 +252,9 @@ impl FakeRenderer {
             ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. }
             | ContentsEvent::NavigationAbortedNoContent { .. }
-            | ContentsEvent::CspViolation { .. } => {}
+            | ContentsEvent::CspViolation { .. }
+            | ContentsEvent::StorageAccessPrompt { .. }
+            | ContentsEvent::StorageAccessPromptDismissed => {}
             event => web_contents.on_navigation_event(hosts, event),
         }
     }

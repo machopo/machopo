@@ -141,6 +141,7 @@ mod selection;
 mod shadow_root;
 mod slot;
 mod storage;
+mod storage_access;
 pub mod subresource;
 mod svg;
 mod svg_geometry;
@@ -302,6 +303,7 @@ pub use script::{
     uses_credentials,
 };
 pub use storage::{OpenedStorageArea, StorageHost, open_for_listeners};
+pub use storage_access::handle_browser_storage_access_result;
 pub use text_encoding::{DecodeChunkError, decode_text_chunk};
 pub use time_clamper::{clamp_time, coarsen_since};
 pub use timer::{Reported, next_due, report_exception, run_task, until_next_due};

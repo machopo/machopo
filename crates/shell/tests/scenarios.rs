@@ -361,6 +361,7 @@ fn run_in_window(scenario: &scenario::Scenario, path: &Path, out: &Path) -> Resu
             out: Some(out.to_owned()),
             mac: cfg!(target_os = "macos"),
             block_popups: scenario.window.block_popups,
+            storage_access_prompts: scenario.window.storage_access_prompts,
         };
         let client = Client::new(
             Box::new(move |command| commands.send(command).is_ok()),
