@@ -1437,6 +1437,32 @@ impl ScriptEngine for WasmEngine {
         self.perform_microtask_checkpoint();
     }
 
+    fn local_root_clear_selection(&mut self, root: FrameId) {
+        let _ = self.with_event_handler(root, |host, handler, document| {
+            handler.clear_selection_drag();
+            host.mutate(|cx| {
+                dom_api::clear_selection_in_tree(cx, document.get(cx.gc), None);
+            });
+        });
+    }
+
+    fn local_root_needs_drag_autoscroll(&mut self, root: FrameId) -> bool {
+        self.with_event_handler(root, |host, handler, document| {
+            handler.needs_drag_autoscroll(host, document)
+        })
+        .unwrap_or(false)
+    }
+
+    fn local_root_tick_drag_autoscroll(&mut self, root: FrameId) -> bool {
+        let moved = self
+            .with_event_handler(root, |host, handler, document| {
+                handler.tick_drag_autoscroll(host, document)
+            })
+            .unwrap_or(false);
+        self.perform_microtask_checkpoint();
+        moved
+    }
+
     fn local_root_init_focused_frame(
         &mut self,
         root: FrameId,

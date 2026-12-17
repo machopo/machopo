@@ -904,6 +904,24 @@ impl InlineContent {
     /// (excluding bidi control runs and pseudo-element runs), in logical order
     /// (HTML § 3.2.6.1 rendered text collection).
     pub(crate) fn rendered_text_for_node(&self, node: NodeId, out: &mut String) {
+        self.rendered_text_for_node_range(node, 0, u32::MAX, false, out);
+    }
+
+    /// Appends the processed text of visible runs belonging to `node` whose
+    /// source characters intersect `start_utf16..end_utf16`. When
+    /// `skip_user_select_none` is true, runs whose computed `user-select` is
+    /// `None` are omitted (used by `Selection.toString()` and copy).
+    pub(crate) fn rendered_text_for_node_range(
+        &self,
+        node: NodeId,
+        start_utf16: u32,
+        end_utf16: u32,
+        skip_user_select_none: bool,
+        out: &mut String,
+    ) {
+        if start_utf16 >= end_utf16 {
+            return;
+        }
         for (brush, source) in self.sources.iter().enumerate() {
             if self.controls.get(brush).copied().unwrap_or(false) {
                 continue;
@@ -914,11 +932,24 @@ impl InlineContent {
             if source.node != node {
                 continue;
             }
-            if self.styles[brush].0.visibility != computed_style::Visibility::Visible {
+            let style = &self.styles[brush].0;
+            if style.visibility != computed_style::Visibility::Visible {
                 continue;
             }
-            if let Some(range) = self.run_ranges.get(brush) {
-                out.push_str(&self.layout.text[range.clone()]);
+            if skip_user_select_none
+                && style.rare_inherited.user_select == computed_style::UserSelect::None
+            {
+                continue;
+            }
+            if let Some(range) = self.run_ranges.get(brush)
+                && let Some(slice) = source.byte_range_for_utf16(
+                    start_utf16,
+                    end_utf16,
+                    &self.layout.text,
+                    range.clone(),
+                )
+            {
+                out.push_str(&self.layout.text[slice]);
             }
         }
     }

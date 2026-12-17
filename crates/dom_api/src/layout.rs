@@ -27,6 +27,36 @@ pub struct Hit {
     pub hit_backdrop: bool,
 }
 
+/// Closest selectable DOM boundary point resolved by layout for a page pointer
+/// hit ([`FrameLayout::page_position_for_point`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageCaretHit {
+    /// UTF-16 code-unit `offset` within `#text` node `node`.
+    Text {
+        node: NodeId,
+        offset: u32,
+        affinity: gfx::CaretAffinity,
+    },
+    /// Before (`after == false`) or after (`after == true`) an atomic leaf
+    /// element (`<img>`, `<br>`, replaced/form element).
+    ElementEdge { node: NodeId, after: bool },
+    /// Start (`offset = 0`) of an empty selectable container.
+    EmptyContainer { node: NodeId },
+}
+
+/// Result of [`FrameLayout::page_position_for_point`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PagePositionHit {
+    /// Closest selectable caret position, if any exists.
+    pub caret: Option<PageCaretHit>,
+    /// Topmost element directly under the pointer before clamping/fallback.
+    pub hit_element: Option<NodeId>,
+    /// Whether the directly hit element (or text run's element) has effective
+    /// `user-select: none` (excluding editable elements whose used value is
+    /// `contain`).
+    pub hit_user_select_none: bool,
+}
+
 /// Vertical caret navigation step in a multi-line text control
 /// ([`FrameLayout::text_control_move_vertical`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +253,65 @@ pub trait FrameLayout: Any {
     fn rendered_text<'gc>(&self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<String> {
         let _ = (cx, element);
         None
+    }
+
+    /// Layout-aware rendered plain text for DOM range `start..end` (Blink's
+    /// `PlainText`, used by `Selection.toString()` and page copy). Returns
+    /// `None` only when no layout implementation is attached (`NoLayout`),
+    /// signalling callers to fall back to raw DOM range text.
+    fn rendered_text_in_range<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        start: (NodeRef<'gc>, u32),
+        end: (NodeRef<'gc>, u32),
+        skip_user_select_none: bool,
+    ) -> Option<String> {
+        let _ = (cx, start, end, skip_user_select_none);
+        None
+    }
+
+    /// Maps `point` (CSS px of `document`'s viewport) to the closest selectable
+    /// general-page caret position (Blink's `LayoutObject::PositionForPoint`).
+    /// Returns `None` without a laid-out frame.
+    fn page_position_for_point<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        point: PointF,
+    ) -> Option<PagePositionHit> {
+        let _ = (cx, document, point);
+        None
+    }
+
+    /// Maps `point` (CSS px of `document`'s viewport) to the closest selectable
+    /// caret position strictly within `container`'s laid-out subtree (used to
+    /// clamp drag selections inside an editing host).
+    fn page_position_for_point_in_element<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        container: NodeRef<'gc>,
+        point: PointF,
+    ) -> Option<PageCaretHit> {
+        let _ = (cx, document, container, point);
+        None
+    }
+
+    /// Performs one proportional drag-selection autoscroll step (capped at 32
+    /// CSS px) when `point` (CSS px of `document`'s viewport) lies outside the
+    /// visible bounds of a scrollable ancestor of `anchor` or `document`'s
+    /// viewport. When `dry_run` is true, reports whether scrolling can happen
+    /// without mutating scroll offsets.
+    fn drag_autoscroll_step<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        anchor: NodeRef<'gc>,
+        point: PointF,
+        dry_run: bool,
+    ) -> bool {
+        let _ = (cx, document, anchor, point, dry_run);
+        false
     }
 
     /// The first place a caret can be in editing host `host`, as last laid

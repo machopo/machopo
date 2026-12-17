@@ -2697,6 +2697,7 @@ impl BrowserView {
                                     | RendererHostMsg::ClipboardPasteAck { .. }
                                     | RendererHostMsg::WriteClipboard { .. }
                                     | RendererHostMsg::UpdateTextInputState(_)
+                                    | RendererHostMsg::SelectionFocusClaimed
                                     | RendererHostMsg::TakeFocus { .. }
                                     | RendererHostMsg::AdvanceFocusIntoRemote { .. }
                                     | RendererHostMsg::DidAdvanceFocus { .. }

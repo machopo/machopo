@@ -1,0 +1,49 @@
+# RFC 0227 進度：一般網頁文字滑鼠選取、跨 Shadow 選取與 `contenteditable` 編輯
+
+- Branch：`0227`
+- 開始日期：2026-12-17
+- 設計文件：[`README.md`](README.md)
+
+## 第 1 階段：一般頁面文字選取與複製（✅ 完成，2026-12-17）
+
+- [x] 確認第 1 階段細部決定（`1-1A`、`1-2A`、`1-3A`）
+- [x] `layout` 跨節點 `position_for_point`（含 `position_for_point_in_element`、UA shadow 回推至 host、replaced 邊界與 `contenteditable` 覆蓋 `user-select: none`）與範圍感知排版文字序列化（`BoxTree::rendered_text_in_range`、`Selection.toString()`）
+- [x] 一般頁面滑鼠選取（單擊／拖曳／Shift+點／雙擊跨 inline 選詞／三擊選段與 `<br>` 分段）、`user-select`（`auto`/`text`/`none`/`all`）、可取消 `selectstart`（含非收合守門與 `<canvas>`／控制項起選保護）、`focus` 監聽器 `select()` 保留、拖曳 I-beam 游標與 50 ms `InternalTask::DragAutoscroll`（一般頁面容器／viewport 與 `<textarea>`／`<input>` 共用）
+- [x] 一般頁面 `Cmd/Ctrl+A` 全選、`Cmd/Ctrl+C` 複製與跨 frame／跨 OOPIF 單一活躍選取（`RendererHostMsg::SelectionFocusClaimed`、`RendererMsg::ClearSelection`）
+- [x] 第 1 階段單元測試、整合測試、mutation test、`selection/` WPT 檢查與靜態檢查
+
+### 做過的檢查（第 1 階段，2026-12-17）
+
+- `cargo test --workspace -- --test-threads=8`：70 suites，7,979 passed，0 failed，3 ignored（含新增 `layout`、`browser::authorization`、`shell::selections`、`shell::clipboard` 測試）
+- `python3 scripts/test.py wpt --processes 8 selection/`：34,612 checks（34,420 subtests，192 tests），0 unexpected（移除 8 份全綠 `.ini`，縮減 2 份 `.ini`，共新增 29 個通過 subtest，並修復既有 `selection/textcontrols/click-input-after-iframe-focus.html`）
+- Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `layout`／`browser`／`dom_api`／`renderer` 關鍵邏輯的 mutant）：12/12 caught（100%）；強化自動捲動斷言過程中另抓出並修正跨 `<input>`/`<textarea>` UA shadow 拖選漏接 bug
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs`）、`python3 scripts/sanity_boundary_test.py`（21/21）：全數通過
+
+## 第 2 階段：跨 Shadow Boundary 選取與 `Selection.getComposedRanges()`（待開始）
+
+- [ ] 確認第 2 階段細部決定
+- [ ] `dom::Selection` 雙軌表示與跨樹 live 端點追蹤、flat-tree 順序比較
+- [ ] `Selection.getComposedRanges(options)` WebIDL 與 retargeting、跨 Shadow 拖選／繪製／`toString()` 接通
+- [ ] `selection/shadow-dom/` WPT 收斂與第 2 階段測試／mutation test
+
+## 第 3 階段：`contenteditable` 導覽、游標、空行高度與 `Selection.modify()`（待開始）
+
+- [ ] 確認第 3 階段細部決定
+- [ ] `layout` 空 editing host／空段落單行高度（`HasLineIfEmpty`）與跨節點視覺行查詢
+- [ ] 跨節點游標移動引擎與 `Selection.modify()`（`selection/idlharness.window.js` 全綠）
+- [ ] 同行程子 iframe 游標／IME 底線繪製修復與擴充 `FrameView::text_input_state`（自動解除 macOS `Cmd+←/→` 衝突）
+- [ ] 第 3 階段測試與 mutation test
+
+## 第 4 階段：`contenteditable` 核心文字與結構編輯（待開始）
+
+- [ ] 確認第 4 階段細部決定
+- [ ] `InputEvent.getTargetRanges()` 與 `dataTransfer`
+- [ ] `plaintext-only`／`true` 打字、NBSP 空白保護、Enter 拆段／`Shift+Enter` `<br>`、跨節點 Backspace/Delete 與段落合併、`contenteditable="false"` 原子保護、純文字剪下貼上
+- [ ] 第 4 階段測試與 mutation test
+
+## 第 5 階段：`contenteditable` 系統 IME、有界 DOM Undo/Redo 與全案收尾（待開始）
+
+- [ ] 確認第 5 階段細部決定
+- [ ] 泛化 `CompositionState` 支援 `contenteditable` 系統 IME（`CompositionEvent`、底線與候選窗追蹤）
+- [ ] 有界 DOM Undo/Redo 交易日誌（連續編輯合併與預算上限）
+- [ ] `about:demo` 示範與 `tests/scenarios/` 情境測試、WPT 收斂、更新 `docs/` 與各 crate README、全量收尾檢查

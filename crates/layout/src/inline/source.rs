@@ -292,6 +292,65 @@ impl TextSource {
         offsets
     }
 
+    /// Returns the processed-text UTF-8 byte subrange within `run_byte_range`
+    /// whose source characters intersect DOM UTF-16 range
+    /// `utf16_start..utf16_end`, or `None` when no kept character falls in that
+    /// range.
+    pub(crate) fn byte_range_for_utf16(
+        &self,
+        utf16_start: u32,
+        utf16_end: u32,
+        text: &str,
+        run_byte_range: std::ops::Range<usize>,
+    ) -> Option<std::ops::Range<usize>> {
+        if utf16_start >= utf16_end || run_byte_range.is_empty() {
+            return None;
+        }
+        if utf16_start == 0 && utf16_end >= self.length {
+            return Some(run_byte_range);
+        }
+        let mut first_byte: Option<usize> = None;
+        let mut last_byte_end: usize = 0;
+        for of in &self.kept {
+            if of.start >= utf16_end {
+                break;
+            }
+            if of.end() <= utf16_start {
+                continue;
+            }
+            for idx in 0..of.count {
+                let ch_start = of.start_of(idx);
+                if ch_start >= utf16_end {
+                    break;
+                }
+                let ch_end = of.start_of(idx.saturating_add(1));
+                let intersects = if ch_start == ch_end {
+                    ch_start >= utf16_start && ch_start < utf16_end
+                } else {
+                    ch_start < utf16_end && ch_end > utf16_start
+                };
+                if !intersects {
+                    continue;
+                }
+                let byte = usize::try_from(
+                    of.byte
+                        .saturating_add(idx.saturating_mul(u32::from(of.stride))),
+                )
+                .ok()?;
+                if byte < run_byte_range.start || byte >= run_byte_range.end {
+                    continue;
+                }
+                let ch_len = text.get(byte..)?.chars().next()?.len_utf8();
+                let ch_byte_end = byte.saturating_add(ch_len).min(run_byte_range.end);
+                if first_byte.is_none() {
+                    first_byte = Some(byte);
+                }
+                last_byte_end = last_byte_end.max(ch_byte_end);
+            }
+        }
+        first_byte.and_then(|start| (start < last_byte_end).then_some(start..last_byte_end))
+    }
+
     /// The first character kept at or after `byte`: the stretch it is in
     /// (their number, past the last) and which of the stretch's it is.
     /// Looked for from `hint`, the stretch the last lookup found, which

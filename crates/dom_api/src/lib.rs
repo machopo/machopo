@@ -123,6 +123,7 @@ pub mod module;
 mod mutation_observer;
 mod navigator;
 mod node;
+mod page_selection;
 mod parent_node;
 mod performance;
 mod permissions_policy;
@@ -265,7 +266,7 @@ pub use intersection_observer::{
 };
 pub use layout::{
     FontFaceStatusChange, FontLoadingHost, FontLoadingUpdates, FontMatchQuery, FrameLayout, Hit,
-    LayoutCell, Layouts, VerticalStep,
+    LayoutCell, Layouts, PageCaretHit, PagePositionHit, VerticalStep,
 };
 pub use lifecycle::{
     DocumentReadiness, LoadCheck, check_completed, dispatch_remote_frame_load, document_ready,
@@ -302,6 +303,7 @@ pub use script::{
     prepare_wasm_script, run_script_task, send_script_fetches, send_script_fetches_for,
     uses_credentials,
 };
+pub use selection::clear_selection_in_tree;
 pub use storage::{OpenedStorageArea, StorageHost, open_for_listeners};
 pub use storage_access::handle_browser_storage_access_result;
 pub use text_encoding::{DecodeChunkError, decode_text_chunk};

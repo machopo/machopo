@@ -589,19 +589,135 @@ pub(crate) fn contains_node<'gc>(
     Ok(allow_partial.unwrap_or(false) || cx.kind(node) == NodeKind::Text)
 }
 
-/// `toString()`: its range's text, empty while it has none. Chrome's is
-/// the text as laid out (`innerText`'s); machopo's is the range's.
+/// Computes the stringified selection value (`Selection.toString()` and copy).
+fn to_string_owned<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>) -> String {
+    let doc = cx.selection_document(this);
+    if let Some(focused) = cx.focused_element(doc)
+        && let Some(text) = crate::editing::selected_text_for_selection_string(cx, focused)
+    {
+        return text;
+    }
+    let Some(range) = range_of(cx, this) else {
+        return String::new();
+    };
+    let start = cx.range_start(range);
+    let end = cx.range_end(range);
+    if Gc::ptr_eq(start.0, end.0) && start.1 == end.1 {
+        return String::new();
+    }
+    let range_doc = cx.document_of(start.0);
+    if let Some(Some(rendered)) = cx.with_layout(range_doc, |layout| {
+        layout.rendered_text_in_range(cx, start, end, true)
+    }) {
+        return rendered;
+    }
+    let raw = if !cx.has_seen_inert() && cx.topmost_modal_dialog(range_doc).is_none() {
+        crate::range::to_string(cx, range)
+    } else {
+        crate::range::to_string_excluding_inert(cx, range)
+    };
+    match raw {
+        Ok(DomStr::Fresh(s)) => s.into_owned(),
+        Ok(DomStr::Owned(s)) => s.to_str().into_owned(),
+        Ok(DomStr::InPlace(s)) => s.borrow().to_str().into_owned(),
+        _ => String::new(),
+    }
+}
+
+/// `toString()`: for a focused non-password text control with a non-empty
+/// selection, returns that selected substring; otherwise returns layout-aware
+/// rendered plain text (`FrameLayout::rendered_text_in_range`, excluding
+/// `user-select: none` and unrendered content), falling back to raw range text
+/// only when no layout is attached (`NoLayout`).
 pub(crate) fn to_string<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Selection>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    let Some(range) = range_of(cx, this) else {
-        return Ok(DomStr::fresh(""));
-    };
-    let doc = cx.document_of(cx.range_start(range).0);
-    if !cx.has_seen_inert() && cx.topmost_modal_dialog(doc).is_none() {
-        crate::range::to_string(cx, range)
-    } else {
-        crate::range::to_string_excluding_inert(cx, range)
+    Ok(DomStr::fresh(to_string_owned(cx, this)))
+}
+
+/// Returns `document`'s current selection anchor boundary point if its
+/// selection has a live range in `document`.
+pub(crate) fn current_anchor<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+) -> Option<BoundaryPoint<'gc>> {
+    let _ = cx.document_selection_range(document)?;
+    let selection = cx.document_selection(document);
+    anchor_and_focus(cx, selection).map(|(anchor, _)| anchor)
+}
+
+/// Whether `document`'s selection currently has no range or a collapsed range.
+pub(crate) fn is_empty_or_collapsed<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> bool {
+    if cx.document_selection_range(document).is_none() {
+        return true;
+    }
+    let selection = cx.document_selection(document);
+    is_caret(cx, selection).unwrap_or(true)
+}
+
+/// Updates `document`'s selection from a user interaction (`start..end`,
+/// `backward`), creating a fresh live `Range` and scheduling `selectionchange`
+/// when the observable anchor/focus changed.
+pub(crate) fn set_user_selection<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    start: BoundaryPoint<'gc>,
+    end: BoundaryPoint<'gc>,
+    backward: bool,
+) {
+    if cx.window_of(document).is_none() || cx.is_discarded(document) {
+        return;
+    }
+    let selection = cx.document_selection(document);
+    let range = cx.create_range(start, end);
+    let _ = set(cx, selection, Some(range), backward);
+}
+
+/// Clears `document`'s selection if it currently has a range, scheduling
+/// `selectionchange`. Returns whether a range was cleared.
+pub(crate) fn clear_document_selection<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> bool {
+    if cx.document_selection_range(document).is_none() {
+        return false;
+    }
+    let selection = cx.document_selection(document);
+    set(cx, selection, None, false)
+}
+
+/// Returns the non-empty layout-aware plain text of `document`'s general-page
+/// selection for `Cmd/Ctrl+C` copy, or `None` when empty.
+pub(crate) fn selected_text_for_copy<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+) -> Option<String> {
+    if cx.window_of(document).is_none()
+        || cx.is_discarded(document)
+        || cx.document_selection_range(document).is_none()
+    {
+        return None;
+    }
+    let selection = cx.document_selection(document);
+    let text = to_string_owned(cx, selection);
+    (!text.is_empty()).then_some(text)
+}
+
+/// Clears document selections across `top` and all its local descendant
+/// documents, skipping `except` if provided (used both when another local
+/// frame or cross-process local root claims active user selection).
+pub fn clear_selection_in_tree<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    top: NodeRef<'gc>,
+    except: Option<NodeRef<'gc>>,
+) {
+    for document in crate::frame::documents_in_tree_order(cx, top) {
+        if except.is_some_and(|keep| Gc::ptr_eq(document, keep)) {
+            continue;
+        }
+        if let Some(range) = cx.document_selection_range(document) {
+            let selection = cx.document_selection(document);
+            let _ = range;
+            cx.set_selection(selection, None, false);
+            cx.schedule_selectionchange(document);
+        }
     }
 }

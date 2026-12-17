@@ -266,6 +266,11 @@ pub trait FrameClient {
         let _ = frame;
     }
 
+    /// User interaction in this local root created or extended a selection
+    /// (`RendererHostMsg::SelectionFocusClaimed`): tells the browser to clear
+    /// any active selection in other local roots of the same tab.
+    fn selection_focus_claimed(&mut self) {}
+
     /// User input activated a frame of this local root (HTML's activation
     /// notification steps ran here): the frames around it in other
     /// processes are the browser's to tell (Blink's
@@ -1181,6 +1186,25 @@ impl<'a> EngineLocalRoot<'a> {
         self.engine.local_root_set_focused_frame(self.root, target);
     }
 
+    /// Clears document selections across every frame in this local root
+    /// (`RendererMsg::ClearSelection`).
+    pub fn clear_selection(&mut self) {
+        self.engine.local_root_clear_selection(self.root);
+    }
+
+    /// Whether an active selection drag in this local root currently needs
+    /// periodic drag-autoscroll ticks (pointer outside a scrollable ancestor
+    /// or viewport that can still scroll).
+    pub fn needs_drag_autoscroll(&mut self) -> bool {
+        self.engine.local_root_needs_drag_autoscroll(self.root)
+    }
+
+    /// Performs one 50 ms drag-selection autoscroll tick in this local root,
+    /// returning `true` when any scroller moved.
+    pub fn tick_drag_autoscroll(&mut self) -> bool {
+        self.engine.local_root_tick_drag_autoscroll(self.root)
+    }
+
     /// Silently initializes this local root's freshly committed top document
     /// to `target` without firing transition focus/blur events.
     pub fn init_focused_frame(&mut self, target: crate::FocusedFrameTarget) {
@@ -1938,6 +1962,25 @@ pub trait ScriptEngine: ParserHost {
         target: crate::FocusedFrameTarget,
     ) {
         let _ = (root, target);
+    }
+
+    /// Clears document selections across local root `root`
+    /// (`RendererMsg::ClearSelection`). Nothing by default.
+    fn local_root_clear_selection(&mut self, root: crate::FrameId) {
+        let _ = root;
+    }
+
+    /// Whether local root `root` currently has an active drag selection needing
+    /// periodic autoscroll ticks. False by default.
+    fn local_root_needs_drag_autoscroll(&mut self, root: crate::FrameId) -> bool {
+        let _ = root;
+        false
+    }
+
+    /// Executes one drag-autoscroll tick for local root `root`. False by default.
+    fn local_root_tick_drag_autoscroll(&mut self, root: crate::FrameId) -> bool {
+        let _ = root;
+        false
     }
 
     /// Silently initializes local root `root`'s freshly committed top document

@@ -2747,3 +2747,116 @@ fn port_lane_left_via_io_thread_host_ignores_non_owner() {
 
     world.shutdown();
 }
+
+/// Cross-OOPIF single active selection: when child OOPIF B sends
+/// `SelectionFocusClaimed`, the browser sends `RendererMsg::ClearSelection` to
+/// the prior owning local root A (and not back to B), while a foreign renderer
+/// C spoofing `SelectionFocusClaimed` with A's or a forged `LocalFrameToken`
+/// cannot clear B's selection.
+#[test]
+fn selection_focus_claimed_clears_prior_oopif_and_rejects_spoofed_owner() {
+    let srv = simple_server();
+    let mut world = DetachedWorld::new();
+    let tab = world.new_tab();
+    let tab_attacker = world.new_tab();
+    let doc_a = world.commit_main(tab, &srv.url_for_host("a.test", "/a"));
+    let child_b = world.create_child_frame(
+        &doc_a,
+        "b",
+        SandboxFlags::NONE,
+        &srv.url_for_host("b.test", "/b"),
+    );
+    let doc_c = world.commit_main(tab_attacker, &srv.url_for_host("c.test", "/c"));
+
+    world.clear_heard(doc_a.renderer);
+    world.clear_heard(child_b.doc.renderer);
+    world.clear_heard(doc_c.renderer);
+
+    // 1. A claims selection focus -> no prior owner, so nobody receives ClearSelection.
+    world.send_from(
+        doc_a.renderer,
+        Some(doc_a.local_root),
+        RendererHostMsg::SelectionFocusClaimed,
+    );
+    assert!(
+        !world
+            .heard_for(doc_a.renderer)
+            .iter()
+            .any(|(_, m)| matches!(m, RendererMsg::ClearSelection)),
+        "claiming local root must not clear itself"
+    );
+
+    // 2. Child OOPIF B claims selection focus -> prior owner A receives ClearSelection.
+    world.clear_heard(doc_a.renderer);
+    world.clear_heard(child_b.doc.renderer);
+    world.send_from(
+        child_b.doc.renderer,
+        Some(child_b.doc.local_root),
+        RendererHostMsg::SelectionFocusClaimed,
+    );
+    assert!(
+        world.heard_for(doc_a.renderer).iter().any(
+            |(lr, m)| *lr == Some(doc_a.local_root) && matches!(m, RendererMsg::ClearSelection)
+        ),
+        "previous owning local root A must receive ClearSelection"
+    );
+    assert!(
+        !world
+            .heard_for(child_b.doc.renderer)
+            .iter()
+            .any(|(_, m)| matches!(m, RendererMsg::ClearSelection)),
+        "new owning local root B must not receive ClearSelection"
+    );
+
+    // 3. Re-claiming by B is a no-op (no self-clear).
+    world.clear_heard(doc_a.renderer);
+    world.clear_heard(child_b.doc.renderer);
+    world.send_from(
+        child_b.doc.renderer,
+        Some(child_b.doc.local_root),
+        RendererHostMsg::SelectionFocusClaimed,
+    );
+    assert!(
+        !world
+            .heard_for(child_b.doc.renderer)
+            .iter()
+            .any(|(_, m)| matches!(m, RendererMsg::ClearSelection)),
+        "re-claiming by current owner B must not self-clear"
+    );
+
+    // 4. Foreign renderer C spoofing SelectionFocusClaimed using A's or a forged
+    //    LocalFrameToken must NOT clear B's selection in tab 0.
+    world.clear_heard(child_b.doc.renderer);
+    for spoofed_lr in [Some(doc_a.local_root), Some(fresh_local_token()), None] {
+        world.send_from(
+            doc_c.renderer,
+            spoofed_lr,
+            RendererHostMsg::SelectionFocusClaimed,
+        );
+    }
+    assert!(
+        !world
+            .heard_for(child_b.doc.renderer)
+            .iter()
+            .any(|(_, m)| matches!(m, RendererMsg::ClearSelection)),
+        "spoofed SelectionFocusClaimed from foreign renderer C must not clear B"
+    );
+
+    // 5. A legitimately reclaims selection focus -> B receives ClearSelection.
+    world.clear_heard(child_b.doc.renderer);
+    world.send_from(
+        doc_a.renderer,
+        Some(doc_a.local_root),
+        RendererHostMsg::SelectionFocusClaimed,
+    );
+    assert!(
+        world
+            .heard_for(child_b.doc.renderer)
+            .iter()
+            .any(|(lr, m)| *lr == Some(child_b.doc.local_root)
+                && matches!(m, RendererMsg::ClearSelection)),
+        "prior owner B must receive ClearSelection when A reclaims"
+    );
+
+    world.shutdown();
+}

@@ -1740,4 +1740,23 @@ impl<E: FrameEngine> Frames<E> {
             client.focus_remote_frame(token);
         }
     }
+
+    /// User interaction created or extended a selection in `document`:
+    /// notifies the browser (`FrameClient::selection_focus_claimed`) to clear
+    /// selections in other local roots of the same tab.
+    pub fn selection_focus_claimed(&mut self, dom: &Dom, document: &NodeRoot) {
+        let doc_id = dom.read(|cx| cx.node_id(document.get(cx.gc)));
+        let Some(local_root) = self
+            .of_document(dom, doc_id)
+            .and_then(|frame| self.local_root_of(dom, frame.id))
+        else {
+            return;
+        };
+        if let Some(client) = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            client.selection_focus_claimed();
+        }
+    }
 }

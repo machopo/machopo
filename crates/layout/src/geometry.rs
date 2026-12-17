@@ -1235,12 +1235,177 @@ impl<'a> Geometry<'a> {
         viewport_point: PointF,
     ) -> Option<(&'a BoxFragment, PointF)> {
         let path = self.tree.own_path(self.layout_view, element)?;
-        let (fragment, offset, _, contents) = self.mapped(&path)?;
+        self.path_content_point(&path, viewport_point)
+    }
+
+    fn path_content_point(
+        &self,
+        path: &[u32],
+        viewport_point: PointF,
+    ) -> Option<(&'a BoxFragment, PointF)> {
+        let (fragment, offset, _, contents) = self.mapped(path)?;
         let unmapped = contents.unmap_point(viewport_point)?;
         Some((
             fragment,
             PointF::new(unmapped.x - offset.x, unmapped.y - offset.y),
         ))
+    }
+
+    /// Maps `viewport_point` (CSS px of the viewport) to the closest selectable
+    /// DOM boundary point (`CaretHit`) given the `paint::hit_test` result
+    /// `(hit_node, hit_text)` (Blink's `LayoutObject::PositionForPoint`).
+    ///
+    /// `is_atomic` identifies elements (such as form controls and replaced
+    /// elements) whose descendants (e.g. UA shadow trees) must never be entered
+    /// as general page selection targets.
+    pub fn position_for_point(
+        &self,
+        viewport_point: PointF,
+        hit_node: Option<NodeId>,
+        hit_text: Option<NodeId>,
+        is_atomic: &dyn Fn(NodeId) -> bool,
+        is_editable: &dyn Fn(NodeId) -> bool,
+    ) -> Option<crate::CaretHit> {
+        // 1. Direct text-run hit: map directly into the text node's enclosing
+        //    inline-formatting block so 3D transforms and ancestor scrolls are
+        //    unmapped accurately.
+        if let Some(text_id) = hit_text
+            && let Some(&box_idx) = self.tree.texts.get(&text_id)
+            && let Some(path) = self.tree.path(self.layout_view, box_idx)
+            && let Some((fragment, local_point)) = self.path_content_point(&path, viewport_point)
+            && let Some(hit) = crate::caret::position_for_point_in_lines(
+                fragment,
+                local_point,
+                is_atomic,
+                is_editable,
+            )
+        {
+            return Some(hit);
+        }
+
+        // 2. Element hit (inline, block container whitespace, or replaced leaf).
+        if let Some(node_id) = hit_node {
+            if let Some(path) = self.tree.own_path(self.layout_view, node_id) {
+                if let Some((fragment, local_point)) =
+                    self.path_content_point(&path, viewport_point)
+                {
+                    if (is_atomic(node_id) || crate::caret::is_replaced_leaf(fragment))
+                        && crate::caret::is_selectable_node(&fragment.style, node_id, is_editable)
+                    {
+                        return Some(crate::CaretHit::ElementEdge {
+                            node: node_id,
+                            after: local_point.x > fragment.size.width * 0.5,
+                        });
+                    }
+                    if let Some(hit) = crate::caret::position_for_point_in_subtree(
+                        fragment,
+                        local_point,
+                        self.scroll,
+                        self.sticky,
+                        is_atomic,
+                        is_editable,
+                    ) {
+                        return Some(hit);
+                    }
+                }
+                // Walk up ancestor blocks when the hit container has no
+                // selectable descendants (e.g. empty spacing `<div>`).
+                let mut ancestor_path = path;
+                while ancestor_path.pop().is_some() {
+                    let Some((anc_frag, anc_pt)) =
+                        self.path_content_point(&ancestor_path, viewport_point)
+                    else {
+                        continue;
+                    };
+                    if let Some(hit) = crate::caret::position_for_point_in_subtree(
+                        anc_frag,
+                        anc_pt,
+                        self.scroll,
+                        self.sticky,
+                        is_atomic,
+                        is_editable,
+                    ) {
+                        return Some(hit);
+                    }
+                }
+            } else {
+                // Inline element without its own `BoxFragment`: search the
+                // enclosing block(s) containing its inline boxes.
+                let mut best_block: Option<(f32, &'a BoxFragment, PointF)> = None;
+                for path in self.tree.paths(self.layout_view, node_id) {
+                    let Some((fragment, local_point)) =
+                        self.path_content_point(&path, viewport_point)
+                    else {
+                        continue;
+                    };
+                    let dy = if local_point.y < 0.0 {
+                        -local_point.y
+                    } else if local_point.y > fragment.size.height {
+                        local_point.y - fragment.size.height
+                    } else {
+                        0.0
+                    };
+                    if best_block
+                        .as_ref()
+                        .is_none_or(|(best_dy, _, _)| dy.total_cmp(best_dy).is_lt())
+                    {
+                        best_block = Some((dy, fragment, local_point));
+                    }
+                }
+                if let Some((_, fragment, local_point)) = best_block
+                    && let Some(hit) = crate::caret::position_for_point_in_subtree(
+                        fragment,
+                        local_point,
+                        self.scroll,
+                        self.sticky,
+                        is_atomic,
+                        is_editable,
+                    )
+                {
+                    return Some(hit);
+                }
+            }
+        }
+
+        // 3. Fallback to the document root (`LayoutView`), e.g. click below
+        //    `<body>` or outside any element box.
+        let root_point = PointF::new(
+            viewport_point.x + self.viewport_scroll.x,
+            viewport_point.y + self.viewport_scroll.y,
+        );
+        crate::caret::position_for_point_in_subtree(
+            self.layout_view,
+            root_point,
+            self.scroll,
+            self.sticky,
+            is_atomic,
+            is_editable,
+        )
+    }
+
+    /// Maps `viewport_point` to the closest selectable caret position strictly
+    /// within `container`'s subtree (used to clamp drag selections inside an
+    /// editing host even when the pointer moves over an external or out-of-flow
+    /// `user-select: none` element). Falls back to [`crate::CaretHit::EmptyContainer`]
+    /// when `container` has a laid-out box with no selectable descendants.
+    pub fn position_for_point_in_element(
+        &self,
+        viewport_point: PointF,
+        container: NodeId,
+        is_atomic: &dyn Fn(NodeId) -> bool,
+        is_editable: &dyn Fn(NodeId) -> bool,
+    ) -> Option<crate::CaretHit> {
+        let path = self.tree.own_path(self.layout_view, container)?;
+        let (fragment, local_point) = self.path_content_point(&path, viewport_point)?;
+        crate::caret::position_for_point_in_subtree(
+            fragment,
+            local_point,
+            self.scroll,
+            self.sticky,
+            is_atomic,
+            is_editable,
+        )
+        .or(Some(crate::CaretHit::EmptyContainer { node: container }))
     }
 
     /// Maps `local_rect` (in `element`'s local content space, relative to its

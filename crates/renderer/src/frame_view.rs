@@ -3962,6 +3962,226 @@ impl dom_api::FrameLayout for Frame {
             .with_token(|token| self.selected().rendered_text(cx, token, element))
     }
 
+    fn rendered_text_in_range<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        start: (NodeRef<'gc>, u32),
+        end: (NodeRef<'gc>, u32),
+        skip_user_select_none: bool,
+    ) -> Option<String> {
+        Some(self.shared.with_token(|token| {
+            self.selected()
+                .box_tree
+                .as_ref()
+                .map_or_else(String::new, |box_tree| {
+                    box_tree.rendered_text_in_range(cx, token, start, end, skip_user_select_none)
+                })
+        }))
+    }
+
+    fn page_position_for_point<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        point: PointF,
+    ) -> Option<dom_api::PagePositionHit> {
+        let doc_id = cx.node_id(document);
+        let view = self.view.view_of_mut(doc_id)?;
+        let hit = view.hit_test(point);
+        // Retarget hits inside a UA shadow tree (e.g. `<input>` / `<textarea>`
+        // inner editor) up to the light-DOM host so page drag selection treats
+        // the control atomically instead of leaking UA shadow `#text` nodes.
+        let mut hit_element = hit.element;
+        let mut hit_text = hit.text;
+        if let Some(el_id) = hit_element
+            && let Some(mut cur) = cx.node_by_id(el_id)
+        {
+            while let Some(host) = {
+                let root = cx.root_node(cur, false);
+                cx.shadow_host(root).filter(|&h| {
+                    cx.user_agent_shadow_root(h)
+                        .is_some_and(|ua| NodeRef::ptr_eq(ua, root))
+                })
+            } {
+                cur = host;
+                hit_element = Some(cx.node_id(cur));
+                hit_text = None;
+            }
+        }
+        let hit_user_select_none = hit_element.is_some_and(|el_id| {
+            cx.node_by_id(el_id).is_some_and(|el| {
+                cx.editing_host_of(el).is_none()
+                    && self.shared.with_token(|token| {
+                        cx.computed_style(el, token).is_some_and(|style| {
+                            style.rare_inherited.user_select == computed_style::UserSelect::None
+                        })
+                    })
+            })
+        });
+        if hit_user_select_none {
+            return Some(dom_api::PagePositionHit {
+                caret: None,
+                hit_element,
+                hit_user_select_none: true,
+            });
+        }
+        let is_atomic = |id: NodeId| {
+            cx.node_by_id(id)
+                .is_some_and(|n| cx.editing_ignores_content(n))
+        };
+        let is_editable = |id: NodeId| {
+            cx.node_by_id(id)
+                .is_some_and(|n| cx.editing_host_of(n).is_some())
+        };
+        let caret = view
+            .geometry()?
+            .position_for_point(point, hit_element, hit_text, &is_atomic, &is_editable)
+            .map(map_caret_hit);
+        Some(dom_api::PagePositionHit {
+            caret,
+            hit_element,
+            hit_user_select_none: false,
+        })
+    }
+
+    fn page_position_for_point_in_element<'gc>(
+        &self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        container: NodeRef<'gc>,
+        point: PointF,
+    ) -> Option<dom_api::PageCaretHit> {
+        let view = self.view.view_of(cx.node_id(document))?;
+        let is_atomic = |id: NodeId| {
+            cx.node_by_id(id)
+                .is_some_and(|n| cx.editing_ignores_content(n))
+        };
+        let is_editable = |id: NodeId| {
+            cx.node_by_id(id)
+                .is_some_and(|n| cx.editing_host_of(n).is_some())
+        };
+        view.geometry()?
+            .position_for_point_in_element(point, cx.node_id(container), &is_atomic, &is_editable)
+            .map(map_caret_hit)
+    }
+
+    fn drag_autoscroll_step<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        anchor: NodeRef<'gc>,
+        point: PointF,
+        dry_run: bool,
+    ) -> bool {
+        let doc_id = cx.node_id(document);
+        let ancestors: Vec<NodeId> =
+            std::iter::successors(Some(anchor), |&node| cx.flat_tree_parent(node))
+                .filter(|&node| cx.kind(node) == dom::NodeKind::Element)
+                .map(|node| cx.node_id(node))
+                .collect();
+        let before = (!dry_run).then(|| self.view.scroll_offsets());
+        let Some(view) = self.view.view_of_mut(doc_id) else {
+            return false;
+        };
+        let mut container_moved = false;
+        let mut viewport_moved = false;
+        for el_id in ancestors {
+            let (scroller, padding_box) = {
+                let (Some(box_tree), Some(root_frag)) =
+                    (view.box_tree.as_ref(), view.fragment.as_ref())
+                else {
+                    break;
+                };
+                let Some(frag) = box_tree.fragment_of(root_frag, el_id) else {
+                    continue;
+                };
+                let Some((_, mut scroller)) = scroll::scroll_container(frag) else {
+                    continue;
+                };
+                if frag.is_inner_editor {
+                    scroller.node.user_scrollable_horizontal = true;
+                    if frag.style.overflow_y != computed_style::Overflow::Visible {
+                        scroller.node.user_scrollable_vertical = true;
+                    }
+                }
+                let Some(el_box) = view.element_box(el_id) else {
+                    continue;
+                };
+                let Some(block) = el_box.block else {
+                    continue;
+                };
+                let left = el_box.border_box.x + block.border[3];
+                let top = el_box.border_box.y + block.border[0];
+                let right = el_box.border_box.x + el_box.border_box.width - block.border[1];
+                let bottom = el_box.border_box.y + el_box.border_box.height - block.border[2];
+                (scroller, (left, top, right, bottom))
+            };
+            let (left, top, right, bottom) = padding_box;
+            let dx = if scroller.node.user_scrollable_horizontal {
+                autoscroll_axis_delta(point.x, left, right)
+            } else {
+                0.0
+            };
+            let dy = if scroller.node.user_scrollable_vertical {
+                autoscroll_axis_delta(point.y, top, bottom)
+            } else {
+                0.0
+            };
+            if dx == 0.0 && dy == 0.0 {
+                continue;
+            }
+            let mut rest = PointF::new(dx, dy);
+            if dry_run {
+                let mut offset = view
+                    .scroll
+                    .containers
+                    .get(&el_id)
+                    .copied()
+                    .unwrap_or_default();
+                if scroller.scroll_by(&mut offset, &mut rest) {
+                    return true;
+                }
+            } else if view.scroll.scroll_by(Some(el_id), &scroller, &mut rest) {
+                container_moved = true;
+                break;
+            }
+        }
+        if !container_moved && let Some(viewport_scroller) = view.scroll.viewport_node {
+            let dx = if viewport_scroller.node.user_scrollable_horizontal {
+                autoscroll_axis_delta(point.x, 0.0, view.viewport.width)
+            } else {
+                0.0
+            };
+            let dy = if viewport_scroller.node.user_scrollable_vertical {
+                autoscroll_axis_delta(point.y, 0.0, view.viewport.height)
+            } else {
+                0.0
+            };
+            if dx != 0.0 || dy != 0.0 {
+                let mut rest = PointF::new(dx, dy);
+                if dry_run {
+                    let mut offset = view.scroll.viewport;
+                    if viewport_scroller.scroll_by(&mut offset, &mut rest) {
+                        return true;
+                    }
+                } else if view.scroll.scroll_by(None, &viewport_scroller, &mut rest) {
+                    viewport_moved = true;
+                }
+            }
+        }
+        if dry_run {
+            return false;
+        }
+        let moved = container_moved || viewport_moved;
+        if moved {
+            if let Some(before) = &before {
+                let _ = self.view.containers_moved(before);
+            }
+            self.view.scrolled_by_script = true;
+        }
+        moved
+    }
+
     fn first_caret_position<'gc>(
         &self,
         cx: &Cx<'_, 'gc>,
@@ -4363,6 +4583,37 @@ impl dom_api::FrameLayout for Frame {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+/// Maps `layout::CaretHit` to the engine-facing `dom_api::PageCaretHit`.
+fn map_caret_hit(hit: layout::CaretHit) -> dom_api::PageCaretHit {
+    match hit {
+        layout::CaretHit::Text {
+            node,
+            offset,
+            affinity,
+        } => dom_api::PageCaretHit::Text {
+            node,
+            offset,
+            affinity,
+        },
+        layout::CaretHit::ElementEdge { node, after } => {
+            dom_api::PageCaretHit::ElementEdge { node, after }
+        }
+        layout::CaretHit::EmptyContainer { node } => dom_api::PageCaretHit::EmptyContainer { node },
+    }
+}
+
+/// Computes a proportional drag-autoscroll delta along one axis when `coord`
+/// lies outside `[min, max]`, clamped to `[4, 32]` CSS px per 50 ms tick.
+fn autoscroll_axis_delta(coord: f32, min: f32, max: f32) -> f32 {
+    if coord < min {
+        -((min - coord) * 0.25).clamp(4.0, 32.0)
+    } else if coord > max {
+        ((coord - max) * 0.25).clamp(4.0, 32.0)
+    } else {
+        0.0
     }
 }
 

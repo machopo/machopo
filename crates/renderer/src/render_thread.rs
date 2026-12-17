@@ -738,6 +738,7 @@ struct LocalRootWidget {
     initial_focused_frame: FocusedFrameTarget,
     last_main_frame: f64,
     next_caret_blink: Option<Instant>,
+    drag_autoscroll_scheduled: bool,
     new_content_due: Option<Instant>,
     empty_frame_wanted: bool,
     activation_told: bool,
@@ -1281,6 +1282,11 @@ impl RenderThread {
             InternalTask::CaretBlink(root) => {
                 if let Some(mut active) = self.active_root(root) {
                     active.blink_caret();
+                }
+            }
+            InternalTask::DragAutoscroll(root) => {
+                if let Some(mut active) = self.active_root(root) {
+                    active.tick_drag_autoscroll();
                 }
             }
             InternalTask::Intersections(root) => {
@@ -1913,6 +1919,7 @@ impl RenderThread {
             },
             last_main_frame: 0.0,
             next_caret_blink: None,
+            drag_autoscroll_scheduled: false,
             new_content_due: None,
             empty_frame_wanted: false,
             activation_told: false,
@@ -2160,6 +2167,7 @@ impl RenderThread {
                 initial_focused_frame: FocusedFrameTarget::Local(opened.local_root),
                 last_main_frame: 0.0,
                 next_caret_blink: None,
+                drag_autoscroll_scheduled: false,
                 new_content_due: None,
                 empty_frame_wanted: false,
                 activation_told: false,
@@ -3331,6 +3339,11 @@ impl RenderThread {
             RendererMsg::SetFocusedFrame { target } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.set_focused_frame(target);
+                }
+            }
+            RendererMsg::ClearSelection => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.clear_selection();
                 }
             }
             RendererMsg::AdvanceFocus {

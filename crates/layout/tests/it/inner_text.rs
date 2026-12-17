@@ -486,3 +486,57 @@ fn select_option_with_block_child_and_dynamic_update() {
     assert_eq!(sel_text.as_deref(), Some("123\nabc"));
     assert_eq!(dyn_text.as_deref(), Some("ABC"));
 }
+
+#[test]
+fn rendered_text_in_range_respects_bounds_user_select_none_visibility_and_blocks() {
+    let page = Page::new(
+        "<div id=root>\
+           <p id=p1>hello world</p>\
+           <div id=us style='user-select:none'>nope<span id=ok style='user-select:text'>YES</span>nope2</div>\
+           <div id=hid style='display:none'>gone</div>\
+           <div id=vis style='visibility:hidden'>invis</div>\
+           <div id=ed contenteditable style='user-select:none'>edit-me</div>\
+           <p id=p2>line1<br>line2</p>\
+           <table><tr><td id=c1>A</td><td id=c2>B</td></tr><tr><td id=c3>C</td></tr></table>\
+         </div>",
+    );
+    page.dom.read(|cx| {
+        let doc = page.document.get(cx.gc);
+        let root = find_by_id(cx, doc, "root").unwrap();
+        let p1 = find_by_id(cx, doc, "p1").unwrap();
+        let p1_text = cx.first_child(p1).unwrap();
+        let p2 = find_by_id(cx, doc, "p2").unwrap();
+        let p2_last = cx.last_child(p2).unwrap();
+        let hid = find_by_id(cx, doc, "hid").unwrap();
+        let hid_text = cx.first_child(hid).unwrap();
+
+        // Single-text fast path substring.
+        let sub =
+            page.tree
+                .rendered_text_in_range(cx, &page.token, (p1_text, 2), (p1_text, 8), true);
+        assert_eq!(sub, "llo wo");
+
+        // Entire `display: none` range returns empty string.
+        let hidden =
+            page.tree
+                .rendered_text_in_range(cx, &page.token, (hid_text, 0), (hid_text, 4), true);
+        assert_eq!(hidden, "");
+
+        // Multi-node range: excludes `user-select: none`, includes nested `user-select: text`
+        // and editable `user-select: none`, omits `display: none` & `visibility: hidden`,
+        // preserves `<p>`, `<br>`, and table separators.
+        let whole =
+            page.tree
+                .rendered_text_in_range(cx, &page.token, (p1_text, 6), (p2_last, 5), true);
+        assert_eq!(whole, "world\n\nYES\nedit-me\n\nline1\nline2");
+
+        // Including table cells at end of root.
+        let full_root =
+            page.tree
+                .rendered_text_in_range(cx, &page.token, (root, 0), (root, 7), true);
+        assert_eq!(
+            full_root,
+            "hello world\n\nYES\nedit-me\n\nline1\nline2\n\nA\tB\nC"
+        );
+    });
+}

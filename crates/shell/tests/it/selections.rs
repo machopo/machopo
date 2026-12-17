@@ -281,3 +281,154 @@ onload = () => setTimeout(() => {
         "hidden=btn ancestor=btn scroll=deep:0 frame=btn:BODY"
     );
 }
+
+/// General page mouse text selection end-to-end: forward/backward drag across
+/// inline spans, Shift+click extend, double-click cross-inline word selection,
+/// triple-click paragraph & `<br>`-split selection, `user-select: none` and
+/// `user-select: all`, cancelable `selectstart`, and same-process child iframe
+/// clearing top-level selection.
+#[test]
+fn page_mouse_selection_interactions() {
+    use protocol::input::{InputEvent, Modifiers, MouseButton};
+
+    let url = page(
+        "page-mouse-selection.html",
+        r#"<!DOCTYPE html>
+<style>
+  html, body { margin: 0; font: 16px/20px monospace; }
+  p, div { margin: 0; height: 20px; }
+  iframe { border: 0; width: 200px; height: 24px; display: block; }
+</style>
+<p id="p1">hel<b>lo</b> world</p>
+<p id="p2" style="height:40px">line1<br>line2</p>
+<div id="none" style="user-select:none">unselectable</div>
+<div id="all" style="user-select:all">pick <i>every</i> word</div>
+<div id="block">cancelable text</div>
+<iframe id="child" srcdoc="<style>html,body{margin:0;font:16px/20px monospace}</style><div id=c>child text</div>"></iframe>
+<script>
+const log = [];
+const snap = label => {
+  const s = getSelection();
+  log.push(`${label}=${s.toString().replace(/\n/g,'\\n')}[${s.direction}]`);
+  document.title = log.join('|');
+};
+document.getElementById('block').addEventListener('selectstart', e => {
+  log.push(`ss:${e.bubbles}:${e.cancelable}:${e.composed}:${e.isTrusted}`);
+  e.preventDefault();
+});
+window.addEventListener('mouseup', e => {
+  if (e.clientY < 20) snap(e.detail === 2 ? 'dbl' : e.shiftKey ? 'shift' : 'drag');
+  else if (e.clientY < 60) snap('triple');
+  else if (e.clientY < 80) snap('none');
+  else if (e.clientY < 100) snap('all');
+  else if (e.clientY < 120) snap('canceled');
+});
+const child = document.getElementById('child');
+child.onload = () => {
+  child.contentDocument.addEventListener('mouseup', () => {
+    log.push(`topAfterChild=${getSelection().rangeCount}:${child.contentDocument.getSelection().toString()}`);
+    document.title = log.join('|');
+  });
+};
+</script>"#,
+    );
+
+    let down = |x, y, count, modifiers| InputEvent::MouseDown {
+        x,
+        y,
+        button: MouseButton::Left,
+        buttons: MouseButton::Left.buttons_bit(),
+        modifiers,
+        click_count: count,
+    };
+    let move_to = |x, y| InputEvent::MouseMove {
+        x,
+        y,
+        buttons: MouseButton::Left.buttons_bit(),
+        modifiers: Modifiers::NONE,
+    };
+    let up = |x, y, count, modifiers| InputEvent::MouseUp {
+        x,
+        y,
+        button: MouseButton::Left,
+        buttons: 0,
+        modifiers,
+        click_count: count,
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+
+    let input = [
+        // 1. Forward drag across `hel<b>lo</b>`: y = 10, x = 2..50.
+        down(2.0, 10.0, 1, Modifiers::NONE),
+        move_to(50.0, 10.0),
+        up(50.0, 10.0, 1, Modifiers::NONE),
+        // 2. Shift+click further right (x = 120) extends forward to "hello world".
+        down(120.0, 10.0, 1, shift),
+        up(120.0, 10.0, 1, shift),
+        // 3. Double-click on `lo` (x = 34, y = 10) selects whole cross-inline word "hello".
+        down(34.0, 10.0, 2, Modifiers::NONE),
+        up(34.0, 10.0, 2, Modifiers::NONE),
+        // 4. Clicking `user-select: none` (y = 70) leaves "hello" untouched!
+        down(20.0, 70.0, 1, Modifiers::NONE),
+        up(20.0, 70.0, 1, Modifiers::NONE),
+        // 5. Triple-click on `line1` of `<p>line1<br>line2</p>` (y = 30) selects "line1" only.
+        down(20.0, 30.0, 3, Modifiers::NONE),
+        up(20.0, 30.0, 3, Modifiers::NONE),
+        // 6. Clicking `user-select: all` (y = 90) selects "pick every word".
+        down(20.0, 90.0, 1, Modifiers::NONE),
+        up(20.0, 90.0, 1, Modifiers::NONE),
+        // 7. Dragging `#block` with `selectstart.preventDefault()` (y = 110) keeps "pick every word".
+        down(10.0, 110.0, 1, Modifiers::NONE),
+        move_to(80.0, 110.0),
+        up(80.0, 110.0, 1, Modifiers::NONE),
+        // 8. Double-clicking inside child `<iframe>` (y = 130) selects "child" and clears top selection!
+        down(15.0, 130.0, 2, Modifiers::NONE),
+        up(15.0, 130.0, 2, Modifiers::NONE),
+    ];
+
+    let frame = headless::render_after_input(&url, Size::new(300, 200), 1.0, true, &input)
+        .expect("page renders");
+    let log = frame.title.unwrap_or_default();
+    let entries: Vec<&str> = log.split('|').collect();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.starts_with("drag=hel") && e.ends_with("[forward]")),
+        "forward drag failed: {log}"
+    );
+    assert!(
+        entries.contains(&"shift=hello world[forward]"),
+        "Shift+click extend failed: {log}"
+    );
+    assert!(
+        entries.contains(&"dbl=hello[forward]"),
+        "cross-inline double-click failed: {log}"
+    );
+    assert!(
+        entries.contains(&"none=hello[forward]"),
+        "user-select:none must keep prior selection: {log}"
+    );
+    assert!(
+        entries.contains(&"triple=line1[forward]"),
+        "triple-click <br>-split failed: {log}"
+    );
+    assert!(
+        entries.contains(&"all=pick every word[forward]"),
+        "user-select:all failed: {log}"
+    );
+    assert!(
+        entries.contains(&"ss:true:true:false:true"),
+        "selectstart properties mismatch: {log}"
+    );
+    assert!(
+        entries.contains(&"canceled=pick every word[forward]"),
+        "preventDefault() on selectstart must keep prior selection: {log}"
+    );
+    assert!(
+        entries.contains(&"topAfterChild=0:child"),
+        "selecting in child iframe must clear top frame selection: {log}"
+    );
+}

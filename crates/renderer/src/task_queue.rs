@@ -154,6 +154,10 @@ pub(crate) enum InternalTask {
     RetryBlockedScripts(LocalFrameToken),
     /// The caret blinks (Blink's `FrameCaret` timer).
     CaretBlink(LocalFrameToken),
+    /// Periodic 50 ms autoscroll tick during an active pointer drag selection
+    /// outside viewport or scroll container bounds (Blink's
+    /// `AutoscrollController`).
+    DragAutoscroll(LocalFrameToken),
     /// The intersection observers' `delay` is up: a frame for them (Blink's
     /// `ScheduleDelayedIntersection`).
     Intersections(LocalFrameToken),
@@ -187,6 +191,7 @@ impl InternalTask {
             | Self::ChildCommit(..)
             | Self::RetryBlockedScripts(_)
             | Self::CaretBlink(_)
+            | Self::DragAutoscroll(_)
             | Self::Intersections(_)
             | Self::NavigationCancellationWindowEnded(..)
             | Self::NewContentTimeout(_)

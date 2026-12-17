@@ -514,3 +514,196 @@ fn forged_zero_token_and_invalid_utf8_bad_message_while_stale_token_ignored() {
     );
     assert!(h_utf8.view.web_contents().is_crashed());
 }
+
+#[test]
+fn general_page_select_all_copy_cursor_and_drag_autoscroll() {
+    use protocol::input::MouseButton;
+    use protocol::renderer::CursorType;
+
+    let mut h = ClipboardHarness::new(false);
+    h.load_html(
+        "<!DOCTYPE html><style>\
+         html, body { margin: 0; font: 16px/20px monospace; }\
+         #box { width: 200px; height: 60px; overflow: auto; border: 1px solid #000; }\
+         #ta { width: 200px; height: 40px; font: 16px/20px monospace; }\
+         </style>\
+         <p id=p1>alpha <span style='user-select:none'>SECRET</span> beta</p>\
+         <p style='display:none'>HIDDEN</p>\
+         <div id=gap style='height:40px'></div>\
+         <div id=ed contenteditable>host text</div>\
+         <div id=box>line01<br>line02<br>line03<br>line04<br>line05<br>line06<br>line07<br>line08<br>line09<br>line10</div>\
+         <textarea id=ta>t1\nt2\nt3\nt4\nt5\nt6\nt7\nt8\nt9\nt10</textarea>\
+         <script>\
+         window.selectStarts = 0;\
+         document.addEventListener('selectstart', () => { window.selectStarts++; });\
+         </script>",
+    );
+    let mods = h.shortcut_mods();
+
+    // 1. Cmd/Ctrl+A on general page selects body and fires selectstart once.
+    h.send_inputs_and_wait(vec![
+        ClipboardHarness::key_event(true, "a", "", mods),
+        ClipboardHarness::key_event(false, "a", "", mods),
+    ]);
+    assert_eq!(h.eval_string("window.selectStarts"), "1");
+    let sel_text = h.eval_string("getSelection().toString()");
+    assert!(sel_text.contains("alpha") && sel_text.contains("beta"));
+    assert!(
+        !sel_text.contains("SECRET"),
+        "must exclude user-select:none"
+    );
+    assert!(!sel_text.contains("HIDDEN"), "must exclude display:none");
+
+    // 2. Cmd/Ctrl+A again while already non-collapsed does NOT fire selectstart again.
+    h.send_inputs_and_wait(vec![
+        ClipboardHarness::key_event(true, "a", "", mods),
+        ClipboardHarness::key_event(false, "a", "", mods),
+    ]);
+    assert_eq!(h.eval_string("window.selectStarts"), "1");
+
+    // 3. Cmd/Ctrl+C copies layout-aware general-page Selection.toString().
+    h.send_inputs_and_wait(vec![
+        ClipboardHarness::key_event(true, "c", "", mods),
+        ClipboardHarness::key_event(false, "c", "", mods),
+    ]);
+    let copied = h.clipboard.get().expect("general page copied");
+    assert!(copied.contains("alpha") && copied.contains("beta"));
+    assert!(!copied.contains("SECRET"));
+    assert!(!copied.contains("HIDDEN"));
+
+    // 4. Cmd/Ctrl+A inside contenteditable selects only that editing host.
+    h.eval_string("(() => { getSelection().removeAllRanges(); document.getElementById('ed').focus(); return 'ok'; })()");
+    h.send_inputs_and_wait(vec![
+        ClipboardHarness::key_event(true, "a", "", mods),
+        ClipboardHarness::key_event(false, "a", "", mods),
+    ]);
+    assert_eq!(h.eval_string("getSelection().toString()"), "host text");
+
+    // 5. Dragging from text onto empty whitespace gap keeps the I-beam cursor until MouseUp.
+    let p1_rect = h.eval_string("(() => { const r = p1.getBoundingClientRect(); return `${r.left},${r.top},${r.height}`; })()");
+    let parts: Vec<f32> = p1_rect.split(',').map(|s| s.parse().unwrap()).collect();
+    let gap_rect = h.eval_string("(() => { const r = gap.getBoundingClientRect(); return `${r.left + 10},${r.top + 20}`; })()");
+    let gap_parts: Vec<f32> = gap_rect.split(',').map(|s| s.parse().unwrap()).collect();
+    h.send_inputs_and_wait(vec![
+        InputEvent::MouseDown {
+            x: parts[0] + 4.0,
+            y: parts[1] + parts[2] * 0.5,
+            button: MouseButton::Left,
+            buttons: MouseButton::Left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+            click_count: 1,
+        },
+        InputEvent::MouseMove {
+            x: gap_parts[0],
+            y: gap_parts[1],
+            buttons: MouseButton::Left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    assert_eq!(
+        h.view.web_contents().cursor(),
+        CursorType::IBeam,
+        "drag selection over whitespace must keep I-beam cursor"
+    );
+    h.send_inputs_and_wait(vec![InputEvent::MouseUp {
+        x: gap_parts[0],
+        y: gap_parts[1],
+        button: MouseButton::Left,
+        buttons: 0,
+        modifiers: Modifiers::NONE,
+        click_count: 1,
+    }]);
+    assert_eq!(
+        h.view.web_contents().cursor(),
+        CursorType::Pointer,
+        "releasing drag over whitespace must restore pointer cursor"
+    );
+
+    // 6. 50 ms drag autoscroll inside general-page `overflow: auto` container.
+    let box_rect = h.eval_string("(() => { const r = box.getBoundingClientRect(); return `${r.left},${r.top},${r.bottom}`; })()");
+    let bp: Vec<f32> = box_rect.split(',').map(|s| s.parse().unwrap()).collect();
+    h.send_inputs_and_wait(vec![
+        InputEvent::MouseDown {
+            x: bp[0] + 10.0,
+            y: bp[1] + 10.0,
+            button: MouseButton::Left,
+            buttons: MouseButton::Left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+            click_count: 1,
+        },
+        InputEvent::MouseMove {
+            x: bp[0] + 10.0,
+            y: bp[2] + 40.0,
+            buttons: MouseButton::Left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let wait_start = Instant::now();
+    let mut box_scrolled = 0.0f32;
+    let mut box_sel = String::new();
+    while wait_start.elapsed() < Duration::from_secs(2) {
+        h.pump_once();
+        box_scrolled = h.eval_string("box.scrollTop").parse().unwrap_or(0.0);
+        box_sel = h.eval_string("getSelection().toString()");
+        if box_scrolled > 20.0 && box_sel.contains("line05") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        box_scrolled > 20.0 && box_sel.contains("line05"),
+        "drag outside overflow container must keep autoscrolling and extending selection (scrollTop={box_scrolled}, sel={box_sel:?})"
+    );
+    h.send_inputs_and_wait(vec![InputEvent::MouseUp {
+        x: bp[0] + 10.0,
+        y: bp[2] + 40.0,
+        button: MouseButton::Left,
+        buttons: 0,
+        modifiers: Modifiers::NONE,
+        click_count: 1,
+    }]);
+
+    // 7. 50 ms drag autoscroll inside `<textarea>`.
+    let ta_rect = h.eval_string("(() => { const r = ta.getBoundingClientRect(); return `${r.left},${r.top},${r.bottom}`; })()");
+    let tp: Vec<f32> = ta_rect.split(',').map(|s| s.parse().unwrap()).collect();
+    h.send_inputs_and_wait(vec![
+        InputEvent::MouseDown {
+            x: tp[0] + 10.0,
+            y: tp[1] + 10.0,
+            button: MouseButton::Left,
+            buttons: MouseButton::Left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+            click_count: 1,
+        },
+        InputEvent::MouseMove {
+            x: tp[0] + 10.0,
+            y: tp[2] + 40.0,
+            buttons: MouseButton::Left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let wait_start = Instant::now();
+    let mut ta_scrolled = 0.0f32;
+    let mut ta_end: usize = 0;
+    while wait_start.elapsed() < Duration::from_secs(2) {
+        h.pump_once();
+        ta_scrolled = h.eval_string("ta.scrollTop").parse().unwrap_or(0.0);
+        ta_end = h.eval_string("ta.selectionEnd").parse().unwrap_or(0);
+        if ta_scrolled > 20.0 && ta_end >= 12 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        ta_scrolled > 20.0 && ta_end >= 12,
+        "drag outside textarea must keep autoscrolling and extending selection (scrollTop={ta_scrolled}, selectionEnd={ta_end})"
+    );
+    h.send_inputs_and_wait(vec![InputEvent::MouseUp {
+        x: tp[0] + 10.0,
+        y: tp[2] + 40.0,
+        button: MouseButton::Left,
+        buttons: 0,
+        modifiers: Modifiers::NONE,
+        click_count: 1,
+    }]);
+}

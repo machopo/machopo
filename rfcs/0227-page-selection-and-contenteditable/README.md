@@ -1,7 +1,7 @@
 # RFC 0227：一般網頁文字滑鼠選取、跨 Shadow 選取與 `contenteditable` 編輯
 
 - 開始日期：2026-12-17
-- 狀態：👍 已接受：2026-12-17
+- 狀態：🚧 已排程：2026-12-17（實作進度見 [`progress.md`](progress.md)）
 - 細節：無
 
 ## 摘要
@@ -213,6 +213,12 @@
 4. **（`4A`）跨 Frame／跨 OOPIF 單一活躍選取與 `TextInputState` 擴充**：新增 2 則 0-byte 有界訊息（`SelectionFocusClaimed`、`ClearSelection`）維持每分頁跨 OOPIF 單一活躍選取；補齊同行程子 iframe 游標與組字底線繪製；擴充 `FrameView::text_input_state` 涵蓋 `contenteditable`（複用既有 `UpdateTextInputState` 零改線材），打通一般頁面 `Cmd/Ctrl+A`/`C`。不選放任跨 OOPIF 雙重殘留選取（`4B`）。
 5. **（`5A`）`contenteditable` DOM 編輯引擎、空行高度與 DOM Undo/Redo**：採外層管線共用、底層與 `<input>`/`<textarea>` 分離架構；實作 `HasLineIfEmpty` 空行高度、`InputEvent.getTargetRanges()` & `dataTransfer`、有界 DOM Undo/Redo 交易日誌與泛化 `CompositionState` 接通系統 IME。不選省略 DOM Undo/Redo 與空行高度（`5B`）。
 6. **（`6C`）拖曳自動捲動與跨 Shadow Boundary 選取**：補上 `RenderThread` ~50 ms 拖曳自動捲動計時器（服務一般頁面與 `<textarea>`），並獨立列為第 2 階段實作 `dom::Selection` 跨 Shadow Boundary 雙軌表示與 `Selection.getComposedRanges()`。不選省略自動捲動（`6B`）或延後跨 Shadow 選取（`6A`）。
+
+2026-12-17 確認（第 1 階段細部決定）：
+
+7. **（`1-1A`）`position_for_point` 命中空白容器、`user-select: none` 與三擊段落界定**：單擊 `user-select: none` 不清空也不移動既有選取亦不起拖曳，拖曳跨越時略過並保留上一個合法可選端點；命中一般可選容器空白／padding／段落間隙時先於該容器及其子樹找垂直距離最近含文字行並夾至行首尾、無文字時向最近可選祖先回退，單擊落在非 `user-select: none` 處清除／收合既有選取並設定新拖曳起點；replaced 元素（`<img>`/`<br>` 等）依左半／右半映射元素前／後邊界點；三擊選取最近區塊／段落（`block`/`list-item`/`table-cell` 或 `<br>` 分隔段，editing host 內不跨出 host）。不選只查直接命中單一區塊並於點 `user-select: none` 清空選取（`1-1B`）。
+8. **（`1-2A`）`Selection.toString()` 排版序列化細則**：擴充 `crates/layout/src/inner_text.rs` 支援 `(start, end)` Range 裁切，仍走進 `user-select: none` 容器子樹並僅跳過自身計算為 `UserSelect::None` 的文字與 `<br>`（使內層 `user-select: text` 正確納入）；跳過 `display: none`、`visibility: hidden`、`inert`，保留設為可見樣式之 `<script>`/`<style>`，全位於無 layout 區域時依 Chrome 回傳 `""`；聚焦於非 `password` 文字控制項且有選取時，`Selection.toString()` 回傳該控制項選取子字串（維持 `rangeCount`/`anchorNode` 與表單選取分離）。不選對 `user-select: none` 整棵子樹提前略過或省略聚焦文字控制項字串化（`1-2B`）。
+9. **（`1-3A`）跨 Frame／OOPIF 單一活躍選取觸發時機與 50 ms 拖曳自動捲動**：僅於使用者互動（滑鼠起選／拖曳／連點／`Shift+點`／`Cmd/Ctrl+A`）建立或延伸新選取時清除同行程其他 frame 並送 `RendererHostMsg::SelectionFocusClaimed`，由 Browser `WebContents` 驗證 `(renderer, local_root)` 後僅對先前的其他 local root 送 `RendererMsg::ClearSelection`（JS 直接呼叫 `Selection` API 不互清他 frame）；`RenderThread` 新增 `InternalTask::DragAutoscroll`（50 ms 週期），僅於拖曳中指標超出捲動容器／視口邊界時排程，按超出距離捲動（每 tick 上限 32 CSS px）並重跑拖曳延伸，同時涵蓋一般頁面與 `<textarea>`／`<input>`。不選讓 JS API 跨 OOPIF 互清或自動捲動排除 `<textarea>`（`1-3B`）。
 
 ## 待決定
 

@@ -230,6 +230,10 @@ struct FrameMouse {
     /// Active primary-button text-selection drag inside a text control
     /// (`editing`: its moves extend the selection and auto-scroll).
     text_drag: Option<crate::editing::TextControlDrag>,
+    /// Active primary-button text-selection drag on general page content
+    /// (`page_selection`: its moves extend the document's `Selection` and
+    /// auto-scroll).
+    page_drag: Option<crate::page_selection::PageSelectionDrag>,
     /// The child frame's document a button went down in, which the moves
     /// and the releases go to until none is down (Blink's
     /// `capturing_mouse_events_frame_`).
@@ -334,6 +338,123 @@ impl EventHandler {
         host.mutate(|cx| cx.clear_pointer_mouse_state(document.get(cx.gc)));
     }
 
+    /// Cancels any active text-control or general-page selection drag across
+    /// all frames in this local root (e.g. on cross-frame `ClearSelection`).
+    pub fn clear_selection_drag(&mut self) {
+        for (_, frame) in &mut self.frames {
+            frame.text_drag = None;
+            frame.page_drag = None;
+        }
+    }
+
+    /// Whether any frame in this local root currently has an active primary-
+    /// button selection drag (either in a text control or on general page text).
+    pub fn has_active_selection_drag(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|(_, frame)| frame.text_drag.is_some() || frame.page_drag.is_some())
+    }
+
+    /// Whether an active drag currently sits outside a scrollable ancestor or
+    /// frame viewport that still has room to scroll in the pointer's direction,
+    /// without mutating scroll offsets (used to arm the 50 ms autoscroll timer
+    /// only when needed).
+    pub fn needs_drag_autoscroll<H: ScriptHost>(&mut self, host: &mut H, top: &NodeRoot) -> bool {
+        self.forget_gone_frames(host, top);
+        for (doc, frame) in &self.frames {
+            if let Some(drag) = &frame.text_drag {
+                let control = drag.control().clone();
+                let point = drag.last_point();
+                let needed = host.mutate(|cx| {
+                    let doc_node = doc.get(cx.gc);
+                    let ctrl = control.get(cx.gc);
+                    if !cx.is_connected(ctrl) {
+                        return false;
+                    }
+                    let anchor = cx.inner_editor(ctrl).unwrap_or(ctrl);
+                    cx.with_layout(doc_node, |layout| {
+                        layout.drag_autoscroll_step(cx, doc_node, anchor, point, true)
+                    })
+                    .unwrap_or(false)
+                });
+                if needed {
+                    return true;
+                }
+            }
+            if let Some(drag) = &frame.page_drag {
+                let anchor_root = drag.autoscroll_anchor().clone();
+                let point = drag.last_point;
+                let needed = host.mutate(|cx| {
+                    let doc_node = doc.get(cx.gc);
+                    let anchor = anchor_root.get(cx.gc);
+                    if !cx.is_connected(anchor) {
+                        return false;
+                    }
+                    cx.with_layout(doc_node, |layout| {
+                        layout.drag_autoscroll_step(cx, doc_node, anchor, point, true)
+                    })
+                    .unwrap_or(false)
+                });
+                if needed {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Executes one 50 ms drag-selection autoscroll tick for any active
+    /// text-control or general-page drag: scrolls proportionally (capped at
+    /// 32 CSS px) when the pointer is outside bounds and re-extends the drag
+    /// selection at the last pointer position. Returns `true` if any scroller
+    /// moved.
+    pub fn tick_drag_autoscroll<H: ScriptHost>(&mut self, host: &mut H, top: &NodeRoot) -> bool {
+        self.forget_gone_frames(host, top);
+        let mut any_scrolled = false;
+        for (doc, frame) in &mut self.frames {
+            if let Some(drag) = &mut frame.text_drag {
+                let control = drag.control().clone();
+                let point = drag.last_point();
+                let scrolled = host.mutate(|cx| {
+                    let doc_node = doc.get(cx.gc);
+                    let ctrl = control.get(cx.gc);
+                    if !cx.is_connected(ctrl) {
+                        return false;
+                    }
+                    let anchor = cx.inner_editor(ctrl).unwrap_or(ctrl);
+                    cx.with_layout(doc_node, |layout| {
+                        layout.drag_autoscroll_step(cx, doc_node, anchor, point, false)
+                    })
+                    .unwrap_or(false)
+                });
+                if scrolled {
+                    crate::editing::mouse_drag(host, drag, point);
+                    any_scrolled = true;
+                }
+            }
+            if let Some(drag) = &mut frame.page_drag {
+                let anchor_root = drag.autoscroll_anchor().clone();
+                let point = drag.last_point;
+                let scrolled = host.mutate(|cx| {
+                    let doc_node = doc.get(cx.gc);
+                    let anchor = anchor_root.get(cx.gc);
+                    if !cx.is_connected(anchor) {
+                        return false;
+                    }
+                    cx.with_layout(doc_node, |layout| {
+                        layout.drag_autoscroll_step(cx, doc_node, anchor, point, false)
+                    })
+                    .unwrap_or(false)
+                });
+                if scrolled {
+                    let _ = crate::page_selection::mouse_drag(host, drag, point);
+                    any_scrolled = true;
+                }
+            }
+        }
+        any_scrolled
+    }
+
     /// `handle_mouse`, its `mousemove` only if `moves` (not when what is
     /// under a pointer that stays is found again).
     fn mouse<H: ScriptHost>(
@@ -349,7 +470,7 @@ impl EventHandler {
         let dragging = input.buttons != 0 || matches!(input.action, MouseAction::Up { .. });
         let (deep, over_text, deep_hit_backdrop) =
             mouse_target(host, document, input.point, dragging);
-        let cursor = select_cursor(host, deep.as_ref(), over_text);
+        let mut cursor = select_cursor(host, deep.as_ref(), over_text);
         // The frames it goes through, decided first (Blink picks the
         // subframe before the events): each with its point, what it is over
         // there and the child frame it goes on to.
@@ -438,6 +559,12 @@ impl EventHandler {
                 }
                 None => frame.handle_mouse(host, &document, &input, target, hit_backdrop, moves),
             }
+        }
+        // Keep the I-beam cursor while actively dragging a text selection
+        // across non-text whitespace or adjacent elements (Blink's
+        // `EventHandler::SelectCursor` while `SelectionController` is dragging).
+        if input.buttons & 1 != 0 && self.has_active_selection_drag() {
+            cursor = CursorKeyword::Text;
         }
         cursor
     }
@@ -693,6 +820,13 @@ impl EventHandler {
                 input.mac,
                 &mut self.preferred_x,
             )
+        {
+            return KeyResult::Done;
+        }
+        if input.down
+            && not_canceled
+            && crate::editing::is_select_all_shortcut(&input.key, input.modifiers, input.mac)
+            && crate::page_selection::select_all(host, document, &target)
         {
             return KeyResult::Done;
         }
@@ -1088,6 +1222,7 @@ impl FrameMouse {
         self.dialog_light_dismiss = None;
         self.popover_light_dismiss = None;
         self.text_drag = None;
+        self.page_drag = None;
     }
 
     fn mouse_move<H: ScriptHost>(
@@ -1143,8 +1278,11 @@ impl FrameMouse {
         }
         if input.buttons & 1 == 0 {
             self.text_drag = None;
-        } else if let Some(drag) = &self.text_drag {
+            self.page_drag = None;
+        } else if let Some(drag) = &mut self.text_drag {
             crate::editing::mouse_drag(host, drag, input.point);
+        } else if let Some(drag) = &mut self.page_drag {
+            let _ = crate::page_selection::mouse_drag(host, drag, input.point);
         }
     }
 
@@ -1258,20 +1396,51 @@ impl FrameMouse {
                 None,
             )
         {
+            let before_focus = host.read(|cx| cx.script_text_selection_snapshot());
             crate::focus::mouse_focus(host, document, &target);
+            let after_focus = host.read(|cx| cx.script_text_selection_snapshot());
+            let script_selected_control = (after_focus.0 != before_focus.0)
+                .then_some(after_focus.1)
+                .flatten();
             if button == MouseButton::Primary
                 && !crate::menu_list::mouse_down(host, &target)
                 && !crate::list_box::mouse_down(host, &target, input.modifiers)
             {
                 self.spin = crate::controls::mouse_down(host, &target, input.point);
                 if self.spin.is_none() {
+                    self.page_drag = None;
+                    let is_text_control = host.read(|cx| {
+                        let node = target.get(cx.gc);
+                        cx.is_text_editable(node)
+                            || cx
+                                .shadow_host(cx.root_node(node, false))
+                                .is_some_and(|h| cx.is_text_editable(h))
+                    });
                     self.text_drag = crate::editing::mouse_down(
                         host,
                         &target,
                         input.point,
                         click_count,
                         input.modifiers,
+                        script_selected_control,
                     );
+                    if self.text_drag.is_some() || is_text_control {
+                        // Clicking into a text control clears any general-page
+                        // selection in this frame and claims cross-frame focus.
+                        host.mutate(|cx| {
+                            crate::selection::clear_document_selection(cx, document.get(cx.gc));
+                        });
+                        crate::page_selection::claim_selection_focus(host, document);
+                    } else {
+                        self.page_drag = crate::page_selection::mouse_down(
+                            host,
+                            document,
+                            &target,
+                            input.point,
+                            click_count,
+                            input.modifiers,
+                        );
+                    }
                 }
             }
         }
@@ -1386,6 +1555,7 @@ impl FrameMouse {
         }
         if button == MouseButton::Primary {
             self.text_drag = None;
+            self.page_drag = None;
             if let Some((field, _)) = self.spin.take() {
                 crate::controls::spin_released(host, &field);
             }

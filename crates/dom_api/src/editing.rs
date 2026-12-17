@@ -45,6 +45,28 @@ pub(crate) struct TextControlDrag {
     anchor_start: u32,
     anchor_end: u32,
     granularity: TextDragGranularity,
+    /// Last pointer position in the frame's viewport CSS px (used by the
+    /// 50 ms drag-autoscroll timer).
+    last_point: PointF,
+}
+
+impl TextControlDrag {
+    pub(crate) fn control(&self) -> &NodeRoot {
+        &self.control
+    }
+
+    pub(crate) fn last_point(&self) -> PointF {
+        self.last_point
+    }
+}
+
+/// Whether `(key, modifiers, mac)` matches the platform `SelectAll` shortcut
+/// (`Cmd+A` on macOS, `Ctrl+A` elsewhere).
+pub(crate) fn is_select_all_shortcut(key: &str, modifiers: u16, mac: bool) -> bool {
+    matches!(
+        editing_command_for(key, modifiers, mac, false),
+        Some(EditCommand::SelectAll)
+    )
 }
 
 /// A keyboard editing or navigation command in a text control.
@@ -369,6 +391,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
     point: PointF,
     click_count: i32,
     modifiers: u16,
+    script_selected_control: Option<dom::NodeId>,
 ) -> Option<TextControlDrag> {
     let shift = modifiers & dom::modifiers::SHIFT != 0;
     let control_for_finalize = host.read(|cx| {
@@ -380,6 +403,12 @@ pub(crate) fn mouse_down<H: ScriptHost>(
     }
     let drag = host.mutate(|cx| {
         let control = text_control_for_mouse(cx, target.get(cx.gc))?;
+        // If a `focus` listener during `mouse_focus` explicitly set this
+        // control's selection via `select()` / `setSelectionRange()`, preserve
+        // that selection on a plain single-click instead of collapsing it.
+        if click_count == 1 && !shift && script_selected_control == Some(cx.node_id(control)) {
+            return None;
+        }
         let (offset, affinity) = cx
             .with_layout(control, |layout| {
                 layout.text_control_offset_for_point(cx, control, point)
@@ -439,6 +468,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
             anchor_start,
             anchor_end,
             granularity,
+            last_point: point,
         })
     })?;
     reveal_caret(host, &drag.control);
@@ -447,7 +477,8 @@ pub(crate) fn mouse_down<H: ScriptHost>(
 
 /// Extends an active text control mouse selection drag to viewport `point`
 /// and scrolls the moving selection endpoint into view.
-pub(crate) fn mouse_drag<H: ScriptHost>(host: &mut H, drag: &TextControlDrag, point: PointF) {
+pub(crate) fn mouse_drag<H: ScriptHost>(host: &mut H, drag: &mut TextControlDrag, point: PointF) {
+    drag.last_point = point;
     let updated = host.mutate(|cx| {
         let control = drag.control.get(cx.gc);
         if !cx.is_connected(control) || !cx.is_text_editable(control) {
@@ -1238,6 +1269,19 @@ pub fn commit<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
     }
 }
 
+/// Returns the currently selected substring of a non-password text control for
+/// `Selection.toString()`, or `None` if `node` is not a text control, is a
+/// password input, or has no non-empty selection.
+pub(crate) fn selected_text_for_selection_string<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    node: NodeRef<'gc>,
+) -> Option<String> {
+    if cx.input_kind(node) == Some(InputKind::Password) {
+        return None;
+    }
+    selected_text_of(cx, node)
+}
+
 /// Returns the currently selected substring of a text control, or `None` if
 /// the control has no non-empty selection or is not a text control.
 fn selected_text_of<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> Option<String> {
@@ -1334,12 +1378,13 @@ pub(crate) fn handle_copy<H: ScriptHost>(host: &mut H, target: &NodeRoot) -> Opt
     if !not_canceled {
         return modified.then_some(custom_text);
     }
-    host.read(|cx| {
+    host.mutate(|cx| {
         let node = target.get(cx.gc);
         if cx.input_kind(node) == Some(InputKind::Password) {
             return None;
         }
         selected_text_of(cx, node)
+            .or_else(|| crate::selection::selected_text_for_copy(cx, cx.document_of(node)))
     })
 }
 

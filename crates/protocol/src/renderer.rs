@@ -1619,6 +1619,11 @@ pub enum RendererMsg {
     /// updates how the tab's single authoritative focused frame relates to this
     /// local root's subtree (`Local`, `Remote` ancestor proxy, or `Elsewhere`).
     SetFocusedFrame { target: FocusedFrameTarget },
+    /// `blink.mojom.Frame::ClearSelection`: clears user text selection across
+    /// every document in this local root because another local root in the same
+    /// tab claimed active user selection.
+    /// @boundary size=fixed; reply=none; auth=browser->renderer
+    ClearSelection,
     /// `blink.mojom.LocalFrame::AdvanceFocus` / `SetInitialFocus`: sequential
     /// focus traversal (`Tab` / `Shift+Tab`) entering this local root from
     /// its parent/browser chrome (`Parent`) or resuming past/before a remote
@@ -2837,6 +2842,12 @@ pub enum RendererHostMsg {
     /// sent only when the state changes after a task or rendering update.
     /// @boundary size=fixed; retain=tab-input-state; auth=renderer-scope
     UpdateTextInputState(crate::Unverified<TextInputState>),
+    /// Notifies the browser that user interaction in this local root created
+    /// or extended a selection so the browser clears any active selection in
+    /// other local roots of the same tab (`WebContentsImpl` single-selection
+    /// coordination).
+    /// @boundary size=fixed; retain=tab-selection-owner; auth=renderer-scope
+    SelectionFocusClaimed,
     /// The answer to `RendererMsg::RequestIdleFrame`: the frame that went
     /// to Viz, if one did (its token, as an input's ack names its frame).
     /// @boundary size=fixed; reply=for RendererMsg::RequestIdleFrame; auth=renderer-scope

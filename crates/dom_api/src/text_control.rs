@@ -27,6 +27,7 @@ fn set_selection_range<'gc>(
     end: u32,
     direction: SelectionDirection,
 ) {
+    cx.note_script_text_selection(this);
     if cx.set_selection_range(this, start, end, direction) {
         cx.queue_element_task(this, names::event::SELECT);
     }
@@ -177,6 +178,7 @@ pub(crate) fn set_selection_range_method<'gc>(
 pub(crate) fn select<H: ScriptHost>(host: &mut H, this: NodeRoot) -> Result<(), ApiError> {
     host.mutate(|cx| {
         let element = this.get(cx.gc);
+        cx.note_script_text_selection(element);
         if cx.selection_applies(element) {
             if cx.set_selection_range(element, 0, u32::MAX, SelectionDirection::None) {
                 cx.queue_element_task(element, names::event::SELECT);
@@ -237,6 +239,7 @@ pub(crate) fn set_range_text<'gc>(
     if range.is_some_and(|(start, end)| start > end) {
         return Err(ApiError::dom(ExceptionName::IndexSize));
     }
+    cx.note_script_text_selection(this);
     if cx.set_range_text(this, replacement, range, mode) {
         cx.queue_element_task(this, names::event::SELECT);
     }

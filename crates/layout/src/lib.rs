@@ -112,8 +112,8 @@ pub use ::text::{
 };
 pub use canvas_text::shape_canvas_text;
 pub use caret::{
-    first_caret_position, text_control_move_vertical, text_control_offset_for_local_point,
-    text_control_visual_line_bounds,
+    CaretHit, first_caret_position, text_control_move_vertical,
+    text_control_offset_for_local_point, text_control_visual_line_bounds,
 };
 pub use clip_path::ClipPaths;
 pub use control::empty_caret_metrics;

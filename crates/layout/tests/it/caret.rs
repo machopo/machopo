@@ -55,3 +55,154 @@ fn the_carets_first_place_works_out_no_clusters() {
     });
     assert!(runs(&view).iter().all(|run| !run.clusters_made()));
 }
+
+#[test]
+fn position_for_point_resolves_text_replaced_user_select_none_and_editable() {
+    let mut page = Page::build(
+        "<style>html, body { margin: 0; font: 16px/20px monospace; }</style>\
+         <p id=p1>hello world</p>\
+         <div id=none style='user-select: none'>skip<span id=inner style='user-select: text'>keep</span></div>\
+         <div id=ed contenteditable style='user-select: none'>edit</div>\
+         <div id=imgrow><img id=pic style='display:inline-block;width:100px;height:20px'></div>\
+         <input id=inp value='secret'>",
+    );
+    let view = page.lay_out().view;
+    let scroll = layout::ScrollOffsets::default();
+    let sticky = layout::StickyOffsets::default();
+    let geom = page
+        .tree
+        .geometry(&view, gfx::PointF::new(0.0, 0.0), &scroll, &sticky);
+
+    page.read(|cx, document| {
+        let p1 = find(cx, document, "p1");
+        let p1_text = cx.first_child(p1).unwrap();
+        let p1_rect = geom.client_rects(cx.node_id(p1))[0];
+        let is_atomic = |id| {
+            cx.node_by_id(id)
+                .is_some_and(|n| cx.editing_ignores_content(n))
+        };
+        let is_editable = |id| {
+            cx.node_by_id(id)
+                .is_some_and(|n| cx.editing_host_of(n).is_some())
+        };
+
+        // Direct text hit near start vs near end.
+        let hit_start = geom
+            .position_for_point(
+                gfx::PointF::new(p1_rect.x + 1.0, p1_rect.y + 10.0),
+                Some(cx.node_id(p1)),
+                Some(cx.node_id(p1_text)),
+                &is_atomic,
+                &is_editable,
+            )
+            .expect("start hit");
+        let hit_end = geom
+            .position_for_point(
+                gfx::PointF::new(p1_rect.x + 200.0, p1_rect.y + 10.0),
+                Some(cx.node_id(p1)),
+                Some(cx.node_id(p1_text)),
+                &is_atomic,
+                &is_editable,
+            )
+            .expect("end hit");
+        assert!(matches!(
+            hit_start,
+            layout::CaretHit::Text { node, offset: 0, .. } if node == cx.node_id(p1_text)
+        ));
+        assert!(matches!(
+            hit_end,
+            layout::CaretHit::Text { node, offset: 11, .. } if node == cx.node_id(p1_text)
+        ));
+
+        // Searching `user-select: none` container skips `skip` and lands on nested `user-select: text` `keep`.
+        let none_div = find(cx, document, "none");
+        let inner_text = cx.first_child(find(cx, document, "inner")).unwrap();
+        let none_rect = geom.client_rects(cx.node_id(none_div))[0];
+        let hit_inner = geom
+            .position_for_point(
+                gfx::PointF::new(none_rect.x + 1.0, none_rect.y + 10.0),
+                Some(cx.node_id(none_div)),
+                None,
+                &is_atomic,
+                &is_editable,
+            )
+            .expect("inner selectable hit");
+        assert!(matches!(
+            hit_inner,
+            layout::CaretHit::Text { node, .. } if node == cx.node_id(inner_text)
+        ));
+
+        // Editable element ignores `user-select: none` and clamps inside its subtree.
+        let ed = find(cx, document, "ed");
+        let ed_text = cx.first_child(ed).unwrap();
+        let ed_rect = geom.client_rects(cx.node_id(ed))[0];
+        let hit_ed = geom
+            .position_for_point_in_element(
+                gfx::PointF::new(ed_rect.x + 500.0, ed_rect.y + 10.0),
+                cx.node_id(ed),
+                &is_atomic,
+                &is_editable,
+            )
+            .expect("editable clamp");
+        assert!(matches!(
+            hit_ed,
+            layout::CaretHit::Text { node, offset: 4, .. } if node == cx.node_id(ed_text)
+        ));
+
+        // Replaced `<img>` maps left/center to `after: false` and strictly right half to `after: true`.
+        let pic = find(cx, document, "pic");
+        let pic_rect = geom.client_rects(cx.node_id(pic))[0];
+        let pic_left = geom
+            .position_for_point(
+                gfx::PointF::new(pic_rect.x + pic_rect.width * 0.5, pic_rect.y + 10.0),
+                Some(cx.node_id(pic)),
+                None,
+                &is_atomic,
+                &is_editable,
+            )
+            .expect("pic center");
+        let pic_right = geom
+            .position_for_point(
+                gfx::PointF::new(pic_rect.x + pic_rect.width * 0.75, pic_rect.y + 10.0),
+                Some(cx.node_id(pic)),
+                None,
+                &is_atomic,
+                &is_editable,
+            )
+            .expect("pic right");
+        assert_eq!(
+            pic_left,
+            layout::CaretHit::ElementEdge {
+                node: cx.node_id(pic),
+                after: false
+            }
+        );
+        assert_eq!(
+            pic_right,
+            layout::CaretHit::ElementEdge {
+                node: cx.node_id(pic),
+                after: true
+            }
+        );
+
+        // Atomic `<input>` maps to `ElementEdge` and never leaks its UA shadow `#text`.
+        let inp = find(cx, document, "inp");
+        let inp_rect = geom.client_rects(cx.node_id(inp))[0];
+        let inp_hit = geom
+            .position_for_point(
+                gfx::PointF::new(inp_rect.x + 2.0, inp_rect.y + 5.0),
+                Some(cx.node_id(inp)),
+                None,
+                &is_atomic,
+                &is_editable,
+            )
+            .expect("input edge");
+        assert_eq!(
+            inp_hit,
+            layout::CaretHit::ElementEdge {
+                node: cx.node_id(inp),
+                after: false
+            }
+        );
+    });
+}

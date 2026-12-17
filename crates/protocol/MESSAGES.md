@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 79 | 47 | 23 |
+| `RendererMsg` | Browser -> Renderer | 80 | 48 | 23 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 95 | 58 | 22 |
+| `RendererHostMsg` | Renderer -> Browser | 96 | 59 | 22 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -96,6 +96,7 @@
 | `ScrollRectToVisible` | `fixed` | — | — | — |
 | `UpdateUserActivationState` | `fixed` | — | — | — |
 | `SetFocusedFrame` | `fixed` | — | — | — |
+| `ClearSelection` | `fixed` | none | — | browser->renderer |
 | `AdvanceFocus` | `fixed` | RendererHostMsg::DidAdvanceFocus/AdvanceFocusIntoRemote | — | browser->renderer |
 | `PopupMenuClosed` | `fixed` | — | — | — |
 | `HitTestAt` | `fixed` | RendererHostMsg::HitTestResult | — | browser->renderer |
@@ -212,6 +213,7 @@
 | `ClipboardPasteAck` | `fixed` | for RendererMsg::DeliverClipboardPaste | — | clipboard-token |
 | `WriteClipboard` | `bounded` | — | — | clipboard-token |
 | `UpdateTextInputState` | `fixed` | — | tab-input-state | renderer-scope |
+| `SelectionFocusClaimed` | `fixed` | — | tab-selection-owner | renderer-scope |
 | `IdleFrameReady` | `fixed` | for RendererMsg::RequestIdleFrame | — | renderer-scope |
 | `VisualStateReady` | `fixed` | for RendererMsg::RequestVisualState | — | renderer-scope |
 | `WebDriverReply` | `legacy-unbounded` | for RendererMsg::WebDriver | — | renderer-scope |

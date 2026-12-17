@@ -125,7 +125,7 @@ impl Scroller {
     }
 
     /// `ScrollNode::scroll_by` on an offset from the origin.
-    fn scroll_by(&self, offset: &mut PointF, rest: &mut PointF) -> bool {
+    pub(crate) fn scroll_by(&self, offset: &mut PointF, rest: &mut PointF) -> bool {
         let mut at = add(*offset, self.origin);
         if !self.node.scroll_by(&mut at, rest) {
             return false;
@@ -646,7 +646,7 @@ fn in_lines(fragment: &BoxFragment, target: NodeId) -> Option<RectF> {
 /// padding box over its scrollable overflow, from its origin. The one
 /// whose `overflow` went to the viewport isn't: layout made its own
 /// `visible`.
-fn scroll_container(fragment: &BoxFragment) -> Option<(NodeId, Scroller)> {
+pub(crate) fn scroll_container(fragment: &BoxFragment) -> Option<(NodeId, Scroller)> {
     if !fragment.style.is_scroll_container() {
         return None;
     }

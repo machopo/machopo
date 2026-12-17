@@ -3159,11 +3159,59 @@ impl ActiveRoot<'_> {
             buttons,
             modifiers: dom_modifiers(modifiers),
         });
+        let needs_autoscroll = lr.needs_drag_autoscroll();
         self.note_under_mouse();
         self.set_cursor(cursor_type(cursor));
+        if needs_autoscroll {
+            self.schedule_drag_autoscroll();
+        } else {
+            self.root.drag_autoscroll_scheduled = false;
+        }
         self.request_next_frame_if_dom_changed();
         self.sync_text_input_state();
         self.send_harness_results();
+    }
+
+    /// Schedules the 50 ms drag-selection autoscroll timer if not already
+    /// armed for this local root.
+    fn schedule_drag_autoscroll(&mut self) {
+        if self.root.drag_autoscroll_scheduled {
+            return;
+        }
+        const DRAG_AUTOSCROLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "50ms drag-autoscroll delay added to Instant::now()"
+        )]
+        let due = std::time::Instant::now() + DRAG_AUTOSCROLL_INTERVAL;
+        self.root.drag_autoscroll_scheduled = true;
+        self.thread
+            .scheduler
+            .post_internal_at(InternalTask::DragAutoscroll(self.root.token), due);
+    }
+
+    /// Executes one 50 ms drag-selection autoscroll tick
+    /// (`InternalTask::DragAutoscroll`), rescheduling only while the active
+    /// drag still scrolls.
+    pub(super) fn tick_drag_autoscroll(&mut self) {
+        self.root.drag_autoscroll_scheduled = false;
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        let Some(mut lr) = engine.local_root(root) else {
+            return;
+        };
+        let moved = lr.tick_drag_autoscroll();
+        let keep_going = moved && lr.needs_drag_autoscroll();
+        if moved {
+            self.request_main_frame();
+            self.request_next_frame_if_dom_changed();
+            self.sync_text_input_state();
+            self.send_harness_results();
+        }
+        if keep_going {
+            self.schedule_drag_autoscroll();
+        }
     }
 
     /// Handles `InputEvent::MouseLeave`: clears `under_mouse_pre_paints` so
@@ -3171,6 +3219,7 @@ impl ActiveRoot<'_> {
     /// stale cursors, then dispatches `mouseout`/`mouseleave` in the DOM.
     fn handle_mouse_leave(&mut self) {
         self.root.under_mouse_pre_paints = None;
+        self.root.drag_autoscroll_scheduled = false;
         let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
             return;
         };
@@ -3691,6 +3740,24 @@ impl ActiveRoot<'_> {
         }
         // Selection active/inactive colors and caret visibility depend on
         // `FocusedFrameState` even without DOM mutations.
+        self.request_main_frame();
+        self.request_next_frame_if_dom_changed();
+        self.send_harness_results();
+    }
+
+    /// Clears user text selections across all local frames in this local root
+    /// (`RendererMsg::ClearSelection`).
+    pub(super) fn clear_selection(&mut self) {
+        self.root.drag_autoscroll_scheduled = false;
+        let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame) else {
+            return;
+        };
+        if self.root.render_frames.top_document().is_none() {
+            return;
+        }
+        if let Some(mut lr) = engine.local_root(root) {
+            lr.clear_selection();
+        }
         self.request_main_frame();
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
@@ -6106,6 +6173,12 @@ impl dom_api::FrameClient for RendererFrameClient {
         let _ = self
             .to_browser
             .send(RendererHostMsg::DidFocusFrame { frame });
+    }
+
+    fn selection_focus_claimed(&mut self) {
+        if let Err(error) = self.to_browser.send(RendererHostMsg::SelectionFocusClaimed) {
+            tracing::debug!(?error, "SelectionFocusClaimed wasn't sent");
+        }
     }
 
     fn focus_remote_frame(&mut self, target: protocol::RemoteFrameToken) {

@@ -564,6 +564,10 @@ pub struct WebContents {
     /// stored in each root's own viewport CSS coordinates and mapped into tab
     /// coordinates when queried for the focused local root.
     text_input_states: HashMap<LocalFrameToken, TextInputState>,
+    /// Local root that most recently claimed active user text selection
+    /// (`RendererHostMsg::SelectionFocusClaimed`), cleared when another local
+    /// root in the same tab claims selection (`RendererMsg::ClearSelection`).
+    selection_owner: Option<LocalFrameToken>,
     /// Authoritative per-tab cross-process fullscreen coordinator
     /// (`WebContentsImpl` / `FullscreenController`).
     fullscreen: FullscreenCoordinator,
@@ -1626,6 +1630,7 @@ impl WebContents {
             idle_frames: Vec::new(),
             pending_focus_advance: None,
             text_input_states: HashMap::new(),
+            selection_owner: None,
             fullscreen: FullscreenCoordinator::new(),
             storage_access_prompt_enabled: false,
             pending_storage_access_prompt: None,
@@ -1833,6 +1838,7 @@ impl WebContents {
             idle_frames: Vec::new(),
             pending_focus_advance: None,
             text_input_states: HashMap::new(),
+            selection_owner: None,
             fullscreen: FullscreenCoordinator::new(),
             storage_access_prompt_enabled: false,
             pending_storage_access_prompt: None,
@@ -8038,6 +8044,9 @@ impl WebContents {
     fn on_local_root_gone(&mut self, dead: LocalFrameToken) {
         self.devtools_sessions_after(dead);
         self.text_input_states.remove(&dead);
+        if self.selection_owner == Some(dead) {
+            self.selection_owner = None;
+        }
         // What WebDriver asked it goes unanswered: the embedder decides
         // what goes again.
         let webdriver_dropped = &mut self.webdriver_dropped;
@@ -8071,6 +8080,7 @@ impl WebContents {
     fn reset_input_router(&mut self) {
         self.pending_focus_advance = None;
         self.text_input_states.clear();
+        self.selection_owner = None;
         let mut host = WebContentsInputHost {
             tab: self.tab,
             frame_sink_client_id: self.frame_sink_client_id,
@@ -10878,6 +10888,24 @@ impl WebContents {
                         let mapped = self.text_input_state();
                         self.post(ContentsEvent::TextInputStateChanged(mapped));
                     }
+                }
+            }
+            RendererHostMsg::SelectionFocusClaimed => {
+                if let Some(sender_root) = self
+                    .frame_tree
+                    .resolve_sender_local_root(renderer, local_root)
+                {
+                    if let Some(previous) = self.selection_owner
+                        && previous != sender_root
+                        && let Some(prev_host) = self
+                            .frame_tree
+                            .live_current_local_roots()
+                            .into_iter()
+                            .find(|host| host.local_root == previous)
+                    {
+                        prev_host.handle.send(RendererMsg::ClearSelection);
+                    }
+                    self.selection_owner = Some(sender_root);
                 }
             }
             RendererHostMsg::ConnectSharedWorker {

@@ -1338,6 +1338,11 @@ struct Changes {
     /// Active `WebSocket` targets keyed by per-renderer `socket_id`, mirroring
     /// each `ExecutionContext::websockets` strong list for O(1) event queueing.
     websocket_ids: websocket::WebSocketIdSource,
+    /// Monotonic counter and target `NodeId` of the most recent script-driven
+    /// text-control selection API call (`select()`, `setSelectionRange()`,
+    /// `setRangeText()`), so `mousedown` preserves selections set by `focus`
+    /// listeners on unfocused text controls.
+    script_text_selection: Cell<(u64, Option<NodeId>)>,
     websockets_active: std::cell::RefCell<rustc_hash::FxHashMap<u64, Persistent<EventTargetImpl>>>,
     websocket_commands: Cell<Vec<websocket::WebSocketCommand>>,
     websocket_submitter: Option<websocket::WebSocketSubmitter>,
@@ -1769,6 +1774,20 @@ mod sites {
 }
 
 impl<'gc> Cx<'_, 'gc> {
+    /// Returns the monotonic counter and target `NodeId` of the most recent
+    /// script-driven text-control selection API call in this DOM.
+    pub fn script_text_selection_snapshot(&self) -> (u64, Option<NodeId>) {
+        self.changes.script_text_selection.get()
+    }
+
+    /// Records a script-driven text-control selection API call on `element`.
+    pub fn note_script_text_selection(&self, element: NodeRef<'gc>) {
+        let (epoch, _) = self.changes.script_text_selection.get();
+        self.changes
+            .script_text_selection
+            .set((epoch.wrapping_add(1), Some(self.node_id(element))));
+    }
+
     /// The microtask `bit` (`Microtasks`') for the engine to queue.
     #[inline]
     pub(crate) fn microtask_to_queue(&self, bit: u16) {
