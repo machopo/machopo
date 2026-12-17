@@ -26,7 +26,9 @@ use std::sync::Arc;
 
 use crate::hit_test::cell_bounds;
 use crate::property_trees::{NodeKey, NodeOwner, NodeRole};
-use crate::{DisplayItemKind, Drawing, Painter, PrePaint, PropertyTreeState, ScrollNodeId};
+use crate::{
+    DisplayItemKind, Drawing, ItemScope, Painter, PrePaint, PropertyTreeState, ScrollNodeId,
+};
 
 impl PrePaint {
     /// The property nodes of `fragment`'s SVG content (if it has any),
@@ -164,8 +166,9 @@ impl Painter<'_> {
         let Some(svg) = &fragment.svg else {
             return;
         };
+        let mut index = 0;
         for node in &svg.children {
-            self.svg_node(node, scroll);
+            self.svg_node(node, scroll, fragment.layout_box, &mut index);
         }
     }
 
@@ -173,7 +176,21 @@ impl Painter<'_> {
     /// each character's cell, and a container, found by itself only with
     /// `pointer-events: bounding-box` (by its children's bounds, which the
     /// regions don't need: an empty rect), before its children.
-    fn svg_node(&mut self, node: &SvgNode, scroll: Option<ScrollNodeId>) {
+    fn svg_node(
+        &mut self,
+        node: &SvgNode,
+        scroll: Option<ScrollNodeId>,
+        layout_box: u32,
+        index: &mut u32,
+    ) {
+        let node_index = *index;
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "one per node of an SVG document: fewer than 2^32"
+        )]
+        {
+            *index += 1;
+        }
         let pre = self.pre;
         let state = || pre.svg_states[&(node as *const SvgNode)];
         // A character's too: the `<text>`'s.
@@ -184,13 +201,14 @@ impl Painter<'_> {
                     self.push_hit(RectF::default(), state(), scroll, None, wheel);
                 }
                 for child in children {
-                    self.svg_node(child, scroll);
+                    self.svg_node(child, scroll, layout_box, index);
                 }
             }
             SvgNodeKind::Shape(shape) => {
                 if !node.style.is_inert {
                     self.push_hit(shape_bounds(node, shape), state(), scroll, None, wheel);
                 }
+                self.scope = ItemScope::svg_node(layout_box, node_index);
                 self.svg_shape(node, shape);
             }
             SvgNodeKind::Text(text) => {
@@ -199,6 +217,7 @@ impl Painter<'_> {
                         self.push_hit(cell_bounds(cell), state(), scroll, None, wheel);
                     }
                 }
+                self.scope = ItemScope::svg_node(layout_box, node_index);
                 self.svg_text(node, text);
             }
             SvgNodeKind::Hidden(_) => return,
@@ -209,6 +228,7 @@ impl Painter<'_> {
         if node.style.rare.outline_style.is_drawn()
             && let Some(rect) = node.outline_rect()
         {
+            self.scope = ItemScope::svg_node(layout_box, node_index);
             let state = self.pre.svg_states[&(node as *const SvgNode)];
             self.outline(
                 Some(node.node),

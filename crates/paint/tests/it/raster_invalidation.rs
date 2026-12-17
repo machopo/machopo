@@ -534,3 +534,96 @@ fn backface_visibility_hidden_culls_display_list_and_invalidates_on_flip() {
         .expect("toggling backface-visibility to visible invalidates");
     assert!(covers(show_damage, RectF::new(0.0, 0.0, 100.0, 50.0)));
 }
+
+/// Shapes copied by a single `<use>` share its `NodeId` as their display item
+/// client; when they land in different chunks (e.g. via `transform`), each
+/// `SvgNode` still has a distinct `ItemScope` so debug uniqueness checks pass
+/// and raster invalidation matches each shape independently.
+#[test]
+fn svg_use_shapes_across_chunks_have_distinct_ids_and_invalidate_individually() {
+    let svg = |color: &str| {
+        page(&format!(
+            "<svg width='100' height='50' style='display: block'>\
+             <defs><g id='g'>\
+             <rect width='10' height='10' fill='red'/>\
+             <rect transform='translate(30, 0)' width='10' height='10' fill='{color}'/>\
+             </g></defs>\
+             <use href='#g'/>\
+             </svg>"
+        ))
+    };
+    assert_eq!(invalidated(&svg("blue"), &svg("blue")), None);
+    let damage = invalidated(&svg("blue"), &svg("green")).expect("second rect rastered again");
+    assert!(
+        covers(damage, RectF::new(30.0, 0.0, 10.0, 10.0)),
+        "{damage:?}"
+    );
+    assert!(
+        damage.x >= 29.0,
+        "first rect should not invalidate: {damage:?}"
+    );
+
+    // Verify each SvgShape item records the `<svg>` fragment's `layout_box`
+    // and a distinct `ItemScopePart::SvgNode` index.
+    let view = laid_out(&svg("blue"));
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let artifact = paint::paint(&view, &pre, layout::document_size(&view), &());
+    let svg_items: Vec<_> = artifact
+        .items
+        .iter()
+        .filter(|item| item.kind == paint::DisplayItemKind::SvgShape)
+        .collect();
+    assert_eq!(svg_items.len(), 2);
+    assert_ne!(svg_items[0].scope.layout_box, 0);
+    assert_eq!(svg_items[0].scope.layout_box, svg_items[1].scope.layout_box);
+    assert_ne!(svg_items[0].scope.part, svg_items[1].scope.part);
+}
+
+/// `<text>` nodes copied by a single `<use>` in different chunks have distinct
+/// `ItemScope`s and invalidate independently.
+#[test]
+fn svg_use_text_across_chunks_has_distinct_ids_and_invalidates_individually() {
+    let svg = |color: &str| {
+        page(&format!(
+            "<svg width='200' height='60' style='display: block'>\
+             <defs><g id='t'>\
+             <text y='20' font-family='Ahem' font-size='20' fill='black'>a</text>\
+             <text transform='translate(80, 0)' y='20' font-family='Ahem' font-size='20' fill='{color}'>b</text>\
+             </g></defs>\
+             <use href='#t'/>\
+             </svg>"
+        ))
+    };
+    assert_eq!(invalidated(&svg("black"), &svg("black")), None);
+    let damage = invalidated(&svg("black"), &svg("red")).expect("second text rastered again");
+    assert!(
+        damage.x >= 79.0,
+        "first text should not invalidate: {damage:?}"
+    );
+}
+
+/// Nested `<g>` outlines copied by a single `<use>` in different chunks keep
+/// distinct `ItemScope`s (the parent container restores its own `SvgNode`
+/// scope after painting its children).
+#[test]
+fn svg_use_nested_outlines_across_chunks_have_distinct_ids() {
+    let svg = |color: &str| {
+        page(&format!(
+            "<svg width='200' height='100' style='display: block'>\
+             <defs><g id='o' style='outline: 2px solid red'>\
+             <rect width='10' height='10' fill='black'/>\
+             <g transform='translate(50, 0)' style='outline: 2px solid {color}'>\
+             <rect width='20' height='20' fill='blue'/>\
+             </g>\
+             </g></defs>\
+             <use href='#o'/>\
+             </svg>"
+        ))
+    };
+    assert_eq!(invalidated(&svg("green"), &svg("green")), None);
+    let damage = invalidated(&svg("green"), &svg("yellow")).expect("inner outline rastered again");
+    assert!(
+        damage.x >= 45.0,
+        "outer outline should not invalidate: {damage:?}"
+    );
+}

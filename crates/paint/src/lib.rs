@@ -198,29 +198,47 @@ pub struct DisplayItem {
 }
 
 /// Which box painted a display item, and which part of which of its lines
-/// (Blink's `DisplayItem::Id`: its client is the `LayoutObject` painting,
-/// and its fragment, which `ScopedDisplayItemFragment` sets, tells a text's
-/// items on one line from another's). With its element and kind, it tells
-/// the item from the others of its element, which several boxes may paint
-/// (an element's anonymous blocks, its pseudo-elements' boxes), wherever
-/// they are in the layer: raster invalidation finds the item painted last
-/// time by them, whatever else the paints culled.
+/// or which SVG node inside an `<svg>` (Blink's `DisplayItem::Id`: its
+/// client is the `LayoutObject` painting, and its fragment, which
+/// `ScopedDisplayItemFragment` sets, tells a text's items on one line from
+/// another's; in SVG, a `<use>`'s copied nodes share the `<use>`'s
+/// `NodeId` and would otherwise collide across chunks). With its element
+/// and kind, it tells the item from the others of its element, which
+/// several boxes may paint (an element's anonymous blocks, its
+/// pseudo-elements' boxes), wherever they are in the layer: raster
+/// invalidation finds the item painted last time by them, whatever else
+/// the paints culled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ItemScope {
     /// The box's number in its document's box tree (`BoxFragment::
     /// layout_box`).
     pub layout_box: u32,
-    /// The line and its part (`line_parts`; the box a selection over the
-    /// line's end draws is after them all), if it is on one.
-    pub line: Option<(u32, u32)>,
+    /// Where inside `layout_box` the item was painted: directly on the box,
+    /// on a line part, or on an SVG node in tree order.
+    pub part: ItemScopePart,
+}
+
+/// Where inside a box's [`ItemScope`] a display item was painted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ItemScopePart {
+    /// Directly on the box (not on a line or inside an `<svg>` node).
+    #[default]
+    Box,
+    /// On a line and its part (`line_parts`; the box a selection over the
+    /// line's end draws is after them all).
+    Line(u32, u32),
+    /// On the `index`th `SvgNode` of an outermost `<svg>` in tree order
+    /// (matching `NodeOwner::Svg`'s index), telling a `<use>`'s copied
+    /// shapes, text and outlines apart across chunks.
+    SvgNode(u32),
 }
 
 impl ItemScope {
-    /// What `fragment` paints that isn't on its lines.
+    /// What `fragment` paints that isn't on its lines or SVG nodes.
     fn of(fragment: &BoxFragment) -> Self {
         Self {
             layout_box: fragment.layout_box,
-            line: None,
+            part: ItemScopePart::Box,
         }
     }
 
@@ -231,7 +249,15 @@ impl ItemScope {
         let index = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
         Self {
             layout_box: fragment.layout_box,
-            line: Some((index(line), index(part))),
+            part: ItemScopePart::Line(index(line), index(part)),
+        }
+    }
+
+    /// What the `index`th `SvgNode` of `fragment` paints.
+    pub(crate) fn svg_node(layout_box: u32, index: u32) -> Self {
+        Self {
+            layout_box,
+            part: ItemScopePart::SvgNode(index),
         }
     }
 }
