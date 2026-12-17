@@ -23,8 +23,9 @@ use std::cmp::Ordering;
 
 use dom::names::{event, local};
 use dom::{
-    BoundaryPoint, DataTransferMode, DomString, EventFlags, InputEventInfo, NameId, NodeKind,
-    NodeRef, NodeRoot, QualName, Selection, TargetRef, TargetRoot,
+    BoundaryPoint, DataTransferMode, DomString, DomUndoApplyOutcome, DomUndoRecorder, EventFlags,
+    InputEventInfo, NameId, NodeKind, NodeRef, NodeRoot, QualName, Selection, TargetRef,
+    TargetRoot, UndoEditKind,
 };
 use elise::{Gc, Persistent};
 use gfx::{CaretAffinity, ScrollAlignment, ScrollIntoViewParams};
@@ -45,11 +46,13 @@ type RootedPoint = (NodeRoot, u32);
 
 fn edit_replace_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     text_node: NodeRef<'gc>,
     utf16_offset: u32,
     utf16_count: u32,
     replacement: &str,
 ) {
+    rec.record_replace_text(cx, text_node, utf16_offset, utf16_count, replacement);
     let off = usize::try_from(utf16_offset).unwrap_or(usize::MAX);
     let cnt = usize::try_from(utf16_count).unwrap_or(usize::MAX);
     cx.replace_data(text_node, off, cnt, replacement);
@@ -57,14 +60,17 @@ fn edit_replace_text<'gc>(
 
 fn edit_insert_node<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     parent: NodeRef<'gc>,
     node: NodeRef<'gc>,
     before: Option<NodeRef<'gc>>,
 ) {
+    rec.record_insert_node(cx, parent, node, before);
     cx.insert(parent, node, before);
 }
 
-fn edit_remove_node<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) {
+fn edit_remove_node<'gc>(cx: &ApiCx<'_, 'gc>, rec: &mut DomUndoRecorder<'gc>, node: NodeRef<'gc>) {
+    rec.record_remove_node(cx, node);
     cx.remove(node);
 }
 
@@ -72,8 +78,9 @@ fn edit_remove_node<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) {
 // Public (`pub(crate)`) editing entry points
 // ---------------------------------------------------------------------------
 
-/// Handles deletion commands (`Backspace`/`Delete`, word and line variants) on
-/// `keydown` when focus is inside a `contenteditable` editing host.
+/// Handles deletion (`Backspace`/`Delete`, word and line variants) and
+/// Undo/Redo commands on `keydown` when focus is inside a `contenteditable`
+/// editing host.
 pub(crate) fn handle_keydown<H: ScriptHost>(
     host: &mut H,
     document: &NodeRoot,
@@ -82,18 +89,12 @@ pub(crate) fn handle_keydown<H: ScriptHost>(
     mac: bool,
     preferred_x: &mut Option<(NodeRoot, f32)>,
 ) -> bool {
-    let Some(command) = crate::editing::delete_command_for(key, modifiers, mac) else {
+    let Some(command) = crate::editing::contenteditable_command_for(key, modifiers, mac) else {
         return false;
     };
-    let input_type = match command {
-        EditCommand::DeleteBackward => "deleteContentBackward",
-        EditCommand::DeleteForward => "deleteContentForward",
-        EditCommand::DeleteWordBackward => "deleteWordBackward",
-        EditCommand::DeleteWordForward => "deleteWordForward",
-        EditCommand::DeleteLineBackward => "deleteSoftLineBackward",
-        EditCommand::DeleteLineForward => "deleteSoftLineForward",
-        _ => return false,
-    };
+    if matches!(command, EditCommand::Undo | EditCommand::Redo) {
+        return handle_undo_redo(host, document, command == EditCommand::Undo, preferred_x);
+    }
 
     struct DeletePlan {
         eh: NodeRoot,
@@ -102,6 +103,7 @@ pub(crate) fn handle_keydown<H: ScriptHost>(
         del_end: (NodeRoot, u32),
         sel_start: (NodeRoot, u32),
         sel_end: (NodeRoot, u32),
+        input_type: &'static str,
     }
 
     enum KeyDecision {
@@ -119,7 +121,41 @@ pub(crate) fn handle_keydown<H: ScriptHost>(
         let Some((sel_start, sel_end)) = ensure_selection_in_host(cx, eh, selection) else {
             return KeyDecision::ConsumeNoOp;
         };
-        let (del_start, del_end) = if !same_bp(sel_start, sel_end) {
+        let collapsed = same_bp(sel_start, sel_end);
+        let input_type = match command {
+            EditCommand::DeleteBackward => "deleteContentBackward",
+            EditCommand::DeleteForward => "deleteContentForward",
+            EditCommand::DeleteWordBackward => {
+                if collapsed {
+                    "deleteWordBackward"
+                } else {
+                    "deleteContentBackward"
+                }
+            }
+            EditCommand::DeleteWordForward => {
+                if collapsed {
+                    "deleteWordForward"
+                } else {
+                    "deleteContentForward"
+                }
+            }
+            EditCommand::DeleteLineBackward => {
+                if collapsed {
+                    "deleteSoftLineBackward"
+                } else {
+                    "deleteContentBackward"
+                }
+            }
+            EditCommand::DeleteLineForward => {
+                if collapsed {
+                    "deleteSoftLineForward"
+                } else {
+                    "deleteContentForward"
+                }
+            }
+            _ => return KeyDecision::NotEditable,
+        };
+        let (del_start, del_end) = if !collapsed {
             (sel_start, sel_end)
         } else {
             match compute_collapsed_delete_range(cx, eh, selection, sel_start, command) {
@@ -135,6 +171,7 @@ pub(crate) fn handle_keydown<H: ScriptHost>(
             del_end: root_bp(cx, del_end),
             sel_start: root_bp(cx, sel_start),
             sel_end: root_bp(cx, sel_end),
+            input_type,
         })
     });
 
@@ -148,6 +185,7 @@ pub(crate) fn handle_keydown<H: ScriptHost>(
     };
 
     *preferred_x = None;
+    let input_type = plan.input_type;
 
     if !fire_beforeinput(
         host,
@@ -187,12 +225,30 @@ pub(crate) fn handle_keydown<H: ScriptHost>(
             compute_collapsed_delete_range(cx, eh, selection, cur_start, command)?
         };
 
+        let was_collapsed = same_bp(cur_start, cur_end);
+        let (before_anchor, before_focus, before_affinity) =
+            selection_before(cx, selection, cur_start, cur_end);
+        let mut rec = DomUndoRecorder::new(cx, eh, before_anchor, before_focus, before_affinity);
         let richly = cx.is_richly_editable(del_start.0) || cx.is_richly_editable(del_end.0);
-        let (caret, changed) = delete_range(cx, doc, eh, del_start, del_end, richly);
+        let (caret, changed) = delete_range(cx, &mut rec, doc, eh, del_start, del_end, richly);
         if !changed {
             return None;
         }
         set_collapsed_caret(cx, selection, caret, CaretAffinity::Downstream);
+        let (undo_kind, coalesce) = match command {
+            EditCommand::DeleteBackward => (UndoEditKind::DeleteBackward, was_collapsed),
+            EditCommand::DeleteForward => (UndoEditKind::DeleteForward, was_collapsed),
+            _ => (UndoEditKind::Replace, false),
+        };
+        cx.record_dom_undo(
+            doc,
+            rec,
+            caret,
+            caret,
+            CaretAffinity::Downstream,
+            undo_kind,
+            coalesce,
+        );
         let ev_target = associated_element_of(cx, caret.0)
             .filter(|&el| cx.is_inclusive_ancestor(eh, el))
             .unwrap_or(eh);
@@ -283,20 +339,33 @@ pub(crate) fn type_text<H: ScriptHost>(
             }
             let selection = cx.document_selection(doc);
             let (sel_start, sel_end) = ensure_selection_in_host(cx, eh, selection)?;
+            let (before_anchor, before_focus, before_affinity) =
+                selection_before(cx, selection, sel_start, sel_end);
+            let mut rec =
+                DomUndoRecorder::new(cx, eh, before_anchor, before_focus, before_affinity);
             let richly = cx.is_richly_editable(sel_start.0);
             let caret = if !same_bp(sel_start, sel_end) {
-                delete_range(cx, doc, eh, sel_start, sel_end, richly).0
+                delete_range(cx, &mut rec, doc, eh, sel_start, sel_end, richly).0
             } else {
                 sel_start
             };
             let new_caret = if !richly {
-                insert_plaintext_line_break(cx, doc, eh, caret)
+                insert_plaintext_line_break(cx, &mut rec, doc, eh, caret)
             } else if shift {
-                insert_rich_line_break(cx, doc, eh, caret)
+                insert_rich_line_break(cx, &mut rec, doc, eh, caret)
             } else {
-                insert_paragraph_separator(cx, doc, eh, caret)
+                insert_paragraph_separator(cx, &mut rec, doc, eh, caret)
             };
             set_collapsed_caret(cx, selection, new_caret, CaretAffinity::Downstream);
+            cx.record_dom_undo(
+                doc,
+                rec,
+                new_caret,
+                new_caret,
+                CaretAffinity::Downstream,
+                UndoEditKind::Replace,
+                false,
+            );
             let ev_target = associated_element_of(cx, new_caret.0)
                 .filter(|&el| cx.is_inclusive_ancestor(eh, el))
                 .unwrap_or(eh);
@@ -332,14 +401,28 @@ pub(crate) fn type_text<H: ScriptHost>(
         }
         let selection = cx.document_selection(doc);
         let (sel_start, sel_end) = ensure_selection_in_host(cx, eh, selection)?;
+        let was_collapsed = same_bp(sel_start, sel_end);
+        let (before_anchor, before_focus, before_affinity) =
+            selection_before(cx, selection, sel_start, sel_end);
+        let mut rec = DomUndoRecorder::new(cx, eh, before_anchor, before_focus, before_affinity);
         let richly = plan.richly && cx.is_richly_editable(sel_start.0);
-        let caret = if !same_bp(sel_start, sel_end) {
-            delete_range(cx, doc, eh, sel_start, sel_end, richly).0
+        let caret = if !was_collapsed {
+            delete_range(cx, &mut rec, doc, eh, sel_start, sel_end, richly).0
         } else {
             sel_start
         };
-        let new_caret = insert_plain_text_run(cx, doc, eh, caret, text);
+        let new_caret = insert_plain_text_run(cx, &mut rec, doc, eh, caret, text);
         set_collapsed_caret(cx, selection, new_caret, CaretAffinity::Downstream);
+        let coalesce = was_collapsed && !text.chars().all(char::is_whitespace);
+        cx.record_dom_undo(
+            doc,
+            rec,
+            new_caret,
+            new_caret,
+            CaretAffinity::Downstream,
+            UndoEditKind::Insert,
+            coalesce,
+        );
         let ev_target = associated_element_of(cx, new_caret.0)
             .filter(|&el| cx.is_inclusive_ancestor(eh, el))
             .unwrap_or(eh);
@@ -360,6 +443,7 @@ pub(crate) fn handle_cut<H: ScriptHost>(
     target: &NodeRoot,
     preferred_x: &mut Option<(NodeRoot, f32)>,
 ) -> Option<String> {
+    finalize_composition(host, target);
     struct CutPlan {
         doc: NodeRoot,
         eh: NodeRoot,
@@ -418,14 +502,26 @@ pub(crate) fn handle_cut<H: ScriptHost>(
         if same_bp(cur_start, cur_end) {
             return None;
         }
+        let (before_anchor, before_focus, before_affinity) =
+            selection_before(cx, selection, cur_start, cur_end);
+        let mut rec = DomUndoRecorder::new(cx, eh, before_anchor, before_focus, before_affinity);
         let text = crate::selection::selected_text_for_copy(cx, doc)
             .unwrap_or_else(|| plan.selected_text.clone());
         let richly = cx.is_richly_editable(cur_start.0) || cx.is_richly_editable(cur_end.0);
-        let (caret, changed) = delete_range(cx, doc, eh, cur_start, cur_end, richly);
+        let (caret, changed) = delete_range(cx, &mut rec, doc, eh, cur_start, cur_end, richly);
         if !changed {
             return None;
         }
         set_collapsed_caret(cx, selection, caret, CaretAffinity::Downstream);
+        cx.record_dom_undo(
+            doc,
+            rec,
+            caret,
+            caret,
+            CaretAffinity::Downstream,
+            UndoEditKind::Replace,
+            false,
+        );
         let ev_target = associated_element_of(cx, caret.0)
             .filter(|&el| cx.is_inclusive_ancestor(eh, el))
             .unwrap_or(eh);
@@ -447,6 +543,7 @@ pub(crate) fn handle_paste<H: ScriptHost>(
     raw: &str,
     preferred_x: &mut Option<(NodeRoot, f32)>,
 ) {
+    finalize_composition(host, target);
     if raw.is_empty() {
         return;
     }
@@ -514,9 +611,12 @@ pub(crate) fn handle_paste<H: ScriptHost>(
         }
         let selection = cx.document_selection(doc);
         let (sel_start, sel_end) = ensure_selection_in_host(cx, eh, selection)?;
+        let (before_anchor, before_focus, before_affinity) =
+            selection_before(cx, selection, sel_start, sel_end);
+        let mut rec = DomUndoRecorder::new(cx, eh, before_anchor, before_focus, before_affinity);
         let richly = cx.is_richly_editable(sel_start.0);
         let mut caret = if !same_bp(sel_start, sel_end) {
-            delete_range(cx, doc, eh, sel_start, sel_end, richly).0
+            delete_range(cx, &mut rec, doc, eh, sel_start, sel_end, richly).0
         } else {
             sel_start
         };
@@ -524,16 +624,25 @@ pub(crate) fn handle_paste<H: ScriptHost>(
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
                 caret = if richly {
-                    insert_paragraph_separator(cx, doc, eh, caret)
+                    insert_paragraph_separator(cx, &mut rec, doc, eh, caret)
                 } else {
-                    insert_plaintext_line_break(cx, doc, eh, caret)
+                    insert_plaintext_line_break(cx, &mut rec, doc, eh, caret)
                 };
             }
             if !line.is_empty() {
-                caret = insert_plain_text_run(cx, doc, eh, caret, line);
+                caret = insert_plain_text_run(cx, &mut rec, doc, eh, caret, line);
             }
         }
         set_collapsed_caret(cx, selection, caret, CaretAffinity::Downstream);
+        cx.record_dom_undo(
+            doc,
+            rec,
+            caret,
+            caret,
+            CaretAffinity::Downstream,
+            UndoEditKind::Replace,
+            false,
+        );
         let ev_target = associated_element_of(cx, caret.0)
             .filter(|&el| cx.is_inclusive_ancestor(eh, el))
             .unwrap_or(eh);
@@ -549,6 +658,700 @@ pub(crate) fn handle_paste<H: ScriptHost>(
 }
 
 // ---------------------------------------------------------------------------
+// Bounded DOM Undo / Redo (`historyUndo` / `historyRedo`)
+// ---------------------------------------------------------------------------
+
+fn handle_undo_redo<H: ScriptHost>(
+    host: &mut H,
+    document: &NodeRoot,
+    is_undo: bool,
+    preferred_x: &mut Option<(NodeRoot, f32)>,
+) -> bool {
+    let target_eh = host.read(|cx| {
+        let doc = document.get(cx.gc);
+        let _active_eh = active_editing_host_for_doc(cx, doc)?;
+        let step_eh = if is_undo {
+            cx.peek_dom_undo_host(doc)
+        } else {
+            cx.peek_dom_redo_host(doc)
+        };
+        Some(step_eh.map(|eh| cx.root(eh)))
+    });
+    let Some(step_eh_opt) = target_eh else {
+        return false;
+    };
+    let Some(event_target) = step_eh_opt else {
+        *preferred_x = None;
+        return true;
+    };
+
+    let input_type = if is_undo {
+        "historyUndo"
+    } else {
+        "historyRedo"
+    };
+    *preferred_x = None;
+    if !fire_beforeinput(host, &event_target, input_type, None, None, None) {
+        return true;
+    }
+
+    let post_target = host.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        if cx.window_of(doc).is_none() || cx.is_discarded(doc) {
+            return None;
+        }
+        let outcome = if is_undo {
+            cx.apply_dom_undo(doc)
+        } else {
+            cx.apply_dom_redo(doc)
+        };
+        match outcome {
+            DomUndoApplyOutcome::Applied {
+                editing_host,
+                anchor,
+                focus,
+                affinity,
+            } => {
+                let selection = cx.document_selection(doc);
+                restore_selection(cx, selection, anchor, focus, affinity);
+                let ev_target = associated_element_of(cx, focus.0)
+                    .filter(|&el| cx.is_inclusive_ancestor(editing_host, el))
+                    .unwrap_or(editing_host);
+                Some(cx.root(ev_target))
+            }
+            DomUndoApplyOutcome::Empty => None,
+        }
+    });
+
+    if let Some(ev_target) = post_target {
+        fire_input(host, &ev_target, input_type, None);
+        reveal_selection_focus(host, document);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// System IME composition for `contenteditable` (Blink's `InputMethodController`)
+// ---------------------------------------------------------------------------
+
+/// Finalizes any active `contenteditable` IME composition in `element`'s
+/// document (called on blur, cut, or paste).
+pub(crate) fn finalize_composition<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
+    let doc = host.read(|cx| cx.root(cx.document_of(element.get(cx.gc))));
+    finalize_document_composition(host, &doc);
+}
+
+/// Finalizes any active `contenteditable` IME composition in `document` in
+/// place (keeping preedit text as committed text, recording a single undo
+/// step, and dispatching `compositionend`).
+pub(crate) fn finalize_document_composition<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
+    let finalized = host.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        let (comp, pending_undo) = cx.take_dom_composition(doc)?;
+        let off = usize::try_from(comp.range_start).unwrap_or(usize::MAX);
+        let cnt =
+            usize::try_from(comp.range_end.saturating_sub(comp.range_start)).unwrap_or(usize::MAX);
+        let committed = cx
+            .text_data(comp.text_node)
+            .map(|t| t.borrow().utf16_substring(off, cnt))
+            .unwrap_or_default();
+        // Temporarily strip transient preedit so we can re-apply it through
+        // `DomUndoRecorder`, coalescing any pre-composition deletion and the
+        // finalized text into one undo step.
+        if cnt > 0 {
+            cx.replace_data(comp.text_node, off, cnt, "");
+        }
+        let mut rec = pending_undo
+            .and_then(|step| DomUndoRecorder::from_step(cx, step))
+            .unwrap_or_else(|| {
+                DomUndoRecorder::new(
+                    cx,
+                    comp.editing_host,
+                    (comp.text_node, comp.range_start),
+                    (comp.text_node, comp.range_start),
+                    CaretAffinity::Downstream,
+                )
+            });
+        if !committed.is_empty() {
+            edit_replace_text(
+                cx,
+                &mut rec,
+                comp.text_node,
+                comp.range_start,
+                0,
+                &committed,
+            );
+        }
+        let end_off = comp
+            .range_start
+            .saturating_add(utf16_len(&committed))
+            .min(cx.node_length(comp.text_node));
+        let end_pt = (comp.text_node, end_off);
+        cx.record_dom_undo(
+            doc,
+            rec,
+            end_pt,
+            end_pt,
+            CaretAffinity::Downstream,
+            UndoEditKind::Replace,
+            false,
+        );
+        let ev_target = associated_element_of(cx, comp.text_node)
+            .filter(|&el| cx.is_inclusive_ancestor(comp.editing_host, el))
+            .unwrap_or(comp.editing_host);
+        Some((cx.root(ev_target), committed))
+    });
+    if let Some((ev_target, committed)) = finalized {
+        let _ = crate::editing::fire_composition_event(
+            host,
+            &ev_target,
+            event::COMPOSITIONEND,
+            &committed,
+        );
+    }
+}
+
+/// Handles an OS IME preedit update (`InputEvent::ImePreedit`) inside a
+/// `contenteditable` editing host.
+pub(crate) fn handle_ime_preedit<H: ScriptHost>(
+    host: &mut H,
+    target: &NodeRoot,
+    text: &str,
+    cursor: Option<(u32, u32)>,
+    preferred_x: &mut Option<(NodeRoot, f32)>,
+) {
+    struct PreeditPlan {
+        doc: NodeRoot,
+        eh: NodeRoot,
+        event_target: NodeRoot,
+        was_composing: bool,
+        selected_data: String,
+        replace_range: (RootedPoint, RootedPoint),
+    }
+
+    // If an active composition exists on a different editing host in this
+    // document, finalize it cleanly before starting a new one.
+    let finalize_doc = host.read(|cx| {
+        let node = target.get(cx.gc);
+        let doc = cx.document_of(node);
+        let comp = cx.dom_composition_state(doc)?;
+        let eh = active_editing_host_for_node(cx, doc, node)
+            .or_else(|| active_editing_host_for_doc(cx, doc));
+        let different = eh.is_none_or(|cur| !Gc::ptr_eq(cur, comp.editing_host));
+        different.then(|| cx.root(doc))
+    });
+    if let Some(doc) = finalize_doc {
+        finalize_document_composition(host, &doc);
+    }
+
+    let plan = host.mutate(|cx| {
+        let node = target.get(cx.gc);
+        let doc = cx.document_of(node);
+        let _ = cx.with_layout(doc, |layout| layout.update_style(cx));
+        let eh = active_editing_host_for_node(cx, doc, node)
+            .or_else(|| active_editing_host_for_doc(cx, doc))?;
+        if let Some(comp) = cx.dom_composition_state(doc) {
+            let ev_target = associated_element_of(cx, comp.text_node)
+                .filter(|&el| cx.is_inclusive_ancestor(eh, el))
+                .unwrap_or(eh);
+            return Some(PreeditPlan {
+                doc: cx.root(doc),
+                eh: cx.root(eh),
+                event_target: cx.root(ev_target),
+                was_composing: true,
+                selected_data: String::new(),
+                replace_range: (
+                    root_bp(cx, (comp.text_node, comp.range_start)),
+                    root_bp(cx, (comp.text_node, comp.range_end)),
+                ),
+            });
+        }
+        // Clear any stale invalid composition object left behind by script DOM
+        // mutations before starting fresh.
+        cx.clear_dom_composition(doc);
+        let selection = cx.document_selection(doc);
+        let (sel_start, sel_end) = ensure_selection_in_host(cx, eh, selection)?;
+        let selected_data = if !same_bp(sel_start, sel_end) {
+            crate::selection::selected_text_for_copy(cx, doc).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let ev_target = associated_element_of(cx, sel_start.0).unwrap_or(eh);
+        Some(PreeditPlan {
+            doc: cx.root(doc),
+            eh: cx.root(eh),
+            event_target: cx.root(ev_target),
+            was_composing: false,
+            selected_data,
+            replace_range: (root_bp(cx, sel_start), root_bp(cx, sel_end)),
+        })
+    });
+    let Some(plan) = plan else {
+        return;
+    };
+    *preferred_x = None;
+
+    // Empty preedit cancels an active composition.
+    if text.is_empty() {
+        if !plan.was_composing {
+            return;
+        }
+        let _ = fire_beforeinput_with_flags(
+            host,
+            &plan.event_target,
+            "insertCompositionText",
+            Some(""),
+            None,
+            Some((&plan.replace_range.0, &plan.replace_range.1)),
+            true,
+            false,
+        );
+        let canceled_target = host.mutate(|cx| {
+            let doc = plan.doc.get(cx.gc);
+            let eh = plan.eh.get(cx.gc);
+            let (comp, pending_undo) = cx.take_dom_composition(doc)?;
+            if !still_editable_host(cx, doc, eh) {
+                return None;
+            }
+            let off = usize::try_from(comp.range_start).unwrap_or(usize::MAX);
+            let cnt = usize::try_from(comp.range_end.saturating_sub(comp.range_start))
+                .unwrap_or(usize::MAX);
+            if cnt > 0 {
+                cx.replace_data(comp.text_node, off, cnt, "");
+            }
+            let selection = cx.document_selection(doc);
+            let final_caret = if comp.had_selection_delete {
+                let mut rec = pending_undo
+                    .and_then(|s| DomUndoRecorder::from_step(cx, s))
+                    .unwrap_or_else(|| {
+                        DomUndoRecorder::new(
+                            cx,
+                            eh,
+                            (comp.text_node, comp.range_start),
+                            (comp.text_node, comp.range_start),
+                            CaretAffinity::Downstream,
+                        )
+                    });
+                let mut caret = (comp.text_node, comp.range_start);
+                if cx.node_length(comp.text_node) == 0
+                    && let Some(parent) = cx.parent(comp.text_node)
+                {
+                    let idx = child_index(cx, comp.text_node);
+                    edit_remove_node(cx, &mut rec, comp.text_node);
+                    caret = (parent, idx);
+                }
+                let block = enclosing_block_in(cx, doc, eh, caret.0);
+                caret = post_delete_cleanup(cx, &mut rec, doc, eh, block, caret, false);
+                set_collapsed_caret(cx, selection, caret, CaretAffinity::Downstream);
+                cx.record_dom_undo(
+                    doc,
+                    rec,
+                    caret,
+                    caret,
+                    CaretAffinity::Downstream,
+                    UndoEditKind::Replace,
+                    false,
+                );
+                caret
+            } else if let Some(pending) = pending_undo
+                && let Some((_, anchor, focus, affinity)) =
+                    cx.revert_dom_undo_step_in_place(doc, pending)
+            {
+                restore_selection(cx, selection, anchor, focus, affinity);
+                focus
+            } else {
+                let caret = (
+                    comp.text_node,
+                    comp.range_start.min(cx.node_length(comp.text_node)),
+                );
+                set_collapsed_caret(cx, selection, caret, CaretAffinity::Downstream);
+                caret
+            };
+            let ev_target = associated_element_of(cx, final_caret.0)
+                .filter(|&el| cx.is_inclusive_ancestor(eh, el))
+                .unwrap_or(eh);
+            Some(cx.root(ev_target))
+        });
+        if let Some(ev_target) = canceled_target {
+            fire_input_with_flags(host, &ev_target, "insertCompositionText", Some(""), true);
+            let _ =
+                crate::editing::fire_composition_event(host, &ev_target, event::COMPOSITIONEND, "");
+            reveal_selection_focus(host, &plan.doc);
+        }
+        return;
+    }
+
+    let normalized = normalize_newlines(text);
+    let cursor_u16 =
+        cursor.map(|c| crate::editing::utf8_cursor_to_utf16(text, &normalized, true, c));
+    let mut replace_range = plan.replace_range;
+
+    if !plan.was_composing {
+        let _ = crate::editing::fire_composition_event(
+            host,
+            &plan.event_target,
+            event::COMPOSITIONSTART,
+            &plan.selected_data,
+        );
+        // Re-read selection in case a `compositionstart` listener moved it.
+        let refreshed = host.mutate(|cx| {
+            let doc = plan.doc.get(cx.gc);
+            let eh = plan.eh.get(cx.gc);
+            if !still_editable_host(cx, doc, eh) {
+                return None;
+            }
+            let selection = cx.document_selection(doc);
+            let (s, e) = ensure_selection_in_host(cx, eh, selection)?;
+            Some((root_bp(cx, s), root_bp(cx, e)))
+        });
+        let Some(r) = refreshed else {
+            return;
+        };
+        replace_range = r;
+    }
+
+    let _ = fire_beforeinput_with_flags(
+        host,
+        &plan.event_target,
+        "insertCompositionText",
+        Some(&normalized),
+        None,
+        Some((&replace_range.0, &replace_range.1)),
+        true,
+        false,
+    );
+
+    let updated_target = host.mutate(|cx| {
+        let doc = plan.doc.get(cx.gc);
+        let eh = plan.eh.get(cx.gc);
+        if !still_editable_host(cx, doc, eh) {
+            cx.clear_dom_composition(doc);
+            return None;
+        }
+        let selection = cx.document_selection(doc);
+        let preedit_u16 = utf16_len(&normalized);
+        let clamped_cursor = cursor_u16.map(|(a, b)| {
+            let a = a.min(preedit_u16);
+            let b = b.min(preedit_u16);
+            if a <= b { (a, b) } else { (b, a) }
+        });
+
+        let (text_node, range_start, new_end) = if let Some(comp) = cx.dom_composition_state(doc)
+            && Gc::ptr_eq(comp.editing_host, eh)
+        {
+            let off = usize::try_from(comp.range_start).unwrap_or(usize::MAX);
+            let cnt = usize::try_from(comp.range_end.saturating_sub(comp.range_start))
+                .unwrap_or(usize::MAX);
+            cx.replace_data(comp.text_node, off, cnt, &normalized);
+            let new_end = comp.range_start.saturating_add(preedit_u16);
+            cx.update_dom_composition_range(doc, comp.range_start, new_end, clamped_cursor);
+            (comp.text_node, comp.range_start, new_end)
+        } else {
+            cx.clear_dom_composition(doc);
+            let (sel_start, sel_end) = ensure_selection_in_host(cx, eh, selection)?;
+            let had_sel_delete = !same_bp(sel_start, sel_end);
+            let (before_anchor, before_focus, before_affinity) =
+                selection_before(cx, selection, sel_start, sel_end);
+            let mut rec =
+                DomUndoRecorder::new(cx, eh, before_anchor, before_focus, before_affinity);
+            let richly = cx.is_richly_editable(sel_start.0) || cx.is_richly_editable(eh);
+            let caret = if had_sel_delete {
+                delete_range(cx, &mut rec, doc, eh, sel_start, sel_end, richly).0
+            } else {
+                sel_start
+            };
+            let (text_node, range_start) =
+                prepare_composition_text_node(cx, &mut rec, doc, eh, caret)?;
+            let pending_undo = (!rec.is_empty()).then(|| {
+                rec.into_step(
+                    cx,
+                    (text_node, range_start),
+                    (text_node, range_start),
+                    CaretAffinity::Downstream,
+                    UndoEditKind::Replace,
+                    false,
+                )
+            });
+            let off = usize::try_from(range_start).unwrap_or(usize::MAX);
+            cx.replace_data(text_node, off, 0, &normalized);
+            let new_end = range_start.saturating_add(preedit_u16);
+            cx.set_dom_composition(
+                doc,
+                eh,
+                text_node,
+                pending_undo,
+                range_start,
+                new_end,
+                clamped_cursor,
+                had_sel_delete,
+            );
+            (text_node, range_start, new_end)
+        };
+
+        let caret_at = clamped_cursor
+            .map_or(new_end, |(_, c_end)| range_start.saturating_add(c_end))
+            .min(cx.node_length(text_node));
+        set_collapsed_caret(
+            cx,
+            selection,
+            (text_node, caret_at),
+            CaretAffinity::Downstream,
+        );
+        let ev_target = associated_element_of(cx, text_node)
+            .filter(|&el| cx.is_inclusive_ancestor(eh, el))
+            .unwrap_or(eh);
+        Some(cx.root(ev_target))
+    });
+
+    if let Some(ev_target) = updated_target {
+        let _ = crate::editing::fire_composition_event(
+            host,
+            &ev_target,
+            event::COMPOSITIONUPDATE,
+            &normalized,
+        );
+        fire_input_with_flags(
+            host,
+            &ev_target,
+            "insertCompositionText",
+            Some(&normalized),
+            true,
+        );
+        reveal_selection_focus(host, &plan.doc);
+    }
+}
+
+/// Handles an OS IME commit (`InputEvent::ImeCommit`) inside a `contenteditable`
+/// editing host, collapsing the entire composition into one DOM undo step.
+pub(crate) fn handle_ime_commit<H: ScriptHost>(
+    host: &mut H,
+    target: &NodeRoot,
+    text: &str,
+    preferred_x: &mut Option<(NodeRoot, f32)>,
+) {
+    let normalized = normalize_newlines(text);
+
+    struct CommitPlan {
+        doc: NodeRoot,
+        eh: NodeRoot,
+        event_target: NodeRoot,
+        active_range: Option<(RootedPoint, RootedPoint)>,
+    }
+
+    let plan = host.mutate(|cx| {
+        let node = target.get(cx.gc);
+        let doc = cx.document_of(node);
+        let _ = cx.with_layout(doc, |layout| layout.update_style(cx));
+        let eh = active_editing_host_for_node(cx, doc, node)
+            .or_else(|| active_editing_host_for_doc(cx, doc))?;
+        if let Some(comp) = cx.dom_composition_state(doc)
+            && Gc::ptr_eq(comp.editing_host, eh)
+        {
+            let ev_target = associated_element_of(cx, comp.text_node)
+                .filter(|&el| cx.is_inclusive_ancestor(eh, el))
+                .unwrap_or(eh);
+            Some(CommitPlan {
+                doc: cx.root(doc),
+                eh: cx.root(eh),
+                event_target: cx.root(ev_target),
+                active_range: Some((
+                    root_bp(cx, (comp.text_node, comp.range_start)),
+                    root_bp(cx, (comp.text_node, comp.range_end)),
+                )),
+            })
+        } else {
+            cx.clear_dom_composition(doc);
+            Some(CommitPlan {
+                doc: cx.root(doc),
+                eh: cx.root(eh),
+                event_target: cx.root(eh),
+                active_range: None,
+            })
+        }
+    });
+    let Some(plan) = plan else {
+        return;
+    };
+    *preferred_x = None;
+
+    // Direct IME commit without a preceding preedit delegates to `type_text`
+    // (`insertText`), matching text controls.
+    let Some((r_start, r_end)) = plan.active_range else {
+        if !normalized.is_empty() {
+            if !normalized.contains('\n') {
+                let _ = type_text(host, &plan.doc, target, &normalized, 0);
+            } else {
+                for (i, line) in normalized.split('\n').enumerate() {
+                    if i > 0 {
+                        let _ = type_text(host, &plan.doc, target, "\r", 0);
+                    }
+                    if !line.is_empty() {
+                        let _ = type_text(host, &plan.doc, target, line, 0);
+                    }
+                }
+            }
+        }
+        return;
+    };
+
+    let _ = fire_beforeinput_with_flags(
+        host,
+        &plan.event_target,
+        "insertCompositionText",
+        Some(&normalized),
+        None,
+        Some((&r_start, &r_end)),
+        true,
+        false,
+    );
+
+    let post_target = host.mutate(|cx| {
+        let doc = plan.doc.get(cx.gc);
+        let eh = plan.eh.get(cx.gc);
+        let (comp, pending_undo) = cx.take_dom_composition(doc)?;
+        if !still_editable_host(cx, doc, eh) {
+            return None;
+        }
+        let off = usize::try_from(comp.range_start).unwrap_or(usize::MAX);
+        let cnt =
+            usize::try_from(comp.range_end.saturating_sub(comp.range_start)).unwrap_or(usize::MAX);
+        if cnt > 0 {
+            cx.replace_data(comp.text_node, off, cnt, "");
+        }
+        let mut rec = pending_undo
+            .and_then(|s| DomUndoRecorder::from_step(cx, s))
+            .unwrap_or_else(|| {
+                DomUndoRecorder::new(
+                    cx,
+                    eh,
+                    (comp.text_node, comp.range_start),
+                    (comp.text_node, comp.range_start),
+                    CaretAffinity::Downstream,
+                )
+            });
+        let selection = cx.document_selection(doc);
+        let richly = cx.is_richly_editable(comp.text_node);
+        let mut caret = (
+            comp.text_node,
+            comp.range_start.min(cx.node_length(comp.text_node)),
+        );
+        if normalized.is_empty() {
+            if cx.node_length(comp.text_node) == 0
+                && let Some(parent) = cx.parent(comp.text_node)
+            {
+                let idx = child_index(cx, comp.text_node);
+                edit_remove_node(cx, &mut rec, comp.text_node);
+                caret = (parent, idx);
+            }
+            let block = enclosing_block_in(cx, doc, eh, caret.0);
+            caret = post_delete_cleanup(cx, &mut rec, doc, eh, block, caret, false);
+        } else {
+            let lines: Vec<&str> = normalized.split('\n').collect();
+            for (i, line) in lines.iter().enumerate() {
+                if i > 0 {
+                    caret = if richly {
+                        insert_paragraph_separator(cx, &mut rec, doc, eh, caret)
+                    } else {
+                        insert_plaintext_line_break(cx, &mut rec, doc, eh, caret)
+                    };
+                }
+                if !line.is_empty() {
+                    caret = insert_plain_text_run(cx, &mut rec, doc, eh, caret, line);
+                }
+            }
+        }
+        set_collapsed_caret(cx, selection, caret, CaretAffinity::Downstream);
+        cx.record_dom_undo(
+            doc,
+            rec,
+            caret,
+            caret,
+            CaretAffinity::Downstream,
+            UndoEditKind::Replace,
+            false,
+        );
+        let ev_target = associated_element_of(cx, caret.0)
+            .filter(|&el| cx.is_inclusive_ancestor(eh, el))
+            .unwrap_or(eh);
+        Some(cx.root(ev_target))
+    });
+
+    if let Some(ev_target) = post_target {
+        fire_input_with_flags(
+            host,
+            &ev_target,
+            "insertCompositionText",
+            Some(&normalized),
+            false,
+        );
+        let _ = crate::editing::fire_composition_event(
+            host,
+            &ev_target,
+            event::COMPOSITIONEND,
+            &normalized,
+        );
+        reveal_selection_focus(host, &plan.doc);
+    }
+}
+
+/// Resolves or creates an editable `#text` node at `caret` for an active IME
+/// preedit span, removing any trailing placeholder `<br>` at the insertion
+/// point (all permanent DOM setup is recorded in `rec`).
+fn prepare_composition_text_node<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
+    doc: NodeRef<'gc>,
+    eh: NodeRef<'gc>,
+    caret: BoundaryPoint<'gc>,
+) -> Option<(NodeRef<'gc>, u32)> {
+    if atomic_non_editable_ancestor(cx, eh, caret.0).is_some() {
+        return None;
+    }
+    let pos = normalize_insertion_point(cx, doc, eh, caret);
+    let block = enclosing_block_in(cx, doc, eh, pos.0);
+    let pos = remove_redundant_placeholder_br_at_insert(cx, rec, block, pos);
+    if cx.kind(pos.0) == NodeKind::Text && cx.is_editable(pos.0) {
+        return Some((pos.0, pos.1.min(cx.node_length(pos.0))));
+    }
+    if cx.kind(pos.0) == NodeKind::Element
+        && cx.is_editable(pos.0)
+        && !cx.editing_ignores_content(pos.0)
+        && !is_br(cx, pos.0)
+    {
+        let parent = pos.0;
+        let idx = pos.1;
+        let after = child_at(cx, parent, idx);
+        let before = idx.checked_sub(1).and_then(|i| child_at(cx, parent, i));
+        if let Some(prev) = before
+            && cx.kind(prev) == NodeKind::Text
+            && cx.is_editable(prev)
+        {
+            return Some((prev, cx.node_length(prev)));
+        }
+        if let Some(next) = after
+            && cx.kind(next) == NodeKind::Text
+            && cx.is_editable(next)
+        {
+            return Some((next, 0));
+        }
+        let new_text = cx.create_text(doc, "");
+        edit_insert_node(cx, rec, parent, new_text, after);
+        return Some((new_text, 0));
+    }
+    let parent = cx
+        .parent(pos.0)
+        .filter(|&p| cx.is_inclusive_ancestor(eh, p))?;
+    let after = if pos.1 == 0 {
+        Some(pos.0)
+    } else {
+        cx.next_sibling(pos.0)
+    };
+    let new_text = cx.create_text(doc, "");
+    edit_insert_node(cx, rec, parent, new_text, after);
+    Some((new_text, 0))
+}
+
+// ---------------------------------------------------------------------------
 // InputEvent Level 2 dispatch helpers
 // ---------------------------------------------------------------------------
 
@@ -560,11 +1363,37 @@ fn fire_beforeinput<H: ScriptHost>(
     data_transfer_plain: Option<&str>,
     target_range: Option<(&RootedPoint, &RootedPoint)>,
 ) -> bool {
+    fire_beforeinput_with_flags(
+        host,
+        target,
+        input_type,
+        data,
+        data_transfer_plain,
+        target_range,
+        false,
+        true,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches an InputEvent Level 2 beforeinput event with data, DataTransfer, targetRange, isComposing, and cancelable flags"
+)]
+fn fire_beforeinput_with_flags<H: ScriptHost>(
+    host: &mut H,
+    target: &NodeRoot,
+    input_type: &str,
+    data: Option<&str>,
+    data_transfer_plain: Option<&str>,
+    target_range: Option<(&RootedPoint, &RootedPoint)>,
+    is_composing: bool,
+    cancelable: bool,
+) -> bool {
     let info = InputEventInfo {
         detail: 0,
         data: data.map(DomString::new),
         input_type: DomString::new(input_type),
-        is_composing: false,
+        is_composing,
     };
     let (event, dt_root) = host.mutate(|cx| {
         let node = target.get(cx.gc);
@@ -587,7 +1416,7 @@ fn fire_beforeinput<H: ScriptHost>(
             event::BEFOREINPUT,
             EventFlags {
                 bubbles: true,
-                cancelable: true,
+                cancelable,
                 composed: true,
                 trusted: true,
             },
@@ -614,11 +1443,21 @@ fn fire_input<H: ScriptHost>(
     input_type: &str,
     data: Option<&str>,
 ) {
+    fire_input_with_flags(host, target, input_type, data, false);
+}
+
+fn fire_input_with_flags<H: ScriptHost>(
+    host: &mut H,
+    target: &NodeRoot,
+    input_type: &str,
+    data: Option<&str>,
+    is_composing: bool,
+) {
     let info = InputEventInfo {
         detail: 0,
         data: data.map(DomString::new),
         input_type: DomString::new(input_type),
-        is_composing: false,
+        is_composing,
     };
     let event = host.mutate(|cx| {
         let node = target.get(cx.gc);
@@ -730,6 +1569,41 @@ fn set_collapsed_caret<'gc>(
 ) {
     let clamped = (caret.0, caret.1.min(cx.node_length(caret.0)));
     crate::selection::set_modified(cx, selection, clamped, clamped, false, affinity, None);
+}
+
+fn selection_before<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    selection: Gc<'gc, Selection>,
+    sel_start: BoundaryPoint<'gc>,
+    sel_end: BoundaryPoint<'gc>,
+) -> (BoundaryPoint<'gc>, BoundaryPoint<'gc>, CaretAffinity) {
+    let affinity = cx.selection_caret_affinity(selection);
+    if same_bp(sel_start, sel_end) {
+        (sel_start, sel_start, affinity)
+    } else if cx.selection_is_backward(selection) {
+        (sel_end, sel_start, affinity)
+    } else {
+        (sel_start, sel_end, affinity)
+    }
+}
+
+fn restore_selection<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    selection: Gc<'gc, Selection>,
+    anchor: BoundaryPoint<'gc>,
+    focus: BoundaryPoint<'gc>,
+    affinity: CaretAffinity,
+) {
+    let a = (anchor.0, anchor.1.min(cx.node_length(anchor.0)));
+    let f = (focus.0, focus.1.min(cx.node_length(focus.0)));
+    let (start, end, backward) = if same_bp(a, f) {
+        (a, a, false)
+    } else if cx.shadow_including_position(a, f) == Ordering::Greater {
+        (f, a, true)
+    } else {
+        (a, f, false)
+    };
+    crate::selection::set_modified(cx, selection, start, end, backward, affinity, None);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -974,6 +1848,7 @@ fn enclosing_structural_root<'gc>(
 /// and rebalancing whitespace when `white-space` collapses spaces.
 fn insert_plain_text_run<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     eh: NodeRef<'gc>,
     caret: BoundaryPoint<'gc>,
@@ -994,11 +1869,11 @@ fn insert_plain_text_run<'gc>(
 
     // Remove a redundant trailing placeholder `<br>` directly at the insertion
     // point (e.g. typing in `<p><br></p>` or on a blank line `a<br>|<br>`).
-    let pos = remove_redundant_placeholder_br_at_insert(cx, block, pos);
+    let pos = remove_redundant_placeholder_br_at_insert(cx, rec, block, pos);
 
     let (text_node, insert_offset) = if cx.kind(pos.0) == NodeKind::Text && cx.is_editable(pos.0) {
         let off = pos.1.min(cx.node_length(pos.0));
-        edit_replace_text(cx, pos.0, off, 0, text);
+        edit_replace_text(cx, rec, pos.0, off, 0, text);
         (pos.0, off)
     } else if cx.kind(pos.0) == NodeKind::Element
         && cx.is_editable(pos.0)
@@ -1014,17 +1889,17 @@ fn insert_plain_text_run<'gc>(
             && cx.is_editable(prev)
         {
             let off = cx.node_length(prev);
-            edit_replace_text(cx, prev, off, 0, text);
+            edit_replace_text(cx, rec, prev, off, 0, text);
             (prev, off)
         } else if let Some(next) = after
             && cx.kind(next) == NodeKind::Text
             && cx.is_editable(next)
         {
-            edit_replace_text(cx, next, 0, 0, text);
+            edit_replace_text(cx, rec, next, 0, 0, text);
             (next, 0)
         } else {
             let new_text = cx.create_text(doc, text);
-            edit_insert_node(cx, parent, new_text, after);
+            edit_insert_node(cx, rec, parent, new_text, after);
             (new_text, 0)
         }
     } else {
@@ -1041,13 +1916,13 @@ fn insert_plain_text_run<'gc>(
             cx.next_sibling(pos.0)
         };
         let new_text = cx.create_text(doc, text);
-        edit_insert_node(cx, parent, new_text, after);
+        edit_insert_node(cx, rec, parent, new_text, after);
         (new_text, 0)
     };
 
     let end_offset = insert_offset.saturating_add(inserted_u16);
     if ws.collapses_spaces {
-        rebalance_whitespace_in_text(cx, block, text_node, insert_offset, end_offset);
+        rebalance_whitespace_in_text(cx, rec, block, text_node, insert_offset, end_offset);
     }
     (text_node, end_offset.min(cx.node_length(text_node)))
 }
@@ -1057,6 +1932,7 @@ fn insert_plain_text_run<'gc>(
 /// removes that placeholder `<br>` so no phantom blank line remains.
 fn remove_redundant_placeholder_br_at_insert<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     block: NodeRef<'gc>,
     pos: BoundaryPoint<'gc>,
 ) -> BoundaryPoint<'gc> {
@@ -1079,7 +1955,7 @@ fn remove_redundant_placeholder_br_at_insert<'gc>(
         Some(prev) => is_br(cx, prev),
     };
     if preceded_by_nothing_or_br {
-        edit_remove_node(cx, next);
+        edit_remove_node(cx, rec, next);
     }
     (parent, idx.min(cx.node_length(parent)))
 }
@@ -1090,6 +1966,7 @@ fn remove_redundant_placeholder_br_at_insert<'gc>(
 /// NBSP back to ASCII `' '` so normal word wrapping works.
 fn rebalance_whitespace_in_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     block: NodeRef<'gc>,
     text_node: NodeRef<'gc>,
     range_start: u32,
@@ -1153,7 +2030,7 @@ fn rebalance_whitespace_in_text<'gc>(
         let orig_u16_count = u32::try_from(len).unwrap_or(u32::MAX);
         let current_slice: String = chars[start..end].iter().map(|&(_, _, c)| c).collect();
         if current_slice != desired {
-            edit_replace_text(cx, text_node, orig_u16_start, orig_u16_count, &desired);
+            edit_replace_text(cx, rec, text_node, orig_u16_start, orig_u16_count, &desired);
         }
     }
 }
@@ -1196,6 +2073,7 @@ fn rebalance_space_run(len: usize, at_start: bool, at_end: bool) -> String {
 /// split/merge exposed a leading, trailing, or doubled space).
 fn rebalance_whitespace_at_point<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     block: NodeRef<'gc>,
     caret: BoundaryPoint<'gc>,
@@ -1206,7 +2084,7 @@ fn rebalance_whitespace_at_point<'gc>(
     }
     if cx.kind(caret.0) == NodeKind::Text && cx.is_editable(caret.0) {
         let off = caret.1.min(cx.node_length(caret.0));
-        rebalance_whitespace_in_text(cx, block, caret.0, off, off);
+        rebalance_whitespace_in_text(cx, rec, block, caret.0, off, off);
         return;
     }
     if cx.kind(caret.0) == NodeKind::Element {
@@ -1216,13 +2094,13 @@ fn rebalance_whitespace_at_point<'gc>(
             && cx.is_editable(prev)
         {
             let len = cx.node_length(prev);
-            rebalance_whitespace_in_text(cx, block, prev, len, len);
+            rebalance_whitespace_in_text(cx, rec, block, prev, len, len);
         }
         if let Some(next) = child_at(cx, caret.0, caret.1)
             && cx.kind(next) == NodeKind::Text
             && cx.is_editable(next)
         {
-            rebalance_whitespace_in_text(cx, block, next, 0, 0);
+            rebalance_whitespace_in_text(cx, rec, block, next, 0, 0);
         }
     }
 }
@@ -1237,6 +2115,7 @@ fn rebalance_whitespace_at_point<'gc>(
 /// block elements.
 fn insert_plaintext_line_break<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     eh: NodeRef<'gc>,
     caret: BoundaryPoint<'gc>,
@@ -1245,9 +2124,9 @@ fn insert_plaintext_line_break<'gc>(
     if ws.preserves_newlines {
         // Layout enables `line_after_final_break` for `preserves_newlines`
         // editing hosts, so a single trailing `\n` renders an empty caret line.
-        insert_plain_text_run(cx, doc, eh, caret, "\n")
+        insert_plain_text_run(cx, rec, doc, eh, caret, "\n")
     } else {
-        insert_rich_line_break(cx, doc, eh, caret)
+        insert_rich_line_break(cx, rec, doc, eh, caret)
     }
 }
 
@@ -1257,6 +2136,7 @@ fn insert_plaintext_line_break<'gc>(
 /// line.
 fn insert_rich_line_break<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     eh: NodeRef<'gc>,
     caret: BoundaryPoint<'gc>,
@@ -1266,9 +2146,9 @@ fn insert_rich_line_break<'gc>(
     }
     let pos = normalize_insertion_point(cx, doc, eh, caret);
     let block = enclosing_block_in(cx, doc, eh, pos.0);
-    let (parent, before) = split_text_for_element_insert(cx, doc, eh, pos);
+    let (parent, before) = split_text_for_element_insert(cx, rec, doc, eh, pos);
     let br = cx.create_element(doc, QualName::html("br"));
-    edit_insert_node(cx, parent, br, before);
+    edit_insert_node(cx, rec, parent, br, before);
 
     // Rebalance any space immediately before the inserted `<br>` (now at end of
     // line!).
@@ -1278,7 +2158,7 @@ fn insert_rich_line_break<'gc>(
         && white_space_of(cx, doc, prev).collapses_spaces
     {
         let len = cx.node_length(prev);
-        rebalance_whitespace_in_text(cx, block, prev, len, len);
+        rebalance_whitespace_in_text(cx, rec, block, prev, len, len);
     }
 
     let after_br_idx = child_index(cx, br).saturating_add(1);
@@ -1287,7 +2167,7 @@ fn insert_rich_line_break<'gc>(
     if !has_visible_content_after_in_block(cx, block, br) {
         let placeholder = cx.create_element(doc, QualName::html("br"));
         let next = cx.next_sibling(br);
-        edit_insert_node(cx, parent, placeholder, next);
+        edit_insert_node(cx, rec, parent, placeholder, next);
         return (parent, after_br_idx);
     }
 
@@ -1297,7 +2177,7 @@ fn insert_rich_line_break<'gc>(
         && cx.is_editable(next)
         && white_space_of(cx, doc, next).collapses_spaces
     {
-        rebalance_whitespace_in_text(cx, block, next, 0, 0);
+        rebalance_whitespace_in_text(cx, rec, block, next, 0, 0);
     }
 
     if let Some(next) = cx.next_sibling(br)
@@ -1314,6 +2194,7 @@ fn insert_rich_line_break<'gc>(
 /// `InsertParagraphSeparatorCommand`).
 fn insert_paragraph_separator<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     eh: NodeRef<'gc>,
     caret: BoundaryPoint<'gc>,
@@ -1329,10 +2210,10 @@ fn insert_paragraph_separator<'gc>(
     //    if `<pre>` is an inner block — not the editing host itself — and the
     //    caret is at its very end).
     if is_html_tag(cx, block, local::PRE) {
-        let after = insert_plain_text_run(cx, doc, eh, pos, "\n");
+        let after = insert_plain_text_run(cx, rec, doc, eh, pos, "\n");
         if !Gc::ptr_eq(block, eh) && !has_visible_content_after_point_in_block(cx, block, after) {
             let placeholder = cx.create_element(doc, QualName::html("br"));
-            edit_insert_node(cx, block, placeholder, None);
+            edit_insert_node(cx, rec, block, placeholder, None);
         }
         return after;
     }
@@ -1348,7 +2229,7 @@ fn insert_paragraph_separator<'gc>(
         && cx.is_inclusive_ancestor(structural_root, list)
         && let Some(list_parent) = cx.parent(list)
     {
-        return exit_empty_list_item(cx, doc, list_parent, list, block);
+        return exit_empty_list_item(cx, rec, doc, list_parent, list, block);
     }
 
     // 3. Inside a splittable block (`<p>`, `<div>`, `<li>`, `<blockquote>`,
@@ -1358,7 +2239,8 @@ fn insert_paragraph_separator<'gc>(
         && !is_non_splittable_block(cx, block)
         && let Some(block_parent) = cx.parent(block)
     {
-        let (split_parent, mut right_first) = split_inline_ancestors_up_to(cx, doc, eh, pos, block);
+        let (split_parent, mut right_first) =
+            split_inline_ancestors_up_to(cx, rec, doc, eh, pos, block);
         debug_assert!(Gc::ptr_eq(split_parent, block));
 
         let right_has_content = siblings_have_visible_content(cx, right_first);
@@ -1370,17 +2252,17 @@ fn insert_paragraph_separator<'gc>(
 
         while let Some(node) = right_first {
             right_first = cx.next_sibling(node);
-            edit_insert_node(cx, second_block, node, None);
+            edit_insert_node(cx, rec, second_block, node, None);
         }
         let after_block = cx.next_sibling(block);
-        edit_insert_node(cx, block_parent, second_block, after_block);
+        edit_insert_node(cx, rec, block_parent, second_block, after_block);
 
-        prune_empty_inline_wrappers(cx, block);
-        prune_empty_inline_wrappers(cx, second_block);
-        rebalance_block_edges(cx, doc, block);
-        rebalance_block_edges(cx, doc, second_block);
-        ensure_block_not_empty(cx, doc, block);
-        ensure_block_not_empty(cx, doc, second_block);
+        prune_empty_inline_wrappers(cx, rec, block);
+        prune_empty_inline_wrappers(cx, rec, second_block);
+        rebalance_block_edges(cx, rec, doc, block);
+        rebalance_block_edges(cx, rec, doc, second_block);
+        ensure_block_not_empty(cx, rec, doc, block);
+        ensure_block_not_empty(cx, rec, doc, second_block);
         return first_editable_caret_in(cx, second_block);
     }
 
@@ -1388,7 +2270,7 @@ fn insert_paragraph_separator<'gc>(
     //    inner splittable block: wrap/split inline run into Chrome's default
     //    `<div>` paragraph separator.
     let (split_parent, right_first) =
-        split_inline_ancestors_up_to(cx, doc, eh, pos, structural_root);
+        split_inline_ancestors_up_to(cx, rec, doc, eh, pos, structural_root);
     debug_assert!(Gc::ptr_eq(split_parent, structural_root));
 
     // Collect the trailing inline run starting at `right_first`, stopping
@@ -1430,18 +2312,18 @@ fn insert_paragraph_separator<'gc>(
         // `<div>` (Chrome behavior).
         let first_block = cx.create_element(doc, QualName::html("div"));
         let br = cx.create_element(doc, QualName::html("br"));
-        edit_insert_node(cx, first_block, br, None);
-        edit_insert_node(cx, structural_root, first_block, stop_before);
+        edit_insert_node(cx, rec, first_block, br, None);
+        edit_insert_node(cx, rec, structural_root, first_block, stop_before);
     }
 
     let second_block = cx.create_element(doc, QualName::html("div"));
     for node in right_nodes {
-        edit_insert_node(cx, second_block, node, None);
+        edit_insert_node(cx, rec, second_block, node, None);
     }
-    edit_insert_node(cx, structural_root, second_block, stop_before);
+    edit_insert_node(cx, rec, structural_root, second_block, stop_before);
 
-    prune_empty_inline_wrappers(cx, second_block);
-    rebalance_block_edges(cx, doc, second_block);
+    prune_empty_inline_wrappers(cx, rec, second_block);
+    rebalance_block_edges(cx, rec, doc, second_block);
     if has_left_inline
         && let Some(prev) = cx.previous_sibling(second_block)
         && cx.kind(prev) == NodeKind::Text
@@ -1449,14 +2331,15 @@ fn insert_paragraph_separator<'gc>(
         && white_space_of(cx, doc, prev).collapses_spaces
     {
         let len = cx.node_length(prev);
-        rebalance_whitespace_in_text(cx, structural_root, prev, len, len);
+        rebalance_whitespace_in_text(cx, rec, structural_root, prev, len, len);
     }
-    ensure_block_not_empty(cx, doc, second_block);
+    ensure_block_not_empty(cx, rec, doc, second_block);
     first_editable_caret_in(cx, second_block)
 }
 
 fn exit_empty_list_item<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     list_parent: NodeRef<'gc>,
     list: NodeRef<'gc>,
@@ -1468,28 +2351,28 @@ fn exit_empty_list_item<'gc>(
         following.push(sib);
         cur = cx.next_sibling(sib);
     }
-    edit_remove_node(cx, empty_li);
+    edit_remove_node(cx, rec, empty_li);
 
     let new_div = cx.create_element(doc, QualName::html("div"));
     let br = cx.create_element(doc, QualName::html("br"));
-    edit_insert_node(cx, new_div, br, None);
+    edit_insert_node(cx, rec, new_div, br, None);
 
     let after_list = cx.next_sibling(list);
     let list_is_now_empty = cx.first_child(list).is_none();
     if list_is_now_empty {
-        edit_insert_node(cx, list_parent, new_div, Some(list));
-        edit_remove_node(cx, list);
+        edit_insert_node(cx, rec, list_parent, new_div, Some(list));
+        edit_remove_node(cx, rec, list);
     } else {
-        edit_insert_node(cx, list_parent, new_div, after_list);
+        edit_insert_node(cx, rec, list_parent, new_div, after_list);
     }
 
     if !following.is_empty() {
         let second_list = clone_element_without_id(cx, doc, list);
         for item in following {
-            edit_insert_node(cx, second_list, item, None);
+            edit_insert_node(cx, rec, second_list, item, None);
         }
         let after_div = cx.next_sibling(new_div);
-        edit_insert_node(cx, list_parent, second_list, after_div);
+        edit_insert_node(cx, rec, list_parent, second_list, after_div);
     }
 
     (new_div, 0)
@@ -1499,12 +2382,13 @@ fn exit_empty_list_item<'gc>(
 /// `stop_block`, returning `(stop_block, first_child_on_right_side)`.
 fn split_inline_ancestors_up_to<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     eh: NodeRef<'gc>,
     pos: BoundaryPoint<'gc>,
     stop_block: NodeRef<'gc>,
 ) -> (NodeRef<'gc>, Option<NodeRef<'gc>>) {
-    let (mut cur_parent, mut right_first) = split_text_for_element_insert(cx, doc, eh, pos);
+    let (mut cur_parent, mut right_first) = split_text_for_element_insert(cx, rec, doc, eh, pos);
     while !Gc::ptr_eq(cur_parent, stop_block) {
         let Some(outer) = cx.parent(cur_parent) else {
             break;
@@ -1516,10 +2400,10 @@ fn split_inline_ancestors_up_to<'gc>(
         let mut moving = right_first;
         while let Some(node) = moving {
             moving = cx.next_sibling(node);
-            edit_insert_node(cx, right_inline, node, None);
+            edit_insert_node(cx, rec, right_inline, node, None);
         }
         let after_cur = cx.next_sibling(cur_parent);
-        edit_insert_node(cx, outer, right_inline, after_cur);
+        edit_insert_node(cx, rec, outer, right_inline, after_cur);
         cur_parent = outer;
         right_first = Some(right_inline);
     }
@@ -1530,6 +2414,7 @@ fn split_inline_ancestors_up_to<'gc>(
 /// splitting a `#text` node at `pos.1` if `pos` is strictly inside it.
 fn split_text_for_element_insert<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     eh: NodeRef<'gc>,
     pos: BoundaryPoint<'gc>,
@@ -1550,9 +2435,9 @@ fn split_text_for_element_insert<'gc>(
         let split_byte = utf16_to_byte(&text_str, off);
         let right_str = &text_str[split_byte..];
         let right_node = cx.create_text(doc, right_str);
-        edit_replace_text(cx, pos.0, off, len.saturating_sub(off), "");
+        edit_replace_text(cx, rec, pos.0, off, len.saturating_sub(off), "");
         let after = cx.next_sibling(pos.0);
-        edit_insert_node(cx, parent, right_node, after);
+        edit_insert_node(cx, rec, parent, right_node, after);
         return (parent, Some(right_node));
     }
     if cx.kind(pos.0) == NodeKind::Element && !is_atomic_leaf(cx, eh, pos.0) {
@@ -1706,6 +2591,7 @@ fn dom_step_delete_range<'gc>(
 /// Returns `(resulting_collapsed_caret, dom_was_mutated)`.
 fn delete_range<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     eh: NodeRef<'gc>,
     raw_start: BoundaryPoint<'gc>,
@@ -1753,17 +2639,17 @@ fn delete_range<'gc>(
             return (start, false);
         }
         let block = enclosing_block_in(cx, doc, eh, text_node);
-        edit_replace_text(cx, text_node, s, e.saturating_sub(s), "");
+        edit_replace_text(cx, rec, text_node, s, e.saturating_sub(s), "");
         let mut caret = (text_node, s);
         if cx.node_length(text_node) == 0
             && let Some(parent) = cx.parent(text_node)
         {
             let idx = child_index(cx, text_node);
-            edit_remove_node(cx, text_node);
+            edit_remove_node(cx, rec, text_node);
             caret = (parent, idx);
-            caret = prune_empty_inline_ancestors(cx, eh, block, caret);
+            caret = prune_empty_inline_ancestors(cx, rec, eh, block, caret);
         }
-        caret = post_delete_cleanup(cx, doc, eh, block, caret, false);
+        caret = post_delete_cleanup(cx, rec, doc, eh, block, caret, false);
         return (caret, true);
     }
 
@@ -1788,14 +2674,14 @@ fn delete_range<'gc>(
         let len = cx.node_length(start.0);
         let off = start.1.min(len);
         if off < len {
-            edit_replace_text(cx, start.0, off, len.saturating_sub(off), "");
+            edit_replace_text(cx, rec, start.0, off, len.saturating_sub(off), "");
             mutated = true;
         }
         if cx.node_length(start.0) == 0
             && let Some(parent) = cx.parent(start.0)
         {
             let idx = child_index(cx, start.0);
-            edit_remove_node(cx, start.0);
+            edit_remove_node(cx, rec, start.0);
             mutated = true;
             caret = (parent, idx);
         } else {
@@ -1805,15 +2691,19 @@ fn delete_range<'gc>(
 
     // 2. Trim partial `#text` at `end` (delete `0..end.1`).
     let mut end_text_surviving: Option<NodeRef<'gc>> = None;
+    let mut end_empty_point: Option<BoundaryPoint<'gc>> = None;
     if cx.kind(end.0) == NodeKind::Text && cx.is_editable(end.0) {
         let len = cx.node_length(end.0);
         let off = end.1.min(len);
         if off > 0 {
-            edit_replace_text(cx, end.0, 0, off, "");
+            edit_replace_text(cx, rec, end.0, 0, off, "");
             mutated = true;
         }
         if cx.node_length(end.0) == 0 {
-            edit_remove_node(cx, end.0);
+            if let Some(parent) = cx.parent(end.0) {
+                end_empty_point = Some((parent, child_index(cx, end.0)));
+            }
+            edit_remove_node(cx, rec, end.0);
             mutated = true;
         } else {
             end_text_surviving = Some(end.0);
@@ -1834,13 +2724,18 @@ fn delete_range<'gc>(
         if is_br(cx, node) {
             removed_br = true;
         }
-        edit_remove_node(cx, node);
+        edit_remove_node(cx, rec, node);
         mutated = true;
     }
 
-    // 4. Prune any empty inline elements left behind around `caret`.
+    // 4. Prune any empty inline elements left behind around `caret` and `end`.
     if cx.is_connected(caret.0) {
-        caret = prune_empty_inline_ancestors(cx, eh, start_block, caret);
+        caret = prune_empty_inline_ancestors(cx, rec, eh, start_block, caret);
+    }
+    if let Some(ep) = end_empty_point
+        && cx.is_connected(ep.0)
+    {
+        let _ = prune_empty_inline_ancestors(cx, rec, eh, end_block, ep);
     }
 
     // 5. Merge `end_block` into `start_block` when crossing a block boundary in
@@ -1851,7 +2746,7 @@ fn delete_range<'gc>(
         && cx.is_connected(start_block)
         && cx.is_connected(end_block)
     {
-        if let Some(merged_caret) = merge_blocks(cx, eh, start_block, end_block, caret) {
+        if let Some(merged_caret) = merge_blocks(cx, rec, eh, start_block, end_block, caret) {
             caret = merged_caret;
             mutated = true;
             if cx.is_connected(start_block) {
@@ -1865,7 +2760,7 @@ fn delete_range<'gc>(
     } else {
         // Same block: merge adjacent `#text` nodes if the deletion brought two
         // `#text` siblings directly together.
-        if let Some(merged) = merge_adjacent_text_at(cx, caret, end_text_surviving) {
+        if let Some(merged) = merge_adjacent_text_at(cx, rec, caret, end_text_surviving) {
             caret = merged;
             mutated = true;
         }
@@ -1876,7 +2771,7 @@ fn delete_range<'gc>(
         return (caret, false);
     }
 
-    caret = post_delete_cleanup(cx, doc, eh, final_block, caret, removed_br);
+    caret = post_delete_cleanup(cx, rec, doc, eh, final_block, caret, removed_br);
     (caret, true)
 }
 
@@ -1884,6 +2779,7 @@ fn delete_range<'gc>(
 /// block, host + child block, and child block + host trailing inline run).
 fn merge_blocks<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     eh: NodeRef<'gc>,
     start_block: NodeRef<'gc>,
     end_block: NodeRef<'gc>,
@@ -1893,7 +2789,7 @@ fn merge_blocks<'gc>(
     if !Gc::ptr_eq(end_block, eh) && !cx.is_inclusive_ancestor(end_block, start_block) {
         // Remove sole placeholder `<br>` from `start_block` if `start_block`
         // has no other real content (e.g. merging `<p><br></p>` + `<p>hi</p>`).
-        let start_was_placeholder = remove_sole_placeholder_br(cx, start_block);
+        let start_was_placeholder = remove_sole_placeholder_br(cx, rec, start_block);
 
         let end_has_real = block_has_real_content(cx, end_block);
         let mut children_to_move = Vec::new();
@@ -1929,7 +2825,7 @@ fn merge_blocks<'gc>(
         let first_moved = children_to_move.first().copied();
 
         for child in children_to_move {
-            edit_insert_node(cx, start_block, child, insert_before);
+            edit_insert_node(cx, rec, start_block, child, insert_before);
         }
 
         // Remove `end_block` and any now-empty wrapper ancestors between
@@ -1938,7 +2834,7 @@ fn merge_blocks<'gc>(
         let mut to_remove = end_block;
         loop {
             let parent = cx.parent(to_remove);
-            edit_remove_node(cx, to_remove);
+            edit_remove_node(cx, rec, to_remove);
             let Some(p) = parent else {
                 break;
             };
@@ -1967,9 +2863,9 @@ fn merge_blocks<'gc>(
             let join_off = cx.node_length(prev);
             let next_str = text_string(cx, next).unwrap_or_default();
             if !next_str.is_empty() {
-                edit_replace_text(cx, prev, join_off, 0, &next_str);
+                edit_replace_text(cx, rec, prev, join_off, 0, &next_str);
             }
-            edit_remove_node(cx, next);
+            edit_remove_node(cx, rec, next);
             return Some((prev, join_off));
         }
         if let Some(prev) = seam_prev
@@ -2025,11 +2921,11 @@ fn merge_blocks<'gc>(
         if to_move.is_empty() {
             return None;
         }
-        let _ = remove_sole_placeholder_br(cx, start_block);
+        let _ = remove_sole_placeholder_br(cx, rec, start_block);
         let seam_prev = cx.last_child(start_block);
         let first_moved = to_move.first().copied();
         for node in to_move {
-            edit_insert_node(cx, start_block, node, None);
+            edit_insert_node(cx, rec, start_block, node, None);
         }
         if let (Some(prev), Some(next)) = (seam_prev, first_moved)
             && cx.kind(prev) == NodeKind::Text
@@ -2040,9 +2936,9 @@ fn merge_blocks<'gc>(
             let join_off = cx.node_length(prev);
             let next_str = text_string(cx, next).unwrap_or_default();
             if !next_str.is_empty() {
-                edit_replace_text(cx, prev, join_off, 0, &next_str);
+                edit_replace_text(cx, rec, prev, join_off, 0, &next_str);
             }
-            edit_remove_node(cx, next);
+            edit_remove_node(cx, rec, next);
             return Some((prev, join_off));
         }
         if let Some(prev) = seam_prev
@@ -2063,6 +2959,7 @@ fn merge_blocks<'gc>(
 /// caret stays visible on that line.
 fn post_delete_cleanup<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     doc: NodeRef<'gc>,
     eh: NodeRef<'gc>,
     block: NodeRef<'gc>,
@@ -2083,7 +2980,7 @@ fn post_delete_cleanup<'gc>(
         && let Some(prev) = previous_meaningful_in_block(cx, block, caret)
         && !is_br(cx, prev)
     {
-        edit_remove_node(cx, trailing_br);
+        edit_remove_node(cx, rec, trailing_br);
         if cx.kind(prev) == NodeKind::Text && cx.is_editable(prev) {
             caret = (prev, cx.node_length(prev));
         }
@@ -2101,16 +2998,16 @@ fn post_delete_cleanup<'gc>(
     {
         let placeholder = cx.create_element(doc, QualName::html("br"));
         let next = cx.next_sibling(prev);
-        edit_insert_node(cx, br_parent, placeholder, next);
+        edit_insert_node(cx, rec, br_parent, placeholder, next);
         caret = (br_parent, child_index(cx, prev).saturating_add(1));
     }
 
-    rebalance_whitespace_at_point(cx, doc, block, caret);
+    rebalance_whitespace_at_point(cx, rec, doc, block, caret);
 
     // An inner child block strictly inside `eh` has no `HasLineIfEmpty`
     // (only editing hosts do): keep it clickable/caret-able with a placeholder `<br>`.
     if !Gc::ptr_eq(block, eh) && cx.is_connected(block) && !block_has_any_visible_or_br(cx, block) {
-        ensure_block_not_empty(cx, doc, block);
+        ensure_block_not_empty(cx, rec, doc, block);
         return (block, 0);
     }
 
@@ -2235,16 +3132,25 @@ fn clone_element_without_id<'gc>(
     copy
 }
 
-fn ensure_block_not_empty<'gc>(cx: &ApiCx<'_, 'gc>, doc: NodeRef<'gc>, block: NodeRef<'gc>) {
+fn ensure_block_not_empty<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
+    doc: NodeRef<'gc>,
+    block: NodeRef<'gc>,
+) {
     if !block_has_any_visible_or_br(cx, block) {
         let br = cx.create_element(doc, QualName::html("br"));
-        edit_insert_node(cx, block, br, None);
+        edit_insert_node(cx, rec, block, br, None);
     }
 }
 
 /// Removes a sole placeholder `<br>` from `block` when `block` contains no
 /// other real content. Returns whether a `<br>` was removed.
-fn remove_sole_placeholder_br<'gc>(cx: &ApiCx<'_, 'gc>, block: NodeRef<'gc>) -> bool {
+fn remove_sole_placeholder_br<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
+    block: NodeRef<'gc>,
+) -> bool {
     if block_has_real_content(cx, block) {
         return false;
     }
@@ -2262,13 +3168,17 @@ fn remove_sole_placeholder_br<'gc>(cx: &ApiCx<'_, 'gc>, block: NodeRef<'gc>) -> 
         }
     }
     if brs.len() == 1 {
-        edit_remove_node(cx, brs[0]);
+        edit_remove_node(cx, rec, brs[0]);
         return true;
     }
     false
 }
 
-fn prune_empty_inline_wrappers<'gc>(cx: &ApiCx<'_, 'gc>, block: NodeRef<'gc>) {
+fn prune_empty_inline_wrappers<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
+    block: NodeRef<'gc>,
+) {
     let doc = cx.document_of(block);
     let mut stack: Vec<NodeRef<'gc>> =
         std::iter::successors(cx.first_child(block), |&c| cx.next_sibling(c)).collect();
@@ -2291,7 +3201,7 @@ fn prune_empty_inline_wrappers<'gc>(cx: &ApiCx<'_, 'gc>, block: NodeRef<'gc>) {
                 if had_children {
                     for c in &children {
                         if cx.kind(*c) == NodeKind::Text && cx.node_length(*c) == 0 {
-                            edit_remove_node(cx, *c);
+                            edit_remove_node(cx, rec, *c);
                         }
                     }
                     children.retain(|c| cx.is_connected(*c));
@@ -2305,14 +3215,14 @@ fn prune_empty_inline_wrappers<'gc>(cx: &ApiCx<'_, 'gc>, block: NodeRef<'gc>) {
                                 && !cx.editing_ignores_content(c)
                                 && !node_has_any_visible_or_br(cx, c)
                             {
-                                edit_remove_node(cx, c);
+                                edit_remove_node(cx, rec, c);
                             }
                         }
                     }
                 }
             }
             if cx.first_child(node).is_none() {
-                edit_remove_node(cx, node);
+                edit_remove_node(cx, rec, node);
             }
         }
     }
@@ -2320,6 +3230,7 @@ fn prune_empty_inline_wrappers<'gc>(cx: &ApiCx<'_, 'gc>, block: NodeRef<'gc>) {
 
 fn prune_empty_inline_ancestors<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     eh: NodeRef<'gc>,
     block: NodeRef<'gc>,
     mut caret: BoundaryPoint<'gc>,
@@ -2339,7 +3250,7 @@ fn prune_empty_inline_ancestors<'gc>(
             break;
         };
         let idx = child_index(cx, caret.0);
-        edit_remove_node(cx, caret.0);
+        edit_remove_node(cx, rec, caret.0);
         caret = (parent, idx);
     }
     caret
@@ -2347,6 +3258,7 @@ fn prune_empty_inline_ancestors<'gc>(
 
 fn merge_adjacent_text_at<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
     caret: BoundaryPoint<'gc>,
     surviving_end: Option<NodeRef<'gc>>,
 ) -> Option<BoundaryPoint<'gc>> {
@@ -2359,9 +3271,9 @@ fn merge_adjacent_text_at<'gc>(
         let join_off = cx.node_length(caret.0);
         let next_str = text_string(cx, next).unwrap_or_default();
         if !next_str.is_empty() {
-            edit_replace_text(cx, caret.0, join_off, 0, &next_str);
+            edit_replace_text(cx, rec, caret.0, join_off, 0, &next_str);
         }
-        edit_remove_node(cx, next);
+        edit_remove_node(cx, rec, next);
         return Some((caret.0, caret.1.min(join_off)));
     }
     if cx.kind(caret.0) == NodeKind::Element {
@@ -2379,9 +3291,9 @@ fn merge_adjacent_text_at<'gc>(
             let join_off = cx.node_length(p);
             let next_str = text_string(cx, n).unwrap_or_default();
             if !next_str.is_empty() {
-                edit_replace_text(cx, p, join_off, 0, &next_str);
+                edit_replace_text(cx, rec, p, join_off, 0, &next_str);
             }
-            edit_remove_node(cx, n);
+            edit_remove_node(cx, rec, n);
             return Some((p, join_off));
         }
         if let Some(end_t) = surviving_end
@@ -2395,16 +3307,21 @@ fn merge_adjacent_text_at<'gc>(
     None
 }
 
-fn rebalance_block_edges<'gc>(cx: &ApiCx<'_, 'gc>, doc: NodeRef<'gc>, block: NodeRef<'gc>) {
+fn rebalance_block_edges<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    rec: &mut DomUndoRecorder<'gc>,
+    doc: NodeRef<'gc>,
+    block: NodeRef<'gc>,
+) {
     if !white_space_of(cx, doc, block).collapses_spaces {
         return;
     }
     if let Some(first_text) = first_editable_text_in(cx, block) {
-        rebalance_whitespace_in_text(cx, block, first_text, 0, 0);
+        rebalance_whitespace_in_text(cx, rec, block, first_text, 0, 0);
     }
     if let Some(last_text) = last_editable_text_in(cx, block) {
         let len = cx.node_length(last_text);
-        rebalance_whitespace_in_text(cx, block, last_text, len, len);
+        rebalance_whitespace_in_text(cx, rec, block, last_text, len, len);
     }
 }
 

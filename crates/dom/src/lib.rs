@@ -58,6 +58,7 @@ mod crypto;
 mod cssom;
 mod custom_element;
 mod directionality;
+mod dom_undo;
 mod editing;
 pub mod encoding;
 mod event;
@@ -176,6 +177,11 @@ pub use custom_element::{
     Candidate, CandidateList, ConstructionTop, CustomElementDefinition, CustomElementRegistry,
     CustomElementState, DefinitionEdges, DefinitionInit, WhenDefined, has_hyphen,
     is_valid_custom_element_name,
+};
+pub use dom_undo::{
+    DomComposition, DomCompositionView, DomSelectionPoint, DomSelectionSnapshot,
+    DomUndoApplyOutcome, DomUndoHistory, DomUndoOp, DomUndoRecorder, DomUndoStep,
+    MAX_DOM_UNDO_BYTES, MAX_DOM_UNDO_ENTRIES,
 };
 pub use editing::ContentEditable;
 pub use encoding::{
@@ -937,6 +943,12 @@ pub struct DocumentData {
     /// Fullscreen enter/exit promise IDs waiting to resolve after
     /// `fullscreenchange` is dispatched in `run_fullscreen_steps`.
     pub(crate) pending_fullscreen_promises: LocalExternal<RefCell<Vec<u64>>>,
+    /// Lazily allocated bounded DOM undo/redo history for `contenteditable`
+    /// edits in this document (`dom_undo`; Blink's `Editor::undo_stack_`).
+    pub(crate) dom_undo: Member<dom_undo::DomUndoHistory>,
+    /// Lazily allocated active IME composition state for `contenteditable` in
+    /// this document (`dom_undo`; Blink's `InputMethodController`).
+    pub(crate) dom_composition: Member<dom_undo::DomComposition>,
 }
 
 /// A document's readiness (HTML's "current document readiness",

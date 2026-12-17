@@ -1,0 +1,38 @@
+# about:demo's general page selection and contenteditable editing section:
+# cross-inline double-click word selection, user-select: none / all,
+# layout-aware clipboard copy, empty editing host clickable height, typing,
+# Enter paragraph splitting, plain-text paste, bounded DOM Undo/Redo, and
+# plaintext-only newline editing.
+navigate about:demo
+wait-loaded
+scroll-to #page-editing-demo
+dblclick #pe-word
+wait-text #pe-note "sel=selectable; editor=; plain=note; last=none"
+click #pe-none
+wait-text #pe-note "sel=selectable; editor=; plain=note; last=none"
+click #pe-all
+key primary+c
+wait-text #pe-note "sel=select-all-token; editor=; plain=note; last=copy"
+click #pe-editor
+type "Hello"
+key Enter
+key primary+v
+wait-text #pe-note "sel=; editor=Hello<div>select-all-token</div>; plain=note; last=insertFromPaste"
+key primary+z
+wait-text #pe-note "sel=; editor=Hello<div><br></div>; plain=note; last=historyUndo"
+key primary+z
+wait-text #pe-note "sel=; editor=Hello; plain=note; last=historyUndo"
+key primary+shift+z
+wait-text #pe-note "sel=; editor=Hello<div><br></div>; plain=note; last=historyRedo"
+key primary+shift+z
+wait-text #pe-note "sel=; editor=Hello<div>select-all-token</div>; plain=note; last=historyRedo"
+click #pe-plain
+platform mac
+key cmd+ArrowRight
+platform other
+key End
+platform all
+key Enter
+type "2"
+wait-text #pe-note "sel=; editor=Hello<div>select-all-token</div>; plain=note|2; last=insertText"
+screenshot page-selection-and-contenteditable

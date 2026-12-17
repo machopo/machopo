@@ -1388,3 +1388,251 @@ fn contenteditable_core_editing_in_dom_api() {
     type_text(&mut page, "Q");
     assert_eq!(html_of(&mut page, &ce), "x<br>y");
 }
+
+#[test]
+fn contenteditable_undo_redo_and_ime_in_dom_api() {
+    let mut page = editing_page();
+    let ce = page.other.clone();
+    let html_of = |page: &mut Page, node: &Rc<NodeRoot>| -> String {
+        let Ok(crate::Ret::Str(s)) = call(
+            &mut page.dom,
+            node,
+            "Element",
+            "innerHTML",
+            MemberKind::Getter,
+            &[],
+        ) else {
+            panic!("innerHTML getter");
+        };
+        s.to_str().into_owned()
+    };
+    let set_html = |page: &mut Page, node: &Rc<NodeRoot>, html: &'static str| {
+        call(
+            &mut page.dom,
+            node,
+            "Element",
+            "innerHTML",
+            MemberKind::Setter,
+            &[Arg::Str(html)],
+        )
+        .unwrap();
+    };
+    let primary = if cfg!(target_os = "macos") {
+        dom::modifiers::META
+    } else {
+        dom::modifiers::CTRL
+    };
+    fake(&page.dom, |f| f.html_block_display = true);
+    page.dom
+        .mutate(|cx| cx.set_attribute(ce.get(cx.gc), "contenteditable", "true"));
+    focus(&mut page, &ce);
+
+    // 1. Typing coalesces words; space splits into its own undo step; Undo/Redo round-trip.
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((ce.get(cx.gc), 0), (ce.get(cx.gc), 0));
+        cx.set_selection(sel, Some(r), false);
+    });
+    type_text(&mut page, "hi");
+    type_text(&mut page, " ");
+    type_text(&mut page, "ok");
+    assert_eq!(html_of(&mut page, &ce), "hi ok");
+
+    press(&mut page, "z", primary);
+    assert_eq!(html_of(&mut page, &ce), "hi&nbsp;");
+    press(&mut page, "z", primary);
+    assert_eq!(html_of(&mut page, &ce), "hi");
+    press(&mut page, "z", primary);
+    assert_eq!(html_of(&mut page, &ce), "");
+    press(&mut page, "z", primary | dom::modifiers::SHIFT);
+    assert_eq!(html_of(&mut page, &ce), "hi");
+    press(&mut page, "z", primary | dom::modifiers::SHIFT);
+    assert_eq!(html_of(&mut page, &ce), "hi&nbsp;");
+    press(&mut page, "z", primary | dom::modifiers::SHIFT);
+    assert_eq!(html_of(&mut page, &ce), "hi ok");
+
+    // 2. Consecutive single-character Backspace deletions coalesce into one undo step.
+    press(&mut page, "Backspace", 0);
+    press(&mut page, "Backspace", 0);
+    assert_eq!(html_of(&mut page, &ce), "hi&nbsp;");
+    press(&mut page, "z", primary);
+    assert_eq!(html_of(&mut page, &ce), "hi ok");
+
+    // 3. Structural Enter split + Backspace merge undo preserves exact node identity.
+    set_html(&mut page, &ce, "<p id=\"p1\"><b>hello</b></p>");
+    let bold_root = page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let p = cx.first_child(ce.get(cx.gc)).unwrap();
+        let b = cx.first_child(p).unwrap();
+        let t = cx.first_child(b).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((t, 3), (t, 3));
+        cx.set_selection(sel, Some(r), false);
+        cx.root(b)
+    });
+    press_key(&mut page, key("Enter", "\r", 0));
+    assert_eq!(
+        html_of(&mut page, &ce),
+        "<p id=\"p1\"><b>hel</b></p><p><b>lo</b></p>"
+    );
+    press(&mut page, "Backspace", 0);
+    assert_eq!(
+        html_of(&mut page, &ce),
+        "<p id=\"p1\"><b>hel</b><b>lo</b></p>"
+    );
+    press(&mut page, "z", primary);
+    assert_eq!(
+        html_of(&mut page, &ce),
+        "<p id=\"p1\"><b>hel</b></p><p><b>lo</b></p>"
+    );
+    press(&mut page, "z", primary);
+    assert_eq!(html_of(&mut page, &ce), "<p id=\"p1\"><b>hello</b></p>");
+    page.dom.read(|cx| {
+        let p = cx.first_child(ce.get(cx.gc)).unwrap();
+        let b = cx.first_child(p).unwrap();
+        assert!(
+            elise::Gc::ptr_eq(b, bold_root.get(cx.gc)),
+            "DOM undo must preserve original inline element identity"
+        );
+    });
+
+    // 4. Atomic `contenteditable="false"` deletion + Undo restores exact span instance.
+    set_html(
+        &mut page,
+        &ce,
+        "ab<span contenteditable=\"false\">NO</span>cd",
+    );
+    let atom_root = page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let atom = cx
+            .next_sibling(cx.first_child(ce.get(cx.gc)).unwrap())
+            .unwrap();
+        let t2 = cx.last_child(ce.get(cx.gc)).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((t2, 0), (t2, 0));
+        cx.set_selection(sel, Some(r), false);
+        cx.root(atom)
+    });
+    press(&mut page, "Backspace", 0);
+    assert_eq!(html_of(&mut page, &ce), "abcd");
+    press(&mut page, "z", primary);
+    assert_eq!(
+        html_of(&mut page, &ce),
+        "ab<span contenteditable=\"false\">NO</span>cd"
+    );
+    page.dom.read(|cx| {
+        let atom = cx
+            .next_sibling(cx.first_child(ce.get(cx.gc)).unwrap())
+            .unwrap();
+        assert!(
+            elise::Gc::ptr_eq(atom, atom_root.get(cx.gc)),
+            "undo must restore the exact same contenteditable=false node"
+        );
+    });
+
+    // 5. Cancelable `beforeinput("historyUndo")` prevents undo.
+    press(&mut page, "Backspace", 0);
+    assert_eq!(html_of(&mut page, &ce), "abcd");
+    cancel(&mut page, "beforeinput", 20);
+    press(&mut page, "z", primary);
+    assert_eq!(html_of(&mut page, &ce), "abcd");
+    page.dom.1.actions.borrow_mut().insert(20, Action::Nothing);
+    press(&mut page, "z", primary);
+    assert_eq!(
+        html_of(&mut page, &ce),
+        "ab<span contenteditable=\"false\">NO</span>cd"
+    );
+
+    // 6. System IME preedit -> update -> commit replaces selection as one atomic Undo step.
+    set_html(&mut page, &ce, "hello world");
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let t = cx.first_child(ce.get(cx.gc)).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((t, 6), (t, 11));
+        cx.set_selection(sel, Some(r), false);
+    });
+    let doc_root = page.document.clone();
+    with_host(&page.dom, |host| {
+        page.handler
+            .handle_ime_preedit(host, &doc_root, "ni", Some((2, 2)));
+    });
+    assert_eq!(html_of(&mut page, &ce), "hello&nbsp;ni");
+    assert!(
+        page.dom
+            .read(|cx| cx.has_dom_composition(page.document.get(cx.gc)))
+    );
+    // Keys while composing do not mutate the preedit span.
+    press(&mut page, "Backspace", 0);
+    assert_eq!(html_of(&mut page, &ce), "hello&nbsp;ni");
+    with_host(&page.dom, |host| {
+        page.handler
+            .handle_ime_preedit(host, &doc_root, "nihao", Some((0, 5)));
+        page.handler.handle_ime_commit(host, &doc_root, "你好");
+    });
+    assert_eq!(html_of(&mut page, &ce), "hello 你好");
+    assert!(
+        !page
+            .dom
+            .read(|cx| cx.has_dom_composition(page.document.get(cx.gc)))
+    );
+    // Single Undo reverts the entire IME commit and restores the replaced "world" selection.
+    press(&mut page, "z", primary);
+    assert_eq!(html_of(&mut page, &ce), "hello world");
+    page.dom.read(|cx| {
+        let sel = cx.document_selection(page.document.get(cx.gc));
+        let (s, e) = cx.selection_composed_endpoints(sel).unwrap();
+        assert_eq!((s.1, e.1), (6, 11));
+    });
+
+    // 7. IME empty preedit cancels composition and restores placeholder `<br>` cleanly.
+    set_html(&mut page, &ce, "<p><br></p>");
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let p = cx.first_child(ce.get(cx.gc)).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((p, 0), (p, 0));
+        cx.set_selection(sel, Some(r), false);
+    });
+    with_host(&page.dom, |host| {
+        page.handler
+            .handle_ime_preedit(host, &doc_root, "ka", Some((2, 2)));
+    });
+    assert_eq!(html_of(&mut page, &ce), "<p>ka</p>");
+    with_host(&page.dom, |host| {
+        page.handler.handle_ime_preedit(host, &doc_root, "", None);
+    });
+    assert_eq!(html_of(&mut page, &ce), "<p><br></p>");
+    assert!(
+        !page
+            .dom
+            .read(|cx| cx.has_dom_composition(page.document.get(cx.gc)))
+    );
+
+    // 8. Blur during IME preedit finalizes composition in place and records one undo step.
+    set_html(&mut page, &ce, "x");
+    page.dom.mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        let t = cx.first_child(ce.get(cx.gc)).unwrap();
+        let sel = cx.document_selection(doc);
+        let r = cx.create_range((t, 1), (t, 1));
+        cx.set_selection(sel, Some(r), false);
+    });
+    with_host(&page.dom, |host| {
+        page.handler
+            .handle_ime_preedit(host, &doc_root, "漢", Some((3, 3)));
+    });
+    assert_eq!(html_of(&mut page, &ce), "x漢");
+    let field = page.field.clone();
+    focus(&mut page, &field);
+    assert!(
+        !page
+            .dom
+            .read(|cx| cx.has_dom_composition(page.document.get(cx.gc)))
+    );
+    assert_eq!(html_of(&mut page, &ce), "x漢");
+    focus(&mut page, &ce);
+    press(&mut page, "z", primary);
+    assert_eq!(html_of(&mut page, &ce), "x");
+}

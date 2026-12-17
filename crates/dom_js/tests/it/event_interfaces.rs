@@ -337,6 +337,22 @@ fn input_events_are_made_and_read() {
                  catch (err) { err instanceof TypeError }",
                 "true",
             ),
+            // Shadow DOM hiding: during dispatch across a ShadowRoot boundary,
+            // listeners outside the shadow root see `[]` while listeners inside see the range.
+            (
+                "var shHost = document.createElement('div'); \
+                 var shRoot = shHost.attachShadow({ mode: 'open' }); \
+                 var shInner = document.createElement('div'); shRoot.appendChild(shInner); \
+                 var shText = document.createTextNode('xyz'); shInner.appendChild(shText); \
+                 var shSr = new StaticRange({ startContainer: shText, startOffset: 0, endContainer: shText, endOffset: 3 }); \
+                 var shEv = new InputEvent('beforeinput', { bubbles: true, composed: true, targetRanges: [shSr] }); \
+                 var insideLen = -1, outsideLen = -1; \
+                 shInner.addEventListener('beforeinput', e => { insideLen = e.getTargetRanges().length; }); \
+                 shHost.addEventListener('beforeinput', e => { outsideLen = e.getTargetRanges().length; }); \
+                 shInner.dispatchEvent(shEv); \
+                 [insideLen, outsideLen].join()",
+                "1,0",
+            ),
         ],
     );
 }

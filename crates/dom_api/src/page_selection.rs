@@ -102,6 +102,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
     click_count: i32,
     modifiers: u16,
 ) -> Option<PageSelectionDrag> {
+    crate::content_editable::finalize_document_composition(host, document);
     let shift = modifiers & dom::modifiers::SHIFT != 0;
 
     enum DownPlan {

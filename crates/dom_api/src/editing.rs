@@ -91,13 +91,19 @@ pub(crate) fn navigation_command_for(key: &str, modifiers: u16, mac: bool) -> Op
     }
 }
 
-/// Maps a DOM `keydown` (`key`, `modifiers`, `mac`) to a deletion
+/// Maps a DOM `keydown` (`key`, `modifiers`, `mac`) to a deletion or undo/redo
 /// [`EditCommand`] for `contenteditable` regions (reusing the same platform
 /// keybinding table as `<textarea>`).
-pub(crate) fn delete_command_for(key: &str, modifiers: u16, mac: bool) -> Option<EditCommand> {
+pub(crate) fn contenteditable_command_for(
+    key: &str,
+    modifiers: u16,
+    mac: bool,
+) -> Option<EditCommand> {
     let cmd = editing_command_for(key, modifiers, mac, true)?;
     match cmd {
-        EditCommand::DeleteBackward
+        EditCommand::Undo
+        | EditCommand::Redo
+        | EditCommand::DeleteBackward
         | EditCommand::DeleteForward
         | EditCommand::DeleteWordBackward
         | EditCommand::DeleteWordForward
@@ -722,7 +728,7 @@ fn fire_input_event<H: ScriptHost>(
 /// Dispatches a trusted `CompositionEvent` (`compositionstart`,
 /// `compositionupdate`, or `compositionend`) at `element` (bubbling, composed;
 /// only `compositionstart` is cancelable per UI Events).
-fn fire_composition_event<H: ScriptHost>(
+pub(crate) fn fire_composition_event<H: ScriptHost>(
     host: &mut H,
     element: &NodeRoot,
     event_type: NameId,
@@ -1189,18 +1195,42 @@ pub(crate) fn handle_keydown<H: ScriptHost>(
                     UndoEditKind::DeleteForward,
                     collapsed,
                 ),
-                EditCommand::DeleteWordBackward => {
-                    ("deleteWordBackward", UndoEditKind::Replace, false)
-                }
-                EditCommand::DeleteWordForward => {
-                    ("deleteWordForward", UndoEditKind::Replace, false)
-                }
-                EditCommand::DeleteLineBackward => {
-                    ("deleteSoftLineBackward", UndoEditKind::Replace, false)
-                }
-                EditCommand::DeleteLineForward => {
-                    ("deleteSoftLineForward", UndoEditKind::Replace, false)
-                }
+                EditCommand::DeleteWordBackward => (
+                    if collapsed {
+                        "deleteWordBackward"
+                    } else {
+                        "deleteContentBackward"
+                    },
+                    UndoEditKind::Replace,
+                    false,
+                ),
+                EditCommand::DeleteWordForward => (
+                    if collapsed {
+                        "deleteWordForward"
+                    } else {
+                        "deleteContentForward"
+                    },
+                    UndoEditKind::Replace,
+                    false,
+                ),
+                EditCommand::DeleteLineBackward => (
+                    if collapsed {
+                        "deleteSoftLineBackward"
+                    } else {
+                        "deleteContentBackward"
+                    },
+                    UndoEditKind::Replace,
+                    false,
+                ),
+                EditCommand::DeleteLineForward => (
+                    if collapsed {
+                        "deleteSoftLineForward"
+                    } else {
+                        "deleteContentForward"
+                    },
+                    UndoEditKind::Replace,
+                    false,
+                ),
                 _ => ("deleteContentBackward", UndoEditKind::Replace, false),
             };
             if start != end {
@@ -1565,7 +1595,7 @@ pub(crate) fn handle_paste<H: ScriptHost>(
 
 /// Converts a platform IME preedit UTF-8 byte range `(start, end)` into UTF-16
 /// code-unit offsets within `normalized`.
-fn utf8_cursor_to_utf16(
+pub(crate) fn utf8_cursor_to_utf16(
     raw: &str,
     normalized: &str,
     is_textarea: bool,
@@ -1588,12 +1618,14 @@ fn utf8_cursor_to_utf16(
 
 /// Finalizes any active IME composition on `element` in place (on blur or
 /// pointer click), keeping its preedit text as committed text and dispatching
-/// `compositionend`.
+/// `compositionend`. Handles both text controls and `contenteditable` regions.
 pub(crate) fn finalize_composition<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
     let committed = host.mutate(|cx| cx.finish_composition_in_place(element.get(cx.gc)));
     if let Some(committed) = committed {
         let _ = fire_composition_event(host, element, event::COMPOSITIONEND, &committed.to_str());
+        return;
     }
+    crate::content_editable::finalize_composition(host, element);
 }
 
 /// Handles an OS IME preedit update (`InputEvent::ImePreedit`) on `target`:
@@ -1608,25 +1640,32 @@ pub(crate) fn handle_ime_preedit<H: ScriptHost>(
     cursor: Option<(u32, u32)>,
     preferred_x: &mut Option<(NodeRoot, f32)>,
 ) {
-    let (editable, is_textarea, is_password, was_composing, selected_data) = host.read(|cx| {
-        let node = target.get(cx.gc);
-        let editable = is_text_field(cx, node) && is_mutable(cx, node) && cx.is_connected(node);
-        let is_textarea = cx.is_textarea(node);
-        let is_password = cx.input_kind(node) == Some(InputKind::Password);
-        let was_composing = cx.composition_state(node).is_some();
-        let selected_data = if !was_composing {
-            selected_text_of(cx, node).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        (
-            editable,
-            is_textarea,
-            is_password,
-            was_composing,
-            selected_data,
-        )
-    });
+    let (is_field, editable, is_textarea, is_password, was_composing, selected_data) =
+        host.read(|cx| {
+            let node = target.get(cx.gc);
+            let is_field = is_text_field(cx, node);
+            let editable = is_field && is_mutable(cx, node) && cx.is_connected(node);
+            let is_textarea = cx.is_textarea(node);
+            let is_password = cx.input_kind(node) == Some(InputKind::Password);
+            let was_composing = cx.composition_state(node).is_some();
+            let selected_data = if !was_composing {
+                selected_text_of(cx, node).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (
+                is_field,
+                editable,
+                is_textarea,
+                is_password,
+                was_composing,
+                selected_data,
+            )
+        });
+    if !is_field {
+        crate::content_editable::handle_ime_preedit(host, target, text, cursor, preferred_x);
+        return;
+    }
     if !editable || is_password {
         return;
     }
@@ -1706,9 +1745,10 @@ pub(crate) fn handle_ime_commit<H: ScriptHost>(
     text: &str,
     preferred_x: &mut Option<(NodeRoot, f32)>,
 ) {
-    let (editable, is_textarea, is_password, comp_state, room) = host.read(|cx| {
+    let (is_field, editable, is_textarea, is_password, comp_state, room) = host.read(|cx| {
         let node = target.get(cx.gc);
-        let editable = is_text_field(cx, node) && is_mutable(cx, node) && cx.is_connected(node);
+        let is_field = is_text_field(cx, node);
+        let editable = is_field && is_mutable(cx, node) && cx.is_connected(node);
         let is_textarea = cx.is_textarea(node);
         let is_password = cx.input_kind(node) == Some(InputKind::Password);
         let comp_state = cx.composition_state(node);
@@ -1721,8 +1761,19 @@ pub(crate) fn handle_ime_commit<H: ScriptHost>(
                 max.saturating_sub(outside)
             })
         });
-        (editable, is_textarea, is_password, comp_state, room)
+        (
+            is_field,
+            editable,
+            is_textarea,
+            is_password,
+            comp_state,
+            room,
+        )
     });
+    if !is_field {
+        crate::content_editable::handle_ime_commit(host, target, text, preferred_x);
+        return;
+    }
     if !editable || is_password {
         return;
     }

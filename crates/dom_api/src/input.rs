@@ -719,7 +719,10 @@ impl EventHandler {
         let Some(target) = key_target(host, document) else {
             return KeyResult::Done;
         };
-        let is_composing = host.read(|cx| cx.composition_state(target.get(cx.gc)).is_some());
+        let is_composing = host.read(|cx| {
+            cx.composition_state(target.get(cx.gc)).is_some()
+                || cx.has_dom_composition(document.get(cx.gc))
+        });
         let info = KeyboardEventInfo {
             detail: 0,
             key: DomString::new(&input.key),
@@ -821,6 +824,10 @@ impl EventHandler {
                 input.mac,
                 &mut self.preferred_x,
             )
+        {
+            return KeyResult::Done;
+        }
+        if input.down && not_canceled && host.read(|cx| cx.has_dom_composition(document.get(cx.gc)))
         {
             return KeyResult::Done;
         }

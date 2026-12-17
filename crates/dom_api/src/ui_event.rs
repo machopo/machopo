@@ -954,11 +954,36 @@ pub(crate) fn input_target_ranges<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Event>,
 ) -> Result<Vec<Gc<'gc, Range>>, ApiError> {
-    if cx.event_flags(this).trusted && !cx.event_state(this).dispatching {
+    let state = cx.event_state(this);
+    if cx.event_flags(this).trusted && !state.dispatching {
         return Ok(Vec::new());
     }
     let data = cx.input_event_data(this).expect("`this` is an input event");
-    Ok(cx.input_event_target_ranges(data))
+    let ranges = cx.input_event_target_ranges(data);
+    if state.dispatching
+        && !ranges.is_empty()
+        && let Some(current_target) = cx.event_current_target(this)
+    {
+        let current_root = match current_target {
+            TargetRef::Node(node) => Some(cx.root_node(node, false)),
+            TargetRef::Window(window) => Some(cx.window_document(window)),
+            _ => None,
+        };
+        if let Some(current_root) = current_root {
+            let hides = |node: NodeRef<'gc>| {
+                let root = cx.root_node(node, false);
+                cx.is_shadow_root(root)
+                    && !cx.is_shadow_including_inclusive_ancestor(root, current_root)
+            };
+            if ranges
+                .iter()
+                .any(|&r| hides(cx.range_start(r).0) || hides(cx.range_end(r).0))
+            {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    Ok(ranges)
 }
 
 /// UI Events' modifier key names, `getModifierState`'s (Blink's

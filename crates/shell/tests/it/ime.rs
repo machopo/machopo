@@ -390,3 +390,151 @@ fn single_line_input_blur_resets_scroll_only_with_ellipsis() {
         "reset"
     );
 }
+
+#[test]
+fn contenteditable_ime_preedit_commit_blur_cancel_and_dom_undo_redo() {
+    let mut h = ImeHarness::new(false);
+    let url = h.write_html_file(
+        r##"<!doctype html>
+<body style="margin: 0; font: 16px/20px monospace">
+<div id="ce" contenteditable="true" style="margin: 12px">hello world</div>
+<button id="other">other</button>
+<script>
+window.log = [];
+window.keyComposing = [];
+const ce = document.getElementById('ce');
+for (const ev of ['compositionstart', 'compositionupdate', 'compositionend']) {
+  ce.addEventListener(ev, e => window.log.push(ev + ':' + e.data));
+}
+ce.addEventListener('beforeinput', e => {
+  window.log.push('beforeinput:' + e.inputType + ':' + e.data + ':' + e.isComposing + ':' + e.cancelable);
+});
+ce.addEventListener('input', e => {
+  window.log.push('input:' + e.inputType + ':' + e.data + ':' + e.isComposing);
+});
+ce.addEventListener('keydown', e => {
+  window.keyComposing.push([e.key, e.isComposing]);
+});
+</script></body>"##,
+    );
+    h.navigate_and_wait(&url);
+    assert_eq!(h.view.ime_area(), None);
+
+    // Focus `contenteditable` and select "world" (6..11).
+    let _ = h.eval_string(
+        "(() => { const ce = document.getElementById('ce'); ce.focus(); const r = document.createRange(); r.setStart(ce.firstChild, 6); r.setEnd(ce.firstChild, 11); const s = getSelection(); s.removeAllRanges(); s.addRange(r); return 'ok'; })()",
+    );
+    h.wait_until("contenteditable ime_area", |h| h.view.ime_area().is_some());
+    let area = h.view.ime_area().expect("ime area for contenteditable");
+    assert!(
+        area.y >= CHROME_TOP,
+        "contenteditable caret ime_area {area:?} must include toolbar offset >= {CHROME_TOP}"
+    );
+    assert!(h.view.web_contents().text_input_state().editable);
+    assert!(h.view.web_contents().text_input_state().ime_enabled);
+
+    // 1. OS IME preedit -> update -> keydown sees isComposing=true -> commit.
+    h.view.ime_preedit("ni", Some((2, 2)));
+    h.drain_input();
+    assert_eq!(
+        h.eval_string("document.getElementById('ce').textContent"),
+        "hello\u{00A0}ni"
+    );
+
+    // Keydown while composing reports `isComposing === true` and does not delete preedit.
+    let bs = KeyInput::press(Key::Named(NamedKey::Backspace), None);
+    h.view.key(&bs);
+    h.view.key(&bs.release());
+    h.drain_input();
+    assert_eq!(
+        h.eval_string("document.getElementById('ce').textContent"),
+        "hello\u{00A0}ni"
+    );
+    assert_eq!(
+        h.eval_string("JSON.stringify(window.keyComposing)"),
+        r#"[["Backspace",true]]"#
+    );
+
+    h.view.ime_preedit("nihao", Some((0, 5)));
+    h.view.ime_commit("你好");
+    h.drain_input();
+    assert_eq!(
+        h.eval_string("document.getElementById('ce').textContent"),
+        "hello 你好"
+    );
+    assert_eq!(
+        h.eval_string("JSON.stringify(window.log)"),
+        r#"["compositionstart:world","beforeinput:insertCompositionText:ni:true:false","compositionupdate:ni","input:insertCompositionText:ni:true","beforeinput:insertCompositionText:nihao:true:false","compositionupdate:nihao","input:insertCompositionText:nihao:true","beforeinput:insertCompositionText:你好:true:false","input:insertCompositionText:你好:false","compositionend:你好"]"#
+    );
+
+    // 2. Ctrl+Z undoes entire IME composition in one step, restoring "world" selection;
+    //    Ctrl+Shift+Z redoes back to "hello 你好".
+    let _ = h.eval_string("(window.log = [], 'ok')");
+    h.view.set_modifiers(ModifiersState::CONTROL);
+    let ctrl_z = KeyInput::press(Key::Character("z".into()), None);
+    h.view.key(&ctrl_z);
+    h.view.key(&ctrl_z.release());
+    h.view.set_modifiers(ModifiersState::empty());
+    h.drain_input();
+    assert_eq!(
+        h.eval_string("document.getElementById('ce').textContent"),
+        "hello world"
+    );
+    assert_eq!(h.eval_string("getSelection().toString()"), "world");
+    assert_eq!(
+        h.eval_string("JSON.stringify(window.log)"),
+        r#"["beforeinput:historyUndo:null:false:true","input:historyUndo:null:false"]"#
+    );
+
+    let _ = h.eval_string("(window.log = [], 'ok')");
+    h.view
+        .set_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
+    let ctrl_shift_z = KeyInput::press(Key::Character("Z".into()), None);
+    h.view.key(&ctrl_shift_z);
+    h.view.key(&ctrl_shift_z.release());
+    h.view.set_modifiers(ModifiersState::empty());
+    h.drain_input();
+    assert_eq!(
+        h.eval_string("document.getElementById('ce').textContent"),
+        "hello 你好"
+    );
+    assert_eq!(
+        h.eval_string("JSON.stringify(window.log)"),
+        r#"["beforeinput:historyRedo:null:false:true","input:historyRedo:null:false"]"#
+    );
+
+    // 3. Empty preedit cancels active composition cleanly.
+    let _ = h.eval_string("(window.log = [], 'ok')");
+    h.view.ime_preedit("temp", Some((4, 4)));
+    h.view.ime_preedit("", None);
+    h.drain_input();
+    assert_eq!(
+        h.eval_string("document.getElementById('ce').textContent"),
+        "hello 你好"
+    );
+    assert!(
+        h.eval_string("JSON.stringify(window.log)")
+            .ends_with(r#""compositionend:"]"#)
+    );
+
+    // 4. Blur during preedit finalizes composition in place and fires `compositionend`.
+    let _ = h.eval_string("(window.log = [], 'ok')");
+    h.view.ime_preedit("中", Some((3, 3)));
+    h.drain_input();
+    assert_eq!(
+        h.eval_string("document.getElementById('ce').textContent"),
+        "hello 你好中"
+    );
+    let _ = h.eval_string("(document.getElementById('other').focus(), 'ok')");
+    h.wait_until("blur clears editable", |h| {
+        !h.view.web_contents().text_input_state().editable
+    });
+    assert_eq!(
+        h.eval_string("document.getElementById('ce').textContent"),
+        "hello 你好中"
+    );
+    assert!(
+        h.eval_string("JSON.stringify(window.log)")
+            .ends_with(r#""compositionend:中"]"#)
+    );
+}

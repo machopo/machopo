@@ -2284,6 +2284,8 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         fullscreen_scroll_restore_y: Cell::new(0.0),
         pending_fullscreen_events: LocalExternal::new(RefCell::new(Vec::new())),
         pending_fullscreen_promises: LocalExternal::new(RefCell::new(Vec::new())),
+        dom_undo: None,
+        dom_composition: None,
     }
 }
 

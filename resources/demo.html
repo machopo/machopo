@@ -1997,6 +1997,39 @@
         });
       })();
     </script>
+    <div class="script" id="page-editing-demo">
+      <p>General page text selection and <code>contenteditable</code> editing:
+         cross-inline word selection, <code>user-select: none</code> / <code>all</code>,
+         layout-aware copy, empty editing host caret height, paragraph splitting,
+         plain-text paste, and bounded DOM Undo/Redo.</p>
+      <p id="pe-select-p">Try <span id="pe-word"><b>se</b>lectable</span>
+         <span id="pe-none" style="user-select: none; color: #5f6368">[locked]</span>
+         <span id="pe-all" style="user-select: all; background: #e8f0fe; padding: 0 4px">select-all-token</span></p>
+      <div id="pe-editor" contenteditable="true"
+           style="border: 1px solid #1a73e8; padding: 6px 8px; margin: 6px 0; background: #fff"></div>
+      <div id="pe-plain" contenteditable="plaintext-only"
+           style="border: 1px solid #5f6368; padding: 6px 8px; margin: 6px 0; white-space: pre-wrap; background: #fafafa">note</div>
+      <p id="pe-note">Ready.</p>
+    </div>
+    <script>
+      (() => {
+        const editor = document.getElementById("pe-editor");
+        const plain = document.getElementById("pe-plain");
+        const note = document.getElementById("pe-note");
+        let last = "none";
+        const update = () => {
+          const sel = getSelection().toString();
+          const edHtml = editor.innerHTML;
+          const plText = plain.textContent.replace(/\n/g, "|");
+          note.textContent = `sel=${sel}; editor=${edHtml}; plain=${plText}; last=${last}`;
+        };
+        document.addEventListener("selectionchange", update);
+        document.addEventListener("copy", () => { last = "copy"; update(); });
+        for (const el of [editor, plain]) {
+          el.addEventListener("input", (e) => { last = e.inputType || "input"; update(); });
+        }
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

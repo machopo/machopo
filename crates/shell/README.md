@@ -10,8 +10,8 @@
 
 | 動作 | macOS | Windows、Linux |
 | --- | --- | --- |
-| 上一頁 | Cmd+[，Cmd+←（網址列與網頁文字控制項都沒有 focus 時），滑鼠的上一頁鍵 | Alt+←，滑鼠的上一頁鍵 |
-| 下一頁 | Cmd+]，Cmd+→（網址列與網頁文字控制項都沒有 focus 時），滑鼠的下一頁鍵 | Alt+→，滑鼠的下一頁鍵 |
+| 上一頁 | Cmd+[，Cmd+←（網址列、網頁文字控制項與 `contenteditable` 區域都沒有 focus 時），滑鼠的上一頁鍵 | Alt+←，滑鼠的上一頁鍵 |
+| 下一頁 | Cmd+]，Cmd+→（網址列、網頁文字控制項與 `contenteditable` 區域都沒有 focus 時），滑鼠的下一頁鍵 | Alt+→，滑鼠的下一頁鍵 |
 | 重新整理 | Cmd+R，F5 | Ctrl+R，F5 |
 | 強制重新整理（不用 HTTP cache，頁面的 `load` 之前的子資源也是） | Shift+Cmd+R，Shift+F5，Ctrl+F5 | Ctrl+Shift+R，Shift+F5，Ctrl+F5 |
 | 移到網址列（全選） | Cmd+L，F6 | Ctrl+L，Alt+D，F6 |
@@ -64,7 +64,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 - 沒有 focus 時點一下網址列會全選；之後再點會放游標，Shift+點擊延伸選取，拖曳可以選取。點網頁會拿走 focus，網址還原。
 - 網址列顯示的是目前的頁面的網址；網頁自己發起的導覽（點連結、script 設 `location`）在新的頁面 commit 之前不換，在網址列輸入、書籤、命令列給的和新分頁的第一次導覽在載入時就顯示要去的網址（和 Chrome 一樣，免得網頁讓網址列寫著別的網站）。頁面沒有標題時分頁上的網址也是目前的頁面的。
 - 貼上時換行會變成空白，頭尾的空白拿掉。
-- 系統輸入法在網址列或網頁非密碼文字控制項有 focus 時打開；組字中的文字加上底線顯示（`<input type="password">` 自動停用輸入法）。
+- 系統輸入法在網址列、網頁非密碼文字控制項或 `contenteditable` 編輯區有 focus 時打開；組字中的文字加上底線顯示（`<input type="password">` 自動停用輸入法）。
 - 前往時網址的補全：有 `http`、`https`、`file`、`about` scheme 的照用；存在的本機路徑變成 `file:`；其他的當成主機名稱，`localhost` 和 IP 位址補 `http://`，其他的補 `https://`。沒有搜尋。
 
 **網頁**（網址列沒有 focus 時）
@@ -78,7 +78,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | 開 focus 的連結 | Enter（加上開新分頁的鍵開在新分頁） |
 
 - 快捷鍵以外的按鍵都先送給網頁（`keydown`、`keypress`、`keyup`）；網頁的 `keydown` 呼叫 `preventDefault` 時，上表的動作都不做。捲動從 focus 的元素（沒有時從最後按下滑鼠的元素）所在的捲動容器開始，捲不動再往外，最後是整頁。
-- 網頁裡的 `<textarea>` 或文字類 `<input>`（`text`、`search`、`url`、`tel`、`password`、`email`、`number`）有 focus 時，打字、Backspace、Delete、方向鍵、`<textarea>` 的 Enter／視覺折行 `↑`/`↓`／`PageUp`/`PageDown`／視覺 `Home`/`End`、全選（Cmd/Ctrl+A）、字詞移動／刪除（macOS Option+方向鍵／Backspace／Delete，其他平台 Ctrl+方向鍵／Backspace／Delete）、行首尾與全文頭尾（macOS Cmd+←/→/↑/↓ 與 Cmd+Backspace，其他平台 Home/End 與 Ctrl+Home/End）、Undo／Redo（Cmd/Ctrl+Z、Cmd/Ctrl+Shift+Z、其他平台 Ctrl+Y）、純文字複製／剪下／貼上（Cmd/Ctrl+C/X/V，`<input type="password">` 禁止複製與剪下）及系統輸入法皆由控制項處理，上表的捲動不做；滑鼠支援單擊定位、拖曳選取、Shift+點擊延伸、雙擊選詞與三擊選行／全選。
+- 網頁裡的 `<textarea>`、文字類 `<input>`（`text`、`search`、`url`、`tel`、`password`、`email`、`number`）或 `contenteditable`（`"true"`／`"plaintext-only"`）編輯區有 focus 時，打字、Backspace、Delete、方向鍵、Enter／`Shift+Enter`／視覺折行 `↑`/`↓`／`PageUp`/`PageDown`／視覺 `Home`/`End`、全選（Cmd/Ctrl+A）、字詞移動／刪除（macOS Option+方向鍵／Backspace／Delete，其他平台 Ctrl+方向鍵／Backspace／Delete）、行首尾與全文頭尾（macOS Cmd+←/→/↑/↓ 與 Cmd+Backspace，其他平台 Home/End 與 Ctrl+Home/End）、Undo／Redo（Cmd/Ctrl+Z、Cmd/Ctrl+Shift+Z、其他平台 Ctrl+Y）、純文字複製／剪下／貼上（Cmd/Ctrl+C/X/V，`<input type="password">` 禁止複製與剪下）及系統輸入法皆由該編輯區處理，上表的捲動不做；一般網頁文字（含跨 Shadow Boundary）、文字控制項與 `contenteditable` 皆支援滑鼠單擊定位、拖曳選取（含 50 ms 邊緣自動捲動與拖曳 I-beam 游標）、Shift+點擊延伸、雙擊跨 inline 選詞與三擊選行／選段，一般頁面亦支援 Cmd/Ctrl+A 全選與 Cmd/Ctrl+C 排版感知純文字複製，且同分頁跨 frame／跨行程切換選取時自動清除先前殘留選取。
 - 網址列有 focus 時，Tab、Shift+Tab 把 focus 交給網頁的第一個、最後一個可以 focus 的元素。
 - 滾輪和觸控板先捲游標底下的捲動容器，捲不完的再交給外層，最後是整頁。
 - 滾輪的捲動由 renderer 的 compositor thread 處理，網頁的 script 忙碌時照樣能捲（`about:demo` 的「Busy for 3 seconds」）；按鍵要先經過網頁的 `keydown`，script 忙碌時要等（和 Chrome 一樣）。例外是被縮放、旋轉、半透明，或被畫在它之後的東西蓋到的捲動容器，以及在它們裡面的：滾輪要等 script 忙完（compositor 只認得成為 layer 的捲動容器，也只知道每個 layer 的範圍、不知道之後畫的 layer 哪裡真的有東西，所以這些交給 main thread 判斷）；網頁上有不是 passive 的 `wheel` / `mousewheel` listener 的元素上也是，listener 可以取消捲動（照 Chrome 的 wheel event handler region）。

@@ -1913,9 +1913,8 @@ uievents/ui_event_pseudo_target.html
 # testdriver's `Actions`, `click` and `send_keys` send through machopodriver:
 # the files of `uievents/` that pass whole (those that need Pointer Events,
 # form controls with a size, `offsetX`, or window's named properties
-# don't), and `textInput/`, typing in text controls, whose
-# `execCommand` parts fail and `contenteditable` ones time out (the editing
-# host takes the focus, nothing types in it).
+# don't), and `textInput/` (typing in text controls and `contenteditable`;
+# `execCommand` parts still fail).
 uievents/click/auxclick_event.html
 uievents/click/click_event_target_child_parent.html
 uievents/click/click_event_target_siblings.html
@@ -7641,3 +7640,18 @@ storage-access-api/requestStorageAccess-same-site-iframe.sub.https.window.js
 storage-access-api/requestStorageAccess-sandboxed-iframe-no-storage-access.sub.https.window.js
 storage-access-api/requestStorageAccess-web-socket.sub.https.window.js
 storage-access-api/storage-access-headers.tentative.https.sub.window.js
+
+# Input Events Level 2 (`InputEvent.dataTransfer`, `InputEvent.getTargetRanges()`
+# including Shadow DOM non-leakage, `contenteditable` & `<textarea>` paste
+# `inputType`/`data` rules, non-collapsed selection deletion `inputType`, and
+# selection/drag crash regression). Excludes `execCommand` and tentative
+# list/dl-joining tests.
+input-events/contenteditable-insertfrompaste-type-inputevent-data.html
+input-events/idlharness.window.js
+input-events/input-events-delete-selection.html
+input-events/input-events-get-target-ranges-shadow-dom.html
+input-events/select-event-drag-remove.html
+input-events/table-selection-crash.html
+input-events/textarea-insertfrompaste-type-inputevent-data-withnewline-atend.html
+input-events/textarea-insertfrompaste-type-inputevent-data-withnewline-atstart.html
+input-events/textarea-insertfrompaste-type-inputevent-data.html

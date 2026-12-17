@@ -2136,6 +2136,24 @@ impl FrameView {
                     &|node| box_tree.is_rendered(node),
                     &mut selected,
                 );
+                if frame_focused
+                    && active_composition.is_none()
+                    && let Some(comp) = cx.dom_composition_state(document)
+                    && comp.range_start < comp.range_end
+                {
+                    let thick = comp.preedit_cursor.and_then(|(s, e)| {
+                        (s < e).then(|| {
+                            comp.range_start.saturating_add(s)..comp.range_start.saturating_add(e)
+                        })
+                    });
+                    *active_composition = Some((
+                        cx.node_id(comp.text_node),
+                        paint::CompositionUnderline {
+                            range: comp.range_start..comp.range_end,
+                            thick,
+                        },
+                    ));
+                }
                 if frame_focused && active_caret.is_none() {
                     *active_caret = crate::selection::caret(cx, token, document, box_tree, text);
                 }
@@ -8817,6 +8835,33 @@ mod tests {
             .caret_rect
             .expect("contenteditable in child iframe must report caret_rect");
         assert!(collapsed_rect.height >= 16.0);
+
+        // Active IME composition on `contenteditable` inside child iframe lifts its
+        // thin + thick underline up to the local root.
+        page.dom.mutate(|cx| {
+            let cdoc = cx.node_by_id(child_doc_id).unwrap();
+            let ce = cx.node_by_id(ce_id).unwrap();
+            let ce_text = cx.node_by_id(ce_text_id).unwrap();
+            cx.set_dom_composition(cdoc, ce, ce_text, None, 1, 4, Some((1, 3)), false);
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(
+            page.view.composition,
+            Some((
+                ce_text_id,
+                paint::CompositionUnderline {
+                    range: 1..4,
+                    thick: Some(2..4),
+                },
+            )),
+            "child iframe contenteditable IME composition underline must lift to local root"
+        );
+        page.dom.mutate(|cx| {
+            let cdoc = cx.node_by_id(child_doc_id).unwrap();
+            cx.clear_dom_composition(cdoc);
+        });
+        page.update(SIZE, 1.0);
+        assert!(page.view.composition.is_none());
 
         // Non-collapsed selection inside contenteditable still reports focus caret_rect for IME.
         page.dom.mutate(|cx| {

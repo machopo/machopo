@@ -2,6 +2,7 @@
 
 - Branch：`0227`
 - 開始日期：2026-12-17
+- 完成日期：2026-12-17（Windows 11 x86_64）
 - 設計文件：[`README.md`](README.md)
 
 ## 第 1 階段：一般頁面文字選取與複製（✅ 完成，2026-12-17）
@@ -62,9 +63,28 @@
 - Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `dom`／`dom_api`／`dom_js`／`shell` 關鍵邏輯的 mutant）：12/12 caught（100%）；初次執行時抓出案例 9 中 `getSelection().collapse(...)` 將焦點移回外層 host 導致 `<a href>` 守門未被測到的測試漏失，補強後 12/12 全數攔截
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs`）：全數通過
 
-## 第 5 階段：`contenteditable` 系統 IME、有界 DOM Undo/Redo 與全案收尾（待開始）
+## 第 5 階段：`contenteditable` 系統 IME、有界 DOM Undo/Redo 與全案收尾（✅ 完成，2026-12-17）
 
-- [ ] 確認第 5 階段細部決定
-- [ ] 泛化 `CompositionState` 支援 `contenteditable` 系統 IME（`CompositionEvent`、底線與候選窗追蹤）
-- [ ] 有界 DOM Undo/Redo 交易日誌（連續編輯合併與預算上限）
-- [ ] `about:demo` 示範與 `tests/scenarios/` 情境測試、WPT 收斂、更新 `docs/` 與各 crate README、全量收尾檢查
+- [x] 確認第 5 階段細部決定（`5-1A`、`5-2A`、`5-3A`）
+- [x] 惰性 GC 物件 `dom::DomComposition` 驅動 `contenteditable` 系統 IME（`compositionstart`／非可取消 `beforeinput("insertCompositionText", isComposing=true, targetRanges)`／`compositionupdate`／`input`／`compositionend`、`KeyboardEvent.isComposing` 與組字中按鍵守門、失焦／點擊／切換 host 定稿、空 preedit 取消還原佔位 `<br>`、中途腳本突變防禦、`FrameView::collect_selection_and_caret` 寫入 `paint::CompositionUnderline` 1 px／2 px 底線並支援同行程子 iframe）
+- [x] 有界 DOM Undo/Redo 交易日誌（`crates/dom/src/dom_undo.rs`：`DocumentData::dom_undo` 惰性 `DomUndoHistory`、`DomUndoStep` 以 `Member<HeapVector<Node>>` 持有受影響與離樹節點、`MAX_DOM_UNDO_ENTRIES = 100`／`MAX_DOM_UNDO_BYTES = 4 MiB` 含離樹子樹預算估算、直接掛載於 `content_editable.rs` 3 個集中式原語 `ReplaceText`/`InsertNode`/`RemoveNode`、連續非空白打字與連續單步刪除原地合併且不受編輯區外 DOM 狀態更新打斷、保留節點身分與 `contenteditable="false"` 子樹、重放前置條件驗證防外部腳本覆寫、可取消 `beforeinput("historyUndo"/"historyRedo")`）
+- [x] `about:demo` `#page-editing-demo` 互動示範區、`tests/scenarios/page-selection-and-contenteditable.txt` 情境測試、9 支非 `execCommand` `input-events/` WPT 納管（含順帶修補非收合 `Ctrl/Cmd+Backspace`/`Delete` `inputType`、右端空 inline 清除與 `InputEvent.getTargetRanges()` Shadow DOM 隱藏）、`docs/`／`tests/wpt/README.md`／crate README 與 RFC 文件收尾、第 5 階段 mutation test 與全量檢查
+
+### 做過的檢查（第 5 階段，2026-12-17，Windows 11 x86_64）
+
+- `cargo test --workspace -- --test-threads=8`：71 suites，8,041 passed，0 failed，3 ignored（含新增 `dom::dom_undo` 2 個單元測試、`dom_api::editing::contenteditable_undo_redo_and_ime_in_dom_api` 8 項情境、`shell::ime::contenteditable_ime_preedit_commit_blur_cancel_and_dom_undo_redo` 端對端測試，並擴充 `renderer::frame_view::contenteditable_text_input_state_and_child_iframe_caret_and_composition` 與 `dom_js::event_interfaces::input_events_are_made_and_read` Shadow DOM `getTargetRanges()` 測試）
+- `python3 scripts/test.py scenarios page-selection-and-contenteditable`（含 `mac` 與 `other` 鍵位）與回歸情境 `text-editing`、`caret`、`selection`：全數通過，0 failed
+- `python3 scripts/test.py wpt --processes 8 input-events/ selection/ uievents/ html/editing/ css/css-ui/parsing/user-select-computed.html css/css-ui/parsing/user-select-computed-contain.html css/css-ui/parsing/user-select-invalid.html css/css-ui/parsing/user-select-valid.html css/css-ui/parsing/user-select-valid-contain.html`：34,938 checks（34,683 subtests，255 tests），34,936 expected，2 skipped，0 unexpected（於 `tests/wpt/include.txt` 新納管 9 支 `input-events/` 標準測試，全數零 `.ini` 通過）
+- Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `dom`／`dom_api`／`dom_js`／`renderer` 關鍵邏輯的 mutant）：12/12 caught（100%）；暫存設定已刪除且 `target/mutate/originals` 確認不存在
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 共 702 份文件）：全數通過；所有異動文字檔皆純 LF、零新增 `unsafe`、`../third_party/wpt` 零異動
+
+## 全案驗收彙整（2026-12-17，Windows 11 x86_64）
+
+| 驗收項目 | 結果 |
+| --- | --- |
+| 全量單元／整合／doctest（`cargo test --workspace -- --test-threads=8`） | 71 suites，8,041 passed，0 failed，3 ignored |
+| 情境測試（`page-selection-and-contenteditable`、`text-editing`、`caret`、`selection`） | `mac` 與 `other` 全數通過，0 failed |
+| WPT（`input-events/`、`selection/`、`uievents/`、`html/editing/`、`user-select`） | 34,938 checks，34,936 expected，2 skipped，0 unexpected；全案移除 46 份轉綠 `.ini`（含 `selection/idlharness.window.js`）、新納管 9 支零 `.ini` `input-events/` 測試 |
+| 五階段 Mutation Test 合計 | 60/60 caught（100%：第 1–5 階段各 12/12），無殘留暫存檔或 `target/mutate/originals` |
+| 靜態與邊界檢查（`fmt`、`clippy`、`protocol_overview`、8 項 `sanity.py`） | 全數通過；純 safe Rust 零新增 `unsafe`、零新增外部 crate、零新增 `legacy_unbounded`、`dom_wasm` WIT 零擴張、不動 `compositor`/`viz` 像素邏輯 |
+| 後續 CI 注意事項 | 因 `dom::Selection`、`dom::InputEventData` 與 `dom::DocumentData` 新增 GC 欄位，merge 回 `main` 後須於 GitHub Actions 手動觸發一次 `nightly.yml` 驗證 GC matrix 與 fuzz |

@@ -1,7 +1,7 @@
 # RFC 0227：一般網頁文字滑鼠選取、跨 Shadow 選取與 `contenteditable` 編輯
 
 - 開始日期：2026-12-17
-- 狀態：🚧 已排程：2026-12-17（實作進度見 [`progress.md`](progress.md)）
+- 狀態：✅ 已完成：2026-12-17（驗收與各階段檢查見 [`progress.md`](progress.md)）
 - 細節：無
 
 ## 摘要
@@ -137,12 +137,12 @@
     - 刪除：`Backspace`/`Delete`（含詞界與行首尾刪除）對非空選取先刪跨節點範圍並合併兩端相容區塊；對收合游標依方向刪字素／詞／`<br>`／原子 `contenteditable="false"` 或將相鄰區塊合併入前一段落；段落清空時補佔位 `<br>`；
     - 剪貼簿：複用既有 `ClipboardToken` 與 `ClipboardEvent`，`Cut` 複製選取後走 `beforeinput("deleteByCut")` 刪除；`Paste` 走 `beforeinput("insertFromPaste", dataTransfer)` 依 `plaintext-only`／`true` 插入純文字與換行。
 - **`InputEvent` Level 2 補齊（`crates/dom/src/ui_event.rs`、`crates/dom_api/src/ui_event.rs`、`crates/dom_api/src/interfaces.rs`）**：
-  - `InputEventData` 新增可選 `data_transfer: Member<DataTransfer>` 與 `target_ranges: Member<HeapVector<Range>>`（以 `StaticRange` 實例回傳），`InputEventInit` 支援 `dataTransfer` 與 `targetRanges`，`beforeinput` 填入即將作用之靜態範圍、`input` 依規範回傳空陣列。
+  - `InputEventData` 新增可選 `data_transfer: Member<DataTransferData>` 與 `target_ranges: Member<StaticRangeListNode>`（比照 `PointerEventListNode` 鏈結結構，零 `Persistent`），`InputEventInit` 支援 `dataTransfer` 與 `targetRanges`，`beforeinput` 填入即將作用之靜態範圍（含 Shadow DOM 隱藏／retargeting），派發結束後與 `input`／文字控制項依規範回傳空陣列。
 - **系統 IME 泛化**：
-  - 將 `CompositionState` 泛化至同時支援文字控制項與 `contenteditable`（記錄 editing host、目標 `#text` 與組字 UTF-16 範圍，失焦／滑鼠按下／跨節點突變時安全定稿），並透過 `paint::CompositionUnderline` 繪製 1 px／2 px 組字底線，完整派發 `compositionstart`/`compositionupdate`/`compositionend` 與 `isComposing`。
-- **有界 DOM Undo/Redo 堆疊（`crates/dom` 新增 `edit_history` 模組）**：
-  - 於 `DocumentData` 惰性持有有界 `EditHistory`（`MAX_UNDO_ENTRIES = 100` 且總字元／節點快照預算上限 `MAX_UNDO_BYTES = 4 MiB`，超限淘汰最舊一筆）。
-  - 每次編輯交易記錄原子逆操作序列（`InsertText`/`DeleteText`/`InsertNode`/`RemoveNode`/`SplitNode`/`MergeNode`）與編輯前後選取端點，合併連續單字元打字與連續相鄰刪除；`Cmd/Ctrl+Z` 與 `Cmd+Shift+Z`/`Ctrl+Y` 派發 `beforeinput("historyUndo"/"historyRedo")` → 執行反轉交易與還原選取 → `input(...)`。
+  - 於 `dom::DocumentData` 惰性掛載 `dom_composition: Member<DomComposition>`（平時 `None` 零開銷、零 `Persistent`，記錄 editing host、目標 `#text`、UTF-16 範圍、`preedit_cursor` 與組字前選取刪除交易，失焦／滑鼠按下／腳本突變時安全定稿或清除），並由 `FrameView::collect_selection_and_caret` 轉換為既有 `paint::CompositionUnderline` 繪製 1 px／2 px 組字底線（含同行程子 iframe），完整派發 `compositionstart`/`beforeinput`/`compositionupdate`/`input`/`compositionend` 與 `isComposing`。
+- **有界 DOM Undo/Redo 堆疊（`crates/dom/src/dom_undo.rs`）**：
+  - 於 `DocumentData` 惰性持有有界 `DomUndoHistory`（`MAX_DOM_UNDO_ENTRIES = 100` 且總字元與離樹子樹快照預算上限 `MAX_DOM_UNDO_BYTES = 4 MiB`，超限淘汰最舊一筆）。
+  - 每筆交易（`DomUndoStep`）以 `nodes: Member<HeapVector<Node>>` 持有受影響與被刪離樹節點，並直接掛載於 `content_editable.rs` 的三個集中式原語（`ReplaceText`/`InsertNode`/`RemoveNode`）與編輯前後選取端點＋affinity，合併連續非換行打字與連續單步刪除；`Cmd/Ctrl+Z` 與 `Cmd+Shift+Z`/`Ctrl+Y` 派發可取消 `beforeinput("historyUndo"/"historyRedo")` → 檢查前置條件反轉交易並還原節點身分與選取 → `input(...)`。
 
 ### 測試
 
@@ -238,9 +238,15 @@
 17. **（`4-2A`）`Enter`／`Shift+Enter` 換行拆段與空白 NBSP 平衡策略**：`plaintext-only` 換行比照 Blink `ShouldUseBreakElement`，依計算後 `white-space` 決定插入 `\n`（保留換行模式，行尾補尾隨 `\n`）或 `<br>`（預設摺疊模式，行尾補佔位 `<br>`）且不拆合區塊；`true` 模式按 `Enter`（`insertParagraph`）於 `<p>`/`<div>`/`<li>`/`<blockquote>` 內向上拆分內層 inline 並拆成兩個同類區塊（複製後半剝除 `id`，`<h1>`–`<h6>` 結尾建新 `<div>`，空 `<li>` 跳出清單轉 `<div>`，`<pre>` 內插 `\n`，空側補佔位 `<br>`），直屬 editing host 時依 Chrome 預設分隔符建 `<div>`；`Shift+Enter`（`insertLineBreak`）插 `<br>`（行尾補佔位 `<br>` 並於後續打字消去）；僅在會摺疊空白的 `white-space` 模式下於插入／刪除點執行 NBSP（`\u{00A0}`）平衡（段首尾轉 `\u{00A0}`、連續空白交錯 `\u{00A0}` 與 `' '`、後續輸入可見字元時自動還原前方的暫時 `\u{00A0}` 維持正常斷行）。不選一律插 `\n`／`<br>` 不拆段或全轉 NBSP（`4-2B`）。
 18. **（`4-3A`）跨節點刪除／段落合併、`contenteditable="false"` 原子保護與純文字剪貼簿**：收合刪除複用第 3 階段 `selection_modify` 引擎計算待刪範圍（支援字素、詞界與行首尾刪除，分別派發 `deleteContent*`／`deleteWord*`／`deleteSoftLine*` 並帶入 `getTargetRanges()`），跨節點刪除與段首 Backspace／段尾 Delete 自動合併相容區塊、清除殘留佔位 `<br>` 並於區塊清空時補佔位 `<br>`；`contenteditable="false"` 視為不可拆原子單位（撞上整顆刪、包覆整顆移，絕不改動其內部），所有突變嚴格夾於 editing host 且每次 `beforeinput` 後重驗狀態防重入；複用 `ClipboardToken` 與 `ClipboardEvent` 打通 `Cut`（`cut` → `selected_text_for_copy` → `beforeinput("deleteByCut")` → 刪除合併 → `input`）與 `Paste`（`paste` → `beforeinput("insertFromPaste")` → `plaintext-only` 純文字換行插入／`true` 單行或拆段多行插入 → `input`）。不選僅單字素刪除、不合併區塊與扁平單行貼上（`4-3B`）。
 
+2026-12-17 確認（第 5 階段細部決定）：
+
+19. **（`5-1A`）`contenteditable` 系統 IME 狀態模型、組字底線與中途突變防禦**：於 `dom::DocumentData` 新增惰性 GC 物件 `dom_composition: Member<DomComposition>`（平時 `None` 零開銷、零 `Persistent`），記錄 `(editing_host, text_node, range_start, range_end, preedit_cursor)` 並內建與有界 DOM Undo 的掛鉤（組字前若有非空選取刪除先暫存於待合併交易，中間 `ImePreedit` 原地替換同一 `#text` 區間不推入 UndoStack，`ImeCommit`／`blur`／`mousedown` 定稿或 `cancel` 時才合併成單筆 Undo 交易）；完整派發 `compositionstart`、`beforeinput("insertCompositionText", isComposing = true, targetRanges)`、`compositionupdate`、`input`、`compositionend` 並令 `KeyboardEvent.isComposing` 同時涵蓋表單與 `contenteditable`（組字中不誤觸一般刪除／換行）；`FrameView::collect_selection_and_caret` 在非表單分支讀取 `cx.dom_composition_state(document)` 填入既有 `paint::CompositionUnderline`（1 px 細底線 + 2 px 粗底線，沿用同行程子 iframe 匯總、零改 `paint`/`compositor`/`viz`）；中途腳本破壞節點或失連時安全取消清除。不選省略 preedit／底線與 `CompositionEvent`（`5-1B`）。
+20. **（`5-2A`）有界 DOM Undo/Redo 交易日誌模型、GC 持有與連續編輯合併**：於 `crates/dom` 新增 `dom_undo` 模組並於 `DocumentData` 惰性掛載 `dom_undo: Member<DomUndoHistory>`（平時 `None`、零 `Persistent`、零 `unsafe`）；每筆交易為 `#[derive(GcObject)] DomUndoStep`，以 `nodes: Member<HeapVector<Node>>` 持有所有受影響與被刪離樹節點（隨淘汰或文件 GC 自動回收）並於 `LocalExternal<RefCell<DomUndoStepMeta>>` 以 `nodes` 索引記錄 `ReplaceText`／`InsertNode`／`RemoveNode` 原語列與前後選取端點，直接掛入 `content_editable.rs` 的 3 個集中式變更原語，Undo 反向重放、Redo 正向重放並完整保留 DOM 節點物件身分、監聽器與 `contenteditable="false"` 子樹；上限 `MAX_DOM_UNDO_ENTRIES = 100`、`MAX_DOM_UNDO_BYTES = 4 MiB`（計入文字差量與保留／被刪離樹子樹估算，超限淘汰最舊一筆，新編輯清空 `redo`）；連續單字元非換行打字（`Insert`）與連續單步刪除（`DeleteBackward`/`DeleteForward`）在同 editing host 且游標連續未遭竄改時直接追加原語合併成單筆（不受編輯區外狀態更新干擾）；`Cmd/Ctrl+Z`（`historyUndo`）與 `Cmd+Shift+Z`/`Ctrl+Y`（`historyRedo`）派發可取消 `beforeinput` → 逐原語檢查前置條件重放並還原選取 → `input`，遭外部腳本徹底覆寫時安全中止不 panic。不選 `innerHTML` 整塊重 parse 快照（`5-2B`）。
+21. **（`5-3A`）全案收尾範圍（WPT 納管、`about:demo` 情境與文件同步）**：重跑 `selection/`、`uievents/`、`html/editing/` 與 `css/css-ui/parsing/user-select*` 確認 0 unexpected，檢視並適度納管上游 `input-events/` 與 `editing/plaintext-only/` 可穩定通過的標準行為測試並更新 `tests/wpt/README.md`；於 `resources/demo.html` 新增一般網頁選取與 `contenteditable` 示範區並新增對應 `tests/scenarios/` 情境測試；依 `docs/README.md` 同步更新 `docs/limitations.md`、`docs/test-gaps.md`、相關 crate README、RFC 0227 正文與 `progress.md`，完成第 5 階段 mutation test 與全量檢查（依使用者指示不執行 `cargo clean`）。不選省略新 WPT 納管與 `about:demo` 情境（`5-3B`）。
+
 ## 待決定
 
-- 各階段（第 1 至第 5 階段）開工前再逐段確認該段實作細部決定（例如第 1 階段的 `position_for_point` 邊界退化與跨節點三擊段落界定、第 2 階段跨 Shadow 狀態下傳統 `anchorNode`/`getRangeAt(0)` 與 Chrome 細則對齊、第 4 階段 `Enter` 拆段遇特殊標籤策略等）。
+無（全案 5 階段所有細部決定均已於 2026-12-17 確認並完成實作）。
 
 ## 之後的可能
 
