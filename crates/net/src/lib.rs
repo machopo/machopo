@@ -828,12 +828,14 @@ impl NetworkContext {
         on_event: Box<dyn WebSocketEvents>,
     ) -> WebSocketHandle {
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (ending_tx, ending_rx) = tokio::sync::watch::channel(websocket::Ending::Open);
         let flow = Arc::new(Default::default());
-        let handle = WebSocketHandle::new(commands_tx, Arc::clone(&flow));
+        let handle = WebSocketHandle::new(commands_tx, ending_tx, Arc::clone(&flow));
         let socket_id = open.socket_id;
         let job = websocket::WebSocketJob {
             open,
             commands: commands_rx,
+            ending: ending_rx,
             flow,
             on_event,
         };

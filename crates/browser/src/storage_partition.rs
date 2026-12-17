@@ -471,6 +471,39 @@ impl LiveRendererGate {
         drop(guard);
         Some(out)
     }
+
+    /// [`export_blobs_and_send`](Self::export_blobs_and_send) for a message
+    /// whose send may fail (`send` says whether it went): the grants minted
+    /// for one that didn't are taken back, as no renderer will let them go
+    /// (Chromium's message, dropped, lets go of the blob handles it
+    /// carried). False if it didn't go, or `renderer_id` had disconnected.
+    pub(crate) fn send_with_blobs(
+        &self,
+        renderer_id: u64,
+        blobs: &BlobStorageContext,
+        resolved: Option<&ResolvedBlobs>,
+        send: impl FnOnce(Vec<SerializedBlob>) -> bool,
+    ) -> bool {
+        self.export_blobs_and_send(renderer_id, blobs, resolved, |wire| {
+            let granted: Vec<WireBlobId> = wire
+                .iter()
+                .filter_map(|blob| match blob.data {
+                    BlobDataWire::Blob { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let sent = send(wire);
+            if !sent {
+                for id in granted {
+                    if let Err(error) = blobs.drop_renderer_blob(RendererId(renderer_id), id) {
+                        tracing::debug!(?error, "a grant of a message not sent was gone");
+                    }
+                }
+            }
+            sent
+        })
+        .unwrap_or(false)
+    }
 }
 
 struct LeaseBlobSource {
@@ -707,6 +740,17 @@ impl StoragePartition {
     ) -> Option<R> {
         self.live_renderers
             .export_blobs_and_send(renderer_id, &self.blobs, resolved, send)
+    }
+
+    /// [`LiveRendererGate::send_with_blobs`] with this partition's blobs.
+    pub(crate) fn send_with_blobs(
+        &self,
+        renderer_id: u64,
+        resolved: Option<&ResolvedBlobs>,
+        send: impl FnOnce(Vec<SerializedBlob>) -> bool,
+    ) -> bool {
+        self.live_renderers
+            .send_with_blobs(renderer_id, &self.blobs, resolved, send)
     }
 
     /// Registers a named in-memory blob fixture reachable exclusively via

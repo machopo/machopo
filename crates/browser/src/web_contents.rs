@@ -9949,27 +9949,31 @@ impl WebContents {
         };
         match delivered {
             Some((host, source)) => {
-                let mut sent = false;
-                let mut send = || {
-                    let delivered = self.partition.export_blobs_and_send(
+                // Not sent (the channel refused it, or the renderer went),
+                // its grants are taken back, and its ports closed.
+                let send = || {
+                    self.partition.send_with_blobs(
                         host.renderer_id().0,
                         resolved_blobs.as_ref(),
                         |wire| {
                             let mut out = checked_message.clone();
                             out.blobs = wire;
-                            host.handle.send(RendererMsg::PostMessageEvent {
+                            let sent = host.handle.try_send(RendererMsg::PostMessageEvent {
                                 target: host.local_token,
                                 source,
                                 source_origin: source_origin.clone(),
                                 target_origin: target_origin.map(str::to_owned),
                                 message: out,
                             });
+                            if let Err(error) = sent {
+                                tracing::warn!(?error, "a window's message was not sent");
+                            }
+                            sent.is_ok()
                         },
-                    );
-                    sent = delivered.is_some();
+                    )
                 };
                 if message.ports.is_empty() {
-                    send();
+                    let _sent = send();
                 } else {
                     // The ports are the receiver's from here on, each getting
                     // what was posted to it meanwhile, after the message that
@@ -9977,9 +9981,6 @@ impl WebContents {
                     // receiver from posting through a port before `arrived_at`
                     // moves it there.
                     ports.deliver_and_arrive(host.renderer_id(), &message.ports, send);
-                    if !sent {
-                        ports.route(|router| router.dropped(&message.ports));
-                    }
                 }
             }
             None => {
@@ -10925,6 +10926,7 @@ impl WebContents {
             RendererHostMsg::SharedWorkerStarted { .. }
             | RendererHostMsg::SharedWorkerScriptFailed { .. }
             | RendererHostMsg::SharedWorkerGone { .. }
+            | RendererHostMsg::DedicatedWorkerGone { .. }
             | RendererHostMsg::ScriptPaused { .. } => {}
             // The IO thread answers these itself.
             RendererHostMsg::FetchResource { .. }
@@ -10933,7 +10935,6 @@ impl WebContents {
             | RendererHostMsg::FetchResourceSync { .. }
             | RendererHostMsg::CancelSyncResource { .. }
             | RendererHostMsg::DedicatedWorkerCreated { .. }
-            | RendererHostMsg::DedicatedWorkerGone { .. }
             | RendererHostMsg::RegisterBlobUrl { .. }
             | RendererHostMsg::ChangeStorage { .. }
             | RendererHostMsg::ForgetStorageAreas
@@ -11825,6 +11826,21 @@ impl WebContents {
                 });
             }
         }
+        // Viz forgets its frames now, as Chromium's view goes with its
+        // renderer (`RenderWidgetHostViewAura::RenderProcessGone`, its
+        // `DelegatedFrameHost` invalidating the sink): the sad tab is the
+        // browser's own, and the next renderer draws on a sink of its own.
+        // Nor does what it drew stand for the page as that one starts.
+        let crashed_sink = self.main_frame_sink_id();
+        if self
+            .viz
+            .send(VizMsg::InvalidateFrameSinkId(crashed_sink))
+            .is_err()
+        {
+            // Viz's channel ends only as the browser does.
+            tracing::debug!(?crashed_sink, "Viz gone before the sink it drew");
+        }
+        self.sink_drawn = false;
         let root_host = self.frame_tree.root_host_mut();
         root_host.crashed = true;
         root_host.exit = Some(exit);
@@ -13987,6 +14003,119 @@ mod tests {
     /// is then nothing), and a target that fails the
     /// `AdvanceFocus`, or can't be sent it, is passed: the traversal goes
     /// on past it in its parent's local root.
+    /// A window's message to a frame whose renderer's channel has gone (the
+    /// browser yet to hear) went nowhere: the ports it ships are closed, and
+    /// the poster's ends told, not left with a renderer that will never
+    /// have them.
+    #[test]
+    fn the_ports_of_a_window_message_not_sent_are_closed() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let parent_host = contents.frame_tree.root_host().clone();
+        let r_parent = parent_host.renderer_id();
+        let root_token = parent_host.local_token;
+        let child = contents
+            .frame_tree
+            .add_child_from(
+                r_parent,
+                root_token,
+                local_frame_token(),
+                &protocol::bounded_frame_name("child"),
+                false,
+                SandboxFlags::NONE,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
+            )
+            .unwrap()
+            .unwrap();
+        let child_token = local_frame_token();
+        let (child_host, child_rx) = FrameHost::channel_for_testing(r_parent.0 + 1, child_token);
+        let _ = contents.frame_tree.set_speculative_host(child, child_host);
+        let origin = CommittedOrigin {
+            origin: url::Url::parse("https://b.example/").unwrap().origin(),
+            local: false,
+        };
+        contents.frame_tree.committing_on(
+            child,
+            child_token,
+            1,
+            "https://b.example/",
+            origin,
+            SandboxFlags::NONE,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .did_commit_on(child, child_token, 1, "https://b.example/")
+            .unwrap();
+        let remote = remote_frame_token();
+        contents.frame_tree.insert_proxy(
+            child,
+            r_parent,
+            RemoteFrameProxy {
+                token: remote,
+                site_instance: Rc::clone(&parent_host.site_instance),
+            },
+        );
+        let parent_messages = |hosts: &RenderProcessHosts| {
+            hosts
+                .host(&parent_host.site_instance)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+        };
+        let ports = contents.partition.ports().clone();
+        let post = |contents: &mut WebContents, hosts: &mut RenderProcessHosts, shipped| {
+            contents.on_renderer_message_for_root(
+                hosts,
+                r_parent,
+                Some(root_token),
+                &RendererHostMsg::RouteMessageEvent {
+                    source: None,
+                    source_origin: protocol::Unverified::new("null".to_owned()),
+                    target: remote,
+                    target_origin: None,
+                    message: protocol::renderer::TransferableMessage {
+                        ports: vec![shipped],
+                        ..Default::default()
+                    },
+                },
+            );
+        };
+        let (shipped, staying) = (protocol::PortId([0x41; 16]), protocol::PortId([0x42; 16]));
+        assert!(ports.route(|router| router.export(r_parent, shipped, staying)));
+        parent_messages(&hosts);
+
+        child_rx.close_for_testing();
+        post(&mut contents, &mut hosts, shipped);
+        assert!(!contents.is_crashed());
+        let heard = parent_messages(&hosts);
+        assert!(
+            heard.iter().any(|(_, msg)| matches!(
+                msg,
+                RendererMsg::PortClosed { port, .. } if *port == staying
+            )),
+            "{heard:?}"
+        );
+        // Nothing of the pipe is left: the poster's late message through
+        // its end is taken, its renderer not at fault.
+        assert!(ports.route(|router| router.post(
+            r_parent,
+            staying,
+            protocol::renderer::TransferableMessage::default()
+        )));
+        contents.shutdown(&mut hosts);
+    }
+
     #[test]
     fn a_focus_traversal_is_replaced_and_goes_past_a_target_that_fails() {
         let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
@@ -15390,6 +15519,58 @@ mod tests {
         );
         assert!(bp.set.is_empty());
 
+        contents.shutdown(&mut hosts);
+    }
+
+    /// A main renderer that goes takes its frame sink from Viz at once, not
+    /// at the next commit; what it drew doesn't stand for the page as the
+    /// next renderer starts, and that one draws on a sink of its own.
+    #[test]
+    fn a_main_renderer_gone_takes_its_sink_from_viz_at_once() {
+        let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let crashed_sink = contents.main_frame_sink_id();
+        contents.first_frame(crashed_sink);
+        let _drained = viz_rx.try_iter().count();
+
+        contents.renderer_gone(&mut hosts);
+        let at_crash: Vec<VizMsg> = viz_rx.try_iter().collect();
+        assert!(
+            at_crash
+                .iter()
+                .any(|m| matches!(m, VizMsg::InvalidateFrameSinkId(s) if *s == crashed_sink)),
+            "{at_crash:?}"
+        );
+
+        let bi = contents.main_site_instance().browsing_instance();
+        if let Some(Some(old)) =
+            contents.replace_renderer(&mut hosts, &mut Peers::none(), None, true, bi)
+        {
+            old.abandon();
+        }
+        assert_eq!(
+            contents.fallback_surface_id(),
+            None,
+            "nothing drawn stands in"
+        );
+        let next_sink = contents.main_frame_sink_id();
+        assert_ne!(next_sink, crashed_sink);
+        assert!(
+            viz_rx
+                .try_iter()
+                .any(|m| matches!(m, VizMsg::RegisterFrameSinkId(s, _, _) if s == next_sink))
+        );
         contents.shutdown(&mut hosts);
     }
 

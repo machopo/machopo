@@ -2,8 +2,10 @@
 """Model-check protocol's requests with TLC: Requests.tla (a call that waits
 for its answer across the channel, either way, the tables of the calls
 that wait, and the responder of the side that answers, which answers once
-or says the request failed) and Bodies.tla (the body of a load the renderer
-takes whole: through a data pipe the renderer's IO thread collects).
+or says the request failed), Bodies.tla (the body of a load the renderer
+takes whole: through a data pipe the renderer's IO thread collects) and
+Ports.tla (a message port's ends moving between renderers through the
+browser's router, and closed when the message they go in goes nowhere).
 It is checked as it is, and with each part of it taken out (its
 `Mutation`): the first must hold, and each mutation must give the
 counterexample listed below.
@@ -44,6 +46,9 @@ RETIREMENT = ["TypeOK", "NoFalseBadMessage", "ForgedAlwaysRejected",
               "AckBounded", "ReclaimedWhenQuiescent"]
 
 FRAMES = ["TypeOK", "NoFalseBadMessage", "ConvergesWhenQuiescent"]
+
+PORTS = ["TypeOK", "PipesWholeOrClosed", "NothingToClosedPort", "NoFalseBadMessage",
+         "ReclaimedWhenQuiescent"]
 
 # Each model's sizes (its constants but `Mutation`), and its checks:
 # (mutation, extra constants, invariants checked, the invariant TLC must
@@ -141,6 +146,29 @@ MODELS = {
              "acknowledging frame retirement before applying the swap lets the browser reclaim while old tokens remain in use"),
             ("no_reclaim", {}, ["ConvergesWhenQuiescent"], "ConvergesWhenQuiescent",
              "ignoring AckFrameLifecycleEpoch leaks retired frame tokens after quiescence"),
+        ],
+    },
+    "Ports": {
+        "sizes": [{"MaxPosts": "1"}, {"MaxPosts": "2"}],
+        "checks": [
+            ("none", {"Carrier": '"port"'}, PORTS, None,
+             "a port shipped through a port, its pipe's ends posting, closing and given back"),
+            ("none", {"Carrier": '"window"'}, PORTS, None,
+             "a port shipped in a window's message the UI thread delivers"),
+            ("arrive_unsent", {"Carrier": '"port"'}, ["PipesWholeOrClosed"], "PipesWholeOrClosed",
+             "the ports of a message not sent taken as arrived: the renderer never has them, and the other end is never told"),
+            ("arrive_unsent", {"Carrier": '"window"'}, ["PipesWholeOrClosed"], "PipesWholeOrClosed",
+             "the ports of a window's message not sent taken as arrived"),
+            ("arrive_before_send", {"Carrier": '"port"'}, ["NothingToClosedPort"], "NothingToClosedPort",
+             "ports taken as arrived as their message is emitted, then dropped as it isn't sent: what waited for them goes to a renderer that never had them"),
+            ("arrive_before_send", {"Carrier": '"window"'}, ["NothingToClosedPort"], "NothingToClosedPort",
+             "a window message's ports taken as arrived, then dropped as it isn't sent"),
+            ("arrive_at_gone", {"Carrier": '"window"'}, ["PipesWholeOrClosed"], "PipesWholeOrClosed",
+             "a window's message delivered to a renderer seen gone: its ports are left with it, the other end never told"),
+            ("drop_untold", {"Carrier": '"port"'}, ["PipesWholeOrClosed"], "PipesWholeOrClosed",
+             "a port whose message went nowhere forgotten, its other end not told"),
+            ("close_unretired", {"Carrier": '"port"'}, ["NoFalseBadMessage"], "NoFalseBadMessage",
+             "an end told closed unretired: what its renderer sent through it before it heard is taken for its fault"),
         ],
     },
 }

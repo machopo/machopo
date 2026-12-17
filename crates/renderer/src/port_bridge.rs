@@ -12,6 +12,10 @@
 //! browser's messages do, before the main thread sees any. So a worker's
 //! port doesn't wait on the main thread, as Blink's (each `MessagePort`
 //! bound to its own thread's pipe) doesn't.
+//!
+//! What this file does is modeled by `crates/protocol/tla/Ports.tla`, with
+//! the browser's router, which names them with their SHA-256: a change here
+//! is a change to the model.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};

@@ -2587,7 +2587,8 @@ pub enum RendererHostMsg {
     },
     /// The dedicated worker `worker` is no more (terminated, closed, its
     /// document gone): its loads closed, its requests refused. Handled on
-    /// the IO thread.
+    /// the IO thread, then passed on to the UI thread after the revokes of
+    /// its `blob:` URLs, which forgets its partition.
     DedicatedWorkerGone { worker: crate::DedicatedWorkerToken },
     /// Connects a `Window` document (`loader`, `client_id`) to a `SharedWorker`
     /// (Chromium's `blink::mojom::SharedWorkerConnector::Connect`), carrying
@@ -2938,6 +2939,7 @@ impl RendererHostMsg {
                 | Self::NavigationCancellationWindowEnded { .. }
                 | Self::AckFrameLifecycleEpoch(_)
                 | Self::RevokeBlobUrl { .. }
+                | Self::DedicatedWorkerGone { .. }
                 | Self::SharedWorkerStarted { .. }
                 | Self::SharedWorkerScriptFailed { .. }
                 | Self::SharedWorkerGone { .. }

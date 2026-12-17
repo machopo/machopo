@@ -853,12 +853,10 @@ MUST_USE_BOUNDARY_CRATES = ("browser", "compositor", "protocol", "renderer", "vi
 # attributes in non-test code of `MUST_USE_BOUNDARY_CRATES`. Adding a new
 # `#[expect]` fails; fixing legacy sends requires lowering or removing the entry.
 LET_UNDERSCORE_EXPECT_ALLOWED = {
-    "crates/browser/src/broadcast_channel.rs": 1,
     "crates/browser/src/content_settings.rs": 2,
     "crates/browser/src/font_data_service.rs": 1,
     "crates/browser/src/port_router.rs": 1,
     "crates/browser/src/render_process_host.rs": 8,
-    "crates/browser/src/shared_worker.rs": 1,
     "crates/browser/src/web_contents.rs": 15,
     "crates/compositor/src/begin_frame_observers.rs": 4,
     "crates/compositor/src/mojo_embedder.rs": 2,

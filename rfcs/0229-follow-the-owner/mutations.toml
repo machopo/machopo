@@ -229,3 +229,223 @@ from = '''            if given_up() {
 to = ''''''
 test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
         "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "unwanted_loads::"]
+
+# Step 2: what the browser gives a renderer, ended with its owner.
+
+# --- browser: the frame sink of a renderer that has gone ---
+
+[[mutant]]
+name = "a gone renderer's sink stays with Viz"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if self
+            .viz
+            .send(VizMsg::InvalidateFrameSinkId(crashed_sink))
+            .is_err()
+        {'''
+to = '''        if false
+        {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "web_contents::tests::a_main_renderer_gone_takes_its_sink_from_viz_at_once"]
+
+[[mutant]]
+name = "what a gone renderer drew stands for the next"
+file = "crates/browser/src/web_contents.rs"
+from = '''            tracing::debug!(?crashed_sink, "Viz gone before the sink it drew");
+        }
+        self.sink_drawn = false;'''
+to = '''            tracing::debug!(?crashed_sink, "Viz gone before the sink it drew");
+        }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "web_contents::tests::a_main_renderer_gone_takes_its_sink_from_viz_at_once"]
+
+# --- browser: a worker's partition, after its revokes ---
+
+[[mutant]]
+name = "a dedicated worker's end isn't passed on"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                self.forward_on(Routed {
+                    local_root: None,
+                    msg: RendererHostMsg::DedicatedWorkerGone { worker },
+                });'''
+to = '''                let _ = worker;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "site_instance::tests::a_workers_partition_goes_after_its_revokes", "render_process_host::tests::the_io_thread_hosts_blob_urls"]
+
+[[mutant]]
+name = "the UI thread keeps a dedicated worker's partition"
+file = "crates/browser/src/site_instance.rs"
+from = '''                    hosted
+                        .host
+                        .forget_worker_partition(protocol::WorkerToken::Dedicated(*worker));'''
+to = '''                    let _ = (hosted, worker);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "site_instance::tests::a_workers_partition_goes_after_its_revokes", "render_process_host::tests::the_io_thread_hosts_blob_urls"]
+
+[[mutant]]
+name = "a shared worker's partition is kept"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        self.forget_worker_partition(worker_token);
+        self.indexed_db'''
+to = '''        self.indexed_db'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "site_instance::tests::a_workers_partition_goes_after_its_revokes", "render_process_host::tests::the_io_thread_hosts_blob_urls"]
+
+[[mutant]]
+name = "a partition forgotten is kept"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            .worker_partitions
+            .remove(&worker);'''
+to = '''            .worker_partitions
+            .get(&worker);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "site_instance::tests::a_workers_partition_goes_after_its_revokes", "render_process_host::tests::the_io_thread_hosts_blob_urls"]
+
+[[mutant]]
+name = "a dedicated worker's end is a frame's"
+file = "crates/protocol/src/renderer.rs"
+from = '''                | Self::DedicatedWorkerGone { .. }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "workers::"]
+
+# --- net: a WebSocket's write the other end holds up ---
+
+[[mutant]]
+name = "a write waits through its end"
+file = "crates/net/src/websocket.rs"
+from = '''                        let written = unless_ended(
+                            &mut ending,
+                            writer.write_data(&mut stream, kind, first, fin, &data),
+                        )
+                        .await;'''
+to = '''                        let written: Result<_, Ended> =
+                            Ok(writer.write_data(&mut stream, kind, first, fin, &data).await);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--",
+        "websocket::tests::ws_a_write_the_other_end_holds_up_is_given_up"]
+
+[[mutant]]
+name = "a closing write has no deadline"
+file = "crates/net/src/websocket.rs"
+from = '''            Ending::Closing(deadline) => Some(deadline),'''
+to = '''            Ending::Closing(_) => None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--",
+        "websocket::tests::ws_a_write_the_other_end_holds_up_is_given_up"]
+
+[[mutant]]
+name = "abort isn't said to a waiting write"
+file = "crates/net/src/websocket.rs"
+from = '''        self.ending.send_replace(Ending::Aborted);'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--",
+        "websocket::tests::ws_a_write_the_other_end_holds_up_is_given_up"]
+
+[[mutant]]
+name = "close isn't said to a waiting write"
+file = "crates/net/src/websocket.rs"
+from = '''        self.ending.send_if_modified(|ending| {
+            let open = *ending == Ending::Open;'''
+to = '''        let _ = self.ending.send_if_modified(|ending| {
+            let open = false;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--",
+        "websocket::tests::ws_a_write_the_other_end_holds_up_is_given_up"]
+
+# --- browser: ports and grants of a message not sent ---
+
+[[mutant]]
+name = "a message's ports arrive whether it went"
+file = "crates/browser/src/port_router.rs"
+from = '''            let next = if act(action) {
+                self.arrived_at(to, &shipped)
+            } else {
+                self.dropped(&shipped)
+            };'''
+to = '''            let _ = act(action);
+            let next = self.arrived_at(to, &shipped);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]
+
+[[mutant]]
+name = "what a message brings goes after the rest"
+file = "crates/browser/src/port_router.rs"
+from = '''            for action in next.into_iter().rev() {
+                todo.push_front(action);
+            }'''
+to = '''            todo.extend(next);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]
+
+[[mutant]]
+name = "a window's message delivered to one seen gone"
+file = "crates/browser/src/port_router.rs"
+from = '''        let actions = if !routing.gone_renderers.contains(&to) && deliver() {'''
+to = '''        let actions = if deliver() {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]
+
+[[mutant]]
+name = "a window's message taken as sent"
+file = "crates/browser/src/port_router.rs"
+from = '''        let actions = if !routing.gone_renderers.contains(&to) && deliver() {'''
+to = '''        let actions = if !routing.gone_renderers.contains(&to) && { deliver(); true } {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]
+
+[[mutant]]
+name = "a window's message's send isn't read"
+file = "crates/browser/src/web_contents.rs"
+from = '''                            sent.is_ok()'''
+to = '''                            true'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]
+
+[[mutant]]
+name = "a shared worker's connect isn't read"
+file = "crates/browser/src/shared_worker.rs"
+from = '''                )
+                .is_ok()
+        });'''
+to = '''                )
+                .is_ok()
+                || true
+        });'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]
+
+[[mutant]]
+name = "the grants of a message not sent are kept"
+file = "crates/browser/src/storage_partition.rs"
+from = '''            let sent = send(wire);
+            if !sent {'''
+to = '''            let sent = send(wire);
+            if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]
+
+[[mutant]]
+name = "a broadcast's send isn't read"
+file = "crates/browser/src/broadcast_channel.rs"
+from = '''                .send(None, RendererMsg::BroadcastChannel { worker, event })
+                .is_ok(),'''
+to = '''                .send(None, RendererMsg::BroadcastChannel { worker, event })
+                .is_ok()
+                || true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--",
+        "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]

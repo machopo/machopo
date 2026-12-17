@@ -34,19 +34,15 @@ enum DeliverySink {
 }
 
 impl DeliverySink {
-    fn send(&self, worker: Option<WorkerToken>, event: BroadcastChannelEvent) {
+    /// Whether `event` was sent: not to a renderer that has gone, nor one
+    /// whose channel refused it.
+    fn send(&self, worker: Option<WorkerToken>, event: BroadcastChannelEvent) -> bool {
         match self {
-            Self::Renderer(sender) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "legacy unhandled send result"
-                )]
-                let _ = sender.send(None, RendererMsg::BroadcastChannel { worker, event });
-            }
+            Self::Renderer(sender) => sender
+                .send(None, RendererMsg::BroadcastChannel { worker, event })
+                .is_ok(),
             #[cfg(test)]
-            Self::Test(tx) => {
-                let _ = tx.send((worker, event));
-            }
+            Self::Test(tx) => tx.send((worker, event)).is_ok(),
         }
     }
 }
@@ -264,7 +260,8 @@ impl BroadcastChannelService {
                     let locked_to_agent_cluster = message.locked_to_agent_cluster;
                     let origin = origin.clone();
                     let target_sink = &target_entry.sink;
-                    let _ = self.live_renderers.export_blobs_and_send(
+                    // Not sent, its grants are taken back.
+                    let _sent = self.live_renderers.send_with_blobs(
                         subscriber.renderer_id,
                         &self.blobs,
                         resolved_blobs.as_ref(),
@@ -282,7 +279,7 @@ impl BroadcastChannelService {
                                         locked_to_agent_cluster,
                                     }),
                                 },
-                            );
+                            )
                         },
                     );
                 }
@@ -726,6 +723,69 @@ mod tests {
         }
         // After both recipients drop their host grants, no live blob memory remains.
         assert_eq!(blobs.total_memory_bytes(), 0);
+        assert_eq!(sender.used(), 0);
+    }
+
+    /// A message the browser doesn't get to a subscriber's renderer (the
+    /// channel refused it, or the renderer has gone) takes back the grants
+    /// made for it, as that renderer will never let them go; the others
+    /// keep theirs.
+    #[test]
+    fn a_message_not_sent_takes_back_its_grants() {
+        let (service, blobs, live, _rt) = test_service();
+        let _rx1 = attach_renderer(&service, &live, 1);
+        let rx2 = attach_renderer(&service, &live, 2);
+        // 3's channel refuses what is sent it.
+        let to_renderer = RendererSender::refusing_for_testing();
+        live.register(3, to_renderer.clone());
+        service.register_sink(3, DeliverySink::Renderer(to_renderer));
+        let key = origin_key("https://blobs.example/");
+        for renderer in 1..=3 {
+            service
+                .register(renderer, renderer, None, key.clone(), None, "b".to_owned())
+                .unwrap();
+        }
+
+        let big = vec![0xABu8; 80 * 1024];
+        let sender = budget();
+        service
+            .post_message(
+                1,
+                &sender,
+                1,
+                None,
+                BroadcastWireMessage {
+                    data: BigBuffer::from(Bytes::from_static(b"v8")),
+                    blobs: vec![SerializedBlob {
+                        size: big.len() as u64,
+                        content_type: String::new(),
+                        file: None,
+                        data: BlobDataWire::Data(BigBuffer::from(Bytes::from(big))),
+                    }],
+                    image_bitmaps: Vec::new(),
+                    locked_to_agent_cluster: false,
+                },
+            )
+            .unwrap();
+
+        let events = drain_events(&rx2);
+        let [
+            (
+                _,
+                BroadcastChannelEvent::Deliver {
+                    message: Some(msg), ..
+                },
+            ),
+        ] = &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        let BlobDataWire::Blob { id, .. } = msg.blobs[0].data else {
+            panic!("expected a grant");
+        };
+        assert_eq!(sender.used(), 80 * 1024);
+        assert!(blobs.drop_renderer_blob(BlobRendererId(2), id).is_ok());
+        assert_eq!(blobs.total_memory_bytes(), 0, "no grant to 3 is left");
         assert_eq!(sender.used(), 0);
     }
 }

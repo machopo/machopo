@@ -952,7 +952,8 @@ pub(crate) struct LoaderParams {
 /// factory lives until the renderer lets its pipe go). Also keeps each
 /// worker's resolved [`BlobPartition`] (and opaque root owner, if any) so the
 /// UI thread can forget its blob URLs even after `DedicatedWorkerGone` removes
-/// the worker from `IoThreadHost::workers`.
+/// the worker from `IoThreadHost::workers`: till the UI thread has forgotten
+/// them, as a worker's own `blob:` URLs are each a revoke of it.
 #[derive(Default)]
 pub(crate) struct Loaders {
     params: HashMap<u64, LoaderParams>,
@@ -2302,7 +2303,8 @@ impl RenderProcessHost {
     }
 
     /// Removes `token`'s standalone shared-worker loader, revokes and forgets
-    /// any `blob:` URLs it registered, and cancels/detaches its in-flight loads.
+    /// any `blob:` URLs it registered, then its partition, and
+    /// cancels/detaches its in-flight loads.
     pub(crate) fn unregister_shared_worker(&self, token: SharedWorkerToken) {
         let worker_token = WorkerToken::Shared(token);
         self.loaders
@@ -2316,6 +2318,7 @@ impl RenderProcessHost {
         {
             self.forget_blob_url(Some(worker_token), 0, &url);
         }
+        self.forget_worker_partition(worker_token);
         self.indexed_db
             .forget_shared_worker(self.renderer_id, token);
         self.broadcast_channels
@@ -2337,6 +2340,30 @@ impl RenderProcessHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .blob_partition(self.renderer_id, worker, loader, url)
+    }
+
+    /// `worker`'s partition, as the IO thread keeps it when it starts.
+    #[cfg(test)]
+    pub(crate) fn keep_worker_partition_for_testing(
+        &self,
+        worker: WorkerToken,
+        partition: BlobPartition,
+    ) {
+        self.loaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .worker_partitions
+            .insert(worker, (partition, None));
+    }
+
+    /// Forgets `worker`'s partition on the UI thread, once its `blob:` URLs
+    /// are: a worker that has gone revokes nothing more.
+    pub(crate) fn forget_worker_partition(&self, worker: WorkerToken) {
+        self.loaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .worker_partitions
+            .remove(&worker);
     }
 
     /// Forgets a revoked `blob:` URL on the UI thread once prior navigations
@@ -2405,6 +2432,15 @@ impl RenderProcessHost {
             .as_ref()
             .map(|(_, receiver)| receiver.take_replies_for_testing())
             .unwrap_or_default()
+    }
+
+    /// The renderer's end of a detached renderer's channel goes, the
+    /// browser yet to hear: what is sent to it from now on fails.
+    #[cfg(test)]
+    pub(crate) fn close_detached_channel_for_testing(&self) {
+        if let Some((_, receiver)) = &self.detached {
+            receiver.close_for_testing();
+        }
     }
 
     /// The channel of a renderer with nothing at the other end is over,
@@ -4003,6 +4039,12 @@ impl IoThreadHost {
                 self.websockets.abort_worker(token);
                 self.broadcast_channels
                     .forget_worker(self.renderer_id, token);
+                // After its revokes: the UI thread forgets them, then its
+                // partition (nothing of it comes from here after this).
+                self.forward_on(Routed {
+                    local_root: None,
+                    msg: RendererHostMsg::DedicatedWorkerGone { worker },
+                });
             }
             RendererHostMsg::SharedWorkerScriptFailed { worker }
             | RendererHostMsg::SharedWorkerGone { worker } => {
@@ -6770,6 +6812,13 @@ pub(crate) mod tests {
         host.on_message(routed(RendererHostMsg::DedicatedWorkerGone {
             worker: dedicated(77),
         }));
+        assert!(matches!(
+            forwarded.try_recv(),
+            Ok(Ok(Routed {
+                msg: RendererHostMsg::DedicatedWorkerGone { .. },
+                ..
+            }))
+        ));
         assert_eq!(
             host.websockets.active_count(),
             MAX_WEBSOCKETS_PER_RENDERER - 1
@@ -8347,8 +8396,9 @@ pub(crate) mod tests {
         assert!(forwarded.try_recv().is_err());
     }
 
-    /// A worker's blob URLs go with it, each told to the UI thread; one
-    /// registered for a worker the renderer doesn't have registers nothing.
+    /// A worker's blob URLs go with it, each told to the UI thread, and then
+    /// that it has gone; one registered for a worker the renderer doesn't
+    /// have registers nothing.
     /// When the renderer's channel closes its blob URLs go, and the UI
     /// thread is told the renderer has gone, last.
     #[test]
@@ -8453,6 +8503,15 @@ pub(crate) mod tests {
                     url,
                 },
             })) if w == w1_token && url == "blob:https://a.example/workers"
+        ));
+        // Then that it has gone, for the UI thread to forget its partition
+        // after its revokes.
+        assert!(matches!(
+            forwarded.try_recv(),
+            Ok(Ok(Routed {
+                local_root: None,
+                msg: RendererHostMsg::DedicatedWorkerGone { worker },
+            })) if worker == w1
         ));
         // UI thread can still resolve the gone worker's partition to forget.
         assert_eq!(

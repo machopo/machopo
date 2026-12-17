@@ -11,11 +11,16 @@
 //! owns it (the IO side of each renderer's host, and the UI thread as it
 //! forwards a window's message that ships ports) does that. No renderer is
 //! trusted: one acts only on the ends the table has with it.
+//!
+//! What this file does is modeled by `crates/protocol/tla/Ports.tla`, with
+//! the renderer's side, which names them with their SHA-256: a change here
+//! is a change to the model.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use protocol::PortId;
+use protocol::control_channel::SendError;
 use protocol::renderer::{RendererMsg, TransferableMessage};
 use protocol::request::RequestIds;
 use protocol::retirement::RetiredSet;
@@ -35,7 +40,9 @@ pub(crate) const MAX_PENDING_RELEASES: usize = 64;
 /// What a call asks of its caller.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Action {
-    /// A message for the end with the renderer (`RendererMsg::PortMessage`).
+    /// A message for the end with the renderer (`RendererMsg::PortMessage`):
+    /// the ports it ships are with that renderer once it is sent
+    /// ([`PortRouter::carry_out`]).
     Message(
         RendererId,
         PortId,
@@ -347,8 +354,9 @@ impl PortRouter {
         actions
     }
 
-    /// `message` for the end `to`: sent to the renderer it is with, kept
-    /// while it is with none, dropped if it is closed.
+    /// `message` for the end `to`: sent to the renderer it is with (its
+    /// ports arrive as it is sent), kept while it is with none, dropped if
+    /// it is closed.
     fn deliver(
         &mut self,
         to: PortId,
@@ -369,9 +377,7 @@ impl PortRouter {
             None => port.home.filter(|_| port.held.is_none()),
         };
         if let Some(home) = with {
-            let shipped = message.ports.clone();
             actions.push(Action::Message(home, to, message, blobs));
-            self.arrived(home, &shipped, actions);
             return;
         }
         let size = queued_byte_size(&message, blobs.as_ref());
@@ -397,6 +403,45 @@ impl PortRouter {
         });
         self.queued_by
             .insert(sender, by_sender.saturating_add(size));
+    }
+
+    /// Does `actions` by `act`, in order. The ports a message ships are with
+    /// the renderer it goes to once it is sent (`act` says whether it was),
+    /// and what waited for them follows it, before the rest; a message not
+    /// sent (the channel refused it, or that renderer has gone) went
+    /// nowhere, and its ports are closed as if their owner had gone (ipcz's
+    /// `Parcel`, destroyed, closes the objects it still carries; Firefox's
+    /// `UniqueMessagePortId`, destroyed untaken, force-closes its port).
+    /// What else `act` says is nothing.
+    pub(crate) fn carry_out(&mut self, actions: Vec<Action>, mut act: impl FnMut(Action) -> bool) {
+        let mut todo = VecDeque::from(actions);
+        // Debug builds check that nothing goes for an end to a renderer
+        // after it was told the end is closed.
+        let mut told_closed = HashSet::new();
+        while let Some(action) = todo.pop_front() {
+            let Action::Message(to, port, message, _) = &action else {
+                if cfg!(debug_assertions)
+                    && let Action::Closed(to, port, _) = &action
+                {
+                    told_closed.insert((*to, *port));
+                }
+                act(action);
+                continue;
+            };
+            debug_assert!(
+                !told_closed.contains(&(*to, *port)),
+                "a message for an end its renderer was told is closed"
+            );
+            let (to, shipped) = (*to, message.ports.clone());
+            let next = if act(action) {
+                self.arrived_at(to, &shipped)
+            } else {
+                self.dropped(&shipped)
+            };
+            for action in next.into_iter().rev() {
+                todo.push_front(action);
+            }
+        }
     }
 
     /// The message that shipped `ports` reached `renderer`: each is with
@@ -512,7 +557,8 @@ impl PortRouter {
     }
 
     /// What waits for the end `id`, now with a renderer that takes it:
-    /// sent, in order; then that the other end is closed, if it is.
+    /// sent, in order (each one's ports arriving as it is); then that the
+    /// other end is closed, if it is.
     fn flush(&mut self, id: PortId, actions: &mut Vec<Action>) {
         let Some(port) = self.ports.get_mut(&id) else {
             return;
@@ -530,9 +576,7 @@ impl PortRouter {
         } in queue
         {
             self.unqueue(sender, queued_byte_size(&message, blobs.as_ref()));
-            let shipped = message.ports.clone();
             actions.push(Action::Message(home, id, message, blobs));
-            self.arrived(home, &shipped, actions);
         }
         if peer_gone {
             self.ports.remove(&id);
@@ -863,6 +907,14 @@ impl PortRouter {
         }
     }
 
+    /// Whether an end is with `renderer`, or held by it: debug builds check
+    /// none is left with one that has gone.
+    fn keeps_any_for(&self, renderer: RendererId) -> bool {
+        self.ports
+            .values()
+            .any(|port| port.home == Some(renderer) || port.held == Some(renderer))
+    }
+
     /// How many ends the table has (a test's).
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -977,21 +1029,26 @@ impl PortRouting {
         routing.act(actions)
     }
 
-    /// Sends a window message carrying `ports` to `to` (`deliver`) and hands
-    /// `ports` to `to` under the router's lock: `deliver` runs before any
-    /// queued `PortMessage`, `PortLane`, or `PortClosed` goes to `to`, and
-    /// holding the lock across both keeps `to`'s IO thread from routing a
-    /// reply on one of those ports before `arrived_at` has recorded `to` as
-    /// its home.
+    /// Sends a window message carrying `ports` to `to` (`deliver`, which says
+    /// whether it was sent) and hands `ports` to `to` under the router's
+    /// lock: `deliver` runs before any queued `PortMessage`, `PortLane`, or
+    /// `PortClosed` goes to `to`, and holding the lock across both keeps
+    /// `to`'s IO thread from routing a reply on one of those ports before
+    /// `arrived_at` has recorded `to` as its home. Not sent, or to a
+    /// renderer whose ports were closed as it went (which a message the UI
+    /// thread had yet to forward finds), they went nowhere: closed.
     pub(crate) fn deliver_and_arrive(
         &self,
         to: RendererId,
         ports: &[PortId],
-        deliver: impl FnOnce(),
+        deliver: impl FnOnce() -> bool,
     ) -> bool {
         let mut routing = self.lock();
-        deliver();
-        let actions = routing.router.arrived_at(to, ports);
+        let actions = if !routing.gone_renderers.contains(&to) && deliver() {
+            routing.router.arrived_at(to, ports)
+        } else {
+            routing.router.dropped(ports)
+        };
         routing.act(actions)
     }
 
@@ -1017,66 +1074,114 @@ impl PortRouting {
     }
 }
 
+/// The lane from `writer` to `reader`, opened if there is none yet. None
+/// when one of them is gone or in this process: what `writer` posts for
+/// `reader` is copied on.
+fn open_lane(
+    renderers: &HashMap<RendererId, renderer::RendererSender>,
+    lanes: &mut HashMap<(RendererId, RendererId), u32>,
+    next_lane: &mut u32,
+    writer: RendererId,
+    reader: RendererId,
+) -> Option<u32> {
+    if let Some(lane) = lanes.get(&(writer, reader)) {
+        return Some(*lane);
+    }
+    let lane = *next_lane;
+    let after = lane.checked_add(1)?;
+    let opened = renderers
+        .get(&writer)?
+        .open_lane(lane, renderers.get(&reader)?);
+    if !opened {
+        return None;
+    }
+    *next_lane = after;
+    lanes.insert((writer, reader), lane);
+    Some(lane)
+}
+
+/// Sends `msg` to `to`, if it is running. One gone since (its ports are
+/// being closed) is as one whose channel has gone.
+fn send(
+    renderers: &HashMap<RendererId, renderer::RendererSender>,
+    to: RendererId,
+    msg: RendererMsg,
+) -> Result<(), SendError> {
+    renderers
+        .get(&to)
+        .map_or(Err(SendError::Gone), |to_renderer| {
+            to_renderer.send(None, msg)
+        })
+}
+
+/// Sends what else goes to `to`: what it says is nothing to a renderer
+/// that has gone (or won't take it), whose ports close with it.
+fn tell(
+    renderers: &HashMap<RendererId, renderer::RendererSender>,
+    to: RendererId,
+    msg: RendererMsg,
+) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "legacy unhandled send result"
+    )]
+    let _ = send(renderers, to, msg);
+}
+
 impl Routing {
-    fn send(&self, to: RendererId, msg: RendererMsg) {
-        // One gone since: its ports are being closed.
-        if let Some(to_renderer) = self.renderers.get(&to) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_renderer.send(None, msg);
-        }
-    }
-
-    /// The lane from `writer` to `reader`, opened if there is none yet.
-    /// None when one of them is gone or in this process: what `writer`
-    /// posts for `reader` is copied on.
-    fn lane(&mut self, writer: RendererId, reader: RendererId) -> Option<u32> {
-        if let Some(lane) = self.lanes.get(&(writer, reader)) {
-            return Some(*lane);
-        }
-        let lane = self.next_lane;
-        let after = lane.checked_add(1)?;
-        let opened = self
-            .renderers
-            .get(&writer)?
-            .open_lane(lane, self.renderers.get(&reader)?);
-        if !opened {
-            return None;
-        }
-        self.next_lane = after;
-        self.lanes.insert((writer, reader), lane);
-        Some(lane)
-    }
-
     fn act(&mut self, actions: Vec<Action>) -> bool {
         let mut fine = true;
-        for action in actions {
+        let Routing {
+            router,
+            blob_export,
+            renderers,
+            gone_renderers,
+            lanes,
+            next_lane,
+        } = self;
+        router.carry_out(actions, |action| {
             match action {
                 Action::Message(to, port, mut message, blobs) => {
-                    if let Some((context, gate)) = &self.blob_export {
-                        let _ = gate.export_blobs_and_send(to.0, context, blobs.as_ref(), |wire| {
-                            message.blobs = wire;
-                            self.send(to, RendererMsg::PortMessage { to: port, message });
-                        });
-                    } else {
-                        self.send(to, RendererMsg::PortMessage { to: port, message });
-                    }
+                    let Some((context, gate)) = blob_export else {
+                        return send(
+                            renderers,
+                            to,
+                            RendererMsg::PortMessage { to: port, message },
+                        )
+                        .is_ok();
+                    };
+                    return gate.send_with_blobs(to.0, context, blobs.as_ref(), |wire| {
+                        message.blobs = wire;
+                        send(
+                            renderers,
+                            to,
+                            RendererMsg::PortMessage { to: port, message },
+                        )
+                        .is_ok()
+                    });
                 }
                 Action::Closed(to, port, retire_epoch) => {
-                    self.send(to, RendererMsg::PortClosed { port, retire_epoch })
+                    tell(
+                        renderers,
+                        to,
+                        RendererMsg::PortClosed { port, retire_epoch },
+                    );
                 }
-                Action::Released(to, port, browser_request_id) => self.send(
-                    to,
-                    RendererMsg::PortReleased {
-                        port,
-                        browser_request_id,
-                    },
-                ),
+                Action::Released(to, port, browser_request_id) => {
+                    tell(
+                        renderers,
+                        to,
+                        RendererMsg::PortReleased {
+                            port,
+                            browser_request_id,
+                        },
+                    );
+                }
                 Action::Lane(to, port, reader, browser_request_id) => {
-                    let lane = reader.and_then(|reader| self.lane(to, reader));
-                    self.send(
+                    let lane = reader
+                        .and_then(|reader| open_lane(renderers, lanes, next_lane, to, reader));
+                    tell(
+                        renderers,
                         to,
                         RendererMsg::PortLane {
                             port,
@@ -1093,7 +1198,16 @@ impl Routing {
                     );
                 }
             }
-        }
+            true
+        });
+        // A message's ports arrive only where it went, and one seen gone
+        // takes none.
+        debug_assert!(
+            !gone_renderers
+                .iter()
+                .any(|gone| router.keeps_any_for(*gone)),
+            "an end is left with a renderer that has gone"
+        );
         fine
     }
 }
@@ -1107,6 +1221,80 @@ mod tests {
     const A: RendererId = RendererId(1);
     const B: RendererId = RendererId(2);
     const C: RendererId = RendererId(3);
+
+    /// The router, each message it asks for sent: the ports a message ships
+    /// arrive with it, what that brings following it, as the browser's
+    /// sends do ([`PortRouter::carry_out`]).
+    struct Router(PortRouter);
+
+    impl std::ops::Deref for Router {
+        type Target = PortRouter;
+
+        fn deref(&self) -> &PortRouter {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for Router {
+        fn deref_mut(&mut self) -> &mut PortRouter {
+            &mut self.0
+        }
+    }
+
+    impl Router {
+        fn default() -> Self {
+            Self(PortRouter::default())
+        }
+
+        fn with_limits(port_limit: usize, sender_limit: usize) -> Self {
+            Self(PortRouter::with_limits(port_limit, sender_limit))
+        }
+
+        fn sent(&mut self, actions: Vec<Action>) -> Vec<Action> {
+            let mut done = Vec::new();
+            self.0.carry_out(actions, |action| {
+                done.push(action);
+                true
+            });
+            done
+        }
+
+        fn post(
+            &mut self,
+            renderer: RendererId,
+            from: PortId,
+            message: TransferableMessage,
+        ) -> Vec<Action> {
+            let actions = self.0.post(renderer, from, message);
+            self.sent(actions)
+        }
+
+        fn post_with_blobs(
+            &mut self,
+            renderer: RendererId,
+            from: PortId,
+            message: TransferableMessage,
+            blobs: Option<crate::storage_partition::ResolvedBlobs>,
+        ) -> Vec<Action> {
+            let actions = self.0.post_with_blobs(renderer, from, message, blobs);
+            self.sent(actions)
+        }
+
+        fn arrived_at(&mut self, renderer: RendererId, ports: &[PortId]) -> Vec<Action> {
+            let actions = self.0.arrived_at(renderer, ports);
+            self.sent(actions)
+        }
+
+        fn release_done(
+            &mut self,
+            renderer: RendererId,
+            port: PortId,
+            pending: Vec<TransferableMessage>,
+        ) -> Vec<Action> {
+            let actions = self.0.release_done(renderer, port, pending);
+            self.sent(actions)
+        }
+    }
 
     fn id(byte: u8) -> PortId {
         PortId([byte; 16])
@@ -1153,7 +1341,7 @@ mod tests {
 
     /// `release`, with the renderer that was told to stop writing for
     /// the end's holder answering at once.
-    fn release(router: &mut PortRouter, renderer: RendererId, port: PortId) -> Vec<Action> {
+    fn release(router: &mut Router, renderer: RendererId, port: PortId) -> Vec<Action> {
         let mut actions = router.release(renderer, port);
         if let [Action::Lane(writer, _, None, serial)] = actions[..] {
             actions = router.lane_left(writer, serial);
@@ -1166,8 +1354,8 @@ mod tests {
     }
 
     /// A pipe `A` made, one end with it (`1`) and the other (`2`) with `B`.
-    fn pipe() -> PortRouter {
-        let mut router = PortRouter::default();
+    fn pipe() -> Router {
+        let mut router = Router::default();
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
         assert!(router.ships(A, &[id(2)]));
         assert!(plain(router.arrived_at(B, &[id(2)])).is_empty());
@@ -1189,7 +1377,7 @@ mod tests {
 
     #[test]
     fn what_is_posted_to_an_end_on_its_way_waits_for_it_in_order() {
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
         assert!(plain(router.post(A, id(1), message("one", &[]))).is_empty());
         assert!(plain(router.post(A, id(1), message("two", &[]))).is_empty());
@@ -1315,7 +1503,7 @@ mod tests {
 
     /// `pipe`, its second end released by `B` and shipped to `C`, with two
     /// messages posted to it since.
-    fn pipe_moving_to_c() -> PortRouter {
+    fn pipe_moving_to_c() -> Router {
         let mut router = pipe();
         assert!(plain(router.export(B, id(6), id(5))).is_empty());
         assert!(plain(router.arrived_at(C, &[id(6)])).is_empty());
@@ -1388,7 +1576,7 @@ mod tests {
         assert_eq!(router.len(), 0);
         // An end closed with a message waiting for it that ships a port:
         // that port is closed too, and its other end hears.
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
         assert!(plain(router.export(A, id(4), id(3))).is_empty());
         assert!(plain(router.post(A, id(1), message("carrier", &[id(4)]))).is_empty());
@@ -1402,7 +1590,7 @@ mod tests {
 
     #[test]
     fn an_end_closed_on_its_way_is_closed_to_who_receives_it() {
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
         // The other end closes while this one travels: told as it arrives,
         // after what was posted.
@@ -1414,7 +1602,7 @@ mod tests {
         );
         // The message that shipped it went nowhere: the end that stayed
         // hears.
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
         assert_eq!(plain(router.dropped(&[id(2)])), [closed(A, id(1))]);
         // An end that was closed before its message arrived.
@@ -1450,7 +1638,7 @@ mod tests {
             )],
             ..Default::default()
         };
-        let mut router = PortRouter::with_limits(PORT, SENDER);
+        let mut router = Router::with_limits(PORT, SENDER);
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
         assert!(plain(router.post(A, id(1), big(PORT))).is_empty());
         assert_eq!(router.queued_by.get(&A), Some(&PORT));
@@ -1464,13 +1652,13 @@ mod tests {
         assert!(router.ships(A, &[id(2)]));
         assert!(plain(router.post(A, id(1), big(1))).is_empty());
         // What is taken no longer counts.
-        let mut router = PortRouter::with_limits(PORT, SENDER);
+        let mut router = Router::with_limits(PORT, SENDER);
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
         assert!(plain(router.post(A, id(1), big(PORT))).is_empty());
         assert_eq!(plain(router.arrived_at(B, &[id(2)])).len(), 1);
         assert!(router.queued_by.is_empty());
         // Every port of one renderer's together.
-        let mut router = PortRouter::with_limits(PORT, SENDER);
+        let mut router = Router::with_limits(PORT, SENDER);
         for at in 0..u8::try_from(SENDER / PORT).unwrap() {
             assert!(plain(router.export(A, id(at * 2 + 1), id(at * 2 + 2))).is_empty());
             assert!(plain(router.post(A, id(at * 2 + 2), big(PORT))).is_empty());
@@ -1481,7 +1669,7 @@ mod tests {
             [Action::OverLimit(A), closed(A, id(201)), closed(A, id(202))]
         );
         // The limits a browser runs with.
-        let router = PortRouter::default();
+        let router = Router::default();
         assert_eq!(
             (router.port_limit, router.sender_limit),
             (64 << 20, 256 << 20)
@@ -1490,7 +1678,7 @@ mod tests {
 
     #[test]
     fn each_renderer_is_told_to_write_for_the_other_once_both_ends_are_with_one() {
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         // On its way: nobody to write for.
         assert!(router.post(A, id(1), message("early", &[])).is_empty());
@@ -1510,12 +1698,12 @@ mod tests {
             [sent(B, id(2), "x", &[])]
         );
         // Both ends with one renderer: nothing crosses.
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         assert!(router.arrived_at(A, &[id(2)]).is_empty());
         // An end that arrives closed, or whose other end is: nobody is
         // told.
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         assert!(router.close(A, id(1)).is_empty());
         assert_eq!(
@@ -1644,7 +1832,7 @@ mod tests {
     #[test]
     fn an_end_nobody_writes_for_its_holder_through_is_given_back_at_once() {
         // The other end on its way: its renderer was told nothing.
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         let _ = router.arrived_at(B, &[id(2)]);
         assert!(router.export(B, id(6), id(5)).is_empty());
@@ -1759,6 +1947,7 @@ mod tests {
                     .is_err(),
                 "reply must wait for arrived_at under the router lock"
             );
+            true
         }));
         assert!(
             reply_rx.recv().unwrap(),
@@ -1785,9 +1974,167 @@ mod tests {
         );
     }
 
+    /// What `carry_out` does with `actions` when the messages `refused`
+    /// picks aren't sent.
+    fn carried_out(
+        router: &mut Router,
+        actions: Vec<Action>,
+        refused: impl Fn(&str) -> bool,
+    ) -> Vec<Action> {
+        let mut done = Vec::new();
+        router.0.carry_out(actions, |action| {
+            let sent = !matches!(
+                &action,
+                Action::Message(_, _, message, _)
+                    if refused(&String::from_utf8(message.data.to_vec()).unwrap())
+            );
+            done.push(action);
+            sent
+        });
+        plain(done)
+    }
+
+    /// A message the browser doesn't get to the renderer (the channel
+    /// refused it, or the renderer has gone) went nowhere: the ports it
+    /// ships are closed and their other ends told, and nothing waits for
+    /// them. Its sender, told as its ends close, isn't at fault for what
+    /// it does with them meanwhile; what it posts next goes.
+    #[test]
+    fn the_ports_of_a_message_not_sent_are_closed() {
+        let mut router = pipe();
+        assert!(router.export(A, id(4), id(3)).is_empty());
+        assert!(router.export(A, id(6), id(5)).is_empty());
+        let posted = router.0.post(A, id(1), message("first", &[id(4)]));
+        assert_eq!(
+            carried_out(&mut router, posted, |_| true),
+            [sent(B, id(2), "first", &[id(4)]), closed(A, id(3))]
+        );
+        assert!(!router.ports.contains_key(&id(4)));
+        assert!(!router.ports.contains_key(&id(3)));
+        assert!(router.post(A, id(3), message("late", &[])).is_empty());
+        assert!(router.close(A, id(3)).is_empty());
+
+        assert_eq!(
+            plain(router.post(A, id(1), message("second", &[id(6)]))),
+            [sent(B, id(2), "second", &[id(6)])]
+        );
+        assert_eq!(router.ports[&id(6)].home, Some(B));
+    }
+
+    /// What waited for an end goes as it arrives, each message on its own:
+    /// one not sent closes the ports it ships, and the next goes on, its
+    /// own arriving.
+    #[test]
+    fn a_message_not_sent_from_a_queue_takes_only_its_own_ports() {
+        let mut router = Router::default();
+        assert!(router.export(A, id(2), id(1)).is_empty());
+        assert!(router.export(A, id(4), id(3)).is_empty());
+        assert!(router.export(A, id(6), id(5)).is_empty());
+        assert!(router.post(A, id(1), message("one", &[id(4)])).is_empty());
+        assert!(router.post(A, id(1), message("two", &[id(6)])).is_empty());
+        let arriving = router.0.arrived_at(B, &[id(2)]);
+        assert_eq!(
+            carried_out(&mut router, arriving, |text| text == "one"),
+            [
+                sent(B, id(2), "one", &[id(4)]),
+                closed(A, id(3)),
+                sent(B, id(2), "two", &[id(6)]),
+            ]
+        );
+        assert!(!router.ports.contains_key(&id(3)));
+        assert_eq!(router.ports[&id(6)].home, Some(B));
+    }
+
+    /// The channel to the renderer a message goes to has gone before the
+    /// browser heard: the ports it ships are closed at once, their other
+    /// ends told, not left with a renderer that will never have them; the
+    /// grants made for its blobs are taken back.
+    #[test]
+    fn a_message_to_a_renderer_whose_channel_has_gone_closes_its_ports_and_grants() {
+        use bytes::Bytes;
+
+        use crate::storage_partition::{
+            LiveRendererGate, ResolvedBlob, ResolvedBlobData, ResolvedBlobs,
+        };
+
+        let network = crate::NetworkContext::start(crate::NetworkContextParams::default()).unwrap();
+        let blobs = ::blob_storage::BlobStorageContext::new(network.runtime_handle());
+        let gate = LiveRendererGate::default();
+        let routing = PortRouting::new(blobs.clone(), gate.clone());
+        let (a_sender, _a_compositor, a_rx) = renderer::channel();
+        let (b_sender, _b_compositor, b_rx) = renderer::channel();
+        for (renderer, sender) in [(A, a_sender), (B, b_sender)] {
+            gate.register(renderer.0, sender.clone());
+            routing.renderer_started(renderer, sender, Arc::default());
+        }
+        assert!(routing.route(|router| router.export(A, id(2), id(1))));
+        assert!(routing.route(|router| router.arrived_at(B, &[id(2)])));
+        assert!(routing.route(|router| router.export(A, id(4), id(3))));
+        let leased = ResolvedBlobs::from_vec(vec![ResolvedBlob {
+            size: 4,
+            content_type: String::new(),
+            file: None,
+            data: ResolvedBlobData::Lease {
+                lease: blobs.register_bytes(Bytes::from_static(b"held")).unwrap(),
+                offset: 0,
+                len: 4,
+            },
+        }])
+        .unwrap();
+
+        b_rx.close_for_testing();
+        assert!(routing.route(|router| {
+            router.post_with_blobs(A, id(1), message("", &[id(4)]), Some(leased))
+        }));
+        let to_a = a_rx.drain_browser_messages_for_testing();
+        assert!(
+            to_a.iter().any(|(_, msg)| matches!(
+                msg,
+                RendererMsg::PortClosed { port, .. } if *port == id(3)
+            )),
+            "{to_a:?}"
+        );
+        assert_eq!(blobs.entry_count(), 0, "no grant of it is left");
+    }
+
+    /// A window's message the UI thread forwards to a renderer whose ports
+    /// were closed as it went, or that isn't sent, takes its ports nowhere:
+    /// they are closed, not left with a renderer that will never have them.
+    #[test]
+    fn ports_delivered_to_a_renderer_gone_or_not_sent_are_closed() {
+        let routing = PortRouting::default();
+        let (a_sender, _a_compositor, a_rx) = renderer::channel();
+        let (b_sender, _b_compositor, _b_rx) = renderer::channel();
+        routing.renderer_started(A, a_sender, Arc::default());
+        routing.renderer_started(B, b_sender, Arc::default());
+        for (shipped, staying) in [(id(2), id(1)), (id(4), id(3))] {
+            assert!(routing.route(|router| router.export(A, shipped, staying)));
+            assert!(routing.route(|router| {
+                router
+                    .claim(A, &[shipped])
+                    .then(Vec::new)
+                    .unwrap_or_default()
+            }));
+        }
+        let closed_to_a = |port: PortId| {
+            a_rx.drain_browser_messages_for_testing().iter().any(|(_, msg)| {
+                matches!(msg, RendererMsg::PortClosed { port: closed, .. } if *closed == port)
+            })
+        };
+
+        assert!(routing.deliver_and_arrive(B, &[id(2)], || false));
+        assert!(closed_to_a(id(1)));
+
+        routing.renderer_gone(B);
+        assert!(routing.deliver_and_arrive(B, &[id(4)], || {
+            panic!("nothing is sent to a renderer that has gone")
+        }));
+        assert!(closed_to_a(id(3)));
+    }
+
     #[test]
     fn claim_prevents_double_ship_and_client_close_while_queuing_messages() {
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         assert!(!router.claim(A, &[id(2), id(2)]));
         assert!(!router.claim(B, &[id(2)]));
@@ -1823,7 +2170,7 @@ mod tests {
 
         // If A dies while `id(6)` is claimed, `id(6)` itself stays until caller calls `dropped`,
         // keeping its queued messages intact with `peer_gone = true`.
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(6), id(5)).is_empty());
         assert!(router.claim(A, &[id(6)]));
         assert!(router.post(A, id(5), message("last-wish", &[])).is_empty());
@@ -1836,7 +2183,7 @@ mod tests {
 
     #[test]
     fn rapid_re_release_queues_fifo_for_chain_and_boomerang() {
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         // Pipe (1 in D, 2 initially in A).
         const D: RendererId = RendererId(4);
         assert!(router.export(D, id(2), id(1)).is_empty());
@@ -1892,7 +2239,7 @@ mod tests {
 
     #[test]
     fn rapid_re_release_rejects_past_cap_and_handles_renderer_gone() {
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         let _ = router.arrived_at(B, &[id(2)]);
         // Start first release on B (held = Some(B)).
@@ -1919,7 +2266,7 @@ mod tests {
 
         // If a queued pending-release renderer crashes, the port closes cleanly
         // and notifies both `A` (peer) and the remaining holders/waiters.
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         let _ = router.arrived_at(B, &[id(2)]);
         let _ = router.release(B, id(2));
@@ -1966,7 +2313,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         // Rejected even before port lookup (closed/unknown port).
         assert_eq!(router.post(A, id(99), bad_len.clone()), [Action::Bad(A)]);
         assert!(router.export(A, id(2), id(1)).is_empty());
@@ -2053,7 +2400,7 @@ mod tests {
         let full = ResolvedBlobs::from_vec(entries).unwrap();
         assert_eq!(full.inline_bytes(), PORT_QUEUE_LIMIT);
 
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         assert!(
             router
@@ -2099,7 +2446,7 @@ mod tests {
 
     #[test]
     fn retired_set_absorbs_until_ack_and_rejects_after_reclaim_or_forged_epoch() {
-        let mut router = PortRouter::with_limits(8, 64);
+        let mut router = Router::with_limits(8, 64);
         assert!(router.export(A, id(2), id(1)).is_empty());
         assert!(router.post(A, id(1), message("12345678", &[])).is_empty());
         let overflow = router.post(A, id(1), message("x", &[]));
@@ -2143,7 +2490,7 @@ mod tests {
 
     #[test]
     fn retired_overflow_terminates_only_offending_renderer_not_innocent_peer() {
-        let mut router = PortRouter::default();
+        let mut router = Router::default();
         let make_id = |n: u64, side: u8| {
             let mut bytes = [0u8; 16];
             bytes[..8].copy_from_slice(&n.to_le_bytes());

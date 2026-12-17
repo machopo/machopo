@@ -1006,18 +1006,17 @@ fn deliver_port(
     port: PortId,
 ) {
     if let Some(to_renderer) = to_renderer {
+        // Not sent, the port is closed: the client hears as its end does.
         let _ = ports.deliver_and_arrive(worker_renderer, &[port], || {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_renderer.send(
-                None,
-                RendererMsg::SharedWorkerConnect {
-                    worker: token,
-                    port,
-                },
-            );
+            to_renderer
+                .send(
+                    None,
+                    RendererMsg::SharedWorkerConnect {
+                        worker: token,
+                        port,
+                    },
+                )
+                .is_ok()
         });
     } else {
         let _ = ports.route(|router| router.dropped(&[port]));
@@ -1895,6 +1894,62 @@ mod tests {
             m2.iter()
                 .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == s4))
         );
+
+        p.close();
+    }
+
+    /// A connection to a worker whose renderer's channel has gone (the
+    /// browser yet to hear) goes nowhere: its port is closed, and the
+    /// client's end told, not left with a renderer that will never have it.
+    #[test]
+    fn a_connection_not_sent_to_the_worker_closes_its_port() {
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let (r1, root1, l1) = f.add_client(&p, "https://a.test/");
+        let connect = |f: &mut Fixture, client_id, port| {
+            f.connect(
+                &p,
+                r1,
+                root1,
+                l1,
+                client_id,
+                "https://a.test/sw.js",
+                "ok",
+                false,
+                CredentialsMode::SameOrigin,
+                port,
+            )
+            .unwrap();
+        };
+        let (port1, _) = f.export_port(&p, r1, 1);
+        connect(&mut f, 1, port1);
+        let token = f.only_worker_token();
+        f.hosts.on_shared_worker_script_fetched(
+            token,
+            js_response("https://a.test/sw.js", "onconnect = () => {};", None),
+            None,
+        );
+        let worker_r = f.hosts.shared_worker_renderer_for_testing(token).unwrap();
+        f.hosts.handle_process_message(
+            worker_r,
+            &RendererHostMsg::SharedWorkerStarted { worker: token },
+        );
+        f.drain_messages(r1);
+
+        f.hosts
+            .host_by_id(worker_r)
+            .unwrap()
+            .close_detached_channel_for_testing();
+        let (port2, staying) = f.export_port(&p, r1, 2);
+        connect(&mut f, 2, port2);
+        let heard = f.drain_messages(r1);
+        assert!(
+            heard
+                .iter()
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == staying)),
+            "{heard:?}"
+        );
+        assert!(p.ports().route(|r| r.post(r1, staying, Default::default())));
 
         p.close();
     }

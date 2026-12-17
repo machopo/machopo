@@ -102,10 +102,12 @@
 
 ### 5. 送不出去的訊息帶著的 port 和授權（Browser）
 
-讀送的結果。`PortMessage`、跨 process 的 `postMessage`、`BroadcastChannel` 送不出去（`Refused`；`Gone` 的由 renderer 結束時的清理收）時：
+讀送的結果。`PortMessage`、跨 process 的 `postMessage`、SharedWorker 的 connect、`BroadcastChannel` 送不出去（`Refused`，或 `Gone`：收件的 renderer 已經不在）時：
 
 - 訊息帶著的 port 照「主人不在」關掉：另一端收到 `PortClosed`；
 - 為這則訊息發的 blob 授權收回。
+
+帶著的 port 在送出成功之後才算到了收件的 renderer；送不出去的照「被 claim 了、還沒到」的那一條（`dropped`）關掉。`Gone` 不能只交給 renderer 結束時的清理：IO thread 清完那個 renderer 的 port 之後，UI thread 才轉送的訊息（`deliver_and_arrive`）會把 port 記到已經不在的 renderer 上，沒有人再關它（第 2 步讀程式碼時發現，見「已決定的事項」的 2-3）。
 
 Chromium 的訊息被丟掉時，ipcz 的 `Parcel` 關掉帶著的每一個 handle（port 另一端看到斷線，blob 的參照放掉）；Firefox 的 structured clone 沒送到時 `ForceClose` 它的 port；WebKit 收回 blob URL，port 從程式看會漏（`details.md`）。
 
@@ -168,7 +170,7 @@ Chromium 的訊息被丟掉時，ipcz 的 `Parcel` 關掉帶著的每一個 hand
 2. **`keepalive` 照 Chromium（2A）**：Browser 合計 2,048 個、每個最上層的 frame 256 個，超過的是網路錯誤；文件不在之後最多再跑 30 秒。不選 Firefox 的每個 origin 256 個、沒有期限（B），也不選只加個數（C）：沒有期限時，不回答的伺服器一直佔著名額。
 3. **WebSocket 中止就斷線（3A）**：文件離開、worker 或 renderer 結束時丟掉連線，不做關閉的握手；寫等對方時也看得到中止；`close()` 的 5 秒期限從呼叫時算起。不選 Firefox 的送關閉、20 秒（B）：對方不讀時，關閉的 frame 排在寫不出去的資料後面，還是卡住。
 4. **主 renderer 結束時，主 frame 的 sink 當場 invalidate（4A）**：下一個 renderer commit 時照常登記；sad tab 是 Browser 自己的 layer，不靠那個 sink。三家都放掉當掉的那一頁的畫面。
-5. **送不出去的訊息帶著的 port 關掉、授權收回（5A）**：`Refused` 時照「主人不在」關掉訊息帶著的 port（另一端收到關閉），收回為這則訊息發的 blob 授權；`Gone` 的交給 renderer 結束時的清理。Chromium 和 Firefox 都收回。
+5. **送不出去的訊息帶著的 port 關掉、授權收回（5A）**：`Refused` 時照「主人不在」關掉訊息帶著的 port（另一端收到關閉），收回為這則訊息發的 blob 授權。Chromium 和 Firefox 都收回。原本寫「`Gone` 的交給 renderer 結束時的清理」，2026-12-17 改成 `Gone` 也一樣處理（第 2 步的 2-3）。
 
 6. **只清每個 worker 的紀錄（6A）**：`Loaders::worker_partitions` 在 UI thread 收回那個 worker 的 blob URL 之後拿掉（dedicated 和 shared 都是）；每份文件的 loader（`Loaders::params`）照舊留到 renderer 結束，留在 `docs/limitations.md`。不選讓 loader 在文件離開時退役（B）：loader 是一筆設定，不是載入、連線或授權，留著不佔名額；退役要先定 Browser 什麼時候確定一份文件不再發請求，晚到的請求要另外處理，比清 worker 的紀錄大得多。代價是這一點上比 Chromium 多留記憶體（它的每份文件的 `URLLoaderFactory` 在 pipe 放掉、載入都結束時刪掉，`CorsURLLoaderFactory::DeleteIfNeeded`）。
 
@@ -179,6 +181,12 @@ Chromium 的訊息被丟掉時，ipcz 的 `Parcel` 關掉帶著的每一個 hand
 - **1-1A：用 DOM 現有的、每一類自己的紀錄**：圖片看 `ImageCache` 裡在等的元素和用它當背景的文件，stylesheet 看 `sent_sheets` 的 `<link>`，script 看 `sent_scripts` 的文件；元素的請求換到別的圖片時從舊的那一筆拿掉。DOM 把沒有人在等的請求排進一個佇列，renderer 在 task 之後拿走、送 `CancelResource`（網頁字型的 orphan cancels 已經是這樣）。不選照 Blink 的 `Resource` 在 renderer 的 `loader` 裡另記一份 client 數（B）：DOM 已經有每一類的紀錄，回應也照它們送回去，另一份要和它們保持一致。
 - **1-2A：task 之後再看一次，還是沒有人在等才取消**：照 Blink 的 `ResourceLoader::ScheduleCancel`（0 秒的 timer，`CancelTimerFired` 只在還在載入、還是沒有 client 時才取消）；同一個 task 裡 `img.src` 換走又換回來的不取消。不選當場取消（B）。
 - 各類「最後一個走了」照第 1 條展開：`<img>` 的請求換到別的圖片（`src`、`srcset`、`crossorigin` 改了，`src` 拿掉）或文件離開，只移除不算；CSS 的背景圖在文件離開時；`<link rel=stylesheet>` 移除、不再是 stylesheet（`rel`、`disabled`、拿掉 `href`）或文件離開，取消之後不再擋 `load`、parser 的 script 和畫面，也不發事件；`<script>` 和 module script 只在文件離開時（移除的 script 照 HTML 照樣執行）。`href` 換掉不算：machopo 的 `<link>` 只處理一次，不抓新的網址（`docs/limitations.md` 的 `modulepreload` 那一條），舊的 sheet 照樣用，所以照樣載完；Blink 抓新的、舊的沒有 client 了才取消。另一份文件還在用的圖片不取消；Blink 在這裡不同：另一份文件可以用還在載入的 resource（`RevalidationPolicy::kUse`），文件離開時 `StopFetchingInternal` 卻照樣取消那份文件發的 loader。
+
+第 2 步（2026-12-17 確認）：
+
+- **2-1A：WebSocket 寫的時候用另一個訊號看中止和 `close()`**：`close()`、`abort()` 照舊送命令，另外設一個只記最新狀態的訊號（沒事、要關閉和它的時間、中止）；`run_connection` 每一處寫都同時等寫完、訊號和期限：中止當場丟掉 stream，`close()` 的 5 秒從呼叫時算起；命令照舊依序處理。不選把 stream 拆成兩半、寫入變成迴圈的一個狀態（B）：最像 Chromium 的 `WebSocketChannel`，但整個迴圈和送出的回壓要重寫，對決定的行為結果一樣。不選中止時 abort 整個 task（C）：`close()` 的期限還是要訊號，兩套機制，`aborted()` 要靠 drop guard。
+- **2-2A：帶著的 port 送出成功之後才算到了**：路由器不在發出 `Message` 時當場記 `arrived`，改由 `Routing::act` 送出之後記（同一把鎖裡，順序不變）；送不出去的走現有的 `dropped`（被 claim、還沒到的 port 照「主人不在」關掉）。Chromium 的 ipcz 和 Firefox 都把沒送到的當成沒到。不選先記到了、被拒時再從收件的 renderer 那裡關（B）：同一批裡排給它的後續訊息、它為不認識的 port 送的 `ClosePort`（沒退役會被當成壞訊息）都要另外處理。
+- **2-3A：`Gone` 也走 `dropped`（改第 5 條）**：`deliver_and_arrive`（跨 process 的 `postMessage`、SharedWorker 的 connect）不看收件的 renderer 在不在；IO thread 已經清完它的 port 之後才轉送、沒有 blob 的訊息，port 記到不在的 renderer 上，另一端永遠等不到關閉，送給它的訊息排到 64 MiB 的上限。送的結果是 `Gone`、或收件的 renderer 已經在 `gone_renderers` 裡時，也照 `dropped` 關掉。不選只處理 `Refused`、這一條記進 `docs/limitations.md`（B）：它正是「跟著主人結束」要收的。
 
 ## 待決定
 

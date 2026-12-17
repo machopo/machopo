@@ -1215,6 +1215,9 @@ pub struct RendererSender(Way);
 enum Way {
     Local(Arc<MainThreadScheduler>),
     Channel(ChannelLink),
+    /// A channel that refuses each message: the browser's tests of what
+    /// it does with one not sent.
+    Refusing,
 }
 
 impl RendererSender {
@@ -1222,6 +1225,15 @@ impl RendererSender {
     /// whose channel `link` is.
     pub fn over(link: ChannelLink) -> Self {
         Self(Way::Channel(link))
+    }
+
+    /// A way to a renderer whose channel refuses each message, as it does
+    /// one too long to encode: for the browser's tests of what isn't sent
+    /// (no channel of a test's would refuse a message it can carry).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn refusing_for_testing() -> Self {
+        Self(Way::Refusing)
     }
 
     /// Opens `lane` from this renderer to `reader`: shared memory this
@@ -1269,6 +1281,7 @@ impl RendererSender {
             Way::Local(scheduler) => Self::deliver_locally(scheduler, local_root, msg)
                 .map_err(|RendererGone| SendError::Gone),
             Way::Channel(link) => send_over(link, to_renderer::MAIN, &Routed { local_root, msg }),
+            Way::Refusing => Err(SendError::Refused),
         }
     }
 

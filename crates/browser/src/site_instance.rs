@@ -601,6 +601,14 @@ impl RenderProcessHosts {
                     hosted.host.forget_blob_url(*worker, *loader, url);
                 }
             }
+            // After the revokes of its `blob:` URLs, forgotten above.
+            RendererHostMsg::DedicatedWorkerGone { worker } => {
+                if let Some(hosted) = self.hosts.get(&renderer) {
+                    hosted
+                        .host
+                        .forget_worker_partition(protocol::WorkerToken::Dedicated(*worker));
+                }
+            }
             RendererHostMsg::SharedWorkerStarted { worker } => {
                 let mut pool = WorkerHostPool {
                     hosts: &mut self.hosts,
@@ -1358,6 +1366,47 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// A worker's partition, kept for the UI thread to forget the `blob:`
+    /// URLs revoked as it went, goes once the UI thread hears it gone
+    /// (after them), or as the UI thread ends it (forgetting them there).
+    #[test]
+    fn a_workers_partition_goes_after_its_revokes() {
+        let mut hosts = RenderProcessHosts::new();
+        let host = detached();
+        let renderer = host.id();
+        let worker = protocol::DedicatedWorkerToken([1; 16]);
+        let dedicated = protocol::WorkerToken::Dedicated(worker);
+        let shared_worker = SharedWorkerToken([2; 16]);
+        let shared = protocol::WorkerToken::Shared(shared_worker);
+        let origin = url::Url::parse("https://a.example/").unwrap().origin();
+        let partition = net::BlobPartition::StorageKey(site::StorageKey::first_party(&origin));
+        for worker in [dedicated, shared] {
+            host.keep_worker_partition_for_testing(worker, partition.clone());
+        }
+        hosts.add(
+            BrowsingInstanceId::new(),
+            host,
+            ROOT_A,
+            TabId(1),
+            FrameTreeNodeId::new(),
+        );
+        let url = "blob:https://a.example/a";
+        let kept = |hosts: &RenderProcessHosts, worker| {
+            hosts
+                .blob_partition(renderer, Some(worker), 0, url)
+                .is_some()
+        };
+        assert!(kept(&hosts, dedicated) && kept(&hosts, shared));
+
+        hosts.handle_process_message(renderer, &RendererHostMsg::DedicatedWorkerGone { worker });
+        assert!(!kept(&hosts, dedicated));
+        assert!(kept(&hosts, shared));
+        hosts.hosts[&renderer]
+            .host
+            .unregister_shared_worker(shared_worker);
+        assert!(!kept(&hosts, shared));
     }
 
     #[test]

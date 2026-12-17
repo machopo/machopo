@@ -40,7 +40,7 @@ use protocol::websocket::{
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::time::Sleep;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
@@ -192,19 +192,41 @@ pub(crate) struct SharedFlowState {
     send_inflight: AtomicU32,
 }
 
+/// What a connection's owner last asked of it, which its task sees even
+/// while a write waits for the other end (it reads its commands only
+/// between writes). Chromium's network service drops a `WebSocket` as its
+/// renderer's pipe goes, whatever it is writing, and starts `close()`'s
+/// timer as it is called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// Nothing: a write takes as long as the other end makes it.
+    Open,
+    /// `close()`: what is being written has till then, the closing
+    /// handshake too.
+    Closing(tokio::time::Instant),
+    /// Aborted, or the handle gone: the stream is let go of at once.
+    Aborted,
+}
+
 /// Browser-side handle to one in-flight or open WebSocket connection hosted on
-/// the `NetworkService` runtime.
+/// the `NetworkService` runtime. Dropped, the connection is aborted.
 pub struct WebSocketHandle {
     commands: mpsc::UnboundedSender<NetWsCommand>,
+    ending: watch::Sender<Ending>,
     flow: Arc<SharedFlowState>,
 }
 
 impl WebSocketHandle {
     pub(crate) fn new(
         commands: mpsc::UnboundedSender<NetWsCommand>,
+        ending: watch::Sender<Ending>,
         flow: Arc<SharedFlowState>,
     ) -> Self {
-        Self { commands, flow }
+        Self {
+            commands,
+            ending,
+            flow,
+        }
     }
 
     /// Whether `Opened` has already been handed off toward the renderer.
@@ -253,13 +275,24 @@ impl WebSocketHandle {
         true
     }
 
-    /// Requests an RFC 6455 closing handshake after previously queued chunks.
+    /// Requests an RFC 6455 closing handshake after previously queued chunks,
+    /// given [`CLOSE_HANDSHAKE_TIMEOUT`] from now, the chunks' writing too.
     pub fn close(&self, code: Option<u16>, reason: String) {
+        self.ending.send_if_modified(|ending| {
+            let open = *ending == Ending::Open;
+            if open {
+                let now = tokio::time::Instant::now();
+                *ending = Ending::Closing(now.checked_add(CLOSE_HANDSHAKE_TIMEOUT).unwrap_or(now));
+            }
+            open
+        });
         let _ = self.commands.send(NetWsCommand::Close { code, reason });
     }
 
-    /// Immediately aborts the handshake or underlying socket.
+    /// Immediately aborts the handshake or underlying socket, even one
+    /// whose write the other end holds up.
     pub fn abort(&self) {
+        self.ending.send_replace(Ending::Aborted);
         let _ = self.commands.send(NetWsCommand::Abort);
     }
 
@@ -271,9 +304,10 @@ impl WebSocketHandle {
     #[must_use]
     pub fn pending_for_test() -> (Self, impl Send + 'static) {
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (ending_tx, ending_rx) = watch::channel(Ending::Open);
         (
-            Self::new(commands_tx, Arc::new(SharedFlowState::default())),
-            commands_rx,
+            Self::new(commands_tx, ending_tx, Arc::new(SharedFlowState::default())),
+            (commands_rx, ending_rx),
         )
     }
 }
@@ -317,6 +351,7 @@ impl<F: FnMut(WebSocketClientEvent) + Send> WebSocketEvents for F {
 pub(crate) struct WebSocketJob {
     pub(crate) open: WebSocketOpenParams,
     pub(crate) commands: mpsc::UnboundedReceiver<NetWsCommand>,
+    pub(crate) ending: watch::Receiver<Ending>,
     pub(crate) flow: Arc<SharedFlowState>,
     pub(crate) on_event: Box<dyn WebSocketEvents>,
 }
@@ -564,6 +599,80 @@ async fn wait_for_handshake_cancel(commands: &mut mpsc::UnboundedReceiver<NetWsC
     }
 }
 
+/// Why the connection stopped waiting for a write.
+enum Ended {
+    /// Its owner aborted it, or let its handle go.
+    Aborted,
+    /// `close()`'s deadline passed.
+    TimedOut,
+}
+
+/// `work` (a write or a shutdown, which the other end holds up by not
+/// reading), unless the connection's owner aborts it, or `close()`'s
+/// deadline passes, first.
+async fn unless_ended<T>(
+    ending: &mut watch::Receiver<Ending>,
+    work: impl Future<Output = T>,
+) -> Result<T, Ended> {
+    enum Step<T> {
+        Done(T),
+        Asked,
+        HandleGone,
+        TimedOut,
+    }
+    let mut work = std::pin::pin!(work);
+    loop {
+        let deadline = match *ending.borrow_and_update() {
+            Ending::Aborted => return Err(Ended::Aborted),
+            Ending::Closing(deadline) => Some(deadline),
+            Ending::Open => None,
+        };
+        let mut timer = deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline)));
+        let mut asked = std::pin::pin!(ending.changed());
+        let step = std::future::poll_fn(|cx| {
+            if let Poll::Ready(changed) = asked.as_mut().poll(cx) {
+                return Poll::Ready(if changed.is_ok() {
+                    Step::Asked
+                } else {
+                    Step::HandleGone
+                });
+            }
+            if let Some(timer) = timer.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(Step::TimedOut);
+            }
+            work.as_mut().poll(cx).map(Step::Done)
+        })
+        .await;
+        match step {
+            Step::Done(done) => return Ok(done),
+            Step::Asked => {}
+            Step::HandleGone => return Err(Ended::Aborted),
+            Step::TimedOut => return Err(Ended::TimedOut),
+        }
+    }
+}
+
+/// The connection ends without waiting for the other end any more: its
+/// stream, dropped by the caller, is let go of unshut (a TLS stream's
+/// `close_notify` would be a write the other end holds up too).
+fn end_unwaited(
+    ended: Ended,
+    pipe_state: &mut PipeState,
+    flow: &SharedFlowState,
+    on_event: &mut dyn WebSocketEvents,
+    socket_id: u64,
+) {
+    pipe_state.close();
+    match ended {
+        Ended::Aborted => on_event.aborted(),
+        Ended::TimedOut => {
+            emit_closed(flow, on_event, socket_id, false, false, 1006, String::new())
+        }
+    }
+}
+
 type PipeWriteFuture = Pin<Box<dyn Future<Output = (Producer, Result<(), PipeClosed>)> + Send>>;
 
 enum PipeState {
@@ -590,6 +699,7 @@ pub(crate) async fn run_connection(
 ) {
     let socket_id = job.open.socket_id;
     let flow = job.flow;
+    let mut ending = job.ending;
     let on_event = &mut *job.on_event;
 
     if !is_valid_subprotocol_list(&job.open.protocols) {
@@ -735,7 +845,7 @@ pub(crate) async fn run_connection(
     let Ok(protocol) = validate_handshake_response(&success.headers, &job.open.protocols)
         .and_then(|p| BoundedWebSocketProtocol::try_new(p).map_err(|_| ()))
     else {
-        let _ = stream.shutdown().await;
+        let _ = unless_ended(&mut ending, stream.shutdown()).await;
         emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
         return;
     };
@@ -749,7 +859,7 @@ pub(crate) async fn run_connection(
         data_pipe: pipe_consumer,
     }) {
         drop(pipe_producer);
-        let _ = stream.shutdown().await;
+        let _ = unless_ended(&mut ending, stream.shutdown()).await;
         flow.terminated.store(true, Ordering::Release);
         return;
     }
@@ -771,13 +881,19 @@ pub(crate) async fn run_connection(
     loop {
         // RFC 6455 §5.5.2: answer the most recent pending Ping promptly before
         // blocking on further socket reads.
-        if !client_close_sent
-            && let Some(pong_payload) = pending_pong.take()
-            && writer.write_pong(&mut stream, &pong_payload).await.is_err()
-        {
-            pipe_state.close();
-            emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
-            return;
+        if !client_close_sent && let Some(pong_payload) = pending_pong.take() {
+            match unless_ended(&mut ending, writer.write_pong(&mut stream, &pong_payload)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    pipe_state.close();
+                    emit_closed(&flow, on_event, socket_id, true, false, 1006, String::new());
+                    return;
+                }
+                Err(ended) => {
+                    end_unwaited(ended, &mut pipe_state, &flow, on_event, socket_id);
+                    return;
+                }
+            }
         }
 
         let step = std::future::poll_fn(|cx| {
@@ -809,10 +925,9 @@ pub(crate) async fn run_connection(
 
         match step {
             LoopStep::Command(cmd) => {
+                // The handle gone: aborted.
                 let Some(cmd) = cmd else {
-                    pipe_state.close();
-                    let _ = stream.shutdown().await;
-                    on_event.aborted();
+                    end_unwaited(Ended::Aborted, &mut pipe_state, &flow, on_event, socket_id);
                     return;
                 };
                 match cmd {
@@ -826,11 +941,19 @@ pub(crate) async fn run_connection(
                             continue;
                         }
                         let len = u32::try_from(data.len()).unwrap_or(0);
-                        if writer
-                            .write_data(&mut stream, kind, first, fin, &data)
-                            .await
-                            .is_err()
-                        {
+                        let written = unless_ended(
+                            &mut ending,
+                            writer.write_data(&mut stream, kind, first, fin, &data),
+                        )
+                        .await;
+                        let written = match written {
+                            Ok(written) => written,
+                            Err(ended) => {
+                                end_unwaited(ended, &mut pipe_state, &flow, on_event, socket_id);
+                                return;
+                            }
+                        };
+                        if written.is_err() {
                             pipe_state.close();
                             emit_closed(
                                 &flow,
@@ -854,7 +977,7 @@ pub(crate) async fn run_connection(
                                 bytes: len,
                             }) {
                                 pipe_state.close();
-                                let _ = stream.shutdown().await;
+                                let _ = unless_ended(&mut ending, stream.shutdown()).await;
                                 flow.terminated.store(true, Ordering::Release);
                                 return;
                             }
@@ -866,11 +989,29 @@ pub(crate) async fn run_connection(
                         }
                         client_close_sent = true;
                         pending_pong = None;
-                        if writer
-                            .write_close(&mut stream, code, &reason)
-                            .await
-                            .is_err()
-                        {
+                        // From `close()`'s call, not from now: the writes
+                        // before took their time.
+                        let deadline = match *ending.borrow() {
+                            Ending::Closing(deadline) => deadline,
+                            Ending::Open | Ending::Aborted => {
+                                let now = tokio::time::Instant::now();
+                                now.checked_add(CLOSE_HANDSHAKE_TIMEOUT).unwrap_or(now)
+                            }
+                        };
+                        close_deadline = Some(Box::pin(tokio::time::sleep_until(deadline)));
+                        let written = unless_ended(
+                            &mut ending,
+                            writer.write_close(&mut stream, code, &reason),
+                        )
+                        .await;
+                        let written = match written {
+                            Ok(written) => written,
+                            Err(ended) => {
+                                end_unwaited(ended, &mut pipe_state, &flow, on_event, socket_id);
+                                return;
+                            }
+                        };
+                        if written.is_err() {
                             pipe_state.close();
                             emit_closed(
                                 &flow,
@@ -883,13 +1024,11 @@ pub(crate) async fn run_connection(
                             );
                             return;
                         }
-                        close_deadline =
-                            Some(Box::pin(tokio::time::sleep(CLOSE_HANDSHAKE_TIMEOUT)));
                     }
+                    // Dropped at once: no closing handshake, no shutdown
+                    // (Chromium drops the connection with its `WebSocket`).
                     NetWsCommand::Abort => {
-                        pipe_state.close();
-                        let _ = stream.shutdown().await;
-                        on_event.aborted();
+                        end_unwaited(Ended::Aborted, &mut pipe_state, &flow, on_event, socket_id);
                         return;
                     }
                 }
@@ -944,13 +1083,20 @@ pub(crate) async fn run_connection(
                             code,
                             reason: bounded,
                         }) {
-                            let _ = stream.shutdown().await;
+                            let _ = unless_ended(&mut ending, stream.shutdown()).await;
                             flow.terminated.store(true, Ordering::Release);
                             return;
                         }
                         let reply_code = (code != 1005).then_some(code);
-                        let _ = writer.write_close(&mut stream, reply_code, &reason).await;
-                        let _ = stream.shutdown().await;
+                        let replied = unless_ended(&mut ending, async {
+                            let _ = writer.write_close(&mut stream, reply_code, &reason).await;
+                            let _ = stream.shutdown().await;
+                        })
+                        .await;
+                        if let Err(ended) = replied {
+                            end_unwaited(ended, &mut pipe_state, &flow, on_event, socket_id);
+                            return;
+                        }
                     }
                     emit_closed(&flow, on_event, socket_id, false, true, code, reason);
                     return;
@@ -958,10 +1104,17 @@ pub(crate) async fn run_connection(
                 Err(ReadError::Codec(err)) => {
                     pipe_state.close();
                     if !client_close_sent {
-                        let _ = writer
-                            .write_close(&mut stream, Some(err.close_code()), "")
-                            .await;
-                        let _ = stream.shutdown().await;
+                        let replied = unless_ended(&mut ending, async {
+                            let _ = writer
+                                .write_close(&mut stream, Some(err.close_code()), "")
+                                .await;
+                            let _ = stream.shutdown().await;
+                        })
+                        .await;
+                        if let Err(ended) = replied {
+                            end_unwaited(ended, &mut pipe_state, &flow, on_event, socket_id);
+                            return;
+                        }
                     }
                     let failed = !client_close_sent || err.is_invalid_close();
                     emit_closed(
@@ -990,17 +1143,7 @@ pub(crate) async fn run_connection(
                 }
             },
             LoopStep::CloseTimeout => {
-                pipe_state.close();
-                let _ = stream.shutdown().await;
-                emit_closed(
-                    &flow,
-                    on_event,
-                    socket_id,
-                    false,
-                    false,
-                    1006,
-                    String::new(),
-                );
+                end_unwaited(Ended::TimedOut, &mut pipe_state, &flow, on_event, socket_id);
                 return;
             }
         }
@@ -1207,8 +1350,9 @@ mod tests {
     #[test]
     fn outbound_flow_accounting_rejects_overflow() {
         let (tx, _rx) = mpsc::unbounded_channel();
+        let (ending, _ending) = watch::channel(Ending::Open);
         let flow = Arc::new(SharedFlowState::default());
-        let handle = WebSocketHandle::new(tx, Arc::clone(&flow));
+        let handle = WebSocketHandle::new(tx, ending, Arc::clone(&flow));
         let chunks = WEBSOCKET_FLOW_WINDOW_BYTES as usize / WEBSOCKET_CHUNK_BYTES;
         for i in 0..chunks {
             assert!(handle.try_send_chunk(
@@ -1937,6 +2081,98 @@ mod tests {
         fn aborted(&mut self) {
             let _ = self.0.send(None);
         }
+    }
+
+    /// A write the other end holds up (it reads nothing) doesn't hold up
+    /// the connection's owner: an abort lets the stream go at once, and
+    /// `close()` gives the writes and the closing handshake
+    /// `CLOSE_HANDSHAKE_TIMEOUT` from its call. The server reads nothing
+    /// till the sink has been told; then it finds the connection over.
+    #[test]
+    fn ws_a_write_the_other_end_holds_up_is_given_up() {
+        let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        let (read_tx, mut read_rx) = mpsc::unbounded_channel::<()>();
+        let (over_tx, over_rx) = std_mpsc::channel();
+        network.runtime_handle().spawn(async move {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            // It takes in little unread: the client's 2 MiB fill that and
+            // its own send buffer, which grows only as what it sent is
+            // taken, long before they are written.
+            socket.set_recv_buffer_size(4096).unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = socket.listen(2).unwrap();
+            let _ = addr_tx.send(listener.local_addr().unwrap());
+            for _ in 0..2 {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let _ = read_ws_key_and_reply_101(&mut tcp).await;
+                read_rx.recv().await;
+                let mut buf = vec![0_u8; 64 * 1024];
+                while tcp.read(&mut buf).await.is_ok_and(|read| read > 0) {}
+                let _ = over_tx.send(());
+            }
+        });
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let origin = Url::parse(&format!("http://{addr}/")).unwrap().origin();
+        let connect = |socket_id| {
+            let (tx, rx) = std_mpsc::channel();
+            let handle = network.connect_websocket(
+                WebSocketOpenParams {
+                    socket_id,
+                    url: Url::parse(&format!("ws://{addr}/")).unwrap(),
+                    protocols: Vec::new(),
+                    origin: origin.clone(),
+                    top_frame_origin: Some(origin.clone()),
+                    trusted: TrustedParams::default(),
+                },
+                Box::new(Recorder(tx)),
+            );
+            let opened = rx.recv_timeout(Duration::from_secs(5));
+            assert!(matches!(
+                opened,
+                Ok(Some(WebSocketClientEvent::Opened { .. }))
+            ));
+            let chunks = WEBSOCKET_FLOW_WINDOW_BYTES as usize / WEBSOCKET_CHUNK_BYTES;
+            for i in 0..chunks {
+                assert!(handle.try_send_chunk(
+                    WebSocketMessageKind::Binary,
+                    i == 0,
+                    i + 1 == chunks,
+                    Bytes::from(vec![0_u8; WEBSOCKET_CHUNK_BYTES]),
+                ));
+            }
+            (handle, rx)
+        };
+        // What the sink is told after the chunks that were written.
+        let after_acks = |rx: &std_mpsc::Receiver<Option<WebSocketClientEvent>>| loop {
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(Some(WebSocketClientEvent::SendAck { .. })) => {}
+                told => return told,
+            }
+        };
+
+        let (aborted, rx) = connect(1);
+        aborted.abort();
+        assert!(matches!(after_acks(&rx), Ok(None)));
+        read_tx.send(()).unwrap();
+        over_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (closed, rx) = connect(2);
+        let asked = std::time::Instant::now();
+        closed.close(Some(1000), String::new());
+        assert!(matches!(
+            after_acks(&rx),
+            Ok(Some(WebSocketClientEvent::Closed {
+                socket_id: 2,
+                failed: false,
+                was_clean: false,
+                code: 1006,
+                ..
+            }))
+        ));
+        assert!(asked.elapsed() >= CLOSE_HANDSHAKE_TIMEOUT);
+        read_tx.send(()).unwrap();
+        over_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 
     /// A connection its owner aborts, or lets go of, once open ends

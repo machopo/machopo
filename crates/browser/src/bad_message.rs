@@ -417,7 +417,7 @@ impl BadMessageReason {
             },
             Self::InvalidPortMessage => BadMessageGuard::SenderChecked {
                 check: "PortBridge::export enforces PORT_QUEUE_LIMIT early stop, PortBridge acknowledges PortClosed epochs after a main-thread and active-worker barrier, and PortRouter retires closed/overflowed ports and accepts valid nested release-done transfers until UI-ordered AckPortEpoch",
-                test: "crates/browser/src/port_router.rs; crates/renderer/src/port_bridge.rs; crates/browser/src/web_contents.rs",
+                test: "crates/browser/src/port_router.rs; crates/renderer/src/port_bridge.rs; crates/browser/src/web_contents.rs; crates/protocol/tla/Ports.tla",
             },
             Self::RemoteMainFrameRequestOfSubframe => BadMessageGuard::CompromisedOnly {
                 note: "renderer only sends RouteCloseEvent/FocusPage for remote main-frame proxies",
