@@ -273,6 +273,10 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 20. **A4 結束握手只抽端點層級輕量原語**：第 6 條第 7 項改為只抽「端點層級的退役編號寬限期與 ack barrier」原語共用一個 TLA+ 模型，不強將 frame tree 級聯拆除與 port 跨行程移交塞進同一個高階狀態機。
 21. **第一層驗收補跨平台實跑與共享 IO 延遲量測**：K2 合併後（或第一層結束前）於 macOS 與 Windows 各實跑一次 `test.py boundary`，提早補齊 Mach port／Named Pipe 的跨平台預期；B1 驗收除單分頁 `bench.py ipc` 外，加測「分頁 A 高速 data pipe 下載、分頁 B 測小訊息／輸入延遲」，確認單條共享 Browser IO thread 不被拖垮。
 
+2026-12-17：
+
+22. **C2 縮小，連線和載入的個數另開一份**：C2 裡正常的頁面碰得到的只有「每個 renderer 沒完成的載入數」（K2 的 `small-fetches-at-once`、`fetches-to-a-silent-server`、`fetches-unread-at-once`），它和第 4 條移出去的 `net` 連線數上限一起由 [RFC 0225](../0225-connection-and-load-limits/README.md) 做。這是從 C2 拆出來的，不是新的盤點，第 5 條不變。C2 其他的項目（Browser 裡的佇列、輸入事件在等待時的合併、frame／worker／port 的個數、佇列裡跟著訊息的 fd、字型的 thread、共用的 IO 和 Viz thread 上一個 renderer 能佔的時間、一直開分頁）延後：要攻破 renderer 才碰得到，或照盤點的實測沒有發生；之後碰到了再排。第 17 條 C2 的「對齊 fd 的安全水位」由 RFC 0225 照 Chromium 調高 Browser 的 fd 上限回答。
+
 ## 待決定
 
 - 每一份子 RFC 裡面的做法（`roadmap.md` 的「每一份開始時要定的」），各份開始時列選項、確認（K1 已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成；E3 已於 2026-12-13 在 [RFC 0206](../0206-cross-origin-data-filtering/README.md) 完成；K2 同一天在 [RFC 0205](../0205-boundary-stress-suite/README.md) 完成）。
@@ -290,7 +294,7 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 - 低線材高記憶體展開的反序列化放大，與 GPU／Viz 算力節流與真實 VRAM 上限（未來拆分 GPU process 或遇到高展開結構時處理）。
 - 啟動交接（`ChildInit` 納入 `MaxWireLen`、child 啟動卡死逾時）、Linux `PR_SET_PDEATHSIG`，以及 OS 配置失敗（`Platform::create` 回 `None`）的降級測試。
 - `ipc` 分成獨立的專案（照 `sunaba` 的做法）；等這份改它的介面的那幾份（A1、B2、C2）做完。它的模型、證明、Miri、loom、shuttle 和 fuzzer 到時候由它自己的 CI 跑（「已決定的事項」第 16 條）。
-- user activation 由 Browser 自己記（Chromium 的做法），popup blocker、sandbox 的導覽、關閉分頁的政策搬到 Browser；擋跨來源內容的檢查補完整；`net` 的連線數上限和排隊；DevTools 和 WebDriver 對外的通道加上限。
+- user activation 由 Browser 自己記（Chromium 的做法），popup blocker、sandbox 的導覽、關閉分頁的政策搬到 Browser；擋跨來源內容的檢查補完整；`net` 的連線總數上限和排隊（每個 host 的上限見第 22 條）；DevTools 和 WebDriver 對外的通道加上限。
 - 一個 renderer 寫的資料（`postMessage` 的內容、`history.state`、IndexedDB 的值）在另一個 renderer 被解開時夠不夠嚴：這次沒有盤點。
 - 授權和順序這兩輪對照 Chromium、Firefox、WebKit 的原始碼。
 - 用這裡定下來的路做還沒有的功能：request body 用 `ReadableStream`、`sendBeacon`、`WebAssembly.instantiateStreaming`、媒體的載入。

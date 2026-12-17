@@ -303,7 +303,7 @@ Wave 4   C2 (M)          E1 (M)
 
 - IndexedDB 的結果用什麼當額度：位元組的視窗，還是大的值改走 data pipe；與 B3／B4／B5 併發加總須低於 256 MiB 通道佇列上限（`README.md` 第 19 條）。
 
-**C2**
+**C2**（2026-12-17 縮小：「每個 renderer 沒完成的載入數」移到 [RFC 0225](../0225-connection-and-load-limits/README.md)，和 `net` 的連線數上限一起做；下面其他的延後，見 `README.md` 第 22 條）
 
 - 每一個佇列怎麼加界與背壓：依 `README.md` 第 19 條，放棄原本「IO thread 交給 UI thread 的佇列滿時先不讀該 renderer 整條通道」的看法（單通道同時承載 `Released`、`PipeRead`、`CancelResource`、Viz 幀與同步回覆，停讀易隊頭阻塞／死鎖，或把正常 renderer 逼到 256 MiB 斷線），改採按訊息類型合流（coalescing）／有界佇列加 per-feature 信用額度／超限回錯。
 - frame、worker、process 的個數上限各是多少（Chromium 的數字要從原始碼讀）；每個 renderer 沒完成的載入數（Chromium 是 2,700，超過的失敗）須對齊沒有 `net` 連線池時的全局 fd 安全水位（`README.md` 第 17 條）。
