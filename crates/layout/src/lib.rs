@@ -112,8 +112,9 @@ pub use ::text::{
 };
 pub use canvas_text::shape_canvas_text;
 pub use caret::{
-    CaretHit, first_caret_position, text_control_move_vertical,
-    text_control_offset_for_local_point, text_control_visual_line_bounds,
+    CaretHit, VisualLine, VisualLineEnd, VisualLineItem, VisualLineQuery, VisualTextCluster,
+    first_caret_position, text_control_move_vertical, text_control_offset_for_local_point,
+    text_control_visual_line_bounds,
 };
 pub use clip_path::ClipPaths;
 pub use control::empty_caret_metrics;
@@ -304,9 +305,14 @@ struct LayoutBox {
     /// A row of a list box (`control::is_list_box_row`): its height is one
     /// the list box's rows are as high as.
     list_box_row: bool,
-    /// A text control's inner editor (`control::empty_line_height`): at
-    /// least this line high, with text or not.
+    /// A text control's inner editor or block-container editing host (Blink's
+    /// `LayoutBlock::HasLineIfEmpty`): at least this line high when auto-sized
+    /// and empty.
     empty_line: Option<f32>,
+    /// A text control's `-internal-inner-editor` (separate from editing host
+    /// `empty_line` so only form controls reserve +1 CSS px horizontal scroll
+    /// overflow and always emit trailing empty lines).
+    is_inner_editor: bool,
     /// A text control's placeholder (`control::is_placeholder`): the
     /// empty inner editor after it has no line of its own.
     placeholder: bool,
@@ -424,6 +430,7 @@ impl LayoutBox {
             button: false,
             list_box_row: false,
             empty_line: None,
+            is_inner_editor: false,
             placeholder: false,
             marker: None,
             span: (1, 1),
@@ -1441,7 +1448,9 @@ impl BoxTree {
                 })
                 .collect();
             let style = self.boxes[index].style.clone();
-            let editor = self.boxes[index].empty_line.is_some();
+            let editor = self.boxes[index].is_inner_editor
+                || (self.boxes[index].empty_line.is_some()
+                    && style.white_space_collapse.preserves_newlines());
             let inline = InlineContent::new(
                 cx.text,
                 &style,
@@ -1879,7 +1888,7 @@ impl BoxTree {
             background_inside_border: b.background_inside_border,
             collapsed_borders: b.collapsed_borders.clone(),
             control_state: b.control_state,
-            is_inner_editor: b.empty_line.is_some(),
+            is_inner_editor: b.is_inner_editor,
             style: b.style.clone(),
             size,
             padding: sides(padding),
@@ -3113,9 +3122,10 @@ impl BoxTree {
             };
             return compute_block_layout(self, id, sized, block_ctx);
         }
-        // A text control's inner editor: a line high where nothing else
-        // sizes it, even with no text (Blink's `HasLineIfEmpty`), but where
-        // its placeholder is shown, which is in that line's place.
+        // A text control's inner editor or block-container editing host: a
+        // line high where nothing else sizes it, even with no text (Blink's
+        // `HasLineIfEmpty`), except where a text control's placeholder is
+        // shown in that line's place.
         if let Some(line) = self.boxes[index].empty_line
             && !self.boxes[index].parent.is_some_and(|parent| {
                 self.boxes[parent]
@@ -3140,12 +3150,35 @@ impl BoxTree {
                 },
                 None,
             );
-            let inset = content_box_inset(&self.boxes[index].taffy_style, inputs.parent_size.width);
-            if measured.size.height - inset.top - inset.bottom < line {
+            let style = &self.boxes[index].taffy_style;
+            let inset = content_box_inset(style, inputs.parent_size.width);
+            let content_height = measured.size.height - inset.top - inset.bottom;
+            let needs_empty_line = if self.boxes[index].is_inner_editor {
+                content_height < line
+            } else {
+                content_height <= 0.0
+            };
+            if needs_empty_line {
+                let extra = if style.box_sizing == taffy::BoxSizing::ContentBox {
+                    inset.top + inset.bottom
+                } else {
+                    0.0
+                };
+                let parent = inputs.parent_size.height;
+                let min = style
+                    .min_size
+                    .height
+                    .maybe_resolve(parent, calc)
+                    .map(|h| h + extra);
+                let max = style
+                    .max_size
+                    .height
+                    .maybe_resolve(parent, calc)
+                    .map(|h| h + extra);
                 let sized = LayoutInput {
                     known_dimensions: taffy::Size {
                         width: inputs.known_dimensions.width.or(Some(measured.size.width)),
-                        height: Some(line + inset.top + inset.bottom),
+                        height: Some((line + inset.top + inset.bottom).maybe_clamp(min, max)),
                     },
                     ..inputs
                 };

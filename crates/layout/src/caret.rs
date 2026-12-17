@@ -755,3 +755,258 @@ pub(crate) fn position_for_point_in_lines(
     }
     best.map(|s| s.hit)
 }
+
+/// One visual cluster span inside a rendered text run on a visual line, with
+/// DOM UTF-16 `[start, end)` offsets and viewport X `[x_left, x_right]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisualTextCluster {
+    pub start: u32,
+    pub end: u32,
+    pub x_left: f32,
+    pub x_right: f32,
+}
+
+/// One laid-out visual item on a line, ordered left-to-right in viewport X.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VisualLineItem {
+    Text {
+        node: NodeId,
+        is_rtl: bool,
+        clusters: Vec<VisualTextCluster>,
+    },
+    Atomic {
+        node: NodeId,
+        x_left: f32,
+        x_right: f32,
+    },
+}
+
+impl VisualLineItem {
+    /// Visual left edge in viewport CSS px.
+    pub fn x_left(&self) -> f32 {
+        match self {
+            Self::Text { clusters, .. } => clusters.first().map_or(0.0, |c| c.x_left),
+            Self::Atomic { x_left, .. } => *x_left,
+        }
+    }
+
+    /// Visual right edge in viewport CSS px.
+    pub fn x_right(&self) -> f32 {
+        match self {
+            Self::Text { clusters, .. } => clusters.last().map_or(0.0, |c| c.x_right),
+            Self::Atomic { x_right, .. } => *x_right,
+        }
+    }
+}
+
+/// Explicit forced or soft line break ending a [`VisualLine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualLineEnd {
+    None,
+    SoftWrap,
+    Break(NodeId),
+    Newline { node: NodeId, offset: u32 },
+}
+
+/// One laid-out visual line in viewport CSS px (Blink's `NGInlineCursor` line
+/// snapshot for `SelectionModifier` and `contenteditable` navigation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualLine {
+    /// Owning block element (`None` for anonymous blocks).
+    pub block: Option<NodeId>,
+    /// Whether the owning block's resolved CSS `direction` is `rtl`.
+    pub block_rtl: bool,
+    /// Line box bounds in viewport CSS px.
+    pub rect: gfx::RectF,
+    /// Visual items on this line ordered left-to-right in viewport X.
+    pub items: Vec<VisualLineItem>,
+    /// How this line ends (`Break`, preserved `Newline`, `SoftWrap`, or `None`).
+    pub end: VisualLineEnd,
+    /// Non-`None` when this entry represents an empty block that can host a
+    /// caret (e.g. an empty `contenteditable` editing host via `HasLineIfEmpty`).
+    pub empty_block: Option<NodeId>,
+    /// True if this line begins a new block container relative to the previous
+    /// line in document order.
+    pub starts_block: bool,
+}
+
+/// Filters and predicates used when extracting [`VisualLine`]s from layout.
+pub struct VisualLineQuery<'a> {
+    pub include_node: &'a dyn Fn(NodeId) -> bool,
+    pub is_atomic: &'a dyn Fn(NodeId) -> bool,
+    pub atomic_ancestor: &'a dyn Fn(NodeId) -> Option<NodeId>,
+    pub is_empty_caret_block: &'a dyn Fn(NodeId) -> bool,
+}
+
+/// Converts a single `LineFragment` of `fragment` into a [`VisualLine`] in
+/// viewport coordinates via `map_rect`, recording handled atomic-inline child
+/// indices in `handled_atomics` so the tree walk does not double-emit them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading fragment, line, block context, query predicates, and viewport mapper"
+)]
+pub(crate) fn build_visual_line(
+    fragment: &BoxFragment,
+    line: &LineFragment,
+    block: Option<NodeId>,
+    block_rtl: bool,
+    starts_block: bool,
+    after_newline: bool,
+    query: &VisualLineQuery<'_>,
+    map_rect: &dyn Fn(gfx::RectF) -> gfx::RectF,
+    handled_atomics: &mut Vec<usize>,
+) -> Option<VisualLine> {
+    if line.hidden {
+        return None;
+    }
+
+    let line_end_kind = line.end.as_ref().map(|e| e.kind(&line.runs));
+    let newline_end = match line_end_kind {
+        Some(LineEndKind::Newline { text, offset }) if (query.include_node)(text) => {
+            Some((text, offset))
+        }
+        _ => None,
+    };
+    let end = match line_end_kind {
+        Some(LineEndKind::Break(br))
+            if line.end.as_ref().is_some_and(|e| e.style.is_visible())
+                && (query.include_node)(br) =>
+        {
+            VisualLineEnd::Break(br)
+        }
+        Some(LineEndKind::Newline { text, offset }) if (query.include_node)(text) => {
+            VisualLineEnd::Newline { node: text, offset }
+        }
+        Some(LineEndKind::Wrap { .. }) => VisualLineEnd::SoftWrap,
+        _ => VisualLineEnd::None,
+    };
+
+    let mut raw_items: Vec<VisualLineItem> = Vec::new();
+    let line_y = line.rect.y;
+    let line_h = line.rect.height.max(1.0);
+
+    for run in &line.runs {
+        let Some((text_node, _)) = &run.source else {
+            continue;
+        };
+        if !run.style().is_visible() {
+            continue;
+        }
+        if let Some(atomic_el) = (query.atomic_ancestor)(*text_node) {
+            let mapped = map_rect(gfx::RectF::new(run.x, line_y, run.advance, line_h));
+            raw_items.push(VisualLineItem::Atomic {
+                node: atomic_el,
+                x_left: mapped.x,
+                x_right: mapped.right(),
+            });
+            continue;
+        }
+        if !(query.include_node)(*text_node) {
+            continue;
+        }
+        let mut clusters = Vec::new();
+        for (start, end_off, xl, xr) in run.visual_clusters() {
+            if let Some((nl_node, nl_off)) = newline_end
+                && *text_node == nl_node
+                && start >= nl_off
+            {
+                continue;
+            }
+            if start >= end_off {
+                continue;
+            }
+            let mapped = map_rect(gfx::RectF::new(xl, line_y, (xr - xl).max(0.0), line_h));
+            clusters.push(VisualTextCluster {
+                start,
+                end: end_off,
+                x_left: mapped.x,
+                x_right: mapped.right(),
+            });
+        }
+        if !clusters.is_empty() {
+            raw_items.push(VisualLineItem::Text {
+                node: *text_node,
+                is_rtl: run.is_rtl(),
+                clusters,
+            });
+        }
+    }
+
+    for ai in &line.atomic_inlines {
+        if ai.hidden {
+            continue;
+        }
+        let Some(link) = fragment.children.get(ai.child) else {
+            continue;
+        };
+        let child = &link.fragment;
+        if child.hidden || child.pseudo.is_some() || !child.style.is_visible() {
+            continue;
+        }
+        let Some(id) = child.node else {
+            continue;
+        };
+        let atomic_node = (query.atomic_ancestor)(id)
+            .or_else(|| ((query.is_atomic)(id) || is_replaced_leaf(child)).then_some(id));
+        if let Some(atomic_id) = atomic_node {
+            handled_atomics.push(ai.child);
+            if (query.include_node)(atomic_id) {
+                let mapped = map_rect(gfx::RectF::new(
+                    link.offset.x,
+                    link.offset.y,
+                    child.size.width,
+                    child.size.height.max(1.0),
+                ));
+                raw_items.push(VisualLineItem::Atomic {
+                    node: atomic_id,
+                    x_left: mapped.x,
+                    x_right: mapped.right(),
+                });
+            }
+        }
+    }
+
+    raw_items.sort_by(|a, b| a.x_left().total_cmp(&b.x_left()));
+
+    // Coalesce adjacent atomic items belonging to the same non-editable span
+    // (e.g. `<span contenteditable="false">` split into multiple styled runs).
+    let mut items: Vec<VisualLineItem> = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        if let (
+            Some(VisualLineItem::Atomic {
+                node: prev_node,
+                x_left: prev_l,
+                x_right: prev_r,
+            }),
+            VisualLineItem::Atomic {
+                node,
+                x_left,
+                x_right,
+            },
+        ) = (items.last_mut(), &item)
+            && *prev_node == *node
+        {
+            *prev_l = prev_l.min(*x_left);
+            *prev_r = prev_r.max(*x_right);
+            continue;
+        }
+        items.push(item);
+    }
+
+    let keep = !items.is_empty()
+        || matches!(end, VisualLineEnd::Break(_) | VisualLineEnd::Newline { .. })
+        || after_newline;
+    if !keep {
+        return None;
+    }
+
+    Some(VisualLine {
+        block,
+        block_rtl,
+        rect: map_rect(line.rect),
+        items,
+        end,
+        empty_block: None,
+        starts_block,
+    })
+}

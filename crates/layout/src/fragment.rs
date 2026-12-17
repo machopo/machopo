@@ -796,6 +796,27 @@ impl TextFragment {
         self.run.strikethrough_size
     }
 
+    /// Whether this shaped run flows right-to-left (odd bidi level).
+    pub fn is_rtl(&self) -> bool {
+        matches!(&self.glyphs, TextGlyphs::Shaped(span) if span.is_rtl)
+    }
+
+    /// Its rendered clusters in visual left-to-right order with local border-box
+    /// `(start, end, x_left, x_right)` spans (UTF-16 offsets, skipping CSS
+    /// collapsed whitespace).
+    pub fn visual_clusters(&self) -> Vec<(u32, u32, f32, f32)> {
+        let clusters = self.clusters();
+        let mut out = Vec::with_capacity(clusters.len());
+        for (i, c) in clusters.iter().enumerate() {
+            let x_left = self.x + c.x;
+            let x_right = clusters
+                .get(i.saturating_add(1))
+                .map_or(self.x + self.advance, |next| self.x + next.x);
+            out.push((c.start, c.end, x_left, x_right.max(x_left)));
+        }
+        out
+    }
+
     /// The style of the text's element: color and decorations.
     pub fn style(&self) -> &Arc<ComputedStyle> {
         &self.run.style

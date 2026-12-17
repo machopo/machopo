@@ -857,6 +857,19 @@ XX</textarea><script>$('t').focus();$('t').setSelectionRange(4,4)</script>"#,
         r#"<style>::selection{background:transparent;color:white}</style><div id=h></div><div id=e contenteditable style='caret-color:rgb(255,0,0);outline:none'>XX</div><script>const r=$('h').attachShadow({mode:'open'});r.innerHTML='<style>::selection{background:transparent;color:white}</style>AA';$('e').focus();sel.setBaseAndExtent(r.firstChild.nextSibling,1,$('e').firstChild,1)</script>"#,
         "nothing",
     ),
+    // Soft-wrapped line end via `Selection.modify("move", "forward", "lineboundary")`
+    // attaches Upstream at end of line 1 (x=40, y=0..19) rather than start of line 2.
+    (
+        "ce-upstream-wrap-caret",
+        r#"<div id=e contenteditable style='caret-color:rgb(255,0,0);outline:none;width:50px'>XX XX</div><script>$('e').focus();sel.collapse($('e').firstChild,1);sel.modify('move','forward','lineboundary')</script>"#,
+        "x 40..40 y 0..19 n 20 colors [(255, 0, 0)]",
+    ),
+    // Same-process child iframe `contenteditable` caret paints at iframe content-box offset.
+    (
+        "iframe-ce-caret",
+        r#"<iframe id=f style='border:0;margin:10px 0 0 15px;width:120px;height:60px' srcdoc="<style>html,body{margin:0}body{font:20px/1 Ahem;color:white}</style><div id=e contenteditable style='caret-color:rgb(255,0,0);outline:none'>XX</div><script>const e=document.getElementById('e');e.focus();getSelection().collapse(e.firstChild,1)</script>"></iframe>"#,
+        "x 35..35 y 10..29 n 20 colors [(255, 0, 0)]",
+    ),
 ];
 
 /// Cross-shadow selection painting: spanning light DOM into open and closed

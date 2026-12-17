@@ -2224,6 +2224,13 @@ impl<'gc> Cx<'_, 'gc> {
     /// built (`connected_attribute_changed`).
     fn is_box_attribute(&self, element: NodeRef<'gc>, name: QualifiedName) -> bool {
         use names::local;
+        if name == CONTENTEDITABLE_ATTRIBUTE
+            && self
+                .qualified_name(element)
+                .is_some_and(|qn| qn.namespace() == names::HTML_NAMESPACE)
+        {
+            return true;
+        }
         let is = |local| self.qualified_name(element) == Some(QualifiedName::html(local));
         if is(local::TD) || is(local::TH) {
             name == QualifiedName::plain(local::COLSPAN)

@@ -2037,94 +2037,37 @@ impl FrameView {
         self.canvases.retain(|&canvas, _| !gone(canvas));
     }
 
-    /// Finds again what is drawn as selected and the caret (Blink's
-    /// `FrameSelection` of a text control: `TextControlElement`'s selection
-    /// in its inner editor), after layout: the focused text control's
-    /// selection, in the active colors while the page has the focus; its
-    /// caret where the selection is collapsed, while the page has the
-    /// focus, unless it is read-only (Chrome draws none there). Without
-    /// one, the document's selection, and its caret in the focused
-    /// editing host. What
-    /// changed paints its blocks again (`invalidate`, `invalidate_caret`).
+    /// Finds again what is drawn as selected, active IME composition underline,
+    /// and the caret across this local root and all its same-process child
+    /// iframes (Blink's `FrameSelection` per `LocalFrame`), after layout: the
+    /// focused text control's selection/caret/composition, or the document's
+    /// selection and focused editing host caret. What changed paints its blocks
+    /// again (`invalidate`, `invalidate_caret`).
     fn update_selection_and_caret(
         &mut self,
         cx: &Cx<'_, '_>,
         token: &LocalToken,
         text: &mut TextContext,
     ) {
-        let Some(box_tree) = self.box_tree.as_ref() else {
+        if self.box_tree.is_none() {
             return;
-        };
+        }
         let document = self.document.get(cx.gc);
         let page = cx
             .window_of(document)
             .is_some_and(|window| cx.page_focused(window));
-        // Blink's `FrameSelection::FrameIsFocusedAndActive`: active selection
-        // colors and caret appear only in the focused frame of a focused page.
-        let frame_focused = page && cx.is_focused_frame_document(document);
-        let mut selected = HashMap::new();
+        let mut changed = Vec::new();
         let mut composition = None;
         let mut caret = None;
-        let control = cx
-            .focused_element(document)
-            .filter(|control| cx.is_text_editable(*control));
-        if control.is_none() {
-            // The document's selection, in the active colors in the
-            // focused frame of a page with the focus, and its caret
-            // there only.
-            crate::selection::add_document(
-                cx,
-                document,
-                frame_focused,
-                &|node| box_tree.is_rendered(node),
-                &mut selected,
-            );
-            if frame_focused {
-                caret = crate::selection::caret(cx, token, document, box_tree, text);
-            }
-        }
-        if let Some(control) = control
-            && let Some(selection) = cx.editable_text_selection(control)
-        {
-            let editor_text = cx.inner_editor_text(control);
-            if frame_focused
-                && let Some(comp) = cx.composition_state(control)
-                && comp.range_start < comp.range_end
-                && let Some(node) = editor_text
-            {
-                let thick = comp.preedit_cursor.and_then(|(s, e)| {
-                    (s < e).then(|| {
-                        comp.range_start.saturating_add(s)..comp.range_start.saturating_add(e)
-                    })
-                });
-                composition = Some((
-                    cx.node_id(node),
-                    paint::CompositionUnderline {
-                        range: comp.range_start..comp.range_end,
-                        thick,
-                    },
-                ));
-            }
-            if selection.start < selection.end {
-                if let Some(node) = editor_text {
-                    selected.insert(
-                        cx.node_id(node),
-                        paint::TextSelection {
-                            range: selection.start..selection.end,
-                            active: frame_focused,
-                        },
-                    );
-                }
-            } else if frame_focused
-                && cx
-                    .attribute_value_by_id(control, dom::names::local::READONLY)
-                    .is_none()
-            {
-                caret = control_caret(cx, token, control, selection.start, box_tree, text);
-            }
-        }
-        let mut changed = selection_changes(cx, &self.selected, &selected);
-        self.selected = selected;
+        self.collect_selection_and_caret(
+            cx,
+            token,
+            text,
+            page,
+            &mut changed,
+            &mut composition,
+            &mut caret,
+        );
         if composition != self.composition {
             for node_id in [
                 self.composition.as_ref().map(|(id, _)| *id),
@@ -2143,12 +2086,6 @@ impl FrameView {
             }
             self.composition = composition;
         }
-        // The child frames' document selections, painted with this frame.
-        let mut children = std::mem::take(&mut self.children);
-        for child in &mut children {
-            child.update_document_selection(cx, page, &mut changed);
-        }
-        self.children = children;
         if !changed.is_empty() {
             self.paint_controller.invalidate(changed);
             self.paint_dirty = true;
@@ -2163,33 +2100,102 @@ impl FrameView {
         }
     }
 
-    /// A child frame's document selection, and its child frames', in the
-    /// active colors in the focused frame of a page with the focus (`page`)
-    /// and the inactive ones elsewhere (Blink draws an unfocused frame's
-    /// selection inactive); what changed added to `changed`, for the
-    /// top-level frame, which paints them, to paint again.
-    fn update_document_selection(
+    /// Recursively collects this frame's and every same-process child iframe's
+    /// selected text (`self.selected`) and lifts the focused frame's active
+    /// `caret` and IME `composition` underline up to the local root for
+    /// unified painting, blinking, and invalidation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive local-frame selection collector threading shared token, text context, and root accumulators"
+    )]
+    fn collect_selection_and_caret(
         &mut self,
         cx: &Cx<'_, '_>,
+        token: &LocalToken,
+        text: &mut TextContext,
         page: bool,
         changed: &mut Vec<NodeId>,
+        active_composition: &mut Option<(NodeId, paint::CompositionUnderline)>,
+        active_caret: &mut Option<paint::Caret>,
     ) {
         let mut selected = HashMap::new();
         if let Some(box_tree) = self.box_tree.as_ref() {
             let document = self.document.get(cx.gc);
-            let active = page && cx.is_focused_frame_document(document);
-            crate::selection::add_document(
-                cx,
-                document,
-                active,
-                &|node| box_tree.is_rendered(node),
-                &mut selected,
-            );
+            // Blink's `FrameSelection::FrameIsFocusedAndActive`: active
+            // selection colors, IME underline, and caret appear only in the
+            // focused frame of a focused page.
+            let frame_focused = page && cx.is_focused_frame_document(document);
+            let control = cx
+                .focused_element(document)
+                .filter(|control| cx.is_text_editable(*control));
+            if control.is_none() {
+                crate::selection::add_document(
+                    cx,
+                    document,
+                    frame_focused,
+                    &|node| box_tree.is_rendered(node),
+                    &mut selected,
+                );
+                if frame_focused && active_caret.is_none() {
+                    *active_caret = crate::selection::caret(cx, token, document, box_tree, text);
+                }
+            }
+            if let Some(control) = control
+                && let Some(selection) = cx.editable_text_selection(control)
+            {
+                let editor_text = cx.inner_editor_text(control);
+                if frame_focused
+                    && active_composition.is_none()
+                    && let Some(comp) = cx.composition_state(control)
+                    && comp.range_start < comp.range_end
+                    && let Some(node) = editor_text
+                {
+                    let thick = comp.preedit_cursor.and_then(|(s, e)| {
+                        (s < e).then(|| {
+                            comp.range_start.saturating_add(s)..comp.range_start.saturating_add(e)
+                        })
+                    });
+                    *active_composition = Some((
+                        cx.node_id(node),
+                        paint::CompositionUnderline {
+                            range: comp.range_start..comp.range_end,
+                            thick,
+                        },
+                    ));
+                }
+                if selection.start < selection.end {
+                    if let Some(node) = editor_text {
+                        selected.insert(
+                            cx.node_id(node),
+                            paint::TextSelection {
+                                range: selection.start..selection.end,
+                                active: frame_focused,
+                            },
+                        );
+                    }
+                } else if frame_focused
+                    && active_caret.is_none()
+                    && cx
+                        .attribute_value_by_id(control, dom::names::local::READONLY)
+                        .is_none()
+                {
+                    *active_caret =
+                        control_caret(cx, token, control, selection.start, box_tree, text);
+                }
+            }
         }
         changed.extend(selection_changes(cx, &self.selected, &selected));
         self.selected = selected;
         for child in &mut self.children {
-            child.update_document_selection(cx, page, changed);
+            child.collect_selection_and_caret(
+                cx,
+                token,
+                text,
+                page,
+                changed,
+                active_composition,
+                active_caret,
+            );
         }
     }
 
@@ -2217,48 +2223,74 @@ impl FrameView {
     }
 
     /// Returns `(editable, ime_enabled)` for this local root's focused text
-    /// control without touching `TextContext` (so non-editable frames never
-    /// force lazy font initialization).
+    /// control or `contenteditable` editing host without touching `TextContext`
+    /// (so non-editable frames never force lazy font initialization).
     pub(crate) fn text_input_flags(&self, cx: &Cx<'_, '_>) -> (bool, bool) {
-        self.focused_editable_control(cx)
-            .map_or((false, false), |(_, el)| {
+        match self.focused_editable(cx) {
+            Some((_, FocusedEditable::TextControl(el))) => {
                 let ime_enabled = cx.input_kind(el) != Some(dom::InputKind::Password);
                 (true, ime_enabled)
-            })
+            }
+            Some((_, FocusedEditable::ContentEditable)) => (true, true),
+            None => (false, false),
+        }
     }
 
     /// Computes this local root's [`protocol::renderer::TextInputState`]
     /// (`editable`, `ime_enabled`, and `caret_rect` in this local root's
     /// viewport CSS px) for OS IME cursor placement and browser shortcut
-    /// routing.
+    /// routing (covering both form text controls and `contenteditable`).
     pub(crate) fn text_input_state(
         &self,
         cx: &Cx<'_, '_>,
         token: &LocalToken,
         text: &mut TextContext,
     ) -> protocol::renderer::TextInputState {
-        let Some((focused_doc_id, control)) = self.focused_editable_control(cx) else {
+        let Some((focused_doc_id, focused)) = self.focused_editable(cx) else {
             return protocol::renderer::TextInputState::default();
         };
-        let ime_enabled = cx.input_kind(control) != Some(dom::InputKind::Password);
-        let caret_rect = self.view_of(focused_doc_id).and_then(|focused_view| {
-            let (box_tree, fragment) = (
-                focused_view.box_tree.as_ref()?,
-                focused_view.fragment.as_ref()?,
-            );
-            let selection = cx.editable_text_selection(control)?;
-            let offset = match selection.direction {
-                dom::SelectionDirection::Backward => selection.start,
-                _ => selection.end,
-            };
-            let caret = control_caret(cx, token, control, offset, box_tree, text)?;
-            let block_fragment = box_tree.fragment_of(fragment, caret.block)?;
-            let local_rect = in_anonymous_blocks(block_fragment, caret.at)?;
-            let view_rect = focused_view
-                .geometry()?
-                .map_content_rect(caret.block, local_rect)?;
-            self.map_rect_from_descendant(focused_doc_id, view_rect)
-        });
+        let (ime_enabled, caret_rect) = match focused {
+            FocusedEditable::TextControl(control) => {
+                let ime_enabled = cx.input_kind(control) != Some(dom::InputKind::Password);
+                let caret_rect = self.view_of(focused_doc_id).and_then(|focused_view| {
+                    let (box_tree, fragment) = (
+                        focused_view.box_tree.as_ref()?,
+                        focused_view.fragment.as_ref()?,
+                    );
+                    let selection = cx.editable_text_selection(control)?;
+                    let offset = match selection.direction {
+                        dom::SelectionDirection::Backward => selection.start,
+                        _ => selection.end,
+                    };
+                    let caret = control_caret(cx, token, control, offset, box_tree, text)?;
+                    let block_fragment = box_tree.fragment_of(fragment, caret.block)?;
+                    let local_rect = in_anonymous_blocks(block_fragment, caret.at)?;
+                    let view_rect = focused_view
+                        .geometry()?
+                        .map_content_rect(caret.block, local_rect)?;
+                    self.map_rect_from_descendant(focused_doc_id, view_rect)
+                });
+                (ime_enabled, caret_rect)
+            }
+            FocusedEditable::ContentEditable => {
+                let caret_rect = self.view_of(focused_doc_id).and_then(|focused_view| {
+                    let (box_tree, fragment) = (
+                        focused_view.box_tree.as_ref()?,
+                        focused_view.fragment.as_ref()?,
+                    );
+                    let focused_doc = cx.node_by_id(focused_doc_id)?;
+                    let caret =
+                        crate::selection::focus_caret(cx, token, focused_doc, box_tree, text)?;
+                    let block_fragment = box_tree.fragment_of(fragment, caret.block)?;
+                    let local_rect = in_anonymous_blocks(block_fragment, caret.at)?;
+                    let view_rect = focused_view
+                        .geometry()?
+                        .map_content_rect(caret.block, local_rect)?;
+                    self.map_rect_from_descendant(focused_doc_id, view_rect)
+                });
+                (true, caret_rect)
+            }
+        };
         protocol::renderer::TextInputState {
             editable: true,
             ime_enabled,
@@ -2267,7 +2299,7 @@ impl FrameView {
         .sanitized()
     }
 
-    fn focused_editable_control<'gc>(&self, cx: &Cx<'_, 'gc>) -> Option<(NodeId, NodeRef<'gc>)> {
+    fn focused_editable<'gc>(&self, cx: &Cx<'_, 'gc>) -> Option<(NodeId, FocusedEditable<'gc>)> {
         let root_doc = self.document.get(cx.gc);
         let page = cx
             .window_of(root_doc)
@@ -2282,14 +2314,20 @@ impl FrameView {
         let focused_doc_id = cx.node_id(focused_doc);
         let _ = self.view_of(focused_doc_id)?;
         let focused_el = cx.focused_element(focused_doc)?;
-        let editable = cx.is_text_editable(focused_el)
-            && cx.is_connected(focused_el)
-            && !cx.is_inert(focused_el)
-            && cx
+        if !cx.is_connected(focused_el) || cx.is_inert(focused_el) {
+            return None;
+        }
+        if cx.is_text_editable(focused_el) {
+            let mutable = cx
                 .attribute_value_by_id(focused_el, dom::names::local::READONLY)
                 .is_none()
-            && !cx.is_disabled_form_control(focused_el);
-        editable.then_some((focused_doc_id, focused_el))
+                && !cx.is_disabled_form_control(focused_el);
+            return mutable.then_some((focused_doc_id, FocusedEditable::TextControl(focused_el)));
+        }
+        if cx.is_editable(focused_el) {
+            return Some((focused_doc_id, FocusedEditable::ContentEditable));
+        }
+        None
     }
 
     fn map_rect_from_descendant(&self, target_doc: NodeId, rect: RectF) -> Option<RectF> {
@@ -4454,6 +4492,125 @@ impl dom_api::FrameLayout for Frame {
         true
     }
 
+    fn scroll_selection_focus_into_view<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        params: gfx::ScrollIntoViewParams,
+    ) -> bool {
+        let Some(view) = self.view.view_of(cx.node_id(document)) else {
+            return false;
+        };
+        let (Some(box_tree), Some(fragment)) = (view.box_tree.as_ref(), view.fragment.as_ref())
+        else {
+            return false;
+        };
+        let Some(caret) = self.shared.with_both(|token, text| {
+            crate::selection::focus_caret(cx, token, document, box_tree, text)
+        }) else {
+            return false;
+        };
+        let Some(rect) = caret_rect(box_tree, fragment, caret) else {
+            return false;
+        };
+        let document_of = |node: NodeId| {
+            cx.node_by_id(node)
+                .map(|node| cx.node_id(cx.document_of(node)))
+        };
+        self.view
+            .scroll_rect_into_view(caret.block, Some(rect), &document_of, params);
+        true
+    }
+
+    fn visual_lines<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        scope: Option<NodeRef<'gc>>,
+    ) -> Option<Vec<dom_api::VisualLine>> {
+        self.update_style_and_layout_for_selected(cx);
+        let view = self.view.view_of(cx.node_id(document))?;
+        let geometry = view.geometry()?;
+        let is_in_ua_shadow = |node: NodeRef<'gc>| {
+            let mut cur = node;
+            loop {
+                let root = cx.root_node(cur, false);
+                let Some(host) = cx.shadow_host(root) else {
+                    return false;
+                };
+                if cx
+                    .user_agent_shadow_root(host)
+                    .is_some_and(|ua| NodeRef::ptr_eq(ua, root))
+                {
+                    return true;
+                }
+                cur = host;
+            }
+        };
+        let atomic_ancestor = |id: NodeId| -> Option<NodeId> {
+            let host = scope?;
+            let node = cx.node_by_id(id)?;
+            if !cx.is_inclusive_ancestor(host, node) || NodeRef::ptr_eq(node, host) {
+                return None;
+            }
+            // Walk up to `host`, tracking the outermost non-editable element
+            // strictly inside `host`.
+            let mut outermost: Option<NodeRef<'gc>> = None;
+            let mut cur = node;
+            while !NodeRef::ptr_eq(cur, host) {
+                if cx.kind(cur) == dom::NodeKind::Element && !cx.is_editable(cur) {
+                    outermost = Some(cur);
+                }
+                cur = cx.parent(cur)?;
+            }
+            outermost.map(|el| cx.node_id(el))
+        };
+        let is_atomic = |id: NodeId| -> bool {
+            let Some(node) = cx.node_by_id(id) else {
+                return false;
+            };
+            if cx.editing_ignores_content(node) {
+                return true;
+            }
+            scope.is_some_and(|host| {
+                cx.is_inclusive_ancestor(host, node)
+                    && !NodeRef::ptr_eq(node, host)
+                    && !cx.is_editable(node)
+            })
+        };
+        let include_node = |id: NodeId| -> bool {
+            let Some(node) = cx.node_by_id(id) else {
+                return false;
+            };
+            if is_in_ua_shadow(node) {
+                return false;
+            }
+            match scope {
+                Some(host) => {
+                    cx.is_inclusive_ancestor(host, node) && (cx.is_editable(node) || is_atomic(id))
+                }
+                None => NodeRef::ptr_eq(cx.root_node(node, true), document),
+            }
+        };
+        let is_empty_caret_block = |id: NodeId| -> bool {
+            let Some(host) = scope else {
+                return false;
+            };
+            cx.node_by_id(id).is_some_and(|node| {
+                NodeRef::ptr_eq(node, host)
+                    || (cx.is_inclusive_ancestor(host, node) && cx.is_editable(node))
+            })
+        };
+        let query = layout::VisualLineQuery {
+            include_node: &include_node,
+            is_atomic: &is_atomic,
+            atomic_ancestor: &atomic_ancestor,
+            is_empty_caret_block: &is_empty_caret_block,
+        };
+        let lines = geometry.visual_lines(scope.map(|n| cx.node_id(n)), &query);
+        Some(lines.into_iter().map(map_visual_line).collect())
+    }
+
     fn scroll_text_control_offset_into_view<'gc>(
         &mut self,
         cx: &Cx<'_, 'gc>,
@@ -4583,6 +4740,63 @@ impl dom_api::FrameLayout for Frame {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+/// Focused editable target resolved for `text_input_flags` / `text_input_state`.
+enum FocusedEditable<'gc> {
+    TextControl(NodeRef<'gc>),
+    ContentEditable,
+}
+
+/// Maps `layout::VisualLine` to the engine-facing `dom_api::VisualLine`.
+fn map_visual_line(line: layout::VisualLine) -> dom_api::VisualLine {
+    dom_api::VisualLine {
+        block: line.block,
+        block_rtl: line.block_rtl,
+        rect: line.rect,
+        items: line
+            .items
+            .into_iter()
+            .map(|item| match item {
+                layout::VisualLineItem::Text {
+                    node,
+                    is_rtl,
+                    clusters,
+                } => dom_api::VisualLineItem::Text {
+                    node,
+                    is_rtl,
+                    clusters: clusters
+                        .into_iter()
+                        .map(|c| dom_api::VisualTextCluster {
+                            start: c.start,
+                            end: c.end,
+                            x_left: c.x_left,
+                            x_right: c.x_right,
+                        })
+                        .collect(),
+                },
+                layout::VisualLineItem::Atomic {
+                    node,
+                    x_left,
+                    x_right,
+                } => dom_api::VisualLineItem::Atomic {
+                    node,
+                    x_left,
+                    x_right,
+                },
+            })
+            .collect(),
+        end: match line.end {
+            layout::VisualLineEnd::None => dom_api::VisualLineEnd::None,
+            layout::VisualLineEnd::SoftWrap => dom_api::VisualLineEnd::SoftWrap,
+            layout::VisualLineEnd::Break(id) => dom_api::VisualLineEnd::Break(id),
+            layout::VisualLineEnd::Newline { node, offset } => {
+                dom_api::VisualLineEnd::Newline { node, offset }
+            }
+        },
+        empty_block: line.empty_block,
+        starts_block: line.starts_block,
     }
 }
 
@@ -8541,5 +8755,127 @@ mod tests {
             Some(under_id),
             "stale child FrameView::pre cache must not return removed/hidden #cover: {after:?}"
         );
+    }
+
+    #[test]
+    fn contenteditable_text_input_state_and_child_iframe_caret_and_composition() {
+        let (mut page, child_doc_id) = page_with_child(
+            "<!doctype html><body style='margin: 0; font: 20px/1 Ahem'>\
+             <div id=ce contenteditable style='margin: 4px; white-space: nowrap'>hello</div>\
+             <input id=inp value='ab' style='margin: 4px'>\
+             </body>",
+        );
+        let root_doc = page.view.document.clone();
+        let (ce_id, ce_text_id, inp_id) = page.dom.mutate(|cx| {
+            let rdoc = root_doc.get(cx.gc);
+            let cdoc = cx.node_by_id(child_doc_id).unwrap();
+            let rbody = cx.last_child(cx.last_child(rdoc).unwrap()).unwrap();
+            let iframe = cx.first_child(rbody).unwrap();
+            let win = cx.create_window(rdoc);
+            let p = cx.create_page(None, false, false);
+            let top_frame = cx.create_frame(Some(p));
+            cx.set_frame_document(top_frame, rdoc);
+            let _ = cx.create_window(cdoc);
+            let child_frame = cx.create_child_frame(iframe);
+            cx.set_frame_document(child_frame, cdoc);
+            cx.set_page_focused(win, true);
+            let body = cx.last_child(cx.last_child(cdoc).unwrap()).unwrap();
+            let ce = cx.first_child(body).unwrap();
+            let ce_text = cx.first_child(ce).unwrap();
+            let inp = cx.next_sibling(ce).unwrap();
+            // `page_with_child` ran one layout pass before `cdoc` had a window,
+            // draining the scheduled UA shadow tree creation queue.
+            cx.ensure_shadow_tree(inp);
+            (cx.node_id(ce), cx.node_id(ce_text), cx.node_id(inp))
+        });
+
+        // Focus `contenteditable` inside the same-process child iframe.
+        page.dom.mutate(|cx| {
+            let rdoc = root_doc.get(cx.gc);
+            let cdoc = cx.node_by_id(child_doc_id).unwrap();
+            let ce = cx.node_by_id(ce_id).unwrap();
+            let ce_text = cx.node_by_id(ce_text_id).unwrap();
+            cx.set_focused_frame(rdoc, cdoc);
+            cx.set_focused_element(cdoc, Some(ce), false);
+            let sel = cx.document_selection(cdoc);
+            let r = cx.create_range((ce_text, 2), (ce_text, 2));
+            cx.set_selection(sel, Some(r), false);
+        });
+        page.update(SIZE, 1.0);
+        assert!(
+            page.view.has_caret(),
+            "local root must hold and blink caret from focused same-process child iframe contenteditable"
+        );
+        let flags = page.dom.read(|cx| page.view.text_input_flags(cx));
+        assert_eq!(flags, (true, true));
+        let state = page
+            .dom
+            .read(|cx| page.view.text_input_state(cx, &page.token, &mut page.text));
+        assert!(state.editable);
+        assert!(state.ime_enabled);
+        let collapsed_rect = state
+            .caret_rect
+            .expect("contenteditable in child iframe must report caret_rect");
+        assert!(collapsed_rect.height >= 16.0);
+
+        // Non-collapsed selection inside contenteditable still reports focus caret_rect for IME.
+        page.dom.mutate(|cx| {
+            let cdoc = cx.node_by_id(child_doc_id).unwrap();
+            let ce_text = cx.node_by_id(ce_text_id).unwrap();
+            let sel = cx.document_selection(cdoc);
+            let r = cx.create_range((ce_text, 1), (ce_text, 4));
+            cx.set_selection(sel, Some(r), false);
+        });
+        page.update(SIZE, 1.0);
+        assert!(
+            !page.view.has_caret(),
+            "non-collapsed contenteditable selection must not paint a caret"
+        );
+        let non_collapsed_state = page
+            .dom
+            .read(|cx| page.view.text_input_state(cx, &page.token, &mut page.text));
+        assert!(non_collapsed_state.editable);
+        assert!(non_collapsed_state.ime_enabled);
+        let focus_rect = non_collapsed_state
+            .caret_rect
+            .expect("non-collapsed contenteditable must still report focus caret_rect");
+        assert!(
+            focus_rect.x > collapsed_rect.x,
+            "focus caret at offset 4 ({focus_rect:?}) must be right of offset 2 ({collapsed_rect:?})"
+        );
+
+        // Focus `<input>` in child iframe: caret, selection, and IME composition underline all lift to local root.
+        page.dom.mutate(|cx| {
+            let cdoc = cx.node_by_id(child_doc_id).unwrap();
+            let inp = cx.node_by_id(inp_id).unwrap();
+            cx.set_focused_element(cdoc, Some(inp), false);
+            cx.set_editable_selection_range(inp, 1, 1, dom::SelectionDirection::None);
+        });
+        page.update(SIZE, 1.0);
+        assert!(
+            page.view.has_caret(),
+            "child iframe `<input>` collapsed caret must lift to local root"
+        );
+
+        page.dom.mutate(|cx| {
+            let inp = cx.node_by_id(inp_id).unwrap();
+            let _ = cx.update_composition_text(inp, "hi", Some((0, 1)));
+        });
+        page.update(SIZE, 1.0);
+        assert!(
+            page.view.composition.is_some(),
+            "child iframe `<input>` IME composition underline must lift to local root"
+        );
+
+        // Moving focus back to unfocused root clears child iframe caret & composition cleanly.
+        page.dom.mutate(|cx| {
+            let rdoc = root_doc.get(cx.gc);
+            let inp = cx.node_by_id(inp_id).unwrap();
+            let _ = cx.commit_composition(inp, "hi");
+            cx.set_focused_frame(rdoc, rdoc);
+        });
+        page.update(SIZE, 1.0);
+        assert!(!page.view.has_caret());
+        assert!(page.view.composition.is_none());
     }
 }

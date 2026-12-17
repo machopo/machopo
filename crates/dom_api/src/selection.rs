@@ -79,7 +79,7 @@ fn composed_endpoints_of<'gc>(
 
 /// Its composed `(anchor, focus)` endpoints: `(start, end)` forward, or
 /// `(end, start)` backward; none while empty.
-fn composed_anchor_and_focus<'gc>(
+pub(crate) fn composed_anchor_and_focus<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Selection>,
 ) -> Option<(BoundaryPoint<'gc>, BoundaryPoint<'gc>)> {
@@ -871,6 +871,43 @@ fn to_string_owned<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>) -> String
     raw_flat_tree_text(cx, doc, start, end, exclude_inert)
 }
 
+/// `modify(alter, direction, granularity)` (W3C Selection API; Blink's
+/// `DOMSelection::modify`): moves or extends the selection using the shared
+/// cross-node caret navigation engine (`selection_modify`).
+pub(crate) fn modify<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Selection>,
+    alter: Option<&str>,
+    direction: Option<&str>,
+    granularity: Option<&str>,
+) -> Result<(), ApiError> {
+    crate::selection_modify::modify_selection(cx, this, alter, direction, granularity);
+    Ok(())
+}
+
+/// Applies a computed modification result to `selection` without dropping
+/// `affinity` or `vertical_arrow_x`, scheduling `selectionchange` if
+/// observable endpoints changed.
+pub(crate) fn set_modified<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    selection: Gc<'gc, Selection>,
+    start: BoundaryPoint<'gc>,
+    end: BoundaryPoint<'gc>,
+    backward: bool,
+    affinity: gfx::CaretAffinity,
+    vertical_arrow_x: Option<f32>,
+) {
+    if Gc::ptr_eq(cx.root_node(start.0, false), cx.root_node(end.0, false)) {
+        let range = cx.create_range(start, end);
+        let _ = set(cx, selection, Some(range), backward);
+    } else {
+        let legacy = cx.create_range(end, end);
+        let _ = set_composed(cx, selection, legacy, start, end, backward);
+    }
+    cx.set_selection_caret_affinity(selection, affinity);
+    cx.set_selection_vertical_arrow_x(selection, vertical_arrow_x);
+}
+
 /// `toString()`: for a focused non-password text control with a non-empty
 /// selection, returns that selected substring; otherwise returns layout-aware
 /// rendered plain text (`FrameLayout::rendered_text_in_range`, excluding
@@ -902,15 +939,16 @@ pub(crate) fn is_empty_or_collapsed<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<
 }
 
 /// Updates `document`'s selection from a user interaction (`start..end` in
-/// shadow-including tree order, `backward`), supporting both single-tree and
-/// cross-shadow selections, and scheduling `selectionchange` when observable
-/// anchor/focus changed.
+/// shadow-including tree order, `backward`, focus `affinity`), supporting both
+/// single-tree and cross-shadow selections, and scheduling `selectionchange`
+/// when observable anchor/focus changed.
 pub(crate) fn set_user_selection<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
     start: BoundaryPoint<'gc>,
     end: BoundaryPoint<'gc>,
     backward: bool,
+    affinity: gfx::CaretAffinity,
 ) {
     if cx.window_of(document).is_none() || cx.is_discarded(document) {
         return;
@@ -923,6 +961,7 @@ pub(crate) fn set_user_selection<'gc>(
         let legacy = cx.create_range(end, end);
         let _ = set_composed(cx, selection, legacy, start, end, backward);
     }
+    cx.set_selection_caret_affinity(selection, affinity);
 }
 
 /// Clears `document`'s selection if it currently has any endpoints, scheduling

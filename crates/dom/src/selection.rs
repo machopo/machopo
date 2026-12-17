@@ -36,6 +36,13 @@ pub struct Selection {
     composed_end: Member<Range>,
     /// Whether its anchor is its end (made backward); meaningless while empty.
     backward: Cell<bool>,
+    /// Whether the caret / focus attaches upstream at a soft-wrap boundary
+    /// (`CaretAffinity::Upstream`).
+    upstream: Cell<bool>,
+    /// Remembered horizontal viewport CSS px for consecutive vertical
+    /// `Selection.modify(..., "line")` steps (Blink's
+    /// `FrameSelection::x_pos_for_vertical_arrow_navigation_`).
+    vertical_arrow_x: Cell<Option<f32>>,
     /// Whether `selectionchange` is scheduled at its document, its task
     /// not run yet.
     change_scheduled: Cell<bool>,
@@ -57,6 +64,8 @@ impl<'gc> Cx<'_, 'gc> {
                 composed_start: None,
                 composed_end: None,
                 backward: Cell::new(false),
+                upstream: Cell::new(false),
+                vertical_arrow_x: Cell::new(None),
                 change_scheduled: Cell::new(false),
                 wrapper: (),
             },
@@ -122,6 +131,49 @@ impl<'gc> Cx<'_, 'gc> {
         selection.backward.get()
     }
 
+    /// The caret affinity at soft-wrap boundaries for `selection`.
+    pub fn selection_caret_affinity(&self, selection: Gc<'gc, Selection>) -> gfx::CaretAffinity {
+        if selection.upstream.get() {
+            gfx::CaretAffinity::Upstream
+        } else {
+            gfx::CaretAffinity::Downstream
+        }
+    }
+
+    /// Updates `selection`'s caret affinity at soft-wrap boundaries, flagging a
+    /// repaint if it changed.
+    pub fn set_selection_caret_affinity(
+        &self,
+        selection: Gc<'gc, Selection>,
+        affinity: gfx::CaretAffinity,
+    ) {
+        let upstream = affinity == gfx::CaretAffinity::Upstream;
+        if selection.upstream.replace(upstream) != upstream {
+            self.tree_changed();
+        }
+    }
+
+    /// The caret affinity of `document`'s selection (defaults to `Downstream`).
+    pub fn document_selection_caret_affinity(&self, document: NodeRef<'gc>) -> gfx::CaretAffinity {
+        self.document_data(document)
+            .and_then(|data| data.selection.get(self.gc))
+            .map_or(gfx::CaretAffinity::Downstream, |sel| {
+                self.selection_caret_affinity(sel)
+            })
+    }
+
+    /// Remembered horizontal viewport CSS px for consecutive vertical
+    /// `Selection.modify` line steps.
+    pub fn selection_vertical_arrow_x(&self, selection: Gc<'gc, Selection>) -> Option<f32> {
+        selection.vertical_arrow_x.get()
+    }
+
+    /// Sets or clears the remembered horizontal viewport CSS px for consecutive
+    /// vertical `Selection.modify` line steps.
+    pub fn set_selection_vertical_arrow_x(&self, selection: Gc<'gc, Selection>, x: Option<f32>) {
+        selection.vertical_arrow_x.set(x);
+    }
+
     fn detach_selection_ranges(&self, selection: Gc<'gc, Selection>) {
         if let Some(old) = selection.range.get(self.gc) {
             old.selection.set(self.gc, None);
@@ -150,6 +202,8 @@ impl<'gc> Cx<'_, 'gc> {
         selection.composed_start.set(self.gc, None);
         selection.composed_end.set(self.gc, None);
         selection.backward.set(backward);
+        selection.upstream.set(false);
+        selection.vertical_arrow_x.set(None);
         self.tree_changed();
     }
 
@@ -175,6 +229,8 @@ impl<'gc> Cx<'_, 'gc> {
         selection.composed_start.set(self.gc, Some(cs));
         selection.composed_end.set(self.gc, Some(ce));
         selection.backward.set(backward);
+        selection.upstream.set(false);
+        selection.vertical_arrow_x.set(None);
         self.tree_changed();
     }
 

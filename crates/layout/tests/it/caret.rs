@@ -206,3 +206,160 @@ fn position_for_point_resolves_text_replaced_user_select_none_and_editable() {
         );
     });
 }
+
+#[test]
+fn empty_editing_host_has_line_if_empty_and_visual_lines() {
+    let mut page = Page::build(
+        "<style>html,body{margin:0;font:20px/30px Ahem}</style>\
+         <div id=empty contenteditable></div>\
+         <div id=clamped contenteditable style='max-height:12px'></div>\
+         <div id=nested contenteditable><div id=inner></div></div>\
+         <div id=nonempty contenteditable><div style='height:5px'></div></div>\
+         <div id=dyn></div>\
+         <div id=rich contenteditable style='white-space:pre'>ab<span id=ne contenteditable=false>XY</span>cd\nef</div>",
+    );
+    let scroll = layout::ScrollOffsets::default();
+    let sticky = layout::StickyOffsets::default();
+    let (empty_id, clamped_id, nested_id, inner_id, nonempty_id, dyn_id, rich_id, ne_id) = page
+        .read(|cx, doc| {
+            (
+                cx.node_id(find(cx, doc, "empty")),
+                cx.node_id(find(cx, doc, "clamped")),
+                cx.node_id(find(cx, doc, "nested")),
+                cx.node_id(find(cx, doc, "inner")),
+                cx.node_id(find(cx, doc, "nonempty")),
+                cx.node_id(find(cx, doc, "dyn")),
+                cx.node_id(find(cx, doc, "rich")),
+                cx.node_id(find(cx, doc, "ne")),
+            )
+        });
+
+    let view = page.lay_out().view;
+    let rect_h = |page: &Page, view: &BoxFragment, id| {
+        page.tree
+            .geometry(view, gfx::PointF::new(0.0, 0.0), &scroll, &sticky)
+            .client_rects(id)[0]
+            .height
+    };
+    assert_eq!(
+        rect_h(&page, &view, empty_id),
+        30.0,
+        "empty editing host gets 1 line height"
+    );
+    assert_eq!(
+        rect_h(&page, &view, clamped_id),
+        12.0,
+        "max-height clamps HasLineIfEmpty"
+    );
+    assert_eq!(
+        rect_h(&page, &view, nested_id),
+        30.0,
+        "host with empty child still gets 1 line height"
+    );
+    assert_eq!(
+        rect_h(&page, &view, inner_id),
+        0.0,
+        "inner empty div stays 0 height per Blink HasLineIfEmpty"
+    );
+    assert_eq!(
+        rect_h(&page, &view, nonempty_id),
+        5.0,
+        "non-empty editing host keeps real content height"
+    );
+    assert_eq!(
+        rect_h(&page, &view, dyn_id),
+        0.0,
+        "non-editable empty div has 0 height"
+    );
+
+    // Visual lines on `rich`: atomic `contenteditable="false"` coalesced, newline split into 2 lines.
+    page.read(|cx, _| {
+        let rich = cx.node_by_id(rich_id).unwrap();
+        let geom = page
+            .tree
+            .geometry(&view, gfx::PointF::new(0.0, 0.0), &scroll, &sticky);
+        let is_atomic = |id| {
+            cx.node_by_id(id).is_some_and(|n| {
+                cx.is_inclusive_ancestor(rich, n)
+                    && !dom::NodeRef::ptr_eq(n, rich)
+                    && !cx.is_editable(n)
+            })
+        };
+        let atomic_ancestor = |id| {
+            let mut cur = cx.node_by_id(id)?;
+            if !cx.is_inclusive_ancestor(rich, cur) || dom::NodeRef::ptr_eq(cur, rich) {
+                return None;
+            }
+            let mut outer = None;
+            while !dom::NodeRef::ptr_eq(cur, rich) {
+                if cx.kind(cur) == dom::NodeKind::Element && !cx.is_editable(cur) {
+                    outer = Some(cur);
+                }
+                cur = cx.parent(cur)?;
+            }
+            outer.map(|n| cx.node_id(n))
+        };
+        let include = |id| {
+            cx.node_by_id(id).is_some_and(|n| {
+                cx.is_inclusive_ancestor(rich, n) && (cx.is_editable(n) || is_atomic(id))
+            })
+        };
+        let is_empty = |id| id == rich_id;
+        let vlines = geom.visual_lines(
+            Some(rich_id),
+            &layout::VisualLineQuery {
+                include_node: &include,
+                is_atomic: &is_atomic,
+                atomic_ancestor: &atomic_ancestor,
+                is_empty_caret_block: &is_empty,
+            },
+        );
+        assert_eq!(vlines.len(), 2, "expected 2 visual lines across newline");
+        assert!(
+            vlines[0].items.iter().any(
+                |it| matches!(it, &layout::VisualLineItem::Atomic { node, .. } if node == ne_id)
+            ),
+            "non-editable span must be coalesced into an Atomic item"
+        );
+        assert!(matches!(
+            vlines[0].end,
+            layout::VisualLineEnd::Newline { .. }
+        ));
+
+        let empty_vlines = geom.visual_lines(
+            Some(empty_id),
+            &layout::VisualLineQuery {
+                include_node: &|id| id == empty_id,
+                is_atomic: &|_| false,
+                atomic_ancestor: &|_| None,
+                is_empty_caret_block: &|id| id == empty_id,
+            },
+        );
+        assert_eq!(empty_vlines.len(), 1);
+        assert_eq!(empty_vlines[0].empty_block, Some(empty_id));
+    });
+
+    // Dynamic `contenteditable` toggle rebuilds empty_line cleanly and matches
+    // from-scratch layout (`page.change` asserts incremental parity).
+    page.change(|cx, _| {
+        let d = cx.node_by_id(dyn_id).unwrap();
+        cx.set_attribute(d, "contenteditable", "true");
+    });
+    let view = page.lay_out().view;
+    assert_eq!(
+        rect_h(&page, &view, dyn_id),
+        30.0,
+        "adding contenteditable dynamically enables HasLineIfEmpty"
+    );
+
+    page.change(|cx, _| {
+        let d = cx.node_by_id(dyn_id).unwrap();
+        cx.remove_attribute(d, "contenteditable");
+    });
+    let view = page.lay_out().view;
+    assert_eq!(
+        rect_h(&page, &view, dyn_id),
+        0.0,
+        "removing contenteditable dynamically collapses empty div back to 0 height"
+    );
+}

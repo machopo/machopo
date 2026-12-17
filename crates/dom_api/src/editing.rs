@@ -69,9 +69,31 @@ pub(crate) fn is_select_all_shortcut(key: &str, modifiers: u16, mac: bool) -> bo
     )
 }
 
-/// A keyboard editing or navigation command in a text control.
+/// Maps a DOM `keydown` (`key`, `modifiers`, `mac`) to a navigation-only
+/// [`EditCommand`] for multi-line `contenteditable` regions (reusing the same
+/// platform keybinding table as `<textarea>`).
+pub(crate) fn navigation_command_for(key: &str, modifiers: u16, mac: bool) -> Option<EditCommand> {
+    let cmd = editing_command_for(key, modifiers, mac, true)?;
+    match cmd {
+        EditCommand::MoveLeft { .. }
+        | EditCommand::MoveRight { .. }
+        | EditCommand::MoveUp { .. }
+        | EditCommand::MoveDown { .. }
+        | EditCommand::MovePageUp { .. }
+        | EditCommand::MovePageDown { .. }
+        | EditCommand::MoveWordLeft { .. }
+        | EditCommand::MoveWordRight { .. }
+        | EditCommand::MoveLineStart { .. }
+        | EditCommand::MoveLineEnd { .. }
+        | EditCommand::MoveDocStart { .. }
+        | EditCommand::MoveDocEnd { .. } => Some(cmd),
+        _ => None,
+    }
+}
+
+/// A keyboard editing or navigation command in a text control or editing host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditCommand {
+pub(crate) enum EditCommand {
     SelectAll,
     Undo,
     Redo,

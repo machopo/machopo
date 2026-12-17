@@ -33,13 +33,20 @@
 - Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `dom`／`layout`／`dom_api`／`renderer` 關鍵邏輯的 mutant）：12/12 caught（100%）
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 共 702 份文件）：全數通過
 
-## 第 3 階段：`contenteditable` 導覽、游標、空行高度與 `Selection.modify()`（待開始）
+## 第 3 階段：`contenteditable` 導覽、游標、空行高度與 `Selection.modify()`（✅ 完成，2026-12-17）
 
-- [ ] 確認第 3 階段細部決定
-- [ ] `layout` 空 editing host／空段落單行高度（`HasLineIfEmpty`）與跨節點視覺行查詢
-- [ ] 跨節點游標移動引擎與 `Selection.modify()`（`selection/idlharness.window.js` 全綠）
-- [ ] 同行程子 iframe 游標／IME 底線繪製修復與擴充 `FrameView::text_input_state`（自動解除 macOS `Cmd+←/→` 衝突）
-- [ ] 第 3 階段測試與 mutation test
+- [x] 確認第 3 階段細部決定（`3-1A`、`3-2A`、`3-3A`）
+- [x] `layout` 空 editing host 單行高度（`HasLineIfEmpty` 與 `is_inner_editor` 分流、`contenteditable` 動態切換觸發 `NEEDS_REATTACH`）與跨節點視覺行查詢（`VisualLine`、原子 `contenteditable="false"` 合併、bidi visual cluster）
+- [x] `dom::Selection` caret affinity／`vertical_arrow_x`、跨節點游標移動引擎（`dom_api::selection_modify`、`Selection.modify()` 9 種 granularity、bidi 視覺／邏輯步進、UAX #29 詞句切分、可取消 `selectstart`、`NoLayout` fallback）與 `contenteditable` 鍵盤導覽
+- [x] 同行程子 iframe 選取／游標／IME 底線遞迴收集與繪製修復、擴充 `FrameView::text_input_flags`/`text_input_state` 涵蓋 `contenteditable`（自動解除 macOS `Cmd+←/→` 衝突並支援非收合焦點 `caret_rect`）與 `scroll_selection_focus_into_view`
+- [x] 第 3 階段單元測試／整合測試、mutation test 與 `selection/` WPT 收斂
+
+### 做過的檢查（第 3 階段，2026-12-17）
+
+- `cargo test --workspace -- --test-threads=8`：71 suites，8,033 passed，0 failed，3 ignored（含新增 `layout::caret::empty_editing_host_has_line_if_empty_and_visual_lines`、`renderer::frame_view::contenteditable_text_input_state_and_child_iframe_caret_and_composition`、`shell::selection_painting::carets` 新增 `ce-upstream-wrap-caret` 與 `iframe-ce-caret`、`shell::selections::selection_modify_and_contenteditable_keyboard_navigation`）
+- `python3 scripts/test.py wpt --processes 8 selection/`：34,612 checks（34,420 subtests，192 tests），34,610 expected，2 skipped，0 unexpected（移除 15 份全綠 `.ini` 含 `selection/idlharness.window.js`、bidi 3 份、`modify.tentative.html` 與重新啟用 `crashtests/selection-modify-line-boundary-around-shadow.html`，並縮減 3 份 `.ini`，淨增 216 個通過檢查）
+- Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `dom`／`layout`／`renderer`／`dom_api` 關鍵邏輯的 mutant）：12/12 caught（100%）
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 共 702 份文件）：全數通過
 
 ## 第 4 階段：`contenteditable` 核心文字與結構編輯（待開始）
 

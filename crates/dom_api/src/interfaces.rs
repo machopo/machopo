@@ -6171,6 +6171,11 @@ crate::declare! {
         #[ce_reactions]
         method deleteFromDocument() = selection::delete_from_document;
         method containsNode(node: Node, allowPartialContainment?: Option<bool>) -> bool = selection::contains_node;
+        method modify(
+            alter?: OptionalString,
+            direction?: OptionalString,
+            granularity?: OptionalString,
+        ) = selection::modify;
         // Its stringifier.
         method toString() -> DomString = selection::to_string;
     }

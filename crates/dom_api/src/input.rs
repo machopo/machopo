@@ -825,6 +825,19 @@ impl EventHandler {
         }
         if input.down
             && not_canceled
+            && crate::selection_modify::handle_contenteditable_keydown(
+                host,
+                document,
+                &input.key,
+                input.modifiers,
+                input.mac,
+                &mut self.preferred_x,
+            )
+        {
+            return KeyResult::Done;
+        }
+        if input.down
+            && not_canceled
             && crate::editing::is_select_all_shortcut(&input.key, input.modifiers, input.mac)
             && crate::page_selection::select_all(host, document, &target)
         {

@@ -1644,7 +1644,18 @@ impl BoxTree {
         layout_box.control = own;
         layout_box.button = control::is_button(control(dom, element));
         layout_box.list_box_row = control::is_list_box_row(control(dom, element));
-        layout_box.empty_line = control::empty_line_height(control(dom, element), &style, cx.text);
+        let inner_editor = control::empty_line_height(control(dom, element), &style, cx.text);
+        layout_box.is_inner_editor = inner_editor.is_some();
+        layout_box.empty_line = inner_editor.or_else(|| {
+            (dom.is_editing_host(element)
+                && matches!(
+                    style.display,
+                    Display::Block | Display::FlowRoot | Display::InlineBlock | Display::ListItem
+                )
+                && layout_box.control.is_none()
+                && !layout_box.button)
+                .then(|| control::empty_caret_metrics(cx.text, &style).2)
+        });
         layout_box.placeholder = control::is_placeholder(control(dom, element));
         let index = self.allocate(layout_box);
         self.elements.insert(id, index);

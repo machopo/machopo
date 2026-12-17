@@ -1417,6 +1417,189 @@ impl<'a> Geometry<'a> {
         Some(contents.map_rect(local_rect.offset(offset.x, offset.y)))
     }
 
+    /// Collects all visible [`crate::VisualLine`]s in viewport CSS px within
+    /// `scope` (starting directly at `scope`'s block box when it has one, else
+    /// walking the full document tree filtered by `query`).
+    pub fn visual_lines(
+        &self,
+        scope: Option<NodeId>,
+        query: &crate::VisualLineQuery<'_>,
+    ) -> Vec<crate::VisualLine> {
+        let mut out = Vec::new();
+        if let Some(scope_id) = scope
+            && let Some(path) = self.tree.own_path(self.layout_view, scope_id)
+            && let Some((fragment, offset, mapping, contents)) = self.mapped(&path)
+        {
+            self.collect_visual_lines_entered(
+                fragment, offset, mapping, contents, None, false, query, &mut out,
+            );
+            return out;
+        }
+        for child in &self.layout_view.children {
+            let mapping = from_root(child, self.viewport_scroll);
+            self.collect_visual_lines(
+                &child.fragment,
+                child.offset,
+                mapping,
+                None,
+                false,
+                query,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive geometry walk carrying mapping, scroll context, block state, and output"
+    )]
+    fn collect_visual_lines(
+        &self,
+        fragment: &'a BoxFragment,
+        offset: PointF,
+        mapping: Mapping,
+        parent_block: Option<NodeId>,
+        parent_rtl: bool,
+        query: &crate::VisualLineQuery<'_>,
+        out: &mut Vec<crate::VisualLine>,
+    ) {
+        let (at, own, contents) = enter(fragment, offset, mapping, self.scroll, self.sticky);
+        self.collect_visual_lines_entered(
+            fragment,
+            at,
+            own,
+            contents,
+            parent_block,
+            parent_rtl,
+            query,
+            out,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive geometry walk carrying entered fragment mappings, block state, and output"
+    )]
+    fn collect_visual_lines_entered(
+        &self,
+        fragment: &'a BoxFragment,
+        at: PointF,
+        own: Mapping,
+        contents: Mapping,
+        parent_block: Option<NodeId>,
+        parent_rtl: bool,
+        query: &crate::VisualLineQuery<'_>,
+        out: &mut Vec<crate::VisualLine>,
+    ) {
+        if fragment.hidden || fragment.pseudo.is_some() {
+            return;
+        }
+        let block = fragment.node.or(parent_block);
+        let block_rtl = if fragment.node.is_some() {
+            fragment.style.rare_inherited.direction == computed_style::Direction::Rtl
+        } else {
+            parent_rtl
+        };
+
+        // Block-level atomic element (e.g. `<div contenteditable="false">`,
+        // `<hr>`, block `<img>`, form control): emit as single atomic line and
+        // never descend into its subtree.
+        if let Some(id) = fragment.node
+            && ((query.is_atomic)(id) || crate::caret::is_replaced_leaf(fragment))
+        {
+            if fragment.style.is_visible() && (query.include_node)(id) {
+                let border = RectF::new(at.x, at.y, fragment.size.width, fragment.size.height);
+                let rect = own.map_rect(border);
+                out.push(crate::VisualLine {
+                    block: Some(id),
+                    block_rtl,
+                    rect,
+                    items: vec![crate::VisualLineItem::Atomic {
+                        node: id,
+                        x_left: rect.x,
+                        x_right: rect.right(),
+                    }],
+                    end: crate::VisualLineEnd::None,
+                    empty_block: None,
+                    starts_block: true,
+                });
+            }
+            return;
+        }
+
+        let before_len = out.len();
+        let mut handled_atomics = Vec::new();
+        let mut first_line_in_block = true;
+        let mut prev_ended_newline = false;
+        let map_rect = |r: RectF| contents.map_rect(r.offset(at.x, at.y));
+
+        for line in &fragment.lines {
+            if let Some(vl) = crate::caret::build_visual_line(
+                fragment,
+                line,
+                block,
+                block_rtl,
+                first_line_in_block,
+                prev_ended_newline,
+                query,
+                &map_rect,
+                &mut handled_atomics,
+            ) {
+                prev_ended_newline = matches!(vl.end, crate::VisualLineEnd::Newline { .. });
+                first_line_in_block = false;
+                out.push(vl);
+            } else {
+                prev_ended_newline = false;
+            }
+        }
+
+        for (child_idx, child) in fragment.children.iter().enumerate() {
+            if handled_atomics.contains(&child_idx) {
+                continue;
+            }
+            let child_at = PointF::new(at.x + child.offset.x, at.y + child.offset.y);
+            let mut child_contents = contents;
+            if !child_inherits_perspective(fragment, &child.fragment) {
+                child_contents.space.flatten_inherited = true;
+            }
+            self.collect_visual_lines(
+                &child.fragment,
+                child_at,
+                child_contents,
+                block,
+                block_rtl,
+                query,
+                out,
+            );
+        }
+
+        if out.len() == before_len
+            && let Some(id) = fragment.node
+            && fragment.style.is_visible()
+            && fragment.size.height > 0.0
+            && (query.include_node)(id)
+            && (query.is_empty_caret_block)(id)
+        {
+            let (b, p) = (&fragment.border, &fragment.padding);
+            let content_rect = RectF::new(
+                b.left + p.left,
+                b.top + p.top,
+                (fragment.size.width - b.left - b.right - p.left - p.right).max(0.0),
+                (fragment.size.height - b.top - b.bottom - p.top - p.bottom).max(1.0),
+            );
+            out.push(crate::VisualLine {
+                block: Some(id),
+                block_rtl,
+                rect: map_rect(content_rect),
+                items: Vec::new(),
+                end: crate::VisualLineEnd::None,
+                empty_block: Some(id),
+                starts_block: true,
+            });
+        }
+    }
+
     /// `border_quads`.
     pub fn border_quads(&self, element: NodeId) -> Vec<Quad> {
         let mut quads = Vec::new();

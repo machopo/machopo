@@ -164,12 +164,47 @@ pub(crate) fn caret<'gc>(
     box_tree: &layout::BoxTree,
     text: &mut layout::TextContext,
 ) -> Option<paint::Caret> {
+    caret_for_selection(cx, token, document, box_tree, text, true)
+}
+
+/// Where `document`'s selection focus caret is, even when the selection is
+/// non-collapsed (used for OS IME candidate window placement and
+/// `scroll_selection_focus_into_view` during Shift-extended navigation).
+pub(crate) fn focus_caret<'gc>(
+    cx: &Cx<'_, 'gc>,
+    token: &LocalToken,
+    document: NodeRef<'gc>,
+    box_tree: &layout::BoxTree,
+    text: &mut layout::TextContext,
+) -> Option<paint::Caret> {
+    caret_for_selection(cx, token, document, box_tree, text, false)
+}
+
+fn caret_for_selection<'gc>(
+    cx: &Cx<'_, 'gc>,
+    token: &LocalToken,
+    document: NodeRef<'gc>,
+    box_tree: &layout::BoxTree,
+    text: &mut layout::TextContext,
+    collapsed_only: bool,
+) -> Option<paint::Caret> {
     let focused = cx.focused_element(document)?;
-    let ((container, offset), (end, end_offset)) =
+    let ((start_node, start_offset), (end_node, end_offset)) =
         cx.document_selection_composed_endpoints(document)?;
-    if !NodeRef::ptr_eq(container, end) || offset != end_offset {
+    let collapsed = NodeRef::ptr_eq(start_node, end_node) && start_offset == end_offset;
+    if collapsed_only && !collapsed {
         return None;
     }
+    let backward = cx
+        .document_selection_range(document)
+        .and_then(|r| cx.range_selection(r))
+        .is_some_and(|sel| cx.selection_is_backward(sel));
+    let (container, offset) = if backward {
+        (start_node, start_offset)
+    } else {
+        (end_node, end_offset)
+    };
+    let affinity = cx.document_selection_caret_affinity(document);
     let is_text = cx.kind(container) == NodeKind::Text;
     let element = if is_text {
         cx.parent(container)?
@@ -182,7 +217,7 @@ pub(crate) fn caret<'gc>(
         return None;
     }
     if is_text {
-        return in_text(cx, token, container, offset, box_tree, text);
+        return in_text(cx, token, container, offset, affinity, box_tree, text);
     }
     // Between children: the text after it, or else before it, or a
     // `<br>` it is just before, or one it is just after at the end (which
@@ -195,10 +230,18 @@ pub(crate) fn caret<'gc>(
     let after = child_at(offset);
     let before = offset.checked_sub(1).and_then(child_at);
     if let Some(node) = after.filter(|n| cx.kind(*n) == NodeKind::Text) {
-        return in_text(cx, token, node, 0, box_tree, text);
+        return in_text(cx, token, node, 0, affinity, box_tree, text);
     }
     if let Some(node) = before.filter(|n| cx.kind(*n) == NodeKind::Text) {
-        return in_text(cx, token, node, cx.node_length(node), box_tree, text);
+        return in_text(
+            cx,
+            token,
+            node,
+            cx.node_length(node),
+            affinity,
+            box_tree,
+            text,
+        );
     }
     if let Some(br) = after
         .filter(|n| is_br(cx, *n))
@@ -223,6 +266,7 @@ fn in_text<'gc>(
     token: &LocalToken,
     node: NodeRef<'gc>,
     offset: u32,
+    affinity: gfx::CaretAffinity,
     box_tree: &layout::BoxTree,
     text: &mut layout::TextContext,
 ) -> Option<paint::Caret> {
@@ -232,7 +276,7 @@ fn in_text<'gc>(
             at: paint::CaretPosition::Text {
                 text: id,
                 offset,
-                affinity: gfx::CaretAffinity::Downstream,
+                affinity,
             },
             block,
         }),

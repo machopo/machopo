@@ -9,7 +9,7 @@ use computed_style::{Display, TableDisplay, UserSelect};
 use dom::names::{event, local};
 use dom::{BoundaryPoint, EventFlags, NodeKind, NodeRef, NodeRoot, TargetRef, TargetRoot};
 use elise::{Gc, Persistent};
-use gfx::PointF;
+use gfx::{CaretAffinity, PointF};
 
 use crate::layout::PageCaretHit;
 use crate::typed::ScriptHost;
@@ -122,6 +122,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
             range_start: (NodeRoot, u32),
             range_end: (NodeRoot, u32),
             backward: bool,
+            affinity: CaretAffinity,
             granularity: PageDragGranularity,
         },
     }
@@ -172,6 +173,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
                     range_start: start_root,
                     range_end: end_root,
                     backward: false,
+                    affinity: CaretAffinity::Downstream,
                     granularity: PageDragGranularity::Character,
                 };
             }
@@ -180,6 +182,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
         let Some(caret) = pos.caret else {
             return DownPlan::ClearOnly;
         };
+        let point_affinity = caret_hit_affinity(caret);
         let Some(point_bp) = caret_hit_to_boundary(cx, doc, caret) else {
             return DownPlan::ClearOnly;
         };
@@ -198,6 +201,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
                 range_start: start_root,
                 range_end: end_root,
                 backward: false,
+                affinity: CaretAffinity::Downstream,
                 granularity: PageDragGranularity::Paragraph,
             };
         }
@@ -215,6 +219,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
                 range_start: start_root,
                 range_end: end_root,
                 backward: false,
+                affinity: CaretAffinity::Downstream,
                 granularity: PageDragGranularity::Word,
             };
         }
@@ -224,19 +229,21 @@ pub(crate) fn mouse_down<H: ScriptHost>(
             && !is_ua_shadow_root(cx, cx.root_node(existing_anchor.0, false))
         {
             let existing_host = cx.editing_host_of(existing_anchor.0);
-            let clamped_focus = if let Some(eh) = existing_host {
+            let (clamped_focus, clamped_affinity) = if let Some(eh) = existing_host {
                 if editing_host.is_some_and(|h| Gc::ptr_eq(h, eh)) {
-                    point_bp
+                    (point_bp, point_affinity)
                 } else {
                     cx.peek_layout(doc, |layout| {
                         layout.page_position_for_point_in_element(cx, doc, eh, point)
                     })
                     .flatten()
-                    .and_then(|hit| caret_hit_to_boundary(cx, doc, hit))
-                    .unwrap_or(existing_anchor)
+                    .and_then(|hit| {
+                        caret_hit_to_boundary(cx, doc, hit).map(|bp| (bp, caret_hit_affinity(hit)))
+                    })
+                    .unwrap_or((existing_anchor, CaretAffinity::Downstream))
                 }
             } else {
-                point_bp
+                (point_bp, point_affinity)
             };
             let (start, end, backward) = order_points(cx, existing_anchor, clamped_focus);
             let anchor_root = root_bp(cx, existing_anchor);
@@ -250,6 +257,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
                 range_start: root_bp(cx, start),
                 range_end: root_bp(cx, end),
                 backward,
+                affinity: clamped_affinity,
                 granularity: PageDragGranularity::Character,
             };
         }
@@ -264,6 +272,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
             range_start: point_root.clone(),
             range_end: point_root,
             backward: false,
+            affinity: point_affinity,
             granularity: PageDragGranularity::Character,
         }
     });
@@ -287,6 +296,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
             range_start,
             range_end,
             backward,
+            affinity,
             granularity,
         } => {
             if fire_selectstart_event && !fire_selectstart(host, &event_target) {
@@ -305,7 +315,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
                 } else {
                     order_points(cx, start, end)
                 };
-                crate::selection::set_user_selection(cx, doc, start, end, dir_back);
+                crate::selection::set_user_selection(cx, doc, start, end, dir_back, affinity);
                 true
             });
             if !applied {
@@ -345,7 +355,7 @@ pub(crate) fn mouse_drag<H: ScriptHost>(
         };
         let editing_host = drag.editing_host.as_ref().map(|h| h.get(cx.gc));
 
-        let (focus_start, focus_end) = if let Some(eh) = editing_host {
+        let (focus_start, focus_end, focus_affinity) = if let Some(eh) = editing_host {
             if !cx.is_connected(eh) || !Gc::ptr_eq(cx.document_of(eh), doc) {
                 return false;
             }
@@ -357,13 +367,19 @@ pub(crate) fn mouse_drag<H: ScriptHost>(
             else {
                 return false;
             };
+            let affinity = if drag.granularity == PageDragGranularity::Character {
+                caret_hit_affinity(caret)
+            } else {
+                CaretAffinity::Downstream
+            };
             let Some(bp) = caret_hit_to_boundary(cx, doc, caret) else {
                 return false;
             };
             if !cx.is_inclusive_ancestor(eh, bp.0) {
                 return false;
             }
-            expand_for_granularity(cx, doc, bp, drag.granularity, Some(eh))
+            let (s, e) = expand_for_granularity(cx, doc, bp, drag.granularity, Some(eh));
+            (s, e, affinity)
         } else {
             let Some(pos) = cx
                 .with_layout(doc, |layout| layout.page_position_for_point(cx, doc, point))
@@ -387,21 +403,28 @@ pub(crate) fn mouse_drag<H: ScriptHost>(
                 && let Some(all_el) = outermost_user_select_all(cx, hit_el)
                 && !is_ua_shadow_root(cx, cx.root_node(all_el, false))
             {
-                user_select_all_bounds(cx, all_el)
+                let (s, e) = user_select_all_bounds(cx, all_el);
+                (s, e, CaretAffinity::Downstream)
             } else {
                 let Some(caret) = pos.caret else {
                     return false;
                 };
+                let affinity = if drag.granularity == PageDragGranularity::Character {
+                    caret_hit_affinity(caret)
+                } else {
+                    CaretAffinity::Downstream
+                };
                 let Some(bp) = caret_hit_to_boundary(cx, doc, caret) else {
                     return false;
                 };
-                expand_for_granularity(cx, doc, bp, drag.granularity, None)
+                let (s, e) = expand_for_granularity(cx, doc, bp, drag.granularity, None);
+                (s, e, affinity)
             }
         };
 
         let (start, end, backward) =
             combine_anchor_and_focus(cx, (anchor_start, anchor_end), (focus_start, focus_end));
-        crate::selection::set_user_selection(cx, doc, start, end, backward);
+        crate::selection::set_user_selection(cx, doc, start, end, backward, focus_affinity);
         true
     })
 }
@@ -437,7 +460,14 @@ pub(crate) fn select_all<H: ScriptHost>(
             return false;
         }
         let end = child_count(cx, node);
-        crate::selection::set_user_selection(cx, doc, (node, 0), (node, end), false);
+        crate::selection::set_user_selection(
+            cx,
+            doc,
+            (node, 0),
+            (node, end),
+            false,
+            CaretAffinity::Downstream,
+        );
         true
     });
     if applied {
@@ -528,6 +558,15 @@ fn is_ua_shadow_root<'gc>(cx: &ApiCx<'_, 'gc>, root: NodeRef<'gc>) -> bool {
         cx.user_agent_shadow_root(host)
             .is_some_and(|ua| Gc::ptr_eq(ua, root))
     })
+}
+
+fn caret_hit_affinity(hit: PageCaretHit) -> CaretAffinity {
+    match hit {
+        PageCaretHit::Text { affinity, .. } => affinity,
+        PageCaretHit::ElementEdge { .. } | PageCaretHit::EmptyContainer { .. } => {
+            CaretAffinity::Downstream
+        }
+    }
 }
 
 fn caret_hit_to_boundary<'gc>(

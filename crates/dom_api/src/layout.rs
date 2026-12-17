@@ -67,6 +67,53 @@ pub enum VerticalStep {
     Pages(i32),
 }
 
+/// One visual cluster span inside a rendered text run on a visual line, with
+/// DOM UTF-16 `[start, end)` offsets and viewport X `[x_left, x_right]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisualTextCluster {
+    pub start: u32,
+    pub end: u32,
+    pub x_left: f32,
+    pub x_right: f32,
+}
+
+/// One laid-out visual item on a line, ordered left-to-right in viewport X.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VisualLineItem {
+    Text {
+        node: NodeId,
+        is_rtl: bool,
+        clusters: Vec<VisualTextCluster>,
+    },
+    Atomic {
+        node: NodeId,
+        x_left: f32,
+        x_right: f32,
+    },
+}
+
+/// Explicit forced or soft line break ending a [`VisualLine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualLineEnd {
+    None,
+    SoftWrap,
+    Break(NodeId),
+    Newline { node: NodeId, offset: u32 },
+}
+
+/// One laid-out visual line in viewport CSS px for cross-node caret navigation
+/// and `Selection.modify()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualLine {
+    pub block: Option<NodeId>,
+    pub block_rtl: bool,
+    pub rect: RectF,
+    pub items: Vec<VisualLineItem>,
+    pub end: VisualLineEnd,
+    pub empty_block: Option<NodeId>,
+    pub starts_block: bool,
+}
+
 /// Renderer-side face status delta reported back into `dom::FontFace` and
 /// `dom::FontFaceSetData`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,6 +581,33 @@ pub trait FrameLayout: Any {
     ) -> bool {
         let _ = (cx, document, params);
         false
+    }
+
+    /// Scrolls the focus endpoint of `document`'s selection inside its focused
+    /// editing host into view (even when the selection is non-collapsed, e.g.
+    /// during Shift-extended keyboard navigation in `contenteditable`; Blink's
+    /// `FrameSelection::RevealSelection`). Nothing by default.
+    fn scroll_selection_focus_into_view<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        params: gfx::ScrollIntoViewParams,
+    ) -> bool {
+        let _ = (cx, document, params);
+        false
+    }
+
+    /// Updates layout for `document` and returns its laid-out [`VisualLine`]s
+    /// in viewport CSS px, scoped to `scope` (an editing host) when `Some`.
+    /// Returns `None` when no layout engine is attached (`NoLayout`).
+    fn visual_lines<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        scope: Option<NodeRef<'gc>>,
+    ) -> Option<Vec<VisualLine>> {
+        let _ = (cx, document, scope);
+        None
     }
 
     /// Scrolls the caret position at UTF-16 `offset` of text control `element`

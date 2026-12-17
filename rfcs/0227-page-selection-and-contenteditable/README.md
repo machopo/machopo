@@ -22,13 +22,13 @@
 現況（2026-12-17，`main`）：
 
 - **一般網頁文字無法滑鼠選取與複製**：`crates/dom_api/src/input.rs` 僅處理 `<input>`／`<textarea>` 的滑鼠選取，點擊或拖曳一般網頁段落完全不會產生 `Selection`，`Cmd/Ctrl+A` 與 `Cmd/Ctrl+C` 在一般頁面上亦不會全選或複製 `document.getSelection()`；`user-select` 僅影響 `cursor: auto` 的 I 形游標與反白繪製；`selectstart` 只註冊名稱未曾派發；`Selection.toString()` 直接輸出原始 DOM 字串，會夾帶 HTML 原始碼縮排空白、`display: none` 與 `user-select: none` 文字且段落無換行；跨 frame／跨 OOPIF 切換選取時不會清除原 frame 的選取。
-- **跨 Shadow Boundary 選取與標準方法缺口**：`crates/dom_api/src/selection.rs` 的 `ordered()` 在端點跨 tree scope 時會直接收合選取，且缺少 `Selection.getComposedRanges()` 與 `Selection.modify()`（造成 `tests/wpt/metadata/selection/idlharness.window.js.ini` 與 `selection/shadow-dom/` 持續失敗）。
+- **跨 Shadow Boundary 選取與標準方法缺口**：`crates/dom_api/src/selection.rs` 的 `ordered()` 在端點跨 tree scope 時會直接收合選取，且缺少 `Selection.getComposedRanges()` 與 `Selection.modify()`（造成 `selection/idlharness.window.js` 與 `selection/shadow-dom/` 持續失敗）。
 - **`contenteditable` 只能 focus 不能編輯**：`crates/dom/src/editing.rs` 已實作 `ContentEditable`、`:read-write`、`is_editing_host` 與 focus 定位，`crates/paint/src/lib.rs` 亦已能繪製一般 `::selection` 與收合 caret，但鍵盤打字／刪除／換行／剪下貼上／Undo-Redo、`UpdateTextInputState` 與系統 IME 全部綁死在 `is_text_editable`（`<input>`/`<textarea>`）；`InputEvent` 缺少現代富文字編輯器（ProseMirror／TipTap／CodeMirror 6／Lexical）必用的 `getTargetRanges()` 與 `dataTransfer`；空的 `<div contenteditable></div>` 高度為 0（缺少 `HasLineIfEmpty`）無法點擊與顯示游標；且 `crates/renderer/src/frame_view.rs` 尚未收集同行程子 iframe 內的游標與 IME 底線。
 
 ### 目標
 
 1. 讓一般網頁文字具備與 Chrome 一致的滑鼠點擊／拖曳／Shift+點／雙擊／三擊選取、拖曳自動捲動、`user-select`、`selectstart`、`Cmd/Ctrl+A`/`C`、排版感知 `Selection.toString()` 與每分頁跨 OOPIF 單一活躍選取。
-2. 完整支援跨 Shadow Boundary 選取與 `Selection.getComposedRanges()`，並實作 `Selection.modify()`，將 `tests/wpt/metadata/selection/idlharness.window.js.ini` 歸零並大幅收斂 `selection/` WPT。
+2. 完整支援跨 Shadow Boundary 選取與 `Selection.getComposedRanges()`，並實作 `Selection.modify()`，將 `selection/idlharness.window.js` 轉為全綠並大幅收斂 `selection/` WPT。
 3. 讓 `contenteditable="true"` 與 `"plaintext-only"` 具備完整日常編輯能力（空行高度、跨節點視覺行導覽、打字與 NBSP 空白保護、Enter 拆段／`<br>`、跨節點刪除與段落合併、`contenteditable="false"` 原子保護、純文字剪貼簿、系統 IME、有界 DOM Undo/Redo，以及 `InputEvent.getTargetRanges()`／`dataTransfer`）。
 4. 全程零新增 `unsafe`、零新增外部 crate、零新增 `legacy_unbounded`（新增 2 則固定 0-byte 跨行程選取訊息皆帶 `#[derive(MaxWireLen)]` 與 `/// @boundary`）、`dom_wasm` WIT 零擴張，且不動 `compositor`/`viz` 像素邏輯。
 
@@ -225,6 +225,12 @@
 10. **（`2-1A`）跨 Shadow Boundary 時傳統單樹 API 與 `liveRange` 反向更新**：同樹選取維持既有單一 `Range` 快速路徑（零額外 GC 配置）；跨 Shadow Boundary（`setBaseAndExtent`、`extend`、跨 Shadow 滑鼠拖選）時，composed 軌以 shadow-including tree order 記錄真實跨樹端點與 `direction`，傳統單樹 `range` 收合於 `composed_end`（使 `rangeCount === 1`、`isCollapsed === true`、`anchorNode === focusNode === composed_end.0`、`getRangeAt(0)` 回傳該收合 `Range`）。若腳本直接改動 `getRangeAt(0)` 之 `liveRange` 跨出原樹，`liveRange` 依 DOM 規範收合，同時保留 Selection 的 composed 跨樹範圍（僅新 `start` 落於舊 `end` 之後才雙軌收合）。不選隱藏跨樹傳統 Range 為 `rangeCount === 0`（`2-1B`）。
 11. **（`2-2A`）移除 Shadow Host（或其祖先）時 `Selection` 雙軌更新策略**：移除 shadow-including 祖先時，原有交給 JS 的舊 `Range` 物件依 DOM 規範不動並切斷與 Selection 關聯；Selection 的 composed 端點依 Blink `SelectionEditor::NodeWillBeRemoved` 重設至被移除節點於父層的位置 `(parent, index)`，且若調整後兩端點回到同一樹則同步建立指向新端點的傳統單樹 `Range`（維持傳統 API 與 `getComposedRanges()` 一致）。不選將傳統軌清零而僅保留 composed 軌（`2-2B`）。
 12. **（`2-3A`）跨 Shadow 滑鼠選取、繪製、`Selection.toString()`／複製與 `containsNode()` 邊界**：滑鼠拖曳／`Shift+點`／雙擊／三擊允許跨越一般 author open 與 closed shadow boundary（仍排除 UA shadow，editing host 內維持夾於該 host）；繪製（`renderer/src/selection.rs`）與排版感知 `Selection.toString()`／`Cmd/Ctrl+C`（`layout/src/inner_text.rs`）統一讀取 composed 端點並走 flat tree（`<slot>` 重排時自動按視覺順序排齊，而 `getComposedRanges()`／`direction` 嚴格遵守 shadow-including tree order）；同步修正 `Selection.containsNode()` 走 flat tree 排除未分配 host 子節點與未生效 slot fallback，並重新啟用驗證 `cross-shadow-boundary-6.html`。不選僅限 open shadow 跨選或維持 `containsNode()` 現狀（`2-3B`）。
+
+2026-12-17 確認（第 3 階段細部決定）：
+
+13. **（`3-1A`）空 `contenteditable` 行高（`HasLineIfEmpty`）適用範圍與 `empty_line` 拆分**：比照 Blink `LayoutBlock::HasLineIfEmpty()`，`LayoutBox::empty_line` 擴充適用於文字控制項 inner editor 與 block-container editing host（`is_editing_host`，auto height 且實測內容高小於 1 行時撐開為單行高）；獨立出 `is_inner_editor: bool` 專管表單控制項的 +1 CSS px 水平捲動保留，`line_after_final_break` 同時啟用於 inner editor 與 `white-space: pre / pre-wrap` 的 editing host；editing host 內的空子區塊（無 `<br>` 的 `<p></p>`／`<div></div>`）維持 0 高度；動態變更 `contenteditable` 屬性時重建對應 box。不選對所有內層空子區塊全面撐高（`3-1B`）。
+14. **（`3-2A`）跨節點游標移動引擎、`Selection.modify()` 粒度與 Bidi／`CaretAffinity` 策略**：於 `dom::Selection` 新增 1-byte `Cell<CaretAffinity>`（零新增 GC 欄位）與垂直移動 `preferred_x` 記錄（同步由 `EventHandler` 鍵盤與 `Selection.modify` 共用），游標繪製依實際 affinity 區分軟換行尾／下行首；導覽引擎採 Layout 驅動（對應 Blink `SelectionModifier` ＋ `NGInlineCursor`），支援全部 9 種標準粒度（`character`、`word`、`sentence`、`line`、`paragraph`、`lineboundary`、`sentenceboundary`、`paragraphboundary`、`documentboundary`），跳過 CSS 摺疊空白與不可見節點，將 `<br>`、保留 `\n`、replaced 元素與 `contenteditable="false"` 視為原子停靠點，editing host 內嚴格夾界；視覺行與 `PageUp`/`PageDown` 依 `BoxFragment::lines` 與視口座標跨區塊（含 flex／grid 與空 editing host）移動；`forward`/`backward` 走邏輯序、`left`/`right` 依區塊方向與同行 Bidi 視覺 run 順序移動；無 layout 時安全退回 DOM 走訪。不選純邏輯序且不支援 Bidi／跨塊視覺行（`3-2B`）。
+15. **（`3-3A`）同行程子 `<iframe>` 游標／組字繪製修復與 `FrameView::text_input_state` 擴充**：將 `FrameView::update_selection_and_caret` 改為遞迴收集 local root 與所有同行程子 `<iframe>` 的選區（涵蓋文字控制項與文件選區）並將唯一 `frame_focused` frame 的 `caret` 與 `composition` 匯總至 local root（共用單一 `PaintController` 與閃爍狀態）；擴充 `text_input_flags` 與 `text_input_state` 涵蓋連樹且非 `inert` 的 `contenteditable`（複用既有 `UpdateTextInputState`，零改線材），回報 `editable: true, ime_enabled: true` 與焦點端點 `caret_rect`（自動啟用系統 IME 候選窗定位與解除 macOS `Cmd+←/→` 衝突）；新增 `FrameLayout::scroll_selection_focus_into_view` 讓 `contenteditable` 非收合延伸選取同步捲入視野。不選僅處理主框架而忽略子 iframe 選取／非收合捲動（`3-3B`）。
 
 ## 待決定
 

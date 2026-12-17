@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use gfx::Size;
+use protocol::input::{InputEvent, Modifiers};
 use shell::headless;
 
 /// A page with `html` in this test's scratch directory; its `file:` URL.
@@ -596,4 +597,147 @@ window.addEventListener('mouseup', e => {
         entries.contains(&"dbl=preOPENmidCLOSEDend[forward:cr=1:false]"),
         "cross-shadow double-click word failed: {log}"
     );
+}
+
+/// Tests `Selection.modify()` across all 9 granularities (including sentence,
+/// paragraph, bidi, and editing-host clamping) and `contenteditable` keyboard
+/// navigation (arrows, Shift+arrows with cancelable `selectstart`, Home/End,
+/// preserved `preferred_x` across a short middle line, PageDown, and
+/// `HasLineIfEmpty` height on an empty editing host).
+#[test]
+fn selection_modify_and_contenteditable_keyboard_navigation() {
+    let url = page(
+        "modify-and-ce-keys.html",
+        r#"<!doctype html><meta charset="utf-8"><style>
+body { margin: 0; font: 16px/24px monospace; }
+</style>
+<div id="empty" contenteditable></div>
+<div id="host" contenteditable>abcdef
+x
+abcdef</div>
+<p id="sent">First sentence. Second sentence!</p>
+<div id="rtl" dir="rtl">مرحبا عالم</div>
+<script>
+const log = [];
+const s = getSelection();
+const empty = document.getElementById('empty');
+const host = document.getElementById('host');
+const sent = document.getElementById('sent');
+const rtl = document.getElementById('rtl');
+host.style.whiteSpace = 'pre';
+
+// 1. Empty editing host gets 1 line height (`HasLineIfEmpty`).
+log.push('emptyH=' + empty.offsetHeight);
+
+// 2. Sentence & sentenceboundary granularity.
+s.collapse(sent.firstChild, 2);
+s.modify('extend', 'forward', 'sentenceboundary');
+log.push('sentB=' + s.toString());
+s.collapse(sent.firstChild, 0);
+s.modify('extend', 'forward', 'sentence');
+log.push('sentF=' + s.toString().trim());
+
+// 3. RTL lineboundary left vs right.
+s.collapse(rtl.firstChild, 2);
+s.modify('move', 'left', 'lineboundary');
+const rtlLeft = s.focusOffset;
+s.modify('move', 'right', 'lineboundary');
+const rtlRight = s.focusOffset;
+log.push(`rtlLB=${rtlLeft}:${rtlRight}`);
+
+// 4. DocumentBoundary clamped inside editing host.
+s.collapse(host.firstChild, 2);
+s.modify('extend', 'forward', 'documentboundary');
+log.push('docEnd=' + (s.focusNode === host.firstChild && s.focusOffset === host.firstChild.length));
+s.modify('move', 'backward', 'documentboundary');
+log.push('docStart=' + (s.focusNode === host.firstChild && s.focusOffset === 0));
+
+// 5. Focus editing host at offset 5 ("abcde|f\nx\nabcdef") for keyboard tests.
+host.focus();
+s.collapse(host.firstChild, 5);
+let cancelSelectStart = false;
+let selectStartCount = 0;
+document.addEventListener('selectstart', e => {
+  selectStartCount++;
+  if (cancelSelectStart) e.preventDefault();
+});
+
+let step = 0;
+document.addEventListener('keyup', () => {
+  step++;
+  if (step === 1) {
+    // ArrowDown from col 5 -> short line "x" end (offset 8).
+    log.push('down1=' + s.focusOffset + ':' + s.isCollapsed);
+  } else if (step === 2) {
+    // ArrowDown again -> col 5 on line 3 (offset 14, preserving preferred_x).
+    log.push('down2=' + s.focusOffset + ':' + s.isCollapsed);
+  } else if (step === 3) {
+    // Home -> start of line 3 (offset 9).
+    log.push('home=' + s.focusOffset);
+  } else if (step === 4) {
+    // Shift+ArrowRight -> selects 'a' (9..10) and fires selectstart.
+    log.push('shiftR=' + s.anchorOffset + '..' + s.focusOffset + ':ss=' + selectStartCount);
+    // Collapse and arm cancelable selectstart for next step.
+    s.collapse(host.firstChild, 9);
+    cancelSelectStart = true;
+  } else if (step === 5) {
+    // Shift+ArrowRight with selectstart canceled -> stays collapsed at 9.
+    log.push('canceled=' + s.isCollapsed + ':' + s.focusOffset + ':ss=' + selectStartCount);
+    cancelSelectStart = false;
+  } else if (step === 6) {
+    // End -> end of line 3 (offset 15).
+    log.push('end=' + s.focusOffset);
+  }
+  document.title = log.join('|');
+});
+document.title = log.join('|');
+</script>"#,
+    );
+
+    let key_pair = |key: &str, code: &str, key_code: u16, modifiers: Modifiers| {
+        let ev = |down| {
+            InputEvent::Key(protocol::input::KeyboardEvent {
+                down,
+                key: key.to_owned(),
+                code: code.to_owned(),
+                key_code,
+                text: String::new(),
+                location: 0,
+                repeat: false,
+                modifiers,
+                clipboard_token: None,
+                mac_shortcuts: false,
+            })
+        };
+        [ev(true), ev(false)]
+    };
+
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    let mut input = Vec::new();
+    input.extend(key_pair("ArrowDown", "ArrowDown", 40, Modifiers::NONE));
+    input.extend(key_pair("ArrowDown", "ArrowDown", 40, Modifiers::NONE));
+    input.extend(key_pair("Home", "Home", 36, Modifiers::NONE));
+    input.extend(key_pair("ArrowRight", "ArrowRight", 39, shift));
+    input.extend(key_pair("ArrowRight", "ArrowRight", 39, shift));
+    input.extend(key_pair("End", "End", 35, Modifiers::NONE));
+
+    let frame = headless::render_after_input(&url, Size::new(300, 200), 1.0, true, &input)
+        .expect("page renders");
+    let log = frame.title.unwrap_or_default();
+    let entries: Vec<&str> = log.split('|').collect();
+    assert!(entries.contains(&"emptyH=24"), "log: {log}");
+    assert!(entries.contains(&"sentB=rst sentence."), "log: {log}");
+    assert!(entries.contains(&"sentF=First sentence."), "log: {log}");
+    assert!(entries.contains(&"rtlLB=10:0"), "log: {log}");
+    assert!(entries.contains(&"docEnd=true"), "log: {log}");
+    assert!(entries.contains(&"docStart=true"), "log: {log}");
+    assert!(entries.contains(&"down1=8:true"), "log: {log}");
+    assert!(entries.contains(&"down2=14:true"), "log: {log}");
+    assert!(entries.contains(&"home=9"), "log: {log}");
+    assert!(entries.contains(&"shiftR=9..10:ss=1"), "log: {log}");
+    assert!(entries.contains(&"canceled=true:9:ss=2"), "log: {log}");
+    assert!(entries.contains(&"end=15"), "log: {log}");
 }

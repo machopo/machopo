@@ -139,6 +139,7 @@ mod script;
 mod scroll;
 mod select;
 mod selection;
+mod selection_modify;
 mod shadow_root;
 mod slot;
 mod storage;
@@ -266,7 +267,8 @@ pub use intersection_observer::{
 };
 pub use layout::{
     FontFaceStatusChange, FontLoadingHost, FontLoadingUpdates, FontMatchQuery, FrameLayout, Hit,
-    LayoutCell, Layouts, PageCaretHit, PagePositionHit, VerticalStep,
+    LayoutCell, Layouts, PageCaretHit, PagePositionHit, VerticalStep, VisualLine, VisualLineEnd,
+    VisualLineItem, VisualTextCluster,
 };
 pub use lifecycle::{
     DocumentReadiness, LoadCheck, check_completed, dispatch_remote_frame_load, document_ready,
