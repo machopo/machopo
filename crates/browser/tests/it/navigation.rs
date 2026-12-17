@@ -1239,9 +1239,8 @@ pub(crate) fn server(routes: &[(&str, Route)]) -> TestServer {
 
 #[test]
 fn file_url_is_fetched_by_the_browser_and_parsed_by_the_renderer() {
-    let dir = std::env::temp_dir().join(format!("machopo-navigation-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("page one.html");
+    let temp = base::ScopedTempDir::new("navigation").unwrap();
+    let path = temp.path().join("page one.html");
     std::fs::write(
         &path,
         "<!DOCTYPE html><title>  Hello \n world </title><p>body",
@@ -1252,7 +1251,6 @@ fn file_url_is_fetched_by_the_browser_and_parsed_by_the_renderer() {
     let (committed, title) = navigate(&url);
     assert_eq!(committed, url);
     assert_eq!(title, "Hello world");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3321,8 +3319,8 @@ document.querySelector('base').setAttribute('href', '/later/');
 
     #[test]
     fn a_local_file_may_open_another() {
-        let dir = std::env::temp_dir().join(format!("machopo-links-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = base::ScopedTempDir::new("links").unwrap();
+        let dir = temp.path();
         std::fs::write(dir.join("one.html"), page(&["two.html"])).unwrap();
         std::fs::write(dir.join("two.html"), "<title>two</title>").unwrap();
         let url = |name: &str| browser::loader::file_url(&dir.join(name)).unwrap();
@@ -3334,7 +3332,6 @@ document.querySelector('base').setAttribute('href', '/later/');
             url("two.html")
         );
         web_contents.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A local file's child frame may open another, its parent asking (the
@@ -3343,8 +3340,8 @@ document.querySelector('base').setAttribute('href', '/later/');
     /// shows a web page.
     #[test]
     fn a_local_files_child_frame_opens_local_files() {
-        let dir = std::env::temp_dir().join(format!("machopo-child-files-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = base::ScopedTempDir::new("child-files").unwrap();
+        let dir = temp.path();
         let url = |name: &str| browser::loader::file_url(&dir.join(name)).unwrap();
         std::fs::write(dir.join("s.css"), "div { color: green }").unwrap();
         std::fs::write(
@@ -3401,7 +3398,6 @@ document.querySelector('base').setAttribute('href', '/later/');
             [url("s.css")]
         );
         web_contents.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

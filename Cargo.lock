@@ -2673,6 +2673,7 @@ dependencies = [
 name = "indexed_db"
 version = "0.0.1"
 dependencies = [
+ "base",
  "crossbeam-channel",
  "protocol",
  "sha2",

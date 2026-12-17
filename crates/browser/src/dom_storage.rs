@@ -2033,10 +2033,8 @@ mod tests {
 
     #[test]
     fn clear_for_storage_key_clears_local_disk_session_and_notifies_silently() {
-        let dir =
-            std::env::temp_dir().join(format!("machopo-dom-storage-csd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = base::ScopedTempDir::new("dom-storage-csd").unwrap();
+        let dir = temp.path().to_owned();
 
         let sk_a =
             StorageKey::first_party(&url::Url::parse("https://a.example/").unwrap().origin());
@@ -2221,8 +2219,6 @@ mod tests {
             }),
         );
         rx2.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Tampered or oversized `LocalStorage` SQLite rows on disk are re-validated
@@ -2231,11 +2227,8 @@ mod tests {
     /// `LocalStorage::open` always produces a valid `BoundedStorageAreaItems`.
     #[test]
     fn read_and_open_enforce_quota_and_wire_budget_on_tampered_disk_db() {
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-dom-storage-tampered-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = base::ScopedTempDir::new("dom-storage-tampered").unwrap();
+        let dir = temp.path().to_owned();
         let key = StorageKey::first_party(
             &url::Url::parse("https://tampered.example/")
                 .unwrap()
@@ -2301,8 +2294,6 @@ mod tests {
             encoded.decode().unwrap(),
             vec![("k1".to_owned(), "v1".to_owned())]
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -180,11 +180,11 @@ fn a_local_scheme_is_timed_without_a_connection_and_named() {
     );
     assert_in_order(&timing_of(&response), before, TimeTicks::now());
 
-    let path = std::env::temp_dir().join(format!("machopo-timing-{}.txt", std::process::id()));
+    let temp = base::ScopedTempDir::new("timing").unwrap();
+    let path = temp.path().join("file.txt");
     std::fs::write(&path, "file").unwrap();
     let before = TimeTicks::now();
     let response = get(&network, &net::file_url(&path).unwrap());
-    let _ = std::fs::remove_file(&path);
     assert_eq!(response.head.protocol, "file");
     assert_in_order(&timing_of(&response), before, TimeTicks::now());
 

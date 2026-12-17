@@ -5,12 +5,10 @@
 //! and renderer `WebFontStore`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base::AtomicSequenceNumber;
 use base64::Engine;
 use browser::{NetworkContextParams, Profile, RendererLauncher, RendererProcess};
 use net::test_server::{Route, TestServer};
@@ -18,32 +16,8 @@ use shell::headless;
 
 static AHEM: &[u8] = include_bytes!("../../../../resources/test_fonts/Ahem.ttf");
 static PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-static TEMP_SEQ: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::starting_at(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEMP_SEQ.get_next();
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-shell-csd-{}-{}-{seq}",
-            std::process::id(),
-            label
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn profile(&self) -> Profile {
-        Profile::open(self.0.clone()).expect("profile opens")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn profile(dir: &base::ScopedTempDir) -> Profile {
+    Profile::open(dir.path()).expect("profile opens")
 }
 
 fn multi_process() -> RendererLauncher {
@@ -221,10 +195,10 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg || 'assertion fai
     );
 
     let server = TestServer::start(routes).expect("test server starts");
-    let dir = TempDir::new("wildcard");
+    let dir = base::ScopedTempDir::new("shell-csd-wildcard").unwrap();
 
     let first = headless::run_testharness_in_profile(
-        &dir.profile(),
+        &profile(&dir),
         &server.url("/"),
         Duration::from_secs(30),
         NetworkContextParams {
@@ -269,7 +243,7 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg || 'assertion fai
 
     // Reopen disk profile in a fresh StoragePartition + renderer process.
     let second = headless::run_testharness_in_profile(
-        &dir.profile(),
+        &profile(&dir),
         &server.url("/verify"),
         Duration::from_secs(30),
         NetworkContextParams {

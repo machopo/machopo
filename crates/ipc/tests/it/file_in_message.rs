@@ -23,28 +23,21 @@ use ipc::local::{self, Local};
 use serde::{Deserialize, Serialize};
 
 /// A file of its own with `bytes` in it, removed when the value goes.
-struct Scratch(PathBuf);
+struct Scratch {
+    path: PathBuf,
+    _dir: base::ScopedTempDir,
+}
 
 impl Scratch {
     fn new(bytes: &[u8]) -> Self {
-        static NEXT: base::AtomicSequenceNumber<u32> = base::AtomicSequenceNumber::<u32>::new();
-        let path = std::env::temp_dir().join(format!(
-            "machopo-ipc-file-{}-{}",
-            std::process::id(),
-            NEXT.get_next()
-        ));
+        let dir = base::ScopedTempDir::new("ipc-file").unwrap();
+        let path = dir.path().join("file");
         std::fs::write(&path, bytes).unwrap();
-        Self(path)
+        Self { path, _dir: dir }
     }
 
     fn open(&self) -> ReadOnlyFile {
-        ReadOnlyFile::open(&self.0).unwrap()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        ReadOnlyFile::open(&self.path).unwrap()
     }
 }
 
@@ -191,7 +184,7 @@ fn a_file_another_serializer_was_refused_is_left_open_nowhere() {
     assert!(
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&scratch.0)
+            .open(&scratch.path)
             .is_ok()
     );
 }
@@ -233,22 +226,19 @@ fn a_file_of_no_bytes_maps_to_no_bytes() {
 fn nobody_writes_an_open_file_but_it_may_be_renamed() {
     let scratch = Scratch::new(b"as it was");
     let file = scratch.open();
-    let write = || std::fs::OpenOptions::new().write(true).open(&scratch.0);
+    let write = || std::fs::OpenOptions::new().write(true).open(&scratch.path);
     assert!(write().is_err(), "opened to write while it is open");
     let mapped = file.map().unwrap();
     assert!(write().is_err(), "opened to write while it is mapped");
     // Moved out of the way, as an update puts a new one in its place:
     // what is mapped stays as it was.
-    let moved = Scratch(scratch.0.with_extension("old"));
-    std::fs::rename(&scratch.0, &moved.0).unwrap();
-    std::fs::write(&scratch.0, b"a new one").unwrap();
+    let moved = scratch.path.with_extension("old");
+    std::fs::rename(&scratch.path, &moved).unwrap();
+    std::fs::write(&scratch.path, b"a new one").unwrap();
     assert_eq!(&*mapped, b"as it was");
     drop(mapped);
     assert!(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&moved.0)
-            .is_ok(),
+        std::fs::OpenOptions::new().write(true).open(&moved).is_ok(),
         "once nothing has it open"
     );
 }
@@ -517,7 +507,7 @@ mod process {
         // The host's own handles are gone (the value was dropped as it
         // was sent): the child's keep writers out.
         #[cfg(windows)]
-        let write = |scratch: &Scratch| std::fs::OpenOptions::new().write(true).open(&scratch.0);
+        let write = |scratch: &Scratch| std::fs::OpenOptions::new().write(true).open(&scratch.path);
         #[cfg(windows)]
         assert!(write(&a).is_err() && write(&b).is_err());
         // One with no name any more: what the child is given is the open

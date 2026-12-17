@@ -1,6 +1,6 @@
 # base
 
-對應 Chromium 的 `base/`：各個 crate 共用、和瀏覽器無關的小工具，沒有依賴。現在有整數轉型（`numerics`）、序號（`SequenceNumber`、`AtomicSequenceNumber`）和預算（`budget`）。
+對應 Chromium 的 `base/`：各個 crate 共用、和瀏覽器無關的小工具，沒有依賴。現在有整數轉型（`numerics`）、序號（`SequenceNumber`、`AtomicSequenceNumber`）、預算（`budget`）和暫存目錄（`ScopedTempDir`）。
 
 ## 整數運算寫明溢位時怎麼辦
 
@@ -111,13 +111,23 @@ let task = manager.next(|q| wanted(q), timeout); // 擁有它的 thread
 - **同步等回答**（mojo 的 `[Sync]` 呼叫）：呼叫在送出之前用 `expect_reply(id)` 登記（回答可能在等之前就到），送不出去時 `forget_reply(id)`；`sync_wait(id, give_up)` 只等那個編號的回答，task 都留在 queue 裡；沒登記的、thread 不在了、或 `give_up` 照使用的人的狀態說放棄時回 `None`，放棄的編號拿掉。`post_reply` 交回答：只留給登記了、還沒有回答的呼叫，其他的（放棄了的、沒送出的、第二個、沒人問的）交還給呼叫的人（`Ok(Some(reply))`），表裡不留：同一種訊息也可能是非同步的請求的（renderer 的 `RequestFailed`），交還的由呼叫的人排成 task，其他的丟掉。這張表（`sequence_manager/sync_replies.rs`）由 `crates/protocol/tla/Requests.tla` 描述，改它要一起看模型（`sanity.py tla`）。
 - **`close`**：擁有它的 thread 不在了：queue 清掉，之後 post 回 `Closed`。
 
+## `ScopedTempDir`
+
+```rust
+let temp = base::ScopedTempDir::new("cookie-store")?;  // 系統的暫存目錄裡一個新的、空的目錄
+let dir = temp.path();
+// drop 時連同裡面的東西刪掉，panic unwind 時也是
+```
+
+Chromium 的 `base::ScopedTempDir`（`CreateUniqueTempDir`、`GetPath`）。名字是 `machopo-<label>-<pid>-<序號>`；同名的已經在（同一個 pid 的 process 被 kill 時留下的）就跳過、換下一個序號，不重用也不刪別人的。刪不掉的（Windows 上別的 process 還開著的檔案）留著，和 Chromium 一樣不報錯。被 kill 的 process 不會 drop，它的目錄留在暫存目錄裡。
+
 ## `census`
 
 binding 呼叫的計數（`census` feature，預設關）：`count(Kind)` 記這個 thread 多做了一個 scope、root 以外的東西，`Call::enter` 到它 drop 是一個 callback 的一次執行，`label` 給正在跑的 callback 標上成員的名字。每個 callback 的那一列只算它自己做的（它裡面呼叫的 callback 做的算它們自己的），寫到 `MACHOPO_CENSUS` 指定的檔案。root 的數目由呼叫的一方給（`Call::enter` 的 `roots`）：這個 crate 沒有相依，拿不到 heap 的計數。沒開 feature 時每個函式都是空的，呼叫的地方不用寫 `cfg`。
 
 ## 測試
 
-`budget` 的單元測試窮舉五步以內的記帳、加量、還（數量在上限附近），每一步對照一個簡單的模型（每一筆記了多少、合計、最多），另外讓八條 thread 同時記帳和還（任何時候都不超過上限，最後歸 0）。`sequence_manager` 的單元測試用兩個 queue、加一個低優先權的 queue 的小 `Spec`：順序、優先權（低的讓給其他 queue 晚 post 的 task、只擋到期的、延後的到期後還是低的）、延後的 task 取的時候才排、照給的時刻取、等待、同步等回答、`take_matching` 和 `put_back`、`post_with`、`close`。
+`budget` 的單元測試窮舉五步以內的記帳、加量、還（數量在上限附近），每一步對照一個簡單的模型（每一筆記了多少、合計、最多），另外讓八條 thread 同時記帳和還（任何時候都不超過上限，最後歸 0）。`sequence_manager` 的單元測試用兩個 queue、加一個低優先權的 queue 的小 `Spec`：順序、優先權（低的讓給其他 queue 晚 post 的 task、只擋到期的、延後的到期後還是低的）、延後的 task 取的時候才排、照給的時刻取、等待、同步等回答、`take_matching` 和 `put_back`、`post_with`、`close`。`ScopedTempDir` 的單元測試：每個是新的、空的，drop 和 panic 時連同裡面的東西刪掉，同名的已經在時跳過、不動它，建不了時回錯誤。
 
 ```sh
 cargo test -p base

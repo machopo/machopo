@@ -278,17 +278,12 @@ fn run_writer(mut database: Database, tasks: &Receiver<WriteTask>) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("machopo-content-settings-{}", std::process::id()))
-            .join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn scratch(name: &str) -> base::ScopedTempDir {
+        base::ScopedTempDir::new(&format!("content-settings-{name}")).unwrap()
     }
 
     fn origin(raw: &str) -> url::Origin {
@@ -323,12 +318,13 @@ mod tests {
 
     #[test]
     fn disk_profile_persists_allow_and_revoke_across_reopen() {
-        let dir = scratch("persist");
+        let temp = scratch("persist");
+        let dir = temp.path();
         let a = origin("https://a.example:8443/page");
         let b = origin("http://b.example/");
 
         {
-            let profile = Profile::open(&dir).unwrap();
+            let profile = Profile::open(dir).unwrap();
             let settings = ContentSettings::new(&profile).unwrap();
             assert!(settings.shared.writer.is_some());
             assert!(settings.set_popup_allowed(&a, true));
@@ -339,7 +335,7 @@ mod tests {
 
         // Reopen and verify both origins were loaded synchronously.
         {
-            let profile = Profile::open(&dir).unwrap();
+            let profile = Profile::open(dir).unwrap();
             let settings = ContentSettings::new(&profile).unwrap();
             assert!(settings.is_popup_allowed(&a));
             assert!(settings.is_popup_allowed(&b));
@@ -353,7 +349,7 @@ mod tests {
 
         // Reopen again and verify the revocation persisted.
         {
-            let profile = Profile::open(&dir).unwrap();
+            let profile = Profile::open(dir).unwrap();
             let settings = ContentSettings::new(&profile).unwrap();
             assert!(!settings.is_popup_allowed(&a));
             assert!(settings.is_popup_allowed(&b));
@@ -364,13 +360,13 @@ mod tests {
 
     #[test]
     fn corrupt_database_file_recovers_cleanly() {
-        let dir = scratch("corrupt");
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = scratch("corrupt");
+        let dir = temp.path();
         std::fs::write(dir.join(DATABASE), b"not a sqlite database").unwrap();
 
         let a = origin("https://recovered.example/");
         {
-            let profile = Profile::open(&dir).unwrap();
+            let profile = Profile::open(dir).unwrap();
             let settings = ContentSettings::new(&profile).unwrap();
             assert!(!settings.is_popup_allowed(&a));
             assert!(settings.set_popup_allowed(&a, true));
@@ -379,7 +375,7 @@ mod tests {
         }
         assert!(dir.join(format!("{DATABASE}.corrupt")).exists());
 
-        let profile = Profile::open(&dir).unwrap();
+        let profile = Profile::open(dir).unwrap();
         let settings = ContentSettings::new(&profile).unwrap();
         assert!(settings.is_popup_allowed(&a));
         settings.close();

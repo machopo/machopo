@@ -314,24 +314,19 @@ fn score(indexed: &Indexed, now: Time) -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use crate::http_cache::sql_store::SqlStoreThread;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-http-cache-disk-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn scratch(name: &str) -> base::ScopedTempDir {
+        base::ScopedTempDir::new(&format!("http-cache-disk-{name}")).unwrap()
     }
 
-    fn backend(name: &str, max_size: u64) -> (DiskBackend, SqlStoreThread) {
-        let (store, thread, loaded) = SqlStore::open(&scratch(name), || {}).unwrap();
+    /// The directory first: it goes last, after the store's thread.
+    fn backend(name: &str, max_size: u64) -> (base::ScopedTempDir, DiskBackend, SqlStoreThread) {
+        let temp = scratch(name);
+        let (store, thread, loaded) = SqlStore::open(temp.path(), || {}).unwrap();
         assert_eq!(loaded.blocking_recv().unwrap(), []);
-        (DiskBackend::new(store, max_size), thread)
+        (temp, DiskBackend::new(store, max_size), thread)
     }
 
     fn entry(key: &str, size: u64, last_used: i64) -> IndexEntry {
@@ -346,7 +341,7 @@ mod tests {
 
     #[test]
     fn of_two_the_one_long_unused_times_big_goes_first() {
-        let (mut disk, _thread) = backend("score", 1000);
+        let (_temp, mut disk, _thread) = backend("score", 1000);
         // Scores: 1e6 * 310, 6e5 * 900, 0. Least recently used would take
         // the small old one first.
         disk.load(
@@ -365,7 +360,7 @@ mod tests {
 
     #[test]
     fn past_95_percent_it_goes_down_to_90() {
-        let (mut disk, _thread) = backend("watermarks", 1000);
+        let (_temp, mut disk, _thread) = backend("watermarks", 1000);
         // 950: not past it.
         disk.load(vec![entry("a", 40, 0), entry("b", 890, 900_000)], NOW);
         disk.load(vec![entry("c", 20, 999_000)], NOW);
@@ -395,7 +390,7 @@ mod tests {
 
     #[test]
     fn a_304_that_grows_an_entry_evicts() {
-        let (mut disk, _thread) = backend("304", 1000);
+        let (_temp, mut disk, _thread) = backend("304", 1000);
         disk.load(vec![entry("old", 100, 0), entry("b", 100, 1_000_000)], NOW);
         let grown = StoredResponse {
             headers: vec![("x".to_owned(), "x".repeat(899))],
@@ -408,8 +403,9 @@ mod tests {
 
     #[test]
     fn a_read_is_a_use_and_is_written() {
-        let dir = scratch("used");
-        let (store, thread, _) = SqlStore::open(&dir, || {}).unwrap();
+        let temp = scratch("used");
+        let dir = temp.path();
+        let (store, thread, _) = SqlStore::open(dir, || {}).unwrap();
         let mut disk = DiskBackend::new(store, 1000);
         for key in ["a", "b"] {
             disk.begin(key, &head());
@@ -423,7 +419,7 @@ mod tests {
         assert!(disk.read("b", NOW).is_none());
         drop(thread);
         // And kept so.
-        let (_store, _thread, loaded) = SqlStore::open(&dir, || {}).unwrap();
+        let (_store, _thread, loaded) = SqlStore::open(dir, || {}).unwrap();
         let used: Vec<_> = loaded
             .blocking_recv()
             .unwrap()
@@ -435,15 +431,15 @@ mod tests {
 
     #[test]
     fn an_entry_takes_an_eighth_or_5_mib() {
-        let (disk, _thread) = backend("entry-size", 80 * 1024 * 1024);
+        let (_temp, disk, _thread) = backend("entry-size", 80 * 1024 * 1024);
         assert_eq!(disk.max_entry_size(), 10 * 1024 * 1024);
-        let (disk, _thread) = backend("entry-size-small", 1000);
+        let (_temp, disk, _thread) = backend("entry-size-small", 1000);
         assert_eq!(disk.max_entry_size(), 5 * 1024 * 1024);
     }
 
     #[test]
     fn its_size_follows_its_entries() {
-        let (mut disk, _thread) = backend("sizes", 1_000_000);
+        let (_temp, mut disk, _thread) = backend("sizes", 1_000_000);
         disk.load(vec![entry("a", 100, 0), entry("b", 200, 0)], NOW);
         assert_eq!(disk.size(), 300);
         // Replaced, the old size goes.
@@ -510,11 +506,8 @@ mod preferred_size_tests {
 
     #[test]
     fn a_folders_size_goes_by_its_disk() {
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-http-cache-size-{}/made",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = base::ScopedTempDir::new("http-cache-size").unwrap();
+        let dir = temp.path().join("made");
         let size = preferred_size_for(&dir);
         assert!(dir.is_dir());
         let available = ipc::platform::available_disk_space(&dir).unwrap();

@@ -1214,7 +1214,8 @@ mod tests {
         use std::io::Write as _;
         use std::os::windows::io::IntoRawHandle as _;
 
-        let path = std::env::temp_dir().join(format!("machopo-ipc-{}.txt", std::process::id()));
+        let temp = base::ScopedTempDir::new("ipc").unwrap();
+        let path = temp.path().join("file.txt");
         let file = std::fs::File::create(&path).unwrap();
         // As a child has it: inheritable, and its own by the value alone.
         assert!(inherited_by_children(file.as_handle(), true));
@@ -1227,7 +1228,6 @@ mod tests {
         assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "a child would inherit it");
         drop(taken);
         assert_eq!(std::fs::read(&path).unwrap(), b"written");
-        let _ = std::fs::remove_file(&path);
 
         // A pipe's end is no file, and stays its owner's.
         let (_reader, writer) = io::pipe().unwrap();

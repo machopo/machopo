@@ -1178,8 +1178,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_copied_zone_is_named_by_the_file_it_is_a_copy_of() {
-        let dir = std::env::temp_dir().join(format!("machopo-zoneinfo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = base::ScopedTempDir::new("zoneinfo").unwrap();
+        let dir = temp.path();
         let zoneinfo = dir.join("zoneinfo");
         let write = |zone: &str, bytes: &[u8]| {
             let path = zoneinfo.join(zone);
@@ -1214,7 +1214,6 @@ mod tests {
         assert_eq!(named(b"TZif of its own"), None);
         assert_eq!(named(b"TZif odd"), None);
         assert_eq!(linux::zone_copied(&dir.join("none"), &zoneinfo), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1333,14 +1332,14 @@ mod tests {
     #[test]
     fn a_file_handed_to_a_renderer_is_named_after_it_once_it_has_an_id() {
         use std::io::Write as _;
-        let dir = std::env::temp_dir().join(format!("machopo-handed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // Removed last, after the files made in it are closed.
+        let temp = base::ScopedTempDir::new("handed").unwrap();
+        let dir = temp.path();
         let path = dir.join("trace.pftrace");
         let mut handed = windows::Handed::make(path.as_os_str()).unwrap();
         assert_ne!(handed.value(), 0);
         // Made beside the path, under another name.
-        let made: Vec<_> = std::fs::read_dir(&dir)
+        let made: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
@@ -1353,13 +1352,11 @@ mod tests {
         drop(handed);
         let named = dir.join("trace.pftrace.4321");
         assert_eq!(std::fs::read(&named).unwrap(), b"before after");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
         // Another for the same path is another file.
-        let first = windows::Handed::make(path.as_os_str()).unwrap();
-        let second = windows::Handed::make(path.as_os_str()).unwrap();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
-        drop((first, second));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _first = windows::Handed::make(path.as_os_str()).unwrap();
+        let _second = windows::Handed::make(path.as_os_str()).unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3);
     }
 
     #[cfg(target_os = "macos")]

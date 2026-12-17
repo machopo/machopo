@@ -655,19 +655,12 @@ pub(crate) fn rows(dir: &Path, table: &str) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-http-cache-store-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> base::ScopedTempDir {
+        base::ScopedTempDir::new(&format!("http-cache-store-{name}")).unwrap()
     }
 
     fn open(dir: &Path) -> (SqlStore, SqlStoreThread, Vec<IndexEntry>) {
@@ -702,8 +695,9 @@ mod tests {
 
     #[test]
     fn an_entry_written_is_read_again_after_a_restart() {
-        let dir = scratch("restart");
-        let (store, thread, entries) = open(&dir);
+        let temp = scratch("restart");
+        let dir = temp.path();
+        let (store, thread, entries) = open(dir);
         assert_eq!(entries, []);
         store.begin("k", head());
         store.append("k", Bytes::from_static(b"p {"));
@@ -711,7 +705,7 @@ mod tests {
         store.finish("k", Time::from_unix_micros(5_000));
         let read_now = read(&store, "k").unwrap();
         drop(thread);
-        let (store, _thread, entries) = open(&dir);
+        let (store, _thread, entries) = open(dir);
         let again = read(&store, "k").unwrap();
         assert_eq!(read_now, again);
         // Its head as it was, its body as it came, in one piece.
@@ -746,8 +740,9 @@ mod tests {
 
     #[test]
     fn a_body_is_written_in_pieces_as_it_comes() {
-        let dir = scratch("pieces");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("pieces");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         store.begin("k", head());
         let piece = Bytes::from(vec![7u8; 200 * 1024]);
         for _ in 0..6 {
@@ -758,31 +753,33 @@ mod tests {
         assert_eq!(body(&response), [7u8; 1200 * 1024]);
         drop(thread);
         // 600 KiB, 600 KiB: a row each time 512 KiB or more is held.
-        assert_eq!(rows(&dir, "blobs"), 2);
+        assert_eq!(rows(dir, "blobs"), 2);
     }
 
     #[test]
     fn what_isnt_complete_isnt_read_and_goes_at_the_next_start() {
-        let dir = scratch("incomplete");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("incomplete");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         store.begin("k", head());
         store.append("k", Bytes::from(vec![1u8; WRITE_BUFFER]));
         assert_eq!(read(&store, "k"), None);
         // The browser goes before the load ends.
         drop(thread);
-        assert_eq!(rows(&dir, "resources"), 1);
-        assert_eq!(rows(&dir, "blobs"), 1);
-        let (_store, thread, entries) = open(&dir);
+        assert_eq!(rows(dir, "resources"), 1);
+        assert_eq!(rows(dir, "blobs"), 1);
+        let (_store, thread, entries) = open(dir);
         assert_eq!(entries, []);
         drop(thread);
-        assert_eq!(rows(&dir, "resources"), 0);
-        assert_eq!(rows(&dir, "blobs"), 0);
+        assert_eq!(rows(dir, "resources"), 0);
+        assert_eq!(rows(dir, "blobs"), 0);
     }
 
     #[test]
     fn a_write_begun_again_drops_the_one_before() {
-        let dir = scratch("begun-again");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("begun-again");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         store.begin("k", head());
         store.append("k", Bytes::from(vec![1u8; WRITE_BUFFER]));
         store.begin("k", head());
@@ -790,14 +787,15 @@ mod tests {
         store.finish("k", Time::UNIX_EPOCH);
         assert_eq!(body(&read(&store, "k").unwrap()), b"x");
         drop(thread);
-        assert_eq!(rows(&dir, "resources"), 1);
-        assert_eq!(rows(&dir, "blobs"), 1);
+        assert_eq!(rows(dir, "resources"), 1);
+        assert_eq!(rows(dir, "blobs"), 1);
     }
 
     #[test]
     fn an_abandoned_write_goes_and_leaves_the_last_entry() {
-        let dir = scratch("abandon");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("abandon");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         store.begin("k", head());
         store.append("k", Bytes::from_static(b"old"));
         store.finish("k", Time::UNIX_EPOCH);
@@ -806,14 +804,15 @@ mod tests {
         store.abandon("k");
         assert_eq!(body(&read(&store, "k").unwrap()), b"old");
         drop(thread);
-        assert_eq!(rows(&dir, "resources"), 1);
-        assert_eq!(rows(&dir, "blobs"), 1);
+        assert_eq!(rows(dir, "resources"), 1);
+        assert_eq!(rows(dir, "blobs"), 1);
     }
 
     #[test]
     fn a_finished_write_replaces_the_last_entry() {
-        let dir = scratch("replace");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("replace");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         for text in [&b"old"[..], b"new"] {
             store.begin("k", head());
             store.append("k", Bytes::copy_from_slice(text));
@@ -825,14 +824,15 @@ mod tests {
         }
         assert_eq!(body(&read(&store, "k").unwrap()), b"new");
         drop(thread);
-        assert_eq!(rows(&dir, "resources"), 1);
-        assert_eq!(rows(&dir, "blobs"), 1);
+        assert_eq!(rows(dir, "resources"), 1);
+        assert_eq!(rows(dir, "blobs"), 1);
     }
 
     #[test]
     fn remove_touch_and_clear() {
-        let dir = scratch("remove");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("remove");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         for key in ["a", "b"] {
             store.begin(key, head());
             store.append(key, Bytes::from_static(b"x"));
@@ -842,7 +842,7 @@ mod tests {
         store.remove("a");
         assert_eq!(read(&store, "a"), None);
         drop(thread);
-        let (store, thread, entries) = open(&dir);
+        let (store, thread, entries) = open(dir);
         let entries: Vec<_> = entries
             .into_iter()
             .map(|entry| (entry.key, entry.last_used))
@@ -860,14 +860,15 @@ mod tests {
         assert_eq!(read(&store, "b"), None);
         assert_eq!(read(&store, "c"), None);
         drop(thread);
-        assert_eq!(rows(&dir, "resources"), 0);
-        assert_eq!(rows(&dir, "blobs"), 0);
+        assert_eq!(rows(dir, "resources"), 0);
+        assert_eq!(rows(dir, "blobs"), 0);
     }
 
     #[test]
     fn vary_is_kept_as_its_digest() {
-        let dir = scratch("vary");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("vary");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         let request = [("cookie".to_owned(), "id=a-secret".to_owned())];
         let response = [("vary".to_owned(), "Cookie".to_owned())];
         for (key, vary) in [
@@ -889,8 +890,9 @@ mod tests {
 
     #[test]
     fn a_damaged_database_is_razed_and_the_cache_starts_over() {
-        let dir = scratch("razed");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("razed");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         for key in ["a", "b"] {
             store.begin(key, head());
             store.append(key, Bytes::from(vec![1u8; 64 * 1024]));
@@ -906,7 +908,7 @@ mod tests {
         std::fs::write(&path, file).unwrap();
         let razed = Arc::new(Mutex::new(0u32));
         let counted = Arc::clone(&razed);
-        let (store, thread, loaded) = SqlStore::open(&dir, move || {
+        let (store, thread, loaded) = SqlStore::open(dir, move || {
             let mut count = counted.lock().unwrap();
             *count = count.saturating_add(1);
         })
@@ -919,19 +921,20 @@ mod tests {
         store.finish("c", Time::UNIX_EPOCH);
         assert_eq!(body(&read(&store, "c").unwrap()), b"x");
         drop(thread);
-        assert_eq!(rows(&dir, "resources"), 1);
+        assert_eq!(rows(dir, "resources"), 1);
     }
 
     #[test]
     fn a_database_it_cant_open_keeps_nothing() {
-        let dir = scratch("newer");
+        let temp = scratch("newer");
+        let dir = temp.path();
         {
-            let mut db = Database::open(Some(&dir), DATABASE).unwrap();
+            let mut db = Database::open(Some(dir), DATABASE).unwrap();
             db.connection()
                 .pragma_update(None, "user_version", 99)
                 .unwrap();
         }
-        let (store, _thread, entries) = open(&dir);
+        let (store, _thread, entries) = open(dir);
         assert_eq!(entries, []);
         store.begin("k", head());
         store.finish("k", Time::UNIX_EPOCH);
@@ -940,8 +943,9 @@ mod tests {
 
     #[test]
     fn a_head_is_replaced_and_the_body_kept() {
-        let dir = scratch("head");
-        let (store, thread, _) = open(&dir);
+        let temp = scratch("head");
+        let dir = temp.path();
+        let (store, thread, _) = open(dir);
         store.begin("k", head());
         store.append("k", Bytes::from_static(b"body"));
         store.finish("k", Time::UNIX_EPOCH);
@@ -958,7 +962,7 @@ mod tests {
         // A key with no complete entry has none to update.
         store.update_head("none", new.clone(), 99, Time::from_unix_micros(9));
         drop(thread);
-        let (store, _thread, entries) = open(&dir);
+        let (store, _thread, entries) = open(dir);
         let read = read(&store, "k").unwrap();
         assert_eq!(
             read,

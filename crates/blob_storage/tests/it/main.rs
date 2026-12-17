@@ -11,7 +11,7 @@
     reason = "tests"
 )]
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -88,30 +88,17 @@ impl Drop for TestRuntime {
 
 struct TempFile {
     path: PathBuf,
+    _dir: base::ScopedTempDir,
 }
 
 impl TempFile {
     fn create(name: &str, contents: &[u8]) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test temp-file counter allocates only a handful of paths"
-        )]
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-blob-storage-test-{}-{seq}-{name}",
-            std::process::id()
-        ));
-        let mut file = File::create(&dir).expect("create temp file");
+        let dir = base::ScopedTempDir::new("blob-storage-test").unwrap();
+        let path = dir.path().join(name);
+        let mut file = File::create(&path).expect("create temp file");
         file.write_all(contents).expect("write temp file");
         file.sync_all().expect("sync temp file");
-        Self { path: dir }
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        Self { path, _dir: dir }
     }
 }
 

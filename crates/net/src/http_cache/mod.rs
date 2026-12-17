@@ -414,16 +414,11 @@ impl Drop for Recorder {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
     use sql_store::IndexEntry;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("machopo-http-cache-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    fn scratch(name: &str) -> base::ScopedTempDir {
+        base::ScopedTempDir::new(&format!("http-cache-{name}")).unwrap()
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -467,8 +462,9 @@ mod tests {
 
     #[test]
     fn a_recorder_on_disk_writes_as_it_comes() {
-        let dir = scratch("record");
-        let (cache, thread) = on_disk(&dir);
+        let temp = scratch("record");
+        let dir = temp.path();
+        let (cache, thread) = on_disk(dir);
         let pieces = [Bytes::from_static(b"ab"), Bytes::from_static(b"c")];
         record(&cache, "k", &pieces, true);
         let size = StoredResponse {
@@ -483,16 +479,17 @@ mod tests {
         record(&cache, "cut", &pieces, false);
         assert_eq!(cache.with_disk(|disk| disk.has("cut")), Some(false));
         drop((cache, thread));
-        assert_eq!(sql_store::rows(&dir, "resources"), 1);
-        let (cache, _thread) = on_disk(&dir);
+        assert_eq!(sql_store::rows(dir, "resources"), 1);
+        let (cache, _thread) = on_disk(dir);
         assert_eq!(block_on(cache.get("k")).unwrap().body.concat(), b"abc");
         assert_eq!(block_on(cache.get("cut")), None);
     }
 
     #[test]
     fn one_too_big_isnt_kept_on_disk() {
-        let dir = scratch("too-big");
-        let (cache, thread) = on_disk(&dir);
+        let temp = scratch("too-big");
+        let dir = temp.path();
+        let (cache, thread) = on_disk(dir);
         // An eighth of 1 GiB is 128 MiB: in pieces of 1 MiB.
         let piece = Bytes::from(vec![0u8; 1024 * 1024]);
         let pieces = vec![piece; 129];
@@ -500,16 +497,17 @@ mod tests {
         assert_eq!(cache.with_disk(|disk| disk.has("k")), Some(false));
         drop((cache, thread));
         // What was written of it went as it was given up on.
-        assert_eq!(sql_store::rows(&dir, "resources"), 0);
-        assert_eq!(sql_store::rows(&dir, "blobs"), 0);
-        let (cache, _thread) = on_disk(&dir);
+        assert_eq!(sql_store::rows(dir, "resources"), 0);
+        assert_eq!(sql_store::rows(dir, "blobs"), 0);
+        let (cache, _thread) = on_disk(dir);
         assert_eq!(block_on(cache.get("k")), None);
     }
 
     #[test]
     fn one_being_written_as_the_cache_clears_isnt_kept() {
-        let dir = scratch("cleared");
-        let (cache, _thread) = on_disk(&dir);
+        let temp = scratch("cleared");
+        let dir = temp.path();
+        let (cache, _thread) = on_disk(dir);
         let slot = cache.begin("k").ok().unwrap();
         let mut recorder = Recorder::new(slot, head());
         recorder.push(&Bytes::from_static(b"a"));
@@ -526,8 +524,9 @@ mod tests {
 
     #[test]
     fn an_entry_the_store_hasnt_is_forgotten() {
-        let dir = scratch("forgotten");
-        let (cache, _thread) = on_disk(&dir);
+        let temp = scratch("forgotten");
+        let dir = temp.path();
+        let (cache, _thread) = on_disk(dir);
         cache.with_disk(|disk| {
             disk.load(
                 vec![IndexEntry {
@@ -548,8 +547,9 @@ mod tests {
 
     #[test]
     fn removed_and_updated_on_disk_too() {
-        let dir = scratch("removed");
-        let (cache, thread) = on_disk(&dir);
+        let temp = scratch("removed");
+        let dir = temp.path();
+        let (cache, thread) = on_disk(dir);
         record(&cache, "gone", &[Bytes::from_static(b"a")], true);
         record(&cache, "big", &[Bytes::from_static(b"a")], true);
         cache.remove("gone");
@@ -561,7 +561,7 @@ mod tests {
         cache.update("big", huge);
         assert_eq!(cache.with_disk(|disk| disk.size()), Some(0));
         drop((cache, thread));
-        let (cache, _thread) = on_disk(&dir);
+        let (cache, _thread) = on_disk(dir);
         assert_eq!(block_on(cache.get("gone")), None);
         assert_eq!(block_on(cache.get("big")), None);
     }
@@ -586,9 +586,10 @@ mod tests {
         };
 
         for on_disk_mode in [false, true] {
-            let (cache, _thread) = if on_disk_mode {
-                let dir = scratch("selective-recorder");
-                let (c, t) = on_disk(&dir);
+            // Outlives the store's thread, which writes in it.
+            let temp = on_disk_mode.then(|| scratch("selective-recorder"));
+            let (cache, _thread) = if let Some(temp) = &temp {
+                let (c, t) = on_disk(temp.path());
                 (c, Some(t))
             } else {
                 (HttpCache::default(), None)

@@ -2619,9 +2619,7 @@ fn to_wire_op_result(result: TxOpResult, collector: &mut BlobCollector) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Condvar;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use ::blob_storage::BlobStorageConfig;
@@ -2642,34 +2640,6 @@ mod tests {
     }
 
     use super::*;
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "unique temp profile suffix in unit test"
-            )]
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "machopo-idb-host-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
 
     type GateState = (Mutex<(bool, bool)>, Condvar);
 
@@ -2749,7 +2719,6 @@ mod tests {
     }
 
     struct Harness {
-        _temp: Option<TempDir>,
         network: NetworkContext,
         blobs: BlobStorageContext,
         live_renderers: LiveRendererGate,
@@ -2762,12 +2731,14 @@ mod tests {
         pending: VecDeque<IdbClientEvent>,
         /// The requests the renderer was told failed, in order.
         failed: Vec<(u64, RequestFailure)>,
+        /// The profile's, last: it goes after what writes in it.
+        _temp: Option<base::ScopedTempDir>,
     }
 
     impl Harness {
-        fn new(temp: Option<TempDir>) -> Self {
+        fn new(temp: Option<base::ScopedTempDir>) -> Self {
             let profile = match &temp {
-                Some(dir) => Profile::open(&dir.path).unwrap(),
+                Some(dir) => Profile::open(dir.path()).unwrap(),
                 None => Profile::in_memory(),
             };
             let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
@@ -2782,7 +2753,6 @@ mod tests {
                 .unwrap();
             let origin = url::Url::parse("https://idb.example/").unwrap().origin();
             Self {
-                _temp: temp,
                 network,
                 blobs,
                 live_renderers,
@@ -2794,6 +2764,7 @@ mod tests {
                 storage_key: StorageKey::first_party(&origin),
                 pending: VecDeque::new(),
                 failed: Vec::new(),
+                _temp: temp,
             }
         }
 
@@ -3747,8 +3718,8 @@ mod tests {
 
     #[test]
     fn export_after_renderer_unregistered_mints_no_grant_and_releases_idb_lease() {
-        let temp = TempDir::new("lease-release");
-        let idb_dir = temp.path.join(DIRNAME);
+        let temp = base::ScopedTempDir::new("idb-host-lease-release").unwrap();
+        let idb_dir = temp.path().join(DIRNAME);
         let mut h = Harness::new(Some(temp));
         let conn = h.open_with_store(1, "retire");
         h.begin_rw(conn, 40);

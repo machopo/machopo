@@ -880,14 +880,8 @@ mod tests {
         )))
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-cookie-store-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> base::ScopedTempDir {
+        base::ScopedTempDir::new(&format!("cookie-store-{name}")).unwrap()
     }
 
     fn cookie(url: &str, line: &str, partition: Option<&CookiePartitionKey>) -> CanonicalCookie {
@@ -950,8 +944,9 @@ mod tests {
     /// encrypted and absent in plaintext on disk.
     #[test]
     fn the_database_keeps_what_the_store_is_told() {
-        let dir = scratch("keeps");
-        let (_, _, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let temp = scratch("keeps");
+        let dir = temp.path();
+        let (_, _, loaded) = open_loaded(dir, CommitOptions::default(), None);
         assert!(loaded.is_empty());
         let secret_val = "super-secret-session-token-9f8e7d6c";
         let one = cookie(
@@ -986,7 +981,7 @@ mod tests {
             None,
         );
         {
-            let (mut store, _thread, _) = open_loaded(&dir, CommitOptions::default(), None);
+            let (mut store, _thread, _) = open_loaded(dir, CommitOptions::default(), None);
             store.add_cookie(&replaced);
             for cookie in [&one, &two, &in_partition, &opaque, &gone] {
                 store.add_cookie(cookie);
@@ -1006,7 +1001,7 @@ mod tests {
             "plaintext cookie value must never appear in the Cookies file on disk"
         );
 
-        let (_, thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let (_, thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
         let loaded = sorted(loaded);
         assert_eq!(loaded, [one, two, in_partition]);
         assert_eq!(loaded[0].value(), secret_val);
@@ -1016,7 +1011,7 @@ mod tests {
         assert_eq!(loaded[2].priority(), CookiePriority::Medium);
         drop(thread);
 
-        let mut database = Database::open(Some(&dir), DATABASE).unwrap();
+        let mut database = Database::open(Some(dir), DATABASE).unwrap();
         assert_eq!(database.version().unwrap(), SCHEMA_VERSION_ENCRYPTED);
         let rows: i64 = database
             .connection()
@@ -1036,13 +1031,14 @@ mod tests {
     /// there are `batch_size`, and the rest when the store closes.
     #[test]
     fn changes_are_written_in_batches() {
-        let dir = scratch("batches");
+        let temp = scratch("batches");
+        let dir = temp.path();
         let (committed, commits) = mpsc::channel();
         let options = CommitOptions {
             interval: Duration::from_millis(300),
             batch_size: 1000,
         };
-        let (mut store, thread, _) = open_loaded(&dir, options, Some(committed.clone()));
+        let (mut store, thread, _) = open_loaded(dir, options, Some(committed.clone()));
         let at = |name: &str| cookie("https://a.example/", &format!("{name}=1; Max-Age=60"), None);
         store.add_cookie(&at("a"));
         store.add_cookie(&at("b"));
@@ -1056,7 +1052,7 @@ mod tests {
             interval: Duration::from_secs(3600),
             batch_size: 3,
         };
-        let (mut store, _thread, loaded) = open_loaded(&dir, options, Some(committed));
+        let (mut store, _thread, loaded) = open_loaded(dir, options, Some(committed));
         assert_eq!(loaded.len(), 3);
         for name in ["d", "e", "f", "g"] {
             store.add_cookie(&at(name));
@@ -1069,10 +1065,11 @@ mod tests {
     /// (or whose ciphertext is tampered) is left out.
     #[test]
     fn expired_rows_and_rows_that_arent_cookies_are_left_out() {
-        let dir = scratch("left-out");
+        let temp = scratch("left-out");
+        let dir = temp.path();
         {
             let (mut database, crypto) =
-                open_encrypted_database(&dir, mock_crypto().as_ref()).unwrap();
+                open_encrypted_database(dir, mock_crypto().as_ref()).unwrap();
             let connection = database.connection();
             let transaction = connection.transaction().unwrap();
             let kept = cookie("https://a.example/", "kept=1; Max-Age=60", None);
@@ -1131,11 +1128,11 @@ mod tests {
             }
             transaction.commit().unwrap();
         }
-        let (_, thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let (_, thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
         let names: Vec<&str> = loaded.iter().map(CanonicalCookie::name).collect();
         assert_eq!(names, ["kept"]);
         drop(thread);
-        let mut database = Database::open(Some(&dir), DATABASE).unwrap();
+        let mut database = Database::open(Some(dir), DATABASE).unwrap();
         let expired: i64 = database
             .connection()
             .query_row(
@@ -1152,7 +1149,8 @@ mod tests {
     /// cookies still load.
     #[test]
     fn transplanted_ciphertext_across_row_key_fields_is_rejected_by_aad() {
-        let dir = scratch("aad-swap");
+        let temp = scratch("aad-swap");
+        let dir = temp.path();
         let legitimate = cookie(
             "https://good.example/",
             "ok=legit; Max-Age=3600; Secure",
@@ -1167,7 +1165,7 @@ mod tests {
             )),
         );
         {
-            let (mut store, _thread, _) = open_loaded(&dir, CommitOptions::default(), None);
+            let (mut store, _thread, _) = open_loaded(dir, CommitOptions::default(), None);
             store.add_cookie(&legitimate);
             store.add_cookie(&donor);
         }
@@ -1175,7 +1173,7 @@ mod tests {
         // RowKey field at a time: host_key, top_frame_site_key,
         // has_cross_site_ancestor, name, and path.
         {
-            let mut database = Database::open(Some(&dir), DATABASE).unwrap();
+            let mut database = Database::open(Some(dir), DATABASE).unwrap();
             let conn = database.connection();
             let (d_host, d_top, d_cross, d_name, d_path, donor_ct): (
                 String,
@@ -1256,7 +1254,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let (_, _thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
         let loaded = sorted(loaded);
         let names: Vec<(&str, &str)> = loaded.iter().map(|c| (c.domain(), c.name())).collect();
         assert_eq!(names, [("good.example", "ok"), ("donor.example", "tok")]);
@@ -1267,12 +1265,13 @@ mod tests {
     /// disk, and new encrypted cookies persist across reopen.
     #[test]
     fn legacy_v2_plaintext_database_is_wiped_vacuumed_and_upgraded_to_v3() {
-        let dir = scratch("v2-upgrade");
+        let temp = scratch("v2-upgrade");
+        let dir = temp.path();
         let legacy_secret = "legacy-plaintext-cookie-secret-xyz987654";
         let now = Time::now().unix_micros();
         let expires = Time::now().saturating_add_seconds(3600).unix_micros();
         {
-            let mut database = Database::open(Some(&dir), DATABASE).unwrap();
+            let mut database = Database::open(Some(dir), DATABASE).unwrap();
             database.migrate(&MIGRATIONS[..2]).unwrap();
             // Insert enough rows to span multiple SQLite leaf pages so deleted
             // plaintext pages would remain on the freelist unless VACUUM runs.
@@ -1303,7 +1302,7 @@ mod tests {
         // preserved untouched (not wiped or migrated).
         {
             let (_, _thread, loaded) =
-                open_loaded_with(&dir, CommitOptions::default(), failing_crypto(), None);
+                open_loaded_with(dir, CommitOptions::default(), failing_crypto(), None);
             assert!(loaded.is_empty());
         }
         let still_v2 = std::fs::read(dir.join(DATABASE)).unwrap();
@@ -1314,7 +1313,7 @@ mod tests {
 
         // Now open with a working keystore: v2 is wiped, upgraded to v3, and VACUUMed.
         {
-            let (mut store, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+            let (mut store, _thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
             assert!(
                 loaded.is_empty(),
                 "legacy plaintext cookies are cleared on v3 upgrade"
@@ -1333,7 +1332,7 @@ mod tests {
             "VACUUM must remove deleted v2 plaintext pages from disk"
         );
 
-        let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let (_, _thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name(), "fresh");
         assert_eq!(loaded[0].value(), "encrypted-v3");
@@ -1346,10 +1345,11 @@ mod tests {
     #[test]
     fn unavailable_keystore_preserves_existing_v3_and_skips_new_file() {
         // Fresh directory + unavailable keystore -> no Cookies file created.
-        let fresh_dir = scratch("unavail-fresh");
+        let fresh_temp = scratch("unavail-fresh");
+        let fresh_dir = fresh_temp.path();
         {
             let (mut store, _thread, loaded) =
-                open_loaded_with(&fresh_dir, CommitOptions::default(), failing_crypto(), None);
+                open_loaded_with(fresh_dir, CommitOptions::default(), failing_crypto(), None);
             assert!(loaded.is_empty());
             store.add_cookie(&cookie("https://a.example/", "a=1; Max-Age=3600", None));
         }
@@ -1359,9 +1359,10 @@ mod tests {
         );
 
         // Existing v3 DB + unavailable keystore -> file untouched, cookies recover later.
-        let dir = scratch("unavail-existing");
+        let temp = scratch("unavail-existing");
+        let dir = temp.path();
         {
-            let (mut store, _thread, _) = open_loaded(&dir, CommitOptions::default(), None);
+            let (mut store, _thread, _) = open_loaded(dir, CommitOptions::default(), None);
             store.add_cookie(&cookie(
                 "https://a.example/",
                 "keep=still-here; Max-Age=3600",
@@ -1371,7 +1372,7 @@ mod tests {
         let before = std::fs::read(dir.join(DATABASE)).unwrap();
         {
             let (mut store, _thread, loaded) =
-                open_loaded_with(&dir, CommitOptions::default(), failing_crypto(), None);
+                open_loaded_with(dir, CommitOptions::default(), failing_crypto(), None);
             assert!(loaded.is_empty());
             store.add_cookie(&cookie(
                 "https://a.example/",
@@ -1386,7 +1387,7 @@ mod tests {
         );
 
         // Keystore available again -> original cookie loads back intact.
-        let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let (_, _thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name(), "keep");
         assert_eq!(loaded[0].value(), "still-here");
@@ -1398,14 +1399,15 @@ mod tests {
     /// mismatch cleanly replaces the previous backup.
     #[test]
     fn key_mismatch_moves_aside_undecryptable_and_recreates() {
-        let dir = scratch("key-mismatch");
+        let temp = scratch("key-mismatch");
+        let dir = temp.path();
         let key_a = mock_crypto_key([0x11; os_crypt::KEY_LEN]);
         let key_b = mock_crypto_key([0x22; os_crypt::KEY_LEN]);
         let key_c = mock_crypto_key([0x33; os_crypt::KEY_LEN]);
 
         {
             let (mut store, _thread, _) =
-                open_loaded_with(&dir, CommitOptions::default(), Arc::clone(&key_a), None);
+                open_loaded_with(dir, CommitOptions::default(), Arc::clone(&key_a), None);
             store.add_cookie(&cookie(
                 "https://a.example/",
                 "old=from-a; Max-Age=3600",
@@ -1417,7 +1419,7 @@ mod tests {
         // Open with key B: original backed up to Cookies.undecryptable, new cookie saved.
         {
             let (mut store, _thread, loaded) =
-                open_loaded_with(&dir, CommitOptions::default(), Arc::clone(&key_b), None);
+                open_loaded_with(dir, CommitOptions::default(), Arc::clone(&key_b), None);
             assert!(loaded.is_empty());
             store.add_cookie(&cookie(
                 "https://a.example/",
@@ -1433,7 +1435,7 @@ mod tests {
         // Reopen with key B -> new cookie persists.
         {
             let (_, _thread, loaded) =
-                open_loaded_with(&dir, CommitOptions::default(), Arc::clone(&key_b), None);
+                open_loaded_with(dir, CommitOptions::default(), Arc::clone(&key_b), None);
             assert_eq!(loaded.len(), 1);
             assert_eq!(loaded[0].name(), "new");
             assert_eq!(loaded[0].value(), "from-b");
@@ -1442,7 +1444,7 @@ mod tests {
         // Open with key C while Cookies.undecryptable already exists -> replaces backup cleanly.
         {
             let (mut store, _thread, loaded) =
-                open_loaded_with(&dir, CommitOptions::default(), Arc::clone(&key_c), None);
+                open_loaded_with(dir, CommitOptions::default(), Arc::clone(&key_c), None);
             assert!(loaded.is_empty());
             store.add_cookie(&cookie(
                 "https://a.example/",
@@ -1450,7 +1452,7 @@ mod tests {
                 None,
             ));
         }
-        let (_, _thread, loaded) = open_loaded_with(&dir, CommitOptions::default(), key_c, None);
+        let (_, _thread, loaded) = open_loaded_with(dir, CommitOptions::default(), key_c, None);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name(), "newest");
         assert_eq!(loaded[0].value(), "from-c");
@@ -1461,9 +1463,10 @@ mod tests {
     /// recreated cleanly.
     #[test]
     fn v3_rows_without_meta_key_moves_aside_and_recreates() {
-        let dir = scratch("missing-meta-key");
+        let temp = scratch("missing-meta-key");
+        let dir = temp.path();
         {
-            let (mut store, _thread, _) = open_loaded(&dir, CommitOptions::default(), None);
+            let (mut store, _thread, _) = open_loaded(dir, CommitOptions::default(), None);
             store.add_cookie(&cookie(
                 "https://a.example/",
                 "orphan=val; Max-Age=3600",
@@ -1471,7 +1474,7 @@ mod tests {
             ));
         }
         {
-            let mut database = Database::open(Some(&dir), DATABASE).unwrap();
+            let mut database = Database::open(Some(dir), DATABASE).unwrap();
             database
                 .connection()
                 .execute(
@@ -1481,7 +1484,7 @@ mod tests {
                 .unwrap();
         }
         {
-            let (mut store, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+            let (mut store, _thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
             assert!(loaded.is_empty());
             store.add_cookie(&cookie(
                 "https://a.example/",
@@ -1490,7 +1493,7 @@ mod tests {
             ));
         }
         assert!(dir.join(UNDECRYPTABLE_BACKUP).is_file());
-        let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let (_, _thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name(), "recovered");
         assert_eq!(loaded[0].value(), "yes");
@@ -1500,9 +1503,10 @@ mod tests {
     /// closes all the same: they are kept in memory alone.
     #[test]
     fn a_database_that_cant_be_opened_has_none() {
-        let dir = scratch("cant-open");
+        let temp = scratch("cant-open");
+        let dir = temp.path();
         std::fs::create_dir(dir.join(DATABASE)).unwrap();
-        let (mut store, thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let (mut store, thread, loaded) = open_loaded(dir, CommitOptions::default(), None);
         assert!(loaded.is_empty());
         store.add_cookie(&cookie("https://a.example/", "a=1; Max-Age=60", None));
         drop(thread);

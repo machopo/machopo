@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use base::AtomicSequenceNumber;
 use browser::{
     ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags, WebContents,
 };
@@ -48,6 +47,8 @@ struct ImeHarness {
     clients: HashMap<FrameSinkId, BeginFrameObserver>,
     next_wd_id: u64,
     frame_time: f64,
+    /// The pages written, last: they go after the renderer reading them.
+    pages: Vec<base::ScopedTempDir>,
 }
 
 impl ImeHarness {
@@ -111,6 +112,7 @@ impl ImeHarness {
             clients: HashMap::new(),
             next_wd_id: 1,
             frame_time: 0.0,
+            pages: Vec::new(),
         }
     }
 
@@ -149,17 +151,11 @@ impl ImeHarness {
         delivered
     }
 
-    fn write_html_file(html: &str) -> String {
-        static NEXT_DIR: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::new();
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-ime-{}-{}",
-            std::process::id(),
-            NEXT_DIR.get_next()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("index.html");
+    fn write_html_file(&mut self, html: &str) -> String {
+        let dir = base::ScopedTempDir::new("ime").unwrap();
+        let file = dir.path().join("index.html");
         std::fs::write(&file, html).unwrap();
+        self.pages.push(dir);
         url::Url::from_file_path(&file).unwrap().to_string()
     }
 
@@ -243,7 +239,7 @@ impl ImeHarness {
 #[test]
 fn ime_area_tracks_web_input_and_disables_for_password() {
     let mut h = ImeHarness::new(false);
-    let url = ImeHarness::write_html_file(
+    let url = h.write_html_file(
         "<!doctype html><body style='margin: 0'>\
          <input id=t style='margin: 12px'>\
          <input id=pw type=password>\
@@ -299,9 +295,8 @@ fn ime_area_tracks_web_input_and_disables_for_password() {
 #[test]
 fn macos_cmd_arrow_left_in_text_control_moves_caret_without_navigating_back() {
     let mut h = ImeHarness::new(true);
-    let page1 = ImeHarness::write_html_file("<!doctype html><body><p id=p>page-one</p></body>");
-    let page2 =
-        ImeHarness::write_html_file("<!doctype html><body><input id=i value='hello world'></body>");
+    let page1 = h.write_html_file("<!doctype html><body><p id=p>page-one</p></body>");
+    let page2 = h.write_html_file("<!doctype html><body><input id=i value='hello world'></body>");
     h.navigate_and_wait(&page1);
     h.navigate_and_wait(&page2);
     assert!(h.view.web_contents().controller().can_go_back());
@@ -357,7 +352,7 @@ fn macos_cmd_arrow_left_in_text_control_moves_caret_without_navigating_back() {
 #[test]
 fn single_line_input_blur_resets_scroll_only_with_ellipsis() {
     let mut h = ImeHarness::new(false);
-    let url = ImeHarness::write_html_file(
+    let url = h.write_html_file(
         "<!doctype html><body>\
          <input id=clip style='width: 60px; font-size: 16px' value='abcdefghijklmnopqrstuvwxyz0123456789'>\
          <input id=ell style='width: 60px; font-size: 16px; text-overflow: ellipsis' value='abcdefghijklmnopqrstuvwxyz0123456789'>\

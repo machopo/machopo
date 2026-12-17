@@ -485,7 +485,8 @@ fn a_redirects_body_is_not_read() {
 #[test]
 fn a_file_comes_in_pieces() {
     let contents = varied(3 * net::BODY_PIPE_CAPACITY);
-    let path = std::env::temp_dir().join(format!("machopo-client-{}.txt", std::process::id()));
+    let temp = base::ScopedTempDir::new("client").unwrap();
+    let path = temp.path().join("file.txt");
     std::fs::write(&path, &contents).unwrap();
     let network = network();
     let url = net::file_url(&path).unwrap();
@@ -495,7 +496,6 @@ fn a_file_comes_in_pieces() {
     let mut read = next_piece(&mut body).unwrap();
     assert!(read.len() < net::BODY_PIPE_CAPACITY, "{}", read.len());
     read.extend(read_all(&mut body));
-    let _ = std::fs::remove_file(&path);
     assert!(read == contents, "the file as it is");
     let status = complete(&events);
     assert_eq!(status.error, None);

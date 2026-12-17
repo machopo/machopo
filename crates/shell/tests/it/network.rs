@@ -577,9 +577,8 @@ onload = () => {
 
 #[test]
 fn a_web_page_may_not_load_local_files() {
-    let dir = std::env::temp_dir().join(format!("machopo-file-access-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let css = dir.join("red.css");
+    let temp = base::ScopedTempDir::new("file-access").unwrap();
+    let css = temp.path().join("red.css");
     std::fs::write(&css, "div { background-color: red }").unwrap();
     let css_url = net::file_url(&css).unwrap();
     let page = format!(
@@ -589,7 +588,6 @@ fn a_web_page_may_not_load_local_files() {
     );
     let server = server(&[("/", Route::ok("text/html", page))]);
     assert_eq!(pixel(&render(&server.url("/")), 10, 10), GREEN);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 static GREEN_PNG: &[u8] =

@@ -1601,8 +1601,8 @@ fn a_renderer_process_counts_into_a_census_of_its_own() {
             "<!DOCTYPE html><script>document.title = document.body ? 'a' : 'b';</script>",
         ),
     )]);
-    let folder = std::env::temp_dir().join(format!("machopo-census-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let temp = base::ScopedTempDir::new("census").unwrap();
+    let folder = temp.path();
     let counts = folder.join("c.tsv");
     let mut browser = Browser::start_with_args_and_env(
         &["--process-per-tab"],
@@ -1617,9 +1617,8 @@ fn a_renderer_process_counts_into_a_census_of_its_own() {
     let renderer = info["processInfo"][1]["id"].as_u64().unwrap();
     assert!(browser.end().success());
     let own = folder.join(format!("c.tsv.{renderer}"));
-    let written = std::fs::read_to_string(&own);
-    let _ = std::fs::remove_dir_all(&folder);
-    let written = written.unwrap_or_else(|e| panic!("{}: {e}", own.display()));
+    let written =
+        std::fs::read_to_string(&own).unwrap_or_else(|e| panic!("{}: {e}", own.display()));
     assert!(written.starts_with("entry\t"), "{written}");
     assert!(written.lines().count() > 1, "{written}");
 }

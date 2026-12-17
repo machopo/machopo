@@ -1144,10 +1144,8 @@ mod tests {
                 .is_none()
         );
 
-        let dir =
-            std::env::temp_dir().join(format!("machopo-main-cookie-crypto-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let disk = browser::Profile::open(&dir).unwrap();
+        let dir = base::ScopedTempDir::new("main-cookie-crypto").unwrap();
+        let disk = browser::Profile::open(dir.path()).unwrap();
         let mock = network_params(None, &disk, true, &[])
             .unwrap()
             .cookie_crypto
@@ -1175,8 +1173,6 @@ mod tests {
                 .cookie_crypto
                 .is_some()
         );
-        drop(disk);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -12,7 +12,6 @@
 )]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,34 +32,16 @@ use url::Url;
 
 mod replies;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
+/// A path of its own, not made yet: the engine makes it as it needs it.
+struct TempDir(base::ScopedTempDir);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "monotonic test temp-dir suffix cannot wrap"
-        )]
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-idb-test-{}-{}-{seq}",
-            std::process::id(),
-            label
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
+        Self(base::ScopedTempDir::new(&format!("idb-test-{label}")).unwrap())
     }
 
     fn path(&self) -> PathBuf {
-        self.0.clone()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path().join("profile")
     }
 }
 

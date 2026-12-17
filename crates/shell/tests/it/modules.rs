@@ -874,8 +874,8 @@ for (const [name, url] of [["import-open", "{import_open}"], ["import-closed", "
 /// a classic script from a file still loads.
 #[test]
 fn a_file_pages_modules_are_blocked() {
-    let dir = std::env::temp_dir().join(format!("machopo-file-modules-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = base::ScopedTempDir::new("file-modules").unwrap();
+    let dir = temp.path();
     std::fs::write(dir.join("m.mjs"), "log.push('module');").unwrap();
     std::fs::write(dir.join("c.js"), "log.push('classic');").unwrap();
     let page = format!(
@@ -901,6 +901,5 @@ for (const type of ["load", "error"])
     let page_path = dir.join("page.html");
     std::fs::write(&page_path, page).unwrap();
     let frame = render(net::file_url(&page_path).unwrap().as_str());
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(pixel(&frame, 10, 10), GREEN);
 }

@@ -246,8 +246,8 @@ fn connection_failures() {
 
 #[test]
 fn files_and_other_schemes() {
-    let dir = std::env::temp_dir().join(format!("machopo-net-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = base::ScopedTempDir::new("net").unwrap();
+    let dir = temp.path();
     let css = dir.join("a b.css");
     std::fs::write(&css, "p {}").unwrap();
     let network = NetworkContext::start(params()).unwrap();
@@ -269,7 +269,7 @@ fn files_and_other_schemes() {
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     let listing = fetch(
         &network,
-        &net::file_url(&dir).unwrap(),
+        &net::file_url(dir).unwrap(),
         RequestDestination::Document,
     )
     .unwrap();
@@ -289,7 +289,6 @@ fn files_and_other_schemes() {
     assert_eq!(unknown.code, NetErrorCode::UnknownUrlScheme);
     let invalid = fetch(&network, "not a url", RequestDestination::Document).unwrap_err();
     assert_eq!(invalid.code, NetErrorCode::InvalidUrl);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// WPT's test certificates (`tools/certs` of the checkout next to the
@@ -891,9 +890,8 @@ fn no_cors_and_same_origin_modes() {
     );
     // CORS is only for HTTP(S): a `file:` URL is an error in `cors` mode,
     // from any origin, an opaque one too (whatever a renderer asks).
-    let dir = std::env::temp_dir().join(format!("machopo-net-cors-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("a.txt");
+    let temp = base::ScopedTempDir::new("net-cors").unwrap();
+    let file = temp.path().join("a.txt");
     std::fs::write(&file, "local").unwrap();
     let file = net::file_url(&file).unwrap();
     for from in [origin.as_str(), "null"] {

@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use base::AtomicSequenceNumber;
 use browser::{
     ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags, WebContents,
 };
@@ -79,6 +78,8 @@ struct ClipboardHarness {
     next_wd_id: u64,
     frame_time: f64,
     mac: bool,
+    /// The pages loaded, last: they go after the renderer reading them.
+    pages: Vec<base::ScopedTempDir>,
 }
 
 impl ClipboardHarness {
@@ -139,6 +140,7 @@ impl ClipboardHarness {
             next_wd_id: 1,
             frame_time: 0.0,
             mac,
+            pages: Vec::new(),
         }
     }
 
@@ -178,17 +180,11 @@ impl ClipboardHarness {
     }
 
     fn load_html(&mut self, html: &str) {
-        static NEXT_DIR: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::new();
-        let dir = std::env::temp_dir().join(format!(
-            "machopo-clipboard-{}-{}",
-            std::process::id(),
-            NEXT_DIR.get_next()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("index.html");
+        let dir = base::ScopedTempDir::new("clipboard").unwrap();
+        let file = dir.path().join("index.html");
         std::fs::write(&file, html).unwrap();
         let url = url::Url::from_file_path(&file).unwrap().to_string();
+        self.pages.push(dir);
 
         let nav_id = self
             .view

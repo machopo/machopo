@@ -2,8 +2,9 @@
 //! `base/`): integer conversions that say what overflow does
 //! ([`numerics`]), sequence numbers that panic rather than wrap
 //! ([`SequenceNumber`], [`AtomicSequenceNumber`]), and a thread's task
-//! queues ([`sequence_manager`]), the renderer's and each worker's; and
-//! budgets that what is charged to them gives back as it goes ([`budget`]).
+//! queues ([`sequence_manager`]), the renderer's and each worker's;
+//! budgets that what is charged to them gives back as it goes ([`budget`]);
+//! and a temporary directory removed with its owner ([`ScopedTempDir`]).
 //! The rules for integer arithmetic are in this crate's README.
 
 #![cfg_attr(
@@ -20,7 +21,9 @@
 pub mod budget;
 pub mod census;
 pub mod numerics;
+mod scoped_temp_dir;
 mod sequence;
 pub mod sequence_manager;
 
+pub use scoped_temp_dir::ScopedTempDir;
 pub use sequence::{AtomicSequenceNumber, SequenceNumber};

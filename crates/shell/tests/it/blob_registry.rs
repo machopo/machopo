@@ -10,7 +10,6 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use browser::{RendererLauncher, RendererProcess};
@@ -40,28 +39,15 @@ fn drain_http_head(stream: &mut std::net::TcpStream) {
 
 struct TempFile {
     path: PathBuf,
+    _dir: base::ScopedTempDir,
 }
 
 impl TempFile {
     fn create(contents: &[u8]) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "unique temp file suffix in integration test"
-        )]
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "machopo-blob-registry-it-{}-{id}.bin",
-            std::process::id()
-        ));
+        let dir = base::ScopedTempDir::new("blob-registry-it").unwrap();
+        let path = dir.path().join("fixture.bin");
         std::fs::write(&path, contents).expect("write temp blob fixture");
-        Self { path }
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        Self { path, _dir: dir }
     }
 }
 
@@ -707,37 +693,9 @@ fn cross_process_structured_clone_window_port_shared_worker_and_history() {
     assert_eq!(result, "PASS");
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn create(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "unique temp profile suffix in integration test"
-        )]
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "machopo-blob-idb-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp profile dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 #[test]
 fn indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths() {
-    let profile_dir = TempDir::create("persist");
+    let profile_dir = base::ScopedTempDir::new("blob-idb-persist").unwrap();
     let fixture = TempFile::create(b"XXXXremote-idb-fixtureYYYY");
 
     let worker_script = r#"
@@ -989,7 +947,7 @@ fn indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths() {
     let server = TestServer::start(routes).expect("test server starts");
 
     let file_path = fixture.path.clone();
-    let profile1 = browser::Profile::open(&profile_dir.path).expect("open profile 1");
+    let profile1 = browser::Profile::open(profile_dir.path()).expect("open profile 1");
     let res1 = headless::run_testharness_in_profile(
         &profile1,
         &server.url("/write"),
@@ -1006,7 +964,7 @@ fn indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths() {
     assert_eq!(res1, "PASS");
     drop(profile1);
 
-    let profile2 = browser::Profile::open(&profile_dir.path).expect("open profile 2");
+    let profile2 = browser::Profile::open(profile_dir.path()).expect("open profile 2");
     let res2 = headless::run_testharness_in_profile(
         &profile2,
         &server.url("/read"),

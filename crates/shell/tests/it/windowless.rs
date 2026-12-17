@@ -3,7 +3,7 @@
 //! written for each test, with Viz's thread, its `BeginFrame`s and real
 //! time.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
@@ -22,13 +22,10 @@ use shell::omnibox::Clipboard;
 use shell::windowless::{self, Options};
 
 /// A directory of its own for `test`, with `pages` (name, markup) in it.
-fn pages(test: &str, pages: &[(&str, &str)]) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("machopo-windowless-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn pages(test: &str, pages: &[(&str, &str)]) -> base::ScopedTempDir {
+    let dir = base::ScopedTempDir::new(&format!("windowless-{test}")).unwrap();
     for (name, markup) in pages {
-        std::fs::write(dir.join(name), markup).unwrap();
+        std::fs::write(dir.path().join(name), markup).unwrap();
     }
     dir
 }
@@ -67,9 +64,10 @@ const BUTTON: &str = "<!DOCTYPE html><style>html, body { margin: 0 } \
 
 #[test]
 fn clicks_go_to_the_element_and_waits_see_the_change() {
-    let dir = pages("click", &[("one.html", BUTTON)]);
+    let temp = pages("click", &[("one.html", BUTTON)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate one.html\nwait-loaded\nwait-text #out \"not yet\"\n\
          click #b\nwait-text #out \"clicked 1\"\nclick #b\nwait-text #out \"clicked 2\"",
     )
@@ -80,16 +78,17 @@ fn clicks_go_to_the_element_and_waits_see_the_change() {
 /// into it, Enter navigating.
 #[test]
 fn keys_type_in_the_address_field() {
-    let dir = pages(
+    let temp = pages(
         "keys",
         &[
             ("one.html", BUTTON),
             ("two.html", "<!DOCTYPE html><p id=where>page two</p>"),
         ],
     );
+    let dir = temp.path();
     let two = shell::to_url(&dir.join("two.html").to_string_lossy());
     run_in(
-        &dir,
+        dir,
         &format!(
             "navigate one.html\nwait-loaded\nkey F6\ntype \"{two}\"\nkey Enter\n\
              wait-loaded\nwait-text #where \"page two\""
@@ -109,9 +108,10 @@ fn the_address_field_takes_the_pages_focus() {
         addEventListener(type, e => { if (e.target === window) { log.push(type); \
         document.getElementById('out').textContent = log.join(' ') + ' ' + document.hasFocus(); } });\
         </script>";
-    let dir = pages("focus", &[("one.html", page)]);
+    let temp = pages("focus", &[("one.html", page)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate one.html\nwait-loaded\nwait-text #out \"start\"\nkey F6\n\
          wait-text #out \"blur false\"\nclick #b\nwait-text #out \"blur focus true\"",
     )
@@ -143,8 +143,9 @@ const TAB_SCENARIO: &str = "navigate one.html\nwait-loaded\nkey F6\nwait-text #o
 /// into the page's last (`SetInitialFocus`).
 #[test]
 fn tab_goes_between_the_address_field_and_the_page() {
-    let dir = pages("tab", &[("one.html", TABS)]);
-    run_in(&dir, TAB_SCENARIO).unwrap();
+    let temp = pages("tab", &[("one.html", TABS)]);
+    let dir = temp.path();
+    run_in(dir, TAB_SCENARIO).unwrap();
 }
 
 /// `click` is a click of its own however soon it comes after the last;
@@ -155,9 +156,10 @@ fn clicks_and_double_clicks() {
         <script>const out = document.getElementById('out'); \
         const note = e => out.textContent += (out.textContent ? ' ' : '') + e.type + ':' + e.detail; \
         addEventListener('click', note); addEventListener('dblclick', note);</script>";
-    let dir = pages("dblclick", &[("one.html", page)]);
+    let temp = pages("dblclick", &[("one.html", page)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate one.html\nwait-loaded\nclick #b\nclick #b\ndblclick #b\n\
          wait-text #out \"click:1 click:1 click:1 click:2 dblclick:2\"",
     )
@@ -170,9 +172,10 @@ fn a_wheel_scrolls_and_the_frames_differ() {
     let tall = "<!DOCTYPE html><style>html, body { margin: 0 }</style>\
         <div id=top style='height: 300px; background: red'></div>\
         <div style='height: 2000px; background: green'></div>";
-    let dir = pages("wheel", &[("tall.html", tall)]);
+    let temp = pages("wheel", &[("tall.html", tall)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate tall.html\nwait-loaded\ncapture top\n\
          wheel #top 0 200\nexpect-differs top",
     )
@@ -184,17 +187,18 @@ fn a_wheel_scrolls_and_the_frames_differ() {
 fn frames_differ_where_an_element_changed() {
     let boxes = "<!DOCTYPE html><style>div { width: 50px; height: 50px; background: red }</style>\
         <div id=a></div><div id=b onclick='this.setAttribute(`style`, `background: green`)'></div>";
-    let dir = pages("region", &[("boxes.html", boxes)]);
+    let temp = pages("region", &[("boxes.html", boxes)]);
+    let dir = temp.path();
     let start = "navigate boxes.html\nwait-loaded\ncapture before\nclick #b\n";
-    run_in(&dir, &format!("{start}expect-differs before #b")).unwrap();
+    run_in(dir, &format!("{start}expect-differs before #b")).unwrap();
     // At 2x the box is in device pixels.
     run_in(
-        &dir,
+        dir,
         &format!("window scale=2\n{start}expect-differs before #b"),
     )
     .unwrap();
     let failure = run_in(
-        &dir,
+        dir,
         &format!("{start}timeout 0.5\nexpect-differs before #a"),
     )
     .unwrap_err();
@@ -203,9 +207,10 @@ fn frames_differ_where_an_element_changed() {
 
 #[test]
 fn screenshots_are_saved_at_the_windows_size() {
-    let dir = pages("screenshot", &[("one.html", BUTTON)]);
+    let temp = pages("screenshot", &[("one.html", BUTTON)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate one.html\nwait-loaded\nscreenshot first\nresize 300 200\nscreenshot small.png",
     )
     .unwrap();
@@ -225,11 +230,12 @@ fn screenshots_are_saved_at_the_windows_size() {
 /// lines between them don't count); any other compares with when it began.
 #[test]
 fn a_change_the_input_made_is_waited_for() {
-    let dir = pages("change", &[("one.html", BUTTON)]);
+    let temp = pages("change", &[("one.html", BUTTON)]);
+    let dir = temp.path();
     let start = "navigate one.html\nwait-loaded\n";
-    run_in(&dir, &format!("{start}click #b\nwait-change #out")).unwrap();
+    run_in(dir, &format!("{start}click #b\nwait-change #out")).unwrap();
     run_in(
-        &dir,
+        dir,
         &format!("{start}click #b\nplatform all\nwait-change #out"),
     )
     .unwrap();
@@ -237,7 +243,7 @@ fn a_change_the_input_made_is_waited_for() {
     // tests' pages loading meanwhile, the click's box can take longer.
     for after in ["wait-text #out \"clicked 1\"", "wait-change #out"] {
         let failure = run_in(
-            &dir,
+            dir,
             &format!("{start}click #b\n{after}\ntimeout 0.3\nwait-change #out"),
         )
         .unwrap_err();
@@ -252,7 +258,7 @@ fn a_change_the_input_made_is_waited_for() {
 /// A failed check names its line and what it saw instead.
 #[test]
 fn failures_name_the_line_and_what_was_seen() {
-    let dir = pages(
+    let temp = pages(
         "failures",
         &[
             ("one.html", BUTTON),
@@ -263,26 +269,27 @@ fn failures_name_the_line_and_what_was_seen() {
             ),
         ],
     );
+    let dir = temp.path();
     let start = "navigate one.html\nwait-loaded\ntimeout 0.3\n";
-    let failure = run_in(&dir, &format!("{start}wait-text #out \"clicked 1\"")).unwrap_err();
+    let failure = run_in(dir, &format!("{start}wait-text #out \"clicked 1\"")).unwrap_err();
     assert_eq!(failure.line, 4);
     assert_eq!(
         failure.message,
         "#out never had the text \"clicked 1\"; it had \"not yet\""
     );
-    let failure = run_in(&dir, &format!("{start}wait-text #none \"x\"")).unwrap_err();
+    let failure = run_in(dir, &format!("{start}wait-text #none \"x\"")).unwrap_err();
     assert_eq!(failure.message, "nothing matched #none");
-    let failure = run_in(&dir, &format!("{start}click #none")).unwrap_err();
+    let failure = run_in(dir, &format!("{start}click #none")).unwrap_err();
     assert_eq!(failure.message, "nothing matching #none has a box");
     // Taller than the window: scrolled to, its center is still below it,
     // and no click goes off the page, to nothing.
-    let failure = run_in(&dir, "navigate far.html\nwait-loaded\nclick #far").unwrap_err();
+    let failure = run_in(dir, "navigate far.html\nwait-loaded\nclick #far").unwrap_err();
     assert_eq!(failure.line, 3);
     assert!(
         failure.message.starts_with("the center of #far, ("),
         "{failure}"
     );
-    let failure = run_in(&dir, &format!("{start}wait-change #out")).unwrap_err();
+    let failure = run_in(dir, &format!("{start}wait-change #out")).unwrap_err();
     assert!(
         failure.message.starts_with("#out didn't change"),
         "{failure}"
@@ -290,7 +297,7 @@ fn failures_name_the_line_and_what_was_seen() {
     // The capture with the default timeout: with the other tests' pages
     // loading meanwhile, the first frame can take longer than the short one.
     let failure = run_in(
-        &dir,
+        dir,
         "navigate one.html\nwait-loaded\ncapture a\ntimeout 0.3\nexpect-differs a",
     )
     .unwrap_err();
@@ -298,7 +305,7 @@ fn failures_name_the_line_and_what_was_seen() {
         (failure.line, failure.message.as_str()),
         (5, "the window still looks as it did at \"a\"")
     );
-    let failure = run_in(&dir, &format!("{start}expect-differs b")).unwrap_err();
+    let failure = run_in(dir, &format!("{start}expect-differs b")).unwrap_err();
     assert_eq!(failure.message, "nothing was captured as \"b\"");
 }
 
@@ -307,9 +314,10 @@ fn failures_name_the_line_and_what_was_seen() {
 #[test]
 fn a_click_scrolls_its_element_into_view() {
     let far = BUTTON.replace("<span id=b", "<div style='height: 2000px'></div><span id=b");
-    let dir = pages("click-scrolls", &[("far.html", &far)]);
+    let temp = pages("click-scrolls", &[("far.html", &far)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate far.html\nwait-loaded\nclick #b\nwait-text #out \"clicked 1\"\n\
          click #b\nwait-text #out \"clicked 2\"",
     )
@@ -336,22 +344,23 @@ fn scroll_to_brings_an_element_into_view() {
         <div style='background: red'></div><div id=near style='background: lime'></div>\
         <div style='height: 2000px'></div>\
         <div id=far style='height: 2000px; background: blue'></div>";
-    let dir = pages("scroll-to", &[("page.html", page)]);
+    let temp = pages("scroll-to", &[("page.html", page)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate page.html\nwait-loaded\nscreenshot top\nscroll-to #near\nscreenshot near\n\
          scroll-to #far\nscreenshot far",
     )
     .unwrap();
-    let (top, width) = screenshot(&dir, "top");
-    assert_eq!(screenshot(&dir, "near").0, top, "#near was in view");
+    let (top, width) = screenshot(dir, "top");
+    assert_eq!(screenshot(dir, "near").0, top, "#near was in view");
     // The bottom row of the window: the spacer, then #far.
     let bottom = |pixels: &[u8]| {
         let i = (pixels.len() / 4 - width as usize / 2) * 4;
         pixels[i..i + 3].to_vec()
     };
     assert_eq!(bottom(&top), [255, 255, 255]);
-    assert_eq!(bottom(&screenshot(&dir, "far").0), [0, 0, 255]);
+    assert_eq!(bottom(&screenshot(dir, "far").0), [0, 0, 255]);
 }
 
 /// `scroll-to` waits for its element to have a box, as `click` does.
@@ -362,13 +371,14 @@ fn scroll_to_waits_for_its_element() {
         const late = document.createElement('div'); late.id = 'late';\
         late.setAttribute('style', 'height: 2000px; background: blue');\
         document.body.appendChild(late); }, 300);</script>";
-    let dir = pages("scroll-to-late", &[("page.html", page)]);
+    let temp = pages("scroll-to-late", &[("page.html", page)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate page.html\nwait-loaded\nscroll-to #late\nscreenshot late",
     )
     .unwrap();
-    let (pixels, width) = screenshot(&dir, "late");
+    let (pixels, width) = screenshot(dir, "late");
     let i = (pixels.len() / 4 - width as usize / 2) * 4;
     assert_eq!(pixels[i..i + 3], [0, 0, 255]);
 }
@@ -377,7 +387,7 @@ fn scroll_to_waits_for_its_element() {
 /// line.
 #[test]
 fn scenario_files() {
-    let dir = pages(
+    let temp = pages(
         "files",
         &[
             ("one.html", BUTTON),
@@ -388,6 +398,7 @@ fn scenario_files() {
             ("bad.txt", "navigate one.html\nfly"),
         ],
     );
+    let dir = temp.path();
     windowless::run_file(&dir.join("good.txt"), None, false, &Options::default()).unwrap();
     let failure =
         windowless::run_file(&dir.join("bad.txt"), None, false, &Options::default()).unwrap_err();
@@ -404,9 +415,10 @@ fn a_click_waits_for_its_element() {
         b.addEventListener('click', () => document.getElementById('out').textContent = 'late clicked');\
         document.body.appendChild(b);\
         }, 300);</script>";
-    let dir = pages("late", &[("late.html", late)]);
+    let temp = pages("late", &[("late.html", late)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate late.html\nwait-loaded\nclick #late\nwait-text #out \"late clicked\"",
     )
     .unwrap();
@@ -428,14 +440,15 @@ fn modifiers_are_held_for_their_key() {
         })
         .collect();
     let tall = format!("<!DOCTYPE html><style>html, body {{ margin: 0 }}</style>{stripes}");
-    let dir = pages("modifiers", &[("tall.html", &tall)]);
+    let temp = pages("modifiers", &[("tall.html", &tall)]);
+    let dir = temp.path();
     let start = "navigate tall.html\nwait-loaded\ncapture top\nkey ctrl+End\n";
-    let failure = run_in(&dir, &format!("{start}timeout 0.5\nexpect-differs top")).unwrap_err();
+    let failure = run_in(dir, &format!("{start}timeout 0.5\nexpect-differs top")).unwrap_err();
     assert_eq!(
         failure.message,
         "the window still looks as it did at \"top\""
     );
-    run_in(&dir, &format!("{start}key End\nexpect-differs top")).unwrap();
+    run_in(dir, &format!("{start}key End\nexpect-differs top")).unwrap();
 }
 
 /// No clipboard: these tests don't copy.
@@ -519,7 +532,8 @@ fn answered(messages: &Receiver<Message>, id: i32) -> bool {
 /// come, and at once for one that has.
 #[test]
 fn waiting_for_a_load_waits_for_did_finish_load() {
-    let dir = pages("load", &[("one.html", BUTTON)]);
+    let temp = pages("load", &[("one.html", BUTTON)]);
+    let dir = temp.path();
     let (mut browser, host_rx, _context_lost) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
@@ -561,36 +575,38 @@ fn waiting_for_a_load_waits_for_did_finish_load() {
 /// either way it takes the address field.
 #[test]
 fn primary_is_the_platforms_shortcut_key() {
-    let dir = pages(
+    let temp = pages(
         "primary",
         &[
             ("one.html", BUTTON),
             ("two.html", "<!DOCTYPE html><p id=where>page two</p>"),
         ],
     );
+    let dir = temp.path();
     let two = shell::to_url(&dir.join("two.html").to_string_lossy());
     let scenario = format!(
         "navigate one.html\nwait-loaded\nkey primary+l\ntype \"{two}\"\nkey Enter\n\
          wait-text #where \"page two\""
     );
-    run_with(&dir, &scenario, true).unwrap();
-    run_with(&dir, &scenario, false).unwrap();
+    run_with(dir, &scenario, true).unwrap();
+    run_with(dir, &scenario, false).unwrap();
 }
 
 /// A `platform` block's steps run only with that platform's shortcuts.
 #[test]
 fn platform_blocks() {
-    let dir = pages("platform", &[("one.html", BUTTON)]);
+    let temp = pages("platform", &[("one.html", BUTTON)]);
+    let dir = temp.path();
     let scenario = "navigate one.html\nwait-loaded\ntimeout 0.3\n\
         platform mac\nwait-text #out \"mac\"\n\
         platform other\nwait-text #out \"other\"\n\
         platform all\nwait-text #out \"not yet\"";
-    assert_eq!(run_with(&dir, scenario, true).unwrap_err().line, 5);
-    assert_eq!(run_with(&dir, scenario, false).unwrap_err().line, 7);
+    assert_eq!(run_with(dir, scenario, true).unwrap_err().line, 5);
+    assert_eq!(run_with(dir, scenario, false).unwrap_err().line, 7);
     let without_all = scenario.replace("wait-text #out \"not yet\"", "wait-text #out \"all\"");
     let blocks_only = "navigate one.html\nwait-loaded\nplatform mac\nplatform other\nplatform all\nwait-text #out \"not yet\"";
-    run_with(&dir, blocks_only, true).unwrap();
-    assert_eq!(run_with(&dir, &without_all, true).unwrap_err().line, 5);
+    run_with(dir, blocks_only, true).unwrap();
+    assert_eq!(run_with(dir, &without_all, true).unwrap_err().line, 5);
 }
 
 /// `wait-busy` waits until script keeps the main thread busy; a page that
@@ -601,14 +617,15 @@ fn waiting_until_the_page_is_busy() {
         <span id=b onclick='busy()'></span><p id=out>idle</p><script>function busy() {\
         const end = Date.now() + 1500; while (Date.now() < end) {}\
         document.getElementById('out').textContent = 'done'; }</script>";
-    let dir = pages("busy", &[("busy.html", busy)]);
+    let temp = pages("busy", &[("busy.html", busy)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate busy.html\nwait-loaded\nclick #b\nwait-busy\nwait-text #out \"done\"",
     )
     .unwrap();
     let failure = run_in(
-        &dir,
+        dir,
         "navigate busy.html\nwait-loaded\ntimeout 0.5\nwait-busy",
     )
     .unwrap_err();
@@ -622,7 +639,7 @@ wait-busy
 timeout 0.5
 ";
     run_in(
-        &dir,
+        dir,
         &format!(
             "{busy}capture first now
 screenshot shot now"
@@ -631,7 +648,7 @@ screenshot shot now"
     .unwrap();
     // Without `now`, the frame that shows the click's change: the click
     // isn't handled yet.
-    let failure = run_in(&dir, &format!("{busy}capture first")).unwrap_err();
+    let failure = run_in(dir, &format!("{busy}capture first")).unwrap_err();
     assert_eq!(
         failure.message,
         "the page hasn't handled the input given it, so no frame shows it: is it busy (then add `now`)?"
@@ -640,9 +657,10 @@ screenshot shot now"
 
 #[test]
 fn the_scenario_sets_the_windows_size() {
-    let dir = pages("size", &[("one.html", BUTTON)]);
+    let temp = pages("size", &[("one.html", BUTTON)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "window size=320x240 scale=1.5\nnavigate one.html\nwait-loaded\nscreenshot sized",
     )
     .unwrap();
@@ -668,7 +686,8 @@ fn a_click_follows_an_element_a_change_just_moved() {
         document.getElementById('lines').appendChild(p); }\
         let hits = 0; function hit() { document.getElementById('out').textContent = String(++hits); }\
         requestAnimationFrame(function frame() { requestAnimationFrame(frame); });</script>";
-    let dir = pages("moved", &[("moved.html", page)]);
+    let temp = pages("moved", &[("moved.html", page)]);
+    let dir = temp.path();
     // Tall enough for the target after the last line added.
     let mut scenario = String::from("window size=800x1400\nnavigate moved.html\nwait-loaded\n");
     // Each click moves the target down by its own height: a click at its
@@ -679,7 +698,7 @@ fn a_click_follows_an_element_a_change_just_moved() {
         scenario.push_str("click #grow\nclick #target\n");
     }
     scenario.push_str("timeout 1\nwait-text #out \"40\"");
-    run_in(&dir, &scenario).unwrap();
+    run_in(dir, &scenario).unwrap();
 }
 
 /// What is asked about the page waits for the input given it to be
@@ -691,9 +710,10 @@ fn a_query_waits_for_the_input_given() {
         <span id=b onclick='busy()'></span><p id=out>idle</p><script>function busy() {\
         const end = Date.now() + 1500; while (Date.now() < end) {}\
         document.getElementById('out').textContent = 'done'; }</script>";
-    let dir = pages("input-handled", &[("busy.html", busy)]);
+    let temp = pages("input-handled", &[("busy.html", busy)]);
+    let dir = temp.path();
     let failure = run_in(
-        &dir,
+        dir,
         "navigate busy.html\nwait-loaded\nclick #b\ntimeout 0.3\nwait-text #out \"done\"",
     )
     .unwrap_err();
@@ -703,7 +723,7 @@ fn a_query_waits_for_the_input_given() {
     );
     // Once it has, the query sees what the listener did.
     run_in(
-        &dir,
+        dir,
         "navigate busy.html\nwait-loaded\nclick #b\nwait-text #out \"done\"",
     )
     .unwrap();
@@ -714,7 +734,8 @@ fn a_query_waits_for_the_input_given() {
 /// wait alone.
 #[test]
 fn waiting_for_a_load_waits_for_the_shown_tabs() {
-    let dir = pages("tab-loads", &[("one.html", BUTTON)]);
+    let temp = pages("tab-loads", &[("one.html", BUTTON)]);
+    let dir = temp.path();
     let (mut browser, host_rx, _context_lost) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
@@ -977,7 +998,8 @@ fn cdp_window_state_fullscreen_and_normal_bounds_roundtrip() {
 /// navigation goes on, to commit in a new renderer.
 #[test]
 fn a_renderer_gone_fails_what_waits_for_it() {
-    let dir = pages("gone", &[("one.html", BUTTON)]);
+    let temp = pages("gone", &[("one.html", BUTTON)]);
+    let dir = temp.path();
     let (mut browser, _host_rx, _context_lost) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
@@ -1285,15 +1307,16 @@ fn a_shadow_trees_link_loads() {
         window.addEventListener('load', () => {\
           document.getElementById('out').textContent = `width ${box.offsetWidth}`;\
         });</script>";
-    let dir = pages(
+    let temp = pages(
         "next-dom-shadow-link",
         &[
             ("page.html", page),
             ("shadow.css", "div { width: 120px; height: 10px }"),
         ],
     );
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate page.html\nwait-loaded\nwait-text #out \"width 120\"",
     )
     .unwrap();
@@ -1314,9 +1337,10 @@ fn a_controls_tree_is_built() {
           const a = document.getElementById('a').offsetWidth;\
           document.getElementById('out').textContent = a > 80 && now > 80 ? 'wide' : `narrow ${a} ${now}`;\
         });</script>";
-    let dir = pages("next-dom-control-tree", &[("page.html", page)]);
+    let temp = pages("next-dom-control-tree", &[("page.html", page)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate page.html\nwait-loaded\nwait-text #out \"wide\"",
     )
     .unwrap();
@@ -1343,9 +1367,10 @@ fn a_scenario() {
           document.getElementById('out').textContent = `clicked ${++clicks}`;\
           document.querySelector('title').textContent = 'two';\
         });</script>";
-    let dir = pages("next-dom", &[("page.html", page)]);
+    let temp = pages("next-dom", &[("page.html", page)]);
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "navigate page.html\nwait-loaded\nwait-title \"one page\"\nscreenshot top\n\
          scroll-to #near\nscreenshot near\nscroll-to #inner\nscreenshot inner\n\
          scroll-to #far\nscreenshot far\nclick #b\nwait-text #out \"clicked 1\"\nwait-title \"two\"",
@@ -1356,8 +1381,8 @@ fn a_scenario() {
         let i = (pixels.len() / 4 - width as usize / 2) * 4;
         pixels[i..i + 3].to_vec()
     };
-    let top = screenshot(&dir, "top");
-    assert_eq!(screenshot(&dir, "near").0, top.0, "#near was in view");
+    let top = screenshot(dir, "top");
+    assert_eq!(screenshot(dir, "near").0, top.0, "#near was in view");
     // #inner in its scroller's view, at the top of the window: a scroller
     // in an effect is no layer of its own, and is painted scrolled.
     let red = |(pixels, width): (Vec<u8>, u32)| {
@@ -1371,14 +1396,14 @@ fn a_scenario() {
     };
     assert!(!red(top.clone()));
     assert!(
-        red(screenshot(&dir, "inner")),
+        red(screenshot(dir, "inner")),
         "#inner scrolled into its scroller's view"
     );
     assert_eq!(bottom(top), [255, 255, 255]);
-    assert_eq!(bottom(screenshot(&dir, "far")), [0, 0, 255]);
+    assert_eq!(bottom(screenshot(dir, "far")), [0, 0, 255]);
     // What isn't an iframe has no child frame: nothing is in one.
     let failure = run_in(
-        &dir,
+        dir,
         "navigate page.html\nwait-loaded\ntimeout 1\nframe #b\nwait-text #out \"not yet\"",
     )
     .unwrap_err();
@@ -1394,18 +1419,19 @@ fn window_block_popups_setting_controls_unprompted_popups() {
         document.getElementById('out').textContent = opened ? 'opened' : 'blocked';\
         </script>";
     let child = "<!DOCTYPE html><title>child</title><p id=child>ok</p>";
-    let dir = pages(
+    let temp = pages(
         "block-popups",
         &[("page.html", page), ("child.html", child)],
     );
+    let dir = temp.path();
     run_in(
-        &dir,
+        dir,
         "window block-popups=on\nnavigate-site a.test page.html\nwait-loaded\n\
          wait-title \"host\"\nwait-text #out \"blocked\"",
     )
     .unwrap();
     run_in(
-        &dir,
+        dir,
         "window block-popups=off\nnavigate-site a.test page.html\n\
          wait-title \"child\"\nwait-text #child \"ok\"",
     )

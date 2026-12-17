@@ -23,4 +23,5 @@ sql.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+base.workspace = true
 url.workspace = true
