@@ -1,13 +1,4 @@
-# Two hundred `fetch()` of 8 MiB answered and not read: each holds what its
-# data pipe and the browser's buffer have room for.
+# Two hundred `fetch()` of 8 MiB at once, not read: the six answered first
+# keep their connections, with what their data pipes and the browser's
+# buffers have room for, and the others wait for a turn, as in Chrome.
 page = "fetches-unread-at-once.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "網路"
-
-# Windows counts kernel handles of every kind (sockets, named pipes, events,
-# sections), so 200 unread fetches and their data pipes exceed 256 handles
-# even though Linux's ~200 fds stay under the limit.
-[expected.win]
-result = ["browser-files", "browser-memory"]

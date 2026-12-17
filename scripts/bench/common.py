@@ -863,9 +863,9 @@ def summary_difference(got: dict, want: dict, ignored: set[str] = frozenset(), w
 
 class _HTTPServer(ThreadingHTTPServer):
     # Python's default (`request_queue_size = 5`) drops loopback SYNs when a
-    # page bursts more than 6 concurrent HTTP/1.0 connections at once (machopo
-    # does not cap concurrent HTTP/1.1 connections per host), causing 1 s Linux
-    # TCP SYN retransmits while loading a suite.
+    # page opens more connections than that at once (machopo and Chrome send
+    # six requests to a host at a time, each over HTTP/1.0 a connection of
+    # its own), causing 1 s Linux TCP SYN retransmits while loading a suite.
     request_queue_size = 128
 
 

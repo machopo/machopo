@@ -1,13 +1,13 @@
 # RFC 0225：連線數和載入數的上限
 
 - 開始日期：2026-12-17
-- 狀態：🚧 已排程：2026-12-17（進度在 [`progress.md`](progress.md)）
+- 狀態：✅ 已完成：2026-12-17（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 C2 縮小後留下的「每個 renderer 沒完成的載入數」，加上當初移出路線圖的 `net` 連線數上限（RFC 0203 的「已決定的事項」第 4 條、第 22 條）。
-- 細節：無（今天的程式和三家的做法都在這份裡）
+- 細節：無（當時的程式和三家的做法都在這份裡）
 
 ## 摘要
 
-machopo 對同一個 host 同時開的連線、所有連線的總數、一個 renderer 同時發的載入都沒有上限：頁面發幾千個請求，Browser 就開幾千條連線。這份只做正常的頁面碰得到的三件：
+做這份之前，machopo 對同一個 host 同時開的連線、所有連線的總數、一個 renderer 同時發的載入都沒有上限：頁面發幾千個請求，Browser 就開幾千條連線。這份做了正常的頁面碰得到的三件：
 
 - **每個 host 同時最多 6 個 HTTP/1.1 的請求**，使用中的連線因此最多 6 條（Chromium、Firefox、WebKit 都是每個 host 6 條）：`HttpTransport::send` 進 reqwest 之前拿名額，名額跟著回應的 body 走。握手時知道說 HTTP/2 的 host 不數，HTTP/2 不受影響。
 - **每個 renderer 同時最多 2,700 個載入**（Chromium 的數字）：超過的立刻以 `ERR_INSUFFICIENT_RESOURCES` 失敗，頁面看到的和 Chrome 一樣。
@@ -15,7 +15,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 
 ## 動機
 
-今天的情況：
+做這份之前的情況：
 
 - `crates/net/src/http.rs` 的 reqwest client 只設了 30 秒的連線逾時。它底下 hyper-util 的連線池不限同時進行中的連線數，閒置的連線留 90 秒。
 - 每個 renderer 的載入在 Browser 裡是一張表（`crates/browser/src/render_process_host.rs` 的 `Loads`），放進去之前不查有幾筆。
@@ -30,7 +30,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 | 同上，Browser 的 fd 上限設成 1,024 | 約三分之二拿不到連線 | — |
 | 1,000 個不讀的 `fetch()`（每個 8 MiB） | 1,000 個都拿到回應的開頭；Browser 140 → 1,603 MiB | 同時 6 個 |
 
-這些情境在 K2 的壓力測試裡，現在都記成預期失敗（理由是 `docs/limitations.md` 的「網路」）：
+這些情境在 K2 的壓力測試裡記成預期失敗（理由是 `docs/limitations.md` 的「網路」），這份做完都通過：
 
 - `fetches-to-a-silent-server`：`browser-files`；
 - `small-fetches-at-once`：`browser-memory` 和 `browser-files`；
@@ -46,7 +46,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 4. 每個 renderer 同時最多 2,700 個載入，超過的立刻失敗，renderer 不被結束。
 5. Browser 啟動時照 Chromium 調高 fd 的 soft limit。
 6. K2 的三個情境（`fetches-to-a-silent-server`、`small-fetches-at-once`、`fetches-unread-at-once`）轉成通過。
-7. 子資源多的頁面從 HTTP/1.1 的伺服器載入，不比今天慢太多（每個 host 6 條是 Chrome 的速度；「分階段」的第 3 步量）。
+7. 子資源多的頁面從 HTTP/1.1 的伺服器載入，不比今天慢太多（每個 host 6 條是 Chrome 的速度；「分階段」的第 3 步量）：伺服器不延遲時和今天的差在雜訊裡；每個回應延遲 50 ms 時以 Chrome 為準，`loadEventEnd` 的中位數不比 Chrome 慢超過 10%（第 8 條）。
 
 ### 不在範圍內
 
@@ -57,11 +57,13 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 - **`keepalive` 的配額**（規範的每個 fetch group 64 KiB）：文件還在時算進第 4 條的上限；文件離開之後，還在跑的 `keepalive` 請求離開 renderer 的表、自己跑完，照舊沒有上限（第 2 步實作時查到：取消的訊息帶著 `client_gone` 時，表裡的那一筆先拿掉）。
 - C2 其他的項目（Browser 裡的佇列、frame、worker、port 的個數等）：延後（RFC 0203 的第 22 條）。
 
-### 預計更新的 `docs/limitations.md` 條目
+### 更新的 `docs/limitations.md` 條目
 
-- 「網路」的「HTTP/1.1 沒有每個 host 同時最多 6 條連線的上限……」那一條：改寫成每個 host 6 個 HTTP/1.1 的請求、每個 renderer 2,700 個載入，留下沒有總數上限、不分區、沒有優先序、`keepalive` 沒有配額。
+- 「網路」的「HTTP/1.1 沒有每個 host 同時最多 6 條連線的上限……」那一條：改寫成每個 host 6 個 HTTP/1.1 的請求、每個 renderer 2,700 個載入，留下沒有總數上限、不分區、沒有優先序（等著的請求照先來後到）、`keepalive` 在文件離開之後不算。
 - 「網路」的「同時對同一個 HTTPS 伺服器發出的請求，在第一條連線由 ALPN 確認是 HTTP/2 之前各開一條連線……」那一條：改成最多 6 條。
-- K2 的三個情境的 `[expected]` 拿掉。
+- 「網路」的沒有 body 的回應後面多送 byte 的那一條：加上 GET 這類安全的方法換一條重送（第 5 條）；不再取消的子資源那一條：加上它們佔著名額。
+- 「Script」加上 `fetch()` 的 body 在 `read()` 之後才到時不算進了 script（第 1 步跑 WPT 時查到，做這份之前就有，在這份之外修）。
+- K2 的三個情境的 `[expected]` 拿掉（Windows 那一行也是，第 9 條）。
 
 ## 設計概要
 
@@ -91,7 +93,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 
   HTTP/1.1 的連線在 hyper 那邊也正好忙到這一刻（讀完放回連線池，讀到一半丟掉就關掉），所以名額佔著的時間，就是這一側佔著那條連線的時間。這是 drop 保證的，不靠哪裡記得呼叫「還」。
 - **晚還的一種**：頁面不讀 body 時 `net` 不讀 hyper 的 body。伺服器這時關了連線，下一次讀才知道，這段期間名額佔著，到頁面讀、取消、離開或 renderer 結束為止。Chromium 也是：它也不讀 socket，那條 socket 照樣算在 6 條裡。
-- **轉址**：每一跳是一次 `send`、一個名額；轉址的 body 不讀，丟掉就還。等 renderer 回答轉址的期間，原本那一跳的 body 還留著（連線跟著佔著）；第 1 步改成等之前先丟掉。
+- **轉址**：每一跳是一次 `send`、一個名額；轉址的 body 不讀，丟掉就還。等 renderer 回答轉址之前就丟掉那一跳的 body（第 1 步查到原本留著，連線和名額跟著佔著）。
 - **連線上多出來的 byte**：伺服器在沒有 body 的回應（304、204、HEAD 的回應）後面多送了 byte 時，hyper 要等連線閒著才發現、關掉它。等名額的請求在連線還回來的那一刻就拿去用，會讀到那些 byte、讀不懂回應的開頭。這時安全的方法照重送的規則重送（伺服器收到第二次），其他方法失敗。「請求是不是自己開的連線」看它實際走的那條：hyper-util 讓請求開的連線和連線池賽跑，開的那條 connector 做完、handshake 還沒做完時，還回來的那條先到，請求走那一條；比對兩條的本機位址（`HttpInfo`）。Chromium 不重用多出 byte 的連線（`HttpStreamParser::CanReuseConnection`），Firefox 讀下一個回應時跳過它們（`nsHttpTransaction::ParseHead`，最多 128 KiB）。第 1 步跑 WPT 時發現（第 5 條）。
 - **閒置的連線**：不佔名額。reqwest 的 `pool_max_idle_per_host` 設 6，每組最多留 6 條閒置的。一組的連線平常最多 6 條。最壞是使用中 6 條加閒置 6 條：請求拿到別人還回來的連線時，它自己開到一半的連線在背景開完、放進池子（hyper-util 的 `one_connection_for`）。
 
@@ -111,7 +113,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 - 已經 2,700 筆時，立刻回 `NetErrorCode::InsufficientResources`（`ERR_INSUFFICIENT_RESOURCES`），和 `file:` 被擋的時候一樣用 `answer_at_once`，記 `debug`（第 6 條）。
 - 算的是表裡的每一筆：非同步的 `FetchResource`（main thread 和 worker 的）、同步 XHR、dedicated worker 的主 script；`blob:`、`data:`、`file:` 的也算。Chromium 只算經過 `NetworkContext` 的（blob 的不算）。這裡要擋的是 Browser 替一個 renderer 做的事，全部算比較簡單。
 - 不算：導覽（Browser 自己發的，Chromium 也不算）、WebSocket（有自己的上限）。
-- 2,700 是 Chromium 的 `kMaxOutstandingRequestsPerProcess`。Chrome 在 `small-fetches-at-once` 裡長了 136 MiB、在 `fetches-to-a-silent-server` 裡長了 151 MiB（K2 的情境檔的註解），machopo 等著的載入多少錢在第 2 步量。
+- 2,700 是 Chromium 的 `kMaxOutstandingRequestsPerProcess`。Chrome 在 `small-fetches-at-once` 裡長了 136 MiB、在 `fetches-to-a-silent-server` 裡長了 151 MiB（K2 的情境檔的註解）；machopo 一個等著的載入在 Browser 裡約 10 KiB，同樣的兩個情境長了 42 MiB 和 27 MiB（`progress.md`）。
 - renderer 這一側不先查：Browser 回的是一般的網路錯誤，不是壞訊息，所以規則 4（「兩邊都檢查」）不適用。
 
 ### 4. fd 的上限
@@ -134,8 +136,8 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 - **`browser` 的測試**：一個 renderer 第 2,701 個載入回 `InsufficientResources`、renderer 沒被結束；完成一個之後，下一個成功。
 - **`shell` 的整合測試**：頁面裡 2,700 個連到不回答的伺服器的 `fetch()`，再一個是 `TypeError`；拿掉一個（`AbortController`）之後，下一個不是。
 - **fd**：`shell` 的測試讀 Browser 的 soft limit，在 Linux 上等於 hard limit。
-- **K2**：三個情境的 `[expected]` 拿掉，`test.py boundary` 在 Linux 上跑。Windows 的那一行（`fetches-unread-at-once` 的 `browser-files`）在 Windows 上確認。
-- **WPT**：本機跑 `fetch/api/`、`eventsource/`、`xhr/`。這些頁面同時開的連線多，Chrome 有每個 host 6 條的上限也過，所以預期不變。
+- **K2**：三個情境的 `[expected]` 拿掉，Windows 的那一行（`fetches-unread-at-once` 的 `browser-files`）也一起拿掉（第 9 條），`test.py boundary` 在 Linux 上跑；Windows 上的結果另外確認。
+- **WPT**：本機跑 `fetch/api/`、`eventsource/`、`xhr/`。這些頁面同時開的連線多，Chrome 有每個 host 6 條的上限也過，所以預期不變。第 3 步另外跑 `resource-timing/`、`navigation-timing/`、`preload/`、`html/semantics/embedded-content/the-img-element/`，和 `main` 逐個測試比結果（第 10 條）。
 - 每一步跑 mutation test。
 
 ### 分階段
@@ -144,12 +146,13 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 2. **每個 renderer 的載入數**：第 3 節，加上 `browser` 和 `shell` 的測試；量 2,700 個等著的載入在 Browser 裡多少錢。
 3. **量和收尾**：
    - K2 的三個情境；
-   - 子資源多的頁面（`tests/sites/` 裡的幾頁，從本機的 HTTP/1.1 伺服器）載入的時間，改前改後；
+   - 子資源多的頁面（`tests/sites/` 裡的幾頁，從本機的 HTTP/1.1 伺服器）載入的時間，改前改後（第 7、8 條）；
+   - 多跑的 WPT 目錄，和 `main` 比（第 10 條）；
    - `docs/limitations.md`、`docs/architecture.md` 的 `net`。
 
 ## 缺點
 
-- **對 HTTP/1.1 的 host 同時開很多長的請求的頁面會變慢**：第 7 個以後的要等。Chrome、Firefox、WebKit 都是這樣，網頁應該已經照這個寫，但今天在 machopo 上能動、依賴更多連線的頁面會變慢。
+- **對 HTTP/1.1 的 host 同時開很多長的請求的頁面會變慢**：第 7 個以後的要等。Chrome、Firefox、WebKit 都是這樣，網頁應該已經照這個寫，但以前在 machopo 上能動、依賴更多連線的頁面會變慢。子資源多的頁面在有來回時間時也變慢：每個回應延遲 50 ms 時，`tests/sites/` 的 gutenberg（37 張圖）從 176 ms 變成 428 ms，Chrome 是 466 ms；不延遲時沒有變慢（94 ms 變成 86 ms，`progress.md`）。
 - **等著的請求照先來後到，不看優先順序**：Chromium 每組等著的請求照優先順序排、同一個優先順序先來先出（`TransportClientSocketPool` 的 `unbound_requests_` 是 `PriorityQueue`），machopo 的請求沒有帶優先順序到 `net`，`Semaphore` 照先來後到：頁面先發的大量圖片會擋住之後的 script 和 stylesheet。要照優先順序，得先讓請求帶著它（2026-12-17 第 1 步實作時查到，記在 `docs/limitations.md`）。
 - **數的是請求，不是連線**：一組最壞 12 條連線（使用中 6 條、閒置 6 條），Chromium 是閒置的也算、合計 6 條。
 - **HTTP/2 的紀錄會過時**：伺服器從 HTTP/2 換成 HTTP/1.1 的那一刻，已經放出去的請求會在上限外多開幾條。task-local 讀不到時（hyper-util 改了開連線的地方），要等第一個回應才知道是 HTTP/2，這段期間 HTTP/2 也只有 6 個請求在跑；第 2 節的測試會發現。
@@ -217,6 +220,11 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 
 5. **重用的連線上讀不懂回應的開頭時，安全的方法（GET、HEAD、OPTIONS、TRACE）重送**（第 1 節的「連線上多出來的 byte」）：第 1 步跑 WPT 時發現，等名額的請求在連線還回來的那一刻就拿去用，hyper 還沒發現前一個回應後面多出來的 byte（伺服器給 304 送了 body），下一個請求讀到它們、失敗（`xhr/send-redirect.htm`）。沿用重送的規則：重送到請求自己開了連線為止。伺服器會收到第二次，安全的方法重送無害；其他方法照舊失敗（記在 `docs/limitations.md`）。同時修掉判斷「自己開的連線」的一個漏洞：請求開的連線在 connector 做完之後、handshake 之前，連線池先還回一條，請求就走那一條，卻被記成自己開的（不重送，`LoadTiming` 也報了那條沒用到的連線的時間）；有了每組 6 個之後等名額的請求常碰到。改成比對請求實際走的連線（回應和錯誤帶著的 `HttpInfo` 的本機位址）和開的那條。不選 fork hyper、照 Chromium 不重用多出 byte 的連線（`HttpStreamParser::CanReuseConnection`）或照 Firefox 跳過它們（`nsHttpTransaction::ParseHead`）：根本的解法、其他方法也對，但 hyper 今天不是 fork，規模 M。不選不修：這種伺服器真的有，加上排隊之後 GET 會壞。
 6. **超過 2,700 個時只記 `debug`**（第 3 節）：第 2 步實作時提出，原本寫的是記 `warn`。頁面的 console 已經為每個失敗的載入印出錯誤碼和網址；Chromium 在這條路什麼都不記（`url_loader_factory.cc`）；Firefox、WebKit 沒有這個上限。不選每個都記 `warn`：一個頁面一次發 10,000 個就有約 7,300 行，頁面可以用它灌爆 Browser 的 log。不選每個 renderer 碰到上限時記一次 `warn`：要多一個狀態。
+7. **載入時間用一次性的腳本量**（「分階段」的第 3 步）：`tests/sites/` 的 `gutenberg-28885`（HTML 和 37 張圖，同一個 host 38 個請求）和 `todomvc`（10 個請求），另外兩頁的子資源不到 6 個，量不出差別。伺服器是 HTTP/1.1 keep-alive，每個回應延遲 0 ms 和 50 ms 各量一次：本機的連線沒有來回的時間，只量 0 ms 看不出等名額要花的時間。改前改後是 `main` 和這個 branch 的 `release` build，加上 `bench.py` 用的 Chrome for Testing；每個組合 20 次、每次新開的 browser，比 `loadEventEnd` 的中位數。不選做成 `bench.py` 的一個指令：多一個要維護的工具，這份只量一次。
+8. **「不比今天慢太多」以 Chrome 為準**（目標 7）：延遲 50 ms 時 gutenberg 的 37 張圖要分約 7 輪，估計比今天慢幾倍，這是第 1 條照 Chrome 每組 6 個本來就接受的。所以不延遲時和今天比（差在雜訊裡），延遲 50 ms 時和 Chrome 比（中位數慢不超過 10%）；超過的先查原因，不直接改上限。不選以今天為準：有延遲時一定過不了，等於不設上限。
+9. **K2 的 `fetches-unread-at-once` 在 Windows 那一行也拿掉**（「測試」）：Windows 多預期的 `browser-files` 是因為 200 個 socket 和 data pipe 超過 256 個 handle，現在同時只有 6 條連線。Linux 上確認不了，`progress.md` 記成 Windows 未確認，在 Windows 上跑 `test.py boundary fetches-unread-at-once`。不選留著：Windows 上會變成意外通過。
+10. **多跑 4 個 WPT 目錄，和 `main` 比**（「測試」）：`resource-timing/`、`navigation-timing/`、`preload/`、`html/semantics/embedded-content/the-img-element/`。這些頁面同時對同一個 host 發很多子資源，最可能受排隊影響（逾時、先後、timing 的數字）；大多不在 `tests/wpt/include.txt` 裡、沒有預期的結果，所以兩邊各跑 2 輪，逐個測試比結果。第 1 步時提出，第 3 步開始時確認。
+11. **等名額等很久的請求不記 log**：第 1 步時提出（請求等名額超過 30 秒時記一行），第 3 步開始時決定不做。頁面讓名額一直被佔著（body 不讀）時，等著的每個請求都會記一次，只能像第 6 條一樣記 `debug`，用處就小了，還要多一個 timer；名額有沒有漏還，由每一條還名額的路各一個測試守著。Chromium 只有 NetLog 的事件（憑記憶，沒有讀原始碼）。
 
 ## 待決定
 

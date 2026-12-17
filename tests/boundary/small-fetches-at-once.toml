@@ -1,10 +1,6 @@
-# Ten thousand small `fetch()` at once: the browser opens a connection for
-# each.
+# Ten thousand small `fetch()` at once: six go out to the host at a time;
+# past the 2,700 loads a renderer may have, the others fail at once.
 page = "small-fetches-at-once.html"
 timeout = 90
 # Requests cost the browser some (Chrome's grows by 136 MiB here).
 memory_limit_mib = 256
-
-[expected]
-result = ["browser-memory", "browser-files"]
-limitation = "網路"
