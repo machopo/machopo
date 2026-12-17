@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1 `net` 的上限：每組 6 個 HTTP/1.1 的請求、HTTP/2 不數、`test_server` 的 HTTP/2；Browser 的 fd 上限 | ✅ | 2026-12-17 |
-| 2 每個 renderer 2,700 個載入 | | |
+| 2 每個 renderer 2,700 個載入 | ✅ | 2026-12-17 |
 | 3 量和收尾 | | |
 
 ## 驗收
@@ -59,5 +59,27 @@
   - `cargo test -p net`：單元 224、整合 234，全部通過；
   - `shell` 的 `fd_limit`、`open_files` 通過；
   - `cargo test --workspace`：7,954 個通過，2 個 ignored；
+  - `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 通過；
+  - clippy（`--workspace --all-targets`）和 fmt 都沒有問題。
+
+### 第 2 步（2026-12-17，Linux x86_64）
+
+- 新的測試：
+  - `browser` 的單元測試 1 個：表裡已經有 2,700 個載入時，下一個當場以 `InsufficientResources` 回答、沒有送出去、renderer 沒有做錯事；拿掉一個之後，下一個放進表裡、送出去。數字寫 2,700，不寫常數：常數改了測試也跟著改，「少 1 個」的 mutant 抓不到。
+  - `shell` 的整合測試 1 個（`fetch`）：頁面發 2,700 個連到不回答的伺服器的 `fetch()`，下一個是 `TypeError`，前 2,700 個沒有一個先失敗；中止一個之後，下一個成功。
+  - 新的兩個測試重複跑：`shell` 的單獨 50 次、8 份同時各 10 次，`browser` 的 20 次，都是 0 次失敗。
+- 查到的：取消的訊息帶著 `client_gone` 時（文件離開），`keepalive` 的請求先離開表、自己跑完，所以文件離開之後不算進上限。改了 RFC 的「不在範圍內」，記在 `docs/limitations.md` 的「網路」。
+- 量（`test.py boundary`，`ci` profile）：K2 的三個情境都通過了（`[expected]` 第 3 步拿掉）。
+  - `fetches-to-a-silent-server`（3,000 個）：Browser 長了 27 MiB，最多開 35 個檔案。2,700 個在表裡（6 個送出去、其他的等名額），300 個當場失敗：一個等著的載入在 Browser 裡約 10 KiB。Chrome 長了 151 MiB。
+  - `small-fetches-at-once`（10,000 個）：長了 42 MiB（Chrome 136 MiB）。
+  - `fetches-unread-at-once`（1,000 個，每個 8 MiB）：長了 16 MiB。
+- mutation test（`mutate-2.toml`）：4 個，全部抓到。第一次「上限少 1 個」沒抓到：`browser` 的測試用常數本身填表，`shell` 的測試沒有看前 2,700 個有沒有先失敗。兩個都補上之後，兩個測試各自都抓得到（`shell` 的單獨確認過：`failed before: 1`）。
+- 本機的 WPT（`fetch/api/`、`eventsource/`、`xhr/`，debug build）3 輪，沒有非預期的結果。
+- 不是這一步造成的（`main` 上就有）：
+  - `cargo test --workspace` 第一次卡住 30 分鐘：`shell` 的 `workers::shared_worker_connect_options_data_blob_and_errors` 裡，一條結束中的 renderer main thread 自己等自己。`base` 的 `SequenceManager::close` 拿著鎖清掉排著的 task，被清掉的 task 裡有最後一個 `PortEpochBarrier`，它的 `Drop` 往同一個 `SequenceManager` post（`PortBridge::finish_retire_barrier`），再拿同一把鎖；`browser` 的一條 IO thread 拿著 `PortRouting` 的鎖等它，另一條 IO thread 等 `PortRouting`。這次之前沒有記錄過。`--single-process` 的 WPT 偶爾有 renderer thread 結束不了、Browser 不再回應（第 1 步），症狀一樣（`main` 那次是 `sharedworker` 的測試），可能是同一件事，沒有驗證。
+  - 同一次跑的 `shell` 的 `blob_registry::indexed_db_blobs_persist_across_reopen_self_copy_delete_and_keypaths` 失敗一次：停掉卡住的 binary 時，失敗的訊息還沒印出來。單獨跑 10 次、8 份同時各 5 次、整個 workspace 再跑一次，都通過；原因不知道。
+- 跑過的檢查：
+  - `cargo test -p browser`：單元 271、整合 401，全部通過；
+  - `cargo test --workspace`（`--no-fail-fast`，第二次）：7,956 個通過，2 個 ignored；
   - `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 通過；
   - clippy（`--workspace --all-targets`）和 fmt 都沒有問題。

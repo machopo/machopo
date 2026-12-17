@@ -54,7 +54,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 - **連線池照網站分區**（Chromium 的 `NetworkAnonymizationKey`）：今天的連線池不分區，這份照舊。
 - **請求的優先序**（Chromium 的 `ResourceScheduler`、WebKit 的 `NetworkLoadScheduler`）：等連線的請求照先來後到。
 - **WebSocket**：它的連線不經過 reqwest 的連線池，已經有每個 renderer 255 條的上限。
-- **`keepalive` 的配額**（規範的每個 fetch group 64 KiB）：renderer 還在時算進第 4 條的上限，renderer 結束後照舊沒有上限。
+- **`keepalive` 的配額**（規範的每個 fetch group 64 KiB）：文件還在時算進第 4 條的上限；文件離開之後，還在跑的 `keepalive` 請求離開 renderer 的表、自己跑完，照舊沒有上限（第 2 步實作時查到：取消的訊息帶著 `client_gone` 時，表裡的那一筆先拿掉）。
 - C2 其他的項目（Browser 裡的佇列、frame、worker、port 的個數等）：延後（RFC 0203 的第 22 條）。
 
 ### 預計更新的 `docs/limitations.md` 條目
@@ -108,7 +108,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 
 `fetch_for_renderer` 把載入放進 `Loads` 之前，在同一次上鎖裡查表裡有幾筆：
 
-- 已經 2,700 筆時，立刻回 `NetErrorCode::InsufficientResources`（`ERR_INSUFFICIENT_RESOURCES`），和 `file:` 被擋的時候一樣用 `answer_at_once`，記 `warn`。
+- 已經 2,700 筆時，立刻回 `NetErrorCode::InsufficientResources`（`ERR_INSUFFICIENT_RESOURCES`），和 `file:` 被擋的時候一樣用 `answer_at_once`，記 `debug`（第 6 條）。
 - 算的是表裡的每一筆：非同步的 `FetchResource`（main thread 和 worker 的）、同步 XHR、dedicated worker 的主 script；`blob:`、`data:`、`file:` 的也算。Chromium 只算經過 `NetworkContext` 的（blob 的不算）。這裡要擋的是 Browser 替一個 renderer 做的事，全部算比較簡單。
 - 不算：導覽（Browser 自己發的，Chromium 也不算）、WebSocket（有自己的上限）。
 - 2,700 是 Chromium 的 `kMaxOutstandingRequestsPerProcess`。Chrome 在 `small-fetches-at-once` 裡長了 136 MiB、在 `fetches-to-a-silent-server` 裡長了 151 MiB（K2 的情境檔的註解），machopo 等著的載入多少錢在第 2 步量。
@@ -216,6 +216,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 4. **HTTP/2 用 `test_server` 加的 HTTPS、ALPN h2 伺服器測**（「測試」）：HTTP/2 被誤限成 6 個請求是第 1 條最大的風險，要在 `cargo test` 裡守著。不選只靠 WPT：machopo 的 WPT runner 沒有開 h2，WPT 也只在本機跑。
 
 5. **重用的連線上讀不懂回應的開頭時，安全的方法（GET、HEAD、OPTIONS、TRACE）重送**（第 1 節的「連線上多出來的 byte」）：第 1 步跑 WPT 時發現，等名額的請求在連線還回來的那一刻就拿去用，hyper 還沒發現前一個回應後面多出來的 byte（伺服器給 304 送了 body），下一個請求讀到它們、失敗（`xhr/send-redirect.htm`）。沿用重送的規則：重送到請求自己開了連線為止。伺服器會收到第二次，安全的方法重送無害；其他方法照舊失敗（記在 `docs/limitations.md`）。同時修掉判斷「自己開的連線」的一個漏洞：請求開的連線在 connector 做完之後、handshake 之前，連線池先還回一條，請求就走那一條，卻被記成自己開的（不重送，`LoadTiming` 也報了那條沒用到的連線的時間）；有了每組 6 個之後等名額的請求常碰到。改成比對請求實際走的連線（回應和錯誤帶著的 `HttpInfo` 的本機位址）和開的那條。不選 fork hyper、照 Chromium 不重用多出 byte 的連線（`HttpStreamParser::CanReuseConnection`）或照 Firefox 跳過它們（`nsHttpTransaction::ParseHead`）：根本的解法、其他方法也對，但 hyper 今天不是 fork，規模 M。不選不修：這種伺服器真的有，加上排隊之後 GET 會壞。
+6. **超過 2,700 個時只記 `debug`**（第 3 節）：第 2 步實作時提出，原本寫的是記 `warn`。頁面的 console 已經為每個失敗的載入印出錯誤碼和網址；Chromium 在這條路什麼都不記（`url_loader_factory.cc`）；Firefox、WebKit 沒有這個上限。不選每個都記 `warn`：一個頁面一次發 10,000 個就有約 7,300 行，頁面可以用它灌爆 Browser 的 log。不選每個 renderer 碰到上限時記一次 `warn`：要多一個狀態。
 
 ## 待決定
 

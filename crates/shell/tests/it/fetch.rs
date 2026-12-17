@@ -350,6 +350,54 @@ fn an_aborted_fetch() {
     assert_eq!(abandoned(&server, "/slow", 2), 2);
 }
 
+/// A renderer has at most 2,700 loads in flight (Chromium's number): one
+/// more `fetch()` fails at once with a `TypeError`, and the page goes on;
+/// once one is aborted, the next goes out. Those in flight here wait on a
+/// server that doesn't answer, another than the page's (a group of its
+/// own, whose turns they hold).
+#[test]
+fn a_fetch_past_the_most_a_renderer_may_have_in_flight() {
+    use net::test_server::Gate;
+    let gate = Gate::new();
+    let silent = server(&[("/held", Route::ok("text/plain", "late").held(&gate))]);
+    let held = silent.url("/held");
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                page(&format!(
+                    "const controllers = [];
+                     const held = [];
+                     let failed = 0;
+                     for (let i = 0; i < 2700; i++) {{
+                       const controller = new AbortController();
+                       controllers.push(controller);
+                       const fetched = fetch('{held}?' + i, {{ mode: 'no-cors', signal: controller.signal }});
+                       fetched.catch(() => failed++);
+                       held.push(fetched);
+                     }}
+                     try {{ await fetch('{held}?over', {{ mode: 'no-cors' }}); log.push('over: ok'); }}
+                     catch (e) {{ log.push('over: ' + e.name); }}
+                     // Each is answered in the order it went: one failed at
+                     // once was before this one.
+                     log.push('failed before: ' + failed);
+                     controllers[0].abort();
+                     try {{ await held[0]; }} catch (e) {{ log.push('first: ' + e.name); }}
+                     const r = await fetch('fast');
+                     log.push('after: ' + r.status);"
+                )),
+            ),
+        ),
+        ("/fast", Route::ok("text/plain", "fast")),
+    ]);
+    assert_eq!(
+        report(&server.url("/")),
+        "over: TypeError / failed before: 0 / first: AbortError / after: 200"
+    );
+    gate.open();
+}
+
 /// A frame navigated to another document cancels the `fetch()`es of the
 /// one it leaves (its document is discarded), as removing its iframe does.
 #[test]

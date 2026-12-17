@@ -1,0 +1,28 @@
+# Step 2: at most 2,700 loads a renderer has in flight; one more fails at
+# once, out of resources, and the renderer goes on.
+test = ["sh", "-c", "systemd-run --user --scope -q -p MemoryMax=24G -p MemorySwapMax=0 cargo test -q -p browser --lib && systemd-run --user --scope -q -p MemoryMax=24G -p MemorySwapMax=0 cargo test -q -p shell --test it fetch::"]
+timeout = 900
+
+[[mutant]]
+name = "a renderer may have one load more"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    if held.len() >= MAX_LOADS_PER_RENDERER {'''
+to = '''    if held.len() > MAX_LOADS_PER_RENDERER {'''
+
+[[mutant]]
+name = "a renderer may have as many loads as it likes"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    if held.len() >= MAX_LOADS_PER_RENDERER {'''
+to = '''    if held.len() >= usize::MAX {'''
+
+[[mutant]]
+name = "a renderer may have one load fewer"
+file = "crates/browser/src/render_process_host.rs"
+from = '''const MAX_LOADS_PER_RENDERER: usize = 2_700;'''
+to = '''const MAX_LOADS_PER_RENDERER: usize = 2_699;'''
+
+[[mutant]]
+name = "a load past the most fails as any other"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        let err = NetError::new(NetErrorCode::InsufficientResources, request.url);'''
+to = '''        let err = NetError::new(NetErrorCode::Failed, request.url);'''

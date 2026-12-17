@@ -3379,6 +3379,11 @@ impl LoadKey {
 /// is over) share.
 type Loads = Arc<Mutex<HashMap<LoadKey, HeldLoad>>>;
 
+/// The most loads a renderer may have in flight (Chromium's
+/// `kMaxOutstandingRequestsPerProcess`): one more fails at once, and the
+/// renderer goes on. What the browser holds for each is what this bounds.
+const MAX_LOADS_PER_RENDERER: usize = 2_700;
+
 fn lock_loads(loads: &Loads) -> std::sync::MutexGuard<'_, HashMap<LoadKey, HeldLoad>> {
     loads.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -5053,7 +5058,17 @@ fn fetch_for_renderer(
     // as one `net` lets go of at once takes it out on this thread.
     let outlives_client =
         request.keepalive && request.redirect == protocol::network::RedirectMode::Follow;
-    lock_loads(loads).insert(
+    let mut held = lock_loads(loads);
+    if held.len() >= MAX_LOADS_PER_RENDERER {
+        drop(held);
+        // Not a warning: a page may do this thousands of times, and its
+        // console shows each (Chromium logs nothing here either).
+        tracing::debug!(url = %request.url, "a renderer has as many loads as it may");
+        let err = NetError::new(NetErrorCode::InsufficientResources, request.url);
+        answer_at_once(responder, load, streaming, err);
+        return;
+    }
+    held.insert(
         load,
         HeldLoad {
             handle: None,
@@ -5063,6 +5078,7 @@ fn fetch_for_renderer(
             body_started: false,
         },
     );
+    drop(held);
     let callbacks = LoadCallbacks {
         loads: loads.clone(),
         load,
@@ -7221,6 +7237,71 @@ pub(crate) mod tests {
         host.on_channel_closed();
         until("/b4");
         assert!(!asked("/b1") && !asked("/b2"));
+    }
+
+    /// A renderer with as many loads in flight as it may: one more fails at
+    /// once, out of resources, and the renderer isn't ended; once one is
+    /// over, the next goes in.
+    #[test]
+    fn a_load_past_the_most_a_renderer_may_have_fails_at_once() {
+        use net::test_server::{Gate, Route, TestServer};
+        let gate = Gate::new();
+        let server = TestServer::start(
+            [("/held".to_owned(), Route::ok("text/plain", "a").held(&gate))]
+                .into_iter()
+                .collect(),
+        )
+        .expect("test server starts");
+        let (host, forwarded, renderer) = io_thread_host();
+        let resource = |request_id| LoadKey::Resource {
+            worker: None,
+            request_id,
+        };
+        // Chromium's number, not the constant: it is what pages see.
+        for request_id in 1..=2_700 {
+            held_load(&host.loads, resource(request_id), &host.to_renderer);
+        }
+        let fetch = |request_id| {
+            fetch_for_renderer(
+                &host.network,
+                &a_example_partition(),
+                &host.file_access,
+                &host.to_renderer,
+                &host.loads,
+                resource(request_id),
+                ResourceRequest::try_new(server.url("/held"), RequestDestination::Empty).unwrap(),
+                net::LoadOptions::default(),
+                None,
+            );
+        };
+        let answered = |request_id| {
+            renderer
+                .drain_browser_messages_for_testing()
+                .into_iter()
+                .find_map(|(_, msg)| match msg {
+                    RendererMsg::ResourceResponse {
+                        request_id: id,
+                        result,
+                        ..
+                    } if id == request_id => Some(result.map(|_| ()).map_err(|e| e.code)),
+                    _ => None,
+                })
+        };
+
+        fetch(9001);
+        assert_eq!(
+            answered(9001),
+            Some(Err(NetErrorCode::InsufficientResources))
+        );
+        assert!(!lock_loads(&host.loads).contains_key(&resource(9001)));
+        assert!(server.requests().is_empty(), "it wasn't sent");
+        assert!(forwarded.try_recv().is_err(), "the renderer did no wrong");
+
+        lock_loads(&host.loads).remove(&resource(1));
+        fetch(9002);
+        assert!(lock_loads(&host.loads).contains_key(&resource(9002)));
+        assert_eq!(answered(9002), None);
+        gate.open();
     }
 
     /// A load held in `loads` as `fetch_for_renderer` holds one, of the
