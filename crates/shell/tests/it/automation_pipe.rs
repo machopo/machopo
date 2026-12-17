@@ -3843,7 +3843,7 @@ fn a_second_machopo_on_a_profiles_folder_doesnt_start() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("shell-profile-in-use");
     let _ = std::fs::remove_dir_all(&dir);
     let dir_arg = dir.to_str().expect("UTF-8");
-    let mut first = Browser::start_with(&["--user-data-dir", dir_arg]);
+    let mut first = Browser::start_with(&["--user-data-dir", dir_arg, "--use-mock-keychain"]);
     let session = first.attach();
     // Its folder is made and locked by now.
     first.navigate(&session, "about:blank");
@@ -3854,6 +3854,7 @@ fn a_second_machopo_on_a_profiles_folder_doesnt_start() {
             "--headless",
             "--user-data-dir",
             dir_arg,
+            "--use-mock-keychain",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -3891,24 +3892,33 @@ fn a_profile_is_written_as_machopo_ends() {
         ),
     ]);
     let mut first = Browser::start_logging(
-        &["--user-data-dir", dir_arg],
+        &["--user-data-dir", dir_arg, "--use-mock-keychain"],
         Stdio::from(std::fs::File::create(&log).unwrap()),
     );
     let session = first.attach();
     first.navigate(&session, &server.url("/"));
-    let stored = "document.cookie = 'a=1; max-age=3600'; localStorage.setItem('k', 'v')";
-    script(&mut first, &session, stored, json!([])).unwrap();
+    let secret = "secret-e2e-cookie-value-42";
+    let stored =
+        format!("document.cookie = 'a={secret}; max-age=3600'; localStorage.setItem('k', 'v')");
+    script(&mut first, &session, &stored, json!([])).unwrap();
     assert!(first.end().success());
     let said = std::fs::read_to_string(&log).unwrap();
     assert!(!said.contains(browser::shutdown::GAVE_UP), "{said}");
+    let cookies_bytes = std::fs::read(dir.join("Cookies")).expect("Cookies file written");
+    assert!(
+        !cookies_bytes
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()),
+        "cookie value must be encrypted on disk"
+    );
 
-    let mut second = Browser::start_with(&["--user-data-dir", dir_arg]);
+    let mut second = Browser::start_with(&["--user-data-dir", dir_arg, "--use-mock-keychain"]);
     let session = second.attach();
     second.navigate(&session, &server.url("/"));
     let read = "return [document.cookie, localStorage.getItem('k')]";
     assert_eq!(
         script(&mut second, &session, read, json!([])),
-        Ok(json!(["a=1", "v"]))
+        Ok(json!([format!("a={secret}"), "v"]))
     );
     assert!(second.end().success());
     let scripts = server.requests().into_iter();
@@ -4040,7 +4050,7 @@ fn a_signal_ends_machopo_as_closing_it_does() {
     let log = dir.with_extension("log");
     let server = server(&[("/", Route::ok("text/html", "<!DOCTYPE html>page"))]);
     let mut first = Browser::start_logging(
-        &["--user-data-dir", dir_arg],
+        &["--user-data-dir", dir_arg, "--use-mock-keychain"],
         Stdio::from(std::fs::File::create(&log).unwrap()),
     );
     let session = first.attach();
@@ -4052,7 +4062,7 @@ fn a_signal_ends_machopo_as_closing_it_does() {
     let said = std::fs::read_to_string(&log).unwrap();
     assert!(!said.contains(browser::shutdown::GAVE_UP), "{said}");
 
-    let mut second = Browser::start_with(&["--user-data-dir", dir_arg]);
+    let mut second = Browser::start_with(&["--user-data-dir", dir_arg, "--use-mock-keychain"]);
     let session = second.attach();
     second.navigate(&session, &server.url("/"));
     let read = "return [document.cookie, localStorage.getItem('k')]";

@@ -37,6 +37,7 @@
 mod bad_message;
 mod broadcast_channel;
 mod content_settings;
+mod cookie_crypto;
 mod cross_origin_opener_policy;
 mod debug_urls;
 mod dom_storage;
@@ -70,6 +71,9 @@ mod websocket;
 
 pub use bad_message::{BadMessageGuard, BadMessageReason};
 pub use content_settings::ContentSettings;
+pub use cookie_crypto::{
+    failing_cookie_crypto, mock_cookie_crypto, mock_cookie_crypto_with_key, system_cookie_crypto,
+};
 pub use dom_storage::{CommitOptions, DomStorageContext, DomStorageLimits, OpenAnswer, ToRenderer};
 pub use frame_tree::{FrameTree, FrameTreeNodeId, MAX_TAB_SRCDOC_BYTES};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
@@ -78,7 +82,9 @@ pub use navigation_controller::{
     FrameNavigationEntry, MAX_SESSION_HISTORY_ENTRIES, MAX_TAB_HISTORY_STATE_BYTES,
     NavigationController, NavigationEntry,
 };
-pub use net::{HostMapping, HostMappingRules, NetworkContext, NetworkContextParams};
+pub use net::{
+    CookieCryptoDelegate, HostMapping, HostMappingRules, NetworkContext, NetworkContextParams,
+};
 pub use profile::{
     Platform, Profile, ProfileError, default_user_data_dir, user_cache_dir_on, user_data_dir_on,
 };

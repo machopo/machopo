@@ -35,6 +35,8 @@ sql.workspace = true
 blob_storage.workspace = true
 # IndexedDB SQLite backing store and scheduler (`IndexedDbHost`).
 indexed_db.workspace = true
+# OS keyring master key + AES-256-GCM envelope encryption for on-disk cookies.
+os_crypt.workspace = true
 crossbeam-channel.workspace = true
 # A tab's DevTools id, which a page can't guess.
 getrandom.workspace = true

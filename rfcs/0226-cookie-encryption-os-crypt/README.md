@@ -1,7 +1,7 @@
 # RFC 0226：Cookie 磁碟靜態加密與 OS 金鑰庫（`os_crypt`）
 
 - 開始日期：2026-12-17
-- 狀態：👍 已接受：2026-12-17
+- 狀態：✅ 已完成：2026-12-17（驗收、突變測試與實機驗證結果見 [progress.md](progress.md)）
 - 細節：無
 
 ## 摘要
@@ -20,7 +20,7 @@
 
 1. 新增純 safe Rust（零 `unsafe`、不放寬 `sanity.py unsafe` 白名單）且啟用不可信輸入 panic lint 的 `os_crypt` crate，提供：
    - `SecretKey`（`Zeroizing<[u8; 32]>`、遮罩 `Debug` 輸出）與 `KeyProvider` trait；
-   - 基於 `keyring` v3 的 `SystemKeyProvider`（macOS `apple-native` 復用既有的 `security-framework`；Windows `windows-native`；Linux `sync-secret-service` + `crypto-rust`，無 `libdbus`／OpenSSL 系統依賴）；
+   - 基於 `keyring` v3 的 `SystemKeyProvider`（macOS `apple-native` 復用既有的 `security-framework`；Windows `windows-native`；Linux `async-secret-service` + `crypto-rust`，走純 Rust `zbus` 並仍以同步 `Entry` 介面呼叫，完全不依賴 `libdbus`／OpenSSL 系統 C 函式庫）；
    - `MockKeyProvider`（固定／自訂測試金鑰）與 `FailingKeyProvider`；
    - `Encryptor`：以 `aws-lc-rs` AES-256-GCM 實作信封金鑰包裝（`k10` 前綴＋專用 AAD）與 Cookie 值加解密（`m10` 前綴＋呼方 AAD）。
 2. 於 `crates/net` 新增 `CookieCryptoDelegate`／`CookieValueCrypto` trait 與 `NetworkContextParams::cookie_crypto`，維持 `net` 零平台／零金鑰庫依賴；將 `SqlitePersistentCookieStore` 升級至 schema v3：
@@ -71,7 +71,7 @@
 - 新增外部 crate：`keyring` v3，依目標平台啟用最小 feature：
   - `cfg(target_os = "macos")`：`apple-native`（復用 `Cargo.lock` 既有的 `security-framework`）
   - `cfg(windows)`：`windows-native`
-  - `cfg(all(unix, not(target_os = "macos")))`：`sync-secret-service`、`crypto-rust`（純 Rust `zbus` + RustCrypto，不依賴 `libdbus` 或系統 OpenSSL）
+  - `cfg(all(unix, not(target_os = "macos")))`：`async-secret-service`、`crypto-rust`（純 Rust `zbus` + RustCrypto，`keyring` 內部封裝成同步 `Entry` 介面，不依賴 `libdbus-1` 或系統 OpenSSL；原規劃寫 `sync-secret-service`，實測 `cargo tree --target x86_64-unknown-linux-gnu` 發現該 feature 走 `dbus-secret-service` 會拉入 `libdbus-sys` C 依賴，遂改採 `async-secret-service`）
 
 核心型別與格式：
 
@@ -157,22 +157,23 @@ CREATE TABLE meta (
 
 `SqlitePersistentCookieStore::open` 接收 `crypto: Arc<dyn CookieCryptoDelegate>`，所有金鑰庫 I/O 與 SQLite I/O 皆發生在背景 `CookieStore` 執行緒（絕不阻塞 UI 與網路執行緒）：
 
-1. 開啟 `Database::open(Some(dir), "Cookies")`（毀損非資料庫檔案依既有規則留底為 `Cookies.corrupt` 重建），檢查 `old_version = database.version()`：
+1. 若 `dir/Cookies` 尚不存在，先呼叫 `crypto.init(None)`，確認金鑰庫成功回傳 `Ready { crypto, wrapped_key: Some(wrapped) }` 後才執行 `Database::open`、`migrate(MIGRATIONS)` 與寫入 `meta`，避免金鑰庫不可用時留下空檔。
+2. 若 `dir/Cookies` 已存在，開啟 `Database::open(Some(dir), "Cookies")`（毀損非資料庫檔案依既有規則留底為 `Cookies.corrupt` 重建），檢查 `old_version = database.version()`：
    - 若 `old_version > 3`：依既有 `sql::Error::Newer` 退回記憶體模式並警告。
    - **若 `old_version < 3`**（全新 `v0` 或舊明文 `v1`/`v2`）：
      - **先呼叫 `crypto.init(None)`**，避免在金鑰庫失敗時先破壞既有 v1/v2 檔案。
      - `Unavailable(msg)` → 關閉連線不動檔案、記錄警告、退回僅記憶體模式。
      - `KeyMismatch(_)` → 不應發生於 `None`；保守視為不可用、退回僅記憶體模式。
-     - `Ready { crypto, wrapped_key: Some(wrapped) }` → 執行 `database.migrate(MIGRATIONS)`，於單一 transaction 寫入 `INSERT OR REPLACE INTO meta (key, value) VALUES ('os_crypt_key', ?1)`；若 `old_version > 0`（曾有舊明文資料），額外執行一次 `VACUUM` 擦除磁碟舊頁殘留。
+     - `Ready { crypto, wrapped_key: Some(wrapped) }` → 執行 `database.migrate(MIGRATIONS)`，寫入 `INSERT OR REPLACE INTO meta (key, value) VALUES ('os_crypt_key', ?1)`；若 `old_version > 0`（曾有舊明文資料），額外執行一次 `VACUUM` 擦除磁碟舊頁殘留。
    - **若 `old_version == 3`**：
-     - 讀取 `SELECT value FROM meta WHERE key = 'os_crypt_key'`（`Option<Vec<u8>>`），呼叫 `crypto.init(stored.as_deref())`。
+     - 讀取 `SELECT value FROM meta WHERE key = 'os_crypt_key'`（`Option<Vec<u8>>`）；若 `meta` 缺金鑰但 `cookies` 表已有資料列，直接判定為 `KeyMismatch`，否則呼叫 `crypto.init(stored.as_deref())`。
      - `Unavailable(msg)` → 關閉連線不動原檔、記錄警告、退回僅記憶體模式。
-     - `KeyMismatch(msg)` → 記錄警告，關閉連線，將 `Cookies` 改名留底為 `Cookies.undecryptable`（Windows 上先刪既有的舊 `Cookies.undecryptable` 再改名，並刪殘留 `Cookies-journal`），重新 `Database::open`＋`migrate`＋呼叫一次 `crypto.init(None)` 寫入新 `meta`；若此單次重建仍失敗則退回僅記憶體（不無限重試）。
-     - `Ready { crypto, wrapped_key }` → 若 `wrapped_key` 為 `Some(wrapped)`（例如空 `meta`），寫入 `meta`；接著執行 `load`。
-2. `load`：
+     - `KeyMismatch(msg)` → 記錄警告，關閉連線，將 `Cookies` 改名留底為 `Cookies.undecryptable`（Windows 上先刪既有的舊 `Cookies.undecryptable` 再改名，並刪殘留 `Cookies-journal`），重新呼叫一次新建流程（`init_fresh_database`）寫入新 `meta`；若此單次重建仍失敗則退回僅記憶體（不無限重試）。
+     - `Ready { crypto, wrapped_key }` → 若 `wrapped_key` 為 `Some(wrapped)`（例如空庫缺 `meta`），寫入 `meta`；接著執行 `load`。
+3. `load`：
    - 先刪過期列，再查出全部列並以 `row_aad` 呼叫 `crypto.decrypt(&encrypted_value, &aad)`。
    - 單列解密失敗、非合法 UTF-8 或 `CanonicalCookie::from_storage` 失敗時，記錄 `tracing::warn!` 並略過該列，其餘正常 Cookie 照常載入。
-3. `add`（`commit` transaction 內）：
+4. `add`（`commit` transaction 內）：
    - 以 `row_aad(&row)` 呼叫 `crypto.encrypt(cookie.value(), &aad)` 寫入 `encrypted_value`；若加密意外失敗則記錄警告並略過該列（絕不寫明文）。
 
 ### 3. `browser` 橋接與 `shell` CLI（`crates/browser`、`crates/shell`）
@@ -227,7 +228,7 @@ CREATE TABLE meta (
 ## 理由和其他做法
 
 - **為什麼獨立 `os_crypt` crate 且零 `unsafe`（1A）**：與 Chromium `//components/os_crypt` 分層一致，避免平台金鑰庫相依污染 `browser` 或 `net`，亦不擴大 `sanity.py unsafe` 的 `unsafe` 審查邊界；相比把程式碼塞進 `browser`（1B）或自寫 C FFI 進 `unsafe` 白名單（1C），維護與安全審核成本最低。
-- **為什麼統一 `keyring` v3 ＋ 信封加密（2A）**：`keyring` v3 是 Rust 生態最成熟且同步 API 的跨平台金鑰庫 crate（macOS 復用 `security-framework`、Linux 純 Rust `zbus` + `crypto-rust` 免 OpenSSL/`libdbus`），優於維護三套不同 crate 且含小眾 `windows-dpapi` 0.2 的方案（2B）；信封加密讓 OS 金鑰庫永遠只建一筆條目不污染多 `--user-data-dir`，同時各 profile DEK 獨立、易於日後擴充與輪換，優於全 profile 共用同一把 DEK（2C）。
+- **為什麼統一 `keyring` v3 ＋ 信封加密（2A）**：`keyring` v3 是 Rust 生態最成熟且同步 API 的跨平台金鑰庫 crate（macOS 復用 `security-framework`、Linux 採 `async-secret-service` + `crypto-rust` 純 Rust `zbus` 免 OpenSSL/`libdbus`），優於維護三套不同 crate 且含小眾 `windows-dpapi` 0.2 的方案（2B）；信封加密讓 OS 金鑰庫永遠只建一筆條目不污染多 `--user-data-dir`，同時各 profile DEK 獨立、易於日後擴充與輪換，優於全 profile 共用同一把 DEK（2C）。
 - **為什麼完整主鍵進 GCM AAD（3A）**：相較 Chrome v24 在明文前拼 32-byte `SHA-256(host_key)`（3B）或不綁定（3C），將完整 `RowKey` 以 length-prefixed 編碼放入 GCM AAD 同時防禦跨站、跨 CHIPS 分區與同站跨 `name`/`path` 置換，且省掉每筆 32 bytes 儲存開銷。
 - **為什麼 v2 → v3 直接清除明文列並 `DROP COLUMN value`（4C）**：machopo 尚在早期開發階段，直接捨棄舊明文列＋`VACUUM` 可完全免除明文讀取與遷移程式碼，從 schema 結構杜絕本地明文降級注入，優於就地升級（4A）與懶惰遷移（4B）。
 - **為什麼採嚴格 fail-closed ＋ `Cookies.undecryptable` 留底重建（5C）**：絕不靜默退回明文或硬編碼 `"peanuts"` 假加密（拒絕 5B）；一時 Keychain 被拒或鎖定時不動原檔保護既有登入；唯有金鑰庫正常且 DEK 驗簽確定失敗時才比照 `Cookies.corrupt` 改名留底並重建新庫，避免純 fail-closed（5A）在刪過 Keychain 條目或跨機複製 profile 後永久無法存 Cookie 的死鎖。
@@ -249,7 +250,7 @@ CREATE TABLE meta (
 2026-12-17 確認：
 
 1. **決定 1（1A）**：新增零 `unsafe` 獨立 `os_crypt` crate，`net` 僅定義抽象 trait，由 `browser`／`shell` 注入，不放寬 `sanity.py unsafe` 白名單。
-2. **決定 2（2A）**：三平台統一採用 `keyring` v3（macOS `apple-native`、Windows `windows-native`、Linux `sync-secret-service` + `crypto-rust`）搭配信封加密——OS 金鑰庫僅存單一 `machopo Safe Storage` / `machopo` KEK，各 profile 獨立隨機 256-bit DEK 加密後存於 `Cookies` SQLite `meta` 表。
+2. **決定 2（2A）**：三平台統一採用 `keyring` v3（macOS `apple-native`、Windows `windows-native`、Linux `async-secret-service` + `crypto-rust`）搭配信封加密——OS 金鑰庫僅存單一 `machopo Safe Storage` / `machopo` KEK，各 profile 獨立隨機 256-bit DEK 加密後存於 `Cookies` SQLite `meta` 表。
 3. **決定 3（3A）**：使用 workspace 既有 `aws-lc-rs` 的 AES-256-GCM，密文格式 `b"m10" || nonce[12] || ciphertext[N] || tag[16]`，並將完整主鍵（`host_key`、`top_frame_site_key`、`has_cross_site_ancestor`、`name`、`path` 以 length-prefixed 編碼）綁入 GCM AAD。
 4. **決定 4（4C）**：SQLite schema v2 → v3 升級時直接清除舊明文列（`DELETE FROM cookies`）、`DROP COLUMN value`、新增 `encrypted_value BLOB` 與 `meta` 表並對舊庫跑一次 `VACUUM`，之後永遠只讀寫密文。
 5. **決定 5（5C）**：嚴格不靜默寫明文或假加密；金鑰庫不可用／遭拒／鎖定時不動原檔並退回僅記憶體；金鑰庫成功取回 KEK 但 `meta` 舊 DEK 驗簽確定失敗時，改名留底為 `Cookies.undecryptable` 後重建全新加密庫與新 DEK。
@@ -257,7 +258,7 @@ CREATE TABLE meta (
 
 ## 待決定
 
-無（核心設計已全數確認；各階段若實作中遇平台細節調整，按流程更新正文並留理由）。
+無。
 
 ## 之後的可能
 

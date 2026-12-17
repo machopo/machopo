@@ -16,11 +16,22 @@ fn partition() -> StoragePartition {
 }
 
 fn partition_of(profile: &Profile) -> StoragePartition {
+    partition_with_crypto(
+        profile,
+        profile.dir().map(|_| browser::mock_cookie_crypto()),
+    )
+}
+
+fn partition_with_crypto(
+    profile: &Profile,
+    cookie_crypto: Option<std::sync::Arc<dyn browser::CookieCryptoDelegate>>,
+) -> StoragePartition {
     StoragePartition::new(
         profile,
         NetworkContextParams {
             user_agent: browser::user_agent(),
             host_resolver_rules: net::HostMappingRules::parse("MAP *.localhost 127.0.0.1").unwrap(),
+            cookie_crypto,
             ..Default::default()
         },
     )
@@ -112,6 +123,94 @@ fn a_profiles_cookies_outlast_its_storage() {
     titles_until(&mut web_contents, &host_rx, |title| title == "checked");
     assert_eq!(sent(&server, "/check").as_deref(), Some("kept=1"));
     web_contents.shutdown();
+}
+
+/// On-disk cookies are stored encrypted (no plaintext value in the `Cookies`
+/// file), an unavailable keystore leaves the existing database untouched
+/// byte-for-byte, and a mismatched master key moves the unreadable file aside
+/// as `Cookies.undecryptable`.
+#[test]
+fn a_profiles_cookies_are_encrypted_on_disk_and_fail_closed() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("browser-cookies")
+        .join("encrypted-on-disk");
+    let _ = std::fs::remove_dir_all(&dir);
+    let secret = "browser-cookie-secret-9f8e7d6c5b4a3210";
+    let set_cookie = format!("sid={secret}; Max-Age=3600");
+    let server = server(&[
+        (
+            "/set",
+            Route::ok("text/html", "<script>document.title = 'set'</script>")
+                .with_header("Set-Cookie", &set_cookie),
+        ),
+        (
+            "/check",
+            Route::ok("text/html", "<script>document.title = 'checked'</script>"),
+        ),
+    ]);
+
+    // 1. Persist encrypted with the default mock key.
+    {
+        let profile = Profile::open(&dir).unwrap();
+        let (mut web_contents, host_rx) = tab_in(partition_of(&profile));
+        web_contents.navigate(server.url_for_host("a.localhost", "/set"));
+        titles_until(&mut web_contents, &host_rx, |title| title == "set");
+        web_contents.shutdown();
+    }
+    let db_path = dir.join("Cookies");
+    let disk_bytes = std::fs::read(&db_path).expect("Cookies file written");
+    assert!(
+        !disk_bytes
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()),
+        "cookie value must not appear in plaintext on disk"
+    );
+
+    // 2. Unavailable keystore leaves `Cookies` untouched and keeps session in memory.
+    {
+        let profile = Profile::open(&dir).unwrap();
+        let (mut web_contents, host_rx) = tab_in(partition_with_crypto(
+            &profile,
+            Some(browser::failing_cookie_crypto()),
+        ));
+        web_contents.navigate(server.url_for_host("a.localhost", "/check"));
+        titles_until(&mut web_contents, &host_rx, |title| title == "checked");
+        assert_eq!(sent(&server, "/check"), None);
+        web_contents.shutdown();
+    }
+    assert_eq!(
+        std::fs::read(&db_path).expect("Cookies still exists"),
+        disk_bytes,
+        "unavailable keystore must leave existing Cookies untouched"
+    );
+    assert!(!dir.join("Cookies.undecryptable").exists());
+
+    // 3. Reopening with the original mock key still decrypts the preserved DB.
+    {
+        let profile = Profile::open(&dir).unwrap();
+        let (mut web_contents, host_rx) = tab_in(partition_of(&profile));
+        web_contents.navigate(server.url_for_host("a.localhost", "/check"));
+        titles_until(&mut web_contents, &host_rx, |title| title == "checked");
+        assert_eq!(
+            sent(&server, "/check").as_deref(),
+            Some(format!("sid={secret}").as_str())
+        );
+        web_contents.shutdown();
+    }
+
+    // 4. Reopening with a different master key moves the unreadable DB aside.
+    {
+        let profile = Profile::open(&dir).unwrap();
+        let (mut web_contents, host_rx) = tab_in(partition_with_crypto(
+            &profile,
+            Some(browser::mock_cookie_crypto_with_key([0x55; 32])),
+        ));
+        web_contents.navigate(server.url_for_host("a.localhost", "/check"));
+        titles_until(&mut web_contents, &host_rx, |title| title == "checked");
+        assert_eq!(sent(&server, "/check"), None);
+        web_contents.shutdown();
+    }
+    assert!(dir.join("Cookies.undecryptable").is_file());
 }
 
 /// A profile's HTTP cache, in its cache folder (here its own folder: a

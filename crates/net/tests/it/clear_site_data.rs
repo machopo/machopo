@@ -32,12 +32,14 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn network_with(data_dir: Option<PathBuf>, cache_dir: Option<PathBuf>) -> NetworkContext {
+    let cookie_crypto = data_dir.as_ref().map(|_| crate::mock_cookie_crypto());
     NetworkContext::start(NetworkContextParams {
         host_resolver_rules: HostMappingRules::parse(
             "MAP *.localhost 127.0.0.1, MAP *.test 127.0.0.1",
         )
         .unwrap(),
         data_directory: data_dir,
+        cookie_crypto,
         http_cache_directory: cache_dir,
         ..Default::default()
     })

@@ -107,9 +107,9 @@ pub use blob_source::{BlobSource, UploadBody, UploadBodyPart};
 pub use clear_site_data::ClearSiteDataDelegate;
 pub use client_hints::{ClientHintContext, ClientHintPolicy, MAX_ACCEPT_CH_ORIGINS};
 pub use cookies::{
-    CanonicalCookie, CookieInclusionStatus, CookieMonster, CookieOptions, CookiePriority,
-    CookieSameSite, CookieSourceType, ExclusionReason, ParsedCookie, SameSiteCookieContext,
-    is_potentially_trustworthy,
+    CanonicalCookie, CookieCryptoDelegate, CookieCryptoInit, CookieInclusionStatus, CookieMonster,
+    CookieOptions, CookiePriority, CookieSameSite, CookieSourceType, CookieValueCrypto,
+    ExclusionReason, ParsedCookie, SameSiteCookieContext, is_potentially_trustworthy,
 };
 pub use corp::blocks_navigation;
 pub use file::{file_path, file_url};
@@ -277,7 +277,7 @@ impl LoadHandle {
 /// `network::mojom::NetworkContextParams`, the part of it machopo has: the
 /// user agent, Client Hints metadata, default `Accept-Language`, and what only
 /// web tests set.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NetworkContextParams {
     /// What requests send as `User-Agent`: the browser's, the one
     /// `navigator.userAgent` answers too. Empty: none.
@@ -299,9 +299,15 @@ pub struct NetworkContextParams {
     /// these or a system root, and their name has to match.
     pub additional_trust_anchors: Vec<Vec<u8>>,
     /// The profile's folder (`NetworkContextFilePaths::data_directory`):
-    /// persistent cookies are kept in its `Cookies` database. None: in
-    /// memory alone.
+    /// persistent cookies are kept in its `Cookies` database when
+    /// [`cookie_crypto`](Self::cookie_crypto) is also set. None: in memory
+    /// alone.
     pub data_directory: Option<std::path::PathBuf>,
+    /// Encryptor delegate for the on-disk `Cookies` database (Chromium's
+    /// `net::CookieCryptoDelegate`). When `None` with a disk
+    /// `data_directory`, persistent cookies fail closed to in-memory-only so
+    /// plaintext cookie values are never written to disk.
+    pub cookie_crypto: Option<Arc<dyn CookieCryptoDelegate>>,
     /// The HTTP cache's folder (`NetworkContextFilePaths::
     /// http_cache_directory`): responses are kept in its `Cache` database,
     /// made with the folder if it isn't there. None: in memory alone.
@@ -315,6 +321,29 @@ pub struct NetworkContextParams {
     pub blocked_loopback_ports: Vec<u16>,
 }
 
+impl std::fmt::Debug for NetworkContextParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkContextParams")
+            .field("user_agent", &self.user_agent)
+            .field("user_agent_metadata", &self.user_agent_metadata)
+            .field("accept_language", &self.accept_language)
+            .field("host_resolver_rules", &self.host_resolver_rules)
+            .field("additional_trust_anchors", &self.additional_trust_anchors)
+            .field("data_directory", &self.data_directory)
+            .field(
+                "cookie_crypto",
+                &self
+                    .cookie_crypto
+                    .as_ref()
+                    .map(|_| "<CookieCryptoDelegate>"),
+            )
+            .field("http_cache_directory", &self.http_cache_directory)
+            .field("http_cache_max_size", &self.http_cache_max_size)
+            .field("blocked_loopback_ports", &self.blocked_loopback_ports)
+            .finish()
+    }
+}
+
 impl Default for NetworkContextParams {
     fn default() -> Self {
         Self {
@@ -324,6 +353,7 @@ impl Default for NetworkContextParams {
             host_resolver_rules: HostMappingRules::default(),
             additional_trust_anchors: Vec::new(),
             data_directory: None,
+            cookie_crypto: None,
             http_cache_directory: None,
             http_cache_max_size: 0,
             blocked_loopback_ports: Vec::new(),
@@ -376,17 +406,24 @@ impl NetworkContext {
     /// Starts the `NetworkService` thread.
     pub fn start(params: NetworkContextParams) -> std::io::Result<Self> {
         let (jobs, mut rx) = mpsc::unbounded_channel::<Job>();
-        let (store, cookie_store) = match &params.data_directory {
-            Some(dir) => {
+        let (store, cookie_store) = match (&params.data_directory, &params.cookie_crypto) {
+            (Some(dir), Some(crypto)) => {
                 let (store, thread, loaded) = cookies::sqlite_persistent_cookie_store::open(
                     dir,
                     cookies::sqlite_persistent_cookie_store::CommitOptions::default(),
+                    Arc::clone(crypto),
                     None,
                 )?;
                 let store: Box<dyn cookies::PersistentCookieStore> = Box::new(store);
                 (Some((store, loaded)), Some(Arc::new(thread)))
             }
-            None => (None, None),
+            (Some(_), None) => {
+                tracing::warn!(
+                    "no cookie crypto delegate provided for disk profile: cookies kept in memory"
+                );
+                (None, None)
+            }
+            (None, _) => (None, None),
         };
         let (cache, http_cache_store) = match &params.http_cache_directory {
             Some(dir) => {

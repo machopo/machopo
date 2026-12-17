@@ -22,6 +22,7 @@ fn network_in(dir: Option<&std::path::Path>) -> NetworkContext {
     NetworkContext::start(NetworkContextParams {
         host_resolver_rules: HostMappingRules::parse("MAP *.localhost 127.0.0.1").unwrap(),
         data_directory: dir.map(std::path::Path::to_path_buf),
+        cookie_crypto: dir.map(|_| crate::mock_cookie_crypto()),
         ..Default::default()
     })
     .unwrap()
@@ -698,4 +699,43 @@ fn the_browsers_cookie_calls() {
     assert_eq!(delete(CookieDeletionFilter::all()), 5);
     let all: Vec<CanonicalCookie> = waited(|done| network.get_all_cookies(done));
     assert!(all.is_empty());
+}
+
+/// Passing `data_directory: Some(_)` without `cookie_crypto` fails closed to
+/// in-memory-only: cookies work during the session, no `Cookies` database file
+/// is created on disk, and nothing survives a restart.
+#[test]
+fn disk_profile_without_crypto_delegate_keeps_cookies_in_memory_only() {
+    let dir = scratch("no-crypto");
+    let server = server();
+    let a = |path: &str| server.url_for_host("a.localhost", path);
+    {
+        let network = NetworkContext::start(NetworkContextParams {
+            host_resolver_rules: HostMappingRules::parse("MAP *.localhost 127.0.0.1").unwrap(),
+            data_directory: Some(dir.clone()),
+            cookie_crypto: None,
+            ..Default::default()
+        })
+        .unwrap();
+        load(
+            &network,
+            request(a("/persistent"), Some(first_party("a.localhost"))),
+        );
+        load(
+            &network,
+            request(a("/echo"), Some(first_party("a.localhost"))),
+        );
+        assert_eq!(sent(&server, "/echo"), "kept session");
+        network.close();
+    }
+    assert!(
+        !dir.join("Cookies").exists(),
+        "Cookies file must not be created when cookie_crypto is None"
+    );
+    let reopened = network_in(Some(&dir));
+    load(
+        &reopened,
+        request(a("/echo"), Some(first_party("a.localhost"))),
+    );
+    assert_eq!(sent(&server, "/echo"), "");
 }

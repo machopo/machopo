@@ -79,10 +79,7 @@ enum ShellEvent {
 /// The window's half of a run that drives it (`machopo
 /// --remote-debugging-pipe`, no `--headless`).
 struct Automating {
-    /// The network settings given, until the window is up and the pipe
-    /// starts.
-    pending: Option<NetworkContextParams>,
-    /// The pipe's ends, until then too.
+    /// The pipe's ends, until the window is up and the pipe starts.
     pipe: Option<Pipe>,
     /// The pipe's writer, to wait for once the session has gone.
     writer: Option<std::thread::JoinHandle<()>>,
@@ -301,14 +298,15 @@ struct App {
     process_per_tab: bool,
     /// The window's profile (`--user-data-dir`, or the user's own).
     profile: browser::Profile,
+    /// Network service settings (cookie encryption, blocked loopback ports,
+    /// and `--remote-debugging-pipe`'s host rules and trust anchors when present).
+    network: NetworkContextParams,
     proxy: EventLoopProxy<ShellEvent>,
     running: Option<Running>,
     error: Option<String>,
     automating: Option<Automating>,
     /// `--remote-debugging-port`'s settings.
     remote_debugging: Option<devtools_http_handler::Options>,
-    /// `--block-loopback-port` ports merged into the window's network context.
-    blocked_loopback_ports: Vec<u16>,
     /// Once the window is up, if something drives it or it serves remote
     /// debugging.
     session: Option<AutomationSession>,
@@ -403,12 +401,8 @@ impl App {
             use winit::platform::windows::WindowAttributesExtWindows as _;
             attrs = attrs.with_no_redirection_bitmap(true);
         }
-        let pipe = self.automating.as_ref().and_then(|a| a.pending.as_ref());
-        let mut network = pipe.cloned().unwrap_or_default();
-        network
-            .blocked_loopback_ports
-            .extend(&self.blocked_loopback_ports);
-        let automation = pipe.is_some();
+        let network = self.network.clone();
+        let automation = self.automating.is_some();
         if automation {
             // Nothing covers it: a window hidden has no frames to read back.
             attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
@@ -695,9 +689,6 @@ impl App {
         let (Some(running), Some(automating)) = (&self.running, &mut self.automating) else {
             return;
         };
-        if automating.pending.take().is_none() {
-            return;
-        }
         let Some(Pipe { input, output }) = automating.pipe.take() else {
             return;
         };
@@ -1314,11 +1305,13 @@ pub struct Options {
     pub num_style_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
-    /// The network settings `--remote-debugging-pipe` (no `--headless`)
-    /// gives, and the pipe's ends: the pipe drives the window.
-    pub pipe: Option<(NetworkContextParams, Pipe)>,
+    /// Network service settings (cookie encryption for disk profiles, blocked
+    /// loopback ports, and `--remote-debugging-pipe`'s host rules and trust
+    /// anchors when present).
+    pub network: NetworkContextParams,
+    /// `--remote-debugging-pipe` (no `--headless`): the pipe drives the window.
+    pub pipe: Option<Pipe>,
     pub remote_debugging: Option<devtools_http_handler::Options>,
-    pub blocked_loopback_ports: Vec<u16>,
     pub profile: browser::Profile,
     /// `--scale`: the device scale factor in place of the screen's (as
     /// Chromium's `--force-device-scale-factor`), the window that many
@@ -1340,9 +1333,9 @@ pub fn run(options: Options) -> Result<(), String> {
         num_raster_threads,
         num_style_threads,
         process_per_tab,
+        network,
         pipe,
         remote_debugging,
-        blocked_loopback_ports,
         profile,
         scale,
     } = options;
@@ -1362,18 +1355,17 @@ pub fn run(options: Options) -> Result<(), String> {
         num_style_threads,
         process_per_tab,
         profile,
+        network,
         proxy: event_loop.create_proxy(),
         running: None,
         error: None,
-        automating: pipe.map(|(network, pipe)| Automating {
-            pending: Some(network),
+        automating: pipe.map(|pipe| Automating {
             pipe: Some(pipe),
             writer: None,
             injecting: false,
             done: false,
         }),
         remote_debugging,
-        blocked_loopback_ports,
         session: None,
         devtools: None,
         resized: None,

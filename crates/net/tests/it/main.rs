@@ -28,3 +28,40 @@ mod resend;
 mod sec_fetch;
 mod timing;
 mod whole;
+
+struct TestOsCryptValue(os_crypt::Encryptor);
+
+impl net::CookieValueCrypto for TestOsCryptValue {
+    fn encrypt(&self, plaintext: &str, aad: &[u8]) -> Option<Vec<u8>> {
+        self.0.encrypt(plaintext.as_bytes(), aad).ok()
+    }
+
+    fn decrypt(&self, ciphertext: &[u8], aad: &[u8]) -> Option<String> {
+        let plain = self.0.decrypt(ciphertext, aad).ok()?;
+        String::from_utf8(plain.to_vec()).ok()
+    }
+}
+
+struct TestOsCryptDelegate(std::sync::Arc<dyn os_crypt::KeyProvider>);
+
+impl net::CookieCryptoDelegate for TestOsCryptDelegate {
+    fn init(&self, wrapped_key: Option<&[u8]>) -> net::CookieCryptoInit {
+        match os_crypt::Encryptor::init(self.0.as_ref(), wrapped_key) {
+            Ok((encryptor, wrapped_key)) => net::CookieCryptoInit::Ready {
+                crypto: Box::new(TestOsCryptValue(encryptor)),
+                wrapped_key,
+            },
+            Err(os_crypt::InitError::Unavailable(msg)) => net::CookieCryptoInit::Unavailable(msg),
+            Err(os_crypt::InitError::KeyMismatch(msg)) => net::CookieCryptoInit::KeyMismatch(msg),
+            Err(os_crypt::InitError::Crypto(err)) => {
+                net::CookieCryptoInit::Unavailable(err.to_string())
+            }
+        }
+    }
+}
+
+pub(crate) fn mock_cookie_crypto() -> std::sync::Arc<dyn net::CookieCryptoDelegate> {
+    std::sync::Arc::new(TestOsCryptDelegate(std::sync::Arc::new(
+        os_crypt::MockKeyProvider::default(),
+    )))
+}

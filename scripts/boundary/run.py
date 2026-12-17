@@ -64,7 +64,7 @@ class Browser:
         self.job = None
         if kind == "machopo":
             command = [*processes.limit_wrapper(HARD_LIMIT_MIB), str(binary), "--remote-debugging-pipe",
-                       "--headless", "--user-data-dir", str(profile)]
+                       "--headless", "--user-data-dir", str(profile), "--use-mock-keychain"]
         else:
             command = [*processes.limit_wrapper(HARD_LIMIT_MIB), str(common.chrome_binary()),
                        "--remote-debugging-pipe", "--headless=new", "--no-first-run", "--no-default-browser-check",

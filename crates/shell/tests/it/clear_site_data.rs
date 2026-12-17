@@ -227,7 +227,10 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg || 'assertion fai
         &dir.profile(),
         &server.url("/"),
         Duration::from_secs(30),
-        NetworkContextParams::default(),
+        NetworkContextParams {
+            cookie_crypto: Some(browser::mock_cookie_crypto()),
+            ..Default::default()
+        },
         Some(multi_process()),
         |_| {},
     )
@@ -269,7 +272,10 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg || 'assertion fai
         &dir.profile(),
         &server.url("/verify"),
         Duration::from_secs(30),
-        NetworkContextParams::default(),
+        NetworkContextParams {
+            cookie_crypto: Some(browser::mock_cookie_crypto()),
+            ..Default::default()
+        },
         Some(multi_process()),
         |_| {},
     )

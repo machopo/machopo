@@ -55,13 +55,13 @@ const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 const USAGE: &str = "\
 usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts]
            [--num-raster-threads N] [--num-style-threads N] [--user-data-dir DIR]
-           [--single-process | --process-per-tab] [--no-sandbox]
+           [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]] [--scale F]
            [--host-resolver-rules RULES] [--additional-trust-anchors PEM] [--test-fonts]
            [--num-raster-threads N] [--num-style-threads N] [--user-data-dir DIR]
-           [--single-process | --process-per-tab] [--no-sandbox]
+           [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
 Options that take a value take it as --name VALUE or --name=VALUE.";
@@ -174,6 +174,10 @@ Options:
                       ends.
                       Only one machopo has a folder at a time: a second one
                       doesn't start.
+  --use-mock-keychain Encrypt on-disk cookies with a fixed in-memory key
+                      instead of the operating system's credential store, as
+                      Chromium's switch. For automated tests and environments
+                      without a keyring service; do not use for real profiles.
   --remote-debugging-port PORT
                       In a window or with --remote-debugging-pipe: serve the
                       DevTools protocol on 127.0.0.1:PORT (0: a free port),
@@ -288,6 +292,9 @@ struct Args {
     blocked_loopback_ports: Vec<u16>,
     /// `--user-data-dir`.
     user_data_dir: Option<PathBuf>,
+    /// `--use-mock-keychain`: use a fixed in-memory key instead of the OS
+    /// credential store for on-disk cookies.
+    use_mock_keychain: bool,
 }
 
 /// `--remote-debugging-pipe`, and the settings that go with it.
@@ -345,6 +352,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut remote_allow_origins = None;
     let mut blocked_loopback_ports = Vec::new();
     let mut user_data_dir = None;
+    let mut use_mock_keychain = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         // `--name=value`, as Chrome's switches are written (and the tools
@@ -464,6 +472,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 }
                 user_data_dir = Some(PathBuf::from(v));
             }
+            "--use-mock-keychain" => use_mock_keychain = true,
             "-h" | "--help" => return Ok(Command::Help),
             s if s.starts_with('-') => return Err(format!("unknown option {s:?}")),
             _ if url.is_none() => url = Some(arg),
@@ -543,6 +552,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         remote_debugging,
         blocked_loopback_ports,
         user_data_dir,
+        use_mock_keychain,
         pipe: pipe.then_some(PipeArgs {
             headless,
             scale,
@@ -554,25 +564,52 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     })))
 }
 
-/// The network service's settings `--remote-debugging-pipe`'s options ask
-/// for: the rules parsed, the certificates read, and blocked loopback ports.
+/// The cookie encryption delegate for `profile`: disk profiles encrypt with the
+/// OS credential store (or a fixed test key with `--use-mock-keychain`);
+/// in-memory profiles never touch the OS keyring.
+fn cookie_crypto_for(
+    profile: &browser::Profile,
+    use_mock_keychain: bool,
+) -> Option<std::sync::Arc<dyn browser::CookieCryptoDelegate>> {
+    profile.dir()?;
+    if use_mock_keychain {
+        tracing::warn!(
+            "--use-mock-keychain: encrypting on-disk cookies with a fixed test key; do not use \
+             for real profiles"
+        );
+        Some(browser::mock_cookie_crypto())
+    } else {
+        Some(browser::system_cookie_crypto())
+    }
+}
+
+/// The network service's settings: cookie encryption for disk profiles,
+/// blocked loopback ports, plus `--remote-debugging-pipe`'s host rules and
+/// trust anchors when present.
 fn network_params(
-    pipe: &PipeArgs,
+    pipe: Option<&PipeArgs>,
+    profile: &browser::Profile,
+    use_mock_keychain: bool,
     blocked_loopback_ports: &[u16],
 ) -> Result<NetworkContextParams, String> {
-    let mut params = NetworkContextParams::default();
+    let mut params = NetworkContextParams {
+        cookie_crypto: cookie_crypto_for(profile, use_mock_keychain),
+        ..Default::default()
+    };
     params
         .blocked_loopback_ports
         .extend_from_slice(blocked_loopback_ports);
-    if let Some(rules) = &pipe.host_resolver_rules {
-        params.host_resolver_rules =
-            HostMappingRules::parse(rules).map_err(|e| format!("--host-resolver-rules: {e}"))?;
-    }
-    if let Some(path) = &pipe.additional_trust_anchors {
-        let pem = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        params
-            .add_trust_anchors_pem(&pem)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(pipe) = pipe {
+        if let Some(rules) = &pipe.host_resolver_rules {
+            params.host_resolver_rules = HostMappingRules::parse(rules)
+                .map_err(|e| format!("--host-resolver-rules: {e}"))?;
+        }
+        if let Some(path) = &pipe.additional_trust_anchors {
+            let pem = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            params
+                .add_trust_anchors_pem(&pem)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
     }
     Ok(params)
 }
@@ -828,47 +865,51 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = match (&args.pipe, pipe) {
-        (Some(args_pipe), Some(pipe)) => {
-            match network_params(args_pipe, &args.blocked_loopback_ports) {
-                Ok(network) if !args_pipe.headless => window::run(window::Options {
-                    url: args.url,
-                    ui_layout: UiLayout::Horizontal,
-                    ui_theme: Some(ColorMode::Light),
-                    test_fonts: args.test_fonts,
-                    num_raster_threads: args.num_raster_threads,
-                    num_style_threads: args.num_style_threads,
-                    process_per_tab: args.process_per_tab,
-                    pipe: Some((network, pipe)),
-                    remote_debugging: args.remote_debugging,
-                    blocked_loopback_ports: Vec::new(),
-                    profile,
-                    scale: args.window_scale,
-                }),
-                Ok(network) => devtools_pipe_handler::run(
-                    pipe,
-                    devtools_pipe_handler::Options {
-                        scale: args_pipe.scale,
-                        test_fonts: args.test_fonts,
-                        network,
-                        num_raster_threads: args.num_raster_threads,
-                        num_style_threads: args.num_style_threads,
-                        process_per_tab: args.process_per_tab,
-                        remote_debugging: args.remote_debugging,
-                        profile,
-                        hang_timeouts: args_pipe.hang_timeout.map(|limit| browser::HangTimeouts {
-                            input: limit,
-                            commit: limit,
-                        }),
-                        ..Default::default()
-                    },
-                ),
-                Err(e) => {
-                    eprintln!("machopo: {e}");
-                    return ExitCode::from(2);
-                }
-            }
+    let network = match network_params(
+        args.pipe.as_ref(),
+        &profile,
+        args.use_mock_keychain,
+        &args.blocked_loopback_ports,
+    ) {
+        Ok(network) => network,
+        Err(e) => {
+            eprintln!("machopo: {e}");
+            return ExitCode::from(2);
         }
+    };
+    let result = match (&args.pipe, pipe) {
+        (Some(args_pipe), Some(pipe)) if !args_pipe.headless => window::run(window::Options {
+            url: args.url,
+            ui_layout: UiLayout::Horizontal,
+            ui_theme: Some(ColorMode::Light),
+            test_fonts: args.test_fonts,
+            num_raster_threads: args.num_raster_threads,
+            num_style_threads: args.num_style_threads,
+            process_per_tab: args.process_per_tab,
+            network,
+            pipe: Some(pipe),
+            remote_debugging: args.remote_debugging,
+            profile,
+            scale: args.window_scale,
+        }),
+        (Some(args_pipe), Some(pipe)) => devtools_pipe_handler::run(
+            pipe,
+            devtools_pipe_handler::Options {
+                scale: args_pipe.scale,
+                test_fonts: args.test_fonts,
+                network,
+                num_raster_threads: args.num_raster_threads,
+                num_style_threads: args.num_style_threads,
+                process_per_tab: args.process_per_tab,
+                remote_debugging: args.remote_debugging,
+                profile,
+                hang_timeouts: args_pipe.hang_timeout.map(|limit| browser::HangTimeouts {
+                    input: limit,
+                    commit: limit,
+                }),
+                ..Default::default()
+            },
+        ),
         _ => window::run(window::Options {
             url: args.url,
             ui_layout: args.ui_layout,
@@ -877,9 +918,9 @@ fn main() -> ExitCode {
             num_raster_threads: args.num_raster_threads,
             num_style_threads: args.num_style_threads,
             process_per_tab: args.process_per_tab,
+            network,
             pipe: None,
             remote_debugging: args.remote_debugging,
-            blocked_loopback_ports: args.blocked_loopback_ports,
             profile,
             scale: args.window_scale,
         }),
@@ -1034,6 +1075,7 @@ mod tests {
         assert_eq!(args.num_raster_threads, None);
         assert_eq!(args.num_style_threads, None);
         assert!(args.process_per_tab);
+        assert!(!args.use_mock_keychain);
         assert_eq!(parse(&["x", "--help"]), Ok(Command::Help));
         assert_eq!(parse(&["-h"]), Ok(Command::Help));
     }
@@ -1070,6 +1112,69 @@ mod tests {
             Some(std::env::current_dir().unwrap().join("profile"))
         );
         assert_eq!(profile_dir(&piped), Some(absolute));
+    }
+
+    #[test]
+    fn use_mock_keychain_flag_and_cookie_crypto_selection() {
+        assert!(!run(&[]).use_mock_keychain);
+        assert!(run(&["--use-mock-keychain"]).use_mock_keychain);
+        assert!(
+            run(&[
+                "--remote-debugging-pipe",
+                "--headless",
+                "--use-mock-keychain"
+            ])
+            .use_mock_keychain
+        );
+        assert!(
+            parse(&["--use-mock-keychain=yes"])
+                .unwrap_err()
+                .contains("--use-mock-keychain takes no value")
+        );
+
+        let memory = browser::Profile::in_memory();
+        assert!(cookie_crypto_for(&memory, false).is_none());
+        assert!(cookie_crypto_for(&memory, true).is_none());
+        assert!(
+            network_params(None, &memory, false, &[])
+                .unwrap()
+                .cookie_crypto
+                .is_none()
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("machopo-main-cookie-crypto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let disk = browser::Profile::open(&dir).unwrap();
+        let mock = network_params(None, &disk, true, &[])
+            .unwrap()
+            .cookie_crypto
+            .expect("disk profile with --use-mock-keychain gets a delegate");
+        // Verify the returned delegate uses the deterministic mock KEK (not the OS keyring).
+        let wrapped = match mock.init(None) {
+            net::CookieCryptoInit::Ready {
+                wrapped_key: Some(wrapped),
+                ..
+            } => wrapped,
+            _ => panic!("expected mock delegate to initialize with a wrapped DEK"),
+        };
+        assert!(matches!(
+            browser::mock_cookie_crypto().init(Some(&wrapped)),
+            net::CookieCryptoInit::Ready {
+                wrapped_key: None,
+                ..
+            }
+        ));
+        // Without --use-mock-keychain a disk profile gets a delegate too (system keystore);
+        // do not invoke `.init()` here so unit tests never touch the host OS keyring.
+        assert!(
+            network_params(None, &disk, false, &[])
+                .unwrap()
+                .cookie_crypto
+                .is_some()
+        );
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1308,7 +1413,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            network_params(&bad, &[])
+            network_params(Some(&bad), &browser::Profile::in_memory(), false, &[])
                 .unwrap_err()
                 .starts_with("--host-resolver-rules: ")
         );
@@ -1317,7 +1422,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            network_params(&missing, &[])
+            network_params(Some(&missing), &browser::Profile::in_memory(), false, &[])
                 .unwrap_err()
                 .starts_with("no-such.pem: ")
         );
@@ -1338,6 +1443,7 @@ mod tests {
             "--num-style-threads",
             "--user-data-dir",
             "--block-loopback-port",
+            "--use-mock-keychain",
             "--no-sandbox",
             "--allow-third-party-modules",
             "--help",
@@ -1366,7 +1472,13 @@ mod tests {
         ]);
         assert_eq!(parsed.blocked_loopback_ports, vec![4444, 9222]);
 
-        let params = network_params(&PipeArgs::default(), &parsed.blocked_loopback_ports).unwrap();
+        let params = network_params(
+            Some(&PipeArgs::default()),
+            &browser::Profile::in_memory(),
+            false,
+            &parsed.blocked_loopback_ports,
+        )
+        .unwrap();
         assert_eq!(params.blocked_loopback_ports, vec![4444, 9222]);
 
         for bad in ["0", "-1", "65536", "abc"] {

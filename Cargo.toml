@@ -27,6 +27,7 @@ bindings = { path = "crates/bindings" }
 ipc = { path = "crates/ipc" }
 site = { path = "crates/site" }
 sql = { path = "crates/sql" }
+os_crypt = { path = "crates/os_crypt" }
 blob_storage = { path = "crates/blob_storage" }
 indexed_db = { path = "crates/indexed_db" }
 # machopo's own projects (not forks), released on crates.io; Cargo.lock pins
@@ -305,9 +306,12 @@ getrandom = "0.3"
 # Enable `prebuilt-nasm` (already unified in workspace builds via `rustls`) so
 # single-crate Windows x86-64 builds succeed without `nasm` on `PATH`.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
-# Wiping secret key bytes inside `webcrypto::KeyData` on drop (already in
-# `Cargo.lock` through `aws-lc-rs`).
+# Wiping secret key bytes inside `webcrypto::KeyData` and `os_crypt::SecretKey`
+# on drop (already in `Cargo.lock` through `aws-lc-rs`).
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+# OS keyring access (`os_crypt`: macOS Keychain via existing `security-framework`,
+# Windows Credential Manager, Linux pure-Rust Secret Service via `zbus`).
+keyring = { version = "3", default-features = false }
 # machopodriver: WebDriver's commands, types and capabilities
 # without its server (warp): the driver serves HTTP with hyper, which
 # reqwest already brings.

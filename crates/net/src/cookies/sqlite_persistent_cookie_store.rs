@@ -2,15 +2,23 @@
 //! `net::SQLitePersistentCookieStore`): the persistent cookies, read in all
 //! at once when the network context starts and written in batches, on a
 //! thread of its own so the network service's never waits on the disk.
-//! Session cookies are never written. Values are kept as they are, not
-//! encrypted (Chromium encrypts them with the system's key store).
+//! Session cookies are never written.
+//!
+//! Values are encrypted at rest via [`CookieCryptoDelegate`] (schema v3), with
+//! each row's ciphertext bound to its full unique row key via AEAD AAD and the
+//! database's wrapped DEK stored in the `meta` table. Fail-closed: if the OS
+//! keystore is unavailable or access is denied, existing files are left
+//! untouched and cookies stay in memory; if the keystore succeeds but the
+//! stored wrapped DEK fails authentication, the unreadable database is moved
+//! aside as `Cookies.undecryptable` and recreated cleanly.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use sql::Database;
-use sql::rusqlite::{self, params};
+use sql::rusqlite::{self, OptionalExtension as _, params};
 use tokio::sync::oneshot;
 
 use super::canonical_cookie::CanonicalCookie;
@@ -26,12 +34,65 @@ use crate::database_thread::DatabaseThread;
 /// `chrome::kCookieFilename`).
 const DATABASE: &str = "Cookies";
 
+/// Backup filename used when a v3 database's wrapped DEK definitively fails
+/// authentication against the OS master key (parallels `sql`'s `.corrupt`).
+const UNDECRYPTABLE_BACKUP: &str = "Cookies.undecryptable";
+
+/// Rollback journal filename accompanying `Cookies`.
+const JOURNAL_FILE: &str = "Cookies-journal";
+
+/// Key under which the wrapped per-database DEK is stored in the `meta` table.
+const META_OS_CRYPT_KEY: &str = "os_crypt_key";
+
+/// Schema version that stores encrypted cookie values (`encrypted_value`) and
+/// the `meta` table without a plaintext `value` column.
+const SCHEMA_VERSION_ENCRYPTED: u32 = 3;
+
+/// Domain-separation tag for the AEAD AAD bound to every cookie row.
+const ROW_AAD_DOMAIN: &[u8] = b"machopo:cookie:v1";
+
+/// Outcome of initializing a per-database encryptor on the background
+/// `CookieStore` thread.
+pub enum CookieCryptoInit {
+    /// Ready to encrypt/decrypt; when `wrapped_key` is `Some`, persist it into
+    /// the database's `meta` table before storing any cookies.
+    Ready {
+        crypto: Box<dyn CookieValueCrypto>,
+        wrapped_key: Option<Vec<u8>>,
+    },
+    /// The OS keystore is unavailable, locked, or access was denied. Leave any
+    /// existing database untouched and keep cookies in memory for this session.
+    Unavailable(String),
+    /// The OS keystore returned a master key, but the stored `wrapped_key`
+    /// failed verification (e.g. keyring entry deleted or profile copied from
+    /// another machine). Move the database aside as `Cookies.undecryptable`
+    /// and reinitialize with a fresh key.
+    KeyMismatch(String),
+}
+
+/// Browser-provided factory for initializing cookie encryption on the
+/// background `CookieStore` thread (Chromium's `net::CookieCryptoDelegate`).
+pub trait CookieCryptoDelegate: Send + Sync {
+    /// Unwraps an existing `wrapped_key` (if present in `meta`), or generates
+    /// and wraps a fresh per-database DEK when `wrapped_key` is `None`.
+    fn init(&self, wrapped_key: Option<&[u8]>) -> CookieCryptoInit;
+}
+
+/// Per-database AEAD encryptor used exclusively on the background
+/// `CookieStore` thread to protect cookie values at rest.
+pub trait CookieValueCrypto: Send {
+    /// Encrypts `plaintext` and binds `aad` into its authentication tag.
+    fn encrypt(&self, plaintext: &str, aad: &[u8]) -> Option<Vec<u8>>;
+    /// Authenticates `ciphertext` against `aad` and returns the UTF-8 cookie
+    /// value.
+    fn decrypt(&self, ciphertext: &[u8], aad: &[u8]) -> Option<String>;
+}
+
 /// Each version of the schema, from the one before. Chromium's columns,
-/// but for `encrypted_value` (values are kept as they are), `has_expires` and
-/// `is_persistent` (only persistent cookies are written) and
-/// `last_update_utc`. A cookie is its name, domain, path and partition,
-/// as the jar has one of each; times are microseconds since the Unix
-/// epoch (Chromium's, since 1601).
+/// minus `has_expires`, `is_persistent` (only persistent cookies are written),
+/// `last_update_utc`, and (from v3 onward) plaintext `value`. A cookie is its
+/// name, domain, path and partition, as the jar has one of each; times are
+/// microseconds since the Unix epoch (Chromium's, since 1601).
 const MIGRATIONS: &[&str] = &[
     "CREATE TABLE cookies (
         creation_utc INTEGER NOT NULL,
@@ -52,6 +113,13 @@ const MIGRATIONS: &[&str] = &[
         UNIQUE (host_key, top_frame_site_key, has_cross_site_ancestor, name, path)
     );",
     "ALTER TABLE cookies ADD COLUMN priority INTEGER NOT NULL DEFAULT 1;",
+    "DELETE FROM cookies;
+     ALTER TABLE cookies DROP COLUMN value;
+     ALTER TABLE cookies ADD COLUMN encrypted_value BLOB NOT NULL DEFAULT x'';
+     CREATE TABLE meta (
+         key TEXT PRIMARY KEY NOT NULL,
+         value BLOB NOT NULL
+     );",
 ];
 
 /// When the batched changes are written (Chromium's `kCommitInterval` and
@@ -100,6 +168,33 @@ impl RowKey {
             path: cookie.path().to_owned(),
         })
     }
+}
+
+/// Length-prefixed canonical AAD binding a cookie's ciphertext to its full
+/// unique row key so ciphertext cannot be transplanted across domains, CHIPS
+/// partitions, cookie names, or paths.
+fn row_aad(row: &RowKey) -> Vec<u8> {
+    let cap = ROW_AAD_DOMAIN
+        .len()
+        .saturating_add(17)
+        .saturating_add(row.host_key.len())
+        .saturating_add(row.top_frame_site_key.len())
+        .saturating_add(row.name.len())
+        .saturating_add(row.path.len());
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(ROW_AAD_DOMAIN);
+    for field in [
+        row.host_key.as_bytes(),
+        row.top_frame_site_key.as_bytes(),
+        row.name.as_bytes(),
+        row.path.as_bytes(),
+    ] {
+        let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(field);
+    }
+    out.push(u8::from(row.has_cross_site_ancestor));
+    out
 }
 
 /// A change to the database, as the thread is told of it (Chromium's
@@ -173,22 +268,31 @@ impl Drop for CookieStoreThread {
 pub(crate) type Loaded = oneshot::Receiver<Vec<CanonicalCookie>>;
 
 /// Opens the `Cookies` database of the profile's folder `dir` on a thread
-/// of its own, which reads in every persistent cookie not expired (and
-/// deletes the expired), then writes the changes it is told of as
-/// `options` say: the store the jar tells them to, the thread's handle,
-/// and the cookies read, once they are (none if the database can't be
-/// opened: the cookies are then kept in memory alone, as Chromium's are).
-/// `committed`, if given, is told how many changes each commit wrote.
+/// of its own, which initializes encryption via `crypto`, reads in every
+/// persistent cookie not expired (and deletes the expired), then writes the
+/// changes it is told of as `options` say: the store the jar tells them to,
+/// the thread's handle, and the cookies read, once they are (none if the
+/// database or keystore can't be opened: the cookies are then kept in memory
+/// alone, as Chromium's are). `committed`, if given, is told how many changes
+/// each commit wrote.
 pub(crate) fn open(
     dir: &Path,
     options: CommitOptions,
+    crypto: Arc<dyn CookieCryptoDelegate>,
     committed: Option<Sender<usize>>,
 ) -> std::io::Result<(SqlitePersistentCookieStore, CookieStoreThread, Loaded)> {
     let (ops, received) = mpsc::channel();
     let (loaded, loaded_rx) = oneshot::channel();
     let dir = dir.to_owned();
     let thread = DatabaseThread::spawn("CookieStore", move || {
-        run(&dir, options, &received, loaded, committed.as_ref());
+        run(
+            &dir,
+            options,
+            crypto.as_ref(),
+            &received,
+            loaded,
+            committed.as_ref(),
+        );
     })?;
     Ok((
         SqlitePersistentCookieStore { ops: ops.clone() },
@@ -200,34 +304,28 @@ pub(crate) fn open(
 fn run(
     dir: &Path,
     options: CommitOptions,
+    delegate: &dyn CookieCryptoDelegate,
     ops: &Receiver<Op>,
     loaded: oneshot::Sender<Vec<CanonicalCookie>>,
     committed: Option<&Sender<usize>>,
 ) {
-    let opened = Database::open(Some(dir), DATABASE).and_then(|mut database| {
-        database.migrate(MIGRATIONS)?;
-        Ok(database)
-    });
-    let mut database = match opened {
-        Ok(database) => database,
-        Err(error) => {
-            tracing::warn!(%error, "couldn't open the cookie database: cookies kept in memory");
-            let _ = loaded.send(Vec::new());
-            // Until the network context goes: nothing to write them to.
-            while !matches!(ops.recv(), Ok(Op::Close) | Err(_)) {}
-            return;
-        }
+    let Some((mut database, crypto)) = open_encrypted_database(dir, delegate) else {
+        let _ = loaded.send(Vec::new());
+        // Until the network context goes: nothing to write them to.
+        while !matches!(ops.recv(), Ok(Op::Close) | Err(_)) {}
+        return;
     };
-    let cookies = load(database.connection(), Time::now()).unwrap_or_else(|error| {
-        tracing::warn!(%error, "couldn't read the cookie database");
-        Vec::new()
-    });
+    let cookies =
+        load(database.connection(), crypto.as_ref(), Time::now()).unwrap_or_else(|error| {
+            tracing::warn!(%error, "couldn't read the cookie database");
+            Vec::new()
+        });
     // The network context may have gone already.
     let _ = loaded.send(cookies);
 
     let write = |database: &mut Database, pending: &mut Vec<Op>| {
         let count = pending.len();
-        commit(database.connection(), pending);
+        commit(database.connection(), crypto.as_ref(), pending);
         if count > 0
             && let Some(committed) = committed
         {
@@ -259,11 +357,239 @@ fn run(
     write(&mut database, &mut pending);
 }
 
+/// Opens (or initializes / upgrades) the encrypted v3 `Cookies` database.
+///
+/// Ordering guarantees:
+/// - Never creates or migrates a database file before `delegate.init` succeeds,
+///   so an unavailable/denied keystore leaves existing files untouched.
+/// - On v1/v2 -> v3 upgrade, runs `VACUUM` after clearing legacy plaintext
+///   rows so deleted plaintext pages do not remain in the SQLite file.
+/// - On v3 `KeyMismatch`, moves the database aside as `Cookies.undecryptable`
+///   and retries fresh initialization once.
+fn open_encrypted_database(
+    dir: &Path,
+    delegate: &dyn CookieCryptoDelegate,
+) -> Option<(Database, Box<dyn CookieValueCrypto>)> {
+    let db_path = dir.join(DATABASE);
+    if !db_path.exists() {
+        return init_fresh_database(dir, delegate);
+    }
+
+    let mut database = match Database::open(Some(dir), DATABASE) {
+        Ok(database) => database,
+        Err(error) => {
+            tracing::warn!(%error, "couldn't open the cookie database: cookies kept in memory");
+            return None;
+        }
+    };
+
+    let version = match database.version() {
+        Ok(version) => version,
+        Err(error) => {
+            tracing::warn!(%error, "couldn't read cookie database schema version: cookies kept in memory");
+            return None;
+        }
+    };
+
+    if version > SCHEMA_VERSION_ENCRYPTED {
+        tracing::warn!(
+            version,
+            known = SCHEMA_VERSION_ENCRYPTED,
+            "cookie database schema is newer than supported: cookies kept in memory"
+        );
+        return None;
+    }
+
+    if version < SCHEMA_VERSION_ENCRYPTED {
+        // Check the keystore BEFORE migrating so a denied/unavailable keystore
+        // never wipes an existing v1/v2 file.
+        let (crypto, wrapped) = match delegate.init(None) {
+            CookieCryptoInit::Ready {
+                crypto,
+                wrapped_key: Some(wrapped),
+            } => (crypto, wrapped),
+            CookieCryptoInit::Ready {
+                wrapped_key: None, ..
+            } => {
+                tracing::warn!(
+                    "cookie crypto delegate returned no wrapped key for fresh v3 schema: cookies kept in memory"
+                );
+                return None;
+            }
+            CookieCryptoInit::Unavailable(reason) => {
+                tracing::warn!(%reason, "cookie keystore unavailable; preserving existing database and keeping cookies in memory");
+                return None;
+            }
+            CookieCryptoInit::KeyMismatch(reason) => {
+                tracing::warn!(%reason, "unexpected key mismatch during fresh cookie init: cookies kept in memory");
+                return None;
+            }
+        };
+        if let Err(error) = database.migrate(MIGRATIONS) {
+            tracing::warn!(%error, "couldn't migrate the cookie database: cookies kept in memory");
+            return None;
+        }
+        if let Err(error) = write_wrapped_key(database.connection(), &wrapped) {
+            tracing::warn!(%error, "couldn't persist cookie encryption key: cookies kept in memory");
+            return None;
+        }
+        if version > 0
+            && let Err(error) = database.connection().execute_batch("VACUUM;")
+        {
+            tracing::warn!(%error, "couldn't VACUUM cookie database after legacy plaintext wipe");
+        }
+        return Some((database, crypto));
+    }
+
+    // Existing v3 database: read the wrapped DEK from `meta`.
+    let stored = match read_wrapped_key(database.connection()) {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(%error, "couldn't read cookie encryption metadata: cookies kept in memory");
+            return None;
+        }
+    };
+
+    // If the DB already contains encrypted rows but `meta` is missing its key,
+    // treat as KeyMismatch so we preserve it as `.undecryptable` and recreate.
+    let missing_key_with_rows = stored.is_none()
+        && database
+            .connection()
+            .query_row("SELECT EXISTS(SELECT 1 FROM cookies)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .unwrap_or(false);
+
+    let init_result = if missing_key_with_rows {
+        CookieCryptoInit::KeyMismatch(
+            "v3 cookie database has rows but no wrapped key in meta".to_owned(),
+        )
+    } else {
+        delegate.init(stored.as_deref())
+    };
+
+    match init_result {
+        CookieCryptoInit::Ready {
+            crypto,
+            wrapped_key,
+        } => {
+            if let Some(wrapped) = wrapped_key
+                && let Err(error) = write_wrapped_key(database.connection(), &wrapped)
+            {
+                tracing::warn!(%error, "couldn't persist cookie encryption key: cookies kept in memory");
+                return None;
+            }
+            Some((database, crypto))
+        }
+        CookieCryptoInit::Unavailable(reason) => {
+            tracing::warn!(%reason, "cookie keystore unavailable; preserving existing database and keeping cookies in memory");
+            None
+        }
+        CookieCryptoInit::KeyMismatch(reason) => {
+            tracing::warn!(
+                %reason,
+                "stored cookie encryption key failed verification; moving database aside as {UNDECRYPTABLE_BACKUP} and recreating"
+            );
+            // Drop the exclusive connection before renaming the file (required on Windows).
+            drop(database);
+            if let Err(error) = move_aside_undecryptable(dir) {
+                tracing::warn!(%error, "couldn't move aside undecryptable cookie database: cookies kept in memory");
+                return None;
+            }
+            init_fresh_database(dir, delegate)
+        }
+    }
+}
+
+/// Initializes a brand-new v3 encrypted `Cookies` database after verifying the
+/// keystore can provide a fresh DEK.
+fn init_fresh_database(
+    dir: &Path,
+    delegate: &dyn CookieCryptoDelegate,
+) -> Option<(Database, Box<dyn CookieValueCrypto>)> {
+    let (crypto, wrapped) = match delegate.init(None) {
+        CookieCryptoInit::Ready {
+            crypto,
+            wrapped_key: Some(wrapped),
+        } => (crypto, wrapped),
+        CookieCryptoInit::Ready {
+            wrapped_key: None, ..
+        } => {
+            tracing::warn!(
+                "cookie crypto delegate returned no wrapped key for new database: cookies kept in memory"
+            );
+            return None;
+        }
+        CookieCryptoInit::Unavailable(reason) => {
+            tracing::warn!(%reason, "cookie keystore unavailable: cookies kept in memory");
+            return None;
+        }
+        CookieCryptoInit::KeyMismatch(reason) => {
+            tracing::warn!(%reason, "unexpected key mismatch creating cookie database: cookies kept in memory");
+            return None;
+        }
+    };
+    let mut database = match Database::open(Some(dir), DATABASE) {
+        Ok(database) => database,
+        Err(error) => {
+            tracing::warn!(%error, "couldn't open the cookie database: cookies kept in memory");
+            return None;
+        }
+    };
+    if let Err(error) = database.migrate(MIGRATIONS) {
+        tracing::warn!(%error, "couldn't migrate the cookie database: cookies kept in memory");
+        return None;
+    }
+    if let Err(error) = write_wrapped_key(database.connection(), &wrapped) {
+        tracing::warn!(%error, "couldn't persist cookie encryption key: cookies kept in memory");
+        return None;
+    }
+    Some((database, crypto))
+}
+
+fn read_wrapped_key(connection: &rusqlite::Connection) -> rusqlite::Result<Option<Vec<u8>>> {
+    connection
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![META_OS_CRYPT_KEY],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+}
+
+fn write_wrapped_key(connection: &rusqlite::Connection, wrapped: &[u8]) -> rusqlite::Result<usize> {
+    connection.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        params![META_OS_CRYPT_KEY, wrapped],
+    )
+}
+
+fn move_aside_undecryptable(dir: &Path) -> std::io::Result<()> {
+    let path = dir.join(DATABASE);
+    let backup = dir.join(UNDECRYPTABLE_BACKUP);
+    // On Windows, `rename` fails with `AlreadyExists` if the destination exists.
+    match std::fs::remove_file(&backup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::rename(&path, &backup)?;
+    let journal = dir.join(JOURNAL_FILE);
+    match std::fs::remove_file(&journal) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 /// Deletes the cookies expired by `now` and reads the others
 /// (`LoadCookiesForKey` of every key, `MakeCookiesFromSQLStatement`): a row
-/// that isn't a cookie `create` could have made is left out.
+/// whose ciphertext fails authentication or that isn't a cookie `create` could
+/// have made is left out.
 fn load(
     connection: &mut rusqlite::Connection,
+    crypto: &dyn CookieValueCrypto,
     now: Time,
 ) -> rusqlite::Result<Vec<CanonicalCookie>> {
     connection.execute(
@@ -271,23 +597,39 @@ fn load(
         params![now.unix_micros()],
     )?;
     let mut statement = connection.prepare(
-        "SELECT creation_utc, host_key, top_frame_site_key, has_cross_site_ancestor, name, value, \
-         path, expires_utc, is_secure, is_httponly, last_access_utc, samesite, source_scheme, \
-         source_port, source_type, priority FROM cookies",
+        "SELECT creation_utc, host_key, top_frame_site_key, has_cross_site_ancestor, name, \
+         encrypted_value, path, expires_utc, is_secure, is_httponly, last_access_utc, samesite, \
+         source_scheme, source_port, source_type, priority FROM cookies",
     )?;
     let rows = statement.query_map([], |row| {
+        let host_key: String = row.get(1)?;
         let site: String = row.get(2)?;
+        let has_cross_site_ancestor: bool = row.get(3)?;
+        let name: String = row.get(4)?;
+        let encrypted_value: Vec<u8> = row.get(5)?;
+        let path: String = row.get(6)?;
+        let aad = row_aad(&RowKey {
+            host_key: host_key.clone(),
+            top_frame_site_key: site.clone(),
+            has_cross_site_ancestor,
+            name: name.clone(),
+            path: path.clone(),
+        });
+        let Some(value) = crypto.decrypt(&encrypted_value, &aad) else {
+            tracing::warn!("a row of the cookie database failed decryption: left out");
+            return Ok(None);
+        };
         let partition_key = if site.is_empty() {
             Some(None)
         } else {
-            CookiePartitionKey::from_storage(&site, row.get(3)?).map(Some)
+            CookiePartitionKey::from_storage(&site, has_cross_site_ancestor).map(Some)
         };
         Ok(partition_key.and_then(|partition_key| {
             CanonicalCookie::from_storage(
-                row.get(4).ok()?,
-                row.get(5).ok()?,
-                row.get(1).ok()?,
-                row.get(6).ok()?,
+                name,
+                value,
+                host_key,
+                path,
                 Time::from_unix_micros(row.get(0).ok()?),
                 Some(Time::from_unix_micros(row.get(7).ok()?)),
                 Time::from_unix_micros(row.get(10).ok()?),
@@ -314,14 +656,18 @@ fn load(
 
 /// Writes `pending`, in order, in one transaction (`Commit`), and empties
 /// it. A batch that fails is dropped, as Chromium's is.
-fn commit(connection: &mut rusqlite::Connection, pending: &mut Vec<Op>) {
+fn commit(
+    connection: &mut rusqlite::Connection,
+    crypto: &dyn CookieValueCrypto,
+    pending: &mut Vec<Op>,
+) {
     if pending.is_empty() {
         return;
     }
     let written = connection.transaction().and_then(|transaction| {
         for op in pending.drain(..) {
             match op {
-                Op::Add(cookie) => add(&transaction, &cookie)?,
+                Op::Add(cookie) => add(&transaction, crypto, &cookie)?,
                 Op::UpdateAccessTime(row, last_access) => transaction.execute(
                     "UPDATE cookies SET last_access_utc = ?6 WHERE host_key = ?1 AND \
                      top_frame_site_key = ?2 AND has_cross_site_ancestor = ?3 AND name = ?4 AND \
@@ -357,27 +703,33 @@ fn commit(connection: &mut rusqlite::Connection, pending: &mut Vec<Op>) {
     }
 }
 
-/// Writes `cookie`'s row, in place of the one of its name, domain, path
-/// and partition if there is one.
+/// Writes `cookie`'s row, encrypting its value bound to its full row key, in
+/// place of the one of its name, domain, path and partition if there is one.
 fn add(
     transaction: &rusqlite::Transaction<'_>,
+    crypto: &dyn CookieValueCrypto,
     cookie: &CanonicalCookie,
 ) -> rusqlite::Result<usize> {
     let Some(row) = RowKey::of(cookie) else {
         return Ok(0);
     };
+    let aad = row_aad(&row);
+    let Some(encrypted_value) = crypto.encrypt(cookie.value(), &aad) else {
+        tracing::warn!("couldn't encrypt cookie value: skipped");
+        return Ok(0);
+    };
     transaction.execute(
         "INSERT OR REPLACE INTO cookies (creation_utc, host_key, top_frame_site_key, \
-         has_cross_site_ancestor, name, value, path, expires_utc, is_secure, is_httponly, \
-         last_access_utc, samesite, source_scheme, source_port, source_type, priority) VALUES \
-         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         has_cross_site_ancestor, name, encrypted_value, path, expires_utc, is_secure, \
+         is_httponly, last_access_utc, samesite, source_scheme, source_port, source_type, \
+         priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             cookie.creation_date().unix_micros(),
             row.host_key,
             row.top_frame_site_key,
             row.has_cross_site_ancestor,
             row.name,
-            cookie.value(),
+            encrypted_value,
             row.path,
             // Only persistent cookies are written.
             cookie.expiry_date().unwrap_or(Time::MAX).unix_micros(),
@@ -479,6 +831,55 @@ mod tests {
 
     use super::*;
 
+    struct TestOsCryptValue(os_crypt::Encryptor);
+
+    impl CookieValueCrypto for TestOsCryptValue {
+        fn encrypt(&self, plaintext: &str, aad: &[u8]) -> Option<Vec<u8>> {
+            self.0.encrypt(plaintext.as_bytes(), aad).ok()
+        }
+
+        fn decrypt(&self, ciphertext: &[u8], aad: &[u8]) -> Option<String> {
+            let plain = self.0.decrypt(ciphertext, aad).ok()?;
+            String::from_utf8(plain.to_vec()).ok()
+        }
+    }
+
+    struct TestOsCryptDelegate(Arc<dyn os_crypt::KeyProvider>);
+
+    impl CookieCryptoDelegate for TestOsCryptDelegate {
+        fn init(&self, wrapped_key: Option<&[u8]>) -> CookieCryptoInit {
+            match os_crypt::Encryptor::init(self.0.as_ref(), wrapped_key) {
+                Ok((encryptor, wrapped_key)) => CookieCryptoInit::Ready {
+                    crypto: Box::new(TestOsCryptValue(encryptor)),
+                    wrapped_key,
+                },
+                Err(os_crypt::InitError::Unavailable(msg)) => CookieCryptoInit::Unavailable(msg),
+                Err(os_crypt::InitError::KeyMismatch(msg)) => CookieCryptoInit::KeyMismatch(msg),
+                Err(os_crypt::InitError::Crypto(err)) => {
+                    CookieCryptoInit::Unavailable(err.to_string())
+                }
+            }
+        }
+    }
+
+    fn mock_crypto() -> Arc<dyn CookieCryptoDelegate> {
+        Arc::new(TestOsCryptDelegate(Arc::new(
+            os_crypt::MockKeyProvider::default(),
+        )))
+    }
+
+    fn mock_crypto_key(key: [u8; os_crypt::KEY_LEN]) -> Arc<dyn CookieCryptoDelegate> {
+        Arc::new(TestOsCryptDelegate(Arc::new(
+            os_crypt::MockKeyProvider::from_key(key),
+        )))
+    }
+
+    fn failing_crypto() -> Arc<dyn CookieCryptoDelegate> {
+        Arc::new(TestOsCryptDelegate(Arc::new(
+            os_crypt::FailingKeyProvider::new("keychain denied"),
+        )))
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "machopo-cookie-store-{}-{name}",
@@ -508,7 +909,21 @@ mod tests {
         )
     }
 
-    /// Opens the store of `dir` and waits for its cookies.
+    /// Opens the store of `dir` with `crypto` and waits for its cookies.
+    fn open_loaded_with(
+        dir: &Path,
+        options: CommitOptions,
+        crypto: Arc<dyn CookieCryptoDelegate>,
+        committed: Option<Sender<usize>>,
+    ) -> (
+        SqlitePersistentCookieStore,
+        CookieStoreThread,
+        Vec<CanonicalCookie>,
+    ) {
+        let (store, thread, loaded) = open(dir, options, crypto, committed).unwrap();
+        (store, thread, loaded.blocking_recv().unwrap())
+    }
+
     fn open_loaded(
         dir: &Path,
         options: CommitOptions,
@@ -518,8 +933,7 @@ mod tests {
         CookieStoreThread,
         Vec<CanonicalCookie>,
     ) {
-        let (store, thread, loaded) = open(dir, options, committed).unwrap();
-        (store, thread, loaded.blocking_recv().unwrap())
+        open_loaded_with(dir, options, mock_crypto(), committed)
     }
 
     fn sorted(mut cookies: Vec<CanonicalCookie>) -> Vec<CanonicalCookie> {
@@ -532,20 +946,24 @@ mod tests {
     /// What the store is told is in the database once its thread has gone:
     /// each cookie as it was (but for its last use, as updated), in its
     /// partition, one of each name, domain, path and partition; deleted
-    /// ones gone; a cookie of an opaque partition never.
+    /// ones gone; a cookie of an opaque partition never. Values are stored
+    /// encrypted and absent in plaintext on disk.
     #[test]
     fn the_database_keeps_what_the_store_is_told() {
         let dir = scratch("keeps");
         let (_, _, loaded) = open_loaded(&dir, CommitOptions::default(), None);
         assert!(loaded.is_empty());
+        let secret_val = "super-secret-session-token-9f8e7d6c";
         let one = cookie(
             "https://www.a.example/p/q",
-            "one=1; Domain=a.example; Path=/p; Max-Age=3600; Secure; HttpOnly; SameSite=Strict; Priority=High",
+            &format!(
+                "one={secret_val}; Domain=a.example; Path=/p; Max-Age=3600; Secure; HttpOnly; SameSite=Strict; Priority=High"
+            ),
             None,
         );
         let mut two = cookie(
             "http://localhost:8080/",
-            "two=2; Max-Age=3600; SameSite=Lax; Priority=Low",
+            "two=; Max-Age=3600; SameSite=Lax; Priority=Low",
             None,
         );
         let in_partition = cookie(
@@ -577,19 +995,41 @@ mod tests {
             store.update_cookie_access_time(&two);
             store.delete_cookie(&gone);
         }
+
+        // Verify disk file contains no plaintext cookie value and schema v3
+        // has dropped the legacy `value` column.
+        let raw_bytes = std::fs::read(dir.join(DATABASE)).unwrap();
+        assert!(
+            !raw_bytes
+                .windows(secret_val.len())
+                .any(|w| w == secret_val.as_bytes()),
+            "plaintext cookie value must never appear in the Cookies file on disk"
+        );
+
         let (_, thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
         let loaded = sorted(loaded);
         assert_eq!(loaded, [one, two, in_partition]);
+        assert_eq!(loaded[0].value(), secret_val);
         assert_eq!(loaded[0].priority(), CookiePriority::High);
+        assert_eq!(loaded[1].value(), "");
         assert_eq!(loaded[1].priority(), CookiePriority::Low);
         assert_eq!(loaded[2].priority(), CookiePriority::Medium);
         drop(thread);
+
         let mut database = Database::open(Some(&dir), DATABASE).unwrap();
+        assert_eq!(database.version().unwrap(), SCHEMA_VERSION_ENCRYPTED);
         let rows: i64 = database
             .connection()
             .query_row("SELECT count(*) FROM cookies", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 3);
+        // Plaintext `value` column no longer exists in v3.
+        assert!(
+            database
+                .connection()
+                .prepare("SELECT value FROM cookies")
+                .is_err()
+        );
     }
 
     /// Changes are written `interval` after the first of a batch, or once
@@ -626,23 +1066,32 @@ mod tests {
     }
 
     /// Opening deletes the rows expired by then; a row that isn't a cookie
-    /// is left out.
+    /// (or whose ciphertext is tampered) is left out.
     #[test]
     fn expired_rows_and_rows_that_arent_cookies_are_left_out() {
         let dir = scratch("left-out");
         {
-            let mut database = Database::open(Some(&dir), DATABASE).unwrap();
-            database.migrate(MIGRATIONS).unwrap();
+            let (mut database, crypto) =
+                open_encrypted_database(&dir, mock_crypto().as_ref()).unwrap();
             let connection = database.connection();
             let transaction = connection.transaction().unwrap();
             let kept = cookie("https://a.example/", "kept=1; Max-Age=60", None);
-            add(&transaction, &kept).unwrap();
+            add(&transaction, crypto.as_ref(), &kept).unwrap();
             let mut expired = cookie("https://a.example/", "expired=1; Max-Age=60", None);
             expired.set_creation_date(Time::UNIX_EPOCH);
-            add(&transaction, &expired).unwrap();
+            add(&transaction, crypto.as_ref(), &expired).unwrap();
             transaction
                 .execute(
                     "UPDATE cookies SET expires_utc = 1, creation_utc = 0 WHERE name = 'expired'",
+                    [],
+                )
+                .unwrap();
+            // Corrupted ciphertext fails authentication and is skipped.
+            let tampered = cookie("https://a.example/", "tampered=1; Max-Age=60", None);
+            add(&transaction, crypto.as_ref(), &tampered).unwrap();
+            transaction
+                .execute(
+                    "UPDATE cookies SET encrypted_value = x'6d313000112233' WHERE name = 'tampered'",
                     [],
                 )
                 .unwrap();
@@ -667,7 +1116,12 @@ mod tests {
                     "; Secure"
                 };
                 let line = format!("{name}=1; Max-Age=60{secure}");
-                add(&transaction, &cookie("https://a.example/", &line, None)).unwrap();
+                add(
+                    &transaction,
+                    crypto.as_ref(),
+                    &cookie("https://a.example/", &line, None),
+                )
+                .unwrap();
                 transaction
                     .execute(
                         &format!("UPDATE cookies SET {column} = {value} WHERE name = '{name}'"),
@@ -693,47 +1147,353 @@ mod tests {
         assert_eq!(expired, 0);
     }
 
-    /// A v1 database (without the `priority` column) migrates to v2 on open,
-    /// backfilling existing rows with `Medium` priority and persisting new
-    /// priorities afterwards.
+    /// Transplanting ciphertext across domains, CHIPS partitions, names, or
+    /// paths fails GCM AAD authentication and is skipped while legitimate
+    /// cookies still load.
     #[test]
-    fn a_v1_database_migrates_priority_to_medium() {
-        let dir = scratch("v1-migrate");
+    fn transplanted_ciphertext_across_row_key_fields_is_rejected_by_aad() {
+        let dir = scratch("aad-swap");
+        let legitimate = cookie(
+            "https://good.example/",
+            "ok=legit; Max-Age=3600; Secure",
+            None,
+        );
+        let donor = cookie(
+            "https://donor.example/p",
+            "tok=stolen-value; Path=/p; Max-Age=3600; Secure; Partitioned",
+            Some(&CookiePartitionKey::new(
+                Site::of_url(&Url::parse("https://top-a.example").unwrap()),
+                AncestorChainBit::CrossSite,
+            )),
+        );
+        {
+            let (mut store, _thread, _) = open_loaded(&dir, CommitOptions::default(), None);
+            store.add_cookie(&legitimate);
+            store.add_cookie(&donor);
+        }
+        // Copy `donor`'s encrypted_value into rows that differ in strictly one
+        // RowKey field at a time: host_key, top_frame_site_key,
+        // has_cross_site_ancestor, name, and path.
+        {
+            let mut database = Database::open(Some(&dir), DATABASE).unwrap();
+            let conn = database.connection();
+            let (d_host, d_top, d_cross, d_name, d_path, donor_ct): (
+                String,
+                String,
+                i64,
+                String,
+                String,
+                Vec<u8>,
+            ) = conn
+                .query_row(
+                    "SELECT host_key, top_frame_site_key, has_cross_site_ancestor, name, path, \
+                     encrypted_value FROM cookies WHERE host_key = 'donor.example'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(d_host, "donor.example");
+            assert_eq!(d_top, "https://top-a.example");
+            assert_eq!(d_cross, 1);
+            assert_eq!(d_name, "tok");
+            assert_eq!(d_path, "/p");
+            let now = Time::now().unix_micros();
+            let exp = Time::now().saturating_add_seconds(3600).unix_micros();
+            for (host, top, cross, name, path) in [
+                (
+                    "victim.example",
+                    d_top.as_str(),
+                    d_cross,
+                    d_name.as_str(),
+                    d_path.as_str(),
+                ),
+                (
+                    d_host.as_str(),
+                    "https://top-b.example",
+                    d_cross,
+                    d_name.as_str(),
+                    d_path.as_str(),
+                ),
+                (
+                    d_host.as_str(),
+                    d_top.as_str(),
+                    0i64,
+                    d_name.as_str(),
+                    d_path.as_str(),
+                ),
+                (
+                    d_host.as_str(),
+                    d_top.as_str(),
+                    d_cross,
+                    "other",
+                    d_path.as_str(),
+                ),
+                (
+                    d_host.as_str(),
+                    d_top.as_str(),
+                    d_cross,
+                    d_name.as_str(),
+                    "/other",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, \
+                     has_cross_site_ancestor, name, encrypted_value, path, expires_utc, \
+                     is_secure, is_httponly, last_access_utc, samesite, source_scheme, \
+                     source_port, source_type, priority) VALUES \
+                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 0, ?1, 0, 2, 443, 1, 1)",
+                    params![now, host, top, cross, name, donor_ct, path, exp],
+                )
+                .unwrap();
+            }
+        }
+        let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        let loaded = sorted(loaded);
+        let names: Vec<(&str, &str)> = loaded.iter().map(|c| (c.domain(), c.name())).collect();
+        assert_eq!(names, [("good.example", "ok"), ("donor.example", "tok")]);
+    }
+
+    /// A legacy v1/v2 plaintext database upgrades cleanly to v3: legacy
+    /// plaintext rows are wiped, `VACUUM` scrubs residual plaintext bytes from
+    /// disk, and new encrypted cookies persist across reopen.
+    #[test]
+    fn legacy_v2_plaintext_database_is_wiped_vacuumed_and_upgraded_to_v3() {
+        let dir = scratch("v2-upgrade");
+        let legacy_secret = "legacy-plaintext-cookie-secret-xyz987654";
         let now = Time::now().unix_micros();
         let expires = Time::now().saturating_add_seconds(3600).unix_micros();
         {
             let mut database = Database::open(Some(&dir), DATABASE).unwrap();
-            database.migrate(&MIGRATIONS[..1]).unwrap();
+            database.migrate(&MIGRATIONS[..2]).unwrap();
+            // Insert enough rows to span multiple SQLite leaf pages so deleted
+            // plaintext pages would remain on the freelist unless VACUUM runs.
+            let padded = format!("{legacy_secret}-{}", "x".repeat(2048));
+            for i in 0..40u32 {
+                database
+                    .connection()
+                    .execute(
+                        "INSERT INTO cookies (\
+                            creation_utc, host_key, top_frame_site_key, has_cross_site_ancestor, \
+                            name, value, path, expires_utc, is_secure, is_httponly, \
+                            last_access_utc, samesite, source_scheme, source_port, source_type, priority\
+                        ) VALUES (?1, 'a.example', '', 0, ?4, ?3, '/', ?2, 1, 0, ?1, -1, 2, 443, 1, 2)",
+                        params![now, expires, padded, format!("legacy-{i}")],
+                    )
+                    .unwrap();
+            }
+        }
+        // Confirm the legacy plaintext exists in the raw v2 file before upgrade.
+        let before = std::fs::read(dir.join(DATABASE)).unwrap();
+        assert!(
+            before
+                .windows(legacy_secret.len())
+                .any(|w| w == legacy_secret.as_bytes())
+        );
+
+        // If the keystore is unavailable during upgrade, the legacy v2 file is
+        // preserved untouched (not wiped or migrated).
+        {
+            let (_, _thread, loaded) =
+                open_loaded_with(&dir, CommitOptions::default(), failing_crypto(), None);
+            assert!(loaded.is_empty());
+        }
+        let still_v2 = std::fs::read(dir.join(DATABASE)).unwrap();
+        assert_eq!(
+            still_v2, before,
+            "unavailable keystore must not touch v2 file"
+        );
+
+        // Now open with a working keystore: v2 is wiped, upgraded to v3, and VACUUMed.
+        {
+            let (mut store, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+            assert!(
+                loaded.is_empty(),
+                "legacy plaintext cookies are cleared on v3 upgrade"
+            );
+            store.add_cookie(&cookie(
+                "https://a.example/",
+                "fresh=encrypted-v3; Max-Age=3600; Priority=High",
+                None,
+            ));
+        }
+        let after = std::fs::read(dir.join(DATABASE)).unwrap();
+        assert!(
+            !after
+                .windows(legacy_secret.len())
+                .any(|w| w == legacy_secret.as_bytes()),
+            "VACUUM must remove deleted v2 plaintext pages from disk"
+        );
+
+        let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name(), "fresh");
+        assert_eq!(loaded[0].value(), "encrypted-v3");
+        assert_eq!(loaded[0].priority(), CookiePriority::High);
+    }
+
+    /// When the keystore is unavailable/denied on an existing v3 database, the
+    /// database file is preserved untouched and recovers cleanly once access
+    /// returns. When no database exists yet, none is created.
+    #[test]
+    fn unavailable_keystore_preserves_existing_v3_and_skips_new_file() {
+        // Fresh directory + unavailable keystore -> no Cookies file created.
+        let fresh_dir = scratch("unavail-fresh");
+        {
+            let (mut store, _thread, loaded) =
+                open_loaded_with(&fresh_dir, CommitOptions::default(), failing_crypto(), None);
+            assert!(loaded.is_empty());
+            store.add_cookie(&cookie("https://a.example/", "a=1; Max-Age=3600", None));
+        }
+        assert!(
+            !fresh_dir.join(DATABASE).exists(),
+            "unavailable keystore must not create a Cookies file"
+        );
+
+        // Existing v3 DB + unavailable keystore -> file untouched, cookies recover later.
+        let dir = scratch("unavail-existing");
+        {
+            let (mut store, _thread, _) = open_loaded(&dir, CommitOptions::default(), None);
+            store.add_cookie(&cookie(
+                "https://a.example/",
+                "keep=still-here; Max-Age=3600",
+                None,
+            ));
+        }
+        let before = std::fs::read(dir.join(DATABASE)).unwrap();
+        {
+            let (mut store, _thread, loaded) =
+                open_loaded_with(&dir, CommitOptions::default(), failing_crypto(), None);
+            assert!(loaded.is_empty());
+            store.add_cookie(&cookie(
+                "https://a.example/",
+                "tmp=mem-only; Max-Age=3600",
+                None,
+            ));
+        }
+        let after = std::fs::read(dir.join(DATABASE)).unwrap();
+        assert_eq!(
+            before, after,
+            "existing v3 DB must remain byte-for-byte untouched"
+        );
+
+        // Keystore available again -> original cookie loads back intact.
+        let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name(), "keep");
+        assert_eq!(loaded[0].value(), "still-here");
+    }
+
+    /// When the keystore succeeds with a different master key (KeyMismatch),
+    /// the old v3 database is moved aside as `Cookies.undecryptable` and a
+    /// fresh encrypted database is created so new cookies persist. A second
+    /// mismatch cleanly replaces the previous backup.
+    #[test]
+    fn key_mismatch_moves_aside_undecryptable_and_recreates() {
+        let dir = scratch("key-mismatch");
+        let key_a = mock_crypto_key([0x11; os_crypt::KEY_LEN]);
+        let key_b = mock_crypto_key([0x22; os_crypt::KEY_LEN]);
+        let key_c = mock_crypto_key([0x33; os_crypt::KEY_LEN]);
+
+        {
+            let (mut store, _thread, _) =
+                open_loaded_with(&dir, CommitOptions::default(), Arc::clone(&key_a), None);
+            store.add_cookie(&cookie(
+                "https://a.example/",
+                "old=from-a; Max-Age=3600",
+                None,
+            ));
+        }
+        let original_bytes = std::fs::read(dir.join(DATABASE)).unwrap();
+
+        // Open with key B: original backed up to Cookies.undecryptable, new cookie saved.
+        {
+            let (mut store, _thread, loaded) =
+                open_loaded_with(&dir, CommitOptions::default(), Arc::clone(&key_b), None);
+            assert!(loaded.is_empty());
+            store.add_cookie(&cookie(
+                "https://a.example/",
+                "new=from-b; Max-Age=3600",
+                None,
+            ));
+        }
+        assert_eq!(
+            std::fs::read(dir.join(UNDECRYPTABLE_BACKUP)).unwrap(),
+            original_bytes
+        );
+
+        // Reopen with key B -> new cookie persists.
+        {
+            let (_, _thread, loaded) =
+                open_loaded_with(&dir, CommitOptions::default(), Arc::clone(&key_b), None);
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].name(), "new");
+            assert_eq!(loaded[0].value(), "from-b");
+        }
+
+        // Open with key C while Cookies.undecryptable already exists -> replaces backup cleanly.
+        {
+            let (mut store, _thread, loaded) =
+                open_loaded_with(&dir, CommitOptions::default(), Arc::clone(&key_c), None);
+            assert!(loaded.is_empty());
+            store.add_cookie(&cookie(
+                "https://a.example/",
+                "newest=from-c; Max-Age=3600",
+                None,
+            ));
+        }
+        let (_, _thread, loaded) = open_loaded_with(&dir, CommitOptions::default(), key_c, None);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name(), "newest");
+        assert_eq!(loaded[0].value(), "from-c");
+    }
+
+    /// A v3 database that has encrypted rows but is missing its `meta` key is
+    /// treated as `KeyMismatch`, backed up to `Cookies.undecryptable`, and
+    /// recreated cleanly.
+    #[test]
+    fn v3_rows_without_meta_key_moves_aside_and_recreates() {
+        let dir = scratch("missing-meta-key");
+        {
+            let (mut store, _thread, _) = open_loaded(&dir, CommitOptions::default(), None);
+            store.add_cookie(&cookie(
+                "https://a.example/",
+                "orphan=val; Max-Age=3600",
+                None,
+            ));
+        }
+        {
+            let mut database = Database::open(Some(&dir), DATABASE).unwrap();
             database
                 .connection()
                 .execute(
-                    "INSERT INTO cookies (\
-                        creation_utc, host_key, top_frame_site_key, has_cross_site_ancestor, \
-                        name, value, path, expires_utc, is_secure, is_httponly, \
-                        last_access_utc, samesite, source_scheme, source_port, source_type\
-                    ) VALUES (?1, 'a.example', '', 0, 'legacy', '1', '/', ?2, 1, 0, ?1, -1, 2, 443, 1)",
-                    params![now, expires],
+                    "DELETE FROM meta WHERE key = ?1",
+                    params![META_OS_CRYPT_KEY],
                 )
                 .unwrap();
         }
         {
             let (mut store, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
-            assert_eq!(loaded.len(), 1);
-            assert_eq!(loaded[0].name(), "legacy");
-            assert_eq!(loaded[0].priority(), CookiePriority::Medium);
+            assert!(loaded.is_empty());
             store.add_cookie(&cookie(
                 "https://a.example/",
-                "fresh=2; Max-Age=3600; Priority=High",
+                "recovered=yes; Max-Age=3600",
                 None,
             ));
         }
+        assert!(dir.join(UNDECRYPTABLE_BACKUP).is_file());
         let (_, _thread, loaded) = open_loaded(&dir, CommitOptions::default(), None);
-        let loaded = sorted(loaded);
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].name(), "fresh");
-        assert_eq!(loaded[0].priority(), CookiePriority::High);
-        assert_eq!(loaded[1].name(), "legacy");
-        assert_eq!(loaded[1].priority(), CookiePriority::Medium);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name(), "recovered");
+        assert_eq!(loaded[0].value(), "yes");
     }
 
     /// A database that can't be opened has no cookies, and the store

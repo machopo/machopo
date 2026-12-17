@@ -55,3 +55,4 @@ tracing.workspace = true
 [dev-dependencies]
 flate2.workspace = true
 futures-util.workspace = true
+os_crypt.workspace = true

@@ -44,4 +44,7 @@ pub use cookie_util::parse_cookie_expiration_time;
 pub use parsed_cookie::{
     MAX_COOKIE_ATTRIBUTE_VALUE_SIZE, MAX_COOKIE_NAME_PLUS_VALUE_SIZE, ParsedCookie,
 };
+pub use sqlite_persistent_cookie_store::{
+    CookieCryptoDelegate, CookieCryptoInit, CookieValueCrypto,
+};
 pub use time::Time;
