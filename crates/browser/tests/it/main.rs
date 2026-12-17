@@ -9,6 +9,7 @@
     reason = "tests"
 )]
 
+mod authorization;
 mod bad_messages;
 mod compromised_renderer_fuzz;
 mod cookies;

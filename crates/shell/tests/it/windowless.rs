@@ -1513,7 +1513,10 @@ fn a_command_passed_to_the_renderer_is_answered_once() {
             }
             Then::Wait => {}
         }
-        // The renderer answers: the evaluation is done.
+        // Wait until the renderer sends its evaluation reply on the wire, then
+        // pass it through `BrowserView`: a detached or disconnected session's
+        // reply must be dropped before reaching `AutomationSession`, while a
+        // live session's reply is forwarded once.
         let start = std::time::Instant::now();
         let mut answered = false;
         while !answered {
@@ -1524,17 +1527,29 @@ fn a_command_passed_to_the_renderer_is_answered_once() {
             let Ok((tab, event)) = host_rx.recv_timeout(Duration::from_millis(50)) else {
                 continue;
             };
+            let is_reply = matches!(
+                &event,
+                browser::ContentsEvent::Renderer {
+                    msg: RendererHostMsg::DevToolsMessage { session, message },
+                    ..
+                } if *session == id && message.contains(r#""id":2"#)
+            );
+            answered |= is_reply;
             if let Some(tab) = tab
                 && !matches!(event, browser::ContentsEvent::Renderer { .. })
             {
                 session.on_contents_event(tab, &event, &mut browser);
             }
             for (tab, msg) in browser.view_mut().on_contents_event(tab, event) {
-                answered |= matches!(
-                    &msg,
-                    RendererHostMsg::DevToolsMessage { session, message }
-                        if *session == id && message.contains(r#""id":2"#)
-                );
+                if is_reply && then != Then::Wait {
+                    assert!(
+                        !matches!(
+                            &msg,
+                            RendererHostMsg::DevToolsMessage { session, .. } if *session == id
+                        ),
+                        "detached session {id} reply must be dropped by BrowserView"
+                    );
+                }
                 session.on_renderer_message(tab, &msg, &mut browser);
             }
         }

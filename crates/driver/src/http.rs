@@ -377,4 +377,85 @@ mod tests {
         assert!(!is_form_content_type("application/json"));
         assert!(!is_form_content_type("application/json; charset=utf-8"));
     }
+
+    #[test]
+    fn http_server_refuses_origin_bad_host_and_form_post() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, rx) = crossbeam_channel::unbounded::<Call>();
+        let _server = serve(listener, addr, tx).expect("server starts");
+
+        let send_raw = |raw: &str| -> String {
+            let mut stream = TcpStream::connect(addr).expect("connects");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            stream.write_all(raw.as_bytes()).expect("writes request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("reads response");
+            response
+        };
+
+        // Any Origin header is refused before reaching the command dispatcher.
+        for origin in ["http://evil.example", "http://127.0.0.1", "null"] {
+            let resp = send_raw(&format!(
+                "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ));
+            assert!(
+                resp.starts_with("HTTP/1.1 500 ") && resp.contains("Invalid Origin header"),
+                "Origin {origin} must be refused: {resp}"
+            );
+        }
+
+        // Cross-host / wrong-port Host header is refused.
+        let bad_host = send_raw(
+            "GET /status HTTP/1.1\r\nHost: evil.example:4444\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            bad_host.starts_with("HTTP/1.1 500 ") && bad_host.contains("Invalid Host header"),
+            "invalid Host must be refused: {bad_host}"
+        );
+
+        // Form-safelisted POST Content-Type is refused.
+        let form_post = send_raw(&format!(
+            "POST /session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            addr.port()
+        ));
+        assert!(
+            form_post.starts_with("HTTP/1.1 500 ") && form_post.contains("Invalid Content-Type"),
+            "form Content-Type POST must be refused: {form_post}"
+        );
+
+        // None of the refused requests may have reached the dispatcher.
+        assert!(
+            rx.try_recv().is_err(),
+            "refused requests must not reach command dispatcher"
+        );
+
+        // A clean WebDriver request without Origin reaches the dispatcher and succeeds.
+        let ok_thread = std::thread::spawn(move || {
+            let call = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("valid request reaches dispatcher");
+            let _ = call
+                .reply
+                .send(Ok(r#"{"value":{"ready":true}}"#.to_owned()));
+        });
+        let ok = send_raw(&format!(
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            addr.port()
+        ));
+        ok_thread.join().expect("dispatcher thread finishes");
+        assert!(
+            ok.starts_with("HTTP/1.1 200 ") && ok.contains(r#""ready":true"#),
+            "valid request without Origin must succeed: {ok}"
+        );
+    }
 }

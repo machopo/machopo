@@ -739,9 +739,10 @@ fn the_stacks_of_script_that_asks_for_loads_are_captured() {
 }
 
 /// A session goes on in another engine (the tab's next renderer's) from
-/// the state the first gave: `Runtime` on (the new realm is told), the
-/// pause on exceptions, and the breakpoint set by URL, with the id the
-/// client knows it by. The breakpoint set again is no one's to answer.
+/// the pure V8 state the first gave: `Runtime` on (the new realm is told)
+/// and pause on exceptions carry across, while `Debugger.setBreakpointByUrl`
+/// commands are NOT embedded in or replayed from the untrusted engine state
+/// cookie (URL breakpoints are replayed by the browser instead).
 #[test]
 fn a_session_goes_on_in_another_engine_from_its_state() {
     let mut first = Inspected::new();
@@ -769,10 +770,10 @@ fn a_session_goes_on_in_another_engine_from_its_state() {
     let _interrupter = next
         .engine
         .set_devtools_queue(Box::new(SharedQueue(queue.clone())));
-    queue.queued.borrow_mut().extend([
-        message(100, "Debugger.resume"),
-        message(101, "Debugger.resume"),
-    ]);
+    queue
+        .queued
+        .borrow_mut()
+        .push_back(message(100, "Debugger.resume"));
     let top = next.engine.top_frame();
     next.engine
         .create_window(top, "https://example.test/a/", Instant::now())
@@ -806,9 +807,9 @@ fn a_session_goes_on_in_another_engine_from_its_state() {
             )
         })
         .collect();
-    assert_eq!(paused.len(), 2, "{events:?}");
-    assert_eq!(paused[0].1, &json!([id]), "{events:?}");
-    assert_eq!(paused[1].0, "exception", "{events:?}");
+    assert_eq!(paused.len(), 1, "{events:?}");
+    assert_eq!(paused[0].0, "exception", "{events:?}");
+    assert_eq!(paused[0].1, &json!([]), "{events:?}");
 }
 
 /// Each answer comes with what the session has on as it is answered (what

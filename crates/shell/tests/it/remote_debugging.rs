@@ -849,3 +849,110 @@ fn a_port_taken_ends_it_with_an_error() {
         assert!(errors.contains("--remote-debugging-port"), "{errors}");
     }
 }
+
+/// A page running inside `machopo` cannot reach the browser's own
+/// `--remote-debugging-port` or any port listed via `--block-loopback-port`
+/// (over `no-cors` `fetch` or `WebSocket`), while normal unblocked loopback
+/// servers remain reachable.
+#[test]
+fn page_cannot_access_devtools_or_blocked_loopback_ports() {
+    use net::test_server::{Route, TestServer};
+    use std::collections::HashMap;
+
+    let page_server = TestServer::start(HashMap::from([
+        (
+            "/page".to_owned(),
+            Route::ok("text/html", "<!doctype html><title>probe</title>"),
+        ),
+        ("/ok".to_owned(), Route::ok("text/plain", "reachable")),
+    ]))
+    .expect("page server starts");
+    let blocked_server = TestServer::start(HashMap::from([(
+        "/secret".to_owned(),
+        Route::ok("text/plain", "admin-secret").with_header("Access-Control-Allow-Origin", "*"),
+    )]))
+    .expect("blocked server starts");
+
+    let blocked_port = blocked_server
+        .url("/")
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/')
+        .to_owned();
+    let machopo = Machopo::start_with(&["--block-loopback-port", &blocked_port]);
+
+    let target_id = machopo.targets()[0]["id"].as_str().unwrap().to_owned();
+    let page_ws = format!("ws://127.0.0.1:{}/devtools/page/{target_id}", machopo.port);
+    let mut client = machopo.connect(&page_ws, None).expect("connects to tab");
+    client.call(None, "Page.enable", json!({}));
+    client.call(
+        None,
+        "Page.setLifecycleEventsEnabled",
+        json!({ "enabled": true }),
+    );
+    client.take_events("Page.lifecycleEvent");
+    let navigated = client.call(
+        None,
+        "Page.navigate",
+        json!({ "url": page_server.url("/page") }),
+    );
+    let loader = navigated["result"]["loaderId"].clone();
+    loop {
+        let ev = client.event("Page.lifecycleEvent");
+        if ev["params"]["name"] == "load" && ev["params"]["loaderId"] == loader {
+            break;
+        }
+    }
+
+    let script = format!(
+        r#"(async () => {{
+            async function probeFetch(url) {{
+                try {{
+                    await fetch(url, {{ mode: "no-cors" }});
+                    return "ok";
+                }} catch (_) {{
+                    return "blocked";
+                }}
+            }}
+            function probeWs(url) {{
+                return new Promise((resolve) => {{
+                    const ws = new WebSocket(url);
+                    ws.onopen = () => {{ ws.close(); resolve("open"); }};
+                    ws.onerror = () => resolve("blocked");
+                    ws.onclose = () => resolve("blocked");
+                }});
+            }}
+            const okResp = await fetch({ok_url:?});
+            return JSON.stringify({{
+                devtools_ip: await probeFetch({devtools_ip:?}),
+                devtools_localhost: await probeFetch({devtools_localhost:?}),
+                devtools_ws: await probeWs({devtools_ws:?}),
+                blocked_cli: await probeFetch({blocked_url:?}),
+                allowed: okResp.status + ":" + (await okResp.text()),
+            }});
+        }})()"#,
+        ok_url = page_server.url("/ok"),
+        devtools_ip = format!("http://127.0.0.1:{}/json/version", machopo.port),
+        devtools_localhost = format!("http://localhost:{}/json/version", machopo.port),
+        devtools_ws = machopo.browser_url,
+        blocked_url = blocked_server.url("/secret"),
+    );
+
+    let evaluated = client.call(
+        None,
+        "Runtime.evaluate",
+        json!({
+            "expression": script,
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    );
+    let raw = evaluated["result"]["result"]["value"]
+        .as_str()
+        .unwrap_or_else(|| panic!("unexpected evaluate reply: {evaluated}"));
+    let summary: Value = serde_json::from_str(raw).expect("JSON summary");
+    assert_eq!(summary["devtools_ip"], "blocked", "{summary}");
+    assert_eq!(summary["devtools_localhost"], "blocked", "{summary}");
+    assert_eq!(summary["devtools_ws"], "blocked", "{summary}");
+    assert_eq!(summary["blocked_cli"], "blocked", "{summary}");
+    assert_eq!(summary["allowed"], "200:reachable", "{summary}");
+}

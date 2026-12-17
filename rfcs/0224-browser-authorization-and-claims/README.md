@@ -1,7 +1,7 @@
 # RFC 0224：編號和宣稱由 Browser 查（E1）
 
 - 開始日期：2026-12-17
-- 狀態：🚧 已排程：2026-12-17（第 2 階段完成待審核，進度見 [`progress.md`](progress.md)）
+- 狀態：✅ 已完成：2026-12-17（三階段全數完成於 Windows 11，驗收與檢查結果見 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 E1（`roadmap.md` 的「軌道 E：授權」）。依賴 K2（[RFC 0205](../0205-boundary-stress-suite/README.md) 的假 renderer 測試骨架），與 E3（[RFC 0206](../0206-cross-origin-data-filtering/README.md)）成對構成性質 5（規則 8、9）的雙向防護。
 - 細節：[`details.md`](details.md)（現行程式碼逐項盤點、全部 19 列 `可（沒有測試）` 與額外 `Z5` 清單、設計選項分析與三家瀏覽器對照）
 
@@ -36,7 +36,7 @@
 ### 目標
 
 1. 導入零開銷 `protocol::Unverified<T>` 與 `browser` 集中驗證出口，讓 E1 涵蓋的全部 renderer 宣稱在編譯期無法未經檢查就使用。
-2. 徹底堵住 DevTools session 跨 frame／跨站覆寫與偽造、`ScriptPaused` 濫用及跨站任意 JSON 指令重播，並將 `DevToolsSessionState` 有界化（清 `renderer.rs` 2 處 `legacy_unbounded`）。
+2. 徹底堵住 DevTools session 跨 frame／跨站覆寫與偽造、`ScriptPaused` 濫用及跨站任意 JSON 指令重播，並將 `DevToolsSessionState` 有界化（清 `renderer.rs` 4 處 `legacy_unbounded`，86 → 82）。
 3. 補齊 `navigation_id`／`local_root` 綁定、主 frame 專屬訊息與 `TakeFocus` 歸屬、`ChangeStorage.url`、popup／IME／scroll／hit-test 座標視口 clamp 與非跨源 destination `referrer` 驗證。
 4. 撤銷換出／銷毀的 `SinkAuth::owned` 立即凍結舊站寫入，並為 `fallback_sink` 加上 4 秒 Browser 硬性逾時。
 5. 於 `crates/net` 封鎖 `shell` DevTools 與 `machopodriver` WebDriver 本機管理 port，涵蓋所有出站協定、重導向與 DNS rebinding。
@@ -50,14 +50,14 @@
 - **Fetch §2.9 通用 `BLOCKED_PORTS` 全面套用於一般 HTTP 測試載入**：本份僅封鎖明確登記的 `BlockedLoopbackPorts` 管理 port，避免打中測試伺服器隨機配發的本機 port。
 - **TLA+／Verus 形式化模型與 `compositor`/`viz` 像素架構修改**：遵循 RFC 0203 決定 #7 不為授權建模型，且與進行中的 B5 零衝突。
 
-### 預計更新的 `docs/limitations.md` 與 `docs/test-gaps.md` 條目
+### 已更新的 `docs/limitations.md` 與 `docs/test-gaps.md` 條目
 
 - `docs/limitations.md`「隔離」第 44 行（`被攻破的 renderer 做得到、Browser 沒有擋的`）：
   - 刪除「用別的 frame 的導覽編號拿掉同一個分頁裡進行中的導覽紀錄」；
   - 刪除「開啟 `--remote-debugging-port` 等本機管理端點時，尚未阻擋 renderer 透過 `net` 存取 `127.0.0.1` 的管理 port」；
-  - 改寫 DevTools session 狀態條目：移除「同分頁他站可覆寫／重播任意指令」，僅保留「DevTools 附加於被攻破站點期間跨站導覽，仍沿用其 V8 inspector 開關狀態」；
+  - 改寫 DevTools session 狀態條目：移除「同分頁他站可覆寫／重播任意指令」，僅保留「DevTools 附加於被攻破站點期間跨站導覽，仍沿用其純 V8 inspector 狀態與 domain 開關」；
   - 補記 `OpenUrl { new_window: false }` 與既有 `user_gesture` 排除項同屬「未於 Browser 追蹤使用者手勢」。
-- `docs/test-gaps.md`「只靠審查」第 16 行（`Browser 轉送跨 process 的 postMessage 時比 targetOrigin 和目標現在的 origin`）：補上 `FakeRenderer` 反面測試後刪除。
+- `docs/test-gaps.md`「只靠審查」原第 16 行（`Browser 轉送跨 process 的 postMessage 時比 targetOrigin 和目標現在的 origin`）：補上 `Detached` `RenderProcessHost` 反面測試後已刪除。
 
 ## 設計概要
 
@@ -84,11 +84,11 @@
 ### 2. DevTools Session 隔離、有界化與跨站重播收斂（`2A`）
 
 - **所有權統一收斂至 `WebContents`**：
-  - `RendererHostMsg::DevToolsSessionState`（`crates/browser/src/web_contents.rs`）呼叫 `devtools_session_is_at(session, renderer, local_root)`；非所屬 `(renderer, local_root)` 一律拒收並以既有或對應 `BadMessageReason` 處理（對已撤銷／未附著的競態情境細分見第 2 階段實作確認）。
-  - `RendererHostMsg::DevToolsMessage` 改由 `WebContents` 以 `devtools_session_is_at` 權威過濾後才送出 `ContentsEvent::DevToolsMessage`，並從 `crates/shell/src/browser_view.rs` 移除 `is_main_root || ...` 短路。
-  - `RendererHostMsg::ScriptPaused`（`crates/browser/src/site_instance.rs`）僅在該 renderer 確有 attached DevTools session（維護輕量每 renderer 附著計數）時才允許暫停 hang monitor。
+  - `RendererHostMsg::DevToolsSessionState`（`crates/browser/src/web_contents.rs`）先驗 `BoundedWire` 大小與 agent 筆數上限（違規報 `BadMessageReason::DevToolsSessionStateTooLarge`），再查 `devtools_session_is_at(session, renderer, local_root)`，非所屬 `(renderer, local_root)` 一律靜默忽略（避免同一 `session` 重附他框時舊活框在途訊息誤殺）。
+  - `RendererHostMsg::DevToolsMessage` 從 `crates/shell/src/browser_view.rs` 移除 `is_main_root || ...` 短路，所有 local root（含主框）一律須通過 `!take_last_devtools_message_swallowed() && devtools_session_is_at(session, renderer, Some(routed_root))` 才對外轉發。
+  - `RendererHostMsg::ScriptPaused`（`crates/browser/src/site_instance.rs`）僅在該 renderer 確有 attached DevTools session（透過 `RenderProcessHost`/`RendererHandle` RAII `DevToolsSessionAttachment` 維護）時才允許暫停 hang monitor，最後一個 session 卸載時自動恢復掛起計時。
 - **`DevToolsSessionState` 有界化**：
-  - 於 `crates/protocol/src/renderer.rs` 將 `DevToolsSessionState` 的內部載荷改由 `BoundedWire<DevToolsSessionStatePayload, { 1 << 20 }>`（並限制 `agents` 最多 `64` 筆）承載，清掉 `renderer.rs` 2 處 `legacy_unbounded`（86 → 84）並同步更新 `crates/protocol/MESSAGES.md`。
+  - 於 `crates/protocol/src/renderer.rs` 將 `DevToolsSessionState` 的內部載荷改由 `BoundedWire<DevToolsSessionStatePayload, MAX_DEVTOOLS_SESSION_STATE_WIRE_BYTES>`（1 MiB、`agents` 最多 `64` 筆、`engine: Option<BigBuffer>`）承載，清掉 `renderer.rs` 4 處 `legacy_unbounded`（86 → 82）並同步更新 `crates/protocol/MESSAGES.md` 與 `scripts/sanity.py`。
 - **移除前站 renderer 任意 `commands` 重播**：
   - 由 `WebContents` 在轉發 DevTools client 下行的 `Debugger.setBreakpointByUrl`／`Debugger.removeBreakpoint`／`Debugger.disable` 時直接記下該 session 活躍的 URL 中斷點指令（不信任 renderer 回報）；換 renderer 重新 `DevToolsAttach` 時，Browser 依序派送純 `DevToolsSessionState`（僅含 `agents` 與純 `V8InspectorSession::state()`）並重送由 Browser 自己記下的 `Debugger.setBreakpointByUrl`。
   - 於 `crates/bindings/src/devtools.rs` 移除將 `url_breakpoints` 寫進 `engine` state 尾端與從 `state` 反序列化重播任意 JSON `commands` 的程式碼。
@@ -112,8 +112,8 @@
 ### 4. 舊 `FrameSinkId` 撤銷與 `fallback_sink` 4 秒硬性逾時（`4A`）
 
 - **`SinkAuth::owned` 接入 `RetiredSet<FrameSinkId>`**：
-  - `crates/browser/src/render_process_host.rs` 的 `SinkAuth` 新增 `retire_owned(&mut self, sink: FrameSinkId)`（使用 A4 既有的 `protocol::retirement::RetiredSet` 搭配既有 `embed_epoch` ack 回收）：已退休的 `sink` 於 IO 執行緒直接安靜丟棄其後續 `ToSink` 訊息（不誤殺在途合法舊 frame、同時保證絕不再轉進 Viz），從未擁有的偽造 `sink` 照舊判 `BadMessageReason::UnownedFrameSink`。
-  - 在 `release_local_root_host`、子 frame 銷毀與 `replace_renderer` 時統一對舊 renderer 呼叫 `retire_owned(old_sink)`。
+  - `crates/browser/src/render_process_host.rs` 的 `SinkAuth` 新增 `local_root_sinks` 與 `retired_owned: RetiredSet<FrameSinkId>`（複用 `protocol::retirement::RetiredSet` 搭配既有 `AckFrameLifecycleEpoch(epoch)` 回收）：已退休的 `sink` 於 IO 執行緒直接安靜丟棄其後續 `ToSink` 訊息（`SinkDecision::DropRetired`，不誤殺在途合法舊 frame、同時保證絕不再轉進 Viz），從未擁有或已 ack 回收的偽造 `sink` 照舊判 `BadMessageReason::UnknownFrameSink`（同步於 `bad_message.rs` 升級為 `BadMessageGuard::SenderChecked`）。
+  - 在 `release_local_root_swapping`、子 frame 銷毀與 `replace_renderer` 時統一對舊 renderer 立即呼叫 `retire_owned(old_sink)`。
 - **`fallback_sink` 凍結寫入＋4 秒逾時**：
   - `WebContents::replace_renderer` 設 `self.fallback_sink = Some((old_surface, Instant::now() + FALLBACK_SINK_TIMEOUT))`（`FALLBACK_SINK_TIMEOUT = Duration::from_secs(4)`，對齊 Chromium `kNewContentRenderingDelay`）時，**立刻**呼叫舊 renderer 的 `retire_owned(old_surface.sink)`（Viz 留著換頁前已提交的最後一幀做畫面過渡，但舊站再也無法更新畫面）。
   - 將 `fallback_sink` 逾時併入 `WebContents::next_deadline` 與 `WebContents::tick`（沿用 `BrowserView` 與 `windowless` 現有驅動迴圈）：新站送出 `FirstFrame` 或 4 秒到期立即送 `VizMsg::InvalidateFrameSinkId(old_sink)` 並清掉 `fallback_sink`。
@@ -141,9 +141,7 @@
   - `crates/driver` 補上拒絕帶 `Origin` 標頭 HTTP 請求之單元測試；`shell` 補上 `--block-loopback-port` 端對端與 `--help` 測試。
 - **Mutation Test、壓力測試與靜態檢查**：每階段跑暫存 mutation spec（收尾移除），完成後跑全量 `cargo test --workspace`、`clippy`、`fmt`、全部 8 項 `scripts/sanity.py`、`protocol_overview.py --check`、`scripts/test.py boundary` 與 `--explore 20`。
 
-### 分階段
-
-每階段開工前確認該段細部決定：
+## 分階段（皆已完成，詳見 [`progress.md`](progress.md)）
 
 - **第 1 階段（`Unverified<T>`、宣稱驗證、`navigation_id` 與 `local_root` 綁定）**：落地 `protocol::Unverified<T>` 與 `browser` 集中驗證模組；套用並收斂 `ChangeStorage.url`、`ShowPopupMenu`、`UpdateTextInputState`、`ScrollRectToVisibleInParent`、`HitTestResult`、非跨源 destination `referrer`、`RouteMessageEvent.source_origin`；補齊 `SentTraversal`、`DidFinishLoad`/`ReftestWaitEnded`、`DidCommitNavigation`、主 frame 專屬訊息與 `TakeFocus` 歸屬驗證。
 - **第 2 階段（DevTools 隔離、舊 `FrameSinkId` 撤銷與逾時、Loopback 管理 port 封鎖）**：補齊 `devtools_session_is_at`、移除 `BrowserView` 短路、`ScriptPaused` 檢查、`DevToolsSessionState` 有界化與 Browser 端 `setBreakpointByUrl` 記帳；實作 `SinkAuth::owned` 退休與 `fallback_sink` 4 秒逾時；實作 `crates/net` `BlockedLoopbackPorts` 並接通 `shell` DevTools 與 `machopodriver`。
@@ -191,9 +189,14 @@
 11. **（`2-3A`）`SinkAuth::owned` 退休回收與 `fallback_sink` 4 秒逾時**：`SinkAuth` 新增 `retired_owned: RetiredSet<FrameSinkId>`，直接複用既有 `frame_lifecycle_epoch` 與 `AckFrameLifecycleEpoch(epoch)`（與 `DestroyLocalRoot` 的 `CompositorTask::Shutdown` FIFO 屏障同步回收，零新增 IPC 訊息）；換出／銷毀／進入 `fallback_sink` 當下立即呼叫 `retire_owned`，IO 執行緒對 `retired_owned` 內的 `ToSink` 安靜丟棄、不轉送 Viz 且不誤殺在途合法舊幀。`WebContents::fallback_sink` 改存 `Option<(SurfaceId, Instant)>`（`FALLBACK_SINK_TIMEOUT = 4s`），以 `next_fallback_deadline`／`tick_fallback_sink` 併入 `BrowserView::next_deadline`／`tick` 與 `headless` 迴圈，新站 `FirstFrame` 或 4 秒到期即送 `VizMsg::InvalidateFrameSinkId`。不選新增 `AckSinkEpoch` 或無 epoch 回收（`2-3B`）。
 12. **（`2-4A`）`BlockedLoopbackPorts` 錯誤碼、多筆解析結果與 CLI 註冊**：三處攔截（`url_loader.rs` 查快取前與重導向、`http.rs` 字面值 IP ＋ `MappedHostResolver` 經 `CONNECTING` 讀取 port、`websocket.rs::connect_tcp`）統一回傳既有 `NetErrorCode::BlockedByClient`（WebSocket 回連線失敗），封鎖集為空時由 `AtomicBool` 無鎖跳過；多筆 DNS 解析結果只要任一筆命中 `is_loopback_or_unspecified(ip.to_canonical()) && blocked.contains(port)` 即整次拒連；`shell` 於 `DevToolsHttpHandler::start` 成功後即時呼叫 `block_loopback_port(handler.port())`，`machopodriver` 取得實際監聽 port 後啟動 `machopo` 時附加 `--block-loopback-port <port>`（支援重複指定、上限 64 個、驗證 `1..=65535` 並寫入 `--help`）。不選過濾單筆位址或新增 `NetErrorCode` variant（`2-4B`）。
 
+2026-12-17 確認（第 3 階段細部決定）：
+
+13. **（`3-1A`）跨行程反面測試驅動方式與涵蓋範圍**：於 `RenderProcessHosts` 補極小 `*_for_testing` 輔助方法（`host_ids_for_testing`、`deliver_from_renderer_for_testing`、`take_sent_to_renderer_for_testing`，同時支援站點 host 與 worker-only host，僅對 `Detached` 生效），讓新增之 `crates/browser/tests/it/authorization.rs` 全部走真實 `Detached` `RenderProcessHost` → `IoThreadHost` → `RenderProcessHosts` → `WebContents`／`SharedWorkerService`／`PortRouter`／`IdbContext` 完整管線，逐列覆蓋 `inventory.md` 全部 19 列 `可（沒有測試）` 與剩餘 `Z5` 項目；同步於 `crates/driver/src/http.rs` 補真實 loopback HTTP 拒絕 `Origin`／壞 `Host`／表單 `Content-Type` 測試，並於 `crates/shell/tests/it/remote_debugging.rs` 補端對端測試驗證頁面無法 `fetch`／`WebSocket` 連向 DevTools port 與 `--block-loopback-port`。不選將多 renderer 反面測試拆散為繞過 `IoThreadHost` 的內部單元測試（`3-1B`）。
+14. **（`3-2A`）收尾文件更新範圍與最終驗收清單**：更新 `docs/limitations.md` 第 44 行、刪除 `docs/test-gaps.md` 第 16 行、於 `crates/protocol/README.md` 補寫 `Unverified<T>` 使用規則，維持 `rfcs/0203-process-boundary-roadmap/inventory.md` 原始快照不動；收斂本 RFC 正文與 `progress.md` 為完成態（含補齊 `renderer.rs` 實際減 4 處 `legacy_unbounded` `86→82` 與沿用 `UnknownFrameSink` 之細節）；完成第 3 階段 mutation test、全量 `cargo test --workspace`、`fmt`、`clippy`、全部 8 項 `scripts/sanity.py`、`sanity_boundary_test.py`、`protocol_overview.py --check` 及 `scripts/test.py boundary` 與 `--explore 20` 後暫停供審核。不選略過第 3 階段 mutation test 與 `boundary --explore 20`（`3-2B`）。
+
 ## 待決定
 
-第 3 階段開工前確認該段細部實作決定。
+無（全部設計與階段細部決定皆已確認）。
 
 ## 之後的可能
 

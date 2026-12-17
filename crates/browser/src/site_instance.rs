@@ -1288,6 +1288,53 @@ impl RenderProcessHosts {
     pub fn is_empty(&self) -> bool {
         self.hosts.is_empty()
     }
+
+    /// Renderer IDs currently live in this table (site hosts and worker-only
+    /// hosts), in deterministic ascending order, for multi-renderer detached
+    /// authorization tests.
+    pub fn host_ids_for_testing(&self) -> Vec<RendererId> {
+        let mut ids: Vec<RendererId> = self.hosts.keys().copied().collect();
+        ids.sort_by_key(|id| id.0);
+        ids
+    }
+
+    /// Delivers `msg` from a detached renderer (`RendererLauncher::Detached`)
+    /// directly through its `IoThreadHost`, returning whether `renderer` was
+    /// present in the table.
+    pub fn deliver_from_renderer_for_testing(
+        &mut self,
+        renderer: RendererId,
+        local_root: Option<LocalFrameToken>,
+        msg: RendererHostMsg,
+    ) -> bool {
+        let Some(hosted) = self.hosts.get_mut(&renderer) else {
+            return false;
+        };
+        hosted
+            .host
+            .deliver(protocol::renderer::Routed { local_root, msg });
+        true
+    }
+
+    /// Drains messages and sync replies sent by the browser to a detached
+    /// renderer (`RendererLauncher::Detached`).
+    pub fn take_sent_to_renderer_for_testing(
+        &self,
+        renderer: RendererId,
+    ) -> Vec<(Option<LocalFrameToken>, protocol::renderer::RendererMsg)> {
+        let Some(hosted) = self.hosts.get(&renderer) else {
+            return Vec::new();
+        };
+        let mut sent = hosted.host.drain_detached_messages_for_testing();
+        sent.extend(
+            hosted
+                .host
+                .take_detached_replies_for_testing()
+                .into_iter()
+                .map(|reply| (None, reply)),
+        );
+        sent
+    }
 }
 
 #[cfg(test)]

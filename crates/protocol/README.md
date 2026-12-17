@@ -65,11 +65,19 @@
 
 ## 退休集合與 epoch ack barrier：`retirement`
 
-當 Browser 撤銷某個交給 renderer 的識別碼（frame token、local root、WebSocket id、`MessagePort` id、Viz 嵌入授權）時，在途訊息可能仍在單條 FIFO 通道上與撤銷通知交錯；`crates/protocol/src/retirement.rs` 提供共用的 `RetiredSet<K, V>` 原語避免誤殺正常 renderer，同時防止表無限成長或被惡意灌爆：
+當 Browser 撤銷某個交給 renderer 的識別碼（frame token、local root、WebSocket id、`MessagePort` id、Viz 嵌入與 `FrameSinkId` 授權）時，在途訊息可能仍在單條 FIFO 通道上與撤銷通知交錯；`crates/protocol/src/retirement.rs` 提供共用的 `RetiredSet<K, V>` 原語避免誤殺正常 renderer，同時防止表無限成長或被惡意灌爆：
 
-- **確定性回收（epoch ack barrier）**：每次撤銷配發嚴格單調遞增的 `retire_epoch: u64`（帶在撤銷訊息上）；renderer 依 FIFO 順序處理完該撤銷後合併回送 ack（Frame 走 `RendererHostMsg::AckFrameLifecycleEpoch`［其中 `DestroyLocalRoot` 先經 Compositor `Shutdown` 後之 FIFO 屏障］、WebSocket 走 `WebSocketHostRequest::AckEpoch` 與 `WorkerDone`、`MessagePort` 經跨主執行緒與全活躍 worker 屏障後走 `RendererHostMsg::AckPortEpoch` 並循 IO→UI FIFO 回收、Viz `SinkAuth` 搭便車於 `CompositorFrameMetadata.embed_epoch`），Browser 據此回收 `<= acked_epoch` 的所有舊條目。偽造大於 `current_epoch` 的 ack 一律回傳 `InvalidAck` 並當成壞訊息終止該 renderer。
+- **確定性回收（epoch ack barrier）**：每次撤銷配發嚴格單調遞增的 `retire_epoch: u64`（帶在撤銷訊息上）；renderer 依 FIFO 順序處理完該撤銷後合併回送 ack（Frame 與退場 `SinkAuth::owned` 走 `RendererHostMsg::AckFrameLifecycleEpoch`［其中 `DestroyLocalRoot` 先經 Compositor `Shutdown` 後之 FIFO 屏障］、WebSocket 走 `WebSocketHostRequest::AckEpoch` 與 `WorkerDone`、`MessagePort` 經跨主執行緒與全活躍 worker 屏障後走 `RendererHostMsg::AckPortEpoch` 並循 IO→UI FIFO 回收、Viz `SinkAuth::embeds` 搭便車於 `CompositorFrameMetadata.embed_epoch`），Browser 據此回收 `<= acked_epoch` 的所有舊條目。偽造大於 `current_epoch` 的 ack 一律回傳 `InvalidAck` 並當成壞訊息終止該 renderer。
 - **硬性上限**：每個 renderer 的每個子系統受 `MAX_RETIRED_ENTRIES`（65,536）約束；超限時 `try_retire` 回傳 `Err(RetiredOverflow)`，由 Browser 終止卡住或惡意不回 ack 的 renderer，不靜默淘汰仍在途的合法識別碼。
 - **模型**：`tla/Retirement.tla`（記 `crates/protocol/src/retirement.rs` 的 SHA-256）驗證 FIFO 通道下「在途合法訊息永不誤殺（`NoFalseBadMessage`）」、「收 ack 後回收且偽造／過期識別碼必拒（`ForgedAlwaysRejected`）」與有界性；`tla/Frames.tla`（記 `crates/browser/src/frame_lifecycle.rs` 的 SHA-256）驗證跨行程換頁、子樹移除與 `Speculative` 視窗下的三種 Frame 交錯不變式。修改對應原始檔後規則同 `Requests.tla`（跑 `python3 scripts/test.py tla --crate protocol` 並以 `python3 scripts/sanity.py tla --update` 更新雜湊）。
+
+## 宣稱包裝：`Unverified<T>`
+
+`crates/protocol/src/unverified.rs` 定義零開銷透明包裝 `#[repr(transparent)] #[serde(transparent)] pub struct Unverified<T>(T)`，用於所有由 renderer 自報、必須由 Browser 對照權威狀態檢查或限界的欄位（如 `ChangeStorage.url`、出站請求 `referrer`、`ShowPopupMenu` 選單、`TextInputState.caret_rect`、`HitTestResult::Remote.point`、`ScrollRectToVisibleInParent.rect` 與 `RouteMessageEvent.source_origin`）：
+
+- 實作 `MaxWireLen`（直接轉傳 `T::MAX_WIRE_LEN` 與 `T::IS_FULLY_BOUNDED`），線材格式與執行期零成本。
+- 送端透過 `Unverified::new(value)` 包裝；**刻意不實作** `Deref`、`AsRef` 與裸 `into_inner`，避免 Browser 端未經驗證就誤讀內部值。
+- Browser 收端僅能透過明確命名的 `verify_with`／`verify_ref`（集中於 `crates/browser/src/renderer_claim.rs`）完成來源核對或視口 clamp 後才取出可信值。
 
 ## 新增或修改跨行程訊息的步驟
 
@@ -87,7 +95,7 @@ python3 scripts/protocol_overview.py --check
 ## 測試
 
 - `crates/protocol/src/bounded.rs` 的單元測試：對所有基本型別、外部固定型別（`gfx`、`site`、`ipc`、`std`）與有界容器以真實 `ipc::codec::encode(..., NoRegions)` 核對最壞編碼長度 `<= MAX_WIRE_LEN`；驗證建構精確邊界、拒收超長輸入、惡意長度反序列化不預配置過大記憶體與 `BoundedWire` 深度／長度上限。
-- `MaxWireLen` 的 `compile_fail` doctest（隨 `cargo test -p protocol` 執行）：驗證裸 `String`／`Vec` 未加界、單一 variant 總長超逾 `MAX_MESSAGE_WIRE_LEN`、以及新訊息偷嵌未遷移 `legacy_unbounded` struct 皆於編譯期失敗。
+- `MaxWireLen` 與 `Unverified<T>` 的 `compile_fail` doctest（隨 `cargo test -p protocol` 執行）：驗證裸 `String`／`Vec` 未加界、單一 variant 總長超逾 `MAX_MESSAGE_WIRE_LEN`、新訊息偷嵌未遷移 `legacy_unbounded` struct，以及對 `Unverified<T>` 呼叫 `Deref`／未驗證解包皆於編譯期失敗。
 - `crates/protocol/tests/it/boundary.rs`：確認所有跨邊界訊息滿足 `Serialize + DeserializeOwned + MaxWireLen + Send + 'static` 且路由封套預算足夠。
 - `crates/protocol/src/request.rs` 的單元測試：`Responder` 回答一次、丟掉時送失敗、被拒時改送失敗、對方不在時不再送、部分在回答之前、被拒的部分讓請求失敗、`forget` 之後不送、`SendError` 對到哪一種失敗、編號從 1 開始。
 - `crates/protocol/src/retirement.rs` 的單元測試：驗證 `RetiredSet` 單調 epoch、批次同 epoch 撤銷、`ack`／`ack_up_to` 回收、偽造未來 epoch 觸發 `InvalidAck` 與 `MAX_RETIRED_ENTRIES` 溢位觸發 `RetiredOverflow`。
