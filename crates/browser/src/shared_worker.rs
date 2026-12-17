@@ -385,6 +385,7 @@ impl SharedWorkerService {
                 net::LoadOptions {
                     upload_body: None,
                     client_hints,
+                    top_frame: None,
                 },
                 AtRedirects::Follow,
                 script_client,
@@ -548,6 +549,9 @@ impl SharedWorkerService {
                 worker_origin.clone(),
             )),
             top_level_origin: worker_origin.is_tuple().then(|| worker_origin.clone()),
+            // It has no top-level document: its keepalive requests are
+            // counted under its own (Chromium's worker factories make one).
+            top_frame: net::TopFrameId::unique(),
             origin: worker_origin.clone(),
             storage_key: worker_storage_key,
             trusted: worker_trusted,
@@ -1241,6 +1245,7 @@ mod tests {
                 .unwrap();
             let loader = rph
                 .register_loader(LoaderParams {
+                    top_frame: net::TopFrameId::unique(),
                     permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                         None,
                         &[],

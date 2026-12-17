@@ -52,6 +52,7 @@ fn fetch_with(
         LoadOptions {
             upload_body: None,
             client_hints,
+            top_frame: None,
         },
         move |result| {
             let _ = tx.send(result);

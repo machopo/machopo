@@ -78,6 +78,7 @@ pub mod frame_ancestors;
 mod host_mapping;
 mod http;
 mod http_cache;
+mod keepalive;
 mod mime;
 mod orb;
 pub mod origin_agent_cluster;
@@ -92,7 +93,7 @@ mod websocket;
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ipc::TimeTicks;
 use ipc::data_pipe;
@@ -116,6 +117,7 @@ pub use cookies::{
 pub use corp::blocks_navigation;
 pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
+pub use keepalive::{MAX_KEEPALIVE_LOADS, MAX_KEEPALIVE_LOADS_PER_TOP_FRAME, TopFrameId};
 #[doc(hidden)]
 pub use request_groups::GroupState;
 pub use url_loader::concat;
@@ -185,12 +187,17 @@ enum Job {
 pub struct LoadOptions {
     pub upload_body: Option<UploadBody>,
     pub client_hints: ClientHintContext,
+    /// The top-level document a keepalive request is counted under (the
+    /// loader's: Chromium's factory's `top_frame_id`); none, in the total
+    /// alone.
+    pub top_frame: Option<TopFrameId>,
 }
 
 struct Load {
     request: ResourceRequest,
     upload_body: Option<UploadBody>,
     client_hints: ClientHintContext,
+    top_frame: Option<TopFrameId>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 }
@@ -233,11 +240,20 @@ impl Redirects<'_> {
     }
 }
 
+/// How long a load goes on once its handle is detached (Chromium's
+/// `kDefaultDisconnectedKeepAliveURLLoaderTimeout`): a page's keepalive
+/// request outlives it by this much at most.
+pub const DETACHED_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A load in flight (Chromium's `URLLoader` remote): cancelling it drops
 /// the load, which never calls back; dropping the handle without
 /// cancelling leaves it running (or, at a redirect, waiting for good).
 pub struct LoadHandle {
     state: Arc<Mutex<LoadState>>,
+    /// The runtime its task is on, where it is stopped once detached for
+    /// as long as it may be.
+    runtime: tokio::runtime::Handle,
+    detached_timeout: Duration,
 }
 
 impl LoadHandle {
@@ -257,24 +273,46 @@ impl LoadHandle {
 
     /// Leaves the load to go on with no one to hear of it or to follow its
     /// redirects, which it follows itself from here (the one it waits at
-    /// too): a keepalive request whose client has gone (Chromium's
-    /// `KeepAliveURLLoader` taking over as its renderer disconnects).
+    /// too), and stops it as [`cancel`](Self::cancel) does once its time
+    /// is up ([`DETACHED_LOAD_TIMEOUT`]): a keepalive request whose client
+    /// has gone (Chromium's `KeepAliveURLLoader` taking over as its
+    /// renderer disconnects, and deleting itself when its
+    /// `disconnected_loader_timer_` fires).
     pub fn detach(self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.detached = true;
-        if let Some(follow) = state.follow.take() {
-            let _ = follow.send(());
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.detached = true;
+            if let Some(follow) = state.follow.take() {
+                let _ = follow.send(());
+            }
         }
+        let Self {
+            state,
+            runtime,
+            detached_timeout,
+        } = self;
+        // On its task's runtime, as nothing else holds it from here; one
+        // over by then is stopped for nothing. A runtime that has ended
+        // drops this, as it did the load.
+        runtime.spawn(async move {
+            tokio::time::sleep(detached_timeout).await;
+            stop(&state);
+        });
     }
 
     /// Stops the load (closing the `URLLoader` pipe): it stops at its next
     /// wait, without calling back; one that called back already is over.
     pub fn cancel(self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.cancelled = true;
-        if let Some(task) = state.task.take() {
-            task.abort();
-        }
+        stop(&self.state);
+    }
+}
+
+/// Stops a load: one not started yet won't start.
+fn stop(state: &Mutex<LoadState>) {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.cancelled = true;
+    if let Some(task) = state.task.take() {
+        task.abort();
     }
 }
 
@@ -327,6 +365,9 @@ pub struct NetworkContextParams {
     /// Loopback TCP ports blocked from web-originated HTTP(S) and WebSocket
     /// requests (e.g., local DevTools or WebDriver control servers).
     pub blocked_loopback_ports: Vec<u16>,
+    /// How long a load goes on once its handle is detached
+    /// ([`DETACHED_LOAD_TIMEOUT`]; tests make it shorter).
+    pub detached_load_timeout: Duration,
 }
 
 impl std::fmt::Debug for NetworkContextParams {
@@ -355,6 +396,7 @@ impl std::fmt::Debug for NetworkContextParams {
             .field("http_cache_directory", &self.http_cache_directory)
             .field("http_cache_max_size", &self.http_cache_max_size)
             .field("blocked_loopback_ports", &self.blocked_loopback_ports)
+            .field("detached_load_timeout", &self.detached_load_timeout)
             .finish()
     }
 }
@@ -373,6 +415,7 @@ impl Default for NetworkContextParams {
             http_cache_directory: None,
             http_cache_max_size: 0,
             blocked_loopback_ports: Vec::new(),
+            detached_load_timeout: DETACHED_LOAD_TIMEOUT,
         }
     }
 }
@@ -418,6 +461,11 @@ pub struct NetworkContext {
     blocked_loopback: blocked_loopback::BlockedLoopbackPorts,
     /// The HTTP transport's: kept here only for tests to look at.
     request_groups: Arc<request_groups::RequestGroups>,
+    /// How long a load goes on once its handle is detached.
+    detached_load_timeout: Duration,
+    /// The keepalive loads going: the `NetworkService` thread's, kept here
+    /// only for tests to look at.
+    keepalive_loads: keepalive::KeepaliveCounts,
 }
 
 impl NetworkContext {
@@ -462,6 +510,9 @@ impl NetworkContext {
         let service_blocked_loopback = blocked_loopback.clone();
         let request_groups = Arc::new(request_groups::RequestGroups::default());
         let transport_groups = Arc::clone(&request_groups);
+        let detached_load_timeout = params.detached_load_timeout;
+        let keepalive_loads = keepalive::KeepaliveCounts::default();
+        let service_keepalive_loads = Arc::clone(&keepalive_loads);
         let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("NetworkService".into())
@@ -531,7 +582,35 @@ impl NetworkContext {
                         if state.cancelled {
                             continue;
                         }
-                        let task = tokio::spawn(run(
+                        // Counted as it starts, let go of as its task ends
+                        // however it ends (Chromium's `URLLoaderFactory`
+                        // checks, its `URLLoader` counts while it is).
+                        let counted = if job.request.keepalive {
+                            let counted = keepalive::count(&service_keepalive_loads, job.top_frame);
+                            if counted.is_none() {
+                                drop(state);
+                                // Not a warning: a page may do this thousands
+                                // of times (Chromium logs nothing either).
+                                tracing::debug!(
+                                    url = %job.request.url,
+                                    "as many keepalive requests as there may be"
+                                );
+                                let Listener { mut client, .. } = job.listener;
+                                client.on_complete(CompletionStatus {
+                                    error: Some(NetError::new(
+                                        NetErrorCode::InsufficientResources,
+                                        job.request.url,
+                                    )),
+                                    encoded_body_length: 0,
+                                    completion_time: TimeTicks::now(),
+                                });
+                                continue;
+                            }
+                            counted
+                        } else {
+                            None
+                        };
+                        let load = run(
                             transport,
                             cookies,
                             cache,
@@ -542,7 +621,11 @@ impl NetworkContext {
                             job.client_hints,
                             job.listener,
                             job.state.clone(),
-                        ));
+                        );
+                        let task = tokio::spawn(async move {
+                            let _counted = counted;
+                            load.await;
+                        });
                         state.task = Some(task.abort_handle());
                     }
                 });
@@ -559,6 +642,8 @@ impl NetworkContext {
             clear_site_data_delegate,
             blocked_loopback,
             request_groups,
+            detached_load_timeout,
+            keepalive_loads,
         })
     }
 
@@ -576,6 +661,12 @@ impl NetworkContext {
         request_groups::GroupKey::of(url)
             .map(|key| self.request_groups.state(&key))
             .unwrap_or_default()
+    }
+
+    /// How many keepalive loads are counted now. For tests.
+    #[doc(hidden)]
+    pub fn keepalive_loads_for_test(&self) -> usize {
+        keepalive::total(&self.keepalive_loads)
     }
 
     /// Forgets which servers speak HTTP/2, as if too many others had since:
@@ -659,6 +750,7 @@ impl NetworkContext {
             LoadOptions {
                 upload_body,
                 client_hints: ClientHintContext::default(),
+                top_frame: None,
             },
             at_redirects,
             client,
@@ -695,13 +787,14 @@ impl NetworkContext {
             request,
             upload_body: options.upload_body,
             client_hints: options.client_hints,
+            top_frame: options.top_frame,
             listener,
             state: state.clone(),
         });
         if self.jobs.send(job).is_err() {
             tracing::warn!("network service is gone; dropping request");
         }
-        LoadHandle { state }
+        self.handle(state)
     }
 
     /// The cookies of `url` script sees (`document.cookie`'s getter,
@@ -1089,6 +1182,8 @@ impl NetworkContext {
         mut client: Box<dyn UrlLoaderClient>,
     ) -> LoadHandle {
         let start = ipc::TimeTicks::now();
+        // Not counted as a keepalive request: it reads what the browser
+        // holds, going nowhere, and a detached one is stopped all the same.
         let found = self.blob_urls.look_up(request, requester, check_revoked);
         let request = request.clone();
         let url = request.url.clone();
@@ -1128,8 +1223,14 @@ impl NetworkContext {
             task: Some(task.abort_handle()),
             ..LoadState::default()
         };
+        self.handle(Arc::new(Mutex::new(state)))
+    }
+
+    fn handle(&self, state: Arc<Mutex<LoadState>>) -> LoadHandle {
         LoadHandle {
-            state: Arc::new(Mutex::new(state)),
+            state,
+            runtime: self.runtime_handle.clone(),
+            detached_timeout: self.detached_load_timeout,
         }
     }
 }

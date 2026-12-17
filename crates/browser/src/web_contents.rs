@@ -1710,6 +1710,8 @@ impl WebContents {
         let initial_site = site::Site::of(&initial_committed.origin);
         let initial_site_str = (!initial_site.is_opaque()).then(|| initial_site.serialize());
         let loader_params = crate::render_process_host::LoaderParams {
+            // A top-level document, the new tab's.
+            top_frame: net::TopFrameId::unique(),
             origin: initial_committed.origin.clone(),
             permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                 None,
@@ -4554,6 +4556,7 @@ impl WebContents {
                 net::LoadOptions {
                     upload_body,
                     client_hints,
+                    top_frame: None,
                 },
                 net::AtRedirects::Wait,
                 client,
@@ -6107,6 +6110,16 @@ impl WebContents {
         // is its own, not the one before's.
         let mut loader_params = self.frame_tree.loader_params(frame, &origin.origin);
         loader_params.isolation = self.isolation_of(frame, &document, &origin);
+        // A child frame's keepalive requests are counted under its top-level
+        // document's, as it is now (the main frame's commit makes a new one).
+        if frame != self.frame_tree.root()
+            && let Some(top) = self
+                .frame_tree
+                .current_loader(self.frame_tree.root())
+                .and_then(|(renderer, loader)| hosts.host_by_id(renderer)?.loader_params(loader))
+        {
+            loader_params.top_frame = top.top_frame;
+        }
         // Browser-authoritative Permissions Policy for this document (W3C §7.3,
         // Chromium's `RenderFrameHostImpl::CommitNavigation`): computed from
         // its parent's committed policy, its snapshotted `<iframe allow>`

@@ -1716,6 +1716,9 @@ impl FrameTree {
             },
             permissions_policy,
             top_level_origin: top.is_tuple().then(|| top.clone()),
+            // A top-level document of its own: a child frame's commit
+            // counts it under its top-level document's instead.
+            top_frame: net::TopFrameId::unique(),
             origin: origin.clone(),
             storage_key,
             trusted: protocol::network::TrustedParams {

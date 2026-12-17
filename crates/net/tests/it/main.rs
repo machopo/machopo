@@ -21,6 +21,7 @@ mod cookies;
 mod embedder_policy;
 mod event_source;
 mod http_cache;
+mod keepalive;
 mod load;
 mod redirects;
 mod referrer;

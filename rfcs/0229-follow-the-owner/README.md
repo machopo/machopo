@@ -1,7 +1,7 @@
 # RFC 0229：跟著主人結束
 
 - 開始日期：2026-12-17
-- 狀態：🚧 已排程：2026-12-17（進度在 [`progress.md`](progress.md)）
+- 狀態：✅ 已完成：2026-12-17（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 A3（規則 5「跟著主人」）。
 - 細節：[`details.md`](details.md)（七項的現況，三家的做法和讀了哪些檔案）
 
@@ -66,14 +66,14 @@
 
 - 頁面 A 有 100 張還在下載的大圖片，使用者點連結到頁面 B：A 的圖片的連線當場關掉，B 對同一個 host 的請求不用等 A 的圖片下載完。A 和 B 用同一張圖（同一個網址、同一種 CORS）時，那一張照樣下載，給 B 用。
 - `img.src = 'b.png'` 換掉還在下載的 `a.png`，沒有別的元素在等 `a.png`：`a.png` 的載入取消。`img.remove()` 不取消，`load` 照樣發。
-- 頁面送 `fetch(url, {keepalive: true})` 之後離開：請求照樣送完，最多再 30 秒。一個分頁（最上層的 frame）同時有 256 個 `keepalive` 請求時，之後的請求是網路錯誤（Chromium 的 `ERR_INSUFFICIENT_RESOURCES`）。
+- 頁面送 `fetch(url, {keepalive: true})` 之後離開：請求照樣送完，最多再 30 秒。一份最上層的文件（連同它的 frame 和 dedicated worker）同時有 256 個 `keepalive` 請求時，之後的請求是網路錯誤（Chromium 的 `ERR_INSUFFICIENT_RESOURCES`）；換頁之後新的文件另算。
 - 頁面開了 WebSocket、伺服器不讀，頁面離開：伺服器看到連線關掉，不用等它讀完。
 - renderer 當掉：主 frame 的最後一個畫面從 Viz 拿掉，記憶體收回；重新載入照常。
 - 頁面把一個 port 放在超過上限、送不出去的訊息裡：另一端的 port 看到它關了。
 
 ## 詳細設計
 
-各段開始時再列那一段的細節；這裡只寫架構。
+各段的細節決定在「已決定的事項」的各步。
 
 ### 1. 沒有人在等的子資源取消（renderer）
 
@@ -83,13 +83,14 @@
 - 文件離開時，它的使用者全部放掉；沒有別的文件在等的載入取消。這一條取代「文件離開時取消它發的」的做法，因為圖片在同一個 renderer 裡按網址跨文件共用。
 - 取消走現有的 `CancelResource`（`client_gone: false`：沒有人要了，不是 `keepalive`）。
 
-### 2. `keepalive` 的配額和期限（Browser）
+### 2. `keepalive` 的個數和期限（`net`）
 
-照 Chromium 的 `URLLoaderFactory` 和 `KeepAliveURLLoader`：
+照 Chromium 的 `URLLoaderFactory`、`KeepaliveStatisticsRecorder` 和 `KeepAliveURLLoader`：
 
-- 開始時數：Browser 合計 2,048 個、每個最上層的 frame 256 個；超過的請求當場是網路錯誤。renderer 照舊檢查 body 合計 64 KiB。
-- 文件不在之後（`client_gone`），`keepalive` 的載入最多再跑 30 秒，之後取消。
-- 從 2,700 的表裡拿掉的 `keepalive` 改由這個數目限住。
+- `net` 數，每個 `NetworkContext` 一份：載入的 task 開始時記、結束時放（讀完、失敗、取消、期限到了）；合計 2,048 個、每份最上層的文件 256 個，超過的在開始時當場是網路錯誤（`InsufficientResources`）。renderer 照舊檢查 body 合計 64 KiB。
+- 算在哪一份底下由 Browser 給（loader 帶的 `net::TopFrameId`）：主 frame commit 一份文件時給一個新的，子 frame 用主 frame 現在的文件的，dedicated worker 用它的文件的，shared worker 每個自己一個。
+- 文件不在之後（`client_gone`），`LoadHandle::detach` 帶著期限：載入最多再跑 30 秒，到了照取消停下，名額跟著放掉。
+- 從 2,700 的表裡拿掉的 `keepalive` 由這個數目限住。
 
 ### 3. WebSocket 中止當場關掉（`net`）
 
@@ -121,11 +122,11 @@ Chromium 的訊息被丟掉時，ipcz 的 `Parcel` 關掉帶著的每一個 hand
   - 換頁時上一頁的圖片、script、stylesheet；`src` 換掉的圖片；兩份文件共用的圖片不取消；`img.remove()` 不取消、`load` 照發；
   - WebSocket 中止時伺服器不讀；
   - `keepalive` 文件不在之後 30 秒（測試用短的期限）。
-- **`keepalive` 的配額**：第 257 個是網路錯誤；合計的上限用 Browser 的單元測試。
+- **`keepalive` 的個數**：第 257 個是網路錯誤（`net` 的整合測試；`shell` 的頁面，連同子 frame 和 worker）；合計的上限用 `net` 的單元測試。
 - **frame sink**：renderer 結束之後 Viz 沒有那個 sink；重新載入照常畫。
 - **port 和授權**：送不出去的訊息裡的 port 另一端收到關閉；授權收回之後讀不到那個 blob。
 - **port 的模型**：`protocol` 的 `tla` 目錄加一個 TLA+ 的模型，描述 port router 關掉被拒的訊息帶著的 port（「已決定的事項」第 7 條），`test.py tla` 在本機跑，連同拿掉每一部分的 mutation；它的不變式也寫成 debug build 的斷言。
-- **K2 的壓力測試**：有關的照新的上限改預期。
+- **K2 的壓力測試**：子資源的兩個情境的說明改成 renderer 取消；沒有用 `keepalive` 的情境。
 - **WPT**：`fetch/api/`、`beacon/`、`websockets/`、`webmessaging/`、`html/semantics/embedded-content/the-img-element/`。
 - 每一段的新行為跑 mutation test。
 
@@ -187,6 +188,12 @@ Chromium 的訊息被丟掉時，ipcz 的 `Parcel` 關掉帶著的每一個 hand
 - **2-1A：WebSocket 寫的時候用另一個訊號看中止和 `close()`**：`close()`、`abort()` 照舊送命令，另外設一個只記最新狀態的訊號（沒事、要關閉和它的時間、中止）；`run_connection` 每一處寫都同時等寫完、訊號和期限：中止當場丟掉 stream，`close()` 的 5 秒從呼叫時算起；命令照舊依序處理。不選把 stream 拆成兩半、寫入變成迴圈的一個狀態（B）：最像 Chromium 的 `WebSocketChannel`，但整個迴圈和送出的回壓要重寫，對決定的行為結果一樣。不選中止時 abort 整個 task（C）：`close()` 的期限還是要訊號，兩套機制，`aborted()` 要靠 drop guard。
 - **2-2A：帶著的 port 送出成功之後才算到了**：路由器不在發出 `Message` 時當場記 `arrived`，改由 `Routing::act` 送出之後記（同一把鎖裡，順序不變）；送不出去的走現有的 `dropped`（被 claim、還沒到的 port 照「主人不在」關掉）。Chromium 的 ipcz 和 Firefox 都把沒送到的當成沒到。不選先記到了、被拒時再從收件的 renderer 那裡關（B）：同一批裡排給它的後續訊息、它為不認識的 port 送的 `ClosePort`（沒退役會被當成壞訊息）都要另外處理。
 - **2-3A：`Gone` 也走 `dropped`（改第 5 條）**：`deliver_and_arrive`（跨 process 的 `postMessage`、SharedWorker 的 connect）不看收件的 renderer 在不在；IO thread 已經清完它的 port 之後才轉送、沒有 blob 的訊息，port 記到不在的 renderer 上，另一端永遠等不到關閉，送給它的訊息排到 64 MiB 的上限。送的結果是 `Gone`、或收件的 renderer 已經在 `gone_renderers` 裡時，也照 `dropped` 關掉。不選只處理 `Refused`、這一條記進 `docs/limitations.md`（B）：它正是「跟著主人結束」要收的。
+
+第 3 步（2026-12-17 確認）：
+
+- **3-1A：`net` 數，每個 `NetworkContext` 一份**：載入的 task 開始時記、結束時放（讀完、失敗、取消、期限到了）；超過的在開始時當場是 `InsufficientResources`；Browser 告訴 `net` 這個載入算在哪個最上層的 frame。Chromium 也在 network service 數（`URLLoaderFactory` 開始時檢查、回 `ERR_INSUFFICIENT_RESOURCES`，`URLLoader` 建立時記、毀掉時放），它整個 network service 一份；machopo 一個 Browser 一個 partition，一樣。不選 Browser 的 IO thread 數（B）：client 不在之後 Browser 已經放掉那一筆，看不到它什麼時候結束，要 `net` 回報，等於 A 多一段。
+- **3-2A：「最上層的 frame」是最上層的文件**：主 frame commit 一份文件時給一個新的編號，它的子 frame 和它們建的 dedicated worker 用同一個；shared worker 沒有最上層的 frame，每個自己一份。換頁之後新的文件有自己的 256 個，上一頁留下的只佔合計。Chromium 的文件用 `GetTopFrameToken()`，worker 的 factory（`CreateForWorker`）不給、每個拿一個隨機的鍵；這裡 dedicated worker 和它的文件共用，頁面不能開 worker 把額度乘上去。Firefox 是每個 origin。不選每個分頁（B）：上一頁留下的 keepalive 在 30 秒內佔著下一頁的額度。
+- **3-3A：30 秒的期限在 `net`**：`detach` 帶期限，task 到了自己停，連同計數放掉。Chromium 的在 browser 的 `KeepAliveURLLoader`（`disconnected_loader_timer_`），因為它的 loader 在那裡；machopo 的 client 不在之後只有 `net` 的 task 拿著它。不選 Browser 的 IO thread 留一張表和計時器（B）：IO thread 沒有計時器，要另外加。
 
 ## 待決定
 

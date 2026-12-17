@@ -945,6 +945,10 @@ pub(crate) struct LoaderParams {
     /// to look up top-level `Accept-CH` opt-ins for subresource and worker
     /// requests.
     pub(crate) top_level_origin: Option<url::Origin>,
+    /// The top-level document its keepalive requests are counted under (a
+    /// frame's top-level document as it commits, a dedicated worker's
+    /// document's, a shared worker's own: Chromium's `top_frame_id`).
+    pub(crate) top_frame: net::TopFrameId,
 }
 
 /// A renderer's loaders, by number, from 1. Kept while the renderer is:
@@ -1058,6 +1062,7 @@ impl Worker {
                     origin.clone(),
                 )),
                 top_level_origin: owner.top_level_origin.clone(),
+                top_frame: owner.top_frame,
                 origin,
                 trusted,
                 policy_container: owner.policy_container,
@@ -1265,6 +1270,8 @@ struct CheckedRequest {
     blob_partition: BlobPartition,
     /// Browser-authoritative Client Hints delegation context for `net`.
     client_hints: net::ClientHintContext,
+    /// What `net` counts a keepalive request under: its loader's.
+    top_frame: net::TopFrameId,
 }
 
 /// Validated metadata for creating a dedicated worker from either a document
@@ -1369,6 +1376,7 @@ fn check_request(
             trusted,
             blob_partition,
             client_hints,
+            top_frame: params.top_frame,
         }));
     }
     let params = loaders
@@ -1406,6 +1414,7 @@ fn check_request(
         trusted,
         blob_partition,
         client_hints,
+        top_frame: params.top_frame,
     }))
 }
 
@@ -4000,6 +4009,7 @@ impl IoThreadHost {
                             net::LoadOptions {
                                 upload_body: None,
                                 client_hints: created.client_hints,
+                                top_frame: Some(created.owner_params.top_frame),
                             },
                             Some(check),
                         );
@@ -4571,6 +4581,7 @@ impl IoThreadHost {
             net::LoadOptions {
                 upload_body,
                 client_hints: checked.client_hints,
+                top_frame: Some(checked.top_frame),
             },
         );
     }
@@ -5232,6 +5243,7 @@ pub(crate) mod tests {
         loaders.params.insert(
             1,
             LoaderParams {
+                top_frame: net::TopFrameId::unique(),
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -5259,6 +5271,7 @@ pub(crate) mod tests {
         loaders.params.insert(
             2,
             LoaderParams {
+                top_frame: net::TopFrameId::unique(),
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -6934,6 +6947,7 @@ pub(crate) mod tests {
         let (mut host, forwarded, _renderer) = io_thread_host();
         let opaque_origin = url::Origin::new_opaque();
         let opaque_loader = LoaderParams {
+            top_frame: net::TopFrameId::unique(),
             permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                 None,
                 &[],
@@ -8564,6 +8578,7 @@ pub(crate) mod tests {
         host.loaders.lock().unwrap().params.insert(
             10,
             LoaderParams {
+                top_frame: net::TopFrameId::unique(),
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -8642,6 +8657,7 @@ pub(crate) mod tests {
         host.loaders.lock().unwrap().params.insert(
             10,
             LoaderParams {
+                top_frame: net::TopFrameId::unique(),
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -8941,6 +8957,7 @@ pub(crate) mod tests {
     fn loader_of(top: Option<&str>) -> LoaderParams {
         let origin = url::Origin::new_opaque();
         LoaderParams {
+            top_frame: net::TopFrameId::unique(),
             isolation: None,
             permissions_policy: Arc::new(site::PermissionsPolicy::default_for_opaque()),
             top_level_origin: None,
@@ -9055,6 +9072,7 @@ pub(crate) mod tests {
                 url::Url::parse(u).unwrap().origin()
             });
             LoaderParams {
+                top_frame: net::TopFrameId::unique(),
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,

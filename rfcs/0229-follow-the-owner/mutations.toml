@@ -449,3 +449,155 @@ to = '''                .send(None, RendererMsg::BroadcastChannel { worker, even
 test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
         "cargo", "test", "-q", "-p", "browser", "--lib", "--",
         "port_router::", "web_contents::tests::the_ports_of_a_window_message_not_sent_are_closed", "shared_worker::tests::a_connection_not_sent_to_the_worker_closes_its_port", "broadcast_channel::tests::a_message_not_sent_takes_back_its_grants"]
+
+# Step 3: keepalive requests, how many and how long.
+
+# --- net: the count ---
+
+[[mutant]]
+name = "a keepalive request past the limit goes"
+file = "crates/net/src/lib.rs"
+from = '''                            if counted.is_none() {'''
+to = '''                            if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "a request that isn't keepalive is counted"
+file = "crates/net/src/lib.rs"
+from = '''                        let counted = if job.request.keepalive {'''
+to = '''                        let counted = if true {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "a keepalive load is let go of as it starts"
+file = "crates/net/src/lib.rs"
+from = '''                            let _counted = counted;'''
+to = '''                            drop(counted);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "no limit under a top-level document"
+file = "crates/net/src/keepalive.rs"
+from = '''            if *under >= MAX_KEEPALIVE_LOADS_PER_TOP_FRAME {'''
+to = '''            if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--", "keepalive::"]
+
+[[mutant]]
+name = "no limit in all"
+file = "crates/net/src/keepalive.rs"
+from = '''        if self.total >= MAX_KEEPALIVE_LOADS {'''
+to = '''        if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--", "keepalive::"]
+
+[[mutant]]
+name = "one ended stays counted under its document"
+file = "crates/net/src/keepalive.rs"
+from = '''            *under = under.saturating_sub(1);'''
+to = '''            *under = *under;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--lib", "--", "keepalive::"]
+
+[[mutant]]
+name = "one ended is never let go of"
+file = "crates/net/src/keepalive.rs"
+from = '''            .remove(self.top_frame);'''
+to = '''            .total;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "keepalive::"]
+
+# --- net: how long a detached load goes on ---
+
+[[mutant]]
+name = "a detached load goes on for good"
+file = "crates/net/src/lib.rs"
+from = '''            tokio::time::sleep(detached_timeout).await;
+            stop(&state);'''
+to = '''            tokio::time::sleep(detached_timeout).await;
+            drop(state);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "a document's keepalive request outlives it for good"
+file = "crates/net/src/lib.rs"
+from = '''            tokio::time::sleep(detached_timeout).await;
+            stop(&state);'''
+to = '''            tokio::time::sleep(detached_timeout).await;
+            drop(state);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--",
+        "keepalive::a_keepalive_request_a_document_left_is_given_up_once_its_time_is_up"]
+
+# --- browser: what a load is counted under ---
+
+[[mutant]]
+name = "a renderer's requests are counted in the total alone"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                top_frame: Some(checked.top_frame),'''
+to = '''                top_frame: None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "a child frame's are counted under a document of its own"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if frame != self.frame_tree.root()
+            && let Some(top) = self'''
+to = '''        if false
+            && let Some(top) = self'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "a new top-level document takes the last one's"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if frame != self.frame_tree.root()
+            && let Some(top) = self'''
+to = '''        if true
+            && let Some(top) = self'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "a dedicated worker's are counted under its own"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        } else {
+            owner.clone()
+        };'''
+to = '''        } else {
+            LoaderParams {
+                top_frame: net::TopFrameId::unique(),
+                ..owner.clone()
+            }
+        };'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "a worker's request isn't counted under its document"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            client_hints,
+            top_frame: params.top_frame,
+        }));
+    }'''
+to = '''            client_hints,
+            top_frame: net::TopFrameId::unique(),
+        }));
+    }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "keepalive::"]
+
+[[mutant]]
+name = "a shared worker's are counted under its first client's document"
+file = "crates/browser/src/shared_worker.rs"
+from = '''            top_frame: net::TopFrameId::unique(),
+            origin: worker_origin.clone(),'''
+to = '''            top_frame: owner_params.top_frame,
+            origin: worker_origin.clone(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "keepalive::"]
