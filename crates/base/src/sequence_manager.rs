@@ -503,18 +503,22 @@ impl<S: Spec> SequenceManager<S> {
     }
 
     /// The thread has gone: what is queued goes, and what is posted from
-    /// now on fails.
+    /// now on fails. What goes is dropped once the lock is let go of: a
+    /// task or an answer may post to this thread as it is dropped (a
+    /// message port's end wakes its thread), and that post, which fails,
+    /// takes the lock, which isn't reentrant.
     pub fn close(&self) {
-        {
+        let gone = {
             let mut state = self.lock();
             state.closed = true;
-            for queue in &mut state.queues {
-                queue.clear();
-            }
+            let queued: Vec<_> = state.queues.iter_mut().map(std::mem::take).collect();
+            let replies = std::mem::take(&mut state.replies);
             state.replies.close();
-        }
+            (queued, replies)
+        };
         self.ready.notify_all();
         self.replies_ready.notify_all();
+        drop(gone);
     }
 }
 
@@ -858,6 +862,79 @@ mod tests {
         assert_eq!(manager.post_reply(1, "late"), Err(Closed));
         manager.post_with(|_| Some((Queue::A, 4, None)));
         assert!(!manager.has_task(all));
+    }
+
+    /// A task or an answer that posts to its own thread as it is dropped:
+    /// as a message port's end does, waking its thread.
+    struct PostsAsDropped {
+        manager: std::sync::Weak<SequenceManager<Dropping>>,
+        posted: std::sync::mpsc::Sender<Result<(), Closed>>,
+    }
+
+    impl Drop for PostsAsDropped {
+        fn drop(&mut self) {
+            if let Some(manager) = self.manager.upgrade() {
+                let _ = self.posted.send(manager.post(Queue::A, None));
+            }
+        }
+    }
+
+    /// One queue, whose tasks and answers may post as they are dropped.
+    struct Dropping;
+
+    impl Spec for Dropping {
+        type Queue = Queue;
+        type Task = Option<PostsAsDropped>;
+        type Reply = PostsAsDropped;
+        type Extra = ();
+
+        const QUEUES: &'static [Queue] = &[Queue::A];
+
+        fn index(_: Queue) -> usize {
+            0
+        }
+    }
+
+    /// Closes `manager` on a thread of its own: whether it was done in
+    /// time, as it is at once unless it waits for itself.
+    fn closes(manager: &Arc<SequenceManager<Dropping>>) -> bool {
+        let manager = Arc::clone(manager);
+        let (done, closed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            manager.close();
+            let _ = done.send(());
+        });
+        closed.recv_timeout(Duration::from_secs(30)).is_ok()
+    }
+
+    /// A task still queued as the thread goes is dropped, and what it
+    /// posts as it is finds the thread gone, rather than its lock taken.
+    #[test]
+    fn a_task_dropped_as_its_thread_goes_may_post_to_it() {
+        let manager = Arc::new(SequenceManager::<Dropping>::default());
+        let (posted, posts) = std::sync::mpsc::channel();
+        let task = PostsAsDropped {
+            manager: Arc::downgrade(&manager),
+            posted,
+        };
+        manager.post(Queue::A, Some(task)).unwrap();
+        assert!(closes(&manager), "the thread waits for itself as it goes");
+        assert_eq!(posts.try_recv(), Ok(Err(Closed)));
+    }
+
+    /// So is an answer no call took yet.
+    #[test]
+    fn an_answer_dropped_as_its_thread_goes_may_post_to_it() {
+        let manager = Arc::new(SequenceManager::<Dropping>::default());
+        let (posted, posts) = std::sync::mpsc::channel();
+        manager.expect_reply(1);
+        let answer = PostsAsDropped {
+            manager: Arc::downgrade(&manager),
+            posted,
+        };
+        assert!(manager.post_reply(1, answer).unwrap().is_none());
+        assert!(closes(&manager), "the thread waits for itself as it goes");
+        assert_eq!(posts.try_recv(), Ok(Err(Closed)));
     }
 
     /// Concurrent `sync_wait` callers waiting for distinct reply ids all wake
