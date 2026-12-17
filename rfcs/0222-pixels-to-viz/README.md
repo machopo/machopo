@@ -1,7 +1,7 @@
 # RFC 0222：給 Viz 的像素（B5）
 
 - 開始日期：2026-12-16
-- 狀態：🚧 已排程：2026-12-16（進度在 [`progress.md`](progress.md)）
+- 狀態：✅ 已完成：2026-12-17（驗收、量到的數字和做過的檢查在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 B5（`roadmap.md` 的「軌道 B：大的資料怎麼走」）。依賴 A1（[RFC 0211](../0211-request-results-and-budgets/README.md)）和 K2（[RFC 0205](../0205-boundary-stress-suite/README.md)）。
 - 細節：[`details.md`](details.md)（今天的程式、實測、三家的做法、讀了哪些原始碼）
 
@@ -101,30 +101,30 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
 
 - **canvas 沒有自己的 layer**：canvas 的 display item 一律留在它所在的 picture layer 裡，canvas 改了，蓋到的 tile 重 raster。`TextureLayer` 只有 canvas 在用，整個拿掉。
 - **跨 process 的像素只有 tile**：`CreateSharedImage` 的像素跨 process 時只解得出 region，最多一塊 tile。frame 不帶像素。
-- **region 就是額度**：tile 拿不到 region 時，raster 的 thread 請 Browser 多給一塊（到上限為止），然後等一塊空出來。GPU thread 把像素複製進 staging 之後就放掉 region，和今天一樣。
-- **預算**：每個 renderer process 一份，涵蓋它所有 local root 的 tile。Viz 照 process 擋：超過 process 的上限是壞訊息；合計滿了或 GPU 配不出來時，送 context lost 給那個 process。
+- **region 就是額度**：tile 拿不到 region 時，raster 的 thread 請 Browser 多給一塊（到上限為止），然後等一塊空出來。GPU thread 把像素複製進 staging 之後就放掉 region，和原本一樣。
+- **預算**：每個 renderer process 一份，涵蓋它所有 local root 的 tile，看得到的跨 local root 先拿，藏起來的 local root 放掉它的 tile。Viz 照 process 擋：超過 process 的上限是壞訊息；合計滿了或 GPU 配不出來時，送 context lost 給那個 process。
 
 ## 詳細設計
 
-照「已決定的事項」寫。各段開始前要定的細節在「待決定」。
+照「已決定的事項」寫；驗收和量到的數字在 `progress.md`。
 
 ### canvas 畫進 tile（`paint`、`renderer`、`compositor`）
 
 - `paint/src/layerize.rs`：`canvas_layer` 和 `CanvasLayer` 拿掉，canvas 的 chunk 和其他 chunk 一樣分進 picture layer。`layerize` 的 `max_texture_size` 參數只給 `canvas_layer` 用，跟著拿掉。
 - `renderer/src/compositing.rs`：建 `Layer::Texture` 和記 canvas 的 layer id 的那段拿掉。
 - `compositor`：`TextureLayer`、`LayerImpl::Texture`、`SharedImages::create_from` 和交出快照的 `SnapshotPixels` 拿掉。
-- canvas 改了：它的 display item 帶著新的快照，那個範圍的 tile 失效、重 raster，和今天每邊超過 8,192 的 canvas 一樣。第 1 條的實測用同一個改法（只改 `canvas_layer` 的呼叫）畫的 canvas 都到了畫面上（截圖檢查）。
+- canvas 改了：它的 display item 帶著新的快照，那個範圍的 tile 失效、重 raster，和原本每邊超過 8,192 的 canvas 一樣。第 1 條的實測用同一個改法（只改 `canvas_layer` 的呼叫）畫的 canvas 都到了畫面上（截圖檢查）。
 - `transferControlToOffscreen()` 的 canvas：main thread 收下 worker 的畫面後，和一般的 canvas 一樣（`dom/src/canvas.rs` 的 `PlaceholderInbox`）。
 - 快照：`canvas/src/lib.rs` 照舊複製一份給 display item；raster 第一次用時再複製一次（`raster/src/vello_backend.rs`），這一次留給「之後的可能」。
 
 ### tile 的像素和 region（`ipc`、`compositor`、`protocol`）
 
 - **拿 region**：`SharedImages::take_buffer` 在 process 模式下只用 region。拿不到時：
-  1. 請 Browser 多給一塊（`Control::Wanted`，今天只在把位元組放進訊息時送）；
+  1. 請 Browser 多給一塊（`Control::Wanted`，原本只在把位元組放進訊息時送）；
   2. 等到有一塊空出來（對方說讀完了）、Browser 給了新的一塊，或通道關了。
 - **通道關了**：renderer 正在結束，這塊 tile 不送。
 - **誰等**：raster 的 thread（有好幾塊 tile 時是 raster pool 的 thread，只有一塊時是 compositor thread）。compositor thread 本來就等這一波 raster。
-- **process 內的 `SharedImages`**（`--single-process`、單元測試）：沒有 region，照今天用自己的記憶體，不等。
+- **process 內的 `SharedImages`**（`--single-process`、單元測試）：沒有 region，照舊用自己的記憶體，不等。
 - **`CreateSharedImage` 的像素**：一個新的型別，跨 process 時只解得出 region（放在訊息裡的位元組解不出來，是壞訊息），長度最多一塊 tile（`default_tile_size` 256：256 KiB）；process 內帶自己的位元組。它取代 `SharedBuffer`，`legacy_unbounded` 少一處。
 - **送的結果**：`render_thread.rs` 送給 Viz 的那一處不再丟掉結果（`LET_UNDERSCORE_EXPECT_ALLOWED` 少一處）。
 
@@ -136,18 +136,19 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
 
 ### 預算（`compositor`、`browser`、`viz`）
 
-- **renderer**：`tile_memory_limit` 一個 process 一份。同一個 process 的 `LayerTreeHostImpl` 都在一條 compositor thread 上，共用一個計數器，`assign_tile_memory` 從它拿。
-- **Viz**：`SharedImageUsage` 照 renderer process 算，不照 frame sink：每個 process 最多預算的 2 倍、65,536 張；合計照舊（RAM 的一半）。Browser 自己的 UI 算一個。
-- **sink 是哪個 process 的**：`FrameSinkId` 照分頁編，分不出 process，由 Browser 在登記 sink 時告訴 Viz。
+- **renderer**：`tile_memory_limit` 和 `tile_image_limit`（Viz 的一半，32,768 張）一個 process 一份。同一個 process 的 `LayerTreeHostImpl` 都在一條 compositor thread 上（`CompositorRunner`）：交給一個 local root 做事之前告訴它別的用了多少（`share_tile_memory`），它照「已決定的事項」第 8 條排：看得到的 tile 最多用到「預算 − 別的看得到的」，預先畫的最多用到「預算 − 別的全部的」；被擠到的下一次排的時候讓出來。不用 `Rc`、`RefCell`，也不用鎖。
+- **藏起來的 local root**：上限是 0，tile 都放掉（它在 Viz 的 shared image 跟著還掉），commit 也不 raster；切回來時先 raster 看得到的才畫（量到的時間在 `progress.md`）。
+- **Viz**：`SharedImageUsage` 照 renderer process 算（`ChildProcessId`），不照 frame sink：每個 process 最多預算的 2 倍、65,536 張，每張記著算在誰的帳上，sink 走時一張張還；合計照舊（RAM 的一半）。Browser 自己的 UI 算一個（`BROWSER`）。
+- **sink 是哪個 process 的**：`FrameSinkId` 照分頁編，分不出 process，由 Browser 在登記 sink 時告訴 Viz（`VizMsg::RegisterFrameSinkId`）；shared image 只給登記過的 sink。
 
 ### Viz 拒絕（`viz`、`compositor`）
 
-- **超過那個 process 的上限**：壞訊息，照其他壞訊息結束那個 renderer。守規矩的 renderer 先查自己的預算，碰不到：同一個 process 給 Viz 的訊息走同一條通道、照順序處理，兩邊算的一樣，Viz 的上限又是預算的 2 倍。預算也算張數（一張有像素的 tile 一張 image，Viz 的一半，「已決定的事項」第 9 條）。每個 local root 排 tile 之前都要知道別的拿了多少：deadline 同時到的幾個也一個一個說（2b 做時找到的：原本只在每一輪開頭說一次，同時到的都照同一份數字 raster）。
-- **合計滿了、GPU 配不出來**：Viz 送 `CompositorMsg::ContextLost` 給那個 process 的 sink。renderer 照今天的 context lost（`did_lose_layer_tree_frame_sink`）丟掉自己的 tile，它在 Viz 的 shared image 跟著還掉，下個畫面重畫。等著 main frame 的 local root 不在 context lost 的 task 裡畫，deadline 提前到現在（cc 的 `IMMEDIATE`），整個 process 的都放掉 tile 之後才一個一個畫（2b 做時找到的：原本馬上畫，後面的還算著前面的舊 tile）。raster 是同步的，重畫完才畫畫面，所以看到的是頓一下，不是空白。
+- **超過那個 process 的上限**：壞訊息，照其他壞訊息結束那個 renderer。守規矩的 renderer 先查自己的預算，碰不到：同一個 process 給 Viz 的訊息走同一條通道、照順序處理，兩邊算的一樣，Viz 的上限又是預算的 2 倍。預算也算張數（一張有像素的 tile 一張 image，Viz 的一半，「已決定的事項」第 9 條）。每個 local root 排 tile 之前都要知道別的拿了多少：deadline 同時到的幾個也一個一個說（做的時候找到的：原本只在每一輪開頭說一次，同時到的都照同一份數字 raster）。
+- **合計滿了、GPU 配不出來**：Viz 送 `CompositorMsg::ContextLost` 給那個 process 的 sink。renderer 照原本的 context lost（`did_lose_layer_tree_frame_sink`）丟掉自己的 tile，它在 Viz 的 shared image 跟著還掉，下個畫面重畫。等著 main frame 的 local root 不在 context lost 的 task 裡畫，deadline 提前到現在（cc 的 `IMMEDIATE`），整個 process 的都放掉 tile 之後才一個一個畫（做的時候找到的：原本馬上畫，後面的還算著前面的舊 tile）。raster 是同步的，重畫完才畫畫面，所以看到的是頓一下，不是空白。
 
 ### `CompositorFrame` 的上限（`protocol`）
 
-- 照 K1 定的，`CompositorFrame` 寫審計過的手寫 `impl MaxWireLen`：上限是 `CompositorFrameSinkMsg::check` 查的各個個數（render pass、quad、shared quad state、filter、activation 的相依、hit test 的區域，和 2c 加的 resource，「已決定的事項」第 10 條）乘上各自的大小。
+- 照 K1 定的，`CompositorFrame` 寫審計過的手寫 `impl MaxWireLen`：上限是 `CompositorFrameSinkMsg::check` 查的各個個數（render pass、quad、shared quad state、filter、activation 的相依、hit test 的區域、resource）乘上各自的大小：quad 和 shared quad state 不論在哪個 render pass 一起算，每個 pass 其他的部分照最多的 pass 數算。上限是 92,869,148 bytes（88.6 MiB），一則訊息最多 134,217,711。resource 原本不限個數，最多 65,536 個（一個 process 在 Viz 最多的 shared image 張數，「已決定的事項」第 10 條）。一個測試把每個個數放到上限、每個元素最長，編碼後正好是這個上限。
 - 拿掉像素之後，`viz.rs` 的 14 處 `legacy_unbounded` 都換成有上限的型別或這個 impl，`sanity.py` 的 `PROTOCOL_LEGACY_UNBOUNDED` 的 `viz.rs` 到 0。
 
 ### 失敗
@@ -157,13 +158,16 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
 | region 用完 | raster 的 thread 等（第 2 條） |
 | 等的時候通道關了 | 那塊 tile 不送；renderer 正在結束 |
 | Browser 的 GPU thread 跟不上或卡住 | 那個 renderer 的 compositor 等：畫面、`requestAnimationFrame` 和 input 跟著等。等超過 15 秒，hang monitor 記成沒有回應（只記錄） |
-| renderer 拿著 region 不送 | 佔的是它那條通道的 region（最多 64 MiB），今天就是這樣 |
+| renderer 拿著 region 不送 | 佔的是它那條通道的 region（最多 64 MiB），原本就是這樣 |
 | 跨 process 的 `CreateSharedImage` 帶著放在訊息裡的位元組，或比一塊 tile 大 | 壞訊息 |
 | 超過那個 process 的上限 | 壞訊息 |
 | 合計滿了、GPU 配不出來 | 那個 process 的 renderer 收到 context lost，丟掉 tile、重畫 |
 | 帶著像素的 frame | 沒有這個欄位，解不出來 |
+| frame 的 resource 超過 65,536 個 | 壞訊息（守規矩的 compositor 一塊有像素的 tile 一個，最多 32,768） |
 
 ### 測試
+
+做了的和結果在 `progress.md` 的「驗收」和「做過的檢查」。
 
 - **模型**：路線圖說 B5 不需要（`roadmap.md` 的「哪幾份需要模型或證明」）。等 region 的只有 renderer 自己，協定不變。
 - **單元測試**：
@@ -196,12 +200,12 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
 
 ## 缺點
 
-- **1:1 的 canvas 每個畫面多 2.4–3.1 ms 的 CPU**（第 1 條的實測，Ryzen AI 9 HX 370），在 compositor thread 和 Browser 上；較慢的機器更多。來源是 raster 和 Viz 的三處（「之後的可能」）。
+- **1:1 的 canvas 每個畫面多約 3 ms 的 CPU**（第 1 條的實測 2.4–3.1 ms，做完時和第 0 段輪流量到 2.96 ms，Ryzen AI 9 HX 370），在 compositor thread 和 Browser 上；較慢的機器更多。來源是 raster 和 Viz 的三處（「之後的可能」）。
 - **canvas 改了，和它共用 tile 的其他內容跟著重 raster**。真的造成問題時，可以讓 canvas 自己一個 picture layer，仍然是同一套機制。
-- **canvas 的取樣改由 raster 做**：canvas 相關的 reftest 和 WPT 的結果可能變，第 1b 段跑過才知道。
-- **Viz 跟不上時 compositor 等**（第 2 條）：這個 renderer 的畫面、`requestAnimationFrame` 和 input 跟著等，fps 下降；今天這時候是放進訊息，多了 renderer 被結束。等超過 15 秒時，Browser 的 hang monitor 把它記成沒有回應（只記錄）。
-- **很多 local root 的 renderer 每個分到的預算變少**：今天每個 local root 一份，改成一個 process 一份（第 4 條）。Chromium 每個 compositor 一份。
-- **合計一直滿時可能一再重畫**：別的 renderer 佔著合計時，這個 renderer 重畫後又被拒絕、又 context lost（第 5 條）。Chromium 因為記憶體不夠失去 5 次 context 後重開 GPU process；這份先不加，碰到再說。
+- **Viz 跟不上時 compositor 等**（第 2 條）：這個 renderer 的畫面、`requestAnimationFrame` 和 input 跟著等，fps 下降；原本這時候是放進訊息，多了 renderer 被結束。等超過 15 秒時，Browser 的 hang monitor 把它記成沒有回應（只記錄）。
+- **很多 local root 的 renderer 每個分到的預算變少**：原本每個 local root 一份，改成一個 process 一份（第 4 條）。Chromium 每個 compositor 一份。
+- **切回藏起來的分頁要重新 raster 看得到的 tile**（第 8 條）：在這台機器上 7–14 ms（`progress.md`），原本不到 2 ms；慢的機器、高 DPI 的大視窗更久。Chromium 一樣放掉。
+- **合計一直滿時可能一再重畫**：別的 renderer 佔著合計時，這個 renderer 重畫後又被拒絕、又 context lost（第 5 條，記在 `docs/limitations.md`）。Chromium 的 GPU process 在 context lost 第五次、或和上一次隔不到五秒時重開自己（第 9 條）；machopo 的 Viz 在 Browser 裡，沒有對應的做法，碰到再說。
 
 ## 理由和其他做法
 
@@ -368,9 +372,15 @@ renderer 交給 Viz 的像素有兩種：tile 和 canvas 的快照。今天：
        - 理由：個數照舊只在 `check` 一處查，壞訊息的原因照舊；改動只在 `protocol`。和 Chromium 一樣讀的時候查，不靠型別。
        - 不選的：**上限各自獨立的清單換成 `BoundedVec`**（filter、backdrop filter、activation 的相依、hit test 的區域），只有彼此牽連的手寫：型別擋得多、手寫的只要兩個，但建 frame 的地方要改約 150 處（大多是測試），這幾項變成解碼失敗，壞訊息的原因比現在籠統。
 
+11. **第 2d 段的兩件**（2026-12-17，2d 開始前，分開列出，使用者先回第 2 件「A」，再回第 1 件「可以」）：
+    1. **和第 0 段比 canvas 的 CPU**：`bench.py ipc --against 34f7378a`（`../machopo-against` 切到第 0 段的 commit、另外 build），兩個版本輪流跑。兩個版本的 `third_party.toml`、toolchain、`Cargo.lock` 一樣。
+    2. **切回分頁要等多久（第 8 條第 2 題）用一次性的腳本量**：借 `bench.py raster` 的 pipe 和 log，在 headless 載入它的三個頁面，開一個空白分頁讓原來的藏起來，再切回去，從 `Target.activateTarget` 量到 Viz 畫出這個分頁新的第一個畫面；現在的版本和 `34f7378a`（藏起來不放掉 tile）各量。腳本不留，量法和數字寫在 `progress.md`。
+       - 理由：第 8 條只要量出這個數字；量法和 Chromium、Firefox 自己的一樣：Chromium 的 `Browser.Tabs.TotalSwitchDuration3` 從切換開始到第一個畫面呈現，另有沒存著畫面的變體（`third_party/blink/common/page/content_to_visible_time_reporter.cc` 的 `NoSavedFrames_Loaded`）；Firefox 的 `tabSwitchComposite` 到新分頁的 layer 第一次合成（`browser/components/tabbrowser/AsyncTabSwitcher.sys.mjs`）。WebKit 的沒有查。
+       - 不選的：**加進 `bench.py raster` 成為固定的一段**：之後能重量，但要多寫工具的測試、維護它。不量 Chrome：要先確認 headless 的 Chrome 在 `Target.activateTarget` 時會不會把背景的分頁藏起來。
+
 ## 待決定
 
-各段開始前：沒有了。
+沒有。
 
 ## 之後的可能
 

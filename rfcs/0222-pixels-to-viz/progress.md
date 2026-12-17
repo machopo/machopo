@@ -3,7 +3,8 @@
 <!-- 怎麼更新見 docs/README.md 的「完成一步時」和「一份 RFC 做完時」。設計理由寫在 README.md，目前仍然成立的限制寫在 docs/limitations.md。 -->
 
 - 開始日期：2026-12-16
-- 驗證平台：Linux（Fedora 45，Ryzen AI 9 HX 370，24 核、62 GiB）
+- 完成日期：2026-12-17
+- 驗證平台：Linux（Fedora 45，Ryzen AI 9 HX 370，24 核、62 GiB），Rust 1.99.0；macOS 和 Windows 沒有跑
 
 ## 步驟
 
@@ -16,33 +17,90 @@
 | 2a 預算一個 process 一份（renderer 和 Viz） | ✅ | 2026-12-17 |
 | 2b Viz 拒絕：超過 process 的上限是壞訊息；合計滿了、GPU 配不出來時 context lost | ✅ | 2026-12-17 |
 | 2c `CompositorFrame` 的手寫 `impl MaxWireLen`，`viz.rs` 的 `legacy_unbounded` 到 0 | ✅ | 2026-12-17 |
-| 2d 量和驗收、收尾 | | |
+| 2d 量和驗收、收尾 | ✅ | 2026-12-17 |
 
 ## 驗收
+
+### canvas 畫進 tile
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
 | canvas 畫進它所在的 layer，不論大小、樣式 | `cargo test -p paint --test it layerize::a_canvas`；`cargo test -p renderer --lib a_canvas_is_painted_into_the_layer_it_is_in` |
 | 畫過的 canvas（包括 `transferControlToOffscreen()` 的）重畫它蓋到的 tile | `cargo test -p renderer --lib a_drawn_canvas_is_painted_again_in_its_layer`；`cargo test -p shell --test it canvas::drawn_again_once_shown` |
+| 一個畫面重畫一個 canvas：和重畫一塊 tile 一樣的訊息和複製 | `cargo test -p shell --test it hot_paths::a_canvas_drawn_ten_frames` |
 | 很多 canvas 每個畫面重畫，renderer 不被結束 | `python3 scripts/test.py boundary canvases-every-frame` |
 | 8,192² 的 canvas 每個畫面重畫，畫得出來 | `python3 scripts/test.py boundary canvas-of-8192-every-frame` |
-| 一個畫面重畫一個 canvas：和重畫一塊 tile 一樣的訊息和複製 | `cargo test -p shell --test it hot_paths::a_canvas_drawn_ten_frames` |
+
+### 像素只走 region
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
 | tile 拿不到 region 時等，等到 region 空出來、給了一塊或通道結束 | `cargo test -p ipc --test it shared_buffer::a_writer_waits_for_a_region` |
 | `CreateSharedImage` 的像素跨 process 只能是 region、最多一塊 tile | `cargo test -p ipc --test it shared_buffer::a_buffer_that_crosses_in_a_region_crosses_in_nothing_else`；`cargo test -p browser --test it -- renderer_process::what_viz_is_sent_that_cant_be_right_ends_its_renderer renderer_process::a_process_that_sends_what_no_renderer_does_is_killed` |
 | Viz 跟不上時 Browser 這一側在路上的像素不超過 region 的池子 | `python3 scripts/test.py boundary canvases-past-the-regions-every-frame` |
+
+### frame 不帶像素
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
 | frame 不帶像素：resource 都是 client 建的 shared image，最多一張 texture 的大小 | `cargo test -p protocol --lib a_resource_is_at_most_a_textures_size`；`cargo test -p viz --lib a_shared_image_of_a_lost_device_isnt_drawn_till_made_again` |
 | Browser 的 UI 的 tile 也是 shared image，緩衝區 Viz 用完就回到池子 | `cargo test -p shell --test it browser_view::the_toolbar_draws_its_tiles_in_the_buffers_viz_gives_back` |
+
+### 預算照 process
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
 | 一個 process 的 local root 共用 tile 的預算，看得到的跨 local root 先拿；藏起來的放掉 tile | `cargo test -p compositor --lib -- a_local_roots_visible_tiles_take_what_the_others_prepaint two_local_roots_share_the_tile_memory_visible_tiles_first a_hidden_local_root` |
 | Viz 照 process 記 shared image，Browser 登記 sink 時說是哪個 process 的 | `cargo test -p viz --lib a_client_processs_sinks_share_its_limits`；`cargo test -p browser --test it -- two_same_site_iframes_share_process a_renderer_launched_again_has_a_frame_sink` |
 | 一個 renderer 有很多 local root、各有每個畫面重畫的 canvas | `python3 scripts/test.py boundary canvases-in-frames-of-one-site-every-frame` |
-| Viz 拒絕的 shared image：超過 process 的上限是壞訊息、只說一次；合計滿了或 GPU 配不出記憶體是 context lost，一個 process 一次，到它的 image 都刪掉 | `cargo test -p viz --lib -- a_client_process_past_its_limits_is_told_a_bad_message_once with_no_memory_a_client_process_loses_its_context the_thread_tells_a_client_of_an_image_not_made a_failure_for_an_image_made_again_is_the_old_ones`；`cargo test -p shell --lib headless_tells_a_client_of_a_shared_image_not_made` |
-| renderer 聽到 Viz 說的：context lost 時整個 process 的 tile 重建，壞訊息時它被結束 | `cargo test -p browser --test it viz_tells_the_renderer_process_of_images_not_made` |
-| `CompositorFrame` 的線材長度有上限（`check` 查的個數乘上各自的大小），一個 frame 最多 `MAX_RESOURCES` 個 resource；`viz.rs` 沒有 `legacy_unbounded` | `cargo test -p protocol --lib -- a_frame_at_every_limit_is_as_long_as_its_bound a_frame_has_so_many_passes_resources_quads_and_states_at_most`；`python3 scripts/sanity.py boundary` |
 | renderer 的 tile 張數不超過 Viz 的一半；同時到 deadline 的 local root（context lost 時等著 main frame 的）一個接一個分預算 | `cargo test -p compositor --lib -- tiles_with_pixels_are_no_more_than_the_image_limit local_roots_drawn_at_one_deadline_share_the_tile_memory commit_deadline_preempted_by_scroll_hide_and_context_lost` |
 
-## 做過的檢查
+### Viz 拒絕
 
-每一步一段：日期和平台；新的測試；mutation test（弄壞了什麼、哪個測試失敗、沒抓到的和原因）；視窗裡的手動確認；找到的 bug；不穩定的測試；跑過的檢查和測試數字。
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| Viz 拒絕的 shared image：超過 process 的上限是壞訊息、只說一次；合計滿了或 GPU 配不出記憶體是 context lost，一個 process 一次，到它的 image 都刪掉 | `cargo test -p viz --lib -- a_client_process_past_its_limits_is_told_a_bad_message_once with_no_memory_a_client_process_loses_its_context the_thread_tells_a_client_of_an_image_not_made a_failure_for_an_image_made_again_is_the_old_ones`；`cargo test -p shell --lib headless_tells_a_client_of_a_shared_image_not_made` |
+| renderer 聽到 Viz 說的：context lost 時整個 process 的 tile 重建，壞訊息時它被結束 | `cargo test -p browser --test it viz_tells_the_renderer_process_of_images_not_made` |
+
+### `CompositorFrame` 的上限
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| `CompositorFrame` 的線材長度有上限（`check` 查的個數乘上各自的大小），一個 frame 最多 `MAX_RESOURCES` 個 resource；`viz.rs` 沒有 `legacy_unbounded` | `cargo test -p protocol --lib -- a_frame_at_every_limit_is_as_long_as_its_bound a_frame_has_so_many_passes_resources_quads_and_states_at_most`；`python3 scripts/sanity.py boundary` |
+
+### 效率（目標 7）
+
+`python3 scripts/bench.py ipc --cases canvases-shown-small,canvas-one-to-one --against 34f7378a`：和第 0 段的 commit 輪流各 3 次，每個 case 在新開的 machopo 裡先跑 2 次不計時、再計時 10 次；時間是一個版本所有的值的中位數（95% 區間），CPU 每次 run 一個值，寫中位數。machopo 是 `perf`，renderer 是自己的 process。
+
+- 顯示得比 backing 小的 canvas：每個畫面 45.5 → 38.1 ms，CPU 少 29%，比之前少（目標是不比之前多）。
+- 1:1 的 canvas：照樣 60 fps，CPU 每個畫面多 2.96 ms，在第 1 條量到的約 3 ms 以內（2.4–3.1 ms）。1a 做完時不是輪流量的，多 2.3 ms。
+- 一個畫面重畫一個 canvas 的訊息和複製和重畫一塊 tile 一樣：`hot_paths::a_canvas_drawn_ten_frames` 數著（上面的「canvas 畫進 tile」）；重畫一塊 tile 的 `hot_paths::ten_frames` 沒有改，照舊通過。
+
+| Case | 單位 | 第 0 段 | 現在 | 現在 ÷ 第 0 段 |
+| --- | --- | --- | --- | --- |
+| `canvases-shown-small` | ms／畫面 | 45.5（45.4–45.6） | 38.1（38.0–38.1） | 0.84 |
+| `canvases-shown-small` | CPU ms／畫面 | 67.5 | 47.7 | 0.71 |
+| `canvas-one-to-one` | ms／畫面 | 16.7（16.7–16.7） | 16.7（16.7–16.7） | 1.00 |
+| `canvas-one-to-one` | CPU ms／畫面 | 4.77 | 7.73 | 1.62 |
+
+### 切回分頁（「已決定的事項」第 8 條第 2 題）
+
+藏起來的分頁放掉它的 tile，切回來時先 raster 看得到的才畫。量法（第 11 條第 2 題，一次性的腳本，沒有留）：
+
+- machopo `--headless --scale 2`、視窗 1,280×800，載入 `bench.py raster` 的三個頁面；開一個空白分頁讓它藏起來 1.5 秒，再用 `Target.activateTarget` 切回去，每個頁面 10 次，兩個版本輪流各 2 輪（每個數字 20 次）。
+- 量的是從送出 `Target.activateTarget` 到 Viz 的 log 第一次畫出這個分頁新的 frame（frame token 比切走之前的都新）：Chromium 的 `Browser.Tabs.TotalSwitchDuration3`、Firefox 的 `tabSwitchComposite` 量的也是這一段。headless 沒有 vsync，視窗裡再加上等下一個 vsync。
+- tile 數是這段期間分頁的 compositor（`Compositor` thread）raster 的；Browser 的 UI 每次切換另外 raster 11 塊（分頁列），兩個版本一樣，不算。
+
+| 頁面 | 第 0 段（`34f7378a`，藏起來不放掉） | 現在 | 現在 raster 的 tile |
+| --- | --- | --- | --- |
+| gutenberg | 2.1 ms（1.9–2.9） | 6.7 ms（4.9–7.8） | 34 |
+| sqlite | 1.7 ms（1.2–2.2） | 13.6 ms（12.8–14.4） | 65 |
+| newssite-next | 1.9 ms（1.6–2.3） | 13.7 ms（11.4–15.0） | 102 |
+
+數字是中位數（最小–最大）。這台機器上三個頁面都在一個 60 Hz 的畫面（16.7 ms）以內；raster 的時間跟著畫面上的 tile 數和機器的速度走，慢的機器、高 DPI 的大視窗更久。
+
+
+## 做過的檢查（2026-12-16 到 2026-12-17，Fedora 45）
 
 ### 0：`bench.py ipc` 的兩個 canvas case（2026-12-16，Linux）
 
@@ -443,3 +501,41 @@
   - `shell` 的整合測試 1,071 個失敗 1 個：`clear_site_data::clear_site_data_wildcard_clears_all_storage_and_live_renderer_caches_multi_process`，第二次開同一個 profile 的資料夾時 `InUse`，占用的是測試自己的 process。和 `docs/test-gaps.md` 記著的 `dom_storage`、`blob_registry` 那兩個是同一個原因（關閉時不等拿著 profile 的背景 thread），這一步沒有動到。單獨跑 5 次都通過，記進那一列。
   - `sanity.py` 的 boundary、numerics、docs 和 `sanity_boundary_test.py` 都通過；`protocol_overview.py --check` 在重新產生 `MESSAGES.md` 之後通過。
   - `cargo fmt --check`、`cargo clippy -p protocol -p compositor -p viz -p browser -p shell -p renderer --all-targets -- -D warnings`：通過。
+
+### 2d：量和驗收、收尾（2026-12-17，Linux）
+
+- **量測**：照第 11 條，結果在上面的「效率（目標 7）」和「切回分頁」。
+  - `bench.py ipc --against 34f7378a`：`../machopo-against` 從 `546e6954` 切到 `34f7378a`、build 進 `target/against`。
+  - 切回分頁：兩個版本都是 `perf`（現在的是 `f9b254b2`），每次切回去都畫出新的 frame，沒有一次等不到。`34f7378a` 切回去時分頁的 compositor 一塊 tile 都沒有 raster，現在每次 raster 的塊數都一樣（34、65、102）：看得到的全部重來，沒有留下的。
+- **Speedometer**（使用者要求的，`python3 scripts/bench.py speedometer --against 34f7378a`，輪流各 3 次、每次 10 個 iteration；machopo `perf`，renderer 是自己的 process）：沒有變慢。
+  - 20 個 suite 的幾何平均 +0.9%，每個 suite 的 95% 區間都重疊；記憶體峰值 −1.8% 到 +2.5%。
+  - 變最多的兩個再量（`--suites ... --runs 5`）：TodoMVC-JavaScript-ES5 第一次 +5.6%，再量 +0.2%（25.6 對 25.7 ms）；Charts-observable-plot 兩次都是 +3%（36.8 對 38.0、36.5 對 37.7 ms）。
+  - Charts-observable-plot 再查：
+    - `--sample --against`（renderer 的 main thread，計時的區間）：指令數 +1.7%，多的大部分是 V8 的 GC（scavenge，落在計時區間裡的量每次 run 不同：現在的 29–118 個樣本，`34f7378a` 的 19–22 個）；去掉 GC 是 +0.5%，兩邊的範圍重疊。多出的函式裡沒有這份改過的程式（canvas、paint、compositing），它是 SVG 的圖表。
+    - 用工具的 `time_suites` 輪流各跑 5 次、分開每個 test 的 sync 和 async（一次性的腳本）：總時間 37.15 對 36.95 ms（−0.5%），每個 test 的 sync、async 都差不到 0.1 ms。前兩次的 +3% 沒有重現。
+
+  | Suite | 第 0 段 | 現在 | 變化 |
+  | --- | --- | --- | --- |
+  | 幾何平均（20 個） | | | +0.9% |
+  | TodoMVC-JavaScript-ES5（再量，5 次） | 25.6（25.3–26.7） | 25.7（25.4–26.6） | +0.2% |
+  | Charts-observable-plot（再量，5 次） | 36.5（35.7–38.2） | 37.7（36.8–38.3） | +3.1% |
+  | Charts-observable-plot（sync 和 async 分開，5 次） | 37.15 | 36.95 | −0.5% |
+- **真視窗的情境**（2b 改了 Viz 的 `WgpuRenderer`，藏起來的分頁放掉 tile）：`python3 scripts/test.py scenarios --window canvas offscreen-canvas tabs tab-strip link-tabs`，6 個都通過，看了 canvas 和 `OffscreenCanvas` 的截圖。
+- **壓力測試**（`test.py boundary`，最後的版本）：這份的四個都是預期的通過：
+
+  | 情境 | Browser 長了 | renderer |
+  | --- | --- | --- |
+  | `canvas-of-8192-every-frame` | 8 MiB | 1,393 MiB |
+  | `canvases-every-frame` | 3 MiB | 1,674 MiB |
+  | `canvases-in-frames-of-one-site-every-frame` | 8 MiB | 314 MiB |
+  | `canvases-past-the-regions-every-frame` | 30 MiB | 339 MiB |
+- **mutation test 的 spec**：每一步的結果都記在上面，`mutate-*.toml` 七個刪掉（在 git 的歷史裡）。
+
+### 每個階段結束的檢查
+
+- **第 1 階段**：在 1c 那一段。
+- **第 2 階段**（`f9b254b2`）：
+  - `cargo test --workspace`：70 個測試 binary，7,882 個通過，2 個照設計跳過；
+  - `cargo fmt --check`；
+  - `cargo clippy --workspace --all-targets -- -D warnings`；
+  - `sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs。
