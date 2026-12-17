@@ -517,10 +517,17 @@ mod preferred_size_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let size = preferred_size_for(&dir);
         assert!(dir.is_dir());
-        let available = ipc::platform::available_disk_space(&dir).ok();
-        assert!(available.is_some());
+        let available = ipc::platform::available_disk_space(&dir).unwrap();
         // Fourfold, but on Windows.
         let percent = if cfg!(windows) { 100 } else { 400 };
-        assert_eq!(size, preferred_size(available, percent));
+        // The other tests write to the same disk meanwhile, far less than
+        // this; with plenty free, the size moves with every byte of it.
+        const MEANWHILE: u64 = 1024 * MIB;
+        let least = preferred_size(Some(available.saturating_sub(MEANWHILE)), percent);
+        let most = preferred_size(Some(available.saturating_add(MEANWHILE)), percent);
+        assert!(
+            (least..=most).contains(&size),
+            "{size} for {available} free, not in {least}..={most}"
+        );
     }
 }

@@ -591,11 +591,14 @@ pub(crate) async fn load(
                         .accept_ch
                         .update_from_response(&url, &raw.headers);
                 }
-                // Its body isn't read: dropping it closes the connection.
+                // Its body isn't read: dropping it closes the connection,
+                // and gives its group's turn back, before waiting for the
+                // client.
                 if let Some(redirects) = &mut redirects {
                     let mime = content_type(&raw.headers)
                         .unwrap_or_else(|| (mime::sniff(b"").into(), None));
-                    let (response, _body) = split(url.clone(), raw, hops > 0, mime, hop_referer);
+                    let (response, body) = split(url.clone(), raw, hops > 0, mime, hop_referer);
+                    drop(body);
                     redirects
                         .wait_at(RedirectInfo {
                             new_url: next.to_string(),

@@ -22,9 +22,15 @@ bytes.workspace = true
 crossbeam-channel.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
-# Only to tell its error for a connection that closed before answering
-# (reqwest's error doesn't say), whose request goes out again.
-hyper.workspace = true
+# To tell its error for a connection that closed before answering
+# (reqwest's error doesn't say), whose request goes out again; and the test
+# server's HTTP/2.
+hyper = { workspace = true, features = ["http2"] }
+# What a connection reqwest opened negotiated (HTTP/2 or not), and the test
+# server's HTTP/2 on tokio. reqwest's own hyper-util.
+hyper-util = { workspace = true, features = ["client-legacy"] }
+# The test server's HTTP/2 responses' bodies.
+http-body-util.workspace = true
 ipc.workspace = true
 data-url.workspace = true
 # A CSP source's path, decoded as Chromium's parser decodes it.

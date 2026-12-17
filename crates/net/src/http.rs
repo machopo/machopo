@@ -21,6 +21,7 @@ use crate::blocked_loopback::BlockedLoopbackPorts;
 use crate::content_encoding;
 use crate::host_mapping::{HostMapping, HostMappingRules};
 use crate::http_cache;
+use crate::request_groups::{GroupKey, MAX_REQUESTS_PER_GROUP, RequestGroups, RequestSlot};
 
 /// Default idle read timeout applied to response headers and non-EventSource
 /// response body chunks (long-lived `EventSource` streams waive body idle
@@ -72,12 +73,15 @@ pub(crate) struct HttpTransport {
     /// Shared loopback port blocklist checked before cache lookup, on literal
     /// IPs, and after DNS resolution.
     blocked_loopback: BlockedLoopbackPorts,
+    /// How many requests each server has at a time.
+    groups: Arc<RequestGroups>,
 }
 
 impl HttpTransport {
     pub(crate) fn new(
         params: &NetworkContextParams,
         blocked_loopback: BlockedLoopbackPorts,
+        groups: Arc<RequestGroups>,
     ) -> Self {
         let mut builder = reqwest::Client::builder()
             // `URLLoader` follows redirects itself.
@@ -87,20 +91,26 @@ impl HttpTransport {
             // takes it, as its `HttpResponseHeaders` are lenient, and its
             // users (cookies) refuse what they can't use.
             .http1_ignore_invalid_headers_in_responses(true)
-            .connect_timeout(Duration::from_secs(30));
+            .connect_timeout(Duration::from_secs(30))
+            // Each of a group's requests holds a connection at most, so its
+            // connections in use are as many as its turns; as many idle,
+            // for its next requests.
+            .pool_max_idle_per_host(MAX_REQUESTS_PER_GROUP);
         if !params.user_agent.is_empty() {
             builder = builder.user_agent(params.user_agent.as_str());
         }
         // machopo's own resolver and a layer around reqwest's connector, both
         // to time what opening a connection takes; the resolver also maps
-        // hosts by the rules, if there are any. Without extra roots,
-        // reqwest's own verifier, untouched.
+        // hosts by the rules, if there are any. Another layer tells the
+        // request's group whether its server speaks HTTP/2. Without extra
+        // roots, reqwest's own verifier, untouched.
         builder = builder
             .dns_resolver(Arc::new(MappedHostResolver {
                 rules: params.host_resolver_rules.clone(),
                 blocked_loopback: blocked_loopback.clone(),
             }))
-            .connector_layer(ConnectTiming);
+            .connector_layer(ConnectTiming)
+            .connector_layer(LearnHttp2);
         if !params.additional_trust_anchors.is_empty() {
             builder = builder.tls_certs_merge(
                 params
@@ -119,6 +129,7 @@ impl HttpTransport {
             client,
             rules: params.host_resolver_rules.clone(),
             blocked_loopback,
+            groups,
         }
     }
 
@@ -194,7 +205,8 @@ impl HttpTransport {
     /// `accept` as `Accept` unless they have one, and `body`. A `POST` or
     /// `PUT` without a body says `Content-Length: 0` (Fetch's
     /// "HTTP-network-or-cache fetch"). Answers once the response's head has
-    /// come; its body comes as it is read.
+    /// come; its body comes as it is read. It goes out once its group
+    /// (its server) has a turn, which its body holds till its end.
     pub(crate) async fn send(
         &self,
         method: &str,
@@ -231,17 +243,32 @@ impl HttpTransport {
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| NetError::new(NetErrorCode::Failed, format!("{method}: {e}")))?;
         let request_start = TimeTicks::now();
+        // Waited for before reqwest has the request, so its timeouts don't
+        // count the wait (Chromium's `ConnectJob` starts as its socket has
+        // a place in the pool). A request sent again holds the same turn.
+        let key = GroupKey::of(url);
+        let slot = match &key {
+            Some(key) => Some(self.groups.acquire(key.clone()).await),
+            None => None,
+        };
+        let group = key.clone().map(|key| (self.groups.clone(), key));
         let initial_connecting = Connecting {
             target_port: url.port_or_known_default(),
             ..Connecting::default()
         };
-        let (response, connecting) = CONNECTING
-            .scope(RefCell::new(initial_connecting), async {
-                loop {
-                    let request =
-                        Self::build_request(client, method.clone(), url, accept, headers, body);
-                    let response =
-                        match tokio::time::timeout(DEFAULT_READ_TIMEOUT, request.send()).await {
+        let (response, connecting) = GROUP
+            .scope(
+                group,
+                CONNECTING.scope(RefCell::new(initial_connecting), async {
+                    loop {
+                        let request =
+                            Self::build_request(client, method.clone(), url, accept, headers, body);
+                        let response = match tokio::time::timeout(
+                            DEFAULT_READ_TIMEOUT,
+                            request.send(),
+                        )
+                        .await
+                        {
                             Ok(response) => response,
                             Err(_) => {
                                 return Err(NetError::new(
@@ -250,30 +277,56 @@ impl HttpTransport {
                                 ));
                             }
                         };
-                    let connecting = CONNECTING.with(|connecting| *connecting.borrow());
-                    // A connection kept alive that the server closed as the
-                    // request went out on it: sent again, on another from
-                    // the pool (which may be closing too) or a new one
-                    // (Chromium's `HttpNetworkTransaction::
-                    // ShouldResendRequest`: a reused connection, no head
-                    // yet). One the request opened itself isn't: the
-                    // server closed it on purpose. So it ends, as
-                    // Chromium's does, once the pool runs out of the
-                    // connections it kept alive (each that failed is
-                    // dropped). Rebuilding re-opens immutable `UploadBody`
-                    // streams cleanly without buffering bytes in memory.
-                    match response {
-                        Err(err)
-                            if connecting.connect.is_none() && closed_before_answering(&err) =>
-                        {
-                            tracing::debug!(%url, error = %error_chain(&err), "sent again");
+                        let used = match &response {
+                            Ok(response) => local_address(response.extensions()),
+                            Err(err) => error_connection(err),
+                        };
+                        let connecting = CONNECTING
+                            .with(|connecting| *connecting.borrow())
+                            .on_connection(used);
+                        // A connection kept alive that the server closed as the
+                        // request went out on it: sent again, on another from
+                        // the pool (which may be closing too) or a new one
+                        // (Chromium's `HttpNetworkTransaction::
+                        // ShouldResendRequest`: a reused connection, no head
+                        // yet). One the request opened itself isn't: the
+                        // server closed it on purpose. So it ends, as
+                        // Chromium's does, once the pool runs out of the
+                        // connections it kept alive (each that failed is
+                        // dropped). Rebuilding re-opens immutable `UploadBody`
+                        // streams cleanly without buffering bytes in memory.
+                        //
+                        // Or one whose answer's head couldn't be read: bytes
+                        // a server left on the connection after an answer
+                        // with no body (a body sent with a `304`) came
+                        // first. hyper closes such a connection only once
+                        // it sits idle, and a request waiting for its
+                        // group's turn takes it back at once (Chromium
+                        // doesn't reuse it: `HttpStreamParser::
+                        // CanReuseConnection`). The server read this
+                        // request and answered, so only a safe method's
+                        // goes out again.
+                        match response {
+                            Err(err)
+                                if connecting.connect.is_none()
+                                    && (closed_before_answering(&err)
+                                        || (method.is_safe() && unreadable_head(&err))) =>
+                            {
+                                tracing::debug!(%url, error = %error_chain(&err), "sent again");
+                            }
+                            response => break Ok((response, connecting)),
                         }
-                        response => break Ok((response, connecting)),
                     }
-                }
-            })
+                }),
+            )
             .await?;
         let response = response.map_err(|e| net_error(url, &e))?;
+        // The response says too: it may have come on a connection whose
+        // handshake was before the group was forgotten, or told no group.
+        if let Some(key) = &key {
+            self.groups
+                .learn(key, response.version() == reqwest::Version::HTTP_2);
+        }
         let receive_headers_end = TimeTicks::now();
         let remote_address = response.remote_addr();
         let protocol = protocol_name(response.version());
@@ -317,7 +370,10 @@ impl HttpTransport {
             content_encoding::Decoder::new(headers_value(&headers, "content-encoding").as_deref());
         let wire_length = response.content_length();
         let body = HttpBody {
-            source: Some(Source::Wire(response)),
+            source: Some(Source::Wire {
+                response,
+                _turn: slot,
+            }),
             url: url.clone(),
             close_delimited,
             decoder,
@@ -375,7 +431,13 @@ pub(crate) struct HttpBody {
 }
 
 enum Source {
-    Wire(reqwest::Response),
+    /// With the turn of its group it holds: given back with the
+    /// response, at the body's end or as the body is dropped, as hyper
+    /// gives its connection back or closes it.
+    Wire {
+        response: reqwest::Response,
+        _turn: Option<RequestSlot>,
+    },
     Stored(std::collections::VecDeque<Bytes>),
 }
 
@@ -415,9 +477,9 @@ impl HttpBody {
     /// The next piece of the body, decoded; `None` once it is over.
     pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, NetError> {
         while let Some(source) = &mut self.source {
-            let wire = matches!(source, Source::Wire(_));
+            let wire = matches!(source, Source::Wire { .. });
             let chunk = match source {
-                Source::Wire(response) => {
+                Source::Wire { response, .. } => {
                     let next = match self.read_timeout {
                         Some(limit) => match tokio::time::timeout(limit, response.chunk()).await {
                             Ok(result) => result,
@@ -532,14 +594,68 @@ struct Connecting {
     dns: Option<TimeSpan>,
     connect: Option<TimeSpan>,
     target_port: Option<u16>,
+    /// The local address of the connection opened: which one it is.
+    opened: Option<SocketAddr>,
+}
+
+impl Connecting {
+    /// What of this is the request's, which went out on the connection
+    /// whose local address is `used`: nothing of a connection if it isn't
+    /// the one opened (the port asked for is the request's own).
+    /// hyper-util races the connection it opens for a request with the
+    /// pool, and once one comes back idle there the request takes it,
+    /// leaving the new one to finish in the background, which it may do
+    /// after its connector (and so this record) is done: its handshake is
+    /// still to come. Either address unknown, it is taken for the one.
+    fn on_connection(self, used: Option<SocketAddr>) -> Self {
+        match (used, self.opened) {
+            (Some(used), Some(opened)) if used != opened => Self {
+                target_port: self.target_port,
+                ..Self::default()
+            },
+            _ => self,
+        }
+    }
+}
+
+/// The local address of the connection whose `extensions` (a response's,
+/// or a connection's) these are, as hyper-util's connector tells it.
+fn local_address(extensions: &hyper::http::Extensions) -> Option<SocketAddr> {
+    extensions
+        .get::<hyper_util::client::legacy::connect::HttpInfo>()
+        .map(hyper_util::client::legacy::connect::HttpInfo::local_addr)
+}
+
+/// The local address of the connection `err` came on, if it came on one
+/// (hyper-util tells the connection a request failed on).
+fn error_connection(err: &reqwest::Error) -> Option<SocketAddr> {
+    let mut source = err.source();
+    while let Some(e) = source {
+        if let Some(connected) = e
+            .downcast_ref::<hyper_util::client::legacy::Error>()
+            .and_then(hyper_util::client::legacy::Error::connect_info)
+        {
+            let mut extensions = hyper::http::Extensions::new();
+            connected.get_extras(&mut extensions);
+            return local_address(&extensions);
+        }
+        source = next_source(e);
+    }
+    None
 }
 
 tokio::task_local! {
+    /// The group of the request this task sends, if its URL has one: the
+    /// connections opened for it tell the group the HTTP their server
+    /// speaks. hyper-util opens them in the request's task, as below.
+    static GROUP: Option<(Arc<RequestGroups>, GroupKey)>;
+
     /// The `Connecting` of the request this task sends. hyper-util opens
     /// a new connection in the task of the request that asked for it, so
     /// the resolver and the connector layer record into that request's;
     /// a connection it finishes in the background (the request went out
-    /// on one that came back idle first) records nowhere.
+    /// on one that came back idle first) records nowhere, unless its
+    /// connector was done first (`Connecting::on_connection`).
     static CONNECTING: RefCell<Connecting>;
 }
 
@@ -599,7 +715,7 @@ impl<S, R> tower_service::Service<R> for TimedConnect<S>
 where
     S: tower_service::Service<R>,
     S::Future: Send + 'static,
-    S::Response: Send,
+    S::Response: hyper_util::client::legacy::connect::Connection + Send,
     S::Error: Send,
 {
     type Response = S::Response;
@@ -614,9 +730,73 @@ where
         let start = TimeTicks::now();
         let connecting = self.0.call(request);
         Box::pin(async move {
+            use hyper_util::client::legacy::connect::Connection as _;
             let connection = connecting.await?;
             let end = TimeTicks::now();
-            record(|connecting| connecting.connect = Some(TimeSpan { start, end }));
+            let mut extensions = hyper::http::Extensions::new();
+            connection.connected().get_extras(&mut extensions);
+            let opened = local_address(&extensions);
+            record(|connecting| {
+                connecting.connect = Some(TimeSpan { start, end });
+                connecting.opened = opened;
+            });
+            Ok(connection)
+        })
+    }
+}
+
+/// A layer around reqwest's connector that tells the group of the
+/// request a connection opens for whether its server speaks HTTP/2, as
+/// its handshake (ALPN) says: its requests then go out without waiting
+/// for a turn (Chromium's `SpdySessionPool` records it in
+/// `HttpServerProperties`). One opened for no request's task (none does
+/// today) tells nothing: the response says, a little later.
+///
+/// The requests it lets go find the connection in hyper-util's pool, not
+/// opening one each: hyper-util's HTTP/2 handshake only writes, so the
+/// connection is pooled in the same poll as this layer's future ends, and
+/// they run after it on the network thread.
+#[derive(Clone)]
+struct LearnHttp2;
+
+impl<S> tower_layer::Layer<S> for LearnHttp2 {
+    type Service = LearningConnect<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        LearningConnect(inner)
+    }
+}
+
+#[derive(Clone)]
+struct LearningConnect<S>(S);
+
+impl<S, R> tower_service::Service<R> for LearningConnect<S>
+where
+    S: tower_service::Service<R>,
+    S::Future: Send + 'static,
+    S::Response: hyper_util::client::legacy::connect::Connection + Send,
+    S::Error: Send,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: R) -> Self::Future {
+        use hyper_util::client::legacy::connect::Connection as _;
+        // Read now, in the request's task: the connection may finish
+        // opening in another, once the request went out on one that came
+        // back idle first.
+        let group = GROUP.try_with(Clone::clone).ok().flatten();
+        let connecting = self.0.call(request);
+        Box::pin(async move {
+            let connection = connecting.await?;
+            if let Some((groups, key)) = group {
+                groups.learn(&key, connection.connected().is_negotiated_h2());
+            }
             Ok(connection)
         })
     }
@@ -629,6 +809,20 @@ where
 /// reused connection). A server may close a connection it kept alive at
 /// any time, without saying so (wptserve does after a response without a
 /// length), while the client's pool still holds it.
+/// Whether `err` is an answer whose head hyper couldn't read.
+fn unreadable_head(err: &reqwest::Error) -> bool {
+    let mut source = err.source();
+    while let Some(e) = source {
+        if e.downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_parse)
+        {
+            return true;
+        }
+        source = next_source(e);
+    }
+    false
+}
+
 fn closed_before_answering(err: &reqwest::Error) -> bool {
     if err.is_timeout() || err.is_connect() {
         return false;
@@ -833,6 +1027,127 @@ fn error_chain(err: &reqwest::Error) -> String {
 mod tests {
     use super::*;
 
+    /// A body that never has more.
+    struct Silent;
+
+    impl hyper::body::Body for Silent {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn a_request_opened_only_the_connection_it_went_out_on() {
+        let origin = TimeTicks::now();
+        let opened: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let connecting = Connecting {
+            dns: Some(span(origin, 0, 1)),
+            connect: Some(span(origin, 1, 2)),
+            target_port: Some(8000),
+            opened: Some(opened),
+        };
+        assert_eq!(connecting.on_connection(Some(opened)), connecting);
+        assert_eq!(
+            connecting.on_connection(Some(other)),
+            Connecting {
+                target_port: Some(8000),
+                ..Connecting::default()
+            },
+            "it went out on one the pool gave it: the port it asked for is still its own"
+        );
+        assert_eq!(
+            connecting.on_connection(None),
+            connecting,
+            "unknown, it is taken for the one"
+        );
+    }
+
+    #[test]
+    fn a_connection_is_known_by_its_local_address() {
+        use crate::test_server::{Route, TestServer};
+        let server = TestServer::start_keep_alive(
+            [
+                ("/a".to_owned(), Route::ok("text/plain", "a")),
+                (
+                    "/b".to_owned(),
+                    Route::ok("text/plain", "b").with_stray_bytes_on_reused_connection(b"TEST"),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .connector_layer(ConnectTiming)
+                .build()
+                .unwrap();
+            let (first, connecting) = CONNECTING
+                .scope(RefCell::new(Connecting::default()), async {
+                    let response = client.get(server.url("/a")).send().await.unwrap();
+                    (response, CONNECTING.with(|connecting| *connecting.borrow()))
+                })
+                .await;
+            let first_connection = local_address(first.extensions());
+            assert!(
+                first_connection.is_some(),
+                "a response tells its connection"
+            );
+            assert_eq!(connecting.opened, first_connection, "the one it opened");
+            assert_eq!(first.text().await.unwrap(), "a");
+
+            // The second goes out on the first's, and reads the stray bytes.
+            let err = client.get(server.url("/b")).send().await.unwrap_err();
+            assert!(unreadable_head(&err), "{}", error_chain(&err));
+            assert_eq!(error_connection(&err), first_connection);
+        });
+    }
+
+    #[test]
+    fn a_body_gives_its_turn_back_as_reading_it_times_out() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let url = Url::parse("http://a.test/").unwrap();
+            let key = GroupKey::of(&url).unwrap();
+            let groups = Arc::new(RequestGroups::default());
+            let slot = groups.acquire(key.clone()).await;
+            let mut body = HttpBody {
+                source: Some(Source::Wire {
+                    response: reqwest::Response::from(hyper::Response::new(reqwest::Body::wrap(
+                        Silent,
+                    ))),
+                    _turn: Some(slot),
+                }),
+                url,
+                close_delimited: false,
+                decoder: content_encoding::Decoder::new(None),
+                wire_length: None,
+                encoded_length: 0,
+                recorder: None,
+                read_timeout: Some(Duration::from_millis(1)),
+            };
+            assert_eq!(groups.state(&key).holding, 1);
+            let error = body.next().await.unwrap_err();
+            assert_eq!(error.code, NetErrorCode::TimedOut);
+            assert_eq!(groups.state(&key).requests, 0, "the turn is given back");
+        });
+    }
+
     /// `ms` after `origin`.
     fn at(origin: TimeTicks, ms: u64) -> TimeTicks {
         origin.checked_add(Duration::from_millis(ms)).unwrap()
@@ -864,6 +1179,7 @@ mod tests {
             dns: Some(span(o, 2, 5)),
             connect: Some(span(o, 1, 9)),
             target_port: None,
+            opened: None,
         };
         assert_eq!(
             connection_timing(connecting),
@@ -878,6 +1194,7 @@ mod tests {
             dns: None,
             connect: Some(span(o, 1, 9)),
             target_port: None,
+            opened: None,
         };
         assert_eq!(connection_timing(connecting), (None, Some(span(o, 1, 9))));
     }
@@ -891,6 +1208,7 @@ mod tests {
             dns: Some(span(o, 2, 5)),
             connect: None,
             target_port: None,
+            opened: None,
         };
         assert_eq!(connection_timing(connecting), (None, None));
     }

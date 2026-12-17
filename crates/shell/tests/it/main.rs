@@ -52,6 +52,8 @@ mod mouse;
 mod navigation_timing;
 mod navigator;
 mod network;
+#[cfg(target_os = "linux")]
+mod open_files;
 mod performance;
 mod remote_debugging;
 mod renderer_process;

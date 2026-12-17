@@ -83,6 +83,7 @@ mod orb;
 pub mod origin_agent_cluster;
 pub mod policy_container;
 pub mod referrer;
+mod request_groups;
 mod sec_fetch;
 mod security;
 pub mod test_server;
@@ -114,6 +115,8 @@ pub use cookies::{
 pub use corp::blocks_navigation;
 pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
+#[doc(hidden)]
+pub use request_groups::GroupState;
 pub use url_loader::concat;
 pub use websocket::{
     WebSocketEvents, WebSocketHandle, WebSocketOpenParams, is_blocked_port,
@@ -400,6 +403,8 @@ pub struct NetworkContext {
     /// Loopback ports blocked from web-originated HTTP(S) and WebSocket
     /// requests; updated dynamically when local control servers bind port 0.
     blocked_loopback: blocked_loopback::BlockedLoopbackPorts,
+    /// The HTTP transport's: kept here only for tests to look at.
+    request_groups: Arc<request_groups::RequestGroups>,
 }
 
 impl NetworkContext {
@@ -442,6 +447,8 @@ impl NetworkContext {
         let blocked_loopback =
             blocked_loopback::BlockedLoopbackPorts::from_ports(&params.blocked_loopback_ports);
         let service_blocked_loopback = blocked_loopback.clone();
+        let request_groups = Arc::new(request_groups::RequestGroups::default());
+        let transport_groups = Arc::clone(&request_groups);
         let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("NetworkService".into())
@@ -457,8 +464,11 @@ impl NetworkContext {
                     .expect("tokio runtime for the network service");
                 let _ = handle_tx.send(runtime.handle().clone());
                 runtime.block_on(async move {
-                    let transport =
-                        http::HttpTransport::new(&params, service_blocked_loopback.clone());
+                    let transport = http::HttpTransport::new(
+                        &params,
+                        service_blocked_loopback.clone(),
+                        transport_groups,
+                    );
                     let websockets =
                         websocket::WebSocketContext::new(&params, service_blocked_loopback);
                     let client_hints_config = client_hints::ClientHintConfig::new(&params);
@@ -535,6 +545,7 @@ impl NetworkContext {
             http_cache_store,
             clear_site_data_delegate,
             blocked_loopback,
+            request_groups,
         })
     }
 
@@ -543,6 +554,22 @@ impl NetworkContext {
     /// IPv4-mapped IPv6). Ignores port `0`.
     pub fn block_loopback_port(&self, port: u16) {
         self.blocked_loopback.block(port);
+    }
+
+    /// What the group of `url`'s scheme, host and port is like now: its
+    /// HTTP requests, and how many hold a turn. For tests.
+    #[doc(hidden)]
+    pub fn http_group_for_test(&self, url: &url::Url) -> GroupState {
+        request_groups::GroupKey::of(url)
+            .map(|key| self.request_groups.state(&key))
+            .unwrap_or_default()
+    }
+
+    /// Forgets which servers speak HTTP/2, as if too many others had since:
+    /// until a handshake or a response says again. For tests.
+    #[doc(hidden)]
+    pub fn forget_http2_for_test(&self) {
+        self.request_groups.forget_http2();
     }
 
     /// Installs the browser-side [`ClearSiteDataDelegate`] invoked when a

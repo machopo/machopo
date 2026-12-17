@@ -1,0 +1,245 @@
+# Step 1: six HTTP/1 requests at a time a group, each holding its turn
+# till its body is over; HTTP/2 groups (from a handshake, or a response)
+# not limited; the HTTP/2 record bounded; the browser's limit on open
+# files raised.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "net", "--lib", "--test", "it"]
+timeout = 900
+
+[[mutant]]
+name = "seven turns a group"
+file = "crates/net/src/request_groups.rs"
+from = '''pub(crate) const MAX_REQUESTS_PER_GROUP: usize = 6;'''
+to = '''pub(crate) const MAX_REQUESTS_PER_GROUP: usize = 7;'''
+
+[[mutant]]
+name = "a request doesn't wait for a turn"
+file = "crates/net/src/request_groups.rs"
+from = '''        slot.turn = turns.acquire_owned().await.ok();'''
+to = '''        slot.turn = None;'''
+
+[[mutant]]
+name = "a request isn't counted in its group"
+file = "crates/net/src/request_groups.rs"
+from = '''            group.requests = group.requests.saturating_add(1);'''
+to = ''''''
+
+[[mutant]]
+name = "a request doesn't use its HTTP/2 group"
+file = "crates/net/src/request_groups.rs"
+from = '''            if let Some(used) = &mut group.http2 {
+                *used = clock;
+            }'''
+to = ''''''
+
+[[mutant]]
+name = "a group speaking HTTP/2 keeps its waiting requests waiting"
+file = "crates/net/src/request_groups.rs"
+from = '''                group.turns.close();'''
+to = ''''''
+
+[[mutant]]
+name = "a group isn't limited again"
+file = "crates/net/src/request_groups.rs"
+from = '''        if !http2 {
+            Self::limit(groups, count, key);
+        } else if'''
+to = '''        if !http2 {
+        } else if'''
+
+[[mutant]]
+name = "a group with no request isn't remembered speaking HTTP/2"
+file = "crates/net/src/request_groups.rs"
+from = '''            groups.insert(
+                key.clone(),
+                Group {
+                    requests: 0,
+                    turns,
+                    http2: Some(clock),
+                },
+            );
+            *count = count.saturating_add(1);'''
+to = ''''''
+
+[[mutant]]
+name = "HTTP/2 groups have no limit"
+file = "crates/net/src/request_groups.rs"
+from = '''        if *count > MAX_HTTP2_GROUPS'''
+to = '''        if false'''
+
+[[mutant]]
+name = "the most recently used HTTP/2 group is forgotten"
+file = "crates/net/src/request_groups.rs"
+from = '''                .min_by_key(|(used, _)| *used)'''
+to = '''                .max_by_key(|(used, _)| *used)'''
+
+[[mutant]]
+name = "a group limited again keeps its closed turns"
+file = "crates/net/src/request_groups.rs"
+from = '''        } else {
+            group.turns = Arc::new(Semaphore::new(MAX_REQUESTS_PER_GROUP));
+        }'''
+to = '''        }'''
+
+[[mutant]]
+name = "a forgotten HTTP/2 group with no request is kept"
+file = "crates/net/src/request_groups.rs"
+from = '''        if group.requests == 0 {
+            groups.remove(key);
+        } else {'''
+to = '''        if false {
+        } else {'''
+
+[[mutant]]
+name = "a group with no request is kept"
+file = "crates/net/src/request_groups.rs"
+from = '''        if group.requests == 0 && group.http2.is_none() {
+            table.groups.remove(key);
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "a request that ends stays counted"
+file = "crates/net/src/request_groups.rs"
+from = '''        group.requests = group.requests.saturating_sub(1);'''
+to = ''''''
+
+[[mutant]]
+name = "groups are hosts, whatever the port"
+file = "crates/net/src/request_groups.rs"
+from = '''            port: url.port_or_known_default()?,'''
+to = '''            port: 0,'''
+
+[[mutant]]
+name = "send takes no turn"
+file = "crates/net/src/http.rs"
+from = '''            Some(key) => Some(self.groups.acquire(key.clone()).await),'''
+to = '''            Some(_) => None,'''
+
+[[mutant]]
+name = "a response doesn't say its version"
+file = "crates/net/src/http.rs"
+from = '''            self.groups
+                .learn(key, response.version() == reqwest::Version::HTTP_2);'''
+to = ''''''
+
+[[mutant]]
+name = "every response says HTTP/2"
+file = "crates/net/src/http.rs"
+from = '''            self.groups
+                .learn(key, response.version() == reqwest::Version::HTTP_2);'''
+to = '''            self.groups.learn(key, true);'''
+
+[[mutant]]
+name = "a handshake doesn't say HTTP/2"
+file = "crates/net/src/http.rs"
+from = '''                groups.learn(&key, connection.connected().is_negotiated_h2());'''
+to = ''''''
+
+[[mutant]]
+name = "the turn is given back with the head"
+file = "crates/net/src/http.rs"
+from = '''                _turn: slot,
+            }),
+            url: url.clone(),'''
+to = '''                _turn: None,
+            }),
+            url: url.clone(),'''
+
+[[mutant]]
+name = "a redirect's body is kept while it waits"
+file = "crates/net/src/url_loader.rs"
+from = '''                    drop(body);
+                    redirects'''
+to = '''                    let _body = body;
+                    redirects'''
+
+[[mutant]]
+name = "the soft limit on Linux is Chromium's elsewhere"
+file = "crates/shell/src/fd_limit.rs"
+from = '''        maximum.unwrap_or(FD_LIMIT)
+    } else {'''
+to = '''        maximum.map_or(FD_LIMIT, |maximum| maximum.min(FD_LIMIT))
+    } else {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--lib", "fd_limit"]
+
+[[mutant]]
+name = "the soft limit may go down"
+file = "crates/shell/src/fd_limit.rs"
+from = '''        .is_some_and(|current| current < wanted)'''
+to = '''        .is_none_or(|current| current != wanted)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--lib", "fd_limit"]
+
+[[mutant]]
+name = "the limit isn't set"
+file = "crates/shell/src/fd_limit.rs"
+from = '''    if let Err(error) = setrlimit(Resource::Nofile, raised) {
+        tracing::warn!(%error, wanted, "can't raise the limit on open files");
+    }'''
+to = '''    let _ = raised;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "open_files"]
+
+[[mutant]]
+name = "the browser doesn't raise its limit"
+file = "crates/shell/src/main.rs"
+from = '''    shell::fd_limit::increase_fd_limit();'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "open_files"]
+
+[[mutant]]
+name = "an answer after stray bytes isn't sent again"
+file = "crates/net/src/http.rs"
+from = '''                                    && (closed_before_answering(&err)
+                                        || (method.is_safe() && unreadable_head(&err))) =>'''
+to = '''                                    && closed_before_answering(&err) =>'''
+
+[[mutant]]
+name = "any method's answer after stray bytes is sent again"
+file = "crates/net/src/http.rs"
+from = '''                                        || (method.is_safe() && unreadable_head(&err))) =>'''
+to = '''                                        || unreadable_head(&err)) =>'''
+
+[[mutant]]
+name = "no head is unreadable"
+file = "crates/net/src/http.rs"
+from = '''            .is_some_and(hyper::Error::is_parse)'''
+to = '''            .is_some_and(|_| false)'''
+
+[[mutant]]
+name = "a request opened whichever connection it went out on"
+file = "crates/net/src/http.rs"
+from = '''            (Some(used), Some(opened)) if used != opened => Self::default(),'''
+to = '''            (Some(_), Some(_)) if false => Self::default(),'''
+
+[[mutant]]
+name = "the connection opened isn't known"
+file = "crates/net/src/http.rs"
+from = '''                connecting.opened = opened;'''
+to = ''''''
+
+[[mutant]]
+name = "no connection is known by its address"
+file = "crates/net/src/http.rs"
+from = '''        .map(hyper_util::client::legacy::connect::HttpInfo::local_addr)'''
+to = '''        .and(None)'''
+
+[[mutant]]
+name = "an error's connection isn't known"
+file = "crates/net/src/http.rs"
+from = '''            connected.get_extras(&mut extensions);
+            return local_address(&extensions);'''
+to = '''            connected.get_extras(&mut extensions);
+            return None;'''
+
+[[mutant]]
+name = "a request is taken to have opened the connection it went out on"
+file = "crates/net/src/http.rs"
+from = '''                            .with(|connecting| *connecting.borrow())
+                            .on_connection(used);'''
+to = '''                            .with(|connecting| *connecting.borrow());
+                        let _ = used;'''
+
+[[mutant]]
+name = "a folder's cache size doesn't go by its disk"
+file = "crates/net/src/http_cache/disk.rs"
+from = '''    preferred_size(ipc::platform::available_disk_space(dir).ok(), SCALE_PERCENT)'''
+to = '''    preferred_size(None, SCALE_PERCENT)'''

@@ -1,9 +1,10 @@
 //! A request that went out on a kept-alive connection the server had
 //! closed (a server may close one at any time, without saying so) goes
 //! out again on another, as Chromium's `HttpNetworkTransaction` sends it
-//! again; one that opened its connection doesn't. Against a local test
-//! server that keeps connections alive, so a second request reuses the
-//! first's.
+//! again; one that opened its connection doesn't. So does a safe one
+//! whose answer came after bytes another answer left on the connection.
+//! Against a local test server that keeps connections alive, so a second
+//! request reuses the first's.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -122,6 +123,50 @@ fn a_post_sent_again_sends_its_body_again() {
         assert_eq!(request.method, "POST");
         assert_eq!(request.body, b"x=1");
     }
+}
+
+#[test]
+fn a_safe_request_whose_answer_follows_stray_bytes_goes_out_again_on_another() {
+    let server = keep_alive_server(&[
+        ("/a", Route::ok("text/plain", "a")),
+        (
+            "/b",
+            Route::ok("text/plain", "b").with_stray_bytes_on_reused_connection(b"TEST"),
+        ),
+    ]);
+    let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+    get(&network, &server.url("/a")).expect("the first load succeeds");
+    let second = get(&network, &server.url("/b")).expect("the second load succeeds");
+
+    assert_eq!(second.body, "b");
+    assert_eq!(
+        seen(&server),
+        [("/a".into(), 1), ("/b".into(), 1), ("/b".into(), 2)],
+        "its answer on the first's connection came after stray bytes, then on a new one"
+    );
+}
+
+#[test]
+fn a_post_whose_answer_follows_stray_bytes_fails() {
+    let server = keep_alive_server(&[
+        ("/a", Route::ok("text/plain", "a")),
+        (
+            "/b",
+            Route::ok("text/plain", "b").with_stray_bytes_on_reused_connection(b"TEST"),
+        ),
+    ]);
+    let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
+    get(&network, &server.url("/a")).expect("the first load succeeds");
+    let mut post = ResourceRequest::try_new(server.url("/b"), RequestDestination::Empty).unwrap();
+    post.method = "POST".into();
+    post.body = RequestBody::of([Upload::Data(BigBuffer::from_static(b"x=1"))]);
+    load(&network, post).expect_err("the server read it, and answered");
+
+    assert_eq!(
+        seen(&server),
+        [("/a".into(), 1), ("/b".into(), 1)],
+        "not sent again"
+    );
 }
 
 #[test]

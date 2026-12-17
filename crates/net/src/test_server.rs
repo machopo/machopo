@@ -3,7 +3,8 @@
 //! rustls for HTTPS; one thread per connection; every response closes the
 //! connection, unless it keeps connections alive
 //! ([`start_keep_alive`](TestServer::start_keep_alive)). It serves fixed
-//! routes.
+//! routes. Over HTTP/2 ([`start_h2`](TestServer::start_h2)) it is hyper's,
+//! on tokio, and answers with fewer of a route's parts.
 
 // A test's server, which machopo never starts and no page reaches: it
 // panics when the test is wrong.
@@ -18,9 +19,40 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+/// Holds the answers of the routes it is given to ([`Route::held`]) until
+/// it is opened: their requests reach the server, which records them, and
+/// waits. Shared by its clones.
+#[derive(Debug, Clone, Default)]
+pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lets every request it holds be answered, and those after.
+    pub fn open(&self) {
+        let (open, opened) = &*self.0;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+    }
+
+    fn is_open(&self) -> bool {
+        *self.0.0.lock().unwrap()
+    }
+
+    fn wait(&self) {
+        let (open, opened) = &*self.0;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = opened.wait(open).unwrap();
+        }
+    }
+}
 
 /// What the server answers for one path.
 #[derive(Debug, Clone)]
@@ -57,6 +89,12 @@ pub struct Route {
     /// What answers every request after the first: a page that moved
     /// meanwhile, say ([`then`](Self::then)). Shared by the route's clones.
     pub next: Option<(Arc<AtomicBool>, Box<Route>)>,
+    /// Answers once this is open ([`held`](Self::held)), before `delay`.
+    pub gate: Option<Gate>,
+    /// On a connection kept alive that answered a request before, these
+    /// bytes before the answer: what a server left there after an answer
+    /// with no body (a body sent with a `304`), read as this one's start.
+    pub stray_on_reused_connection: Vec<u8>,
 }
 
 /// When a route's request is read and its connection closed without an
@@ -94,6 +132,8 @@ impl Route {
             revalidates: false,
             not_modified_headers: Vec::new(),
             next: None,
+            gate: None,
+            stray_on_reused_connection: Vec::new(),
         }
     }
 
@@ -173,6 +213,19 @@ impl Route {
             Some((answered, next)) if answered.swap(true, Ordering::Relaxed) => next.answering(),
             _ => self,
         }
+    }
+
+    /// On a reused connection, `stray` before the answer (see
+    /// [`stray_on_reused_connection`](Self::stray_on_reused_connection)).
+    pub fn with_stray_bytes_on_reused_connection(mut self, stray: &[u8]) -> Self {
+        self.stray_on_reused_connection = stray.to_vec();
+        self
+    }
+
+    /// Answered once `gate` is open.
+    pub fn held(mut self, gate: &Gate) -> Self {
+        self.gate = Some(gate.clone());
+        self
     }
 
     pub fn with_304_header(mut self, name: &str, value: &str) -> Self {
@@ -257,6 +310,17 @@ pub struct TestServer {
     requests: Arc<Mutex<Record>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// A server started over HTTP/2's.
+    switch: Option<Arc<Switch>>,
+}
+
+/// Whether a server started over HTTP/2 speaks HTTP/1.1 instead now
+/// ([`speak_http1`](TestServer::speak_http1)); its HTTP/2 connections
+/// close as it starts to.
+#[derive(Default)]
+struct Switch {
+    http1: AtomicBool,
+    switched: tokio::sync::Notify,
 }
 
 impl TestServer {
@@ -288,28 +352,77 @@ impl TestServer {
         certificate_chain: &[u8],
         private_key: &[u8],
     ) -> std::io::Result<Self> {
-        use rustls::pki_types::pem::PemObject;
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        let invalid = |e: &dyn std::fmt::Display| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
-        };
-        let chain = CertificateDer::pem_slice_iter(certificate_chain)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| invalid(&e))?;
-        let key = PrivateKeyDer::from_pem_slice(private_key).map_err(|e| invalid(&e))?;
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| invalid(&e))?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|e| invalid(&e))?;
         Self::serve_site(Site {
             routes,
-            tls: Some(Arc::new(config)),
+            tls: Some(Arc::new(tls_config(certificate_chain, private_key)?)),
             keep_alive: false,
         })
+    }
+
+    /// Like [`start_https`](Self::start_https), over HTTP/2 only (ALPN
+    /// `h2`) until [`speak_http1`](Self::speak_http1), its connections
+    /// kept open. A route's status, headers, body, gate and delay answer;
+    /// a request's body isn't read, nor recorded.
+    pub fn start_h2(
+        routes: HashMap<String, Route>,
+        certificate_chain: &[u8],
+        private_key: &[u8],
+    ) -> std::io::Result<Self> {
+        let mut h2 = tls_config(certificate_chain, private_key)?;
+        h2.alpn_protocols = vec![b"h2".to_vec()];
+        let mut http1 = tls_config(certificate_chain, private_key)?;
+        http1.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptors = Acceptors {
+            h2: tokio_rustls::TlsAcceptor::from(Arc::new(h2)),
+            http1: tokio_rustls::TlsAcceptor::from(Arc::new(http1)),
+        };
+        let site = Arc::new(Site {
+            routes,
+            tls: None,
+            keep_alive: true,
+        });
+        let switch = Arc::new(Switch::default());
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let requests = Arc::new(Mutex::new(Record {
+            requests: Vec::new(),
+            forgetting: false,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let requests = requests.clone();
+            let stop = stop.clone();
+            let switch = switch.clone();
+            std::thread::Builder::new()
+                .name("TestServerH2".into())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    runtime.block_on(serve_h2(listener, acceptors, site, requests, stop, switch));
+                    // Without waiting for the connections' tasks.
+                    runtime.shutdown_background();
+                })?
+        };
+        Ok(Self {
+            addr,
+            https: true,
+            requests,
+            stop,
+            thread: Some(thread),
+            switch: Some(switch),
+        })
+    }
+
+    /// A server started over HTTP/2 speaks HTTP/1.1 from now on (ALPN
+    /// `http/1.1`, its connections kept alive): those over HTTP/2 close
+    /// once their requests are answered, refusing others (`GOAWAY`).
+    pub fn speak_http1(&self) {
+        let switch = self.switch.as_ref().expect("a server started over HTTP/2");
+        switch.http1.store(true, Ordering::Relaxed);
+        switch.switched.notify_waiters();
     }
 
     fn serve_site(site: Site) -> std::io::Result<Self> {
@@ -347,6 +460,7 @@ impl TestServer {
             requests,
             stop,
             thread: Some(thread),
+            switch: None,
         })
     }
 
@@ -451,6 +565,177 @@ pub fn refused_port() -> RefusedPort {
         _socket: socket,
         port,
     }
+}
+
+/// Serves HTTPS with the certificate chain and the key, PEM.
+fn tls_config(
+    certificate_chain: &[u8],
+    private_key: &[u8],
+) -> std::io::Result<rustls::ServerConfig> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let invalid = |e: &dyn std::fmt::Display| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
+    };
+    let chain = CertificateDer::pem_slice_iter(certificate_chain)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| invalid(&e))?;
+    let key = PrivateKeyDer::from_pem_slice(private_key).map_err(|e| invalid(&e))?;
+    rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| invalid(&e))?
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .map_err(|e| invalid(&e))
+}
+
+/// Keeps `request`, unless the server forgets them; its index.
+fn record(requests: &Mutex<Record>, request: Request) -> usize {
+    let mut record = requests.lock().unwrap();
+    let index = record.requests.len();
+    if !record.forgetting {
+        record.requests.push(request);
+    }
+    index
+}
+
+/// The route for `method` and `path` (the method's first), or a 404.
+fn route_for(site: &Site, method: &str, path: &str) -> Route {
+    site.routes
+        .get(&format!("{method} {path}"))
+        .or_else(|| site.routes.get(path))
+        .map_or_else(
+            || Route::new(404, "not found").with_header("Content-Type", "text/plain"),
+            |route| route.answering().clone(),
+        )
+}
+
+/// The TLS of a server started over HTTP/2: ALPN `h2`, or `http/1.1`
+/// once it speaks that.
+#[derive(Clone)]
+struct Acceptors {
+    h2: tokio_rustls::TlsAcceptor,
+    http1: tokio_rustls::TlsAcceptor,
+}
+
+/// Accepts connections until stopped, each served on a task of its own.
+async fn serve_h2(
+    listener: TcpListener,
+    acceptors: Acceptors,
+    site: Arc<Site>,
+    requests: Arc<Mutex<Record>>,
+    stop: Arc<AtomicBool>,
+    switch: Arc<Switch>,
+) {
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let mut connection: u64 = 0;
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        connection = connection.saturating_add(1);
+        let acceptors = acceptors.clone();
+        let site = site.clone();
+        let requests = requests.clone();
+        let switch = switch.clone();
+        tokio::spawn(async move {
+            // Told of a switch from here on, so one as it starts isn't
+            // missed.
+            let mut switched = std::pin::pin!(switch.switched.notified());
+            switched.as_mut().enable();
+            let http1 = switch.http1.load(Ordering::Relaxed);
+            let acceptor = if http1 {
+                &acceptors.http1
+            } else {
+                &acceptors.h2
+            };
+            let Ok(stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let service = hyper::service::service_fn(move |request| {
+                let site = site.clone();
+                let requests = requests.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        answer_h2(request, &site, &requests, connection).await,
+                    )
+                }
+            });
+            let io = hyper_util::rt::TokioIo::new(stream);
+            if http1 {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, service)
+                    .await;
+                return;
+            }
+            let mut connection = std::pin::pin!(
+                hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(io, service)
+            );
+            if let futures_util::future::Either::Right(_) =
+                futures_util::future::select(connection.as_mut(), switched).await
+            {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
+        });
+    }
+}
+
+async fn answer_h2(
+    request: hyper::Request<hyper::body::Incoming>,
+    site: &Site,
+    requests: &Mutex<Record>,
+    connection: u64,
+) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+    let method = request.method().to_string();
+    let target = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |target| target.as_str())
+        .to_owned();
+    let path = target.split('?').next().unwrap_or("/").to_owned();
+    let headers = request
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.as_bytes().iter().map(|&b| char::from(b)).collect(),
+            )
+        })
+        .collect();
+    let route = route_for(site, &method, &path);
+    record(
+        requests,
+        Request {
+            method,
+            target,
+            headers,
+            body: Vec::new(),
+            abandoned: false,
+            connection,
+        },
+    );
+    if let Some(gate) = &route.gate {
+        // Not blocking the connection's thread, which serves the others.
+        while !gate.is_open() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    tokio::time::sleep(route.delay).await;
+    let mut response = hyper::Response::builder().status(route.status);
+    for (name, value) in &route.headers {
+        response = response.header(name, value);
+    }
+    response
+        .body(http_body_util::Full::new(route.body.into()))
+        .unwrap()
 }
 
 fn accept(mut stream: TcpStream, site: &Site, requests: &Mutex<Record>, connection: u64) {
@@ -585,33 +870,26 @@ fn serve(
     let head_only = method == "HEAD";
     let asked = headers.clone();
     // A route for the method (`OPTIONS /a`) before the path's.
-    let route_key = format!("{method} {path}");
-    let index = {
-        let mut record = requests.lock().unwrap();
-        let index = record.requests.len();
-        if !record.forgetting {
-            record.requests.push(Request {
-                method,
-                target,
-                headers,
-                body,
-                abandoned: false,
-                connection,
-            });
-        }
-        index
-    };
-
-    let not_found = Route::new(404, "not found").with_header("Content-Type", "text/plain");
-    let route = site
-        .routes
-        .get(&route_key)
-        .or_else(|| site.routes.get(&path))
-        .map_or(&not_found, Route::answering);
+    let route = route_for(site, &method, &path);
+    let index = record(
+        requests,
+        Request {
+            method,
+            target,
+            headers,
+            body,
+            abandoned: false,
+            connection,
+        },
+    );
+    let route = &route;
     match route.unanswered {
         Unanswered::Always => return None,
         Unanswered::OnReusedConnection if reused => return None,
         _ => {}
+    }
+    if let Some(gate) = &route.gate {
+        gate.wait();
     }
     std::thread::sleep(route.delay);
     if closed() {
@@ -653,6 +931,9 @@ fn serve(
     }
     head.extend_from_slice(b"\r\n");
     let stream = reader.get_mut();
+    if reused {
+        let _ = stream.write_all(&route.stray_on_reused_connection);
+    }
     let _ = stream.write_all(&head);
     if !route.body_delay.is_zero() {
         let _ = stream.flush();

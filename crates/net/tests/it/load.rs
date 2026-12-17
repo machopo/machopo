@@ -295,7 +295,7 @@ fn files_and_other_schemes() {
 /// WPT's test certificates (`tools/certs` of the checkout next to the
 /// repo): `web-platform.test`'s, and the root that signs it, which web
 /// tests trust.
-fn wpt_cert(name: &str) -> Vec<u8> {
+pub(crate) fn wpt_cert(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../third_party/wpt/tools/certs")
         .join(name);
@@ -304,7 +304,7 @@ fn wpt_cert(name: &str) -> Vec<u8> {
 
 /// What web tests set: WPT's domains to this machine (the rules wptrunner
 /// gives Chrome), and WPT's root trusted.
-fn web_test_params() -> NetworkContextParams {
+pub(crate) fn web_test_params() -> NetworkContextParams {
     let mut params = NetworkContextParams {
         host_resolver_rules: net::HostMappingRules::parse(
             "MAP nonexistent.*.test ^NOTFOUND, MAP *.test 127.0.0.1",

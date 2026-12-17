@@ -1,7 +1,7 @@
 # RFC 0225：連線數和載入數的上限
 
 - 開始日期：2026-12-17
-- 狀態：👍 已接受：2026-12-17
+- 狀態：🚧 已排程：2026-12-17（進度在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 C2 縮小後留下的「每個 renderer 沒完成的載入數」，加上當初移出路線圖的 `net` 連線數上限（RFC 0203 的「已決定的事項」第 4 條、第 22 條）。
 - 細節：無（今天的程式和三家的做法都在這份裡）
 
@@ -74,7 +74,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 改 `net` 的人看到的：
 
 - 上限在 `HttpTransport::send`：拿到名額才把請求交給 reqwest，名額放在回應的 body（`HttpBody`）裡，和 reqwest 的 `Response` 一起丟掉。
-- connector 那一層（和量連線時間的 `ConnectTiming` 放在一起）在握手完成時記下這組是不是 HTTP/2。
+- connector 多一層（`LearnHttp2`，疊在量連線時間的 `ConnectTiming` 上）在握手完成時記下這組是不是 HTTP/2。組的表和名額在 `request_groups.rs`。
 
 ## 詳細設計
 
@@ -91,12 +91,13 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 
   HTTP/1.1 的連線在 hyper 那邊也正好忙到這一刻（讀完放回連線池，讀到一半丟掉就關掉），所以名額佔著的時間，就是這一側佔著那條連線的時間。這是 drop 保證的，不靠哪裡記得呼叫「還」。
 - **晚還的一種**：頁面不讀 body 時 `net` 不讀 hyper 的 body。伺服器這時關了連線，下一次讀才知道，這段期間名額佔著，到頁面讀、取消、離開或 renderer 結束為止。Chromium 也是：它也不讀 socket，那條 socket 照樣算在 6 條裡。
-- **轉址**：每一跳是一次 `send`、一個名額；轉址的 body 不讀，丟掉就還。等 renderer 回答轉址的期間那一跳的 body 還在不在，第 1 步查；在的話，等之前先丟掉。
+- **轉址**：每一跳是一次 `send`、一個名額；轉址的 body 不讀，丟掉就還。等 renderer 回答轉址的期間，原本那一跳的 body 還留著（連線跟著佔著）；第 1 步改成等之前先丟掉。
+- **連線上多出來的 byte**：伺服器在沒有 body 的回應（304、204、HEAD 的回應）後面多送了 byte 時，hyper 要等連線閒著才發現、關掉它。等名額的請求在連線還回來的那一刻就拿去用，會讀到那些 byte、讀不懂回應的開頭。這時安全的方法照重送的規則重送（伺服器收到第二次），其他方法失敗。「請求是不是自己開的連線」看它實際走的那條：hyper-util 讓請求開的連線和連線池賽跑，開的那條 connector 做完、handshake 還沒做完時，還回來的那條先到，請求走那一條；比對兩條的本機位址（`HttpInfo`）。Chromium 不重用多出 byte 的連線（`HttpStreamParser::CanReuseConnection`），Firefox 讀下一個回應時跳過它們（`nsHttpTransaction::ParseHead`，最多 128 KiB）。第 1 步跑 WPT 時發現（第 5 條）。
 - **閒置的連線**：不佔名額。reqwest 的 `pool_max_idle_per_host` 設 6，每組最多留 6 條閒置的。一組的連線平常最多 6 條。最壞是使用中 6 條加閒置 6 條：請求拿到別人還回來的連線時，它自己開到一半的連線在背景開完、放進池子（hyper-util 的 `one_connection_for`）。
 
 ### 2. HTTP/2 不數
 
-- **握手時記**：connector 那一層（和 `ConnectTiming` 一起）在連線開好時看 `connected().is_negotiated_h2()`（reqwest 的 `Conn` 實作了 hyper-util 的 `Connection`）。reqwest 給這一層的請求型別（`Unnameable`）看不到 URL，所以組從 `send` 已經在用的 task-local `CONNECTING` 讀。這靠的是 hyper-util 在請求自己的 task 裡開始開連線，`ConnectTiming` 已經靠這一點。讀不到時不記，靠下一點。
+- **握手時記**：connector 多一層 `LearnHttp2`（疊在 `ConnectTiming` 上）在連線開好時看 `connected().is_negotiated_h2()`（reqwest 的 `Conn` 實作了 hyper-util 的 `Connection`）。reqwest 給這一層的請求型別（`Unnameable`）看不到 URL，所以組從 task-local 讀：`send` 在 `CONNECTING` 旁邊多設一個 `GROUP`（組和組的表），這一層在 `call` 裡讀，在連線開好時記。這靠的是 hyper-util 在請求自己的 task 裡開始開連線，`ConnectTiming` 已經靠這一點。讀不到時不記，靠下一點。
 - **回應時記**：`send` 拿到回應時，版本是 HTTP/2 就記成 HTTP/2，是 HTTP/1.x 就記成 HTTP/1.1。
 - **記成 HTTP/2 之後**：把這組的 `Semaphore` 關掉（`close`），正在等的立刻醒來、不拿名額就出去，之後的請求也不拿。
 - **記回 HTTP/1.1**：每開一條新連線、每個回應都更新。伺服器從 HTTP/2 換成 HTTP/1.1 時，這組換一個新的 `Semaphore`，恢復上限；換的那一刻已經放出去的請求，會在上限外多開幾條。
@@ -149,6 +150,7 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 ## 缺點
 
 - **對 HTTP/1.1 的 host 同時開很多長的請求的頁面會變慢**：第 7 個以後的要等。Chrome、Firefox、WebKit 都是這樣，網頁應該已經照這個寫，但今天在 machopo 上能動、依賴更多連線的頁面會變慢。
+- **等著的請求照先來後到，不看優先順序**：Chromium 每組等著的請求照優先順序排、同一個優先順序先來先出（`TransportClientSocketPool` 的 `unbound_requests_` 是 `PriorityQueue`），machopo 的請求沒有帶優先順序到 `net`，`Semaphore` 照先來後到：頁面先發的大量圖片會擋住之後的 script 和 stylesheet。要照優先順序，得先讓請求帶著它（2026-12-17 第 1 步實作時查到，記在 `docs/limitations.md`）。
 - **數的是請求，不是連線**：一組最壞 12 條連線（使用中 6 條、閒置 6 條），Chromium 是閒置的也算、合計 6 條。
 - **HTTP/2 的紀錄會過時**：伺服器從 HTTP/2 換成 HTTP/1.1 的那一刻，已經放出去的請求會在上限外多開幾條。task-local 讀不到時（hyper-util 改了開連線的地方），要等第一個回應才知道是 HTTP/2，這段期間 HTTP/2 也只有 6 個請求在跑；第 2 節的測試會發現。
 - **沒有總數上限**：頁面碰很多個 host 時（每個 host 6 條、每個 renderer 2,700 個載入），連線數照舊沒有上限。這份靠調高 fd 的上限讓它少出事，真正的上限等自己的連線池。
@@ -212,6 +214,8 @@ machopo 對同一個 host 同時開的連線、所有連線的總數、一個 re
 3. **每個 renderer 同時最多 2,700 個載入，超過的立刻以 `ERR_INSUFFICIENT_RESOURCES` 失敗**（第 3 節）：照 Chromium 的 `kMaxOutstandingRequestsPerProcess`；算 `Loads` 裡的每一筆（`blob:`、`data:`、`file:`、同步 XHR、dedicated worker 的主 script 也算），不算導覽和 WebSocket。不選排隊：Browser 要替 renderer 留排著的請求和 body，等於沒有上限。
 
 4. **HTTP/2 用 `test_server` 加的 HTTPS、ALPN h2 伺服器測**（「測試」）：HTTP/2 被誤限成 6 個請求是第 1 條最大的風險，要在 `cargo test` 裡守著。不選只靠 WPT：machopo 的 WPT runner 沒有開 h2，WPT 也只在本機跑。
+
+5. **重用的連線上讀不懂回應的開頭時，安全的方法（GET、HEAD、OPTIONS、TRACE）重送**（第 1 節的「連線上多出來的 byte」）：第 1 步跑 WPT 時發現，等名額的請求在連線還回來的那一刻就拿去用，hyper 還沒發現前一個回應後面多出來的 byte（伺服器給 304 送了 body），下一個請求讀到它們、失敗（`xhr/send-redirect.htm`）。沿用重送的規則：重送到請求自己開了連線為止。伺服器會收到第二次，安全的方法重送無害；其他方法照舊失敗（記在 `docs/limitations.md`）。同時修掉判斷「自己開的連線」的一個漏洞：請求開的連線在 connector 做完之後、handshake 之前，連線池先還回一條，請求就走那一條，卻被記成自己開的（不重送，`LoadTiming` 也報了那條沒用到的連線的時間）；有了每組 6 個之後等名額的請求常碰到。改成比對請求實際走的連線（回應和錯誤帶著的 `HttpInfo` 的本機位址）和開的那條。不選 fork hyper、照 Chromium 不重用多出 byte 的連線（`HttpStreamParser::CanReuseConnection`）或照 Firefox 跳過它們（`nsHttpTransaction::ParseHead`）：根本的解法、其他方法也對，但 hyper 今天不是 fork，規模 M。不選不修：這種伺服器真的有，加上排隊之後 GET 會壞。
 
 ## 待決定
 

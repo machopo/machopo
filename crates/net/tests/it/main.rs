@@ -24,6 +24,7 @@ mod http_cache;
 mod load;
 mod redirects;
 mod referrer;
+mod request_groups;
 mod resend;
 mod sec_fetch;
 mod timing;

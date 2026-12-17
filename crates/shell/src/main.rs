@@ -828,6 +828,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Before the files and the renderers the browser opens, which take it.
+    shell::fd_limit::increase_fd_limit();
 
     if let Some(warning) = sandbox_warning(args.no_sandbox, args.process_per_tab) {
         eprintln!("machopo: {warning}");

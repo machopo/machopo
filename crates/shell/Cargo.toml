@@ -72,6 +72,10 @@ percent-encoding.workspace = true
 # The server of a scenario's page whose body pauses (`navigate-paused`).
 net.workspace = true
 
+# The browser's limit on open files (`fd_limit`), through a safe API.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 # The system's double-click interval (`mouse`): a safe class method.
 # The renderer process's sandbox, and the system call numbers its policy
 # names.
