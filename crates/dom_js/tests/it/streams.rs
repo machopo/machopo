@@ -2305,6 +2305,103 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
     assert!(stream_state.borrow().cancels.contains(&111));
 }
 
+/// A `fetch()` body that comes after `read()` settles the read's promise
+/// as script, with no checkpoint after: the value's `then` getter runs
+/// script, and a DOM callback it calls runs no microtasks as it returns
+/// (WPT's `response-body-read-task-handling.html`).
+#[test]
+fn a_fetch_body_that_comes_after_read_settles_its_promise_in_script() {
+    use dom_api::{
+        FetchStreamSink, FetchedResponse, FetchedResponseBody, StreamPullResult, StreamReadEvent,
+    };
+    use protocol::network::ResponseTainting;
+
+    /// A body that has nothing yet whenever it is pulled.
+    struct Late;
+    impl FetchStreamSink for Late {
+        fn pull_stream(&self, _: u64, _: usize) -> StreamPullResult {
+            StreamPullResult::Pending
+        }
+
+        fn cancel_stream(&self, _: u64) {}
+    }
+
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let load_sink = crate::fetch::Sink::default();
+    engine.set_load_sink(Box::new(load_sink.clone()));
+    engine.set_fetch_stream_sink(Box::new(Late));
+    engine
+        .create_window(engine.top_frame(), "https://example.test/", Instant::now())
+        .expect("a window");
+    let exec = |engine: &mut crate::TestEngine, source: &str| {
+        engine.run_classic_script(
+            engine.top_frame(),
+            &ClassicScript {
+                source,
+                url: "https://example.test/",
+                base_url: None,
+                line: 1,
+                muted: false,
+                use_credentials: false,
+                referrer_policy: dom::ReferrerPolicy::Default,
+            },
+        );
+        engine.perform_microtask_checkpoint();
+    };
+
+    exec(
+        &mut engine,
+        "var log = [];
+         var response;
+         fetch('/late').then(r => { response = r; });",
+    );
+    let id = load_sink
+        .take()
+        .into_iter()
+        .find_map(|sent| match sent {
+            crate::fetch::Sent::Fetch(request, _) => Some(request.id),
+            _ => None,
+        })
+        .expect("the fetch went out");
+    engine.fetch_response(
+        id,
+        Ok(FetchedResponse {
+            tainting: ResponseTainting::Basic,
+            url: "https://example.test/late".to_owned(),
+            redirected: false,
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: Vec::new(),
+            body: FetchedResponseBody::Stream(1),
+        }),
+    );
+    engine.perform_microtask_checkpoint();
+    exec(
+        &mut engine,
+        "Object.prototype.__defineGetter__('then', () => {
+             delete Object.prototype.then;
+             var ran = false;
+             Promise.resolve().then(() => { ran = true; });
+             document.createNodeIterator(document, -1, {
+                 acceptNode() { return NodeFilter.FILTER_ACCEPT; }
+             }).nextNode();
+             log.push('microtasks ran: ' + ran);
+             return undefined;
+         });
+         response.body.getReader().read().then(r => {
+             log.push('read: ' + new TextDecoder().decode(r.value));
+             testRunner.reportHarnessResults(log.join(' / '));
+         });",
+    );
+    assert_eq!(engine.take_harness_results(), None, "nothing to read yet");
+
+    engine.fetch_stream_event(1, StreamReadEvent::Chunk(b"late".to_vec()));
+    assert_eq!(
+        engine.take_harness_results().expect("reported"),
+        "microtasks ran: false / read: late"
+    );
+}
+
 #[test]
 fn encoding_streams_decode_encode_surrogates_bom_and_tamper_resistance() {
     let out = run(

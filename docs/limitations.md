@@ -348,7 +348,6 @@
   - guest 只能在 `start` 裡等待（WASI 的時鐘）；它讀到的時鐘降到 100 µs。guest trap 時印到 console、不分派 `error`，那個 script 的 Store 結束。它印的最後一行沒有換行時，要到 Store 丟掉（換頁）才印出來。
   - TodoMVC 的 guest（`crates/dom_wasm/tests/guests/todomvc.c`）不保存 todo（JS 版在這裡也只存在記憶體裡）；最多 64 個 todo、標題最多 255 byte（超過的截掉），`trim` 只認 ASCII 的空白。JS 版會丟例外的地方（要找的元素不見了）它直接從 listener 回來。
   - 換到另一種文件時整頁換 engine（renderer 拿著的前一份 DOM 的東西都放掉）；DevTools 連著時換 engine 沒有測過。
-- `fetch()` 的 body（和讀 Browser 那一側的 blob）在 `read()` 之後才到時，完成那次讀取的不算進了 script：resolve 時叫到的 script（例如 `Object.prototype` 上的 `then` getter）再呼叫 DOM 的 callback（`NodeIterator` 的 filter 之類），callback 返回時跑 microtask checkpoint，HTML 在這裡沒有（debug build 斷言）。WPT 的 `fetch/api/response/response-body-read-task-handling.html` 只在 body 晚到時碰到，結果看時間。
 
 ## Bindings 和 DOM API
 

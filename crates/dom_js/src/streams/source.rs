@@ -819,6 +819,11 @@ fn finish_host_pull(
     pending: PendingRemotePull,
     initial: RawPoll,
 ) {
+    // Script, with no checkpoint after (the task's own comes once this
+    // returns): what is enqueued settles a read's promise with an object,
+    // whose `then` getter may run script, and a DOM callback returning
+    // there must run no microtasks (Blink's resolver runs none either).
+    let _entry = bindings::trace::enter_script();
     let controller = v8::Local::new(scope, &pending.controller);
     let max_bytes = compute_max_bytes(scope, controller);
     let action = advance_source(scope, pending.source_id, Some(initial), max_bytes);
