@@ -432,3 +432,168 @@ child.onload = () => {
         "selecting in child iframe must clear top frame selection: {log}"
     );
 }
+
+/// Cross-shadow `Selection.getComposedRanges()`, dual-track legacy API,
+/// `Range` reverse updates, shadow host removal rescoping, flat-tree
+/// `containsNode()`, and real mouse drag / Shift+click / double-click across
+/// open and closed shadow boundaries.
+#[test]
+fn cross_shadow_selection_api_and_mouse_interactions() {
+    use protocol::input::{InputEvent, Modifiers, MouseButton};
+
+    let url = page(
+        "cross-shadow-selection.html",
+        r#"<!DOCTYPE html>
+<style>
+  html, body { margin: 0; font: 16px/20px monospace; }
+  p, div { margin: 0; }
+</style>
+<p id="line">pre<span id="openHost"></span>mid<span id="closedHost"></span>end</p>
+<div id="api"></div>
+<script>
+const log = [];
+const openHost = document.getElementById('openHost');
+const openRoot = openHost.attachShadow({ mode: 'open' });
+openRoot.innerHTML = '<span>OPEN</span>';
+
+const closedHost = document.getElementById('closedHost');
+const closedRoot = closedHost.attachShadow({ mode: 'closed' });
+closedRoot.innerHTML = '<span>CLOSED</span>';
+
+// 1. JS Selection API checks (getComposedRanges, TypeError, direction,
+//    range reverse sync, host removal, flat-tree containsNode).
+(() => {
+  const api = document.getElementById('api');
+  api.innerHTML = 'L<div id="h1"><span id="unslotted">U</span></div><div id="h2"></div>R';
+  const h1 = api.querySelector('#h1');
+  const h2 = api.querySelector('#h2');
+  const unslotted = api.querySelector('#unslotted');
+  const sr1 = h1.attachShadow({ mode: 'open' });
+  sr1.innerHTML = '<div id="ih"></div>';
+  const ih = sr1.querySelector('#ih');
+  const ir = ih.attachShadow({ mode: 'closed' });
+  ir.innerHTML = 'INNER';
+  const sr2 = h2.attachShadow({ mode: 'closed' });
+  sr2.innerHTML = 'TWO';
+  const sel = getSelection();
+
+  // TypeError on non-ShadowRoot entry.
+  let threw = false;
+  try { sel.getComposedRanges({ shadowRoots: [h1] }); } catch (e) { threw = e instanceof TypeError; }
+  log.push('typeErr=' + threw);
+
+  // Cross-shadow forward & backward direction + nested rescoping.
+  sel.setBaseAndExtent(ir.firstChild, 1, sr2.firstChild, 2);
+  const rNone = sel.getComposedRanges()[0];
+  const rBoth = sel.getComposedRanges({ shadowRoots: [ir, sr2] })[0];
+  log.push(`crossFwd=${sel.direction}:${sel.isCollapsed}:${sel.rangeCount}:${rNone.startContainer === api}:${rNone.startOffset}:${rNone.endOffset}:${rBoth.startContainer === ir.firstChild}:${rBoth.endContainer === sr2.firstChild}`);
+
+  sel.setBaseAndExtent(sr2.firstChild, 2, ir.firstChild, 1);
+  log.push(`crossBack=${sel.direction}:${sel.getComposedRanges({ shadowRoots: [ir, sr2] })[0].startContainer === ir.firstChild}`);
+
+  // Range reverse sync via setEnd crossing into shadow root.
+  sel.setBaseAndExtent(api.firstChild, 0, api.firstChild, 1);
+  const live = sel.getRangeAt(0);
+  live.setEnd(sr2.firstChild, 2);
+  const rc = sel.getComposedRanges({ shadowRoots: [sr2] })[0];
+  log.push(`revSync=${live.collapsed}:${sel.anchorNode === sr2.firstChild}:${rc.startContainer === api.firstChild}:${rc.endContainer === sr2.firstChild}`);
+
+  // Removing shadow host leaves old Range untouched while rescoping Selection.
+  sel.setBaseAndExtent(sr2.firstChild, 0, sr2.firstChild, 3);
+  const held = sel.getRangeAt(0);
+  h2.remove();
+  const afterRm = sel.getComposedRanges({ shadowRoots: [sr2] })[0];
+  log.push(`rm=${held.startContainer === sr2.firstChild}:${sel.rangeCount}:${sel.anchorNode === api}:${afterRm.startContainer === api}:${afterRm.startOffset === afterRm.endOffset}`);
+
+  // containsNode rejects unslotted host child.
+  sel.selectAllChildren(h1);
+  log.push('unslotted=' + sel.containsNode(unslotted));
+
+  sel.removeAllRanges();
+  api.remove();
+})();
+
+window.addEventListener('mouseup', e => {
+  const s = getSelection();
+  const cr = s.getComposedRanges({ shadowRoots: [openRoot, closedRoot] });
+  const label = e.detail === 2 ? 'dbl' : e.shiftKey ? 'shift' : 'drag';
+  log.push(`${label}=${s.toString()}[${s.direction}:cr=${cr.length}:${cr[0] ? cr[0].collapsed : 'none'}]`);
+  document.title = log.join('|');
+});
+</script>"#,
+    );
+
+    let down = |x, y, click_count, modifiers| InputEvent::MouseDown {
+        x,
+        y,
+        button: MouseButton::Left,
+        buttons: MouseButton::Left.buttons_bit(),
+        modifiers,
+        click_count,
+    };
+    let move_to = |x, y| InputEvent::MouseMove {
+        x,
+        y,
+        buttons: MouseButton::Left.buttons_bit(),
+        modifiers: Modifiers::NONE,
+    };
+    let up = |x, y, click_count, modifiers| InputEvent::MouseUp {
+        x,
+        y,
+        button: MouseButton::Left,
+        buttons: 0,
+        modifiers,
+        click_count,
+    };
+
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    // Monospace 16px: each glyph is ~9.6px wide (`preOPENmidCLOSEDend` = 19 chars, ~182px).
+    let input = [
+        // 1. Drag from `pre` (light DOM) into `OPEN` (open shadow root) and across to `CLOSED` (closed shadow root).
+        down(10.0, 10.0, 1, Modifiers::NONE),
+        move_to(145.0, 10.0),
+        up(145.0, 10.0, 1, Modifiers::NONE),
+        // 2. Shift+click to extend into `end` (light DOM after closed shadow).
+        down(185.0, 10.0, 1, shift),
+        up(185.0, 10.0, 1, shift),
+        // 3. Double-click on the continuous word `preOPENmidCLOSEDend` spanning light + open + closed shadow.
+        down(50.0, 10.0, 2, Modifiers::NONE),
+        up(50.0, 10.0, 2, Modifiers::NONE),
+    ];
+
+    let frame = headless::render_after_input(&url, Size::new(300, 120), 1.0, true, &input)
+        .expect("page renders");
+    let log = frame.title.unwrap_or_default();
+    let entries: Vec<&str> = log.split('|').collect();
+    assert!(entries.contains(&"typeErr=true"), "log: {log}");
+    assert!(
+        entries.contains(&"crossFwd=forward:true:1:true:1:3:true:true"),
+        "log: {log}"
+    );
+    assert!(entries.contains(&"crossBack=backward:true"), "log: {log}");
+    assert!(
+        entries.contains(&"revSync=true:true:true:true"),
+        "log: {log}"
+    );
+    assert!(entries.contains(&"rm=true:1:true:true:true"), "log: {log}");
+    assert!(entries.contains(&"unslotted=false"), "log: {log}");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.starts_with("drag=") && e.contains("OPENmidCL") && e.contains("cr=1:false")),
+        "cross-shadow drag failed: {log}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.starts_with("shift=") && e.contains("OPENmidCLOSEDend")),
+        "cross-shadow Shift+click failed: {log}"
+    );
+    assert!(
+        entries.contains(&"dbl=preOPENmidCLOSEDend[forward:cr=1:false]"),
+        "cross-shadow double-click word failed: {log}"
+    );
+}

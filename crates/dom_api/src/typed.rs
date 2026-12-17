@@ -2741,6 +2741,20 @@ impl<F: DictFront> DictHandle<F> for Option<FontFaceListArg<F::Node>> {
     }
 }
 
+/// An init dictionary's `sequence<ShadowRoot>` (`GetComposedRangesOptions.shadowRoots`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowRootListArg<N>(pub Vec<N>);
+
+impl<F: DictFront> DictHandle<F> for Option<ShadowRootListArg<F::Node>> {
+    fn read(front: &mut F, dict: &F::Dict, member: MemberName) -> Option<Option<Self>> {
+        Some(Some(
+            front
+                .dict_objects::<dom::Node>(dict, member, "ShadowRoot")?
+                .map(ShadowRootListArg),
+        ))
+    }
+}
+
 /// Taken `(CSSOMString or BufferSource)` argument prior to copying bytes.
 pub enum FontFaceSourceTaken<A> {
     Text(String),

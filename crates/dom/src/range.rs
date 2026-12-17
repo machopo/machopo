@@ -250,6 +250,7 @@ impl<'gc> Cx<'_, 'gc> {
                 }
             }
         });
+        self.selection_removing(document, parent, node, index);
         self.node_iterators_removing(document, node);
     }
 

@@ -9,9 +9,10 @@
 //! selection is collapsed in the editing host that has the focus, its
 //! caret (`caret`).
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use dom::{Cx, FlatChildren, LocalToken, NodeId, NodeKind, NodeRef, names};
+use dom::{Cx, FlatBoundary, FlatChildren, LocalToken, NodeId, NodeKind, NodeRef, names};
 use paint::TextSelection;
 
 /// Adds what `document`'s selection draws as selected to `out`, in the
@@ -23,22 +24,23 @@ pub(crate) fn add_document<'gc>(
     is_rendered: &dyn Fn(NodeId) -> bool,
     out: &mut HashMap<NodeId, TextSelection>,
 ) {
-    let Some(range) = cx.document_selection_range(document) else {
+    let Some((start, end)) = cx.document_selection_composed_endpoints(document) else {
         return;
     };
-    let ((start, start_offset), (end, end_offset)) = (cx.range_start(range), cx.range_end(range));
-    if NodeRef::ptr_eq(start, end) && start_offset == end_offset {
+    if NodeRef::ptr_eq(start.0, end.0) && start.1 == end.1 {
         return;
     }
+    let mut b_start = cx.to_flat_boundary(start, document);
+    let mut b_end = cx.to_flat_boundary(end, document);
+    match cx.flat_boundary_cmp(b_start, b_end) {
+        Ordering::Equal => return,
+        Ordering::Greater => std::mem::swap(&mut b_start, &mut b_end),
+        Ordering::Less => {}
+    }
     let mut selected = Vec::new();
-    for_each_selected(
-        cx,
-        (start, start_offset),
-        (end, end_offset),
-        |node, range| {
-            selected.push((node, range));
-        },
-    );
+    for_each_selected(cx, b_start, b_end, |node, range| {
+        selected.push((node, range));
+    });
     // The last node laid out is where the selection ends (Blink's `kEnd`
     // state): a text before it goes on past its data, it doesn't.
     if let Some((node, range)) = selected
@@ -61,49 +63,38 @@ fn is_br<'gc>(cx: &Cx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
     })
 }
 
-/// Each node from boundary point `start` to `end` in flat tree order (as
-/// Blink's `LayoutSelection` goes through the layout tree: a host's shadow
-/// tree is in it, its children where slots put them), with the part of a
-/// text's data in the range: from the start's offset in the start's node
-/// (else 0) to the end's in the end's (else `u32::MAX`, past the data);
-/// 0..1 for another.
+/// Each node from resolved flat-tree boundary `start` to `end` in flat-tree
+/// preorder (Blink's `LayoutSelection`), with the part of each `#text`'s data
+/// in the range: from the start's offset in the start's text node (else 0) to
+/// the end's in the end's (else `u32::MAX`, past the data); `0..1` for others.
 fn for_each_selected<'gc>(
     cx: &Cx<'_, 'gc>,
-    (start, start_offset): (NodeRef<'gc>, u32),
-    (end, end_offset): (NodeRef<'gc>, u32),
+    start: FlatBoundary<'gc>,
+    end: FlatBoundary<'gc>,
     mut each: impl FnMut(NodeRef<'gc>, std::ops::Range<u32>),
 ) {
-    let is_data = |node: NodeRef<'gc>| cx.kind(node).is_character_data();
-    let child_at = |node: NodeRef<'gc>, offset: u32| {
-        let offset = usize::try_from(offset).expect("a `u32` fits a `usize`");
-        std::iter::successors(cx.first_child(node), |child| cx.next_sibling(*child)).nth(offset)
+    let (first, start_text) = match start {
+        FlatBoundary::TextPoint(node, offset) => (node, Some((node, offset))),
+        FlatBoundary::BeforeNode(node) => (node, None),
+        FlatBoundary::EndOfDocument => return,
     };
-    // The first node at or after the start, and the node the end is just
-    // before (none when the end is in character data, which is the last).
-    let first = if is_data(start) {
-        Some(start)
-    } else {
-        child_at(start, start_offset).or_else(|| after_subtree(cx, start))
-    };
-    let stop = if is_data(end) {
-        None
-    } else {
-        child_at(end, end_offset).or_else(|| after_subtree(cx, end))
-    };
-    let Some(first) = first else {
-        return;
+    let (stop, end_text) = match end {
+        FlatBoundary::TextPoint(node, offset) => (None, Some((node, offset))),
+        FlatBoundary::BeforeNode(node) => (Some(node), None),
+        FlatBoundary::EndOfDocument => (None, None),
     };
     flat_tree_from(cx, first, |node| {
         if stop.is_some_and(|stop| NodeRef::ptr_eq(stop, node)) {
             return false;
         }
-        let from = if NodeRef::ptr_eq(node, start) {
-            start_offset
-        } else {
-            0
+        let from = match start_text {
+            Some((sn, off)) if NodeRef::ptr_eq(sn, node) => off,
+            _ => 0,
         };
-        if NodeRef::ptr_eq(node, end) && is_data(end) {
-            each(node, from..end_offset);
+        if let Some((en, off)) = end_text
+            && NodeRef::ptr_eq(en, node)
+        {
+            each(node, from..off);
             return false;
         }
         if cx.kind(node) == NodeKind::Text {
@@ -161,18 +152,6 @@ fn flat_tree_from<'a, 'b, 'gc>(
     }
 }
 
-/// The node after `node`'s subtree in tree order.
-fn after_subtree<'gc>(cx: &Cx<'_, 'gc>, node: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
-    let mut at = Some(node);
-    while let Some(node) = at {
-        if let Some(next) = cx.next_sibling(node) {
-            return Some(next);
-        }
-        at = cx.parent(node);
-    }
-    None
-}
-
 /// Where `document`'s caret is (Blink's `FrameCaret`), if it shows one:
 /// the collapsed selection's, in the editable content of its focused
 /// element (an editing host or in one), where the user could type;
@@ -186,8 +165,8 @@ pub(crate) fn caret<'gc>(
     text: &mut layout::TextContext,
 ) -> Option<paint::Caret> {
     let focused = cx.focused_element(document)?;
-    let range = cx.document_selection_range(document)?;
-    let ((container, offset), (end, end_offset)) = (cx.range_start(range), cx.range_end(range));
+    let ((container, offset), (end, end_offset)) =
+        cx.document_selection_composed_endpoints(document)?;
     if !NodeRef::ptr_eq(container, end) || offset != end_offset {
         return None;
     }

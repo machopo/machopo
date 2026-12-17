@@ -24,18 +24,18 @@ pub(crate) enum PageDragGranularity {
 }
 
 /// Active primary-button text-selection drag on general page content
-/// (`FrameMouse::page_drag`).
+/// (`FrameMouse::page_drag`). Supports crossing author open/closed shadow
+/// boundaries while excluding UA shadow trees and staying clamped inside an
+/// enclosing `contenteditable` editing host.
 pub(crate) struct PageSelectionDrag {
     pub(crate) document: NodeRoot,
-    /// Root of the tree scope (`Document` or `ShadowRoot`) for same-tree
-    /// selection containment.
-    tree_root: NodeRoot,
     /// Enclosing editing host when the drag started inside `contenteditable`,
     /// keeping drag endpoints clamped within that host.
     editing_host: Option<NodeRoot>,
-    /// Anchor span `[anchor_start, anchor_end]`: collapsed for single/Shift
-    /// click, initial word for double-click, initial paragraph for triple-click,
-    /// or atomic `user-select: all` element contents.
+    /// Anchor span `[anchor_start, anchor_end]` (in shadow-including tree
+    /// order): collapsed for single/Shift click, initial word for double-click,
+    /// initial paragraph for triple-click, or atomic `user-select: all`
+    /// element contents.
     anchor_start: (NodeRoot, u32),
     anchor_end: (NodeRoot, u32),
     granularity: PageDragGranularity,
@@ -116,7 +116,6 @@ pub(crate) fn mouse_down<H: ScriptHost>(
         Select {
             event_target: NodeRoot,
             fire_selectstart_event: bool,
-            tree_root: NodeRoot,
             editing_host: Option<NodeRoot>,
             anchor_start: (NodeRoot, u32),
             anchor_end: (NodeRoot, u32),
@@ -161,18 +160,17 @@ pub(crate) fn mouse_down<H: ScriptHost>(
         {
             let tree_root = cx.root_node(all_el, false);
             if !is_ua_shadow_root(cx, tree_root) {
-                let end = child_count(cx, all_el);
-                let start_bp = (cx.root(all_el), 0);
-                let end_bp = (cx.root(all_el), end);
+                let (start_bp, end_bp) = user_select_all_bounds(cx, all_el);
+                let start_root = root_bp(cx, start_bp);
+                let end_root = root_bp(cx, end_bp);
                 return DownPlan::Select {
                     event_target: cx.root(all_el),
                     fire_selectstart_event: true,
-                    tree_root: cx.root(tree_root),
                     editing_host: None,
-                    anchor_start: start_bp.clone(),
-                    anchor_end: end_bp.clone(),
-                    range_start: start_bp,
-                    range_end: end_bp,
+                    anchor_start: start_root.clone(),
+                    anchor_end: end_root.clone(),
+                    range_start: start_root,
+                    range_end: end_root,
                     backward: false,
                     granularity: PageDragGranularity::Character,
                 };
@@ -185,17 +183,15 @@ pub(crate) fn mouse_down<H: ScriptHost>(
         let Some(point_bp) = caret_hit_to_boundary(cx, doc, caret) else {
             return DownPlan::ClearOnly;
         };
-        let tree_root = cx.root_node(point_bp.0, false);
         let editing_host = cx.editing_host_of(point_bp.0);
 
         if click_count >= 3 {
-            let (p_start, p_end) = paragraph_bounds_at(cx, point_bp, tree_root, editing_host);
+            let (p_start, p_end) = paragraph_bounds_at(cx, doc, point_bp, editing_host);
             let start_root = root_bp(cx, p_start);
             let end_root = root_bp(cx, p_end);
             return DownPlan::Select {
                 event_target: start_root.0.clone(),
                 fire_selectstart_event: true,
-                tree_root: cx.root(tree_root),
                 editing_host: editing_host.map(|h| cx.root(h)),
                 anchor_start: start_root.clone(),
                 anchor_end: end_root.clone(),
@@ -207,13 +203,12 @@ pub(crate) fn mouse_down<H: ScriptHost>(
         }
 
         if click_count == 2 {
-            let (w_start, w_end) = word_bounds_at(cx, point_bp, tree_root, editing_host);
+            let (w_start, w_end) = word_bounds_at(cx, doc, point_bp, editing_host);
             let start_root = root_bp(cx, w_start);
             let end_root = root_bp(cx, w_end);
             return DownPlan::Select {
                 event_target: start_root.0.clone(),
                 fire_selectstart_event: true,
-                tree_root: cx.root(tree_root),
                 editing_host: editing_host.map(|h| cx.root(h)),
                 anchor_start: start_root.clone(),
                 anchor_end: end_root.clone(),
@@ -226,7 +221,7 @@ pub(crate) fn mouse_down<H: ScriptHost>(
 
         if shift
             && let Some(existing_anchor) = crate::selection::current_anchor(cx, doc)
-            && Gc::ptr_eq(cx.root_node(existing_anchor.0, false), tree_root)
+            && !is_ua_shadow_root(cx, cx.root_node(existing_anchor.0, false))
         {
             let existing_host = cx.editing_host_of(existing_anchor.0);
             let clamped_focus = if let Some(eh) = existing_host {
@@ -249,7 +244,6 @@ pub(crate) fn mouse_down<H: ScriptHost>(
             return DownPlan::Select {
                 event_target: anchor_root.0.clone(),
                 fire_selectstart_event: fire,
-                tree_root: cx.root(tree_root),
                 editing_host: existing_host.map(|h| cx.root(h)),
                 anchor_start: anchor_root.clone(),
                 anchor_end: anchor_root,
@@ -264,7 +258,6 @@ pub(crate) fn mouse_down<H: ScriptHost>(
         DownPlan::Select {
             event_target: point_root.0.clone(),
             fire_selectstart_event: true,
-            tree_root: cx.root(tree_root),
             editing_host: editing_host.map(|h| cx.root(h)),
             anchor_start: point_root.clone(),
             anchor_end: point_root.clone(),
@@ -288,7 +281,6 @@ pub(crate) fn mouse_down<H: ScriptHost>(
         DownPlan::Select {
             event_target,
             fire_selectstart_event,
-            tree_root,
             editing_host,
             anchor_start,
             anchor_end,
@@ -302,16 +294,14 @@ pub(crate) fn mouse_down<H: ScriptHost>(
             }
             let applied = host.mutate(|cx| {
                 let doc = document.get(cx.gc);
-                let root = tree_root.get(cx.gc);
-                let Some(start) = clamp_bp_in_tree(cx, doc, root, &range_start) else {
+                let Some(start) = clamp_bp_in_document(cx, doc, &range_start) else {
                     return false;
                 };
-                let Some(end) = clamp_bp_in_tree(cx, doc, root, &range_end) else {
+                let Some(end) = clamp_bp_in_document(cx, doc, &range_end) else {
                     return false;
                 };
                 let (start, end, dir_back) = if backward {
-                    let (s, e, b) = order_points(cx, end, start);
-                    (s, e, b)
+                    order_points(cx, end, start)
                 } else {
                     order_points(cx, start, end)
                 };
@@ -324,7 +314,6 @@ pub(crate) fn mouse_down<H: ScriptHost>(
             claim_selection_focus(host, document);
             Some(PageSelectionDrag {
                 document: document.clone(),
-                tree_root,
                 editing_host,
                 anchor_start,
                 anchor_end,
@@ -338,7 +327,8 @@ pub(crate) fn mouse_down<H: ScriptHost>(
 /// Extends an active general-page selection drag to viewport `point`.
 /// Preserves the last valid endpoint when the pointer crosses `user-select: none`
 /// (unless anchored inside an editing host, in which case it clamps within that
-/// editing host) or another tree scope.
+/// editing host) or a non-selectable control; allows crossing author open and
+/// closed shadow boundaries.
 pub(crate) fn mouse_drag<H: ScriptHost>(
     host: &mut H,
     drag: &mut PageSelectionDrag,
@@ -347,11 +337,10 @@ pub(crate) fn mouse_drag<H: ScriptHost>(
     drag.last_point = point;
     host.mutate(|cx| {
         let doc = drag.document.get(cx.gc);
-        let root = drag.tree_root.get(cx.gc);
-        let Some(anchor_start) = clamp_bp_in_tree(cx, doc, root, &drag.anchor_start) else {
+        let Some(anchor_start) = clamp_bp_in_document(cx, doc, &drag.anchor_start) else {
             return false;
         };
-        let Some(anchor_end) = clamp_bp_in_tree(cx, doc, root, &drag.anchor_end) else {
+        let Some(anchor_end) = clamp_bp_in_document(cx, doc, &drag.anchor_end) else {
             return false;
         };
         let editing_host = drag.editing_host.as_ref().map(|h| h.get(cx.gc));
@@ -371,10 +360,10 @@ pub(crate) fn mouse_drag<H: ScriptHost>(
             let Some(bp) = caret_hit_to_boundary(cx, doc, caret) else {
                 return false;
             };
-            if !Gc::ptr_eq(cx.root_node(bp.0, false), root) {
+            if !cx.is_inclusive_ancestor(eh, bp.0) {
                 return false;
             }
-            expand_for_granularity(cx, bp, drag.granularity, root, Some(eh))
+            expand_for_granularity(cx, doc, bp, drag.granularity, Some(eh))
         } else {
             let Some(pos) = cx
                 .with_layout(doc, |layout| layout.page_position_for_point(cx, doc, point))
@@ -396,9 +385,9 @@ pub(crate) fn mouse_drag<H: ScriptHost>(
             if drag.granularity == PageDragGranularity::Character
                 && let Some(hit_el) = pos.hit_element.and_then(|id| cx.node_by_id(id))
                 && let Some(all_el) = outermost_user_select_all(cx, hit_el)
-                && Gc::ptr_eq(cx.root_node(all_el, false), root)
+                && !is_ua_shadow_root(cx, cx.root_node(all_el, false))
             {
-                ((all_el, 0), (all_el, child_count(cx, all_el)))
+                user_select_all_bounds(cx, all_el)
             } else {
                 let Some(caret) = pos.caret else {
                     return false;
@@ -406,10 +395,7 @@ pub(crate) fn mouse_drag<H: ScriptHost>(
                 let Some(bp) = caret_hit_to_boundary(cx, doc, caret) else {
                     return false;
                 };
-                if !Gc::ptr_eq(cx.root_node(bp.0, false), root) {
-                    return false;
-                }
-                expand_for_granularity(cx, bp, drag.granularity, root, None)
+                expand_for_granularity(cx, doc, bp, drag.granularity, None)
             }
         };
 
@@ -460,17 +446,30 @@ pub(crate) fn select_all<H: ScriptHost>(
     true
 }
 
+fn user_select_all_bounds<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    all_el: NodeRef<'gc>,
+) -> (BoundaryPoint<'gc>, BoundaryPoint<'gc>) {
+    if cx.is_shadow_host(all_el)
+        && let Some(sr) = cx.shadow_root(all_el)
+        && !is_ua_shadow_root(cx, sr)
+    {
+        return ((sr, 0), (sr, child_count(cx, sr)));
+    }
+    ((all_el, 0), (all_el, child_count(cx, all_el)))
+}
+
 fn expand_for_granularity<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
     bp: BoundaryPoint<'gc>,
     granularity: PageDragGranularity,
-    tree_root: NodeRef<'gc>,
     editing_host: Option<NodeRef<'gc>>,
 ) -> (BoundaryPoint<'gc>, BoundaryPoint<'gc>) {
     match granularity {
         PageDragGranularity::Character => (bp, bp),
-        PageDragGranularity::Word => word_bounds_at(cx, bp, tree_root, editing_host),
-        PageDragGranularity::Paragraph => paragraph_bounds_at(cx, bp, tree_root, editing_host),
+        PageDragGranularity::Word => word_bounds_at(cx, document, bp, editing_host),
+        PageDragGranularity::Paragraph => paragraph_bounds_at(cx, document, bp, editing_host),
     }
 }
 
@@ -479,9 +478,9 @@ fn combine_anchor_and_focus<'gc>(
     anchor: (BoundaryPoint<'gc>, BoundaryPoint<'gc>),
     focus: (BoundaryPoint<'gc>, BoundaryPoint<'gc>),
 ) -> (BoundaryPoint<'gc>, BoundaryPoint<'gc>, bool) {
-    if crate::range::position(cx, focus.0, anchor.0) == Ordering::Less {
+    if cx.shadow_including_position(focus.0, anchor.0) == Ordering::Less {
         (focus.0, anchor.1, true)
-    } else if crate::range::position(cx, focus.1, anchor.1) == Ordering::Greater {
+    } else if cx.shadow_including_position(focus.1, anchor.1) == Ordering::Greater {
         (anchor.0, focus.1, false)
     } else {
         (anchor.0, anchor.1, false)
@@ -493,7 +492,7 @@ fn order_points<'gc>(
     anchor: BoundaryPoint<'gc>,
     focus: BoundaryPoint<'gc>,
 ) -> (BoundaryPoint<'gc>, BoundaryPoint<'gc>, bool) {
-    if crate::range::position(cx, focus, anchor) == Ordering::Less {
+    if cx.shadow_including_position(focus, anchor) == Ordering::Less {
         (focus, anchor, true)
     } else {
         (anchor, focus, false)
@@ -504,15 +503,14 @@ fn root_bp<'gc>(cx: &ApiCx<'_, 'gc>, bp: BoundaryPoint<'gc>) -> (NodeRoot, u32) 
     (cx.root(bp.0), bp.1)
 }
 
-fn clamp_bp_in_tree<'gc>(
+fn clamp_bp_in_document<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
-    tree_root: NodeRef<'gc>,
     bp: &(NodeRoot, u32),
 ) -> Option<BoundaryPoint<'gc>> {
     let node = bp.0.get(cx.gc);
     if !Gc::ptr_eq(cx.root_node(node, true), document)
-        || !Gc::ptr_eq(cx.root_node(node, false), tree_root)
+        || is_ua_shadow_root(cx, cx.root_node(node, false))
     {
         return None;
     }
@@ -594,7 +592,7 @@ fn cannot_start_selection_on<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bo
 /// `<option>`, `<optgroup>`, or non-text-editable `<input>`) that handles its
 /// own pointer clicks instead of starting a page text selection.
 fn is_non_selectable_control<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
-    std::iter::successors(Some(node), |&n| cx.parent(n)).any(|n| {
+    std::iter::successors(Some(node), |&n| cx.flat_tree_parent(n)).any(|n| {
         let Some(local) = html_local_name(cx, n) else {
             return false;
         };
@@ -693,8 +691,8 @@ fn is_hidden_element<'gc>(cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) -> bool {
 
 fn enclosing_block<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
     start: NodeRef<'gc>,
-    tree_root: NodeRef<'gc>,
     editing_host: Option<NodeRef<'gc>>,
 ) -> NodeRef<'gc> {
     let mut cur = Some(start);
@@ -704,15 +702,15 @@ fn enclosing_block<'gc>(
         {
             return eh;
         }
-        if Gc::ptr_eq(node, tree_root) {
-            return tree_root;
+        if Gc::ptr_eq(node, document) {
+            return document;
         }
         if is_block_boundary(cx, node) {
             return node;
         }
-        cur = cx.parent(node);
+        cur = cx.flat_tree_parent(node);
     }
-    editing_host.unwrap_or(tree_root)
+    editing_host.unwrap_or(document)
 }
 
 struct InlineTextRun<'gc> {
@@ -747,8 +745,15 @@ impl<'gc> InlineRunCollector<'gc> {
         if self.stopped {
             return;
         }
-        let mut child = cx.first_child(container);
-        while let Some(node) = child {
+        if cx.is_shadow_host(container)
+            && cx
+                .shadow_root(container)
+                .is_some_and(|sr| is_ua_shadow_root(cx, sr))
+        {
+            return;
+        }
+        let children: Vec<_> = cx.flat_tree_children(container).collect();
+        for node in children {
             if self.stopped {
                 return;
             }
@@ -807,7 +812,6 @@ impl<'gc> InlineRunCollector<'gc> {
                 }
                 _ => {}
             }
-            child = cx.next_sibling(node);
         }
     }
 
@@ -833,18 +837,18 @@ impl<'gc> InlineRunCollector<'gc> {
 }
 
 /// Computes cross-inline UAX #29 word bounds around `bp` within its enclosing
-/// block, without crossing `<br>`, block boundaries, replaced elements, or
-/// `user-select: none` runs.
+/// flat-tree block, without crossing `<br>`, block boundaries, replaced
+/// elements, or `user-select: none` runs.
 fn word_bounds_at<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
     bp: BoundaryPoint<'gc>,
-    tree_root: NodeRef<'gc>,
     editing_host: Option<NodeRef<'gc>>,
 ) -> (BoundaryPoint<'gc>, BoundaryPoint<'gc>) {
     if cx.kind(bp.0) != NodeKind::Text {
         return (bp, bp);
     }
-    let block = enclosing_block(cx, bp.0, tree_root, editing_host);
+    let block = enclosing_block(cx, document, bp.0, editing_host);
     let mut collector = InlineRunCollector {
         anchor: bp.0,
         anchor_offset: bp.1,
@@ -868,13 +872,17 @@ fn word_bounds_at<'gc>(
         collector.resolve_start(w_start),
         collector.resolve_end(w_end),
     ) {
-        (Some(start), Some(end)) => (start, end),
+        (Some(start), Some(end)) => {
+            let (ordered_start, ordered_end, _) = order_points(cx, start, end);
+            (ordered_start, ordered_end)
+        }
         _ => (bp, bp),
     }
 }
 
-/// Returns whether `container` contains any `<br>` or nested block-boundary
-/// descendant (stopping before descending into nested blocks).
+/// Returns whether `container` contains any `<br>`, nested block-boundary,
+/// `user-select: none`, shadow host, or `<slot>` descendant (meaning triple-
+/// click must select flat-tree text runs rather than `(container, 0..n)`).
 fn block_has_sub_breaks<'gc>(cx: &ApiCx<'_, 'gc>, container: NodeRef<'gc>) -> bool {
     let mut child = cx.first_child(container);
     while let Some(node) = child {
@@ -883,6 +891,8 @@ fn block_has_sub_breaks<'gc>(cx: &ApiCx<'_, 'gc>, container: NodeRef<'gc>) -> bo
             && (html_local_name(cx, node) == Some(local::BR)
                 || is_block_boundary(cx, node)
                 || is_effective_user_select_none(cx, node)
+                || cx.is_shadow_host(node)
+                || cx.is_slot(node)
                 || block_has_sub_breaks(cx, node))
         {
             return true;
@@ -893,18 +903,20 @@ fn block_has_sub_breaks<'gc>(cx: &ApiCx<'_, 'gc>, container: NodeRef<'gc>) -> bo
 }
 
 /// Computes paragraph/block bounds for triple-click at `bp`:
-/// - For a clean block without `<br>`, nested blocks, or `user-select: none`
-///   subtrees, selects all children of the enclosing block `(block, 0)..(block, n)`.
-/// - Otherwise selects the contiguous inline segment delimited by `<br>`,
-///   nested blocks, or `user-select: none` boundaries around `bp`.
+/// - For a clean light/shadow block without `<br>`, nested blocks, shadow
+///   hosts, `<slot>`s, or `user-select: none` subtrees, selects all children
+///   of the enclosing block `(block, 0)..(block, n)`.
+/// - Otherwise selects the contiguous flat-tree inline segment delimited by
+///   `<br>`, nested blocks, or `user-select: none` boundaries around `bp`.
 fn paragraph_bounds_at<'gc>(
     cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
     bp: BoundaryPoint<'gc>,
-    tree_root: NodeRef<'gc>,
     editing_host: Option<NodeRef<'gc>>,
 ) -> (BoundaryPoint<'gc>, BoundaryPoint<'gc>) {
-    let block = enclosing_block(cx, bp.0, tree_root, editing_host);
+    let block = enclosing_block(cx, document, bp.0, editing_host);
     if cx.kind(block) == NodeKind::Element
+        && !cx.is_shadow_host(block)
         && !is_effective_user_select_none(cx, block)
         && !block_has_sub_breaks(cx, block)
     {
@@ -925,13 +937,16 @@ fn paragraph_bounds_at<'gc>(
         if collector.found_anchor
             && let (Some(first), Some(last)) = (collector.runs.first(), collector.runs.last())
         {
-            return (
-                (first.node, 0),
-                (last.node, last.end_u16.saturating_sub(last.start_u16)),
-            );
+            let first_bp = (first.node, 0);
+            let last_bp = (last.node, last.end_u16.saturating_sub(last.start_u16));
+            let (ordered_start, ordered_end, _) = order_points(cx, first_bp, last_bp);
+            return (ordered_start, ordered_end);
         }
     }
-    if cx.kind(block) == NodeKind::Element && !is_effective_user_select_none(cx, block) {
+    if cx.kind(block) == NodeKind::Element
+        && !cx.is_shadow_host(block)
+        && !is_effective_user_select_none(cx, block)
+    {
         ((block, 0), (block, child_count(cx, block)))
     } else {
         (bp, bp)

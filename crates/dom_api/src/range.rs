@@ -193,7 +193,22 @@ fn set_start_or_end<'gc>(
         let before_start = other_tree || position(cx, point, old_start) == Ordering::Less;
         (if before_start { point } else { old_start }, point)
     };
-    set_range(cx, this, new_start, new_end);
+    if let Some(selection) = cx.range_selection(this) {
+        let before = crate::selection::seen(cx, selection);
+        let old_composed = cx.selection_composed_endpoints(selection);
+        cx.set_range(this, new_start, new_end);
+        crate::selection::range_endpoint_set(
+            cx,
+            selection,
+            this,
+            old_composed,
+            point,
+            start,
+            before,
+        );
+    } else {
+        cx.set_range(this, new_start, new_end);
+    }
     Ok(())
 }
 

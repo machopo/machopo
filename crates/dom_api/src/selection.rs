@@ -21,11 +21,12 @@
 
 use std::cmp::Ordering;
 
-use dom::{BoundaryPoint, NodeKind, NodeRef, NodeRoot, Range, Selection, Window};
+use dom::{BoundaryPoint, FlatBoundary, NodeKind, NodeRef, NodeRoot, Range, Selection, Window};
 use elise::Gc;
 
 use crate::exception::ExceptionName;
-use crate::typed::{DomStr, Root, ScriptHost, ThenScript};
+use crate::interfaces::GetComposedRangesOptions;
+use crate::typed::{DomStr, OpFront, Root, ScriptHost, ThenScript};
 use crate::{ApiCx, ApiError};
 
 /// `document.getSelection()`: its selection, made the first time; null for
@@ -66,8 +67,33 @@ fn range_of<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>) -> Option<Gc<'gc
         .then_some(range)
 }
 
-/// Its anchor and focus: its range's start and end, the other way round if
-/// it is backward; none while it is empty.
+/// Its composed `(start, end)` boundary points in shadow-including tree order,
+/// or none while empty or while either endpoint left `this`'s document.
+fn composed_endpoints_of<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Selection>,
+) -> Option<(BoundaryPoint<'gc>, BoundaryPoint<'gc>)> {
+    let (start, end) = cx.selection_composed_endpoints(this)?;
+    (in_document(cx, this, start.0) && in_document(cx, this, end.0)).then_some((start, end))
+}
+
+/// Its composed `(anchor, focus)` endpoints: `(start, end)` forward, or
+/// `(end, start)` backward; none while empty.
+fn composed_anchor_and_focus<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Selection>,
+) -> Option<(BoundaryPoint<'gc>, BoundaryPoint<'gc>)> {
+    let (start, end) = composed_endpoints_of(cx, this)?;
+    Some(if cx.selection_is_backward(this) {
+        (end, start)
+    } else {
+        (start, end)
+    })
+}
+
+/// Its legacy single-tree anchor and focus (`anchorNode`/`focusNode`): its
+/// legacy `range`'s start and end (collapsed for cross-shadow selections), the
+/// other way round if backward; none while empty.
 fn anchor_and_focus<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Selection>,
@@ -81,8 +107,8 @@ fn anchor_and_focus<'gc>(
     })
 }
 
-/// What script sees of a selection: its anchor and its focus (which
-/// change places when its direction does); none while it is empty.
+/// What script observes of a selection (its composed anchor and focus); none
+/// while empty.
 pub(crate) type Seen<'gc> = Option<(BoundaryPoint<'gc>, BoundaryPoint<'gc>)>;
 
 fn same<'gc>(a: Seen<'gc>, b: Seen<'gc>) -> bool {
@@ -97,7 +123,7 @@ fn same<'gc>(a: Seen<'gc>, b: Seen<'gc>) -> bool {
 }
 
 pub(crate) fn seen<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>) -> Seen<'gc> {
-    anchor_and_focus(cx, this)
+    composed_anchor_and_focus(cx, this)
 }
 
 /// `selectionchange` scheduled at its document if what script sees of it
@@ -108,8 +134,8 @@ fn changed_since<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>, before: See
     }
 }
 
-/// Its range and direction set, `selectionchange` scheduled if script
-/// sees it change; whether it did.
+/// Its single-tree range and direction set, `selectionchange` scheduled if
+/// script sees it change; whether it did.
 fn set<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Selection>,
@@ -125,8 +151,30 @@ fn set<'gc>(
     changed
 }
 
-/// A new live range from `start` to `end` becomes its; the editing host
-/// to give the focus to if that changed it (`focus_host`).
+/// Sets a cross-shadow selection (with composed endpoints `start..end` and a
+/// collapsed single-tree `legacy_range`), scheduling `selectionchange` if
+/// observable state changed.
+fn set_composed<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Selection>,
+    legacy_range: Gc<'gc, Range>,
+    start: BoundaryPoint<'gc>,
+    end: BoundaryPoint<'gc>,
+    backward: bool,
+) -> bool {
+    let before = seen(cx, this);
+    cx.set_composed_selection(this, legacy_range, start, end, backward);
+    let changed = !same(seen(cx, this), before);
+    if changed {
+        cx.schedule_selectionchange(cx.selection_document(this));
+    }
+    changed
+}
+
+/// Selects `start..end` (in shadow-including tree order): single-tree fast
+/// path when both endpoints share a tree scope, or dual-track composed
+/// selection with legacy `range` collapsed at `end` when crossing shadow
+/// boundaries. Returns the editing host to focus if selection changed.
 fn select<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Selection>,
@@ -134,10 +182,14 @@ fn select<'gc>(
     end: BoundaryPoint<'gc>,
     backward: bool,
 ) -> Option<FocusHost<'gc>> {
-    let range = cx.create_range(start, end);
-    set(cx, this, Some(range), backward)
-        .then(|| focus_host(cx, this))
-        .flatten()
+    let changed = if Gc::ptr_eq(cx.root_node(start.0, false), cx.root_node(end.0, false)) {
+        let range = cx.create_range(start, end);
+        set(cx, this, Some(range), backward)
+    } else {
+        let legacy = cx.create_range(end, end);
+        set_composed(cx, this, legacy, start, end, backward)
+    };
+    changed.then(|| focus_host(cx, this)).flatten()
 }
 
 /// An editing host the Selection API put its document's selection in, to
@@ -176,7 +228,7 @@ impl ThenScript for FocusHostRoot {
 /// already, or its document's frame isn't the focused frame of its tree.
 /// Whether it can take the focus is the focusing's (it lays out).
 fn focus_host<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>) -> Option<FocusHost<'gc>> {
-    let (anchor, focus) = anchor_and_focus(cx, this)?;
+    let (anchor, focus) = composed_anchor_and_focus(cx, this)?;
     let host = cx.editing_host_of(anchor.0).or_else(|| {
         cx.selection_is_backward(this)
             .then(|| cx.editing_host_of(focus.0))
@@ -204,8 +256,8 @@ pub(crate) fn focused<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) {
         return;
     }
     let this = cx.document_selection(document);
-    let inside = range_of(cx, this).is_some_and(|range| {
-        [cx.range_start(range).0, cx.range_end(range).0]
+    let inside = composed_endpoints_of(cx, this).is_some_and(|(start, end)| {
+        [start.0, end.0]
             .into_iter()
             .all(|point| cx.is_inclusive_ancestor(element, point))
     });
@@ -220,8 +272,57 @@ pub(crate) fn focused<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) {
     set(cx, this, Some(range), false);
 }
 
-/// After script set `range` (its members, on a selection's range): the
-/// selection follows it, forward (Chrome's); if a boundary point left the
+/// After script set one endpoint of `range` (`setStart*`/`setEnd*` on a
+/// selection's live range): `range` already obeyed DOM's single-tree rule
+/// (collapsing on cross-tree updates), while the selection preserves a
+/// cross-shadow composed span whenever `point` remains in `this`'s document
+/// and does not invert past the opposite composed endpoint.
+pub(crate) fn range_endpoint_set<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Selection>,
+    range: Gc<'gc, Range>,
+    old_composed: Option<(BoundaryPoint<'gc>, BoundaryPoint<'gc>)>,
+    point: BoundaryPoint<'gc>,
+    is_start: bool,
+    before: Seen<'gc>,
+) {
+    if !in_document(cx, this, point.0) {
+        cx.set_selection(this, None, false);
+        changed_since(cx, this, before);
+        return;
+    }
+    let (new_start, new_end) = match old_composed
+        .filter(|(s, e)| in_document(cx, this, s.0) && in_document(cx, this, e.0))
+    {
+        Some((_, old_e)) if is_start => {
+            if cx.shadow_including_position(point, old_e) == Ordering::Greater {
+                (point, point)
+            } else {
+                (point, old_e)
+            }
+        }
+        Some((old_s, _)) => {
+            if cx.shadow_including_position(point, old_s) == Ordering::Less {
+                (point, point)
+            } else {
+                (old_s, point)
+            }
+        }
+        None => (point, point),
+    };
+    if Gc::ptr_eq(
+        cx.root_node(new_start.0, false),
+        cx.root_node(new_end.0, false),
+    ) {
+        cx.set_selection(this, Some(range), false);
+    } else {
+        cx.set_composed_selection(this, range, new_start, new_end, false);
+    }
+    changed_since(cx, this, before);
+}
+
+/// After script set `range` (its whole-range members, on a selection's range):
+/// the selection follows it, forward (Chrome's); if a boundary point left the
 /// selection's document, the selection is empty, and stays so if the
 /// range comes back. `before` is what script saw of the selection then.
 pub(crate) fn range_set<'gc>(
@@ -306,14 +407,16 @@ pub(crate) fn selection_type<'gc>(
     Ok(DomStr::fresh(name))
 }
 
-/// `direction`: `none` while empty or collapsed (Chrome's; the
-/// specification keeps a collapsed selection's), else `forward` or
-/// `backward`.
+/// `direction`: `none` while empty or collapsed in composed space (Chrome's;
+/// cross-shadow selections report `forward` or `backward` even though the
+/// legacy single-tree range is collapsed).
 pub(crate) fn direction<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Selection>,
 ) -> Result<DomStr<'gc>, ApiError> {
-    let name = if is_caret(cx, this).unwrap_or(true) {
+    let collapsed = composed_endpoints_of(cx, this)
+        .is_none_or(|(start, end)| Gc::ptr_eq(start.0, end.0) && start.1 == end.1);
+    let name = if collapsed {
         "none"
     } else if cx.selection_is_backward(this) {
         "backward"
@@ -341,6 +444,65 @@ pub(crate) fn get_range_at<'gc>(
     }
 }
 
+/// `getComposedRanges(options)` (W3C Selection API; Blink's
+/// `DOMSelection::getComposedRanges`): returns an empty sequence when empty,
+/// or a single `StaticRange` representing the composed selection rescoped out
+/// of any shadow tree not listed (nor a shadow-including inclusive ancestor of
+/// a listed root) in `options.shadowRoots`.
+pub(crate) fn get_composed_ranges<'gc, O: OpFront>(
+    op: &mut O,
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, Selection>,
+    options: &GetComposedRangesOptions<O::Node>,
+) -> Result<Vec<Gc<'gc, Range>>, ApiError> {
+    let mut shadow_roots = Vec::new();
+    if let Some(listed) = &options.shadowRoots {
+        shadow_roots.reserve(listed.0.len());
+        for handle in &listed.0 {
+            let node = op.node(cx, handle);
+            if !cx.is_shadow_root(node) {
+                return Err(ApiError::type_error(
+                    "Failed to execute 'getComposedRanges' on 'Selection': Failed to read the 'shadowRoots' property from 'GetComposedRangesOptions': Failed to convert value to 'ShadowRoot'.",
+                ));
+            }
+            shadow_roots.push(node);
+        }
+    }
+    let Some((mut start, mut end)) = composed_endpoints_of(cx, this) else {
+        return Ok(Vec::new());
+    };
+    let is_allowed = |root: NodeRef<'gc>| {
+        shadow_roots
+            .iter()
+            .any(|&sr| cx.is_shadow_including_inclusive_ancestor(root, sr))
+    };
+    while let Some(root) = cx.shadow_scope(start.0) {
+        if is_allowed(root) {
+            break;
+        }
+        let Some(host) = cx.shadow_host(root) else {
+            break;
+        };
+        let Some(parent) = cx.parent(host) else {
+            break;
+        };
+        start = (parent, cx.index(host));
+    }
+    while let Some(root) = cx.shadow_scope(end.0) {
+        if is_allowed(root) {
+            break;
+        }
+        let Some(host) = cx.shadow_host(root) else {
+            break;
+        };
+        let Some(parent) = cx.parent(host) else {
+            break;
+        };
+        end = (parent, cx.index(host).saturating_add(1));
+    }
+    Ok(vec![cx.create_static_range(start, end)])
+}
+
 /// `addRange(range)`: takes `range` itself, unless the selection has one
 /// already or `range` isn't in its document; forward (Chrome's).
 pub(crate) fn add_range<'gc>(
@@ -348,7 +510,7 @@ pub(crate) fn add_range<'gc>(
     this: Gc<'gc, Selection>,
     range: Gc<'gc, Range>,
 ) -> Result<Option<FocusHost<'gc>>, ApiError> {
-    if range_of(cx, this).is_some()
+    if composed_endpoints_of(cx, this).is_some()
         || !in_document(cx, this, cx.range_start(range).0)
         || !in_document(cx, this, cx.range_end(range).0)
     {
@@ -427,23 +589,19 @@ pub(crate) fn collapse<'gc>(
 }
 
 /// `collapseToStart()`, `collapseToEnd()`: a new collapsed range at its
-/// range's start or end; an empty one is an `InvalidStateError`.
+/// composed start or end; an empty one is an `InvalidStateError`.
 fn collapse_to<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Selection>,
     to_start: bool,
 ) -> Result<Option<FocusHost<'gc>>, ApiError> {
-    let Some(range) = range_of(cx, this) else {
+    let Some((start, end)) = composed_endpoints_of(cx, this) else {
         return Err(ApiError::Dom(crate::exception::DomException {
             name: ExceptionName::InvalidState,
             message: "There is no selection.".into(),
         }));
     };
-    let point = if to_start {
-        cx.range_start(range)
-    } else {
-        cx.range_end(range)
-    };
+    let point = if to_start { start } else { end };
     Ok(select(cx, this, point, point, false))
 }
 
@@ -461,26 +619,23 @@ pub(crate) fn collapse_to_end<'gc>(
     collapse_to(cx, this, false)
 }
 
-/// The range from `anchor` to `focus` (in either order) and whether it is
-/// backward; in different trees, collapsed at `focus` (setting a range's
-/// end in another tree collapses it there).
+/// Orders `anchor` and `focus` (both belonging to the same document,
+/// shadow-including) in shadow-including tree order, returning
+/// `(start, end, backward)`.
 fn ordered<'gc>(
     cx: &ApiCx<'_, 'gc>,
     anchor: BoundaryPoint<'gc>,
     focus: BoundaryPoint<'gc>,
 ) -> (BoundaryPoint<'gc>, BoundaryPoint<'gc>, bool) {
-    if !Gc::ptr_eq(cx.root_node(anchor.0, false), cx.root_node(focus.0, false)) {
-        return (focus, focus, false);
-    }
-    if crate::range::position(cx, focus, anchor) == Ordering::Less {
+    if cx.shadow_including_position(focus, anchor) == Ordering::Less {
         (focus, anchor, true)
     } else {
         (anchor, focus, false)
     }
 }
 
-/// `extend(node, offset)`: the anchor stays, the focus moves to the point
-/// (into another tree, both do); a new range. A node outside the document
+/// `extend(node, offset)`: the composed anchor stays, the focus moves to the
+/// point (supporting cross-shadow selections). A node outside the document
 /// changes nothing; an empty selection is an `InvalidStateError`, then the
 /// point's checks.
 pub(crate) fn extend<'gc>(
@@ -492,7 +647,7 @@ pub(crate) fn extend<'gc>(
     if !in_document(cx, this, node) {
         return Ok(None);
     }
-    let Some((anchor, _)) = anchor_and_focus(cx, this) else {
+    let Some((anchor, _)) = composed_anchor_and_focus(cx, this) else {
         return Err(ApiError::Dom(crate::exception::DomException {
             name: ExceptionName::InvalidState,
             message: "This Selection object doesn't have any Ranges.".into(),
@@ -570,6 +725,10 @@ pub(crate) fn contains_node<'gc>(
     let Some(range) = range_of(cx, this) else {
         return Ok(false);
     };
+    let document = cx.selection_document(this);
+    if !cx.is_in_flat_tree(node, document) {
+        return Ok(false);
+    }
     let (start, end) = (cx.range_start(range), cx.range_end(range));
     let Some(parent) = cx.parent(node) else {
         return Ok(false);
@@ -589,6 +748,91 @@ pub(crate) fn contains_node<'gc>(
     Ok(allow_partial.unwrap_or(false) || cx.kind(node) == NodeKind::Text)
 }
 
+/// Raw flat-tree text extraction fallback used only when no layout tree is
+/// attached (`NoLayout` headless tests) and the selection crosses shadow
+/// boundaries.
+fn raw_flat_tree_text<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    start: BoundaryPoint<'gc>,
+    end: BoundaryPoint<'gc>,
+    exclude_inert: bool,
+) -> String {
+    let mut b_start = cx.to_flat_boundary(start, document);
+    let mut b_end = cx.to_flat_boundary(end, document);
+    match cx.flat_boundary_cmp(b_start, b_end) {
+        Ordering::Equal => return String::new(),
+        Ordering::Greater => std::mem::swap(&mut b_start, &mut b_end),
+        Ordering::Less => {}
+    }
+    struct RawFlatWalk<'gc> {
+        b_start: FlatBoundary<'gc>,
+        b_end: FlatBoundary<'gc>,
+        exclude_inert: bool,
+        started: bool,
+        finished: bool,
+        out: String,
+    }
+    impl<'gc> RawFlatWalk<'gc> {
+        fn walk(&mut self, cx: &ApiCx<'_, 'gc>, node: NodeRef<'gc>) {
+            if self.finished {
+                return;
+            }
+            if matches!(self.b_end, FlatBoundary::BeforeNode(stop) if Gc::ptr_eq(stop, node)) {
+                self.finished = true;
+                return;
+            }
+            if matches!(self.b_start, FlatBoundary::BeforeNode(first) if Gc::ptr_eq(first, node)) {
+                self.started = true;
+            }
+            if cx.kind(node) == NodeKind::Text {
+                let from = match self.b_start {
+                    FlatBoundary::TextPoint(n, off) if Gc::ptr_eq(n, node) => {
+                        self.started = true;
+                        off
+                    }
+                    _ => 0,
+                };
+                let (to, end_here) = match self.b_end {
+                    FlatBoundary::TextPoint(n, off) if Gc::ptr_eq(n, node) => (off, true),
+                    _ => (u32::MAX, false),
+                };
+                if self.started
+                    && (!self.exclude_inert || !cx.is_inert(node))
+                    && from < to
+                    && let Some(cell) = cx.text_data(node)
+                {
+                    let from_usize = usize::try_from(from).unwrap_or(usize::MAX);
+                    let count = usize::try_from(to.saturating_sub(from)).unwrap_or(usize::MAX);
+                    self.out
+                        .push_str(&cell.borrow().utf16_substring(from_usize, count));
+                }
+                if end_here {
+                    self.finished = true;
+                }
+                return;
+            }
+            let children: Vec<_> = cx.flat_tree_children(node).collect();
+            for child in children {
+                self.walk(cx, child);
+                if self.finished {
+                    return;
+                }
+            }
+        }
+    }
+    let mut state = RawFlatWalk {
+        b_start,
+        b_end,
+        exclude_inert,
+        started: false,
+        finished: false,
+        out: String::new(),
+    };
+    state.walk(cx, document);
+    state.out
+}
+
 /// Computes the stringified selection value (`Selection.toString()` and copy).
 fn to_string_owned<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>) -> String {
     let doc = cx.selection_document(this);
@@ -597,31 +841,34 @@ fn to_string_owned<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Selection>) -> String
     {
         return text;
     }
-    let Some(range) = range_of(cx, this) else {
+    let Some((start, end)) = composed_endpoints_of(cx, this) else {
         return String::new();
     };
-    let start = cx.range_start(range);
-    let end = cx.range_end(range);
     if Gc::ptr_eq(start.0, end.0) && start.1 == end.1 {
         return String::new();
     }
-    let range_doc = cx.document_of(start.0);
-    if let Some(Some(rendered)) = cx.with_layout(range_doc, |layout| {
+    if let Some(Some(rendered)) = cx.with_layout(doc, |layout| {
         layout.rendered_text_in_range(cx, start, end, true)
     }) {
         return rendered;
     }
-    let raw = if !cx.has_seen_inert() && cx.topmost_modal_dialog(range_doc).is_none() {
-        crate::range::to_string(cx, range)
-    } else {
-        crate::range::to_string_excluding_inert(cx, range)
-    };
-    match raw {
-        Ok(DomStr::Fresh(s)) => s.into_owned(),
-        Ok(DomStr::Owned(s)) => s.to_str().into_owned(),
-        Ok(DomStr::InPlace(s)) => s.borrow().to_str().into_owned(),
-        _ => String::new(),
+    let exclude_inert = cx.has_seen_inert() || cx.topmost_modal_dialog(doc).is_some();
+    if let Some(range) = range_of(cx, this)
+        && Gc::ptr_eq(cx.root_node(start.0, false), cx.root_node(end.0, false))
+    {
+        let raw = if !exclude_inert {
+            crate::range::to_string(cx, range)
+        } else {
+            crate::range::to_string_excluding_inert(cx, range)
+        };
+        return match raw {
+            Ok(DomStr::Fresh(s)) => s.into_owned(),
+            Ok(DomStr::Owned(s)) => s.to_str().into_owned(),
+            Ok(DomStr::InPlace(s)) => s.borrow().to_str().into_owned(),
+            _ => String::new(),
+        };
     }
+    raw_flat_tree_text(cx, doc, start, end, exclude_inert)
 }
 
 /// `toString()`: for a focused non-password text control with a non-empty
@@ -636,29 +883,28 @@ pub(crate) fn to_string<'gc>(
     Ok(DomStr::fresh(to_string_owned(cx, this)))
 }
 
-/// Returns `document`'s current selection anchor boundary point if its
-/// selection has a live range in `document`.
+/// Returns `document`'s current composed selection anchor boundary point if
+/// its selection is non-empty in `document`.
 pub(crate) fn current_anchor<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
 ) -> Option<BoundaryPoint<'gc>> {
-    let _ = cx.document_selection_range(document)?;
+    let _ = cx.document_selection_composed_endpoints(document)?;
     let selection = cx.document_selection(document);
-    anchor_and_focus(cx, selection).map(|(anchor, _)| anchor)
+    composed_anchor_and_focus(cx, selection).map(|(anchor, _)| anchor)
 }
 
-/// Whether `document`'s selection currently has no range or a collapsed range.
+/// Whether `document`'s selection currently has no endpoints or is collapsed
+/// in composed space.
 pub(crate) fn is_empty_or_collapsed<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> bool {
-    if cx.document_selection_range(document).is_none() {
-        return true;
-    }
-    let selection = cx.document_selection(document);
-    is_caret(cx, selection).unwrap_or(true)
+    cx.document_selection_composed_endpoints(document)
+        .is_none_or(|(start, end)| Gc::ptr_eq(start.0, end.0) && start.1 == end.1)
 }
 
-/// Updates `document`'s selection from a user interaction (`start..end`,
-/// `backward`), creating a fresh live `Range` and scheduling `selectionchange`
-/// when the observable anchor/focus changed.
+/// Updates `document`'s selection from a user interaction (`start..end` in
+/// shadow-including tree order, `backward`), supporting both single-tree and
+/// cross-shadow selections, and scheduling `selectionchange` when observable
+/// anchor/focus changed.
 pub(crate) fn set_user_selection<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
@@ -670,14 +916,21 @@ pub(crate) fn set_user_selection<'gc>(
         return;
     }
     let selection = cx.document_selection(document);
-    let range = cx.create_range(start, end);
-    let _ = set(cx, selection, Some(range), backward);
+    if Gc::ptr_eq(cx.root_node(start.0, false), cx.root_node(end.0, false)) {
+        let range = cx.create_range(start, end);
+        let _ = set(cx, selection, Some(range), backward);
+    } else {
+        let legacy = cx.create_range(end, end);
+        let _ = set_composed(cx, selection, legacy, start, end, backward);
+    }
 }
 
-/// Clears `document`'s selection if it currently has a range, scheduling
-/// `selectionchange`. Returns whether a range was cleared.
+/// Clears `document`'s selection if it currently has any endpoints, scheduling
+/// `selectionchange`. Returns whether a selection was cleared.
 pub(crate) fn clear_document_selection<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> bool {
-    if cx.document_selection_range(document).is_none() {
+    if cx.document_selection_composed_endpoints(document).is_none()
+        && cx.document_selection_range(document).is_none()
+    {
         return false;
     }
     let selection = cx.document_selection(document);
@@ -692,7 +945,7 @@ pub(crate) fn selected_text_for_copy<'gc>(
 ) -> Option<String> {
     if cx.window_of(document).is_none()
         || cx.is_discarded(document)
-        || cx.document_selection_range(document).is_none()
+        || cx.document_selection_composed_endpoints(document).is_none()
     {
         return None;
     }
@@ -713,9 +966,10 @@ pub fn clear_selection_in_tree<'gc>(
         if except.is_some_and(|keep| Gc::ptr_eq(document, keep)) {
             continue;
         }
-        if let Some(range) = cx.document_selection_range(document) {
+        if cx.document_selection_composed_endpoints(document).is_some()
+            || cx.document_selection_range(document).is_some()
+        {
             let selection = cx.document_selection(document);
-            let _ = range;
             cx.set_selection(selection, None, false);
             cx.schedule_selectionchange(document);
         }

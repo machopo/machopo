@@ -203,7 +203,7 @@ pub use fetch::{
 pub use file_reader::{
     FileReaderData, FileReaderResult, FileReaderState, ProgressEventData, ReadAs, ReadStep,
 };
-pub use flat::FlatChildren;
+pub use flat::{FlatBoundary, FlatChildren};
 pub use font_loading::{
     CssConnectedFaceInput, FontFace, FontFaceAddOutcome, FontFaceDescriptorsInput,
     FontFaceErrorKind, FontFaceLoadStatus, FontFaceSetData, FontFaceSetDoneBatch,

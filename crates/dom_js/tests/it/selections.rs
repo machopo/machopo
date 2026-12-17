@@ -151,19 +151,21 @@ fn contents_of_the_selection() {
 }
 
 /// A shadow tree of the document is in it: the selection goes there, and
-/// its anchor is the node in the shadow tree (not the host). Its host
-/// removed, the selection's range stays in the shadow tree, out of the
-/// document: script sees the selection empty.
+/// `extend()` across a shadow boundary keeps a composed selection (`direction`
+/// and `getComposedRanges()`) while collapsing the legacy range to the
+/// composed end. Removing its host leaves the old JS-held `Range` in the
+/// shadow tree while rescoping the selection to the host's former position in
+/// its parent (Blink's `SelectionEditor::NodeWillBeRemoved`).
 #[test]
 fn a_selection_in_a_shadow_tree() {
     let mut env = page();
     assert_eq!(
         run(
             &mut env,
-            "const host = root.querySelector('#b'); const shadow = host.attachShadow({ mode: 'open' }); shadow.innerHTML = '<b id=s>in</b>'; const s = shadow.getElementById('s'); sel.collapse(s.firstChild, 1); log.push(state(), sel.anchorNode === s.firstChild); sel.extend(root, 0); log.push(state()); sel.collapse(s.firstChild, 1); const range = sel.getRangeAt(0); host.remove(); log.push(state(), sel.rangeCount, sel.anchorNode, sel.containsNode(s, true), error(() => sel.getRangeAt(0)), range.startContainer === s.firstChild); sel.addRange(document.createRange()); log.push(sel.rangeCount);",
+            "const host = root.querySelector('#b'); const shadow = host.attachShadow({ mode: 'open' }); shadow.innerHTML = '<b id=s>in</b>'; const s = shadow.getElementById('s'); sel.collapse(s.firstChild, 1); log.push(state(), sel.anchorNode === s.firstChild); sel.extend(root, 0); const cr = sel.getComposedRanges({ shadowRoots: [shadow] })[0]; log.push(state(), cr.startContainer === root, cr.startOffset, cr.endContainer === s.firstChild, cr.endOffset); sel.collapse(s.firstChild, 1); const range = sel.getRangeAt(0); host.remove(); const crAfter = sel.getComposedRanges({ shadowRoots: [shadow] })[0]; log.push(state(), sel.rangeCount, sel.anchorNode === root, sel.containsNode(s, true), sel.getRangeAt(0) !== range, range.startContainer === s.firstChild, crAfter.startContainer === root, crAfter.startOffset, crAfter.endOffset); sel.removeAllRanges(); sel.addRange(document.createRange()); log.push(sel.rangeCount);",
         ),
-        "#text 1 #text 1 none Caret / true / DIV 0 DIV 0 none Caret / empty none None / 0 /  / \
-         false / IndexSizeError / true / 1"
+        "#text 1 #text 1 none Caret / true / #text 1 #text 1 backward Caret / true / 0 / true / 1 / \
+         DIV 1 DIV 1 none Caret / 1 / true / false / true / true / true / 1 / 1 / 1"
     );
 }
 

@@ -6,11 +6,12 @@
 //! lockstep with actual CSS Text 3 phase-I processing instead of duplicating
 //! collapsing rules.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use computed_style::{ComputedStyle, Display, TableDisplay, UserSelect, Visibility};
 use dom::names::{self, NameId, QualifiedName, local};
-use dom::{Cx, LocalToken, NodeKind, NodeRef};
+use dom::{Cx, FlatBoundary, LocalToken, NodeKind, NodeRef};
 
 use crate::inline::{InlineItem, collapsed_visible_text};
 use crate::tree_builder::{contents_is_none, is_svg_root};
@@ -65,7 +66,9 @@ impl BoxTree {
     }
 
     /// Computes layout-aware plain text for DOM range `start..end` (Blink's
-    /// `PlainText` used by `Selection.toString()` and copy).
+    /// `PlainText` used by `Selection.toString()` and copy), walking the flat
+    /// tree so cross-shadow selections and `<slot>` distributions are
+    /// extracted in visual flat-tree order.
     ///
     /// Omits unrendered (`display: none`), `visibility: hidden`, and inert
     /// content. When `skip_user_select_none` is true, text runs and `<br>`
@@ -82,18 +85,27 @@ impl BoxTree {
         if NodeRef::ptr_eq(start.0, end.0) && start.1 >= end.1 {
             return String::new();
         }
-        let Some(root) = common_ancestor_in_tree(cx, start.0, end.0) else {
-            return String::new();
-        };
-        if !ancestors_rendered_for_selection(cx, token, root) {
+        let document = cx.root_node(start.0, true);
+        if !NodeRef::ptr_eq(document, cx.root_node(end.0, true)) {
             return String::new();
         }
-        // Fast path: selection inside a single `#text` node.
-        if NodeRef::ptr_eq(start.0, end.0) && cx.kind(start.0) == NodeKind::Text {
-            if cx.is_inert(start.0) {
+        let mut b_start = cx.to_flat_boundary(start, document);
+        let mut b_end = cx.to_flat_boundary(end, document);
+        match cx.flat_boundary_cmp(b_start, b_end) {
+            Ordering::Equal => return String::new(),
+            Ordering::Greater => std::mem::swap(&mut b_start, &mut b_end),
+            Ordering::Less => {}
+        }
+
+        // Fast path: selection inside a single rendered `#text` node.
+        if let (FlatBoundary::TextPoint(s_node, s_off), FlatBoundary::TextPoint(e_node, e_off)) =
+            (b_start, b_end)
+            && NodeRef::ptr_eq(s_node, e_node)
+        {
+            if !ancestors_rendered_for_selection(cx, token, s_node) || cx.is_inert(s_node) {
                 return String::new();
             }
-            let id = cx.node_id(start.0);
+            let id = cx.node_id(s_node);
             let Some(&box_idx) = self.texts.get(&id) else {
                 return String::new();
             };
@@ -101,24 +113,38 @@ impl BoxTree {
                 return String::new();
             };
             let mut text = String::new();
-            let skip_none = skip_user_select_none && cx.editing_host_of(start.0).is_none();
-            inline.rendered_text_for_node_range(id, start.1, end.1, skip_none, &mut text);
+            let skip_none = skip_user_select_none && cx.editing_host_of(s_node).is_none();
+            inline.rendered_text_for_node_range(id, s_off, e_off, skip_none, &mut text);
             return text;
         }
 
+        let start_node = match b_start {
+            FlatBoundary::TextPoint(n, _) | FlatBoundary::BeforeNode(n) => n,
+            FlatBoundary::EndOfDocument => return String::new(),
+        };
+        let root = match b_end {
+            FlatBoundary::TextPoint(en, _) | FlatBoundary::BeforeNode(en) => {
+                cx.common_flat_ancestor(start_node, en).unwrap_or(document)
+            }
+            FlatBoundary::EndOfDocument => document,
+        };
+        if !ancestors_rendered_for_selection(cx, token, root) {
+            return String::new();
+        }
+
         let mut start_ancestors = NodeIdHashSet::default();
-        let mut cur = Some(start.0);
+        let mut cur = Some(start_node);
         while let Some(node) = cur {
             start_ancestors.insert(cx.node_id(node));
             if NodeRef::ptr_eq(node, root) {
                 break;
             }
-            cur = cx.parent(node);
+            cur = cx.flat_tree_parent(node);
         }
 
         let mut state = RangeTextState {
-            start,
-            end,
+            start: b_start,
+            end: b_end,
             start_ancestors,
             skip_user_select_none,
             started: false,
@@ -141,16 +167,27 @@ impl BoxTree {
         if state.finished {
             return;
         }
+        if matches!(state.end, FlatBoundary::BeforeNode(stop) if NodeRef::ptr_eq(stop, node)) {
+            state.finished = true;
+            return;
+        }
+        if matches!(state.start, FlatBoundary::BeforeNode(first) if NodeRef::ptr_eq(first, node)) {
+            state.started = true;
+        }
         match cx.kind(node) {
             NodeKind::Text => {
-                let is_start = NodeRef::ptr_eq(node, state.start.0);
-                let is_end = NodeRef::ptr_eq(node, state.end.0);
-                if is_start {
-                    state.started = true;
-                }
-                if state.started && !in_hidden && !cx.is_inert(node) {
-                    let from = if is_start { state.start.1 } else { 0 };
-                    let to = if is_end { state.end.1 } else { u32::MAX };
+                let from = match state.start {
+                    FlatBoundary::TextPoint(n, off) if NodeRef::ptr_eq(n, node) => {
+                        state.started = true;
+                        off
+                    }
+                    _ => 0,
+                };
+                let (to, is_end) = match state.end {
+                    FlatBoundary::TextPoint(n, off) if NodeRef::ptr_eq(n, node) => (off, true),
+                    _ => (u32::MAX, false),
+                };
+                if state.started && !in_hidden && !cx.is_inert(node) && from < to {
                     let id = cx.node_id(node);
                     if let Some(&box_idx) = self.texts.get(&id)
                         && let Some(inline) = self.boxes[box_idx].inline.as_ref()
@@ -174,14 +211,7 @@ impl BoxTree {
             NodeKind::Document | NodeKind::DocumentFragment => {
                 self.collect_children_in_range(cx, token, node, in_hidden, state, out);
             }
-            _ => {
-                if NodeRef::ptr_eq(node, state.start.0) {
-                    state.started = true;
-                }
-                if NodeRef::ptr_eq(node, state.end.0) {
-                    state.finished = true;
-                }
-            }
+            _ => {}
         }
     }
 
@@ -194,32 +224,14 @@ impl BoxTree {
         state: &mut RangeTextState<'gc>,
         out: &mut Vec<Item>,
     ) {
-        let is_start_container = NodeRef::ptr_eq(parent, state.start.0);
-        let is_end_container = NodeRef::ptr_eq(parent, state.end.0);
-        let mut child = cx.first_child(parent);
-        let mut index = 0u32;
-        while let Some(node) = child {
-            if is_start_container && index == state.start.1 {
-                state.started = true;
-            }
-            if is_end_container && index == state.end.1 {
-                state.finished = true;
+        let children: Vec<_> = cx.flat_tree_children(parent).collect();
+        for node in children {
+            if state.finished {
                 return;
             }
             if state.started || state.start_ancestors.contains(&cx.node_id(node)) {
                 self.collect_node_in_range(cx, token, node, in_hidden, state, out);
-                if state.finished {
-                    return;
-                }
             }
-            child = cx.next_sibling(node);
-            index = index.saturating_add(1);
-        }
-        if is_start_container && state.start.1 >= index {
-            state.started = true;
-        }
-        if is_end_container && state.end.1 >= index {
-            state.finished = true;
         }
     }
 
@@ -251,14 +263,8 @@ impl BoxTree {
             return;
         }
 
-        let unslotted_host_child = cx
-            .parent(element)
-            .is_some_and(|parent| cx.is_shadow_host(parent) && !is_html(cx, parent, local::SELECT))
-            && cx.flat_tree_parent(element).is_none();
-
         let style = cx.computed_style(element, token);
         let hidden_here = in_hidden
-            || unslotted_host_child
             || cx.is_inert(element)
             || style.is_none_or(|s| is_display_none(cx, element, s));
 
@@ -296,8 +302,11 @@ impl BoxTree {
             return;
         }
 
+        let stops_after_element = matches!(state.end, FlatBoundary::BeforeNode(stop)
+            if cx.flat_tree_after_subtree(element).is_some_and(|next| NodeRef::ptr_eq(next, stop)));
         let id = cx.node_id(element);
         if !state.finished
+            && !stops_after_element
             && style.display == Display::Table(TableDisplay::Cell)
             && !child_items.is_empty()
             && let Some(&box_idx) = self.elements.get(&id)
@@ -306,6 +315,7 @@ impl BoxTree {
             child_items.push(Item::Text("\t".to_owned()));
         }
         if !state.finished
+            && !stops_after_element
             && style.display == Display::Table(TableDisplay::Row)
             && !child_items.is_empty()
             && let Some(&box_idx) = self.elements.get(&id)
@@ -876,36 +886,12 @@ fn is_non_traversing_replaced_html<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>)
 }
 
 struct RangeTextState<'gc> {
-    start: (NodeRef<'gc>, u32),
-    end: (NodeRef<'gc>, u32),
+    start: FlatBoundary<'gc>,
+    end: FlatBoundary<'gc>,
     start_ancestors: NodeIdHashSet,
     skip_user_select_none: bool,
     started: bool,
     finished: bool,
-}
-
-fn common_ancestor_in_tree<'gc>(
-    cx: &Cx<'_, 'gc>,
-    a: NodeRef<'gc>,
-    b: NodeRef<'gc>,
-) -> Option<NodeRef<'gc>> {
-    if NodeRef::ptr_eq(a, b) {
-        return Some(a);
-    }
-    let mut ancestors = NodeIdHashSet::default();
-    let mut cur = Some(a);
-    while let Some(node) = cur {
-        ancestors.insert(cx.node_id(node));
-        cur = cx.parent(node);
-    }
-    let mut cur = Some(b);
-    while let Some(node) = cur {
-        if ancestors.contains(&cx.node_id(node)) {
-            return Some(node);
-        }
-        cur = cx.parent(node);
-    }
-    None
 }
 
 fn ancestors_rendered_for_selection<'gc>(

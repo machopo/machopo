@@ -60,13 +60,13 @@ use crate::typed::{
     PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject,
     RadioNodeListObject, RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget,
     RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii,
-    ScreenOrientationObject, Sequence, Serialized, SharedWorkerObject, SharedWorkerOptionsArg,
-    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
-    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
-    SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler,
-    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
-    U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
-    Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
+    ScreenOrientationObject, Sequence, Serialized, ShadowRootListArg, SharedWorkerObject,
+    SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables,
+    StaticRangeInitArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
+    StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject,
+    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
+    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
+    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
     WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
     WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
     XhrResponse, XhrUploadObject,
@@ -6128,6 +6128,11 @@ crate::declare! {
         const SHOW_NOTATION: u32 = 0x800;
     }
 
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary GetComposedRangesOptions {
+        shadowRoots: Option<ShadowRootListArg<T::Node>> = None,
+    }
+
     interface Selection [type = dom::Selection] {
         attribute anchorNode: Option<Node>, get = selection::anchor_node;
         attribute anchorOffset: u32, get = selection::anchor_offset;
@@ -6138,6 +6143,9 @@ crate::declare! {
         attribute r#type: DomString, get = selection::selection_type;
         attribute direction: DomString, get = selection::direction;
         method getRangeAt(index: u32) -> Range = selection::get_range_at;
+        #[front]
+        method getComposedRanges(options?: GetComposedRangesOptions) -> Sequence<StaticRange> =
+            selection::get_composed_ranges;
         // A method that puts the selection in an editing host gives it the
         // focus, out of its operation.
         #[then_script]

@@ -458,3 +458,123 @@ fn each_document_lists_its_own_changed_sheets() {
         assert_eq!(cx.take_changed_style_sheets(documents[1]).len(), 1);
     });
 }
+
+/// Shadow-including boundary point ordering, flat-tree membership (`is_in_flat_tree`),
+/// flat-tree boundary resolution (`to_flat_boundary` / `flat_boundary_cmp`), and
+/// dual-track `Selection` composed endpoints with shadow-host removal rescoping.
+#[test]
+fn shadow_selection_ordering_flat_boundaries_and_host_removal() {
+    use std::cmp::Ordering;
+
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let container = cx.create_element(doc, QualName::html("div"));
+        cx.append_child(doc, container).unwrap();
+        let before = cx.create_text(doc, "a");
+        let wrapper = cx.create_element(doc, QualName::html("div"));
+        let host = cx.create_element(doc, QualName::html("div"));
+        let after = cx.create_text(doc, "b");
+        cx.append_child(container, before).unwrap();
+        cx.append_child(container, wrapper).unwrap();
+        cx.append_child(wrapper, host).unwrap();
+        cx.append_child(container, after).unwrap();
+
+        let slotted = cx.create_text(doc, "Second");
+        let unslotted = cx.create_element(doc, QualName::html("span"));
+        cx.set_attribute(unslotted, "slot", "missing");
+        cx.append_child(host, slotted).unwrap();
+        cx.append_child(host, unslotted).unwrap();
+
+        let root = cx.attach_shadow(host, open());
+        let first = cx.create_text(doc, "First ");
+        let slot = cx.create_element(doc, QualName::html("slot"));
+        let fallback = cx.create_element(doc, QualName::html("i"));
+        cx.append_child(slot, fallback).unwrap();
+        let third = cx.create_text(doc, " Third");
+        let empty_slot = cx.create_element(doc, QualName::html("slot"));
+        cx.set_attribute(empty_slot, "name", "empty");
+        let active_fallback = cx.create_element(doc, QualName::html("u"));
+        cx.append_child(empty_slot, active_fallback).unwrap();
+        cx.append_child(root, first).unwrap();
+        cx.append_child(root, slot).unwrap();
+        cx.append_child(root, third).unwrap();
+        cx.append_child(root, empty_slot).unwrap();
+        cx.recalc_slot_assignments();
+
+        // Shadow-including tree order: strictly totally ordered across all points.
+        let ordered_points = [
+            (container, 0),
+            (before, 0),
+            (before, 1),
+            (container, 1),
+            (host, 0),
+            (root, 0),
+            (first, 2),
+            (third, 4),
+            (slotted, 3),
+            (host, 1),
+            (host, 2),
+            (container, 2),
+            (after, 0),
+        ];
+        for i in 0..ordered_points.len() {
+            assert_eq!(
+                cx.shadow_including_position(ordered_points[i], ordered_points[i]),
+                Ordering::Equal
+            );
+            for j in (i + 1)..ordered_points.len() {
+                assert_eq!(
+                    cx.shadow_including_position(ordered_points[i], ordered_points[j]),
+                    Ordering::Less,
+                    "expected point {i} < point {j}"
+                );
+                assert_eq!(
+                    cx.shadow_including_position(ordered_points[j], ordered_points[i]),
+                    Ordering::Greater,
+                    "expected point {j} > point {i}"
+                );
+            }
+        }
+
+        // Flat-tree membership excludes unslotted host children and inactive slot fallback,
+        // while keeping slotted nodes and active slot fallback.
+        assert!(cx.is_in_flat_tree(slotted, doc));
+        assert!(cx.is_in_flat_tree(third, doc));
+        assert!(cx.is_in_flat_tree(active_fallback, doc));
+        assert!(!cx.is_in_flat_tree(unslotted, doc));
+        assert!(!cx.is_in_flat_tree(fallback, doc));
+
+        // In flat tree, slotted `Second` precedes shadow `Third` even though
+        // shadow-including order puts `Third` before `Second`.
+        let fb_slotted = cx.to_flat_boundary((slotted, 3), doc);
+        let fb_third = cx.to_flat_boundary((third, 4), doc);
+        assert_eq!(cx.flat_boundary_cmp(fb_slotted, fb_third), Ordering::Less);
+        // `(root, 4)` (end of shadow root) resolves to `BeforeNode(after)` after `host`.
+        let fb_root_end = cx.to_flat_boundary((root, 4), doc);
+        let fb_after = cx.to_flat_boundary((after, 0), doc);
+        assert_eq!(cx.flat_boundary_cmp(fb_root_end, fb_after), Ordering::Less);
+
+        // Dual-track composed selection + shadow host ancestor removal (`wrapper.remove()`):
+        // old JS-held legacy range stays untouched while selection collapses to `(container, 1)`.
+        let sel = cx.document_selection(doc);
+        let old_legacy = cx.create_range((after, 1), (after, 1));
+        cx.set_composed_selection(sel, old_legacy, (third, 2), (after, 1), false);
+        assert!(cx.range_selection(old_legacy).is_some());
+        let (cs, ce) = cx.selection_composed_endpoints(sel).unwrap();
+        assert!(elise::Gc::ptr_eq(cs.0, third) && cs.1 == 2);
+        assert!(elise::Gc::ptr_eq(ce.0, after) && ce.1 == 1);
+
+        cx.remove(wrapper);
+        // `old_legacy` was not detached by DOM range removal (it lived in `after`),
+        // but selection detached it and unified both endpoints in `container` tree.
+        assert!(cx.range_selection(old_legacy).is_none());
+        let (ns, ne) = cx.selection_composed_endpoints(sel).unwrap();
+        assert!(elise::Gc::ptr_eq(ns.0, container) && ns.1 == 1);
+        assert!(elise::Gc::ptr_eq(ne.0, after) && ne.1 == 1);
+        let new_primary = cx.selection_range(sel).unwrap();
+        assert!(!elise::Gc::ptr_eq(new_primary, old_legacy));
+        assert!(elise::Gc::ptr_eq(cx.range_start(new_primary).0, container));
+        assert!(elise::Gc::ptr_eq(cx.range_end(new_primary).0, after));
+    });
+}

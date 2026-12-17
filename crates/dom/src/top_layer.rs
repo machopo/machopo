@@ -1738,21 +1738,6 @@ impl<'gc> Cx<'_, 'gc> {
         cur
     }
 
-    fn is_shadow_including_inclusive_ancestor(
-        &self,
-        ancestor: NodeRef<'gc>,
-        node: NodeRef<'gc>,
-    ) -> bool {
-        let mut cur = Some(node);
-        while let Some(n) = cur {
-            if Gc::ptr_eq(n, ancestor) {
-                return true;
-            }
-            cur = self.parent(n).or_else(|| self.shadow_host(n));
-        }
-        false
-    }
-
     fn hide_popover_silently_on_disconnect(&self, document: NodeRef<'gc>, node: NodeRef<'gc>) {
         self.destroy_popover_close_watcher(document, node);
         let _ = self.remove_auto_popover(document, node);

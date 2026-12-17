@@ -707,3 +707,52 @@ fn general_page_select_all_copy_cursor_and_drag_autoscroll() {
         click_count: 1,
     }]);
 }
+
+#[test]
+fn cross_shadow_mouse_drag_and_copy() {
+    use protocol::input::MouseButton;
+
+    let mut h = ClipboardHarness::new(false);
+    let mods = h.shortcut_mods();
+    h.load_html(
+        r#"<!DOCTYPE html>
+<style>html, body { margin: 0; font: 16px/20px monospace; } div { margin: 0; }</style>
+<div id="row">AB<span id="openHost"></span>CD<span id="closedHost"></span>EF</div>
+<script>
+const oh = document.getElementById('openHost').attachShadow({ mode: 'open' });
+oh.innerHTML = '<span>12</span>';
+const ch = document.getElementById('closedHost').attachShadow({ mode: 'closed' });
+ch.innerHTML = '<span>34</span>';
+</script>"#,
+    );
+    let rect = h.eval_string("(() => { const r = row.getBoundingClientRect(); return `${r.left},${r.top},${r.right}`; })()");
+    let p: Vec<f32> = rect.split(',').map(|s| s.parse().unwrap()).collect();
+    h.clipboard.set("initial");
+    h.send_inputs_and_wait(vec![
+        InputEvent::MouseDown {
+            x: p[0] + 1.0,
+            y: p[1] + 10.0,
+            button: MouseButton::Left,
+            buttons: MouseButton::Left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+            click_count: 1,
+        },
+        InputEvent::MouseMove {
+            x: p[2] - 1.0,
+            y: p[1] + 10.0,
+            buttons: MouseButton::Left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+        },
+        InputEvent::MouseUp {
+            x: p[2] - 1.0,
+            y: p[1] + 10.0,
+            button: MouseButton::Left,
+            buttons: 0,
+            modifiers: Modifiers::NONE,
+            click_count: 1,
+        },
+        ClipboardHarness::key_event(true, "c", "", mods),
+        ClipboardHarness::key_event(false, "c", "", mods),
+    ]);
+    assert_eq!(h.clipboard.get().as_deref(), Some("AB12CD34EF"));
+}

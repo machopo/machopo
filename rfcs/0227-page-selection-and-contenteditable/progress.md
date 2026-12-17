@@ -19,12 +19,19 @@
 - Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `layout`／`browser`／`dom_api`／`renderer` 關鍵邏輯的 mutant）：12/12 caught（100%）；強化自動捲動斷言過程中另抓出並修正跨 `<input>`/`<textarea>` UA shadow 拖選漏接 bug
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs`）、`python3 scripts/sanity_boundary_test.py`（21/21）：全數通過
 
-## 第 2 階段：跨 Shadow Boundary 選取與 `Selection.getComposedRanges()`（待開始）
+## 第 2 階段：跨 Shadow Boundary 選取與 `Selection.getComposedRanges()`（✅ 完成，2026-12-17）
 
-- [ ] 確認第 2 階段細部決定
-- [ ] `dom::Selection` 雙軌表示與跨樹 live 端點追蹤、flat-tree 順序比較
-- [ ] `Selection.getComposedRanges(options)` WebIDL 與 retargeting、跨 Shadow 拖選／繪製／`toString()` 接通
-- [ ] `selection/shadow-dom/` WPT 收斂與第 2 階段測試／mutation test
+- [x] 確認第 2 階段細部決定（`2-1A`、`2-2A`、`2-3A`）
+- [x] `dom::Selection` 雙軌表示（同樹單 `Range` 零額外 GC 分配快路徑、跨 Shadow 雙 live 端點 `composed_start`/`composed_end` + 方向，傳統單樹 `range` 收合於 `composed_end`）、`SelectionEditor::NodeWillBeRemoved` 對應的 shadow host / shadow-including 祖先移除收合、shadow-including 樹序比較與 `FlatBoundary` flat-tree 順序比較
+- [x] `Selection.getComposedRanges(options)` WebIDL 與 `ShadowRoot` retargeting、`Selection.containsNode()` flat-tree 可見性判定、跨 Shadow 滑鼠拖選／Shift+點／雙擊／三擊／`user-select: all`、`<slot>` 視覺重排選區繪製與非收合游標抑制、flat-tree `BoxTree::rendered_text_in_range` 與複製
+- [x] `selection/shadow-dom/` WPT 收斂與第 2 階段單元測試／整合測試／mutation test
+
+### 做過的檢查（第 2 階段，2026-12-17）
+
+- `cargo test --workspace -- --test-threads=8`：71 suites，8,030 passed，0 failed，3 ignored（含新增 `dom::shadow`、`layout::inner_text`、`shell::selections`、`shell::selection_painting`、`shell::clipboard` 跨 Shadow 測試，並更新 `dom_js::selections::a_selection_in_a_shadow_tree`）
+- `python3 scripts/test.py wpt --processes 8 selection/`：34,612 checks（34,420 subtests，192 tests），34,609 expected，3 skipped，0 unexpected（移除 16 份 `.ini` 檔並重新啟用 `selection/shadow-dom/cross-shadow-boundary-6.html`，縮減 2 份 `.ini`，另依 `2-2A` 更新 `selection-range-in-shadow-after-the-shadow-removed.tentative.html.ini`，淨增 61 個通過檢查）
+- Mutation test（`python3 scripts/test.py mutate`，12 個涵蓋 `dom`／`layout`／`dom_api`／`renderer` 關鍵邏輯的 mutant）：12/12 caught（100%）
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、`python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 共 702 份文件）：全數通過
 
 ## 第 3 階段：`contenteditable` 導覽、游標、空行高度與 `Selection.modify()`（待開始）
 

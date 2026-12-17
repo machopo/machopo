@@ -540,3 +540,109 @@ fn rendered_text_in_range_respects_bounds_user_select_none_visibility_and_blocks
         );
     });
 }
+
+#[test]
+fn rendered_text_in_range_across_shadow_dom_and_slots() {
+    let page = Page::build_with(
+        "<div id=root>\
+           <p id=lead>Lead</p>\
+           <div id=host1>Slotted</div>\
+           <div id=mid>Mid</div>\
+           <div id=host2></div>\
+           <div id=tail>Tail</div>\
+           <table><tr id=row><td id=c1>X</td><td id=c2>Y</td></tr></table>\
+         </div>",
+        |cx, doc| {
+            let host1 = find_by_id(cx, doc, "host1").unwrap();
+            let root1 = cx.attach_shadow(
+                host1,
+                ShadowRootInit {
+                    mode: ShadowRootMode::Open,
+                    delegates_focus: false,
+                    slot_assignment: dom::SlotAssignmentMode::Named,
+                    clonable: false,
+                    serializable: false,
+                },
+            );
+            let t_before = cx.create_text(doc, "First ");
+            let slot = cx.create_element(doc, QualName::html("slot"));
+            let t_after = cx.create_text(doc, " Third");
+            let hidden = cx.create_element(doc, QualName::html("span"));
+            cx.set_attribute(hidden, "style", "user-select:none");
+            let hidden_t = cx.create_text(doc, " SKIP");
+            cx.append_child(hidden, hidden_t).unwrap();
+            cx.append_child(root1, t_before).unwrap();
+            cx.append_child(root1, slot).unwrap();
+            cx.append_child(root1, t_after).unwrap();
+            cx.append_child(root1, hidden).unwrap();
+
+            let host2 = find_by_id(cx, doc, "host2").unwrap();
+            let root2 = cx.attach_shadow(
+                host2,
+                ShadowRootInit {
+                    mode: ShadowRootMode::Closed,
+                    delegates_focus: false,
+                    slot_assignment: dom::SlotAssignmentMode::Named,
+                    clonable: false,
+                    serializable: false,
+                },
+            );
+            let closed_text = cx.create_text(doc, "ClosedShadow");
+            cx.append_child(root2, closed_text).unwrap();
+        },
+    );
+
+    page.dom.read(|cx| {
+        let doc = page.document.get(cx.gc);
+        let lead_text = cx
+            .first_child(find_by_id(cx, doc, "lead").unwrap())
+            .unwrap();
+        let host1 = find_by_id(cx, doc, "host1").unwrap();
+        let slotted_text = cx.first_child(host1).unwrap();
+        let root1 = cx.shadow_root(host1).unwrap();
+        let third_text = cx
+            .next_sibling(cx.next_sibling(cx.first_child(root1).unwrap()).unwrap())
+            .unwrap();
+        let host2 = find_by_id(cx, doc, "host2").unwrap();
+        let root2 = cx.shadow_root(host2).unwrap();
+        let closed_text = cx.first_child(root2).unwrap();
+        let row = find_by_id(cx, doc, "row").unwrap();
+
+        // Cross-shadow from light DOM through open shadow (skipping `user-select: none`)
+        // into closed shadow.
+        let cross = page.tree.rendered_text_in_range(
+            cx,
+            &page.token,
+            (lead_text, 2),
+            (closed_text, 6),
+            true,
+        );
+        assert_eq!(cross, "ad\n\nFirst Slotted Third\nMid\nClosed");
+
+        // `<slot>` visual reordering: `third_text` precedes `slotted_text` in
+        // shadow-including order, yet `rendered_text_in_range` swaps to flat-tree order.
+        let slot_reordered = page.tree.rendered_text_in_range(
+            cx,
+            &page.token,
+            (third_text, 4),
+            (slotted_text, 4),
+            true,
+        );
+        assert_eq!(slot_reordered, "ted Thi");
+
+        // Container end at `(root2, 1)` stops at end of `host2` without bleeding into `Tail`.
+        let to_root_end =
+            page.tree
+                .rendered_text_in_range(cx, &page.token, (lead_text, 0), (root2, 1), true);
+        assert_eq!(
+            to_root_end,
+            "Lead\n\nFirst Slotted Third\nMid\nClosedShadow"
+        );
+
+        // Selecting a single table cell `(row, 0)..(row, 1)` omits trailing tab.
+        let single_cell =
+            page.tree
+                .rendered_text_in_range(cx, &page.token, (row, 0), (row, 1), true);
+        assert_eq!(single_cell, "X");
+    });
+}

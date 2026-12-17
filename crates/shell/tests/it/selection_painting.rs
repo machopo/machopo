@@ -850,4 +850,40 @@ XX</textarea><script>$('t').focus();$('t').setSelectionRange(4,4)</script>"#,
         r#"<div id=e contenteditable style='caret-color:rgb(255,0,0);outline:none'>XX<br style='font-size:10px'>X</div><script>$('e').focus();sel.collapse($('e'),1)</script>"#,
         "x 40..40 y 0..19 n 20 colors [(255, 0, 0)]",
     ),
+    // Cross-shadow non-collapsed selection ending inside a focused contenteditable
+    // must NOT draw a collapsed caret even though legacy `range` is collapsed.
+    (
+        "ce-cross-shadow-no-caret",
+        r#"<style>::selection{background:transparent;color:white}</style><div id=h></div><div id=e contenteditable style='caret-color:rgb(255,0,0);outline:none'>XX</div><script>const r=$('h').attachShadow({mode:'open'});r.innerHTML='<style>::selection{background:transparent;color:white}</style>AA';$('e').focus();sel.setBaseAndExtent(r.firstChild.nextSibling,1,$('e').firstChild,1)</script>"#,
+        "nothing",
+    ),
 ];
+
+/// Cross-shadow selection painting: spanning light DOM into open and closed
+/// shadow trees, `<slot>` visual reordering, and ending at `(shadowRoot, len)`
+/// without bleeding highlight into the following sibling.
+#[test]
+fn cross_shadow_selection_and_slot_painting() {
+    check(&[
+        (
+            "cross-shadow-open-closed",
+            r#"<style>::selection{color:rgb(0,128,0);background:rgb(255,0,0)}</style><div id=a>XX<span id=h1></span><span id=h2></span>XX</div><script>const r1=$('h1').attachShadow({mode:'open'});r1.innerHTML='XX';const r2=$('h2').attachShadow({mode:'closed'});r2.innerHTML='XX';sel.setBaseAndExtent(r1.firstChild,1,r2.firstChild,1)</script>"#,
+            // 0..40 light XX (blue), 40..60 r1[0] (blue), 60..80 r1[1] (green),
+            // 80..100 r2[0] (green), 100..120 r2[1] (blue), 120..160 light XX (blue).
+            &[(5, "0 blue, 60 green, 100 blue")],
+        ),
+        (
+            "cross-shadow-slot-reorder",
+            r#"<style>::selection{color:rgb(0,128,0);background:rgb(255,0,0)}</style><div id=h>XX</div><script>const s=$('h').firstChild;const r=$('h').attachShadow({mode:'open'});r.innerHTML='AA<slot></slot>BB';const b=r.querySelector('slot').nextSibling;sel.setBaseAndExtent(s,1,b,1)</script>"#,
+            // Flat tree: AA (0..40 blue), X (40..60 blue), X (60..80 green),
+            // B (80..100 green), B (100..120 blue), rest white.
+            &[(5, "0 blue, 60 green, 100 blue, 120 white")],
+        ),
+        (
+            "cross-shadow-root-end-stop",
+            r#"<style>::selection{color:rgb(0,128,0);background:rgb(255,0,0)}</style><span id=a>XX</span><span id=h></span><span id=z>XX</span><script>const r=$('h').attachShadow({mode:'open'});r.innerHTML='XX';sel.setBaseAndExtent($('a').firstChild,1,r,r.childNodes.length)</script>"#,
+            // 0..20 a[0] (blue), 20..40 a[1] (green), 40..80 r (green), 80..120 z (blue), 120..160 white.
+            &[(5, "0 blue, 20 green, 80 blue, 120 white")],
+        ),
+    ]);
+}

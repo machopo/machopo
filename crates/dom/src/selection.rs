@@ -20,15 +20,21 @@ use std::cell::Cell;
 
 use elise::{Gc, GcObject, JsEdge, Member};
 
-use crate::{Cx, Node, NodeKind, NodeRef, Range, names, sites};
+use crate::{BoundaryPoint, Cx, Node, NodeKind, NodeRef, Range, names, sites};
 
 #[derive(GcObject)]
 pub struct Selection {
     document: Member<Node>,
-    /// Its range; none for an empty selection.
+    /// Legacy single-tree live `Range`; none for an empty selection.
     range: Member<Range>,
-    /// Whether its anchor is its range's end (made backward); meaningless
-    /// while it has no range.
+    /// Cross-shadow composed start endpoint (collapsed live `Range`), present
+    /// only when the selection crosses shadow boundaries; same-tree selections
+    /// keep this `None` and use `range` directly.
+    composed_start: Member<Range>,
+    /// Cross-shadow composed end endpoint (collapsed live `Range`), present
+    /// iff `composed_start` is.
+    composed_end: Member<Range>,
+    /// Whether its anchor is its end (made backward); meaningless while empty.
     backward: Cell<bool>,
     /// Whether `selectionchange` is scheduled at its document, its task
     /// not run yet.
@@ -48,6 +54,8 @@ impl<'gc> Cx<'_, 'gc> {
             SelectionInit {
                 document: Some(document),
                 range: None,
+                composed_start: None,
+                composed_end: None,
                 backward: Cell::new(false),
                 change_scheduled: Cell::new(false),
                 wrapper: (),
@@ -57,14 +65,28 @@ impl<'gc> Cx<'_, 'gc> {
         selection
     }
 
-    /// `document`'s selection's range, if it was made and has one (the
-    /// renderer's: what it draws as selected).
+    /// `document`'s selection's legacy single-tree range, if it was made and
+    /// has one.
     pub fn document_selection_range(&self, document: NodeRef<'gc>) -> Option<Gc<'gc, Range>> {
         self.document_data(document)?
             .selection
             .get(self.gc)?
             .range
             .get(self.gc)
+    }
+
+    /// `document`'s selection's composed `(start, end)` endpoints in
+    /// shadow-including tree order, if the selection is non-empty and both
+    /// endpoints still belong to `document` (shadow-including).
+    pub fn document_selection_composed_endpoints(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> Option<(BoundaryPoint<'gc>, BoundaryPoint<'gc>)> {
+        let selection = self.document_data(document)?.selection.get(self.gc)?;
+        let (start, end) = self.selection_composed_endpoints(selection)?;
+        (Gc::ptr_eq(self.root_node(start.0, true), document)
+            && Gc::ptr_eq(self.root_node(end.0, true), document))
+        .then_some((start, end))
     }
 
     pub fn selection_document(&self, selection: Gc<'gc, Selection>) -> NodeRef<'gc> {
@@ -78,32 +100,151 @@ impl<'gc> Cx<'_, 'gc> {
         selection.range.get(self.gc)
     }
 
+    /// `selection`'s composed `(start, end)` boundary points in
+    /// shadow-including tree order: the dual-track composed endpoints when
+    /// crossing shadow boundaries, otherwise the single-tree `range`'s start
+    /// and end.
+    pub fn selection_composed_endpoints(
+        &self,
+        selection: Gc<'gc, Selection>,
+    ) -> Option<(BoundaryPoint<'gc>, BoundaryPoint<'gc>)> {
+        if let (Some(cs), Some(ce)) = (
+            selection.composed_start.get(self.gc),
+            selection.composed_end.get(self.gc),
+        ) {
+            return Some((self.range_start(cs), self.range_start(ce)));
+        }
+        let range = selection.range.get(self.gc)?;
+        Some((self.range_start(range), self.range_end(range)))
+    }
+
     pub fn selection_is_backward(&self, selection: Gc<'gc, Selection>) -> bool {
         selection.backward.get()
     }
 
-    /// `selection`'s range (none: empty) and direction set; the range it
-    /// had before is no longer its. What the frame draws follows.
+    fn detach_selection_ranges(&self, selection: Gc<'gc, Selection>) {
+        if let Some(old) = selection.range.get(self.gc) {
+            old.selection.set(self.gc, None);
+        }
+        if let Some(old_cs) = selection.composed_start.get(self.gc) {
+            old_cs.selection.set(self.gc, None);
+        }
+        if let Some(old_ce) = selection.composed_end.get(self.gc) {
+            old_ce.selection.set(self.gc, None);
+        }
+    }
+
+    /// `selection`'s single-tree range (none: empty) and direction set; clears
+    /// any cross-shadow composed endpoints. The previous ranges are detached.
     pub fn set_selection(
         &self,
         selection: Gc<'gc, Selection>,
         range: Option<Gc<'gc, Range>>,
         backward: bool,
     ) {
-        if let Some(old) = selection.range.get(self.gc) {
-            old.selection.set(self.gc, None);
-        }
+        self.detach_selection_ranges(selection);
         if let Some(range) = range {
             range.selection.set(self.gc, Some(selection));
         }
         selection.range.set(self.gc, range);
+        selection.composed_start.set(self.gc, None);
+        selection.composed_end.set(self.gc, None);
         selection.backward.set(backward);
         self.tree_changed();
     }
 
-    /// The selection whose range `range` is, if it is one's.
+    /// Sets `selection` to a cross-shadow selection with composed endpoints
+    /// `start..end` (in shadow-including tree order, in different tree scopes)
+    /// and a collapsed single-tree `legacy_range` for `getRangeAt(0)` /
+    /// `anchorNode` / `focusNode`.
+    pub fn set_composed_selection(
+        &self,
+        selection: Gc<'gc, Selection>,
+        legacy_range: Gc<'gc, Range>,
+        start: BoundaryPoint<'gc>,
+        end: BoundaryPoint<'gc>,
+        backward: bool,
+    ) {
+        self.detach_selection_ranges(selection);
+        let cs = self.create_range(start, start);
+        let ce = self.create_range(end, end);
+        legacy_range.selection.set(self.gc, Some(selection));
+        cs.selection.set(self.gc, Some(selection));
+        ce.selection.set(self.gc, Some(selection));
+        selection.range.set(self.gc, Some(legacy_range));
+        selection.composed_start.set(self.gc, Some(cs));
+        selection.composed_end.set(self.gc, Some(ce));
+        selection.backward.set(backward);
+        self.tree_changed();
+    }
+
+    /// The selection whose public legacy range `range` is, if it is one's.
+    /// Internal composed endpoint ranges are excluded.
     pub fn range_selection(&self, range: Gc<'gc, Range>) -> Option<Gc<'gc, Selection>> {
-        range.selection.get(self.gc)
+        range.selection.get(self.gc).filter(|sel| {
+            sel.range
+                .get(self.gc)
+                .is_some_and(|primary| Gc::ptr_eq(primary, range))
+        })
+    }
+
+    /// Blink's `SelectionEditor::NodeWillBeRemoved`: when `removed` is removed
+    /// from `parent` at `index`, adjusts `document`'s selection if either
+    /// composed endpoint sits inside a shadow tree of `removed` (or a shadow
+    /// tree of one of `removed`'s descendants). Ordinary JS-held `Range`s stay
+    /// untouched per DOM spec while the selection updates to `(parent, index)`.
+    pub(crate) fn selection_removing(
+        &self,
+        document: NodeRef<'gc>,
+        parent: NodeRef<'gc>,
+        removed: NodeRef<'gc>,
+        index: u32,
+    ) {
+        let Some(selection) = self
+            .document_data(document)
+            .and_then(|data| data.selection.get(self.gc))
+        else {
+            return;
+        };
+        let Some((start, end)) = self.selection_composed_endpoints(selection) else {
+            return;
+        };
+        let start_in_removed_shadow = !self.is_inclusive_ancestor(removed, start.0)
+            && self.is_shadow_including_inclusive_ancestor(removed, start.0);
+        let end_in_removed_shadow = !self.is_inclusive_ancestor(removed, end.0)
+            && self.is_shadow_including_inclusive_ancestor(removed, end.0);
+        if !start_in_removed_shadow && !end_in_removed_shadow {
+            return;
+        }
+        let mut new_start = if start_in_removed_shadow {
+            (parent, index)
+        } else {
+            start
+        };
+        let mut new_end = if end_in_removed_shadow {
+            (parent, index)
+        } else {
+            end
+        };
+        if Gc::ptr_eq(
+            self.root_node(new_start.0, true),
+            self.root_node(new_end.0, true),
+        ) && self.shadow_including_position(new_start, new_end) == std::cmp::Ordering::Greater
+        {
+            std::mem::swap(&mut new_start, &mut new_end);
+        }
+        let backward = self.selection_is_backward(selection);
+        if Gc::ptr_eq(
+            self.root_node(new_start.0, false),
+            self.root_node(new_end.0, false),
+        ) {
+            let collapsed = Gc::ptr_eq(new_start.0, new_end.0) && new_start.1 == new_end.1;
+            let fresh = self.create_range(new_start, new_end);
+            self.set_selection(selection, Some(fresh), !collapsed && backward);
+        } else {
+            let legacy = self.create_range(new_end, new_end);
+            self.set_composed_selection(selection, legacy, new_start, new_end, backward);
+        }
     }
 
     pub(crate) fn selection_wrapper_edge(&self, selection: Gc<'gc, Selection>) -> &'gc JsEdge {

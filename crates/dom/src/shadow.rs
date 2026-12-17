@@ -303,11 +303,119 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// The shadow root whose tree `node` is in or is, if any.
     #[inline]
-    pub(crate) fn shadow_scope(&self, node: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
+    pub fn shadow_scope(&self, node: NodeRef<'gc>) -> Option<NodeRef<'gc>> {
         if node.scope.get() & SHADOW_ROOT != 0 {
             return Some(node);
         }
         self.containing_shadow_root(node)
+    }
+
+    /// Whether `ancestor` is `node` or a shadow-including ancestor of `node`
+    /// (DOM § 4.2.2: walking parent or shadow host).
+    pub fn is_shadow_including_inclusive_ancestor(
+        &self,
+        ancestor: NodeRef<'gc>,
+        node: NodeRef<'gc>,
+    ) -> bool {
+        let mut at = Some(node);
+        while let Some(current) = at {
+            if Gc::ptr_eq(current, ancestor) {
+                return true;
+            }
+            at = self.parent_or_shadow_host(current);
+        }
+        false
+    }
+
+    /// Compares boundary points `a` and `b` in shadow-including tree order
+    /// (W3C Selection API / DOM § 4.2.2: a shadow root is visited immediately
+    /// after its host, before the host's light children).
+    ///
+    /// Both points must share the same shadow-including root.
+    pub fn shadow_including_position(
+        &self,
+        a: crate::BoundaryPoint<'gc>,
+        b: crate::BoundaryPoint<'gc>,
+    ) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ShadowStep {
+            ShadowRoot,
+            LightChild(u32),
+        }
+
+        if Gc::ptr_eq(a.0, b.0) {
+            return a.1.cmp(&b.1);
+        }
+
+        let collect_path = |mut node: NodeRef<'gc>| -> Vec<ShadowStep> {
+            let mut steps = Vec::new();
+            loop {
+                if let Some(parent) = self.parent(node) {
+                    steps.push(ShadowStep::LightChild(self.index(node)));
+                    node = parent;
+                } else if let Some(host) = self.shadow_host(node) {
+                    steps.push(ShadowStep::ShadowRoot);
+                    node = host;
+                } else {
+                    break;
+                }
+            }
+            steps.reverse();
+            steps
+        };
+
+        let path_a = collect_path(a.0);
+        let path_b = collect_path(b.0);
+        let common = path_a.len().min(path_b.len());
+        for i in 0..common {
+            if path_a[i] != path_b[i] {
+                return match (path_a[i], path_b[i]) {
+                    (ShadowStep::ShadowRoot, ShadowStep::LightChild(_)) => Ordering::Less,
+                    (ShadowStep::LightChild(_), ShadowStep::ShadowRoot) => Ordering::Greater,
+                    (ShadowStep::LightChild(x), ShadowStep::LightChild(y)) => x.cmp(&y),
+                    (ShadowStep::ShadowRoot, ShadowStep::ShadowRoot) => Ordering::Equal,
+                };
+            }
+        }
+        if path_a.len() < path_b.len() {
+            // `a.0` is a strict shadow-including ancestor of `b.0`.
+            match path_b[common] {
+                ShadowStep::ShadowRoot => {
+                    if a.1 == 0 {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                ShadowStep::LightChild(idx) => {
+                    if idx < a.1 {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+            }
+        } else {
+            // `b.0` is a strict shadow-including ancestor of `a.0`.
+            match path_a[common] {
+                ShadowStep::ShadowRoot => {
+                    if b.1 == 0 {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                ShadowStep::LightChild(idx) => {
+                    if idx < b.1 {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+            }
+        }
     }
 
     /// `node`'s parent, or for a shadow root its host (DOM's

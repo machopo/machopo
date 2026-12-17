@@ -159,6 +159,7 @@ resizeWidth
 screenX
 screenY
 serializable
+shadowRoots
 shiftKey
 signal
 slotAssignment
