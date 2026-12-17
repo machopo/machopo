@@ -1,4 +1,4 @@
-# An `<img>` of 200 MiB loading as the page drops it: the renderer goes on
-# collecting the body, and the browser keeps no more of it than a data
-# pipe holds.
+# An `<img>` of 200 MiB loading as the page drops it: the renderer cancels
+# it after the task, and the browser keeps no more of the body meanwhile
+# than a data pipe holds.
 page = "image-removed.html"

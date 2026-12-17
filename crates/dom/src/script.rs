@@ -177,6 +177,12 @@ impl Dom {
         std::mem::take(&mut self.changes.scripts.fetches.borrow_mut())
     }
 
+    /// How many fetches the DOM's pending scripts wait for: one cancelled
+    /// waits no more.
+    pub fn scripts_fetching_for_testing(&self) -> usize {
+        self.changes.scripts.fetching.borrow().len()
+    }
+
     /// Takes only the script fetches whose `document` satisfies `pred`, in
     /// order, retaining fetches belonging to other documents.
     pub fn take_script_fetches_for(
@@ -202,6 +208,12 @@ impl ScriptFetches {
     /// The element of the pending script numbered `key`, while it waits.
     pub(crate) fn element_of(&self, key: u64) -> Option<NodeId> {
         self.fetching.borrow().get(&key).copied()
+    }
+
+    /// The pending script numbered `key` waits for its fetch no more (its
+    /// document is gone).
+    pub(crate) fn forget_fetch(&self, key: u64) {
+        self.fetching.borrow_mut().remove(&key);
     }
 }
 

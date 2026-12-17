@@ -7,7 +7,11 @@
 //! style sheet that is blocking scripts"), and its document's `load`
 //! (`Cx::add_load_request`). The `<link>`s whose sheets load are kept, in
 //! their document's list, till their responses come: each gets its
-//! `load` or `error` then, though script let go of it.
+//! `load` or `error` then, though script let go of it. One whose `<link>`
+//! is taken out of its document or made no stylesheet by the end of the
+//! task, or whose document is gone, is wanted no more: its host cancels
+//! it, and it blocks nothing and fires nothing (Blink's `LinkStyle`
+//! letting go of its resource, whose loader cancels with no client left).
 
 use elise::{Gc, HeapVector};
 
@@ -135,6 +139,56 @@ impl<'gc> Cx<'_, 'gc> {
             }
         }
         Some((sent, link))
+    }
+
+    /// The `<link>`s' sheets loading that no one wants any more: of a
+    /// document gone or discarded, or whose `<link>` is gone, out of that
+    /// document, or no stylesheet now. Each that `ours` says is its
+    /// caller's is taken as its response would be (`take_sent_sheet`: its
+    /// document's `load` and parser's scripts wait for it no more), no
+    /// event fired, and its `<link>` asks again if it is put back. Every
+    /// sheet loading is looked at: a page has few at a time. And whether
+    /// one taken blocked scripts.
+    pub(crate) fn take_unwanted_sheets(
+        &self,
+        mut ours: impl FnMut(u64) -> bool,
+    ) -> (Vec<u64>, bool) {
+        let sent: Vec<(u64, SentSheet)> = self
+            .changes
+            .sent_sheets
+            .borrow()
+            .iter()
+            .map(|(&request_id, sent)| (request_id, sent.clone()))
+            .collect();
+        let mut taken = Vec::new();
+        let mut blocked_scripts = false;
+        for (request_id, sent) in sent {
+            if self.sheet_wanted(&sent) || !ours(request_id) {
+                continue;
+            }
+            if let Some((_, Some(link))) = self.take_sent_sheet(request_id) {
+                self.set_flag(link, SHEET_REQUESTED, false);
+            }
+            blocked_scripts |= sent.blocks_scripts;
+            taken.push(request_id);
+        }
+        (taken, blocked_scripts)
+    }
+
+    /// Whether `sent`'s `<link>` still wants its sheet: its document is
+    /// there and not discarded, and it is a stylesheet `<link>` in it.
+    fn sheet_wanted(&self, sent: &SentSheet) -> bool {
+        let Some(document) = self
+            .node_by_id(sent.document)
+            .filter(|&document| !self.is_discarded(document))
+        else {
+            return false;
+        };
+        self.node_by_id(sent.link).is_some_and(|link| {
+            self.is_connected(link)
+                && Gc::ptr_eq(self.document_of(link), document)
+                && self.stylesheet_link_href(link).is_some()
+        })
     }
 
     /// Whether a `<link>`'s sheet that blocks `document`'s rendering is

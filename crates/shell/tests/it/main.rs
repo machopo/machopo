@@ -74,6 +74,7 @@ mod sites;
 mod style_sheets;
 mod trace;
 mod transitions;
+mod unwanted_loads;
 mod wasm_documents;
 mod web_animations;
 mod web_fonts;

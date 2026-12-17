@@ -430,6 +430,73 @@ impl crate::Dom {
     }
 }
 
+/// What `Cx::take_unwanted_loads` took.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UnwantedLoads {
+    /// The requests for the host to cancel.
+    pub requests: Vec<u64>,
+    /// Whether one was a sheet that blocked scripts: the parser's script,
+    /// or the deferred scripts, it held back may run now (no response
+    /// comes to let them).
+    pub scripts_unblocked: bool,
+}
+
+impl<'gc> Cx<'_, 'gc> {
+    /// The requests of the DOM's loads that no one waits for any more, for
+    /// the host to cancel, looked at after a task (Blink's
+    /// `ResourceLoader::ScheduleCancel`, a timer of no delay that cancels a
+    /// loader still loading only if it has no client by then: one wanted
+    /// again within the task goes on): images no element of a document
+    /// still there waits for, nor a background (`take_unwanted_images`);
+    /// `<link>`s' sheets (`take_unwanted_sheets`); the scripts of
+    /// documents gone or discarded. An `<img>` taken out of its document
+    /// loads on and fires `load`, and HTML runs a script taken out: their
+    /// removal alone doesn't make them unwanted. Each that `ours` says is
+    /// its caller's is taken, no longer recorded, the rest left for
+    /// another caller.
+    pub fn take_unwanted_loads(&self, mut ours: impl FnMut(u64) -> bool) -> UnwantedLoads {
+        let mut requests = self.take_unwanted_images(&mut ours);
+        let (sheets, scripts_unblocked) = self.take_unwanted_sheets(&mut ours);
+        requests.extend(sheets);
+        requests.extend(self.take_unwanted_scripts(&mut ours));
+        UnwantedLoads {
+            requests,
+            scripts_unblocked,
+        }
+    }
+
+    /// The scripts loading whose documents are gone or discarded: each
+    /// that `ours` says is its caller's taken, its element no longer
+    /// waiting for it. Every script loading is looked at: those of a page
+    /// loading are tens.
+    fn take_unwanted_scripts(&self, mut ours: impl FnMut(u64) -> bool) -> Vec<u64> {
+        let sent: Vec<(u64, crate::NodeId)> = self
+            .changes
+            .sent_scripts
+            .borrow()
+            .iter()
+            .map(|(&request_id, sent)| (request_id, sent.document))
+            .collect();
+        let mut taken = Vec::new();
+        for (request_id, document) in sent {
+            let wanted = self
+                .node_by_id(document)
+                .is_some_and(|document| !self.is_discarded(document));
+            if wanted || !ours(request_id) {
+                continue;
+            }
+            let sent = self.changes.sent_scripts.borrow_mut().remove(&request_id);
+            if let Some(sent) = sent
+                && !sent.module
+            {
+                self.changes.scripts.forget_fetch(sent.key);
+            }
+            taken.push(request_id);
+        }
+        taken
+    }
+}
+
 /// What a `FetchRecord` says of its fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchState {

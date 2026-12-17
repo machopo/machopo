@@ -198,7 +198,7 @@ pub use fetch::{
     FetchHostRequest, FetchRecord, FetchRequest, FetchState, MAX_KEEPALIVE_BYTES, Referrer,
     ReferrerPolicy, Request, RequestCache, RequestCredentials, RequestData, RequestMode,
     RequestPriority, RequestRedirect, Response, ResponseData, ResponseType, SentFetch, SentImage,
-    SentScript,
+    SentScript, UnwantedLoads,
 };
 pub use file_reader::{
     FileReaderData, FileReaderResult, FileReaderState, ProgressEventData, ReadAs, ReadStep,
@@ -1404,6 +1404,11 @@ struct Changes {
     /// The `<link>`s' sheets' requests the host sent, by request, until
     /// their responses come (`Cx::sheet_sent`): as `sent_fetches`.
     sent_sheets: std::cell::RefCell<std::collections::HashMap<u64, link_sheet::SentSheet>>,
+    /// The images an element's request stopped waiting for, or that a
+    /// document that shut down used, since the last
+    /// `Cx::take_unwanted_loads`, which looks at them: no one may want
+    /// them any more.
+    image_waits_ended: std::cell::RefCell<Vec<image::ImageCacheKey>>,
     /// The browser's user agent and whether automation controls it, its
     /// host's (`Dom::set_agent`, `navigator`).
     user_agent: std::cell::RefCell<String>,

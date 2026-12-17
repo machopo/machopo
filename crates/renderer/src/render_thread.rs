@@ -1328,6 +1328,8 @@ impl RenderThread {
         self.handle_all_popup_requests();
         self.for_each_root(|active| {
             active.handle_frame_requests();
+            // Before those queued are sent: one no longer wanted isn't.
+            active.cancel_unwanted_loads();
             active.start_image_fetches();
             active.start_font_fetches();
             active.start_script_fetches();

@@ -198,6 +198,37 @@ struct Requests {
 }
 
 impl Requests {
+    /// The images its requests wait for: an unavailable request's, not
+    /// one waiting for its lazy load.
+    fn waited(&self) -> impl Iterator<Item = &ImageRequest> {
+        [Some(&self.current), self.pending.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|request| {
+                request.state == ImageRequestState::Unavailable
+                    && !request.deferred
+                    && !request.url.is_empty()
+            })
+    }
+
+    /// Whether a request of its waits for the image at `key`.
+    fn wait_for(&self, key: &ImageCacheKey) -> bool {
+        self.waited().any(|request| request.matches_key(key))
+    }
+
+    /// The keys of the images its requests wait for.
+    fn waited_keys(&self) -> Vec<ImageCacheKey> {
+        self.waited()
+            .filter_map(|request| {
+                Some(ImageCacheKey {
+                    url: request.url.clone(),
+                    cors: request.cors,
+                    origin: request.origin.clone()?,
+                })
+            })
+            .collect()
+    }
+
     /// `request` as the current request: the old one's `decode()` promises
     /// waiting for it, returned to reject.
     fn replace_current(&mut self, request: ImageRequest) -> Vec<u64> {
@@ -258,9 +289,11 @@ pub(crate) struct ImageCache {
     /// the image keeps it still, along with its own `origin_clean` flag.
     users: HashMap<ImageCacheKey, Vec<NodeId>>,
     fetches: Vec<ImageFetch>,
-    /// The image entries loading for a background: their documents' load waits
-    /// for them (an element's request delays it by its count instead).
-    backgrounds: std::collections::HashSet<ImageCacheKey>,
+    /// The image entries loading for a background, with the documents
+    /// whose backgrounds wait for each: their load waits for them (an
+    /// element's request delays it by its count instead), and one no such
+    /// document still uses is no longer wanted (`take_unwanted_images`).
+    backgrounds: HashMap<ImageCacheKey, Vec<NodeId>>,
 }
 
 impl ImageCache {
@@ -270,6 +303,22 @@ impl ImageCache {
         if !documents.contains(&document) {
             documents.push(document);
         }
+    }
+
+    /// A background of `document` waits for the image at `key` (once).
+    fn wait_as_background(&mut self, key: ImageCacheKey, document: NodeId) {
+        let documents = self.backgrounds.entry(key).or_default();
+        if !documents.contains(&document) {
+            documents.push(document);
+        }
+    }
+
+    /// Whether `document` still uses the image at `key`: it hasn't shut
+    /// down since it asked for it (`release_document_images`).
+    fn used_by(&self, key: &ImageCacheKey, document: NodeId) -> bool {
+        self.users
+            .get(key)
+            .is_some_and(|documents| documents.contains(&document))
     }
 }
 
@@ -531,6 +580,17 @@ impl<'gc> Cx<'_, 'gc> {
     /// data updated (HTML's relevant mutations).
     pub(crate) fn image_adopted(&self, element: NodeRef<'gc>) {
         if self.is_img(element) {
+            // The images it waits for its new document uses now: one its
+            // update waits for still isn't asked for again, and its old
+            // document's shutting down doesn't make it unwanted.
+            if let Some(loader) = self.image_loader(element) {
+                let waited = self.read_requests(loader, Requests::waited_keys);
+                let document = self.node_id(self.document_of(element));
+                let mut cache = self.changes.images.borrow_mut();
+                for key in &waited {
+                    cache.use_image(key, document);
+                }
+            }
             self.update_image_data(element);
         }
     }
@@ -571,7 +631,7 @@ impl<'gc> Cx<'_, 'gc> {
         let Some(loader) = self.image_loader(element) else {
             return;
         };
-        let deferred = self.with_requests(loader, |requests| {
+        let deferred = self.read_requests(loader, |requests| {
             requests.current.deferred
                 || requests
                     .pending
@@ -597,7 +657,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// Whether `element`'s request waits for its lazy load.
     pub fn image_waits_for_lazy_load(&self, element: NodeRef<'gc>) -> bool {
         self.image_loader(element).is_some_and(|loader| {
-            self.with_requests(loader, |requests| {
+            self.read_requests(loader, |requests| {
                 requests.current.deferred
                     || requests
                         .pending
@@ -633,7 +693,9 @@ impl<'gc> Cx<'_, 'gc> {
         loader
     }
 
-    /// `loader`'s requests changed by `f`.
+    /// `loader`'s requests changed by `f`. An image one of them stopped
+    /// waiting for is noted: no one may want it any more
+    /// (`take_unwanted_images`).
     fn with_requests<R>(
         &self,
         loader: Gc<'gc, ImageLoader>,
@@ -641,9 +703,27 @@ impl<'gc> Cx<'_, 'gc> {
     ) -> R {
         let cell = loader.into_ref().requests.get();
         let mut requests = cell.take().unwrap_or_default();
+        let waited = requests.waited_keys();
         let result = f(&mut requests);
+        let ended = waited.into_iter().filter(|key| !requests.wait_for(key));
+        self.changes.image_waits_ended.borrow_mut().extend(ended);
         cell.set(Some(requests));
         result
+    }
+
+    /// `loader`'s requests, looked at.
+    fn read_requests<R>(&self, loader: Gc<'gc, ImageLoader>, f: impl FnOnce(&Requests) -> R) -> R {
+        let cell = loader.into_ref().requests.get();
+        let requests = cell.take().unwrap_or_default();
+        let result = f(&requests);
+        cell.set(Some(requests));
+        result
+    }
+
+    /// Whether `element`'s requests wait for the image at `key`.
+    fn image_waits_for(&self, element: NodeRef<'gc>, key: &ImageCacheKey) -> bool {
+        self.image_loader(element)
+            .is_some_and(|loader| self.read_requests(loader, |requests| requests.wait_for(key)))
     }
 
     /// `element`'s `src`, if not empty, at density 1: its source when it
@@ -868,7 +948,7 @@ impl<'gc> Cx<'_, 'gc> {
         // request this one, its `load` once it comes.
         if let Some(key) = selected.clone().filter(|key| self.is_image_loading(key)) {
             // (A microtask queued before finds this request waiting.)
-            let waiting = self.with_requests(loader, |requests| {
+            let waiting = self.read_requests(loader, |requests| {
                 let current = &requests.current;
                 current.matches_key(&key) && current.state == ImageRequestState::Unavailable
             });
@@ -915,7 +995,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.set_needs_reattach(element);
         }
         // The one it is fetching: it goes on.
-        let fetching = self.with_requests(loader, |requests| {
+        let fetching = self.read_requests(loader, |requests| {
             let waiting = requests.pending.as_ref().unwrap_or(&requests.current);
             waiting.state == ImageRequestState::Unavailable
                 && !waiting.url.is_empty()
@@ -968,18 +1048,119 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn release_document_images(&self, document: NodeRef<'gc>) {
         let id = self.node_id(document);
         let mut cache = self.changes.images.borrow_mut();
-        let ImageCache { entries, users, .. } = &mut *cache;
+        let ImageCache {
+            entries,
+            users,
+            backgrounds,
+            ..
+        } = &mut *cache;
+        let mut loading = Vec::new();
         users.retain(|key, documents| {
+            let had = documents.len();
             documents.retain(|&user| user != id);
+            // One loading it used may be wanted no more (its requests wait
+            // still, for `take_unwanted_images` to look at).
+            if documents.len() != had && matches!(entries.get(key), Some(CacheEntry::Loading(_))) {
+                loading.push(key.clone());
+            }
             if !documents.is_empty() {
                 return true;
             }
-            // One still loading stays: its requests wait for it.
             if matches!(entries.get(key), Some(CacheEntry::Loaded(..))) {
                 entries.remove(key);
             }
             false
         });
+        // Its backgrounds wait no more, nor does a load for them.
+        backgrounds.retain(|_, documents| {
+            documents.retain(|&user| user != id);
+            !documents.is_empty()
+        });
+        drop(cache);
+        self.changes.image_waits_ended.borrow_mut().extend(loading);
+    }
+
+    /// The requests of the images loading that no one wants any more
+    /// (Blink's `Resource::DidRemoveClientOrObserver` scheduling its
+    /// loader's cancel): no element's request waits for one, of a document
+    /// that still uses it, nor a background of such a document. Each that
+    /// `ours` says is its caller's to cancel is taken: its request no
+    /// longer recorded, the image no longer loading (one asked for again
+    /// is fetched again), the elements it held let go; one not sent yet
+    /// isn't. One another caller sent is left to it. Only those an
+    /// element stopped waiting for, or a document that shut down used, are
+    /// looked at.
+    pub(crate) fn take_unwanted_images(&self, mut ours: impl FnMut(u64) -> bool) -> Vec<u64> {
+        let ended = std::mem::take(&mut *self.changes.image_waits_ended.borrow_mut());
+        if ended.is_empty() {
+            return Vec::new();
+        }
+        let ended: std::collections::HashSet<ImageCacheKey> = ended.into_iter().collect();
+        let mut taken = Vec::new();
+        let mut left = Vec::new();
+        for key in ended {
+            let waiting = match self.changes.images.borrow().entries.get(&key) {
+                Some(CacheEntry::Loading(waiting)) => waiting.clone(),
+                _ => continue,
+            };
+            let element_waits = waiting.iter().any(|&id| {
+                self.node_by_id(id).is_some_and(|element| {
+                    let document = self.node_id(self.document_of(element));
+                    self.changes.images.borrow().used_by(&key, document)
+                        && self.image_waits_for(element, &key)
+                })
+            });
+            // A document's backgrounds wait till it shuts down
+            // (`release_document_images` takes it out of the list).
+            let background_waits = self.changes.images.borrow().backgrounds.contains_key(&key);
+            if element_waits || background_waits {
+                continue;
+            }
+            let requests: Vec<u64> = self
+                .changes
+                .sent_images
+                .borrow()
+                .iter()
+                .filter(|(_, sent)| sent.key == key)
+                .map(|(&request_id, _)| request_id)
+                .collect();
+            if !requests.iter().all(|&request_id| ours(request_id)) {
+                left.push(key);
+                continue;
+            }
+            {
+                let mut sent = self.changes.sent_images.borrow_mut();
+                for request_id in &requests {
+                    sent.remove(request_id);
+                }
+            }
+            taken.extend(requests);
+            {
+                let mut cache = self.changes.images.borrow_mut();
+                cache.entries.remove(&key);
+                cache.backgrounds.remove(&key);
+                cache.fetches.retain(|fetch| fetch.key != key);
+            }
+            // Those it held for it are held only for what else they wait
+            // for (as its coming lets them go).
+            for id in waiting {
+                if let Some(element) = self.node_by_id(id) {
+                    self.let_go_pending_image(element);
+                    if self.image_waits_for_any(element) {
+                        self.hold_pending_image(element);
+                    }
+                }
+            }
+        }
+        self.changes.image_waits_ended.borrow_mut().extend(left);
+        taken
+    }
+
+    /// Whether a request of `element`'s waits for an image to come.
+    fn image_waits_for_any(&self, element: NodeRef<'gc>) -> bool {
+        self.image_loader(element).is_some_and(|loader| {
+            self.read_requests(loader, |requests| requests.waited().next().is_some())
+        })
     }
 
     /// Evicts every loaded entry in the list of available images whose resource
@@ -1062,7 +1243,7 @@ impl<'gc> Cx<'_, 'gc> {
         // (`sizes="auto"`) selects again, laid out now.
         let selected = match resuming && !self.allows_auto_sizes(element) {
             true => self
-                .with_requests(loader, |requests| {
+                .read_requests(loader, |requests| {
                     [requests.pending.as_ref(), Some(&requests.current)]
                         .into_iter()
                         .flatten()
@@ -1349,7 +1530,7 @@ impl<'gc> Cx<'_, 'gc> {
         match cache.entries.get(&key) {
             Some(CacheEntry::Loaded(image, _)) => Some(image.clone()),
             Some(CacheEntry::Loading(_)) => {
-                cache.backgrounds.insert(key);
+                cache.wait_as_background(key, document);
                 None
             }
             None => {
@@ -1364,7 +1545,7 @@ impl<'gc> Cx<'_, 'gc> {
                     }),
                     referrer_policy: effective_policy,
                 });
-                cache.backgrounds.insert(key);
+                cache.wait_as_background(key, document);
                 None
             }
         }
@@ -1425,7 +1606,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.let_go_pending_image(element);
             if let Some(loader) = self.image_loader(element) {
                 self.image_request_done(element, loader, key, image.clone(), origin_clean);
-                let waiting = self.with_requests(loader, |requests| {
+                let waiting = self.read_requests(loader, |requests| {
                     let waits = |request: &ImageRequest| {
                         !request.url.is_empty()
                             && !request.deferred
@@ -1676,7 +1857,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// element with no image to show (no `src`).
     pub fn image_state(&self, element: NodeRef<'gc>) -> Option<ImageState> {
         let loader = self.image_loader(element)?;
-        self.with_requests(loader, |requests| {
+        self.read_requests(loader, |requests| {
             let current = &requests.current;
             if current.url.is_empty() {
                 return None;
@@ -1721,7 +1902,7 @@ impl<'gc> Cx<'_, 'gc> {
         if loader.microtask_queued.get() {
             return ImageForCanvas::Nothing;
         }
-        let found = self.with_requests(loader, |requests| {
+        let found = self.read_requests(loader, |requests| {
             let current = &requests.current;
             if requests.pending.is_some() {
                 return Err(false);
@@ -1754,7 +1935,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// `currentSrc`): none before its first update.
     pub fn image_request(&self, element: NodeRef<'gc>) -> Option<(ImageRequestState, String)> {
         let loader = self.image_loader(element)?;
-        Some(self.with_requests(loader, |requests| {
+        Some(self.read_requests(loader, |requests| {
             (requests.current.state, requests.current.url.clone())
         }))
     }
@@ -1764,7 +1945,7 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn image_natural_size(&self, element: NodeRef<'gc>) -> gfx::Size {
         self.image_loader(element)
             .and_then(|loader| {
-                self.with_requests(loader, |requests| requests.current.natural_size_truncated())
+                self.read_requests(loader, |requests| requests.current.natural_size_truncated())
             })
             .unwrap_or_default()
     }
@@ -1773,7 +1954,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// updated while the current keeps its image): `complete` is false.
     pub fn image_has_pending_request(&self, element: NodeRef<'gc>) -> bool {
         self.image_loader(element)
-            .is_some_and(|loader| self.with_requests(loader, |requests| requests.pending.is_some()))
+            .is_some_and(|loader| self.read_requests(loader, |requests| requests.pending.is_some()))
     }
 
     /// Whether `element`'s image data's microtask is queued (`complete` is

@@ -1,0 +1,231 @@
+# Step 1: the loads no one waits for, cancelled by the renderer.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "dom", "--test", "it", "unwanted_loads"]
+timeout = 900
+
+# --- dom: images ---
+
+[[mutant]]
+name = "an ended wait isn't noted"
+file = "crates/dom/src/image.rs"
+from = '''        self.changes.image_waits_ended.borrow_mut().extend(ended);'''
+to = '''        let _ = ended.count();'''
+
+[[mutant]]
+name = "a released document's loading images aren't noted"
+file = "crates/dom/src/image.rs"
+from = '''        self.changes.image_waits_ended.borrow_mut().extend(loading);'''
+to = '''        drop(loading);'''
+
+[[mutant]]
+name = "a released document's backgrounds wait on"
+file = "crates/dom/src/image.rs"
+from = '''        backgrounds.retain(|_, documents| {
+            documents.retain(|&user| user != id);
+            !documents.is_empty()
+        });'''
+to = '''        let _ = backgrounds;'''
+
+[[mutant]]
+name = "an element waits whatever its document"
+file = "crates/dom/src/image.rs"
+from = '''                    self.changes.images.borrow().used_by(&key, document)
+                        && self.image_waits_for(element, &key)'''
+to = '''                    document == document
+                        && self.image_waits_for(element, &key)'''
+
+[[mutant]]
+name = "an element waits whatever its requests"
+file = "crates/dom/src/image.rs"
+from = '''                    self.changes.images.borrow().used_by(&key, document)
+                        && self.image_waits_for(element, &key)'''
+to = '''                    self.changes.images.borrow().used_by(&key, document)'''
+
+[[mutant]]
+name = "no background waits"
+file = "crates/dom/src/image.rs"
+from = '''let background_waits = self.changes.images.borrow().backgrounds.contains_key(&key);'''
+to = '''let background_waits = false;'''
+
+[[mutant]]
+name = "another caller's image taken"
+file = "crates/dom/src/image.rs"
+from = '''            if !requests.iter().all(|&request_id| ours(request_id)) {'''
+to = '''            if false {'''
+
+[[mutant]]
+name = "an image left isn't looked at again"
+file = "crates/dom/src/image.rs"
+from = '''        self.changes.image_waits_ended.borrow_mut().extend(left);'''
+to = '''        drop(left);'''
+
+[[mutant]]
+name = "its queued fetch is sent"
+file = "crates/dom/src/image.rs"
+from = '''                cache.fetches.retain(|fetch| fetch.key != key);'''
+to = ''''''
+
+[[mutant]]
+name = "its entry stays loading"
+file = "crates/dom/src/image.rs"
+from = '''                cache.entries.remove(&key);'''
+to = ''''''
+
+[[mutant]]
+name = "its elements stay held"
+file = "crates/dom/src/image.rs"
+from = '''                    self.let_go_pending_image(element);
+                    if self.image_waits_for_any(element) {'''
+to = '''                    if self.image_waits_for_any(element) {'''
+
+[[mutant]]
+name = "its elements held again whatever they wait for"
+file = "crates/dom/src/image.rs"
+from = '''                    if self.image_waits_for_any(element) {
+                        self.hold_pending_image(element);'''
+to = '''                    if true {
+                        self.hold_pending_image(element);'''
+
+[[mutant]]
+name = "an adopted img's image isn't used by its new document"
+file = "crates/dom/src/image.rs"
+from = '''                    cache.use_image(key, document);'''
+to = '''                    let _ = (key, document, &mut cache);'''
+
+[[mutant]]
+name = "a pending request doesn't wait"
+file = "crates/dom/src/image.rs"
+from = '''        [Some(&self.current), self.pending.as_ref()]'''
+to = '''        [Some(&self.current), None]'''
+
+[[mutant]]
+name = "a deferred request waits"
+file = "crates/dom/src/image.rs"
+from = '''                    && !request.deferred
+                    && !request.url.is_empty()'''
+to = '''                    && !request.url.is_empty()'''
+
+# --- dom: sheets ---
+
+[[mutant]]
+name = "every sheet wanted"
+file = "crates/dom/src/link_sheet.rs"
+from = '''            if self.sheet_wanted(&sent) || !ours(request_id) {'''
+to = '''            if true || !ours(request_id) {'''
+
+[[mutant]]
+name = "a link out of its document wants its sheet"
+file = "crates/dom/src/link_sheet.rs"
+from = '''            self.is_connected(link)
+                && Gc::ptr_eq'''
+to = '''            Gc::ptr_eq'''
+
+[[mutant]]
+name = "a link in another document wants its sheet"
+file = "crates/dom/src/link_sheet.rs"
+from = '''                && Gc::ptr_eq(self.document_of(link), document)
+'''
+to = ''''''
+
+[[mutant]]
+name = "a link no stylesheet wants its sheet"
+file = "crates/dom/src/link_sheet.rs"
+from = '''                && Gc::ptr_eq(self.document_of(link), document)
+                && self.stylesheet_link_href(link).is_some()'''
+to = '''                && Gc::ptr_eq(self.document_of(link), document)'''
+
+[[mutant]]
+name = "a discarded document's sheets wanted"
+file = "crates/dom/src/link_sheet.rs"
+from = '''            .filter(|&document| !self.is_discarded(document))'''
+to = ''''''
+
+[[mutant]]
+name = "a cancelled link keeps its requested flag"
+file = "crates/dom/src/link_sheet.rs"
+from = '''                self.set_flag(link, SHEET_REQUESTED, false);'''
+to = '''                let _ = link;'''
+
+[[mutant]]
+name = "a cancelled sheet that blocked scripts isn't said"
+file = "crates/dom/src/link_sheet.rs"
+from = '''            blocked_scripts |= sent.blocks_scripts;'''
+to = ''''''
+
+# --- dom: scripts ---
+
+[[mutant]]
+name = "a discarded document's scripts wanted"
+file = "crates/dom/src/fetch.rs"
+from = '''                .is_some_and(|document| !self.is_discarded(document));'''
+to = '''                .is_some();'''
+
+[[mutant]]
+name = "a cancelled script's record kept"
+file = "crates/dom/src/fetch.rs"
+from = '''            let sent = self.changes.sent_scripts.borrow_mut().remove(&request_id);'''
+to = '''            let sent = self.changes.sent_scripts.borrow().get(&request_id).cloned();'''
+
+[[mutant]]
+name = "a cancelled script's pending fetch kept"
+file = "crates/dom/src/fetch.rs"
+from = '''                self.changes.scripts.forget_fetch(sent.key);'''
+to = '''                let _ = sent.key;'''
+
+# --- renderer and the test server: in a whole browser ---
+
+[[mutant]]
+name = "nothing cancelled after a task"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            active.cancel_unwanted_loads();'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "unwanted_loads::"]
+
+[[mutant]]
+name = "a local root takes another's loads"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                    .is_none_or(|owner| owner == local_root)'''
+to = '''                    .is_none_or(|_| true)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "unwanted_loads::"]
+
+[[mutant]]
+name = "load not finished after a cancel"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        if cancelled {
+            self.finish_loads();
+        }'''
+to = '''        let _ = cancelled;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "unwanted_loads::"]
+
+[[mutant]]
+name = "no retry for the scripts a cancelled sheet held"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        if taken.scripts_unblocked {'''
+to = '''        if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--",
+        "network::a_removed_links_sheet_stops_blocking_the_parsers_scripts",
+        "documents::a_child_frames_script_goes_on_once_its_blocking_sheet_is_gone"]
+
+[[mutant]]
+name = "the retry looks only where a sheet loads"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                    && (!loading || sheets_pending_for_scripts(dom, &document)))'''
+to = '''                    && sheets_pending_for_scripts(dom, &document))'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--",
+        "network::a_removed_links_sheet_stops_blocking_the_parsers_scripts",
+        "documents::a_child_frames_script_goes_on_once_its_blocking_sheet_is_gone"]
+
+[[mutant]]
+name = "a held request given up isn't seen"
+file = "crates/net/src/test_server.rs"
+from = '''            if given_up() {
+                return false;
+            }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "unwanted_loads::"]

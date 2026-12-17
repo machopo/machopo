@@ -1,4 +1,4 @@
-# A `<script>` of 200 MiB loading as the page navigates away: the browser
-# keeps no more of the body than a data pipe holds, for a renderer that no
-# longer wants it.
+# A `<script>` of 200 MiB loading as the page navigates away: the renderer
+# cancels it once the document is gone, and the browser keeps no more of
+# the body meanwhile than a data pipe holds.
 page = "script-left-behind.html"

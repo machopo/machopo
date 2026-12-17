@@ -2248,11 +2248,14 @@ impl ActiveRoot<'_> {
     /// it no stylesheet, so they run without waiting for its response.
     /// Whether a parser's scripts wait for a sheet that blocks scripts.
     pub(super) fn scripts_wait_for_sheets(&mut self) -> bool {
-        !self.scripts_blocked_by_sheets().is_empty()
+        !self.scripts_blocked_by_sheets(true).is_empty()
     }
 
+    /// Every frame whose parser's script, or deferred scripts, wait, tried
+    /// again: a sheet that blocked them may be gone with no response to
+    /// say so (its `<link>` removed, its load cancelled).
     pub(super) fn retry_scripts_blocked_by_sheets(&mut self) {
-        for (frame, parser_blocked) in self.scripts_blocked_by_sheets() {
+        for (frame, parser_blocked) in self.scripts_blocked_by_sheets(false) {
             if parser_blocked {
                 self.advance_document(frame);
             } else {
@@ -2261,9 +2264,10 @@ impl ActiveRoot<'_> {
         }
     }
 
-    /// The frames whose parser's script, or deferred scripts, a sheet that
-    /// blocks scripts may hold back: whether it is the parser's.
-    fn scripts_blocked_by_sheets(&mut self) -> Vec<(FrameId, bool)> {
+    /// The frames whose parser's script, or deferred scripts, wait (`loading`:
+    /// while a sheet that blocks scripts loads, that may hold them back):
+    /// whether it is the parser's.
+    fn scripts_blocked_by_sheets(&mut self, loading: bool) -> Vec<(FrameId, bool)> {
         let documents: Vec<(FrameId, NodeRoot)> = self
             .frames_with_documents()
             .into_iter()
@@ -2281,8 +2285,9 @@ impl ActiveRoot<'_> {
                 let dom = engine.dom_mut();
                 let deferring = dom.read(|cx| cx.load_progress(document.get(cx.gc)))
                     == dom::LoadProgress::Deferring;
-                ((parser_blocked || deferring) && sheets_pending_for_scripts(dom, &document))
-                    .then_some((frame, parser_blocked))
+                ((parser_blocked || deferring)
+                    && (!loading || sheets_pending_for_scripts(dom, &document)))
+                .then_some((frame, parser_blocked))
             })
             .collect()
     }
@@ -5217,6 +5222,51 @@ impl ActiveRoot<'_> {
                 request_id,
                 true,
             );
+        }
+    }
+
+    /// The DOM's images, sheets and scripts that no one waits for any more
+    /// (`Cx::take_unwanted_loads`), those this local root sent cancelled,
+    /// after the task (Blink's `ResourceLoader::ScheduleCancel`): the
+    /// browser stops loading them. One whose local root is gone was
+    /// cancelled with it. A document's `load` may finish without them, and
+    /// the parser's scripts a sheet among them blocked may run.
+    pub(super) fn cancel_unwanted_loads(&mut self) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let local_root = self.root.token;
+        let request_urls = &self.thread.request_urls;
+        let taken = engine.dom_mut().mutate(|cx| {
+            cx.take_unwanted_loads(|request_id| {
+                request_urls
+                    .owner(request_id)
+                    .is_none_or(|owner| owner == local_root)
+            })
+        });
+        if taken.scripts_unblocked {
+            // No response comes to run them (Blink's `Document::
+            // DidLoadAllScriptBlockingResources` posts it, as the last
+            // sheet blocking scripts goes).
+            self.thread
+                .scheduler
+                .post_internal(InternalTask::RetryBlockedScripts(local_root));
+        }
+        let mut cancelled = false;
+        for request_id in taken.requests {
+            if request_urls.owner(request_id) == Some(local_root) {
+                cancel_request(
+                    &self.root.to_browser,
+                    &self.root.network_agent,
+                    request_urls,
+                    request_id,
+                    false,
+                );
+                cancelled = true;
+            }
+        }
+        if cancelled {
+            self.finish_loads();
         }
     }
 

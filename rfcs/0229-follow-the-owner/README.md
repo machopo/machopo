@@ -1,7 +1,7 @@
 # RFC 0229：跟著主人結束
 
 - 開始日期：2026-12-17
-- 狀態：👍 已接受：2026-12-17
+- 狀態：🚧 已排程：2026-12-17（進度在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 A3（規則 5「跟著主人」）。
 - 細節：[`details.md`](details.md)（七項的現況，三家的做法和讀了哪些檔案）
 
@@ -58,7 +58,7 @@
 
 ### 預計解決的 `docs/limitations.md` 條目
 
-- 「網路」的「文件離開、或 `<img>` 之類的元素移除之後，不走串流的子資源 Browser 照樣下載完……」：改寫。元素移除不取消是三家都一樣的行為；那一條說「三家都會取消」和「`blob:` 的載入取消不了」都不對了（後者 RFC 0215 已經修好）。
+- 「網路」的「文件離開、或 `<img>` 之類的元素移除之後，不走串流的子資源 Browser 照樣下載完……」：拿掉（原本打算改寫，第 1 步做完時看過沒有剩下的）。元素移除不取消是三家都一樣的行為，不是限制；那一條說「三家都會取消」和「`blob:` 的載入取消不了」都不對了（後者 RFC 0215 已經修好）；`<link>` 換 `href` 不取消，是「`<link>` 只處理一次」那一條的一部分。
 
 ## 設計概要
 
@@ -129,7 +129,7 @@ Chromium 的訊息被丟掉時，ipcz 的 `Parcel` 關掉帶著的每一個 hand
 
 ### 分階段
 
-1. **子資源**（第 1 節）：renderer 的使用者計數和取消；`docs/limitations.md` 的那一條改寫。
+1. **子資源**（第 1 節）：renderer 的使用者計數和取消；`docs/limitations.md` 的那一條拿掉（見「預計解決的 `docs/limitations.md` 條目」）。
 2. **WebSocket、frame sink、port 和授權、worker 的紀錄**（第 3 到 6 節）：各自小，互不相關；port 的模型在這一段。
 3. **`keepalive`**（第 2 節）。
 
@@ -173,6 +173,12 @@ Chromium 的訊息被丟掉時，ipcz 的 `Parcel` 關掉帶著的每一個 hand
 6. **只清每個 worker 的紀錄（6A）**：`Loaders::worker_partitions` 在 UI thread 收回那個 worker 的 blob URL 之後拿掉（dedicated 和 shared 都是）；每份文件的 loader（`Loaders::params`）照舊留到 renderer 結束，留在 `docs/limitations.md`。不選讓 loader 在文件離開時退役（B）：loader 是一筆設定，不是載入、連線或授權，留著不佔名額；退役要先定 Browser 什麼時候確定一份文件不再發請求，晚到的請求要另外處理，比清 worker 的紀錄大得多。代價是這一點上比 Chromium 多留記憶體（它的每份文件的 `URLLoaderFactory` 在 pipe 放掉、載入都結束時刪掉，`CorsURLLoaderFactory::DeleteIfNeeded`）。
 
 7. **只給送不出去的訊息帶著的 port 做模型，其他靠測試（7C）**：port router 關掉一個被拒的 port 時，兩段的 release、退役的編號和確認、在路上的另一端怎麼交錯都要對：另一端最後收到關閉、不送給已經關掉的 port、守規矩的 renderer 不被當成壞訊息。模型照 A4 的 `Frames.tla`（描述 `browser` 的 `frame_lifecycle.rs`）放在 `protocol` 的 `tla` 目錄，用它現有的 `check.py`；不變式也寫成 debug build 的斷言。其他各段（renderer 裡的使用者計數、`keepalive` 的計數和期限、WebSocket 的 task、frame sink）只在一個 thread 或一個 task 裡，靠從伺服器那一側看結果的測試、單元和整合測試、K2。這是路線圖（RFC 0203 的 `roadmap.md`「哪幾份需要模型或證明」）給 A3 排的「生命週期的模型」縮小之後的樣子。不選照路線圖做抽象的生命週期模型（B）：各段的問題是某條路徑漏了一個呼叫，抽象的模型抽掉的正是那個呼叫。不選只靠測試（A）：port 那一塊有測試排不完的順序。路線圖的 B4 之後要做 port router 的模型，可以從這個延伸。
+
+第 1 步（2026-12-17 確認）：
+
+- **1-1A：用 DOM 現有的、每一類自己的紀錄**：圖片看 `ImageCache` 裡在等的元素和用它當背景的文件，stylesheet 看 `sent_sheets` 的 `<link>`，script 看 `sent_scripts` 的文件；元素的請求換到別的圖片時從舊的那一筆拿掉。DOM 把沒有人在等的請求排進一個佇列，renderer 在 task 之後拿走、送 `CancelResource`（網頁字型的 orphan cancels 已經是這樣）。不選照 Blink 的 `Resource` 在 renderer 的 `loader` 裡另記一份 client 數（B）：DOM 已經有每一類的紀錄，回應也照它們送回去，另一份要和它們保持一致。
+- **1-2A：task 之後再看一次，還是沒有人在等才取消**：照 Blink 的 `ResourceLoader::ScheduleCancel`（0 秒的 timer，`CancelTimerFired` 只在還在載入、還是沒有 client 時才取消）；同一個 task 裡 `img.src` 換走又換回來的不取消。不選當場取消（B）。
+- 各類「最後一個走了」照第 1 條展開：`<img>` 的請求換到別的圖片（`src`、`srcset`、`crossorigin` 改了，`src` 拿掉）或文件離開，只移除不算；CSS 的背景圖在文件離開時；`<link rel=stylesheet>` 移除、不再是 stylesheet（`rel`、`disabled`、拿掉 `href`）或文件離開，取消之後不再擋 `load`、parser 的 script 和畫面，也不發事件；`<script>` 和 module script 只在文件離開時（移除的 script 照 HTML 照樣執行）。`href` 換掉不算：machopo 的 `<link>` 只處理一次，不抓新的網址（`docs/limitations.md` 的 `modulepreload` 那一條），舊的 sheet 照樣用，所以照樣載完；Blink 抓新的、舊的沒有 client 了才取消。另一份文件還在用的圖片不取消；Blink 在這裡不同：另一份文件可以用還在載入的 resource（`RevalidationPolicy::kUse`），文件離開時 `StopFetchingInternal` 卻照樣取消那份文件發的 loader。
 
 ## 待決定
 

@@ -25,7 +25,8 @@ use std::time::Duration;
 
 /// Holds the answers of the routes it is given to ([`Route::held`]) until
 /// it is opened: their requests reach the server, which records them, and
-/// waits. Shared by its clones.
+/// waits; one the client gives up meanwhile (over HTTP) is recorded
+/// abandoned as it does. Shared by its clones.
 #[derive(Debug, Clone, Default)]
 pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
@@ -45,12 +46,21 @@ impl Gate {
         *self.0.0.lock().unwrap()
     }
 
-    fn wait(&self) {
+    /// Waits till it is open, unless `given_up` says so first, looked at
+    /// every 20 ms: whether it opened.
+    fn wait_unless(&self, given_up: &dyn Fn() -> bool) -> bool {
         let (open, opened) = &*self.0;
         let mut open = open.lock().unwrap();
         while !*open {
-            open = opened.wait(open).unwrap();
+            if given_up() {
+                return false;
+            }
+            open = opened
+                .wait_timeout(open, Duration::from_millis(20))
+                .unwrap()
+                .0;
         }
+        true
     }
 }
 
@@ -494,7 +504,7 @@ impl TestServer {
 
     /// Whether a request of `target` was abandoned, waiting up to
     /// `timeout` for it to be (the server finds out once its route's delay
-    /// is over).
+    /// is over; while a gate holds it, as the client gives it up).
     pub fn wait_for_abandoned(&self, target: &str, timeout: Duration) -> bool {
         #[expect(
             clippy::arithmetic_side_effects,
@@ -888,8 +898,13 @@ fn serve(
         Unanswered::OnReusedConnection if reused => return None,
         _ => {}
     }
-    if let Some(gate) = &route.gate {
-        gate.wait();
+    // A client that gives a held request up is seen to as it does: a test
+    // waits for that, not for a time.
+    if let Some(gate) = &route.gate
+        && !gate.wait_unless(closed)
+    {
+        mark_abandoned(requests, index);
+        return None;
     }
     std::thread::sleep(route.delay);
     if closed() {
