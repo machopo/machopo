@@ -57,7 +57,21 @@ impl UnparsedValue {
     /// result parsed; `None` if that fails (invalid at computed-value
     /// time).
     pub fn resolve(&self, id: LonghandId, variables: &StyleVariables) -> Option<Vec<Declaration>> {
-        let css = substitute(&self.css, &mut |name| variables.get(name).cloned())?;
+        self.resolve_with_lookup(id, &mut |name| match variables.get(name) {
+            Some(value) => VarLookup::Value(Arc::clone(value)),
+            None => VarLookup::Invalid,
+        })
+    }
+
+    /// Resolves this `var()`-bearing value using a custom lookup closure (used
+    /// when a non-empty [`crate::PropertyRegistry`] requires on-demand custom
+    /// property resolution and unit-cycle detection).
+    pub fn resolve_with_lookup(
+        &self,
+        id: LonghandId,
+        lookup: &mut dyn FnMut(&str) -> VarLookup,
+    ) -> Option<Vec<Declaration>> {
+        let css = substitute_var_lookup(&self.css, lookup)?;
         let mut input = ParserInput::new(&css);
         let mut parser = Parser::new(&mut input);
         let longhand = self.shorthand.is_none().then_some(id);
@@ -156,12 +170,26 @@ pub(crate) fn trim_value(css: &str) -> &str {
     first.map_or("", |first| &css[first..end])
 }
 
+/// Outcome of looking up a custom property during `var()` substitution.
+#[derive(Debug, Clone)]
+pub enum VarLookup {
+    /// Substitutable value (unregistered raw tokens or canonical CSS of a
+    /// registered property).
+    Value(Arc<str>),
+    /// Guaranteed-invalid value (triggers `var()` fallback when present).
+    Invalid,
+    /// Reference is part of a dependency cycle reaching the caller: skips
+    /// fallback and marks the enclosing substitution failed (CSS Properties
+    /// and Values 1 § 2.4).
+    Cycle,
+}
+
 /// `css` with each `var()` replaced by what `lookup` gives for its name,
-/// or else its fallback; `None` if one has neither, or if the result is
-/// too long. White space around the result is trimmed.
-pub(crate) fn substitute(
+/// or else its fallback; `None` if one has neither, hits a cycle, or if the
+/// result is too long. White space around the result is trimmed.
+pub fn substitute_var_lookup(
     css: &str,
-    lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
+    lookup: &mut dyn FnMut(&str) -> VarLookup,
 ) -> Option<String> {
     let mut input = ParserInput::new(css);
     let mut parser = Parser::new(&mut input);
@@ -171,6 +199,19 @@ pub(crate) fn substitute(
         return None;
     }
     Some(out.text.trim_matches(is_css_white_space).to_owned())
+}
+
+/// `css` with each `var()` replaced by what `lookup` gives for its name,
+/// or else its fallback; `None` if one has neither, or if the result is
+/// too long. White space around the result is trimmed.
+pub(crate) fn substitute(
+    css: &str,
+    lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
+) -> Option<String> {
+    substitute_var_lookup(css, &mut |name| match lookup(name) {
+        Some(value) => VarLookup::Value(value),
+        None => VarLookup::Invalid,
+    })
 }
 
 /// The text a substitution builds. Substitution is of tokens, not text:
@@ -239,7 +280,7 @@ impl Output {
 fn substitute_into<'i>(
     input: &mut Parser<'i, '_>,
     out: &mut Output,
-    lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
+    lookup: &mut dyn FnMut(&str) -> VarLookup,
 ) -> Result<(), ParseError<'i, ()>> {
     let mut start = input.position();
     loop {
@@ -280,20 +321,28 @@ fn substitute_into<'i>(
 fn substitute_var<'i>(
     input: &mut Parser<'i, '_>,
     out: &mut Output,
-    lookup: &mut dyn FnMut(&str) -> Option<Arc<str>>,
+    lookup: &mut dyn FnMut(&str) -> VarLookup,
 ) -> Result<(), ParseError<'i, ()>> {
     let name = input.expect_ident()?.clone();
     match lookup(&name) {
-        Some(value) => {
+        VarLookup::Value(value) => {
             // The fallback isn't used: skip it.
             while input.next_including_whitespace_and_comments().is_ok() {}
             out.push_value(&value);
         }
-        None if input.is_exhausted() => out.failed = true,
+        VarLookup::Cycle => {
+            // Inside a cycle reaching the caller: skip the fallback and fail
+            // the enclosing substitution without creating spurious references.
+            while input.next_including_whitespace_and_comments().is_ok() {}
+            out.failed = true;
+        }
+        VarLookup::Invalid if input.is_exhausted() => out.failed = true,
         // Already invalid: a fallback isn't used, so what it refers to
         // isn't a reference (it makes no cycle).
-        None if out.failed => while input.next_including_whitespace_and_comments().is_ok() {},
-        None => {
+        VarLookup::Invalid if out.failed => {
+            while input.next_including_whitespace_and_comments().is_ok() {}
+        }
+        VarLookup::Invalid => {
             input.expect_comma()?;
             let mut fallback = Output::default();
             substitute_into(input, &mut fallback, lookup)?;
@@ -311,10 +360,12 @@ fn substitute_var<'i>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomDeclared<'a> {
     Value(&'a Arc<str>),
-    /// `initial`: the guaranteed-invalid value.
+    /// `initial`: registered initial value (or guaranteed-invalid if unregistered).
     Initial,
-    /// `inherit` or `unset` (custom properties inherit).
+    /// `inherit`: inherits parent's value even for `inherits: false` registrations.
     Inherit,
+    /// `unset`: inherits if unregistered or `inherits: true`, else `initial`.
+    Unset,
     /// `revert`: rolls back to the previous cascade origin.
     Revert,
     /// `revert-layer`: rolls back to the previous cascade layer.
@@ -324,13 +375,20 @@ pub enum CustomDeclared<'a> {
 impl<'a> CustomDeclared<'a> {
     /// What `--name: <value>` declares.
     pub fn new(value: &'a Arc<str>) -> Self {
-        if value.eq_ignore_ascii_case("initial") {
+        let trimmed = if value.contains("/*") {
+            trim_value(value)
+        } else {
+            value.trim_matches(is_css_white_space)
+        };
+        if trimmed.eq_ignore_ascii_case("initial") {
             Self::Initial
-        } else if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
+        } else if trimmed.eq_ignore_ascii_case("inherit") {
             Self::Inherit
-        } else if value.eq_ignore_ascii_case("revert") {
+        } else if trimmed.eq_ignore_ascii_case("unset") {
+            Self::Unset
+        } else if trimmed.eq_ignore_ascii_case("revert") {
             Self::Revert
-        } else if value.eq_ignore_ascii_case("revert-layer") {
+        } else if trimmed.eq_ignore_ascii_case("revert-layer") {
             Self::RevertLayer
         } else {
             Self::Value(value)
@@ -344,7 +402,7 @@ impl<'a> CustomDeclared<'a> {
         match self {
             Self::Revert | Self::RevertLayer => true,
             Self::Value(value) => has_var(value),
-            Self::Initial | Self::Inherit => false,
+            Self::Initial | Self::Inherit | Self::Unset => false,
         }
     }
 }
@@ -378,7 +436,10 @@ pub fn compute_custom_properties(
     for (name, value) in declared {
         let computed = match value {
             CustomDeclared::Initial => None,
-            CustomDeclared::Inherit | CustomDeclared::Revert | CustomDeclared::RevertLayer => {
+            CustomDeclared::Inherit
+            | CustomDeclared::Unset
+            | CustomDeclared::Revert
+            | CustomDeclared::RevertLayer => {
                 if !parent.contains(name) {
                     continue;
                 }
@@ -492,7 +553,10 @@ impl<'a, 'd> Resolver<'a, 'd> {
         };
         let value = match declared {
             CustomDeclared::Initial => return ResolvedCustom::Invalid,
-            CustomDeclared::Inherit | CustomDeclared::Revert | CustomDeclared::RevertLayer => {
+            CustomDeclared::Inherit
+            | CustomDeclared::Unset
+            | CustomDeclared::Revert
+            | CustomDeclared::RevertLayer => {
                 return ResolvedCustom::Inherit;
             }
             CustomDeclared::Value(value) => value,
@@ -529,6 +593,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     match CustomDeclared::new(&text) {
                         CustomDeclared::Initial => ResolvedCustom::Invalid,
                         CustomDeclared::Inherit
+                        | CustomDeclared::Unset
                         | CustomDeclared::Revert
                         | CustomDeclared::RevertLayer => ResolvedCustom::Inherit,
                         CustomDeclared::Value(_) => ResolvedCustom::Value(text),
@@ -590,7 +655,7 @@ where
             }
             match declared {
                 CustomDeclared::Initial => break ResolvedCustom::Invalid,
-                CustomDeclared::Inherit => break ResolvedCustom::Inherit,
+                CustomDeclared::Inherit | CustomDeclared::Unset => break ResolvedCustom::Inherit,
                 CustomDeclared::Revert => {
                     cutoff = Some((self.cutoff_for)(cutoff, priority, CssWideKeyword::Revert));
                 }
@@ -627,7 +692,9 @@ where
                     let text = Arc::from(text);
                     match CustomDeclared::new(&text) {
                         CustomDeclared::Initial => break ResolvedCustom::Invalid,
-                        CustomDeclared::Inherit => break ResolvedCustom::Inherit,
+                        CustomDeclared::Inherit | CustomDeclared::Unset => {
+                            break ResolvedCustom::Inherit;
+                        }
                         CustomDeclared::Revert => {
                             cutoff =
                                 Some((self.cutoff_for)(cutoff, priority, CssWideKeyword::Revert));
@@ -650,7 +717,7 @@ where
 }
 
 /// Whether `css` may have a `var()`: a quick check before tokenizing.
-fn has_var(css: &str) -> bool {
+pub fn has_var(css: &str) -> bool {
     css.as_bytes()
         .windows(4)
         .any(|w| w[3] == b'(' && w[..3].eq_ignore_ascii_case(b"var"))

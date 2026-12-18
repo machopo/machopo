@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use base::numerics::clamp_floor;
 use computed_style::{
-    BackgroundImage, ComputedCustomValue, ImageUrl, LengthPercentage as ComputedLengthPercentage,
-    StyleColor, TypedCustomValue, VariableValue,
+    BackgroundImage, ComputedCustomValue, ComputedStyle, GradientItem, ImageUrl,
+    LengthPercentage as ComputedLengthPercentage, StyleColor, TypedCustomValue, VariableValue,
 };
 use cssparser::{
     AtRuleParser, BasicParseErrorKind, CowRcStr, DeclarationParser, ParseError, Parser,
@@ -569,6 +569,75 @@ impl SpecifiedCustomValue {
         self.any_unit(LengthUnit::is_viewport)
     }
 
+    /// Whether computing this value depends on the element's own `font-size`
+    /// (`em`, `ex`, `cap`, `ch`, `ic`, `lh`).
+    pub fn uses_local_font_size(&self) -> bool {
+        self.any_unit(|u| {
+            matches!(
+                u,
+                LengthUnit::Em
+                    | LengthUnit::Ex
+                    | LengthUnit::Cap
+                    | LengthUnit::Ch
+                    | LengthUnit::Ic
+                    | LengthUnit::Lh
+            )
+        })
+    }
+
+    /// Whether computing this value depends on the element's own
+    /// `FontDescription` glyph metrics (`ex`, `cap`, `ch`, `ic`, `lh`).
+    pub fn uses_local_font_metrics(&self) -> bool {
+        self.any_unit(|u| {
+            matches!(
+                u,
+                LengthUnit::Ex | LengthUnit::Cap | LengthUnit::Ch | LengthUnit::Ic | LengthUnit::Lh
+            )
+        })
+    }
+
+    /// Whether computing this value depends on the element's own `line-height`
+    /// (`lh`).
+    pub fn uses_local_line_height(&self) -> bool {
+        self.any_unit(|u| matches!(u, LengthUnit::Lh))
+    }
+
+    /// Whether computing this value depends on `:root`'s `font-size`
+    /// (`rem`, `rex`, `rcap`, `rch`, `ric`, `rlh`).
+    pub fn uses_root_font_size(&self) -> bool {
+        self.any_unit(|u| {
+            matches!(
+                u,
+                LengthUnit::Rem
+                    | LengthUnit::Rex
+                    | LengthUnit::Rcap
+                    | LengthUnit::Rch
+                    | LengthUnit::Ric
+                    | LengthUnit::Rlh
+            )
+        })
+    }
+
+    /// Whether computing this value depends on `:root`'s `FontDescription`
+    /// glyph metrics (`rex`, `rcap`, `rch`, `ric`, `rlh`).
+    pub fn uses_root_font_metrics(&self) -> bool {
+        self.any_unit(|u| {
+            matches!(
+                u,
+                LengthUnit::Rex
+                    | LengthUnit::Rcap
+                    | LengthUnit::Rch
+                    | LengthUnit::Ric
+                    | LengthUnit::Rlh
+            )
+        })
+    }
+
+    /// Whether computing this value depends on `:root`'s `line-height` (`rlh`).
+    pub fn uses_root_line_height(&self) -> bool {
+        self.any_unit(|u| matches!(u, LengthUnit::Rlh))
+    }
+
     /// Whether this value contains any unresolved `url()`.
     pub fn has_unresolved_urls(&self) -> bool {
         match self {
@@ -966,6 +1035,16 @@ impl PropertyRegistration {
         self.initial_value.compute(cx)
     }
 
+    /// Whether this registration defines a non-guaranteed-invalid initial value
+    /// (enumerated by `getComputedStyle()` when unset on an element).
+    #[inline]
+    pub fn has_initial_value(&self) -> bool {
+        !matches!(
+            self.initial_value,
+            RegisteredInitialValue::GuaranteedInvalid
+        )
+    }
+
     /// Whether this registration's initial value depends on viewport units.
     pub fn initial_uses_viewport_units(&self) -> bool {
         matches!(
@@ -1247,6 +1326,108 @@ impl PropertyRegistry {
                 .get(name)
                 .is_some_and(|other_reg| Arc::ptr_eq(reg, other_reg) || *reg == *other_reg)
         })
+    }
+
+    /// Computes a registered property's initial value for `getComputedStyle()`
+    /// against `style`, `viewport`, and `system_colors`, resolving any
+    /// `currentcolor` references against `style.color`.
+    pub fn initial_css_for_style(
+        &self,
+        name: &str,
+        style: &ComputedStyle,
+        viewport: gfx::SizeF,
+        system_colors: &gfx::SystemColors,
+    ) -> Option<String> {
+        let reg = self.get(name)?;
+        let viewport_used = std::cell::Cell::new(false);
+        let mut cx = ComputeContext::plain(style.font.size);
+        cx.viewport = Some((viewport, &viewport_used));
+        cx.system_colors = system_colors;
+        cx.color_scheme = style.used_color_scheme();
+        let initial = reg.compute_initial(&cx)?;
+        Some(resolve_computed_custom_value_css(&initial, style))
+    }
+}
+
+/// Serializes a stored [`VariableValue`] for `getComputedStyle()`, resolving
+/// `currentcolor` (including inside `color-mix()`, relative colors, and
+/// gradients) against `style.color` while returning the cached canonical string
+/// in O(1) for all non-`currentcolor` values.
+pub fn resolve_computed_custom_value_css(val: &VariableValue, style: &ComputedStyle) -> String {
+    match val {
+        VariableValue::Raw(text) => text.to_string(),
+        VariableValue::Typed(typed) => {
+            if !computed_custom_value_uses_currentcolor(&typed.value) {
+                return typed.css.to_string();
+            }
+            let mut out = String::new();
+            write_resolved_custom_value(&typed.value, style, &mut out);
+            out
+        }
+    }
+}
+
+fn style_color_uses_current_color(color: &StyleColor) -> bool {
+    match color {
+        StyleColor::CurrentColor => true,
+        StyleColor::Rgba(_) => false,
+        StyleColor::Extended(ext) => ext.uses_current_color(),
+    }
+}
+
+fn image_uses_current_color(image: &BackgroundImage) -> bool {
+    match image {
+        BackgroundImage::None | BackgroundImage::Url(_) => false,
+        BackgroundImage::Gradient(gradient) => gradient.items.iter().any(|item| match item {
+            GradientItem::Stop(color, _) => style_color_uses_current_color(color),
+            GradientItem::Hint(_) => false,
+        }),
+        BackgroundImage::Set(options) => options
+            .iter()
+            .any(|option| image_uses_current_color(&option.image)),
+    }
+}
+
+fn computed_custom_value_uses_currentcolor(value: &ComputedCustomValue) -> bool {
+    match value {
+        ComputedCustomValue::Color(color) => style_color_uses_current_color(color),
+        ComputedCustomValue::Image(image) => image_uses_current_color(image),
+        ComputedCustomValue::SpaceList(items) | ComputedCustomValue::CommaList(items) => {
+            items.iter().any(computed_custom_value_uses_currentcolor)
+        }
+        _ => false,
+    }
+}
+
+fn write_resolved_custom_value(
+    value: &ComputedCustomValue,
+    style: &ComputedStyle,
+    dest: &mut String,
+) {
+    match value {
+        ComputedCustomValue::Color(color) => {
+            crate::computed::write_resolved_style_color(style, color, dest);
+        }
+        ComputedCustomValue::Image(image) => {
+            crate::background::image_to_css(Some(style), image, dest);
+        }
+        ComputedCustomValue::SpaceList(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    dest.push(' ');
+                }
+                write_resolved_custom_value(item, style, dest);
+            }
+        }
+        ComputedCustomValue::CommaList(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                write_resolved_custom_value(item, style, dest);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -5116,6 +5116,11 @@ impl dom_api::FrameLayout for Frame {
         Frame::media_environment(self, document)
     }
 
+    fn property_registry(&self, document: NodeId) -> Option<Arc<css::PropertyRegistry>> {
+        let view = self.view.view_of(document)?;
+        Some(Arc::clone(view.style.property_registry()))
+    }
+
     fn font_relative_metrics(
         &self,
         font: &computed_style::FontDescription,

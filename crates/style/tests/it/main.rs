@@ -36,6 +36,7 @@ mod nesting;
 mod page;
 mod parallel;
 mod parts;
+mod property_registry;
 mod query;
 mod recalc;
 mod revert;

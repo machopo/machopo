@@ -27,6 +27,7 @@ use crate::grid::{
     track_sizes_to_css,
 };
 use crate::properties::{LonghandId, Shorthand};
+use crate::property_registry::{PropertyRegistry, resolve_computed_custom_value_css};
 use crate::property_set::{CssPropertyValueSet, is_custom_property_name};
 use crate::serialize::{
     border_collapse_name, border_style_name, box_sizing_name, caption_side_name, clear_name,
@@ -64,6 +65,46 @@ pub fn custom_property_names(style: &ComputedStyle) -> Vec<String> {
         .into_iter()
         .map(|(name, _)| name.to_string())
         .collect()
+}
+
+/// Custom properties enumerated by `getComputedStyle()` for `style` under
+/// `registry`: inherited variables, non-inherited variables with a value, and
+/// registered properties with a non-guaranteed-invalid initial value (not
+/// overridden by an explicit guaranteed-invalid value on `style`).
+pub fn custom_property_names_with_registry(
+    style: &ComputedStyle,
+    registry: &PropertyRegistry,
+) -> Vec<String> {
+    if registry.is_empty() && style.non_inherited_variables().is_empty() {
+        return custom_property_names(style);
+    }
+    let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+    let mut names = Vec::new();
+    for (name, value) in style.variables.value_entries() {
+        let reg = registry.get(name);
+        // A registered universal (`*`) or non-universal property explicitly
+        // marked guaranteed-invalid (`None`) on `style` has no active value.
+        if reg.is_some() && value.is_none() {
+            seen.insert(name);
+            continue;
+        }
+        if seen.insert(name) {
+            names.push(name.to_string());
+        }
+    }
+    for (name, value) in style.non_inherited_variables().value_entries() {
+        if value.is_some() && seen.insert(name) {
+            names.push(name.to_string());
+        } else {
+            seen.insert(name);
+        }
+    }
+    for (name, reg) in registry.iter() {
+        if reg.has_initial_value() && seen.insert(name) {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 /// Whether a property's resolved value is the used value, so reading it
@@ -197,6 +238,31 @@ pub fn computed_value(style: &ComputedStyle, property: &str) -> Option<String> {
     let mut out = String::new();
     longhand_to_css(style, id, &mut out);
     Some(out)
+}
+
+/// `property`'s computed/resolved value in `style` under `registry`, resolving
+/// non-inherited registered properties, initial values (including viewport
+/// units and `light-dark()`), and `<color>` / gradient `currentcolor` against
+/// `style.color`.
+pub fn computed_value_with_registry(
+    style: &ComputedStyle,
+    property: &str,
+    registry: &PropertyRegistry,
+    viewport: SizeF,
+    system_colors: &gfx::SystemColors,
+) -> Option<String> {
+    if is_custom_property_name(property) {
+        let reg = registry.get(property);
+        let inherits = reg.is_none_or(|r| r.inherits);
+        return Some(match style.get_custom_property_state(property, inherits) {
+            Some(Some(val)) => resolve_computed_custom_value_css(val, style),
+            Some(None) => String::new(),
+            None => registry
+                .initial_css_for_style(property, style, viewport, system_colors)
+                .unwrap_or_default(),
+        });
+    }
+    computed_value(style, property)
 }
 
 /// The computed value of the shorthand `property` that Chrome writes from
@@ -369,6 +435,14 @@ pub(crate) fn alpha_to_css(alpha: u8) -> String {
 
 /// `currentcolor` resolves to the element's own `color` (Blink's
 /// `ComputedStyleUtils::CurrentColorOrValidColor`).
+pub(crate) fn write_resolved_style_color(
+    style: &ComputedStyle,
+    value: &StyleColor,
+    dest: &mut String,
+) {
+    style_color_to_css(style, value, dest);
+}
+
 fn style_color_to_css(style: &ComputedStyle, value: &StyleColor, dest: &mut String) {
     match value {
         StyleColor::CurrentColor => computed_color_to_css(&style.color, dest),

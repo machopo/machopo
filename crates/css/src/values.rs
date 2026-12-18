@@ -594,9 +594,9 @@ pub enum ViewportAxis {
     Max,
 }
 
-/// One of the 16 viewport length units, kept as a 1-byte enum instead of
-/// `&'static str` so `LengthUnit` stays 1 byte and `Length`/`LengthPercentage`
-/// stay 16 bytes.
+/// One of the 24 viewport length units (`vw`/`vh`/`vi`/`vb`/`vmin`/`vmax` and
+/// their `s`/`l`/`d` forms), kept as a 1-byte enum instead of `&'static str` so
+/// `LengthUnit` stays 1 byte and `Length`/`LengthPercentage` stay 16 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewportUnit {
     Vw,
@@ -607,6 +607,14 @@ pub enum ViewportUnit {
     Svh,
     Lvh,
     Dvh,
+    Vi,
+    Svi,
+    Lvi,
+    Dvi,
+    Vb,
+    Svb,
+    Lvb,
+    Dvb,
     Vmin,
     Svmin,
     Lvmin,
@@ -621,8 +629,23 @@ impl ViewportUnit {
     pub fn axis(self) -> ViewportAxis {
         use ViewportAxis::*;
         match self {
-            Self::Vw | Self::Svw | Self::Lvw | Self::Dvw => Width,
-            Self::Vh | Self::Svh | Self::Lvh | Self::Dvh => Height,
+            // Horizontal writing mode only: inline axis = width, block axis = height.
+            Self::Vw
+            | Self::Svw
+            | Self::Lvw
+            | Self::Dvw
+            | Self::Vi
+            | Self::Svi
+            | Self::Lvi
+            | Self::Dvi => Width,
+            Self::Vh
+            | Self::Svh
+            | Self::Lvh
+            | Self::Dvh
+            | Self::Vb
+            | Self::Svb
+            | Self::Lvb
+            | Self::Dvb => Height,
             Self::Vmin | Self::Svmin | Self::Lvmin | Self::Dvmin => Min,
             Self::Vmax | Self::Svmax | Self::Lvmax | Self::Dvmax => Max,
         }
@@ -638,6 +661,14 @@ impl ViewportUnit {
             Self::Svh => "svh",
             Self::Lvh => "lvh",
             Self::Dvh => "dvh",
+            Self::Vi => "vi",
+            Self::Svi => "svi",
+            Self::Lvi => "lvi",
+            Self::Dvi => "dvi",
+            Self::Vb => "vb",
+            Self::Svb => "svb",
+            Self::Lvb => "lvb",
+            Self::Dvb => "dvb",
             Self::Vmin => "vmin",
             Self::Svmin => "svmin",
             Self::Lvmin => "lvmin",
@@ -659,6 +690,14 @@ impl ViewportUnit {
             "svh" => Self::Svh,
             "lvh" => Self::Lvh,
             "dvh" => Self::Dvh,
+            "vi" => Self::Vi,
+            "svi" => Self::Svi,
+            "lvi" => Self::Lvi,
+            "dvi" => Self::Dvi,
+            "vb" => Self::Vb,
+            "svb" => Self::Svb,
+            "lvb" => Self::Lvb,
+            "dvb" => Self::Dvb,
             "vmin" => Self::Vmin,
             "svmin" => Self::Svmin,
             "lvmin" => Self::Lvmin,

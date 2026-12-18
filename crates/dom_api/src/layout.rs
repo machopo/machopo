@@ -293,6 +293,15 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// Active merged custom property registry (`@property` +
+    /// `CSS.registerProperty()`) for `document`, used by `getComputedStyle()`
+    /// to enumerate and resolve registered initial values and `<color>`
+    /// `currentcolor`. None by default.
+    fn property_registry(&self, document: NodeId) -> Option<Arc<css::PropertyRegistry>> {
+        let _ = document;
+        None
+    }
+
     /// Resolves CSS Values 4 font-relative metrics (`ex`, `cap`, `ch`, `ic`,
     /// and `normal` `lh`) for `font` (used by Canvas 2D `font`,
     /// `letterSpacing`, and `wordSpacing`). Falls back to CSS Values 4

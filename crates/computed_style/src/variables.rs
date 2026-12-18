@@ -371,6 +371,15 @@ impl StyleVariables {
         self.entry(name)?.value.as_ref()
     }
 
+    /// Three-state lookup of custom property `name`:
+    /// - `None`: absent from this map (falls back to any registered initial value)
+    /// - `Some(None)`: explicitly guaranteed-invalid (overrides universal `*` initial values)
+    /// - `Some(Some(val))`: explicitly set or inherited value
+    #[inline]
+    pub fn get_state(&self, name: &str) -> Option<Option<&VariableValue>> {
+        self.entry(name).map(|entry| entry.value.as_ref())
+    }
+
     /// The strongly typed value of registered custom property `name`, or `None`
     /// if absent, invalid, or raw/universal.
     pub fn get_typed(&self, name: &str) -> Option<&Arc<TypedCustomValue>> {

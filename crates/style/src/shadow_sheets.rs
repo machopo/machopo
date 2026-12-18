@@ -120,6 +120,17 @@ impl ShadowScopes {
         self.indexes.values().map(|(_, index)| &**index)
     }
 
+    /// Cached shadow scopes that contain at least one active `@property` rule.
+    pub(crate) fn scopes_with_properties(&self) -> impl Iterator<Item = (NodeId, &ShadowScope)> {
+        self.scopes.iter().filter_map(|(&id, scope)| {
+            scope
+                .indexes
+                .iter()
+                .any(|entry| entry.index.set.has_properties())
+                .then_some((id, scope))
+        })
+    }
+
     /// Collects `root`'s sheets again, their media against `environment`:
     /// what their change from the last collected styles again, if they
     /// changed (the rules of the sheets that came and went, as the

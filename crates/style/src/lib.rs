@@ -279,6 +279,16 @@ pub struct StyleEngine {
     /// Per-container query sizes, evaluator caches, `cq*` unit dependencies,
     /// and deferred walk state (empty on pages with no query containers).
     containers: rustc_hash::FxHashMap<NodeId, container::ContainerState>,
+    /// Merged active custom property registry (`@property` across document and
+    /// connected shadow trees, overridden by `CSS.registerProperty()`).
+    property_registry: Arc<css::PropertyRegistry>,
+    /// Monotonic generation assigned to each distinct non-empty registry.
+    next_property_registry_generation: u64,
+    /// Last seen `cx.registered_properties_version(document)`.
+    last_js_properties_version: u64,
+    /// Whether any connected shadow root contributed `@property` rules on the
+    /// last registry build (so shadow-host removal triggers a registry refresh).
+    shadow_has_properties: bool,
     /// What the tests read of the work done, and the modes they compare
     /// the optimizations with (`*_for_testing`).
     testing: Testing,
@@ -589,8 +599,18 @@ impl StyleEngine {
             pool: None,
             flat_arena: parallel::FlatTreeArena::default(),
             containers: rustc_hash::FxHashMap::default(),
+            property_registry: css::PropertyRegistry::empty(),
+            next_property_registry_generation: 0,
+            last_js_properties_version: 0,
+            shadow_has_properties: false,
             testing: Testing::default(),
         }
+    }
+
+    /// Active merged custom property registry (`@property` + `CSS.registerProperty()`).
+    #[inline]
+    pub fn property_registry(&self) -> &Arc<css::PropertyRegistry> {
+        &self.property_registry
     }
 
     /// Attaches a per-renderer [`StylePool`] (or `None` to stay strictly
@@ -949,6 +969,8 @@ impl StyleEngine {
         let has_passed_over = cx.has_passed_over_changes(document);
         #[cfg(not(debug_assertions))]
         let has_passed_over = false;
+        let js_props_changed =
+            cx.registered_properties_version(document) != self.last_js_properties_version;
         if !self.environment_changed
             && !(self.viewport_changed && self.viewport_used)
             && !self.font_metrics_invalidated
@@ -956,6 +978,7 @@ impl StyleEngine {
             && !self.names_stale
             && !self.testing.collect_every_tree_scope
             && self.shadow_changes.is_empty()
+            && !js_props_changed
             && cx.style_flags(document) == StyleFlags::CLEAN
             && !focus_affects_style
             && !has_passed_over
@@ -1008,7 +1031,7 @@ impl StyleEngine {
                 }
             }
         }
-        self.collect_shadow_sheets(
+        let shadow_collected = self.collect_shadow_sheets(
             cx,
             document,
             self.environment_changed || self.testing.collect_every_tree_scope,
@@ -1023,6 +1046,7 @@ impl StyleEngine {
             && (self.font_metrics_used || self.root_font_metrics_used)
             && !force;
         let mut change = SheetsChange::Unchanged;
+        let mut sheets_collected = false;
         if self.author.is_none()
             || flags.contains(StyleFlags::STYLE_SHEETS_CHANGED)
             || adopted_changed
@@ -1030,17 +1054,27 @@ impl StyleEngine {
             || self.testing.collect_every_tree_scope
         {
             change = self.collect_sheets(cx, document, font_lookup);
+            sheets_collected = true;
         }
+        let should_rebuild_registry = sheets_collected
+            || shadow_collected
+            || self.shadow_has_properties
+            || cx.registered_properties_version(document) != self.last_js_properties_version;
+        let registry_changed =
+            should_rebuild_registry && self.rebuild_property_registry(cx, document);
         if !matches!(change, SheetsChange::Unchanged) || self.names_stale {
             self.give_names(cx, document);
         }
-        if !matches!(change, SheetsChange::Unchanged) || !shadow_changes.is_empty() {
+        if !matches!(change, SheetsChange::Unchanged)
+            || !shadow_changes.is_empty()
+            || registry_changed
+        {
             for state in self.containers.values_mut() {
                 state.evaluator_cache.clear();
             }
         }
         self.prune_disconnected_containers(cx);
-        force |= matches!(change, SheetsChange::Everything);
+        force |= matches!(change, SheetsChange::Everything) || registry_changed;
         let recalc_root = cx.take_style_recalc_root(document);
         cx.clear_style_flags(document);
         // The `<body>`'s `link` or `alink` changed: every style that has
@@ -1115,6 +1149,7 @@ impl StyleEngine {
             link_colors,
             root_font,
             font_generation,
+            property_registry_generation: self.property_registry.generation(),
         };
         self.matched_properties.sync_environment(env);
         let cache = std::mem::take(&mut self.matched_properties);
@@ -1205,6 +1240,7 @@ impl StyleEngine {
             outside_dirty: true,
             walk_root_id: None,
             newly_pending_containers: Vec::new(),
+            property_registry: &self.property_registry,
         };
         let parents = Parents {
             style: initial,
@@ -1554,6 +1590,7 @@ impl StyleEngine {
             link_colors: self.link_colors,
             root_font,
             font_generation,
+            property_registry_generation: self.property_registry.generation(),
         };
 
         let mut vp_used = self.viewport_used;
@@ -1736,6 +1773,7 @@ impl StyleEngine {
             outside_dirty: true,
             walk_root_id: None,
             newly_pending_containers: Vec::new(),
+            property_registry: &self.property_registry,
         };
         for &anc in ancestors.iter().rev() {
             walk.bloom.push(cx, anc);
@@ -1861,6 +1899,7 @@ impl StyleEngine {
             link_colors: self.link_colors,
             root_font: initial_root_font,
             font_generation: self.last_font_generation,
+            property_registry_generation: self.property_registry.generation(),
         };
         let mut cache = MatchedPropertiesCache::default();
         cache.sync_environment(env);
@@ -1952,6 +1991,7 @@ impl StyleEngine {
             outside_dirty: false,
             walk_root_id: None,
             newly_pending_containers: Vec::new(),
+            property_registry: &self.property_registry,
         };
         // The bloom filter and active container stack have its flat-tree
         // ancestors, as in the walk.
@@ -2110,6 +2150,7 @@ impl StyleEngine {
             link_colors: self.link_colors,
             root_font,
             font_generation,
+            property_registry_generation: self.property_registry.generation(),
         };
         let mut cache = MatchedPropertiesCache::default();
         cache.sync_environment(env);
@@ -2198,6 +2239,7 @@ impl StyleEngine {
             outside_dirty: false,
             walk_root_id: None,
             newly_pending_containers: Vec::new(),
+            property_registry: &self.property_registry,
         };
         let ancestors: Vec<NodeRef<'gc>> =
             std::iter::successors(cx.flat_tree_parent(element), |&node| {
@@ -2242,6 +2284,7 @@ impl StyleEngine {
                     .as_deref()
                     .map(|s| (&*s.font, s.line_height)),
                 container_sizes: backdrop_cq_sizes,
+                property_registry: walk.active_property_registry(),
                 ..CascadeFonts::default()
             },
         };
@@ -2351,7 +2394,7 @@ impl StyleEngine {
         document: NodeRef<'gc>,
         all: bool,
         font_lookup: Option<&dyn FontMetricsLookup>,
-    ) {
+    ) -> bool {
         let mut roots = cx.take_sheet_changed_roots(document);
         if all {
             roots.extend(
@@ -2362,8 +2405,9 @@ impl StyleEngine {
             );
         }
         if roots.is_empty() {
-            return;
+            return false;
         }
+        let mut any_collected = false;
         let initial_style = &self.initial;
         let viewport = self.viewport;
         let device_pixel_ratio = self.device_pixel_ratio;
@@ -2374,6 +2418,7 @@ impl StyleEngine {
             }
             self.testing.collected_tree_scopes = self.testing.collected_tree_scopes.wrapping_add(1);
             self.sheets_version = self.sheets_version.wrapping_add(1);
+            any_collected = true;
             let base_environment =
                 MediaEnvironment::new(viewport.width, viewport.height, device_pixel_ratio)
                     .with_initial_font(
@@ -2421,6 +2466,90 @@ impl StyleEngine {
             }
         }
         self.initial_root_font = resolved_initial;
+        any_collected
+    }
+
+    /// Rebuilds the document's merged [`css::PropertyRegistry`] from active
+    /// `@property` rules (document scope first, then connected shadow trees in
+    /// shadow-including tree order, each scope sorted by cascade layer -> sheet
+    /// -> declaration order) overridden by `CSS.registerProperty()`. Returns
+    /// `true` when the active registrations structurally changed.
+    fn rebuild_property_registry<'gc>(&mut self, cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> bool {
+        let js_version = cx.registered_properties_version(document);
+        self.last_js_properties_version = js_version;
+
+        let doc_has_props = self.author.as_ref().is_some_and(|author| {
+            author
+                .indexes
+                .iter()
+                .any(|entry| entry.index.set.has_properties())
+        });
+        let connected_shadow_roots: Vec<NodeId> = {
+            let candidates: Vec<NodeId> = self
+                .shadow
+                .scopes_with_properties()
+                .filter_map(|(id, _)| {
+                    cx.node_by_id(id)
+                        .is_some_and(|node| cx.is_connected(node))
+                        .then_some(id)
+                })
+                .collect();
+            if candidates.len() <= 1 {
+                candidates
+            } else {
+                order_shadow_roots_in_tree_order(cx, document, &candidates)
+            }
+        };
+        self.shadow_has_properties = !connected_shadow_roots.is_empty();
+        let has_js = cx.has_registered_properties(document);
+
+        if !doc_has_props && connected_shadow_roots.is_empty() && !has_js {
+            if self.property_registry.is_empty() {
+                return false;
+            }
+            self.property_registry = css::PropertyRegistry::empty();
+            return true;
+        }
+
+        let mut at_props: Vec<Arc<css::PropertyRegistration>> = Vec::new();
+        if let Some(author) = self.author.as_ref()
+            && doc_has_props
+        {
+            collect_scoped_properties(&author.indexes, &mut at_props);
+        }
+        for root_id in connected_shadow_roots {
+            if let Some(scope) = self.shadow.get(root_id) {
+                collect_scoped_properties(&scope.indexes, &mut at_props);
+            }
+        }
+        let js_regs = if has_js {
+            cx.registered_properties(document)
+        } else {
+            Vec::new()
+        };
+
+        let candidate = css::PropertyRegistry::build(
+            at_props.iter(),
+            js_regs.iter(),
+            self.property_registry.generation(),
+        );
+        if self.property_registry.entries_equal(&candidate) {
+            return false;
+        }
+        if candidate.is_empty() {
+            self.property_registry = css::PropertyRegistry::empty();
+        } else {
+            self.next_property_registry_generation = self
+                .next_property_registry_generation
+                .wrapping_add(1)
+                .max(1);
+            self.property_registry = css::PropertyRegistry::build(
+                at_props.iter(),
+                js_regs.iter(),
+                self.next_property_registry_generation,
+            );
+        }
+        true
     }
 
     /// Gives the DOM the names style reads of `document`'s elements: those
@@ -3314,9 +3443,72 @@ struct Walk<'s, 'a, 'gc> {
     walk_root_id: Option<NodeId>,
     /// Nested eligible size containers newly marked `pending` during this walk.
     newly_pending_containers: Vec<NodeId>,
+    /// Active merged document custom property registry.
+    property_registry: &'s css::PropertyRegistry,
+}
+
+/// Collects active `@property` registrations from one TreeScope's rule indexes
+/// in ascending cascade order (cascade layer post-order, then sheet/index
+/// order, then declaration order).
+fn collect_scoped_properties(
+    indexes: &[ScopedIndex],
+    out: &mut Vec<Arc<css::PropertyRegistration>>,
+) {
+    let mut collected: Vec<(u16, usize, usize, Arc<css::PropertyRegistration>)> = Vec::new();
+    for (index_pos, entry) in indexes.iter().enumerate() {
+        if !entry.index.set.has_properties() {
+            continue;
+        }
+        let map = entry.layer_map.as_deref();
+        for (decl_pos, active) in entry.index.set.properties().iter().enumerate() {
+            let layer = CascadeLayerMap::map_layer(map, active.local_layer);
+            collected.push((
+                layer,
+                index_pos,
+                decl_pos,
+                Arc::clone(&active.rule.registration),
+            ));
+        }
+    }
+    collected.sort_by_key(|&(layer, index_pos, decl_pos, _)| (layer, index_pos, decl_pos));
+    out.extend(collected.into_iter().map(|(_, _, _, reg)| reg));
+}
+
+/// Orders connected shadow roots containing `@property` rules in deterministic
+/// shadow-including tree order under `document`.
+fn order_shadow_roots_in_tree_order<'gc>(
+    cx: &Cx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    targets: &[NodeId],
+) -> Vec<NodeId> {
+    let mut ordered = Vec::with_capacity(targets.len());
+    let mut stack = vec![document];
+    while let Some(node) = stack.pop() {
+        let mut children = Vec::new();
+        let mut child = cx.first_child(node);
+        while let Some(c) = child {
+            children.push(c);
+            child = cx.next_sibling(c);
+        }
+        for c in children.into_iter().rev() {
+            stack.push(c);
+        }
+        if let Some(root) = cx.shadow_root(node) {
+            let id = cx.node_id(root);
+            if targets.contains(&id) {
+                ordered.push(id);
+            }
+            stack.push(root);
+        }
+    }
+    ordered
 }
 
 impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
+    #[inline]
+    fn active_property_registry(&self) -> Option<&'s css::PropertyRegistry> {
+        (!self.property_registry.is_empty()).then_some(self.property_registry)
+    }
     /// Verifies that all strict flat-tree ancestors of `root` up to `document`
     /// are styled elements with `StyleFlags::CHILD_NEEDS_STYLE_RECALC` only,
     /// returning them nearest-first (`ancestors[0]` is `root`'s `flat_parent`).
@@ -4077,6 +4269,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             l2_mpc: &self.cache,
             l2_pres: &self.presentation,
             l2_whole: &self.whole_presentation,
+            property_registry: self.property_registry,
         };
 
         parallel::run_parallel_style(
@@ -5708,6 +5901,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     .flatten(),
                 container_sizes: cq_sizes,
                 container_units_used: Some(&cq_used),
+                property_registry: self.active_property_registry(),
             };
             let (highlight, variables) =
                 cascade_highlight(selection, style, inherited, self.env, selection_fonts);
@@ -5777,6 +5971,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 root_source: pseudo_root_source.as_ref().map(|(f, lh)| (&**f, *lh)),
                 container_sizes: cq_sizes,
                 container_units_used: Some(&cq_used),
+                property_registry: self.active_property_registry(),
             };
             let pseudo_cascade = Recascade {
                 blocks,
@@ -6438,6 +6633,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             root_source: own_root_source.as_ref().map(|(f, lh)| (&**f, *lh)),
             container_sizes: own_cq_sizes,
             container_units_used: Some(&own_cq_used),
+            property_registry: self.active_property_registry(),
         };
         let own_cascade = Recascade {
             blocks: own_blocks,
@@ -6555,6 +6751,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     .flatten(),
                 container_sizes: pseudo_cq_sizes,
                 container_units_used: Some(&pseudo_cq_used),
+                property_registry: self.active_property_registry(),
             };
             let (highlight, variables) = cascade_highlight(
                 selection,
@@ -6620,6 +6817,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 root_source: pseudo_root_source.as_ref().map(|(f, lh)| (&**f, *lh)),
                 container_sizes: pseudo_cq_sizes,
                 container_units_used: Some(&pseudo_cq_used),
+                property_registry: self.active_property_registry(),
             };
             let pseudo_cascade = Recascade {
                 blocks,

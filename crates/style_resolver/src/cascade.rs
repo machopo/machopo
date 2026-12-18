@@ -36,6 +36,10 @@ pub struct Environment {
     pub link_colors: css::values::TextLinkColors,
     pub root_font: RootFontMetrics,
     pub font_generation: (u64, u64),
+    /// Monotonic generation of the document's active [`css::PropertyRegistry`]
+    /// (`0` when empty); invalidates `MatchedPropertiesCache` whenever
+    /// `@property` rules or `CSS.registerProperty()` registrations change.
+    pub property_registry_generation: u64,
 }
 
 impl PartialEq for Environment {
@@ -45,6 +49,7 @@ impl PartialEq for Environment {
             && self.link_colors == other.link_colors
             && self.root_font.bits_eq(other.root_font)
             && self.font_generation == other.font_generation
+            && self.property_registry_generation == other.property_registry_generation
     }
 }
 
@@ -147,7 +152,7 @@ impl CascadePriority {
 /// Cascade rollback boundary established by `revert` or `revert-layer`
 /// (CSS Cascade 5 § 7.3.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RevertCutoff {
+pub(crate) struct RevertCutoff {
     /// Strict upper bound on `(level, tree, style_attribute, layer)` for
     /// surviving candidate blocks.
     upper_bound: (u8, u32, bool, u16),
@@ -251,7 +256,11 @@ impl RevertCutoff {
     }
 
     #[inline]
-    fn combine(previous: Option<Self>, priority: CascadePriority, keyword: CssWideKeyword) -> Self {
+    pub(crate) fn combine(
+        previous: Option<Self>,
+        priority: CascadePriority,
+        keyword: CssWideKeyword,
+    ) -> Self {
         let next = Self::from_priority(priority, keyword);
         match previous {
             Some(prev) => Self {
@@ -263,7 +272,7 @@ impl RevertCutoff {
     }
 
     #[inline]
-    fn allows(self, candidate: CascadePriority) -> bool {
+    pub(crate) fn allows(self, candidate: CascadePriority) -> bool {
         !(self.skip_inline_style && candidate.style_attribute)
             && (
                 candidate.level,
@@ -278,19 +287,19 @@ impl RevertCutoff {
 /// `revert`/`revert-layer`, stores up to 8 entries inline without heap
 /// allocation, and promotes to a direct-indexed table for `all: revert*`.
 #[derive(Default)]
-struct RevertCutoffs {
+pub(crate) struct RevertCutoffs {
     inline: smallvec::SmallVec<[(LonghandId, RevertCutoff); 8]>,
     table: Option<Box<[Option<RevertCutoff>; LonghandId::COUNT]>>,
 }
 
 impl RevertCutoffs {
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.inline.is_empty() && self.table.is_none()
     }
 
     #[inline]
-    fn allows(&self, id: LonghandId, priority: CascadePriority) -> bool {
+    pub(crate) fn allows(&self, id: LonghandId, priority: CascadePriority) -> bool {
         if let Some(table) = &self.table {
             return table[id.index()].is_none_or(|cutoff| cutoff.allows(priority));
         }
@@ -300,7 +309,12 @@ impl RevertCutoffs {
             .is_none_or(|(_, cutoff)| cutoff.allows(priority))
     }
 
-    fn record(&mut self, id: LonghandId, priority: CascadePriority, keyword: CssWideKeyword) {
+    pub(crate) fn record(
+        &mut self,
+        id: LonghandId,
+        priority: CascadePriority,
+        keyword: CssWideKeyword,
+    ) {
         if let Some(table) = &mut self.table {
             let slot = &mut table[id.index()];
             *slot = Some(RevertCutoff::combine(*slot, priority, keyword));
@@ -343,6 +357,9 @@ pub struct CascadeFonts<'a> {
     /// Optional accumulator recording which `cq*` axes were evaluated during
     /// this cascade for per-container invalidation tracking.
     pub container_units_used: Option<&'a std::cell::Cell<ContainerUnitAxes>>,
+    /// Active document [`css::PropertyRegistry`], if non-empty (`None` keeps
+    /// the zero-overhead fast path in `cascade_as`).
+    pub property_registry: Option<&'a css::PropertyRegistry>,
 }
 
 impl<'a> CascadeFonts<'a> {
@@ -352,6 +369,7 @@ impl<'a> CascadeFonts<'a> {
             root_source: None,
             container_sizes: ContainerUnitSizes::NONE,
             container_units_used: None,
+            property_registry: None,
         }
     }
 }
@@ -387,9 +405,14 @@ pub fn try_cascade_highlight(
     element: &ComputedStyle,
     parent: Option<&HighlightStyle>,
     env: Environment,
+    property_registry: Option<&css::PropertyRegistry>,
 ) -> Option<(HighlightStyle, Option<computed_style::StyleVariables>)> {
+    let fonts = CascadeFonts {
+        property_registry,
+        ..CascadeFonts::default()
+    };
     let (highlight, variables, needs_font_provider) =
-        cascade_highlight_inner(blocks, element, parent, env, CascadeFonts::default());
+        cascade_highlight_inner(blocks, element, parent, env, fonts);
     (!needs_font_provider).then_some((highlight, variables))
 }
 
@@ -452,7 +475,26 @@ fn cascade_highlight_inner(
                         return Some(HighlightWinner::CurrentColor);
                     }
                     Value::Unparsed(unparsed) => {
-                        let resolved = unparsed.resolve(declaration.id, &cascaded.variables);
+                        let resolved = match fonts.property_registry.filter(|r| !r.is_empty()) {
+                            Some(registry) => {
+                                let viewport_used = std::cell::Cell::new(false);
+                                let mut cx = ComputeContext::plain(cascaded.font.size);
+                                cx.viewport = Some((env.viewport, &viewport_used));
+                                cx.system_colors = &env.system_colors;
+                                cx.link_colors = env.link_colors;
+                                cx.color_scheme = cascaded.used_color_scheme();
+                                unparsed.resolve_with_lookup(declaration.id, &mut |name| {
+                                    crate::registered_cascade::lookup_var_after_custom(
+                                        name,
+                                        &cascaded.variables,
+                                        cascaded.non_inherited_variables(),
+                                        registry,
+                                        &cx,
+                                    )
+                                })
+                            }
+                            None => unparsed.resolve(declaration.id, &cascaded.variables),
+                        };
                         let resolved = resolved.as_ref().and_then(|decls| {
                             if unparsed.is_all_shorthand() {
                                 decls.first()
@@ -564,6 +606,7 @@ pub fn pseudo_style_without_rules(element: &ComputedStyle, pseudo: PseudoId) -> 
             link_colors: css::values::TextLinkColors::DEFAULT,
             root_font: RootFontMetrics::fallback(element.font.size),
             font_generation: (0, 0),
+            property_registry_generation: 0,
         },
         |_| true,
         None,
@@ -697,11 +740,16 @@ pub fn cascade_blocks_l1_l2(
     shared_parent: Option<&Arc<ComputedStyle>>,
     l1: &mut MatchedPropertiesCache,
     l2: &MatchedPropertiesCache,
+    property_registry: Option<&css::PropertyRegistry>,
 ) -> Option<Arc<ComputedStyle>> {
     debug_assert!(
         blocks.is_sorted_by_key(|(priority, ..)| *priority),
         "cascade_blocks_l1_l2 expects blocks sorted by CascadePriority"
     );
+    let worker_fonts = CascadeFonts {
+        property_registry,
+        ..CascadeFonts::default()
+    };
     if !MatchedPropertiesCache::takes(blocks, position) {
         let outcome = cascade_declarations_with_deps(
             blocks,
@@ -710,7 +758,7 @@ pub fn cascade_blocks_l1_l2(
             env,
             applies,
             None,
-            CascadeFonts::default(),
+            worker_fonts,
         );
         if outcome.needs_font_provider {
             return None;
@@ -740,7 +788,7 @@ pub fn cascade_blocks_l1_l2(
         Some(hit)
     });
     if found.is_none() {
-        match l1.find_partial_hashed(&key, base_hash, full_hash, env, CascadeFonts::default()) {
+        match l1.find_partial_hashed(&key, base_hash, full_hash, env, worker_fonts) {
             PartialLookup::Hit(style) => found = Some(style),
             PartialLookup::NeedsFontProvider => return None,
             PartialLookup::Miss => {}
@@ -768,7 +816,7 @@ pub fn cascade_blocks_l1_l2(
                     env,
                     applies,
                     None,
-                    CascadeFonts::default(),
+                    worker_fonts,
                 );
                 // When an L2 hit holds real main-thread font metrics, the
                 // provider-less worker check cannot reproduce them.
@@ -787,7 +835,7 @@ pub fn cascade_blocks_l1_l2(
                 env,
                 applies,
                 None,
-                CascadeFonts::default(),
+                worker_fonts,
             );
             if outcome.needs_font_provider {
                 return None;
@@ -849,10 +897,10 @@ pub struct Cascaded {
     pub author: theme::AuthorStyled,
 }
 
-struct CascadeOutcome {
-    cascaded: Cascaded,
-    deps: u16,
-    needs_font_provider: bool,
+pub(crate) struct CascadeOutcome {
+    pub(crate) cascaded: Cascaded,
+    pub(crate) deps: u16,
+    pub(crate) needs_font_provider: bool,
 }
 
 /// The cascade of `blocks` (sorted), as [`cascade_blocks`] says, short of
@@ -926,7 +974,7 @@ fn cascade_declarations_with_deps(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ApplyOutcome {
+pub(crate) enum ApplyOutcome {
     /// Applied a concrete value, `initial`/`inherit`/`unset`, or IACVT (`unset`).
     Applied,
     /// Declaration evaluated to `revert` or `revert-layer` (directly or via
@@ -1314,6 +1362,19 @@ fn cascade_as(
     fonts: CascadeFonts<'_>,
     writing_direction: computed_style::WritingDirectionMode,
 ) -> CascadeOutcome {
+    if let Some(registry) = fonts.property_registry.filter(|r| !r.is_empty()) {
+        return crate::registered_cascade::cascade_as_registered(
+            blocks,
+            parent,
+            is_root,
+            env,
+            applies,
+            animated_font_size,
+            fonts,
+            writing_direction,
+            registry,
+        );
+    }
     let font_metrics = fonts.provider;
     let mut style = properties::cascade_start(parent);
     // Keep newly computed custom properties in a local until after `apply` so
@@ -2171,16 +2232,17 @@ const CACHE_SETS: usize = 1024;
 
 /// Dependency and adjustment flags stored on each [`CacheEntry`] for partial
 /// hit validation (packed into one `u16`).
-const ENTRY_HAS_NON_INHERITED_EM: u16 = 1 << 0;
-const ENTRY_HAS_FLOW_RELATIVE: u16 = 1 << 1;
+pub(crate) const ENTRY_HAS_NON_INHERITED_EM: u16 = 1 << 0;
+pub(crate) const ENTRY_HAS_FLOW_RELATIVE: u16 = 1 << 1;
 const ENTRY_HAS_NON_INHERITED_VAR: u16 = 1 << 2;
-const ENTRY_HAS_NON_INHERITED_VIEWPORT: u16 = 1 << 3;
+pub(crate) const ENTRY_HAS_NON_INHERITED_VIEWPORT: u16 = 1 << 3;
 const ENTRY_STOP_PROPAGATE_DECORATIONS: u16 = 1 << 4;
 const ENTRY_HAS_INHERITED_OR_CUSTOM: u16 = 1 << 5;
-const ENTRY_HAS_NON_INHERITED_COLOR_SCHEME: u16 = 1 << 6;
-const ENTRY_HAS_NON_INHERITED_FONT_METRIC: u16 = 1 << 7;
-const ENTRY_HAS_NON_INHERITED_LH: u16 = 1 << 8;
-const ENTRY_HAS_NON_INHERITED_ROOT_FONT_METRIC: u16 = 1 << 9;
+pub(crate) const ENTRY_HAS_NON_INHERITED_COLOR_SCHEME: u16 = 1 << 6;
+pub(crate) const ENTRY_HAS_NON_INHERITED_FONT_METRIC: u16 = 1 << 7;
+pub(crate) const ENTRY_HAS_NON_INHERITED_LH: u16 = 1 << 8;
+pub(crate) const ENTRY_HAS_NON_INHERITED_ROOT_FONT_METRIC: u16 = 1 << 9;
+pub(crate) const ENTRY_HAS_NON_INHERITED_CUSTOM: u16 = 1 << 10;
 
 /// Maximum number of cascades [`MatchedPropertiesCache`] retains at once in
 /// its main full-hit table.
@@ -2952,7 +3014,9 @@ impl MatchedPropertiesCache {
             }
         }
         let entry = self.build_entry(key, style, flags);
-        self.insert_partial_entry(base_hash, entry.clone());
+        if flags & ENTRY_HAS_NON_INHERITED_CUSTOM == 0 {
+            self.insert_partial_entry(base_hash, entry.clone());
+        }
         self.insert_main_entry(full_hash, entry);
     }
 
@@ -3079,6 +3143,10 @@ fn try_partial_hit(
     env: Environment,
     fonts: CascadeFonts<'_>,
 ) -> PartialOutcome {
+    debug_assert!(
+        !entry.has_non_inherited_custom(),
+        "entries touching custom properties under a non-empty registry must stay out of partial_buckets"
+    );
     if entry.has_non_inherited_var() && key.parent.variables != entry.parent.variables {
         return PartialOutcome::Miss;
     }
@@ -3234,6 +3302,11 @@ impl CacheEntry {
     }
 
     #[inline]
+    fn has_non_inherited_custom(&self) -> bool {
+        self.flags & ENTRY_HAS_NON_INHERITED_CUSTOM != 0
+    }
+
+    #[inline]
     fn non_inherited_unit_flags(&self) -> UnitFlags {
         let mut flags = UnitFlags::NONE;
         if self.has_non_inherited_viewport() {
@@ -3308,6 +3381,7 @@ mod tests {
             link_colors: css::values::TextLinkColors::DEFAULT,
             root_font: RootFontMetrics::INITIAL_FALLBACK,
             font_generation: (0, 0),
+            property_registry_generation: 0,
         }
     }
 
@@ -4306,6 +4380,7 @@ mod tests {
             Some(&p_red),
             &mut l1,
             &l2,
+            None,
         )
         .expect("no local font metrics");
         assert!(Arc::ptr_eq(&hit_l2, &s_l2));
@@ -4323,6 +4398,7 @@ mod tests {
             Some(&p_blue),
             &mut l1,
             &l2,
+            None,
         )
         .expect("no local font metrics");
         assert_eq!(partial_l2.color, p_blue.color);
@@ -4341,6 +4417,7 @@ mod tests {
             Some(&p_blue),
             &mut l1,
             &l2,
+            None,
         )
         .expect("no local font metrics");
         assert!(Arc::ptr_eq(&hit_l1, &partial_l2));
@@ -4357,6 +4434,7 @@ mod tests {
             Some(&p_red),
             &mut l1,
             &l2,
+            None,
         )
         .expect("no local font metrics");
         assert_eq!(l1.len(), 2);
@@ -4373,6 +4451,7 @@ mod tests {
             Some(&p_blue),
             &mut l1,
             &l2,
+            None,
         )
         .expect("no local font metrics");
         assert_eq!(partial_l1.color, p_blue.color);
@@ -4459,6 +4538,7 @@ mod tests {
                 Some(&p_a),
                 &mut l1,
                 &l2,
+                None,
             );
         }
         // Reuse rule 0 via full hit, and rule 1 via partial hit under `p_b`.
@@ -4473,6 +4553,7 @@ mod tests {
             Some(&p_a),
             &mut l1,
             &l2,
+            None,
         )
         .expect("no local font metrics");
         let b1 = [rule_block(&rules[1])];
@@ -4486,6 +4567,7 @@ mod tests {
             Some(&p_b),
             &mut l1,
             &l2,
+            None,
         )
         .expect("no local font metrics");
         assert!(l1.len() > MERGE_ALL_MAX_LEN);
@@ -4536,6 +4618,7 @@ mod tests {
             Some(&p_a),
             &mut l1,
             &l2,
+            None,
         );
         assert!(l1.len() <= MERGE_ALL_MAX_LEN);
         l2.merge_hot_from(&l1);
@@ -5749,6 +5832,7 @@ mod tests {
                 Some(&p_ahem_red),
                 &mut l1,
                 &l2,
+                None,
             )
             .is_none()
         );
@@ -5779,6 +5863,7 @@ mod tests {
             Some(&p_ahem_red),
             &mut l1,
             &l2,
+            None,
         )
         .expect("L2 full hit with main-thread metrics succeeds lock-free");
         assert!(Arc::ptr_eq(&s_worker, &s_main));
@@ -5823,6 +5908,7 @@ mod tests {
             link_colors: css::values::TextLinkColors::DEFAULT,
             root_font: RootFontMetrics::fallback(16.0),
             font_generation: (0, 0),
+            property_registry_generation: 0,
         };
         let mut cache = MatchedPropertiesCache::default();
         cache.sync_environment(env);
@@ -5982,5 +6068,462 @@ mod tests {
             },
         );
         assert_eq!(s_inh_2.font.size, 45.0);
+    }
+
+    #[test]
+    fn registered_custom_properties_unit_cycles_inheritance_and_mpc_guards() {
+        let parse_rule = |css: &str| {
+            let sheet = css::stylesheet::Stylesheet::parse(
+                css,
+                Origin::Author,
+                &mut css::stylesheet::ParseLog::default(),
+            );
+            match &sheet.rules[0] {
+                css::CssRule::Style(rule) => rule.clone(),
+                _ => panic!("expected style rule"),
+            }
+        };
+        fn rule_block(rule: &Arc<StyleRule>, layer: u16, order: usize) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::LEVEL_AUTHOR_NORMAL,
+                    tree: CascadePriority::tree(0, false),
+                    style_attribute: false,
+                    layer: CascadePriority::layer(layer, false),
+                    specificity: 10,
+                    order,
+                },
+                &rule.block,
+                false,
+                BlockSource::Rule(&rule.block),
+            )
+        }
+        fn all_apply(_: LonghandId) -> bool {
+            true
+        }
+        let reg = |name: &str, syntax: &str, inherits: bool, initial: Option<&str>| {
+            Arc::new(
+                css::PropertyRegistration::new(name, syntax, inherits, initial, None)
+                    .expect("valid registration"),
+            )
+        };
+
+        let regs = [
+            reg("--em", "<length>", false, Some("3px")),
+            reg("--rem", "<length>", false, Some("4px")),
+            reg("--lh", "<length>", false, Some("5px")),
+            reg("--non-inh", "<length>", false, Some("10px")),
+            reg("--inh-len", "<length>", true, Some("7px")),
+            reg("--univ", "*", false, Some("circle")),
+            reg("--univ-inh", "*", true, Some("square")),
+            reg(
+                "--ld-inh",
+                "<color>",
+                true,
+                Some("light-dark(white, black)"),
+            ),
+            reg("--color", "<color>", false, Some("currentcolor")),
+        ];
+        let registry = css::PropertyRegistry::build(regs.iter(), std::iter::empty(), 1);
+        let env = Environment {
+            property_registry_generation: registry.generation(),
+            ..test_env()
+        };
+        let fonts = CascadeFonts {
+            property_registry: Some(&registry),
+            ..CascadeFonts::default()
+        };
+        let mut parent = ComputedStyle::initial();
+        parent.font_mut().size = 16.0;
+        parent.line_height = computed_style::LineHeight::Px(20.0);
+        let parent = Arc::new(parent);
+
+        // 1. `font-size: var(--em, 42px)` with `--em: 2em` is a unit cycle:
+        //    `font-size` stays unset (16px, NOT 42px fallback) and `--em` falls back to 3px.
+        let r_em = parse_rule("#a { --em: 2em; font-size: var(--em, 42px); }");
+        let b_em = [rule_block(&r_em, CascadePriority::UNLAYERED_LAYER, 0)];
+        let s_em = cascade_declarations(&b_em, &parent, false, env, all_apply, None, fonts);
+        assert_eq!(s_em.style.font.size, 16.0);
+        assert_eq!(
+            css::computed_value_with_registry(
+                &s_em.style,
+                "--em",
+                &registry,
+                env.viewport,
+                &env.system_colors,
+            )
+            .as_deref(),
+            Some("3px")
+        );
+
+        // 2. Transitive cycle `font-size -> --y -> --em -> font-size`:
+        //    `--em` settles to initial `3px` (no fallback on `--zx`), while
+        //    unregistered `--y` becomes guaranteed-invalid (fallback `5px` on `--zy`).
+        let r_trans = parse_rule(
+            "#b { --em: 3em; --y: var(--em); font-size: var(--y); --zx: var(--em, 5px); --zy: var(--y, 5px); }",
+        );
+        let b_trans = [rule_block(&r_trans, CascadePriority::UNLAYERED_LAYER, 0)];
+        let s_trans = cascade_declarations(&b_trans, &parent, false, env, all_apply, None, fonts);
+        assert_eq!(s_trans.style.font.size, 16.0);
+        assert_eq!(
+            s_trans.style.variables.get("--zx").map(|s| &**s),
+            Some("3px")
+        );
+        assert_eq!(
+            s_trans.style.variables.get("--zy").map(|s| &**s),
+            Some("5px")
+        );
+
+        // 3. `rem` in `font-size`: cycle on `:root`, valid on non-root!
+        let r_rem = parse_rule("#c { --rem: 2rem; font-size: var(--rem, 42px); }");
+        let b_rem = [rule_block(&r_rem, CascadePriority::UNLAYERED_LAYER, 0)];
+        let s_root_rem = cascade_declarations(&b_rem, &parent, true, env, all_apply, None, fonts);
+        assert_eq!(s_root_rem.style.font.size, 16.0);
+        assert_eq!(
+            css::computed_value_with_registry(
+                &s_root_rem.style,
+                "--rem",
+                &registry,
+                env.viewport,
+                &env.system_colors,
+            )
+            .as_deref(),
+            Some("4px")
+        );
+        let s_non_root_rem =
+            cascade_declarations(&b_rem, &parent, false, env, all_apply, None, fonts);
+        assert_eq!(s_non_root_rem.style.font.size, 32.0);
+        assert_eq!(
+            s_non_root_rem
+                .style
+                .non_inherited_variables()
+                .get("--rem")
+                .map(|s| &**s),
+            Some("32px")
+        );
+
+        // 4. `lh` cycle on `line-height` and `font-size`.
+        let r_lh = parse_rule("#d { --lh: 2lh; line-height: var(--lh, 42px); }");
+        let b_lh = [rule_block(&r_lh, CascadePriority::UNLAYERED_LAYER, 0)];
+        let s_lh = cascade_declarations(&b_lh, &parent, false, env, all_apply, None, fonts);
+        assert_eq!(s_lh.style.line_height, computed_style::LineHeight::Px(20.0));
+        assert_eq!(
+            css::computed_value_with_registry(
+                &s_lh.style,
+                "--lh",
+                &registry,
+                env.viewport,
+                &env.system_colors,
+            )
+            .as_deref(),
+            Some("5px")
+        );
+
+        // 5. Universal `*` IACVT -> guaranteed-invalid (`""`, overriding `circle`/`square`),
+        //    while non-universal `<length>` `unset` vs `inherit` respects `inherits: false`.
+        let r_parent = parse_rule(
+            "#p { --non-inh: 50px; --inh-len: 60px; --univ: hello; --univ-inh: world; }",
+        );
+        let s_p = Arc::new(
+            cascade_declarations(
+                &[rule_block(&r_parent, CascadePriority::UNLAYERED_LAYER, 0)],
+                &parent,
+                false,
+                env,
+                all_apply,
+                None,
+                fonts,
+            )
+            .style,
+        );
+        assert_eq!(
+            s_p.non_inherited_variables().get("--non-inh").map(|s| &**s),
+            Some("50px")
+        );
+        let r_child_unset = parse_rule(
+            "#u { --non-inh: unset; --univ: var(--missing); --univ-inh: var(--missing); }",
+        );
+        let s_child_unset = cascade_declarations(
+            &[rule_block(
+                &r_child_unset,
+                CascadePriority::UNLAYERED_LAYER,
+                0,
+            )],
+            &s_p,
+            false,
+            env,
+            all_apply,
+            None,
+            fonts,
+        );
+        assert_eq!(
+            css::computed_value_with_registry(
+                &s_child_unset.style,
+                "--non-inh",
+                &registry,
+                env.viewport,
+                &env.system_colors,
+            )
+            .as_deref(),
+            Some("10px")
+        );
+        assert_eq!(
+            css::computed_value_with_registry(
+                &s_child_unset.style,
+                "--univ",
+                &registry,
+                env.viewport,
+                &env.system_colors,
+            )
+            .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            css::computed_value_with_registry(
+                &s_child_unset.style,
+                "--univ-inh",
+                &registry,
+                env.viewport,
+                &env.system_colors,
+            )
+            .as_deref(),
+            Some("")
+        );
+
+        // 6. Explicit `inherit` on `inherits: false` reads parent's non-inherited value
+        //    and sets `explicit_inheritance = true` so MPC never falsely reuses across parents.
+        let r_child_inh = parse_rule("#i { --non-inh: inherit; }");
+        let b_child_inh = [rule_block(
+            &r_child_inh,
+            CascadePriority::UNLAYERED_LAYER,
+            0,
+        )];
+        let mut cache = MatchedPropertiesCache::default();
+        cache.sync_environment(env);
+        let s_inh_a = cascade_blocks(
+            &b_child_inh,
+            &s_p,
+            &s_p,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&s_p),
+            Some(&mut cache),
+            fonts,
+        );
+        assert!(s_inh_a.explicit_inheritance);
+        assert_eq!(
+            s_inh_a
+                .non_inherited_variables()
+                .get("--non-inh")
+                .map(|s| &**s),
+            Some("50px")
+        );
+        // Same inherited fields on parent `s_p2`, different `--non-inh: 99px` -> must NOT hit!
+        let r_parent2 = parse_rule(
+            "#p2 { --non-inh: 99px; --inh-len: 60px; --univ: hello; --univ-inh: world; }",
+        );
+        let s_p2 = Arc::new(
+            cascade_declarations(
+                &[rule_block(&r_parent2, CascadePriority::UNLAYERED_LAYER, 0)],
+                &parent,
+                false,
+                env,
+                all_apply,
+                None,
+                fonts,
+            )
+            .style,
+        );
+        let s_inh_b = cascade_blocks(
+            &b_child_inh,
+            &s_p2,
+            &s_p2,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&s_p2),
+            Some(&mut cache),
+            fonts,
+        );
+        assert_eq!(
+            s_inh_b
+                .non_inherited_variables()
+                .get("--non-inh")
+                .map(|s| &**s),
+            Some("99px")
+        );
+
+        // 7. `:root` materializes inherited `light-dark()` initial value so a dark child
+        //    inherits `:root`'s light value (`rgb(255, 255, 255)`), not `rgb(0, 0, 0)`.
+        let r_root_light = parse_rule(":root { color-scheme: light; }");
+        let s_root_light = Arc::new(
+            cascade_declarations(
+                &[rule_block(
+                    &r_root_light,
+                    CascadePriority::UNLAYERED_LAYER,
+                    0,
+                )],
+                &parent,
+                true,
+                env,
+                all_apply,
+                None,
+                fonts,
+            )
+            .style,
+        );
+        let r_dark_child = parse_rule("#dark { color-scheme: dark; }");
+        let s_dark_child = cascade_declarations(
+            &[rule_block(
+                &r_dark_child,
+                CascadePriority::UNLAYERED_LAYER,
+                0,
+            )],
+            &s_root_light,
+            false,
+            env,
+            all_apply,
+            None,
+            fonts,
+        );
+        assert_eq!(
+            css::computed_value_with_registry(
+                &s_dark_child.style,
+                "--ld-inh",
+                &registry,
+                env.viewport,
+                &env.system_colors,
+            )
+            .as_deref(),
+            Some("rgb(255, 255, 255)")
+        );
+
+        // 8. MPC guards:
+        //    - Plain elements (no custom props, no `var()`) STILL partial-hit under non-empty registry.
+        //    - Elements with custom props / `var()` full-hit under same parent and NEVER partial-hit
+        //      under a different parent.
+        //    - Bumping `property_registry_generation` clears MPC.
+        let mut p_red = ComputedStyle::initial();
+        p_red.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(255, 0, 0));
+        let p_red = Arc::new(p_red);
+        let mut p_blue = ComputedStyle::initial();
+        p_blue.color = computed_style::ComputedColor::Rgba(gfx::Color::rgb(0, 0, 255));
+        let p_blue = Arc::new(p_blue);
+
+        let r_plain = parse_rule(".plain { margin-top: 12px; }");
+        let b_plain = [rule_block(&r_plain, CascadePriority::UNLAYERED_LAYER, 0)];
+        let sp1 = cascade_blocks(
+            &b_plain,
+            &p_red,
+            &p_red,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&p_red),
+            Some(&mut cache),
+            fonts,
+        );
+        let before_partial = cache.partial_hits;
+        let sp2 = cascade_blocks(
+            &b_plain,
+            &p_blue,
+            &p_blue,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&p_blue),
+            Some(&mut cache),
+            fonts,
+        );
+        assert_eq!(cache.partial_hits, before_partial + 1);
+        assert!(Arc::ptr_eq(&sp1.surround, &sp2.surround));
+
+        // Non-inherited custom property element: full hits on same parent, misses partial hit on different parent.
+        let r_custom = parse_rule(".c { --non-inh: 2em; width: var(--non-inh); }");
+        let b_custom = [rule_block(&r_custom, CascadePriority::UNLAYERED_LAYER, 0)];
+        let sc1 = cascade_blocks(
+            &b_custom,
+            &p_red,
+            &p_red,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&p_red),
+            Some(&mut cache),
+            fonts,
+        );
+        let before_full = cache.hits;
+        let sc1_again = cascade_blocks(
+            &b_custom,
+            &p_red,
+            &p_red,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&p_red),
+            Some(&mut cache),
+            fonts,
+        );
+        assert_eq!(cache.hits, before_full + 1);
+        assert!(Arc::ptr_eq(&sc1, &sc1_again));
+
+        let before_partial = cache.partial_hits;
+        let sc2 = cascade_blocks(
+            &b_custom,
+            &p_blue,
+            &p_blue,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&p_blue),
+            Some(&mut cache),
+            fonts,
+        );
+        assert_eq!(cache.partial_hits, before_partial);
+        assert_eq!(
+            sc2.non_inherited_variables().get("--non-inh").map(|s| &**s),
+            Some("32px")
+        );
+
+        let env_gen2 = Environment {
+            property_registry_generation: 2,
+            ..env
+        };
+        cache.sync_environment(env_gen2);
+        assert!(cache.is_empty());
+
+        // 9. `getComputedStyle` `<color>` `currentcolor` resolution and enumeration.
+        let r_col = parse_rule("#col { color: rgb(0, 128, 0); }");
+        let s_col = cascade_declarations(
+            &[rule_block(&r_col, CascadePriority::UNLAYERED_LAYER, 0)],
+            &parent,
+            false,
+            env,
+            all_apply,
+            None,
+            fonts,
+        );
+        assert_eq!(
+            css::computed_value_with_registry(
+                &s_col.style,
+                "--color",
+                &registry,
+                env.viewport,
+                &env.system_colors,
+            )
+            .as_deref(),
+            Some("rgb(0, 128, 0)")
+        );
+        let enumerated = css::custom_property_names_with_registry(&s_col.style, &registry);
+        assert!(enumerated.iter().any(|n| n == "--color"));
+        assert!(enumerated.iter().any(|n| n == "--non-inh"));
     }
 }

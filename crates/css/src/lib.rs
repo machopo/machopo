@@ -77,8 +77,9 @@ pub use crate::canvas::{
     serialize_canvas_font,
 };
 pub use crate::computed::{
-    computable_properties, computed_value, custom_property_names, is_layout_dependent,
-    physical_property, resolved_perspective_origin, resolved_transform, resolved_transform_origin,
+    computable_properties, computed_value, computed_value_with_registry, custom_property_names,
+    custom_property_names_with_registry, is_layout_dependent, physical_property,
+    resolved_perspective_origin, resolved_transform, resolved_transform_origin,
     shorthand_from_style, shorthand_longhands, shorthand_value, write_css_number,
 };
 pub use crate::container::{

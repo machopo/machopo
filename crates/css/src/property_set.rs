@@ -47,21 +47,56 @@ pub struct InspectorDeclaration {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CustomDeclaration {
+    pub(crate) name: Arc<str>,
+    pub(crate) value: Arc<str>,
+    /// Base URL of where this declaration was parsed, populated only when
+    /// `value` may contain `url()`, `src()`, `image-set()`, `var()`, or CSS
+    /// escapes so registered `<url>` / `<image>` values resolve relative URLs
+    /// against the declaring stylesheet (Blink's parser context on
+    /// `CSSVariableData`).
+    pub(crate) url_context: Option<UrlContext>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PropertyDeclaration {
     Longhand(Declaration),
     /// `--name: value`, with the value as written, without the white space
     /// around it: the cascade computes it (`variables`), CSSOM reads it.
     /// Boxed so `PropertyDeclaration` stays the same size as `Declaration`.
-    Custom(Box<(Arc<str>, Arc<str>)>),
+    Custom(Box<CustomDeclaration>),
 }
 
 impl PropertyDeclaration {
     fn key(&self) -> PropertyKey<'_> {
         match self {
             Self::Longhand(declaration) => PropertyKey::Longhand(declaration.id),
-            Self::Custom(custom) => PropertyKey::Custom(&custom.0),
+            Self::Custom(custom) => PropertyKey::Custom(&custom.name),
         }
     }
+}
+
+/// Fast ASCII check for whether a custom property declaration's raw text could
+/// require its declaring stylesheet's [`UrlContext`] during registered `<url>`
+/// or `<image>` computation (`url()`, `src()`, `image-set()`, `var()`, or
+/// backslash escapes). Ordinary declarations (`--color: red`, `--gap: 1rem`)
+/// return `false` and avoid cloning `UrlContext`.
+fn custom_value_may_need_url_context(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    if bytes.contains(&b'\\') {
+        return true;
+    }
+    if bytes.windows(4).any(|w| {
+        w[3] == b'('
+            && (w[..3].eq_ignore_ascii_case(b"url")
+                || w[..3].eq_ignore_ascii_case(b"src")
+                || w[..3].eq_ignore_ascii_case(b"var"))
+    }) {
+        return true;
+    }
+    bytes
+        .windows(10)
+        .any(|w| w[9] == b'(' && w[..9].eq_ignore_ascii_case(b"image-set"))
 }
 
 /// What a block holds at most one of.
@@ -222,7 +257,7 @@ impl CssPropertyValueSet {
                         FLAG_NORMAL_CUSTOM
                     };
                     if matches!(
-                        CustomDeclared::new(&custom.1),
+                        CustomDeclared::new(&custom.value),
                         CustomDeclared::Revert | CustomDeclared::RevertLayer
                     ) {
                         flags |= if value.important {
@@ -372,8 +407,17 @@ impl CssPropertyValueSet {
     pub fn resolve_urls(&mut self, base: &UrlContext) {
         let mut unparsed = Vec::new();
         for value in &mut self.values {
-            if let PropertyDeclaration::Longhand(declaration) = &mut value.declaration {
-                declaration.resolve_urls(base, &mut unparsed);
+            match &mut value.declaration {
+                PropertyDeclaration::Longhand(declaration) => {
+                    declaration.resolve_urls(base, &mut unparsed);
+                }
+                PropertyDeclaration::Custom(custom) => {
+                    if custom.url_context.is_none()
+                        && custom_value_may_need_url_context(&custom.value)
+                    {
+                        custom.url_context = Some(base.clone());
+                    }
+                }
             }
         }
     }
@@ -383,7 +427,9 @@ impl CssPropertyValueSet {
     pub fn has_unresolved_urls(&self) -> bool {
         self.values.iter().any(|value| match &value.declaration {
             PropertyDeclaration::Longhand(declaration) => declaration.has_unresolved_urls(),
-            PropertyDeclaration::Custom(_) => false,
+            PropertyDeclaration::Custom(custom) => {
+                custom.url_context.is_none() && custom_value_may_need_url_context(&custom.value)
+            }
         })
     }
 
@@ -392,8 +438,13 @@ impl CssPropertyValueSet {
     pub fn with_urls_as_written(&self) -> Self {
         let mut written = self.clone();
         for value in &mut written.values {
-            if let PropertyDeclaration::Longhand(declaration) = &mut value.declaration {
-                *declaration = declaration.as_written();
+            match &mut value.declaration {
+                PropertyDeclaration::Longhand(declaration) => {
+                    *declaration = declaration.as_written();
+                }
+                PropertyDeclaration::Custom(custom) => {
+                    custom.url_context = None;
+                }
             }
         }
         written
@@ -421,7 +472,23 @@ impl CssPropertyValueSet {
             .iter()
             .filter_map(move |value| match &value.declaration {
                 PropertyDeclaration::Custom(custom) if value.important == important => {
-                    Some((&custom.0, &custom.1))
+                    Some((&custom.name, &custom.value))
+                }
+                _ => None,
+            })
+    }
+
+    /// The custom property declarations of one importance together with their
+    /// declaring stylesheet's [`UrlContext`], if captured.
+    pub fn custom_declarations_with_url(
+        &self,
+        important: bool,
+    ) -> impl Iterator<Item = (&Arc<str>, &Arc<str>, Option<&UrlContext>)> {
+        self.values
+            .iter()
+            .filter_map(move |value| match &value.declaration {
+                PropertyDeclaration::Custom(custom) if value.important == important => {
+                    Some((&custom.name, &custom.value, custom.url_context.as_ref()))
                 }
                 _ => None,
             })
@@ -560,7 +627,7 @@ impl CssPropertyValueSet {
             .get(index)
             .map(|value| match &value.declaration {
                 PropertyDeclaration::Longhand(declaration) => declaration.id.name(),
-                PropertyDeclaration::Custom(custom) => &custom.0,
+                PropertyDeclaration::Custom(custom) => &custom.name,
             })
     }
 
@@ -582,7 +649,7 @@ impl CssPropertyValueSet {
             Some(PropertyName::Custom(name)) => {
                 self.find(PropertyKey::Custom(name))
                     .map(|value| match &value.declaration {
-                        PropertyDeclaration::Custom(custom) => custom.1.to_string(),
+                        PropertyDeclaration::Custom(custom) => custom.value.to_string(),
                         PropertyDeclaration::Longhand(_) => unreachable!("found by name"),
                     })
             }
@@ -608,7 +675,7 @@ impl CssPropertyValueSet {
             .map(|value| {
                 let (name, text) = match &value.declaration {
                     PropertyDeclaration::Custom(custom) => {
-                        (custom.0.to_string(), custom.1.to_string())
+                        (custom.name.to_string(), custom.value.to_string())
                     }
                     PropertyDeclaration::Longhand(declaration) => (
                         declaration.id.name().to_owned(),
@@ -733,8 +800,17 @@ impl CssPropertyValueSet {
             let Ok(value) = parse_custom_property_value::<()>(&mut input) else {
                 return false;
             };
+            let url_context = if custom_value_may_need_url_context(&value) {
+                base()
+            } else {
+                None
+            };
             return self.set(PropertyValue {
-                declaration: PropertyDeclaration::Custom(Box::new((name.into(), value.into()))),
+                declaration: PropertyDeclaration::Custom(Box::new(CustomDeclaration {
+                    name: name.into(),
+                    value: value.into(),
+                    url_context,
+                })),
                 important,
                 implicit: false,
                 shorthand: None,
@@ -991,7 +1067,9 @@ impl CssPropertyValueSet {
         let mut parts = Vec::new();
         for value in &self.values {
             let (name, text) = match &value.declaration {
-                PropertyDeclaration::Custom(custom) => (custom.0.to_string(), custom.1.to_string()),
+                PropertyDeclaration::Custom(custom) => {
+                    (custom.name.to_string(), custom.value.to_string())
+                }
                 PropertyDeclaration::Longhand(declaration) => {
                     if serialized.contains(&declaration.id) {
                         continue;
@@ -1094,7 +1172,11 @@ pub(crate) fn parse_property<'i>(
         let important = input.try_parse(parse_important).is_ok();
         input.expect_exhausted()?;
         return Ok(vec![PropertyValue {
-            declaration: PropertyDeclaration::Custom(Box::new((name.into(), value.into()))),
+            declaration: PropertyDeclaration::Custom(Box::new(CustomDeclaration {
+                name: name.into(),
+                value: value.into(),
+                url_context: None,
+            })),
             important,
             implicit: false,
             shorthand: None,

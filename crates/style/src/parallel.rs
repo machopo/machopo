@@ -1919,6 +1919,7 @@ pub(crate) struct ParallelShared<'s> {
     pub(crate) l2_mpc: &'s MatchedPropertiesCache,
     pub(crate) l2_pres: &'s style_resolver::PresentationAttributeCache<NameId>,
     pub(crate) l2_whole: &'s WholeElementPresentationCache,
+    pub(crate) property_registry: &'s css::PropertyRegistry,
 }
 
 const _: () = {
@@ -2764,6 +2765,8 @@ fn style_single_node<'s>(
             delegate_node(out_slot);
             return None;
         }
+        let active_registry =
+            (!shared.property_registry.is_empty()).then_some(shared.property_registry);
         let Some(style) = cascade_blocks_l1_l2(
             own_blocks,
             &parents.style,
@@ -2774,6 +2777,7 @@ fn style_single_node<'s>(
             Some(&parents.style),
             &mut scratch.mpc_l1,
             shared.l2_mpc,
+            active_registry,
         ) else {
             delegate_node(out_slot);
             return None;
@@ -2802,9 +2806,15 @@ fn style_single_node<'s>(
             return None;
         }
         let inherited = style.rare_inherited.highlight.clone();
-        let Some((highlight, variables)) =
-            try_cascade_highlight(&matched_rules[5], &style, inherited.as_deref(), shared.env)
-        else {
+        let active_registry =
+            (!shared.property_registry.is_empty()).then_some(shared.property_registry);
+        let Some((highlight, variables)) = try_cascade_highlight(
+            &matched_rules[5],
+            &style,
+            inherited.as_deref(),
+            shared.env,
+            active_registry,
+        ) else {
             delegate_node(out_slot);
             return None;
         };
@@ -2874,6 +2884,8 @@ fn style_single_node<'s>(
             in_top_layer: backdrop,
             pseudo: Some(pseudo),
         };
+        let active_registry =
+            (!shared.property_registry.is_empty()).then_some(shared.property_registry);
         let Some(pseudo_style) = cascade_blocks_l1_l2(
             blocks,
             &style,
@@ -2884,6 +2896,7 @@ fn style_single_node<'s>(
             None,
             &mut scratch.mpc_l1,
             shared.l2_mpc,
+            active_registry,
         ) else {
             delegate_node(out_slot);
             return None;

@@ -218,6 +218,9 @@ CSS.registerProperty({
 - **2026-12-18（4A）**：`registry.is_empty()` 維持零開銷既有 `cascade_as` 快路徑；有註冊屬性時導入按需 `PropertyResolver` 跨高優先級標準屬性（`font-size`/`FontDescription`/`line-height`/`color-scheme`）與自訂屬性做單位循環偵測、`UnitFlags` 記錄與 `currentcolor` 保留，並將 `property_registry_generation` 納入 `MatchedPropertiesCache::Environment`、由 `StylePool` `ParallelShared` 無鎖共享；不做固定順序無循環偵測版本（4B），因無法通過標準單位循環語意與 WPT。
 - **2026-12-18（5A）**：於 `animation` 導入 `PropertyName::{Longhand, Custom}`（標準屬性零配置快路徑），於 `css::interpolate` 複用既有插值器並支援 `+`/`#` 清單插值，`KeyframeSource` 納入 `property_registry_generation`，並擴充 `Recascade` 覆寫本幀動畫自訂屬性以重跑相依標準屬性 `var()` 與繼承子孫；不採僅插值變數表而不重跑 `var()` 的殘缺方案（5B）。
 - **2026-12-18（1-1A）**：`PropertyRegistration` 保留驗證通過的 specified/parsed 初始值（含宣告來源 `UrlContext`），對不含視口單位與 `light-dark()` 的靜態初始值於註冊時預先快取 `Option<Arc<TypedCustomValue>>`（元素取初始值 O(1) `Arc::clone`），若含視口單位（如 `10vmin`）或 `light-dark()` 則於計算時依當下視口／`color-scheme` 動態求值；不採固定視口單次求值（1-1B），以符合規範與視窗縮放 WPT。
+- **2026-12-18（2-1A）**：將 `PropertyDeclaration::Custom` 擴充為 `Box<CustomDeclaration>`（內含 `name`、`value` 與 `url_context: Option<UrlContext>`），於 `CssPropertyValueSet::resolve_urls` 時僅對值內含 `url(` 或 `src(` 的自訂屬性寫入宣告來源 `UrlContext`；維持 `PropertyDeclaration` 單指標體積且一般變數零 clone 成本，並讓外部表、inline `style` 與 CSSOM `setProperty()` 的 `<url>`／`<image>` 皆依宣告當下 base URL 解析；不選在 cascade `Block` 加欄位的 2-1B。
+- **2026-12-18（2-2A）**：`MatchedPropertiesCache::Environment` 納入 `property_registry_generation: u64` 並保留全頁 full hit；於 `CacheEntry::flags` 新增 `ENTRY_HAS_NON_INHERITED_CUSTOM` 旗標，僅對含 `inherits: false` 自訂屬性宣告或在非空註冊表下使用 `var()` 的快取條目停用 partial hit，未觸及變數的一般節點完整保留 partial hit；不選註冊表非空即全面停用 partial hit 的 2-2B。
+- **2026-12-18（2-3A）**：`ComputedStyle` 不複製未覆寫的註冊初始值；於 `FrameLayout` 新增預設回傳 `None` 的 `property_registry(document)`，由 `style_resolver` 在 `getComputedStyle()` 枚舉與讀取時合併查詢 `PropertyRegistry`（靜態 O(1) 取快取、動態視口／`light-dark()` 即時求值，`<color>`／漸層內 `currentcolor` 依元素 `style.color` 解出）；不選在 cascade 結束時把全頁初始值寫進每個元素的 2-3B。
 
 ## 待決定
 

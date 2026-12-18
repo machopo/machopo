@@ -4440,6 +4440,22 @@ impl ComputedStyle {
             .map(VariableValue::css_text)
     }
 
+    /// Three-state lookup of custom property `name` in the map selected by
+    /// `inherits`: `None` if absent (use registered initial value), `Some(None)`
+    /// if explicitly guaranteed-invalid, `Some(Some(val))` if concrete.
+    #[inline]
+    pub fn get_custom_property_state(
+        &self,
+        name: &str,
+        inherits: bool,
+    ) -> Option<Option<&VariableValue>> {
+        if inherits {
+            self.variables.get_state(name)
+        } else {
+            self.rare.non_inherited_variables.get_state(name)
+        }
+    }
+
     /// Whether this element's box is a stacking context (no positioning
     /// yet): `opacity < 1`, a transform, a `clip-path` (css-masking 1), a
     /// `filter`, `backdrop-filter`, or `isolation: isolate` (filter-effects 1
