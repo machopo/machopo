@@ -1809,6 +1809,13 @@ pub trait ScriptEngine: ParserHost {
     /// one no longer in its document.
     fn fire_scroll_event(&mut self, target: dom::NodeId);
 
+    /// A `scrollend` event at `target` (CSSOM View / HTML's run the scroll
+    /// steps: a document's bubbles to its window and also fires on its
+    /// materialized `window.visualViewport`; an element's doesn't bubble), in
+    /// its frame's realm, then a microtask checkpoint; none at one no longer
+    /// connected to its document.
+    fn fire_scrollend_event(&mut self, target: dom::NodeId);
+
     /// Fires a non-bubbling, non-cancelable `resize` event at `frame`'s
     /// `Window` followed by its materialized `window.visualViewport` (HTML's
     /// "run the resize steps"), then performs a microtask checkpoint.

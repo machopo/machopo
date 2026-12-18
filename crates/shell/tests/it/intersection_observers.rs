@@ -492,6 +492,7 @@ new IntersectionObserver(entries => {{
         x: 10.0,
         y: 10.0,
         delta: ScrollDelta::Pixels { x: 0.0, y: 300.0 },
+        phase: protocol::input::WheelPhase::None,
         buttons: 0,
         modifiers: Modifiers::NONE,
     };

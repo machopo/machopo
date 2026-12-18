@@ -373,6 +373,9 @@ pub(super) fn update_lifecycle_and_layers(
     host.set_document_id(view.document_id());
     host.set_viewport_scroll_node(view.viewport_scroll_node());
     host.set_animated_next_frames(view.animated_next_frames());
+    for cmd in view.take_compositor_smooth_scrolls() {
+        host.queue_smooth_scroll(cmd);
+    }
     drop(update_layers);
 }
 
@@ -662,6 +665,7 @@ impl ActiveRoot<'_> {
         );
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_web_fonts(self.thread.web_fonts.clone());
+        view.set_smooth_scroll_gestures(!self.thread.automation && !self.thread.web_tests);
         view.set_is_main_frame(self.root.is_main_frame);
         let _ = view.set_animated_images_visible(
             !self.root.hidden && !self.root.visual_properties.throttled,
@@ -744,6 +748,7 @@ impl ActiveRoot<'_> {
         );
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_web_fonts(self.thread.web_fonts.clone());
+        view.set_smooth_scroll_gestures(!self.thread.automation && !self.thread.web_tests);
         view.set_is_main_frame(self.root.is_main_frame);
         let _ = view.set_animated_images_visible(
             !self.root.hidden && !self.root.visual_properties.throttled,
@@ -1985,6 +1990,7 @@ impl ActiveRoot<'_> {
         }
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_web_fonts(self.thread.web_fonts.clone());
+        view.set_smooth_scroll_gestures(!self.thread.automation && !self.thread.web_tests);
         let view = view.into_child(frame, owner_id);
         let top = self.root.render_frames.top();
         next.view
@@ -3431,11 +3437,16 @@ impl ActiveRoot<'_> {
                 x,
                 y,
                 delta,
+                phase,
                 buttons,
                 modifiers,
             } => {
                 let point = PointF::new(x, y);
                 let step = compositor::wheel_scroll_delta(delta);
+                let smooth = matches!(delta, protocol::input::ScrollDelta::Lines { .. })
+                    && !self.thread.automation
+                    && !self.thread.web_tests;
+                let now = std::time::Instant::now();
                 let (Some(engine), Some(root)) = (self.engine.as_mut(), self.root.root_frame)
                 else {
                     return scroll.then(|| WheelScrollOutcome::from_remaining(step));
@@ -3450,12 +3461,24 @@ impl ActiveRoot<'_> {
                     modifiers: dom_modifiers(modifiers),
                     cancelable,
                 });
+                let mut wheel_deadline = None;
+                let mut wheel_flushed = false;
                 let outcome = if !scroll {
                     None
                 } else if !not_canceled {
+                    if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
+                        let (flushed, deadline) = frame.view.on_main_wheel_phase(phase, &[], now);
+                        wheel_flushed = flushed;
+                        wheel_deadline = deadline;
+                    }
                     Some(WheelScrollOutcome::Consumed)
                 } else if let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) {
-                    let (moved, remaining) = frame.wheel_with_remaining(dom, point, step);
+                    let (moved, remaining, moved_targets) =
+                        frame.wheel_with_remaining_and_behavior(dom, point, step, smooth, now);
+                    let (flushed, deadline) =
+                        frame.view.on_main_wheel_phase(phase, &moved_targets, now);
+                    wheel_flushed = flushed;
+                    wheel_deadline = deadline;
                     if moved {
                         self.request_main_frame();
                     }
@@ -3463,6 +3486,15 @@ impl ActiveRoot<'_> {
                 } else {
                     Some(WheelScrollOutcome::from_remaining(step))
                 };
+                if wheel_flushed {
+                    self.request_main_frame();
+                }
+                if let Some(due) = wheel_deadline {
+                    let token = self.root.token;
+                    self.thread
+                        .scheduler
+                        .post_internal_once_at(InternalTask::WheelScrollEnd(token), due);
+                }
                 self.request_next_frame_if_dom_changed();
                 self.send_harness_results();
                 outcome
@@ -3472,9 +3504,18 @@ impl ActiveRoot<'_> {
                     return None;
                 }
                 let point = PointF::new(x, y);
+                let now = std::time::Instant::now();
+                let mut wheel_deadline = None;
                 let outcome =
                     if let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) {
-                        let (moved, remaining) = frame.wheel_with_remaining(dom, point, delta);
+                        let (moved, remaining, moved_targets) =
+                            frame.wheel_with_remaining_and_behavior(dom, point, delta, false, now);
+                        let (_, deadline) = frame.view.on_main_wheel_phase(
+                            protocol::input::WheelPhase::None,
+                            &moved_targets,
+                            now,
+                        );
+                        wheel_deadline = deadline;
                         if moved {
                             self.request_main_frame();
                         }
@@ -3482,6 +3523,12 @@ impl ActiveRoot<'_> {
                     } else {
                         WheelScrollOutcome::from_remaining(delta)
                     };
+                if let Some(due) = wheel_deadline {
+                    let token = self.root.token;
+                    self.thread
+                        .scheduler
+                        .post_internal_once_at(InternalTask::WheelScrollEnd(token), due);
+                }
                 self.request_next_frame_if_dom_changed();
                 self.send_harness_results();
                 Some(outcome)
@@ -3777,6 +3824,12 @@ impl ActiveRoot<'_> {
             return changed;
         };
         engine.set_page_focused(page, focused);
+        if !focused
+            && let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame)
+            && frame.view.clear_held_scroll_key()
+        {
+            self.request_main_frame();
+        }
         // `:window-inactive` may match otherwise: style looks at the next
         // frame (it changes no DOM).
         if changed {
@@ -3933,6 +3986,38 @@ impl ActiveRoot<'_> {
             }
             _ => None,
         };
+        if let InputEvent::Key(key) = event
+            && let Some(scroll_key) = compositor::ScrollKey::from_dom_key(&key.key)
+            && let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame)
+        {
+            if !key.down {
+                if frame.view.on_key_scroll_up(scroll_key) {
+                    self.request_main_frame();
+                }
+            } else {
+                let now = std::time::Instant::now();
+                let due = if bubble.is_some() {
+                    frame.view.refresh_held_scroll_key(scroll_key, now)
+                } else {
+                    frame.view.key_scroll_deadline()
+                };
+                if let Some(due) = due {
+                    let token = self.root.token;
+                    self.thread
+                        .scheduler
+                        .post_internal_once_at(InternalTask::KeyScrollEnd(token), due);
+                }
+            }
+        } else if matches!(event, InputEvent::BubbledKeyScroll { .. })
+            && bubble.is_none()
+            && let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame)
+            && let Some(due) = frame.view.key_scroll_deadline()
+        {
+            let token = self.root.token;
+            self.thread
+                .scheduler
+                .post_internal_once_at(InternalTask::KeyScrollEnd(token), due);
+        }
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
         self.sync_text_input_state();
@@ -4512,30 +4597,90 @@ impl ActiveRoot<'_> {
         self.send_harness_results();
     }
 
+    /// Whether any main-thread smooth scroll animation, pending compositor
+    /// smooth-scroll command, or queued `scroll` / `scrollend` event needs a
+    /// `BeginMainFrame`.
+    pub(super) fn has_smooth_or_pending_scroll_events(&mut self) -> bool {
+        engine_frame(self.engine, self.root.root_frame).is_some_and(|(_, frame)| {
+            frame.view.has_active_smooth_scrolls()
+                || frame.view.has_pending_compositor_smooth_scrolls()
+                || frame.view.has_pending_scroll_events()
+        })
+    }
+
+    /// Advances active main-thread smooth scroll curves (`BeginMainFrame` step
+    /// right before `run_scroll_steps`).
+    pub(super) fn tick_smooth_scrolls(&mut self) {
+        let now = std::time::Instant::now();
+        let needs_frame =
+            engine_frame(self.engine, self.root.root_frame).is_some_and(|(_, frame)| {
+                frame.view.tick_smooth_scrolls(now, true)
+                    || frame.view.has_pending_compositor_smooth_scrolls()
+            });
+        if needs_frame {
+            self.request_main_frame();
+        }
+    }
+
+    /// Fires the main-thread phase-less wheel `scrollend` timeout if due.
+    pub(super) fn on_main_wheel_deadline(&mut self, now: std::time::Instant) {
+        let flushed = engine_frame(self.engine, self.root.root_frame)
+            .is_some_and(|(_, frame)| frame.view.on_main_wheel_deadline(now));
+        if flushed {
+            self.request_main_frame();
+            self.update_begin_main_frame();
+        }
+    }
+
+    /// Fires the keyboard fallback `scrollend` timeout if due.
+    pub(super) fn on_key_scroll_deadline(&mut self, now: std::time::Instant) {
+        let flushed = engine_frame(self.engine, self.root.root_frame)
+            .is_some_and(|(_, frame)| frame.view.on_key_scroll_deadline(now));
+        if flushed {
+            self.request_main_frame();
+            self.update_begin_main_frame();
+        }
+    }
+
     /// `run_scroll_steps` for the DOM's documents (HTML's "run the
     /// scroll steps"): a `scroll` event at each target that moved since
     /// the last frame (the compositor's, a wheel the main thread took,
-    /// script's), in the order it first moved; and this frame updated, so
-    /// that its intersections are computed again.
+    /// script's), in the order it first moved; followed by `scrollend` at
+    /// targets whose scroll has finished (flushing history scroll state).
     pub(super) fn run_scroll_steps(&mut self) {
-        let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
-            return;
-        };
-        let mut due = Vec::new();
-        frame.view.take_scroll_events(&mut due);
-        if due.is_empty() {
-            return;
+        let mut due_scroll = Vec::new();
+        if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
+            frame.view.take_scroll_events(&mut due_scroll);
         }
-        self.schedule_scroll_state_sync();
-        self.request_main_frame();
-        let Some(engine) = self.engine.as_mut() else {
-            return;
-        };
-        for target in due {
-            engine.fire_scroll_event(target);
+        if !due_scroll.is_empty() {
+            self.schedule_scroll_state_sync();
+            self.request_main_frame();
+            if let Some(engine) = self.engine.as_mut() {
+                for target in &due_scroll {
+                    engine.fire_scroll_event(*target);
+                }
+            }
         }
-        self.request_next_frame_if_dom_changed();
-        self.send_harness_results();
+        // Drain `scrollend` AFTER `scroll` handlers have run so a listener
+        // that starts a new scroll cancels premature `scrollend`, while a
+        // synchronous instant re-scroll defers `scrollend` until after its own
+        // `scroll` event on the next frame.
+        let mut due_scrollend = Vec::new();
+        if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
+            frame.view.take_scrollend_events(&mut due_scrollend);
+        }
+        if !due_scrollend.is_empty() {
+            if let Some(engine) = self.engine.as_mut() {
+                for target in &due_scrollend {
+                    engine.fire_scrollend_event(*target);
+                }
+            }
+            self.sync_scroll_state(false);
+        }
+        if !due_scroll.is_empty() || !due_scrollend.is_empty() {
+            self.request_next_frame_if_dom_changed();
+            self.send_harness_results();
+        }
     }
 
     /// `apply_compositor_scroll` for the DOM's document.
@@ -4546,9 +4691,9 @@ impl ActiveRoot<'_> {
         let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
             return;
         };
-        let repaint = frame.view.document_id() == scroll.document
-            && frame.view.apply_compositor_scroll(scroll);
-        if repaint {
+        let same_doc = frame.view.document_id() == scroll.document;
+        let repaint = same_doc && frame.view.apply_compositor_scroll(scroll);
+        if repaint || (same_doc && !scroll.scrollend_targets.is_empty()) {
             self.request_main_frame();
         }
         self.schedule_scroll_state_sync();

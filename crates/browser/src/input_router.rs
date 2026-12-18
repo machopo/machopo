@@ -1476,6 +1476,7 @@ fn with_point(event: InputEvent, pt: PointF) -> InputEvent {
         },
         InputEvent::MouseWheel {
             delta,
+            phase,
             buttons,
             modifiers,
             ..
@@ -1483,6 +1484,7 @@ fn with_point(event: InputEvent, pt: PointF) -> InputEvent {
             x: pt.x,
             y: pt.y,
             delta,
+            phase,
             buttons,
             modifiers,
         },

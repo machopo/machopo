@@ -14,20 +14,36 @@
 //! module finds the scrollers and turns them into its nodes, as Blink's
 //! `PropertyTreeManager` turns paint's scroll nodes into cc's.
 
-use compositor::{ElementId, ScrollKey, ScrollNode, key_scroll_delta};
-use computed_style::Overflow;
-use gfx::{NodeId, NodeIdHashMap, PointF, RectF, ScrollAlignment, ScrollIntoViewParams, SizeF};
+use std::collections::HashMap;
+use std::time::Instant;
+
+use compositor::{ElementId, ScrollCurve, ScrollKey, ScrollNode, key_scroll_delta};
+use computed_style::{Overflow, ScrollBehavior};
+use gfx::{
+    NodeId, NodeIdHashMap, PointF, RectF, ScrollAlignment, ScrollBehaviorOption,
+    ScrollIntoViewParams, SizeF,
+};
 use layout::{BoxFragment, BoxTree, StickyPositions, StickyState};
 use paint::{PrePaint, ScrollOffsets};
 
 use crate::compositing;
 
 /// How following a link to `#target` shows it (Blink's `FragmentAnchor`):
-/// its top at the top, and sideways only if it isn't in view.
+/// its top at the top, and sideways only if it isn't in view; respects CSS
+/// `scroll-behavior`.
 pub(crate) const FRAGMENT_ANCHOR: ScrollIntoViewParams = ScrollIntoViewParams {
     block: ScrollAlignment::Start,
     inline: ScrollAlignment::Nearest,
     nearest_only: false,
+    behavior: ScrollBehaviorOption::Auto,
+};
+
+/// Same-document history traversal `#fragment` fallback: always instant.
+pub(crate) const FRAGMENT_ANCHOR_INSTANT: ScrollIntoViewParams = ScrollIntoViewParams {
+    block: ScrollAlignment::Start,
+    inline: ScrollAlignment::Nearest,
+    nearest_only: false,
+    behavior: ScrollBehaviorOption::Instant,
 };
 
 /// How an element is scrolled into view in its scroll container alone (a
@@ -37,7 +53,60 @@ pub(crate) const IN_CONTAINER: ScrollIntoViewParams = ScrollIntoViewParams {
     block: ScrollAlignment::Nearest,
     inline: ScrollAlignment::Nearest,
     nearest_only: true,
+    behavior: ScrollBehaviorOption::Instant,
 };
+
+/// Main-thread smooth-scroll directive queued for handoff to the compositor
+/// on the next commit (coordinates are document-relative scroll offsets;
+/// `FrameView` adds each scroller's `scroll_origin` when converting to
+/// `compositor::SmoothScrollCommand`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CompositorSmoothDirective {
+    AnimateTo(PointF),
+    Cancel,
+}
+
+/// Active main-thread smooth scroll animation (used for non-composited
+/// scrollers such as `overflow: hidden`, child frames, and newly started
+/// scrolls prior to composited handoff).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MainSmoothScroll {
+    pub(crate) curve: ScrollCurve,
+    /// Whether this animation has already changed the scroll offset by at
+    /// least one step (so interrupting it later to the current offset still
+    /// emits `scrollend`).
+    pub(crate) moved: bool,
+}
+
+/// Active compositor-owned smooth scroll animation mirrored on the main thread
+/// so repeated keyboard steps can accumulate onto `target` and instant scrolls
+/// know whether an animation is in flight.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompositedSmooth {
+    pub(crate) target: PointF,
+    pub(crate) moved: bool,
+}
+
+/// Resolves CSSOM View's `ScrollBehaviorOption` against a scrolling box's CSS
+/// `scroll-behavior` property.
+pub(crate) fn resolve_smooth(option: ScrollBehaviorOption, css: ScrollBehavior) -> bool {
+    match option {
+        ScrollBehaviorOption::Smooth => true,
+        ScrollBehaviorOption::Instant => false,
+        ScrollBehaviorOption::Auto => css == ScrollBehavior::Smooth,
+    }
+}
+
+/// Returns the viewport's CSS `scroll-behavior` from the root element (`<html>`).
+/// Per CSSOM View, `<body>`'s `scroll-behavior` never propagates to the viewport.
+pub(crate) fn root_scroll_behavior(view: &BoxFragment) -> ScrollBehavior {
+    match view.children.first() {
+        Some(root) if root.fragment.role == layout::BoxRole::RootElement => {
+            root.fragment.style.rare.scroll_behavior
+        }
+        _ => ScrollBehavior::Auto,
+    }
+}
 
 /// The offsets change only through [`ScrollState::set_viewport`] and
 /// [`ScrollState::set_container`], which note what moved for its `scroll`
@@ -58,6 +127,18 @@ pub(crate) struct ScrollState {
     /// each once: the viewport (`None`) or a container (Blink's
     /// `Document::EnqueueScrollEventForNode`, its per-frame queue).
     scrolled: Vec<Option<NodeId>>,
+    /// What finished scrolling and waits for a `scrollend` event at the next
+    /// rendering update, in order, each once (`None`: viewport).
+    pending_scrollend: Vec<Option<NodeId>>,
+    /// Active main-thread smooth scroll animations (non-composited scrollers
+    /// and newly queued smooth scrolls awaiting composited handoff).
+    pub(crate) smooth_animations: HashMap<Option<NodeId>, MainSmoothScroll>,
+    /// Scrollers whose smooth scroll animation is currently running on the
+    /// compositor thread.
+    pub(crate) composited_animating: HashMap<Option<NodeId>, CompositedSmooth>,
+    /// Smooth-scroll cancel/retarget directives to hand to `LayerTreeHost` on
+    /// the next commit.
+    pub(crate) pending_compositor_commands: Vec<(Option<NodeId>, CompositorSmoothDirective)>,
     /// Something moved since the last pre-paint (Blink's
     /// `SetNeedsPaintPropertyUpdate` on a scroll).
     pub(crate) needs_pre_paint: bool,
@@ -223,6 +304,215 @@ impl ScrollState {
         !self.scrolled.is_empty()
     }
 
+    /// Records `target` (`None`: viewport) as ready to dispatch `scrollend` on
+    /// the next rendering update (deduplicated per frame).
+    pub(crate) fn note_scrollend(&mut self, target: Option<NodeId>) {
+        if !self.pending_scrollend.contains(&target) {
+            self.pending_scrollend.push(target);
+        }
+    }
+
+    /// Records `scrollend` for `target` only when no smooth animation is
+    /// currently running on `target`.
+    pub(crate) fn note_scrollend_if_idle(&mut self, target: Option<NodeId>) {
+        if !self.is_animating(target) {
+            self.note_scrollend(target);
+        }
+    }
+
+    /// Whether `target` currently has a smooth animation on either thread.
+    pub(crate) fn is_animating(&self, target: Option<NodeId>) -> bool {
+        self.smooth_animations.contains_key(&target)
+            || self.composited_animating.contains_key(&target)
+    }
+
+    /// Whether any main-thread smooth animation is currently active.
+    pub(crate) fn has_main_smooth_animations(&self) -> bool {
+        !self.smooth_animations.is_empty()
+    }
+
+    /// Whether any `scrollend` event is queued for the next rendering update.
+    pub(crate) fn has_pending_scrollend(&self) -> bool {
+        !self.pending_scrollend.is_empty()
+    }
+
+    /// Drains ready `scrollend` targets, leaving behind any target that
+    /// re-entered `scrolled` or started animating during `scroll` handlers
+    /// so `scroll` always precedes `scrollend`.
+    pub(crate) fn take_ready_scrollends(
+        &mut self,
+        is_held: impl Fn(Option<NodeId>) -> bool,
+    ) -> Vec<Option<NodeId>> {
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for target in std::mem::take(&mut self.pending_scrollend) {
+            if self.is_animating(target) || is_held(target) {
+                // Still actively scrolling: drop stale scrollend until it stops.
+                continue;
+            }
+            if self.scrolled.contains(&target) {
+                // A `scroll` handler scrolled again synchronously; fire
+                // `scrollend` on the next frame after that `scroll` event.
+                keep.push(target);
+            } else {
+                ready.push(target);
+            }
+        }
+        self.pending_scrollend = keep;
+        ready
+    }
+
+    /// Current offset of `target` (`None`: viewport).
+    pub(crate) fn current_offset(&self, target: Option<NodeId>) -> PointF {
+        match target {
+            None => self.viewport,
+            Some(element) => self.containers.get(&element).copied().unwrap_or_default(),
+        }
+    }
+
+    /// Active smooth scroll destination of `target`, if animating on either
+    /// thread.
+    pub(crate) fn active_smooth_target(&self, target: Option<NodeId>) -> Option<PointF> {
+        if let Some(anim) = self.smooth_animations.get(&target) {
+            Some(anim.curve.target())
+        } else {
+            self.composited_animating.get(&target).map(|c| c.target)
+        }
+    }
+
+    /// Cancels any smooth animation on `target` (queuing a compositor `Cancel`
+    /// so the impl thread drops any active animation and snaps to main's base).
+    /// Returns whether an active animation had already moved the offset.
+    pub(crate) fn cancel_smooth(&mut self, target: Option<NodeId>) -> bool {
+        let mut had_moved = false;
+        if let Some(anim) = self.smooth_animations.remove(&target) {
+            had_moved |= anim.moved;
+        }
+        if let Some(comp) = self.composited_animating.remove(&target) {
+            had_moved |= comp.moved;
+        }
+        self.pending_compositor_commands
+            .retain(|(t, _)| *t != target);
+        self.pending_compositor_commands
+            .push((target, CompositorSmoothDirective::Cancel));
+        had_moved
+    }
+
+    /// Starts or retargets a smooth scroll toward `clamped_dest` (already
+    /// clamped to `target`'s limits) at `now`. Returns `true` if a smooth
+    /// animation was started/retargeted or a sub-epsilon snap moved the offset.
+    pub(crate) fn start_or_retarget_smooth(
+        &mut self,
+        target: Option<NodeId>,
+        clamped_dest: PointF,
+        now: Instant,
+    ) -> bool {
+        let current = self.current_offset(target);
+        if clamped_dest == current && !self.is_animating(target) {
+            return false;
+        }
+        self.pending_scrollend
+            .retain(|existing| *existing != target);
+        self.anchors.remove(&target);
+        if let Some(comp) = self.composited_animating.get_mut(&target) {
+            comp.target = clamped_dest;
+            self.pending_compositor_commands
+                .retain(|(t, _)| *t != target);
+            self.pending_compositor_commands
+                .push((target, CompositorSmoothDirective::AnimateTo(clamped_dest)));
+            return true;
+        }
+        if let Some(anim) = self.smooth_animations.get_mut(&target) {
+            anim.curve.retarget(now, clamped_dest);
+            if anim.curve.is_finished(now) {
+                let had_moved = anim.moved;
+                self.smooth_animations.remove(&target);
+                let moved = match target {
+                    None => self.set_viewport(clamped_dest),
+                    Some(el) => self.set_container(el, clamped_dest),
+                };
+                if moved || had_moved {
+                    self.note_scrollend(target);
+                }
+                return moved || had_moved;
+            }
+            return true;
+        }
+        let curve = ScrollCurve::new(current, clamped_dest, now);
+        if curve.is_finished(now) {
+            let moved = match target {
+                None => self.set_viewport(clamped_dest),
+                Some(el) => self.set_container(el, clamped_dest),
+            };
+            if moved {
+                self.note_scrollend(target);
+            }
+            return moved;
+        }
+        self.smooth_animations.insert(
+            target,
+            MainSmoothScroll {
+                curve,
+                moved: false,
+            },
+        );
+        true
+    }
+
+    /// Advances main-thread smooth scroll curves to `now`, skipping any target
+    /// for which `skip(target)` returns `true` (e.g. root composited targets
+    /// about to be handed off to the compositor in this `BeginMainFrame`).
+    pub(crate) fn tick_smooth_scrolls(
+        &mut self,
+        view: Option<&BoxFragment>,
+        now: Instant,
+        skip: impl Fn(Option<NodeId>) -> bool,
+        is_held: impl Fn(Option<NodeId>) -> bool,
+    ) -> Scrolled {
+        if self.smooth_animations.is_empty() {
+            return Scrolled::default();
+        }
+        let mut scrolled = Scrolled::default();
+        let targets: Vec<Option<NodeId>> = self.smooth_animations.keys().copied().collect();
+        for target in targets {
+            if skip(target) {
+                continue;
+            }
+            let Some(&anim) = self.smooth_animations.get(&target) else {
+                continue;
+            };
+            let (pos, finished) = anim.curve.sample(now);
+            let clamped = match target {
+                None => self.viewport_node.map_or(pos, |node| node.clamp(pos)),
+                Some(element) => view
+                    .and_then(|v| container_scroller_and_behavior(v, element))
+                    .map_or(pos, |(node, _)| node.clamp(pos)),
+            };
+            let moved = match target {
+                None => {
+                    let m = self.set_viewport(clamped);
+                    scrolled.viewport |= m;
+                    m
+                }
+                Some(element) => {
+                    let m = self.set_container(element, clamped);
+                    scrolled.containers |= m;
+                    m
+                }
+            };
+            let total_moved = anim.moved || moved;
+            if finished {
+                self.smooth_animations.remove(&target);
+                if total_moved && !is_held(target) {
+                    self.note_scrollend(target);
+                }
+            } else if let Some(entry) = self.smooth_animations.get_mut(&target) {
+                entry.moved = total_moved;
+            }
+        }
+        scrolled
+    }
+
     /// `scroller` scrolls `target` (the viewport, `None`, or a container)
     /// by as much of `rest` as it can (`ScrollNode::scroll_by`), taking it
     /// from `rest`. Whether it moved.
@@ -257,7 +547,15 @@ impl ScrollState {
     /// change.
     pub(crate) fn clamp(&mut self, tree: &BoxTree, view: &BoxFragment) {
         if let Some(node) = self.viewport_node {
-            self.move_viewport(node.clamp(self.viewport));
+            if self.move_viewport(node.clamp(self.viewport)) {
+                self.note_scrollend_if_idle(None);
+            }
+            if let Some(anim) = self.smooth_animations.get_mut(&None) {
+                anim.curve.clamp_to(|p| node.clamp(p));
+            }
+            if let Some(comp) = self.composited_animating.get_mut(&None) {
+                comp.target = node.clamp(comp.target);
+            }
         }
         #[cfg(debug_assertions)]
         self.assert_scrollers_as_walked(tree, view);
@@ -266,10 +564,36 @@ impl ScrollState {
         for (element, offset) in offsets {
             match scroller_of(tree, view, element) {
                 Some(scroller) => {
-                    self.move_container(element, scroller.clamp(offset));
+                    if self.move_container(element, scroller.clamp(offset)) {
+                        self.note_scrollend_if_idle(Some(element));
+                    }
+                    if let Some(anim) = self.smooth_animations.get_mut(&Some(element)) {
+                        anim.curve.clamp_to(|p| scroller.clamp(p));
+                    }
+                    if let Some(comp) = self.composited_animating.get_mut(&Some(element)) {
+                        comp.target = scroller.clamp(comp.target);
+                    }
                 }
                 None => {
                     self.containers.remove(&element);
+                    self.smooth_animations.remove(&Some(element));
+                    self.composited_animating.remove(&Some(element));
+                }
+            }
+        }
+        // Drop main-thread animations on containers that disappeared before
+        // ever writing an offset into `self.containers`.
+        let anim_elements: Vec<NodeId> = self.smooth_animations.keys().filter_map(|t| *t).collect();
+        for element in anim_elements {
+            match scroller_of(tree, view, element) {
+                Some(scroller) => {
+                    if let Some(anim) = self.smooth_animations.get_mut(&Some(element)) {
+                        anim.curve.clamp_to(|p| scroller.clamp(p));
+                    }
+                }
+                None => {
+                    self.smooth_animations.remove(&Some(element));
+                    self.composited_animating.remove(&Some(element));
                 }
             }
         }
@@ -295,31 +619,61 @@ impl ScrollState {
 
     /// Script scrolls `target` (`None`: the viewport) to `offset`, clamped
     /// to what its scroller can scroll now, whatever the user may (Blink's
-    /// `ScrollableArea::SetProgrammaticScrollOffset`). Nothing for an
-    /// element that isn't a scroll container, or before the first layout.
-    /// Whether it moved.
+    /// `ScrollableArea::SetProgrammaticScrollOffset`), honoring `behavior`.
+    /// Nothing for an element that isn't a scroll container, or before the
+    /// first layout. Returns whether scrolling occurred or a smooth scroll
+    /// started/retargeted.
+    #[cfg(test)]
     pub(crate) fn scroll_to(
         &mut self,
         view: &BoxFragment,
         target: Option<NodeId>,
         offset: PointF,
     ) -> bool {
-        match target {
+        self.scroll_to_with_behavior(
+            view,
+            target,
+            offset,
+            ScrollBehaviorOption::Instant,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn scroll_to_with_behavior(
+        &mut self,
+        view: &BoxFragment,
+        target: Option<NodeId>,
+        offset: PointF,
+        behavior: ScrollBehaviorOption,
+        now: Instant,
+    ) -> bool {
+        let (clamped, css_behavior) = match target {
             None => {
                 let Some(node) = self.viewport_node else {
                     return false;
                 };
-                self.set_viewport(node.clamp(offset))
+                (node.clamp(offset), root_scroll_behavior(view))
             }
             Some(element) => {
-                let mut containers = NodeIdHashMap::default();
-                container_nodes(view, &mut containers);
-                let Some(&node) = containers.get(&element) else {
+                let Some((node, css_behavior)) = container_scroller_and_behavior(view, element)
+                else {
                     return false;
                 };
-                self.set_container(element, node.clamp(offset))
+                (node.clamp(offset), css_behavior)
             }
+        };
+        if resolve_smooth(behavior, css_behavior) {
+            return self.start_or_retarget_smooth(target, clamped, now);
         }
+        let had_moved = self.cancel_smooth(target);
+        let moved = match target {
+            None => self.set_viewport(clamped),
+            Some(element) => self.set_container(element, clamped),
+        };
+        if moved || had_moved {
+            self.note_scrollend(target);
+        }
+        moved || had_moved
     }
 
     /// A wheel at `point` (viewport CSS px) scrolling by `delta`: the
@@ -337,21 +691,25 @@ impl ScrollState {
         delta: PointF,
         child_frame: &mut dyn FnMut(NodeId, NodeId, &Scroller, &mut PointF) -> bool,
     ) -> Scrolled {
-        self.wheel_with_remaining(pre, view, point, delta, child_frame)
+        self.wheel_with_remaining(pre, view, point, delta, None, child_frame)
             .0
     }
 
-    /// Like [`Self::wheel`], also returning the unconsumed CSS-pixel delta for
-    /// cross-process scroll bubbling.
+    /// Like [`Self::wheel`], also returning the unconsumed CSS-pixel delta and
+    /// which local targets moved (for `scrollend` tracking). When `smooth` is
+    /// `Some(now)` (windowed discrete wheel lines), accumulates onto smooth
+    /// scroll curves starting at `now` instead of jumping immediately.
     pub(crate) fn wheel_with_remaining(
         &mut self,
         pre: &PrePaint,
         view: &BoxFragment,
         point: PointF,
         delta: PointF,
+        smooth: Option<Instant>,
         child_frame: &mut dyn FnMut(NodeId, NodeId, &Scroller, &mut PointF) -> bool,
-    ) -> (Scrolled, PointF) {
+    ) -> (Scrolled, PointF, Vec<Option<NodeId>>) {
         let mut scrolled = Scrolled::default();
+        let mut moved_targets = Vec::new();
         let mut rest = delta;
         // Hit testing is in the document's space: add the viewport's
         // offset to the point. What is hit there, as painted (clipped,
@@ -364,33 +722,66 @@ impl ScrollState {
                 node: compositing::scroll_node(n),
                 origin: n.origin,
             };
-            scrolled.containers |= match n.frame {
-                None => self.scroll_by(Some(n.element), &scroller, &mut rest),
+            let moved = match n.frame {
+                None => {
+                    let target = Some(n.element);
+                    let m = if let Some(now) = smooth {
+                        let mut dest = self
+                            .active_smooth_target(target)
+                            .unwrap_or_else(|| self.current_offset(target));
+                        scroller.scroll_by(&mut dest, &mut rest)
+                            && self.start_or_retarget_smooth(target, dest, now)
+                    } else {
+                        let m = self.scroll_by(target, &scroller, &mut rest);
+                        if m {
+                            let _ = self.cancel_smooth(target);
+                        }
+                        m
+                    };
+                    if m {
+                        moved_targets.push(target);
+                    }
+                    m
+                }
                 Some(iframe) => child_frame(iframe, n.element, &scroller, &mut rest),
             };
+            scrolled.containers |= moved;
             node = n.parent.map(|p| p.0);
         }
         if let Some(viewport) = self.viewport_node {
-            scrolled.viewport |= self.scroll_by(None, &viewport, &mut rest);
+            let m = if let Some(now) = smooth {
+                let mut dest = self.active_smooth_target(None).unwrap_or(self.viewport);
+                viewport.scroll_by(&mut dest, &mut rest)
+                    && self.start_or_retarget_smooth(None, dest, now)
+            } else {
+                let m = self.scroll_by(None, &viewport, &mut rest);
+                if m {
+                    let _ = self.cancel_smooth(None);
+                }
+                m
+            };
+            if m {
+                moved_targets.push(None);
+            }
+            scrolled.viewport |= m;
         }
-        (scrolled, rest)
+        (scrolled, rest, moved_targets)
     }
 
     /// A scrolling key (Blink's `ScrollManager::LogicalScroll`): from the
     /// innermost scroll container around the first of `chain` that has one
     /// (the focused element and its ancestors, out through the frames),
     /// the first that can move that way moves by the key's step for it,
-    /// else the viewport. Not split among them, as a wheel's delta is: a
-    /// key scrolls one box. Containers in child frames (and their
-    /// viewports) are `child_frame`'s, as for `wheel`.
+    /// else the viewport. Returns `(scrolled, local_target_if_moved)`.
     pub(crate) fn keyboard(
         &mut self,
         pre: &PrePaint,
         chain: &[NodeId],
         key: ScrollKey,
         shift: bool,
+        smooth: Option<Instant>,
         child_frame: &mut dyn FnMut(NodeId, NodeId, &Scroller, &mut PointF) -> bool,
-    ) -> Scrolled {
+    ) -> (Scrolled, Option<Option<NodeId>>) {
         let mut scrolled = Scrolled::default();
         let mut node = chain.iter().find_map(|id| {
             pre.trees
@@ -405,21 +796,49 @@ impl ScrollState {
                 origin: n.origin,
             };
             let mut step = key_scroll_delta(key, shift, &scroller.node);
-            let moved = match n.frame {
-                None => self.scroll_by(Some(n.element), &scroller, &mut step),
-                Some(iframe) => child_frame(iframe, n.element, &scroller, &mut step),
+            let (moved, local_target) = match n.frame {
+                None => {
+                    let target = Some(n.element);
+                    let m = if let Some(now) = smooth {
+                        let mut dest = self
+                            .active_smooth_target(target)
+                            .unwrap_or_else(|| self.current_offset(target));
+                        scroller.scroll_by(&mut dest, &mut step)
+                            && self.start_or_retarget_smooth(target, dest, now)
+                    } else {
+                        let m = self.scroll_by(target, &scroller, &mut step);
+                        if m {
+                            let _ = self.cancel_smooth(target);
+                        }
+                        m
+                    };
+                    (m, m.then_some(target))
+                }
+                Some(iframe) => (child_frame(iframe, n.element, &scroller, &mut step), None),
             };
             if moved {
                 scrolled.containers = true;
-                return scrolled;
+                return (scrolled, local_target);
             }
             node = n.parent.map(|p| p.0);
         }
         if let Some(viewport) = self.viewport_node {
             let mut step = key_scroll_delta(key, shift, &viewport.node);
-            scrolled.viewport = self.scroll_by(None, &viewport, &mut step);
+            let m = if let Some(now) = smooth {
+                let mut dest = self.active_smooth_target(None).unwrap_or(self.viewport);
+                viewport.scroll_by(&mut dest, &mut step)
+                    && self.start_or_retarget_smooth(None, dest, now)
+            } else {
+                let m = self.scroll_by(None, &viewport, &mut step);
+                if m {
+                    let _ = self.cancel_smooth(None);
+                }
+                m
+            };
+            scrolled.viewport = m;
+            return (scrolled, m.then_some(None));
         }
-        scrolled
+        (scrolled, None)
     }
 
     /// What the compositor scrolled the viewport and the containers that
@@ -433,8 +852,11 @@ impl ScrollState {
         viewport: PointF,
         containers: &[(ElementId, PointF)],
     ) {
-        if let Some(node) = self.viewport_node {
-            self.set_viewport(node.clamp(add(self.viewport, viewport)));
+        if let Some(node) = self.viewport_node
+            && self.set_viewport(node.clamp(add(self.viewport, viewport)))
+            && let Some(comp) = self.composited_animating.get_mut(&None)
+        {
+            comp.moved = true;
         }
         if containers.is_empty() {
             return;
@@ -449,7 +871,11 @@ impl ScrollState {
                 continue;
             };
             let offset = self.containers.get(&element).copied().unwrap_or_default();
-            self.set_container(element, node.clamp(add(offset, *delta)));
+            if self.set_container(element, node.clamp(add(offset, *delta)))
+                && let Some(comp) = self.composited_animating.get_mut(&Some(element))
+            {
+                comp.moved = true;
+            }
         }
     }
 
@@ -468,10 +894,23 @@ impl ScrollState {
         inner: Option<RectF>,
         params: ScrollIntoViewParams,
     ) -> Option<RectF> {
+        self.scroll_into_view_at(view, target, inner, params, Instant::now())
+    }
+
+    /// Deterministic counterpart to [`Self::scroll_into_view`] taking `now`
+    /// for smooth scroll animation start timestamps.
+    pub(crate) fn scroll_into_view_at(
+        &mut self,
+        view: &BoxFragment,
+        target: NodeId,
+        inner: Option<RectF>,
+        params: ScrollIntoViewParams,
+        now: Instant,
+    ) -> Option<RectF> {
         let mut scrolls = true;
         let (top, rect) = view.children.iter().find_map(|child| {
             let rect =
-                self.bring_into_view(&child.fragment, target, inner, params, &mut scrolls)?;
+                self.bring_into_view(&child.fragment, target, inner, params, now, &mut scrolls)?;
             Some((child, rect.offset(child.offset.x, child.offset.y)))
         })?;
         // A box fixed to the viewport is the view's child, placed in the
@@ -482,28 +921,49 @@ impl ScrollState {
         if top.fragment.fixed_to_viewport {
             return Some(rect);
         }
+        let mut final_viewport = self.viewport;
         if scrolls && let Some(viewport) = self.viewport_node {
-            // The viewport's direction is the root element's.
-            let params = match view.children.first() {
+            // The viewport's direction and `scroll-behavior` are the root
+            // element's.
+            let phys_params = match view.children.first() {
                 Some(root) if root.fragment.role == layout::BoxRole::RootElement => {
                     physical(params, &root.fragment.style)
                 }
                 _ => params,
             };
-            self.set_viewport(expose(self.viewport, rect, &viewport, params));
+            let dest = expose(self.viewport, rect, &viewport, phys_params);
+            final_viewport = dest;
+            if dest != self.viewport {
+                if resolve_smooth(params.behavior, root_scroll_behavior(view)) {
+                    self.start_or_retarget_smooth(None, dest, now);
+                } else {
+                    let had_moved = self.cancel_smooth(None);
+                    let moved = self.set_viewport(dest);
+                    if moved || had_moved {
+                        self.note_scrollend(None);
+                    }
+                }
+            } else if params.behavior == ScrollBehaviorOption::Instant {
+                // Explicit `behavior: "instant"` interrupts an ongoing smooth
+                // scroll even when the target is already in view.
+                if self.cancel_smooth(None) {
+                    self.note_scrollend(None);
+                }
+            }
         }
-        Some(rect.offset(-self.viewport.x, -self.viewport.y))
+        Some(rect.offset(-final_viewport.x, -final_viewport.y))
     }
 
     /// Finds `target` in `fragment`, scrolls the containers inside and
     /// including `fragment` for it while `scrolls`, and returns where it
-    /// then is, from `fragment`'s border box.
+    /// then is (at destination offsets), from `fragment`'s border box.
     fn bring_into_view(
         &mut self,
         fragment: &BoxFragment,
         target: NodeId,
         inner: Option<RectF>,
         params: ScrollIntoViewParams,
+        now: Instant,
         scrolls: &mut bool,
     ) -> Option<RectF> {
         let found = if fragment.node == Some(target) {
@@ -528,7 +988,7 @@ impl ScrollState {
             rect
         } else {
             fragment.children.iter().find_map(|child| {
-                self.bring_into_view(&child.fragment, target, inner, params, scrolls)
+                self.bring_into_view(&child.fragment, target, inner, params, now, scrolls)
                     .map(|r| r.offset(child.offset.x, child.offset.y))
             })?
         };
@@ -543,15 +1003,29 @@ impl ScrollState {
         let offset = if *scrolls {
             // From the padding box, unscrolled.
             let in_content = found.offset(-fragment.border.left, -fragment.border.top);
-            let offset = expose(
+            let dest = expose(
                 current,
                 in_content,
                 &node,
                 physical(params, &fragment.style),
             );
-            self.set_container(element, offset);
+            if dest != current {
+                if resolve_smooth(params.behavior, fragment.style.rare.scroll_behavior) {
+                    self.start_or_retarget_smooth(Some(element), dest, now);
+                } else {
+                    let had_moved = self.cancel_smooth(Some(element));
+                    let moved = self.set_container(element, dest);
+                    if moved || had_moved {
+                        self.note_scrollend(Some(element));
+                    }
+                }
+            } else if params.behavior == ScrollBehaviorOption::Instant
+                && self.cancel_smooth(Some(element))
+            {
+                self.note_scrollend(Some(element));
+            }
             *scrolls = !params.nearest_only;
-            offset
+            dest
         } else {
             current
         };
@@ -681,6 +1155,23 @@ fn container_nodes(fragment: &BoxFragment, out: &mut NodeIdHashMap<Scroller>) {
     for child in &fragment.children {
         container_nodes(&child.fragment, out);
     }
+}
+
+/// Finds `target`'s scroller and CSS `scroll-behavior` in `fragment`.
+fn container_scroller_and_behavior(
+    fragment: &BoxFragment,
+    target: NodeId,
+) -> Option<(Scroller, ScrollBehavior)> {
+    if fragment.node == Some(target) {
+        let (_, scroller) = scroll_container(fragment)?;
+        return Some((scroller, fragment.style.rare.scroll_behavior));
+    }
+    for child in &fragment.children {
+        if let Some(found) = container_scroller_and_behavior(&child.fragment, target) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -882,6 +1373,7 @@ mod tests {
             block: ScrollAlignment::Start,
             inline: ScrollAlignment::Start,
             nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
         };
         state.scroll_into_view(&view, ids["far"], None, params);
         assert!(
@@ -1037,6 +1529,7 @@ mod tests {
             block: ScrollAlignment::Center,
             inline: ScrollAlignment::Nearest,
             nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
         };
         let mut state = laid_out(size, Default::default());
         let rect = state.scroll_into_view(&view, ids["target"], None, center);
@@ -1082,6 +1575,7 @@ mod tests {
             block: ScrollAlignment::Start,
             inline: ScrollAlignment::Nearest,
             nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
         };
         let mut state = laid_out(size, Default::default());
         state.scroll_into_view(&view, ids["in-fixed"], None, start);
@@ -1112,6 +1606,7 @@ mod tests {
             block: ScrollAlignment::Start,
             inline: ScrollAlignment::Nearest,
             nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
         };
         for (id, top) in [
             ("fixed", 10.0),
@@ -1164,6 +1659,7 @@ mod tests {
             block: ScrollAlignment::Start,
             inline: ScrollAlignment::Nearest,
             nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
         };
         for (id, viewport) in [
             ("transformed", 1500.0),

@@ -807,6 +807,7 @@ pub(crate) fn reveal_caret<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
         block: ScrollAlignment::Nearest,
         inline: ScrollAlignment::Nearest,
         nearest_only: false,
+        behavior: gfx::ScrollBehaviorOption::Instant,
     };
     host.mutate(|cx| {
         let node = element.get(cx.gc);

@@ -5,8 +5,10 @@
 //! busy; what needs the main thread goes there, keys included (their
 //! `keydown` may cancel the scroll, as in Chrome).
 
+use std::time::Instant;
+
 use gfx::PointF;
-use protocol::input::InputEvent;
+use protocol::input::{InputEvent, ScrollDelta, WheelPhase};
 use protocol::renderer::WheelScrollOutcome;
 
 use crate::LayerTreeHostImpl;
@@ -29,12 +31,15 @@ pub(crate) enum EventDisposition {
     DidNotHandle { cancelable: bool },
 }
 
-/// Handles `event` if the compositor can, scrolling.
+/// Handles `event` if the compositor can, scrolling (instantly for precision
+/// `Pixels` / automation, or smoothly via `ScrollAnimator` for windowed
+/// discrete `Lines` wheels) and updating wheel-gesture `scrollend` state.
 pub(crate) fn handle_input_event(
     host_impl: &mut LayerTreeHostImpl,
     event: &InputEvent,
+    now: Instant,
 ) -> EventDisposition {
-    let (from, delta) = match *event {
+    let (from, delta, smooth_lines, phase) = match *event {
         // Hit testing, cursors and clicks are the main thread's; so are
         // keys, which scroll only once their `keydown` wasn't canceled.
         InputEvent::MouseMove { .. }
@@ -52,9 +57,14 @@ pub(crate) fn handle_input_event(
         // has. Where the region says the compositor can't tell, the main
         // thread picks the scroller and scrolls it; it also hit tests the
         // same point, so a document it no longer shows drops it.
-        InputEvent::MouseWheel { x, y, delta, .. } => {
+        InputEvent::MouseWheel {
+            x, y, delta, phase, ..
+        } => {
+            let smooth =
+                matches!(delta, ScrollDelta::Lines { .. }) && host_impl.smooth_scroll_gestures();
             let delta = wheel_scroll_delta(delta);
             if host_impl.scrollable_viewport().is_none() {
+                host_impl.on_wheel_phase(phase, &[], now);
                 return EventDisposition::DropEvent {
                     wheel_outcome: Some(WheelScrollOutcome::from_remaining(delta)),
                 };
@@ -65,7 +75,7 @@ pub(crate) fn handle_input_event(
                         cancelable: blocking,
                     };
                 }
-                ScrollHitTest::Scroll(from) => (from, delta),
+                ScrollHitTest::Scroll(from) => (from, delta, smooth, phase),
             }
         }
         // Unconsumed wheel delta bubbled from an out-of-process child: skips
@@ -82,11 +92,18 @@ pub(crate) fn handle_input_event(
                 ScrollHitTest::MainThread { .. } => {
                     return EventDisposition::DidNotHandle { cancelable: false };
                 }
-                ScrollHitTest::Scroll(from) => (from, delta),
+                ScrollHitTest::Scroll(from) => (from, delta, false, WheelPhase::None),
             }
         }
     };
-    let result = host_impl.scroll_from(from, delta);
+    let result = if smooth_lines {
+        host_impl.smooth_scroll_from(from, delta, now)
+    } else {
+        host_impl.scroll_from_with_phase(from, delta, phase, now)
+    };
+    if smooth_lines {
+        host_impl.on_wheel_phase(phase, &result.moved_targets, now);
+    }
     let wheel_outcome = Some(WheelScrollOutcome::from_remaining(result.remaining));
     if result.moved {
         EventDisposition::DidHandle { wheel_outcome }

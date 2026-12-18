@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use base::SequenceNumber;
 use base::numerics::{clamp_ceil, clamp_floor};
@@ -16,6 +17,9 @@ use raster::PlaybackParams;
 use crate::DocumentId;
 use crate::property_trees::{ClipSpace, DrawClips, ScrollHitTest};
 use crate::proxy_impl::CompositorScrollDelta;
+use crate::scroll_animator::{
+    ScrollAnimator, SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget,
+};
 use crate::synced_scroll_offset::SyncedScrollOffset;
 use crate::{
     ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerProperties, LayerTreeFrameSink,
@@ -23,12 +27,14 @@ use crate::{
     ScrollOffsets, SurfaceLayer, SwapPromise,
 };
 
-/// Outcome of [`LayerTreeHostImpl::scroll_from`]: whether any scroller moved
-/// and how much delta (CSS px) remained unconsumed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Outcome of [`LayerTreeHostImpl::scroll_from`] or smooth scroll: whether any
+/// scroller moved, how much delta (CSS px) remained unconsumed, and which
+/// targets moved (`ElementId::VIEWPORT` for viewport).
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ScrollResult {
     pub moved: bool,
     pub remaining: PointF,
+    pub moved_targets: Vec<ElementId>,
 }
 
 /// Everything the main thread hands over at commit
@@ -60,6 +66,9 @@ pub(crate) struct CommitState {
     /// Low-priority 1-frame lookahead hints (`(image_id, next_frame_index)`)
     /// for visible active animated images.
     pub animated_next_frames: Vec<(u64, u32)>,
+    /// Main-thread smooth-scroll start/retarget/cancel directives to apply
+    /// once this commit's scroll tree is installed.
+    pub smooth_scrolls: Vec<SmoothScrollCommand>,
     pub source_frame_number: u64,
     /// Kept until a frame shows this commit.
     pub swap_promises: Vec<SwapPromise>,
@@ -637,6 +646,9 @@ pub struct LayerTreeHostImpl {
     scroll: SyncedScrollOffset,
     /// The same for each container in the scroll tree, by element.
     container_scrolls: HashMap<ElementId, SyncedScrollOffset>,
+    /// Smooth scroll curves, wheel-gesture `scrollend` tracking, and completed
+    /// `scrollend` targets for the active document.
+    animator: ScrollAnimator,
     /// The viewport's offset, in physical pixels, and the containers', the
     /// tiles were last prepared for: a scroll since may need others.
     tiles_prepared_for: Option<(PointF, ScrollOffsets)>,
@@ -731,6 +743,7 @@ impl LayerTreeHostImpl {
             drawn_commit: None,
             scroll: SyncedScrollOffset::default(),
             container_scrolls: HashMap::new(),
+            animator: ScrollAnimator::default(),
             tiles_prepared_for: None,
             tiles_prepared: TilesPrepared::default(),
             needs_prepaint: false,
@@ -764,8 +777,15 @@ impl LayerTreeHostImpl {
     /// viewport, or scrolled a container that is a layer, rasters nothing),
     /// else those its invalidation doesn't touch. Another document's layer
     /// keeps nothing.
-    pub(crate) fn commit(&mut self, mut state: CommitState) {
+    pub(crate) fn commit(&mut self, state: CommitState) {
+        self.commit_at(state, Instant::now());
+    }
+
+    /// Deterministic counterpart to [`Self::commit`] taking an explicit `now`
+    /// timestamp for smooth-scroll curve start times.
+    pub(crate) fn commit_at(&mut self, mut state: CommitState, now: Instant) {
         let _span = trace_event::trace_event!("LayerTreeHostImpl::commit");
+        let smooth_scrolls = std::mem::take(&mut state.smooth_scrolls);
         let scale = state.device_scale_factor;
         let previous = self.pending_tree.as_ref().or(self.active_tree.as_ref());
         let previous_document = previous.map(|tree| tree.document_id);
@@ -834,6 +854,7 @@ impl LayerTreeHostImpl {
         if previous_document.is_some_and(|document| document != state.document_id) {
             self.scroll.reset(state.root_scroll_offset);
             self.container_scrolls.clear();
+            self.animator.reset();
         } else {
             self.scroll.push_from_main(
                 state.root_scroll_offset,
@@ -859,6 +880,8 @@ impl LayerTreeHostImpl {
         }
         self.container_scrolls = container_scrolls;
         self.swap_promises.extend(state.swap_promises);
+        let root_scroll_base = state.root_scroll_offset;
+        let container_bases = state.scroll_offsets;
         self.pending_tree = Some(LayerTreeImpl {
             layers,
             property_trees: state.property_trees,
@@ -874,6 +897,12 @@ impl LayerTreeHostImpl {
             root_scroll_origin: state.root_scroll_origin,
             source_frame_number: state.source_frame_number,
         });
+        self.reconcile_and_apply_smooth_scrolls(
+            &smooth_scrolls,
+            root_scroll_base,
+            &container_bases,
+            now,
+        );
         // The active tree isn't drawn again: the raster is synchronous, and
         // the pending tree is rastered and activated as soon as it is
         // committed (`ProxyImpl::commit`, `SingleThreadProxy::composite`).
@@ -1168,21 +1197,186 @@ impl LayerTreeHostImpl {
         self.scrollable_tree()?.viewport_scroll_node
     }
 
+    /// Whether discrete user wheel gestures (`ScrollDelta::Lines`) animate
+    /// smoothly on this compositor.
+    pub(crate) fn smooth_scroll_gestures(&self) -> bool {
+        self.settings.smooth_scroll_gestures
+    }
+
+    /// Whether any compositor smooth scroll animation is active.
+    pub(crate) fn has_active_scroll_animations(&self) -> bool {
+        self.animator.has_active_animations()
+    }
+
+    /// Next idle wheel-gesture `scrollend` deadline, if any.
+    pub(crate) fn scrollend_deadline(&self) -> Option<Instant> {
+        self.animator.scrollend_deadline()
+    }
+
+    /// Fires the idle wheel-gesture `scrollend` timer if due by `now`.
+    pub(crate) fn on_scrollend_deadline(&mut self, now: Instant) -> bool {
+        self.animator.on_scrollend_deadline(now)
+    }
+
+    /// Records wheel phase lifecycle transitions for `moved_targets`.
+    pub(crate) fn on_wheel_phase(
+        &mut self,
+        phase: protocol::input::WheelPhase,
+        moved_targets: &[ElementId],
+        now: Instant,
+    ) -> bool {
+        self.animator.on_wheel_event(phase, moved_targets, now)
+    }
+
+    /// Advances active smooth scroll curves to `now`, updating
+    /// `SyncedScrollOffset`s and queuing `scrollend` for completed curves.
+    pub(crate) fn tick_scroll_animations(&mut self, now: Instant) -> bool {
+        let Some(tree) = self.active_tree.as_ref() else {
+            return false;
+        };
+        let scroll = &mut self.scroll;
+        let container_scrolls = &mut self.container_scrolls;
+        self.animator.tick(now, |target, pos| match target {
+            SmoothScrollTarget::Viewport => tree
+                .viewport_scroll_node
+                .is_some_and(|node| scroll.scroll_to_clamped(&node, pos)),
+            SmoothScrollTarget::Container(id) => tree
+                .property_trees
+                .scroll
+                .iter()
+                .find(|node| node.element == id)
+                .zip(container_scrolls.get_mut(&id))
+                .is_some_and(|(node, synced)| synced.scroll_to_clamped(&node.scroller, pos)),
+        })
+    }
+
+    /// Reconciles active animations against the newly committed `pending_tree`
+    /// and applies main-thread [`SmoothScrollCommand`]s.
+    fn reconcile_and_apply_smooth_scrolls(
+        &mut self,
+        commands: &[SmoothScrollCommand],
+        root_base: PointF,
+        container_bases: &ScrollOffsets,
+        now: Instant,
+    ) {
+        let Some(tree) = self.pending_tree.as_ref() else {
+            return;
+        };
+        let scroller_for = |target: SmoothScrollTarget| -> Option<ScrollNode> {
+            match target {
+                SmoothScrollTarget::Viewport => tree.viewport_scroll_node,
+                SmoothScrollTarget::Container(id) => tree
+                    .property_trees
+                    .scroll
+                    .iter()
+                    .find(|node| node.element == id)
+                    .map(|node| node.scroller),
+            }
+        };
+        self.animator.reconcile_after_commit(|target, p| {
+            scroller_for(target).map(|node| node.clamp_scroll_offset(p))
+        });
+        for &cmd in commands {
+            match cmd.op {
+                SmoothScrollOp::Cancel => {
+                    self.animator.cancel(cmd.target);
+                    match cmd.target {
+                        SmoothScrollTarget::Viewport => self.scroll.reset(root_base),
+                        SmoothScrollTarget::Container(id) => {
+                            if let Some(synced) = self.container_scrolls.get_mut(&id) {
+                                let base = container_bases.get(&id).copied().unwrap_or_default();
+                                synced.reset(base);
+                            }
+                        }
+                    }
+                }
+                SmoothScrollOp::AnimateTo(dest) => {
+                    let Some(node) = scroller_for(cmd.target) else {
+                        continue;
+                    };
+                    let dest = node.clamp_scroll_offset(dest);
+                    let synced = match cmd.target {
+                        SmoothScrollTarget::Viewport => Some(&mut self.scroll),
+                        SmoothScrollTarget::Container(id) => self.container_scrolls.get_mut(&id),
+                    };
+                    let Some(synced) = synced else {
+                        continue;
+                    };
+                    let current = synced.current();
+                    if dest == current && self.animator.active_target(cmd.target).is_none() {
+                        continue;
+                    }
+                    if !self
+                        .animator
+                        .start_or_retarget(cmd.target, current, dest, now)
+                        && synced.scroll_to_clamped(&node, dest)
+                    {
+                        self.animator.push_scrollend(cmd.target.element_id());
+                    }
+                }
+                SmoothScrollOp::AnimateBy(delta) => {
+                    let Some(node) = scroller_for(cmd.target) else {
+                        continue;
+                    };
+                    let synced = match cmd.target {
+                        SmoothScrollTarget::Viewport => Some(&mut self.scroll),
+                        SmoothScrollTarget::Container(id) => self.container_scrolls.get_mut(&id),
+                    };
+                    let Some(synced) = synced else {
+                        continue;
+                    };
+                    let current = synced.current();
+                    let mut dest = self.animator.active_target(cmd.target).unwrap_or(current);
+                    let mut rest = delta;
+                    if node.scroll_by(&mut dest, &mut rest)
+                        && !self
+                            .animator
+                            .start_or_retarget(cmd.target, current, dest, now)
+                        && synced.scroll_to_clamped(&node, dest)
+                    {
+                        self.animator.push_scrollend(cmd.target.element_id());
+                    }
+                }
+            }
+        }
+    }
+
     /// The impl side scrolls by `delta` (CSS px), as far as it goes
     /// (`LayerTreeHostImpl::ScrollUpdate`): from the container `from`, each
     /// takes what it can and the one around it the rest, then the viewport
     /// (scroll chaining, as the main thread does). Returns whether anything
     /// moved together with the unconsumed remainder for cross-process scroll
     /// bubbling.
+    #[cfg(test)]
     pub(crate) fn scroll_from(
         &mut self,
         from: Option<ScrollNodeId>,
         delta: PointF,
     ) -> ScrollResult {
+        self.scroll_from_with_phase(
+            from,
+            delta,
+            protocol::input::WheelPhase::None,
+            Instant::now(),
+        )
+    }
+
+    /// Like [`Self::scroll_from`], also interrupting active smooth scroll
+    /// animations on targets moved by 1:1 `Pixels` input and updating wheel
+    /// gesture `scrollend` tracking for `phase`.
+    pub(crate) fn scroll_from_with_phase(
+        &mut self,
+        from: Option<ScrollNodeId>,
+        delta: PointF,
+        phase: protocol::input::WheelPhase,
+        now: Instant,
+    ) -> ScrollResult {
         let Some(tree) = self.scrollable_tree() else {
+            self.animator.on_wheel_event(phase, &[], now);
             return ScrollResult {
                 moved: false,
                 remaining: delta,
+                moved_targets: Vec::new(),
             };
         };
         let mut chain = Vec::new();
@@ -1195,17 +1389,90 @@ impl LayerTreeHostImpl {
         let viewport = tree.viewport_scroll_node;
         let mut rest = delta;
         let mut moved = false;
+        let mut moved_targets = Vec::new();
+        for (element, scroller) in chain {
+            if let Some(scroll) = self.container_scrolls.get_mut(&element)
+                && scroll.scroll_by(&scroller, &mut rest)
+            {
+                self.animator
+                    .cancel_animation_only(SmoothScrollTarget::Container(element));
+                moved = true;
+                moved_targets.push(element);
+            }
+        }
+        if let Some(viewport) = viewport
+            && self.scroll.scroll_by(&viewport, &mut rest)
+        {
+            self.animator
+                .cancel_animation_only(SmoothScrollTarget::Viewport);
+            moved = true;
+            moved_targets.push(ElementId::VIEWPORT);
+        }
+        self.animator.on_wheel_event(phase, &moved_targets, now);
+        ScrollResult {
+            moved,
+            remaining: rest,
+            moved_targets,
+        }
+    }
+
+    /// Smoothly scrolls along the chain starting at `from` by `delta` (CSS px)
+    /// for windowed discrete wheel input (`ScrollDelta::Lines`), accumulating
+    /// onto active animation targets and returning the unconsumed remainder.
+    pub(crate) fn smooth_scroll_from(
+        &mut self,
+        from: Option<ScrollNodeId>,
+        delta: PointF,
+        now: Instant,
+    ) -> ScrollResult {
+        let Some(tree) = self.scrollable_tree() else {
+            return ScrollResult {
+                moved: false,
+                remaining: delta,
+                moved_targets: Vec::new(),
+            };
+        };
+        let mut chain = Vec::new();
+        let mut next = from;
+        while let Some(id) = next {
+            let node = &tree.property_trees.scroll[id.0];
+            chain.push((node.element, node.scroller));
+            next = node.parent;
+        }
+        let viewport = tree.viewport_scroll_node;
+        let mut rest = delta;
+        let mut moved = false;
+        let mut moved_targets = Vec::new();
         for (element, scroller) in chain {
             if let Some(scroll) = self.container_scrolls.get_mut(&element) {
-                moved |= scroll.scroll_by(&scroller, &mut rest);
+                let target = SmoothScrollTarget::Container(element);
+                let current = scroll.current();
+                let mut dest = self.animator.active_target(target).unwrap_or(current);
+                if scroller.scroll_by(&mut dest, &mut rest) {
+                    moved = true;
+                    moved_targets.push(element);
+                    if !self.animator.start_or_retarget(target, current, dest, now) {
+                        scroll.scroll_to_clamped(&scroller, dest);
+                    }
+                }
             }
         }
         if let Some(viewport) = viewport {
-            moved |= self.scroll.scroll_by(&viewport, &mut rest);
+            let target = SmoothScrollTarget::Viewport;
+            let current = self.scroll.current();
+            let mut dest = self.animator.active_target(target).unwrap_or(current);
+            if viewport.scroll_by(&mut dest, &mut rest) {
+                moved = true;
+                moved_targets.push(ElementId::VIEWPORT);
+                if !self.animator.start_or_retarget(target, current, dest, now) {
+                    self.scroll.scroll_to_clamped(&viewport, dest);
+                }
+            }
         }
         ScrollResult {
             moved,
             remaining: rest,
+            moved_targets,
         }
     }
 
@@ -1298,7 +1565,8 @@ impl LayerTreeHostImpl {
     }
 
     /// What a `BeginMainFrame` hands the main thread: what was scrolled
-    /// here since the last, in the drawn document.
+    /// here since the last, plus any completed `scrollend` targets, in the
+    /// drawn document.
     pub(crate) fn take_scroll_for_main_frame(&mut self) -> Option<CompositorScrollDelta> {
         let viewport = self.scroll.take_for_main_frame();
         let containers = self
@@ -1306,7 +1574,8 @@ impl LayerTreeHostImpl {
             .iter_mut()
             .filter_map(|(element, scroll)| Some((*element, scroll.take_for_main_frame()?)))
             .collect();
-        self.scroll_delta(viewport, containers)
+        let scrollend_targets = self.animator.take_pending_scrollends();
+        self.scroll_delta(viewport, containers, scrollend_targets)
     }
 
     /// What an input forwarded to the main thread hands it: what was
@@ -1318,35 +1587,38 @@ impl LayerTreeHostImpl {
             .iter_mut()
             .filter_map(|(element, scroll)| Some((*element, scroll.take_for_input()?)))
             .collect();
-        self.scroll_delta(viewport, containers)
+        self.scroll_delta(viewport, containers, Vec::new())
     }
 
     fn scroll_delta(
         &self,
         viewport: Option<PointF>,
         mut containers: Vec<(ElementId, PointF)>,
+        scrollend_targets: Vec<ElementId>,
     ) -> Option<CompositorScrollDelta> {
-        if viewport.is_none() && containers.is_empty() {
+        if viewport.is_none() && containers.is_empty() && scrollend_targets.is_empty() {
             return None;
         }
+        let document = self.drawn_document?;
         containers.sort_by_key(|(element, _)| *element);
         Some(CompositorScrollDelta {
-            document: self
-                .drawn_document
-                .expect("only a drawn document is scrolled"),
+            document,
             viewport: viewport.unwrap_or_default(),
             containers,
+            scrollend_targets,
         })
     }
 
-    /// Whether the main thread has scrolling still to get, or to confirm
-    /// with a commit: a reason for a main frame of its own.
+    /// Whether the main thread has scrolling still to get, `scrollend` events
+    /// to dispatch, or deltas to confirm with a commit: a reason for a main
+    /// frame of its own.
     pub(crate) fn scroll_needs_main_frame(&self) -> bool {
         self.scroll.needs_main_frame()
             || self
                 .container_scrolls
                 .values()
                 .any(SyncedScrollOffset::needs_main_frame)
+            || self.animator.has_pending_scrollends()
     }
 
     #[cfg(test)]

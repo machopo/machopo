@@ -15283,6 +15283,7 @@ mod tests {
                     block: gfx::ScrollAlignment::Nearest,
                     inline: gfx::ScrollAlignment::Nearest,
                     nearest_only: false,
+                    behavior: gfx::ScrollBehaviorOption::Instant,
                 },
             },
         );
@@ -15296,6 +15297,7 @@ mod tests {
                     block: gfx::ScrollAlignment::Nearest,
                     inline: gfx::ScrollAlignment::Nearest,
                     nearest_only: false,
+                    behavior: gfx::ScrollBehaviorOption::Instant,
                 },
             },
         );

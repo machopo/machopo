@@ -58,12 +58,14 @@ pub enum InputEvent {
         click_count: u32,
     },
     /// `WebMouseWheelEvent`, from a wheel or a touchpad. `x` / `y`: where
-    /// the pointer is, in the web contents' CSS px; with `buttons` down and
-    /// `modifiers` held.
+    /// the pointer is, in the web contents' CSS px; `phase` carries the OS
+    /// touch/trackpad gesture lifecycle when reported (`WheelPhase::None` for
+    /// discrete wheels or automation); with `buttons` down and `modifiers` held.
     MouseWheel {
         x: f32,
         y: f32,
         delta: ScrollDelta,
+        phase: WheelPhase,
         buttons: u16,
         modifiers: Modifiers,
     },
@@ -166,10 +168,16 @@ impl InputEvent {
 
     /// A wheel at `x`, `y`, no button down nor key held.
     pub fn wheel(x: f32, y: f32, delta: ScrollDelta) -> Self {
+        Self::wheel_with_phase(x, y, delta, WheelPhase::None)
+    }
+
+    /// A wheel at `x`, `y` with an explicit gesture `phase`.
+    pub fn wheel_with_phase(x: f32, y: f32, delta: ScrollDelta, phase: WheelPhase) -> Self {
         Self::MouseWheel {
             x,
             y,
             delta,
+            phase,
             buttons: 0,
             modifiers: Modifiers::NONE,
         }
@@ -340,6 +348,23 @@ impl MouseButton {
             Self::Middle => 4,
         }
     }
+}
+
+/// Lifecycle phase of a wheel or trackpad gesture (`blink::WebMouseWheelEvent::Phase`,
+/// mapped from `winit::event::TouchPhase`). Fixed 1-byte wire representation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum WheelPhase {
+    /// Discrete wheel or automation/test event without OS gesture phases.
+    #[default]
+    None,
+    /// Touchpad gesture started (`TouchPhase::Started`).
+    Started,
+    /// Ongoing gesture or discrete wheel step (`TouchPhase::Moved`).
+    Moved,
+    /// Gesture ended normally (`TouchPhase::Ended`).
+    Ended,
+    /// Gesture cancelled (`TouchPhase::Cancelled`).
+    Cancelled,
 }
 
 /// How far to scroll: positive is down and right, the way the content's

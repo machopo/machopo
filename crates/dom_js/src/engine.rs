@@ -1337,48 +1337,11 @@ impl ScriptEngine for V8Engine {
     }
 
     fn fire_scroll_event(&mut self, target: dom::NodeId) {
-        let Some((target, document)) = self.dom_mut().read(|cx| {
-            let node = cx
-                .node_by_id(target)
-                .filter(|&node| cx.is_connected(node))?;
-            Some((cx.root(node), cx.kind(node) == dom::NodeKind::Document))
-        }) else {
-            return;
-        };
-        let Some(context) = self.context_of_node(&target) else {
-            return;
-        };
-        self.in_context(&context, |scope| {
-            let mut scope = state::scope(scope).expect("the engine's DOM");
-            dom_api::fire_event(
-                &mut Host { scope: &mut scope },
-                &dom::TargetRoot::Node(target.clone()),
-                dom::names::event::SCROLL,
-                document,
-                false,
-            );
-            if document {
-                let visual_viewport = scope.state().0.dom.read(|cx| {
-                    let node = target.get(cx.gc);
-                    if !cx.is_connected(node) {
-                        return None;
-                    }
-                    let window = cx.window_of(node)?;
-                    let viewport = cx.existing_visual_viewport(window)?;
-                    Some(cx.root_target(dom::TargetRef::EventTarget(viewport)))
-                });
-                if let Some(visual_viewport) = visual_viewport {
-                    dom_api::fire_event(
-                        &mut Host { scope: &mut scope },
-                        &visual_viewport,
-                        dom::names::event::SCROLL,
-                        false,
-                        false,
-                    );
-                }
-            }
-        });
-        self.perform_microtask_checkpoint();
+        self.fire_scroll_or_scrollend_event(target, dom::names::event::SCROLL);
+    }
+
+    fn fire_scrollend_event(&mut self, target: dom::NodeId) {
+        self.fire_scroll_or_scrollend_event(target, dom::names::event::SCROLLEND);
     }
 
     fn fire_resize_event(&mut self, frame: FrameId) {
@@ -2895,6 +2858,62 @@ struct Committed<'a> {
 }
 
 impl V8Engine {
+    fn fire_scroll_or_scrollend_event(&mut self, target: dom::NodeId, event_type: dom::NameId) {
+        let Some((target, document)) = self.dom_mut().read(|cx| {
+            let mut node = cx.node_by_id(target)?;
+            // UA shadow scrollables (e.g. single-line `<input>` inner editor)
+            // surface `scroll`/`scrollend` on their shadow host (`<input>`).
+            if let Some(root) = cx.containing_shadow_root(node)
+                && cx
+                    .shadow_root_init(root)
+                    .is_some_and(|init| init.mode == dom::ShadowRootMode::UserAgent)
+                && let Some(host) = cx.shadow_host(root)
+            {
+                node = host;
+            }
+            if !cx.is_connected(node) {
+                return None;
+            }
+            Some((cx.root(node), cx.kind(node) == dom::NodeKind::Document))
+        }) else {
+            return;
+        };
+        let Some(context) = self.context_of_node(&target) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            let mut scope = state::scope(scope).expect("the engine's DOM");
+            dom_api::fire_event(
+                &mut Host { scope: &mut scope },
+                &dom::TargetRoot::Node(target.clone()),
+                event_type,
+                document,
+                false,
+            );
+            if document {
+                let visual_viewport = scope.state().0.dom.read(|cx| {
+                    let node = target.get(cx.gc);
+                    if !cx.is_connected(node) {
+                        return None;
+                    }
+                    let window = cx.window_of(node)?;
+                    let viewport = cx.existing_visual_viewport(window)?;
+                    Some(cx.root_target(dom::TargetRef::EventTarget(viewport)))
+                });
+                if let Some(visual_viewport) = visual_viewport {
+                    dom_api::fire_event(
+                        &mut Host { scope: &mut scope },
+                        &visual_viewport,
+                        event_type,
+                        false,
+                        false,
+                    );
+                }
+            }
+        });
+        self.perform_microtask_checkpoint();
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "forwards flat browser commit flags into window realm creation"

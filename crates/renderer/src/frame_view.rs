@@ -22,10 +22,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use compositor::{CompositorScrollDelta, DocumentId, Layer, ScrollKey, ScrollNode};
+use compositor::{
+    CompositorScrollDelta, DocumentId, ElementId, Layer, ScrollKey, ScrollNode,
+    SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget,
+};
 use dom::{Cx, Dom, LocalToken, NodeId, NodeRef, NodeRoot};
-use gfx::{ElementBox, PointF, RectF, SizeF, SvgGeometry, SvgTextChar, Viewport};
+use gfx::{
+    ElementBox, PointF, RectF, ScrollBehaviorOption, SizeF, SvgGeometry, SvgTextChar, Viewport,
+};
 use layout::svg_dom::SvgElement;
 use layout::{BoxFragment, BoxTree, TextContext};
 use paint::PrePaint;
@@ -197,6 +203,36 @@ pub(crate) struct FrameView {
     /// Per-local-root animated raster image playback state
     /// (`cc::ImageAnimationController`).
     animated_images: crate::animated_images::AnimatedImageController,
+    /// Whether user keyboard / discrete wheel gestures animate smoothly
+    /// (`!RendererFlags::automation && !RendererFlags::web_tests`).
+    smooth_scroll_gestures: bool,
+    /// Active held scrolling key suppressing premature `scrollend` until `keyup`
+    /// (or fallback timeout / focus loss) on the root frame view.
+    held_scroll_key: Option<HeldScrollKey>,
+    /// Active main-thread wheel scroll gesture tracking `WheelPhase` and
+    /// phase-less 100 ms `scrollend` timeout on the root frame view.
+    main_wheel_gesture: MainWheelGesture,
+}
+
+/// Fallback timeout releasing a held keyboard scroll gesture if `keyup` was
+/// missed (e.g. focus moved outside the process).
+const KEY_SCROLLEND_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Active held keyboard scroll state (root `FrameView`).
+#[derive(Debug, Clone, Copy)]
+struct HeldScrollKey {
+    key: ScrollKey,
+    doc: NodeId,
+    target: Option<NodeId>,
+    deadline: Instant,
+}
+
+/// Active main-thread wheel gesture state (root `FrameView`).
+#[derive(Debug, Default)]
+struct MainWheelGesture {
+    targets: Vec<(NodeId, Option<NodeId>)>,
+    phase_tracked: bool,
+    deadline: Option<Instant>,
 }
 
 /// Active surface binding and activation deadline for an attached remote
@@ -542,6 +578,9 @@ impl FrameView {
             web_fonts: crate::web_fonts::WebFonts::default(),
             origin_key: crate::web_fonts::FontOriginKey::Opaque(document_node),
             animated_images: crate::animated_images::AnimatedImageController::default(),
+            smooth_scroll_gestures: false,
+            held_scroll_key: None,
+            main_wheel_gesture: MainWheelGesture::default(),
         }
     }
 
@@ -1033,6 +1072,7 @@ impl FrameView {
         }
         if let Some(at) = self.view_of_mut(parent) {
             view.set_web_fonts(at.web_fonts.clone());
+            view.set_smooth_scroll_gestures(at.smooth_scroll_gestures);
             at.children.push(view);
             at.paint_dirty = true;
         }
@@ -1052,6 +1092,7 @@ impl FrameView {
             None => self,
         };
         view.set_web_fonts(at.web_fonts.clone());
+        view.set_smooth_scroll_gestures(at.smooth_scroll_gestures);
         match at
             .children
             .iter_mut()
@@ -1297,6 +1338,380 @@ impl FrameView {
         }
     }
 
+    /// The `scrollend` events due (CSSOM View / HTML's scroll steps), drained
+    /// after `scroll` handlers have run so re-entrant scrolls suppress
+    /// premature `scrollend`.
+    pub(crate) fn take_scrollend_events(&mut self, out: &mut Vec<NodeId>) {
+        let held = self.held_scroll_key.map(|h| (h.doc, h.target));
+        let wheel_targets = self.main_wheel_gesture.targets.clone();
+        self.take_scrollend_events_inner(out, held, &wheel_targets);
+    }
+
+    fn take_scrollend_events_inner(
+        &mut self,
+        out: &mut Vec<NodeId>,
+        held: Option<(NodeId, Option<NodeId>)>,
+        wheel_targets: &[(NodeId, Option<NodeId>)],
+    ) {
+        let doc = self.document_node;
+        for target in self
+            .scroll
+            .take_ready_scrollends(|t| held == Some((doc, t)) || wheel_targets.contains(&(doc, t)))
+        {
+            out.push(target.unwrap_or(doc));
+        }
+        for child in &mut self.children {
+            child.take_scrollend_events_inner(out, held, wheel_targets);
+        }
+    }
+
+    /// Sets whether user keyboard / discrete wheel gestures animate smoothly
+    /// across this view and its child frames.
+    pub(crate) fn set_smooth_scroll_gestures(&mut self, enabled: bool) {
+        self.smooth_scroll_gestures = enabled;
+        for child in &mut self.children {
+            child.set_smooth_scroll_gestures(enabled);
+        }
+    }
+
+    /// Whether any main-thread smooth scroll animation is active in this view
+    /// or a child frame.
+    pub(crate) fn has_active_smooth_scrolls(&self) -> bool {
+        self.scroll.has_main_smooth_animations()
+            || self.children.iter().any(Self::has_active_smooth_scrolls)
+    }
+
+    /// Whether any `scroll` or `scrollend` event waits in this view or a child
+    /// frame (guarantees a `BeginMainFrame` to dispatch them).
+    pub(crate) fn has_pending_scroll_events(&self) -> bool {
+        self.scroll.has_scrolled()
+            || self.scroll.has_pending_scrollend()
+            || self.children.iter().any(Self::has_pending_scroll_events)
+    }
+
+    /// Whether any smooth-scroll command or promotable root smooth animation
+    /// waits to be handed off to `LayerTreeHost` on commit.
+    pub(crate) fn has_pending_compositor_smooth_scrolls(&self) -> bool {
+        !self.scroll.pending_compositor_commands.is_empty()
+            || self
+                .scroll
+                .smooth_animations
+                .keys()
+                .any(|target| match target {
+                    None => self.owner.is_none() && self.scroll.viewport_node.is_some(),
+                    Some(el) => self.owner.is_none() && self.composited_origins.contains_key(el),
+                })
+    }
+
+    /// Advances all main-thread smooth scroll curves in this view tree to
+    /// `now` (`BeginMainFrame` step before `run_scroll_steps`). When
+    /// `defer_composited` is `true`, root viewport and composited root
+    /// containers are left untouched so `update_lifecycle_and_layers` hands
+    /// them straight to the compositor without a double-start.
+    pub(crate) fn tick_smooth_scrolls(&mut self, now: Instant, defer_composited: bool) -> bool {
+        let held = self.held_scroll_key.map(|h| (h.doc, h.target));
+        let wheel_targets = self.main_wheel_gesture.targets.clone();
+        self.tick_smooth_scrolls_inner(now, defer_composited, held, &wheel_targets)
+    }
+
+    fn tick_smooth_scrolls_inner(
+        &mut self,
+        now: Instant,
+        defer_composited: bool,
+        held: Option<(NodeId, Option<NodeId>)>,
+        wheel_targets: &[(NodeId, Option<NodeId>)],
+    ) -> bool {
+        let doc = self.document_node;
+        let is_root = self.owner.is_none();
+        let has_viewport = self.scroll.viewport_node.is_some();
+        let before = self.scroll_offsets();
+        let composited_origins = &self.composited_origins;
+        let scrolled = self.scroll.tick_smooth_scrolls(
+            self.fragment.as_deref(),
+            now,
+            |t| {
+                defer_composited
+                    && is_root
+                    && match t {
+                        None => has_viewport,
+                        Some(el) => composited_origins.contains_key(&el),
+                    }
+            },
+            |t| held == Some((doc, t)) || wheel_targets.contains(&(doc, t)),
+        );
+        let containers = self.containers_moved(&before);
+        let mut any = scrolled.viewport || scrolled.containers || containers;
+        for child in &mut self.children {
+            any |= child.tick_smooth_scrolls_inner(now, false, held, wheel_targets);
+        }
+        any
+    }
+
+    /// Drains smooth-scroll commands to hand off to `LayerTreeHost` on commit
+    /// (called on the root `FrameView` right after `paint` updates
+    /// `self.composited` and `self.composited_origins`).
+    pub(crate) fn take_compositor_smooth_scrolls(&mut self) -> Vec<SmoothScrollCommand> {
+        let mut out = Vec::new();
+        let root_origin = self.viewport_scroll_origin();
+        let pending = std::mem::take(&mut self.scroll.pending_compositor_commands);
+        for (target, directive) in pending {
+            match (target, directive) {
+                (None, scroll::CompositorSmoothDirective::Cancel) => {
+                    out.push(SmoothScrollCommand {
+                        target: SmoothScrollTarget::Viewport,
+                        op: SmoothScrollOp::Cancel,
+                    });
+                }
+                (Some(el), scroll::CompositorSmoothDirective::Cancel) => {
+                    out.push(SmoothScrollCommand {
+                        target: SmoothScrollTarget::Container(compositing::element_id(el)),
+                        op: SmoothScrollOp::Cancel,
+                    });
+                }
+                (None, scroll::CompositorSmoothDirective::AnimateTo(offset)) => {
+                    out.push(SmoothScrollCommand {
+                        target: SmoothScrollTarget::Viewport,
+                        op: SmoothScrollOp::AnimateTo(PointF::new(
+                            offset.x + root_origin.x,
+                            offset.y + root_origin.y,
+                        )),
+                    });
+                }
+                (Some(el), scroll::CompositorSmoothDirective::AnimateTo(offset)) => {
+                    if let Some(&origin) = self.composited_origins.get(&el) {
+                        out.push(SmoothScrollCommand {
+                            target: SmoothScrollTarget::Container(compositing::element_id(el)),
+                            op: SmoothScrollOp::AnimateTo(PointF::new(
+                                offset.x + origin.x,
+                                offset.y + origin.y,
+                            )),
+                        });
+                    } else {
+                        // Container was demoted from compositing: resume on main thread
+                        // (or emit `scrollend` if clamping already landed it on target).
+                        let had_moved = self
+                            .scroll
+                            .composited_animating
+                            .remove(&Some(el))
+                            .is_some_and(|s| s.moved);
+                        if self
+                            .scroll
+                            .start_or_retarget_smooth(Some(el), offset, Instant::now())
+                        {
+                            if let Some(anim) = self.scroll.smooth_animations.get_mut(&Some(el)) {
+                                anim.moved |= had_moved;
+                            }
+                        } else if had_moved {
+                            self.scroll.note_scrollend(Some(el));
+                        }
+                    }
+                }
+            }
+        }
+        // Promote root viewport and composited root scroll containers from
+        // main-thread `smooth_animations` onto the compositor thread so they
+        // animate at native refresh rate even when the main thread is busy.
+        let promotable: Vec<Option<NodeId>> = self
+            .scroll
+            .smooth_animations
+            .keys()
+            .copied()
+            .filter(|target| match target {
+                None => self.scroll.viewport_node.is_some(),
+                Some(el) => self.composited_origins.contains_key(el),
+            })
+            .collect();
+        for target in promotable {
+            let Some(anim) = self.scroll.smooth_animations.remove(&target) else {
+                continue;
+            };
+            let dest = anim.curve.target();
+            self.scroll.composited_animating.insert(
+                target,
+                scroll::CompositedSmooth {
+                    target: dest,
+                    moved: anim.moved,
+                },
+            );
+            match target {
+                None => {
+                    out.push(SmoothScrollCommand {
+                        target: SmoothScrollTarget::Viewport,
+                        op: SmoothScrollOp::AnimateTo(PointF::new(
+                            dest.x + root_origin.x,
+                            dest.y + root_origin.y,
+                        )),
+                    });
+                }
+                Some(el) => {
+                    if let Some(&origin) = self.composited_origins.get(&el) {
+                        out.push(SmoothScrollCommand {
+                            target: SmoothScrollTarget::Container(compositing::element_id(el)),
+                            op: SmoothScrollOp::AnimateTo(PointF::new(
+                                dest.x + origin.x,
+                                dest.y + origin.y,
+                            )),
+                        });
+                    }
+                }
+            }
+        }
+        // Also drop any `composited_animating` container that was demoted from
+        // compositing on this paint without a pending command.
+        let demoted: Vec<(NodeId, scroll::CompositedSmooth)> = self
+            .scroll
+            .composited_animating
+            .iter()
+            .filter_map(|(t, state)| {
+                let el = (*t)?;
+                (!self.composited_origins.contains_key(&el)).then_some((el, *state))
+            })
+            .collect();
+        for (el, state) in demoted {
+            self.scroll.composited_animating.remove(&Some(el));
+            if self
+                .scroll
+                .start_or_retarget_smooth(Some(el), state.target, Instant::now())
+            {
+                if let Some(anim) = self.scroll.smooth_animations.get_mut(&Some(el)) {
+                    anim.moved |= state.moved;
+                }
+            } else if state.moved {
+                self.scroll.note_scrollend(Some(el));
+            }
+        }
+        out
+    }
+
+    /// Returns the fallback `scrollend` deadline of a currently held scroll
+    /// key, if any.
+    pub(crate) fn key_scroll_deadline(&self) -> Option<Instant> {
+        self.held_scroll_key.map(|h| h.deadline)
+    }
+
+    /// Refreshes the fallback timer when a held scroll key repeats after its
+    /// scroller has already reached its limit. Returns the new deadline if
+    /// `key` matches the held key.
+    pub(crate) fn refresh_held_scroll_key(
+        &mut self,
+        key: ScrollKey,
+        now: Instant,
+    ) -> Option<Instant> {
+        let held = self.held_scroll_key.as_mut()?;
+        if held.key != key {
+            return None;
+        }
+        if let Some(deadline) = now.checked_add(KEY_SCROLLEND_TIMEOUT) {
+            held.deadline = deadline;
+            Some(deadline)
+        } else {
+            None
+        }
+    }
+
+    /// Handles `keyup` for a scrolling key, releasing `held_scroll_key` and
+    /// queuing `scrollend` if the target is no longer animating.
+    pub(crate) fn on_key_scroll_up(&mut self, key: ScrollKey) -> bool {
+        if self.held_scroll_key.is_some_and(|h| h.key == key) {
+            return self.release_held_scroll_key();
+        }
+        false
+    }
+
+    /// Releases any held scroll key when focus leaves the page.
+    pub(crate) fn clear_held_scroll_key(&mut self) -> bool {
+        self.release_held_scroll_key()
+    }
+
+    /// Fires the keyboard fallback timeout if due by `now`.
+    pub(crate) fn on_key_scroll_deadline(&mut self, now: Instant) -> bool {
+        if self.held_scroll_key.is_some_and(|h| h.deadline <= now) {
+            return self.release_held_scroll_key();
+        }
+        false
+    }
+
+    fn release_held_scroll_key(&mut self) -> bool {
+        let Some(held) = self.held_scroll_key.take() else {
+            return false;
+        };
+        if let Some(frame) = self.view_of_mut(held.doc) {
+            frame.scroll.note_scrollend_if_idle(held.target);
+            return frame.scroll.has_pending_scrollend();
+        }
+        false
+    }
+
+    /// Records a main-thread wheel event's `phase` and any `(document, target)`
+    /// scrollers that moved. Returns `(flushed_scrollend, next_deadline)`.
+    pub(crate) fn on_main_wheel_phase(
+        &mut self,
+        phase: protocol::input::WheelPhase,
+        moved_targets: &[(NodeId, Option<NodeId>)],
+        now: Instant,
+    ) -> (bool, Option<Instant>) {
+        use protocol::input::WheelPhase;
+        for &(doc, target) in moved_targets {
+            if !self.main_wheel_gesture.targets.contains(&(doc, target)) {
+                self.main_wheel_gesture.targets.push((doc, target));
+            }
+        }
+        match phase {
+            WheelPhase::Started => {
+                self.main_wheel_gesture.phase_tracked = true;
+                self.main_wheel_gesture.deadline = None;
+                (false, None)
+            }
+            WheelPhase::Moved => {
+                if !self.main_wheel_gesture.phase_tracked
+                    && !self.main_wheel_gesture.targets.is_empty()
+                {
+                    self.main_wheel_gesture.deadline =
+                        now.checked_add(compositor::WHEEL_SCROLLEND_TIMEOUT);
+                }
+                (false, self.main_wheel_gesture.deadline)
+            }
+            WheelPhase::None => {
+                self.main_wheel_gesture.phase_tracked = false;
+                if !self.main_wheel_gesture.targets.is_empty() {
+                    self.main_wheel_gesture.deadline =
+                        now.checked_add(compositor::WHEEL_SCROLLEND_TIMEOUT);
+                }
+                (false, self.main_wheel_gesture.deadline)
+            }
+            WheelPhase::Ended | WheelPhase::Cancelled => {
+                self.main_wheel_gesture.phase_tracked = false;
+                self.main_wheel_gesture.deadline = None;
+                (self.flush_main_wheel_scrollends(), None)
+            }
+        }
+    }
+
+    /// Fires the main-thread wheel gesture `scrollend` timeout if due by `now`.
+    pub(crate) fn on_main_wheel_deadline(&mut self, now: Instant) -> bool {
+        if self.main_wheel_gesture.deadline.is_some_and(|d| d <= now) {
+            self.main_wheel_gesture.deadline = None;
+            return self.flush_main_wheel_scrollends();
+        }
+        false
+    }
+
+    fn flush_main_wheel_scrollends(&mut self) -> bool {
+        let mut flushed = false;
+        let targets = std::mem::take(&mut self.main_wheel_gesture.targets);
+        for (doc, target) in targets {
+            if let Some(frame) = self.view_of_mut(doc) {
+                if frame.scroll.is_animating(target) {
+                    self.main_wheel_gesture.targets.push((doc, target));
+                } else {
+                    frame.scroll.note_scrollend(target);
+                    flushed = true;
+                }
+            }
+        }
+        flushed
+    }
+
     /// Whether script, history restoration, or a key scrolled anything in this
     /// frame or its child frames since last asked.
     pub(crate) fn take_scrolled_by_script(&mut self) -> bool {
@@ -1408,8 +1823,11 @@ impl FrameView {
         frame.pending_history_scroll = None;
         frame.scroll_target = None;
         if let Some(node) = frame.scroll.viewport_node {
+            let had_moved = frame.scroll.cancel_smooth(None);
             let clamped = node.clamp(offset);
-            if frame.scroll.set_viewport(clamped) {
+            let moved = frame.scroll.set_viewport(clamped);
+            if moved || had_moved {
+                frame.scroll.note_scrollend(None);
                 frame.scrolled_by_script = true;
             }
             frame.last_reported_scroll = Some(frame.scroll.viewport);
@@ -1427,17 +1845,24 @@ impl FrameView {
             frame.pending_history_scroll = None;
             frame.scroll_target = None;
             if element == frame.document_node {
-                moved_viewport = frame.scroll.set_viewport(PointF::new(0.0, 0.0));
+                let had_moved = frame.scroll.cancel_smooth(None);
+                let moved = frame.scroll.set_viewport(PointF::new(0.0, 0.0));
+                if moved || had_moved {
+                    frame.scroll.note_scrollend(None);
+                    moved_viewport = true;
+                }
             } else if let Some(fragment) = frame.fragment.clone()
-                && let Some(rect) =
-                    frame
-                        .scroll
-                        .scroll_into_view(&fragment, element, None, scroll::FRAGMENT_ANCHOR)
+                && let Some(rect) = frame.scroll.scroll_into_view(
+                    &fragment,
+                    element,
+                    None,
+                    scroll::FRAGMENT_ANCHOR_INSTANT,
+                )
             {
                 frame.paint_dirty = true;
                 moved_viewport = true;
                 if frame.owner.is_none() {
-                    embedder = Some((rect, scroll::FRAGMENT_ANCHOR));
+                    embedder = Some((rect, scroll::FRAGMENT_ANCHOR_INSTANT));
                 }
             }
         }
@@ -1503,6 +1928,30 @@ impl FrameView {
     /// (`ScrollState::scroll_to`); what moved is painted again, or (a
     /// layer) moved by the compositor at the commit.
     pub(crate) fn scroll_to(&mut self, document: NodeId, target: NodeId, offset: PointF) {
+        self.scroll_to_with_behavior(document, target, offset, ScrollBehaviorOption::Instant);
+    }
+
+    /// Like [`Self::scroll_to`], honoring `behavior` (`auto` resolves against
+    /// CSS `scroll-behavior`, `instant` cancels active animations, `smooth`
+    /// animates smoothly).
+    pub(crate) fn scroll_to_with_behavior(
+        &mut self,
+        document: NodeId,
+        target: NodeId,
+        offset: PointF,
+        behavior: ScrollBehaviorOption,
+    ) {
+        self.scroll_to_with_behavior_at(document, target, offset, behavior, Instant::now());
+    }
+
+    pub(crate) fn scroll_to_with_behavior_at(
+        &mut self,
+        document: NodeId,
+        target: NodeId,
+        offset: PointF,
+        behavior: ScrollBehaviorOption,
+        now: Instant,
+    ) {
         let before = self.scroll_offsets();
         let Some(frame) = self.view_of_mut(document) else {
             return;
@@ -1514,7 +1963,10 @@ impl FrameView {
         if target.is_none() {
             frame.pending_history_scroll = None;
         }
-        if frame.scroll.scroll_to(&fragment, target, offset) {
+        if frame
+            .scroll
+            .scroll_to_with_behavior(&fragment, target, offset, behavior, now)
+        {
             self.containers_moved(&before);
             self.scrolled_by_script = true;
         }
@@ -1554,14 +2006,20 @@ impl FrameView {
                 break;
             };
             let viewport = frame.scroll.viewport;
+            let had_anim = frame.scroll.has_main_smooth_animations()
+                || !frame.scroll.composited_animating.is_empty();
             let Some(rect) = frame
                 .scroll
                 .scroll_into_view(&fragment, target, inner, params)
             else {
                 break;
             };
-            if frame.scroll.viewport != viewport {
+            let started_anim = frame.scroll.has_main_smooth_animations()
+                || !frame.scroll.composited_animating.is_empty();
+            if frame.scroll.viewport != viewport || frame.scroll.is_animating(None) {
                 frame.pending_history_scroll = None;
+                moved = true;
+            } else if started_anim && !had_anim {
                 moved = true;
             }
             match frame.owner {
@@ -1813,8 +2271,11 @@ impl FrameView {
         if let Some(target) = self.pending_history_scroll
             && let Some(node) = self.scroll.viewport_node
         {
+            let had_moved = self.scroll.cancel_smooth(None);
             let clamped = node.clamp(target);
-            if self.scroll.set_viewport(clamped) {
+            let moved = self.scroll.set_viewport(clamped);
+            if moved || had_moved {
+                self.scroll.note_scrollend(None);
                 self.scrolled_by_script = true;
             }
             let reached =
@@ -1825,11 +2286,23 @@ impl FrameView {
             }
         }
         match self.scroll_target.take() {
-            // HTML's "scroll to the beginning of the document": the
-            // viewport, as its scroll offsets do (the compositor takes it
-            // at the commit).
+            // HTML's "scroll to the beginning of the document": respects CSS
+            // `scroll-behavior` on the root element.
             Some(target) if target == self.document_node => {
-                self.scroll.set_viewport(PointF::new(0.0, 0.0));
+                if let Some(fragment) = self.fragment.clone()
+                    && self.scroll.scroll_to_with_behavior(
+                        &fragment,
+                        None,
+                        PointF::new(0.0, 0.0),
+                        ScrollBehaviorOption::Auto,
+                        Instant::now(),
+                    )
+                {
+                    self.scrolled_by_script = true;
+                } else if self.scroll.set_viewport(PointF::new(0.0, 0.0)) {
+                    self.scroll.note_scrollend(None);
+                    self.scrolled_by_script = true;
+                }
             }
             Some(target)
                 if let Some(fragment) = &self.fragment
@@ -1841,6 +2314,7 @@ impl FrameView {
                     ) =>
             {
                 self.paint_dirty = true;
+                self.scrolled_by_script = true;
                 // The root of the tree: its embedder's from here.
                 if self.owner.is_none() {
                     self.scroll_to_embedder = Some((rect, scroll::FRAGMENT_ANCHOR));
@@ -3290,29 +3764,64 @@ impl FrameView {
 
     /// Like `wheel`, also returning the unconsumed CSS-pixel delta for
     /// cross-process scroll bubbling.
+    #[cfg(test)]
     pub(crate) fn wheel_with_remaining(&mut self, point: PointF, delta: PointF) -> (bool, PointF) {
+        let (moved, remaining, _) =
+            self.wheel_with_remaining_and_behavior(point, delta, false, Instant::now());
+        (moved, remaining)
+    }
+
+    /// Like `wheel_with_remaining`, optionally starting smooth curves for
+    /// windowed discrete wheel lines and returning the `(document, target)`
+    /// scrollers that moved for `scrollend` gesture tracking.
+    pub(crate) fn wheel_with_remaining_and_behavior(
+        &mut self,
+        point: PointF,
+        delta: PointF,
+        smooth: bool,
+        now: Instant,
+    ) -> (bool, PointF, Vec<(NodeId, Option<NodeId>)>) {
         if self.fragment.is_none() {
-            return (false, delta);
+            return (false, delta, Vec::new());
         }
         self.update_pre_paint();
         let Some((fragment, pre)) = &self.pre else {
-            return (false, delta);
+            return (false, delta, Vec::new());
         };
         let before = self.scroll_offsets();
+        let doc = self.document_node;
         let children = &mut self.children;
-        let (scrolled, remaining) = self.scroll.wheel_with_remaining(
+        let mut child_targets = Vec::new();
+        let (scrolled, remaining, local_targets) = self.scroll.wheel_with_remaining(
             pre,
             fragment,
             point,
             delta,
+            smooth.then_some(now),
             &mut |iframe, element, scroller, rest| {
                 let Some(child) = child_view_mut(children, iframe) else {
                     return false;
                 };
                 let target = (child.document_node != element).then_some(element);
-                let moved = child.scroll.scroll_by(target, scroller, rest);
-                if moved && target.is_none() {
-                    child.pending_history_scroll = None;
+                let moved = if smooth {
+                    let mut dest = child
+                        .scroll
+                        .active_smooth_target(target)
+                        .unwrap_or_else(|| child.scroll.current_offset(target));
+                    scroller.scroll_by(&mut dest, rest)
+                        && child.scroll.start_or_retarget_smooth(target, dest, now)
+                } else {
+                    let m = child.scroll.scroll_by(target, scroller, rest);
+                    if m {
+                        let _ = child.scroll.cancel_smooth(target);
+                    }
+                    m
+                };
+                if moved {
+                    if target.is_none() {
+                        child.pending_history_scroll = None;
+                    }
+                    child_targets.push((child.document_node, target));
                 }
                 moved
             },
@@ -3320,8 +3829,16 @@ impl FrameView {
         if scrolled.viewport {
             self.pending_history_scroll = None;
         }
+        let mut moved_targets = child_targets;
+        for target in local_targets {
+            moved_targets.push((doc, target));
+        }
         let moved = self.containers_moved(&before);
-        (scrolled.viewport || moved, remaining)
+        (
+            scrolled.viewport || scrolled.containers || moved,
+            remaining,
+            moved_targets,
+        )
     }
 
     /// A scrolling key (`ScrollState::keyboard`) from the boxes around
@@ -3336,6 +3853,16 @@ impl FrameView {
         key: ScrollKey,
         shift: bool,
     ) -> bool {
+        self.keyboard_scroll_at(chain, key, shift, Instant::now())
+    }
+
+    pub(crate) fn keyboard_scroll_at(
+        &mut self,
+        chain: &[NodeId],
+        key: ScrollKey,
+        shift: bool,
+        now: Instant,
+    ) -> bool {
         if self.fragment.is_none() {
             return false;
         }
@@ -3344,20 +3871,40 @@ impl FrameView {
             return false;
         };
         let before = self.scroll_offsets();
+        let smooth = self.smooth_scroll_gestures;
+        let doc = self.document_node;
         let children = &mut self.children;
-        let scrolled = self.scroll.keyboard(
+        let mut child_moved_target: Option<(NodeId, Option<NodeId>)> = None;
+        let (scrolled, local_target) = self.scroll.keyboard(
             pre,
             chain,
             key,
             shift,
+            smooth.then_some(now),
             &mut |iframe, element, scroller, step| {
                 let Some(child) = child_view_mut(children, iframe) else {
                     return false;
                 };
                 let target = (child.document_node != element).then_some(element);
-                let moved = child.scroll.scroll_by(target, scroller, step);
-                if moved && target.is_none() {
-                    child.pending_history_scroll = None;
+                let moved = if smooth {
+                    let mut dest = child
+                        .scroll
+                        .active_smooth_target(target)
+                        .unwrap_or_else(|| child.scroll.current_offset(target));
+                    scroller.scroll_by(&mut dest, step)
+                        && child.scroll.start_or_retarget_smooth(target, dest, now)
+                } else {
+                    let m = child.scroll.scroll_by(target, scroller, step);
+                    if m {
+                        let _ = child.scroll.cancel_smooth(target);
+                    }
+                    m
+                };
+                if moved {
+                    if target.is_none() {
+                        child.pending_history_scroll = None;
+                    }
+                    child_moved_target = Some((child.document_node, target));
                 }
                 moved
             },
@@ -3365,7 +3912,23 @@ impl FrameView {
         if scrolled.viewport {
             self.pending_history_scroll = None;
         }
-        let moved = self.containers_moved(&before) || scrolled.viewport;
+        let moved_target = child_moved_target.or_else(|| local_target.map(|t| (doc, t)));
+        if let Some((target_doc, target)) = moved_target {
+            if let Some(prev) = self.held_scroll_key
+                && (prev.doc != target_doc || prev.target != target)
+            {
+                let _ = self.release_held_scroll_key();
+            }
+            if let Some(deadline) = now.checked_add(KEY_SCROLLEND_TIMEOUT) {
+                self.held_scroll_key = Some(HeldScrollKey {
+                    key,
+                    doc: target_doc,
+                    target,
+                    deadline,
+                });
+            }
+        }
+        let moved = self.containers_moved(&before) || scrolled.viewport || scrolled.containers;
         self.scrolled_by_script |= moved;
         moved
     }
@@ -3492,7 +4055,38 @@ impl FrameView {
         }
         self.scroll
             .apply_compositor_delta(&fragment, scroll.viewport, &scroll.containers);
-        apply_child_compositor_deltas(&mut self.children, &scroll.containers);
+        let held = self.held_scroll_key.map(|h| (h.doc, h.target));
+        let doc = self.document_node;
+        for &end_id in &scroll.scrollend_targets {
+            if end_id == ElementId::VIEWPORT {
+                self.scroll.composited_animating.remove(&None);
+                if held != Some((doc, None)) {
+                    self.scroll.note_scrollend_if_idle(None);
+                }
+            } else if let Some(&el) = self
+                .composited
+                .iter()
+                .find(|&&el| compositing::element_id(el) == end_id)
+                .or_else(|| {
+                    self.scroll
+                        .composited_animating
+                        .keys()
+                        .filter_map(|t| t.as_ref())
+                        .find(|&&el| compositing::element_id(el) == end_id)
+                })
+            {
+                self.scroll.composited_animating.remove(&Some(el));
+                if held != Some((doc, Some(el))) {
+                    self.scroll.note_scrollend_if_idle(Some(el));
+                }
+            }
+        }
+        apply_child_compositor_deltas(
+            &mut self.children,
+            &scroll.containers,
+            &scroll.scrollend_targets,
+            held,
+        );
         let after = self.scroll_offsets();
         let repaint = after
             .iter()
@@ -3536,6 +4130,8 @@ fn child_view_mut(children: &mut [FrameView], iframe: NodeId) -> Option<&mut Fra
 fn apply_child_compositor_deltas(
     children: &mut [FrameView],
     containers: &[(compositor::ElementId, PointF)],
+    scrollend_targets: &[compositor::ElementId],
+    held: Option<(NodeId, Option<NodeId>)>,
 ) {
     for child in children {
         if let Some(fragment) = child.fragment.clone() {
@@ -3550,8 +4146,27 @@ fn apply_child_compositor_deltas(
             child
                 .scroll
                 .apply_compositor_delta(&fragment, viewport, containers);
+            if scrollend_targets.contains(&document) {
+                child.scroll.composited_animating.remove(&None);
+                if held != Some((child.document_node, None)) {
+                    child.scroll.note_scrollend_if_idle(None);
+                }
+            }
+            for &end_id in scrollend_targets {
+                if let Some(&el) = child
+                    .scroll
+                    .containers
+                    .keys()
+                    .find(|&&el| compositing::element_id(el) == end_id)
+                {
+                    child.scroll.composited_animating.remove(&Some(el));
+                    if held != Some((child.document_node, Some(el))) {
+                        child.scroll.note_scrollend_if_idle(Some(el));
+                    }
+                }
+            }
         }
-        apply_child_compositor_deltas(&mut child.children, containers);
+        apply_child_compositor_deltas(&mut child.children, containers, scrollend_targets, held);
     }
 }
 
@@ -4163,16 +4778,20 @@ impl Frame {
         self.view.set_scrolling_disabled(disabled);
     }
 
-    /// `FrameView::wheel_with_remaining`, style and layout brought up to date
-    /// first (the `wheel` event's listeners may have changed the DOM).
-    pub(crate) fn wheel_with_remaining(
+    /// `FrameView::wheel_with_remaining_and_behavior`, style and layout
+    /// brought up to date first (the `wheel` event's listeners may have
+    /// changed the DOM).
+    pub(crate) fn wheel_with_remaining_and_behavior(
         &mut self,
         dom: &mut Dom,
         point: PointF,
         delta: PointF,
-    ) -> (bool, PointF) {
+        smooth: bool,
+        now: Instant,
+    ) -> (bool, PointF, Vec<(NodeId, Option<NodeId>)>) {
         dom.mutate(|cx| dom_api::FrameLayout::update_style_and_layout(self, cx));
-        self.view.wheel_with_remaining(point, delta)
+        self.view
+            .wheel_with_remaining_and_behavior(point, delta, smooth, now)
     }
 }
 
@@ -5150,6 +5769,17 @@ impl dom_api::FrameLayout for Frame {
 
     fn scroll_to(&mut self, document: NodeId, scroller: NodeId, offset: PointF) {
         self.view.scroll_to(document, scroller, offset);
+    }
+
+    fn scroll_to_with_behavior(
+        &mut self,
+        document: NodeId,
+        scroller: NodeId,
+        offset: PointF,
+        behavior: ScrollBehaviorOption,
+    ) {
+        self.view
+            .scroll_to_with_behavior(document, scroller, offset, behavior);
     }
 
     fn keyboard_scroll(&mut self, chain: &[NodeId], key: &str, shift: bool) -> bool {
@@ -6393,6 +7023,7 @@ mod tests {
                 document: page.view.document_id(),
                 viewport: PointF::new(0.0, 0.0),
                 containers: vec![(compositing::element_id(child), PointF::new(0.0, by))],
+                scrollend_targets: Vec::new(),
             });
         };
         // 4 px: the box, at 20 px, doesn't stick yet.
@@ -6443,6 +7074,7 @@ mod tests {
                 document: page.view.document_id(),
                 viewport: PointF::new(0.0, viewport),
                 containers: vec![(compositing::element_id(s), PointF::new(0.0, container))],
+                scrollend_targets: Vec::new(),
             })
         };
         scroll(&mut page, 500.0, 500.0);
@@ -6512,6 +7144,7 @@ mod tests {
             document: page.view.document_id(),
             viewport: PointF::new(0.0, 0.0),
             containers: vec![(compositing::element_id(child), PointF::new(0.0, -5.0))],
+            scrollend_targets: Vec::new(),
         };
         let before = child_scroll(&page).y;
         page.view.apply_compositor_scroll(&back);
@@ -8943,6 +9576,7 @@ mod tests {
             block: gfx::ScrollAlignment::Nearest,
             inline: gfx::ScrollAlignment::Nearest,
             nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
         };
         let scrolled = page.dom.read(|cx| {
             let input = cx.node_by_id(input_id).unwrap();
@@ -9766,6 +10400,7 @@ mod tests {
             document: page.view.document_id(),
             viewport: PointF::new(0.0, 1480.0),
             containers: Vec::new(),
+            scrollend_targets: Vec::new(),
         });
         page.update(SIZE, 1.0);
         assert_eq!(page.view.active_animated_images(), 1);
@@ -9782,6 +10417,7 @@ mod tests {
             document: page.view.document_id(),
             viewport: PointF::new(0.0, -1480.0),
             containers: Vec::new(),
+            scrollend_targets: Vec::new(),
         });
         assert_eq!(page.view.scroll.viewport.y, 0.0);
         page.update(SIZE, 1.0);
@@ -9794,6 +10430,7 @@ mod tests {
             document: page.view.document_id(),
             viewport: PointF::new(0.0, 1480.0),
             containers: Vec::new(),
+            scrollend_targets: Vec::new(),
         });
         assert!(page.view.scroll.viewport.y > 1400.0);
         page.update(SIZE, 1.0);
@@ -9834,6 +10471,7 @@ mod tests {
             document: page.view.document_id(),
             viewport: PointF::new(0.0, 0.0),
             containers: vec![(compositing::element_id(sc_node), PointF::new(0.0, 40.0))],
+            scrollend_targets: Vec::new(),
         });
         page.update(SIZE, 1.0);
         assert_eq!(page.view.active_animated_images(), 1);
@@ -10465,5 +11103,376 @@ mod tests {
         });
         page.update(SIZE, 1.0);
         assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 250.0));
+    }
+
+    #[test]
+    fn main_thread_smooth_scroll_overflow_hidden_and_instant_interruption() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div id=box style='width: 100px; height: 50px; overflow: hidden; scroll-behavior: smooth'>\
+               <div style='height: 450px'></div>\
+             </div>",
+        );
+        page.update(SIZE, 1.0);
+        let doc_id = page.view.document_node;
+        let box_id = page.dom.read(|cx| {
+            let doc = page.view.document.get(cx.gc);
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            cx.node_id(cx.first_child(body).unwrap())
+        });
+        let t0 = Instant::now();
+        // `Auto` respects CSS `scroll-behavior: smooth` on `overflow: hidden`.
+        page.view.scroll_to_with_behavior_at(
+            doc_id,
+            box_id,
+            PointF::new(0.0, 300.0),
+            ScrollBehaviorOption::Auto,
+            t0,
+        );
+        assert!(page.view.has_active_smooth_scrolls());
+        assert_eq!(
+            page.view
+                .scroll
+                .containers
+                .get(&box_id)
+                .copied()
+                .unwrap_or_default(),
+            PointF::new(0.0, 0.0),
+            "smooth scroll must not jump synchronously"
+        );
+        // Halfway tick advances monotonically without firing scrollend yet.
+        assert!(
+            page.view
+                .tick_smooth_scrolls(t0 + Duration::from_millis(80), false)
+        );
+        let mid_y = page.view.scroll.containers[&box_id].y;
+        assert!(mid_y > 0.0 && mid_y < 300.0, "mid_y={mid_y}");
+        let mut ends = Vec::new();
+        page.view.take_scrollend_events(&mut ends);
+        assert!(ends.is_empty());
+
+        // Instant scroll interrupts mid-animation and queues scrollend once.
+        page.view.scroll_to_with_behavior_at(
+            doc_id,
+            box_id,
+            PointF::new(0.0, 120.0),
+            ScrollBehaviorOption::Instant,
+            t0 + Duration::from_millis(90),
+        );
+        assert!(!page.view.has_active_smooth_scrolls());
+        assert_eq!(page.view.scroll.containers[&box_id].y, 120.0);
+        let mut scrolls = Vec::new();
+        page.view.take_scroll_events(&mut scrolls);
+        assert_eq!(scrolls, vec![box_id]);
+        page.view.take_scrollend_events(&mut ends);
+        assert_eq!(ends, vec![box_id]);
+
+        // Smooth scroll to completion fires scrollend upon arrival.
+        let t1 = t0 + Duration::from_millis(100);
+        page.view.scroll_to_with_behavior_at(
+            doc_id,
+            box_id,
+            PointF::new(0.0, 350.0),
+            ScrollBehaviorOption::Smooth,
+            t1,
+        );
+        assert!(
+            page.view
+                .tick_smooth_scrolls(t1 + Duration::from_millis(500), false)
+        );
+        assert!(!page.view.has_active_smooth_scrolls());
+        assert_eq!(page.view.scroll.containers[&box_id].y, 350.0);
+        scrolls.clear();
+        page.view.take_scroll_events(&mut scrolls);
+        assert_eq!(scrolls, vec![box_id]);
+        ends.clear();
+        page.view.take_scrollend_events(&mut ends);
+        assert_eq!(ends, vec![box_id]);
+    }
+
+    #[test]
+    fn scroll_into_view_respects_nested_behavior_and_noop_does_not_interrupt() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div id=outer style='width: 100px; height: 50px; overflow: hidden; scroll-behavior: smooth'>\
+               <div id=visible style='height: 10px'></div>\
+               <div style='height: 190px'></div>\
+               <div id=inner style='width: 100px; height: 50px; overflow: hidden'>\
+                 <div style='height: 150px'></div>\
+                 <div id=target style='height: 10px'></div>\
+               </div>\
+             </div>\
+             <div style='height: 400px'></div>",
+        );
+        page.update(SIZE, 1.0);
+        let doc_id = page.view.document_node;
+        let (outer, visible, inner, target) = page.dom.read(|cx| {
+            let doc = page.view.document.get(cx.gc);
+            let id = |s| cx.node_id(cx.element_by_id(doc, s).unwrap());
+            (id("outer"), id("visible"), id("inner"), id("target"))
+        });
+        let doc_of = |_: NodeId| Some(doc_id);
+        // `Auto`: inner (auto) jumps immediately, outer (smooth) starts animation.
+        page.view.scroll_into_view(
+            target,
+            &doc_of,
+            gfx::ScrollIntoViewParams {
+                block: gfx::ScrollAlignment::Start,
+                inline: gfx::ScrollAlignment::Nearest,
+                nearest_only: false,
+                behavior: ScrollBehaviorOption::Auto,
+            },
+        );
+        assert_eq!(page.view.scroll.containers[&inner].y, 110.0);
+        assert_eq!(
+            page.view
+                .scroll
+                .containers
+                .get(&outer)
+                .copied()
+                .unwrap_or_default()
+                .y,
+            0.0,
+            "outer should animate smoothly rather than jumping"
+        );
+        assert!(page.view.scroll.is_animating(Some(outer)));
+
+        // A no-op `scrollIntoView` on `#visible` (already in view) must NOT
+        // interrupt `#outer`'s active smooth scroll.
+        page.view.scroll_into_view(
+            visible,
+            &doc_of,
+            gfx::ScrollIntoViewParams {
+                block: gfx::ScrollAlignment::Nearest,
+                inline: gfx::ScrollAlignment::Nearest,
+                nearest_only: false,
+                behavior: ScrollBehaviorOption::Auto,
+            },
+        );
+        assert!(page.view.scroll.is_animating(Some(outer)));
+
+        // Likewise, a no-op `scrollIntoView` on the viewport must NOT cancel
+        // an active viewport smooth scroll, whereas explicit `Instant` must.
+        page.view.scroll_to_with_behavior(
+            doc_id,
+            doc_id,
+            PointF::new(0.0, 200.0),
+            ScrollBehaviorOption::Smooth,
+        );
+        assert!(page.view.scroll.is_animating(None));
+        page.view.scroll_into_view(
+            visible,
+            &doc_of,
+            gfx::ScrollIntoViewParams {
+                block: gfx::ScrollAlignment::Nearest,
+                inline: gfx::ScrollAlignment::Nearest,
+                nearest_only: false,
+                behavior: ScrollBehaviorOption::Auto,
+            },
+        );
+        assert!(page.view.scroll.is_animating(None));
+        page.view.scroll_into_view(
+            visible,
+            &doc_of,
+            gfx::ScrollIntoViewParams {
+                block: gfx::ScrollAlignment::Nearest,
+                inline: gfx::ScrollAlignment::Nearest,
+                nearest_only: false,
+                behavior: ScrollBehaviorOption::Instant,
+            },
+        );
+        assert!(!page.view.scroll.is_animating(None));
+    }
+
+    #[test]
+    fn keyboard_scroll_hold_suppresses_scrollend_until_keyup_or_timeout() {
+        let mut page =
+            Page::new("<!doctype html><body style='margin: 0'><div style='height: 400px'></div>");
+        page.update(SIZE, 1.0);
+        let doc_id = page.view.document_node;
+        let t0 = Instant::now();
+        assert!(
+            page.view
+                .keyboard_scroll_at(&[doc_id], ScrollKey::PageDown, false, t0)
+        );
+        // Still held: `scroll` fires, `scrollend` is held back.
+        let mut scrolls = Vec::new();
+        page.view.take_scroll_events(&mut scrolls);
+        assert_eq!(scrolls, vec![doc_id]);
+        let mut ends = Vec::new();
+        page.view.take_scrollend_events(&mut ends);
+        assert!(ends.is_empty());
+
+        // Repeat presses reaching the end keep refreshing hold without firing scrollend.
+        let t1 = t0 + Duration::from_millis(50);
+        let _ = page
+            .view
+            .keyboard_scroll_at(&[doc_id], ScrollKey::End, false, t1);
+        let t2 = t0 + Duration::from_millis(100);
+        assert!(
+            !page
+                .view
+                .keyboard_scroll_at(&[doc_id], ScrollKey::End, false, t2)
+        );
+        let refreshed = page.view.refresh_held_scroll_key(ScrollKey::End, t2);
+        assert!(refreshed.is_some());
+        scrolls.clear();
+        page.view.take_scroll_events(&mut scrolls);
+        page.view.take_scrollend_events(&mut ends);
+        assert!(ends.is_empty());
+
+        // `keyup` releases the hold and immediately queues ONE `scrollend`.
+        assert!(page.view.on_key_scroll_up(ScrollKey::End));
+        page.view.take_scrollend_events(&mut ends);
+        assert_eq!(ends, vec![doc_id]);
+
+        // Missed `keyup`: fallback timeout fires `scrollend`.
+        let t3 = t0 + Duration::from_millis(200);
+        assert!(
+            page.view
+                .keyboard_scroll_at(&[doc_id], ScrollKey::Home, false, t3)
+        );
+        page.view.take_scroll_events(&mut scrolls);
+        assert!(
+            !page
+                .view
+                .on_key_scroll_deadline(t3 + Duration::from_millis(50))
+        );
+        assert!(
+            page.view
+                .on_key_scroll_deadline(t3 + Duration::from_millis(200))
+        );
+        ends.clear();
+        page.view.take_scrollend_events(&mut ends);
+        assert_eq!(ends, vec![doc_id]);
+    }
+
+    #[test]
+    fn layout_clamping_queues_scrollend_and_reentrant_scroll_defers_scrollend() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div id=tall style='height: 500px'></div>",
+        );
+        page.update(SIZE, 1.0);
+        let doc_id = page.view.document_node;
+        page.view.scroll_to(doc_id, doc_id, PointF::new(0.0, 350.0));
+        let mut scrolls = Vec::new();
+        let mut ends = Vec::new();
+        page.view.take_scroll_events(&mut scrolls);
+        page.view.take_scrollend_events(&mut ends);
+        assert_eq!(scrolls, vec![doc_id]);
+        assert_eq!(ends, vec![doc_id]);
+
+        // First shrink: layout clamps viewport offset from 350 -> 150 -> queues
+        // both `scroll` and `scrollend` with no extra `scroll_to`.
+        let tall = page.dom.read(|cx| {
+            let doc = page.view.document.get(cx.gc);
+            cx.root(cx.element_by_id(doc, "tall").unwrap())
+        });
+        page.dom.mutate(|cx| {
+            cx.set_attribute(tall.get(cx.gc), "style", "height: 250px");
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.viewport_scroll_offset().y, 150.0);
+        scrolls.clear();
+        ends.clear();
+        page.view.take_scroll_events(&mut scrolls);
+        assert_eq!(scrolls, vec![doc_id]);
+        page.view.take_scrollend_events(&mut ends);
+        assert_eq!(ends, vec![doc_id]);
+
+        // Second shrink: simulate a re-entrant `scroll` listener moving viewport
+        // to 10px before `take_scrollend_events` runs -> `scrollend` must defer!
+        page.dom.mutate(|cx| {
+            cx.set_attribute(tall.get(cx.gc), "style", "height: 150px");
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.viewport_scroll_offset().y, 50.0);
+        scrolls.clear();
+        page.view.take_scroll_events(&mut scrolls);
+        assert_eq!(scrolls, vec![doc_id]);
+        page.view.scroll_to(doc_id, doc_id, PointF::new(0.0, 10.0));
+        ends.clear();
+        page.view.take_scrollend_events(&mut ends);
+        assert!(
+            ends.is_empty(),
+            "scrollend must not overtake re-entrant scroll"
+        );
+        // Next frame: `scroll` drains, then `scrollend` fires.
+        scrolls.clear();
+        page.view.take_scroll_events(&mut scrolls);
+        assert_eq!(scrolls, vec![doc_id]);
+        page.view.take_scrollend_events(&mut ends);
+        assert_eq!(ends, vec![doc_id]);
+    }
+
+    #[test]
+    fn demoted_composited_smooth_scroll_emits_scrollend_when_clamped_to_zero() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div id=box style='width: 100px; height: 100px; overflow: scroll'>\
+               <div id=inner style='height: 1000px'></div>\
+             </div>",
+        );
+        page.update(SIZE, 1.0);
+        let doc_id = page.view.document_node;
+        let (box_id, inner_root) = page.dom.read(|cx| {
+            let doc = page.view.document.get(cx.gc);
+            let box_el = cx.element_by_id(doc, "box").unwrap();
+            let inner_el = cx.element_by_id(doc, "inner").unwrap();
+            (cx.node_id(box_el), cx.root(inner_el))
+        });
+
+        // Start smooth scroll on the composited container and hand it to compositor.
+        page.view.scroll_to_with_behavior(
+            doc_id,
+            box_id,
+            PointF::new(0.0, 800.0),
+            gfx::ScrollBehaviorOption::Smooth,
+        );
+        let cmds = page.view.take_compositor_smooth_scrolls();
+        assert_eq!(cmds.len(), 1);
+        assert!(
+            page.view
+                .scroll
+                .composited_animating
+                .contains_key(&Some(box_id))
+        );
+
+        // Compositor advances halfway and notifies main thread.
+        page.view.apply_compositor_scroll(&CompositorScrollDelta {
+            document: compositor::DocumentId(0),
+            viewport: PointF::new(0.0, 0.0),
+            containers: vec![(compositing::element_id(box_id), PointF::new(0.0, 400.0))],
+            scrollend_targets: Vec::new(),
+        });
+        let mut scrolls = Vec::new();
+        page.view.take_scroll_events(&mut scrolls);
+        assert_eq!(scrolls, vec![box_id]);
+
+        // Removing the descendant shrinks scroll height to 0 -> layout clamps to 0
+        // and paint demotes `box` out of `composited_origins`.
+        page.dom.mutate(|cx| {
+            let inner = inner_root.get(cx.gc);
+            cx.remove(inner);
+        });
+        page.update(SIZE, 1.0);
+        assert!(!page.view.composited_origins.contains_key(&box_id));
+        let _ = page.view.take_compositor_smooth_scrolls();
+        assert!(
+            !page
+                .view
+                .scroll
+                .composited_animating
+                .contains_key(&Some(box_id))
+        );
+
+        // Next rendering update delivers the clamp `scroll` followed by `scrollend`.
+        scrolls.clear();
+        page.view.take_scroll_events(&mut scrolls);
+        assert_eq!(scrolls, vec![box_id]);
+        let mut ends = Vec::new();
+        page.view.take_scrollend_events(&mut ends);
+        assert_eq!(ends, vec![box_id]);
     }
 }

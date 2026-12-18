@@ -51,14 +51,33 @@ impl dom_api::FrameLayout for Logging {
         Vec::new()
     }
     fn scroll_to(&mut self, document: dom::NodeId, scroller: dom::NodeId, offset: gfx::PointF) {
+        self.scroll_to_with_behavior(
+            document,
+            scroller,
+            offset,
+            gfx::ScrollBehaviorOption::Instant,
+        );
+    }
+    fn scroll_to_with_behavior(
+        &mut self,
+        document: dom::NodeId,
+        scroller: dom::NodeId,
+        offset: gfx::PointF,
+        behavior: gfx::ScrollBehaviorOption,
+    ) {
         let what = if scroller == document {
             "viewport"
         } else {
             "element"
         };
+        let suffix = match behavior {
+            gfx::ScrollBehaviorOption::Auto => "",
+            gfx::ScrollBehaviorOption::Instant => " instant",
+            gfx::ScrollBehaviorOption::Smooth => " smooth",
+        };
         self.1
             .borrow_mut()
-            .push(format!("{what} {} {}", offset.x, offset.y));
+            .push(format!("{what} {} {}{suffix}", offset.x, offset.y));
     }
     fn scroll_into_view<'gc>(
         &mut self,
@@ -78,6 +97,7 @@ impl dom_api::FrameLayout for Logging {
 
 struct Page {
     engine: crate::TestEngine,
+    document: dom::NodeId,
     log: Rc<RefCell<Vec<String>>>,
 }
 
@@ -91,7 +111,11 @@ impl Page {
         drop(document);
         let log = Rc::new(RefCell::new(Vec::new()));
         engine.set_layout(Box::new(Logging(id, log.clone())));
-        let mut page = Self { engine, log };
+        let mut page = Self {
+            engine,
+            document: id,
+            log,
+        };
         page.eval("document.appendChild(document.createElement('html')); var e = document.documentElement; 0");
         page
     }
@@ -151,7 +175,11 @@ fn the_forms_and_their_members() {
     assert_eq!(page.scrolls("e.scroll(1, 2); 0"), ["viewport 1 2"]);
     assert_eq!(
         page.scrolls("e.scrollBy({ left: 1, behavior: 'smooth' }); 0"),
-        ["viewport 6 6"]
+        ["viewport 6 6 smooth"]
+    );
+    assert_eq!(
+        page.scrolls("e.scrollTo({ top: 12, behavior: 'instant' }); 0"),
+        ["viewport 5 12 instant"]
     );
     assert_eq!(page.scrolls("scrollTo({ left: 3 }); 0"), ["viewport 3 6"]);
     assert_eq!(
@@ -213,5 +241,59 @@ fn scroll_into_view_arguments() {
     assert_eq!(
         page.rejected("e.scrollIntoView({ behavior: 'slow' })"),
         "!TypeError"
+    );
+}
+
+#[test]
+fn scrollend_fires_on_document_window_visual_viewport_element_and_text_input() {
+    let mut page = Page::new();
+    page.eval(
+        "var log = []; \
+         document.body || document.documentElement.appendChild(document.createElement('body')); \
+         window.addEventListener('scrollend', (e) => log.push('win:' + e.bubbles)); \
+         document.addEventListener('scrollend', (e) => log.push('doc:' + e.bubbles)); \
+         window.visualViewport.onscrollend = (e) => log.push('vv:' + e.bubbles); \
+         var box = document.body.appendChild(document.createElement('div')); \
+         box.onscrollend = (e) => log.push('box:' + e.bubbles); \
+         var inp = document.body.appendChild(document.createElement('input')); \
+         inp.onscrollend = (e) => log.push('inp:' + e.bubbles); \
+         var detached = document.body.appendChild(document.createElement('div')); \
+         detached.onscrollend = () => log.push('detached'); \
+         0",
+    );
+    let doc_id = page.document;
+    let (box_id, editor_id, detached_id) = page.engine.dom_mut().mutate(|cx| {
+        let doc = cx.node_by_id(doc_id).unwrap();
+        let root = cx.first_child(doc).unwrap();
+        let body = cx.first_child(root).unwrap();
+        let box_node = cx.first_child(body).unwrap();
+        let inp_node = cx.next_sibling(box_node).unwrap();
+        let detached_node = cx.next_sibling(inp_node).unwrap();
+        cx.ensure_shadow_tree(inp_node);
+        let editor = cx.inner_editor(inp_node).expect("input inner editor");
+        (
+            cx.node_id(box_node),
+            cx.node_id(editor),
+            cx.node_id(detached_node),
+        )
+    });
+    page.eval("detached.remove(); 0");
+    assert_eq!(
+        page.eval("typeof window.visualViewport.onscrollend"),
+        "function"
+    );
+
+    // Document scrollend bubbles to Window and fires non-bubbling on VisualViewport.
+    page.engine.fire_scrollend_event(doc_id);
+    // Element scrollend does not bubble.
+    page.engine.fire_scrollend_event(box_id);
+    // Detached element never fires.
+    page.engine.fire_scrollend_event(detached_id);
+    // Single-line `<input>` UA inner editor retargets scrollend to `<input>`.
+    page.engine.fire_scrollend_event(editor_id);
+
+    assert_eq!(
+        page.eval("log.join(',')"),
+        "doc:true,win:true,vv:false,box:false,inp:false"
     );
 }

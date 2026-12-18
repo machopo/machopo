@@ -1488,6 +1488,7 @@ fn reveal_selection_focus<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
             block: ScrollAlignment::Nearest,
             inline: ScrollAlignment::Nearest,
             nearest_only: false,
+            behavior: gfx::ScrollBehaviorOption::Instant,
         };
         let _ = cx.with_layout(doc, |layout| {
             layout.update_style_and_layout_for_selected(cx);

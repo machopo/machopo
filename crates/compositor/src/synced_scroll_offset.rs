@@ -54,6 +54,23 @@ impl SyncedScrollOffset {
         true
     }
 
+    /// Moves the impl-side offset directly to `target`, clamped to `node`'s
+    /// full scrollable range regardless of `user_scrollable_*` (used by smooth
+    /// programmatic scroll animation ticks on e.g. `overflow: hidden` viewports).
+    /// Returns whether the offset moved.
+    pub(crate) fn scroll_to_clamped(&mut self, node: &ScrollNode, target: PointF) -> bool {
+        let before = self.current();
+        let clamped = node.clamp_scroll_offset(target);
+        if clamped == before {
+            return false;
+        }
+        self.unsent = add(
+            self.unsent,
+            PointF::new(clamped.x - before.x, clamped.y - before.y),
+        );
+        true
+    }
+
     /// What an input forwarded to the main thread carries: all that is
     /// unsent, from now on one more part of `after`.
     pub(crate) fn take_for_input(&mut self) -> Option<PointF> {

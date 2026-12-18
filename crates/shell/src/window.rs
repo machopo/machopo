@@ -22,7 +22,7 @@ use crossbeam_channel::unbounded;
 use gfx::{PointF, RectF, Size};
 use protocol::TabId;
 use protocol::automation::{Message, WindowState};
-use protocol::input::{MouseButton, ScrollDelta};
+use protocol::input::{MouseButton, ScrollDelta, WheelPhase};
 use protocol::renderer::CursorType;
 use protocol::viz::{ContextLostObserver, ContextProvider, DisplayMsg, VizMsg};
 use shell::automation_session::{AutomationSession, ClientEvent, Input, Reply};
@@ -1120,16 +1120,25 @@ impl ApplicationHandler<ShellEvent> for App {
                     _ => {}
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
                 // winit's deltas move the content (positive: right and
                 // down); ours move the scroll offset, the other way.
-                view.wheel(match delta {
-                    MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines { x: -x, y: -y },
-                    MouseScrollDelta::PixelDelta(p) => ScrollDelta::Pixels {
-                        x: f32_from_f64(-p.x / scale),
-                        y: f32_from_f64(-p.y / scale),
+                let phase = match phase {
+                    TouchPhase::Started => WheelPhase::Started,
+                    TouchPhase::Moved => WheelPhase::Moved,
+                    TouchPhase::Ended => WheelPhase::Ended,
+                    TouchPhase::Cancelled => WheelPhase::Cancelled,
+                };
+                view.wheel_with_phase(
+                    match delta {
+                        MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines { x: -x, y: -y },
+                        MouseScrollDelta::PixelDelta(p) => ScrollDelta::Pixels {
+                            x: f32_from_f64(-p.x / scale),
+                            y: f32_from_f64(-p.y / scale),
+                        },
                     },
-                });
+                    phase,
+                );
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 view.key(&KeyInput {

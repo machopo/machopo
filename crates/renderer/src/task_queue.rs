@@ -165,6 +165,12 @@ pub(crate) enum InternalTask {
     /// Throttled session-history viewport scroll offset sync to the browser
     /// (`UpdateState`).
     SyncScrollState(LocalFrameToken),
+    /// Phase-less main-thread wheel scroll gesture timeout (100 ms) to emit
+    /// `scrollend` after quiet wheel ticks.
+    WheelScrollEnd(LocalFrameToken),
+    /// Fallback timeout (~150 ms) releasing a held keyboard scroll gesture to
+    /// emit `scrollend` if `keyup` was missed.
+    KeyScrollEnd(LocalFrameToken),
     /// The intersection observers' `delay` is up: a frame for them (Blink's
     /// `ScheduleDelayedIntersection`).
     Intersections(LocalFrameToken),
@@ -201,6 +207,8 @@ impl InternalTask {
             | Self::AnimatedImage(_)
             | Self::DragAutoscroll(_)
             | Self::SyncScrollState(_)
+            | Self::WheelScrollEnd(_)
+            | Self::KeyScrollEnd(_)
             | Self::Intersections(_)
             | Self::NavigationCancellationWindowEnded(..)
             | Self::NewContentTimeout(_)

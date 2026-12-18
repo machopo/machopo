@@ -38,6 +38,7 @@ fn wheel(x: f32, y: f32, dy: f32, modifiers: Modifiers) -> InputEvent {
         x,
         y,
         delta: ScrollDelta::Pixels { x: 0.0, y: dy },
+        phase: protocol::input::WheelPhase::None,
         buttons: 0,
         modifiers,
     }

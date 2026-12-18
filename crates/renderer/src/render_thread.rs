@@ -1305,6 +1305,16 @@ impl RenderThread {
                     active.sync_scroll_state(false);
                 }
             }
+            InternalTask::WheelScrollEnd(root) => {
+                if let Some(mut active) = self.active_root(root) {
+                    active.on_main_wheel_deadline(std::time::Instant::now());
+                }
+            }
+            InternalTask::KeyScrollEnd(root) => {
+                if let Some(mut active) = self.active_root(root) {
+                    active.on_key_scroll_deadline(std::time::Instant::now());
+                }
+            }
             InternalTask::Intersections(root) => {
                 if let Some(mut active) = self.active_root(root) {
                     active.intersections_due_now();
@@ -2091,6 +2101,7 @@ impl RenderThread {
                             .compositor_flags
                             .tile_memory_limit
                             .unwrap_or(defaults.tile_memory_limit),
+                        smooth_scroll_gestures: !self.thread.automation && !self.thread.web_tests,
                         ..defaults
                     },
                     Box::new(frame_sink),
@@ -3648,10 +3659,12 @@ impl ActiveRoot<'_> {
         let animation_frames = self.wants_animation_frame();
         let animations = self.animations_want_frames();
         let fullscreen_events = self.has_pending_fullscreen_events();
+        let scroll_work = self.has_smooth_or_pending_scroll_events();
         let extra = animation_frames
             || self.root.resize_loop_error
             || animations
             || fullscreen_events
+            || scroll_work
             || self.root.pending_mouse_move.is_some();
         let Some(widget) = self.widget_opt() else {
             return false;
@@ -4411,6 +4424,7 @@ impl ActiveRoot<'_> {
             }
             self.flush_autofocus_candidates();
             self.run_resize_steps();
+            self.tick_smooth_scrolls();
             self.run_scroll_steps();
             let _ = args.frame_time;
             self.report_media_query_changes();
@@ -5008,6 +5022,7 @@ mod tests {
         }
         fn fire_event(&mut self, _: &dom::NodeRoot, _: dom::NameId) {}
         fn fire_scroll_event(&mut self, _: dom::NodeId) {}
+        fn fire_scrollend_event(&mut self, _: dom::NodeId) {}
         fn fire_resize_event(&mut self, _: dom_api::FrameId) {}
         fn stop_frame_loading(&mut self, _: dom_api::LocalFrameToken) {}
         fn fire_screen_orientation_change(&mut self, _: dom_api::FrameId) {}

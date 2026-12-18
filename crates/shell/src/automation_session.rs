@@ -4151,6 +4151,7 @@ fn mouse_event(params: &DispatchMouseEvent) -> Result<InputEvent, Error> {
                 x: params.delta_x,
                 y: params.delta_y,
             },
+            phase: protocol::input::WheelPhase::None,
             buttons,
             modifiers,
         }),

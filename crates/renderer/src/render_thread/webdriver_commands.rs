@@ -49,6 +49,7 @@ const IF_NEEDED: gfx::ScrollIntoViewParams = gfx::ScrollIntoViewParams {
     block: gfx::ScrollAlignment::CenterIfNeeded,
     inline: gfx::ScrollAlignment::CenterIfNeeded,
     nearest_only: false,
+    behavior: gfx::ScrollBehaviorOption::Instant,
 };
 
 /// A query's failure as WebDriver's error.

@@ -404,6 +404,34 @@ impl WasmEngine {
         self.dom.as_mut().expect("the DOM, outside a guest's turn")
     }
 
+    fn fire_scroll_or_scrollend_event(&mut self, target: NodeId, event_type: dom::NameId) {
+        let Some((target, document)) = self.dom().read(|cx| {
+            let mut node = cx.node_by_id(target)?;
+            if let Some(root) = cx.containing_shadow_root(node)
+                && cx
+                    .shadow_root_init(root)
+                    .is_some_and(|init| init.mode == dom::ShadowRootMode::UserAgent)
+                && let Some(host) = cx.shadow_host(root)
+            {
+                node = host;
+            }
+            if !cx.is_connected(node) {
+                return None;
+            }
+            Some((cx.root(node), cx.kind(node) == dom::NodeKind::Document))
+        }) else {
+            return;
+        };
+        dom_api::fire_event(
+            &mut self.host(),
+            &dom::TargetRoot::Node(target),
+            event_type,
+            document,
+            false,
+        );
+        self.perform_microtask_checkpoint();
+    }
+
     fn root(&self, frame: FrameId) -> Option<&dom_api::LocalRootData<WasmFrames>> {
         self.frames.local_root_data(frame)
     }
@@ -1225,22 +1253,11 @@ impl ScriptEngine for WasmEngine {
     }
 
     fn fire_scroll_event(&mut self, target: NodeId) {
-        let Some((target, document)) = self.dom().read(|cx| {
-            let node = cx
-                .node_by_id(target)
-                .filter(|&node| cx.is_connected(node))?;
-            Some((cx.root(node), cx.kind(node) == dom::NodeKind::Document))
-        }) else {
-            return;
-        };
-        dom_api::fire_event(
-            &mut self.host(),
-            &dom::TargetRoot::Node(target),
-            dom::names::event::SCROLL,
-            document,
-            false,
-        );
-        self.perform_microtask_checkpoint();
+        self.fire_scroll_or_scrollend_event(target, dom::names::event::SCROLL);
+    }
+
+    fn fire_scrollend_event(&mut self, target: NodeId) {
+        self.fire_scroll_or_scrollend_event(target, dom::names::event::SCROLLEND);
     }
 
     fn fire_resize_event(&mut self, _frame: dom_api::FrameId) {

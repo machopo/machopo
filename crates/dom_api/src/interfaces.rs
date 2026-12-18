@@ -1495,6 +1495,8 @@ crate::declare! {
         attribute onresize: EventHandler, get = handlers::port_handler::<{ event_type::RESIZE }>, set = handlers::set_port_handler::<_, { event_type::RESIZE }>;
         #[front]
         attribute onscroll: EventHandler, get = handlers::port_handler::<{ event_type::SCROLL }>, set = handlers::set_port_handler::<_, { event_type::SCROLL }>;
+        #[front]
+        attribute onscrollend: EventHandler, get = handlers::port_handler::<{ event_type::SCROLLEND }>, set = handlers::set_port_handler::<_, { event_type::SCROLLEND }>;
     }
 
     interface Location [type = dom::Location] {

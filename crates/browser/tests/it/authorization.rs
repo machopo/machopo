@@ -691,6 +691,7 @@ fn default_scroll_params() -> ScrollIntoViewParams {
         block: ScrollAlignment::Nearest,
         inline: ScrollAlignment::Nearest,
         nearest_only: false,
+        behavior: gfx::ScrollBehaviorOption::Instant,
     }
 }
 

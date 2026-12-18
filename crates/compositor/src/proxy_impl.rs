@@ -111,6 +111,9 @@ pub struct CompositorScrollDelta {
     pub viewport: PointF,
     /// The containers that moved, by element, in element order.
     pub containers: Vec<(ElementId, PointF)>,
+    /// Scrollers whose compositor scroll animation or wheel gesture completed
+    /// and are ready for `scrollend` (`ElementId::VIEWPORT` for root viewport).
+    pub scrollend_targets: Vec<ElementId>,
 }
 
 /// Posts a task to the main thread (Chromium's `ProxyImpl` posts to the
@@ -485,6 +488,11 @@ impl ProxyImpl {
             !self.begin_frame_pending,
             "Viz sends no BeginFrame before the last is answered"
         );
+        if self.host_impl.tick_scroll_animations(now) {
+            self.cancel_pending_prepaint();
+            self.prepaint_attempted.clear();
+            self.needs_redraw = true;
+        }
         let wants_main_frame =
             self.needs_begin_main_frame || self.host_impl.scroll_needs_main_frame();
         let starts_main_frame =
@@ -519,6 +527,21 @@ impl ProxyImpl {
         self.commit_deadline
     }
 
+    /// Earliest instant an active phase-less wheel gesture times out to emit
+    /// `scrollend` (`CompositorRunner` waits on the earliest deadline across
+    /// all local roots).
+    pub(crate) fn scrollend_deadline(&self) -> Option<Instant> {
+        self.host_impl.scrollend_deadline()
+    }
+
+    /// Fires the idle wheel-gesture `scrollend` timeout if due by `now` and
+    /// requests a `BeginFrame` so the main thread receives `scrollend_targets`.
+    pub(crate) fn on_scrollend_deadline(&mut self, now: Instant) {
+        if self.host_impl.on_scrollend_deadline(now) {
+            self.update_needs_begin_frame();
+        }
+    }
+
     /// `Scheduler::OnBeginImplFrameDeadline`: the short commit deadline elapsed
     /// before the in-flight main frame committed or aborted. Answers Viz now
     /// while leaving `main_frame_in_flight == true` so subsequent `BeginFrame`s
@@ -547,6 +570,13 @@ impl ProxyImpl {
     /// taking along what was scrolled here, so the main thread hit tests
     /// where the user sees things; a commit will have to confirm that.
     pub(crate) fn handle_input_event(&mut self, event: InputEvent) {
+        self.handle_input_event_at(event, Instant::now());
+    }
+
+    /// Deterministic counterpart to [`Self::handle_input_event`] taking an
+    /// explicit `now` timestamp for testing smooth wheel animations and
+    /// `scrollend` gesture timeouts without sleeping.
+    pub(crate) fn handle_input_event_at(&mut self, event: InputEvent, now: Instant) {
         // A wheel while the main thread shows a document not drawn yet
         // isn't handled with the layers here, the document's before (they
         // would scroll it, or drop the wheel for want of its listeners, as
@@ -563,7 +593,7 @@ impl ProxyImpl {
             self.post_input(event, InputDispatch::Blocking { cancelable });
             return;
         }
-        let disposition = input_handler::handle_input_event(&mut self.host_impl, &event);
+        let disposition = input_handler::handle_input_event(&mut self.host_impl, &event, now);
         // A wheel the compositor scrolled or dropped still goes to the page's
         // listeners, if it may have some, which can't cancel it. Bubbled
         // scrolls never dispatch ancestor DOM `wheel` listeners.
@@ -603,6 +633,9 @@ impl ProxyImpl {
                     wheel_outcome,
                     key_scroll: None,
                 });
+                // A zero-delta `WheelPhase::Ended`/`Cancelled` drops the event
+                // while still flushing `pending_scrollends` for a main frame.
+                self.update_needs_begin_frame();
             }
             EventDisposition::DidNotHandle { cancelable } => {
                 self.post_input(event, InputDispatch::Blocking { cancelable });
@@ -731,7 +764,7 @@ impl ProxyImpl {
 
     fn finish_commit_at(&mut self, mut state: CommitState, now: Instant) {
         let animated_next_frames = std::mem::take(&mut state.animated_next_frames);
-        self.host_impl.commit(state);
+        self.host_impl.commit_at(state, now);
         // A main frame that started before the tab was hidden.
         self.break_input_acks_if_hidden();
         if self.wait_for_all_pipeline_stages_before_draw {
@@ -862,6 +895,7 @@ impl ProxyImpl {
             && self.pending_commit.is_none()
             && self.pending_prepaint.is_none()
             && self.pending_checker.is_none()
+            && !self.host_impl.has_active_scroll_animations()
             && self.host_impl.needs_prepaint()
     }
 
@@ -999,6 +1033,7 @@ impl ProxyImpl {
         let needs = self.visible
             && (self.needs_begin_main_frame
                 || self.host_impl.scroll_needs_main_frame()
+                || self.host_impl.has_active_scroll_animations()
                 || self.needs_redraw
                 || self
                     .begin_frame_observers
@@ -1692,6 +1727,7 @@ mod tests {
             document: DocumentId(1),
             viewport: down(y),
             containers: Vec::new(),
+            scrollend_targets: Vec::new(),
         })
     }
 
@@ -2095,6 +2131,7 @@ mod tests {
             document: DocumentId(1),
             viewport: down(0.0),
             containers: vec![(CONTAINER, down(y))],
+            scrollend_targets: Vec::new(),
         })
     }
 
@@ -2771,6 +2808,7 @@ mod tests {
                     document: DocumentId(1),
                     viewport: down(50.0),
                     containers: vec![(CONTAINER, down(250.0))],
+                    scrollend_targets: Vec::new(),
                 }),
             }
         );
@@ -4568,6 +4606,253 @@ mod tests {
         s.proxy.set_visible(false);
         assert!(scheduler.token_cancelled(prefetch3_token_idx));
         assert!(s.proxy.pending_animated_prefetch.is_none());
+    }
+
+    fn drawn_with_settings(settings: LayerTreeSettings, content_height: f32) -> Setup {
+        let wait = settings.wait_for_all_pipeline_stages_before_draw;
+        let mut s = setup_with_settings(settings);
+        s.host.set_document_id(DocumentId(1));
+        s.host.set_viewport_scroll_node(Some(ScrollNode {
+            container_bounds: SizeF::new(100.0, 100.0),
+            bounds: SizeF::new(100.0, content_height),
+            user_scrollable_horizontal: true,
+            user_scrollable_vertical: true,
+        }));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame(args(1));
+        s.proxy.commit(commit(&mut s.host, Vec::new()));
+        s.proxy.set_needs_begin_main_frame(false);
+        if !wait {
+            s.proxy.begin_frame(args(1));
+        }
+        s.viz.take();
+        s.to_main.lock().unwrap().clear();
+        s
+    }
+
+    #[test]
+    fn smooth_wheel_lines_animates_retargets_and_emits_scrollend_on_completion() {
+        let mut s = drawn_with_settings(
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                smooth_scroll_gestures: true,
+                ..LayerTreeSettings::default()
+            },
+            1000.0,
+        );
+        let t0 = Instant::now();
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel_with_phase(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+                protocol::input::WheelPhase::Moved,
+            ),
+            t0,
+        );
+        assert_eq!(
+            offset(&s),
+            0.0,
+            "smooth wheel starts animating from current offset"
+        );
+        assert!(s.proxy.host_impl.has_active_scroll_animations());
+
+        // Mid-way frame ticks forward monotonically without premature scrollend.
+        let t1 = t0 + Duration::from_millis(60);
+        s.proxy.begin_frame_at(args(2), t1);
+        let mid = offset(&s);
+        assert!(mid > 0.0 && mid < 120.0, "mid={mid}");
+        s.proxy.begin_main_frame_aborted();
+        if let ToMainThread::BeginMainFrame {
+            scroll: Some(d), ..
+        } = last_to_main(&s)
+        {
+            assert!(d.scrollend_targets.is_empty());
+        }
+
+        // Second notch retargets smoothly to 240 without dipping backward.
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel_with_phase(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+                protocol::input::WheelPhase::Moved,
+            ),
+            t1,
+        );
+        // Idle deadline at +100ms must NOT emit scrollend while animation runs.
+        s.proxy
+            .on_scrollend_deadline(t1 + Duration::from_millis(110));
+        assert!(!s.proxy.host_impl.scroll_needs_main_frame() || offset(&s) < 240.0);
+
+        let t2 = t1 + Duration::from_millis(50);
+        s.proxy.begin_frame_at(args(3), t2);
+        let after_retarget = offset(&s);
+        assert!(
+            after_retarget > mid && after_retarget < 240.0,
+            "mid={mid}, after_retarget={after_retarget}"
+        );
+        s.proxy.begin_main_frame_aborted();
+
+        // Final frame lands at exact 240 and delivers viewport scrollend.
+        let t_end = t1 + Duration::from_millis(500);
+        s.proxy.begin_frame_at(args(4), t_end);
+        assert_eq!(offset(&s), 240.0);
+        assert!(!s.proxy.host_impl.has_active_scroll_animations());
+        match last_to_main(&s) {
+            ToMainThread::BeginMainFrame {
+                scroll: Some(delta),
+                ..
+            } => {
+                assert_eq!(delta.scrollend_targets, vec![ElementId::VIEWPORT]);
+            }
+            other => panic!("expected BeginMainFrame with scrollend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn touchpad_pixels_respects_wheel_phase_and_idle_timeout_for_scrollend() {
+        let mut s = drawn_with_settings(
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                smooth_scroll_gestures: true,
+                ..LayerTreeSettings::default()
+            },
+            1000.0,
+        );
+        let t0 = Instant::now();
+        // Phase-tracked trackpad gesture (`Started` -> `Moved` -> long pause -> `Ended`).
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel_with_phase(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Pixels { x: 0.0, y: 0.0 },
+                protocol::input::WheelPhase::Started,
+            ),
+            t0,
+        );
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel_with_phase(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Pixels { x: 0.0, y: 60.0 },
+                protocol::input::WheelPhase::Moved,
+            ),
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(offset(&s), 60.0, "Pixels touchpad scroll is 1:1 instant");
+        assert!(
+            s.proxy.scrollend_deadline().is_none(),
+            "phase-tracked gesture must not arm premature 100 ms idle timeout"
+        );
+        // Drain scroll delta without scrollend.
+        s.proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(250));
+        match last_to_main(&s) {
+            ToMainThread::BeginMainFrame {
+                scroll: Some(delta),
+                ..
+            } => assert!(delta.scrollend_targets.is_empty()),
+            other => panic!("expected BeginMainFrame, got {other:?}"),
+        }
+        s.proxy.begin_main_frame_aborted();
+
+        // Zero-delta `Ended` immediately flushes `scrollend`.
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel_with_phase(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Pixels { x: 0.0, y: 0.0 },
+                protocol::input::WheelPhase::Ended,
+            ),
+            t0 + Duration::from_millis(260),
+        );
+        s.proxy
+            .begin_frame_at(args(3), t0 + Duration::from_millis(276));
+        match last_to_main(&s) {
+            ToMainThread::BeginMainFrame {
+                scroll: Some(delta),
+                ..
+            } => assert_eq!(delta.scrollend_targets, vec![ElementId::VIEWPORT]),
+            other => panic!("expected BeginMainFrame with scrollend, got {other:?}"),
+        }
+        s.proxy.begin_main_frame_aborted();
+
+        // Phase-less `WheelPhase::None` arms 100 ms idle deadline.
+        let t1 = t0 + Duration::from_millis(400);
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Pixels { x: 0.0, y: 40.0 },
+            ),
+            t1,
+        );
+        let due = s.proxy.scrollend_deadline().expect("100 ms idle deadline");
+        s.proxy
+            .begin_frame_at(args(4), t1 + Duration::from_millis(16));
+        s.proxy.begin_main_frame_aborted();
+        s.proxy
+            .on_scrollend_deadline(t1 + Duration::from_millis(50));
+        assert!(s.proxy.scrollend_deadline().is_some(), "not due yet");
+        s.proxy.on_scrollend_deadline(due);
+        assert!(s.proxy.scrollend_deadline().is_none());
+        s.proxy
+            .begin_frame_at(args(5), due + Duration::from_millis(16));
+        match last_to_main(&s) {
+            ToMainThread::BeginMainFrame {
+                scroll: Some(delta),
+                ..
+            } => assert_eq!(delta.scrollend_targets, vec![ElementId::VIEWPORT]),
+            other => panic!("expected BeginMainFrame with scrollend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn main_thread_smooth_scroll_command_animates_and_cancel_resets_synced_offset() {
+        // Explicit CSS/JS smooth scroll animates even when `smooth_scroll_gestures` is false.
+        let mut s = drawn_with_settings(
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                smooth_scroll_gestures: false,
+                ..LayerTreeSettings::default()
+            },
+            1000.0,
+        );
+        let t0 = Instant::now();
+        s.host.queue_smooth_scroll(crate::SmoothScrollCommand {
+            target: crate::SmoothScrollTarget::Viewport,
+            op: crate::SmoothScrollOp::AnimateTo(down(400.0)),
+        });
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(2), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t0);
+        assert!(s.proxy.host_impl.has_active_scroll_animations());
+        assert_eq!(offset(&s), 0.0);
+
+        let t1 = t0 + Duration::from_millis(80);
+        s.proxy.begin_frame_at(args(3), t1);
+        let mid = offset(&s);
+        assert!(mid > 0.0 && mid < 400.0, "mid={mid}");
+
+        // While the main frame from `args(3)` is in flight, compositor ticks
+        // `args(4)` creating an unsent animation delta.
+        let t2 = t1 + Duration::from_millis(40);
+        s.proxy.begin_frame_at(args(4), t2);
+        assert!(offset(&s) > mid);
+
+        // Main thread overrides with instant scroll to 100 + Cancel: compositor
+        // must cancel animation and reset `SyncedScrollOffset` (dropping the
+        // unsent animation delta) cleanly to 100.
+        s.host.set_root_scroll_offset(down(100.0));
+        s.host.queue_smooth_scroll(crate::SmoothScrollCommand {
+            target: crate::SmoothScrollTarget::Viewport,
+            op: crate::SmoothScrollOp::Cancel,
+        });
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t2);
+        assert!(!s.proxy.host_impl.has_active_scroll_animations());
+        assert_eq!(offset(&s), 100.0);
     }
 
     #[test]

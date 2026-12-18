@@ -404,6 +404,7 @@ fn scroll_into_view<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>, element: N
         block: gfx::ScrollAlignment::End,
         inline: gfx::ScrollAlignment::Nearest,
         nearest_only: false,
+        behavior: gfx::ScrollBehaviorOption::Instant,
     };
     cx.with_layout(element, |layout| {
         layout.scroll_into_view(cx, element, params)

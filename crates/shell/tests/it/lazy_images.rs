@@ -110,6 +110,7 @@ onload = () => setTimeout(() => { if (!loaded) testRunner.reportHarnessResults('
         x: 10.0,
         y: 10.0,
         delta: ScrollDelta::Pixels { x: 0.0, y: 500.0 },
+        phase: protocol::input::WheelPhase::None,
         buttons: 0,
         modifiers: Modifiers::NONE,
     };

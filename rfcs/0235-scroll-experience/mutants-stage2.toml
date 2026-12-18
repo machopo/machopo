@@ -1,0 +1,192 @@
+# RFC 0235 Stage 2 mutation testing spec (smooth scroll animations + scrollend).
+timeout = 300
+
+[[mutant]]
+name = "curve-adaptive-duration-no-clamp"
+file = "crates/compositor/src/scroll_curve.rs"
+from = "let ms = (dist.sqrt() * DURATION_SCALE_MS_PER_SQRT_PX).clamp(min_ms, max_ms);"
+to = "let ms = dist.sqrt() * DURATION_SCALE_MS_PER_SQRT_PX;"
+test = ["cargo", "test", "-p", "compositor", "--lib", "scroll_curve::tests::adaptive_duration_scales_with_distance_and_clamps"]
+
+[[mutant]]
+name = "curve-retarget-drops-velocity"
+file = "crates/compositor/src/scroll_curve.rs"
+from = "self.timing = CubicBezier::with_initial_slope(initial_slope);"
+to = "self.timing = CubicBezier::EASE;"
+test = ["cargo", "test", "-p", "compositor", "--lib", "scroll_curve::tests::retarget_preserves_position_velocity_and_avoids_overshoot"]
+
+[[mutant]]
+name = "curve-sample-skips-exact-end"
+file = "crates/compositor/src/scroll_curve.rs"
+from = """        if elapsed >= self.duration {
+            return (self.target, true);
+        }"""
+to = """        if elapsed >= self.duration {
+            return (self.start, true);
+        }"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "scroll_curve::tests::fresh_curve_is_monotone_and_lands_exactly_on_target"]
+
+[[mutant]]
+name = "animator-wheel-started-arms-idle-timer"
+file = "crates/compositor/src/scroll_animator.rs"
+from = """            WheelPhase::Started => {
+                self.wheel_gesture.phase_tracked = true;
+                self.wheel_gesture.idle_deadline = None;
+                false
+            }"""
+to = """            WheelPhase::Started => {
+                self.wheel_gesture.phase_tracked = false;
+                self.wheel_gesture.idle_deadline = None;
+                false
+            }"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "proxy_impl::tests::touchpad_pixels_respects_wheel_phase_and_idle_timeout_for_scrollend"]
+
+[[mutant]]
+name = "animator-wheel-ended-skips-flush"
+file = "crates/compositor/src/scroll_animator.rs"
+from = """            WheelPhase::Ended | WheelPhase::Cancelled => {
+                self.wheel_gesture.phase_tracked = false;
+                self.wheel_gesture.idle_deadline = None;
+                self.flush_non_animating_wheel_targets()
+            }"""
+to = """            WheelPhase::Ended | WheelPhase::Cancelled => {
+                self.wheel_gesture.phase_tracked = false;
+                self.wheel_gesture.idle_deadline = None;
+                false
+            }"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "proxy_impl::tests::touchpad_pixels_respects_wheel_phase_and_idle_timeout_for_scrollend"]
+
+[[mutant]]
+name = "animator-idle-deadline-fires-early"
+file = "crates/compositor/src/scroll_animator.rs"
+from = "if self.wheel_gesture.idle_deadline.is_some_and(|d| d <= now) {"
+to = "if self.wheel_gesture.idle_deadline.is_some() {"
+test = ["cargo", "test", "-p", "compositor", "--lib", "proxy_impl::tests::touchpad_pixels_respects_wheel_phase_and_idle_timeout_for_scrollend"]
+
+[[mutant]]
+name = "animator-tick-omits-scrollend"
+file = "crates/compositor/src/scroll_animator.rs"
+from = """                if !self.wheel_gesture.phase_tracked {
+                    self.push_scrollend(id);
+                }"""
+to = """                if false && !self.wheel_gesture.phase_tracked {
+                    self.push_scrollend(id);
+                }"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "proxy_impl::tests::smooth_wheel_lines_animates_retargets_and_emits_scrollend_on_completion"]
+
+[[mutant]]
+name = "host-impl-cancel-skips-reset"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = "SmoothScrollTarget::Viewport => self.scroll.reset(root_base),"
+to = "SmoothScrollTarget::Viewport => {},"
+test = ["cargo", "test", "-p", "compositor", "--lib", "proxy_impl::tests::main_thread_smooth_scroll_command_animates_and_cancel_resets_synced_offset"]
+
+[[mutant]]
+name = "dom-api-parse-behavior-ignores-smooth"
+file = "crates/dom_api/src/scroll.rs"
+from = """        "smooth" => Ok(ScrollBehaviorOption::Smooth),"""
+to = """        "smooth" => Ok(ScrollBehaviorOption::Auto),"""
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "scrolling::the_forms_and_their_members"]
+
+[[mutant]]
+name = "dom-js-scrollend-skips-ua-retarget"
+file = "crates/dom_js/src/engine.rs"
+from = """                && let Some(host) = cx.shadow_host(root)
+            {
+                node = host;
+            }"""
+to = """                && let Some(_host) = cx.shadow_host(root)
+            {
+            }"""
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "scrolling::scrollend_fires_on_document_window_visual_viewport_element_and_text_input"]
+
+[[mutant]]
+name = "dom-js-scrollend-fires-detached"
+file = "crates/dom_js/src/engine.rs"
+from = """            if !cx.is_connected(node) {
+                return None;
+            }"""
+to = """            if false && !cx.is_connected(node) {
+                return None;
+            }"""
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "scrolling::scrollend_fires_on_document_window_visual_viewport_element_and_text_input"]
+
+[[mutant]]
+name = "dom-js-scrollend-skips-visual-viewport"
+file = "crates/dom_js/src/engine.rs"
+from = """            if document {
+                let visual_viewport = scope.state().0.dom.read(|cx| {"""
+to = """            if false && document {
+                let visual_viewport = scope.state().0.dom.read(|cx| {"""
+test = ["cargo", "test", "-p", "dom_js", "--test", "it", "scrolling::scrollend_fires_on_document_window_visual_viewport_element_and_text_input"]
+
+[[mutant]]
+name = "renderer-resolve-smooth-ignores-css"
+file = "crates/renderer/src/scroll.rs"
+from = "ScrollBehaviorOption::Auto => css == ScrollBehavior::Smooth,"
+to = "ScrollBehaviorOption::Auto => false,"
+test = ["cargo", "test", "-p", "renderer", "--lib", "main_thread_smooth_scroll_overflow_hidden_and_instant_interruption"]
+
+[[mutant]]
+name = "renderer-resolve-smooth-ignores-instant"
+file = "crates/renderer/src/scroll.rs"
+from = "ScrollBehaviorOption::Instant => false,"
+to = "ScrollBehaviorOption::Instant => css == ScrollBehavior::Smooth,"
+test = ["cargo", "test", "-p", "renderer", "--lib", "main_thread_smooth_scroll_overflow_hidden_and_instant_interruption"]
+
+[[mutant]]
+name = "renderer-noop-scroll-into-view-cancels-smooth"
+file = "crates/renderer/src/scroll.rs"
+from = """            } else if params.behavior == ScrollBehaviorOption::Instant {
+                // Explicit `behavior: "instant"` interrupts an ongoing smooth
+                // scroll even when the target is already in view."""
+to = """            } else if true {
+                // Explicit `behavior: "instant"` interrupts an ongoing smooth
+                // scroll even when the target is already in view."""
+test = ["cargo", "test", "-p", "renderer", "--lib", "scroll_into_view_respects_nested_behavior_and_noop_does_not_interrupt"]
+
+[[mutant]]
+name = "renderer-scrollend-overtakes-reentrant-scroll"
+file = "crates/renderer/src/scroll.rs"
+from = """            if self.scrolled.contains(&target) {
+                // A `scroll` handler scrolled again synchronously; fire"""
+to = """            if false && self.scrolled.contains(&target) {
+                // A `scroll` handler scrolled again synchronously; fire"""
+test = ["cargo", "test", "-p", "renderer", "--lib", "layout_clamping_queues_scrollend_and_reentrant_scroll_defers_scrollend"]
+
+[[mutant]]
+name = "renderer-clamp-skips-scrollend"
+file = "crates/renderer/src/scroll.rs"
+from = """            if self.move_viewport(node.clamp(self.viewport)) {
+                self.note_scrollend_if_idle(None);
+            }"""
+to = """            if self.move_viewport(node.clamp(self.viewport)) {
+            }"""
+test = ["cargo", "test", "-p", "renderer", "--lib", "layout_clamping_queues_scrollend_and_reentrant_scroll_defers_scrollend"]
+
+[[mutant]]
+name = "renderer-held-key-skips-scrollend-on-keyup"
+file = "crates/renderer/src/frame_view.rs"
+from = """    pub(crate) fn on_key_scroll_up(&mut self, key: ScrollKey) -> bool {
+        if self.held_scroll_key.is_some_and(|h| h.key == key) {"""
+to = """    pub(crate) fn on_key_scroll_up(&mut self, key: ScrollKey) -> bool {
+        if false && self.held_scroll_key.is_some_and(|h| h.key == key) {"""
+test = ["cargo", "test", "-p", "renderer", "--lib", "keyboard_scroll_hold_suppresses_scrollend_until_keyup_or_timeout"]
+
+[[mutant]]
+name = "renderer-held-key-deadline-fires-early"
+file = "crates/renderer/src/frame_view.rs"
+from = "if self.held_scroll_key.is_some_and(|h| h.deadline <= now) {"
+to = "if self.held_scroll_key.is_some() {"
+test = ["cargo", "test", "-p", "renderer", "--lib", "keyboard_scroll_hold_suppresses_scrollend_until_keyup_or_timeout"]
+
+[[mutant]]
+name = "renderer-demoted-smooth-drops-scrollend"
+file = "crates/renderer/src/frame_view.rs"
+from = """            } else if state.moved {
+                self.scroll.note_scrollend(Some(el));
+            }"""
+to = """            } else if false && state.moved {
+                self.scroll.note_scrollend(Some(el));
+            }"""
+test = ["cargo", "test", "-p", "renderer", "--lib", "demoted_composited_smooth_scroll_emits_scrollend_when_clamped_to_zero"]

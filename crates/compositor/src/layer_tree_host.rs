@@ -5,7 +5,7 @@ use gfx::{Color, PointF, RectF, Size};
 use protocol::viz::LocalSurfaceId;
 
 use crate::layer_tree_host_impl::CommitState;
-use crate::{Layer, PictureLayer, PropertyTrees, ScrollNode, ScrollOffsets};
+use crate::{Layer, PictureLayer, PropertyTrees, ScrollNode, ScrollOffsets, SmoothScrollCommand};
 
 /// Default `BeginImplFrame` commit deadline when
 /// `wait_for_all_pipeline_stages_before_draw` is `false` (cc's `Scheduler`
@@ -72,6 +72,11 @@ pub struct LayerTreeSettings {
     /// a tile with pixels drawn: no more than `protocol::viz::MAX_RESOURCES`
     /// while this is no more.
     pub tile_image_limit: usize,
+    /// Whether discrete user wheel gestures (`ScrollDelta::Lines`) animate
+    /// smoothly on the compositor thread (`true` in windowed mode, `false` in
+    /// automation / headless tests). Explicit CSS/JS `scroll-behavior: smooth`
+    /// always animates regardless of this flag.
+    pub smooth_scroll_gestures: bool,
 }
 
 impl std::fmt::Debug for LayerTreeSettings {
@@ -89,6 +94,7 @@ impl std::fmt::Debug for LayerTreeSettings {
             .field("image_decode_pool", &self.image_decode_pool.is_some())
             .field("tile_memory_limit", &self.tile_memory_limit)
             .field("tile_image_limit", &self.tile_image_limit)
+            .field("smooth_scroll_gestures", &self.smooth_scroll_gestures)
             .finish()
     }
 }
@@ -106,6 +112,7 @@ impl Default for LayerTreeSettings {
             image_decode_pool: None,
             tile_memory_limit: protocol::viz::DEFAULT_TILE_MEMORY_LIMIT,
             tile_image_limit: protocol::viz::TILE_IMAGES_PER_PROCESS,
+            smooth_scroll_gestures: false,
         }
     }
 }
@@ -161,6 +168,9 @@ pub struct LayerTreeHost<P> {
     /// active animated images so the compositor can speculatively predecode one
     /// frame ahead at low priority after activation.
     animated_next_frames: Vec<(u64, u32)>,
+    /// Main-thread smooth-scroll start/retarget/cancel commands delivered to
+    /// `LayerTreeHostImpl` on the next commit.
+    pending_smooth_scrolls: Vec<SmoothScrollCommand>,
     needs_commit: bool,
     source_frame_number: u64,
     pub(crate) proxy: P,
@@ -184,6 +194,7 @@ impl<P> LayerTreeHost<P> {
             root_scroll_origin: PointF::new(0.0, 0.0),
             viewport_scroll_node: None,
             animated_next_frames: Vec::new(),
+            pending_smooth_scrolls: Vec::new(),
             needs_commit: false,
             source_frame_number: 0,
             proxy,
@@ -306,6 +317,13 @@ impl<P> LayerTreeHost<P> {
         self.animated_next_frames = frames;
     }
 
+    /// Queues a smooth-scroll start/retarget/cancel command for the impl thread
+    /// and marks the host as needing a commit.
+    pub fn queue_smooth_scroll(&mut self, command: SmoothScrollCommand) {
+        self.pending_smooth_scrolls.push(command);
+        self.set_needs_commit();
+    }
+
     pub fn set_needs_commit(&mut self) {
         self.needs_commit = true;
     }
@@ -342,6 +360,7 @@ impl<P> LayerTreeHost<P> {
             root_scroll_origin: self.root_scroll_origin,
             viewport_scroll_node: self.viewport_scroll_node,
             animated_next_frames: self.animated_next_frames.clone(),
+            smooth_scrolls: std::mem::take(&mut self.pending_smooth_scrolls),
             source_frame_number: self.source_frame_number,
             swap_promises: Vec::new(),
         };

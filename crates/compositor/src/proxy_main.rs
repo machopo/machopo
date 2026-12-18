@@ -273,6 +273,15 @@ fn fire_commit_deadlines(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>, now:
     }
 }
 
+/// Fires any phase-less wheel-gesture `scrollend` timeouts due by `now`.
+fn fire_scrollend_deadlines(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>, now: Instant) {
+    for proxy in proxies.values_mut() {
+        if proxy.scrollend_deadline().is_some_and(|d| d <= now) {
+            proxy.on_scrollend_deadline(now);
+        }
+    }
+}
+
 impl CompositorRunner {
     /// The compositor thread's loop: runs tasks in FIFO order until
     /// [`CompositorTask::Exit`] (or all senders drop). Viz may still hold a
@@ -293,10 +302,15 @@ impl CompositorRunner {
             // What the last task left each local root's tiles holding: the
             // tile memory limit is the process's.
             share_tile_memory(&mut proxies);
-            // Fire any commit deadline that already elapsed (e.g. while
-            // draining a burst of tasks for another local root in this process).
-            if proxies.values().any(|p| p.commit_deadline().is_some()) {
-                fire_commit_deadlines(&mut proxies, Instant::now());
+            // Fire any commit or wheel-scrollend deadline that already elapsed
+            // (e.g. while draining a burst of tasks for another local root).
+            if proxies
+                .values()
+                .any(|p| p.commit_deadline().is_some() || p.scrollend_deadline().is_some())
+            {
+                let now = Instant::now();
+                fire_commit_deadlines(&mut proxies, now);
+                fire_scrollend_deadlines(&mut proxies, now);
             }
             // Always prioritize queued tasks (BeginFrame, Commit, Input, etc.)
             // over idle background prepaint.
@@ -304,18 +318,18 @@ impl CompositorRunner {
                 Ok(task) => task,
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {
-                    let next_deadline = proxies
+                    let next_commit = proxies
                         .values()
                         .filter_map(ProxyImpl::commit_deadline)
                         .min();
-                    if next_deadline.is_none() {
+                    if next_commit.is_none() {
                         let now = Instant::now();
                         if let Some(proxy) = proxies.values_mut().find(|p| p.can_prepaint_at(now)) {
                             proxy.prepaint_tiles_chunk();
                             continue;
                         }
                     }
-                    let next_prepaint = if next_deadline.is_none() {
+                    let next_prepaint = if next_commit.is_none() {
                         proxies
                             .values()
                             .filter_map(ProxyImpl::prepaint_ready_at)
@@ -323,16 +337,21 @@ impl CompositorRunner {
                     } else {
                         None
                     };
-                    let wake_at = match (next_deadline, next_prepaint) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) | (None, Some(a)) => Some(a),
-                        (None, None) => None,
-                    };
+                    let next_scrollend = proxies
+                        .values()
+                        .filter_map(ProxyImpl::scrollend_deadline)
+                        .min();
+                    let wake_at = [next_commit, next_prepaint, next_scrollend]
+                        .into_iter()
+                        .flatten()
+                        .min();
                     match wake_at {
                         Some(deadline) => match self.rx.recv_deadline(deadline) {
                             Ok(task) => task,
                             Err(RecvTimeoutError::Timeout) => {
-                                fire_commit_deadlines(&mut proxies, Instant::now().max(deadline));
+                                let now = Instant::now().max(deadline);
+                                fire_commit_deadlines(&mut proxies, now);
+                                fire_scrollend_deadlines(&mut proxies, now);
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => break,

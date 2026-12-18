@@ -2382,6 +2382,11 @@ impl BrowserView {
     /// A wheel or touchpad scroll where the pointer is: to what it is over,
     /// whatever has captured it.
     pub fn wheel(&mut self, delta: ScrollDelta) {
+        self.wheel_with_phase(delta, protocol::input::WheelPhase::None);
+    }
+
+    /// A wheel or touchpad scroll with its OS gesture phase (`TouchPhase`).
+    pub fn wheel_with_phase(&mut self, delta: ScrollDelta, phase: protocol::input::WheelPhase) {
         // Over the dropdown, it scrolls its rows; anywhere else it closes
         // it, and goes on.
         if let Some(popup) = &mut self.popup {
@@ -2419,6 +2424,7 @@ impl BrowserView {
                 x: p.x,
                 y: p.y,
                 delta,
+                phase,
                 buttons,
                 modifiers,
             });

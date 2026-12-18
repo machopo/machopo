@@ -5,15 +5,15 @@
 //! first (but `Window`'s to (0, 0), as Blink's), works out where to scroll
 //! to (a missing axis keeps its offset, a non-finite number is 0), snaps
 //! it to device pixels as Blink does, and hands it to the frame's layout,
-//! which clamps it to what can be scrolled (`FrameLayout::scroll_to`). And
-//! `Element.scrollIntoView`, which the layout works out
-//! (`FrameLayout::scroll_into_view`). Every scroll is instant: `behavior`
-//! is checked, not obeyed, and the promise the methods return is resolved
-//! once they have scrolled.
+//! which clamps it to what can be scrolled (`FrameLayout::scroll_to_with_behavior`).
+//! And `Element.scrollIntoView`, which the layout works out
+//! (`FrameLayout::scroll_into_view`). `behavior` (`auto`, `instant`,
+//! `smooth`) is parsed and forwarded to the layout, and the promise the
+//! methods return is resolved immediately with `undefined`.
 
 use dom::{NodeRef, Window};
 use elise::Gc;
-use gfx::{PointF, ScrollAlignment, ScrollIntoViewParams};
+use gfx::{PointF, ScrollAlignment, ScrollBehaviorOption, ScrollIntoViewParams};
 
 use crate::interfaces::{ScrollIntoViewOptions, ScrollToOptions};
 use crate::typed::DictOrBool;
@@ -44,9 +44,14 @@ fn enum_error(value: &str, name: &str) -> ApiError {
     ))
 }
 
-/// `ScrollBehavior`'s values (read, not obeyed: every scroll is instant).
-fn check_behavior(behavior: &str) -> Result<(), ApiError> {
-    check_enum(behavior, &["auto", "instant", "smooth"], "ScrollBehavior")
+/// Parses CSSOM View's `ScrollBehavior` enum (`"auto"`, `"instant"`, `"smooth"`).
+fn parse_behavior(behavior: &str) -> Result<ScrollBehaviorOption, ApiError> {
+    match behavior {
+        "auto" => Ok(ScrollBehaviorOption::Auto),
+        "instant" => Ok(ScrollBehaviorOption::Instant),
+        "smooth" => Ok(ScrollBehaviorOption::Smooth),
+        other => Err(enum_error(other, "ScrollBehavior")),
+    }
 }
 
 /// Where script scrolls something from `current`: to `options`'s axes,
@@ -62,16 +67,24 @@ fn target(current: PointF, left: Option<f64>, top: Option<f64>, by: bool) -> Poi
 
 /// Scrolls the viewport of `document`'s frame, or (`scroller`) one of its
 /// scroll containers, to `to`, snapped to device pixels (Blink's
-/// `SnapScrollOffsetToPhysicalPixels`); the layout clamps it.
-fn scroll<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>, scroller: NodeRef<'gc>, to: PointF) {
+/// `SnapScrollOffsetToPhysicalPixels`); the layout clamps it and honors
+/// `behavior`.
+fn scroll<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    scroller: NodeRef<'gc>,
+    to: PointF,
+    behavior: ScrollBehaviorOption,
+) {
     let (document_id, scroller_id) = (cx.node_id(document), cx.node_id(scroller));
     cx.lend_layout(document, |layout| {
         let scale = layout.viewport().device_scale_factor;
         let snap = |v: f32| (v * scale).round() / scale;
-        layout.scroll_to(
+        layout.scroll_to_with_behavior(
             document_id,
             scroller_id,
             PointF::new(snap(to.x), snap(to.y)),
+            behavior,
         );
     });
 }
@@ -84,11 +97,18 @@ fn scroll_viewport<'gc>(
     left: Option<f64>,
     top: Option<f64>,
     by: bool,
+    behavior: ScrollBehaviorOption,
 ) {
     let Some(current) = cx.with_layout(document, |layout| layout.viewport().scroll) else {
         return;
     };
-    scroll(cx, document, document, target(current, left, top, by));
+    scroll(
+        cx,
+        document,
+        document,
+        target(current, left, top, by),
+        behavior,
+    );
 }
 
 /// Scrolls `element` to `left` and `top`, or by them: the viewport if it
@@ -100,6 +120,7 @@ fn scroll_element<'gc>(
     left: Option<f64>,
     top: Option<f64>,
     by: bool,
+    behavior: ScrollBehaviorOption,
 ) {
     let document = cx.document_of(element);
     let id = cx.node_id(element);
@@ -118,7 +139,13 @@ fn scroll_element<'gc>(
         Some((element, layout.element_box(id)?.block?.scroll?))
     });
     if let Some((scroller, current)) = found.flatten() {
-        scroll(cx, document, scroller, target(current, left, top, by));
+        scroll(
+            cx,
+            document,
+            scroller,
+            target(current, left, top, by),
+            behavior,
+        );
     }
 }
 
@@ -127,7 +154,14 @@ pub(crate) fn set_scroll_top<'gc>(
     this: NodeRef<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
-    scroll_element(cx, this, None, Some(value), false);
+    scroll_element(
+        cx,
+        this,
+        None,
+        Some(value),
+        false,
+        ScrollBehaviorOption::Auto,
+    );
     Ok(())
 }
 
@@ -136,7 +170,14 @@ pub(crate) fn set_scroll_left<'gc>(
     this: NodeRef<'gc>,
     value: f64,
 ) -> Result<(), ApiError> {
-    scroll_element(cx, this, Some(value), None, false);
+    scroll_element(
+        cx,
+        this,
+        Some(value),
+        None,
+        false,
+        ScrollBehaviorOption::Auto,
+    );
     Ok(())
 }
 
@@ -146,8 +187,8 @@ pub(crate) fn element_scroll_to<'gc>(
     this: NodeRef<'gc>,
     options: &ScrollToOptions,
 ) -> Result<(), ApiError> {
-    check_behavior(&options.behavior)?;
-    scroll_element(cx, this, options.left, options.top, false);
+    let behavior = parse_behavior(&options.behavior)?;
+    scroll_element(cx, this, options.left, options.top, false, behavior);
     Ok(())
 }
 
@@ -159,7 +200,14 @@ pub(crate) fn element_scroll_to_xy<'gc>(
     x: f64,
     y: f64,
 ) -> Result<(), ApiError> {
-    scroll_element(cx, this, Some(x), Some(y), false);
+    scroll_element(
+        cx,
+        this,
+        Some(x),
+        Some(y),
+        false,
+        ScrollBehaviorOption::Auto,
+    );
     Ok(())
 }
 
@@ -168,8 +216,8 @@ pub(crate) fn element_scroll_by<'gc>(
     this: NodeRef<'gc>,
     options: &ScrollToOptions,
 ) -> Result<(), ApiError> {
-    check_behavior(&options.behavior)?;
-    scroll_element(cx, this, options.left, options.top, true);
+    let behavior = parse_behavior(&options.behavior)?;
+    scroll_element(cx, this, options.left, options.top, true, behavior);
     Ok(())
 }
 
@@ -179,7 +227,7 @@ pub(crate) fn element_scroll_by_xy<'gc>(
     x: f64,
     y: f64,
 ) -> Result<(), ApiError> {
-    scroll_element(cx, this, Some(x), Some(y), true);
+    scroll_element(cx, this, Some(x), Some(y), true, ScrollBehaviorOption::Auto);
     Ok(())
 }
 
@@ -193,8 +241,8 @@ pub(crate) fn window_scroll_to<'gc>(
     this: Gc<'gc, Window>,
     options: &ScrollToOptions,
 ) -> Result<(), ApiError> {
-    check_behavior(&options.behavior)?;
-    window_scroll_to_axes(cx, this, options.left, options.top);
+    let behavior = parse_behavior(&options.behavior)?;
+    window_scroll_to_axes(cx, this, options.left, options.top, behavior);
     Ok(())
 }
 
@@ -203,12 +251,13 @@ fn window_scroll_to_axes<'gc>(
     this: Gc<'gc, Window>,
     left: Option<f64>,
     top: Option<f64>,
+    behavior: ScrollBehaviorOption,
 ) {
     let document = cx.window_document(this);
     if left == Some(0.0) && top == Some(0.0) {
-        scroll(cx, document, document, PointF::new(0.0, 0.0));
+        scroll(cx, document, document, PointF::new(0.0, 0.0), behavior);
     } else {
-        scroll_viewport(cx, document, left, top, false);
+        scroll_viewport(cx, document, left, top, false, behavior);
     }
 }
 
@@ -218,7 +267,7 @@ pub(crate) fn window_scroll_to_xy<'gc>(
     x: f64,
     y: f64,
 ) -> Result<(), ApiError> {
-    window_scroll_to_axes(cx, this, Some(x), Some(y));
+    window_scroll_to_axes(cx, this, Some(x), Some(y), ScrollBehaviorOption::Auto);
     Ok(())
 }
 
@@ -227,13 +276,14 @@ pub(crate) fn window_scroll_by<'gc>(
     this: Gc<'gc, Window>,
     options: &ScrollToOptions,
 ) -> Result<(), ApiError> {
-    check_behavior(&options.behavior)?;
+    let behavior = parse_behavior(&options.behavior)?;
     scroll_viewport(
         cx,
         cx.window_document(this),
         options.left,
         options.top,
         true,
+        behavior,
     );
     Ok(())
 }
@@ -244,7 +294,14 @@ pub(crate) fn window_scroll_by_xy<'gc>(
     x: f64,
     y: f64,
 ) -> Result<(), ApiError> {
-    scroll_viewport(cx, cx.window_document(this), Some(x), Some(y), true);
+    scroll_viewport(
+        cx,
+        cx.window_document(this),
+        Some(x),
+        Some(y),
+        true,
+        ScrollBehaviorOption::Auto,
+    );
     Ok(())
 }
 
@@ -279,9 +336,10 @@ pub(crate) fn scroll_into_view<'gc>(
             },
             inline: ScrollAlignment::Nearest,
             nearest_only: false,
+            behavior: ScrollBehaviorOption::Auto,
         },
         DictOrBool::Dict(options) => {
-            check_behavior(&options.behavior)?;
+            let behavior = parse_behavior(&options.behavior)?;
             check_enum(
                 &options.container,
                 &["all", "nearest"],
@@ -291,6 +349,7 @@ pub(crate) fn scroll_into_view<'gc>(
                 block: alignment(&options.block)?,
                 inline: alignment(&options.inline)?,
                 nearest_only: options.container == "nearest",
+                behavior,
             }
         }
     };

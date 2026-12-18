@@ -634,6 +634,20 @@ pub trait FrameLayout: Any {
         let _ = (document, scroller, offset);
     }
 
+    /// Like [`Self::scroll_to`], honoring `behavior` (`auto` resolves from the
+    /// scroller's CSS `scroll-behavior`, `instant` cancels ongoing animations,
+    /// `smooth` animates smoothly). Falls back to [`Self::scroll_to`] by default.
+    fn scroll_to_with_behavior(
+        &mut self,
+        document: NodeId,
+        scroller: NodeId,
+        offset: PointF,
+        behavior: gfx::ScrollBehaviorOption,
+    ) {
+        let _ = behavior;
+        self.scroll_to(document, scroller, offset);
+    }
+
     /// Scrolls `element` into view as `params` say, in each scrolling box
     /// around it through the frames around its own (Blink's
     /// `ScrollRectToVisible`), the frames laid out already. Nothing by

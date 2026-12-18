@@ -175,11 +175,13 @@
 - **2026-12-18（5A）**：本次不含 CSS `scrollbar-*` 樣式與 Chrome UI 側邊欄捲軸，分 3 階段依序推進（歷史捲動還原 → 平滑捲動＋`scrollend` → Overlay 捲軸）；不將 Overlay 捲軸提前至第 1 階段（5B）。
 - **2026-12-18（1-1A）**：擴充既有 `RendererHostMsg::UpdateState { frame, manual_scroll_restoration, scroll_offset: Option<Unverified<PointF>> }` 上報捲動位置，零新 IPC variant 並沿用 `BadMessageReason::StateOfUnknownFrame` 與 `local_root` 驗權，`Option` 避免文件尚未 layout 或待還原期間誤以 `(0, 0)` 覆寫；不另增 `UpdateScrollOffset`（1-1B）。
 - **2026-12-18（1-2A）**：`Reload`（一般與強制重新整理）同 `BackForward` 依 `history.scrollRestoration` 還原捲動位置；`scroll_offset` 存於既有 `OriginBound<SavedHistoryState>` 沿用跨源隔離，並調整 `enforce_state_budget_to` 超過 64 MiB 時僅清空大型 `state`/`blobs` 而保留 `manual_scroll_restoration` 與 `scroll_offset`；不讓 `Reload` 跳回頂端（1-2B）。
+- **2026-12-18（2-1A）**：平滑捲動採對齊 Blink `ScrollOffsetAnimationCurve` 的三次貝茲 `cubic-bezier(0.25, 0.1, 0.25, 1.0)`＋依歐氏距離自適應時長（`150–350 ms`）＋保留當下位置與速度一階導數的無縫斜率接續 `retarget`，compositor 與主執行緒共用純安全 Rust 數學模組；不採固定時長重啟（2-1B）或無界收斂彈簧模型（2-1C）。
+- **2026-12-18（2-2A）**：`InputEvent::MouseWheel` 新增固定 1-byte `phase: WheelPhase`（`None`/`Started`/`Moved`/`Ended`/`Cancelled`，零 `legacy_unbounded`），由 `shell/src/window.rs` 透傳 `winit::event::TouchPhase`，並於 `CompositorRunner` 搭配 100 ms 閒置計時器作為無 phase 平台與離散滾輪的退路；不省略 `WheelPhase` 僅靠計時器（2-2B）。
+- **2026-12-18（2-3A）**：視窗模式按住捲動鍵連發期間延後 `scrollend`，待對應 `keyup` 且動畫停穩（加 ~150 ms 備援逾時與失焦清理）才派發單一 `scrollend`；自動化即時模式下單次按鍵於捲動結束即派發；不於每次 key repeat 重複噴發 `scrollend`（2-3B）。
 
 ## 待決定
 
-第 2、3 階段開工前逐段確認細部實作決定：
-- **第 2 階段**：平滑捲動曲線參數與時長上限、`InputEvent::MouseWheel` 是否加 `WheelPhase` 欄位、以及按住鍵盤連發時 `scrollend` 的防抖策略。
+第 3 階段開工前確認細部實作決定：
 - **第 3 階段**：Overlay 捲軸視覺規格（寬度、圓角、高對比雙層配色、最小 thumb 長度、淡出延遲毫秒數）與自動化／情境測試顯式觸發捲軸顯示的規則。
 
 ## 之後的可能

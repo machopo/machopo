@@ -236,6 +236,7 @@ fn the_compositor_scrolls_it() {
         x,
         y,
         delta: ScrollDelta::Pixels { x: 0.0, y: dy },
+        phase: protocol::input::WheelPhase::None,
         buttons: 0,
         modifiers: Modifiers::default(),
     };

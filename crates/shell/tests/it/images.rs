@@ -1110,6 +1110,7 @@ window.addEventListener("load", () => {
             x: 100.0,
             y: 100.0,
             delta: ScrollDelta::Pixels { x: 0.0, y: 1800.0 },
+            phase: protocol::input::WheelPhase::None,
             buttons: 0,
             modifiers: Modifiers::NONE,
         });

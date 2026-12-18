@@ -238,7 +238,8 @@ impl_fixed_wire_len! {
     gfx::RRectF => 16 + 4 * 8,
     gfx::Transform => 16 * 8,
     gfx::ScrollAlignment => 1,
-    gfx::ScrollIntoViewParams => 3,
+    gfx::ScrollBehaviorOption => 1,
+    gfx::ScrollIntoViewParams => 4,
     site::ReferrerPolicy => 1,
     ipc::TimeTicks => 15,
     ipc::data_pipe::Consumer => 5,
@@ -1095,12 +1096,14 @@ mod tests {
             block,
             inline,
             nearest_only,
+            behavior,
         } = gfx::ScrollIntoViewParams {
             block: gfx::ScrollAlignment::Start,
             inline: gfx::ScrollAlignment::CenterIfNeeded,
             nearest_only: true,
+            behavior: gfx::ScrollBehaviorOption::Smooth,
         };
-        let _ = (block, inline, nearest_only);
+        let _ = (block, inline, nearest_only, behavior);
     }
 
     #[test]
@@ -1161,11 +1164,16 @@ mod tests {
             &gfx::ScrollAlignment::CenterIfNeeded,
         );
         assert_tight_bound(
+            "gfx::ScrollBehaviorOption",
+            &gfx::ScrollBehaviorOption::Smooth,
+        );
+        assert_tight_bound(
             "gfx::ScrollIntoViewParams",
             &gfx::ScrollIntoViewParams {
                 block: gfx::ScrollAlignment::CenterIfNeeded,
                 inline: gfx::ScrollAlignment::CenterIfNeeded,
                 nearest_only: true,
+                behavior: gfx::ScrollBehaviorOption::Smooth,
             },
         );
         assert_tight_bound("site::ReferrerPolicy", &site::ReferrerPolicy::UnsafeUrl);

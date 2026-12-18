@@ -787,6 +787,7 @@ fn scroll_focused_into_view<H: ScriptHost>(host: &mut H, document: &NodeRoot, el
         block: gfx::ScrollAlignment::CenterIfNeeded,
         inline: gfx::ScrollAlignment::CenterIfNeeded,
         nearest_only: false,
+        behavior: gfx::ScrollBehaviorOption::Instant,
     };
     host.mutate(|cx| {
         let (element, document) = (element.get(cx.gc), document.get(cx.gc));

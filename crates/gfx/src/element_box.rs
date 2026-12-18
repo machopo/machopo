@@ -74,6 +74,19 @@ pub enum ScrollAlignment {
     CenterIfNeeded,
 }
 
+/// Requested scroll behavior from CSSOM View APIs (`ScrollBehavior` enum,
+/// Blink's `mojom::blink::ScrollBehavior`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ScrollBehaviorOption {
+    /// Resolve from the target scrolling box's CSS `scroll-behavior` property.
+    #[default]
+    Auto,
+    /// Jump immediately without animation and cancel any ongoing scroll animation.
+    Instant,
+    /// Animate smoothly regardless of CSS `scroll-behavior`.
+    Smooth,
+}
+
 /// What `scrollIntoView` asks of each scrolling box (Blink's
 /// `ScrollIntoViewParams`): machopo's text is horizontal, so the block axis
 /// is vertical and the inline axis horizontal.
@@ -84,6 +97,8 @@ pub struct ScrollIntoViewParams {
     /// Only the nearest scrolling box (`container: "nearest"`), not every
     /// one around the element.
     pub nearest_only: bool,
+    /// Requested scroll behavior (`auto`, `instant`, or `smooth`).
+    pub behavior: ScrollBehaviorOption,
 }
 
 /// Which side of a line-wrap or bidi boundary a caret attaches to (Blink's
