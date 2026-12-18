@@ -38,6 +38,10 @@ pub enum SpecifiedThickness {
 }
 
 impl SpecifiedThickness {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        matches!(self, Self::Length(lp) if lp.uses_local_font_metric())
+    }
+
     /// `auto | from-font | <length-percentage>`, negative ones too (used
     /// as at least 1px).
     pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {

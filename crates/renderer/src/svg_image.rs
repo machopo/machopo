@@ -113,7 +113,7 @@ impl SvgImage {
             // Its `<use>`s' copies, which a frame makes before each style
             // update: this is its only one.
             cx.update_use_trees();
-            style::StyleEngine::new().recalc_style(cx, token, document.get(cx.gc));
+            style::StyleEngine::new().recalc_style(cx, token, document.get(cx.gc), None);
             Some(layout::svg_natural_size(layout::svg_element(
                 cx, token, root,
             )))

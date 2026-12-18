@@ -133,7 +133,7 @@ impl Page {
         } = self;
         dom.mutate(|cx| {
             cx.update_use_trees();
-            engine.recalc_style(cx, token, document.get(cx.gc));
+            engine.recalc_style(cx, token, document.get(cx.gc), Some(text));
         });
         let update = dom.read(|cx| tree.update(cx, token, document.get(cx.gc), text));
         self.check();
@@ -343,11 +343,25 @@ pub fn parse(html: &str, shadow_trees: bool) -> (Dom, NodeRoot) {
 
 /// Styles `document`.
 pub fn style(dom: &mut Dom, document: &NodeRoot) -> (LocalToken, StyleEngine) {
+    style_with_fonts(dom, document, None)
+}
+
+/// Styles `document`, resolving font-relative units against `text` when given.
+pub fn style_with_fonts(
+    dom: &mut Dom,
+    document: &NodeRoot,
+    text: Option<&mut TextContext>,
+) -> (LocalToken, StyleEngine) {
     let mut token = LocalToken::new();
     let mut engine = StyleEngine::new();
     dom.mutate(|cx| {
         cx.update_use_trees();
-        engine.recalc_style(cx, &mut token, document.get(cx.gc));
+        engine.recalc_style(
+            cx,
+            &mut token,
+            document.get(cx.gc),
+            text.map(|t| t as &mut dyn css::FontMetricsProvider),
+        );
     });
     (token, engine)
 }
@@ -356,7 +370,7 @@ pub fn style(dom: &mut Dom, document: &NodeRoot) -> (LocalToken, StyleEngine) {
 /// with `text`, whose caches building fills.
 pub fn build(html: &str, text: &mut TextContext) -> BoxTree {
     let (mut dom, document) = parse(html, true);
-    let (token, _) = style(&mut dom, &document);
+    let (token, _) = style_with_fonts(&mut dom, &document, Some(text));
     dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), text))
 }
 

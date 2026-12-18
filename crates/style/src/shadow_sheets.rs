@@ -130,7 +130,8 @@ impl ShadowScopes {
         &mut self,
         cx: &Cx<'_, 'gc>,
         root: NodeRef<'gc>,
-        environment: &MediaEnvironment,
+        base_environment: MediaEnvironment,
+        resolve_initial_font: &mut impl FnMut() -> css::RootFontMetrics,
         serial: u32,
     ) -> Option<RuleSetInvalidation> {
         let id = cx.node_id(root);
@@ -149,6 +150,12 @@ impl ShadowScopes {
             }
         }
         sheets.extend(Sheet::adopted(cx, root));
+        let environment = if sheets.iter().any(Sheet::uses_font_metric_media) {
+            base_environment.with_initial_font(resolve_initial_font())
+        } else {
+            base_environment
+        };
+        let environment = &environment;
         // The UA sheet's rules come first.
         let mut first = 0usize;
         let mut raw_indexes = Vec::new();

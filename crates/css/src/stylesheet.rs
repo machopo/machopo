@@ -64,6 +64,24 @@ pub enum CssRule {
     FontFace(Arc<FontFaceRule>),
 }
 
+/// Whether any `@media` rule in `rules` (including nested rules) evaluates a
+/// font-metric length unit (`ex`/`cap`/`ch`/`ic`/`lh` or root variants).
+pub fn rules_use_font_metric_media(rules: &[CssRule]) -> bool {
+    rules.iter().any(|rule| match rule {
+        CssRule::Media(media) => {
+            media.media.uses_font_metrics() || rules_use_font_metric_media(&media.rules)
+        }
+        CssRule::Supports(supports) => rules_use_font_metric_media(&supports.rules),
+        CssRule::LayerBlock(layer) => rules_use_font_metric_media(&layer.rules),
+        CssRule::Style(style) => rules_use_font_metric_media(&style.rules),
+        CssRule::NestedDeclarations(_)
+        | CssRule::LayerStatement(_)
+        | CssRule::Keyframes(_)
+        | CssRule::Keyframe(_)
+        | CssRule::FontFace(_) => false,
+    })
+}
+
 /// Bare declarations appearing after a child rule in a style rule, or inside a
 /// conditional / `@layer` rule nested within a style rule (CSS Nesting 1 § 4;
 /// Blink's `StyleRuleNestedDeclarations`).

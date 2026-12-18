@@ -862,7 +862,7 @@ fn layout_equal(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         background_color: _,
         text_decoration_line: _,
         opacity: _,
-        has_viewport_units: _,
+        unit_flags: _,
         explicit_inheritance: _,
         color: _,
         inside_blocking_wheel_event_handler: _,
@@ -5308,7 +5308,7 @@ mod style_difference_tests {
         );
         assert_eq!(diff_after(|s| s.is_inert = true), StyleDifference::Paint);
         assert_eq!(
-            diff_after(|s| s.has_viewport_units = true),
+            diff_after(|s| s.unit_flags = computed_style::UnitFlags::VIEWPORT),
             StyleDifference::Paint
         );
         assert_eq!(

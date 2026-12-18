@@ -136,8 +136,10 @@ pub struct KeyframeSource {
     pub base: Arc<ComputedStyle>,
     /// What the keyframes inherit from.
     pub parent: Arc<ComputedStyle>,
-    /// What `rem` and the viewport units are of.
-    pub root_font_size: f32,
+    /// What `rem`, root font-metric units, font-relative units, and viewport
+    /// units are of.
+    pub root_font: css::RootFontMetrics,
+    pub font_generation: (u64, u64),
     pub viewport: (f32, f32),
 }
 
@@ -160,11 +162,13 @@ impl KeyframeSource {
         input: &KeyframesInput,
         base: &ComputedStyle,
         parent: &ComputedStyle,
-        root_font_size: f32,
+        root_font: css::RootFontMetrics,
+        font_generation: (u64, u64),
         viewport: (f32, f32),
     ) -> bool {
         self.input.is(input)
-            && self.root_font_size == root_font_size
+            && self.root_font.bits_eq(root_font)
+            && self.font_generation == font_generation
             && self.viewport == viewport
             && *self.base == *base
             && *self.parent == *parent
@@ -192,8 +196,9 @@ pub struct KeyframeEffect {
     /// (`KeyframeEffect::declared`).
     pub declared: Option<Arc<DeclaredKeyframes>>,
     properties: Vec<(LonghandId, Vec<PropertyKeyframe>)>,
-    /// A keyframe uses a viewport unit: the element's style does too.
-    uses_viewport: bool,
+    /// Environment-dependent unit flags across keyframes (viewport, font
+    /// metrics, root font metrics): propagated onto the element's style.
+    unit_flags: computed_style::UnitFlags,
 }
 
 impl KeyframeEffect {
@@ -246,7 +251,11 @@ impl KeyframeEffect {
                 frames.push(neutral(1.0));
             }
         }
-        let uses_viewport = keyframes.iter().any(|k| k.style.has_viewport_units);
+        let unit_flags = keyframes
+            .iter()
+            .fold(computed_style::UnitFlags::NONE, |acc, k| {
+                acc.union(k.style.unit_flags)
+            });
         Self {
             declared: match &source.input {
                 KeyframesInput::Declared(declared) => Some(declared.clone()),
@@ -254,7 +263,7 @@ impl KeyframeEffect {
             },
             source: Some(source),
             properties,
-            uses_viewport,
+            unit_flags,
         }
     }
 
@@ -274,7 +283,7 @@ impl KeyframeEffect {
             source: None,
             declared: None,
             properties: vec![(property, vec![frame(0.0, from), frame(1.0, to)])],
-            uses_viewport: false,
+            unit_flags: computed_style::UnitFlags::NONE,
         }
     }
 
@@ -285,7 +294,7 @@ impl KeyframeEffect {
             source: None,
             declared: Some(keyframes),
             properties: Vec::new(),
-            uses_viewport: false,
+            unit_flags: computed_style::UnitFlags::NONE,
         }
     }
 
@@ -556,9 +565,13 @@ impl CssAnimations {
         self.animations.iter().flat_map(|a| a.effect.properties())
     }
 
-    /// Whether a keyframe uses a viewport unit.
-    pub fn uses_viewport(&self) -> bool {
-        self.animations.iter().any(|a| a.effect.uses_viewport)
+    /// Union of environment-dependent unit flags used by any keyframe.
+    pub fn unit_flags(&self) -> computed_style::UnitFlags {
+        self.animations
+            .iter()
+            .fold(computed_style::UnitFlags::NONE, |acc, a| {
+                acc.union(a.effect.unit_flags)
+            })
     }
 
     pub fn commit_pending(&mut self, now: f64, events: &mut Vec<AnimationEvent>) -> bool {

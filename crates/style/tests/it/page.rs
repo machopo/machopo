@@ -91,6 +91,10 @@ impl Page {
     }
 
     pub fn recalc(&mut self) {
+        self.recalc_with_fonts(None);
+    }
+
+    pub fn recalc_with_fonts(&mut self, font_metrics: Option<&mut dyn css::FontMetricsProvider>) {
         let Self {
             dom,
             document,
@@ -98,7 +102,7 @@ impl Page {
             token,
             ..
         } = self;
-        dom.mutate(|cx| engine.recalc_style(cx, token, document.get(cx.gc)));
+        dom.mutate(|cx| engine.recalc_style(cx, token, document.get(cx.gc), font_metrics));
     }
 
     /// The UA shadow tree of each control in the document, and the copy of
@@ -282,7 +286,7 @@ impl Page {
             each_shadow_root(cx, document, &mut |root| {
                 cx.mark_shadow_sheets_changed(root)
             });
-            engine.recalc_style(cx, token, document);
+            engine.recalc_style(cx, token, document, None);
         });
         let all = self.styles();
         for (id, style) in &before {

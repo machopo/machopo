@@ -866,11 +866,7 @@ mod layer_tests {
 
     fn set_of(css: &str, width: f32) -> RuleSet {
         let contents = StyleSheetContents::parse(css, None);
-        let env = MediaEnvironment {
-            width,
-            height: 600.0,
-            device_pixel_ratio: 1.0,
-        };
+        let env = MediaEnvironment::new(width, 600.0, 1.0);
         let mut set = RuleSet::default();
         set.add_rules(contents.rules(), &env, 0);
         set

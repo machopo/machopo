@@ -3,6 +3,8 @@
 //! against the canvas's style as Chromium does, and its `letterSpacing`
 //! and `wordSpacing`.
 
+use std::cell::Cell;
+
 use base::numerics::saturated_cast;
 use computed_style::{
     CanvasFont, ComputedColor, ComputedStyle, FontStyle, FontVariantCaps, StyleColor,
@@ -12,8 +14,8 @@ use gfx::Color;
 
 use crate::font::{FontShorthand, canvas_font_family_to_css, parse_font_shorthand};
 use crate::values::{
-    ComputeContext, Length, LengthUnit, SpecifiedColor, parse_simple_color, parse_style_color,
-    write_number,
+    ComputeContext, FontMetricsCell, FontMetricsProvider, FontRelativeMetrics, Length, LengthUnit,
+    RootFontMetrics, SpecifiedColor, parse_simple_color, parse_style_color, write_number,
 };
 
 /// A canvas color as it is set: a resolved color, `currentcolor`, or an
@@ -39,15 +41,8 @@ fn specified_to_canvas_color(
         }
         SpecifiedColor::Extended(ext) => {
             let cx = ComputeContext {
-                font_size: CanvasFont::default().size,
-                parent_font_size: CanvasFont::default().size,
-                root_font_size: 16.0,
-                em_used: None,
-                viewport: None,
                 system_colors,
-                link_colors: crate::values::TextLinkColors::DEFAULT,
-                color_scheme: computed_style::UsedColorScheme::Light,
-                color_scheme_used: None,
+                ..ComputeContext::plain(CanvasFont::default().size)
             };
             match ext.compute(&cx) {
                 StyleColor::CurrentColor => CanvasColor::CurrentColor,
@@ -145,22 +140,40 @@ pub fn parse_canvas_font(text: &str) -> Option<SpecifiedCanvasFont> {
 }
 
 impl SpecifiedCanvasFont {
-    /// The font, its relative values (`em`, `%`, `larger`, `bolder`)
-    /// against `parent` (the canvas's computed style, or 10px sans-serif
-    /// for one that has none: `canvas_font_parent`), `rem` against
-    /// `root_font_size` (Blink's `StyleResolver::ComputeFont`).
+    /// The font, its relative values (`em`, `%`, `larger`, `bolder`, and
+    /// font-relative units) against `parent` (the canvas's computed style, or
+    /// 10px sans-serif for one that has none: `canvas_font_parent`), `rem`/`r*`
+    /// against `root_font_size` (Blink's `StyleResolver::ComputeFont`).
     pub fn compute(&self, parent: &ComputedStyle, root_font_size: f32) -> CanvasFont {
+        self.compute_with_metrics(
+            parent,
+            RootFontMetrics::fallback(root_font_size),
+            None,
+            None,
+        )
+    }
+
+    /// Like [`Self::compute`], resolving font-relative units against concrete
+    /// root and parent font metrics when available.
+    pub fn compute_with_metrics(
+        &self,
+        parent: &ComputedStyle,
+        root_font: RootFontMetrics,
+        root_font_source: Option<(&computed_style::FontDescription, computed_style::LineHeight)>,
+        font_metrics: Option<&mut dyn FontMetricsProvider>,
+    ) -> CanvasFont {
         let font = &self.0;
+        let provider_cell = font_metrics.map(FontMetricsCell::new);
         let cx = ComputeContext {
             font_size: parent.font.size,
             parent_font_size: parent.font.size,
-            root_font_size,
-            em_used: None,
-            viewport: None,
-            system_colors: &gfx::SystemColors::DEFAULT,
-            link_colors: crate::values::TextLinkColors::DEFAULT,
-            color_scheme: computed_style::UsedColorScheme::Light,
-            color_scheme_used: None,
+            root_font,
+            root_font_source,
+            font_metrics: provider_cell.as_ref().map(FontMetricsCell::as_lookup),
+            font_for_metrics: Some(&parent.font),
+            lh_line_height: parent.line_height,
+            lh_font_for_metrics: Some(&parent.font),
+            ..ComputeContext::plain(parent.font.size)
         };
         CanvasFont {
             family: font.family.clone(),
@@ -223,8 +236,9 @@ pub struct CanvasSpacing(Length);
 /// `text` as a canvas's `letterSpacing` or `wordSpacing`: exactly one
 /// length with a unit (Blink's `StringToNumWithUnit`: not `0`, a
 /// percentage, `calc()` or white space around it); `None` if it isn't one
-/// (the context keeps what it has). The units machopo's CSS has: `ex`, `ch`
-/// and the viewport's are not.
+/// (the context keeps what it has). Accepts font-relative units (`em`, `rem`,
+/// `ex`, `cap`, `ch`, `ic`, `lh` and root variants) while rejecting viewport
+/// units.
 pub fn parse_canvas_spacing(text: &str) -> Option<CanvasSpacing> {
     let mut input = ParserInput::new(text);
     let mut parser = Parser::new(&mut input);
@@ -253,19 +267,53 @@ impl CanvasSpacing {
         out
     }
 
-    /// In px, `em` and `rem` against the context's font size (as Blink's
-    /// conversion with no element does).
+    /// Whether this spacing uses a font-metric unit (`ex`, `cap`, `ch`, `ic`,
+    /// `lh`, or root variants) that needs concrete font metrics rather than
+    /// `font_size` alone.
+    pub fn needs_font_metrics(&self) -> bool {
+        matches!(
+            self.0,
+            Length::Dimension {
+                unit: LengthUnit::Ex
+                    | LengthUnit::Cap
+                    | LengthUnit::Ch
+                    | LengthUnit::Ic
+                    | LengthUnit::Lh
+                    | LengthUnit::Rex
+                    | LengthUnit::Rcap
+                    | LengthUnit::Rch
+                    | LengthUnit::Ric
+                    | LengthUnit::Rlh,
+                ..
+            }
+        )
+    }
+
+    /// In px, `em`, `rem` and font-relative units against synthetic fallback
+    /// metrics for `font_size`.
     pub fn to_px(&self, font_size: f32) -> f32 {
+        self.to_px_with_metrics(
+            font_size,
+            FontRelativeMetrics::fallback(font_size),
+            RootFontMetrics::fallback(font_size),
+        )
+    }
+
+    /// In px, resolving font-relative units against the canvas's current font
+    /// metrics (`font_metrics`) and root/default font metrics (`root_font`).
+    pub fn to_px_with_metrics(
+        &self,
+        font_size: f32,
+        font_metrics: FontRelativeMetrics,
+        root_font: RootFontMetrics,
+    ) -> f32 {
         self.0.to_px(&ComputeContext {
             font_size,
             parent_font_size: font_size,
-            root_font_size: font_size,
-            em_used: None,
-            viewport: None,
-            system_colors: &gfx::SystemColors::DEFAULT,
-            link_colors: crate::values::TextLinkColors::DEFAULT,
-            color_scheme: computed_style::UsedColorScheme::Light,
-            color_scheme_used: None,
+            root_font,
+            cached_font_metrics: Cell::new(Some(font_metrics)),
+            lh_line_height: computed_style::LineHeight::Px(font_metrics.normal_line_height),
+            ..ComputeContext::plain(font_size)
         })
     }
 }
@@ -443,6 +491,23 @@ mod tests {
         assert_eq!(spacing("1rem").unwrap().to_px(10.0), 10.0);
         assert_eq!(spacing("-2px").unwrap().to_px(10.0), -2.0);
         assert_eq!(spacing("3PT").unwrap().to_css(), "3pt");
+        assert_eq!(spacing("2ex").unwrap().to_px(10.0), 10.0);
+        assert_eq!(spacing("2ch").unwrap().to_px(10.0), 10.0);
+        assert_eq!(spacing("1cap").unwrap().to_px(10.0), 10.0);
+        assert_eq!(spacing("1ic").unwrap().to_px(10.0), 10.0);
+        assert_eq!(spacing("1lh").unwrap().to_px(10.0), 10.0);
+        assert_eq!(spacing("2rch").unwrap().to_px(10.0), 10.0);
+        assert_eq!(
+            spacing("2ch").unwrap().to_px_with_metrics(
+                10.0,
+                FontRelativeMetrics {
+                    zero_advance: 7.5,
+                    ..FontRelativeMetrics::fallback(10.0)
+                },
+                RootFontMetrics::fallback(10.0),
+            ),
+            15.0
+        );
         for text in [
             "0",
             "1",
@@ -451,7 +516,6 @@ mod tests {
             "1px ",
             "1px 2px",
             "calc(1px)",
-            "1ex",
             "1vw",
             "",
         ] {

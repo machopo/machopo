@@ -53,6 +53,18 @@ pub enum SpecifiedImage {
     Set(Arc<[SpecifiedImageSetOption]>),
 }
 
+impl SpecifiedImage {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        match self {
+            Self::None | Self::Url(_) => false,
+            Self::Gradient(gradient) => gradient.uses_local_font_metric(),
+            Self::Set(options) => options
+                .iter()
+                .any(|option| option.image.uses_local_font_metric()),
+        }
+    }
+}
+
 /// One option of an `image-set()` as written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecifiedImageSetOption {
@@ -493,6 +505,33 @@ fn should_write_gradient_interpolation(
 }
 
 impl SpecifiedGradient {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        let kind_uses = match &self.kind {
+            SpecifiedGradientKind::Linear(_) => false,
+            SpecifiedGradientKind::Radial { size, position, .. } => {
+                size.as_ref().is_some_and(|s| match s {
+                    SpecifiedRadialSize::Extent(_) => false,
+                    SpecifiedRadialSize::Circle(len) => len.uses_local_font_metric(),
+                    SpecifiedRadialSize::Ellipse(rx, ry) => {
+                        rx.uses_local_font_metric() || ry.uses_local_font_metric()
+                    }
+                }) || position
+                    .as_ref()
+                    .is_some_and(SpecifiedPosition::uses_local_font_metric)
+            }
+        };
+        kind_uses
+            || self.items.iter().any(|item| match item {
+                SpecifiedGradientItem::Stop(color, pos) => {
+                    color.uses_local_font_metric()
+                        || pos
+                            .as_ref()
+                            .is_some_and(LengthPercentage::uses_local_font_metric)
+                }
+                SpecifiedGradientItem::Hint(pos) => pos.uses_local_font_metric(),
+            })
+    }
+
     /// The inside of the function.
     fn parse<'i>(
         input: &mut Parser<'i, '_>,
@@ -993,6 +1032,13 @@ pub enum SpecifiedPositionComponent {
 }
 
 impl SpecifiedPositionComponent {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        match self {
+            Self::Center | Self::Side(_, None) => false,
+            Self::Side(_, Some(lp)) | Self::Offset(lp) => lp.uses_local_font_metric(),
+        }
+    }
+
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> PositionComponent {
         let start = |offset| PositionComponent {
             from_end: false,
@@ -1104,6 +1150,12 @@ pub(crate) fn position_component_to_css(value: &PositionComponent, dest: &mut St
 pub struct SpecifiedPosition {
     pub(crate) x: SpecifiedPositionComponent,
     pub(crate) y: SpecifiedPositionComponent,
+}
+
+impl SpecifiedPosition {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        self.x.uses_local_font_metric() || self.y.uses_local_font_metric()
+    }
 }
 
 /// A keyword of `<bg-position>`.
@@ -1293,6 +1345,20 @@ pub enum SpecifiedBackgroundSize {
 
 impl SpecifiedBackgroundSize {
     pub(crate) const AUTO: Self = Self::Explicit(None, None);
+
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        match self {
+            Self::Cover | Self::Contain => false,
+            Self::Explicit(w, h) => {
+                w.as_ref()
+                    .is_some_and(LengthPercentage::uses_local_font_metric)
+                    || h.as_ref().is_some_and(|h| {
+                        h.as_ref()
+                            .is_some_and(LengthPercentage::uses_local_font_metric)
+                    })
+            }
+        }
+    }
 
     pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
         let auto_or = |i: &mut Parser<'i, '_>| {

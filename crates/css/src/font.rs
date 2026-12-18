@@ -166,6 +166,10 @@ const FONT_SIZE_KEYWORDS: [(&str, f32); 8] = [
 const FONT_SIZE_RATIO: f32 = 1.2;
 
 impl FontSize {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        matches!(self, Self::LengthPercentage(lp) if lp.uses_local_font_metric())
+    }
+
     pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
         let keyword: ParseResult<'i, Self> = input.try_parse(|i| {
             let location = i.current_source_location();
@@ -298,6 +302,10 @@ pub enum LineHeightValue {
 }
 
 impl LineHeightValue {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        matches!(self, Self::LengthPercentage(lp) if lp.uses_local_font_metric())
+    }
+
     pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching("normal"))

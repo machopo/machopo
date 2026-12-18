@@ -62,6 +62,16 @@ pub enum SpecifiedFilter {
     DropShadow(SpecifiedShadow),
 }
 
+impl SpecifiedFilter {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        match self {
+            Self::Blur(Some(len)) => len.uses_local_font_metric(),
+            Self::DropShadow(shadow) => shadow.uses_local_font_metric(),
+            Self::Blur(None) | Self::Amount(..) | Self::HueRotate(_) => false,
+        }
+    }
+}
+
 /// `none | <filter-function>+`; `none` is the empty list.
 pub(crate) fn parse_filter<'i>(
     input: &mut Parser<'i, '_>,

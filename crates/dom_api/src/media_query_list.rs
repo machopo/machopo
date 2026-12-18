@@ -20,16 +20,28 @@ use crate::interfaces::MediaQueryListEventInit;
 use crate::typed::{Callback, DomStr, ScriptHost};
 use crate::{ApiCx, ApiError, OpFront};
 
-/// What media queries see for `document`: its frame's viewport and device
-/// pixel ratio, as laid out last (none: a 0 by 0 one at 1x, for a
-/// document no frame shows).
-pub(crate) fn environment<'gc>(cx: &ApiCx<'_, 'gc>, document: NodeRef<'gc>) -> MediaEnvironment {
-    let viewport = cx.peek_layout(document, |layout| layout.viewport());
-    MediaEnvironment {
-        width: viewport.map_or(0.0, |viewport| viewport.size.width),
-        height: viewport.map_or(0.0, |viewport| viewport.size.height),
-        device_pixel_ratio: viewport.map_or(1.0, |viewport| viewport.device_scale_factor),
-    }
+/// What media queries see for `document`: its frame's viewport, device pixel
+/// ratio, and (when `needs_font_metrics`) initial font metrics, as laid out
+/// last (none: a 0 by 0 one at 1x, for a document no frame shows).
+pub(crate) fn environment_for<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    needs_font_metrics: bool,
+) -> MediaEnvironment {
+    let found = cx.peek_layout(document, |layout| {
+        let viewport = layout.viewport();
+        let env = MediaEnvironment::new(
+            viewport.size.width,
+            viewport.size.height,
+            viewport.device_scale_factor,
+        );
+        if needs_font_metrics {
+            env.with_initial_font(layout.initial_font_metrics())
+        } else {
+            env
+        }
+    });
+    found.unwrap_or_else(|| MediaEnvironment::new(0.0, 0.0, 1.0))
 }
 
 /// `window.matchMedia(query)`: a new list of the window's document, with
@@ -41,7 +53,7 @@ pub(crate) fn match_media<'gc>(
 ) -> Result<Gc<'gc, EventTargetImpl>, ApiError> {
     let document = cx.window_document(this);
     let queries = MediaQueryList::parse(query);
-    let matches = queries.matches(&environment(cx, document));
+    let matches = queries.matches(&environment_for(cx, document, queries.uses_font_metrics()));
     Ok(cx.create_media_query_list(document, Arc::new(queries), matches))
 }
 
@@ -53,14 +65,14 @@ pub(crate) fn media<'gc>(
     Ok(DomStr::fresh(cx.media_query_list_queries(this).to_css()))
 }
 
-/// The list's queries evaluated now, kept as its result: whether that
-/// differs from the one it had.
-fn update_matches<'gc>(cx: &ApiCx<'_, 'gc>, list: Gc<'gc, EventTargetImpl>) -> bool {
+/// The list's queries evaluated now, kept as its result: `Some(matches)` if
+/// that differs from the one it had.
+fn update_matches<'gc>(cx: &ApiCx<'_, 'gc>, list: Gc<'gc, EventTargetImpl>) -> Option<bool> {
     let document = cx.media_query_list_document(list);
-    let matches = cx
-        .media_query_list_queries(list)
-        .matches(&environment(cx, document));
+    let queries = cx.media_query_list_queries(list);
+    let matches = queries.matches(&environment_for(cx, document, queries.uses_font_metrics()));
     cx.set_media_query_list_matches(list, matches)
+        .then_some(matches)
 }
 
 /// `matches`: the queries evaluated now (Blink's `UpdateMatches`).
@@ -69,9 +81,8 @@ pub(crate) fn matches<'gc>(
     this: Gc<'gc, EventTargetImpl>,
 ) -> Result<bool, ApiError> {
     let document = cx.media_query_list_document(this);
-    let matches = cx
-        .media_query_list_queries(this)
-        .matches(&environment(cx, document));
+    let queries = cx.media_query_list_queries(this);
+    let matches = queries.matches(&environment_for(cx, document, queries.uses_font_metrics()));
     cx.set_media_query_list_matches(this, matches);
     Ok(matches)
 }
@@ -177,11 +188,11 @@ pub(crate) fn event_matches<'gc>(
 pub fn report_media_query_changes<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
     let changed: Vec<(Persistent<EventTargetImpl>, Persistent<Event>)> = host.mutate(|cx| {
         let document = document.get(cx.gc);
-        let environment = environment(cx, document);
+        let environment = environment_for(cx, document, false);
         cx.media_query_lists_to_evaluate(document, environment)
             .into_iter()
-            .filter(|&list| update_matches(cx, list))
-            .map(|list| {
+            .filter_map(|list| update_matches(cx, list).map(|matches| (list, matches)))
+            .map(|(list, matches)| {
                 let event = cx.create_event(
                     names::event::CHANGE,
                     EventFlags {
@@ -192,7 +203,6 @@ pub fn report_media_query_changes<H: ScriptHost>(host: &mut H, document: &NodeRo
                         .map(|window| cx.window_context(window)),
                 );
                 let media = cx.media_query_list_queries(list).to_css();
-                let matches = cx.media_query_list_queries(list).matches(&environment);
                 cx.set_media_query_list_event_data(event, &media, matches);
                 (Persistent::new(cx.gc, list), Persistent::new(cx.gc, event))
             })

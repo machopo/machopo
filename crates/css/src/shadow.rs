@@ -22,6 +22,23 @@ pub struct SpecifiedShadow {
 }
 
 impl SpecifiedShadow {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        self.x.uses_local_font_metric()
+            || self.y.uses_local_font_metric()
+            || self
+                .blur
+                .as_ref()
+                .is_some_and(Length::uses_local_font_metric)
+            || self
+                .spread
+                .as_ref()
+                .is_some_and(Length::uses_local_font_metric)
+            || self
+                .color
+                .as_ref()
+                .is_some_and(SpecifiedColor::uses_local_font_metric)
+    }
+
     /// `inset? && <length>{2,4} && <color>?`: the parts in any order, the
     /// lengths together; the blur not negative. A `text` shadow's are
     /// `<length>{2,3} && <color>?`.

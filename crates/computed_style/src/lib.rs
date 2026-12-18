@@ -3572,6 +3572,47 @@ pub struct Backgrounds {
     pub background_origin: Arc<[BackgroundBox]>,
 }
 
+/// Packed environment-dependent length unit flags on [`ComputedStyle`]
+/// (Blink's `HasViewportUnits` / `HasGlyphRelativeUnits` / `HasRootFontRelativeUnits`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnitFlags(u8);
+
+impl UnitFlags {
+    pub const NONE: Self = Self(0);
+    /// Viewport-relative units (`vw`, `vh`, `vmin`, `vmax`, `s`/`l`/`d` variants).
+    pub const VIEWPORT: Self = Self(1 << 0);
+    /// Element font-metric units (`ex`, `cap`, `ch`, `ic`, or `lh` under
+    /// `line-height: normal`).
+    pub const FONT_METRIC: Self = Self(1 << 1);
+    /// Root font-metric units (`rex`, `rcap`, `rch`, `ric`, `rlh`).
+    pub const ROOT_FONT_METRIC: Self = Self(1 << 2);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn has_viewport(self) -> bool {
+        self.0 & Self::VIEWPORT.0 != 0
+    }
+
+    #[inline]
+    pub const fn has_font_metric(self) -> bool {
+        self.0 & Self::FONT_METRIC.0 != 0
+    }
+
+    #[inline]
+    pub const fn has_root_font_metric(self) -> bool {
+        self.0 & Self::ROOT_FONT_METRIC.0 != 0
+    }
+}
+
 /// The computed style of one element: highest-frequency core scalars inline,
 /// bulk and rare property groups behind `Arc` (Blink's `ComputedStyleBase`
 /// layout).
@@ -3605,11 +3646,11 @@ pub struct ComputedStyle {
     /// Not in a group: the UA stylesheet sets it on most block elements
     /// (`isolate`), which would copy the group for each.
     pub unicode_bidi: UnicodeBidi,
-    /// A value of it came from a viewport unit (`vw`): it is styled again
-    /// when the viewport changes (Blink's `HasViewportUnits`). Not
-    /// inherited: a child takes the parent's computed px, and is styled
-    /// again with it.
-    pub has_viewport_units: bool,
+    /// Environment-dependent length units used while computing this style
+    /// (viewport units, element font-metric units, root font-metric units).
+    /// Not inherited: a child takes the parent's computed px and is styled
+    /// again with it when invalidated.
+    pub unit_flags: UnitFlags,
     /// A property that doesn't inherit took its parent's value (`inherit`;
     /// Blink's `HasExplicitInheritance`): the element is styled again when
     /// its parent's non-inherited values change, not only its inherited
@@ -3699,7 +3740,7 @@ impl PartialEq for ComputedStyle {
             appearance,
             effective_appearance,
             unicode_bidi,
-            has_viewport_units,
+            unit_flags,
             explicit_inheritance,
             color,
             line_height,
@@ -3740,7 +3781,7 @@ impl PartialEq for ComputedStyle {
             && *appearance == other.appearance
             && *effective_appearance == other.effective_appearance
             && *unicode_bidi == other.unicode_bidi
-            && *has_viewport_units == other.has_viewport_units
+            && *unit_flags == other.unit_flags
             && *explicit_inheritance == other.explicit_inheritance
             && *color == other.color
             && *line_height == other.line_height
@@ -3802,7 +3843,7 @@ impl ComputedStyle {
             appearance: Appearance::None,
             effective_appearance: EffectiveAppearance::None,
             unicode_bidi: UnicodeBidi::Normal,
-            has_viewport_units: false,
+            unit_flags: UnitFlags::NONE,
             explicit_inheritance: false,
 
             // `CanvasText`.
@@ -3973,13 +4014,13 @@ impl ComputedStyle {
     /// immediately dropping `INITIAL`'s 9 non-inherited `Arc` groups; Blink's
     /// `ComputedStyleBuilder::CopyNonInheritedFromCached`).
     ///
-    /// `has_viewport_units` starts at `non_inherited_viewport_units`; callers
-    /// running inherited declarations OR any inherited viewport usage onto it.
+    /// `unit_flags` starts at `non_inherited_unit_flags`; callers running
+    /// inherited declarations OR any inherited unit usage onto it.
     #[allow(clippy::clone_on_copy)]
     pub fn from_inherited_and_non_inherited(
         parent: &Self,
         source: &Self,
-        non_inherited_viewport_units: bool,
+        non_inherited_unit_flags: UnitFlags,
     ) -> Self {
         let Self {
             // Non-inherited inline core (copied from `source`).
@@ -3998,7 +4039,7 @@ impl ComputedStyle {
             appearance,
             effective_appearance,
             unicode_bidi,
-            has_viewport_units: _,
+            unit_flags: _,
             explicit_inheritance,
             // Non-inherited `Arc` groups (shared from `source`).
             box_data,
@@ -4044,7 +4085,7 @@ impl ComputedStyle {
                     appearance: *appearance,
                     effective_appearance: *effective_appearance,
                     unicode_bidi: *unicode_bidi,
-                    has_viewport_units: non_inherited_viewport_units,
+                    unit_flags: non_inherited_unit_flags,
                     explicit_inheritance: *explicit_inheritance,
                     $($field: parent.$field.clone(),)*
                     font: parent.font.clone(),
@@ -4071,6 +4112,21 @@ impl ComputedStyle {
         INITIAL.with(|initial| initial.rare_inherited.applied_text_decorations.clone())
     }
 
+    #[inline]
+    pub const fn has_viewport_units(&self) -> bool {
+        self.unit_flags.has_viewport()
+    }
+
+    #[inline]
+    pub const fn has_font_metric_units(&self) -> bool {
+        self.unit_flags.has_font_metric()
+    }
+
+    #[inline]
+    pub const fn has_root_font_metric_units(&self) -> bool {
+        self.unit_flags.has_root_font_metric()
+    }
+
     #[allow(clippy::clone_on_copy)]
     fn inherit_with_border(parent: &Self, initial: &Self, border: Arc<BorderData>) -> Self {
         macro_rules! from_parent {
@@ -4091,7 +4147,7 @@ impl ComputedStyle {
                     appearance: initial.appearance,
                     effective_appearance: initial.effective_appearance,
                     unicode_bidi: initial.unicode_bidi,
-                    has_viewport_units: initial.has_viewport_units,
+                    unit_flags: initial.unit_flags,
                     explicit_inheritance: initial.explicit_inheritance,
                     $($field: parent.$field.clone(),)*
                     font: parent.font.clone(),
@@ -5162,9 +5218,10 @@ mod tests {
         source.backgrounds_mut().background_clip = Arc::new([BackgroundBox::ContentBox]);
         source.svg_non_inherited_mut().x = LengthPercentage::Px(11.0);
         source.rare_mut().outline_offset = 4.0;
-        source.has_viewport_units = true;
+        source.unit_flags = UnitFlags::VIEWPORT;
 
-        let combined = ComputedStyle::from_inherited_and_non_inherited(&parent, &source, false);
+        let combined =
+            ComputedStyle::from_inherited_and_non_inherited(&parent, &source, UnitFlags::NONE);
         assert_eq!(combined.color, parent.color);
         assert_eq!(combined.line_height, parent.line_height);
         assert!(combined.inside_blocking_wheel_event_handler);
@@ -5181,7 +5238,7 @@ mod tests {
         assert_eq!(combined.position, Position::Relative);
         assert_eq!(combined.opacity, 0.5);
         assert_eq!(combined.background_color, source.background_color);
-        assert!(!combined.has_viewport_units);
+        assert!(!combined.has_viewport_units());
         assert!(Arc::ptr_eq(&combined.box_data, &source.box_data));
         assert!(Arc::ptr_eq(&combined.surround, &source.surround));
         assert!(Arc::ptr_eq(&combined.border, &source.border));
@@ -5195,8 +5252,14 @@ mod tests {
         ));
         assert!(Arc::ptr_eq(&combined.rare, &source.rare));
 
-        let with_vw = ComputedStyle::from_inherited_and_non_inherited(&parent, &source, true);
-        assert!(with_vw.has_viewport_units);
+        let with_vw = ComputedStyle::from_inherited_and_non_inherited(
+            &parent,
+            &source,
+            UnitFlags::VIEWPORT.union(UnitFlags::FONT_METRIC),
+        );
+        assert!(with_vw.has_viewport_units());
+        assert!(with_vw.has_font_metric_units());
+        assert!(!with_vw.has_root_font_metric_units());
         assert!(Arc::ptr_eq(
             &ComputedStyle::empty_applied_text_decorations(),
             &ComputedStyle::initial()

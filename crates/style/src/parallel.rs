@@ -23,7 +23,7 @@ use smallvec::SmallVec;
 use style_resolver::animation_style;
 use style_resolver::cascade::{
     Block, BlockSource, Blocks, CascadePriority, Environment, MatchedPropertiesCache, Position,
-    cascade_blocks_l1_l2, cascade_highlight, push_block, push_presentational_hints,
+    cascade_blocks_l1_l2, push_block, push_presentational_hints, try_cascade_highlight,
 };
 
 use crate::bloom::StyleBloom;
@@ -117,14 +117,16 @@ const PSEUDO_POPOVER_OPEN: u32 = 1 << 29;
 const PSEUDO_FULLSCREEN: u32 = 1 << 30;
 
 // Per-node output flags written by workers (`StyleOutput::Styled::out_flags`).
-pub(crate) const OUT_STYLE_CHANGED: u8 = 1 << 0;
-pub(crate) const OUT_RENDERED: u8 = 1 << 1;
-pub(crate) const OUT_NEEDS_CONTENT_ATTR: u8 = 1 << 2;
-pub(crate) const OUT_VIEWPORT_USED: u8 = 1 << 3;
-pub(crate) const OUT_DELEGATE_CHILDREN_ELEMENT: u8 = 1 << 4;
-pub(crate) const OUT_DELEGATE_CHILDREN_SUBTREE: u8 = 1 << 5;
-pub(crate) const OUT_DELEGATE_CHILDREN_ANIMATED: u8 = 1 << 6;
-pub(crate) const OUT_CLEAR_EXPLICIT_INHERITANCE: u8 = 1 << 7;
+pub(crate) const OUT_STYLE_CHANGED: u16 = 1 << 0;
+pub(crate) const OUT_RENDERED: u16 = 1 << 1;
+pub(crate) const OUT_NEEDS_CONTENT_ATTR: u16 = 1 << 2;
+pub(crate) const OUT_VIEWPORT_USED: u16 = 1 << 3;
+pub(crate) const OUT_DELEGATE_CHILDREN_ELEMENT: u16 = 1 << 4;
+pub(crate) const OUT_DELEGATE_CHILDREN_SUBTREE: u16 = 1 << 5;
+pub(crate) const OUT_DELEGATE_CHILDREN_ANIMATED: u16 = 1 << 6;
+pub(crate) const OUT_CLEAR_EXPLICIT_INHERITANCE: u16 = 1 << 7;
+pub(crate) const OUT_FONT_METRIC_USED: u16 = 1 << 8;
+pub(crate) const OUT_ROOT_FONT_METRIC_USED: u16 = 1 << 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -179,7 +181,7 @@ pub(crate) enum StyleOutput {
         style: Arc<ComputedStyle>,
         pseudo: Option<Box<PseudoStyles>>,
         presentation: Option<(Arc<CssPropertyValueSet>, Option<NonZeroU64>)>,
-        out_flags: u8,
+        out_flags: u16,
     },
 }
 
@@ -1904,7 +1906,6 @@ pub(crate) struct ParallelShared<'s> {
     pub(crate) author: &'s [ParallelAuthorIndex<'s>],
     pub(crate) env: Environment,
     pub(crate) initial: &'s ComputedStyle,
-    pub(crate) root_font_size: f32,
     pub(crate) is_html_document: bool,
     pub(crate) quirks: bool,
     pub(crate) has_seen_animations: bool,
@@ -2705,6 +2706,15 @@ fn style_single_node<'s>(
         in_top_layer,
         pseudo: None,
     };
+    let delegate_node = |out_slot: &mut StyleOutput| {
+        *out_slot = StyleOutput::Delegate {
+            parent_style: parents.style.clone(),
+            layout_parent: parents.layout.clone(),
+            rendered: parents.rendered,
+            parent_changed: parents.changed,
+            mode,
+        };
+    };
     let mut style = {
         let mut merged_own: Blocks<'_>;
         let own_blocks: &[Block<'_>] = if inline.is_some() || presentation.is_some() {
@@ -2744,44 +2754,54 @@ fn style_single_node<'s>(
         } else {
             &matched_rules[0]
         };
-        cascade_blocks_l1_l2(
+        if own_blocks
+            .iter()
+            .any(|(_, block, _, _)| block.uses_local_font_metric())
+        {
+            delegate_node(out_slot);
+            return None;
+        }
+        let Some(style) = cascade_blocks_l1_l2(
             own_blocks,
             &parents.style,
             &parents.layout,
             position,
-            shared.root_font_size,
             shared.env,
             all_longhands,
             Some(&parents.style),
             &mut scratch.mpc_l1,
             shared.l2_mpc,
-        )
+        ) else {
+            delegate_node(out_slot);
+            return None;
+        };
+        style
     };
 
     let element_rendered = parents.rendered && style.display != Display::None;
     // If this element would start a new CSS animation or transition, delegate
     // it (and its subtree) cleanly to single-threaded `Walk` in Phase 3.
     if animation_style::may_start_change(old, &style, element_rendered, false) {
-        *out_slot = StyleOutput::Delegate {
-            parent_style: parents.style.clone(),
-            layout_parent: parents.layout.clone(),
-            rendered: parents.rendered,
-            parent_changed: parents.changed,
-            mode,
-        };
+        delegate_node(out_slot);
         return None;
     }
 
     // `::selection` highlight cascade.
     if !matched_rules[5].is_empty() {
+        if matched_rules[5]
+            .iter()
+            .any(|(_, block, _, _)| block.uses_local_font_metric())
+        {
+            delegate_node(out_slot);
+            return None;
+        }
         let inherited = style.rare_inherited.highlight.clone();
-        let (highlight, variables) = cascade_highlight(
-            &matched_rules[5],
-            &style,
-            inherited.as_deref(),
-            shared.root_font_size,
-            shared.env,
-        );
+        let Some((highlight, variables)) =
+            try_cascade_highlight(&matched_rules[5], &style, inherited.as_deref(), shared.env)
+        else {
+            delegate_node(out_slot);
+            return None;
+        };
         let style_mut = Arc::make_mut(&mut style);
         style_mut.rare_inherited_mut().highlight = Some(Arc::new(highlight));
         if variables.is_some() {
@@ -2795,14 +2815,14 @@ fn style_single_node<'s>(
         collect_flat_marker_blocks(tree, shared, scratch, idx, &keys, &mut matched_rules[3]);
     }
 
-    let mut out_flags = 0u8;
+    let mut out_flags = 0u16;
     let mut pseudo_styles = PseudoStyles::default();
     let pseudo_layout_parent: &ComputedStyle = if style.display == Display::Contents {
         &parents.layout
     } else {
         &style
     };
-    let mut viewport_used = style.has_viewport_units;
+    let mut unit_flags = style.unit_flags;
 
     for (pseudo, blocks) in [
         (PseudoId::Before, matched_rules[1].as_slice()),
@@ -2820,6 +2840,13 @@ fn style_single_node<'s>(
             blocks.is_empty()
         } {
             continue;
+        }
+        if blocks
+            .iter()
+            .any(|(_, block, _, _)| block.uses_local_font_metric())
+        {
+            delegate_node(out_slot);
+            return None;
         }
         let applies: fn(LonghandId) -> bool = if marker {
             LonghandId::applies_to_marker
@@ -2841,29 +2868,25 @@ fn style_single_node<'s>(
             in_top_layer: backdrop,
             pseudo: Some(pseudo),
         };
-        let pseudo_style = cascade_blocks_l1_l2(
+        let Some(pseudo_style) = cascade_blocks_l1_l2(
             blocks,
             &style,
             this_layout_parent,
             pseudo_pos,
-            shared.root_font_size,
             shared.env,
             applies,
             None,
             &mut scratch.mpc_l1,
             shared.l2_mpc,
-        );
+        ) else {
+            delegate_node(out_slot);
+            return None;
+        };
         let pseudo_rendered = element_rendered
             && pseudo_style.display != Display::None
             && (marker || backdrop || pseudo_style.rare.content != Content::None);
         if pseudo_rendered && animation_style::may_start(&pseudo_style) {
-            *out_slot = StyleOutput::Delegate {
-                parent_style: parents.style.clone(),
-                layout_parent: parents.layout.clone(),
-                rendered: parents.rendered,
-                parent_changed: parents.changed,
-                mode,
-            };
+            delegate_node(out_slot);
             return None;
         }
         if let Content::Items(items) = &pseudo_style.rare.content
@@ -2873,7 +2896,7 @@ fn style_single_node<'s>(
         {
             out_flags |= OUT_NEEDS_CONTENT_ATTR;
         }
-        viewport_used |= pseudo_style.has_viewport_units;
+        unit_flags = unit_flags.union(pseudo_style.unit_flags);
         let slot = match pseudo {
             PseudoId::Before => &mut pseudo_styles.before,
             PseudoId::After => &mut pseudo_styles.after,
@@ -2901,8 +2924,14 @@ fn style_single_node<'s>(
     if element_rendered {
         out_flags |= OUT_RENDERED;
     }
-    if viewport_used {
+    if unit_flags.has_viewport() {
         out_flags |= OUT_VIEWPORT_USED;
+    }
+    if unit_flags.has_font_metric() {
+        out_flags |= OUT_FONT_METRIC_USED;
+    }
+    if unit_flags.has_root_font_metric() {
+        out_flags |= OUT_ROOT_FONT_METRIC_USED;
     }
 
     // Propagate inherited / display / explicit-inheritance / animation changes.
@@ -2984,7 +3013,7 @@ fn all_longhands(_: LonghandId) -> bool {
 /// Checks whether any flattened child of `idx` had `explicit_inheritance` in
 /// its previous style (for `LocalOnly` with unflattened children, returns `true`
 /// conservatively so Phase 3 handles child propagation and lazy bit clearing).
-fn check_flat_explicit_inheritance(tree: &FlatTree, idx: u32, out_flags: &mut u8) -> bool {
+fn check_flat_explicit_inheritance(tree: &FlatTree, idx: u32, out_flags: &mut u16) -> bool {
     let first = tree.first_child[idx as usize];
     if first == NONE_IDX {
         // `LocalOnly` has unflattened element children; be conservative.

@@ -283,6 +283,23 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// Resolves CSS Values 4 font-relative metrics (`ex`, `cap`, `ch`, `ic`,
+    /// and `normal` `lh`) for `font` (used by Canvas 2D `font`,
+    /// `letterSpacing`, and `wordSpacing`). Falls back to CSS Values 4
+    /// synthetic metrics on headless mocks.
+    fn font_relative_metrics(
+        &self,
+        font: &computed_style::FontDescription,
+    ) -> css::FontRelativeMetrics {
+        css::FontRelativeMetrics::fallback(font.size)
+    }
+
+    /// Resolves [`css::RootFontMetrics`] for the initial CSS font (`16px`,
+    /// `line-height: normal`), used by `@media` and `<img sizes>`.
+    fn initial_font_metrics(&self) -> css::RootFontMetrics {
+        css::RootFontMetrics::INITIAL_FALLBACK
+    }
+
     /// The boxes of text `text`'s data from `start` to `end` (UTF-16 code
     /// units), CSS px of the viewport (scrolled, unless it is in a box
     /// fixed to it), as last laid out (Blink's

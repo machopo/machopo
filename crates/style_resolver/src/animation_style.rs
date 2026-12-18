@@ -23,8 +23,8 @@ use css::properties::LonghandId;
 use css::{CssPropertyValueSet, KeyframesRule};
 
 use crate::cascade::{
-    Block, BlockSource, Blocks, CascadePriority, Environment, MatchedPropertiesCache, Position,
-    cascade_blocks,
+    Block, BlockSource, Blocks, CascadeFonts, CascadePriority, Environment, MatchedPropertiesCache,
+    Position, cascade_blocks,
 };
 use crate::theme;
 
@@ -37,7 +37,8 @@ pub trait Restyle {
     fn with_keyframe(&self, block: &CssPropertyValueSet) -> ComputedStyle;
     /// The style it inherits from.
     fn parent(&self) -> &ComputedStyle;
-    fn root_font_size(&self) -> f32;
+    fn root_font(&self) -> css::RootFontMetrics;
+    fn font_generation(&self) -> (u64, u64);
     /// The viewport's width and height, in px.
     fn viewport(&self) -> (f32, f32);
 }
@@ -52,7 +53,6 @@ pub struct Recascade<'a, 'b> {
     pub parent: &'b ComputedStyle,
     pub layout_parent: &'b ComputedStyle,
     pub is_root: bool,
-    pub root_font_size: f32,
     pub env: Environment,
     /// The form control the element is, if any (a pseudo-element is none).
     pub control: Option<theme::Control>,
@@ -70,6 +70,9 @@ pub struct Recascade<'a, 'b> {
     pub in_top_layer: bool,
     /// The pseudo-element it is of its parent, if it is one.
     pub pseudo: Option<PseudoId>,
+    /// Lazy font-metrics inputs for `ex`/`cap`/`ch`/`ic`, `lh` under
+    /// `line-height: normal`, and unresolved root font metrics.
+    pub fonts: CascadeFonts<'b>,
 }
 
 impl Recascade<'_, '_> {
@@ -97,12 +100,12 @@ impl Recascade<'_, '_> {
                 self.parent,
                 self.layout_parent,
                 position,
-                self.root_font_size,
                 self.env,
                 self.applies,
                 font_size,
                 self.shared_parent,
                 cache,
+                self.fonts,
             );
         };
         let mut blocks: Blocks<'_> = Blocks::with_capacity(self.blocks.len().saturating_add(1));
@@ -117,12 +120,12 @@ impl Recascade<'_, '_> {
             self.parent,
             self.layout_parent,
             position,
-            self.root_font_size,
             self.env,
             self.applies,
             font_size,
             self.shared_parent,
             cache,
+            self.fonts,
         )
     }
 }
@@ -141,8 +144,12 @@ impl Restyle for Recascade<'_, '_> {
         self.parent
     }
 
-    fn root_font_size(&self) -> f32 {
-        self.root_font_size
+    fn root_font(&self) -> css::RootFontMetrics {
+        self.env.root_font
+    }
+
+    fn font_generation(&self) -> (u64, u64) {
+        self.env.font_generation
     }
 
     fn viewport(&self) -> (f32, f32) {
@@ -351,9 +358,12 @@ pub fn style_change(
     } else {
         base.clone()
     };
-    // A new viewport styles it again, for its keyframes' `vw`s.
-    if entry.animations.css_animations.uses_viewport() && !style.has_viewport_units {
-        Arc::make_mut(&mut style).has_viewport_units = true;
+    // A new viewport, font load, or root font change styles it again for its
+    // keyframes' environment-dependent units.
+    let keyframe_units = entry.animations.css_animations.unit_flags();
+    if !style.unit_flags.contains(keyframe_units) {
+        let style_mut = Arc::make_mut(&mut style);
+        style_mut.unit_flags = style_mut.unit_flags.union(keyframe_units);
     }
     // Those style canceled stay on it: script may still play them.
     entry.animations.keep_canceled();
@@ -451,10 +461,21 @@ fn computed_effect(
     previous: Option<&Arc<KeyframeEffect>>,
     restyle: &dyn Restyle,
 ) -> Arc<KeyframeEffect> {
-    let (root_font_size, viewport) = (restyle.root_font_size(), restyle.viewport());
+    let (root_font, font_generation, viewport) = (
+        restyle.root_font(),
+        restyle.font_generation(),
+        restyle.viewport(),
+    );
     if let Some(previous) = previous
         && previous.source.as_ref().is_some_and(|source| {
-            source.is(&input, base, restyle.parent(), root_font_size, viewport)
+            source.is(
+                &input,
+                base,
+                restyle.parent(),
+                root_font,
+                font_generation,
+                viewport,
+            )
         })
     {
         return previous.clone();
@@ -496,7 +517,8 @@ fn computed_effect(
         input,
         base: base.clone(),
         parent: Arc::new(restyle.parent().clone()),
-        root_font_size,
+        root_font,
+        font_generation,
         viewport,
     };
     Arc::new(KeyframeEffect::new(source, &keyframes, easing))
@@ -541,8 +563,11 @@ mod tests {
         fn parent(&self) -> &ComputedStyle {
             &self.0
         }
-        fn root_font_size(&self) -> f32 {
-            16.0
+        fn root_font(&self) -> css::RootFontMetrics {
+            css::RootFontMetrics::INITIAL_FALLBACK
+        }
+        fn font_generation(&self) -> (u64, u64) {
+            (0, 0)
         }
         fn viewport(&self) -> (f32, f32) {
             (800.0, 600.0)
@@ -666,8 +691,11 @@ mod tests {
             fn parent(&self) -> &ComputedStyle {
                 &self.base
             }
-            fn root_font_size(&self) -> f32 {
-                16.0
+            fn root_font(&self) -> css::RootFontMetrics {
+                css::RootFontMetrics::INITIAL_FALLBACK
+            }
+            fn font_generation(&self) -> (u64, u64) {
+                (0, 0)
             }
             fn viewport(&self) -> (f32, f32) {
                 (800.0, 600.0)

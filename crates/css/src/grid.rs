@@ -17,6 +17,22 @@ use crate::values::{ComputeContext, LengthPercentage, ParseResult, write_number}
 /// A track list as declared: lengths may still be in `em`.
 pub(crate) type SpecifiedTrackList = TrackList<LengthPercentage>;
 
+pub(crate) fn track_size_uses_local_font_metric(size: &TrackSize<LengthPercentage>) -> bool {
+    let breadth = |b: &TrackBreadth<LengthPercentage>| matches!(b, TrackBreadth::LengthPercentage(lp) if lp.uses_local_font_metric());
+    match size {
+        TrackSize::Breadth(b) => breadth(b),
+        TrackSize::MinMax(min, max) => breadth(min) || breadth(max),
+        TrackSize::FitContent(lp) => lp.uses_local_font_metric(),
+    }
+}
+
+pub(crate) fn track_list_uses_local_font_metric(list: &SpecifiedTrackList) -> bool {
+    list.tracks.iter().any(|track| match track {
+        GridTrack::Size(size) => track_size_uses_local_font_metric(size),
+        GridTrack::Repeat(_, sizes, _) => sizes.iter().any(track_size_uses_local_font_metric),
+    })
+}
+
 /// `none | <track-list> | <auto-track-list>`.
 pub(crate) fn parse_track_list<'i>(
     input: &mut Parser<'i, '_>,

@@ -16,12 +16,12 @@ pub(crate) fn box_tree(html: &str) -> (BoxTree, HashMap<String, NodeId>, TextCon
         .clone();
     let mut token = LocalToken::new();
     let mut engine = style::StyleEngine::new();
-    dom.mutate(|cx| engine.recalc_style(cx, &mut token, document.get(cx.gc)));
+    let mut text = TextContext::new(true);
+    dom.mutate(|cx| engine.recalc_style(cx, &mut token, document.get(cx.gc), Some(&mut text)));
     dom.read(|cx| {
         let document = document.get(cx.gc);
         let mut ids = HashMap::new();
         collect_ids(cx, document, &mut ids);
-        let mut text = TextContext::new(true);
         let tree = BoxTree::build(cx, &token, document, &mut text);
         (tree, ids, text)
     })

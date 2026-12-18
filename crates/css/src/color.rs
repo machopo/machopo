@@ -252,6 +252,30 @@ impl ChannelValue {
 }
 
 impl ExtendedSpecifiedColor {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        match self {
+            Self::Resolved(_) => false,
+            Self::Function(func) => func
+                .channels
+                .iter()
+                .any(|c| matches!(c, ChannelValue::Calc(calc) if calc.uses_local_font_metric())),
+            Self::ColorMix(mix) => mix.items.iter().any(|item| {
+                item.color.uses_local_font_metric()
+                    || matches!(&item.weight, Some(MixWeight::Calc(calc)) if calc.uses_local_font_metric())
+            }),
+            Self::RelativeColor(rel) => {
+                rel.origin.uses_local_font_metric()
+                    || rel.channels.iter().any(|c| {
+                        matches!(c, RelativeChannelValue::Calc(calc) if calc.uses_local_font_metric())
+                    })
+                    || matches!(&rel.alpha, Some(RelativeChannelValue::Calc(calc)) if calc.uses_local_font_metric())
+            }
+            Self::LightDark(ld) => {
+                ld.light.uses_local_font_metric() || ld.dark.uses_local_font_metric()
+            }
+        }
+    }
+
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> StyleColor {
         match self {
             Self::Resolved(color)
@@ -767,17 +791,9 @@ const fn percent_scales(space: ColorSpace) -> [f64; 3] {
 }
 
 /// Static evaluation context for math functions with no element-dependent units.
-const NO_ELEMENT: ComputeContext<'static> = ComputeContext {
-    font_size: 0.0,
-    parent_font_size: 0.0,
-    root_font_size: 0.0,
-    em_used: None,
-    viewport: None,
-    system_colors: &gfx::SystemColors::DEFAULT,
-    link_colors: crate::values::TextLinkColors::DEFAULT,
-    color_scheme: UsedColorScheme::Light,
-    color_scheme_used: None,
-};
+const fn no_element() -> ComputeContext<'static> {
+    ComputeContext::plain(0.0)
+}
 
 fn invalid<'i, T>(input: &Parser<'i, '_>) -> ParseResult<'i, T> {
     Err(input.new_custom_error(()))
@@ -928,7 +944,7 @@ fn finish_legacy(
         ));
     }
     let func = SpecifiedColorFunction { space, channels };
-    match func.compute_inner(&NO_ELEMENT, preserve_polar_legacy) {
+    match func.compute_inner(&no_element(), preserve_polar_legacy) {
         StyleColor::Rgba(c) if !has_none => SpecifiedColor::Rgba(c),
         StyleColor::Extended(ext) => {
             let css = ext.resolve_css(&computed_style::ComputedColor::BLACK);
@@ -947,7 +963,7 @@ fn finish_modern(space: ColorSpace, channels: [ChannelValue; 4]) -> SpecifiedCol
     }
     let func = SpecifiedColorFunction { space, channels };
     let css = func
-        .compute(&NO_ELEMENT)
+        .compute(&no_element())
         .resolve_css(&computed_style::ComputedColor::BLACK);
     SpecifiedColor::extended(ExtendedSpecifiedColor::Resolved(css))
 }
@@ -1366,7 +1382,7 @@ mod tests {
         ] {
             assert_eq!(specified_css(input).as_deref(), Some(expected), "{input}");
             assert_eq!(
-                computed_css(input, &NO_ELEMENT).as_deref(),
+                computed_css(input, &no_element()).as_deref(),
                 Some(expected),
                 "computed {input}"
             );
@@ -1429,23 +1445,27 @@ mod tests {
             Some("color(srgb calc(NaN) 0 0)")
         );
         assert_eq!(
-            computed_css("lch(50 calc(infinity) 0)", &NO_ELEMENT).as_deref(),
+            computed_css("lch(50 calc(infinity) 0)", &no_element()).as_deref(),
             Some("lch(50 calc(infinity) 0)")
         );
         assert_eq!(
-            computed_css("lch(50 10 calc(infinity))", &NO_ELEMENT).as_deref(),
+            computed_css("lch(50 10 calc(infinity))", &no_element()).as_deref(),
             Some("lch(50 10 0)")
         );
         assert_eq!(
             computed_css(
                 "rgb(calc(infinity) calc(-infinity) calc(0 / 0))",
-                &NO_ELEMENT
+                &no_element()
             )
             .as_deref(),
             Some("rgb(255, 0, 0)")
         );
         assert_eq!(
-            computed_css("lab(calc(-50) calc(infinity) calc(-infinity))", &NO_ELEMENT).as_deref(),
+            computed_css(
+                "lab(calc(-50) calc(infinity) calc(-infinity))",
+                &no_element()
+            )
+            .as_deref(),
             Some("lab(0 calc(infinity) calc(-infinity))")
         );
     }
@@ -1461,13 +1481,8 @@ mod tests {
         let cx_big = ComputeContext {
             font_size: 20.0,
             parent_font_size: 16.0,
-            root_font_size: 16.0,
             em_used: Some(&em_used),
-            viewport: None,
-            system_colors: &gfx::SystemColors::DEFAULT,
-            link_colors: TextLinkColors::DEFAULT,
-            color_scheme: UsedColorScheme::Light,
-            color_scheme_used: None,
+            ..ComputeContext::plain(16.0)
         };
         assert_eq!(
             computed_css(expr_em, &cx_big).as_deref(),
@@ -1478,15 +1493,8 @@ mod tests {
         let expr_vw = "oklch(calc(0.5 + (0.2 * sign(1vw - 10px))) 0.1 120)";
         let vw_used = Cell::new(false);
         let cx_vw = ComputeContext {
-            font_size: 16.0,
-            parent_font_size: 16.0,
-            root_font_size: 16.0,
-            em_used: None,
             viewport: Some((gfx::SizeF::new(500.0, 400.0), &vw_used)),
-            system_colors: &gfx::SystemColors::DEFAULT,
-            link_colors: TextLinkColors::DEFAULT,
-            color_scheme: UsedColorScheme::Light,
-            color_scheme_used: None,
+            ..ComputeContext::plain(16.0)
         };
         assert_eq!(
             computed_css(expr_vw, &cx_vw).as_deref(),
@@ -1587,18 +1595,18 @@ mod tests {
 
         // Author `hsl()`/`hwb()` powerless hues are preserved inside `color-mix()`.
         assert_eq!(
-            computed_css("color-mix(in hsl, hsl(0 100% 100%), blue)", &NO_ELEMENT).as_deref(),
+            computed_css("color-mix(in hsl, hsl(0 100% 100%), blue)", &no_element()).as_deref(),
             Some("color(srgb 1 0.5 1)")
         );
         assert_eq!(
-            computed_css("color-mix(in hwb, hwb(0 50 50), blue)", &NO_ELEMENT).as_deref(),
+            computed_css("color-mix(in hwb, hwb(0 50 50), blue)", &no_element()).as_deref(),
             Some("color(srgb 0.75 0.25 0.75)")
         );
         // Out-of-range `calc()` weights clamp to `[0%, 100%]` at compute time.
         assert_eq!(
             computed_css(
                 "color-mix(in srgb, red calc(150%), blue calc(-20%))",
-                &NO_ELEMENT
+                &no_element()
             )
             .as_deref(),
             Some("color(srgb 1 0 0)")
@@ -1608,13 +1616,8 @@ mod tests {
         let cx_em = ComputeContext {
             font_size: 20.0,
             parent_font_size: 16.0,
-            root_font_size: 16.0,
             em_used: Some(&em_used),
-            viewport: None,
-            system_colors: &gfx::SystemColors::DEFAULT,
-            link_colors: TextLinkColors::DEFAULT,
-            color_scheme: UsedColorScheme::Light,
-            color_scheme_used: None,
+            ..ComputeContext::plain(16.0)
         };
         assert_eq!(
             computed_css(
@@ -1628,15 +1631,8 @@ mod tests {
 
         let vw_used = Cell::new(false);
         let cx_vw = ComputeContext {
-            font_size: 16.0,
-            parent_font_size: 16.0,
-            root_font_size: 16.0,
-            em_used: None,
             viewport: Some((gfx::SizeF::new(500.0, 400.0), &vw_used)),
-            system_colors: &gfx::SystemColors::DEFAULT,
-            link_colors: TextLinkColors::DEFAULT,
-            color_scheme: UsedColorScheme::Light,
-            color_scheme_used: None,
+            ..ComputeContext::plain(16.0)
         };
         assert_eq!(
             computed_css(
@@ -1675,7 +1671,7 @@ mod tests {
         let cx_light = ComputeContext {
             color_scheme: UsedColorScheme::Light,
             color_scheme_used: Some(&light_flag),
-            ..NO_ELEMENT
+            ..ComputeContext::plain(0.0)
         };
         assert_eq!(
             computed_css("light-dark(rgb(1, 2, 3), rgb(4, 5, 6))", &cx_light).as_deref(),
@@ -1687,7 +1683,7 @@ mod tests {
         let cx_dark = ComputeContext {
             color_scheme: UsedColorScheme::Dark,
             color_scheme_used: Some(&dark_flag),
-            ..NO_ELEMENT
+            ..ComputeContext::plain(0.0)
         };
         assert_eq!(
             computed_css("light-dark(rgb(1, 2, 3), rgb(4, 5, 6))", &cx_dark).as_deref(),
@@ -1701,7 +1697,7 @@ mod tests {
         let cx_dark_link = ComputeContext {
             color_scheme: UsedColorScheme::Dark,
             color_scheme_used: Some(&link_flag),
-            ..NO_ELEMENT
+            ..ComputeContext::plain(0.0)
         };
         assert_eq!(
             computed_css("-webkit-link", &cx_dark_link).as_deref(),
@@ -1719,7 +1715,7 @@ mod tests {
         let cx_custom_link = ComputeContext {
             color_scheme: UsedColorScheme::Dark,
             link_colors: custom_link,
-            ..NO_ELEMENT
+            ..ComputeContext::plain(0.0)
         };
         assert_eq!(
             computed_css("-webkit-link", &cx_custom_link).as_deref(),
@@ -1759,7 +1755,7 @@ mod tests {
         assert_eq!(
             computed_css(
                 "lch(from blue calc((49.44 - l) * infinity) 0 0)",
-                &NO_ELEMENT
+                &no_element()
             )
             .as_deref(),
             Some("lch(100 0 0)")
@@ -1767,28 +1763,28 @@ mod tests {
         assert!(
             computed_css(
                 "hsl(from hsl(50 50 50) h s calc((sin(l * (50rad / (50deg * (180 / pi)))) + 1) * 50))",
-                &NO_ELEMENT
+                &no_element()
             )
             .is_some()
         );
         assert_eq!(
             computed_css(
                 "rgb(from color(srgb none 0.5 0.25 / none) r calc(r + 0) b)",
-                &NO_ELEMENT
+                &no_element()
             )
             .as_deref(),
             Some("color(srgb none 0 0.25 / none)")
         );
         assert_eq!(
-            computed_css("rgb(from rgb(255 0 0 / 0.5) b g r)", &NO_ELEMENT).as_deref(),
+            computed_css("rgb(from rgb(255 0 0 / 0.5) b g r)", &no_element()).as_deref(),
             Some("color(srgb 0 0 1 / 0.501961)")
         );
         assert_eq!(
-            computed_css("rgb(from color(srgb 1 0 0 / 0.5) b g r)", &NO_ELEMENT).as_deref(),
+            computed_css("rgb(from color(srgb 1 0 0 / 0.5) b g r)", &no_element()).as_deref(),
             Some("color(srgb 0 0 1 / 0.5)")
         );
         assert_eq!(
-            computed_css("hsl(339.803 266.585% none)", &NO_ELEMENT).as_deref(),
+            computed_css("hsl(339.803 266.585% none)", &no_element()).as_deref(),
             Some("hsl(339.803 266.585% none)")
         );
         let mut small = String::new();
@@ -1814,7 +1810,7 @@ mod tests {
         let cx_em = ComputeContext {
             font_size: 20.0,
             em_used: Some(&em_flag),
-            ..NO_ELEMENT
+            ..ComputeContext::plain(0.0)
         };
         assert!(
             computed_css(
@@ -1828,7 +1824,7 @@ mod tests {
         let vw_flag = Cell::new(false);
         let cx_vw = ComputeContext {
             viewport: Some((gfx::SizeF::new(500.0, 400.0), &vw_flag)),
-            ..NO_ELEMENT
+            ..ComputeContext::plain(0.0)
         };
         assert!(
             computed_css(

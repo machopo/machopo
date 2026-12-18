@@ -352,6 +352,45 @@ impl DocumentFontSet {
         None
     }
 
+    /// Best already-loaded face covering `U+0020` for CSS font-relative metric
+    /// queries (`ex`, `cap`, `lh`), queueing any matching `Unloaded` face into
+    /// `pending` so empty elements still trigger `@font-face` downloads
+    /// (CSS Fonts 4 § 4.5).
+    pub(crate) fn first_metric_font(
+        &self,
+        slot: usize,
+        attrs: Attributes,
+        pending: &mut Vec<u64>,
+    ) -> Option<SelectedFont> {
+        let group = self.groups.get(slot)?;
+        let ranked = rank_matching_faces(&group.faces, attrs, " ");
+        for idx in ranked {
+            let face = &group.faces[idx];
+            match &face.state {
+                AuthorFontState::Loaded { blob, index }
+                    if font_has_usable_em(blob.as_ref(), *index) =>
+                {
+                    return Some(SelectedFont {
+                        family: group.family_id,
+                        blob: blob.clone(),
+                        index: *index,
+                        synthesis: face.synthesis(attrs),
+                        is_loading_fallback: false,
+                    });
+                }
+                AuthorFontState::Unloaded => {
+                    if !pending.contains(&face.id) {
+                        pending.push(face.id);
+                    }
+                    return None;
+                }
+                AuthorFontState::Loading => return None,
+                AuthorFontState::Loaded { .. } | AuthorFontState::Failed => {}
+            }
+        }
+        None
+    }
+
     /// Matches `cluster_text` against the author family at `slot` using CSS
     /// Fonts 4 § 5.2 distance ranking and reverse cascade order, appending any
     /// encountered `Unloaded` face ID to `pending`.
@@ -1011,6 +1050,69 @@ mod tests {
         assert!(chosen.is_some());
         assert_eq!(chosen.unwrap().blob.data(), AHEM);
         assert!(fonts.take_pending_web_fonts().is_empty());
+    }
+
+    #[test]
+    fn first_metric_font_queues_unloaded_and_font_for_char_honors_unicode_range() {
+        let unloaded = face(10, "LazyMetric", AuthorFontState::Unloaded);
+        let mut no_digits = face(
+            11,
+            "NoDigits",
+            AuthorFontState::Loaded {
+                blob: blob_of(AHEM),
+                index: 0,
+            },
+        );
+        no_digits.unicode_ranges = vec![
+            AuthorUnicodeRange {
+                start: 0x0000,
+                end: 0x002F,
+            },
+            AuthorUnicodeRange {
+                start: 0x003A,
+                end: 0x007F,
+            },
+        ];
+        let fallback_digits = face(
+            12,
+            "FallbackDigits",
+            AuthorFontState::Loaded {
+                blob: blob_of(LATO),
+                index: 0,
+            },
+        );
+        let set = font_set(9, vec![unloaded, no_digits, fallback_digits]);
+        let mut fonts = FontContext::new_test_fonts();
+        fonts.with_document_fonts(Some(set), |fonts| {
+            let lazy = fonts.resolve_family_stack(&[FontFamily::Named("LazyMetric".into())]);
+            assert!(
+                fonts
+                    .first_available_font_for_metrics(&lazy, Attributes::default())
+                    .is_none()
+            );
+            assert_eq!(fonts.take_pending_web_fonts(), vec![10]);
+
+            let stack = fonts.resolve_family_stack(&[
+                FontFamily::Named("NoDigits".into()),
+                FontFamily::Named("FallbackDigits".into()),
+            ]);
+            // `NoDigits` covers space (U+0020) -> first available font is Ahem.
+            let first = fonts
+                .first_available_font_for_metrics(&stack, Attributes::default())
+                .expect("NoDigits covers space");
+            assert_eq!(first.blob.data(), AHEM);
+            // `NoDigits` excludes `'0'` (U+0030) -> `'0'` resolves to `FallbackDigits` (Lato).
+            let zero = fonts
+                .font_for_char_in_families(&stack, Attributes::default(), '0')
+                .expect("FallbackDigits covers '0'");
+            assert_eq!(zero.blob.data(), LATO);
+            // Neither covers `'水'` (U+6C34) (NoDigits excludes it; Lato lacks U+6C34) -> None.
+            assert!(
+                fonts
+                    .font_for_char_in_families(&stack, Attributes::default(), '\u{6C34}')
+                    .is_none()
+            );
+        });
     }
 
     #[test]

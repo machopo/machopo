@@ -1913,11 +1913,7 @@ mod tests {
             @font-face { font-family: Brand; src: url(unlayered.woff2); }
         ";
         let sheet = StyleSheetContents::parse(css, None);
-        let narrow = MediaEnvironment {
-            width: 400.0,
-            height: 600.0,
-            device_pixel_ratio: 1.0,
-        };
+        let narrow = MediaEnvironment::new(400.0, 600.0, 1.0);
         let wide = MediaEnvironment {
             width: 800.0,
             ..narrow

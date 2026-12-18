@@ -314,6 +314,12 @@ impl Calc {
         needs_element(&self.node, false)
     }
 
+    /// Whether this math function contains an element-local font-metric unit
+    /// (`ex`, `cap`, `ch`, `ic`, `lh`).
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        contains_local_font_metric(&self.node)
+    }
+
     /// Lowers this math function into a [`computed_style::RelativeChannel`] by
     /// resolving any element-dependent units against `cx` (setting `em_used` /
     /// `viewport`) and converting `Kind::Percent` against `percent_scale`.
@@ -1422,7 +1428,7 @@ fn parse_absolute<'i>(input: &mut Parser<'i, '_>, kind: Kind) -> ParseResult<'i,
     if needs_element(&calc.node, true) {
         return Err(input.new_custom_error(()));
     }
-    let value = calc.compute(&NO_ELEMENT).number;
+    let value = calc.compute(&no_element()).number;
     Ok(match kind {
         Kind::Angle => clamp_angle(value),
         _ => censor(value),
@@ -1431,17 +1437,29 @@ fn parse_absolute<'i>(input: &mut Parser<'i, '_>, kind: Kind) -> ParseResult<'i,
 
 /// Where a math function is worked out with no element: nothing in it
 /// needs one ([`needs_element`]).
-const NO_ELEMENT: ComputeContext<'static> = ComputeContext {
-    font_size: 0.0,
-    parent_font_size: 0.0,
-    root_font_size: 0.0,
-    em_used: None,
-    viewport: None,
-    system_colors: &gfx::SystemColors::DEFAULT,
-    link_colors: crate::values::TextLinkColors::DEFAULT,
-    color_scheme: computed_style::UsedColorScheme::Light,
-    color_scheme_used: None,
-};
+const fn no_element() -> ComputeContext<'static> {
+    ComputeContext::plain(0.0)
+}
+
+fn contains_local_font_metric(node: &Node) -> bool {
+    match node {
+        Node::Length(_, unit) => unit.is_local_font_metric(),
+        Node::Number(_)
+        | Node::Percent(_)
+        | Node::Angle(_)
+        | Node::Time(_)
+        | Node::Resolution(_)
+        | Node::Channel(..) => false,
+        Node::Product(_, inner) | Node::Negate(inner) => contains_local_font_metric(inner),
+        Node::Sum(nodes)
+        | Node::Min(nodes)
+        | Node::Max(nodes)
+        | Node::Multiply(nodes)
+        | Node::Function(_, _, nodes) => nodes.iter().any(contains_local_font_metric),
+        Node::Clamp(nodes) => nodes.iter().any(contains_local_font_metric),
+        Node::Divide(parts) => parts.iter().any(contains_local_font_metric),
+    }
+}
 
 fn contains_percent(node: &Node) -> bool {
     match node {
@@ -1710,7 +1728,7 @@ pub(crate) fn parse_percentage<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i
         Node::Percent(percent) => Ok(censor(percent)),
         // Of percentages only (`round(10%, 3%)`): a percentage of
         // percentages needs no element.
-        ref node if !needs_element(node, false) => Ok(censor(calc.evaluate(&NO_ELEMENT).percent)),
+        ref node if !needs_element(node, false) => Ok(censor(calc.evaluate(&no_element()).percent)),
         _ => Err(input.new_custom_error(())),
     }
 }

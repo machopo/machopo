@@ -567,6 +567,7 @@ impl FrameView {
     }
 
     fn invalidate_web_fonts(&mut self) {
+        self.style.invalidate_font_metrics();
         self.box_tree = None;
         self.needs_layout = true;
         self.needs_pre_paint = true;
@@ -1662,13 +1663,19 @@ impl FrameView {
     /// Style of the document brought up to date, nothing laid out (Blink's
     /// `Document::UpdateStyleAndLayoutTree`; `getComputedStyle` of what
     /// layout doesn't decide): at the viewport it was last given.
-    pub(crate) fn update_style(&mut self, cx: &Cx<'_, '_>, token: &mut LocalToken) {
+    pub(crate) fn update_style(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        token: &mut LocalToken,
+        text: &mut TextContext,
+    ) {
         // The controls connected since get their UA shadow trees, which
         // style sees (Blink's `ProcessScheduledShadowTreeCreationsNow`).
         cx.create_scheduled_shadow_trees();
         // The `<use>`s whose copies may be out of date copy again (Blink's
         // `SVGUseElement::BuildPendingResource`, before style).
         cx.update_use_trees();
+        let snapshot = self.web_fonts.borrow().snapshot(self.document_node);
         let Self {
             document, style, ..
         } = self;
@@ -1681,7 +1688,9 @@ impl FrameView {
             style.set_url_context(Some(css::UrlContext::new(base, &referrer)));
         }
         trace_event::in_scope(trace_event::trace_event!("Document::UpdateStyle"), || {
-            style.recalc_style(cx, token, document.get(cx.gc));
+            text.with_document_fonts(snapshot, |text| {
+                style.recalc_style(cx, token, document.get(cx.gc), Some(text));
+            });
         });
         let doc_ref = document.get(cx.gc);
         let origin_key = crate::web_fonts::origin_key_for(cx, doc_ref);
@@ -1744,11 +1753,53 @@ impl FrameView {
             .web_fonts
             .borrow_mut()
             .sync_rules(self.document_node, font_rules)
-            && self.box_tree.is_some()
         {
-            self.invalidate_web_fonts();
+            let restyle_fonts = self.style.invalidate_font_metrics();
+            if self.box_tree.is_some() {
+                self.invalidate_web_fonts();
+            }
+            if restyle_fonts {
+                let snapshot = self.web_fonts.borrow().snapshot(self.document_node);
+                text.with_document_fonts(snapshot, |text| {
+                    self.style
+                        .recalc_style(cx, token, self.document.get(cx.gc), Some(text));
+                });
+            }
         }
         self.origin_key = origin_key;
+        // Activate any `@font-face` loads triggered by font-relative CSS units
+        // (`ch`/`ex`/`cap`/`ic`/`lh`) during style recalculation so empty
+        // elements and `getComputedStyle()` settle `local()`/cached faces
+        // synchronously and queue network fetches before layout.
+        const MAX_STYLE_FONT_PASSES: usize = 4;
+        for _ in 0..MAX_STYLE_FONT_PASSES {
+            let pending = text.take_pending_web_fonts();
+            if pending.is_empty() {
+                break;
+            }
+            let outcome = self.web_fonts.borrow_mut().activate_faces(
+                self.document_node,
+                &pending,
+                &self.origin_key,
+                std::time::Instant::now(),
+                |name| text.lookup_local_font(name),
+            );
+            if !outcome.sync_resolved {
+                break;
+            }
+            let restyle_fonts = self.style.invalidate_font_metrics();
+            if self.box_tree.is_some() {
+                self.invalidate_web_fonts();
+            }
+            if !restyle_fonts {
+                break;
+            }
+            let snapshot = self.web_fonts.borrow().snapshot(self.document_node);
+            text.with_document_fonts(snapshot, |text| {
+                self.style
+                    .recalc_style(cx, token, self.document.get(cx.gc), Some(text));
+            });
+        }
     }
 
     /// The viewport a frame not styled yet is given (one whose rendering is
@@ -1787,9 +1838,8 @@ impl FrameView {
             self.device_scale_factor = device_scale_factor;
             self.style.set_viewport(viewport, device_scale_factor);
         }
-        self.update_style(cx, token);
+        self.update_style(cx, token, text);
         layout_dirty |= std::mem::take(&mut self.needs_layout);
-        let token = &*token;
         let mut final_fragment = None;
         let mut first_anchoring = None;
         // Re-run synchronously when matched `Unloaded` faces settle at once via
@@ -1798,6 +1848,7 @@ impl FrameView {
         for attempt in 0..MAX_SYNC_FONT_PASSES {
             let snapshot = self.web_fonts.borrow().snapshot(self.document_node);
             let (updated, fragment) = text.with_document_fonts(snapshot, |text| {
+                let token = &*token;
                 let document = self.document.get(cx.gc);
                 let updated = match &mut self.box_tree {
                     Some(tree) => {
@@ -1854,6 +1905,9 @@ impl FrameView {
                     |name| text.lookup_local_font(name),
                 );
                 if outcome.sync_resolved && attempt.saturating_add(1) < MAX_SYNC_FONT_PASSES {
+                    if self.style.invalidate_font_metrics() {
+                        self.update_style(cx, token, text);
+                    }
                     self.box_tree = None;
                     layout_dirty = true;
                     continue;
@@ -2609,8 +2663,13 @@ impl FrameView {
         cx: &Cx<'_, 'gc>,
         element: NodeRef<'gc>,
         token: &dom::LocalToken,
+        text: &mut TextContext,
     ) -> Option<Arc<computed_style::ComputedStyle>> {
-        self.style.backdrop_style_for(cx, element, token)
+        let snapshot = self.web_fonts.borrow().snapshot(self.document_node);
+        text.with_document_fonts(snapshot, |text| {
+            self.style
+                .backdrop_style_for(cx, element, token, Some(text))
+        })
     }
 
     /// The `@keyframes` named `name` that `element`'s animations find
@@ -3487,11 +3546,11 @@ impl Frame {
             }
             (view.viewport, view.device_scale_factor)
         };
-        Some(css::media::MediaEnvironment {
-            width: viewport.width,
-            height: viewport.height,
-            device_pixel_ratio,
-        })
+        let initial_font = self.shared.with_text(|text| text.initial_font_metrics());
+        Some(
+            css::media::MediaEnvironment::new(viewport.width, viewport.height, device_pixel_ratio)
+                .with_initial_font(initial_font),
+        )
     }
 
     pub(crate) fn set_viewport(&mut self, viewport: SizeF, device_scale_factor: f32) -> bool {
@@ -3941,6 +4000,21 @@ impl dom_api::FrameLayout for Frame {
         Frame::media_environment(self, document)
     }
 
+    fn font_relative_metrics(
+        &self,
+        font: &computed_style::FontDescription,
+    ) -> css::FontRelativeMetrics {
+        let selected = self.selected();
+        let snapshot = selected.web_fonts.borrow().snapshot(selected.document_node);
+        self.shared.with_text(|text| {
+            text.with_document_fonts(snapshot, |text| text.font_relative_metrics(font))
+        })
+    }
+
+    fn initial_font_metrics(&self) -> css::RootFontMetrics {
+        self.shared.with_text(|text| text.initial_font_metrics())
+    }
+
     fn schedule_frame(&mut self) {
         self.widget.schedule_frame();
     }
@@ -4011,7 +4085,7 @@ impl dom_api::FrameLayout for Frame {
         } else {
             view
         };
-        shared.with_token(|token| frame.update_style(cx, token));
+        shared.with_both(|token, text| frame.update_style(cx, token, text));
     }
 
     fn element_box(&self, node: NodeId) -> Option<ElementBox> {
@@ -4452,11 +4526,11 @@ impl dom_api::FrameLayout for Frame {
             selected,
             ..
         } = self;
-        shared.with_token(|token| {
+        shared.with_both(|token, text| {
             if let Some(sub) = view.view_of_mut(*selected) {
-                sub.backdrop_style_for(cx, element, token)
+                sub.backdrop_style_for(cx, element, token, text)
             } else {
-                view.backdrop_style_for(cx, element, token)
+                view.backdrop_style_for(cx, element, token, text)
             }
         })
     }
@@ -9270,5 +9344,118 @@ mod tests {
         // Debug cross-check asserts incremental paint == fresh full paint here!
         page.update(SIZE, 1.0);
         assert_eq!(painted_frame_indices(&page, image_id), vec![1, 1]);
+    }
+
+    #[test]
+    fn font_relative_units_real_metrics_and_web_font_invalidation() {
+        static AHEM: &[u8] = include_bytes!("../../../resources/test_fonts/Ahem.ttf");
+
+        let mut page = Page::new(
+            "<!doctype html><style>
+                @font-face { font-family: LocalAhem; src: local('Ahem'); }
+                html { font-family: CustomAhem; font-size: 20px; }
+                body { margin: 0; }
+                #ahem { font: 20px/1 Ahem; width: 5ch; height: 2lh; }
+                #lato_ref { font: 20px Lato; }
+                #lato_lh { font: 20px Lato; height: 1lh; }
+                #web { font-family: CustomAhem; font-size: 20px; width: 10ch; height: 10px; }
+                #rweb { width: 10rch; height: 10px; }
+                #local_face { font-family: LocalAhem; font-size: 20px; width: 10ch; height: 10px; }
+            </style>
+            <body>
+                <div id=ahem></div>
+                <div id=lato_ref>x</div>
+                <div id=lato_lh></div>
+                <div id=web></div>
+                <div id=rweb></div>
+                <div id=local_face></div>
+            </body>",
+        );
+        // Style-only update (what `getComputedStyle` runs before layout) must
+        // synchronously activate `local('Ahem')` triggered by `#local_face`'s
+        // `10ch` even though `#local_face` has no text children.
+        {
+            let Page {
+                dom,
+                token,
+                text,
+                view,
+                ..
+            } = &mut page;
+            dom.mutate(|cx| view.update_style(cx, token, text));
+            let local_width = dom.read(|cx| {
+                let doc = view.document.get(cx.gc);
+                let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+                let local_face =
+                    std::iter::successors(cx.first_child(body), |&n| cx.next_sibling(n))
+                        .filter(|&n| cx.kind(n) == dom::NodeKind::Element)
+                        .nth(5)
+                        .unwrap();
+                cx.computed_style(local_face, token)
+                    .unwrap()
+                    .box_data
+                    .width
+                    .clone()
+            });
+            assert_eq!(
+                local_width,
+                computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(200.0))
+            );
+        }
+
+        page.update(SizeF::new(400.0, 400.0), 1.0);
+
+        let body = &page.view.fragment.as_ref().unwrap().children[0]
+            .fragment
+            .children[0]
+            .fragment;
+        assert_eq!(body.children[0].fragment.size.width, 100.0);
+        assert_eq!(body.children[0].fragment.size.height, 40.0);
+        let lato_line_height = body.children[1].fragment.size.height;
+        assert_eq!(
+            body.children[2].fragment.size.height, lato_line_height,
+            "1lh with line-height: normal must match the single line-box height"
+        );
+        // Before `CustomAhem` loads, both `#web` (10ch) and `#rweb` (10rch) use
+        // the fallback font (Lato, whose '0' advance != 20px).
+        let web_before = body.children[3].fragment.size.width;
+        let rweb_before = body.children[4].fragment.size.width;
+        assert_eq!(web_before, rweb_before);
+        assert!((web_before - 200.0).abs() > 1.0, "web_before={web_before}");
+        // Empty `#local_face` triggers `local('Ahem')` activation synchronously
+        // during `update_style`, settling to exact `10ch = 200px` on pass 1.
+        assert_eq!(body.children[5].fragment.size.width, 200.0);
+
+        // Load `CustomAhem` with Ahem bytes via the document's `WebFontStore`
+        // and notify `FrameView::web_fonts_changed`.
+        let doc_id = page.view.document_node;
+        {
+            let mut store = page.view.web_fonts().borrow_mut();
+            let mut rule = css::FontFaceRule::default();
+            assert_eq!(
+                rule.parse_and_set_descriptor("font-family", "CustomAhem", || None),
+                Some(true)
+            );
+            let face_id = store.register_script_face(doc_id, rule, Some(AHEM.to_vec()));
+            assert!(store.attach_script_face(doc_id, doc_id, face_id));
+            let decodes = store.take_binary_decodes();
+            assert_eq!(decodes.len(), 1);
+            let update = store.on_decoded(
+                decodes[0].0,
+                Some(decodes[0].1.clone()),
+                std::time::Instant::now(),
+                |_| None,
+            );
+            assert!(update.affected_documents.contains(&doc_id));
+        }
+        assert!(page.view.web_fonts_changed(doc_id));
+        page.update(SizeF::new(400.0, 400.0), 1.0);
+
+        let body_after = &page.view.fragment.as_ref().unwrap().children[0]
+            .fragment
+            .children[0]
+            .fragment;
+        assert_eq!(body_after.children[3].fragment.size.width, 200.0);
+        assert_eq!(body_after.children[4].fragment.size.width, 200.0);
     }
 }

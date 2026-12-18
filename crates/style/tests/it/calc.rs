@@ -3,6 +3,8 @@
 //! percentages, numbers and angles: parsed and simplified, serialized as
 //! CSSOM writes them, and computed.
 
+use std::sync::Arc;
+
 use computed_style::{LengthPercentage, LengthPercentageOrAuto, Size};
 use style_resolver::{CssPropertyValueSet, computed_value};
 
@@ -388,17 +390,17 @@ fn viewport_units() {
         w.surround.margin.left,
         LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(790.0))
     );
-    assert!(w.has_viewport_units);
+    assert!(w.has_viewport_units());
     let m = page.style("m");
     assert_eq!(m.box_data.width, px(60.0));
     assert_eq!(m.box_data.height, px(80.0));
     assert_eq!(m.surround.padding.left, LengthPercentage::Px(80.0));
     assert_eq!(page.style("v").font.size, 16.0);
     assert_eq!(page.style("child").box_data.width, px(160.0));
-    assert!(!page.style("plain").has_viewport_units);
+    assert!(!page.style("plain").has_viewport_units());
     // The child's `em` uses the parent's computed px: no viewport of its
     // own.
-    assert!(!page.style("child").has_viewport_units);
+    assert!(!page.style("child").has_viewport_units());
 
     // A new viewport: those that used it are styled again, their subtrees
     // with them; the rest keep their styles.
@@ -786,4 +788,261 @@ fn mixed_length_percentage_math_functions() {
         s["clip"].rare.clip_path,
         computed_style::ClipPath::Shape(_, _)
     ));
+}
+
+#[test]
+fn font_relative_units_root_changes_invalidation_media_and_parallel_delegation() {
+    use computed_style::FontFamily;
+    use css::{FontMetricsProvider, FontRelativeMetrics};
+
+    struct SwitchableFonts {
+        web_loaded: bool,
+        generation: u64,
+    }
+
+    impl FontMetricsProvider for SwitchableFonts {
+        fn font_metrics(&mut self, font: &computed_style::FontDescription) -> FontRelativeMetrics {
+            let first = font.family.first();
+            let is_ahem = first.is_some_and(
+                |f| matches!(f, FontFamily::Named(n) if n.eq_ignore_ascii_case("ahem")),
+            );
+            let is_web = first.is_some_and(
+                |f| matches!(f, FontFamily::Named(n) if n.eq_ignore_ascii_case("webfont")),
+            );
+            if is_ahem || (is_web && self.web_loaded) {
+                FontRelativeMetrics {
+                    x_height: 0.8 * font.size,
+                    cap_height: 0.8 * font.size,
+                    zero_advance: font.size,
+                    ideograph_advance: font.size,
+                    normal_line_height: font.size,
+                }
+            } else {
+                FontRelativeMetrics {
+                    x_height: 0.45 * font.size,
+                    cap_height: 0.7 * font.size,
+                    zero_advance: 0.6 * font.size,
+                    ideograph_advance: 1.1 * font.size,
+                    normal_line_height: 1.25 * font.size,
+                }
+            }
+        }
+
+        fn generation(&self) -> (u64, u64) {
+            (0, self.generation)
+        }
+    }
+
+    let mut fonts = SwitchableFonts {
+        web_loaded: false,
+        generation: 1,
+    };
+
+    // 1. All 10 units, high-priority cascade, root font-family/line-height
+    //    change across an overriding intermediate wrapper, and targeted
+    //    `invalidate_font_metrics()` on web font load.
+    let mut page = Page::parsed(
+        "<style>
+            :root { font-family: WebFont; font-size: 20px; line-height: 25px; }
+            @media (min-width: 50ch) { #mq { width: 77px; } }
+            #wrap { font-family: Other; line-height: 10px; }
+            #local {
+                width: 10ch;
+                height: 2lh;
+                margin-left: 5ex;
+                margin-right: 4cap;
+                margin-top: 3ic;
+                font-family: Ahem;
+                font-size: 20px;
+                line-height: 2em;
+            }
+            #rootrel {
+                width: 10rch;
+                height: 2rlh;
+                margin-left: 5rex;
+                margin-right: 4rcap;
+                margin-top: 3ric;
+            }
+            #web { font-family: WebFont; font-size: 20px; width: 10ch; }
+            #plain { width: 123px; }
+        </style>
+        <div id=mq></div>
+        <div id=wrap>
+            <div id=local></div>
+            <div id=rootrel></div>
+            <div id=web></div>
+            <div id=plain></div>
+        </div>",
+    );
+    // Initial default font (16px, ch = 0.6 * 16 = 9.6px): 50ch = 480px.
+    // At 450px viewport, `@media (min-width: 50ch)` must NOT match; at 500px it MUST.
+    page.engine.set_viewport(gfx::SizeF::new(450.0, 400.0), 1.0);
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert_eq!(page.style("mq").box_data.width, computed_style::Size::Auto);
+
+    page.engine.set_viewport(gfx::SizeF::new(500.0, 400.0), 1.0);
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert_eq!(page.style("mq").box_data.width, px(77.0));
+
+    // Local Ahem 20px + line-height 2em (40px):
+    let local = page.style("local");
+    assert_eq!(local.box_data.width, px(200.0));
+    assert_eq!(local.box_data.height, px(80.0));
+    assert_eq!(
+        local.surround.margin.left,
+        LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(80.0))
+    );
+    assert_eq!(
+        local.surround.margin.right,
+        LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(64.0))
+    );
+    assert_eq!(
+        local.surround.margin.top,
+        LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(60.0))
+    );
+
+    // Root WebFont (unloaded -> fallback 0.6/0.45/0.7/1.1 * 20, lh = 25px):
+    let rootrel = page.style("rootrel");
+    assert_eq!(rootrel.box_data.width, px(120.0));
+    assert_eq!(rootrel.box_data.height, px(50.0));
+    assert_eq!(
+        rootrel.surround.margin.left,
+        LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(45.0))
+    );
+    assert_eq!(
+        rootrel.surround.margin.right,
+        LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(56.0))
+    );
+    assert_eq!(
+        rootrel.surround.margin.top,
+        LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(66.0))
+    );
+    assert_eq!(page.style("web").box_data.width, px(120.0));
+
+    // Simulate `@font-face` WebFont finishing load: only font-metric elements
+    // restyle (`#plain` keeps its exact `Arc<ComputedStyle>` untouched!), AND
+    // `:root`'s `RootFontMetrics` updates even though `:root` used no `ch`/`rch`!
+    let plain_before = page.style("plain");
+    fonts.web_loaded = true;
+    fonts.generation = 2;
+    assert!(page.engine.invalidate_font_metrics());
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert_eq!(page.style("web").box_data.width, px(200.0));
+    assert_eq!(page.style("rootrel").box_data.width, px(200.0));
+    assert!(Arc::ptr_eq(&plain_before, &page.style("plain")));
+
+    // Changing `:root`'s `line-height` (without changing `font-size`) MUST
+    // propagate across `#wrap { line-height: 10px }` to `#rootrel { height: 2rlh }`!
+    page.with_document(|cx, doc| {
+        let html = cx
+            .first_child(doc)
+            .and_then(|n| {
+                std::iter::successors(Some(n), |&x| cx.next_sibling(x))
+                    .find(|&x| cx.kind(x) == dom::NodeKind::Element)
+            })
+            .expect("document element");
+        cx.set_attribute(html, "style", "line-height: 40px;");
+    });
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert_eq!(page.style("rootrel").box_data.height, px(80.0));
+    drop(page);
+
+    // 2. Parallel `StylePool` with low threshold: mix of plain, `10rch`,
+    //    direct `10ch`, `var(--w)` -> `10ch` (worker bailout!), and
+    //    `::before { width: 5ch }`, cross-checked by debug `verify_parallel_styled`.
+    let mut html = String::from(
+        "<style>
+            :root { font-family: Ahem; font-size: 20px; line-height: 30px; }
+            .plain { width: 50px; }
+            .rch { width: 10rch; height: 2rlh; }
+            .ch { font-family: Ahem; font-size: 20px; width: 10ch; }
+            .varch { --w: 10ch; font-family: Ahem; font-size: 20px; width: var(--w); }
+            .pbefore { font-family: Ahem; font-size: 20px; }
+            .pbefore::before { content: 'x'; width: 5ch; }
+        </style><div id=container>",
+    );
+    for i in 0..80 {
+        let cls = match i % 5 {
+            0 => "plain",
+            1 => "rch",
+            2 => "ch",
+            3 => "varch",
+            _ => "pbefore",
+        };
+        html.push_str(&format!("<div id=n{i} class={cls}></div>"));
+    }
+    html.push_str("</div>");
+
+    let mut par = Page::parsed(&html);
+    par.engine
+        .set_pool(Some(Arc::new(style::StylePool::new(4))));
+    par.engine.set_parallel_threshold_for_testing(8);
+    par.recalc_with_fonts(Some(&mut fonts));
+    assert!(par.engine.parallel_walks_for_testing() > 0);
+    assert_eq!(par.style("n0").box_data.width, px(50.0));
+    assert_eq!(par.style("n1").box_data.width, px(200.0));
+    assert_eq!(par.style("n1").box_data.height, px(60.0));
+    assert_eq!(par.style("n2").box_data.width, px(200.0));
+    assert_eq!(par.style("n3").box_data.width, px(200.0));
+    assert_eq!(
+        par.pseudo("n4")
+            .and_then(|p| p.before)
+            .expect("::before")
+            .box_data
+            .width,
+        px(100.0)
+    );
+
+    // Second parallel recalc with resolved `RootFontMetrics`: `.rch` now runs
+    // lock-free directly on worker threads (verified by `verify_parallel_styled`),
+    // while local `.ch`/`.varch`/`.pbefore` continue to delegate cleanly.
+    let walks_before = par.engine.parallel_walks_for_testing();
+    par.with_document(|cx, doc| {
+        let html = cx
+            .first_child(doc)
+            .and_then(|n| {
+                std::iter::successors(Some(n), |&x| cx.next_sibling(x))
+                    .find(|&x| cx.kind(x) == dom::NodeKind::Element)
+            })
+            .expect("document element");
+        cx.set_attribute(html, "style", "line-height: 45px;");
+    });
+    par.recalc_with_fonts(Some(&mut fonts));
+    assert!(par.engine.parallel_walks_for_testing() > walks_before);
+    assert_eq!(par.style("n1").box_data.height, px(90.0));
+    assert_eq!(par.style("n2").box_data.width, px(200.0));
+    assert_eq!(par.style("n3").box_data.width, px(200.0));
+    drop(par);
+
+    // 3. Pure worker-computed `rlh` on the very first recalc (with resolved
+    //    fallback `RootFontMetrics`, zero delegation): worker must propagate
+    //    `OUT_ROOT_FONT_METRIC_USED` so a subsequent `:root` `line-height`
+    //    change invalidates the subtree.
+    let mut rlh_html = String::from(
+        "<style>:root { font-size: 20px; line-height: 30px; } #c { line-height: 10px; } .r { height: 2rlh; }</style><div id=c>",
+    );
+    for i in 0..40 {
+        rlh_html.push_str(&format!("<div id=r{i} class=r></div>"));
+    }
+    rlh_html.push_str("</div>");
+    let mut par_rlh = Page::parsed(&rlh_html);
+    par_rlh
+        .engine
+        .set_pool(Some(Arc::new(style::StylePool::new(4))));
+    par_rlh.engine.set_parallel_threshold_for_testing(8);
+    par_rlh.recalc_with_fonts(None);
+    assert!(par_rlh.engine.parallel_walks_for_testing() > 0);
+    assert_eq!(par_rlh.style("r0").box_data.height, px(60.0));
+    par_rlh.with_document(|cx, doc| {
+        let html = cx
+            .first_child(doc)
+            .and_then(|n| {
+                std::iter::successors(Some(n), |&x| cx.next_sibling(x))
+                    .find(|&x| cx.kind(x) == dom::NodeKind::Element)
+            })
+            .expect("document element");
+        cx.set_attribute(html, "style", "line-height: 50px;");
+    });
+    par_rlh.recalc_with_fonts(None);
+    assert_eq!(par_rlh.style("r0").box_data.height, px(100.0));
 }

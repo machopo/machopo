@@ -21,6 +21,14 @@ use crate::values::{ComputeContext, Length, LengthPercentage, ParseResult, write
 /// bottom, left) `None` for `auto`. Boxed so rare `clip` does not inflate `Value`.
 pub type SpecifiedClip = Option<Box<[Option<Length>; 4]>>;
 
+pub(crate) fn clip_uses_local_font_metric(clip: &SpecifiedClip) -> bool {
+    clip.as_deref().is_some_and(|edges| {
+        edges
+            .iter()
+            .any(|edge| edge.as_ref().is_some_and(Length::uses_local_font_metric))
+    })
+}
+
 /// `auto | rect(<top>, <right>, <bottom>, <left>)`, each edge a length or
 /// `auto`, separated by commas or (all of them) by spaces.
 pub(crate) fn parse_clip<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedClip> {
@@ -130,6 +138,10 @@ pub enum SpecifiedShapeRadius {
 }
 
 impl SpecifiedShapeRadius {
+    fn uses_local_font_metric(&self) -> bool {
+        matches!(self, Self::Length(lp) if lp.uses_local_font_metric())
+    }
+
     fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
         if let Ok(length) = input.try_parse(|i| LengthPercentage::parse(i, false)) {
             return Ok(Self::Length(length));
@@ -328,6 +340,52 @@ pub enum SpecifiedBasicShape {
 }
 
 impl SpecifiedBasicShape {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        let radii_uses = |radii: &SpecifiedRadii| {
+            radii.as_ref().is_some_and(|corners| {
+                corners
+                    .iter()
+                    .any(|(h, v)| h.uses_local_font_metric() || v.uses_local_font_metric())
+            })
+        };
+        match self {
+            Self::Inset { insets, radii } => {
+                insets.iter().any(LengthPercentage::uses_local_font_metric) || radii_uses(radii)
+            }
+            Self::Rect { edges, radii } => {
+                edges.iter().any(|e| {
+                    e.as_ref()
+                        .is_some_and(LengthPercentage::uses_local_font_metric)
+                }) || radii_uses(radii)
+            }
+            Self::Xywh { values, radii } => {
+                values.iter().any(LengthPercentage::uses_local_font_metric) || radii_uses(radii)
+            }
+            Self::Circle { radius, center } => {
+                radius
+                    .as_ref()
+                    .is_some_and(SpecifiedShapeRadius::uses_local_font_metric)
+                    || center
+                        .as_ref()
+                        .is_some_and(SpecifiedPosition::uses_local_font_metric)
+            }
+            Self::Ellipse { radii, center } => {
+                radii.as_ref().is_some_and(|(rx, ry)| {
+                    rx.uses_local_font_metric() || ry.uses_local_font_metric()
+                }) || center
+                    .as_ref()
+                    .is_some_and(SpecifiedPosition::uses_local_font_metric)
+            }
+            Self::Polygon { round, points, .. } => {
+                round.as_ref().is_some_and(Length::uses_local_font_metric)
+                    || points
+                        .iter()
+                        .any(|(x, y)| x.uses_local_font_metric() || y.uses_local_font_metric())
+            }
+            Self::Path { .. } => false,
+        }
+    }
+
     pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
         let location = input.current_source_location();
         let name = input.expect_function()?.clone();
@@ -734,6 +792,12 @@ pub enum SpecifiedClipPath {
     Shape(Box<SpecifiedBasicShape>, GeometryBox),
     Box(GeometryBox),
     Url(CssUrlData),
+}
+
+impl SpecifiedClipPath {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        matches!(self, Self::Shape(shape, _) if shape.uses_local_font_metric())
+    }
 }
 
 /// `none | <url> | <basic-shape> || <geometry-box>`.

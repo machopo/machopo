@@ -329,11 +329,7 @@ fn media_query_lists_are_kept_while_they_have_listeners() {
     use css::media::{MediaEnvironment, MediaQueryList};
     let mut dom = Dom::new();
     let document = dom.mutate(|cx| cx.root(cx.document_of(page(cx))));
-    let environment = |width| MediaEnvironment {
-        width,
-        height: 100.0,
-        device_pixel_ratio: 1.0,
-    };
+    let environment = |width| MediaEnvironment::new(width, 100.0, 1.0);
     let listener = dom.mutate(|cx| {
         let document = document.get(cx.gc);
         let queries = Arc::new(MediaQueryList::parse("(min-width: 1px)"));

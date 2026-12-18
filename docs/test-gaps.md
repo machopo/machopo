@@ -702,6 +702,7 @@
 - 新文件畫不了的等待時間到時，只在它還被擋住時才要空的 frame（`renderer` 的 `new_content_rendering_timeout` 的 `render_blocked`）：等待在文件第一次畫出來時就停了，時間到時文件一定還沒畫出來；沒被擋住（例如分頁藏著、沒有 `BeginFrame`）時要了也只是 rendering update 走正常的那條路、清掉這個要求。
 - `renderer` 單鏈更新 `FrameView::update_style_and_layout_inner` 開頭的 `target != Some(self.document_node)` 守衛：拿掉時仍會進迴圈並由 `child.view_of(doc).is_none()` 跳過每個子 frame（樹沒有環，子樹裡不可能有自己），行為完全等價，只省下走過子 frame 清單的迴圈。
 - `style_resolver` 的 `parse_ascii_css_number_f64` 裡 `i == exp_start`（缺少指數數字如 `1e`/`1e+`）早退檢查：拿掉時緊接在後的 `str::parse::<f64>()` 同樣回傳 `Err`，行為完全等價，僅提早拒絕避免呼叫浮點解析。
+- `renderer` 的 `FrameView::invalidate_web_fonts` 呼叫 `self.style.invalidate_font_metrics()`：每次 `WebFontStore` 切換文件字型快照時皆會遞增 `DocumentFontSet::id`，`StyleEngine::recalc_style` 開頭的 `font_generation != self.last_font_generation` 自動偵測已會獨立置位 `font_metrics_invalidated`，因此僅拿掉 `invalidate_web_fonts` 內的顯式呼叫時行為等價；留著是作為雙重防禦，不依賴所有呼叫端都更動 generation（`StyleEngine::invalidate_font_metrics` 本身由 `style` 的整合測試與 mutation test 守住）。
 
 **網路和載入**
 

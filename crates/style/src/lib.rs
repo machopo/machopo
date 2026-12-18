@@ -80,13 +80,18 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::sync::Arc;
 
-use computed_style::{ComputedStyle, Content, ContentItem, Display, PseudoId, PseudoStyles};
+use computed_style::{
+    ComputedStyle, Content, ContentItem, Display, PseudoId, PseudoStyles, UnitFlags,
+};
 use css::media::{MediaEnvironment, MediaQueryList};
 use css::properties::LonghandId;
 use css::rule_set::{ActiveRule, ActiveRuleOrigin, CascadeLayerMap, RuleSet};
 use css::selector::{PseudoElement, name_hash};
 use css::stylesheet::{Origin, ParseLog, Stylesheet};
-use css::{CssPropertyValueSet, StyleSheetContents};
+use css::{
+    CssPropertyValueSet, FontMetricsCell, FontMetricsLookup, FontRelativeMetrics, RootFontMetrics,
+    StyleSheetContents,
+};
 use dom::{
     Cx, LocalToken, NodeId, NodeIdHashSet, NodeKind, NodeRef, QuirksMode, StyleFlags, names,
 };
@@ -98,7 +103,7 @@ use selectors::matching::{
 };
 use style_resolver::animation_style::{self, Recascade, Restyle, StyleChange, Timeline};
 use style_resolver::cascade::{
-    Block, BlockSource, Blocks, CascadePriority, Environment, MatchedPropertiesCache,
+    Block, BlockSource, Blocks, CascadeFonts, CascadePriority, Environment, MatchedPropertiesCache,
     cascade_highlight, push_block, push_presentational_hints,
 };
 
@@ -117,6 +122,7 @@ use crate::shadow_sheets::ShadowScopes;
 
 pub use crate::pool::StylePool;
 pub use crate::query::{SelectorQuery, compound_elements_for_testing, full_matches_for_testing};
+pub use css::FontMetricsProvider;
 
 /// What an element's own style is cascaded from (`StyleEngine::explain`).
 pub struct Explained {
@@ -214,6 +220,24 @@ pub struct StyleEngine {
     /// again, if some ever did (`viewport_used`).
     viewport_changed: bool,
     viewport_used: bool,
+    /// Lazily resolved font metrics for the initial CSS font (`16px`,
+    /// `line-height: normal`), populated only when a stylesheet uses a
+    /// font-metric `@media` query so normal pages incur zero font lookups.
+    initial_root_font: Option<RootFontMetrics>,
+    /// Last seen [`FontMetricsProvider::generation`] pair, detecting font or
+    /// `@font-face` snapshot changes even when `invalidate_font_metrics` was
+    /// not called explicitly.
+    last_font_generation: (u64, u64),
+    /// Resolved font metrics changed (e.g. a `@font-face` loaded or failed):
+    /// restyle elements whose styles use font-relative units.
+    font_metrics_invalidated: bool,
+    /// Some element (or pseudo-element / keyframe) in the document uses
+    /// element-relative font metrics (`ex`, `cap`, `ch`, `ic`, `lh` under
+    /// `normal`).
+    font_metrics_used: bool,
+    /// Some element (or pseudo-element / keyframe) in the document uses
+    /// root-relative font metrics (`rex`, `rcap`, `rch`, `ric`, `rlh`).
+    root_font_metrics_used: bool,
     /// The document it styled last (none before the first).
     document: Option<NodeId>,
     /// Whether the page had the system's focus at the last recalc (none
@@ -421,6 +445,14 @@ impl Sheet {
         !self.disabled && self.media.matches(environment)
     }
 
+    /// Whether this sheet's `<style media>` attribute or any `@media` rule
+    /// inside it uses font-metric units (`ex`/`cap`/`ch`/`ic`/`lh` or root
+    /// variants).
+    pub(crate) fn uses_font_metric_media(&self) -> bool {
+        self.media.uses_font_metrics()
+            || css::stylesheet::rules_use_font_metric_media(self.contents.rules())
+    }
+
     /// `scope`'s (a document's or a shadow root's) adopted sheets, after
     /// its own (CSSOM's order).
     fn adopted<'gc>(cx: &Cx<'_, 'gc>, scope: NodeRef<'gc>) -> impl Iterator<Item = Self> {
@@ -456,19 +488,35 @@ fn user_agent(serial: u32) -> PinnedRuleIndex {
             let sheet = Stylesheet::parse(style_resolver::UA_CSS, Origin::UserAgent, &mut log);
             let mut set = RuleSet::default();
             // It has no `@media`: one set for every environment.
-            set.add_rules(&sheet.rules, &media_environment(SizeF::default(), 1.0), 0);
+            set.add_rules(
+                &sheet.rules,
+                &media_environment(SizeF::default(), 1.0, RootFontMetrics::INITIAL_FALLBACK),
+                0,
+            );
             PinnedRuleIndex::new(set, serial)
         })
         .clone()
     })
 }
 
-fn media_environment(viewport: SizeF, device_pixel_ratio: f32) -> MediaEnvironment {
-    MediaEnvironment {
-        width: viewport.width,
-        height: viewport.height,
-        device_pixel_ratio,
-    }
+fn media_environment(
+    viewport: SizeF,
+    device_pixel_ratio: f32,
+    initial_font: RootFontMetrics,
+) -> MediaEnvironment {
+    MediaEnvironment::new(viewport.width, viewport.height, device_pixel_ratio)
+        .with_initial_font(initial_font)
+}
+
+fn compute_root_font(
+    root_style: &ComputedStyle,
+    font_metrics: Option<&dyn FontMetricsLookup>,
+) -> RootFontMetrics {
+    let metrics = match font_metrics {
+        Some(provider) => provider.lookup_font_metrics(&root_style.font),
+        None => FontRelativeMetrics::fallback(root_style.font.size),
+    };
+    RootFontMetrics::from_font(root_style.font.size, root_style.line_height, metrics)
 }
 
 impl Default for StyleEngine {
@@ -506,6 +554,11 @@ impl StyleEngine {
             environment_changed: false,
             viewport_changed: false,
             viewport_used: false,
+            initial_root_font: None,
+            last_font_generation: (0, 0),
+            font_metrics_invalidated: false,
+            font_metrics_used: false,
+            root_font_metrics_used: false,
             page_focused: None,
             document: None,
             attr_names: rustc_hash::FxHashSet::default(),
@@ -558,7 +611,12 @@ impl StyleEngine {
         // sheets collected again, everything styled again (Blink's
         // `MediaQueryAffectingValueChanged`); else the viewport units alone
         // (Blink's `ViewportUnitFlags`).
-        let environment = media_environment(viewport, device_pixel_ratio);
+        let environment = media_environment(
+            viewport,
+            device_pixel_ratio,
+            self.initial_root_font
+                .unwrap_or(RootFontMetrics::INITIAL_FALLBACK),
+        );
         if new_ratio
             || self.ua.set.did_media_query_results_change(&environment)
             || self
@@ -570,6 +628,20 @@ impl StyleEngine {
             self.environment_changed = true;
         } else if new_viewport {
             self.viewport_changed = true;
+        }
+    }
+
+    /// Notifies the engine that resolved font metrics may have changed (for
+    /// instance, a `@font-face` finished loading, failed, or was mutated).
+    /// Marks font-relative-unit elements for restyle on the next
+    /// [`recalc_style`](Self::recalc_style) when any element in the document
+    /// depends on font metrics, returning whether a style recalc is needed.
+    pub fn invalidate_font_metrics(&mut self) -> bool {
+        if self.font_metrics_used || self.root_font_metrics_used {
+            self.font_metrics_invalidated = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -703,7 +775,9 @@ impl StyleEngine {
     /// units and media queries see ([`set_viewport`](Self::set_viewport),
     /// [`set_system_colors`](Self::set_system_colors)).
     pub fn environment_changed_for_testing(&self) -> bool {
-        self.environment_changed || (self.viewport_changed && self.viewport_used)
+        self.environment_changed
+            || (self.viewport_changed && self.viewport_used)
+            || self.font_metrics_invalidated
     }
 
     /// The URLs of the images the backgrounds of the elements styled since
@@ -738,12 +812,17 @@ impl StyleEngine {
 
     /// Styles again what changed of `document`'s tree since the last
     /// recalc (its style flags say where), each element's style written
-    /// with `token`, every flag it went past cleared.
+    /// with `token`, every flag it went past cleared. When `font_metrics` is
+    /// given (e.g. `layout::TextContext`), font-relative units (`ex`, `cap`,
+    /// `ch`, `ic`, `lh` under `normal`, and root variants) resolve against
+    /// concrete font metrics; `None` falls back to CSS Values 4 synthetic
+    /// metrics.
     pub fn recalc_style<'gc>(
         &mut self,
         cx: &Cx<'_, 'gc>,
         token: &mut LocalToken,
         document: NodeRef<'gc>,
+        font_metrics: Option<&mut dyn FontMetricsProvider>,
     ) {
         #[cfg(debug_assertions)]
         self.restyled.clear();
@@ -753,6 +832,15 @@ impl StyleEngine {
         let id = cx.node_id(document);
         if self.document.replace(id).is_some_and(|was| was != id) {
             self.environment_changed = true;
+        }
+        let font_generation = font_metrics
+            .as_deref()
+            .map_or((0, 0), FontMetricsProvider::generation);
+        if font_generation != self.last_font_generation {
+            self.last_font_generation = font_generation;
+            if self.font_metrics_used || self.root_font_metrics_used {
+                self.font_metrics_invalidated = true;
+            }
         }
         // The page took or lost the focus: every element `:window-inactive`
         // may match otherwise (Blink's `StyleEngine::PageFocusChanged`
@@ -779,6 +867,7 @@ impl StyleEngine {
         let has_passed_over = false;
         if !self.environment_changed
             && !(self.viewport_changed && self.viewport_used)
+            && !self.font_metrics_invalidated
             && self.author.is_some()
             && !self.names_stale
             && !self.testing.collect_every_tree_scope
@@ -809,6 +898,8 @@ impl StyleEngine {
             }
             return;
         }
+        let font_metrics_cell = font_metrics.map(FontMetricsCell::new);
+        let font_lookup = font_metrics_cell.as_ref().map(FontMetricsCell::as_lookup);
         // What the walk reads of the flat tree, made fresh first.
         cx.recalc_slot_assignments();
         // Adopted sheets whose contents or `disabled` changed: the scopes
@@ -837,12 +928,16 @@ impl StyleEngine {
             cx,
             document,
             self.environment_changed || self.testing.collect_every_tree_scope,
+            font_lookup,
         );
         let shadow_changes = std::mem::take(&mut self.shadow_changes);
         let flags = cx.style_flags(document);
         let mut force = std::mem::take(&mut self.environment_changed) || focus_affects_style;
         let viewport_changed =
             std::mem::take(&mut self.viewport_changed) && self.viewport_used && !force;
+        let font_metrics_changed = std::mem::take(&mut self.font_metrics_invalidated)
+            && (self.font_metrics_used || self.root_font_metrics_used)
+            && !force;
         let mut change = SheetsChange::Unchanged;
         if self.author.is_none()
             || flags.contains(StyleFlags::STYLE_SHEETS_CHANGED)
@@ -850,7 +945,7 @@ impl StyleEngine {
             || force
             || self.testing.collect_every_tree_scope
         {
-            change = self.collect_sheets(cx, document);
+            change = self.collect_sheets(cx, document, font_lookup);
         }
         if !matches!(change, SheetsChange::Unchanged) || self.names_stale {
             self.give_names(cx, document);
@@ -874,6 +969,7 @@ impl StyleEngine {
             && !matches!(change, SheetsChange::Rules(_))
             && passed_over.is_empty()
             && !viewport_changed
+            && !font_metrics_changed
         {
             return;
         }
@@ -903,16 +999,32 @@ impl StyleEngine {
             _ => None,
         };
         let initial = &self.initial;
-        // What `rem` is: the initial font size for the root element
-        // itself, then the root's.
-        let root_font_size =
+        let initial_root_font = self.initial_root_font.unwrap_or_else(|| {
+            if font_lookup.is_some() {
+                RootFontMetrics::unresolved(initial.font.size)
+            } else {
+                RootFontMetrics::INITIAL_FALLBACK
+            }
+        });
+        // What `rem`/`rex`/`rcap`/`rch`/`ric`/`rlh` are: keep glyph metrics
+        // unresolved (`RootFontMetrics::unresolved`) until a rule actually
+        // evaluates `rex`/`rcap`/`rch`/`ric`/`rlh` so pages without root
+        // font-metric units never trigger font loading during style.
+        let existing_root =
             std::iter::successors(cx.first_child(document), |node| cx.next_sibling(*node))
-                .find_map(|node| cx.computed_style(node, token).map(|style| style.font.size))
-                .unwrap_or(initial.font.size);
+                .find_map(|node| cx.computed_style(node, token).cloned());
+        let root_font = match (&existing_root, self.root_font_metrics_used, font_lookup) {
+            (Some(root_style), true, _) => compute_root_font(root_style, font_lookup),
+            (Some(root_style), false, Some(_)) => RootFontMetrics::unresolved(root_style.font.size),
+            (Some(root_style), false, None) => RootFontMetrics::fallback(root_style.font.size),
+            (None, _, _) => initial_root_font,
+        };
         let env = Environment {
             viewport: self.viewport,
             system_colors: self.system_colors,
             link_colors,
+            root_font,
+            font_generation,
         };
         self.matched_properties.sync_environment(env);
         let cache = std::mem::take(&mut self.matched_properties);
@@ -936,6 +1048,8 @@ impl StyleEngine {
             shadow_changes: &shadow_changes,
             rules,
             env,
+            font_metrics: font_lookup,
+            root_style: existing_root,
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
@@ -959,9 +1073,8 @@ impl StyleEngine {
             bloom,
             match_caches,
             fallback_caches: None,
-            root_font_size,
             initial,
-            initial_font_size: initial.font.size,
+            initial_root_font,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
             background_image_urls: Vec::new(),
@@ -991,6 +1104,9 @@ impl StyleEngine {
             pass1_marked_outside: false,
             viewport_changed,
             viewport_used: self.viewport_used,
+            font_metrics_changed,
+            font_metrics_used: self.font_metrics_used,
+            root_font_metrics_used: self.root_font_metrics_used,
         };
         let parents = Parents {
             style: initial,
@@ -1008,6 +1124,7 @@ impl StyleEngine {
             walk.restyle_children(document, parents, Mode::Subtree, true, token);
         } else {
             let root_ancestors = if !viewport_changed
+                && !font_metrics_changed
                 && rules.is_none()
                 && shadow_changes.is_empty()
                 && passed_over.is_empty()
@@ -1074,6 +1191,8 @@ impl StyleEngine {
         #[cfg(debug_assertions)]
         assert_tree_style_clean(cx, document);
         self.viewport_used |= walk.viewport_used;
+        self.font_metrics_used |= walk.font_metrics_used;
+        self.root_font_metrics_used |= walk.root_font_metrics_used;
         for name in std::mem::take(&mut walk.attr_names) {
             self.names_stale |= self.attr_names.insert(name);
         }
@@ -1170,10 +1289,15 @@ impl StyleEngine {
             return None;
         }
         let initial = &self.initial;
+        let initial_root_font = self
+            .initial_root_font
+            .unwrap_or(RootFontMetrics::INITIAL_FALLBACK);
         let env = Environment {
             viewport: self.viewport,
             system_colors: self.system_colors,
             link_colors: self.link_colors,
+            root_font: initial_root_font,
+            font_generation: self.last_font_generation,
         };
         let mut cache = MatchedPropertiesCache::default();
         cache.sync_environment(env);
@@ -1197,6 +1321,8 @@ impl StyleEngine {
             shadow_changes: &shadow_changes,
             rules: None,
             env,
+            font_metrics: None,
+            root_style: None,
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
@@ -1220,9 +1346,8 @@ impl StyleEngine {
             bloom,
             match_caches: MatchCaches::default(),
             fallback_caches: None,
-            root_font_size: initial.font.size,
             initial,
-            initial_font_size: initial.font.size,
+            initial_root_font,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
             background_image_urls: Vec::new(),
@@ -1252,6 +1377,9 @@ impl StyleEngine {
             pass1_marked_outside: false,
             viewport_changed: false,
             viewport_used: false,
+            font_metrics_changed: false,
+            font_metrics_used: false,
+            root_font_metrics_used: false,
         };
         // The bloom filter has its flat-tree ancestors, as in the walk.
         let ancestors: Vec<NodeRef<'gc>> =
@@ -1358,6 +1486,7 @@ impl StyleEngine {
         cx: &Cx<'_, 'gc>,
         element: NodeRef<'gc>,
         token: &LocalToken,
+        font_metrics: Option<&mut dyn FontMetricsProvider>,
     ) -> Option<Arc<ComputedStyle>> {
         let document = cx.document_of(element);
         if cx.kind(element) != NodeKind::Element
@@ -1376,10 +1505,28 @@ impl StyleEngine {
         }
         let parent = existing.computed.as_ref()?;
         let initial = &self.initial;
+        let initial_root_font = self
+            .initial_root_font
+            .unwrap_or(RootFontMetrics::INITIAL_FALLBACK);
+        let font_generation = font_metrics
+            .as_deref()
+            .map_or((0, 0), FontMetricsProvider::generation);
+        let font_metrics_cell = font_metrics.map(FontMetricsCell::new);
+        let font_lookup = font_metrics_cell.as_ref().map(FontMetricsCell::as_lookup);
+        let existing_root =
+            std::iter::successors(cx.first_child(document), |node| cx.next_sibling(*node))
+                .find_map(|node| cx.computed_style(node, token).cloned());
+        let root_font = match (&existing_root, font_lookup) {
+            (Some(rs), Some(_)) => RootFontMetrics::unresolved(rs.font.size),
+            (Some(rs), None) => RootFontMetrics::fallback(rs.font.size),
+            (None, _) => initial_root_font,
+        };
         let env = Environment {
             viewport: self.viewport,
             system_colors: self.system_colors,
             link_colors: self.link_colors,
+            root_font,
+            font_generation,
         };
         let mut cache = MatchedPropertiesCache::default();
         cache.sync_environment(env);
@@ -1387,10 +1534,6 @@ impl StyleEngine {
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
         let matched_multi = std::mem::take(&mut self.matched_multi);
-        let root_font_size =
-            std::iter::successors(cx.first_child(document), |node| cx.next_sibling(*node))
-                .find_map(|node| cx.computed_style(node, token).map(|style| style.font.size))
-                .unwrap_or(initial.font.size);
         let mut walk = Walk {
             cx,
             document,
@@ -1405,6 +1548,8 @@ impl StyleEngine {
             shadow_changes: &shadow_changes,
             rules: None,
             env,
+            font_metrics: font_lookup,
+            root_style: existing_root,
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
@@ -1428,9 +1573,8 @@ impl StyleEngine {
             bloom,
             match_caches: MatchCaches::default(),
             fallback_caches: None,
-            root_font_size,
             initial,
-            initial_font_size: initial.font.size,
+            initial_root_font,
             attr_names: Vec::new(),
             device_pixel_ratio: self.device_pixel_ratio,
             background_image_urls: Vec::new(),
@@ -1460,6 +1604,9 @@ impl StyleEngine {
             pass1_marked_outside: false,
             viewport_changed: false,
             viewport_used: false,
+            font_metrics_changed: false,
+            font_metrics_used: false,
+            root_font_metrics_used: false,
         };
         let ancestors: Vec<NodeRef<'gc>> =
             std::iter::successors(cx.flat_tree_parent(element), |&node| {
@@ -1476,7 +1623,6 @@ impl StyleEngine {
             parent,
             layout_parent: initial,
             is_root: false,
-            root_font_size,
             env,
             control: None,
             applies: |_| true,
@@ -1485,6 +1631,13 @@ impl StyleEngine {
             inert: None,
             in_top_layer: cx.is_in_top_layer(element),
             pseudo: Some(PseudoId::Backdrop),
+            fonts: CascadeFonts {
+                provider: font_lookup,
+                root_source: walk
+                    .root_style
+                    .as_deref()
+                    .map(|s| (&*s.font, s.line_height)),
+            },
         };
         let style = backdrop_cascade.cascade(None, None, Some(&mut walk.cache));
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
@@ -1564,7 +1717,35 @@ impl StyleEngine {
     /// changed (and of every one known, `all`: a `<link>`'s sheet came, or
     /// what media queries see changed): what the change of each whose
     /// changed styles again, for the walk.
-    fn collect_shadow_sheets<'gc>(&mut self, cx: &Cx<'_, 'gc>, document: NodeRef<'gc>, all: bool) {
+    fn ensure_initial_root_font(
+        &mut self,
+        font_lookup: Option<&dyn FontMetricsLookup>,
+    ) -> RootFontMetrics {
+        if let Some(metrics) = self.initial_root_font {
+            return metrics;
+        }
+        match font_lookup {
+            Some(provider) => {
+                let metrics = provider.lookup_font_metrics(&self.initial.font);
+                let resolved = RootFontMetrics::from_font(
+                    self.initial.font.size,
+                    self.initial.line_height,
+                    metrics,
+                );
+                self.initial_root_font = Some(resolved);
+                resolved
+            }
+            None => RootFontMetrics::INITIAL_FALLBACK,
+        }
+    }
+
+    fn collect_shadow_sheets<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        all: bool,
+        font_lookup: Option<&dyn FontMetricsLookup>,
+    ) {
         let mut roots = cx.take_sheet_changed_roots(document);
         if all {
             roots.extend(
@@ -1577,14 +1758,44 @@ impl StyleEngine {
         if roots.is_empty() {
             return;
         }
-        let environment = media_environment(self.viewport, self.device_pixel_ratio);
+        let initial_style = &self.initial;
+        let viewport = self.viewport;
+        let device_pixel_ratio = self.device_pixel_ratio;
+        let mut resolved_initial = self.initial_root_font;
         for root in roots {
             if !cx.is_connected(root) {
                 continue;
             }
             self.testing.collected_tree_scopes = self.testing.collected_tree_scopes.wrapping_add(1);
             self.sheets_version = self.sheets_version.wrapping_add(1);
-            let Some(change) = self.shadow.collect(cx, root, &environment, self.serial) else {
+            let base_environment =
+                MediaEnvironment::new(viewport.width, viewport.height, device_pixel_ratio)
+                    .with_initial_font(
+                        resolved_initial.unwrap_or(RootFontMetrics::INITIAL_FALLBACK),
+                    );
+            let Some(change) = self.shadow.collect(
+                cx,
+                root,
+                base_environment,
+                &mut || {
+                    if let Some(m) = resolved_initial {
+                        return m;
+                    }
+                    if let Some(provider) = font_lookup {
+                        let m = provider.lookup_font_metrics(&initial_style.font);
+                        let resolved = RootFontMetrics::from_font(
+                            initial_style.font.size,
+                            initial_style.line_height,
+                            m,
+                        );
+                        resolved_initial = Some(resolved);
+                        resolved
+                    } else {
+                        RootFontMetrics::INITIAL_FALLBACK
+                    }
+                },
+                self.serial,
+            ) else {
                 continue;
             };
             self.names_stale = true;
@@ -1603,6 +1814,7 @@ impl StyleEngine {
                 cx.set_needs_style_recalc(host);
             }
         }
+        self.initial_root_font = resolved_initial;
     }
 
     /// Gives the DOM the names style reads of `document`'s elements: those
@@ -1645,7 +1857,12 @@ impl StyleEngine {
     /// that they differ from the last collected, the rules of those that
     /// came and went (or everything, if the environment their media queries
     /// see changed or those kept are in another order).
-    fn collect_sheets<'gc>(&mut self, cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> SheetsChange {
+    fn collect_sheets<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+        font_lookup: Option<&dyn FontMetricsLookup>,
+    ) -> SheetsChange {
         self.sheets_version = self.sheets_version.wrapping_add(1);
         self.testing.collected_tree_scopes = self.testing.collected_tree_scopes.wrapping_add(1);
         let mut owners = Vec::new();
@@ -1669,7 +1886,13 @@ impl StyleEngine {
             sheets.push(Sheet::of_owner(cx, sheet));
         }
         sheets.extend(Sheet::adopted(cx, document));
-        let environment = media_environment(self.viewport, self.device_pixel_ratio);
+        let initial_font = if sheets.iter().any(Sheet::uses_font_metric_media) {
+            self.ensure_initial_root_font(font_lookup)
+        } else {
+            self.initial_root_font
+                .unwrap_or(RootFontMetrics::INITIAL_FALLBACK)
+        };
+        let environment = media_environment(self.viewport, self.device_pixel_ratio, initial_font);
         let same = old.as_ref().is_some_and(|old| {
             old.sheets.len() == sheets.len()
                 && old.sheets.iter().zip(&sheets).all(|(a, b)| {
@@ -2341,6 +2564,10 @@ struct Walk<'s, 'a, 'gc> {
     /// What finds the elements the document's changed rules may match.
     rules: Option<&'s RuleSetInvalidation>,
     env: Environment,
+    font_metrics: Option<&'s dyn FontMetricsLookup>,
+    /// Root element's computed style, kept so `rex`/`rcap`/`rch`/`ric`/`rlh`
+    /// can lazily resolve `env.root_font` on first use.
+    root_style: Option<Arc<ComputedStyle>>,
     quirks: bool,
     is_html_document: bool,
     has_forced_pseudo_classes: bool,
@@ -2364,14 +2591,12 @@ struct Walk<'s, 'a, 'gc> {
     /// Lazily allocated `selectors` caches used only in linear testing mode or
     /// if a selector overflows bytecode compilation.
     fallback_caches: Option<(SelectorCaches, SelectorCaches)>,
-    /// What `rem` is: the root's font size, once styled (this walk's or
-    /// the last one's).
-    root_font_size: f32,
     /// Document's initial style (used as `::backdrop`'s layout parent, since
     /// backdrops lay out directly in the initial containing block).
     initial: &'s ComputedStyle,
-    /// What `rem` is for the root itself: the initial font size.
-    initial_font_size: f32,
+    /// What `rem`/`r*` are for the root itself during `font-size` and `lh`
+    /// during `line-height`: the initial font's metrics.
+    initial_root_font: RootFontMetrics,
     /// The attributes `attr()` read of the elements it styled (what the
     /// DOM notes changes of from now on: `StyleEngine::attr_names`).
     attr_names: Vec<dom::NameId>,
@@ -2418,6 +2643,14 @@ struct Walk<'s, 'a, 'gc> {
     viewport_changed: bool,
     /// A style it made uses viewport units.
     viewport_used: bool,
+    /// Resolved font metrics changed: every element whose style (or a
+    /// pseudo-element's / keyframe's) uses font-metric or root-font-metric
+    /// units is styled again.
+    font_metrics_changed: bool,
+    /// A style it made uses element-relative font metrics.
+    font_metrics_used: bool,
+    /// A style it made uses root-relative font metrics.
+    root_font_metrics_used: bool,
     /// The elements a change of their tree's rules passed over, with their
     /// shadow root (none: the document's), for the debug build to check
     /// once the walks are done (a sibling's in another slot may mark one
@@ -3055,6 +3288,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             && !self.has_has_selector
             && !self.has_fallback_selectors
             && !self.viewport_changed
+            && !self.font_metrics_changed
             && !self.has_forced_pseudo_classes
             && !self.has_debug_verify_ancestor(parent)
             && self.cx.kind(parent) == NodeKind::Element
@@ -3163,6 +3397,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             return true;
         }
 
+        if !self.env.root_font.resolved
+            && self.root_font_metrics_used
+            && let Some(root_style) = &self.root_style
+        {
+            self.env.root_font = compute_root_font(root_style, self.font_metrics);
+            self.cache.sync_environment(self.env);
+        }
         arena.prepare_scratches(num_threads, self.env);
         let name_snapshot = names::snapshot();
         let author_refs: smallvec::SmallVec<[parallel::ParallelAuthorIndex<'_>; 8]> = self
@@ -3175,7 +3416,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             author: &author_refs,
             env: self.env,
             initial: self.initial,
-            root_font_size: self.root_font_size,
             is_html_document: self.is_html_document,
             quirks: self.quirks,
             has_seen_animations,
@@ -3335,6 +3575,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     }
                     if out_flags & parallel::OUT_VIEWPORT_USED != 0 {
                         self.viewport_used = true;
+                    }
+                    if out_flags & parallel::OUT_FONT_METRIC_USED != 0 {
+                        self.font_metrics_used = true;
+                    }
+                    if out_flags & parallel::OUT_ROOT_FONT_METRIC_USED != 0 {
+                        self.root_font_metrics_used = true;
                     }
                     if out_flags & parallel::OUT_CLEAR_EXPLICIT_INHERITANCE != 0 {
                         cx.clear_child_has_explicit_inheritance(node);
@@ -3540,6 +3786,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let saved_attr_names_len = self.attr_names.len();
         let saved_flags = self.selector_flags;
         self.selector_flags = NeedsSelectorFlags::No;
+        // A delegated sibling earlier in Phase 3c may have lazily resolved
+        // `self.env.root_font` (switching `resolved: false -> true`). Sync
+        // `verify_cache` before swapping it in.
+        verify_cache.sync_environment(self.env);
         std::mem::swap(&mut self.cache, verify_cache);
 
         let inline = self.cx.inline_style(node);
@@ -3743,6 +3993,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         if flags.is_clean()
             && mode == Mode::Clean
             && !self.viewport_changed
+            && !self.font_metrics_changed
             && !parents.moved
             && (!parents.changed || !self.cx.element_has_animations(element))
             && !self.has_debug_verify(element)
@@ -3753,6 +4004,17 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             debug_assert!(
                 self.viewport_used || !self.uses_viewport(element, Some(_existing), token),
                 "clean element uses viewport units or animations without engine viewport_used"
+            );
+            debug_assert!(
+                (self.font_metrics_used
+                    || !self
+                        .element_unit_flags(element, Some(_existing), token)
+                        .has_font_metric())
+                    && (self.root_font_metrics_used
+                        || !self
+                            .element_unit_flags(element, Some(_existing), token)
+                            .has_root_font_metric()),
+                "clean element uses font-metric units without engine tracking flags"
             );
             debug_assert!(
                 !self.cx.removed_since_styled(element),
@@ -3799,7 +4061,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             || flags.contains(StyleFlags::LOCAL_STYLE_RECALC)
             || existing.is_none()
             || animations_restyle
-            || (self.viewport_changed && self.uses_viewport(element, existing.as_ref(), token));
+            || (self.viewport_changed && self.uses_viewport(element, existing.as_ref(), token))
+            || (self.font_metrics_changed
+                && self.uses_font_metrics(element, existing.as_ref(), token));
         // A control styled again: its UA shadow tree's parts too, whose
         // rules match it as their originating element.
         if own && self.cx.user_agent_shadow_root(element).is_some() {
@@ -3823,6 +4087,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             }
             existing => {
                 let is_root = element_is_root(self.cx, element);
+                let old_root_font = self.env.root_font;
                 let old = existing.clone();
                 let style = self.restyle(element, parents, moved, is_root, existing, token);
                 // What its children inherit, or how they are laid out in
@@ -3839,11 +4104,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             || (**old != *style
                                 && self.a_child_inherits_explicitly(element, token)))
                 }) || (style.display == Display::Contents && mode != Mode::Clean);
-                // `rem` changed: everything below.
+                // `rem` or root font metrics (`rex`/`rcap`/`rch`/`ric`/`rlh`)
+                // changed: restyle everything below.
                 if is_root
-                    && old
-                        .as_ref()
-                        .is_some_and(|old| old.font.size != style.font.size)
+                    && old.as_ref().is_some_and(|old| {
+                        old.font.size != style.font.size
+                            || (self.root_font_metrics_used
+                                && !old_root_font.bits_eq(self.env.root_font))
+                    })
                 {
                     subtree = true;
                 }
@@ -3861,8 +4129,16 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             }
         };
         self.cx.clear_style_flags(element);
-        if !self.viewport_used && self.uses_viewport(element, Some(&style), token) {
+        let unit_flags = self.element_unit_flags(element, Some(&style), token);
+        let has_anim = self.cx.element_has_animations(element);
+        if unit_flags.has_viewport() || has_anim {
             self.viewport_used = true;
+        }
+        if unit_flags.has_font_metric() || has_anim {
+            self.font_metrics_used = true;
+        }
+        if unit_flags.has_root_font_metric() || has_anim {
+            self.root_font_metrics_used = true;
         }
         let below_mode = if subtree {
             Mode::Subtree
@@ -3879,6 +4155,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             || animated_children
             || flags.contains(StyleFlags::CHILD_NEEDS_STYLE_RECALC)
             || self.viewport_changed
+            || self.font_metrics_changed
             || self.has_debug_verify_ancestor(element)
         {
             if !self.cx.is_shadow_host(element) && !self.cx.is_slot(element) {
@@ -4256,6 +4533,35 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         Some(restyle)
     }
 
+    /// Union of environment-dependent unit flags across `element`'s style and
+    /// its pseudo-elements' styles.
+    fn element_unit_flags(
+        &self,
+        element: NodeRef<'gc>,
+        style: Option<&Arc<ComputedStyle>>,
+        token: &LocalToken,
+    ) -> UnitFlags {
+        let mut flags = style.map_or(UnitFlags::NONE, |style| style.unit_flags);
+        if let Some(pseudo) = self
+            .cx
+            .element_style(element, token)
+            .and_then(|styles| styles.pseudo.as_deref())
+        {
+            for p in [
+                &pseudo.before,
+                &pseudo.after,
+                &pseudo.marker,
+                &pseudo.backdrop,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                flags = flags.union(p.unit_flags);
+            }
+        }
+        flags
+    }
+
     /// Whether `style` (`element`'s) or one of its pseudo-elements' uses
     /// viewport units, or it has animations (whose keyframes may: their
     /// values are cascaded as they are sampled).
@@ -4265,18 +4571,23 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         style: Option<&Arc<ComputedStyle>>,
         token: &LocalToken,
     ) -> bool {
-        style.is_some_and(|style| style.has_viewport_units)
+        self.element_unit_flags(element, style, token)
+            .has_viewport()
             || self.cx.element_has_animations(element)
-            || self
-                .cx
-                .element_style(element, token)
-                .and_then(|styles| styles.pseudo.as_deref())
-                .is_some_and(|pseudo| {
-                    [&pseudo.before, &pseudo.after, &pseudo.marker]
-                        .into_iter()
-                        .flatten()
-                        .any(|style| style.has_viewport_units)
-                })
+    }
+
+    /// Whether `style` (`element`'s) or one of its pseudo-elements' uses
+    /// font-metric or root-font-metric units, or it has animations.
+    fn uses_font_metrics(
+        &self,
+        element: NodeRef<'gc>,
+        style: Option<&Arc<ComputedStyle>>,
+        token: &LocalToken,
+    ) -> bool {
+        let flags = self.element_unit_flags(element, style, token);
+        flags.has_font_metric()
+            || flags.has_root_font_metric()
+            || self.cx.element_has_animations(element)
     }
 
     /// Marks to be styled again every earlier element sibling of
@@ -4436,9 +4747,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 self.background_image_urls
                     .extend(urls.map(|url| (id, url.clone())));
             }
-        }
-        if is_root {
-            self.root_font_size = style.font.size;
         }
         let pseudo = (pseudo != PseudoStyles::default()).then(|| Box::new(pseudo));
         let written = self.cx.element_style_mut(element, token);
@@ -4962,20 +5270,34 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         };
         // Its pseudo-elements inherit its own.
         let blocking_wheel = self.cx.has_own_blocking_wheel_listener(element);
-        // The root's own `rem` can't be its last font size: a root of
-        // `2rem` would double each time it is styled again.
-        let rem = if is_root {
-            self.initial_font_size
+        // The root's own `rem`/`r*` in `font-size` and `rlh` in `line-height`
+        // must see the initial font metrics, never its previous computed style
+        // (a root of `2rem` would double on every restyle).
+        let own_env = if is_root {
+            Environment {
+                root_font: self.initial_root_font,
+                ..self.env
+            }
         } else {
-            self.root_font_size
+            self.env
+        };
+        let own_root_source = (!is_root && !self.env.root_font.resolved)
+            .then(|| {
+                self.root_style
+                    .as_ref()
+                    .map(|s| (Arc::clone(&s.font), s.line_height))
+            })
+            .flatten();
+        let own_fonts = CascadeFonts {
+            provider: self.font_metrics,
+            root_source: own_root_source.as_ref().map(|(f, lh)| (&**f, *lh)),
         };
         let own_cascade = Recascade {
             blocks: own_blocks,
             parent,
             layout_parent,
             is_root,
-            root_font_size: rem,
-            env: self.env,
+            env: own_env,
             control: form_control(self.cx, element),
             applies: |_| true,
             shared_parent: Some(parent),
@@ -4983,6 +5305,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             inert,
             in_top_layer,
             pseudo: None,
+            fonts: own_fonts,
         };
         // With its animations' values, which its pseudo-elements inherit.
         let style = own_cascade.cascade(None, None, Some(&mut self.cache));
@@ -5014,6 +5337,44 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             }
             _ => style,
         };
+        // Once `:root` has its final style (including animations), update the
+        // walk's `root_style` and `env.root_font`. Keep `env.root_font`
+        // unresolved until a rule actually uses `rex`/`rcap`/`rch`/`ric`/`rlh`
+        // so normal pages never trigger font loading during style.
+        let pseudo_env = if is_root {
+            if change.is_some() {
+                self.root_style = Some(style.clone());
+            }
+            let next_root_font = if self.root_font_metrics_used
+                || self.env.root_font.resolved
+                || style.has_root_font_metric_units()
+            {
+                compute_root_font(&style, self.font_metrics)
+            } else if self.font_metrics.is_some() {
+                RootFontMetrics::unresolved(style.font.size)
+            } else {
+                RootFontMetrics::fallback(style.font.size)
+            };
+            let next_env = Environment {
+                root_font: next_root_font,
+                ..self.env
+            };
+            if change.is_some() && self.env != next_env {
+                self.env = next_env;
+                self.cache.sync_environment(self.env);
+            }
+            next_env
+        } else {
+            if change.is_some()
+                && !self.env.root_font.resolved
+                && style.has_root_font_metric_units()
+                && let Some(root_style) = &self.root_style
+            {
+                self.env.root_font = compute_root_font(root_style, self.font_metrics);
+                self.cache.sync_environment(self.env);
+            }
+            self.env
+        };
         // Its `::selection`'s, from its own rules and its parent's (which it
         // has inherited); one no rule matches shares the parent's (Blink's
         // `ResolveHighlightStyles`).
@@ -5021,8 +5382,23 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let selection = &matched[5];
         if !selection.is_empty() {
             let inherited = style.rare_inherited.highlight.clone();
-            let (highlight, variables) =
-                cascade_highlight(selection, &style, inherited.as_deref(), rem, self.env);
+            let selection_fonts = CascadeFonts {
+                provider: self.font_metrics,
+                root_source: (!pseudo_env.root_font.resolved)
+                    .then(|| {
+                        self.root_style
+                            .as_deref()
+                            .map(|s| (&*s.font, s.line_height))
+                    })
+                    .flatten(),
+            };
+            let (highlight, variables) = cascade_highlight(
+                selection,
+                &style,
+                inherited.as_deref(),
+                pseudo_env,
+                selection_fonts,
+            );
             let style = Arc::make_mut(&mut style);
             style.rare_inherited_mut().highlight = Some(Arc::new(highlight));
             if variables.is_some() {
@@ -5067,18 +5443,24 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             } else {
                 &*style
             };
+            let current_pseudo_env = if is_root { pseudo_env } else { self.env };
+            let pseudo_root_source = (!current_pseudo_env.root_font.resolved)
+                .then(|| {
+                    self.root_style
+                        .as_ref()
+                        .map(|s| (Arc::clone(&s.font), s.line_height))
+                })
+                .flatten();
+            let pseudo_fonts = CascadeFonts {
+                provider: self.font_metrics,
+                root_source: pseudo_root_source.as_ref().map(|(f, lh)| (&**f, *lh)),
+            };
             let pseudo_cascade = Recascade {
                 blocks,
                 parent: &style,
                 layout_parent: pseudo_layout_parent,
                 is_root: false,
-                // The root's, as it is now.
-                root_font_size: if is_root {
-                    style.font.size
-                } else {
-                    self.root_font_size
-                },
-                env: self.env,
+                env: current_pseudo_env,
                 control: None,
                 applies,
                 shared_parent: None,
@@ -5086,8 +5468,18 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 inert: None,
                 in_top_layer: backdrop,
                 pseudo: Some(pseudo),
+                fonts: pseudo_fonts,
             };
-            let mut pseudo_style = pseudo_cascade.cascade(None, None, Some(&mut self.cache));
+            let pseudo_cache = (current_pseudo_env == self.env).then_some(&mut self.cache);
+            let mut pseudo_style = pseudo_cascade.cascade(None, None, pseudo_cache);
+            if change.is_some()
+                && !self.env.root_font.resolved
+                && pseudo_style.has_root_font_metric_units()
+                && let Some(root_style) = &self.root_style
+            {
+                self.env.root_font = compute_root_font(root_style, self.font_metrics);
+                self.cache.sync_environment(self.env);
+            }
             // `attr()`'s values are the element's: after the matched
             // properties cache, which shares the rest.
             if let Content::Items(items) = &pseudo_style.rare.content

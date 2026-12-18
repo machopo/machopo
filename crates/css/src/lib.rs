@@ -95,3 +95,6 @@ pub use crate::stylesheet::{
     SupportsRule, parse_key_text,
 };
 pub use crate::svg::{parse_d_attribute, path_from_string};
+pub use crate::values::{
+    FontMetricsCell, FontMetricsLookup, FontMetricsProvider, FontRelativeMetrics, RootFontMetrics,
+};

@@ -597,11 +597,7 @@ mod tests {
 
     #[test]
     fn layer_invalidation_distinguishes_statement_anonymous_and_named() {
-        let env = MediaEnvironment {
-            width: 800.0,
-            height: 600.0,
-            device_pixel_ratio: 1.0,
-        };
+        let env = MediaEnvironment::new(800.0, 600.0, 1.0);
         let stmt = rules("@layer a, b;");
         assert!(RuleSetInvalidation::of(&stmt, &env).is_none());
         let anon = rules("@layer { .x { color: red; } }");

@@ -1861,7 +1861,7 @@ fn each_document_has_its_own_engine() {
         token: &mut dom::LocalToken,
         document: &dom::NodeRoot,
     ) -> bool {
-        dom.mutate(|cx| engine.recalc_style(cx, token, document.get(cx.gc)));
+        dom.mutate(|cx| engine.recalc_style(cx, token, document.get(cx.gc), None));
         !engine.restyled_for_testing().is_empty()
     }
 
@@ -1883,8 +1883,8 @@ fn each_document_has_its_own_engine() {
     .clone();
     let mut engine = style::StyleEngine::new();
     let mut other = style::StyleEngine::new();
-    dom.mutate(|cx| engine.recalc_style(cx, &mut token, first.get(cx.gc)));
-    dom.mutate(|cx| other.recalc_style(cx, &mut token, second.get(cx.gc)));
+    dom.mutate(|cx| engine.recalc_style(cx, &mut token, first.get(cx.gc), None));
+    dom.mutate(|cx| other.recalc_style(cx, &mut token, second.get(cx.gc), None));
     assert!(
         !restyles(&mut engine, &mut dom, &mut token, &first),
         "nothing changed"
@@ -1895,7 +1895,7 @@ fn each_document_has_its_own_engine() {
     );
 
     // One engine for both: the second's sheets replace the first's.
-    dom.mutate(|cx| engine.recalc_style(cx, &mut token, second.get(cx.gc)));
+    dom.mutate(|cx| engine.recalc_style(cx, &mut token, second.get(cx.gc), None));
     assert!(restyles(&mut engine, &mut dom, &mut token, &first));
     drop((first, second));
 }
@@ -2750,7 +2750,9 @@ fn top_layer_pseudos_backdrop_and_inert_style_propagation() {
                 .and_then(|p| p.backdrop.as_ref())
                 .is_none()
         );
-        page.engine.backdrop_style_for(cx, d, &page.token).unwrap()
+        page.engine
+            .backdrop_style_for(cx, d, &page.token, None)
+            .unwrap()
     });
     assert_eq!(on_demand.position, computed_style::Position::Fixed);
     assert_eq!(

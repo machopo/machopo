@@ -169,18 +169,24 @@ pub(crate) fn is_custom_property_name(name: &str) -> bool {
     name.len() > 2 && name.starts_with("--")
 }
 
-const FLAG_IMPORTANT: u16 = 1 << 0;
-const FLAG_NORMAL_CUSTOM: u16 = 1 << 1;
-const FLAG_IMPORTANT_CUSTOM: u16 = 1 << 2;
-const FLAG_NORMAL_FONT_SIZE: u16 = 1 << 3;
-const FLAG_IMPORTANT_FONT_SIZE: u16 = 1 << 4;
-const FLAG_NORMAL_INHERITED: u16 = 1 << 5;
-const FLAG_IMPORTANT_INHERITED: u16 = 1 << 6;
-const FLAG_NON_INHERITED_VAR: u16 = 1 << 7;
-const FLAG_NORMAL_REVERT: u16 = 1 << 8;
-const FLAG_IMPORTANT_REVERT: u16 = 1 << 9;
-const FLAG_NORMAL_COLOR_SCHEME: u16 = 1 << 10;
-const FLAG_IMPORTANT_COLOR_SCHEME: u16 = 1 << 11;
+const FLAG_IMPORTANT: u32 = 1 << 0;
+const FLAG_NORMAL_CUSTOM: u32 = 1 << 1;
+const FLAG_IMPORTANT_CUSTOM: u32 = 1 << 2;
+const FLAG_NORMAL_FONT_SIZE: u32 = 1 << 3;
+const FLAG_IMPORTANT_FONT_SIZE: u32 = 1 << 4;
+const FLAG_NORMAL_INHERITED: u32 = 1 << 5;
+const FLAG_IMPORTANT_INHERITED: u32 = 1 << 6;
+const FLAG_NON_INHERITED_VAR: u32 = 1 << 7;
+const FLAG_NORMAL_REVERT: u32 = 1 << 8;
+const FLAG_IMPORTANT_REVERT: u32 = 1 << 9;
+const FLAG_NORMAL_COLOR_SCHEME: u32 = 1 << 10;
+const FLAG_IMPORTANT_COLOR_SCHEME: u32 = 1 << 11;
+const FLAG_NORMAL_FONT_METRIC_PROP: u32 = 1 << 12;
+const FLAG_IMPORTANT_FONT_METRIC_PROP: u32 = 1 << 13;
+const FLAG_NORMAL_LINE_HEIGHT: u32 = 1 << 14;
+const FLAG_IMPORTANT_LINE_HEIGHT: u32 = 1 << 15;
+const FLAG_USES_LOCAL_FONT_METRIC: u32 = 1 << 16;
+const FLAG_HAS_UNPARSED: u32 = 1 << 17;
 
 /// A declaration block (Blink's `CSSPropertyValueSet`, mutable or not:
 /// machopo parses a `style` attribute again for every CSSOM change, so one type
@@ -189,9 +195,9 @@ const FLAG_IMPORTANT_COLOR_SCHEME: u16 = 1 << 11;
 pub struct CssPropertyValueSet {
     values: Vec<PropertyValue>,
     /// Precomputed summary of `values` so the cascade can skip blocks with no
-    /// custom properties, `font-size`, `!important`, or `revert*` declarations
-    /// in O(1).
-    flags: u16,
+    /// custom properties, `font-size`, font-metric properties, `line-height`,
+    /// `!important`, or `revert*` declarations in O(1).
+    flags: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<CssPropertyValueSet>() == 32);
@@ -202,7 +208,7 @@ impl CssPropertyValueSet {
         Self { values, flags }
     }
 
-    fn compute_flags(values: &[PropertyValue]) -> u16 {
+    fn compute_flags(values: &[PropertyValue]) -> u32 {
         let mut flags = 0;
         for value in values {
             if value.important {
@@ -234,6 +240,20 @@ impl CssPropertyValueSet {
                             FLAG_NORMAL_FONT_SIZE
                         };
                     }
+                    if declaration.id.is_font_metric_property() {
+                        flags |= if value.important {
+                            FLAG_IMPORTANT_FONT_METRIC_PROP
+                        } else {
+                            FLAG_NORMAL_FONT_METRIC_PROP
+                        };
+                    }
+                    if declaration.id == LonghandId::LineHeight {
+                        flags |= if value.important {
+                            FLAG_IMPORTANT_LINE_HEIGHT
+                        } else {
+                            FLAG_NORMAL_LINE_HEIGHT
+                        };
+                    }
                     if declaration.id == LonghandId::ColorScheme {
                         flags |= if value.important {
                             FLAG_IMPORTANT_COLOR_SCHEME
@@ -249,6 +269,11 @@ impl CssPropertyValueSet {
                         };
                     } else if matches!(declaration.value, Value::Unparsed(_)) {
                         flags |= FLAG_NON_INHERITED_VAR;
+                    }
+                    if matches!(declaration.value, Value::Unparsed(_)) {
+                        flags |= FLAG_HAS_UNPARSED;
+                    } else if declaration.value.uses_local_font_metric() {
+                        flags |= FLAG_USES_LOCAL_FONT_METRIC;
                     }
                     if matches!(
                         declaration.value,
@@ -442,6 +467,48 @@ impl CssPropertyValueSet {
             FLAG_NORMAL_COLOR_SCHEME
         };
         self.flags & bit != 0
+    }
+
+    /// Whether the block has any `FontDescription`-affecting declaration
+    /// (`font-family`, `font-weight`, `font-style`, `font-stretch`,
+    /// `font-variation-settings`, `font-feature-settings`,
+    /// `font-optical-sizing`) of `important`.
+    #[inline]
+    pub fn has_font_metric_prop(&self, important: bool) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        let bit = if important {
+            FLAG_IMPORTANT_FONT_METRIC_PROP
+        } else {
+            FLAG_NORMAL_FONT_METRIC_PROP
+        };
+        self.flags & bit != 0
+    }
+
+    /// Whether the block has a `line-height` declaration of `important`.
+    #[inline]
+    pub fn has_line_height(&self, important: bool) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        let bit = if important {
+            FLAG_IMPORTANT_LINE_HEIGHT
+        } else {
+            FLAG_NORMAL_LINE_HEIGHT
+        };
+        self.flags & bit != 0
+    }
+
+    /// Whether any parsed longhand in the block directly uses an element-local
+    /// font-metric unit (`ex`, `cap`, `ch`, `ic`, `lh`).
+    #[inline]
+    pub fn uses_local_font_metric(&self) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        self.flags & FLAG_USES_LOCAL_FONT_METRIC != 0
+    }
+
+    /// Whether any longhand in the block contains `var()` (`Value::Unparsed`).
+    #[inline]
+    pub fn has_unparsed(&self) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        self.flags & FLAG_HAS_UNPARSED != 0
     }
 
     /// Whether the block has any inherited longhand declaration of `important`.
@@ -1091,6 +1158,30 @@ mod tests {
         assert!(empty.has_important());
         assert!(empty.has_font_size(true));
         assert!(!empty.has_font_size(false));
+
+        // Font-metric high-priority flags, local font-metric usage, and var().
+        let mut metrics = CssPropertyValueSet::parse(
+            "font-family: Ahem; line-height: 2 !important; width: calc(2ch + 10%); color: var(--fg);",
+        );
+        assert!(metrics.has_font_metric_prop(false));
+        assert!(!metrics.has_font_metric_prop(true));
+        assert!(!metrics.has_line_height(false));
+        assert!(metrics.has_line_height(true));
+        assert!(metrics.uses_local_font_metric());
+        assert!(metrics.has_unparsed());
+
+        assert!(metrics.remove_property("width").1);
+        assert!(!metrics.uses_local_font_metric());
+        assert!(metrics.set_property("margin-left", "3lh", ""));
+        assert!(metrics.uses_local_font_metric());
+        assert!(metrics.set_property("margin-left", "3rch", ""));
+        assert!(!metrics.uses_local_font_metric());
+        assert!(metrics.remove_property("color").1);
+        assert!(!metrics.has_unparsed());
+        assert!(metrics.remove_property("line-height").1);
+        assert!(!metrics.has_line_height(true));
+        assert!(metrics.remove_property("font-family").1);
+        assert!(!metrics.has_font_metric_prop(false));
 
         // Shorthand parse_value sets font-size flag too.
         let from_val = CssPropertyValueSet::parse_value("font", "12px sans-serif").unwrap();

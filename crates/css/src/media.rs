@@ -14,18 +14,38 @@
 
 use cssparser::{Delimiter, ParseError, Parser, ParserInput, Token, match_ignore_ascii_case};
 
-/// What a query is evaluated against: the viewport, in CSS px, and the
-/// device pixel ratio.
+use crate::values::RootFontMetrics;
+
+/// What a query is evaluated against: the viewport in CSS px, the device pixel
+/// ratio, and the initial 16px font's metrics for font-relative media lengths
+/// (Blink's `MediaValuesCached::MediaValuesCachedData`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MediaEnvironment {
     pub width: f32,
     pub height: f32,
     pub device_pixel_ratio: f32,
+    pub initial_font: RootFontMetrics,
 }
 
-/// What `em` and `rem` are in a media query: the initial font size
-/// (`medium`), not the root element's.
-const FONT_SIZE: f32 = 16.0;
+impl MediaEnvironment {
+    /// Creates an environment with synthetic CSS Values 4 fallback metrics for
+    /// the initial 16px font.
+    pub const fn new(width: f32, height: f32, device_pixel_ratio: f32) -> Self {
+        Self {
+            width,
+            height,
+            device_pixel_ratio,
+            initial_font: RootFontMetrics::INITIAL_FALLBACK,
+        }
+    }
+
+    /// Attaches concrete initial-font metrics resolved from the document's
+    /// default font face.
+    pub const fn with_initial_font(mut self, initial_font: RootFontMetrics) -> Self {
+        self.initial_font = initial_font;
+        self
+    }
+}
 
 type Result<'i, T> = std::result::Result<T, ParseError<'i, ()>>;
 
@@ -102,6 +122,18 @@ impl MediaQueryList {
                 .iter()
                 .flatten()
                 .any(|query| query.matches(environment))
+    }
+
+    /// Whether any query in this list evaluates a font-metric length unit
+    /// (`ex`/`cap`/`ch`/`ic`/`lh` or root variants), so callers can resolve
+    /// the initial font's metrics lazily only when needed.
+    pub fn uses_font_metrics(&self) -> bool {
+        self.0.iter().flatten().any(|query| {
+            query
+                .condition
+                .as_ref()
+                .is_some_and(MediaCondition::uses_font_metrics)
+        })
     }
 
     /// `mediaText` (CSSOM's "serialize a media query list"): each query
@@ -300,9 +332,36 @@ impl MediaCondition {
     fn evaluate(&self, environment: &MediaEnvironment) -> Option<bool> {
         self.0.evaluate(environment)
     }
+
+    pub fn uses_font_metrics(&self) -> bool {
+        self.0.uses_font_metrics()
+    }
 }
 
 impl Condition {
+    fn uses_font_metrics(&self) -> bool {
+        match self {
+            Self::Not(inner) | Self::Group(inner) => inner.uses_font_metrics(),
+            Self::And(terms) | Self::Or(terms) => terms.iter().any(Self::uses_font_metrics),
+            Self::Feature(feature) => match &feature.test {
+                Test::Boolean => false,
+                Test::Compare(pairs) => pairs.iter().any(|(_, value)| {
+                    matches!(
+                        value,
+                        Value::Length(
+                            _,
+                            LengthKind::Ex
+                                | LengthKind::Cap
+                                | LengthKind::Ch
+                                | LengthKind::Ic
+                                | LengthKind::Lh
+                        )
+                    )
+                }),
+            },
+            Self::Unknown(_) => false,
+        }
+    }
     fn parse<'i>(input: &mut Parser<'i, '_>, allow_or: bool) -> Result<'i, Self> {
         if input.try_parse(|i| i.expect_ident_matching("not")).is_ok() {
             return Ok(Self::Not(Box::new(Self::parse_in_parens(input)?)));
@@ -455,6 +514,12 @@ enum Value {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum LengthKind {
     Px,
+    Em,
+    Ex,
+    Cap,
+    Ch,
+    Ic,
+    Lh,
     Vw,
     Vh,
     Vmin,
@@ -536,29 +601,41 @@ impl Value {
     }
 }
 
-/// A `<length>` in px, or the viewport-relative value, if `unit` is one.
+/// A `<length>` in px, or a font-relative / viewport-relative value.
 fn length(value: f32, unit: &str) -> Option<(f32, LengthKind)> {
     Some(match_ignore_ascii_case! { unit,
         "px" => (value, LengthKind::Px),
-        "em" | "rem" => (value * FONT_SIZE, LengthKind::Px),
+        "em" | "rem" => (value, LengthKind::Em),
+        "ex" | "rex" => (value, LengthKind::Ex),
+        "cap" | "rcap" => (value, LengthKind::Cap),
+        "ch" | "rch" => (value, LengthKind::Ch),
+        "ic" | "ric" => (value, LengthKind::Ic),
+        "lh" | "rlh" => (value, LengthKind::Lh),
         "in" => (value * 96.0, LengthKind::Px),
         "cm" => (value * 96.0 / 2.54, LengthKind::Px),
         "mm" => (value * 96.0 / 25.4, LengthKind::Px),
         "q" => (value * 96.0 / 101.6, LengthKind::Px),
         "pt" => (value * 96.0 / 72.0, LengthKind::Px),
         "pc" => (value * 16.0, LengthKind::Px),
-        "vw" => (value, LengthKind::Vw),
-        "vh" => (value, LengthKind::Vh),
-        "vmin" => (value, LengthKind::Vmin),
-        "vmax" => (value, LengthKind::Vmax),
+        "vw" | "svw" | "lvw" | "dvw" => (value, LengthKind::Vw),
+        "vh" | "svh" | "lvh" | "dvh" => (value, LengthKind::Vh),
+        "vmin" | "svmin" | "lvmin" | "dvmin" => (value, LengthKind::Vmin),
+        "vmax" | "svmax" | "lvmax" | "dvmax" => (value, LengthKind::Vmax),
         _ => return None,
     })
 }
 
 fn resolve(value: f32, kind: LengthKind, environment: &MediaEnvironment) -> f32 {
     let (width, height) = (environment.width, environment.height);
+    let font = environment.initial_font;
     match kind {
         LengthKind::Px => value,
+        LengthKind::Em => value * font.font_size,
+        LengthKind::Ex => value * font.ex,
+        LengthKind::Cap => value * font.cap,
+        LengthKind::Ch => value * font.ch,
+        LengthKind::Ic => value * font.ic,
+        LengthKind::Lh => value * font.lh,
         LengthKind::Vw => value * width / 100.0,
         LengthKind::Vh => value * height / 100.0,
         LengthKind::Vmin => value * width.min(height) / 100.0,
@@ -910,7 +987,7 @@ pub fn source_size(sizes: &str, environment: &MediaEnvironment) -> Option<f32> {
 /// A `<source-size-value>`: a non-negative `<length>` (a unitless 0 too).
 fn size_value<'i>(input: &mut Parser<'i, '_>, environment: &MediaEnvironment) -> Result<'i, f32> {
     let viewport = gfx::SizeF::new(environment.width, environment.height);
-    crate::values::parse_length_px(input, FONT_SIZE, viewport)
+    crate::values::parse_length_px_with_metrics(input, environment.initial_font, viewport)
 }
 
 /// Whether `sizes` starts with `auto` (HTML's "allows auto-sizes", given a
@@ -931,11 +1008,7 @@ pub fn default_source_size(environment: &MediaEnvironment) -> f32 {
 mod tests {
     use super::*;
 
-    const ENV: MediaEnvironment = MediaEnvironment {
-        width: 800.0,
-        height: 600.0,
-        device_pixel_ratio: 2.0,
-    };
+    const ENV: MediaEnvironment = MediaEnvironment::new(800.0, 600.0, 2.0);
 
     fn matches(query: &str) -> bool {
         MediaQueryList::parse(query).matches(&ENV)
@@ -994,13 +1067,28 @@ mod tests {
             assert_eq!(matches(query), expected, "{query}");
         }
         // A square viewport is portrait.
-        let square = MediaEnvironment {
-            width: 500.0,
-            height: 500.0,
-            device_pixel_ratio: 1.0,
-        };
+        let square = MediaEnvironment::new(500.0, 500.0, 1.0);
         assert!(MediaQueryList::parse("(orientation: portrait)").matches(&square));
         assert!(!MediaQueryList::parse("(orientation: landscape)").matches(&square));
+
+        // Font-relative media query lengths resolve against `initial_font`.
+        let custom_env = ENV.with_initial_font(RootFontMetrics {
+            font_size: 16.0,
+            ex: 10.0,
+            cap: 12.0,
+            ch: 8.0,
+            ic: 16.0,
+            lh: 20.0,
+            resolved: true,
+        });
+        assert!(MediaQueryList::parse("(width: 100ch)").matches(&custom_env));
+        assert!(MediaQueryList::parse("(width: 80ex)").matches(&custom_env));
+        assert!(MediaQueryList::parse("(width: 40lh)").matches(&custom_env));
+        assert!(MediaQueryList::parse("(width: 50ric)").matches(&custom_env));
+        assert!(MediaQueryList::parse("(min-width: 66rcap)").matches(&custom_env));
+        assert!(!MediaQueryList::parse("(min-width: 67rcap)").matches(&custom_env));
+        assert_eq!(source_size("10ch", &custom_env), Some(80.0));
+        assert_eq!(source_size("calc(10ch + 2lh)", &custom_env), Some(120.0));
     }
 
     #[test]

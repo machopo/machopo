@@ -100,11 +100,7 @@ impl FrameLayout for Layout {
     }
 
     fn media_environment(&self, _: NodeId) -> Option<MediaEnvironment> {
-        Some(MediaEnvironment {
-            width: self.width,
-            height: 600.0,
-            device_pixel_ratio: 1.0,
-        })
+        Some(MediaEnvironment::new(self.width, 600.0, 1.0))
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {

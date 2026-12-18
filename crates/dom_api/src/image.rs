@@ -161,22 +161,19 @@ pub(crate) fn select_again<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) {
 fn environment<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) -> MediaEnvironment {
     let read = |layout: &dyn crate::FrameLayout| {
         let viewport = layout.viewport();
-        MediaEnvironment {
-            width: viewport.size.width,
-            height: viewport.size.height,
-            device_pixel_ratio: viewport.device_scale_factor,
-        }
+        MediaEnvironment::new(
+            viewport.size.width,
+            viewport.size.height,
+            viewport.device_scale_factor,
+        )
+        .with_initial_font(layout.initial_font_metrics())
     };
     let known = cx.peek_layout(element, |layout| layout.has_viewport());
     match known {
         Some(false) => cx.with_layout(element, |layout| read(layout)),
         _ => cx.peek_layout(element, read),
     }
-    .unwrap_or(MediaEnvironment {
-        width: 0.0,
-        height: 0.0,
-        device_pixel_ratio: 1.0,
-    })
+    .unwrap_or_else(|| MediaEnvironment::new(0.0, 0.0, 1.0))
 }
 
 /// HTML's "select an image source": a `<source>` of the `<picture>` parent,

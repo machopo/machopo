@@ -48,6 +48,41 @@ pub enum TransformFunction {
     Matrix3d(Box<[f64; 16]>),
 }
 
+impl TransformFunction {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        match self {
+            Self::Translate(x, y) => {
+                x.uses_local_font_metric()
+                    || y.as_ref()
+                        .is_some_and(LengthPercentage::uses_local_font_metric)
+            }
+            Self::TranslateX(v) | Self::TranslateY(v) => v.uses_local_font_metric(),
+            Self::TranslateZ(v) => v.uses_local_font_metric(),
+            Self::Translate3d(x, y, z) => {
+                x.uses_local_font_metric()
+                    || y.uses_local_font_metric()
+                    || z.uses_local_font_metric()
+            }
+            Self::Perspective(Some(len)) => len.uses_local_font_metric(),
+            Self::Scale(..)
+            | Self::ScaleX(_)
+            | Self::ScaleY(_)
+            | Self::ScaleZ(_)
+            | Self::Scale3d(..)
+            | Self::Rotate(..)
+            | Self::RotateX(_)
+            | Self::RotateY(_)
+            | Self::Rotate3d(..)
+            | Self::Skew(..)
+            | Self::SkewX(_)
+            | Self::SkewY(_)
+            | Self::Perspective(None)
+            | Self::Matrix(_)
+            | Self::Matrix3d(_) => false,
+        }
+    }
+}
+
 const ZERO: LengthPercentage = LengthPercentage::Percent(0.0);
 
 /// `<number> | <percentage>` for `scale` and `scale*()` (css-transforms 2:
@@ -372,6 +407,17 @@ pub struct SpecifiedTranslate {
     pub x: LengthPercentage,
     pub y: Option<LengthPercentage>,
     pub z: Option<Length>,
+}
+
+impl SpecifiedTranslate {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        self.x.uses_local_font_metric()
+            || self
+                .y
+                .as_ref()
+                .is_some_and(LengthPercentage::uses_local_font_metric)
+            || self.z.as_ref().is_some_and(Length::uses_local_font_metric)
+    }
 }
 
 /// `none | <length-percentage> [ <length-percentage> <length>? ]?`.
@@ -713,6 +759,15 @@ pub struct SpecifiedTransformOrigin {
     pub x: OriginComponent,
     pub y: OriginComponent,
     pub z: Option<Length>,
+}
+
+impl SpecifiedTransformOrigin {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        let comp = |c: &OriginComponent| matches!(c, OriginComponent::Length(lp) if lp.uses_local_font_metric());
+        comp(&self.x)
+            || comp(&self.y)
+            || self.z.as_ref().is_some_and(Length::uses_local_font_metric)
+    }
 }
 
 /// css-transforms 1's grammar: one value; or a horizontal value and a

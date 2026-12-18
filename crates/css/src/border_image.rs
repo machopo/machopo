@@ -26,11 +26,23 @@ pub enum SpecifiedBorderImageWidth {
     Auto,
 }
 
+impl SpecifiedBorderImageWidth {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        matches!(self, Self::LengthPercentage(lp) if lp.uses_local_font_metric())
+    }
+}
+
 /// A `border-image-outset` side as written.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpecifiedBorderImageOutset {
     Number(f32),
     Length(Length),
+}
+
+impl SpecifiedBorderImageOutset {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        matches!(self, Self::Length(len) if len.uses_local_font_metric())
+    }
 }
 
 /// One to four values, in `margin` order, for each of the four sides.

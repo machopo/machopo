@@ -34,6 +34,7 @@ use crate::effects::{
     parse_rotate, parse_scale, parse_transform, parse_transform_box, parse_transform_origin,
     parse_transform_style, parse_translate,
 };
+use crate::filter::SpecifiedFilter;
 use crate::font::{
     FontSize as FontSizeValue, FontWeight as FontWeightValue, LineHeightValue, parse_font_family,
 };
@@ -1711,6 +1712,37 @@ impl LonghandId {
                 | TextDecorationThickness
                 | TextUnderlineOffset
                 | TextShadow
+        )
+    }
+
+    /// Longhands (excluding `font-size`) that affect resolved
+    /// [`computed_style::FontDescription`] metrics queried by `ex`/`cap`/`ch`/`ic`
+    /// and `line-height: normal` (`lh`).
+    pub const FONT_METRIC_PROPS: [Self; 8] = [
+        Self::FontFamily,
+        Self::FontWeight,
+        Self::FontStyle,
+        Self::FontStretch,
+        Self::FontVariationSettings,
+        Self::FontFeatureSettings,
+        Self::FontOpticalSizing,
+        Self::FontSizeAdjust,
+    ];
+
+    /// Whether this longhand affects the resolved [`computed_style::FontDescription`]
+    /// metrics queried by `ex`/`cap`/`ch`/`ic` and `line-height: normal` (`lh`),
+    /// excluding `font-size` itself (which is always resolved first).
+    pub const fn is_font_metric_property(self) -> bool {
+        matches!(
+            self,
+            FontFamily
+                | FontWeight
+                | FontStyle
+                | FontStretch
+                | FontVariationSettings
+                | FontFeatureSettings
+                | FontOpticalSizing
+                | FontSizeAdjust
         )
     }
 
@@ -3473,6 +3505,213 @@ pub enum Value {
     /// A value with `var()` in it, parsed only once substituted for an
     /// element (the cascade does it); a shorthand's longhands share it.
     Unparsed(Arc<UnparsedValue>),
+}
+
+impl Value {
+    /// Whether this parsed declaration directly contains an element-local
+    /// font-metric length unit (`ex`, `cap`, `ch`, `ic`, `lh`).
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        match self {
+            Self::AutoOr(opt) | Self::Gap(opt) => opt
+                .as_ref()
+                .is_some_and(LengthPercentage::uses_local_font_metric),
+            Self::Size(SizeValue::LengthPercentage(lp))
+            | Self::FitContentLimit(lp)
+            | Self::LengthPercentage(lp) => lp.uses_local_font_metric(),
+            Self::LineWidth(LineWidth::Length(len))
+            | Self::Length(len)
+            | Self::ContainIntrinsicLength(len)
+            | Self::ContainIntrinsicAutoLength(len)
+            | Self::TabSize(SpecifiedTabSize::Length(len)) => len.uses_local_font_metric(),
+            Self::Perspective(len) => len.as_deref().is_some_and(Length::uses_local_font_metric),
+            Self::Spacing(len) => len.as_ref().is_some_and(Length::uses_local_font_metric),
+            Self::BoxShadows(shadows) => {
+                shadows.iter().any(SpecifiedShadow::uses_local_font_metric)
+            }
+            Self::Color(color) => color.uses_local_font_metric(),
+            Self::CaretColor(color) => color
+                .as_ref()
+                .is_some_and(SpecifiedColor::uses_local_font_metric),
+            Self::CornerRadius(pair) => {
+                pair.0.uses_local_font_metric()
+                    || pair
+                        .1
+                        .as_ref()
+                        .is_some_and(LengthPercentage::uses_local_font_metric)
+            }
+            Self::BackgroundImages(images) => {
+                images.iter().any(SpecifiedImage::uses_local_font_metric)
+            }
+            Self::BorderImageSource(image) => image.uses_local_font_metric(),
+            Self::PositionsX(pos) | Self::PositionsY(pos) => pos
+                .iter()
+                .any(SpecifiedPositionComponent::uses_local_font_metric),
+            Self::BackgroundSizes(sizes) => sizes
+                .iter()
+                .any(SpecifiedBackgroundSize::uses_local_font_metric),
+            Self::TextDecorationThickness(thickness) => thickness.uses_local_font_metric(),
+            Self::Filter(filters) => filters.iter().any(SpecifiedFilter::uses_local_font_metric),
+            Self::Transform(ops) => ops.iter().any(TransformFunction::uses_local_font_metric),
+            Self::Translate(t) => t
+                .as_deref()
+                .is_some_and(SpecifiedTranslate::uses_local_font_metric),
+            Self::TransformOrigin(origin) => origin.uses_local_font_metric(),
+            Self::PerspectiveOrigin(pos) | Self::ObjectPosition(pos) => {
+                pos.uses_local_font_metric()
+            }
+            Self::Clip(clip) => crate::masking::clip_uses_local_font_metric(clip),
+            Self::ClipPath(path) => path.uses_local_font_metric(),
+            Self::TrackList(list) => crate::grid::track_list_uses_local_font_metric(list),
+            Self::TrackSizes(sizes) => sizes
+                .iter()
+                .any(crate::grid::track_size_uses_local_font_metric),
+            Self::FontSize(fs) => fs.uses_local_font_metric(),
+            Self::LineHeight(lh) => lh.uses_local_font_metric(),
+            Self::Paint(paint) => paint.uses_local_font_metric(),
+            Self::Dasharray(arr) => arr
+                .as_deref()
+                .is_some_and(|list| list.iter().any(LengthPercentage::uses_local_font_metric)),
+            Self::BorderImageWidth(widths) => widths
+                .iter()
+                .any(crate::border_image::SpecifiedBorderImageWidth::uses_local_font_metric),
+            Self::BorderImageOutset(outsets) => outsets
+                .iter()
+                .any(crate::border_image::SpecifiedBorderImageOutset::uses_local_font_metric),
+            Self::Display(_)
+            | Self::BoxSizing(_)
+            | Self::Position(_)
+            | Self::Float(_)
+            | Self::Clear(_)
+            | Self::Content(_)
+            | Self::CounterReset(_)
+            | Self::CounterChanges(_)
+            | Self::ListStyleType(_)
+            | Self::ListStylePosition(_)
+            | Self::ListStyleImage
+            | Self::Size(
+                SizeValue::Auto
+                | SizeValue::None
+                | SizeValue::MinContent
+                | SizeValue::MaxContent
+                | SizeValue::FitContent
+                | SizeValue::Stretch
+                | SizeValue::WebkitMinContent
+                | SizeValue::WebkitMaxContent
+                | SizeValue::WebkitFitContent
+                | SizeValue::WebkitFillAvailable
+                | SizeValue::Content,
+            )
+            | Self::LineWidth(LineWidth::Thin | LineWidth::Medium | LineWidth::Thick)
+            | Self::BorderStyle(_)
+            | Self::OutlineStyle(_)
+            | Self::BackgroundRepeats(_)
+            | Self::BackgroundAttachments(_)
+            | Self::BackgroundBoxes(_)
+            | Self::TextDecorationLine(_)
+            | Self::TextDecorationStyle(_)
+            | Self::TextUnderlinePosition(_)
+            | Self::Isolation(_)
+            | Self::Opacity(_)
+            | Self::Overflow(_)
+            | Self::Scale(_)
+            | Self::Rotate(_)
+            | Self::TransformBox(_)
+            | Self::BackfaceVisibility(_)
+            | Self::TransformStyle(_)
+            | Self::TabSize(SpecifiedTabSize::Spaces(_))
+            | Self::ObjectFit(_)
+            | Self::AspectRatio(_)
+            | Self::BoxOrient(_)
+            | Self::BoxDirection(_)
+            | Self::BoxPack(_)
+            | Self::BoxAlign(_)
+            | Self::LineClamp(_)
+            | Self::Contain(_)
+            | Self::ContainIntrinsicNone(_)
+            | Self::FlexDirection(_)
+            | Self::FlexWrap(_)
+            | Self::Number(_)
+            | Self::Integer(_)
+            | Self::AutoOrInteger(_)
+            | Self::ContentAlignment(_)
+            | Self::ItemAlignment(_)
+            | Self::AlignSelf(_)
+            | Self::Areas(_)
+            | Self::GridAutoFlow(_)
+            | Self::GridLine(_)
+            | Self::FontFamily(_)
+            | Self::FontWeight(_)
+            | Self::FontStyle(_)
+            | Self::FontStretch(_)
+            | Self::FontVariantLigatures(_)
+            | Self::FontVariantNumeric(_)
+            | Self::FontVariantEastAsian(_)
+            | Self::FontVariantCaps(_)
+            | Self::FontVariantAlternates(_)
+            | Self::FontVariantPosition(_)
+            | Self::FontVariantEmoji(_)
+            | Self::FontSizeAdjust(_)
+            | Self::FontLanguageOverride(_)
+            | Self::FontKerning(_)
+            | Self::FontOpticalSizing(_)
+            | Self::FontFeatureSettings(_)
+            | Self::FontVariationSettings(_)
+            | Self::FontSynthesis(_)
+            | Self::TextAlign(_)
+            | Self::Direction(_)
+            | Self::UnicodeBidi(_)
+            | Self::VerticalAlign(_)
+            | Self::WhiteSpaceCollapse(_)
+            | Self::TextWrapMode(_)
+            | Self::TextTransform(_)
+            | Self::TextOverflow(_)
+            | Self::Appearance(_)
+            | Self::SystemFont(_)
+            | Self::WordBreak(_)
+            | Self::OverflowWrap(_)
+            | Self::FillRule(_)
+            | Self::TextAnchor(_)
+            | Self::StrokeLinecap(_)
+            | Self::StrokeLinejoin(_)
+            | Self::Path(_)
+            | Self::AbsolutePath(_)
+            | Self::Visibility(_)
+            | Self::TextSecurity(_)
+            | Self::PointerEvents(_)
+            | Self::BorderCollapse(_)
+            | Self::TableLayout(_)
+            | Self::CaptionSide(_)
+            | Self::EmptyCells(_)
+            | Self::UserSelect(_)
+            | Self::UserModify(_)
+            | Self::Hyphens(_)
+            | Self::ForcedColorAdjust(_)
+            | Self::ColorScheme(_)
+            | Self::TextSizeAdjust(_)
+            | Self::TextRendering(_)
+            | Self::FontSmoothing(_)
+            | Self::Resize(_)
+            | Self::ScrollBehavior(_)
+            | Self::OverflowAnchor(_)
+            | Self::Cursor(_)
+            | Self::BorderImageSlice(_)
+            | Self::BorderImageRepeat(..)
+            | Self::TransitionProperties(_)
+            | Self::Times(_)
+            | Self::Easings(_)
+            | Self::TransitionBehaviors(_)
+            | Self::AnimationDurations(_)
+            | Self::IterationCounts(_)
+            | Self::PlaybackDirections(_)
+            | Self::FillModes(_)
+            | Self::PlayStates(_)
+            | Self::AnimationNames(_)
+            | Self::AnimationTimelines(_)
+            | Self::AnimationRangeBoundaries(_)
+            | Self::CssWide(_)
+            | Self::Unparsed(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6358,17 +6597,7 @@ mod tests {
         let mut style = computed_style::ComputedStyle::initial();
         style.display = computed_style::Display::Block;
         let parent = computed_style::ComputedStyle::initial();
-        let cx = crate::values::ComputeContext {
-            font_size: 16.0,
-            parent_font_size: 16.0,
-            root_font_size: 16.0,
-            em_used: None,
-            viewport: None,
-            system_colors: &gfx::SystemColors::DEFAULT,
-            link_colors: crate::values::TextLinkColors::DEFAULT,
-            color_scheme: computed_style::UsedColorScheme::Light,
-            color_scheme_used: None,
-        };
+        let cx = crate::values::ComputeContext::plain(16.0);
         for decl in block.declarations(false) {
             apply(&mut style, decl.id, decl, &parent, &cx);
         }

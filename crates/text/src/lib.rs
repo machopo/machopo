@@ -42,7 +42,8 @@ pub use fontique::{
 };
 pub use fonts::{
     AHEM, FontContext, LATO, ScaledMetrics, SelectedFont, SystemFonts, font_has_usable_em,
-    gfx_font_metrics, needs_synthetic_bold, scaled_metrics, selected_font_metrics,
+    gfx_font_metrics, needs_synthetic_bold, scaled_metrics, selected_font_glyph_advance,
+    selected_font_metrics,
 };
 pub use ink::{GlyphInk, InkBounds, StrikeInk};
 pub use line::{LineRun, ShapedLine, shape_line, shape_line_ranged};

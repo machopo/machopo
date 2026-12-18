@@ -1762,11 +1762,7 @@ mod tests {
         let mut set = RuleSet::default();
         set.add_rules(
             &sheet.rules,
-            &css::media::MediaEnvironment {
-                width: 0.0,
-                height: 0.0,
-                device_pixel_ratio: 1.0,
-            },
+            &css::media::MediaEnvironment::new(0.0, 0.0, 1.0),
             0,
         );
         PinnedRuleIndex::new(set, 1)
@@ -2058,11 +2054,7 @@ mod tests {
         let mut set = RuleSet::default();
         set.add_rules(
             &sheet.rules,
-            &css::media::MediaEnvironment {
-                width: 800.0,
-                height: 600.0,
-                device_pixel_ratio: 1.0,
-            },
+            &css::media::MediaEnvironment::new(800.0, 600.0, 1.0),
             0,
         );
         let ua = PinnedRuleIndex::new(set, 1);

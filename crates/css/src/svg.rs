@@ -39,6 +39,16 @@ pub enum SpecifiedFallback {
 }
 
 impl SpecifiedPaint {
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        match self {
+            Self::None | Self::UrlOnly(_) => false,
+            Self::Color(color) => color.uses_local_font_metric(),
+            Self::UrlWithFallback(pair) => {
+                matches!(&pair.1, SpecifiedFallback::Color(color) if color.uses_local_font_metric())
+            }
+        }
+    }
+
     /// `none | <color> | <url> [none | <color>]?` (Chrome has
     /// `context-fill` and `context-stroke` too, for markers, which machopo
     /// doesn't draw).

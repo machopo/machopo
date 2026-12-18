@@ -98,7 +98,7 @@ impl Page {
             ..
         } = self;
         let mut token = LocalToken::new();
-        style(dom, &mut token, engine, document);
+        style(dom, &mut token, engine, document, Some(text));
         dom.read(|cx| tree.update(cx, &token, document.get(cx.gc), text))
     }
 
@@ -257,14 +257,25 @@ fn style_and_build(
     text: &mut TextContext,
 ) -> BoxTree {
     let mut token = LocalToken::new();
-    style(dom, &mut token, engine, document);
+    style(dom, &mut token, engine, document, Some(text));
     dom.read(|cx| BoxTree::build(cx, &token, document.get(cx.gc), text))
 }
 
-fn style(dom: &mut Dom, token: &mut LocalToken, engine: &mut StyleEngine, document: &NodeRoot) {
+fn style(
+    dom: &mut Dom,
+    token: &mut LocalToken,
+    engine: &mut StyleEngine,
+    document: &NodeRoot,
+    text: Option<&mut TextContext>,
+) {
     dom.mutate(|cx| {
         cx.update_use_trees();
-        engine.recalc_style(cx, token, document.get(cx.gc));
+        engine.recalc_style(
+            cx,
+            token,
+            document.get(cx.gc),
+            text.map(|t| t as &mut dyn style::FontMetricsProvider),
+        );
     });
 }
 

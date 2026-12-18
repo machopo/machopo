@@ -65,13 +65,7 @@ fn fallback_font_metrics(font_size: f32) -> ScaledMetrics {
     ScaledMetrics {
         ascent: font_size * 0.8,
         descent: font_size * 0.2,
-        leading: 0.0,
-        x_height: None,
-        cap_height: None,
-        underline_offset: None,
-        underline_size: None,
-        strikethrough_offset: None,
-        strikethrough_size: None,
+        ..ScaledMetrics::default()
     }
 }
 

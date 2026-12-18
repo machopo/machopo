@@ -199,8 +199,7 @@
     - `HAS_FONT_METRIC_UNITS`（元素使用了 `ex`/`cap`/`ch`/`ic` 或 `line-height: normal` 下的 `lh`）
     - `HAS_ROOT_FONT_METRIC_UNITS`（元素使用了 `rex`/`rcap`/`rch`/`ric`/`rlh`）
 - **`MatchedPropertiesCache` 守衛**（[crates/style_resolver/src/cascade.rs](../../crates/style_resolver/src/cascade.rs)）：
-  - `Environment` 新增 `font_generation: (u64, u64)`（對應 `FontContext::generation` 與 `doc_fonts_id`），字型集或 `@font-face` 變動時 `sync_environment` 自動清表。
-  - `CacheKey` 與 `CacheEntry` 以 `RootFontMetrics` 取代單一 `root_font_size`（或雜湊其 6 個 `f32` bits；未使用 `r*` 時亦可不分裂不同 root 行高的共用條目——或直接納入 `Environment` 讓全文件共用一份 `RootFontMetrics`！詳見「待決定」）。
+  - `Environment` 新增 `font_generation: (u64, u64)`（對應 `FontContext::generation` 與 `doc_fonts_id`）及 `root_font: RootFontMetrics`（決定 `2-1A`，零膨脹 `CacheEntry`，字型集、`@font-face` 或 root 字型／行高變動時 `sync_environment` 自動清表；根元素本身跳過 MPC，進入後代前以根元素最終 `RootFontMetrics` 同步環境）。
   - `CacheEntry::flags`（擴為 `u16`，仍落在 padding 內不膨脹）新增 `ENTRY_HAS_NON_INHERITED_FONT_METRIC` 與 `ENTRY_HAS_NON_INHERITED_LH`：`try_partial_hit` 驗證 `style.font == entry.style.font`（`Arc::ptr_eq` 先短路）與 `style.line_height == entry.style.line_height`（以及 `same_partial_slot` 同步比對），並由既有 debug build 全量重算比對守衛。
 - **多核 `FlatTree` 並行**（[crates/style/src/parallel.rs](../../crates/style/src/parallel.rs)）：
   - `ParallelShared` 攜帶 `Copy` 的 `RootFontMetrics`，因此 `rem`/`rex`/`rcap`/`rch`/`ric`/`rlh` 在 worker 執行緒 **100% 無鎖並行**。
@@ -268,12 +267,14 @@
 6. **第 1 階段細部決定（`1-1A`、`1-2A`，2026-12-18）**：
    - **`CalcExpression` 相等比較與 `CalcValues` 去重鍵（`1-1A`）**：`LengthPercentage::Expr` 的 `PartialEq` 先做 `Arc::ptr_eq` 短路再比對結構（浮點採 `f32::to_bits()` 確保 `NaN`/`-0.0` 在 `StyleDifference` 穩定），`layout::calc::CalcValues` 的 `Expr` 條目同樣以結構 `Hash`/`Eq` 去重（同值不同 `Arc` 共用同一 `taffy::CalcHandle`）。不選只靠 `Arc::as_ptr` 去重的 `1-1B`。
    - **含 `%` 的 `atan2()` 與三角／指數節點（`1-2A`）**：一併在 `CalcExprNode` 納入 `Atan2` 與三角／指數輔助節點，直接複用既有純數學實作，完整涵蓋 CSS Values 4 複合數學表達式。不選拒絕含 `%` 三角／指數組合的 `1-2B`。
+7. **第 2 階段細部決定（`2-1A`、`2-2A`、`2-3A`，2026-12-18）**：
+   - **`RootFontMetrics` 置於 MPC 的 `Environment`（`2-1A`）**：`RootFontMetrics` 納入 `Environment`（移除 `CacheKey`/`CacheEntry` 的 `root_font_size` 欄位），`<html>` 根元素本身跳過 MPC 並於進入後代前以根元素最終 `RootFontMetrics` 同步環境；零 `CacheEntry` 膨脹並與 Blink `UpdateRemUnits`／`FontsNeedUpdate` 清表設計一致。不選放進每個 `CacheEntry` 增加約 20 B/槽的 `2-1B`。
+   - **無 `OS/2` `sCapHeight` 時的 `cap` fallback（`2-2A`）**：依 CSS Values 4 § 6.1.1 與 Blink `SimpleFontData::CapHeight()` 退回字型 `ascent`，若無有效 `ascent` 或無可用字型再退回 `1.0 * font_size`。不選解析 `'H'` 字形外框的 `2-2B`。
+   - **`@media` 與 `<img sizes>` 初始字型度量傳入方式（`2-3A`）**：在 `MediaEnvironment` 內嵌純 `Copy` 的 `initial_font: RootFontMetrics`（預設 `RootFontMetrics::INITIAL_FALLBACK`），由 `FrameView` 填入初始 16px 字型真實度量，與 Blink `MediaValuesCached` 一致且零更動跨 crate 函式簽章。不選貫穿 `&dyn FontMetricsProvider` 參數的 `2-3B`。
 
 ## 待決定
 
-各階段開工前再確認該段細部實作選擇：
-
-- **第 2 階段開工前**：`RootFontMetrics` 置於 `Environment` 或 `CacheKey`、無 `OS/2` `sCapHeight` 時對照 Chrome 152 的精確 fallback，以及 `@media`／`<img sizes>` 初始字型度量的傳入方式。
+無（第 1、2 階段設計與細部實作決定皆已確認）。
 
 ## 之後的可能
 

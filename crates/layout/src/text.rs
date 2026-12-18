@@ -15,7 +15,8 @@ use std::sync::{Arc, OnceLock};
 use text::{
     AnalysisOptions, Attributes, BaseDirection, FamilyId, FontContext, FontDataService,
     FontFeature, FontNames, FontWeight, FontWidth, LineBreakRule, RunSpacing, ScaledMetrics,
-    ShapeContext, ShapeInput, ShapeStyle, ShapedText, SystemFonts, selected_font_metrics,
+    ShapeContext, ShapeInput, ShapeStyle, ShapedText, SystemFonts, selected_font_glyph_advance,
+    selected_font_metrics,
 };
 
 /// Fonts and shaping caches, one per renderer main thread.
@@ -24,6 +25,9 @@ pub struct TextContext {
     pub(crate) shaper: ShapeContext,
     /// What the font descriptions in use resolve to among `fonts`.
     pub(crate) resolved: ResolvedFonts,
+    /// Initial CSS `FontDescription` (`16px` default family), cached per
+    /// renderer instance (no process-global static) for `MediaEnvironment`.
+    initial_font: Arc<FontDescription>,
 }
 
 impl TextContext {
@@ -54,6 +58,7 @@ impl TextContext {
             fonts,
             shaper: ShapeContext::new(),
             resolved: ResolvedFonts::default(),
+            initial_font: ComputedStyle::initial().font,
         }
     }
 
@@ -174,6 +179,171 @@ impl TextContext {
     pub fn lookup_local_font(&mut self, name: &str) -> Option<(text::Blob<u8>, u32)> {
         self.fonts.lookup_local_font(name)
     }
+
+    /// Resolves CSS Values 4 font-relative metrics (`ex`, `cap`, `ch`, `ic`,
+    /// and `normal` `lh`) for `font`, reusing [`ResolvedFonts`] across style
+    /// and layout, honoring `@font-face` `unicode-range` for `'0'` / `'水'`,
+    /// and queueing unloaded `@font-face` downloads even on empty elements.
+    pub fn font_relative_metrics(&mut self, font: &FontDescription) -> css::FontRelativeMetrics {
+        let size = font.size;
+        if size <= 0.0 || !size.is_finite() {
+            return css::FontRelativeMetrics::fallback(0.0);
+        }
+        self.resolved.trim();
+        let index = self.resolved.font_by_ref(&mut self.fonts, font);
+        if let Some(cached) = self.resolved.font_relative(index) {
+            return cached;
+        }
+        let pending_before = self.fonts.pending_web_fonts_len();
+        let entry = self.resolved.get(index);
+        let attrs = Attributes {
+            width: entry.font_width,
+            style: entry.font_style,
+            weight: entry.font_weight,
+        };
+        let has_doc_font = self.fonts.has_document_font_in(&entry.families);
+        let (first, zero_override, ideo_override) = if has_doc_font {
+            let families = entry.families.clone();
+            let variations = entry.variations.clone();
+            let first = self
+                .fonts
+                .first_available_font_for_metrics(&families, attrs)
+                .map(|f| selected_font_metrics(&f, size, &variations));
+            let zero = self
+                .fonts
+                .font_for_char_in_families(&families, attrs, '0')
+                .and_then(|f| selected_font_glyph_advance(&f, '0', size, &variations));
+            let ideo = self
+                .fonts
+                .font_for_char_in_families(&families, attrs, '\u{6C34}')
+                .and_then(|f| selected_font_glyph_advance(&f, '\u{6C34}', size, &variations));
+            (first, Some(zero), Some(ideo))
+        } else {
+            let mut m = entry.metrics;
+            if let Some(ref mut metrics) = m
+                && entry.families.len() > 1
+                && (metrics.zero_advance.is_none() || metrics.ideograph_advance.is_none())
+            {
+                let families = entry.families.clone();
+                let variations = entry.variations.clone();
+                if metrics.zero_advance.is_none() {
+                    metrics.zero_advance = self
+                        .fonts
+                        .font_for_char_in_families(&families, attrs, '0')
+                        .and_then(|f| selected_font_glyph_advance(&f, '0', size, &variations));
+                }
+                if metrics.ideograph_advance.is_none() {
+                    metrics.ideograph_advance = self
+                        .fonts
+                        .font_for_char_in_families(&families, attrs, '\u{6C34}')
+                        .and_then(|f| {
+                            selected_font_glyph_advance(&f, '\u{6C34}', size, &variations)
+                        });
+                }
+            }
+            (m, None, None)
+        };
+        let had_first = first.is_some();
+        let mut metrics = first.or_else(|| {
+            // When none of the declared families has an available face (for
+            // instance, an unloaded `@font-face` without a generic fallback),
+            // match inline shaping's default `sans-serif` fallback face so
+            // `lh` / `ch` / `ex` stay consistent with laid-out text.
+            let fallback_families = [computed_style::FontFamily::Generic(
+                computed_style::GenericFamily::SansSerif,
+            )];
+            let families = self.fonts.resolve_family_stack(&fallback_families);
+            let variations = crate::font_features::variations(font);
+            self.fonts
+                .first_available_font(&families, attrs)
+                .map(|first| selected_font_metrics(&first, size, &variations))
+        });
+        if let Some(ref mut m) = metrics {
+            if let Some(zero) = zero_override
+                && (zero.is_some() || had_first)
+            {
+                m.zero_advance = zero;
+            }
+            if let Some(ideo) = ideo_override
+                && (ideo.is_some() || had_first)
+            {
+                m.ideograph_advance = ideo;
+            }
+        }
+        let result = match metrics {
+            Some(m) => scaled_to_font_relative_metrics(m, size),
+            None => css::FontRelativeMetrics::fallback(size),
+        };
+        if self.fonts.pending_web_fonts_len() == pending_before {
+            self.resolved.set_font_relative(index, result);
+        }
+        result
+    }
+
+    /// Resolves [`css::RootFontMetrics`] for the initial CSS font (`16px`
+    /// default family, `line-height: normal`), used by `MediaEnvironment`
+    /// (`@media` and `<img sizes>`).
+    pub fn initial_font_metrics(&mut self) -> css::RootFontMetrics {
+        let font = Arc::clone(&self.initial_font);
+        let metrics = self.font_relative_metrics(&font);
+        css::RootFontMetrics::from_font(font.size, computed_style::LineHeight::Normal, metrics)
+    }
+}
+
+impl css::FontMetricsProvider for TextContext {
+    fn font_metrics(&mut self, font: &FontDescription) -> css::FontRelativeMetrics {
+        self.font_relative_metrics(font)
+    }
+
+    fn generation(&self) -> (u64, u64) {
+        (self.fonts.generation(), self.fonts.document_fonts_id())
+    }
+}
+
+/// Converts a first-available font's [`ScaledMetrics`] into CSS Values 4
+/// [`css::FontRelativeMetrics`] (Blink's `SimpleFontData` metric fallbacks,
+/// and `LineHeightSpec::Normal` rounding for `1lh`).
+fn scaled_to_font_relative_metrics(m: ScaledMetrics, size: f32) -> css::FontRelativeMetrics {
+    let x_height = m
+        .x_height
+        .filter(|&v| v > 0.0 && v.is_finite())
+        .unwrap_or(0.5 * size);
+    // Missing or non-positive OS/2 `sCapHeight` falls back to `ascent`
+    // (Blink's `SimpleFontData::CapHeight`), then `1em`.
+    let cap_height = m
+        .cap_height
+        .filter(|&v| v > 0.0 && v.is_finite())
+        .unwrap_or_else(|| {
+            if m.ascent > 0.0 && m.ascent.is_finite() {
+                m.ascent
+            } else {
+                size
+            }
+        });
+    // Per CSS Values 4 § 6.1.1, a present `'0'` or `'水'` glyph with `0`
+    // advance yields `0px` (not the missing-glyph fallback `0.5em`/`1em`).
+    let zero_advance = m
+        .zero_advance
+        .filter(|&v| v >= 0.0 && v.is_finite())
+        .unwrap_or(0.5 * size);
+    let ideograph_advance = m
+        .ideograph_advance
+        .filter(|&v| v >= 0.0 && v.is_finite())
+        .unwrap_or(size);
+    // Match `inline::items::LineHeightSpec::Normal::resolve` to the pixel.
+    let normal_lh = m.ascent.round() + m.descent.round() + m.leading.round();
+    let normal_line_height = if normal_lh > 0.0 && normal_lh.is_finite() {
+        normal_lh
+    } else {
+        size
+    };
+    css::FontRelativeMetrics {
+        x_height,
+        cap_height,
+        zero_advance,
+        ideograph_advance,
+        normal_line_height,
+    }
 }
 
 /// What a font description resolves to among the fonts: what the shaper
@@ -262,6 +432,8 @@ struct ResolvedFont {
     /// The next one whose description has the same hash.
     next: Option<u32>,
     font: OwnedFont,
+    /// Lazily cached CSS Values 4 font-relative metrics for this resolved entry.
+    font_relative: Option<css::FontRelativeMetrics>,
 }
 
 /// What the font descriptions in use resolve to, each found by what its
@@ -317,7 +489,39 @@ impl ResolvedFonts {
         index
     }
 
+    /// Looks up `description` by reference (cloning into an `Arc` only on cache
+    /// miss), for [`css::FontMetricsProvider`].
+    fn font_by_ref(&mut self, fonts: &mut FontContext, description: &FontDescription) -> u32 {
+        let doc_fonts_id = fonts.document_fonts_id();
+        let found = match self.fonts.get(self.last as usize) {
+            Some(last)
+                if last.doc_fonts_id == doc_fonts_id
+                    && (std::ptr::eq(&*last.description, description)
+                        || *last.description == *description) =>
+            {
+                Some(self.last)
+            }
+            _ => self.find_by_ref(description, doc_fonts_id),
+        };
+        let index = match found {
+            Some(index) => {
+                self.refresh(fonts, index, description);
+                index
+            }
+            None => {
+                let owned = Arc::new(description.clone());
+                self.insert(fonts, &owned, doc_fonts_id)
+            }
+        };
+        self.last = index;
+        index
+    }
+
     fn find(&self, description: &Arc<FontDescription>, doc_fonts_id: u64) -> Option<u32> {
+        self.find_by_ref(description, doc_fonts_id)
+    }
+
+    fn find_by_ref(&self, description: &FontDescription, doc_fonts_id: u64) -> Option<u32> {
         let mut at = self
             .by_hash
             .get(&hash_of(description, doc_fonts_id))
@@ -325,8 +529,8 @@ impl ResolvedFonts {
         while let Some(index) = at {
             let kept = self.fonts.get(index as usize)?;
             if kept.doc_fonts_id == doc_fonts_id
-                && (Arc::ptr_eq(&kept.description, description)
-                    || *kept.description == **description)
+                && (std::ptr::eq(&*kept.description, description)
+                    || *kept.description == *description)
             {
                 return Some(index);
             }
@@ -350,6 +554,7 @@ impl ResolvedFonts {
             return;
         }
         kept.font = OwnedFont::resolve(fonts, description);
+        kept.font_relative = None;
         // Resolving may have loaded a family, which is a change of its own.
         kept.generation = fonts.generation();
         self.resolved = self.resolved.saturating_add(1);
@@ -374,12 +579,21 @@ impl ResolvedFonts {
             generation: fonts.generation(),
             next,
             font,
+            font_relative: None,
         });
         index
     }
 
     pub(crate) fn get(&self, index: u32) -> &OwnedFont {
         &self.fonts[index as usize].font
+    }
+
+    fn font_relative(&self, index: u32) -> Option<css::FontRelativeMetrics> {
+        self.fonts[index as usize].font_relative
+    }
+
+    fn set_font_relative(&mut self, index: u32, metrics: css::FontRelativeMetrics) {
+        self.fonts[index as usize].font_relative = Some(metrics);
     }
 
     /// Drops them all once there are too many. Called only where no number
@@ -879,5 +1093,84 @@ mod tests {
             &lato_with(&[(b"fvar", fvar)]),
             0
         ));
+    }
+
+    #[test]
+    fn font_metrics_provider_returns_exact_ahem_lato_and_fallbacks() {
+        use computed_style::FontFamily;
+        use css::FontMetricsProvider;
+
+        let mut text = TextContext::new(true);
+
+        // Ahem at 20px: ex = 16, cap = 16, ch = 20, ic = 20, normal lh = 20.
+        let mut ahem = (*ComputedStyle::initial().font).clone();
+        ahem.family = Arc::new([FontFamily::Named("Ahem".into())]);
+        ahem.size = 20.0;
+        let m_ahem = text.font_metrics(&ahem);
+        assert_eq!(m_ahem.x_height, 16.0);
+        assert_eq!(m_ahem.cap_height, 16.0);
+        assert_eq!(m_ahem.zero_advance, 20.0);
+        assert_eq!(m_ahem.ideograph_advance, 20.0);
+        assert_eq!(m_ahem.normal_line_height, 20.0);
+
+        // Lato (default sans-serif in test fonts) at 20px: real x-height, cap-height,
+        // `'0'` advance, fallback `ic = 20.0` (Lato lacks U+6C34), rounded normal lh.
+        let mut lato = (*ComputedStyle::initial().font).clone();
+        lato.size = 20.0;
+        let m_lato = text.font_metrics(&lato);
+        assert!(m_lato.x_height > 8.0 && m_lato.x_height < 14.0);
+        assert!(m_lato.cap_height > m_lato.x_height && m_lato.cap_height < 20.0);
+        assert!(m_lato.zero_advance > 9.0 && m_lato.zero_advance < 14.0);
+        assert_eq!(m_lato.ideograph_advance, 20.0);
+        assert!(m_lato.normal_line_height >= 20.0);
+
+        // Unregistered named family falls back to default sans-serif (Lato),
+        // matching inline shaping's fallback font.
+        let mut unknown = (*ComputedStyle::initial().font).clone();
+        unknown.family = Arc::new([FontFamily::Named("NonExistentFont".into())]);
+        unknown.size = 20.0;
+        assert_eq!(text.font_metrics(&unknown), m_lato);
+
+        // Missing `cap_height` falls back to `ascent`, then `size`; fractional
+        // line metrics round per component to match `LineHeightSpec::Normal`;
+        // present `'0'`/`'水'` glyphs with `0.0` advance preserve `0.0` instead
+        // of falling back to `0.5em`/`1em`.
+        let no_cap = scaled_to_font_relative_metrics(
+            ScaledMetrics {
+                ascent: 14.4,
+                descent: 4.4,
+                leading: 0.4,
+                x_height: None,
+                cap_height: None,
+                zero_advance: None,
+                ideograph_advance: None,
+                ..ScaledMetrics::default()
+            },
+            20.0,
+        );
+        assert_eq!(no_cap.x_height, 10.0);
+        assert_eq!(no_cap.cap_height, 14.4);
+        assert_eq!(no_cap.zero_advance, 10.0);
+        assert_eq!(no_cap.ideograph_advance, 20.0);
+        assert_eq!(no_cap.normal_line_height, 18.0);
+
+        let zero_glyphs = scaled_to_font_relative_metrics(
+            ScaledMetrics {
+                ascent: 16.0,
+                descent: 4.0,
+                leading: 0.0,
+                zero_advance: Some(0.0),
+                ideograph_advance: Some(0.0),
+                ..ScaledMetrics::default()
+            },
+            20.0,
+        );
+        assert_eq!(zero_glyphs.zero_advance, 0.0);
+        assert_eq!(zero_glyphs.ideograph_advance, 0.0);
+
+        // Initial font metrics match `16px` default font.
+        let initial = text.initial_font_metrics();
+        assert_eq!(initial.font_size, 16.0);
+        assert!(initial.lh >= 16.0);
     }
 }

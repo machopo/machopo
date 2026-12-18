@@ -2420,35 +2420,64 @@ fn in_frame<'gc>(cx: &ApiCx<'_, 'gc>, canvas: NodeRef<'gc>) -> bool {
     cx.lend_document_layout(document, |_| true).unwrap_or(false)
 }
 
-/// What a canvas's `font` computes against (Blink's `ResolveFont`): its
-/// computed style, its document's brought up to date first, and the root
-/// element's font size (for `rem`); 10px sans-serif and the root's last
-/// size (16px with none) for a canvas that isn't connected, which has no
+struct LayoutFontMetrics<'a>(&'a dyn crate::FrameLayout);
+
+impl css::FontMetricsProvider for LayoutFontMetrics<'_> {
+    fn font_metrics(&mut self, font: &computed_style::FontDescription) -> css::FontRelativeMetrics {
+        self.0.font_relative_metrics(font)
+    }
+}
+
+fn canvas_font_description(font: &computed_style::CanvasFont) -> computed_style::FontDescription {
+    let mut desc = (*computed_style::ComputedStyle::initial().font).clone();
+    desc.family = font.family.clone();
+    desc.size = font.size;
+    desc.weight = font.weight;
+    desc.style = font.style;
+    desc.stretch = font.stretch.percentage();
+    desc.variant_caps = font.variant_caps;
+    desc
+}
+
+/// Computes `parsed` against `canvas`'s style and the document root's font
+/// metrics (Blink's `ResolveFont`): 10px sans-serif and the root's last style
+/// (initial 16px with none) for a canvas that isn't connected, which has no
 /// style.
-fn font_parent<'gc>(
+fn resolve_canvas_font<'gc>(
     cx: &ApiCx<'_, 'gc>,
     canvas: NodeRef<'gc>,
-) -> (Arc<computed_style::ComputedStyle>, f32) {
+    parsed: &css::SpecifiedCanvasFont,
+) -> computed_style::CanvasFont {
     let document = cx.document_of(canvas);
     let doc_id = cx.node_id(document);
     let root = std::iter::successors(cx.first_child(document), |&node| cx.next_sibling(node))
         .find(|&node| cx.kind(node) == dom::NodeKind::Element);
     let connected = cx.is_connected(canvas);
-    let found = cx.lend_document_layout(doc_id, |layout| {
+    cx.lend_document_layout(doc_id, |layout| {
         if connected {
             layout.update_style_and_layout(cx);
         }
-        let style = connected
+        let parent = connected
             .then(|| layout.computed_style(cx, canvas))
-            .flatten();
-        let root = root.and_then(|root| layout.computed_style(cx, root));
-        (style, root.map(|root| root.font.size))
-    });
-    let (style, root) = found.unwrap_or((None, None));
-    (
-        style.unwrap_or_else(|| Arc::new(css::canvas_font_parent())),
-        root.unwrap_or(computed_style::ComputedStyle::initial().font.size),
-    )
+            .flatten()
+            .unwrap_or_else(|| Arc::new(css::canvas_font_parent()));
+        let root_style = root
+            .and_then(|root| layout.computed_style(cx, root))
+            .unwrap_or_else(|| Arc::new(computed_style::ComputedStyle::initial()));
+        let mut provider = LayoutFontMetrics(layout);
+        parsed.compute_with_metrics(
+            &parent,
+            css::RootFontMetrics::unresolved(root_style.font.size),
+            Some((&root_style.font, root_style.line_height)),
+            Some(&mut provider),
+        )
+    })
+    .unwrap_or_else(|| {
+        parsed.compute(
+            &css::canvas_font_parent(),
+            computed_style::ComputedStyle::initial().font.size,
+        )
+    })
 }
 
 /// Setting `font`: parsed as the `font` shorthand (through the document's
@@ -2471,14 +2500,13 @@ pub(crate) fn set_font<'gc>(
     }) {
         return Ok(());
     }
-    let (parsed, parent, root_font_size) = match this.as_2d() {
+    let font = match this.as_2d() {
         CanvasContext2dRef::Html(context) => {
             let canvas = cx.canvas_context_canvas(context);
             let Some(parsed) = cx.parse_canvas_font(cx.document_of(canvas), value) else {
                 return Ok(());
             };
-            let (parent, root_font_size) = font_parent(cx, canvas);
-            (parsed, parent, root_font_size)
+            resolve_canvas_font(cx, canvas, &parsed)
         }
         CanvasContext2dRef::Offscreen(context) => {
             let exec =
@@ -2486,14 +2514,12 @@ pub(crate) fn set_font<'gc>(
             let Some(parsed) = cx.parse_canvas_font_in(exec, value) else {
                 return Ok(());
             };
-            (
-                parsed,
-                Arc::new(css::canvas_font_parent()),
+            parsed.compute(
+                &css::canvas_font_parent(),
                 computed_style::ComputedStyle::initial().font.size,
             )
         }
     };
-    let font = parsed.compute(&parent, root_font_size);
     with_data(cx, this, |data| {
         let state = data.state_mut();
         state.font = font;
@@ -2708,20 +2734,39 @@ pub(crate) fn set_text_rendering<'gc>(
 // CanvasText
 
 /// What the state lays text out in: its font, its direction (`inherit`
-/// the canvas's directionality), its spacings in px (`em` against the
-/// font) and its kerning.
+/// the canvas's directionality), its spacings in px (`em` and font-relative
+/// units against the canvas's current font and `layout`'s metrics) and its
+/// kerning.
 fn text_style(
     state: &CanvasDrawingState,
     direction: computed_style::Direction,
+    layout: &dyn crate::FrameLayout,
 ) -> computed_style::CanvasTextStyle {
-    let spacing = |text: &str| {
-        css::parse_canvas_spacing(text).map_or(0.0, |spacing| spacing.to_px(state.font.size))
+    let letter = css::parse_canvas_spacing(&state.letter_spacing);
+    let word = css::parse_canvas_spacing(&state.word_spacing);
+    let metrics = (letter
+        .as_ref()
+        .is_some_and(css::CanvasSpacing::needs_font_metrics)
+        || word
+            .as_ref()
+            .is_some_and(css::CanvasSpacing::needs_font_metrics))
+    .then(|| {
+        let desc = canvas_font_description(&state.font);
+        let font_metrics = layout.font_relative_metrics(&desc);
+        let root_metrics = layout.initial_font_metrics();
+        (font_metrics, root_metrics)
+    });
+    let resolve = |spacing: Option<css::CanvasSpacing>| {
+        spacing.map_or(0.0, |s| match metrics {
+            Some((font_m, root_m)) => s.to_px_with_metrics(state.font.size, font_m, root_m),
+            None => s.to_px(state.font.size),
+        })
     };
     computed_style::CanvasTextStyle {
         font: state.font.clone(),
         direction,
-        letter_spacing: spacing(&state.letter_spacing),
-        word_spacing: spacing(&state.word_spacing),
+        letter_spacing: resolve(letter),
+        word_spacing: resolve(word),
         kerning: state.font_kerning,
     }
 }
@@ -2748,11 +2793,11 @@ fn lay_out_text<'gc>(
             }
             let state = with_data(cx, this, |data| data.state().clone());
             let direction = state.direction.unwrap_or_else(|| cx.directionality(canvas));
-            let style = text_style(&state, direction);
             let text = text::prepare_text(text);
             let doc_id = cx.node_id(cx.document_of(canvas));
             let shaped = cx
                 .lend_document_layout(doc_id, |layout| {
+                    let style = text_style(&state, direction, layout);
                     layout.shape_canvas_text(&text, &style, ink)
                 })
                 .flatten()?;
@@ -2761,13 +2806,13 @@ fn lay_out_text<'gc>(
         CanvasContext2dRef::Offscreen(context) => {
             let state = with_data(cx, this, |data| data.state().clone());
             let direction = state.direction.unwrap_or(computed_style::Direction::Ltr);
-            let style = text_style(&state, direction);
             let text = text::prepare_text(text);
             let doc_id = cx
                 .offscreen_canvas_execution_context(cx.offscreen_canvas_context_canvas(context))
                 .and_then(|exec| cx.context_document_id(exec));
             let shaped = cx
                 .lend_frame_layout(doc_id, |layout| {
+                    let style = text_style(&state, direction, layout);
                     layout.shape_canvas_text(&text, &style, ink)
                 })
                 .flatten()?;
