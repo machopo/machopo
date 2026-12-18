@@ -54,13 +54,25 @@ pub enum SpecifiedImage {
 }
 
 impl SpecifiedImage {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         match self {
             Self::None | Self::Url(_) => false,
-            Self::Gradient(gradient) => gradient.uses_local_font_metric(),
+            Self::Gradient(gradient) => gradient.any_unit(pred),
+            Self::Set(options) => options.iter().any(|option| option.image.any_unit(pred)),
+        }
+    }
+
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
+    }
+
+    pub(crate) fn uses_color_scheme(&self) -> bool {
+        match self {
+            Self::None | Self::Url(_) => false,
+            Self::Gradient(gradient) => gradient.uses_color_scheme(),
             Self::Set(options) => options
                 .iter()
-                .any(|option| option.image.uses_local_font_metric()),
+                .any(|option| option.image.uses_color_scheme()),
         }
     }
 }
@@ -78,7 +90,7 @@ pub struct SpecifiedImageSetOption {
 /// functions') in dppx, which CSSOM writes as `calc(<n>dppx)` (Chrome 152
 /// writes `calc(1x + 1x)` as `calc(2dppx)`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Resolution {
+pub(crate) struct Resolution {
     value: f32,
     unit: ResolutionUnit,
 }
@@ -100,7 +112,7 @@ impl Resolution {
     };
 
     /// Not negative.
-    fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
+    pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
         if let Ok(value) = input.try_parse(crate::calc::parse_resolution) {
             return Ok(Self {
                 value,
@@ -129,7 +141,7 @@ impl Resolution {
 
     /// In dppx; a math function's negative one is 0 (Chrome 152 writes
     /// `calc(-1x)` as `calc(-1dppx)` and computes it to `0dppx`).
-    fn dppx(self) -> f32 {
+    pub(crate) fn dppx(self) -> f32 {
         let unit = match self.unit {
             ResolutionUnit::X | ResolutionUnit::Calc => "x",
             ResolutionUnit::Dppx => "dppx",
@@ -505,31 +517,31 @@ fn should_write_gradient_interpolation(
 }
 
 impl SpecifiedGradient {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         let kind_uses = match &self.kind {
             SpecifiedGradientKind::Linear(_) => false,
             SpecifiedGradientKind::Radial { size, position, .. } => {
                 size.as_ref().is_some_and(|s| match s {
                     SpecifiedRadialSize::Extent(_) => false,
-                    SpecifiedRadialSize::Circle(len) => len.uses_local_font_metric(),
-                    SpecifiedRadialSize::Ellipse(rx, ry) => {
-                        rx.uses_local_font_metric() || ry.uses_local_font_metric()
-                    }
-                }) || position
-                    .as_ref()
-                    .is_some_and(SpecifiedPosition::uses_local_font_metric)
+                    SpecifiedRadialSize::Circle(len) => len.any_unit(pred),
+                    SpecifiedRadialSize::Ellipse(rx, ry) => rx.any_unit(pred) || ry.any_unit(pred),
+                }) || position.as_ref().is_some_and(|p| p.any_unit(pred))
             }
         };
         kind_uses
             || self.items.iter().any(|item| match item {
                 SpecifiedGradientItem::Stop(color, pos) => {
-                    color.uses_local_font_metric()
-                        || pos
-                            .as_ref()
-                            .is_some_and(LengthPercentage::uses_local_font_metric)
+                    color.any_unit(pred) || pos.as_ref().is_some_and(|p| p.any_unit(pred))
                 }
-                SpecifiedGradientItem::Hint(pos) => pos.uses_local_font_metric(),
+                SpecifiedGradientItem::Hint(pos) => pos.any_unit(pred),
             })
+    }
+
+    pub(crate) fn uses_color_scheme(&self) -> bool {
+        self.items.iter().any(|item| match item {
+            SpecifiedGradientItem::Stop(color, _) => color.uses_color_scheme(),
+            SpecifiedGradientItem::Hint(_) => false,
+        })
     }
 
     /// The inside of the function.
@@ -893,7 +905,7 @@ fn parse_color_stop_list<'i>(
 
 /// A gradient's computed value as Chrome writes it: the default direction,
 /// shape, size and position left out.
-fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String) {
+fn gradient_to_css(style: Option<&ComputedStyle>, gradient: &Gradient, dest: &mut String) {
     let radial = matches!(gradient.kind, GradientKind::Radial { .. });
     dest.push_str(gradient_name(gradient.repeating, radial));
     dest.push('(');
@@ -950,7 +962,13 @@ fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String
         }
     }
     let all_legacy = gradient.items.iter().all(|item| match item {
-        GradientItem::Stop(color, _) => style.resolve_css(color).is_legacy(),
+        GradientItem::Stop(color, _) => match style {
+            Some(style) => style.resolve_css(color).is_legacy(),
+            None => matches!(
+                color,
+                computed_style::StyleColor::CurrentColor | computed_style::StyleColor::Rgba(_)
+            ),
+        },
         GradientItem::Hint(_) => true,
     });
     if let Some(method) = gradient.interpolation
@@ -966,7 +984,10 @@ fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String
     }
     list_to_css(&gradient.items, dest, |item, dest| match item {
         GradientItem::Stop(color, position) => {
-            crate::color::write_css_color(dest, &style.resolve_css(color));
+            match style {
+                Some(style) => crate::color::write_css_color(dest, &style.resolve_css(color)),
+                None => crate::color::write_style_color_computed(dest, color),
+            }
             if let Some(position) = position {
                 dest.push(' ');
                 length_percentage_to_css(position, dest);
@@ -999,9 +1020,7 @@ pub(crate) fn image_to_css(
     match image {
         BackgroundImage::None => dest.push_str("none"),
         BackgroundImage::Url(url) => url_to_css(&url.url, dest),
-        BackgroundImage::Gradient(gradient) => {
-            gradient_to_css(style.expect("a gradient's style"), gradient, dest)
-        }
+        BackgroundImage::Gradient(gradient) => gradient_to_css(style, gradient, dest),
         // The resolution in dppx (Chrome 152 writes `192dpi` as `2dppx`).
         BackgroundImage::Set(options) => {
             dest.push_str("image-set(");
@@ -1032,11 +1051,15 @@ pub enum SpecifiedPositionComponent {
 }
 
 impl SpecifiedPositionComponent {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         match self {
             Self::Center | Self::Side(_, None) => false,
-            Self::Side(_, Some(lp)) | Self::Offset(lp) => lp.uses_local_font_metric(),
+            Self::Side(_, Some(lp)) | Self::Offset(lp) => lp.any_unit(pred),
         }
+    }
+
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
     }
 
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> PositionComponent {
@@ -1153,8 +1176,12 @@ pub struct SpecifiedPosition {
 }
 
 impl SpecifiedPosition {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        self.x.any_unit(pred) || self.y.any_unit(pred)
+    }
+
     pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.x.uses_local_font_metric() || self.y.uses_local_font_metric()
+        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
     }
 }
 

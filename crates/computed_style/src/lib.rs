@@ -58,7 +58,7 @@ pub use crate::color_space::{
     RelativeRounding, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, interpolate_hue,
     missing_bit, normalize_hue,
 };
-pub use crate::variables::StyleVariables;
+pub use crate::variables::{ComputedCustomValue, StyleVariables, TypedCustomValue, VariableValue};
 
 use gfx::{Affine, Color, FillRule, RectF, SizeF, Transform};
 
@@ -3361,6 +3361,10 @@ impl EffectsData {
 pub struct RareNonInherited {
     /// The `animation-*` longhands.
     pub animations: Animations,
+    /// Custom properties registered with `inherits: false` (Blink's
+    /// `StyleNonInheritedVariables`). Unregistered and `inherits: true`
+    /// properties live in `ComputedStyle::variables`.
+    pub non_inherited_variables: StyleVariables,
     /// Its `::selection`'s custom properties, if its own `::selection`
     /// rules declare some: its own, then its declarations'. A highlight's
     /// custom properties are its originating element's and its own, never
@@ -4067,6 +4071,7 @@ impl ComputedStyle {
                 text_decoration_style: TextDecorationStyle::Solid,
                 text_decoration_color: StyleColor::CurrentColor,
                 text_decoration_thickness: TextDecorationThickness::Auto,
+                non_inherited_variables: StyleVariables::new(),
                 highlight_variables: None,
                 filter: Arc::new([]),
                 backdrop_filter: Arc::new([]),
@@ -4406,6 +4411,33 @@ impl ComputedStyle {
     #[inline]
     pub fn used_color_scheme(&self) -> UsedColorScheme {
         self.rare_inherited.color_scheme.used()
+    }
+
+    /// Non-inherited registered custom properties (`inherits: false`).
+    #[inline]
+    pub fn non_inherited_variables(&self) -> &StyleVariables {
+        &self.rare.non_inherited_variables
+    }
+
+    /// Looks up a custom property's stored [`VariableValue`] across both
+    /// non-inherited and inherited maps (the two maps are disjoint for a given
+    /// registry).
+    #[inline]
+    pub fn get_custom_property_value(&self, name: &str) -> Option<&VariableValue> {
+        if !self.rare.non_inherited_variables.is_empty()
+            && let Some(value) = self.rare.non_inherited_variables.get_value(name)
+        {
+            return Some(value);
+        }
+        self.variables.get_value(name)
+    }
+
+    /// Looks up a custom property's canonical CSS text across both
+    /// non-inherited and inherited maps.
+    #[inline]
+    pub fn get_custom_property(&self, name: &str) -> Option<&Arc<str>> {
+        self.get_custom_property_value(name)
+            .map(VariableValue::css_text)
     }
 
     /// Whether this element's box is a stacking context (no positioning
@@ -5251,6 +5283,35 @@ mod tests {
 
         let started = ComputedStyle::inherit_for_cascade(&parent);
         assert!(Arc::ptr_eq(&started.font, &parent.font));
+
+        // Non-inherited custom properties stay isolated from child inheritance
+        // and share the initial `RareNonInherited` singleton when unset.
+        let mut with_non_inh = ComputedStyle::initial();
+        with_non_inh
+            .variables
+            .set("--inh".into(), Some("1px".into()));
+        with_non_inh.rare_mut().non_inherited_variables.set_typed(
+            "--non-inh".into(),
+            Arc::new(TypedCustomValue::new(
+                ComputedCustomValue::Length(12.0),
+                "12px".into(),
+            )),
+        );
+        assert_eq!(
+            with_non_inh.get_custom_property("--inh").map(|s| &**s),
+            Some("1px")
+        );
+        assert_eq!(
+            with_non_inh.get_custom_property("--non-inh").map(|s| &**s),
+            Some("12px")
+        );
+        let child = ComputedStyle::inherit(&with_non_inh);
+        assert_eq!(
+            child.get_custom_property("--inh").map(|s| &**s),
+            Some("1px")
+        );
+        assert_eq!(child.get_custom_property("--non-inh"), None);
+        assert!(Arc::ptr_eq(&child.rare, &init.rare));
         assert!(Arc::ptr_eq(&started.rare_inherited, &parent.rare_inherited));
         assert!(Arc::ptr_eq(&started.svg, &parent.svg));
         assert!(BorderData::is_cascade_start(&started.border));

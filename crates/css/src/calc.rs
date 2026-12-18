@@ -314,10 +314,29 @@ impl Calc {
         needs_element(&self.node, false)
     }
 
-    /// Whether this math function contains an element-local font-metric unit
-    /// (`ex`, `cap`, `ch`, `ic`, `lh`).
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        contains_unit(&self.node, LengthUnit::is_local_font_metric)
+    /// Whether any length unit in this math function satisfies `pred`.
+    pub(crate) fn any_unit(&self, pred: fn(LengthUnit) -> bool) -> bool {
+        contains_unit(&self.node, pred)
+    }
+
+    /// Evaluates a `<number>` or `<time>` math function in `cx`.
+    pub(crate) fn compute_number(&self, cx: &ComputeContext) -> f32 {
+        censor(self.compute(cx).number)
+    }
+
+    /// Evaluates an `<angle>` math function in `cx`, in canonical degrees.
+    pub(crate) fn compute_angle(&self, cx: &ComputeContext) -> f32 {
+        clamp_angle(self.compute(cx).number)
+    }
+
+    /// Evaluates a `<resolution>` math function in `cx`, in dppx (`>= 0`).
+    pub(crate) fn compute_resolution(&self, cx: &ComputeContext) -> f32 {
+        censor(self.compute(cx).number).max(0.0)
+    }
+
+    /// Evaluates a `<percentage>` math function in `cx` (`50%` -> `50.0`).
+    pub(crate) fn compute_percent(&self, cx: &ComputeContext) -> f32 {
+        censor(self.evaluate(cx).percent)
     }
 
     /// Whether this math function contains any element- or root-relative
@@ -1718,6 +1737,21 @@ fn clamp_angle(value: f32) -> f32 {
     } else {
         value.clamp(-MAX_ANGLE, MAX_ANGLE)
     }
+}
+
+/// A math function of `kind` (`Number`, `Angle`, `Time`, `Resolution`, or
+/// `Percent`), preserving `Calc` so relative length units inside `sign(...)`
+/// etc. remain inspectable for computation-independence and element-time
+/// evaluation.
+pub(crate) fn parse_scalar_calc<'i>(
+    input: &mut Parser<'i, '_>,
+    kind: Kind,
+) -> ParseResult<'i, std::sync::Arc<Calc>> {
+    let name = input.expect_function()?.clone();
+    if !is_math_function(&name) {
+        return Err(input.new_custom_error(()));
+    }
+    Calc::parse_function(&name, input, &[kind], false).map(std::sync::Arc::new)
 }
 
 /// A `<number>` written as a math function (`calc(1 / 3)`).

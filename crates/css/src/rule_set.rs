@@ -30,6 +30,7 @@ use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
 use crate::font_face::FontFaceRule;
 use crate::media::{MediaEnvironment, MediaQueryList};
+use crate::property_registry::PropertyRule;
 use crate::property_set::CssPropertyValueSet;
 use crate::selector::{Impl, name_hash};
 use crate::stylesheet::{CssRule, KeyframesRule, NestedDeclarationsRule, StyleRule};
@@ -404,6 +405,16 @@ pub struct ActiveFontFace {
     pub local_layer: u16,
 }
 
+/// A valid `@property` rule active in a set, tagged with its sheet index and
+/// local cascade layer (`0` = unlayered implicit root) in declaration order
+/// (Blink's `RuleSet::property_rules_`).
+#[derive(Clone)]
+pub struct ActiveProperty {
+    pub rule: Arc<PropertyRule>,
+    pub sheet: u32,
+    pub local_layer: u16,
+}
+
 /// The selectors of one or more sheets by bucket. Ids and classes are
 /// keyed by their `name_hash`, which is ASCII case-insensitive, whatever
 /// the sheet's case: one sheet may be cascaded in a quirks mode document,
@@ -446,6 +457,9 @@ pub struct RuleSet {
     /// Active valid `@font-face` rules whose conditions held, in declaration
     /// order. Multiple entries for the same `font-family` coexist.
     font_faces: Vec<ActiveFontFace>,
+    /// Active valid `@property` rules whose conditions held (excluding those
+    /// inside `@container`), in declaration order.
+    properties: Vec<ActiveProperty>,
     /// Local cascade layer tree for `@layer` rules active in this set.
     layers: CascadeLayerTree,
     /// Linked `@container` query chains referenced by [`ActiveRule::container_query`].
@@ -598,6 +612,17 @@ impl RuleSet {
                         });
                     }
                 }
+                CssRule::Property(property) => {
+                    // CSS Conditional 5 § 4: `@property` inside `@container`
+                    // does not register globally.
+                    if current_container == 0 {
+                        self.properties.push(ActiveProperty {
+                            rule: property.clone(),
+                            sheet,
+                            local_layer: current_layer,
+                        });
+                    }
+                }
             }
         }
     }
@@ -679,6 +704,16 @@ impl RuleSet {
     /// Whether it has at least one valid `@font-face`.
     pub fn has_font_faces(&self) -> bool {
         !self.font_faces.is_empty()
+    }
+
+    /// Active valid `@property` rules in declaration order.
+    pub fn properties(&self) -> &[ActiveProperty] {
+        &self.properties
+    }
+
+    /// Whether it has at least one active `@property`.
+    pub fn has_properties(&self) -> bool {
+        !self.properties.is_empty()
     }
 
     /// Whether any rule in this set is enclosed in an `@container` block.

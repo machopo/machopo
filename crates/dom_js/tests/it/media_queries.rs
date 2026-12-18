@@ -166,7 +166,7 @@ fn the_css_namespace() {
         (
             "[typeof CSS, Object.prototype.toString.call(CSS), Object.getPrototypeOf(CSS) === Object.prototype, \
               Object.keys(CSS).sort().join(' ')].join()",
-            "object,[object CSS],true,escape supports",
+            "object,[object CSS],true,escape registerProperty supports",
         ),
         ("new CSS()", "!TypeError"),
         ("CSS()", "!TypeError"),

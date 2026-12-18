@@ -813,6 +813,7 @@ impl StyleEngine {
                     !entry.index.set.rules().is_empty()
                         || entry.index.set.has_keyframes()
                         || entry.index.set.has_font_faces()
+                        || entry.index.set.has_properties()
                 })
                 .count()
         })

@@ -929,3 +929,124 @@ fn container_rule_cssom() {
         )],
     );
 }
+
+#[test]
+fn at_property_and_register_property() {
+    let mut env = Page::new();
+    env.check(&[
+            (
+                "var sheet = new CSSStyleSheet(); \
+                 sheet.replaceSync(\
+                   '@property --valid { initial-value: red; inherits: false; syntax: \"<color> | none\"; } \
+                    @property --univ { syntax: \"*\"; inherits: true; } \
+                    @property --ws { syntax: \" <color># \"; inherits: false; initial-value: red, blue; } \
+                    @property --empty { syntax: \"*\"; inherits: false; initial-value: ; } \
+                    @property --tab\\\\9 tab { syntax: \"*\"; inherits: true; } \
+                    @property --missing-init { syntax: \"<length>\"; inherits: false; } \
+                    @property --bad-em { syntax: \"<length>\"; inherits: false; initial-value: 2em; } \
+                    @media all { @property --in-media { syntax: \"<length>\"; inherits: false; initial-value: 4px; } } \
+                    .box { color: red; }'\
+                 ); \
+                 var r0 = sheet.cssRules[0]; \
+                 var r1 = sheet.cssRules[1]; \
+                 var r2 = sheet.cssRules[2]; \
+                 var r3 = sheet.cssRules[3]; \
+                 var r4 = sheet.cssRules[4]; \
+                 [sheet.cssRules.length, String(r0), r0 instanceof CSSPropertyRule, \
+                  r0 instanceof CSSRule, r0.type, \
+                  Object.getPrototypeOf(CSSPropertyRule.prototype) === CSSRule.prototype].join('|')",
+                "7|[object CSSPropertyRule]|true|true|0|true",
+            ),
+            (
+                "[r0.name, r0.syntax, r0.inherits, r0.initialValue, r0.cssText].join('|')",
+                "--valid|<color> | none|false|red|@property --valid { syntax: \"<color> | none\"; inherits: false; initial-value: red; }",
+            ),
+            (
+                "[r1.name, r1.syntax, r1.inherits, r1.initialValue === null, r1.cssText].join('|')",
+                "--univ|*|true|true|@property --univ { syntax: \"*\"; inherits: true; }",
+            ),
+            (
+                "[r2.syntax, r2.initialValue, r3.initialValue === '', r4.cssText].join('|')",
+                " <color># |red, blue|true|@property --tab\\9 tab { syntax: \"*\"; inherits: true; }",
+            ),
+            // `insertRule` allowed in `@media` and sheet root, HierarchyRequestError inside style rule.
+            (
+                "var media = sheet.cssRules[5]; \
+                 var styleRule = sheet.cssRules[6]; \
+                 var nestedErr = ''; \
+                 try { styleRule.insertRule('@property --x { syntax: \"*\"; inherits: false; }', 0); } \
+                 catch (e) { nestedErr = e.name; } \
+                 media.insertRule('@property --added { syntax: \"<angle>\"; inherits: false; initial-value: 0deg; }', 1); \
+                 var added = media.cssRules[1]; \
+                 [media.cssRules[0] instanceof CSSPropertyRule, added instanceof CSSPropertyRule, \
+                  added.parentRule === media, added.parentStyleSheet === sheet, nestedErr].join('|')",
+                "true|true|true|true|HierarchyRequestError",
+            ),
+            // `CSS.registerProperty` WebIDL argument & required-member checks.
+            (
+                "function errName(fn) { try { fn(); return 'OK'; } catch (e) { return e.name; } } \
+                 [CSS.registerProperty.length, \
+                  errName(() => CSS.registerProperty()), \
+                  errName(() => CSS.registerProperty(undefined)), \
+                  errName(() => CSS.registerProperty(null)), \
+                  errName(() => CSS.registerProperty(2)), \
+                  errName(() => CSS.registerProperty('css')), \
+                  errName(() => CSS.registerProperty({})), \
+                  errName(() => CSS.registerProperty({ name: '--no-inherits' })), \
+                  errName(() => CSS.registerProperty({ inherits: false })), \
+                  errName(() => CSS.registerProperty({ name: null, inherits: false })), \
+                  errName(() => CSS.registerProperty({ name: '--', inherits: false })), \
+                  errName(() => CSS.registerProperty({ name: '\\\\--esc', inherits: false }))].join('|')",
+                "1|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|SyntaxError|SyntaxError|SyntaxError",
+            ),
+            // `CSS.registerProperty` syntax/initialValue checks and duplicate rejection.
+            (
+                "[errName(() => CSS.registerProperty({ name: '--name1', inherits: false })), \
+                  errName(() => CSS.registerProperty({ name: '--name2, no need for escapes', inherits: false })), \
+                  errName(() => CSS.registerProperty({ name: '--null-syntax', syntax: null, inherits: false, initialValue: 'null' })), \
+                  errName(() => CSS.registerProperty({ name: '--undef-syntax', syntax: undefined, inherits: false, initialValue: undefined })), \
+                  errName(() => CSS.registerProperty({ name: '--url-prop', syntax: '<url>', inherits: false, initialValue: 'url(pic.png)' })), \
+                  errName(() => CSS.registerProperty({ name: '--missing-iv', syntax: '<length>', inherits: false })), \
+                  errName(() => CSS.registerProperty({ name: '--bad-syn', syntax: '<transform-list>+', inherits: false, initialValue: 'scale(1)' })), \
+                  errName(() => CSS.registerProperty({ name: '--bad-em', syntax: '<length>', inherits: false, initialValue: '2em' })), \
+                  errName(() => CSS.registerProperty({ name: '--name1', syntax: '<length>', inherits: true, initialValue: '0px' }))].join('|')",
+                "OK|OK|OK|OK|OK|SyntaxError|SyntaxError|SyntaxError|InvalidModificationError",
+            ),
+        ],
+    );
+
+    // Inspect the stored JS registrations on DocumentData directly.
+    let (version, url_css) = env.engine.dom_mut().read(|cx| {
+        let doc = env.document.get(cx.gc);
+        let ver = cx.registered_properties_version(doc);
+        let props = cx.registered_properties(doc);
+        let url_reg = props
+            .iter()
+            .find(|r| &*r.name == "--url-prop")
+            .expect("--url-prop registered");
+        let computed = url_reg
+            .compute_initial(&css::values::ComputeContext::plain(16.0))
+            .unwrap();
+        (ver, computed.css_text().to_string())
+    });
+    assert_eq!(version, 5);
+    assert_eq!(url_css, "url(\"https://example.test/pic.png\")");
+
+    // `CSSPropertyRule` JS wrapper survives GC.
+    let mut gc_env = Env::window("about:blank");
+    gc_env.eval(
+        "var sheet = new CSSStyleSheet(); \
+         sheet.replaceSync('@property --gc { syntax: \"<length>\"; inherits: false; initial-value: 1px; }'); \
+         var rule = sheet.cssRules[0]; \
+         rule.mark = 'kept'; 0",
+    );
+    gc_env.full_gc();
+    gc_env.full_gc();
+    check(
+        &mut gc_env,
+        &[(
+            "[sheet.cssRules[0].mark, sheet.cssRules[0].name, sheet.cssRules[0].initialValue].join('|')",
+            "kept|--gc|1px",
+        )],
+    );
+}

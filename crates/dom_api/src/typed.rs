@@ -6496,6 +6496,26 @@ impl DictMember for String {
     }
 }
 
+/// A non-nullable `DOMString` dictionary member with no default: `None` only
+/// when missing or `undefined`; `null` converts to `"null"` via `dict_string`
+/// (unlike `Option<String>`, which treats `null` as `None` for `DOMString?`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentString(pub String);
+
+impl DictMember for Option<PresentString> {
+    fn read<F: DictFront>(
+        front: &mut F,
+        dict: &F::Dict,
+        member: MemberName,
+    ) -> Option<Option<Option<PresentString>>> {
+        Some(
+            front
+                .dict_string(dict, member)?
+                .map(|value| Some(PresentString(value))),
+        )
+    }
+}
+
 /// An `unrestricted double` member with no default: none if it is
 /// missing (`DOMMatrix2DInit`'s).
 impl DictMember for Option<f64> {
@@ -10864,6 +10884,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             }
             dom::RuleKind::Keyframe => const { crate::declare::interface_index("CSSKeyframeRule") },
             dom::RuleKind::FontFace => const { crate::declare::interface_index("CSSFontFaceRule") },
+            dom::RuleKind::Property => const { crate::declare::interface_index("CSSPropertyRule") },
         },
         ObjectRef::CssRuleList(_) => const { crate::declare::interface_index("CSSRuleList") },
         ObjectRef::MediaList(_) => const { crate::declare::interface_index("MediaList") },

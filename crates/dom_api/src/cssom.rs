@@ -96,7 +96,8 @@ pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Res
         RuleKind::Container
         | RuleKind::LayerBlock
         | RuleKind::LayerStatement
-        | RuleKind::NestedDeclarations => 0,
+        | RuleKind::NestedDeclarations
+        | RuleKind::Property => 0,
     })
 }
 
@@ -190,6 +191,62 @@ pub(crate) fn container_conditions<'gc>(
         .into_iter()
         .map(|(name, query)| crate::typed::ContainerConditionItem { name, query })
         .collect())
+}
+
+/// `CSSPropertyRule.name`: the registered custom property name.
+pub(crate) fn property_name<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let name = cx
+        .css_rule(this)
+        .as_property()
+        .expect("a property rule's member on a property rule")
+        .name
+        .to_string();
+    Ok(DomStr::fresh(name))
+}
+
+/// `CSSPropertyRule.syntax`: the `syntax` descriptor string as written.
+pub(crate) fn property_syntax<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let syntax = cx
+        .css_rule(this)
+        .as_property()
+        .expect("a property rule's member on a property rule")
+        .syntax_text
+        .to_string();
+    Ok(DomStr::fresh(syntax))
+}
+
+/// `CSSPropertyRule.inherits`: the `inherits` descriptor boolean.
+pub(crate) fn property_inherits<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<bool, ApiError> {
+    Ok(cx
+        .css_rule(this)
+        .as_property()
+        .expect("a property rule's member on a property rule")
+        .inherits)
+}
+
+/// `CSSPropertyRule.initialValue`: the `initial-value` descriptor string, or
+/// `null` when omitted (universal `*` syntax).
+pub(crate) fn property_initial_value<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<Option<DomStr<'gc>>, ApiError> {
+    let value = cx
+        .css_rule(this)
+        .as_property()
+        .expect("a property rule's member on a property rule")
+        .initial_value_text
+        .as_ref()
+        .map(|text| DomStr::fresh(text.to_string()));
+    Ok(value)
 }
 
 /// The style rule `this` is: the front end calls a style rule's members

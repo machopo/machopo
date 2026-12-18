@@ -1,0 +1,136 @@
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "property_registry::"]
+timeout = 180
+
+[[mutant]]
+name = "computed_style_typed_custom_value_ignores_css_spelling"
+file = "crates/computed_style/src/variables.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "variables::"]
+from = '''self.value == other.value && self.css == other.css'''
+to = '''self.value == other.value'''
+
+[[mutant]]
+name = "computed_style_raw_and_typed_compare_by_css_only"
+file = "crates/computed_style/src/variables.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "variables::"]
+from = '''            (Self::Raw(a), Self::Raw(b)) => a == b,
+            (Self::Typed(a), Self::Typed(b)) => arc_eq(a, b),
+            _ => false,'''
+to = '''            (a, b) => a.css_text() == b.css_text(),'''
+
+[[mutant]]
+name = "custom_property_name_allows_bare_double_dash"
+file = "crates/css/src/property_registry.rs"
+from = '''    name.len() > 2 && name.starts_with("--")'''
+to = '''    name.len() >= 2 && name.starts_with("--")'''
+
+[[mutant]]
+name = "syntax_allows_transform_list_multiplier"
+file = "crates/css/src/property_registry.rs"
+from = '''            if multiplier != SyntaxMultiplier::None
+                && matches!(
+                    name,
+                    SyntaxComponentName::DataType(SyntaxDataType::TransformList)
+                )
+            {
+                return None;
+            }'''
+to = '''            let _ = (&multiplier, &name);'''
+
+[[mutant]]
+name = "syntax_allows_excluded_custom_ident"
+file = "crates/css/src/property_registry.rs"
+from = '''                if is_excluded_custom_ident(&ident) {
+                    return None;
+                }'''
+to = '''                let _ = &ident;'''
+
+[[mutant]]
+name = "registration_skips_computationally_independent_check"
+file = "crates/css/src/property_registry.rs"
+from = '''            if !specified.is_computationally_independent() {
+                return Err(PropertyRegistrationError::InvalidInitialValue);
+            }'''
+to = '''            let _ = &specified;'''
+
+[[mutant]]
+name = "registration_statically_caches_viewport_initial_value"
+file = "crates/css/src/property_registry.rs"
+from = '''        !self.uses_viewport_units() && !self.uses_color_scheme() && !self.has_unresolved_urls()'''
+to = '''        !self.uses_color_scheme() && !self.has_unresolved_urls()'''
+
+[[mutant]]
+name = "universal_initial_value_allows_var_function"
+file = "crates/css/src/property_registry.rs"
+from = '''            Token::Function(name) if name.eq_ignore_ascii_case("var") => return false,'''
+to = '''            Token::Function(name) if name.eq_ignore_ascii_case("never_matches") => return false,'''
+
+[[mutant]]
+name = "universal_initial_value_allows_top_level_bang"
+file = "crates/css/src/property_registry.rs"
+from = '''            Token::Semicolon | Token::Delim('!') if top_level => return false,'''
+to = '''            Token::Semicolon if top_level => return false,'''
+
+[[mutant]]
+name = "registry_build_lets_at_property_override_js"
+file = "crates/css/src/property_registry.rs"
+from = '''        for reg in at_property_rules {
+            entries.insert(Arc::clone(&reg.name), Arc::clone(reg));
+        }
+        for reg in js_registrations {
+            entries.insert(Arc::clone(&reg.name), Arc::clone(reg));
+        }'''
+to = '''        for reg in js_registrations {
+            entries.insert(Arc::clone(&reg.name), Arc::clone(reg));
+        }
+        for reg in at_property_rules {
+            entries.insert(Arc::clone(&reg.name), Arc::clone(reg));
+        }'''
+
+[[mutant]]
+name = "at_property_accepts_important_on_initial_value"
+file = "crates/css/src/property_registry.rs"
+from = '''                    if matches!(token, Token::Delim('!'))
+                        && input
+                            .try_parse(|i| {
+                                i.expect_ident_matching("important")?;
+                                i.expect_exhausted()
+                            })
+                            .is_ok()
+                    {
+                        return Err(input.new_custom_error(()));
+                    }'''
+to = '''                    let _ = token;'''
+
+[[mutant]]
+name = "rule_set_collects_at_property_inside_container"
+file = "crates/css/src/rule_set.rs"
+from = '''                    if current_container == 0 {
+                        self.properties.push(ActiveProperty {
+                            rule: property.clone(),
+                            sheet,
+                            local_layer: current_layer,
+                        });
+                    }'''
+to = '''                    self.properties.push(ActiveProperty {
+                        rule: property.clone(),
+                        sheet,
+                        local_layer: current_layer,
+                    });'''
+
+[[mutant]]
+name = "dom_register_custom_property_allows_duplicate"
+file = "crates/dom/src/cssom.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "style_sheets::at_property_and_register_property"]
+from = '''        if map.contains_key(&registration.name) {
+            return false;
+        }'''
+to = '''        let _ = map.contains_key(&registration.name);'''
+
+[[mutant]]
+name = "dom_api_property_rule_wrong_type_code"
+file = "crates/dom_api/src/cssom.rs"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "style_sheets::at_property_and_register_property"]
+from = '''        | RuleKind::NestedDeclarations
+        | RuleKind::Property => 0,'''
+to = '''        | RuleKind::NestedDeclarations => 0,
+        RuleKind::Property => 1,'''

@@ -230,9 +230,12 @@ impl RuleSetInvalidation {
                         .all(|rule| self.add_rule_in_context(rule, environment, parent))
             }
             CssRule::LayerStatement(_) => false,
-            // What an animation-name or font-family finds, which any element
-            // may reference.
-            CssRule::Keyframes(_) | CssRule::Keyframe(_) | CssRule::FontFace(_) => false,
+            // What an animation-name, font-family, or registered custom
+            // property affects, which any element may reference.
+            CssRule::Keyframes(_)
+            | CssRule::Keyframe(_)
+            | CssRule::FontFace(_)
+            | CssRule::Property(_) => false,
         }
     }
 
@@ -454,6 +457,7 @@ fn address(rule: &CssRule) -> *const () {
         CssRule::Keyframes(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Keyframe(rule) => Arc::as_ptr(rule).cast(),
         CssRule::FontFace(rule) => Arc::as_ptr(rule).cast(),
+        CssRule::Property(rule) => Arc::as_ptr(rule).cast(),
     }
 }
 

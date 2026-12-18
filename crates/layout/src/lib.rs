@@ -863,7 +863,8 @@ fn rare_layout_equal(
         container_type,
         container_name,
         specified_display_webkit_box,
-        // Paint-only, parsed-only, scroll-anchoring, or highlight variables.
+        // Paint-only, parsed-only, scroll-anchoring, or non-inherited/highlight variables.
+        non_inherited_variables: _,
         highlight_variables: _,
         border_radius: _,
         clip: _,

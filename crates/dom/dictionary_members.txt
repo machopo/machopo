@@ -87,6 +87,8 @@ height
 ignoreBOM
 imageOrientation
 includeContinuous
+inherits
+initialValue
 inline
 inputType
 integrity
@@ -186,6 +188,7 @@ stretch
 style
 submitter
 subtree
+syntax
 tangentialPressure
 targetOrigin
 targetRanges

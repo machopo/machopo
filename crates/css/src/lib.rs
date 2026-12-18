@@ -59,6 +59,7 @@ pub mod interpolate;
 pub mod masking;
 pub mod media;
 pub mod properties;
+pub mod property_registry;
 pub mod property_set;
 pub mod rule_set;
 pub mod selector;
@@ -90,6 +91,12 @@ pub use crate::font_face::{
     FontDisplay, FontFaceRule, FontFaceSource, FontFaceStretch, FontFaceStyle, FontFaceWeight,
     FontFaceWeightValue, FontFormat, FontFormatKeyword, FontTech, UnicodeRange,
     font_face_dashed_descriptor, font_face_dashed_descriptors,
+};
+pub use crate::property_registry::{
+    PropertyRegistration, PropertyRegistrationError, PropertyRegistry, PropertyRule,
+    PropertySyntax, RegisteredInitialValue, SpecifiedCustomAtom, SpecifiedCustomValue,
+    SyntaxComponent, SyntaxComponentName, SyntaxDataType, SyntaxMultiplier,
+    is_valid_custom_property_name, is_valid_universal_initial_value,
 };
 pub use crate::property_set::{
     CssPropertyValueSet, InspectorDeclaration, css_property_attributes, css_property_for_attribute,

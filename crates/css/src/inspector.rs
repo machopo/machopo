@@ -41,6 +41,7 @@ pub enum SourceRuleKind {
     /// One of a `@keyframes`' keyframes: its prelude its selectors.
     Keyframe,
     FontFace,
+    Property,
 }
 
 /// What the parser tells of the rules it keeps, as it parses (Blink's

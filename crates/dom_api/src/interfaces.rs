@@ -56,18 +56,18 @@ use crate::typed::{
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
     PerformanceTimingObject, PointerEventListArg, PointerEventObject, PointerEventSequence,
     PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
-    ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny, PromiseOfFontFace,
-    PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject,
-    RadioNodeListObject, RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget,
-    RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii,
-    ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence, Serialized,
-    ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg,
-    SignalMember, SignalObject, Slottables, StaticRangeInitArg, StaticRangeListArg,
-    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
-    SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler,
-    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
-    U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
-    Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
+    PresentString, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
+    PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
+    PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderError,
+    ReaderResult, Records, RelatedTarget, RenderingContext, RequestInfo, ResizeObserverCallback,
+    Rest, RoundRectRadii, ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence,
+    Serialized, ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg,
+    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
+    StaticRangeListArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
+    StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject,
+    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
+    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
+    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
     WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
     WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
     XhrResponse, XhrUploadObject,
@@ -428,6 +428,14 @@ crate::declare! {
         attribute userAgentData: NavigatorUAData, get = navigator::navigator_user_agent_data;
     }
 
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary PropertyDefinition {
+        inherits: Option<bool> = None,
+        initialValue: Option<PresentString> = None,
+        name: Option<PresentString> = None,
+        syntax: String = String::from("*"),
+    }
+
     // CSSOM's: JS's only (a wasm guest has no namespaces).
     #[namespace]
     interface CSS [type = NamespaceObject] {
@@ -437,6 +445,9 @@ crate::declare! {
         method supports(conditionText: DomString) -> bool = css_namespace::supports_condition;
         #[static_method]
         method escape(ident: DomString) -> DomString = css_namespace::escape;
+        #[static_method]
+        #[window]
+        method registerProperty(definition: PropertyDefinition) = css_namespace::register_property;
     }
 
     // CSSOM View's: what `matchMedia()` makes, an event target of its own
@@ -4577,6 +4588,13 @@ crate::declare! {
 
     interface CSSFontFaceRule : CSSRule [type = dom::CssRule] {
         attribute style: CSSFontFaceDescriptors, get = cssom::style, set: DomString = cssom::set_style;
+    }
+
+    interface CSSPropertyRule : CSSRule [type = dom::CssRule] {
+        attribute name: DomString, get = cssom::property_name;
+        attribute syntax: DomString, get = cssom::property_syntax;
+        attribute inherits: bool, get = cssom::property_inherits;
+        attribute initialValue: Option<DomString>, get = cssom::property_initial_value;
     }
 
     interface DOMImplementation [type = dom::DomImplementation] {

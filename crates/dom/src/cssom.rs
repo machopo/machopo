@@ -114,6 +114,7 @@ pub enum RuleKind {
     Keyframes,
     Keyframe,
     FontFace,
+    Property,
 }
 
 /// Whose rules: a sheet's, or a rule's (a group rule's, a `@keyframes`').
@@ -690,6 +691,7 @@ impl<'gc> Cx<'_, 'gc> {
             Rule::Keyframes(_) => RuleKind::Keyframes,
             Rule::Keyframe(_) => RuleKind::Keyframe,
             Rule::FontFace(_) => RuleKind::FontFace,
+            Rule::Property(_) => RuleKind::Property,
         }
     }
 
@@ -891,6 +893,65 @@ impl<'gc> Cx<'_, 'gc> {
         list: Gc<'gc, StyleSheetList>,
     ) -> &'gc JsEdge {
         &list.into_ref().wrapper
+    }
+
+    /// Registers a custom property via `CSS.registerProperty()` on `document`.
+    /// Returns `false` if a JS registration with the same name already exists
+    /// on this document (`InvalidModificationError`); otherwise inserts it,
+    /// bumps `registered_properties_version`, marks document style dirty, and
+    /// returns `true`.
+    pub fn register_custom_property(
+        &self,
+        document: NodeRef<'gc>,
+        registration: Arc<css::PropertyRegistration>,
+    ) -> bool {
+        let Some(data) = self.document_data(document) else {
+            return false;
+        };
+        let mut slot = data.registered_properties.borrow_mut();
+        let map = slot.get_or_insert_with(rustc_hash::FxHashMap::default);
+        if map.contains_key(&registration.name) {
+            return false;
+        }
+        map.insert(Arc::clone(&registration.name), registration);
+        drop(slot);
+        data.registered_properties_version.set(
+            data.registered_properties_version
+                .get()
+                .checked_add(1)
+                .expect("fewer than 2^64 registered property updates"),
+        );
+        self.tree_changed();
+        self.mark_document_sheets_changed(document);
+        true
+    }
+
+    /// Monotonic version of `document`'s JS `CSS.registerProperty()` table.
+    pub fn registered_properties_version(&self, document: NodeRef<'gc>) -> u64 {
+        self.document_data(document)
+            .map_or(0, |data| data.registered_properties_version.get())
+    }
+
+    /// Whether `document` has any JS `CSS.registerProperty()` entries.
+    pub fn has_registered_properties(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .is_some_and(|data| data.registered_properties.borrow().is_some())
+    }
+
+    /// Snapshot of all JS `CSS.registerProperty()` registrations on `document`
+    /// (empty without allocation when none have been registered).
+    pub fn registered_properties(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> Vec<Arc<css::PropertyRegistration>> {
+        let Some(data) = self.document_data(document) else {
+            return Vec::new();
+        };
+        let slot = data.registered_properties.borrow();
+        let Some(map) = slot.as_ref() else {
+            return Vec::new();
+        };
+        map.values().cloned().collect()
     }
 }
 

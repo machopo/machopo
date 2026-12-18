@@ -676,6 +676,10 @@ pub(crate) struct DocumentUrl {
     parsed: Option<::url::Url>,
 }
 
+/// Per-document `CSS.registerProperty()` registration table.
+pub(crate) type RegisteredPropertiesMap =
+    rustc_hash::FxHashMap<Arc<str>, Arc<css::PropertyRegistration>>;
+
 /// A document's: its inert document for its templates' contents (HTML's
 /// "appropriate template contents owner document"), made at the first,
 /// its listeners, its window, its URL and its readiness.
@@ -940,6 +944,13 @@ pub struct DocumentData {
     /// document (used to reject re-entrant `showPopover()` calls per HTML
     /// §6.12.2).
     pub(crate) popover_hide_depth: Cell<u32>,
+    /// Custom properties registered via `CSS.registerProperty()` on this
+    /// document (Blink's `PropertyRegistry::registered_properties_`), lazily
+    /// allocated on first registration.
+    pub(crate) registered_properties: LocalExternal<RefCell<Option<RegisteredPropertiesMap>>>,
+    /// Monotonic version incremented on every successful
+    /// `CSS.registerProperty()` call on this document.
+    pub(crate) registered_properties_version: Cell<u64>,
     /// Internal close-request stack (HTML §6.6.7 close watcher manager) shared
     /// by `<dialog>` (`Escape` / `closedBy`) and `auto` popovers.
     pub(crate) close_watchers: LocalExternal<RefCell<top_layer::CloseWatcherStack>>,

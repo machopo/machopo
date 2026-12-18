@@ -49,21 +49,15 @@ pub enum TransformFunction {
 }
 
 impl TransformFunction {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         match self {
             Self::Translate(x, y) => {
-                x.uses_local_font_metric()
-                    || y.as_ref()
-                        .is_some_and(LengthPercentage::uses_local_font_metric)
+                x.any_unit(pred) || y.as_ref().is_some_and(|v| v.any_unit(pred))
             }
-            Self::TranslateX(v) | Self::TranslateY(v) => v.uses_local_font_metric(),
-            Self::TranslateZ(v) => v.uses_local_font_metric(),
-            Self::Translate3d(x, y, z) => {
-                x.uses_local_font_metric()
-                    || y.uses_local_font_metric()
-                    || z.uses_local_font_metric()
-            }
-            Self::Perspective(Some(len)) => len.uses_local_font_metric(),
+            Self::TranslateX(v) | Self::TranslateY(v) => v.any_unit(pred),
+            Self::TranslateZ(v) => v.any_unit(pred),
+            Self::Translate3d(x, y, z) => x.any_unit(pred) || y.any_unit(pred) || z.any_unit(pred),
+            Self::Perspective(Some(len)) => len.any_unit(pred),
             Self::Scale(..)
             | Self::ScaleX(_)
             | Self::ScaleY(_)
@@ -79,6 +73,213 @@ impl TransformFunction {
             | Self::Perspective(None)
             | Self::Matrix(_)
             | Self::Matrix3d(_) => false,
+        }
+    }
+
+    pub(crate) fn uses_local_font_metric(&self) -> bool {
+        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
+    }
+
+    /// Computes this single transform function into a [`TransformOperation`].
+    pub(crate) fn compute_one(&self, cx: &ComputeContext) -> TransformOperation {
+        let translate = |x: &LengthPercentage, y: &LengthPercentage| {
+            TransformOperation::Translate(x.compute(cx), y.compute(cx))
+        };
+        match self {
+            Self::Translate(x, y) => translate(x, y.as_ref().unwrap_or(&ZERO)),
+            Self::TranslateX(x) => translate(x, &ZERO),
+            Self::TranslateY(y) => translate(&ZERO, y),
+            Self::TranslateZ(z) => TransformOperation::Translate3d(
+                computed_style::LengthPercentage::ZERO,
+                computed_style::LengthPercentage::ZERO,
+                z.to_px(cx),
+            ),
+            Self::Translate3d(x, y, z) => {
+                TransformOperation::Translate3d(x.compute(cx), y.compute(cx), z.to_px(cx))
+            }
+            Self::Scale(x, y) => TransformOperation::Scale(*x, y.unwrap_or(*x)),
+            Self::ScaleX(x) => TransformOperation::Scale(*x, 1.0),
+            Self::ScaleY(y) => TransformOperation::Scale(1.0, *y),
+            Self::ScaleZ(z) => TransformOperation::Scale3d(1.0, 1.0, *z),
+            Self::Scale3d(x, y, z) => TransformOperation::Scale3d(*x, *y, *z),
+            Self::Rotate(a, _) => TransformOperation::Rotate(a.degrees()),
+            Self::RotateX(a) => TransformOperation::Rotate3d(1.0, 0.0, 0.0, a.degrees()),
+            Self::RotateY(a) => TransformOperation::Rotate3d(0.0, 1.0, 0.0, a.degrees()),
+            Self::Rotate3d(x, y, z, a) => TransformOperation::Rotate3d(*x, *y, *z, a.degrees()),
+            Self::Skew(x, y) => {
+                TransformOperation::Skew(x.degrees(), y.map_or(0.0, Angle::degrees))
+            }
+            Self::SkewX(x) => TransformOperation::SkewX(x.degrees()),
+            Self::SkewY(y) => TransformOperation::SkewY(y.degrees()),
+            Self::Perspective(None) => TransformOperation::Perspective(None),
+            Self::Perspective(Some(len)) => {
+                TransformOperation::Perspective(Some(len.to_px(cx).max(0.0)))
+            }
+            Self::Matrix(m) => TransformOperation::Matrix(*m),
+            Self::Matrix3d(m) => TransformOperation::Matrix3d(m.clone()),
+        }
+    }
+
+    /// Serializes this function at computed-value time (lengths absolutized to
+    /// `px`, angles to `deg`), preserving the CSS function name (`rotateX`,
+    /// `translateX`, `scale(4)`, ...) per CSS Properties and Values 1.
+    pub(crate) fn to_computed_css(&self, cx: &ComputeContext, dest: &mut String) {
+        let lp = |v: &LengthPercentage, dest: &mut String| {
+            crate::computed::length_percentage(&v.compute(cx), dest);
+        };
+        let deg = |a: Angle, dest: &mut String| {
+            let d = a.degrees();
+            write_number(dest, if d == 0.0 { 0.0 } else { d }.into());
+            dest.push_str("deg");
+        };
+        let num = |n: f32, dest: &mut String| {
+            write_number(dest, if n == 0.0 { 0.0 } else { n }.into());
+        };
+        match self {
+            Self::Translate(x, y) => {
+                dest.push_str("translate(");
+                lp(x, dest);
+                if let Some(y) = y {
+                    let cy = y.compute(cx);
+                    if cy != computed_style::LengthPercentage::ZERO {
+                        dest.push_str(", ");
+                        crate::computed::length_percentage(&cy, dest);
+                    }
+                }
+                dest.push(')');
+            }
+            Self::TranslateX(x) => {
+                dest.push_str("translateX(");
+                lp(x, dest);
+                dest.push(')');
+            }
+            Self::TranslateY(y) => {
+                dest.push_str("translateY(");
+                lp(y, dest);
+                dest.push(')');
+            }
+            Self::TranslateZ(z) => {
+                dest.push_str("translateZ(");
+                crate::computed::px_to_css(z.to_px(cx), dest);
+                dest.push(')');
+            }
+            Self::Translate3d(x, y, z) => {
+                dest.push_str("translate3d(");
+                lp(x, dest);
+                dest.push_str(", ");
+                lp(y, dest);
+                dest.push_str(", ");
+                crate::computed::px_to_css(z.to_px(cx), dest);
+                dest.push(')');
+            }
+            Self::Scale(x, y) => {
+                dest.push_str("scale(");
+                num(*x, dest);
+                if let Some(y) = y
+                    && *y != *x
+                {
+                    dest.push_str(", ");
+                    num(*y, dest);
+                }
+                dest.push(')');
+            }
+            Self::ScaleX(x) => {
+                dest.push_str("scaleX(");
+                num(*x, dest);
+                dest.push(')');
+            }
+            Self::ScaleY(y) => {
+                dest.push_str("scaleY(");
+                num(*y, dest);
+                dest.push(')');
+            }
+            Self::ScaleZ(z) => {
+                dest.push_str("scaleZ(");
+                num(*z, dest);
+                dest.push(')');
+            }
+            Self::Scale3d(x, y, z) => {
+                dest.push_str("scale3d(");
+                num(*x, dest);
+                dest.push_str(", ");
+                num(*y, dest);
+                dest.push_str(", ");
+                num(*z, dest);
+                dest.push(')');
+            }
+            Self::Rotate(a, is_z) => {
+                dest.push_str(if *is_z { "rotateZ(" } else { "rotate(" });
+                deg(*a, dest);
+                dest.push(')');
+            }
+            Self::RotateX(a) => {
+                dest.push_str("rotateX(");
+                deg(*a, dest);
+                dest.push(')');
+            }
+            Self::RotateY(a) => {
+                dest.push_str("rotateY(");
+                deg(*a, dest);
+                dest.push(')');
+            }
+            Self::Rotate3d(x, y, z, a) => {
+                dest.push_str("rotate3d(");
+                num(*x, dest);
+                dest.push_str(", ");
+                num(*y, dest);
+                dest.push_str(", ");
+                num(*z, dest);
+                dest.push_str(", ");
+                deg(*a, dest);
+                dest.push(')');
+            }
+            Self::Skew(x, y) => {
+                dest.push_str("skew(");
+                deg(*x, dest);
+                if let Some(y) = y
+                    && y.degrees() != 0.0
+                {
+                    dest.push_str(", ");
+                    deg(*y, dest);
+                }
+                dest.push(')');
+            }
+            Self::SkewX(x) => {
+                dest.push_str("skewX(");
+                deg(*x, dest);
+                dest.push(')');
+            }
+            Self::SkewY(y) => {
+                dest.push_str("skewY(");
+                deg(*y, dest);
+                dest.push(')');
+            }
+            Self::Perspective(None) => dest.push_str("perspective(none)"),
+            Self::Perspective(Some(len)) => {
+                dest.push_str("perspective(");
+                crate::computed::px_to_css(len.to_px(cx).max(0.0), dest);
+                dest.push(')');
+            }
+            Self::Matrix(m) => {
+                dest.push_str("matrix(");
+                for (i, v) in m.iter().enumerate() {
+                    if i > 0 {
+                        dest.push_str(", ");
+                    }
+                    num(*v, dest);
+                }
+                dest.push(')');
+            }
+            Self::Matrix3d(m) => {
+                dest.push_str("matrix3d(");
+                for (i, v) in m.iter().enumerate() {
+                    if i > 0 {
+                        dest.push_str(", ");
+                    }
+                    write_number(dest, if *v == 0.0 { 0.0 } else { *v });
+                }
+                dest.push(')');
+            }
         }
     }
 }
@@ -115,7 +316,7 @@ pub(crate) fn parse_transform<'i>(
     Ok(functions.into())
 }
 
-fn parse_function<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, TransformFunction> {
+pub(crate) fn parse_function<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, TransformFunction> {
     let location = input.current_source_location();
     let name = match input.next()? {
         Token::Function(name) => name.clone(),
@@ -215,53 +416,7 @@ pub(crate) fn compute_transform(
     functions: &[TransformFunction],
     cx: &ComputeContext,
 ) -> Arc<[TransformOperation]> {
-    functions
-        .iter()
-        .map(|f| {
-            let translate = |x: &LengthPercentage, y: &LengthPercentage| {
-                TransformOperation::Translate(x.compute(cx), y.compute(cx))
-            };
-            match f {
-                TransformFunction::Translate(x, y) => translate(x, y.as_ref().unwrap_or(&ZERO)),
-                TransformFunction::TranslateX(x) => translate(x, &ZERO),
-                TransformFunction::TranslateY(y) => translate(&ZERO, y),
-                TransformFunction::TranslateZ(z) => TransformOperation::Translate3d(
-                    computed_style::LengthPercentage::ZERO,
-                    computed_style::LengthPercentage::ZERO,
-                    z.to_px(cx),
-                ),
-                TransformFunction::Translate3d(x, y, z) => {
-                    TransformOperation::Translate3d(x.compute(cx), y.compute(cx), z.to_px(cx))
-                }
-                TransformFunction::Scale(x, y) => TransformOperation::Scale(*x, y.unwrap_or(*x)),
-                TransformFunction::ScaleX(x) => TransformOperation::Scale(*x, 1.0),
-                TransformFunction::ScaleY(y) => TransformOperation::Scale(1.0, *y),
-                TransformFunction::ScaleZ(z) => TransformOperation::Scale3d(1.0, 1.0, *z),
-                TransformFunction::Scale3d(x, y, z) => TransformOperation::Scale3d(*x, *y, *z),
-                TransformFunction::Rotate(a, _) => TransformOperation::Rotate(a.degrees()),
-                TransformFunction::RotateX(a) => {
-                    TransformOperation::Rotate3d(1.0, 0.0, 0.0, a.degrees())
-                }
-                TransformFunction::RotateY(a) => {
-                    TransformOperation::Rotate3d(0.0, 1.0, 0.0, a.degrees())
-                }
-                TransformFunction::Rotate3d(x, y, z, a) => {
-                    TransformOperation::Rotate3d(*x, *y, *z, a.degrees())
-                }
-                TransformFunction::Skew(x, y) => {
-                    TransformOperation::Skew(x.degrees(), y.map_or(0.0, Angle::degrees))
-                }
-                TransformFunction::SkewX(x) => TransformOperation::SkewX(x.degrees()),
-                TransformFunction::SkewY(y) => TransformOperation::SkewY(y.degrees()),
-                TransformFunction::Perspective(None) => TransformOperation::Perspective(None),
-                TransformFunction::Perspective(Some(len)) => {
-                    TransformOperation::Perspective(Some(len.to_px(cx).max(0.0)))
-                }
-                TransformFunction::Matrix(m) => TransformOperation::Matrix(*m),
-                TransformFunction::Matrix3d(m) => TransformOperation::Matrix3d(m.clone()),
-            }
-        })
-        .collect()
+    functions.iter().map(|f| f.compute_one(cx)).collect()
 }
 
 /// `none`, or the functions separated by spaces, with Chrome's names

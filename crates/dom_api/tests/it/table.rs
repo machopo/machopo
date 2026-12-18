@@ -193,6 +193,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "CSSKeyframesRule",
             "CSSKeyframeRule",
             "CSSFontFaceRule",
+            "CSSPropertyRule",
             "DOMImplementation",
             "HTMLCollection",
             "HTMLAllCollection",
@@ -509,6 +510,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSKeyframesRule"
                 | "CSSKeyframeRule"
                 | "CSSFontFaceRule"
+                | "CSSPropertyRule"
                 | "NamedNodeMap"
                 | "DOMParser"
                 | "TextDecoder"

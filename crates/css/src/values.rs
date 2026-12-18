@@ -820,6 +820,40 @@ impl LengthUnit {
         matches!(self, Self::Ex | Self::Cap | Self::Ch | Self::Ic | Self::Lh)
     }
 
+    /// Whether this unit is viewport-relative (`vw`, `vh`, `vmin`, `vmax`, ...).
+    #[inline]
+    pub const fn is_viewport(self) -> bool {
+        matches!(self, Self::Viewport(_))
+    }
+
+    /// Whether this unit is container-query-relative (`cqw`, `cqh`, ...).
+    #[inline]
+    pub const fn is_container(self) -> bool {
+        matches!(
+            self,
+            Self::Cqw | Self::Cqh | Self::Cqi | Self::Cqb | Self::Cqmin | Self::Cqmax
+        )
+    }
+
+    /// Whether this unit is computationally independent per CSS Properties and
+    /// Values API Level 1 § 2.4 (absolute units and viewport units; font- and
+    /// container-relative units are computationally dependent).
+    #[inline]
+    pub const fn is_computationally_independent(self) -> bool {
+        matches!(
+            self,
+            Self::Px
+                | Self::In
+                | Self::Cm
+                | Self::Mm
+                | Self::Q
+                | Self::Pt
+                | Self::Pc
+                | Self::Number
+                | Self::Viewport(_)
+        )
+    }
+
     /// The canonical name, lowercase as Chrome serializes it.
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -866,13 +900,18 @@ pub enum Length {
 const _: () = assert!(std::mem::size_of::<Length>() == 16);
 
 impl Length {
+    /// Whether any length unit within this length satisfies `pred`.
+    pub(crate) fn any_unit(&self, pred: fn(LengthUnit) -> bool) -> bool {
+        match self {
+            Self::Dimension { unit, .. } => pred(*unit),
+            Self::Calc(calc) => calc.any_unit(pred),
+        }
+    }
+
     /// Whether this length references an element-local font-metric unit
     /// (`ex`, `cap`, `ch`, `ic`, `lh`).
     pub(crate) fn uses_local_font_metric(&self) -> bool {
-        match self {
-            Self::Dimension { unit, .. } => unit.is_local_font_metric(),
-            Self::Calc(calc) => calc.uses_local_font_metric(),
-        }
+        self.any_unit(LengthUnit::is_local_font_metric)
     }
 
     pub const fn px(value: f32) -> Self {
@@ -1017,14 +1056,19 @@ pub enum LengthPercentage {
 const _: () = assert!(std::mem::size_of::<LengthPercentage>() == 16);
 
 impl LengthPercentage {
+    /// Whether any length unit within this length-percentage satisfies `pred`.
+    pub(crate) fn any_unit(&self, pred: fn(LengthUnit) -> bool) -> bool {
+        match self {
+            Self::Length(length) => length.any_unit(pred),
+            Self::Percent(_) => false,
+            Self::Calc(calc) => calc.any_unit(pred),
+        }
+    }
+
     /// Whether this length-percentage references an element-local font-metric
     /// unit (`ex`, `cap`, `ch`, `ic`, `lh`).
     pub(crate) fn uses_local_font_metric(&self) -> bool {
-        match self {
-            Self::Length(length) => length.uses_local_font_metric(),
-            Self::Percent(_) => false,
-            Self::Calc(calc) => calc.uses_local_font_metric(),
-        }
+        self.any_unit(LengthUnit::is_local_font_metric)
     }
     /// Whether this is literally `0px` (not `0%` or `0em`).
     pub(crate) fn is_zero_px(&self) -> bool {
@@ -1198,8 +1242,23 @@ impl SpecifiedColor {
         Self::Extended(Arc::new(color))
     }
 
+    pub(crate) fn any_unit(&self, pred: fn(LengthUnit) -> bool) -> bool {
+        matches!(self, Self::Extended(ext) if ext.any_unit(pred))
+    }
+
     pub(crate) fn uses_local_font_metric(&self) -> bool {
-        matches!(self, Self::Extended(ext) if ext.uses_local_font_metric())
+        self.any_unit(LengthUnit::is_local_font_metric)
+    }
+
+    /// Whether computing this color depends on `color-scheme` or platform/link
+    /// system colors (`System(_)`, `light-dark(...)`, or nested in `color-mix`/
+    /// relative color).
+    pub(crate) fn uses_color_scheme(&self) -> bool {
+        match self {
+            Self::System(_) => true,
+            Self::Extended(ext) => ext.uses_color_scheme(),
+            Self::CurrentColor | Self::Named(_) | Self::Rgba(_) => false,
+        }
     }
 
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> StyleColor {

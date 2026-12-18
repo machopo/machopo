@@ -2314,6 +2314,8 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         modal_dialog: None,
         auto_popover_list: None,
         popover_hide_depth: Cell::new(0),
+        registered_properties: LocalExternal::new(RefCell::new(None)),
+        registered_properties_version: Cell::new(0),
         close_watchers: LocalExternal::new(
             RefCell::new(crate::top_layer::CloseWatcherStack::new()),
         ),

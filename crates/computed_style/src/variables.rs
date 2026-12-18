@@ -1,13 +1,14 @@
 //! Custom properties' computed values (Blink's `StyleVariables`): a
 //! persistent hash array-mapped trie from name to value.
 //!
-//! Every custom property inherits, so an element's map starts as its
-//! parent's: copying one is copying the root `Arc`, and setting a value
-//! copies only the nodes on the way to it (a node shared with another map
-//! is copied, one this map owns is changed in place). Pages declare a
-//! thousand properties on one element near the root and a few dozen on
-//! each component below it; each of those costs a few short paths, not a
-//! copy of the thousand.
+//! Inherited custom properties (unregistered properties and properties
+//! registered with `inherits: true`) live in `ComputedStyle::variables`, so an
+//! element's map starts as its parent's: copying one is copying the root `Arc`,
+//! and setting a value copies only the nodes on the way to it (a node shared
+//! with another map is copied, one this map owns is changed in place).
+//! Non-inherited registered properties (`inherits: false`) live separately in
+//! `RareNonInherited::non_inherited_variables` (Blink's
+//! `StyleInheritedVariables` / `StyleNonInheritedVariables`).
 //!
 //! Each node has 16 slots, chosen by the next 4 bits of the name's hash,
 //! and only the used ones are stored (a bitmap says which). A slot is
@@ -21,6 +22,190 @@
 
 use std::fmt;
 use std::sync::Arc;
+
+use crate::{BackgroundImage, ImageUrl, LengthPercentage, StyleColor, TransformOperation, arc_eq};
+
+#[inline]
+fn f32_eq(a: f32, b: f32) -> bool {
+    (a.is_nan() && b.is_nan()) || a == b
+}
+
+/// Strongly typed computed value of a registered non-universal custom property
+/// (CSS Properties and Values API Level 1; corresponds to Blink's computed
+/// `CSSValue` held alongside `CSSVariableData`).
+///
+/// Plain data only (`Send + Sync + 'static`, no GC pointers, no custom `Drop`):
+/// stored inside `ComputedStyle` (`elise::External`).
+#[derive(Debug, Clone)]
+pub enum ComputedCustomValue {
+    /// `<length>`: absolute length in CSS px (clamped to `MAX_CSS_LENGTH`).
+    Length(f32),
+    /// `<number>`: computed numeric value.
+    Number(f32),
+    /// `<percentage>`: computed percentage value (`50%` is `50.0`).
+    Percentage(f32),
+    /// `<length-percentage>`: computed length, percentage, or `calc()`/`Expr`.
+    LengthPercentage(LengthPercentage),
+    /// `<color>`: computed `StyleColor` (`currentcolor` preserved for
+    /// consumer-time resolution).
+    Color(StyleColor),
+    /// `<image>`: computed CSS `<image>` (`Url`, `Gradient`, or `Set`; never
+    /// `None`).
+    Image(BackgroundImage),
+    /// `<url>`: computed resolved URL with referrer metadata.
+    Url(ImageUrl),
+    /// `<integer>`: computed integer value.
+    Integer(i32),
+    /// `<angle>`: canonical degrees (`deg`).
+    Angle(f32),
+    /// `<time>`: canonical seconds (`s`).
+    Time(f32),
+    /// `<resolution>`: canonical `dppx` (`>= 0`).
+    Resolution(f32),
+    /// `<transform-function>`: single computed transform operation.
+    TransformFunction(TransformOperation),
+    /// `<transform-list>`: one or more computed transform operations.
+    TransformList(Arc<[TransformOperation]>),
+    /// `<custom-ident>` or literal custom identifier syntax component
+    /// (unescaped identifier text).
+    CustomIdent(Arc<str>),
+    /// `<string>`: unescaped string content.
+    String(Arc<str>),
+    /// `+` space-separated list of computed items.
+    SpaceList(Arc<[ComputedCustomValue]>),
+    /// `#` comma-separated list of computed items.
+    CommaList(Arc<[ComputedCustomValue]>),
+}
+
+impl ComputedCustomValue {
+    fn discriminant_tag(&self) -> u64 {
+        match self {
+            Self::Length(_) => 1,
+            Self::Number(_) => 2,
+            Self::Percentage(_) => 3,
+            Self::LengthPercentage(_) => 4,
+            Self::Color(_) => 5,
+            Self::Image(_) => 6,
+            Self::Url(_) => 7,
+            Self::Integer(_) => 8,
+            Self::Angle(_) => 9,
+            Self::Time(_) => 10,
+            Self::Resolution(_) => 11,
+            Self::TransformFunction(_) => 12,
+            Self::TransformList(_) => 13,
+            Self::CustomIdent(_) => 14,
+            Self::String(_) => 15,
+            Self::SpaceList(_) => 16,
+            Self::CommaList(_) => 17,
+        }
+    }
+}
+
+impl PartialEq for ComputedCustomValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Length(a), Self::Length(b))
+            | (Self::Number(a), Self::Number(b))
+            | (Self::Percentage(a), Self::Percentage(b))
+            | (Self::Angle(a), Self::Angle(b))
+            | (Self::Time(a), Self::Time(b))
+            | (Self::Resolution(a), Self::Resolution(b)) => f32_eq(*a, *b),
+            (Self::LengthPercentage(a), Self::LengthPercentage(b)) => a == b,
+            (Self::Color(a), Self::Color(b)) => a == b,
+            (Self::Image(a), Self::Image(b)) => a == b,
+            (Self::Url(a), Self::Url(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::TransformFunction(a), Self::TransformFunction(b)) => a == b,
+            (Self::TransformList(a), Self::TransformList(b)) => arc_eq(a, b),
+            (Self::CustomIdent(a), Self::CustomIdent(b)) | (Self::String(a), Self::String(b)) => {
+                a == b
+            }
+            (Self::SpaceList(a), Self::SpaceList(b)) | (Self::CommaList(a), Self::CommaList(b)) => {
+                arc_eq(a, b)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Dual representation of a registered non-universal custom property's
+/// computed value: strongly typed value for exact animation interpolation and
+/// cached canonical CSS serialization for O(1) `var()` substitution and
+/// `getComputedStyle()`.
+#[derive(Debug, Clone)]
+pub struct TypedCustomValue {
+    pub value: ComputedCustomValue,
+    pub css: Arc<str>,
+}
+
+impl TypedCustomValue {
+    pub fn new(value: ComputedCustomValue, css: Arc<str>) -> Self {
+        Self { value, css }
+    }
+
+    fn mix(&self) -> u64 {
+        let tag = self
+            .value
+            .discriminant_tag()
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash(&self.css) ^ tag.rotate_left(17)
+    }
+}
+
+impl PartialEq for TypedCustomValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.css == other.css
+    }
+}
+
+/// Value stored in a [`StyleVariables`] entry.
+#[derive(Debug, Clone)]
+pub enum VariableValue {
+    /// Unregistered custom property or property registered with universal `*`
+    /// syntax.
+    Raw(Arc<str>),
+    /// Registered non-universal custom property with typed value and cached
+    /// canonical CSS string.
+    Typed(Arc<TypedCustomValue>),
+}
+
+impl VariableValue {
+    /// The canonical CSS string used for `var()` substitution and
+    /// `getComputedStyle()`.
+    #[inline]
+    pub fn css_text(&self) -> &Arc<str> {
+        match self {
+            Self::Raw(text) => text,
+            Self::Typed(typed) => &typed.css,
+        }
+    }
+
+    /// The strongly typed value, or `None` for raw/universal properties.
+    #[inline]
+    pub fn typed(&self) -> Option<&Arc<TypedCustomValue>> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Typed(typed) => Some(typed),
+        }
+    }
+
+    fn mix(&self) -> u64 {
+        match self {
+            Self::Raw(text) => (hash(text) & !3) | 1,
+            Self::Typed(typed) => (typed.mix() & !3) | 2,
+        }
+    }
+}
+
+impl PartialEq for VariableValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Raw(a), Self::Raw(b)) => a == b,
+            (Self::Typed(a), Self::Typed(b)) => arc_eq(a, b),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct StyleVariables {
@@ -53,13 +238,13 @@ enum Slot {
 struct Entry {
     hash: u64,
     name: Arc<str>,
-    value: Option<Arc<str>>,
+    value: Option<VariableValue>,
 }
 
 impl Entry {
     /// What the map's hash keeps of this entry: its name and value.
     fn mix(&self) -> u64 {
-        let value = self.value.as_deref().map_or(0, |v| hash(v) | 1);
+        let value = self.value.as_ref().map_or(0, VariableValue::mix);
         self.hash ^ value.rotate_left(29)
     }
 }
@@ -171,10 +356,25 @@ impl StyleVariables {
         self.inner.as_ref()?.root.get(hash(name), name, 0)
     }
 
-    /// The value of custom property `name`; `None` if it has none (not
+    /// The CSS text of custom property `name`; `None` if it has none (not
     /// set, or invalid at computed-value time).
     pub fn get(&self, name: &str) -> Option<&Arc<str>> {
+        self.entry(name)?
+            .value
+            .as_ref()
+            .map(VariableValue::css_text)
+    }
+
+    /// The stored [`VariableValue`] of custom property `name`; `None` if not
+    /// set or invalid at computed-value time.
+    pub fn get_value(&self, name: &str) -> Option<&VariableValue> {
         self.entry(name)?.value.as_ref()
+    }
+
+    /// The strongly typed value of registered custom property `name`, or `None`
+    /// if absent, invalid, or raw/universal.
+    pub fn get_typed(&self, name: &str) -> Option<&Arc<TypedCustomValue>> {
+        self.get_value(name)?.typed()
     }
 
     /// Whether `name` is in the map, even with no value.
@@ -182,9 +382,20 @@ impl StyleVariables {
         self.entry(name).is_some()
     }
 
+    /// Sets custom property `name` to a raw CSS string, or `None` for invalid
+    /// at computed-value time.
+    pub fn set(&mut self, name: Arc<str>, value: Option<Arc<str>>) {
+        self.set_value(name, value.map(VariableValue::Raw));
+    }
+
+    /// Sets custom property `name` to a strongly typed value.
+    pub fn set_typed(&mut self, name: Arc<str>, value: Arc<TypedCustomValue>) {
+        self.set_value(name, Some(VariableValue::Typed(value)));
+    }
+
     /// Sets custom property `name` to `value`, `None` for invalid at
     /// computed-value time.
-    pub fn set(&mut self, name: Arc<str>, value: Option<Arc<str>>) {
+    pub fn set_value(&mut self, name: Arc<str>, value: Option<VariableValue>) {
         let entry = Entry {
             hash: hash(&name),
             name,
@@ -235,9 +446,22 @@ impl StyleVariables {
         self.len() == 0
     }
 
-    /// Every name with its value (`None` for invalid at computed-value
+    /// Every name with its CSS text (`None` for invalid at computed-value
     /// time), in no particular order.
     pub fn entries(&self) -> Vec<(&Arc<str>, Option<&Arc<str>>)> {
+        let Some(inner) = &self.inner else {
+            return Vec::new();
+        };
+        let mut entries = Vec::with_capacity(inner.len);
+        inner.root.for_each(&mut |e| {
+            entries.push((&e.name, e.value.as_ref().map(VariableValue::css_text)))
+        });
+        entries
+    }
+
+    /// Every name with its [`VariableValue`] (`None` for invalid at
+    /// computed-value time), in no particular order.
+    pub fn value_entries(&self) -> Vec<(&Arc<str>, Option<&VariableValue>)> {
         let Some(inner) = &self.inner else {
             return Vec::new();
         };
@@ -399,14 +623,106 @@ mod tests {
         let entry = |name: &str, v: &str| Entry {
             hash: 42,
             name: name.into(),
-            value: value(v),
+            value: Some(VariableValue::Raw(v.into())),
         };
         assert!(node.insert(entry("--a", "1"), 0).is_none());
         assert!(node.insert(entry("--b", "2"), 0).is_none());
-        assert_eq!(node.get(42, "--a", 0).unwrap().value, value("1"));
-        assert_eq!(node.get(42, "--b", 0).unwrap().value, value("2"));
+        assert_eq!(
+            node.get(42, "--a", 0).unwrap().value,
+            Some(VariableValue::Raw("1".into()))
+        );
+        assert_eq!(
+            node.get(42, "--b", 0).unwrap().value,
+            Some(VariableValue::Raw("2".into()))
+        );
         assert!(node.insert(entry("--a", "3"), 0).is_some());
-        assert_eq!(node.get(42, "--a", 0).unwrap().value, value("3"));
+        assert_eq!(
+            node.get(42, "--a", 0).unwrap().value,
+            Some(VariableValue::Raw("3".into()))
+        );
         assert!(node.get(42, "--c", 0).is_none());
+    }
+
+    #[test]
+    fn typed_values_distinguish_raw_and_variants() {
+        let mut raw_map = StyleVariables::new();
+        raw_map.set("--x".into(), value("10px"));
+
+        let mut typed_len = StyleVariables::new();
+        let len_val = Arc::new(TypedCustomValue::new(
+            ComputedCustomValue::Length(10.0),
+            "10px".into(),
+        ));
+        typed_len.set_typed("--x".into(), Arc::clone(&len_val));
+
+        let mut typed_lp = StyleVariables::new();
+        typed_lp.set_typed(
+            "--x".into(),
+            Arc::new(TypedCustomValue::new(
+                ComputedCustomValue::LengthPercentage(LengthPercentage::Px(10.0)),
+                "10px".into(),
+            )),
+        );
+
+        // `get()` returns the canonical CSS string for both raw and typed values.
+        assert_eq!(raw_map.get("--x").map(|v| &**v), Some("10px"));
+        assert_eq!(typed_len.get("--x").map(|v| &**v), Some("10px"));
+        assert_eq!(typed_lp.get("--x").map(|v| &**v), Some("10px"));
+        assert_eq!(raw_map.get_typed("--x"), None);
+        assert_eq!(typed_len.get_typed("--x"), Some(&len_val));
+
+        // Raw vs Typed, and distinct typed variants, compare unequal even with
+        // identical CSS text (both directly on `VariableValue` and via `StyleVariables`).
+        assert_ne!(
+            VariableValue::Raw("10px".into()),
+            VariableValue::Typed(Arc::clone(&len_val))
+        );
+        assert_ne!(
+            VariableValue::Typed(Arc::clone(&len_val)),
+            VariableValue::Typed(Arc::clone(typed_lp.get_typed("--x").unwrap()))
+        );
+        assert_ne!(raw_map, typed_len);
+        assert_ne!(typed_len, typed_lp);
+
+        // Setting an equal typed value leaves the map pointer-identical.
+        let before = typed_len.clone();
+        typed_len.set_typed(
+            "--x".into(),
+            Arc::new(TypedCustomValue::new(
+                ComputedCustomValue::Length(10.0),
+                "10px".into(),
+            )),
+        );
+        assert!(typed_len.same_map(&before));
+
+        // SpaceList vs CommaList are distinct even with identical items.
+        let space = ComputedCustomValue::SpaceList(Arc::new([ComputedCustomValue::Length(5.0)]));
+        let comma = ComputedCustomValue::CommaList(Arc::new([ComputedCustomValue::Length(5.0)]));
+        assert_ne!(space, comma);
+
+        // NaN floats remain reflexively equal.
+        assert_eq!(
+            ComputedCustomValue::Number(f32::NAN),
+            ComputedCustomValue::Number(f32::NAN)
+        );
+        assert_ne!(
+            ComputedCustomValue::Number(f32::NAN),
+            ComputedCustomValue::Number(0.0)
+        );
+
+        // Distinct canonical spellings for equivalent transform ops stay unequal.
+        let rot_x = TypedCustomValue::new(
+            ComputedCustomValue::TransformFunction(TransformOperation::Rotate3d(
+                1.0, 0.0, 0.0, 0.0,
+            )),
+            "rotateX(0deg)".into(),
+        );
+        let rot_3d = TypedCustomValue::new(
+            ComputedCustomValue::TransformFunction(TransformOperation::Rotate3d(
+                1.0, 0.0, 0.0, 0.0,
+            )),
+            "rotate3d(1, 0, 0, 0deg)".into(),
+        );
+        assert_ne!(rot_x, rot_3d);
     }
 }

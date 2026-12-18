@@ -1,7 +1,7 @@
 # RFC 0236：CSS Properties and Values API Level 1（`@property`、`CSS.registerProperty()`、`CSSPropertyRule`、型別化自訂屬性與動畫）
 
 - 開始日期：2026-12-18
-- 狀態：👍 已接受：2026-12-18
+- 狀態：🚧 已排程：2026-12-18
 - 細節：無（主要選項比較與設計皆收錄於本檔）
 
 ## 摘要

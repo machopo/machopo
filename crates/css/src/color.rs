@@ -252,27 +252,34 @@ impl ChannelValue {
 }
 
 impl ExtendedSpecifiedColor {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         match self {
             Self::Resolved(_) => false,
             Self::Function(func) => func
                 .channels
                 .iter()
-                .any(|c| matches!(c, ChannelValue::Calc(calc) if calc.uses_local_font_metric())),
+                .any(|c| matches!(c, ChannelValue::Calc(calc) if calc.any_unit(pred))),
             Self::ColorMix(mix) => mix.items.iter().any(|item| {
-                item.color.uses_local_font_metric()
-                    || matches!(&item.weight, Some(MixWeight::Calc(calc)) if calc.uses_local_font_metric())
+                item.color.any_unit(pred)
+                    || matches!(&item.weight, Some(MixWeight::Calc(calc)) if calc.any_unit(pred))
             }),
             Self::RelativeColor(rel) => {
-                rel.origin.uses_local_font_metric()
-                    || rel.channels.iter().any(|c| {
-                        matches!(c, RelativeChannelValue::Calc(calc) if calc.uses_local_font_metric())
-                    })
-                    || matches!(&rel.alpha, Some(RelativeChannelValue::Calc(calc)) if calc.uses_local_font_metric())
+                rel.origin.any_unit(pred)
+                    || rel.channels.iter().any(
+                        |c| matches!(c, RelativeChannelValue::Calc(calc) if calc.any_unit(pred)),
+                    )
+                    || matches!(&rel.alpha, Some(RelativeChannelValue::Calc(calc)) if calc.any_unit(pred))
             }
-            Self::LightDark(ld) => {
-                ld.light.uses_local_font_metric() || ld.dark.uses_local_font_metric()
-            }
+            Self::LightDark(ld) => ld.light.any_unit(pred) || ld.dark.any_unit(pred),
+        }
+    }
+
+    pub(crate) fn uses_color_scheme(&self) -> bool {
+        match self {
+            Self::Resolved(_) | Self::Function(_) => false,
+            Self::LightDark(_) => true,
+            Self::ColorMix(mix) => mix.items.iter().any(|item| item.color.uses_color_scheme()),
+            Self::RelativeColor(rel) => rel.origin.uses_color_scheme(),
         }
     }
 
@@ -729,6 +736,173 @@ pub(crate) fn write_color_number(dest: &mut String, value: f32) {
             }
         }
         write_number(dest, v);
+    }
+}
+
+/// Serializes a computed [`StyleColor`] without resolving `currentcolor`
+/// against an element's `color`, suitable for `var()` substitution and
+/// computed custom property caching.
+pub(crate) fn write_style_color_computed(dest: &mut String, color: &StyleColor) {
+    match color {
+        StyleColor::CurrentColor => dest.push_str("currentcolor"),
+        StyleColor::Rgba(rgba) => write_rgba(dest, *rgba),
+        StyleColor::Extended(ext) => match ext.as_ref() {
+            ExtendedColor::Css(css) => write_css_color(dest, &css.color),
+            ExtendedColor::ColorMix(mix) => {
+                dest.push_str("color-mix(");
+                write_color_interpolation_method(
+                    dest,
+                    ColorInterpolationMethod {
+                        space: mix.space,
+                        hue: mix.hue,
+                    },
+                );
+                for item in &mix.items {
+                    dest.push_str(", ");
+                    write_style_color_computed(dest, &item.color);
+                    dest.push(' ');
+                    write_color_number(dest, item.weight);
+                    dest.push('%');
+                }
+                dest.push(')');
+            }
+            ExtendedColor::RelativeColor(rel) => {
+                match rel.space {
+                    ColorSpace::SrgbLegacy => dest.push_str("rgb(from "),
+                    ColorSpace::Hsl => dest.push_str("hsl(from "),
+                    ColorSpace::Hwb => dest.push_str("hwb(from "),
+                    ColorSpace::Lab => dest.push_str("lab(from "),
+                    ColorSpace::Lch => dest.push_str("lch(from "),
+                    ColorSpace::Oklab => dest.push_str("oklab(from "),
+                    ColorSpace::Oklch => dest.push_str("oklch(from "),
+                    _ => dest.push_str("color(from "),
+                }
+                write_style_color_computed(dest, &rel.origin);
+                if let Some(space_name) = rel.space.color_function_name() {
+                    dest.push(' ');
+                    dest.push_str(space_name);
+                }
+                let names = rel.space.relative_channel_names();
+                for i in 0..3 {
+                    dest.push(' ');
+                    write_relative_channel_computed(&rel.channels[i], &names, dest);
+                }
+                if !matches!(rel.channels[3], RelativeChannel::Origin(3)) {
+                    dest.push_str(" / ");
+                    write_relative_channel_computed(&rel.channels[3], &names, dest);
+                }
+                dest.push(')');
+            }
+        },
+    }
+}
+
+fn write_relative_channel_computed(
+    channel: &RelativeChannel,
+    names: &[&'static str; 4],
+    dest: &mut String,
+) {
+    match channel {
+        RelativeChannel::None => dest.push_str("none"),
+        RelativeChannel::Const(v) => write_color_number(dest, f32_from_f64(*v)),
+        RelativeChannel::Origin(idx) => dest.push_str(names[usize::from(*idx)]),
+        RelativeChannel::Expr(expr) => {
+            dest.push_str("calc(");
+            write_relative_expr_computed(expr, names, dest);
+            dest.push(')');
+        }
+    }
+}
+
+fn write_relative_expr_computed(
+    expr: &computed_style::RelativeChannelExpr,
+    names: &[&'static str; 4],
+    dest: &mut String,
+) {
+    use computed_style::RelativeChannelExpr;
+    match expr {
+        RelativeChannelExpr::Const(v) => write_color_number(dest, f32_from_f64(*v)),
+        RelativeChannelExpr::Channel(idx) => dest.push_str(names[usize::from(*idx)]),
+        RelativeChannelExpr::Negate(inner) => {
+            dest.push_str("(-1 * ");
+            write_relative_expr_computed(inner, names, dest);
+            dest.push(')');
+        }
+        RelativeChannelExpr::Product(k, inner) => {
+            dest.push('(');
+            write_color_number(dest, f32_from_f64(*k));
+            dest.push_str(" * ");
+            write_relative_expr_computed(inner, names, dest);
+            dest.push(')');
+        }
+        RelativeChannelExpr::Sum(items) => {
+            dest.push('(');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(" + ");
+                }
+                write_relative_expr_computed(item, names, dest);
+            }
+            dest.push(')');
+        }
+        RelativeChannelExpr::Multiply(items) => {
+            dest.push('(');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(" * ");
+                }
+                write_relative_expr_computed(item, names, dest);
+            }
+            dest.push(')');
+        }
+        RelativeChannelExpr::Divide(pair) => {
+            let [lhs, rhs] = pair.as_ref();
+            dest.push('(');
+            write_relative_expr_computed(lhs, names, dest);
+            dest.push_str(" / ");
+            write_relative_expr_computed(rhs, names, dest);
+            dest.push(')');
+        }
+        RelativeChannelExpr::Min(items) => {
+            dest.push_str("min(");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                write_relative_expr_computed(item, names, dest);
+            }
+            dest.push(')');
+        }
+        RelativeChannelExpr::Max(items) => {
+            dest.push_str("max(");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                write_relative_expr_computed(item, names, dest);
+            }
+            dest.push(')');
+        }
+        RelativeChannelExpr::Clamp(triple) => {
+            dest.push_str("clamp(");
+            write_relative_expr_computed(&triple[0], names, dest);
+            dest.push_str(", ");
+            write_relative_expr_computed(&triple[1], names, dest);
+            dest.push_str(", ");
+            write_relative_expr_computed(&triple[2], names, dest);
+            dest.push(')');
+        }
+        RelativeChannelExpr::Call { func, args, .. } => {
+            dest.push_str(func.name());
+            dest.push('(');
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                write_relative_expr_computed(arg, names, dest);
+            }
+            dest.push(')');
+        }
     }
 }
 
