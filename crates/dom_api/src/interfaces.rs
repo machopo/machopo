@@ -1461,6 +1461,8 @@ crate::declare! {
     interface Screen [type = dom::Screen] {
         attribute availWidth: i32, get = screen::avail_width;
         attribute availHeight: i32, get = screen::avail_height;
+        attribute availLeft: i32, get = screen::avail_left;
+        attribute availTop: i32, get = screen::avail_top;
         attribute width: i32, get = screen::width;
         attribute height: i32, get = screen::height;
         attribute colorDepth: u32, get = screen::color_depth;

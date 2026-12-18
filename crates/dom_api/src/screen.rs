@@ -75,6 +75,30 @@ pub(crate) fn avail_height<'gc>(
     height(cx, this)
 }
 
+/// Origin of the available screen work area: the monitor's top-left when real
+/// display metrics are present, or `(0, 0)` for headless / detached windows
+/// (`window_screen_rect` is the window's own position, not the screen origin).
+fn effective_screen_origin<'gc>(cx: &ApiCx<'_, 'gc>, window: Gc<'gc, Window>) -> (f32, f32) {
+    let document = cx.window_document(window);
+    cx.peek_layout(document, |layout| {
+        layout.screen_info().map_or((0.0, 0.0), |info| {
+            let rect = info.sanitized().rect;
+            (rect.x, rect.y)
+        })
+    })
+    .unwrap_or((0.0, 0.0))
+}
+
+pub(crate) fn avail_left<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Screen>) -> Result<i32, ApiError> {
+    let window = cx.screen_window(this);
+    Ok(saturated_cast(effective_screen_origin(cx, window).0))
+}
+
+pub(crate) fn avail_top<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, Screen>) -> Result<i32, ApiError> {
+    let window = cx.screen_window(this);
+    Ok(saturated_cast(effective_screen_origin(cx, window).1))
+}
+
 pub(crate) fn color_depth<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, Screen>,

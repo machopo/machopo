@@ -1174,6 +1174,7 @@ impl ScriptEngine for V8Engine {
         let scope = &mut v8::ContextScope::new(scope, context);
         let global = context.global(scope);
         state::report(&mut state::scope(scope).expect("the engine's DOM"));
+        let _entry = bindings::trace::enter_script();
         v8::tc_scope!(let scope, scope);
         let (Some(source), Some(name)) = (
             v8::String::new(scope, script.source),
@@ -1201,7 +1202,6 @@ impl ScriptEngine for V8Engine {
             false,
             options,
         );
-        let _entry = bindings::trace::enter_script();
         let span = trace_event::trace_event!("EvaluateScript");
         let ran =
             v8::Script::compile(scope, source, Some(&origin)).and_then(|script| script.run(scope));

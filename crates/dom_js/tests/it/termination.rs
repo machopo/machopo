@@ -41,8 +41,12 @@ fn stops(name: &str, source: &str, then_tasks: bool, after: Duration) {
             engine
                 .create_window(engine.top_frame(), "https://example.test/", Instant::now())
                 .expect("a window");
-            terminators.send(engine.terminator()).unwrap();
-            // One script: a stop asked for before any runs stops it.
+            if !then_tasks {
+                terminators.send(engine.terminator()).unwrap();
+            }
+            // One script: a stop asked for before any runs stops it. When
+            // `then_tasks` is set, this script only queues the callback whose
+            // loop will be terminated, so signal the stopper after setup.
             run(
                 &mut engine,
                 &format!(
@@ -51,6 +55,8 @@ fn stops(name: &str, source: &str, then_tasks: bool, after: Duration) {
                 ),
             );
             if then_tasks {
+                terminators.send(engine.terminator()).unwrap();
+                engine.perform_microtask_checkpoint();
                 engine.run_due_tasks();
             }
             // Stopped: what runs next runs, as a worker's loop would not

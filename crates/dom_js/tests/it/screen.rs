@@ -175,13 +175,24 @@ fn screen_precedence_sanitization_and_orientation_change() {
         page.eval(
             "[screen === window.screen, screen instanceof Screen, \
               screen.width, screen.height, screen.availWidth, screen.availHeight, \
+              screen.availLeft, screen.availTop, \
               screen.colorDepth, screen.pixelDepth, \
               screen.orientation === screen.orientation, \
               screen.orientation instanceof ScreenOrientation, \
               screen.orientation instanceof EventTarget, \
               screen.orientation.type, screen.orientation.angle].join(',')"
         ),
-        "true,true,1920,1080,1920,1080,30,30,true,true,true,landscape-primary,0"
+        "true,true,1920,1080,1920,1080,0,0,30,30,true,true,true,landscape-primary,0"
+    );
+
+    // Secondary monitor origin flows through `availLeft` / `availTop`.
+    page.state.borrow_mut().screen_info = Some(ScreenInfo {
+        rect: RectF::new(-1920.0, 40.0, 1920.0, 1080.0),
+        color_depth: 24,
+    });
+    assert_eq!(
+        page.eval("[screen.availLeft, screen.availTop].join(',')"),
+        "-1920,40"
     );
 
     // Reading screen getters never forces a layout flush.
@@ -195,19 +206,21 @@ fn screen_precedence_sanitization_and_orientation_change() {
     assert_eq!(
         page.eval(
             "[screen.width, screen.height, screen.availWidth, screen.availHeight, \
+              screen.availLeft, screen.availTop, \
               screen.colorDepth, screen.pixelDepth, screen.orientation.type].join(',')"
         ),
-        "0,0,0,0,24,24,landscape-primary"
+        "0,0,0,0,0,0,24,24,landscape-primary"
     );
 
-    // Without `ScreenInfo`, fall back to `window_screen_rect`.
+    // Without `ScreenInfo`, fall back to `window_screen_rect` for size and `(0, 0)` for origin.
     page.state.borrow_mut().screen_info = None;
     assert_eq!(
         page.eval(
             "[screen.width, screen.height, screen.availWidth, screen.availHeight, \
+              screen.availLeft, screen.availTop, \
               screen.colorDepth, screen.pixelDepth, screen.orientation.type].join(',')"
         ),
-        "500,900,500,900,24,24,portrait-primary"
+        "500,900,500,900,0,0,24,24,portrait-primary"
     );
 
     // Without either rect, fall back to viewport dimensions.

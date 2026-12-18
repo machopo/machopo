@@ -346,6 +346,9 @@ impl WorkerEngine for V8WorkerEngine {
     fn run_classic_script(&mut self, script: &ClassicScript<'_>) -> ScriptRunOutcome {
         let outcome = self.in_realm(|scope| {
             let global = scope.get_current_context().global(scope);
+            // Script entered until what it threw is reported, as a frame's
+            // classic script is.
+            let _entry = bindings::trace::enter_script();
             v8::tc_scope!(let scope, scope);
             let (Some(source), Some(name)) = (
                 v8::String::new(scope, script.source),
@@ -373,9 +376,6 @@ impl WorkerEngine for V8WorkerEngine {
                 false,
                 options,
             );
-            // Script entered until what it threw is reported, as a frame's
-            // classic script is.
-            let _entry = bindings::trace::enter_script();
             let span = trace_event::trace_event!("EvaluateScript");
             // Not parsed: its error is dropped, not reported (HTML's "run a
             // worker", as Blink's `WorkerGlobalScope::EvaluateClassicScript`
