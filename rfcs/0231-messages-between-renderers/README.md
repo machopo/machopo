@@ -316,6 +316,16 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
     - **直接用 `TransferableMessage`（A，照 Firefox）**：改得最少，但型別容許 `BroadcastChannel` 沒有的欄位，要靠 Browser 檢查是空的。
     - **獨立的型別改 `RelayBuffer`（B，照 WebKit）**：型別精確，但上限的計算、`MaxWireLen`、最壞情況的測試各寫兩份，renderer 扣住訊息的地方也要認兩種。
 
+14. **port 在路上時，第 5 條的「訊息本身」算它在記憶體裡的大小；port 的佇列空著時單獨一則照收（14A）**（2026-12-18，2d 開始時確認）：
+    - 一則算的是 Browser 拿著的位元組（放在訊息裡的、解出來的 blob），加上訊息本身（`TransferableMessage` 的 192 bytes，每個 `ArrayBuffer` 和 `ImageBitmap` 56、`OffscreenCanvas` 和 port 16、blob 104；x86-64 上量的，照型別的大小算）。Browser 和送的 renderer 本地預排的用 `protocol` 的同一個函式（送的一方算它會放進訊息裡的）。
+    - 現在算的 `size()` 只有內容的長度，空的訊息算 0：往在路上的 port 送很多則空的訊息，Browser 和送的 renderer 的記憶體沒有上限地長。
+    - 加上訊息本身之後，第 12 條放行的一則可能超過 64 MiB（例如 1,024 個將近 64 KiB 的 buffer）：port 的佇列空著時照收，第 12 條「Browser 放行的一則放得進空的佇列」照舊成立；每個送的 renderer 合計 256 MiB 照舊不例外。
+    - 三家在 port 在路上時都沒有上限（第 5 條），沒有可對照的算法。
+
+    不選的：
+    - **併進第 12 條的 64 MiB（B）**：只有一種量法，合法的一則一定放得進；但改了已定的第 12 條，送的一方物件多時提早降級。
+    - **照算、超過就關（C）**：最簡單，但極端的合法一則送往在路上的 port 時整條 pipe 被關，送的一方不知道。
+
 ## 待決定
 
 無。

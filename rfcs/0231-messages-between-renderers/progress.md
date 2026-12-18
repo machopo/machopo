@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 0：量 | 完成 | 2026-12-18 |
 | 1：把手的退路 | 完成 | 2026-12-18 |
-| 2：`BroadcastChannel` 和 port 在路上 | 進行中 | |
+| 2：`BroadcastChannel` 和 port 在路上 | 完成 | 2026-12-18 |
 | 3：量和收尾 | | |
 
 ## 第 1 步的做法
@@ -30,9 +30,9 @@
 - [x] 2a `window.name`（第 11 條）：IO thread 的「等著的名字」表，UI thread 處理「名字改了」時拿走最新的；`frame-renames-itself` 改預期。
 - [x] 2b 放在訊息裡的部分的上限（第 12 條）：`TransferableMessage` 的位元組合計和物件個數，送的一方 `messageerror`、Browser 當壞訊息；手寫的 `MaxWireLen`、最壞情況的測試、登記在 `sanity.py`；`PortReleaseDone` 一則一個；window 訊息的 origin 加界。
 - [x] 2c `BroadcastChannel`（第 2 條）：內容改 `RelayBuffer`（放不進的照第 1 步拉）、同一套上限；Browser 對每個有接收者的 renderer 送一則、帶 channel 的清單，收的 renderer 照建立的順序分；名字和 origin 加界。這幾則的 `legacy_unbounded` 到這裡清完。
-- [ ] 2d port 在路上的上限（第 5 條）：只算 Browser 拿著的位元組（就是 2b 的合計）；送的 renderer 本地預排的照同樣算。
-- [ ] 2e 延伸 `Ports.tla`（第 7 條）。
-- [ ] 2f 情境改預期（`port-messages-queued`、`port-messages-past-the-limit`）、WPT、mutation test。`broadcast-to-another-tab` 和 `shell` 的整合測試（別的分頁的同名 channel 各收到一份）在 2c 做了。
+- [x] 2d port 在路上的上限（第 5、14 條）：只算 Browser 拿著的位元組（2b 的合計）和訊息本身，port 排著的是空的時一則照收；送的 renderer 本地預排的照同樣算。
+- [x] 2e 延伸 `Ports.tla`（第 7 條）：經過 pipe 的訊息有身分和 router 要放一次的內容；照順序、不重複、pipe 完整時不漏。
+- [x] 2f WPT、mutation test。情境改預期在 2c（`broadcast-to-another-tab`）和 2d（`port-messages-queued`、`port-messages-past-the-limit`）做了，`shell` 的整合測試（別的分頁的同名 channel 各收到一份）在 2c 做了。
 
 ## 驗收
 
@@ -49,6 +49,8 @@
 | 跨網站的 frame 一直改名：Browser 每個 frame 只留最新的名字等 UI thread，頁面用最後的名字找得到它 | `cargo test -p browser --lib -- name_changes:: a_name_change_routed the_io_thread_host_passes_on_a_frames`、`cargo test -p shell --test it -- site_per_process::oopif_frame_that_renames_itself`、`python3 scripts/test.py boundary frame-renames-itself` |
 | 放在訊息裡的部分有上限：64 KiB 以下的合計超過 64 MiB、物件超過 65,536 個的是 `messageerror`（port 照帶），Browser 收到的當壞訊息；一則最長的編出來在上界裡；交回的訊息一則一個，照貼來的算上限 | `cargo test -p protocol --lib -- renderer::`、`cargo test -p ipc --test it -- codec:: relay_bytes::`、`cargo test -p renderer --lib -- port_bridge::`、`cargo test -p browser -- port_router:: io_thread_validates bad_messages`、`cargo test -p shell --test it -- site_per_process::a_post_of_more_short_buffers site_per_process::a_post_for_an_origin_longer` |
 | `BroadcastChannel` 給別的 renderer 每個一則、帶它的 channel 清單，收的照建立的順序分給各 channel 的 thread；內容放不進 region 的照第 1 步拉，收的一方扣住到讀齊，同一個 channel 之後的、自己送的留下的那份的釋放排在後面；和 `postMessage` 同一套上限，名字和 origin 有界 | `cargo test -p protocol --lib -- renderer:: broadcast_channel::`、`cargo test -p renderer --lib -- broadcast_channel:: relay_collector::`、`cargo test -p browser -- broadcast_channel:: bad_messages`、`cargo test -p shell --test it -- broadcast_channel::` |
+| port 在路上時排著的訊息只算 Browser 拿著的位元組和訊息本身（空的也算），port 排著的是空的時一則照收；送的 renderer 預排的照同樣算 | `cargo test -p protocol --lib a_message_for_a_port_in_transit`、`cargo test -p browser --lib port_router::`、`cargo test -p renderer --lib port_bridge::tests::export_` |
+| port 的模型：經過 pipe 的訊息照送的順序、不重複、pipe 完整時不漏，router 拿著的內容放剛好一次、安靜下來時只留著還排著的 | `python3 crates/protocol/tla/check.py --model Ports` |
 | mutation test | `python3 scripts/test.py mutate rfcs/0231-messages-between-renderers/mutants-1.toml`、`mutants-2.toml`（第 2 步的） |
 | 放得進 region 和 lane 時的路不變慢 | `python3 scripts/bench.py ipc --cases post-message --against <第 0 步的 commit>`，`scripts/bench/ipc/ipc.py` 的 `MESSAGE_BYTES` 暫時改成 16 MiB（32 MiB 放不進 region，見第 1 步的「1g 量」） |
 
@@ -158,4 +160,27 @@
   - 情境（原本排在 2f）：`broadcast-to-another-tab` 通過，Browser 長 4 MiB（第 0 步收的分頁被結束、572 MiB），拿掉 `[expected]`（連同 macOS 的）和 `docs/limitations.md` 裡正常的頁面讓收的 renderer 因佇列滿被結束的那一條（只剩這一項）；同一輪的 `broadcast-in-one-renderer`（4 MiB）、`broadcast-many-small-messages`（9 MiB）照預期。
   - mutation test（`mutants-2.toml` 的第 35 到 56 個，2c 的 22 個）：全部抓到。沒有做 mutant 的：太長的名字和 origin 不註冊的那兩處（碰不到：`dom_api` 先擋了名字，URL 有界）；`submitter` 呼叫 `send_or_degrade` 的那一處只靠審查（見 `docs/test-gaps.md` 的 getter 用完那一列）。
   - `protocol`（99、21、8）、`renderer`（322）、`browser`（lib 322、整合 424）、`shell` 的 `broadcast_channel::`、`site_per_process::` 和名字有 message、port 的（122），這五個 crate 的 clippy、`cargo fmt --check`、`sanity.py` 全部都通過。不穩定的測試：`browser` 的整合測試跑 2 次失敗 1 次（`dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder`，`InUse`，pid 是測試自己），記在 `docs/test-gaps.md` 原本的那一列。
+- **2d port 在路上的上限**（`protocol` 的 `TransferableMessage::queued_len`、`port_queue_takes`，第 5、14 條）：
+  - 開始時查的：訊息在記憶體裡的大小，用暫時的測試印出 `size_of`（x86-64）：`TransferableMessage` 192 bytes、`CloneableMessage` 96、`RelayBuffer` 40、`ArrayBuffer` 和 `ImageBitmap` 56、`OffscreenCanvas` 和 port 16、blob 104。原本算的 `size()` 只有內容的全長，空的訊息算 0（第 14 條的起因）。
+  - 算法：一則是 Browser 拿著的位元組加上訊息本身和它帶的每個物件。Browser 拿著的是 `held_len` 加上解出來的 blob 的型別、檔名和帶著的內容（`ResolvedBlobs::held_bytes`；原本只算內容），送的 renderer 預排時算 `inline_len`；在共用記憶體裡的和要拉的都不算。`size()` 拿掉。port 排著的是空的時一則照收（`port_queue_takes`，Browser 的兩處和 renderer 的預排都用它）；每個 renderer 的 256 MiB 照舊不例外。原本斷言「放行的一則放得進空的佇列」的 `const` 拿掉：改成照收之後不需要。
+  - 情境：`port-messages-queued`（Browser 長 5 到 38 MiB，兩輪）、`port-messages-past-the-limit`（6 MiB）通過，拿掉 `[expected]`；同一輪別的 4 個 port 的情境照預期。
+  - 寫的時候看到：情境頁面的 `answers` 只數回覆的則數，回覆 `messageerror` 的也算，所以「通過」不代表內容到了。`answers` 加了 `want`：每則回覆都要等於它，第一則不等的就是結果。`broadcast-to-another-tab`、`broadcast-in-one-renderer`、`post-messages-at-once` 和兩個 port 的情境改用它，再跑一次 5 個都通過；暫時把 `port-messages-past-the-limit` 的 `want` 改成 17 時失敗，寫出 `got 16`。
+  - 文件：`docs/limitations.md` 的 `MessagePort` 那一條（算的是什麼、單獨一則照收）；`docs/architecture.md` 的 port router 那段（同樣；交回的訊息改成一則則 `PortReleaseMessage`，2b 漏改了）。
+  - 測試：`protocol` 一個（`queued_len` 的每一項和飽和；`port_queue_takes` 的邊界、空的照收、不繞回）。`browser` 的 router 4 個改寫，上限用實際算出的大小：剛好到上限的收、多一個位元組的關；空的訊息也算；單獨一則超過 port 的上限照收、之後的關，超過 renderer 的上限的不收；blob 的型別、檔名、帶著的內容和個數都算，lease 的不算。`renderer` 的預排改寫一個、新增一個：64 KiB 以上的內容不算、少一個位元組的算；blob 算它自己和它的內容；單獨一則照送。
+  - mutation test（`mutants-2.toml` 的第 57 到 80 個，2d 的 24 個）：全部抓到。2b 的兩個（交回的超過 port 的、超過 renderer 的上限）`from` 改指新的位置，一起重跑，都抓到。`cargo fmt` 之後兩個 `from` 再改指一次、重跑，都抓到。
+  - `protocol`（100、21、8）、`renderer`（323）、`browser`（lib 322、整合 424）、`shell` 的 `message_port::`、`site_per_process::`、`broadcast_channel::` 和名字有 port 的（159），這三個 crate 的 clippy、`cargo fmt`、`sanity.py` 全部都通過。`sanity.py tla`：`Ports.tla` 對照的兩個檔只改了上限的算法，上限本來就在模型的「Left out」裡，指紋更新。
+- **2e `Ports.tla`**（第 7 條）：
+  - 原本的模型裡訊息沒有身分：排著的只是它帶的 port 的集合，交回的只是則數，所以順序、重複和內容放幾次都查不了。現在經過 P、S 的每則訊息記著經過哪一端、第幾則，帶著 router 要放一次的內容；router 記每則的內容拿著幾份（`holds`），收到的那一端記收到哪幾則（`got`），交回的訊息照身分回到排隊的最前面。
+  - 內容的種類（第 7 條寫的在訊息裡、region、把手）沒有分開：router 不看是哪一種（`port_router.rs` 裡只有上限的算法看，上限在模型外）。region 的和把手的送出去時交給下一個（複製過去，或排到收的一方的通道上，之後的拉由 `Fanout.tla` 管），丟掉時放掉，對 router 是同一件事；在訊息裡的一樣，只是沒有東西要放。所以模型裡每則都帶一份要放的。
+  - 讀 Rust 時確認：交回期間到的訊息原樣放進 `releasing`（內容在收集器裡已經讀齊，是交回的一方自己的），端裡還沒讀的 `drain` 出來重新編碼、排在最前面；收集器把 `PortReleased`、`PortClosed` 排在同一個 port 還在拉內容的訊息後面。模型把到了 port bridge 當成收到，端裡的部分寫進開頭的說明。
+  - 新的三個不變式：`ContentsLeaveOnce`（拿著的份數只有 0 或 1）、`NothingHeldWhenQuiescent`（安靜下來時拿著的就是排在活著的端上的）、`InOrderOnce`（每一端收到的嚴格遞增；安靜下來、沒有被拒絕過、兩端都在活著的 renderer 手上時，收到的則數等於另一端送的）。被通道拒絕的那一則照 Rust 丟掉、帶的 port 關掉，pipe 還是完整的，所以「不漏」除外它。
+  - 每一部分拿掉都找得到反例（5 個新的 mutation）：交回的排在之後來的後面（`InOrderOnce`，要一端送兩則才有先後，只跑 `MaxPosts 2`）、交回的丟掉（`InOrderOnce`）、關掉時留著排著的內容、沒送出的留著內容（`NothingHeldWhenQuiescent`）、送出排著的卻沒清掉（`ContentsLeaveOnce`）。
+  - `check.py`：同一個 check 的常數和大小合起來一樣時只跑一次（`returned_last` 指定 `MaxPosts 2`，兩個大小合起來一樣）；先試過「check 指定了大小的常數時只跑那個大小」，但 `Requests` 和 `Bodies` 的 check 用 extra 蓋掉大小的常數、得到的是不同的設定，那樣會少跑 3 個，改成只去掉完全相同的。全部模型 118 個（原本 109 個，`Ports` 18 個變 27 個，別的不變）照預期；`Ports` 不改的那幾個最多 272,492 個狀態、3.4 秒（原本 84,930 個、1.7 秒）。
+  - 文件：`crates/protocol/README.md` 的模型那一條、`docs/testing.md` 的那一列。
+- **2f**：
+  - **WPT**（`webmessaging/`、`html/webappapis/structured-clone/`、`workers/`，和 `window.name` 的 `html/browsers/the-window-object/name-attribute.window.js`、`named-access-on-the-window-object/`）：496 個測試、2,169 項，略過 31 個，沒有不符的；`workers/baseurl/alpha/xhr-in-moduleworker.html` 是已知的 intermittent。
+  - **mutation test**：各段做完時跑了那一段的（`mutants-2.toml` 80 個，抓到 79 個，沒抓到的一個記在 2b）；收尾時確認 80 個的 `from` 在現在的程式裡都還各出現一次。
+  - **驗收的情境**（驗收表前兩列的指令選到的 13 個，加上 `broadcast-in-one-renderer`，共 14 個）：照預期，沒有不符。`storage-events-near-the-quota` 是第 0 步記的預期失敗（不是這份處理的）。Browser 長得最多的：`post-many-small-messages` 104 MiB、`port-messages-to-a-busy-frame` 和 `port-messages-unread` 各 55 MiB、`broadcast-many-small-messages` 25 MiB、`frame-renames-itself` 8 MiB，其餘 4 到 7 MiB。
+- **這一步做完時**：`cargo test --workspace`（8,185 個通過、2 個略過；這次 `dom_storage::a_pages_local_storage_lasts_in_the_profiles_folder` 沒有失敗）、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 全部（`docs` 711 份）都通過。`ipc` 的 fuzz 四個 target 各 5 分鐘，沒有失敗（`endpoint` 1,614,318 次、`frame` 14,153,816 次、`pipe` 542,107 次、`region` 697,488 次）；Miri 的 lib `core::`、`data_pipe::`（77 個，1 個略過）和 endpoint 的那組（67 個，約 58 分鐘）通過；`test.py ipc models`（loom 3、shuttle 2）通過。`browser` 的 fuzz 各 10 分鐘：`renderer_message` 303,257 次、`compromised_renderer` 112,041 次，沒有失敗。`ipc` 這一步只改了 `codec.rs`、`endpoint.rs` 和測試，core 沒改，Verus 不用跑。
+- **第 2 步收尾時看到**：`docs/limitations.md` 的 `postMessage` 那一條裡，`messageerror` 的情況還寫 resizable `ArrayBuffer` 的 `maxByteLength` 總和超過 64 MiB（第 1 步改成 1 GiB 時同一條的前半改了、這句漏了），改成 1 GiB。
 

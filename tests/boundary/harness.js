@@ -103,11 +103,14 @@ function message(target, accepts = () => true) {
 }
 
 // How many `message` events `target` got (as a string), once it has `n`.
-function answers(target, n) {
+// With `want`, each must be it (a `messageerror`'s answer isn't): the first
+// that isn't is the result.
+function answers(target, n, want) {
   return new Promise(resolve => {
     let got = 0;
-    target.addEventListener('message', () => {
-      if (++got === n) resolve(String(got));
+    target.addEventListener('message', event => {
+      if (want !== undefined && String(event.data) !== String(want)) resolve('got ' + event.data);
+      else if (++got === n) resolve(String(got));
     });
     if (target.start) target.start();
   });

@@ -516,10 +516,6 @@ pub const MAX_MESSAGE_CONTENT_BYTES: u64 = 1 << 30;
 /// sends one anyway isn't ours.
 pub const MAX_MESSAGE_INLINE_BYTES: usize = 64 << 20;
 
-// A message the browser lets through fits in the queue of a port in
-// transit, however empty.
-const _: () = assert!(MAX_MESSAGE_INLINE_BYTES <= PORT_QUEUE_LIMIT);
-
 /// The most objects (65,536) one cross-process message
 /// ([`TransferableMessage`], [`CloneableMessage`]) carries, together:
 /// `ArrayBuffer`s, `ImageBitmap`s, `OffscreenCanvas`es and ports (its
@@ -680,10 +676,21 @@ impl TransferredArrayBuffer {
 }
 
 /// Maximum byte total the browser's port router queues for one in-transit
-/// `MessagePort` end before gracefully closing both ends (`64 MiB`). Shared
+/// `MessagePort` end before gracefully closing both ends (`64 MiB`), each
+/// message as [`TransferableMessage::queued_len`] counts it. Shared
 /// between the browser router and the renderer's `PortBridge::export` so
 /// pre-queued bursts stop early instead of flooding the control channel.
+/// A message alone is taken past it ([`port_queue_takes`]).
 pub const PORT_QUEUE_LIMIT: usize = 64 << 20;
+
+/// Whether a port's queue that holds `queued` takes a message of `size`
+/// ([`TransferableMessage::queued_len`]) and stays within `limit`: a
+/// message alone always, for what the browser lets through goes however
+/// many objects it carries, the limit bounding what piles up behind it.
+/// Saturates.
+pub fn port_queue_takes(queued: usize, size: usize, limit: usize) -> bool {
+    queued == 0 || queued.saturating_add(size) <= limit
+}
 
 /// A message as it crosses processes but what it transfers (Blink's
 /// `CloneableMessage`): its serialization, its `ImageBitmap`s and blobs,
@@ -970,20 +977,36 @@ impl TransferableMessage {
             .saturating_add(self.ports.len())
     }
 
-    /// How much of the browser's memory it holds while it waits in the
-    /// port router: its committed contents (not uncommitted `max_byte_length`
-    /// reservations or its few fixed fields).
-    pub fn size(&self) -> usize {
-        let contents = self
-            .contents()
-            .fold(0, |size: usize, content| size.saturating_add(content.len()));
-        self.message.blobs.iter().fold(contents, |size, blob| {
-            let inline = match &blob.data {
-                crate::blob::BlobDataWire::Data(bytes) => bytes.len(),
-                crate::blob::BlobDataWire::Blob { .. } | crate::blob::BlobDataWire::Broken => 0,
-            };
-            size.saturating_add(inline)
-        })
+    /// What it holds of memory while it waits for a port in transit, which
+    /// [`PORT_QUEUE_LIMIT`] bounds: `bytes` of its own and `blobs` blobs
+    /// (the browser's: what it held of it as it arrived and the blobs it
+    /// took out of it; before it is sent: [`inline_len`](Self::inline_len)
+    /// and its own blobs), and itself, as long as it and each object it
+    /// carries are in memory. Not what is in a region, nor what is to be
+    /// pulled: the sender's pool, and the sender's memory, hold those.
+    /// Never 0, so that no number of messages, however empty, is free.
+    /// Saturates.
+    pub fn queued_len(&self, bytes: usize, blobs: usize) -> usize {
+        use std::mem::size_of;
+        [
+            self.array_buffers
+                .len()
+                .saturating_mul(size_of::<TransferredArrayBuffer>()),
+            self.message
+                .image_bitmaps
+                .len()
+                .saturating_mul(size_of::<TransferredImageBitmap>()),
+            self.offscreen_canvases
+                .len()
+                .saturating_mul(size_of::<TransferredOffscreenCanvas>()),
+            self.ports.len().saturating_mul(size_of::<crate::PortId>()),
+            blobs.saturating_mul(size_of::<crate::blob::SerializedBlob>()),
+        ]
+        .into_iter()
+        .fold(
+            bytes.saturating_add(size_of::<Self>()),
+            usize::saturating_add,
+        )
     }
 
     /// Checks wire invariants for untrusted renderer messages:
@@ -3383,9 +3406,10 @@ mod tests {
         // `u64::MAX` sum overflow is rejected without panic.
         assert!(!msg(vec![resizable(0, 1), resizable(0, u64::MAX)]).check());
 
-        // `size()` tracks committed bytes only, not uncommitted `max_byte_length`.
+        // What it holds is its committed bytes, not uncommitted
+        // `max_byte_length`.
         let m = msg(vec![resizable(8, 1 << 20)]);
-        assert_eq!(m.size(), 8);
+        assert_eq!(m.held_len(), 8);
     }
 
     #[test]
@@ -3452,6 +3476,54 @@ mod tests {
             file: None,
             data: crate::blob::BlobDataWire::Data(BigBuffer::new()),
         }
+    }
+
+    #[test]
+    fn a_message_for_a_port_in_transit_counts_what_it_holds_and_itself() {
+        use std::mem::size_of;
+        let itself = size_of::<TransferableMessage>();
+        assert!(itself > 0);
+        assert_eq!(TransferableMessage::default().queued_len(0, 0), itself);
+        let bitmap = TransferredImageBitmap {
+            width: 1,
+            height: 1,
+            premultiplied: false,
+            data: crate::RelayBuffer::from(vec![0; 4]),
+        };
+        let message = TransferableMessage {
+            message: CloneableMessage {
+                image_bitmaps: vec![bitmap; 2],
+                ..Default::default()
+            },
+            array_buffers: vec![TransferredArrayBuffer::fixed(crate::RelayBuffer::default()); 3],
+            offscreen_canvases: vec![
+                TransferredOffscreenCanvas {
+                    width: 1,
+                    height: 1
+                };
+                4
+            ],
+            ports: vec![crate::PortId([1; 16]); 5],
+            ..Default::default()
+        };
+        assert_eq!(
+            message.queued_len(7, 6),
+            7 + itself
+                + 3 * size_of::<TransferredArrayBuffer>()
+                + 2 * size_of::<TransferredImageBitmap>()
+                + 4 * size_of::<TransferredOffscreenCanvas>()
+                + 5 * size_of::<crate::PortId>()
+                + 6 * size_of::<crate::blob::SerializedBlob>()
+        );
+        // Saturates.
+        assert_eq!(message.queued_len(usize::MAX, 0), usize::MAX);
+        assert_eq!(message.queued_len(0, usize::MAX), usize::MAX);
+        // A queue takes what keeps it within its limit, and a message alone.
+        assert!(port_queue_takes(1, 9, 10));
+        assert!(!port_queue_takes(1, 10, 10));
+        assert!(port_queue_takes(0, usize::MAX, 10));
+        // Past `usize::MAX`, it doesn't wrap to fit.
+        assert!(!port_queue_takes(usize::MAX, 1, usize::MAX - 1));
     }
 
     #[test]
@@ -3742,7 +3814,7 @@ mod tests {
         };
         let valid = with_bmp(vec![bmp(2, 3, 24)]);
         assert!(valid.check());
-        assert_eq!(valid.size(), 24);
+        assert_eq!(valid.held_len(), 24);
         assert!(!with_bmp(vec![bmp(0, 1, 0)]).check());
         assert!(!with_bmp(vec![bmp(1, 0, 0)]).check());
         let over_side = MAX_TRANSFERRED_IMAGE_BITMAP_SIDE + 1;

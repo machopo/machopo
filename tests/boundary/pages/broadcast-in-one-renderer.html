@@ -9,7 +9,7 @@
   for (let i = 0; i < 6; i++) frame('/pages/broadcast-frame.html');
   for (let i = 0; i < 4; i++) new Worker('/pages/broadcast-worker.js');
   await expect('10 receivers are ready', ready, '10', 10);
-  const all = answers(got, 100);
+  const all = answers(got, 100, 60 * MIB);
   const channel = new BroadcastChannel('boundary');
   for (let i = 0; i < 10; i++) channel.postMessage(new ArrayBuffer(60 * MIB));
   await expect('10 receivers in this renderer get 10 messages of 60 MiB', all, '100', 30);

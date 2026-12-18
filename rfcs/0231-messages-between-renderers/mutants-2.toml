@@ -246,7 +246,7 @@ test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "
 [[mutant]]
 name = "browser: what is given back held past what a pipe holds"
 file = "crates/browser/src/port_router.rs"
-from = '''        if found.queued.saturating_add(size) > self.port_limit
+from = '''        if !port_queue_takes(found.queued, size, self.port_limit)
             || by_sender.saturating_add(size) > self.sender_limit
         {
             let peer = found.peer;
@@ -262,13 +262,13 @@ test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "
 [[mutant]]
 name = "browser: what is given back held past what a renderer's ends hold"
 file = "crates/browser/src/port_router.rs"
-from = '''        if found.queued.saturating_add(size) > self.port_limit
+from = '''        if !port_queue_takes(found.queued, size, self.port_limit)
             || by_sender.saturating_add(size) > self.sender_limit
         {
             let peer = found.peer;
             actions.push(Action::OverLimit(renderer));
             self.close_all(shipped, None, &mut actions);'''
-to = '''        if found.queued.saturating_add(size) > self.port_limit {
+to = '''        if !port_queue_takes(found.queued, size, self.port_limit) {
             let peer = found.peer;
             actions.push(Action::OverLimit(renderer));
             self.close_all(shipped, None, &mut actions);'''
@@ -532,3 +532,215 @@ from = '''                            if let Some(worker) = target.worker {'''
 to = '''                            if let Some(worker) = target.worker.and(None) {'''
 test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
         "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "broadcast_channel::another_tabs"]
+
+# A port in transit: what the browser holds, and the message itself
+
+[[mutant]]
+name = "protocol: a waiting message not counted as itself"
+file = "crates/protocol/src/renderer.rs"
+from = '''            bytes.saturating_add(size_of::<Self>()),'''
+to = '''            bytes,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a waiting message's buffers not counted"
+file = "crates/protocol/src/renderer.rs"
+from = '''            self.array_buffers
+                .len()
+                .saturating_mul(size_of::<TransferredArrayBuffer>()),'''
+to = '''            0,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a waiting message's bitmaps not counted"
+file = "crates/protocol/src/renderer.rs"
+from = '''            self.message
+                .image_bitmaps
+                .len()
+                .saturating_mul(size_of::<TransferredImageBitmap>()),'''
+to = '''            0,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a waiting message's canvases not counted"
+file = "crates/protocol/src/renderer.rs"
+from = '''            self.offscreen_canvases
+                .len()
+                .saturating_mul(size_of::<TransferredOffscreenCanvas>()),'''
+to = '''            0,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a waiting message's ports not counted"
+file = "crates/protocol/src/renderer.rs"
+from = '''            self.ports.len().saturating_mul(size_of::<crate::PortId>()),'''
+to = '''            0,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a waiting message's blobs not counted"
+file = "crates/protocol/src/renderer.rs"
+from = '''            blobs.saturating_mul(size_of::<crate::blob::SerializedBlob>()),'''
+to = '''            0,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a waiting message's count wraps"
+file = "crates/protocol/src/renderer.rs"
+from = '''            bytes.saturating_add(size_of::<Self>()),
+            usize::saturating_add,'''
+to = '''            bytes.wrapping_add(size_of::<Self>()),
+            usize::wrapping_add,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a port's queue takes no message alone past its limit"
+file = "crates/protocol/src/renderer.rs"
+from = '''    queued == 0 || queued.saturating_add(size) <= limit'''
+to = '''    queued.saturating_add(size) <= limit'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a port's queue full a byte early"
+file = "crates/protocol/src/renderer.rs"
+from = '''    queued == 0 || queued.saturating_add(size) <= limit'''
+to = '''    queued == 0 || queued.saturating_add(size) < limit'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "protocol: a port's queue wraps"
+file = "crates/protocol/src/renderer.rs"
+from = '''    queued == 0 || queued.saturating_add(size) <= limit'''
+to = '''    queued == 0 || queued.wrapping_add(size) <= limit'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "protocol", "--lib", "--", "a_message_for_a_port_in_transit"]
+
+[[mutant]]
+name = "browser: what a waiting message had in it not counted"
+file = "crates/browser/src/port_router.rs"
+from = '''    message.queued_len(message.held_len().saturating_add(blob_bytes), blob_count)'''
+to = '''    message.queued_len(blob_bytes, blob_count)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: a waiting message's blobs' bytes not counted"
+file = "crates/browser/src/port_router.rs"
+from = '''|blobs| (blobs.held_bytes(), blobs.as_slice().len())'''
+to = '''|blobs| (0, blobs.as_slice().len())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: a waiting message's blobs not counted as themselves"
+file = "crates/browser/src/port_router.rs"
+from = '''|blobs| (blobs.held_bytes(), blobs.as_slice().len())'''
+to = '''|blobs| (blobs.held_bytes(), 0)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: a posted message alone not taken past the port's limit"
+file = "crates/browser/src/port_router.rs"
+from = '''        if !port_queue_takes(port.queued, size, self.port_limit)'''
+to = '''        if port.queued.saturating_add(size) > self.port_limit'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: a message given back alone not taken past the port's limit"
+file = "crates/browser/src/port_router.rs"
+from = '''        if !port_queue_takes(found.queued, size, self.port_limit)'''
+to = '''        if found.queued.saturating_add(size) > self.port_limit'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: what is given back not counted for its renderer"
+file = "crates/browser/src/port_router.rs"
+from = '''        self.queued_by
+            .insert(renderer, by_sender.saturating_add(size));
+        actions'''
+to = '''        self.queued_by
+            .insert(renderer, by_sender);
+        actions'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: a blob's name not held"
+file = "crates/browser/src/storage_partition.rs"
+from = '''            let name = entry.file.as_ref().map_or(0, |file| file.name.len());'''
+to = '''            let name = 0;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: a blob's type not held"
+file = "crates/browser/src/storage_partition.rs"
+from = '''                .saturating_add(entry.content_type.len())
+                .saturating_add(name)'''
+to = '''                .saturating_add(0)
+                .saturating_add(name)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: a blob's own bytes not held"
+file = "crates/browser/src/storage_partition.rs"
+from = '''                .saturating_add(entry.data.inline_len())
+        })'''
+to = '''                .saturating_add(0)
+        })'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "browser: a lease's bytes held as a blob's own"
+file = "crates/browser/src/storage_partition.rs"
+from = '''            Self::Lease { .. } | Self::Broken => 0,'''
+to = '''            Self::Lease { len, .. } => usize::try_from(*len).unwrap_or(usize::MAX),
+            Self::Broken => 0,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "browser", "--lib", "--", "port_router::"]
+
+[[mutant]]
+name = "renderer: a pre-queued message's long bytes counted"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''    message.queued_len(message.inline_len(), message.message.blobs.len())'''
+to = '''    message.queued_len(message.held_len(), message.message.blobs.len())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "port_bridge::tests::export_"]
+
+[[mutant]]
+name = "renderer: a pre-queued message's blobs not counted as themselves"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''    message.queued_len(message.inline_len(), message.message.blobs.len())'''
+to = '''    message.queued_len(message.inline_len(), 0)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "port_bridge::tests::export_"]
+
+[[mutant]]
+name = "renderer: a pre-queued message alone not let past the limit"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''                if !protocol::renderer::port_queue_takes(queued_bytes, size, limit) {'''
+to = '''                if queued_bytes.saturating_add(size) > limit {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "port_bridge::tests::export_"]
+
+[[mutant]]
+name = "renderer: pre-queued messages not counted together"
+file = "crates/renderer/src/port_bridge.rs"
+from = '''                queued_bytes = queued_bytes.saturating_add(size);'''
+to = '''                queued_bytes = size;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+        "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "port_bridge::tests::export_"]

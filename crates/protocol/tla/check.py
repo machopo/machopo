@@ -5,7 +5,9 @@ that wait, and the responder of the side that answers, which answers once
 or says the request failed), Bodies.tla (the body of a load the renderer
 takes whole: through a data pipe the renderer's IO thread collects) and
 Ports.tla (a message port's ends moving between renderers through the
-browser's router, and closed when the message they go in goes nowhere)
+browser's router, and closed when the message they go in goes nowhere;
+what is posted through them arriving in order, its contents let go of
+once)
 and Fanout.tla (one renderer's messages to several, their contents pulled
 after them, a few at once for each, one receiver stuck, the sender
 ending).
@@ -51,14 +53,15 @@ RETIREMENT = ["TypeOK", "NoFalseBadMessage", "ForgedAlwaysRejected",
 FRAMES = ["TypeOK", "NoFalseBadMessage", "ConvergesWhenQuiescent"]
 
 PORTS = ["TypeOK", "PipesWholeOrClosed", "NothingToClosedPort", "NoFalseBadMessage",
-         "ReclaimedWhenQuiescent"]
+         "ReclaimedWhenQuiescent", "ContentsLeaveOnce", "NothingHeldWhenQuiescent", "InOrderOnce"]
 
 FANOUT = ["TypeOK", "WithinBudget", "WithinPair", "ReleasedOnceAfterPull", "PostNeverWaits",
           "InOrder", "ErrOnlyIfForced", "DeliveredWhenSettled"]
 
 # Each model's sizes (its constants but `Mutation`), and its checks:
 # (mutation, extra constants, invariants checked, the invariant TLC must
-# find violated or None when all must hold, why).
+# find violated or None when all must hold, why). A check is run once with
+# each set of constants its extra ones and the sizes make.
 MODELS = {
     "Requests": {
         "sizes": [{"Calls": "2", "Async": "FALSE", "Tables": "1"},
@@ -175,6 +178,16 @@ MODELS = {
              "a port whose message went nowhere forgotten, its other end not told"),
             ("close_unretired", {"Carrier": '"port"'}, ["NoFalseBadMessage"], "NoFalseBadMessage",
              "an end told closed unretired: what its renderer sent through it before it heard is taken for its fault"),
+            ("returned_last", {"MaxPosts": "2", "Carrier": '"port"'}, ["InOrderOnce"], "InOrderOnce",
+             "what reached a renderer for an end it gives back put after what came for the end meanwhile: it arrives out of order (two through an end, to be out of order)"),
+            ("returned_dropped", {"Carrier": '"port"'}, ["InOrderOnce"], "InOrderOnce",
+             "what reached a renderer for an end it gives back dropped: the pipe stays whole, and it never arrives"),
+            ("close_keeps", {"Carrier": '"port"'}, ["NothingHeldWhenQuiescent"], "NothingHeldWhenQuiescent",
+             "what waited for an end that closed dropped with its contents kept: the router holds them for good"),
+            ("unsent_kept", {"Carrier": '"port"'}, ["NothingHeldWhenQuiescent"], "NothingHeldWhenQuiescent",
+             "a message not sent dropped with its contents kept"),
+            ("flush_kept", {"Carrier": '"port"'}, ["ContentsLeaveOnce"], "ContentsLeaveOnce",
+             "what waited for an end sent as it arrives and left waiting too: its contents are let go of twice"),
         ],
     },
     "Fanout": {
@@ -312,8 +325,12 @@ def main() -> None:
         for mutation, extra, invariants, expected, why in spec["checks"]:
             if args.mutation and mutation != args.mutation:
                 continue
+            ran = []
             for size in spec["sizes"]:
                 constants = {**size, **extra}
+                if constants in ran:
+                    continue
+                ran.append(constants)
                 label = ", ".join(f"{name} {value}" for name, value in constants.items())
                 result = run(java, jar, model, constants, mutation, invariants)
                 ok = result["violated"] == expected

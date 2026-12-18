@@ -349,11 +349,10 @@ pub(crate) fn from_protocol(
     }
 }
 
+/// What the browser will hold of `message` while it waits for the port:
+/// what it carries in itself, and itself (as the router counts it).
 fn wire_queue_size(message: &TransferableMessage) -> usize {
-    let inline_blobs =
-        protocol::blob::serialized_blobs_inline_bytes_total(&message.message.blobs, usize::MAX)
-            .unwrap_or(usize::MAX);
-    message.size().saturating_add(inline_blobs)
+    message.queued_len(message.inline_len(), message.message.blobs.len())
 }
 
 impl PortBridge {
@@ -607,15 +606,15 @@ impl PortBridge {
             }
             let (message, guards) = self.to_wire(codec.encode(message, self));
             if let Some(limit) = max_bytes {
-                let next_total = queued_bytes.saturating_add(wire_queue_size(&message));
-                if next_total > limit {
+                let size = wire_queue_size(&message);
+                if !protocol::renderer::port_queue_takes(queued_bytes, size, limit) {
                     over_limit = true;
                     let nested = message.ports;
                     drop(guards);
                     self.close_aborted_exported_ports(&nested);
                     continue;
                 }
-                queued_bytes = next_total;
+                queued_bytes = queued_bytes.saturating_add(size);
             }
             let lane = bridged.lane.lock().unwrap_or_else(PoisonError::into_inner);
             self.post_in_lane(id, message, *lane);
@@ -1899,11 +1898,14 @@ mod tests {
     #[test]
     fn export_stops_early_and_closes_peer_past_export_queue_limit() {
         let (to_browser_tx, to_browser) = crossbeam_channel::unbounded();
-        let bridge = PortBridge::with_export_queue_limit(to_browser_tx.into(), Arc::default(), 10);
+        // Room for two of 4 bytes, as the browser counts them.
+        let one = wire_queue_size(&wire("aaaa", &[]));
+        let bridge =
+            PortBridge::with_export_queue_limit(to_browser_tx.into(), Arc::default(), 2 * one);
         bridge.set_codec(Arc::new(Bytes));
 
-        // Pre-queue 4 messages of 4 bytes each (16 bytes > limit 10), with a
-        // nested local port on the overflowing 3rd message.
+        // Pre-queue 4 messages of 4 bytes each, with a nested local port on
+        // the overflowing 3rd message.
         let (stays, leaves) = PortEnd::pair();
         let (nested_stays, nested_leaves) = PortEnd::pair();
         let (skipped_stays, skipped_leaves) = PortEnd::pair();
@@ -1978,6 +1980,81 @@ mod tests {
             })
             .collect();
         assert_eq!(live_sent, ["1111", "2222", "3333", "4444"]);
+    }
+
+    #[test]
+    fn export_counts_what_the_browser_will_hold_and_lets_a_message_alone_go() {
+        let pre_queued_and_exported = |limit: usize, texts: &[String]| {
+            let (to_browser_tx, to_browser) = crossbeam_channel::unbounded();
+            let bridge =
+                PortBridge::with_export_queue_limit(to_browser_tx.into(), Arc::default(), limit);
+            bridge.set_codec(Arc::new(Bytes));
+            let (stays, leaves) = PortEnd::pair();
+            for text in texts {
+                stays
+                    .post_from_bridge(posted(text, Vec::new()))
+                    .ok()
+                    .unwrap();
+            }
+            let _exported = bridge.export(leaves);
+            let lens: Vec<usize> = sent(&to_browser)
+                .into_iter()
+                .filter_map(|m| match m {
+                    RendererHostMsg::PostPortMessage { message, .. } => {
+                        Some(message.message.data.len())
+                    }
+                    _ => None,
+                })
+                .collect();
+            (lens, stays.is_peer_closed())
+        };
+        let one = wire_queue_size(&wire("aaaa", &[]));
+        // A blob counts as itself, its type and its bytes in the message.
+        let mut with_blob = wire("", &[]);
+        with_blob
+            .message
+            .blobs
+            .push(protocol::blob::SerializedBlob {
+                size: 3,
+                content_type: "t".to_owned(),
+                file: None,
+                data: protocol::blob::BlobDataWire::Data(protocol::BigBuffer::copy_from_slice(
+                    b"abc",
+                )),
+            });
+        assert_eq!(
+            wire_queue_size(&with_blob),
+            wire_queue_size(&wire("", &[]))
+                + std::mem::size_of::<protocol::blob::SerializedBlob>()
+                + 4
+        );
+        let short = "a".repeat(4);
+        // Bytes as long as a region: the browser won't hold them (they go
+        // in a region, or are pulled), so the message counts as itself.
+        let long = "b".repeat(ipc::core::region::MIN_REGION_LEN);
+        assert_eq!(
+            wire_queue_size(&wire(&long, &[])),
+            wire_queue_size(&wire("", &[]))
+        );
+        assert_eq!(
+            pre_queued_and_exported(2 * one, &[long.clone(), short.clone(), short.clone()]),
+            (vec![long.len(), 4], true)
+        );
+        // Bytes a little shorter are in the message, and count.
+        let shorter = "c".repeat(ipc::core::region::MIN_REGION_LEN - 1);
+        assert_eq!(
+            pre_queued_and_exported(2 * one, &[shorter.clone(), short.clone()]),
+            (vec![shorter.len()], true)
+        );
+        // A message alone goes past the limit; the one after it doesn't.
+        assert_eq!(
+            pre_queued_and_exported(1, &[short.clone(), short.clone()]),
+            (vec![4], true)
+        );
+        assert_eq!(
+            pre_queued_and_exported(2 * one, &[short.clone(), short]),
+            (vec![4, 4], false)
+        );
     }
 
     #[test]

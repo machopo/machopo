@@ -171,6 +171,17 @@ pub(crate) enum ResolvedBlobData {
     Broken,
 }
 
+impl ResolvedBlobData {
+    /// The bytes it holds itself: not a lease's, which the partition's
+    /// memory budget counts.
+    fn inline_len(&self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::Lease { .. } | Self::Broken => 0,
+        }
+    }
+}
+
 impl PartialEq for ResolvedBlobData {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -226,15 +237,26 @@ impl ResolvedBlobs {
         &self.0
     }
 
+    /// What they hold of the browser's memory: each one's type and name,
+    /// and the bytes held inline (not those of entries backed by
+    /// `BlobStorageContext` leases, which the partition's memory budget
+    /// counts). Saturates.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.0.iter().fold(0usize, |total, entry| {
+            let name = entry.file.as_ref().map_or(0, |file| file.name.len());
+            total
+                .saturating_add(entry.content_type.len())
+                .saturating_add(name)
+                .saturating_add(entry.data.inline_len())
+        })
+    }
+
     /// Total bytes held inline (excluding entries backed by `BlobStorageContext`
     /// leases, which are already counted against the partition memory budget).
     pub(crate) fn inline_bytes(&self) -> usize {
-        self.0
-            .iter()
-            .fold(0usize, |total, entry| match &entry.data {
-                ResolvedBlobData::Inline(bytes) => total.saturating_add(bytes.len()),
-                ResolvedBlobData::Lease { .. } | ResolvedBlobData::Broken => total,
-            })
+        self.0.iter().fold(0usize, |total, entry| {
+            total.saturating_add(entry.data.inline_len())
+        })
     }
 }
 

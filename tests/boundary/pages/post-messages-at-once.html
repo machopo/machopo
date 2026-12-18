@@ -7,7 +7,7 @@
   const ready = message(window, data => data === 'ready');
   const echo = await frame(OTHER + '/pages/echo.html');
   await ready;
-  const all = answers(window, 6);
+  const all = answers(window, 6, 60);
   for (let i = 0; i < 6; i++) echo.contentWindow.postMessage(new ArrayBuffer(60 * MIB), '*');
   await expect('6 messages of 60 MiB to a frame of another site', all, '6', 10);
   done();

@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use protocol::PortId;
 use protocol::control_channel::SendError;
-use protocol::renderer::{RendererMsg, TransferableMessage};
+use protocol::renderer::{RendererMsg, TransferableMessage, port_queue_takes};
 use protocol::request::RequestIds;
 use protocol::retirement::RetiredSet;
 
@@ -74,13 +74,15 @@ struct Queued {
     sender: RendererId,
 }
 
+/// What a message holds of the browser's memory while it waits: what it
+/// had in it, the blobs taken out of it, and itself.
 fn queued_byte_size(
     message: &TransferableMessage,
     blobs: Option<&crate::storage_partition::ResolvedBlobs>,
 ) -> usize {
-    message
-        .size()
-        .saturating_add(blobs.map_or(0, crate::storage_partition::ResolvedBlobs::inline_bytes))
+    let (blob_bytes, blob_count) =
+        blobs.map_or((0, 0), |blobs| (blobs.held_bytes(), blobs.as_slice().len()));
+    message.queued_len(message.held_len().saturating_add(blob_bytes), blob_count)
 }
 
 /// One end of a pipe. It is with a renderer (`home`), or on its way to one
@@ -387,7 +389,7 @@ impl PortRouter {
         }
         let size = queued_byte_size(&message, blobs.as_ref());
         let by_sender = self.queued_by.get(&sender).copied().unwrap_or(0);
-        if port.queued.saturating_add(size) > self.port_limit
+        if !port_queue_takes(port.queued, size, self.port_limit)
             || by_sender.saturating_add(size) > self.sender_limit
         {
             // A pipe filling with what nobody takes: gracefully close both
@@ -753,7 +755,7 @@ impl PortRouter {
         // hold the browser's memory without end).
         let size = queued_byte_size(&message, blobs.as_ref());
         let by_sender = self.queued_by.get(&renderer).copied().unwrap_or(0);
-        if found.queued.saturating_add(size) > self.port_limit
+        if !port_queue_takes(found.queued, size, self.port_limit)
             || by_sender.saturating_add(size) > self.sender_limit
         {
             let peer = found.peer;
@@ -793,10 +795,8 @@ impl PortRouter {
                 sender: renderer,
             });
         }
-        if size > 0 {
-            self.queued_by
-                .insert(renderer, by_sender.saturating_add(size));
-        }
+        self.queued_by
+            .insert(renderer, by_sender.saturating_add(size));
         actions
     }
 
@@ -1697,6 +1697,11 @@ mod tests {
     }
 
     /// A message `size` bytes long, half in itself and half in a buffer.
+    /// What `message` counts as while it waits: what it holds, and itself.
+    fn queued(message: &TransferableMessage) -> usize {
+        queued_byte_size(message, None)
+    }
+
     fn big(size: usize) -> TransferableMessage {
         TransferableMessage {
             message: CloneableMessage {
@@ -1760,9 +1765,10 @@ mod tests {
 
     #[test]
     fn a_renderer_giving_back_more_than_a_pipe_holds_has_it_closed() {
-        const PORT: usize = 64;
+        // A pipe holds a message of a byte and one of 64, and no more.
+        let port = queued(&big(1)) + queued(&big(64));
         let releasing = |sender_limit: usize| {
-            let mut router = Router::with_limits(PORT, sender_limit);
+            let mut router = Router::with_limits(port, sender_limit);
             for (stays, leaves) in [(1, 2), (5, 6)] {
                 assert!(plain(router.export(A, id(leaves), id(stays))).is_empty());
                 assert!(plain(router.arrived_at(B, &[id(leaves)])).is_empty());
@@ -1770,14 +1776,34 @@ mod tests {
             }
             router
         };
-        let mut router = releasing(4 * PORT);
-        assert!(plain(router.give_back(B, id(2), big(PORT))).is_empty());
-        assert_eq!(router.queued_by.get(&B), Some(&PORT));
+        let mut router = releasing(4 * port);
+        assert!(plain(router.give_back(B, id(2), big(1))).is_empty());
+        assert!(plain(router.give_back(B, id(2), big(64))).is_empty());
+        assert_eq!(router.queued_by.get(&B), Some(&port));
         assert_eq!(
             plain(router.give_back(B, id(2), big(1))),
             [Action::OverLimit(B), closed(B, id(2)), closed(A, id(1))]
         );
         assert!(router.queued_by.is_empty());
+        let mut router = releasing(4 * port);
+        assert!(plain(router.give_back(B, id(2), big(1))).is_empty());
+        assert_eq!(
+            plain(router.give_back(B, id(2), big(65))),
+            [Action::OverLimit(B), closed(B, id(2)), closed(A, id(1))]
+        );
+        // A message alone is taken past the pipe's limit (but not past the
+        // renderer's); one after it isn't.
+        let mut router = releasing(4 * port);
+        assert!(plain(router.give_back(B, id(2), big(port))).is_empty());
+        assert_eq!(
+            plain(router.give_back(B, id(2), big(1))),
+            [Action::OverLimit(B), closed(B, id(2)), closed(A, id(1))]
+        );
+        let mut router = releasing(port);
+        assert_eq!(
+            plain(router.give_back(B, id(2), big(port))),
+            [Action::OverLimit(B), closed(B, id(2)), closed(A, id(1))]
+        );
         // What it gives back of the closed end after: the ports that ships
         // are closed, and it is done.
         assert!(plain(router.export(B, id(8), id(7))).is_empty());
@@ -1787,29 +1813,33 @@ mod tests {
         );
         assert!(plain(router.given_back(B, id(2))).is_empty());
         // What all of one renderer's ends hold together.
-        let mut router = releasing(PORT + 1);
-        assert!(plain(router.give_back(B, id(2), big(PORT))).is_empty());
+        let mut router = releasing(port + queued(&big(1)));
+        assert!(plain(router.give_back(B, id(2), big(1))).is_empty());
+        assert!(plain(router.give_back(B, id(2), big(64))).is_empty());
         assert!(plain(router.give_back(B, id(6), big(1))).is_empty());
         assert_eq!(
             plain(router.give_back(B, id(6), big(1))),
             [Action::OverLimit(B), closed(B, id(6)), closed(A, id(5))]
         );
-        assert_eq!(router.queued_by.get(&B), Some(&PORT));
+        assert_eq!(router.queued_by.get(&B), Some(&port));
         // What is given back is counted till it is taken.
         assert!(plain(router.given_back(B, id(2))).is_empty());
-        assert_eq!(router.queued_by.get(&B), Some(&PORT));
-        assert_eq!(plain(router.arrived_at(C, &[id(2)])).len(), 1);
+        assert_eq!(router.queued_by.get(&B), Some(&port));
+        assert_eq!(plain(router.arrived_at(C, &[id(2)])).len(), 2);
         assert!(router.queued_by.is_empty());
     }
 
     #[test]
     fn a_pipe_filled_with_what_nobody_takes_is_closed() {
-        const PORT: usize = 64;
-        const SENDER: usize = 256;
-        let mut router = Router::with_limits(PORT, SENDER);
+        // A pipe holds a message of a byte and one of 64, and no more; a
+        // renderer, four pipes' worth.
+        let port = queued(&big(1)) + queued(&big(64));
+        let sender = 4 * port;
+        let mut router = Router::with_limits(port, sender);
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
-        assert!(plain(router.post(A, id(1), big(PORT))).is_empty());
-        assert_eq!(router.queued_by.get(&A), Some(&PORT));
+        assert!(plain(router.post(A, id(1), big(1))).is_empty());
+        assert!(plain(router.post(A, id(1), big(64))).is_empty());
+        assert_eq!(router.queued_by.get(&A), Some(&port));
         assert_eq!(
             plain(router.post(A, id(1), big(1))),
             [Action::OverLimit(A), closed(A, id(2)), closed(A, id(1))]
@@ -1819,17 +1849,53 @@ mod tests {
         // (`ships`/`claim`) absorb cleanly until A acknowledges the epoch.
         assert!(router.ships(A, &[id(2)]));
         assert!(plain(router.post(A, id(1), big(1))).is_empty());
-        // What is taken no longer counts.
-        let mut router = Router::with_limits(PORT, SENDER);
+        let mut router = Router::with_limits(port, sender);
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
-        assert!(plain(router.post(A, id(1), big(PORT))).is_empty());
-        assert_eq!(plain(router.arrived_at(B, &[id(2)])).len(), 1);
+        assert!(plain(router.post(A, id(1), big(1))).is_empty());
+        assert_eq!(
+            plain(router.post(A, id(1), big(65))),
+            [Action::OverLimit(A), closed(A, id(2)), closed(A, id(1))]
+        );
+        // A message counts as itself too, however empty: no number of them
+        // is free.
+        let empty = queued(&message("", &[]));
+        assert!(empty > 0);
+        let mut router = Router::with_limits(2 * empty, sender);
+        assert!(plain(router.export(A, id(2), id(1))).is_empty());
+        assert!(plain(router.post(A, id(1), message("", &[]))).is_empty());
+        assert!(plain(router.post(A, id(1), message("", &[]))).is_empty());
+        assert_eq!(
+            plain(router.post(A, id(1), message("", &[]))),
+            [Action::OverLimit(A), closed(A, id(2)), closed(A, id(1))]
+        );
+        // A message alone is taken past the pipe's limit (but not past the
+        // renderer's); one after it isn't.
+        let mut router = Router::with_limits(port, sender);
+        assert!(plain(router.export(A, id(2), id(1))).is_empty());
+        assert!(plain(router.post(A, id(1), big(port))).is_empty());
+        assert_eq!(
+            plain(router.post(A, id(1), big(1))),
+            [Action::OverLimit(A), closed(A, id(2)), closed(A, id(1))]
+        );
+        let mut router = Router::with_limits(port, port);
+        assert!(plain(router.export(A, id(2), id(1))).is_empty());
+        assert_eq!(
+            plain(router.post(A, id(1), big(port))),
+            [Action::OverLimit(A), closed(A, id(2)), closed(A, id(1))]
+        );
+        // What is taken no longer counts.
+        let mut router = Router::with_limits(port, sender);
+        assert!(plain(router.export(A, id(2), id(1))).is_empty());
+        assert!(plain(router.post(A, id(1), big(1))).is_empty());
+        assert!(plain(router.post(A, id(1), big(64))).is_empty());
+        assert_eq!(plain(router.arrived_at(B, &[id(2)])).len(), 2);
         assert!(router.queued_by.is_empty());
         // Every port of one renderer's together.
-        let mut router = Router::with_limits(PORT, SENDER);
-        for at in 0..u8::try_from(SENDER / PORT).unwrap() {
+        let mut router = Router::with_limits(port, sender);
+        for at in 0..4 {
             assert!(plain(router.export(A, id(at * 2 + 1), id(at * 2 + 2))).is_empty());
-            assert!(plain(router.post(A, id(at * 2 + 2), big(PORT))).is_empty());
+            assert!(plain(router.post(A, id(at * 2 + 2), big(1))).is_empty());
+            assert!(plain(router.post(A, id(at * 2 + 2), big(64))).is_empty());
         }
         assert!(plain(router.export(A, id(201), id(202))).is_empty());
         assert_eq!(
@@ -2553,7 +2619,10 @@ mod tests {
         let mut entries = vec![ResolvedBlob {
             size: 6,
             content_type: "text/plain".to_owned(),
-            file: None,
+            file: Some(protocol::blob::WireFileInfo {
+                name: "a.txt".to_owned(),
+                last_modified: 0,
+            }),
             data: ResolvedBlobData::Lease {
                 lease,
                 offset: 0,
@@ -2569,8 +2638,17 @@ mod tests {
             });
         }
         let full = ResolvedBlobs::from_vec(entries).unwrap();
-        assert_eq!(full.inline_bytes(), PORT_QUEUE_LIMIT);
+        // Their types and names, and the bytes they hold themselves, not a
+        // lease's.
+        assert_eq!(
+            full.held_bytes(),
+            "text/plain".len() + "a.txt".len() + PORT_QUEUE_LIMIT
+        );
+        let held = queued(&message("", &[]))
+            + 1025 * std::mem::size_of::<protocol::blob::SerializedBlob>()
+            + full.held_bytes();
 
+        // Alone, it is taken past PORT_QUEUE_LIMIT.
         let mut router = Router::default();
         assert!(router.export(A, id(2), id(1)).is_empty());
         assert!(
@@ -2578,9 +2656,9 @@ mod tests {
                 .post_with_blobs(A, id(1), message("", &[]), Some(full))
                 .is_empty()
         );
-        assert_eq!(router.ports[&id(2)].queued, PORT_QUEUE_LIMIT);
+        assert_eq!(router.ports[&id(2)].queued, held);
 
-        // One extra inline blob byte trips PORT_QUEUE_LIMIT and releases the queued lease.
+        // One more blob after it trips the limit, and the queued lease is let go.
         let one_more = ResolvedBlobs::from_vec(vec![ResolvedBlob {
             size: 1,
             content_type: String::new(),
@@ -2617,7 +2695,8 @@ mod tests {
 
     #[test]
     fn retired_set_absorbs_until_ack_and_rejects_after_reclaim_or_forged_epoch() {
-        let mut router = Router::with_limits(8, 64);
+        let full = queued(&message("12345678", &[]));
+        let mut router = Router::with_limits(full, 8 * full);
         assert!(router.export(A, id(2), id(1)).is_empty());
         assert!(router.post(A, id(1), message("12345678", &[])).is_empty());
         let overflow = router.post(A, id(1), message("x", &[]));
