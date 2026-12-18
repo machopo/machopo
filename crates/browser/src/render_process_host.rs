@@ -2394,6 +2394,27 @@ impl RenderProcessHost {
         }
     }
 
+    /// Replaces document `loader`'s policy container's Content Security
+    /// Policies with `policies`, its document's now that a `<meta>` added
+    /// some (Chromium's `PolicyContainerHost::
+    /// AddContentSecurityPolicies`): what the blob URLs it makes and the
+    /// workers it starts from then on inherit.
+    pub(crate) fn set_loader_content_security_policies(
+        &self,
+        loader: u64,
+        policies: std::sync::Arc<[site::csp::Policy]>,
+    ) {
+        if let Some(params) = self
+            .loaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .params
+            .get_mut(&loader)
+        {
+            params.policy_container.content_security_policies = policies;
+        }
+    }
+
     /// Updates document `loader`'s per-document Storage Access grant bit in
     /// place (`TrustedParams::has_storage_access`) so subsequent subresources,
     /// `document.cookie`, `navigator.cookieEnabled`, WebSockets, and newly

@@ -80,6 +80,7 @@ impl LogEntry {
                 dom::ConsoleSource::Other => "other",
             },
             level: match note.level {
+                dom::ConsoleLevel::Info => "info",
                 dom::ConsoleLevel::Warning => "warning",
                 dom::ConsoleLevel::Error => "error",
             },

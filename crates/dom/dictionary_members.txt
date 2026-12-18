@@ -16,6 +16,7 @@ b
 baseURL
 behavior
 block
+blockedURI
 body
 box
 bubbles
@@ -40,6 +41,7 @@ colno
 colorSpace
 colorSpaceConversion
 colorType
+columnNumber
 composed
 container
 credentials
@@ -57,10 +59,13 @@ desynchronized
 detail
 disabled
 display
+disposition
+documentURI
 duplex
 durability
 duration
 e
+effectiveDirective
 elapsedTime
 enableHighAccuracy
 end
@@ -95,6 +100,7 @@ lastEventId
 lastModified
 left
 lengthComputable
+lineNumber
 lineno
 loaded
 location
@@ -136,6 +142,7 @@ oldValue
 oldVersion
 once
 origin
+originalPolicy
 passive
 persistentDeviceId
 pointerId
@@ -157,6 +164,7 @@ repeat
 resizeHeight
 resizeQuality
 resizeWidth
+sample
 screenX
 screenY
 serializable
@@ -165,10 +173,12 @@ shiftKey
 signal
 slotAssignment
 source
+sourceFile
 start
 startTime
 state
 status
+statusCode
 statusText
 storageArea
 stream
@@ -191,6 +201,7 @@ unicodeRange
 unique
 url
 view
+violatedDirective
 w
 wasClean
 weight

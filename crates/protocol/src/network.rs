@@ -1130,6 +1130,10 @@ pub enum NetErrorCode {
     /// it keeps for the renderer (Chromium's, for a process past its
     /// loads).
     InsufficientResources,
+    /// A Content Security Policy of whoever asked refused the request
+    /// (Chromium's `ERR_BLOCKED_BY_CSP`): where it led, if not what it
+    /// asked for itself.
+    BlockedByCsp,
 }
 
 impl NetErrorCode {
@@ -1161,6 +1165,7 @@ impl NetErrorCode {
             Self::ContentDecodingFailed => "ERR_CONTENT_DECODING_FAILED",
             Self::CacheMiss => "ERR_CACHE_MISS",
             Self::InsufficientResources => "ERR_INSUFFICIENT_RESOURCES",
+            Self::BlockedByCsp => "ERR_BLOCKED_BY_CSP",
         }
     }
 }
@@ -1277,13 +1282,18 @@ impl NetError {
 
     /// DevTools' `Network.loadingFailed`'s `blockedReason`: a blocked
     /// response's reason, `other` for one without (as Chrome tells a
-    /// frame `X-Frame-Options` refused); none for any other error (ORB's
-    /// included, as in Chrome).
+    /// frame `X-Frame-Options` refused), `csp` for what a Content Security
+    /// Policy refused; none for any other error (ORB's included, as in
+    /// Chrome).
     pub fn devtools_blocked_reason(&self) -> Option<&'static str> {
-        (self.code == NetErrorCode::BlockedByResponse).then(|| {
-            self.blocked_by_response
-                .map_or("other", BlockedByResponseReason::devtools_name)
-        })
+        match self.code {
+            NetErrorCode::BlockedByResponse => Some(
+                self.blocked_by_response
+                    .map_or("other", BlockedByResponseReason::devtools_name),
+            ),
+            NetErrorCode::BlockedByCsp => Some("csp"),
+            _ => None,
+        }
     }
 }
 
@@ -1452,6 +1462,29 @@ mod request_body_tests {
         assert!(
             RequestBody::MAX_WIRE_LEN
                 <= MAX_INLINE_UPLOAD_BYTES + 16 + part * crate::blob::MAX_BLOB_ITEMS
+        );
+    }
+}
+
+#[cfg(test)]
+mod net_error_tests {
+    use super::*;
+
+    /// What DevTools is told of a load a policy refused: Chromium's name
+    /// and `csp`; ORB's refusal has a name and no reason, a response
+    /// blocked its own.
+    #[test]
+    fn a_load_a_policy_refused_is_named_and_given_its_reason() {
+        let refused = NetError::new(NetErrorCode::BlockedByCsp, "");
+        assert_eq!(NetErrorCode::BlockedByCsp.name(), "ERR_BLOCKED_BY_CSP");
+        assert_eq!(refused.devtools_blocked_reason(), Some("csp"));
+        assert_eq!(
+            NetError::new(NetErrorCode::BlockedByOrb, "").devtools_blocked_reason(),
+            None
+        );
+        assert_eq!(
+            NetError::new(NetErrorCode::BlockedByResponse, "").devtools_blocked_reason(),
+            Some("other")
         );
     }
 }

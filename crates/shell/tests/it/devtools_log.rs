@@ -427,6 +427,97 @@ fn a_content_security_policy_past_the_limits_is_said_or_refuses_the_document() {
     assert_ne!(evaluate(&mut page, "document.title", None), "shown");
 }
 
+/// What a document's Content Security Policy refuses is in the page's
+/// log as Chrome words it: a `security` error for what an enforced policy
+/// blocked (a request never sent, and a redirect not followed, named by
+/// where it led), an `info` note for what a report-only one only tells
+/// of; before them, what the response's policy had that isn't a
+/// policy's. No refusal is logged again as a load that failed: the image
+/// asked for last, which isn't found, is the next entry.
+#[test]
+fn what_a_content_security_policy_refuses_is_logged_as_chrome_logs_it() {
+    let other = server(&[("/redirected.png", Route::ok("image/png", "png"))]);
+    let redirected = other.url("/redirected.png");
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html>page")
+                .with_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; nonsense-src x",
+                )
+                .with_header("Content-Security-Policy-Report-Only", "img-src 'none'"),
+        ),
+        ("/hop", Route::redirect(302, &redirected)),
+    ]);
+    let blocked = other.url("/blocked.png");
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Log.enable", json!({}));
+    load(&mut page, &server.url("/"));
+    evaluate(
+        &mut page,
+        &format!(
+            "const refused = new Image();\
+             refused.onerror = () => {{\
+               const hop = new Image();\
+               hop.onerror = () => {{ new Image().src = '/missing.png'; }};\
+               hop.src = '/hop';\
+             }};\
+             refused.src = {blocked:?}; 0"
+        ),
+        None,
+    );
+    let enforced = "violates the following Content Security Policy directive: \"default-src 'self'\". \
+        Note that 'img-src' was not explicitly set, so 'default-src' is used as a fallback. \
+        The action has been blocked.";
+    let reported = "violates the following Content Security Policy directive: \"img-src 'none'\". \
+        The policy is report-only, so the violation has been logged but no further action has been taken.";
+    let security = |level: &str, text: String| {
+        json!({
+            "source": "security",
+            "level": level,
+            "text": text,
+            "url": server.url("/"),
+        })
+    };
+    let hop = server.url("/hop");
+    let missing = server.url("/missing.png");
+    let expected = [
+        // What a policy has that isn't one's, as its document commits.
+        security(
+            "error",
+            "Unrecognized Content-Security-Policy directive 'nonsense-src'.".to_owned(),
+        ),
+        security("error", format!("Loading the image '{blocked}' {enforced}")),
+        security("info", format!("Loading the image '{blocked}' {reported}")),
+        // The request for the redirect, as it is sent.
+        security("info", format!("Loading the image '{hop}' {reported}")),
+        security(
+            "error",
+            format!("Loading the image '{redirected}' {enforced}"),
+        ),
+        security(
+            "info",
+            format!("Loading the image '{redirected}' {reported}"),
+        ),
+        security("info", format!("Loading the image '{missing}' {reported}")),
+    ];
+    for expected in expected {
+        assert_eq!(timeless(next_entry(&mut page)), expected);
+    }
+    let logged = next_entry(&mut page);
+    assert_eq!(
+        (&logged["source"], &logged["text"], &logged["url"]),
+        (&json!("network"), &json!(NOT_FOUND), &json!(missing))
+    );
+    assert_eq!(
+        other.requests().len(),
+        0,
+        "neither asked for nor followed to"
+    );
+}
+
 /// What ORB blocks isn't logged, as Blink leaves it to the network
 /// service's DevTools issues; what CORP blocks is, with its reason. The
 /// image CORP blocks is asked for once the one ORB blocks has failed, so

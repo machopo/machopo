@@ -7460,6 +7460,29 @@ impl ObjectType for StorageEventObject {
     }
 }
 
+/// `SecurityPolicyViolationEvent`'s objects: events with its data.
+pub struct SecurityPolicyViolationEventObject;
+
+impl ObjectType for SecurityPolicyViolationEventObject {
+    type Ref<'gc> = Gc<'gc, dom::Event>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let event = op
+            .this_as::<dom::Event>(cx)
+            .expect("the front end's checks: `this` is an event");
+        debug_assert!(
+            cx.security_policy_violation_event_data(event).is_some(),
+            "the front end's checks: `this` is a SecurityPolicyViolationEvent"
+        );
+        event
+    }
+
+    fn object<'gc>(event: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Event(event)
+    }
+}
+
 /// `HashChangeEvent`'s objects: events with its data.
 pub struct HashChangeEventObject;
 
@@ -10541,6 +10564,8 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
                 const { crate::declare::interface_index("HashChangeEvent") }
             } else if cx.storage_event_data(event).is_some() {
                 const { crate::declare::interface_index("StorageEvent") }
+            } else if cx.security_policy_violation_event_data(event).is_some() {
+                const { crate::declare::interface_index("SecurityPolicyViolationEvent") }
             } else if let Some(data) = cx.animation_event_data(event) {
                 if data.transition {
                     const { crate::declare::interface_index("TransitionEvent") }

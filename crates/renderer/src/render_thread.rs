@@ -3029,8 +3029,14 @@ impl RenderThread {
                         active.is_some(),
                         "request {request_id} in flight outlived its local root"
                     );
-                    if let Some(mut active) = active {
-                        active.did_receive_redirect(request_id, &redirect);
+                    // One its document's policy refuses ends as a load
+                    // the browser refused would: by the response its
+                    // kind waits for.
+                    if let Some(mut active) = active
+                        && !active.did_receive_redirect(request_id, &redirect)
+                        && let Some(refusal) = self.thread.request_urls.refusal(request_id)
+                    {
+                        return self.handle_message(local_root, refusal);
                     }
                 }
             }
@@ -4372,7 +4378,25 @@ impl ActiveRoot<'_> {
         });
     }
 
-    fn did_receive_redirect(&mut self, request_id: u64, redirect: &RedirectInfo) {
+    /// Request `request_id` reached `redirect`, which the browser follows
+    /// once told to: whether it was. One whose document's Content
+    /// Security Policy refuses where it leads isn't (Blink's
+    /// `ResourceLoader::WillFollowRedirect` asks `CanRequest` of the new
+    /// URL): the browser's load is stopped, and the caller ends the
+    /// request as refused.
+    fn did_receive_redirect(&mut self, request_id: u64, redirect: &RedirectInfo) -> bool {
+        if !self.csp_allows_redirect(request_id, redirect) {
+            // Refused whether or not the browser hears: one that is gone
+            // has no load left to stop.
+            match self.root.to_browser.send(RendererHostMsg::CancelResource {
+                request_id,
+                worker: None,
+                client_gone: false,
+            }) {
+                Ok(()) | Err(_) => {}
+            }
+            return false;
+        }
         self.root.network_agent.did_redirect(request_id, redirect);
         #[expect(
             clippy::let_underscore_must_use,
@@ -4382,6 +4406,31 @@ impl ActiveRoot<'_> {
             request_id,
             worker: None,
         });
+        true
+    }
+
+    /// Whether the policies of the document that sent request
+    /// `request_id` let it go on to where `redirect` leads, by what the
+    /// request is for: an image's by `img-src`. The kinds no directive is
+    /// asked of yet go on.
+    fn csp_allows_redirect(&mut self, request_id: u64, redirect: &RedirectInfo) -> bool {
+        let Some(engine) = self.engine.as_mut() else {
+            return true;
+        };
+        let dom = engine.dom_mut();
+        let Some(sent) = dom.sent_image(request_id) else {
+            return true;
+        };
+        dom.mutate(|cx| {
+            cx.node_by_id(sent.document).is_none_or(|document| {
+                cx.csp_allows_redirect(
+                    document,
+                    site::csp::RequestDestination::Image,
+                    &sent.key.url,
+                    &redirect.new_url,
+                )
+            })
+        })
     }
 
     fn log_load(&self, request_id: u64, url: Option<&str>, result: &LoadResult) {
@@ -4390,7 +4439,16 @@ impl ActiveRoot<'_> {
                 status_message(response.head.status, &response.head.status_text)
             }
             Ok(_) => return,
-            Err(error) if error.code == protocol::network::NetErrorCode::BlockedByOrb => return,
+            // What a policy refused, the console was told as it refused.
+            Err(error)
+                if matches!(
+                    error.code,
+                    protocol::network::NetErrorCode::BlockedByOrb
+                        | protocol::network::NetErrorCode::BlockedByCsp
+                ) =>
+            {
+                return;
+            }
             Err(error) => format!("Failed to load resource: {}", error.error_text()),
         };
         let url = match result {

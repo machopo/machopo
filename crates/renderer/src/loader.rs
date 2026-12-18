@@ -138,6 +138,21 @@ impl RequestUrls {
         Some(load_failure(request_id, None, record.streaming, error))
     }
 
+    /// What the browser would have sent had it refused request
+    /// `request_id`, in flight, for its sender's Content Security Policy
+    /// (`NetErrorCode::BlockedByCsp`), as [`Self::failure`] has it: the
+    /// renderer checks where a redirect leads itself. None for one not in
+    /// flight.
+    pub(crate) fn refusal(&self, request_id: u64) -> Option<RendererMsg> {
+        let requests = self.0.borrow();
+        let record = requests.get(&request_id)?;
+        let error = NetError::new(
+            NetErrorCode::BlockedByCsp,
+            record.url.clone().unwrap_or_default(),
+        );
+        Some(load_failure(request_id, None, record.streaming, error))
+    }
+
     /// Which local root sent `request_id`, while it is still in flight.
     pub(crate) fn owner(&self, request_id: u64) -> Option<LocalFrameToken> {
         self.0

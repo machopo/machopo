@@ -1420,6 +1420,31 @@ impl<E: FrameEngine> Frames<E> {
         }
     }
 
+    /// Notifies the browser of the Content Security Policies `added`'s
+    /// document's `<meta>` gave it (Chromium's
+    /// `PolicyContainerHost::AddContentSecurityPolicies`). A document no
+    /// frame shows has no policy container there.
+    pub fn content_security_policies_added(
+        &mut self,
+        dom: &Dom,
+        added: &dom::AddedContentSecurityPolicies,
+    ) {
+        let Some((token, local_root)) = self.of_document(dom, added.document).and_then(|frame| {
+            Some((
+                self.token(dom, frame.id)?,
+                self.local_root_of(dom, frame.id)?,
+            ))
+        }) else {
+            return;
+        };
+        if let Some(client) = self
+            .local_root_data_mut(local_root)
+            .and_then(|data| data.client.as_mut())
+        {
+            client.did_add_content_security_policies(token, &added.texts, added.and_deny_all);
+        }
+    }
+
     /// The frame showing `document` navigated, or is to (`FrameNavigation`),
     /// as the frame showing `initiator` asked: the host told, its local root's
     /// client at once (`FrameClient::navigate`), then booked on the frame.

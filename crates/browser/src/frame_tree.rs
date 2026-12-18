@@ -355,6 +355,15 @@ pub(crate) struct FailedCommit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameGone;
 
+/// A frame's document's Content Security Policies after its `<meta>`
+/// added some, for its loader's policy container
+/// (`FrameTree::add_content_security_policies`).
+pub(crate) struct AddedPolicies {
+    pub(crate) renderer: RendererId,
+    pub(crate) loader: u64,
+    pub(crate) policies: std::sync::Arc<[site::csp::Policy]>,
+}
+
 /// A document's origin, and whether it may open local files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommittedOrigin {
@@ -1927,6 +1936,50 @@ impl FrameTree {
         if let Some(node) = self.node_mut(frame) {
             node.policy_container.content_security_policies = policies;
         }
+    }
+
+    /// Adds the policies `frame`'s committed document's `<meta>` gave it
+    /// (`DidAddContentSecurityPolicies`; Chromium's
+    /// `PolicyContainerHost::AddContentSecurityPolicies`) and returns the
+    /// document's policies now, with its current `(renderer, loader)` pair
+    /// so the loader's policy container stays in sync. They are parsed
+    /// here, as enforced `<meta>` policies of the document the browser
+    /// committed: all the renderer says is their text. More than a
+    /// document carries is the policy that refuses everything, as in the
+    /// renderer. A text that is more than one policy's is a bad message.
+    pub(crate) fn add_content_security_policies(
+        &mut self,
+        frame: FrameTreeNodeId,
+        wire: &protocol::content_security_policy::WireMetaContentSecurityPolicies,
+    ) -> Result<Option<AddedPolicies>, BadMessageReason> {
+        use site::csp::{Policy, SelfSource};
+        let Some(node) = self.node_mut(frame) else {
+            return Ok(None);
+        };
+        let self_source = match node.url.as_deref().map(url::Url::parse) {
+            Some(Ok(url)) => SelfSource::of_document(&url, &node.origin),
+            _ => SelfSource::of_origin(&node.origin),
+        };
+        let given = wire
+            .to_site(&self_source)
+            .ok_or(BadMessageReason::InvalidContentSecurityPolicy)?;
+        let current = &node.policy_container.content_security_policies;
+        let added = if wire.and_deny_all {
+            site::csp::deny_all_once(current, &self_source)
+        } else {
+            site::csp::added_by_meta(current, given, &self_source).0
+        };
+        let policies: std::sync::Arc<[Policy]> = current
+            .iter()
+            .cloned()
+            .chain(added.into_iter().map(Policy::without_errors))
+            .collect();
+        node.policy_container.content_security_policies = std::sync::Arc::clone(&policies);
+        Ok(node.current_loader.map(|(renderer, loader)| AddedPolicies {
+            renderer,
+            loader,
+            policies,
+        }))
     }
 
     /// Updates `frame`'s committed document's referrer policy in place

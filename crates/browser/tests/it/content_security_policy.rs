@@ -1,7 +1,9 @@
 //! A document's Content Security Policies in the browser's policy
 //! container, end to end: what a response's headers give it, what the
-//! documents of local schemes inherit, and what the browser does with more
-//! than a document carries.
+//! documents of local schemes inherit, what the browser does with more
+//! than a document carries, and what a document's `<meta>`s add: enforced
+//! in its renderer (an image refused is never asked for, a redirect
+//! refused never followed) and told to the browser as their texts.
 
 use browser::{HostMappingRules, NetworkContextParams, Profile, StoragePartition};
 use net::test_server::Route as ServerRoute;
@@ -317,4 +319,420 @@ fn a_traversal_has_its_history_items_policies() {
     });
     assert_eq!(texts(&tab), ["img-src 'self'"], "the data: URL's again");
     tab.shutdown(&mut tabs.hosts);
+}
+
+/// A policy with how it was delivered: its text, whether a `<meta>` gave
+/// it, and the host and port `'self'` is.
+fn delivered(tab: &browser::WebContents, frame: browser::FrameTreeNodeId) -> Vec<Seen> {
+    tab.frame_tree()
+        .policy_container(frame)
+        .content_security_policies
+        .iter()
+        .map(|policy| {
+            assert_eq!(policy.disposition(), Disposition::Enforce);
+            assert!(policy.errors().is_empty(), "the renderer's to tell");
+            (
+                policy.text().to_owned(),
+                policy.delivery() == Delivery::Meta,
+                policy.self_source().host().to_owned(),
+                policy.self_source().port(),
+            )
+        })
+        .collect()
+}
+
+fn run_script(tab: &mut browser::WebContents, request_id: u64, body: &str) {
+    tab.webdriver(
+        request_id,
+        None,
+        protocol::webdriver::WebDriverCommand::ExecuteScript {
+            body: body.to_owned(),
+            args: Vec::new(),
+            is_async: false,
+        },
+    )
+    .unwrap();
+}
+
+/// A `<meta>` in the `<head>` adds its policies to the document's, in
+/// its renderer and in the browser, which is told their texts and says
+/// the rest itself: an image the policy refuses is never asked for, a
+/// redirect it refuses is never followed, each tells the document, and
+/// a document made from it afterwards inherits the `<meta>`'s policies
+/// with the response's. A `<meta>` outside the `<head>` adds nothing.
+#[test]
+fn a_metas_policies_are_enforced_and_told_to_the_browser() {
+    let other = server(&[
+        ("/blocked.png", ServerRoute::ok("image/png", "")),
+        ("/redirected.png", ServerRoute::ok("image/png", "")),
+    ]);
+    let elsewhere = other.url_for_host("b.test", "");
+    let page = format!(
+        "<!DOCTYPE html><html><head>\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"img-src 'self', media-src 'none'\">\
+         </head><body>\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"img-src 'none'\">\
+         <script>\
+           const log = [];\
+           let left = 3;\
+           addEventListener('securitypolicyviolation',\
+             e => log.push('refused ' + e.blockedURI + ' ' + e.statusCode));\
+           for (const src of ['/ok.png', '{elsewhere}/blocked.png', '/hop']) {{\
+             const image = new Image();\
+             image.onload = image.onerror = () => {{\
+               if (--left === 0) document.title = 'DONE ' + log.join(' ');\
+             }};\
+             image.src = src;\
+           }}\
+         </script></body></html>"
+    );
+    let server = server(&[
+        (
+            "/",
+            ServerRoute::ok("text/html", page).with_header(CSP, "font-src 'none'"),
+        ),
+        ("/ok.png", ServerRoute::ok("image/png", "")),
+        (
+            "/hop",
+            ServerRoute::redirect(302, &format!("{elsewhere}/redirected.png")),
+        ),
+    ]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let url = server.url_for_host("a.test", "/");
+    let port = url::Url::parse(&url).unwrap().port();
+    tabs.load(0, &mut [&mut tab], &url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title().starts_with("DONE")
+    });
+    // Each refusal told by the URL asked for, the redirect's by the one
+    // it started from, with the status of the document's response.
+    let hop = server.url_for_host("a.test", "/hop");
+    assert_eq!(
+        tab.title(),
+        format!("DONE refused {elsewhere}/blocked.png 200 refused {hop} 200")
+    );
+    let asked = |server: &net::test_server::TestServer| -> Vec<String> {
+        server
+            .requests()
+            .into_iter()
+            .map(|request| request.target)
+            .filter(|target| target != "/favicon.ico")
+            .collect()
+    };
+    let mut own = asked(&server);
+    own.sort();
+    assert_eq!(own, ["/", "/hop", "/ok.png"]);
+    assert_eq!(asked(&other), Vec::<String>::new());
+
+    let host = "a.test".to_owned();
+    let all: Vec<Seen> = vec![
+        ("font-src 'none'".to_owned(), false, host.clone(), port),
+        ("img-src 'self'".to_owned(), true, host.clone(), port),
+        ("media-src 'none'".to_owned(), true, host, port),
+    ];
+    let root = tab.frame_tree().root();
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0]
+            .frame_tree()
+            .policy_container(root)
+            .content_security_policies
+            .len()
+            == 3
+    });
+    assert_eq!(delivered(&tab, root), all);
+
+    // What the document makes from now on has them too: a frame from
+    // the frame tree's copy, a blob URL from its loader's.
+    run_script(
+        &mut tab,
+        1,
+        "const f = document.createElement('iframe'); f.srcdoc = '<p>srcdoc</p>'; \
+         document.body.append(f); \
+         const b = document.createElement('iframe'); \
+         b.src = URL.createObjectURL(new Blob(['<p>blob</p>'], {type: 'text/html'})); \
+         document.body.append(b);",
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        let url = |index| child(tabs[0], index).and_then(|frame| tabs[0].frame_tree().url(frame));
+        url(0) == Some("about:srcdoc") && url(1).is_some_and(|url| url.starts_with("blob:"))
+    });
+    for index in 0..2 {
+        assert_eq!(
+            delivered(&tab, child(&tab, index).expect("a child")),
+            all,
+            "child frame {index}"
+        );
+    }
+}
+
+/// A sandboxed document's `<meta>`'s `'self'` is its URL's, in its
+/// renderer (its own image is asked for) and in the browser, though its
+/// origin is opaque. And a document whose `<meta>`s give it more than it
+/// carries tells the browser, which gives it the policy that refuses
+/// everything as its renderer did.
+#[test]
+fn a_sandboxed_documents_self_and_a_document_past_the_limit_reach_the_browser() {
+    let framed = "<!DOCTYPE html><html><head>\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"img-src 'self'\">\
+         </head><body><img src=\"/own.png\"></body></html>";
+    let server = server(&[
+        (
+            "/",
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><html><head></head><body>\
+                 <iframe sandbox=\"allow-scripts\" src=\"/framed\"></iframe></body></html>",
+            ),
+        ),
+        ("/framed", ServerRoute::ok("text/html", framed)),
+        ("/own.png", ServerRoute::ok("image/png", "")),
+    ]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let url = server.url_for_host("a.test", "/");
+    let port = url::Url::parse(&url).unwrap().port();
+    tabs.load(0, &mut [&mut tab], &url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        child(tabs[0], 0).is_some_and(|frame| {
+            tabs[0]
+                .frame_tree()
+                .policy_container(frame)
+                .content_security_policies
+                .len()
+                == 1
+        }) && server
+            .requests()
+            .iter()
+            .any(|request| request.target == "/own.png")
+    });
+    let host = "a.test".to_owned();
+    assert_eq!(
+        delivered(&tab, child(&tab, 0).expect("the frame")),
+        [("img-src 'self'".to_owned(), true, host.clone(), port)]
+    );
+
+    // One more than the document carries.
+    let root = tab.frame_tree().root();
+    assert_eq!(delivered(&tab, root), []);
+    run_script(
+        &mut tab,
+        1,
+        &format!(
+            "for (let i = 0; i <= {MAX_POLICIES}; i++) {{ \
+               const m = document.createElement('meta'); \
+               m.httpEquiv = 'Content-Security-Policy'; m.content = 'img-src *'; \
+               document.head.append(m); }}"
+        ),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0]
+            .frame_tree()
+            .policy_container(root)
+            .content_security_policies
+            .len()
+            > MAX_POLICIES
+    });
+    let mut all = vec![("img-src *".to_owned(), true, host.clone(), port); MAX_POLICIES];
+    all.push((
+        "default-src 'none'; base-uri 'none'; form-action 'none'".to_owned(),
+        false,
+        host,
+        port,
+    ));
+    assert_eq!(delivered(&tab, root), all);
+}
+
+/// The document a frame's `javascript:` URL makes is its renderer's own
+/// to commit, and keeps the policies of the one it replaces: an image of
+/// that document they refuse isn't asked for.
+#[test]
+fn a_javascript_urls_document_keeps_the_policies_in_its_renderer() {
+    let page = "<!DOCTYPE html><body><script>\
+          const js = document.createElement('iframe');\
+          document.body.append(js);\
+          js.src = \"javascript:'<p>js</p>'\";\
+        </script>";
+    let server = server(&[
+        (
+            "/",
+            ServerRoute::ok("text/html", page).with_header(CSP, "img-src 'none'"),
+        ),
+        ("/js.png", ServerRoute::ok("image/png", "")),
+    ]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let url = server.url_for_host("a.test", "/");
+    tabs.load(0, &mut [&mut tab], &url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        child(tabs[0], 0).is_some_and(|frame| {
+            tabs[0]
+                .frame_tree()
+                .url(frame)
+                .is_some_and(|url| url.starts_with("javascript:"))
+        })
+    });
+    // By its whole URL: the document's own, a `javascript:` one, is no
+    // base to resolve against.
+    let image = server.url_for_host("a.test", "/js.png");
+    run_script(
+        &mut tab,
+        1,
+        &format!(
+            "const inner = document.querySelector('iframe').contentDocument; \
+             const image = inner.createElement('img'); \
+             inner.addEventListener('securitypolicyviolation', \
+               e => document.title = 'refused ' + e.blockedURI); \
+             image.onload = () => document.title = 'loaded'; \
+             image.src = {image:?};"
+        ),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        !tabs[0].title().is_empty()
+    });
+    assert_eq!(tab.title(), format!("refused {image}"));
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.target != "/js.png")
+    );
+}
+
+fn meta_policies(
+    texts: &[&str],
+    and_deny_all: bool,
+) -> protocol::content_security_policy::WireMetaContentSecurityPolicies {
+    let texts: Vec<String> = texts.iter().map(|text| (*text).to_owned()).collect();
+    protocol::content_security_policy::WireMetaContentSecurityPolicies::new(&texts, and_deny_all)
+}
+
+/// What a renderer says its document's `<meta>`s gave it is added as the
+/// browser parses it: enforced, a `<meta>`'s, of the document's own
+/// `'self'`. Past what a document carries, and when the renderer says
+/// so, the policy that refuses everything is added, once.
+#[test]
+fn the_browser_adds_a_metas_policies_within_the_limit() {
+    let server = server(&[("/", ServerRoute::ok("text/html", "<title>ok</title>"))]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let url = server.url_for_host("a.test", "/");
+    let port = url::Url::parse(&url).unwrap().port();
+    tabs.load(0, &mut [&mut tab], &url);
+    let root = tab.frame_tree().root();
+    let renderer = tab.frame_tree().renderer_id(root).unwrap();
+    let token = tab.frame_tree().local_token(root).unwrap();
+    let mut add = |tab: &mut browser::WebContents, texts: &[&str], and_deny_all: bool| {
+        tab.on_renderer_message_for_root(
+            &mut tabs.hosts,
+            renderer,
+            Some(token),
+            &protocol::renderer::RendererHostMsg::DidAddContentSecurityPolicies {
+                frame: token,
+                policies: meta_policies(texts, and_deny_all),
+            },
+        );
+        assert!(!tab.is_crashed());
+        delivered(tab, root)
+    };
+    let host = "a.test".to_owned();
+    let meta = |text: &str| (text.to_owned(), true, host.clone(), port);
+    // The one that stands for those past the limit isn't a `<meta>`'s.
+    let deny_all = (
+        "default-src 'none'; base-uri 'none'; form-action 'none'".to_owned(),
+        false,
+        host.clone(),
+        port,
+    );
+
+    assert_eq!(add(&mut tab, &[], false), []);
+    assert_eq!(
+        add(
+            &mut tab,
+            &["img-src 'self'; nonsense", "media-src *"],
+            false
+        ),
+        [meta("img-src 'self'; nonsense"), meta("media-src *")]
+    );
+    // Up to the limit.
+    let rest = vec!["img-src *"; MAX_POLICIES - 2];
+    assert_eq!(add(&mut tab, &rest, false).len(), MAX_POLICIES);
+    // Past it: everything refused, once, however it is said.
+    let over = add(&mut tab, &["img-src *"], false);
+    assert_eq!(over.len(), MAX_POLICIES + 1);
+    assert_eq!(over.last(), Some(&deny_all));
+    assert_eq!(add(&mut tab, &["img-src *"], false), over);
+    assert_eq!(add(&mut tab, &[], true), over);
+
+    // The renderer's word that it is past the limit, with room here.
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    tabs.load(0, &mut [&mut tab], &url);
+    let root = tab.frame_tree().root();
+    let renderer = tab.frame_tree().renderer_id(root).unwrap();
+    let token = tab.frame_tree().local_token(root).unwrap();
+    tab.on_renderer_message_for_root(
+        &mut tabs.hosts,
+        renderer,
+        Some(token),
+        &protocol::renderer::RendererHostMsg::DidAddContentSecurityPolicies {
+            frame: token,
+            policies: meta_policies(&["img-src *"], true),
+        },
+    );
+    assert!(!tab.is_crashed());
+    assert_eq!(delivered(&tab, root), [deny_all]);
+}
+
+/// A renderer that names a frame it doesn't have, routes its own through
+/// another local root, or gives a text that is two policies', is killed,
+/// and nothing is added.
+#[test]
+fn a_metas_policies_of_another_frame_or_not_one_policy_each_are_bad_messages() {
+    let server = server(&[("/", ServerRoute::ok("text/html", "<title>ok</title>"))]);
+    let url = server.url_for_host("a.test", "/");
+    type Forged = fn(
+        protocol::LocalFrameToken,
+    ) -> (
+        Option<protocol::LocalFrameToken>,
+        protocol::LocalFrameToken,
+        &'static str,
+    );
+    let forged: [Forged; 3] = [
+        |_| (None, protocol::LocalFrameToken([0xEE; 16]), "img-src *"),
+        |own| {
+            (
+                Some(protocol::LocalFrameToken([0xDD; 16])),
+                own,
+                "img-src *",
+            )
+        },
+        |own| (Some(own), own, "img-src *, img-src 'none'"),
+    ];
+    for (index, forge) in forged.into_iter().enumerate() {
+        let mut tabs = Tabs::new();
+        let mut tab = tabs.tab_in(0, test_partition());
+        tabs.load(0, &mut [&mut tab], &url);
+        let root = tab.frame_tree().root();
+        let renderer = tab.frame_tree().renderer_id(root).unwrap();
+        let own = tab.frame_tree().local_token(root).unwrap();
+        let (routed, frame, text) = forge(own);
+        let texts =
+            protocol::BoundedVec::try_new(vec![protocol::BoundedString::try_new(text).unwrap()])
+                .unwrap();
+        tab.on_renderer_message_for_root(
+            &mut tabs.hosts,
+            renderer,
+            routed.or(Some(own)),
+            &protocol::renderer::RendererHostMsg::DidAddContentSecurityPolicies {
+                frame,
+                policies: protocol::content_security_policy::WireMetaContentSecurityPolicies {
+                    texts,
+                    and_deny_all: false,
+                },
+            },
+        );
+        assert!(tab.is_crashed(), "case {index}");
+        assert_eq!(delivered(&tab, tab.frame_tree().root()), [], "case {index}");
+    }
 }

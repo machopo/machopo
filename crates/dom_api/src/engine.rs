@@ -242,6 +242,20 @@ pub trait FrameClient {
         let _ = (frame, policy);
     }
 
+    /// Local frame `frame`'s active document's `<meta>` gave it the
+    /// Content Security Policies of `texts` (each one policy's), or, with
+    /// `and_deny_all`, more than it carries (Chromium's
+    /// `PolicyContainerHost::AddContentSecurityPolicies`). Nothing by
+    /// default.
+    fn did_add_content_security_policies(
+        &mut self,
+        frame: crate::LocalFrameToken,
+        texts: &[String],
+        and_deny_all: bool,
+    ) {
+        let _ = (frame, texts, and_deny_all);
+    }
+
     /// Child frame `frame` has its new document `document`, a navigation's
     /// (`ScriptEngine::create_window`): before its realm is told to the
     /// inspector and any of its script runs, as Chrome tells

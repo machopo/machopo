@@ -261,6 +261,9 @@ fn set_document_metadata(
             DocumentPermissionsPolicy::Preserved(policy) => policy,
         };
         cx.set_document_permissions_policy(document, policy);
+        // What its policies had that isn't a policy's, as each context
+        // that gets them says (the browser's copy keeps no errors).
+        cx.note_csp_parse_errors(document, &content_security_policies);
         cx.set_document_content_security_policies(document, content_security_policies);
     });
 }
@@ -6286,6 +6289,27 @@ impl dom_api::FrameClient for RendererFrameClient {
         let _ = self
             .to_browser
             .send(RendererHostMsg::DidUpdateReferrerPolicy { frame, policy });
+    }
+
+    fn did_add_content_security_policies(
+        &mut self,
+        frame: LocalFrameToken,
+        texts: &[String],
+        and_deny_all: bool,
+    ) {
+        // The document has them either way; a browser that is gone has
+        // no policy container to keep in step.
+        match self
+            .to_browser
+            .send(RendererHostMsg::DidAddContentSecurityPolicies {
+                frame,
+                policies: protocol::content_security_policy::WireMetaContentSecurityPolicies::new(
+                    texts,
+                    and_deny_all,
+                ),
+            }) {
+            Ok(()) | Err(_) => {}
+        }
     }
 
     fn navigate_remote(

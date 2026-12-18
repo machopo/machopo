@@ -77,6 +77,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "Scheduling",
             "Storage",
             "StorageEvent",
+            "SecurityPolicyViolationEvent",
             "NetworkInformation",
             "Geolocation",
             "GeolocationPosition",
@@ -445,6 +446,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "Scheduling"
                 | "Storage"
                 | "StorageEvent"
+                | "SecurityPolicyViolationEvent"
                 | "NetworkInformation"
                 | "Geolocation"
                 | "GeolocationPosition"
@@ -630,6 +632,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "PromiseRejectionEvent",
             "Request",
             "Response",
+            "SecurityPolicyViolationEvent",
             "SubtleCrypto",
             "TextDecoder",
             "TextEncoder",

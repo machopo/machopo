@@ -245,6 +245,34 @@ impl SelfSource {
         )
     }
 
+    /// A document's, for the policies its `<meta>`s give it: its URL's,
+    /// as a response's policies' is; its origin's for a URL that says
+    /// nothing of where the document is from (`about:`, `blob:`, `data:`),
+    /// as Chromium takes the document's origin. None if that is opaque,
+    /// so `'self'` matches nothing there: Chromium has the origin the
+    /// opaque one came from (its precursor) and WebKit the owner
+    /// document's, which a sandboxed `srcdoc` document's `'self'` then is;
+    /// no origin here keeps where it came from, and none is the strict
+    /// way to be wrong.
+    #[must_use]
+    pub fn of_document(url: &Url, origin: &url::Origin) -> Self {
+        if !matches!(url.scheme(), "about" | "blob" | "data") {
+            return Self::of_url(url);
+        }
+        Self::of_origin(origin)
+    }
+
+    /// `origin`'s: its scheme, host and port; none for an opaque one.
+    #[must_use]
+    pub fn of_origin(origin: &url::Origin) -> Self {
+        match origin {
+            url::Origin::Tuple(scheme, host, port) => {
+                Self::new(scheme, &host.to_string(), Some(*port))
+            }
+            url::Origin::Opaque(_) => Self::new("", "", None),
+        }
+    }
+
     /// One of these parts, as another process was told them
     /// ([`Self::scheme`], [`Self::host`], [`Self::port`]). A scheme or a
     /// host past its limit makes it none: matching nothing is the strict
@@ -858,6 +886,36 @@ pub struct Fitted {
     pub left_out: Vec<String>,
 }
 
+/// What a document with the policies `current` adds for `given`, its
+/// `<meta>`'s (enforced ones): `given`, if the document has room for them;
+/// else the policy that refuses everything ([`deny_all`]), once, and what
+/// was past the limit. The renderer and the browser both add by this, so
+/// their lists of a document's policies stay one.
+#[must_use]
+pub fn added_by_meta(
+    current: &[Policy],
+    given: Vec<Policy>,
+    self_source: &SelfSource,
+) -> (Vec<Policy>, Option<OverLimit>) {
+    match fit(given, MAX_POLICIES.saturating_sub(current.len())) {
+        Ok(fitted) => (fitted.policies, None),
+        Err(over) => (deny_all_once(current, self_source), Some(over)),
+    }
+}
+
+/// The policy that refuses everything, for a document with the policies
+/// `current` to add; nothing if it has it already: its list stays within
+/// the limit and this one.
+#[must_use]
+pub fn deny_all_once(current: &[Policy], self_source: &SelfSource) -> Vec<Policy> {
+    let deny_all = deny_all(self_source);
+    if current.iter().any(|policy| policy.text == deny_all.text) {
+        Vec::new()
+    } else {
+        vec![deny_all]
+    }
+}
+
 /// `policies` (a response's, the enforced ones first) as a document with
 /// room for `room` more carries them. An enforced policy that doesn't fit
 /// is an error, the caller's to fail closed on: leaving it out would allow
@@ -888,6 +946,192 @@ pub fn fit(policies: Vec<Policy>, room: usize) -> Result<Fitted, OverLimit> {
         fitted.policies.push(policy);
     }
     Ok(fitted)
+}
+
+/// `url` as a violation's event and report tell of it (CSP3's "strip URL
+/// for use in reports"): its scheme alone unless that is `http`, `https`,
+/// `ws` or `wss` (as Chromium has it), else without its fragment, username
+/// and password.
+#[must_use]
+pub fn strip_url_for_report(url: &Url) -> String {
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+        return url.scheme().to_owned();
+    }
+    let mut stripped = url.clone();
+    stripped.set_fragment(None);
+    // A URL of these schemes has a host, so both can be set; one that
+    // somehow can't tells its scheme alone rather than what it may hide.
+    if stripped.set_username("").is_err() || stripped.set_password(None).is_err() {
+        return url.scheme().to_owned();
+    }
+    stripped.into()
+}
+
+/// What a request is for, of the kinds a fetch directive governs (Fetch's
+/// request destination). A new kind is a row here and where its requests
+/// are made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestDestination {
+    Image,
+}
+
+impl RequestDestination {
+    /// The directive a request for it is asked of (CSP3's "effective
+    /// directive for a request").
+    #[must_use]
+    pub const fn directive(self) -> Directive {
+        match self {
+            Self::Image => Directive::ImgSrc,
+        }
+    }
+}
+
+/// A request a policy refuses (CSP3's violation): what the console, the
+/// `securitypolicyviolation` event and a report say of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    /// The directive the request was asked of (`effectiveDirective`), not
+    /// the one it fell back to.
+    pub effective_directive: Directive,
+    /// The policy's text (`originalPolicy`).
+    pub original_policy: String,
+    /// Whether the policy refuses the request or only tells of it.
+    pub disposition: Disposition,
+    /// The URL asked for before any redirect: what `blockedURI` is made
+    /// of, so that where a redirect led isn't told to the page.
+    pub blocked_url: Url,
+    /// What the console is told, as Chromium words it.
+    pub message: String,
+}
+
+impl Violation {
+    /// Whether the request is refused: its policy is enforced.
+    #[must_use]
+    pub fn blocks(&self) -> bool {
+        self.disposition == Disposition::Enforce
+    }
+}
+
+/// The violations of `policies` by a request for `url`, a `destination`'s,
+/// one for each policy that refuses it (CSP3's "does request violate
+/// policy", for each policy of the list). `before_redirects` is the URL
+/// first asked for, `url` itself unless `redirected`, which is as in
+/// [`SourceList::allows_url`]. The request is refused if one of them
+/// [`Violation::blocks`].
+#[must_use]
+pub fn violations_of_request(
+    policies: &[Policy],
+    destination: RequestDestination,
+    url: &Url,
+    before_redirects: &Url,
+    redirected: bool,
+) -> Vec<Violation> {
+    let effective = destination.directive();
+    policies
+        .iter()
+        .filter_map(|policy| {
+            let refusal = policy.refuses_url(effective, url, redirected)?;
+            Some(Violation {
+                effective_directive: effective,
+                original_policy: policy.text.clone(),
+                disposition: policy.disposition,
+                blocked_url: before_redirects.clone(),
+                message: url_violation_message(policy, effective, &refusal, url),
+            })
+        })
+        .collect()
+}
+
+/// What Chromium's `ReportViolationForCheckSource` tells the console of
+/// `url`, which `refusal`, the directive governing `effective` in
+/// `policy`, doesn't match.
+fn url_violation_message(
+    policy: &Policy,
+    effective: Directive,
+    refusal: &Refusal<'_>,
+    url: &Url,
+) -> String {
+    let mut message = format!(
+        "{}{}' violates the following Content Security Policy directive: \"{} {}\".",
+        loading_what(effective),
+        elided(url.as_str()),
+        refusal.directive.name(),
+        refusal.value,
+    );
+    if refusal.directive != effective {
+        message.push_str(&format!(
+            " Note that '{}' was not explicitly set, so '{}' is used as a fallback.",
+            effective.name(),
+            refusal.directive.name(),
+        ));
+    }
+    // What `*` leaves out is the usual surprise: say so.
+    if refusal.list.allows_star() {
+        message.push_str(&format!(
+            " Note that '*' matches only URLs with network schemes ('http', 'https', 'ws', 'wss'), or URLs whose scheme matches `self`'s scheme. The scheme '{}:' must be added explicitly.",
+            url.scheme(),
+        ));
+    }
+    message.push_str(match policy.disposition {
+        Disposition::Enforce => " The action has been blocked.",
+        Disposition::Report => {
+            " The policy is report-only, so the violation has been logged but no further action has been taken."
+        }
+    });
+    message
+}
+
+/// How Chromium's console message starts for a URL `effective` is asked
+/// of, up to the URL's opening quote. The directives no URL is checked
+/// against have the words of a load of no kind.
+const fn loading_what(effective: Directive) -> &'static str {
+    match effective {
+        Directive::BaseUri => "Setting the document's base URI to '",
+        Directive::ConnectSrc => "Connecting to '",
+        Directive::FontSrc => "Loading the font '",
+        Directive::FormAction => "Sending form data to '",
+        Directive::ImgSrc => "Loading the image '",
+        Directive::ManifestSrc => "Loading a manifest from '",
+        // Two spaces, as Chromium has it.
+        Directive::MediaSrc => "Loading media from  '",
+        Directive::ObjectSrc => "Loading plugin data from '",
+        Directive::ScriptSrc | Directive::ScriptSrcAttr | Directive::ScriptSrcElem => {
+            "Loading the script '"
+        }
+        Directive::StyleSrc | Directive::StyleSrcAttr | Directive::StyleSrcElem => {
+            "Loading the stylesheet '"
+        }
+        Directive::WorkerSrc => "Creating a worker from '",
+        Directive::DefaultSrc
+        | Directive::BlockAllMixedContent
+        | Directive::ChildSrc
+        | Directive::FrameAncestors
+        | Directive::FrameSrc
+        | Directive::ReportTo
+        | Directive::ReportUri
+        | Directive::Sandbox
+        | Directive::UpgradeInsecureRequests => "Fetching content from '",
+    }
+}
+
+/// `url` as a console message shows it (Chromium's `KURL::ElidedString`):
+/// whole up to 1024 bytes, else its first 511 and last 510 around `...`.
+fn elided(url: &str) -> std::borrow::Cow<'_, str> {
+    const WHOLE: usize = 1024;
+    const HEAD: usize = 511;
+    const TAIL: usize = 510;
+    if url.len() <= WHOLE {
+        return url.into();
+    }
+    // A serialized URL is ASCII, so these are character boundaries; one
+    // that somehow isn't is shown whole.
+    match (
+        url.get(..HEAD),
+        url.len().checked_sub(TAIL).and_then(|at| url.get(at..)),
+    ) {
+        (Some(head), Some(tail)) => format!("{head}...{tail}").into(),
+        _ => url.into(),
+    }
 }
 
 /// What Chromium's `UnrecognizedDirectiveErrorMessage` says of a name no

@@ -73,7 +73,9 @@ Content Security Policy 的型別、parser 和「URL 合不合來源清單」（
 - 上限：`MAX_POLICY_TEXT_BYTES`（一份 policy 的原文，64 KiB）、`MAX_POLICIES`（一份文件或 worker 的 policy，32 份）。`fit` 把解析出來的 policy 收進上限裡：enforce 的超過是 `Err`（漏掉它等於准了它不准的，呼叫的人要拒絕整個回應），report-only 的超過就丟掉、留一則訊息；`deny_all` 是什麼都不准的 policy，給沒辦法拒絕回應的地方用。Browser 留著的 policy 不帶解析時的訊息（`Policy::without_errors`）：renderer 拿原文再解析一次（`Policy::parse`），訊息由它說。
 - `Policy::governing`：一個 directive 由誰管（自己，或 fallback 的鏈上 policy 有的第一個：`img-src` 到 `default-src`、`worker-src` 到 `child-src` 到 `script-src` 到 `default-src`……）；`Policy::refuses_url`：哪個 directive 不准這個 URL。擋不擋由呼叫的人看 `disposition`。
 - `SourceList::allows_url`：scheme 相同或升級（`http` 到 `https`、`ws` 到 `wss`，要和 port 的 80 到 443 一起）、host、port、path（以 `/` 結尾的是前綴，否則完全相等，兩邊都先解碼；轉過址的不看 path）；`*` 收 `http`、`https`、`ws`、`wss` 和 policy 自己的 scheme。
-- 新增一個 directive：加進 `Directive`（`ALL`、`name`、`fallback`，和它在 report-only、`<meta>` 裡算不算）；查它的地方呼叫 `refuses_url`（URL 的）或讀 `governing` 的 `SourceList`（inline、`eval` 的）。
+- `violations_of_request`：一個請求（`RequestDestination`，現在只有 `Image`，對 `img-src`）對一份文件的每份 policy，不准的各一筆 `Violation`：管它的 directive、policy 的原文、disposition、轉址之前的 URL 和 console 的訊息（Chromium 的 `ReportViolationForCheckSource` 的文字，URL 超過 1024 字元時中間省略）；`Violation::blocks` 是它擋不擋（enforce 的）。`strip_url_for_report`：事件和報告裡的 URL（`http`、`https`、`ws`、`wss` 以外的只留 scheme，其餘去掉 fragment 和帳號密碼）。
+- `<meta>` 的 policy：`SelfSource::of_document` 是文件的 `'self'`（URL 的；`about:`、`blob:`、`data:` 的文件用 origin 的，opaque 的沒有、什麼都不合）；`added_by_meta` 是一份文件多了一個 `<meta>` 之後要加的（放得下就是它給的，放不下就是 `deny_all`，只加一次：`deny_all_once`）。renderer 和 Browser 都用這兩個算，兩邊的清單才會一樣。
+- 新增一個 directive：加進 `Directive`（`ALL`、`name`、`fallback`，和它在 report-only、`<meta>` 裡算不算）；抓資源的再加一列 `RequestDestination`（`directive` 和 console 訊息開頭的字 `loading_what`），在送出那種請求的地方呼叫 `dom` 的 `csp_allows_request`、轉址時呼叫 `csp_allows_redirect`；不是抓資源的呼叫 `refuses_url`（URL 的）或讀 `governing` 的 `SourceList`（inline、`eval` 的）。
 
 ## `image_mime`
 

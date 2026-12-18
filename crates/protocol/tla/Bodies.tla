@@ -56,7 +56,7 @@
 (* against it (`python3 scripts/sanity.py tla` checks them; after reading  *)
 (* the model again, `python3 scripts/sanity.py tla --update` writes them): *)
 (***************************************************************************)
-\* describes crates/renderer/src/body_collector.rs sha256:ffd3c3cb43f46fc03df7d23a0a62e910ae17700419d5a47a89cc5dce2f4594f7
+\* describes crates/renderer/src/body_collector.rs sha256:8ed7c76ed9acd4c20d6aa52a2adb170000f3c686c8151a81440a41f1f303816c
 EXTENDS Naturals, Sequences
 
 CONSTANTS

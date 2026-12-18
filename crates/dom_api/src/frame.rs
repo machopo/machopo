@@ -222,6 +222,11 @@ pub enum FrameRequest {
 /// a script runs after the iframes before it in tree order got their
 /// browsing contexts.
 pub fn update_elements<H: FrameHost>(host: &mut H) {
+    // The policies `<meta>`s gave documents, before the navigations and
+    // workers the steps below start, which inherit them from the browser.
+    for added in host.mutate(|cx| cx.take_added_content_security_policies()) {
+        host.with_frames(|frames, dom| frames.content_security_policies_added(dom, &added));
+    }
     // The blob URLs registered and revoked, before the loads the iframes'
     // and scripts' steps may start of them.
     for request in host.mutate(|cx| cx.take_blob_url_requests()) {

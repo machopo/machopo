@@ -639,6 +639,56 @@ fn redirects_and_failures_are_told() {
     );
 }
 
+/// A redirect the document's Content Security Policy refuses fails its
+/// request as Chrome tells it, `csp` its reason, with no redirect told;
+/// a request the policy refuses outright is never sent, so `Network`
+/// has nothing of it.
+#[test]
+fn a_redirect_a_policy_refuses_fails_with_its_reason() {
+    let other = server(&[("/redirected.png", Route::ok("image/png", "png"))]);
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html>page")
+                .with_header("Content-Security-Policy", "img-src 'self'"),
+        ),
+        ("/hop", Route::redirect(302, &other.url("/redirected.png"))),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    load(&mut page, &server.url("/"));
+    page.call(None, "Network.enable", json!({}));
+    let blocked = other.url("/blocked.png");
+    evaluate(
+        &mut page,
+        &format!("new Image().src = {blocked:?}; new Image().src = '/hop'; 0"),
+        None,
+    );
+    let events = network_events(&mut page, 1);
+    let sent: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["method"] == "Network.requestWillBeSent")
+        .map(|event| &event["params"])
+        .collect();
+    assert_eq!(sent.len(), 1, "{events:#?}");
+    assert_eq!(sent[0]["request"]["url"], server.url("/hop").as_str());
+    let failed = of(&events, "Network.loadingFailed", &sent[0]["requestId"]);
+    assert_eq!(
+        (
+            &failed["errorText"],
+            &failed["blockedReason"],
+            &failed["canceled"]
+        ),
+        (
+            &json!("net::ERR_BLOCKED_BY_CSP"),
+            &json!("csp"),
+            &json!(false)
+        ),
+        "{failed}"
+    );
+    assert_eq!(other.requests().len(), 0);
+}
+
 /// Each session keeps its own: what it turned on, its limits, the bodies
 /// it holds and the requests' bodies; one without `Network` on hears of
 /// nothing.

@@ -47,7 +47,8 @@ impl<'gc> Cx<'_, 'gc> {
     /// `node` connected, or its `http-equiv`, `name` or `content` changed while
     /// it is: handles `<meta name="referrer">` (recorded for post-insertion
     /// tree-order execution via [`crate::ElementChange::MetaReferrer`], per
-    /// HTML §4.2.5.1) and `<meta http-equiv="content-language">` (its
+    /// HTML §4.2.5.1), `<meta http-equiv="content-security-policy">`
+    /// (`csp_pragma_connected`) and `<meta http-equiv="content-language">` (its
     /// `content`'s first word, none if it has a comma, sets the document's
     /// pragma-set default language).
     pub(crate) fn pragma_connected(&self, node: NodeRef<'gc>) {
@@ -63,6 +64,16 @@ impl<'gc> Cx<'_, 'gc> {
             self.record_element_change(crate::ElementChange::MetaReferrer(self.node_id(node)));
         }
         let equiv = self.attribute_value_by_id(node, names::local::HTTP_EQUIV);
+        if let Some(equiv) = equiv {
+            let equiv = equiv.borrow();
+            let equiv = equiv.to_str();
+            if equiv.eq_ignore_ascii_case("content-security-policy") {
+                return self.csp_pragma_connected(node, false);
+            }
+            if equiv.eq_ignore_ascii_case("content-security-policy-report-only") {
+                return self.csp_pragma_connected(node, true);
+            }
+        }
         if !equiv.is_some_and(|equiv| {
             equiv
                 .borrow()

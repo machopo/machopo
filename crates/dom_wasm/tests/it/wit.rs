@@ -141,6 +141,7 @@ fn a_guest_gets_the_plain_members() {
             "Scheduling",
             "Storage",
             "StorageEvent",
+            "SecurityPolicyViolationEvent",
             "NetworkInformation",
             "Geolocation",
             "GeolocationPosition",

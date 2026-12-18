@@ -11312,6 +11312,52 @@ impl WebContents {
                     }
                 }
             }
+            RendererHostMsg::DidAddContentSecurityPolicies { frame, policies } => {
+                match self.frame_tree.lookup_local(renderer, *frame) {
+                    Some(LocalLookup::Current(node)) => {
+                        let Some(host) = self.frame_tree.host(node) else {
+                            return;
+                        };
+                        if local_root.is_some_and(|routed| routed != host.local_root) {
+                            return self.received_bad_message_from(
+                                hosts,
+                                renderer,
+                                BadMessageReason::ContentSecurityPolicyOfUnknownFrame,
+                            );
+                        }
+                        if host.crashed {
+                            return;
+                        }
+                        match self
+                            .frame_tree
+                            .add_content_security_policies(node, policies)
+                        {
+                            Ok(Some(added)) => {
+                                if added.renderer == renderer
+                                    && let Some(rph) = hosts.host_by_id(renderer)
+                                {
+                                    rph.set_loader_content_security_policies(
+                                        added.loader,
+                                        added.policies,
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                self.received_bad_message_from(hosts, renderer, reason);
+                            }
+                        }
+                    }
+                    Some(LocalLookup::Retired | LocalLookup::Speculative(_)) => {}
+                    None => {
+                        self.received_bad_message_from(
+                            hosts,
+                            renderer,
+                            BadMessageReason::ContentSecurityPolicyOfUnknownFrame,
+                        );
+                    }
+                }
+            }
             RendererHostMsg::DidChangeSrcDoc { frame, srcdoc } => {
                 let Ok(srcdoc) = std::str::from_utf8(srcdoc.as_ref()) else {
                     return self.received_bad_message_from(

@@ -19,6 +19,7 @@ mod clipboard;
 mod collections;
 mod conditional_features;
 mod cross_origin;
+mod csp;
 mod css_style;
 mod custom_elements;
 mod devtools;

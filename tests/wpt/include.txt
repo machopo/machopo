@@ -1139,6 +1139,34 @@ fetch/metadata/generated/worker-dedicated-importscripts.sub.html
 x-frame-options/
 content-security-policy/frame-ancestors/
 
+# Content Security Policy as a document carries it: a response's and a
+# `<meta>`'s policies, what local-scheme documents inherit, `img-src` (and
+# `default-src` for an image) where an image is asked for and at each
+# redirect, the console message and the `securitypolicyviolation` event.
+# What fails is what machopo doesn't check yet: every directive but
+# `img-src` and `frame-ancestors`, inline script and style, nonces, hashes
+# and `eval` (so the tests of samples, inline targets and source files),
+# requests from workers, reports sent to a server, service workers,
+# `filesystem:` URLs, favicons, SVG `<use>` and CSS filters' images, and
+# `upgrade-insecure-requests`. Besides those: a `javascript:` URL in an
+# iframe's `src` isn't run; a header whose value has a control character is
+# dropped by the HTTP library before the parser sees it
+# (`parsing/invalid-bytes.html`, the form feed cases of
+# `generic/only-valid-whitespaces-are-allowed.html`); an `about:srcdoc`
+# document traversed to has its parent's policies as they are then, not its
+# history entry's (`iframe-srcdoc-history-inheritance.html`); `'self'` in a
+# sandboxed `srcdoc` document's `<meta>` matches nothing
+# (`meta/sandbox-iframe.html`); a URL violation has no source file or line
+# (the four `securitypolicyviolation-block-*image*`, which Chrome and Safari
+# fail too).
+content-security-policy/parsing/
+content-security-policy/meta/
+content-security-policy/inheritance/
+content-security-policy/generic/
+content-security-policy/securitypolicyviolation/
+content-security-policy/img-src/
+content-security-policy/blob/
+
 # An iframe's `sandbox`: the flags its renderer parses and the browser
 # keeps and commits, the document's origin opaque without
 # `allow-same-origin`, scripting disabled without `allow-scripts`, what a

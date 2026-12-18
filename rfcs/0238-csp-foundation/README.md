@@ -1,7 +1,7 @@
 # RFC 0238：CSP 的底座
 
 - 開始日期：2026-12-18
-- 狀態：🚧 已排程：2026-12-18（已決定的事項第 1 到 5 條；第 1、2 段完成）
+- 狀態：🚧 已排程：2026-12-18（已決定的事項第 1 到 8 條；三段都完成，收尾在下一個 commit）
 - 進度和驗收：`progress.md`
 - 路線圖：RFC 0237 的 P1（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 
@@ -42,7 +42,7 @@ Content-Security-Policy: default-src 'self'
 ```
 
 - 這份文件裡別的 origin 的 `<img>`、CSS 的背景圖不載入；同源的圖片轉址到別的 origin 也不載入。
-- 每一張被擋的圖：console 一條訊息（照 Chromium 的文字），`<img>` 上一個 `securitypolicyviolation` 事件（冒泡到 document 和 window）。
+- 每一張被擋的圖：console 一條訊息（照 Chromium 的文字），document 上一個 `securitypolicyviolation` 事件（冒泡到 window）。
 - 同一份 policy 放在 `<meta>` 裡，從那個 `<meta>` 之後開始算。
 - 用 `Content-Security-Policy-Report-Only` 送時，圖片照樣載入，訊息和事件照發。
 - 這份文件的 `about:blank`、`srcdoc` 的 iframe、它做的 `blob:` 文件裡的圖片照同一份 policy。
@@ -86,18 +86,28 @@ Content-Security-Policy: default-src 'self'
 
 ### `<meta>`、Report-Only、`img-src` 和違規（第 3 段）
 
-- **`<meta>`**：在 `<head>` 裡、連進文件時算一次（照 `<meta name=referrer>` 的路：`dom` 記下、`dom_api` 處理）。`Report-Only` 的 `<meta>` 不算（console 一條訊息）；`<meta>` 的 policy 裡的 `frame-ancestors`、`sandbox`、`report-uri` 不算（CSP3）。renderer 自己加進文件的 policy，再告訴 Browser（新訊息，照 `DidUpdateReferrerPolicy`）：Browser 加進那個 frame 的 policy 容器和 loader，之後的繼承和 P2 的導覽檢查才看得到。它是 renderer 的宣稱；只能加 policy，加了只會更嚴。
-- **`img-src`**：`<img>` 和 CSS 的圖片在請求送出之前查；renderer 收到 `ReceivedRedirect` 時對新的 URL 再查一次（轉過址、不看 path），不准就不跟、當成載入失敗。
+- **`<meta>`**：
+  - 有 `<head>` 祖先（任何一層；三家都是看祖先，不是看是不是 `<head>` 的子節點）、連進文件時算一次，連著的時候 `http-equiv` 或 `content` 改了再算一次（照 `<meta name=referrer>` 的路）。policy 只會加：改了 `content` 是多加一份，原本那份留著（Blink 的 `HttpEquiv::Process` 也是）。shadow tree 裡的、沒有視窗的文件的（`DOMParser`、`<template>`）不算。`Report-Only` 的和 `<head>` 外面的不算，各說一條 console 訊息（Chromium 的文字）；`<meta>` 的 policy 裡的 `frame-ancestors`、`sandbox`、`report-uri` 不算（CSP3）。
+  - renderer 自己加進文件的 policy，再告訴 Browser（`DidAddContentSecurityPolicies`，照 `DidUpdateReferrerPolicy`）：Browser 加進那個 frame 的 policy 容器和 loader，之後的繼承（子 frame、`blob:` URL、worker）和 P2 的導覽檢查才看得到。訊息只帶每份 policy 的原文（最多 32 份、每份 64 KiB）和一個「超過了」的旗標；是 enforce、是 `<meta>` 來的、`'self'` 是誰，Browser 照它 commit 的那份文件自己說，renderer 沒有辦法說一份 policy 只是 report-only。原文裡有逗號（不是 parser 切出來的一份）、frame 不是這個 renderer 的，是 bad message。它仍然是 renderer 的宣稱：只能加，加了只會更嚴。
+  - **`'self'`**：文件的 URL 的；URL 是 `about:`、`blob:`、`data:` 的文件用它的 origin（Chromium 的 `ParseContentSecurityPolicies` 拿 security origin）。origin 是 opaque 的話沒有 `'self'`，什麼都不合。和另外兩家不一樣的地方：Chromium 對 opaque 的 origin 拿它的 precursor，WebKit 拿 owner 文件的 origin（`Document::initSecurityContext` 的 `updateSourceSelf`），所以 sandboxed 的 `srcdoc` 文件的 `<meta>` 的 `'self'` 在它們是 parent 的 origin，在 machopo 什麼都不合。machopo 的 opaque origin 不記它從哪裡來；不合比合錯安全。WPT 的 `meta/sandbox-iframe.html` 因此不過，記在 `docs/limitations.md`。
+  - **超過上限**（已決定的事項第 4 條）：那個 `<meta>` 給的全部不算，換成一份「全部不准」的，一份文件只加一次；renderer 的清單因此最多 33 份。兩邊用同一個函式算（`site::csp::added_by_meta`），清單才會一樣。
+- **`img-src`**：
+  - **查的地方是文件「要」這個 URL 的時候，在各文件共用的東西之前**（補已決定的事項第 6 條的「送出請求的地方」）：同一個 DOM 的文件共用一份 available images 的清單，只在真的送請求時查的話，另一份文件載過的圖這份文件不用送請求就拿得到。Blink 也是每個 fetcher 在 memory cache 之前查（`ResourceFetcher::RequestResource` 先 `CanRequest`）。所以有三個點、同一個函式：`<img>` 的請求（microtask 裡）、「update the image data」的兩條同步捷徑（清單裡已經有的當場拿、正在載入的當場等：先不出聲地問一次，不准的改走 microtask，在那裡查、說、失敗）、CSS 的背景（style 列出 URL、`FrameView` 向 DOM 要的時候；被拒絕的 `FrameView` 記著，同一份文件同一個 URL 只說一次）。
+  - 被擋的圖片：不送請求，和載入失敗一樣是壞掉的圖、發 `error`。DevTools 的 Network 沒有它的紀錄（請求沒有發生）。
+  - **轉址**：renderer 收到 `ReceivedRedirect` 時對新的 URL 再查一次（轉過址、不看 path），不准就不送 `FollowRedirect`、送 `CancelResource`，請求以新的 `NetErrorCode::BlockedByCsp`（`ERR_BLOCKED_BY_CSP`）結束：DevTools 的 `Network.loadingFailed` 的 `blockedReason` 是 `csp`，console 不另外寫一條「Failed to load resource」（違規的訊息已經說了）。只對送出請求的那份文件查：同一個 DOM 裡另一份同 origin 的文件在等同一個快取項目時，它的 policy 只查過原本的 URL（`docs/limitations.md`）。
 - **違規**：
-  - console：照 Chromium 的文字（「Refused to load the image '…' because it violates the following Content Security Policy directive: …」），走現有的 `AddMessageToConsole`，DevTools 跟著看得到。
-  - 事件：`SecurityPolicyViolationEvent`（`documentURI`、`referrer`、`blockedURI`、`effectiveDirective`、`violatedDirective`、`originalPolicy`、`disposition`、`statusCode`、`sourceFile`、`lineNumber`、`columnNumber`、`sample`），目標是那個元素（還連在文件上時），否則 document；冒泡、composed。`blockedURI` 是轉址之前的 URL（renderer 本來就知道的那個）。
+  - console：照 Chromium 的 `ReportViolationForCheckSource` 的文字（「Loading the image '…' violates the following Content Security Policy directive: "…". The action has been blocked.」，加上 fallback 和 `*` 的兩種附註；超過 1024 字元的 URL 中間省略），enforce 的是 error、report-only 的是 info，來源是 security，走現有的 console 的路，DevTools 的 `Log.entryAdded` 跟著看得到（已決定的事項第 8 條：不做 `Audits.issueAdded`）。轉址被擋時訊息裡的 URL 是轉到的那個（Chromium 也是），只有 DevTools 看得到；頁面看得到的 `blockedURI` 是轉址之前的。
+  - 事件：`SecurityPolicyViolationEvent`（`documentURI`、`referrer`、`blockedURI`、`effectiveDirective`、`violatedDirective`、`originalPolicy`、`disposition`、`statusCode`、`sourceFile`、`lineNumber`、`columnNumber`、`sample`），目標是 document（已決定的事項第 7 條：URL 的違規沒有元素；發在元素上的是 inline 的違規，P3），冒泡、composed、不可取消，在自己的 task 裡（排在那張圖的 `error` 前面）。`documentURI` 和 `blockedURI` 照 Chromium 的 `StripURLForUseInReport`：`http`、`https`、`ws`、`wss` 以外的只留 scheme，其餘去掉 fragment 和帳號密碼。`statusCode` 是文件的回應的。
+  - **`sourceFile`、`lineNumber`、`columnNumber` 對 URL 的違規是空的和 0**：請求是在 microtask 或算 style 時發出的，那時沒有在跑的 script（Blink 只在有在跑的 script 時填）。WPT 的四個 `securitypolicyviolation-block-*image*` 要的是設 `src` 的那一行 script；wpt.fyi 上（2026-12-19 查）Firefox 過，Chrome、Edge、Safari 不過。要過得在設 `src` 時記下位置、帶到 microtask，放「之後的可能」。
+  - worker 裡事件發在它的 global：這一段沒有會在 worker 裡查的請求（worker 不載圖），P2 加 `connect-src` 等的時候接。
   - `originalPolicy` 是那份 policy 的原文，所以原文要留著（不管線上傳什麼）。
+  - **解析時的訊息**（`Policy::errors`）：文件 commit 時和 `<meta>` 加 policy 時各說一次，說的是拿到 policy 的那份文件的 renderer（Browser 的那份不留訊息）。
 
 ### 測試
 
 - **第 1 段**：`site` 的單元測試（解析、比對、fallback；Chromium 的 `csp_source_unittest.cc`、`csp_source_list_unittest.cc` 的案例照搬）；`frame_ancestors.rs` 現有的測試和 WPT 的 `content-security-policy/frame-ancestors/` 不變。
 - **第 2 段**：Browser 的整合測試（真的 renderer）看 frame tree 上每一種繼承的 policy 對不對（`about:blank`、`srcdoc`、`data:`、`blob:`、`javascript:`、history），和超過上限的回應被拒絕；Browser 的單元測試看 commit 的訊息和 shared worker 的啟動訊息帶的 policy、worker 的三種腳本；`protocol` 的上限和來回的測試；renderer、`dom_api`、`dom_js` 的測試看文件和 worker 的 global 拿到的；`shell` 的端到端看 console 的訊息和錯誤頁；`sanity.py boundary`。
-- **第 3 段**：`dom_api`、`dom_js` 對假的 `LoadSink`（被擋的圖片沒有送出請求、轉址不跟、事件的每個欄位）；端到端的 console 訊息；WPT 的 `content-security-policy/` 的 `parsing/`、`meta/`、`inheritance/`、`generic/`、`securitypolicyviolation/`、`img-src/`、`blob/`（只用得到 `img-src` 和 `default-src` 的那些會過，其餘記成預期失敗，P2、P3 再收）。
+- **第 3 段**：`site` 的單元測試（一個請求對每份 policy 的違規、訊息的文字、報告用的 URL、`<meta>` 加的 policy 和上限）；`dom` 的整合測試（共用的清單之前查、兩條捷徑、背景、轉址、違規的每個欄位、沒有視窗的文件）；`dom_js`（`<meta>` 的每一條規則、被擋的圖片沒有送出請求、事件的欄位和目標、report-only、建構子）；`protocol`（`<meta>` 的訊息型別、`BlockedByCsp`）；`renderer`（被擋的背景）；Browser 的整合測試（真的 renderer：`<meta>` 的 policy 到 Browser 的容器和它之後的繼承、轉址不跟、`javascript:` URL 的文件、三種 bad message）；`shell` 的端到端（console 的訊息、`Network.loadingFailed`）；WPT 的 `content-security-policy/` 的 `parsing/`、`meta/`、`inheritance/`、`generic/`、`securitypolicyviolation/`、`img-src/`、`blob/`（只用得到 `img-src` 和 `default-src` 的那些會過，其餘記成預期失敗，P2、P3 再收）。
 - 每一段：mutation test。
 
 ### 分階段
@@ -140,6 +150,9 @@ RFC 0237 的 `details.md` 的「三家的做法」。這份另外讀的（Chromi
    - 依據：三家的 CSP 程式裡都沒有自己的上限（讀過的檔案裡找不到），header 的由 HTTP 的 header 上限擋著（machopo 用 hyper 的預設：HTTP/1 整個 head 8192 + 4096 × 100 bytes，HTTP/2 的 header list 16 KiB），`<meta>` 的三家都沒有；machopo 跨 process 的每個欄位都要有上限。HTTP Archive 的 Web Almanac 2021 的 Security 一章：CSP 的 header 中位數 75 bytes、第 90 百分位 389 bytes（desktop）、最長的 43,488 bytes，所以 64 KiB；32 份沒有數據，是估的（一個 commit 最壞多帶 2 MiB）。
    - 不選一律換成「全部不准」：一條規則，但 P2、P3 做完之前它只擋得住圖片，頁面壞掉又沒有錯誤頁說明。不選靠 HTTP library 的上限：上限綁在別人的預設值上，`<meta>` 還是要另外定。
 5. **policy 容器裡放不可變的共用清單（`Arc<[Policy]>`）**（第 2 段開始時）：`PolicyContainer` 不再是 `Copy`；複製只加計數，`<meta>` 加一份時換一個新的清單。用 `Arc` 的理由：沒有單一的擁有者（frame 的節點、它的每個 loader、`blob:` URL、history 的一筆、worker 都拿著，`blob:` URL 和 history 活得比文件久），loader 的表和 `blob:` 的登記表 IO thread 也讀。不選每次深複製（Chromium 的 `mojo::Clone`；Firefox 的 `InitFromOther` 和 WebKit 的 `copyStateFrom` 是拿原文重新解析，也是各自一份）：每個 loader、每個 `blob:` URL 都複製一份原文和解析的結果。不選容器維持 `Copy`、只放編號、policy 放 Browser 的表：什麼時候釋放要自己管，等於手寫計數，IO thread 讀表要鎖。
+6. **抓資源的檢查放在 renderer 送出請求的那一個地方，照請求的 destination 查表**（2026-12-19，第 3 段開始時）：這一段的表只有 `Image` 對 `img-src`，P2 加列；轉址在收到 `ReceivedRedirect` 時再查，不准就取消。三家都是一個地方加轉址再查一次（讀原始碼）：Chromium 的 `BaseFetchContext::CanRequestInternal` 和 `ResourceLoader` 的轉址、Firefox 的 `CSPService::ShouldLoad` 和 `ConsultCSPForRedirect`、WebKit 的 `CachedResourceLoader::allowedByContentSecurityPolicy` 和 `canRequestAfterRedirection`。不選每種元素各自查（`<img>`、CSS 的圖片各寫一次）：出發點一多就會漏，P2 的每個 directive 都要再找一遍。
+7. **URL 的違規的事件發在 document**（2026-12-19）：更正這份原本寫的「發在 `<img>` 上」。CSP3 的「create a violation object for request」不設元素，「report a violation」在 target 是 null 時用 global 的 Document；Chromium 的 `csp_directive_list.cc` 對 URL 的違規傳 `element = nullptr`，`ExecutionContextCSPDelegate::DispatchViolationEventInternal` 就發在 document。發在元素上的是 inline 的違規（P3）。Firefox 和 WebKit 這一點沒有讀；WPT 的 `securitypolicyviolation/` 是共同的依據。不選發在元素上：不合規範，WPT 的 `targeting.html` 會不過。
+8. **DevTools 的出口只有 console 的訊息**（2026-12-19）：走現有的 `AddMessageToConsole`，`Log.entryAdded` 跟著有。不選另外發 `Audits.issueAdded`（Chromium 兩個都發，`AuditsIssue::CreateContentSecurityPolicyIssue`）：machopo 還沒有 Issues 這條路，為了 CSP 一種開它不值得，放「之後的可能」。
 
 ## 待決定
 
@@ -148,3 +161,10 @@ RFC 0237 的 `details.md` 的「三家的做法」。這份另外讀的（Chromi
 ## 之後的可能
 
 - 路線圖的 P2、P3、P4、R。
+- DevTools 的 Issues（`Audits.issueAdded` 的 `ContentSecurityPolicyIssueDetails`）：Chromium 每個違規除了 console 的訊息還發一個 issue。
+- URL 的違規的來源位置（`sourceFile`、`lineNumber`、`columnNumber`）：在 script 設 `src` 時記下位置，帶到送請求的 microtask。WPT 的四個 `securitypolicyviolation-block-*image*` 靠它，目前只有 Firefox 過。
+- opaque origin 記它從哪裡來（Chromium 的 precursor）：sandboxed 的 `srcdoc` 文件的 `<meta>` 的 `'self'` 才能是 parent 的 origin。P4 做 `sandbox` 時一起看。
+- 背景圖在 `<meta>` 加 policy 之後重新查：`FrameView` 已經拿到的背景圖，之後的 `<meta>` 不准它了，新套用同一個 URL 的元素仍然畫得出來（`<img>` 每次都查）。
+- 值裡有控制字元的 policy header：hyper 把那一行整個丟掉，文件少一份 policy（三個引擎只丟那個 directive）。要 HTTP 的 library 把這種 header 留下來，或至少說出它丟了哪一個，才能照規範或改成「全部不准」；F（`nosniff` 那一份）動 `net` 的回應時一起看。
+- `about:srcdoc` 的文件的 policy 記在 history entry 裡：上一頁回去時拿回那時候的，不是 parent 現在的（WPT 的 `inheritance/iframe-srcdoc-history-inheritance.html`）。
+- `javascript:` URL 當 iframe 的 `src` 時執行、結果是字串時取代文件（`window.open` 的也是）：`inheritance/` 有十來個 subtest 用它寫出要測的文件，和 CSP 無關。

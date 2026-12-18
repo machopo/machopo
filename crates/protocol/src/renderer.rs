@@ -2723,6 +2723,17 @@ pub enum RendererHostMsg {
         frame: crate::LocalFrameToken,
         policy: crate::network::ReferrerPolicy,
     },
+    /// `PolicyContainerHost::AddContentSecurityPolicies`: `frame`'s active
+    /// document's `<meta>` gave it `policies`, which it enforces from now
+    /// on; the browser adds them to the frame's policy container and its
+    /// loader's, for the documents and workers that inherit them. A frame
+    /// this renderer does not own, and a text that is more than one
+    /// policy's, is a bad message.
+    /// @boundary size=bounded(2MiB); retain=frame-tree; auth=frame-owner
+    DidAddContentSecurityPolicies {
+        frame: crate::LocalFrameToken,
+        policies: crate::content_security_policy::WireMetaContentSecurityPolicies,
+    },
     /// `FrameHost::DidChangeSrcDoc`: child frame `frame`'s iframe's `srcdoc`
     /// is `srcdoc` now (empty without one), as the frame was made and as
     /// the attribute changes: the browser keeps it, for the frame's

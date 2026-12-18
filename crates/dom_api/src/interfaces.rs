@@ -60,21 +60,22 @@ use crate::typed::{
     PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined, PromiseRejectionEventObject,
     RadioNodeListObject, RadioNodeListOrElement, ReaderError, ReaderResult, Records, RelatedTarget,
     RenderingContext, RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii,
-    ScreenOrientationObject, Sequence, Serialized, ShadowRootListArg, SharedWorkerObject,
-    SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables,
-    StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject, StringOrNumber,
-    StringPairs, StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject,
-    TextEventObject, TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg,
-    ToggleSourceObject, TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise,
-    UaLowEntropyJson, UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject,
-    VisualViewportObject, WakeLockSentinelObject, WebIdlFloat, WebSocketObject,
-    WebSocketProtocolsArg, WebSocketSendData, WhatToShow, WheelEventObject, WindowProxy,
-    WorkerObject, XhrEventTargetObject, XhrObject, XhrResponse, XhrUploadObject,
+    ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence, Serialized,
+    ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg,
+    SignalMember, SignalObject, Slottables, StaticRangeInitArg, StaticRangeListArg,
+    StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs, StringSequence, Strings,
+    SubmitEventObject, SubmitterObject, TargetObject, TextEventObject, TimelineArg, TimerHandler,
+    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
+    U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
+    Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
+    WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
+    WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
+    XhrResponse, XhrUploadObject,
 };
 use crate::window::NavigationUrl;
 use crate::{
     abort, activation, animation, animation_frame, animations, attr, blob, broadcast_channel,
-    canvas, character_data, child_node, clipboard, collection, computed_style, cookie, crypto,
+    canvas, character_data, child_node, clipboard, collection, computed_style, cookie, crypto, csp,
     css_namespace, css_style, css_style_sheet, cssom, custom_elements, dataset, dialog, document,
     document_loader, document_type, dom_implementation, effect, element, event, event_target,
     eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
@@ -1866,6 +1867,47 @@ crate::declare! {
         storageArea: Option<StorageAreaObject<T::Node>> = None,
     }
 
+    // CSP's event of a violation: what a policy refused, and which policy.
+    #[exposed(Window, Worker)]
+    interface SecurityPolicyViolationEvent : Event [type = SecurityPolicyViolationEventObject] {
+        #[front]
+        constructor(r#type: DomString, eventInitDict?: SecurityPolicyViolationEventInit) =
+            csp::construct_violation_event;
+        attribute documentURI: DomString, get = csp::document_uri;
+        attribute referrer: DomString, get = csp::referrer;
+        attribute blockedURI: DomString, get = csp::blocked_uri;
+        attribute effectiveDirective: DomString, get = csp::effective_directive;
+        attribute violatedDirective: DomString, get = csp::violated_directive;
+        attribute originalPolicy: DomString, get = csp::original_policy;
+        attribute sourceFile: DomString, get = csp::source_file;
+        attribute sample: DomString, get = csp::sample;
+        attribute disposition: DomString, get = csp::disposition;
+        attribute statusCode: u16, get = csp::status_code;
+        attribute lineNumber: u32, get = csp::line_number;
+        attribute columnNumber: u32, get = csp::column_number;
+    }
+
+    // `disposition`: `SecurityPolicyViolationEventDisposition`'s value,
+    // checked by the constructor.
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary SecurityPolicyViolationEventInit {
+        bubbles: bool = false,
+        cancelable: bool = false,
+        composed: bool = false,
+        documentURI: String = String::new(),
+        referrer: String = String::new(),
+        blockedURI: String = String::new(),
+        violatedDirective: String = String::new(),
+        effectiveDirective: String = String::new(),
+        originalPolicy: String = String::new(),
+        sourceFile: String = String::new(),
+        sample: String = String::new(),
+        disposition: String = String::from("enforce"),
+        statusCode: u16 = 0,
+        lineNumber: u32 = 0,
+        columnNumber: u32 = 0,
+    }
+
     // Network Information's `connection`, with the members Chrome has on
     // the desktop (not `type`, `downlinkMax` and `ontypechange`, which it
     // has on Android and ChromeOS only), `onchange` first as in Blink's
@@ -3264,6 +3306,8 @@ crate::declare! {
     interface HTMLMetaElement : HTMLElement [element html meta] {
         #[ce_reactions]
         attribute name: DomString, get = html::name, set = html::set_name;
+        #[ce_reactions]
+        attribute httpEquiv: DomString, get = reflect::string::<{ local::HTTP_EQUIV }>, set = reflect::set_string::<{ local::HTTP_EQUIV }>;
         #[ce_reactions]
         attribute content: DomString, get = html::content, set = html::set_content;
     }

@@ -59,6 +59,13 @@ pub enum BadMessageReason {
     /// A `DidUpdateReferrerPolicy` notification naming a frame token this
     /// renderer does not own (or routed through the wrong local root).
     ReferrerPolicyOfUnknownFrame,
+    /// A `DidAddContentSecurityPolicies` notification naming a frame token
+    /// this renderer does not own (or routed through the wrong local root).
+    ContentSecurityPolicyOfUnknownFrame,
+    /// A `<meta>`'s policy text (`DidAddContentSecurityPolicies`) that is
+    /// more than one policy's: the renderer's parser splits them at the
+    /// commas.
+    InvalidContentSecurityPolicy,
     /// A commit of a navigation the browser didn't send the frame to commit
     /// (or has heard of), or the renderer's own of something but a child
     /// frame's `javascript:` URL (Chromium's
@@ -312,6 +319,14 @@ impl BadMessageReason {
                 check: "renderer only sends DidUpdateReferrerPolicy for live local frames; browser absorbs Retired and Speculative tokens until AckFrameLifecycleEpoch",
                 test: "crates/browser/src/web_contents.rs; crates/browser/src/frame_tree.rs",
             },
+            Self::ContentSecurityPolicyOfUnknownFrame => BadMessageGuard::SenderChecked {
+                check: "renderer only sends DidAddContentSecurityPolicies for a document a live local frame shows; browser absorbs Retired and Speculative tokens until AckFrameLifecycleEpoch",
+                test: "crates/browser/tests/it/content_security_policy.rs",
+            },
+            Self::InvalidContentSecurityPolicy => BadMessageGuard::SenderChecked {
+                check: "dom's csp_pragma_connected parses a <meta>'s content with site::csp::parse, which splits it at commas, and sends each policy's own text",
+                test: "crates/browser/tests/it/content_security_policy.rs; crates/dom_js/tests/it/csp.rs",
+            },
             Self::CommitOfNoNavigation => BadMessageGuard::SenderChecked {
                 check: "renderer only sends DidCommitNavigation for browser-issued CommitNavigation IDs or javascript: RENDERER_COMMIT on committed child frames (skipping uncommitted SwapRemoteToLocal locals), while retired hosts absorb stale commits",
                 test: "crates/browser/src/frame_tree.rs; crates/renderer/src/render_thread/documents.rs",
@@ -478,6 +493,8 @@ impl BadMessageReason {
             Self::StateOfUnknownFrame => "StateOfUnknownFrame",
             Self::FocusUnknownFrame => "FocusUnknownFrame",
             Self::ReferrerPolicyOfUnknownFrame => "ReferrerPolicyOfUnknownFrame",
+            Self::ContentSecurityPolicyOfUnknownFrame => "ContentSecurityPolicyOfUnknownFrame",
+            Self::InvalidContentSecurityPolicy => "InvalidContentSecurityPolicy",
             Self::CommitOfNoNavigation => "CommitOfNoNavigation",
             Self::CommitOfAnotherUrl => "CommitOfAnotherUrl",
             Self::DocumentRequest => "DocumentRequest",
@@ -545,6 +562,8 @@ mod tests {
         BadMessageReason::StateOfUnknownFrame,
         BadMessageReason::FocusUnknownFrame,
         BadMessageReason::ReferrerPolicyOfUnknownFrame,
+        BadMessageReason::ContentSecurityPolicyOfUnknownFrame,
+        BadMessageReason::InvalidContentSecurityPolicy,
         BadMessageReason::CommitOfNoNavigation,
         BadMessageReason::CommitOfAnotherUrl,
         BadMessageReason::DocumentRequest,

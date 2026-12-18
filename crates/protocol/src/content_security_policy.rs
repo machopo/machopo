@@ -125,6 +125,63 @@ impl WireContentSecurityPolicies {
     }
 }
 
+/// The policies a document's `<meta>` gave it, as its renderer tells the
+/// browser (Chromium's `PolicyContainerHost::AddContentSecurityPolicies`):
+/// their texts alone. That they are enforced and a `<meta>`'s, and what
+/// `'self'` is for them, the browser says itself of the document it
+/// committed: a renderer doesn't get to say a policy only reports.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, MaxWireLen)]
+pub struct WireMetaContentSecurityPolicies {
+    /// Each one policy's text (no comma).
+    pub texts: BoundedVec<BoundedString<MAX_POLICY_TEXT_BYTES>, MAX_POLICIES>,
+    /// The `<meta>`s gave more than a document carries: the renderer has
+    /// the policy that refuses everything in their place, and so does the
+    /// browser.
+    pub and_deny_all: bool,
+}
+
+impl WireMetaContentSecurityPolicies {
+    /// `texts` for the wire. The renderer keeps a document's within the
+    /// limits, so all of them fit; one that doesn't is stood for by
+    /// [`Self::and_deny_all`].
+    pub fn new(texts: &[String], and_deny_all: bool) -> Self {
+        let mut wire = Self {
+            texts: BoundedVec::default(),
+            and_deny_all,
+        };
+        for text in texts {
+            let carried = BoundedString::try_new(text.as_str())
+                .is_ok_and(|text| wire.texts.try_push(text).is_ok());
+            wire.and_deny_all |= !carried;
+        }
+        wire
+    }
+
+    /// The policies of [`Self::texts`], each parsed as an enforced
+    /// `<meta>`'s of a document whose `'self'` is `self_source`. None for
+    /// a text that is more than one policy's: the renderer's parser
+    /// splits them.
+    pub fn to_site(&self, self_source: &SelfSource) -> Option<Vec<Policy>> {
+        let mut policies = Vec::with_capacity(self.texts.len());
+        for text in &self.texts {
+            if text.as_str().contains(',') {
+                return None;
+            }
+            policies.push(Policy::parse(
+                text.as_str(),
+                Disposition::Enforce,
+                Delivery::Meta,
+                self_source,
+            ));
+        }
+        Some(policies)
+    }
+}
+
+const _: () = assert!(WireMetaContentSecurityPolicies::IS_FULLY_BOUNDED);
+const _: () =
+    assert!(WireMetaContentSecurityPolicies::MAX_WIRE_LEN < crate::bounded::MAX_MESSAGE_WIRE_LEN);
+
 const _: () = assert!(WireContentSecurityPolicies::IS_FULLY_BOUNDED);
 const _: () =
     assert!(WireContentSecurityPolicies::MAX_WIRE_LEN < crate::bounded::MAX_MESSAGE_WIRE_LEN);
@@ -342,5 +399,82 @@ mod tests {
         let mut bytes = Vec::new();
         ipc::codec::encode(&wire, &mut ipc::codec::NoRegions, &mut bytes).unwrap();
         assert_eq!(bytes.len(), WireContentSecurityPolicies::MAX_WIRE_LEN);
+    }
+
+    /// A `<meta>`'s policies cross as their texts and are the browser's
+    /// to parse: enforced, a `<meta>`'s, with the `'self'` it says.
+    #[test]
+    fn a_metas_policies_cross_as_texts_the_browser_parses() {
+        let texts = ["img-src 'self'".to_owned(), "bogus; img-src *".to_owned()];
+        let wire = WireMetaContentSecurityPolicies::new(&texts, false);
+        let mut bytes = Vec::new();
+        ipc::codec::encode(&wire, &mut ipc::codec::NoRegions, &mut bytes).unwrap();
+        let got: WireMetaContentSecurityPolicies =
+            ipc::codec::decode(&bytes, &mut ipc::codec::NoRegions).unwrap();
+        assert_eq!(got, wire);
+        assert!(!got.and_deny_all);
+        let policies = got.to_site(&own()).expect("one policy each");
+        assert_eq!(
+            policies,
+            [
+                parse("img-src 'self'", Disposition::Enforce, Delivery::Meta),
+                parse("bogus; img-src *", Disposition::Enforce, Delivery::Meta),
+            ]
+        );
+        assert_eq!(policies[0].self_source(), &own());
+        // Nothing given: nothing, and not everything refused.
+        let none = WireMetaContentSecurityPolicies::new(&[], false);
+        assert_eq!(none, WireMetaContentSecurityPolicies::default());
+        assert_eq!(none.to_site(&own()), Some(Vec::new()));
+        assert!(WireMetaContentSecurityPolicies::new(&[], true).and_deny_all);
+    }
+
+    /// A text that is two policies' isn't one the renderer's parser
+    /// leaves: the browser has none of them.
+    #[test]
+    fn a_metas_text_of_two_policies_is_refused() {
+        let wire = WireMetaContentSecurityPolicies {
+            texts: BoundedVec::try_new(vec![
+                BoundedString::try_new("img-src *").unwrap(),
+                BoundedString::try_new("img-src a.example, img-src b.example").unwrap(),
+            ])
+            .unwrap(),
+            and_deny_all: false,
+        };
+        assert_eq!(wire.to_site(&own()), None);
+    }
+
+    /// What doesn't fit the wire is stood for by the flag: a text too
+    /// long, a text past the count. The ones that fit still cross.
+    #[test]
+    fn a_metas_policies_past_the_wires_limits_say_everything_is_refused() {
+        let long = "a".repeat(MAX_POLICY_TEXT_BYTES + 1);
+        let fits = "a".repeat(MAX_POLICY_TEXT_BYTES);
+        let wire = WireMetaContentSecurityPolicies::new(
+            &[long, fits.clone(), "img-src *".to_owned()],
+            false,
+        );
+        assert!(wire.and_deny_all);
+        let texts: Vec<&str> = wire.texts.iter().map(BoundedString::as_str).collect();
+        assert_eq!(texts, [fits.as_str(), "img-src *"]);
+
+        let many = vec!["img-src *".to_owned(); MAX_POLICIES];
+        let wire = WireMetaContentSecurityPolicies::new(&many, false);
+        assert!(!wire.and_deny_all);
+        assert_eq!(wire.texts.len(), MAX_POLICIES);
+        let more = vec!["img-src *".to_owned(); MAX_POLICIES + 1];
+        let wire = WireMetaContentSecurityPolicies::new(&more, false);
+        assert!(wire.and_deny_all);
+        assert_eq!(wire.texts.len(), MAX_POLICIES);
+    }
+
+    /// The longest texts, as many as there can be, encode to the bound.
+    #[test]
+    fn the_most_meta_policies_encode_to_the_bound() {
+        let texts = vec!["a".repeat(MAX_POLICY_TEXT_BYTES); MAX_POLICIES];
+        let wire = WireMetaContentSecurityPolicies::new(&texts, true);
+        let mut bytes = Vec::new();
+        ipc::codec::encode(&wire, &mut ipc::codec::NoRegions, &mut bytes).unwrap();
+        assert_eq!(bytes.len(), WireMetaContentSecurityPolicies::MAX_WIRE_LEN);
     }
 }

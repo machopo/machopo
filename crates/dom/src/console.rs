@@ -18,6 +18,7 @@ pub enum ConsoleSource {
 /// How grave it is (`Log.LogEntry`'s `level`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleLevel {
+    Info,
     Warning,
     Error,
 }

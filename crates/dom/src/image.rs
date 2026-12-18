@@ -334,6 +334,13 @@ enum CacheEntry {
     Loaded(Image, bool),
 }
 
+/// The document's Content Security Policy refused a request: it isn't
+/// made, nor waited for, and the console has been told. Whoever asks again
+/// is told again, so a caller that asks as often as it styles keeps what
+/// was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedByPolicy;
+
 /// An image the host is to fetch (`Dom::take_image_fetches`): its cache key
 /// (`url`, `cors`, `origin`), the document that asked first, and who in it
 /// asked (an `<img>`, or a stylesheet for a background).
@@ -920,7 +927,13 @@ impl<'gc> Cx<'_, 'gc> {
                 .and_then(Result::ok)
                 .map(|url| self.image_cache_key(document, url, cors))
         };
-        let available = selected
+        // One its document's policies refuse isn't taken from the list
+        // here: its request, made in the microtask, is refused there (and
+        // told once).
+        let listed = selected.clone().filter(|key| {
+            self.csp_would_allow_request(document, site::csp::RequestDestination::Image, &key.url)
+        });
+        let available = listed
             .as_ref()
             .and_then(|key| self.take_available_image(key, element));
         if let (Some(key), Some((image, origin_clean))) = (selected.clone(), available) {
@@ -973,7 +986,7 @@ impl<'gc> Cx<'_, 'gc> {
         // One the list is loading: waited for at once too (Blink's
         // `ShouldLoadImmediately`: its memory cache has it), the current
         // request this one, its `load` once it comes.
-        if let Some(key) = selected.clone().filter(|key| self.is_image_loading(key)) {
+        if let Some(key) = listed.filter(|key| self.is_image_loading(key)) {
             // (A microtask queued before finds this request waiting.)
             let waiting = self.read_requests(loader, |requests| {
                 let current = &requests.current;
@@ -1474,6 +1487,18 @@ impl<'gc> Cx<'_, 'gc> {
         loader: Gc<'gc, ImageLoader>,
         key: ImageCacheKey,
     ) {
+        // Its document's policies first: the list of available images is
+        // every document's of this DOM, and what one was allowed another
+        // may not be. A refused request is a broken image, as one whose
+        // load failed.
+        if !self.csp_allows_request(
+            self.document_of(element),
+            site::csp::RequestDestination::Image,
+            &key.url,
+        ) {
+            self.image_request_done(element, loader, &key, None, true);
+            return;
+        }
         match self.take_available_image(&key, element) {
             Some((image, origin_clean)) => {
                 self.image_request_done(element, loader, &key, Some(image), origin_clean);
@@ -1532,6 +1557,8 @@ impl<'gc> Cx<'_, 'gc> {
         referrer: Option<&Arc<str>>,
     ) -> Option<Image> {
         self.background_image_with_policy(url, document, referrer, crate::ReferrerPolicy::Default)
+            .ok()
+            .flatten()
     }
 
     /// [`Self::background_image`] with an explicit stylesheet `referrer_policy`
@@ -1543,9 +1570,17 @@ impl<'gc> Cx<'_, 'gc> {
         document: NodeId,
         referrer: Option<&Arc<str>>,
         referrer_policy: crate::ReferrerPolicy,
-    ) -> Option<Image> {
-        let doc_policy = self
-            .node_by_id(document)
+    ) -> Result<Option<Image>, RefusedByPolicy> {
+        let doc = self.node_by_id(document);
+        // Its document's policies before the list of available images, as
+        // an element's request's: the list is every document's of this
+        // DOM.
+        if let Some(doc) = doc
+            && !self.csp_allows_request(doc, site::csp::RequestDestination::Image, url)
+        {
+            return Err(RefusedByPolicy);
+        }
+        let doc_policy = doc
             .map(|doc| self.document_referrer_policy(doc))
             .unwrap_or_default();
         let effective_policy = referrer_policy.or_fallback(doc_policy).effective();
@@ -1556,7 +1591,7 @@ impl<'gc> Cx<'_, 'gc> {
         };
         let mut cache = self.changes.images.borrow_mut();
         cache.use_image(&key, document);
-        match cache.entries.get(&key) {
+        Ok(match cache.entries.get(&key) {
             Some(CacheEntry::Loaded(image, _)) => Some(image.clone()),
             Some(CacheEntry::Loading(_)) => {
                 cache.wait_as_background(key, document);
@@ -1577,7 +1612,7 @@ impl<'gc> Cx<'_, 'gc> {
                 cache.wait_as_background(key, document);
                 None
             }
-        }
+        })
     }
 
     /// Whether an image a background waits for is loading: what the load

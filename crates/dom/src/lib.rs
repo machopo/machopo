@@ -53,7 +53,12 @@ mod canvas;
 mod clipboard;
 mod collection;
 mod console;
+mod csp;
 pub use console::{ConsoleLevel, ConsoleNote, ConsoleSource};
+pub use csp::{
+    AddedContentSecurityPolicies, SecurityPolicyViolationEventData,
+    SecurityPolicyViolationEventValues,
+};
 mod crypto;
 mod cssom;
 mod custom_element;
@@ -237,7 +242,7 @@ pub use idle::{IdleCallback, IdleDeadline};
 pub use ids::{WindowNamed, id_table_changes_for_testing, id_walks};
 pub use image::{
     Image, ImageCacheKey, ImageDecode, ImageEvent, ImageFetch, ImageForCanvas, ImageLoader,
-    ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction,
+    ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction, RefusedByPolicy,
 };
 pub use indexed_db::{
     DomStringList, IdbContextData, IdbCursor, IdbCursorDir, IdbCursorState, IdbFactory, IdbIndex,
@@ -1405,6 +1410,9 @@ struct Changes {
     /// The messages for the page's console, until the host takes them
     /// (`console`).
     console: console::ConsoleNotes,
+    /// The policies `<meta>`s gave documents, until the host takes them
+    /// (`csp`).
+    csp: csp::CspChanges,
     /// The next task's number (`tasks`).
     task_sequence: Cell<u64>,
     /// What wakes this DOM's thread for its ports' messages from other

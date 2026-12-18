@@ -1,0 +1,1010 @@
+# Step 3: the policies a `<meta>` gives, `img-src` where an image is asked
+# for, what a violation tells, and the browser's copy.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+timeout = 1800
+
+
+# --- site::csp: a request against the policies ---
+
+[[mutant]]
+name = "an image is asked of another directive"
+file = "crates/site/src/csp.rs"
+from = '''            Self::Image => Directive::ImgSrc,'''
+to = '''            Self::Image => Directive::MediaSrc,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a violation names where the redirect led"
+file = "crates/site/src/csp.rs"
+from = '''                blocked_url: before_redirects.clone(),'''
+to = '''                blocked_url: url.clone(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a redirect is matched by the url first asked for"
+file = "crates/site/src/csp.rs"
+from = '''            let refusal = policy.refuses_url(effective, url, redirected)?;'''
+to = '''            let refusal = policy.refuses_url(effective, before_redirects, redirected)?;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a redirect is matched with its path"
+file = "crates/site/src/csp.rs"
+from = '''            let refusal = policy.refuses_url(effective, url, redirected)?;'''
+to = '''            let refusal = policy.refuses_url(effective, url, false)?;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "every violation is an enforced policy's"
+file = "crates/site/src/csp.rs"
+from = '''                disposition: policy.disposition,
+                blocked_url'''
+to = '''                disposition: Disposition::Enforce,
+                blocked_url'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a report-only violation blocks"
+file = "crates/site/src/csp.rs"
+from = '''        self.disposition == Disposition::Enforce
+    }
+}
+
+/// The violations of'''
+to = '''        true
+    }
+}
+
+/// The violations of'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "no violation blocks"
+file = "crates/site/src/csp.rs"
+from = '''        self.disposition == Disposition::Enforce
+    }
+}
+
+/// The violations of'''
+to = '''        false
+    }
+}
+
+/// The violations of'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the fallback note is for the directive itself"
+file = "crates/site/src/csp.rs"
+from = '''    if refusal.directive != effective {
+        message.push_str'''
+to = '''    if refusal.directive == effective {
+        message.push_str'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "no note about what * leaves out"
+file = "crates/site/src/csp.rs"
+from = '''    if refusal.list.allows_star() {'''
+to = '''    if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a report-only violation says it was blocked"
+file = "crates/site/src/csp.rs"
+from = '''        Disposition::Enforce => " The action has been blocked.",
+        Disposition::Report => {'''
+to = '''        Disposition::Report => " The action has been blocked.",
+        Disposition::Enforce => {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a url at the limit is elided"
+file = "crates/site/src/csp.rs"
+from = '''    if url.len() <= WHOLE {'''
+to = '''    if url.len() < WHOLE {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a long url is told whole"
+file = "crates/site/src/csp.rs"
+from = '''    if url.len() <= WHOLE {'''
+to = '''    if true {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "the elided url keeps one more of its end"
+file = "crates/site/src/csp.rs"
+from = '''    const TAIL: usize = 510;'''
+to = '''    const TAIL: usize = 511;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "the elided url keeps one less of its start"
+file = "crates/site/src/csp.rs"
+from = '''    const HEAD: usize = 511;'''
+to = '''    const HEAD: usize = 510;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+
+# --- site::csp: a url for a report ---
+
+[[mutant]]
+name = "every url is told whole"
+file = "crates/site/src/csp.rs"
+from = '''    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+        return url.scheme().to_owned();
+    }
+    let mut stripped'''
+to = '''    if false {
+        return url.scheme().to_owned();
+    }
+    let mut stripped'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a wss url is told by its scheme"
+file = "crates/site/src/csp.rs"
+from = '''    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+        return url.scheme().to_owned();
+    }
+    let mut stripped'''
+to = '''    if !matches!(url.scheme(), "http" | "https" | "ws") {
+        return url.scheme().to_owned();
+    }
+    let mut stripped'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "the fragment is kept"
+file = "crates/site/src/csp.rs"
+from = '''    stripped.set_fragment(None);
+'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "the password is kept"
+file = "crates/site/src/csp.rs"
+from = '''    if stripped.set_username("").is_err() || stripped.set_password(None).is_err() {'''
+to = '''    if stripped.set_username("").is_err() {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "the username is kept"
+file = "crates/site/src/csp.rs"
+from = '''    if stripped.set_username("").is_err() || stripped.set_password(None).is_err() {'''
+to = '''    if stripped.set_password(None).is_err() {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+
+# --- site::csp: a document's self, and what a <meta> adds ---
+
+[[mutant]]
+name = "a local scheme's self is its url's"
+file = "crates/site/src/csp.rs"
+from = '''        if !matches!(url.scheme(), "about" | "blob" | "data") {
+            return Self::of_url(url);
+        }'''
+to = '''        if true {
+            return Self::of_url(url);
+        }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a data: document's self is its url's"
+file = "crates/site/src/csp.rs"
+from = '''        if !matches!(url.scheme(), "about" | "blob" | "data") {'''
+to = '''        if !matches!(url.scheme(), "about" | "blob") {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "every document's self is its origin's"
+file = "crates/site/src/csp.rs"
+from = '''        if !matches!(url.scheme(), "about" | "blob" | "data") {
+            return Self::of_url(url);
+        }'''
+to = '''        if false {
+            return Self::of_url(url);
+        }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "an origin's self has no port"
+file = "crates/site/src/csp.rs"
+from = '''                Self::new(scheme, &host.to_string(), Some(*port))'''
+to = '''                Self::new(scheme, &host.to_string(), None)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "a meta has the whole limit for itself"
+file = "crates/site/src/csp.rs"
+from = '''    match fit(given, MAX_POLICIES.saturating_sub(current.len())) {'''
+to = '''    match fit(given, MAX_POLICIES) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "past the limit nothing is added"
+file = "crates/site/src/csp.rs"
+from = '''        Err(over) => (deny_all_once(current, self_source), Some(over)),'''
+to = '''        Err(over) => (Vec::new(), Some(over)),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "the policy that refuses everything is added each time"
+file = "crates/site/src/csp.rs"
+from = '''    if current.iter().any(|policy| policy.text == deny_all.text) {
+        Vec::new()'''
+to = '''    if false {
+        Vec::new()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+[[mutant]]
+name = "the policy that refuses everything is never added"
+file = "crates/site/src/csp.rs"
+from = '''    if current.iter().any(|policy| policy.text == deny_all.text) {
+        Vec::new()'''
+to = '''    if true {
+        Vec::new()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+
+
+# --- dom: the request check ---
+
+[[mutant]]
+name = "a url that does not parse is refused"
+file = "crates/dom/src/csp.rs"
+from = '''        let Ok(url) = Url::parse(url) else {
+            return true;
+        };
+        self.csp_check(document, &policies, destination, &url, &url, false)'''
+to = '''        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        self.csp_check(document, &policies, destination, &url, &url, false)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a redirect to a url that does not parse is refused"
+file = "crates/dom/src/csp.rs"
+from = '''        let Ok(url) = Url::parse(url) else {
+            return true;
+        };
+        // What was asked for parsed'''
+to = '''        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        // What was asked for parsed'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a redirect is checked as a first request"
+file = "crates/dom/src/csp.rs"
+from = '''        self.csp_check(document, &policies, destination, &url, &asked, true)'''
+to = '''        self.csp_check(document, &policies, destination, &url, &asked, false)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a redirect is told by where it led"
+file = "crates/dom/src/csp.rs"
+from = '''        self.csp_check(document, &policies, destination, &url, &asked, true)'''
+to = '''        self.csp_check(document, &policies, destination, &url, &url, true)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the quiet check counts a report-only policy"
+file = "crates/dom/src/csp.rs"
+from = '''        !site::csp::violations_of_request(&policies, destination, &url, &url, false)
+            .iter()
+            .any(Violation::blocks)'''
+to = '''        site::csp::violations_of_request(&policies, destination, &url, &url, false).is_empty()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the quiet check refuses a url that does not parse"
+file = "crates/dom/src/csp.rs"
+from = '''        let Ok(url) = Url::parse(url) else {
+            return true;
+        };
+        !site::csp::violations_of_request'''
+to = '''        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        !site::csp::violations_of_request'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a report-only policy refuses"
+file = "crates/dom/src/csp.rs"
+from = '''        let allowed = !violations.iter().any(Violation::blocks);'''
+to = '''        let allowed = violations.is_empty();'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a violation is not told"
+file = "crates/dom/src/csp.rs"
+from = '''        for violation in violations {
+            self.report_csp_violation(document, violation);
+        }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+
+# --- dom: what a violation tells ---
+
+[[mutant]]
+name = "the document url is told whole"
+file = "crates/dom/src/csp.rs"
+from = '''                url.map(site::csp::strip_url_for_report).unwrap_or_default()'''
+to = '''                url.map(|url| url.to_string()).unwrap_or_default()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "no referrer"
+file = "crates/dom/src/csp.rs"
+from = '''            referrer: self.document_referrer(document).to_string(),'''
+to = '''            referrer: String::new(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the blocked url is told whole"
+file = "crates/dom/src/csp.rs"
+from = '''            blocked_uri: site::csp::strip_url_for_report(&violation.blocked_url),'''
+to = '''            blocked_uri: violation.blocked_url.to_string(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "every violation is an enforced one"
+file = "crates/dom/src/csp.rs"
+from = '''            report_only: violation.disposition == Disposition::Report,'''
+to = '''            report_only: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "no status code"
+file = "crates/dom/src/csp.rs"
+from = '''                .and_then(|timing| u16::try_from(timing.response_status).ok())
+                .unwrap_or(0),'''
+to = '''                .and_then(|timing| u16::try_from(timing.response_status).ok())
+                .map_or(0, |_| 0),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "a blocked request is a console note"
+file = "crates/dom/src/csp.rs"
+from = '''            level: if values.report_only {
+                ConsoleLevel::Info
+            } else {
+                ConsoleLevel::Error
+            },'''
+to = '''            level: if values.report_only {
+                ConsoleLevel::Info
+            } else {
+                ConsoleLevel::Info
+            },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a report-only violation is a console error"
+file = "crates/dom/src/csp.rs"
+from = '''            level: if values.report_only {
+                ConsoleLevel::Info
+            } else {
+                ConsoleLevel::Error
+            },'''
+to = '''            level: if values.report_only {
+                ConsoleLevel::Error
+            } else {
+                ConsoleLevel::Error
+            },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the violations come out last first"
+file = "crates/dom/src/csp.rs"
+from = '''        let first = (!queued.is_empty()).then(|| queued.remove(0));'''
+to = '''        let first = queued.pop();'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+
+# --- dom: a <meta>'s policy ---
+
+[[mutant]]
+name = "a meta in a shadow tree counts"
+file = "crates/dom/src/csp.rs"
+from = '''        if self.containing_shadow_root(meta).is_some() {
+            return;
+        }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a meta of a document without a window counts"
+file = "crates/dom/src/csp.rs"
+from = '''        if self.window_of(document).is_none() {
+            return;
+        }
+        let Some(content)'''
+to = '''        let Some(content)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a report-only meta is taken"
+file = "crates/dom/src/csp.rs"
+from = '''        if report_only {
+            self.csp_console_error('''
+to = '''        if false {
+            self.csp_console_error('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a meta outside the head counts"
+file = "crates/dom/src/csp.rs"
+from = '''        if !in_head {'''
+to = '''        if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a meta counts only as a child of the head"
+file = "crates/dom/src/csp.rs"
+from = '''        let in_head = std::iter::successors(self.parent(meta), |&node| self.parent(node))
+            .any(|node| self.is_html_named(node, names::local::HEAD));'''
+to = '''        let in_head = self
+            .parent(meta)
+            .is_some_and(|node| self.is_html_named(node, names::local::HEAD));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a meta's policy only reports"
+file = "crates/dom/src/csp.rs"
+from = '''        let given = site::csp::parse(&content, Disposition::Enforce, Delivery::Meta, &self_source);'''
+to = '''        let given = site::csp::parse(&content, Disposition::Report, Delivery::Meta, &self_source);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a meta's policy is parsed as a header's"
+file = "crates/dom/src/csp.rs"
+from = '''        let given = site::csp::parse(&content, Disposition::Enforce, Delivery::Meta, &self_source);'''
+to = '''        let given = site::csp::parse(&content, Disposition::Enforce, Delivery::Header, &self_source);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a meta with no policy is told"
+file = "crates/dom/src/csp.rs"
+from = '''        if given.is_empty() {
+            return;
+        }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "past the limit is not said"
+file = "crates/dom/src/csp.rs"
+from = '''        let and_deny_all = over.is_some();'''
+to = '''        let and_deny_all = false;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a meta's policy's errors are not told"
+file = "crates/dom/src/csp.rs"
+from = '''        self.note_csp_parse_errors(document, &added);
+'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "past the limit the texts are told"
+file = "crates/dom/src/csp.rs"
+from = '''        let texts = if and_deny_all {
+            Vec::new()'''
+to = '''        let texts = if false {
+            Vec::new()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the document does not get the policies"
+file = "crates/dom/src/csp.rs"
+from = '''        if !added.is_empty() {
+            let policies'''
+to = '''        if false {
+            let policies'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the host is not woken for what a meta added"
+file = "crates/dom/src/csp.rs"
+from = '''        self.changes
+            .microtasks
+            .set(self.changes.microtasks.get() | Microtasks::ELEMENTS);
+    }
+
+    /// What `policies`, given to `document`'''
+to = '''    }
+
+    /// What `policies`, given to `document`'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a meta's self is its origin's whatever its url"
+file = "crates/dom/src/csp.rs"
+from = '''            Some(url) => SelfSource::of_document(url, &origin),'''
+to = '''            Some(_) => SelfSource::of_origin(&origin),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "the name is matched by case"
+file = "crates/dom/src/language.rs"
+from = '''            if equiv.eq_ignore_ascii_case("content-security-policy") {'''
+to = '''            if equiv == "content-security-policy" {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the report-only name is the enforced one"
+file = "crates/dom/src/language.rs"
+from = '''                return self.csp_pragma_connected(node, true);'''
+to = '''                return self.csp_pragma_connected(node, false);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the enforced name is the report-only one"
+file = "crates/dom/src/language.rs"
+from = '''                return self.csp_pragma_connected(node, false);'''
+to = '''                return self.csp_pragma_connected(node, true);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+
+# --- dom: images ---
+
+[[mutant]]
+name = "an element's request is not checked"
+file = "crates/dom/src/image.rs"
+from = '''        if !self.csp_allows_request(
+            self.document_of(element),
+            site::csp::RequestDestination::Image,
+            &key.url,
+        ) {
+            self.image_request_done(element, loader, &key, None, true);
+            return;'''
+to = '''        if false {
+            self.image_request_done(element, loader, &key, None, true);
+            return;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a refused image fires no error"
+file = "crates/dom/src/image.rs"
+from = '''        ) {
+            self.image_request_done(element, loader, &key, None, true);
+            return;'''
+to = '''        ) {
+            return;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "an available image is taken whatever the policy"
+file = "crates/dom/src/image.rs"
+from = '''        let available = listed
+            .as_ref()'''
+to = '''        let available = selected
+            .as_ref()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a loading image is waited for whatever the policy"
+file = "crates/dom/src/image.rs"
+from = '''        if let Some(key) = listed.filter(|key| self.is_image_loading(key)) {'''
+to = '''        if let Some(key) = selected.clone().filter(|key| self.is_image_loading(key)) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a background's request is not checked"
+file = "crates/dom/src/image.rs"
+from = '''        if let Some(doc) = doc
+            && !self.csp_allows_request(doc, site::csp::RequestDestination::Image, url)
+        {'''
+to = '''        if let Some(doc) = doc
+            && false
+            && !self.csp_allows_request(doc, site::csp::RequestDestination::Image, url)
+        {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+
+# --- dom_api: the event ---
+
+[[mutant]]
+name = "the event does not bubble"
+file = "crates/dom_api/src/csp.rs"
+from = '''                bubbles: true,
+                cancelable: false,
+                composed: true,
+                trusted: true,'''
+to = '''                bubbles: false,
+                cancelable: false,
+                composed: true,
+                trusted: true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the event is cancelable"
+file = "crates/dom_api/src/csp.rs"
+from = '''                bubbles: true,
+                cancelable: false,
+                composed: true,
+                trusted: true,'''
+to = '''                bubbles: true,
+                cancelable: true,
+                composed: true,
+                trusted: true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the event is not composed"
+file = "crates/dom_api/src/csp.rs"
+from = '''                bubbles: true,
+                cancelable: false,
+                composed: true,
+                trusted: true,'''
+to = '''                bubbles: true,
+                cancelable: false,
+                composed: false,
+                trusted: true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the event is not trusted"
+file = "crates/dom_api/src/csp.rs"
+from = '''                bubbles: true,
+                cancelable: false,
+                composed: true,
+                trusted: true,'''
+to = '''                bubbles: true,
+                cancelable: false,
+                composed: true,
+                trusted: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the event has no data"
+file = "crates/dom_api/src/csp.rs"
+from = '''        cx.set_security_policy_violation_event_data(event, values);
+        Some(Persistent::new(cx.gc, event))'''
+to = '''        let _ = values;
+        Some(Persistent::new(cx.gc, event))'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "report is enforce to the constructor"
+file = "crates/dom_api/src/csp.rs"
+from = '''        "enforce" => false,
+        "report" => true,'''
+to = '''        "enforce" => false,
+        "report" => false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "any disposition is taken"
+file = "crates/dom_api/src/csp.rs"
+from = '''        other => {
+            return Err(ApiError::type_error(format!(
+                "Failed to construct 'SecurityPolicyViolationEvent': The provided value '{other}' is not a valid enum value of type SecurityPolicyViolationEventDisposition."
+            )));
+        }'''
+to = '''        _ => false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a constructed event is trusted"
+file = "crates/dom_api/src/csp.rs"
+from = '''            composed: init.composed,
+            trusted: false,'''
+to = '''            composed: init.composed,
+            trusted: true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "violatedDirective is the effective one's member"
+file = "crates/dom_api/src/csp.rs"
+from = '''    violated_directive: violated_directive;'''
+to = '''    violated_directive: effective_directive;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "sourceFile is the sample"
+file = "crates/dom_api/src/csp.rs"
+from = '''    source_file: source_file;'''
+to = '''    source_file: sample;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "documentURI is the referrer"
+file = "crates/dom_api/src/csp.rs"
+from = '''    document_uri: document_uri;'''
+to = '''    document_uri: referrer;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "disposition is always enforce"
+file = "crates/dom_api/src/csp.rs"
+from = '''    Ok(DomString::new(if values(cx, this).report_only {
+        "report"'''
+to = '''    Ok(DomString::new(if false {
+        "report"'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "lineNumber is the column"
+file = "crates/dom_api/src/csp.rs"
+from = '''    Ok(values(cx, this).line_number)'''
+to = '''    Ok(values(cx, this).column_number)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "statusCode is 0"
+file = "crates/dom_api/src/csp.rs"
+from = '''    Ok(values(cx, this).status_code)'''
+to = '''    Ok(0)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+
+# --- dom_api: the host is told ---
+
+[[mutant]]
+name = "what a meta added is not taken"
+file = "crates/dom_api/src/frame.rs"
+from = '''    for added in host.mutate(|cx| cx.take_added_content_security_policies()) {
+        host.with_frames(|frames, dom| frames.content_security_policies_added(dom, &added));
+    }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the client is told nothing was past the limit"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            client.did_add_content_security_policies(token, &added.texts, added.and_deny_all);'''
+to = '''            client.did_add_content_security_policies(token, &added.texts, false);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+
+# --- protocol ---
+
+[[mutant]]
+name = "a text that does not fit is dropped silently"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            wire.and_deny_all |= !carried;
+'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "a text of two policies is parsed"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            if text.as_str().contains(',') {
+                return None;
+            }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "the browser parses a meta's as report-only"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''                text.as_str(),
+                Disposition::Enforce,
+                Delivery::Meta,'''
+to = '''                text.as_str(),
+                Disposition::Report,
+                Delivery::Meta,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "the browser parses a meta's as a header's"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''                text.as_str(),
+                Disposition::Enforce,
+                Delivery::Meta,'''
+to = '''                text.as_str(),
+                Disposition::Enforce,
+                Delivery::Header,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "the flag given is dropped"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            texts: BoundedVec::default(),
+            and_deny_all,'''
+to = '''            texts: BoundedVec::default(),
+            and_deny_all: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "a policy's refusal has no devtools reason"
+file = "crates/protocol/src/network.rs"
+from = '''            NetErrorCode::BlockedByCsp => Some("csp"),
+'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "net_error_tests"]
+
+[[mutant]]
+name = "the error has ORB's name"
+file = "crates/protocol/src/network.rs"
+from = '''            Self::BlockedByCsp => "ERR_BLOCKED_BY_CSP",'''
+to = '''            Self::BlockedByCsp => "ERR_BLOCKED_BY_ORB",'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "net_error_tests"]
+
+
+# --- renderer ---
+
+[[mutant]]
+name = "a redirect is not asked of the policy"
+file = "crates/renderer/src/render_thread.rs"
+from = '''        if !self.csp_allows_redirect(request_id, redirect) {'''
+to = '''        if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "a refused redirect fails as any load"
+file = "crates/renderer/src/loader.rs"
+from = '''        let error = NetError::new(
+            NetErrorCode::BlockedByCsp,'''
+to = '''        let error = NetError::new(
+            NetErrorCode::Failed,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "a_redirect_a_policy_refuses"]
+
+[[mutant]]
+name = "a refused redirect is logged as a failed load"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    protocol::network::NetErrorCode::BlockedByOrb
+                        | protocol::network::NetErrorCode::BlockedByCsp'''
+to = '''                    protocol::network::NetErrorCode::BlockedByOrb'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "what_a_content_security_policy_refuses"]
+
+[[mutant]]
+name = "a refused redirect does not end its request"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                        && let Some(refusal) = self.thread.request_urls.refusal(request_id)
+                    {
+                        return self.handle_message(local_root, refusal);
+                    }'''
+to = '''                        && let Some(_refusal) = self.thread.request_urls.refusal(request_id)
+                    {
+                    }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "a redirect of an image no document sent is refused"
+file = "crates/renderer/src/render_thread.rs"
+from = '''        let Some(sent) = dom.sent_image(request_id) else {
+            return true;
+        };'''
+to = '''        let Some(sent) = dom.sent_image(request_id) else {
+            return false;
+        };'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "devtools_network::redirects_and_failures_are_told"]
+
+[[mutant]]
+name = "the redirect is told by where it led"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    &sent.key.url,
+                    &redirect.new_url,'''
+to = '''                    &redirect.new_url,
+                    &redirect.new_url,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "a response's policy's errors are not told"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        cx.note_csp_parse_errors(document, &content_security_policies);
+'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "what_a_content_security_policy_refuses"]
+
+[[mutant]]
+name = "the browser is not told past the limit"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                policies: protocol::content_security_policy::WireMetaContentSecurityPolicies::new(
+                    texts,
+                    and_deny_all,
+                ),'''
+to = '''                policies: protocol::content_security_policy::WireMetaContentSecurityPolicies::new(
+                    texts,
+                    false,
+                ),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "a refused background is asked for again"
+file = "crates/renderer/src/frame_view.rs"
+from = '''                Err(dom::RefusedByPolicy) => {
+                    self.refused_backgrounds.insert(url);
+                }'''
+to = '''                Err(dom::RefusedByPolicy) => {}'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "a_background"]
+
+[[mutant]]
+name = "a refused background is looked for in the list"
+file = "crates/renderer/src/frame_view.rs"
+from = '''                Err(dom::RefusedByPolicy) => {
+                    self.refused_backgrounds.insert(url);
+                }'''
+to = '''                Err(dom::RefusedByPolicy) => self
+                    .awaited_backgrounds
+                    .entry(url)
+                    .or_default()
+                    .push(element),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "a_background"]
+
+
+# --- browser ---
+
+[[mutant]]
+name = "the renderer's word past the limit is ignored"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        let added = if wire.and_deny_all {'''
+to = '''        let added = if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "past the limit the browser adds what fits"
+file = "crates/browser/src/frame_tree.rs"
+from = '''            site::csp::added_by_meta(current, given, &self_source).0'''
+to = '''            given'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "a text of two policies is not a bad message"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        let given = wire
+            .to_site(&self_source)
+            .ok_or(BadMessageReason::InvalidContentSecurityPolicy)?;'''
+to = '''        let given = wire.to_site(&self_source).unwrap_or_default();'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "a meta's self is the origin's whatever the url"
+file = "crates/browser/src/frame_tree.rs"
+from = '''            Some(Ok(url)) => SelfSource::of_document(&url, &node.origin),'''
+to = '''            Some(Ok(_)) => SelfSource::of_origin(&node.origin),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "the frame tree does not keep them"
+file = "crates/browser/src/frame_tree.rs"
+from = '''        node.policy_container.content_security_policies = std::sync::Arc::clone(&policies);
+        Ok(node.current_loader.map'''
+to = '''        Ok(node.current_loader.map'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "the loader does not get them"
+file = "crates/browser/src/web_contents.rs"
+from = '''                                    rph.set_loader_content_security_policies(
+                                        added.loader,
+                                        added.policies,
+                                    );'''
+to = '''                                    let _ = (rph, added.loader, added.policies);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "another local root may speak for the frame"
+file = "crates/browser/src/web_contents.rs"
+from = '''                        if local_root.is_some_and(|routed| routed != host.local_root) {
+                            return self.received_bad_message_from(
+                                hosts,
+                                renderer,
+                                BadMessageReason::ContentSecurityPolicyOfUnknownFrame,
+                            );
+                        }'''
+to = '''                        if false {
+                            return self.received_bad_message_from(
+                                hosts,
+                                renderer,
+                                BadMessageReason::ContentSecurityPolicyOfUnknownFrame,
+                            );
+                        }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "the loader's policies are not replaced"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            params.policy_container.content_security_policies = policies;'''
+to = '''            let _ = (params, policies);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]

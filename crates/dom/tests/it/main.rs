@@ -12,6 +12,7 @@ mod attribute_list;
 mod attributes;
 mod bloom;
 mod collection;
+mod csp;
 mod custom_elements;
 mod directionality;
 mod editing;

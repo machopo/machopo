@@ -162,6 +162,11 @@ pub(crate) struct FrameView {
     /// `ImageChanged`).
     background_images: HashMap<String, dom::Image>,
     awaited_backgrounds: HashMap<String, Vec<NodeId>>,
+    /// Those its document's Content Security Policy refused: not asked
+    /// for again (style lists a URL each time it styles an element with
+    /// it, and each asking tells the console), nor looked for in the
+    /// list, which has what other documents were allowed.
+    refused_backgrounds: std::collections::HashSet<String>,
     images_came: bool,
     /// How many times it was pre-painted (`pre_paints`).
     pre_paints: u64,
@@ -558,6 +563,7 @@ impl FrameView {
             composition: None,
             background_images: HashMap::new(),
             awaited_backgrounds: HashMap::new(),
+            refused_backgrounds: std::collections::HashSet::new(),
             images_came: false,
             pre_paints: 0,
             canvases: HashMap::new(),
@@ -2620,7 +2626,8 @@ impl FrameView {
         let document_id = cx.node_id(self.document.get(cx.gc));
         for (element, image) in background_urls {
             let url = String::from(&*image.url);
-            if self.background_images.contains_key(&url) {
+            if self.background_images.contains_key(&url) || self.refused_backgrounds.contains(&url)
+            {
                 continue;
             }
             match cx.background_image_with_policy(
@@ -2629,14 +2636,17 @@ impl FrameView {
                 image.referrer.as_ref(),
                 image.referrer_policy,
             ) {
-                Some(image) => {
+                Ok(Some(image)) => {
                     self.background_images.insert(url, image);
                 }
-                None => self
+                Ok(None) => self
                     .awaited_backgrounds
                     .entry(url)
                     .or_default()
                     .push(element),
+                Err(dom::RefusedByPolicy) => {
+                    self.refused_backgrounds.insert(url);
+                }
             }
         }
     }
@@ -6497,6 +6507,88 @@ mod tests {
         page.update(SIZE, 1.0);
         assert_eq!(images_drawn(&page), 2);
         assert!(page.dom.take_image_fetches().is_empty());
+    }
+
+    /// A background its document's Content Security Policy refuses is
+    /// never fetched nor drawn, though the list of available images has
+    /// it (another document's, allowed there), and is told once: style
+    /// lists it again for each element styled with it.
+    #[test]
+    fn a_background_a_policy_refuses_is_neither_fetched_nor_drawn_and_told_once() {
+        use site::csp::{Delivery, Disposition, Policy, SelfSource};
+        let mut page = Page::new(
+            "<!doctype html><style>.b { width: 20px; height: 10px; background-image: url(https://other.test/a.png) }             .c { width: 20px; height: 10px; background-image: url(b.png) }</style>             <body style='margin: 0'><div class=b></div><div class=c></div>",
+        );
+        let document = page.view.document.clone();
+        let image = || {
+            dom::Image::Raster(
+                gfx::ImageData::new(vec![0u8; 4]),
+                gfx::Size {
+                    width: 2,
+                    height: 1,
+                },
+            )
+        };
+        page.dom.mutate(|cx| {
+            let document = document.get(cx.gc);
+            cx.set_document_url(document, "https://example.test/");
+            let policies: Arc<[Policy]> = [Policy::parse(
+                "img-src 'self'",
+                Disposition::Enforce,
+                Delivery::Header,
+                &SelfSource::new("https", "example.test", Some(443)),
+            )]
+            .into();
+            cx.set_document_content_security_policies(document, policies);
+            // Another document of the DOM, with no policy, has the image.
+            let other = cx.create_document(true);
+            cx.set_document_url(other, "https://example.test/other");
+            assert!(
+                cx.background_image("https://other.test/a.png", cx.node_id(other), None)
+                    .is_none()
+            );
+            cx.image_fetched("https://other.test/a.png", Some(image()), true);
+        });
+        assert_eq!(page.dom.take_image_fetches().len(), 1, "the other's");
+        let refusals = |page: &Page| {
+            page.dom
+                .take_console_notes()
+                .into_iter()
+                .filter(|note| note.source == dom::ConsoleSource::Security)
+                .map(|note| note.text)
+                .collect::<Vec<_>>()
+        };
+
+        page.update(SIZE, 1.0);
+        assert_eq!(
+            page.dom
+                .take_image_fetches()
+                .into_iter()
+                .map(|fetch| fetch.key.url)
+                .collect::<Vec<_>>(),
+            ["https://example.test/b.png"],
+            "the one allowed"
+        );
+        assert_eq!(images_drawn(&page), 0);
+        let told = refusals(&page);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with("Loading the image 'https://other.test/a.png' violates"));
+
+        // Another element of it, the images told to have come: still not
+        // asked for, drawn nor told; the one allowed is drawn.
+        page.dom.mutate(|cx| {
+            let document = document.get(cx.gc);
+            let body = cx.last_child(cx.last_child(document).unwrap()).unwrap();
+            let other = cx.create_element(document, dom::QualName::html("div"));
+            cx.set_attribute(other, "class", "b");
+            cx.append_child(body, other).unwrap();
+            cx.image_fetched("https://example.test/b.png", Some(image()), true);
+        });
+        page.view.images_changed();
+        page.update(SIZE, 1.0);
+        assert_eq!(images_drawn(&page), 1);
+        assert!(page.dom.take_image_fetches().is_empty());
+        assert!(refusals(&page).is_empty());
     }
 
     /// How many backgrounds the last paint filled with an SVG image's paint.

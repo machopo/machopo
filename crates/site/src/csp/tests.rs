@@ -1186,3 +1186,320 @@ fn self_source_is_rebuilt_from_its_parts_within_the_limits() {
         false
     ));
 }
+
+fn report_only(text: &str) -> Policy {
+    Policy::parse(
+        text,
+        Disposition::Report,
+        Delivery::Header,
+        &self_of("https://a.example/"),
+    )
+}
+
+fn image_violations(policies: &[Policy], target: &str) -> Vec<Violation> {
+    let target = url(target);
+    violations_of_request(policies, RequestDestination::Image, &target, &target, false)
+}
+
+/// A request violates each policy that refuses its URL, in the policies'
+/// order; one that says nothing of images, or allows the URL, none. Only
+/// an enforced policy's violation blocks.
+#[test]
+fn a_request_violates_each_policy_that_refuses_it() {
+    assert_eq!(RequestDestination::Image.directive(), Directive::ImgSrc);
+    let policies = [
+        policy("script-src 'none'"),
+        policy("img-src 'self'"),
+        report_only("img-src https://b.example"),
+        policy("img-src https://c.example"),
+    ];
+    assert!(image_violations(&policies, "https://a.example/i.png").len() == 2);
+    assert!(image_violations(&[policy("script-src 'none'")], "https://c.example/i.png").is_empty());
+    assert!(image_violations(&[], "https://c.example/i.png").is_empty());
+
+    let got = image_violations(&policies, "https://b.example/i.png");
+    let [own, other] = got.as_slice() else {
+        panic!("two violations: {got:?}");
+    };
+    assert_eq!(own.effective_directive, Directive::ImgSrc);
+    assert_eq!(own.original_policy, "img-src 'self'");
+    assert_eq!(own.disposition, Disposition::Enforce);
+    assert!(own.blocks());
+    assert_eq!(own.blocked_url.as_str(), "https://b.example/i.png");
+    assert_eq!(other.original_policy, "img-src https://c.example");
+
+    let got = image_violations(&policies, "https://c.example/i.png");
+    let [own, reported] = got.as_slice() else {
+        panic!("two violations: {got:?}");
+    };
+    assert_eq!(own.original_policy, "img-src 'self'");
+    assert_eq!(reported.original_policy, "img-src https://b.example");
+    assert_eq!(reported.disposition, Disposition::Report);
+    assert!(!reported.blocks());
+}
+
+/// A redirected request is matched without its path, and what it tells of
+/// is the URL first asked for, not where the redirect led.
+#[test]
+fn a_redirected_requests_violation_names_the_url_first_asked_for() {
+    let policies = [policy("img-src https://b.example/images/")];
+    let asked = url("https://a.example/hop");
+    let led = url("https://b.example/elsewhere.png");
+    let other = url("https://c.example/images/i.png");
+    let of = |target: &Url, redirected| {
+        violations_of_request(
+            &policies,
+            RequestDestination::Image,
+            target,
+            &asked,
+            redirected,
+        )
+    };
+    assert!(of(&led, true).is_empty(), "its path doesn't count");
+    assert_eq!(of(&led, false).len(), 1, "it does of one not redirected");
+    let got = of(&other, true);
+    let [violation] = got.as_slice() else {
+        panic!("one violation: {got:?}");
+    };
+    assert_eq!(violation.blocked_url, asked);
+    assert!(
+        violation
+            .message
+            .starts_with("Loading the image 'https://c.example/images/i.png' violates"),
+        "{}",
+        violation.message
+    );
+}
+
+/// The console's words are Chromium's: the directive that governed as
+/// the policy wrote it, a note of a fallback, a note of what `*` leaves
+/// out, and whether anything was blocked.
+#[test]
+fn a_violation_is_told_as_chromium_tells_it() {
+    let message = |policy: Policy, target: &str| {
+        let got = image_violations(&[policy], target);
+        let [violation] = got.as_slice() else {
+            panic!("one violation: {got:?}");
+        };
+        violation.message.clone()
+    };
+    assert_eq!(
+        message(
+            policy("img-src 'self'  https://b.example"),
+            "https://c.example/i.png"
+        ),
+        "Loading the image 'https://c.example/i.png' violates the following Content Security Policy directive: \"img-src 'self'  https://b.example\". The action has been blocked."
+    );
+    assert_eq!(
+        message(policy("default-src 'none'"), "https://c.example/i.png"),
+        "Loading the image 'https://c.example/i.png' violates the following Content Security Policy directive: \"default-src 'none'\". Note that 'img-src' was not explicitly set, so 'default-src' is used as a fallback. The action has been blocked."
+    );
+    assert_eq!(
+        message(report_only("img-src *"), "data:image/png,x"),
+        "Loading the image 'data:image/png,x' violates the following Content Security Policy directive: \"img-src *\". Note that '*' matches only URLs with network schemes ('http', 'https', 'ws', 'wss'), or URLs whose scheme matches `self`'s scheme. The scheme 'data:' must be added explicitly. The policy is report-only, so the violation has been logged but no further action has been taken."
+    );
+    // A directive without a value keeps Chromium's space after its name.
+    assert_eq!(
+        message(policy("img-src"), "https://c.example/"),
+        "Loading the image 'https://c.example/' violates the following Content Security Policy directive: \"img-src \". The action has been blocked."
+    );
+}
+
+/// What each directive's message starts with, as Chromium has it.
+#[test]
+fn each_directive_has_chromiums_words_for_its_load() {
+    for (directive, words) in [
+        (Directive::BaseUri, "Setting the document's base URI to '"),
+        (Directive::ConnectSrc, "Connecting to '"),
+        (Directive::DefaultSrc, "Fetching content from '"),
+        (Directive::FontSrc, "Loading the font '"),
+        (Directive::FormAction, "Sending form data to '"),
+        (Directive::ImgSrc, "Loading the image '"),
+        (Directive::ManifestSrc, "Loading a manifest from '"),
+        (Directive::MediaSrc, "Loading media from  '"),
+        (Directive::ObjectSrc, "Loading plugin data from '"),
+        (Directive::ScriptSrc, "Loading the script '"),
+        (Directive::ScriptSrcAttr, "Loading the script '"),
+        (Directive::ScriptSrcElem, "Loading the script '"),
+        (Directive::StyleSrc, "Loading the stylesheet '"),
+        (Directive::StyleSrcAttr, "Loading the stylesheet '"),
+        (Directive::StyleSrcElem, "Loading the stylesheet '"),
+        (Directive::WorkerSrc, "Creating a worker from '"),
+    ] {
+        assert_eq!(loading_what(directive), words, "{directive:?}");
+    }
+}
+
+/// A URL of up to 1024 bytes is shown whole; a longer one as its first
+/// 511 and last 510 around three dots (1024 in all).
+#[test]
+fn a_long_url_is_elided_in_the_middle() {
+    let of_length = |length: usize| {
+        let head = "https://a.example/";
+        format!("{head}{}", "x".repeat(length - head.len() - 1)) + "z"
+    };
+    let whole = of_length(1024);
+    assert_eq!(elided(&whole), whole);
+    let long = of_length(1025);
+    let shown = elided(&long);
+    assert_eq!(shown.len(), 1024);
+    assert_eq!(&shown[..511], &long[..511]);
+    assert_eq!(&shown[511..514], "...");
+    assert_eq!(&shown[514..], &long[1025 - 510..]);
+    assert!(shown.ends_with("xz"));
+    let longer = of_length(4000);
+    assert_eq!(elided(&longer).len(), 1024);
+    assert_eq!(&elided(&longer)[514..], &longer[4000 - 510..]);
+    // In a message too.
+    let target = url(&long);
+    let got = violations_of_request(
+        &[policy("img-src 'none'")],
+        RequestDestination::Image,
+        &target,
+        &target,
+        false,
+    );
+    assert!(got[0].message.contains(&*shown), "{}", got[0].message);
+    assert!(!got[0].message.contains(&long));
+}
+
+/// A report tells of an HTTP(S) or WebSocket URL without its fragment and
+/// credentials, and of any other by its scheme alone.
+#[test]
+fn a_url_is_stripped_for_a_report() {
+    for (given, told) in [
+        (
+            "https://user:secret@a.example:8443/p/q?x=1#frag",
+            "https://a.example:8443/p/q?x=1",
+        ),
+        ("http://a.example/", "http://a.example/"),
+        ("http://user@a.example/#", "http://a.example/"),
+        ("ws://a.example/s#f", "ws://a.example/s"),
+        ("wss://u:p@a.example/s", "wss://a.example/s"),
+        ("data:image/png;base64,AAAA", "data"),
+        ("blob:https://a.example/1234", "blob"),
+        ("about:blank", "about"),
+        ("file:///home/me/secret.html", "file"),
+        ("ftp://a.example/f", "ftp"),
+    ] {
+        assert_eq!(strip_url_for_report(&url(given)), told, "{given}");
+    }
+}
+
+/// A document's `'self'` is its URL's, but for a local scheme's, which
+/// is its origin's (none for an opaque one).
+#[test]
+fn a_documents_self_is_its_urls_or_its_origins() {
+    let parent = url("https://a.example:8443/page").origin();
+    let opaque = url::Origin::new_opaque();
+    let own = SelfSource::new("https", "a.example", Some(8443));
+    let none = SelfSource::new("", "", None);
+    for local in [
+        "about:blank",
+        "about:srcdoc",
+        "blob:https://b.example/1",
+        "data:text/html,x",
+    ] {
+        assert_eq!(
+            SelfSource::of_document(&url(local), &parent),
+            own,
+            "{local}"
+        );
+        assert_eq!(
+            SelfSource::of_document(&url(local), &opaque),
+            none,
+            "{local}"
+        );
+    }
+    // Its URL's, whatever its origin (a sandboxed document's is opaque).
+    for origin in [&parent, &opaque] {
+        assert_eq!(
+            SelfSource::of_document(&url("http://c.example/x"), origin),
+            SelfSource::new("http", "c.example", Some(80))
+        );
+        assert_eq!(
+            SelfSource::of_document(&url("file:///tmp/x.html"), origin),
+            SelfSource::new("file", "", None)
+        );
+    }
+}
+
+#[test]
+fn an_origins_self_is_its_tuple_and_an_opaque_ones_matches_nothing() {
+    let own = SelfSource::of_origin(&url("http://a.example:8080/x").origin());
+    assert_eq!(own, SelfSource::new("http", "a.example", Some(8080)));
+    let none = SelfSource::of_origin(&url::Origin::new_opaque());
+    assert_eq!(none, SelfSource::new("", "", None));
+    let policy = Policy::parse(
+        "img-src 'self'",
+        Disposition::Enforce,
+        Delivery::Meta,
+        &none,
+    );
+    for asked in ["data:image/png,x", "https://a.example/x.png", "about:blank"] {
+        assert!(
+            policy
+                .refuses_url(Directive::ImgSrc, &url(asked), false)
+                .is_some(),
+            "{asked}"
+        );
+    }
+}
+
+/// A `<meta>`'s policies are added while the document has room for all
+/// of them; past it, the policy that refuses everything is, once.
+#[test]
+fn a_metas_policies_are_added_within_the_limit_or_everything_is_refused() {
+    let own = SelfSource::new("https", "a.example", Some(443));
+    let meta = |text: &str| parse(text, Disposition::Enforce, Delivery::Meta, &own);
+    let texts = |policies: &[Policy]| -> Vec<String> {
+        policies
+            .iter()
+            .map(|policy| policy.text().to_owned())
+            .collect()
+    };
+    let deny = deny_all(&own);
+
+    let (added, over) = added_by_meta(&[], meta("img-src a.example, img-src b.example"), &own);
+    assert_eq!(texts(&added), ["img-src a.example", "img-src b.example"]);
+    assert_eq!(over, None);
+
+    // Exactly the room left, then one more than it.
+    let current = meta(&vec!["img-src *"; MAX_POLICIES - 2].join(","));
+    assert_eq!(current.len(), MAX_POLICIES - 2);
+    let (added, over) = added_by_meta(&current, meta("img-src a.example, img-src b.example"), &own);
+    assert_eq!(added.len(), 2);
+    assert_eq!(over, None);
+    let (added, over) = added_by_meta(
+        &current,
+        meta("img-src a.example, img-src b.example, img-src c.example"),
+        &own,
+    );
+    assert_eq!(added, std::slice::from_ref(&deny));
+    assert_eq!(over, Some(OverLimit::TooManyPolicies));
+
+    // Full, and more than full (the list with the one that refuses
+    // everything in it): nothing wraps, nothing more is added.
+    let mut full = meta(&vec!["img-src *"; MAX_POLICIES].join(","));
+    let (added, over) = added_by_meta(&full, meta("img-src a.example"), &own);
+    assert_eq!(added, std::slice::from_ref(&deny));
+    assert_eq!(over, Some(OverLimit::TooManyPolicies));
+    full.extend(added);
+    let (added, over) = added_by_meta(&full, meta("img-src a.example"), &own);
+    assert!(added.is_empty());
+    assert_eq!(over, Some(OverLimit::TooManyPolicies));
+    assert!(deny_all_once(&full, &own).is_empty());
+    assert_eq!(
+        deny_all_once(&full[..MAX_POLICIES], &own),
+        std::slice::from_ref(&deny)
+    );
+    assert_eq!(deny_all_once(&[], &own), std::slice::from_ref(&deny));
+
+    // One too long, with room.
+    let long = format!("img-src {}", "a".repeat(MAX_POLICY_TEXT_BYTES));
+    let (added, over) = added_by_meta(&[], meta(&long), &own);
+    assert_eq!(added, [deny]);
+    assert_eq!(over, Some(OverLimit::PolicyTooLong));
+    // Nothing given, nothing added, however full.
+    assert_eq!(added_by_meta(&full, Vec::new(), &own), (Vec::new(), None));
+}
