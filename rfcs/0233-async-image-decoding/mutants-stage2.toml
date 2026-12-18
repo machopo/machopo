@@ -1,0 +1,167 @@
+timeout = 180
+
+[[mutant]]
+name = "proxy_starts_main_frame_while_pending_commit"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """        let starts_main_frame =
+            wants_main_frame && !self.main_frame_in_flight && self.pending_commit.is_none();"""
+to = """        let starts_main_frame =
+            wants_main_frame && !self.main_frame_in_flight;"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "pending_commit_scrolls_active_tree_at_60fps_and_merges_scroll_on_decode"]
+
+[[mutant]]
+name = "proxy_sync_mode_still_schedules_async_decode"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """        if !self.wait_for_all_pipeline_stages_before_draw
+            && self.visible
+            && self.decode_scheduler.is_async()"""
+to = """        if self.visible
+            && self.decode_scheduler.is_async()"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "pending_commit_fast_decode_draws_within_deadline_and_programmatic_scroll_scans_new_tiles"]
+
+[[mutant]]
+name = "proxy_set_visible_false_forgets_to_cancel_pending_commit"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """            if let Some(pending) = self.pending_commit.take() {
+                pending.cancel.cancel();"""
+to = """            if let Some(pending) = self.pending_commit.take() {"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "pending_commit_handles_hide_context_lost_eviction_and_drop"]
+
+[[mutant]]
+name = "proxy_set_visible_false_leaves_pending_commit_stuck"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """            if let Some(pending) = self.pending_commit.take() {
+                pending.cancel.cancel();
+                // Commit and activate without rastering tiles (tile memory
+                // limit is zero while hidden) so the main-frame pipeline
+                // unlocks and pending input acks break immediately below.
+                self.host_impl.commit(*pending.state);
+                self.host_impl.activate();
+            }"""
+to = """            if false && self.pending_commit.is_some() {
+                let _ = &self.pending_commit;
+            }"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "pending_commit_handles_hide_context_lost_eviction_and_drop"]
+
+[[mutant]]
+name = "proxy_stale_pending_commit_generation_activates"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """            DecodeKind::PendingCommit => {
+                if self
+                    .pending_commit
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+                {
+                    return;
+                }"""
+to = """            DecodeKind::PendingCommit => {
+                let _ = generation;
+                if self.pending_commit.is_none() {
+                    return;
+                }"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "pending_commit_scrolls_active_tree_at_60fps_and_merges_scroll_on_decode"]
+
+[[mutant]]
+name = "proxy_stale_prepaint_generation_clears_pending_prepaint"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """            DecodeKind::Prepaint => {
+                if self
+                    .pending_prepaint
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+                {
+                    return;
+                }"""
+to = """            DecodeKind::Prepaint => {
+                let _ = generation;
+                if self.pending_prepaint.is_none() {
+                    return;
+                }"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "async_prepaint_defers_images_gates_can_prepaint_cancels_on_scroll_and_bounds_eviction"]
+
+[[mutant]]
+name = "proxy_can_prepaint_ignores_pending_commit"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """            && !self.main_frame_in_flight
+            && self.pending_commit.is_none()
+            && self.pending_prepaint.is_none()"""
+to = """            && !self.main_frame_in_flight
+            && self.pending_prepaint.is_none()"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "pending_commit_scrolls_active_tree_at_60fps_and_merges_scroll_on_decode"]
+
+[[mutant]]
+name = "proxy_can_prepaint_ignores_pending_prepaint"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """            && self.pending_commit.is_none()
+            && self.pending_prepaint.is_none()
+            && self.host_impl.needs_prepaint()"""
+to = """            && self.pending_commit.is_none()
+            && self.host_impl.needs_prepaint()"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "async_prepaint_defers_images_gates_can_prepaint_cancels_on_scroll_and_bounds_eviction"]
+
+[[mutant]]
+name = "proxy_prepaint_forgets_attempted_termination_guard"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """            for req in &uncached {
+                self.prepaint_attempted
+                    .insert((req.image.id, req.image.frame_index));
+            }"""
+to = """            let _ = &uncached;"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "async_prepaint_defers_images_gates_can_prepaint_cancels_on_scroll_and_bounds_eviction"]
+
+[[mutant]]
+name = "proxy_did_scroll_forgets_to_cancel_prepaint"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """    fn did_scroll(&mut self) {
+        // Offscreen prepaint targets the pre-scroll interest rect; cancel it
+        // while keeping any `pending_commit` alive (`SyncedScrollOffset` merges
+        // accumulated scroll deltas when the commit activates).
+        self.cancel_pending_prepaint();
+        self.prepaint_attempted.clear();"""
+to = """    fn did_scroll(&mut self) {
+        self.prepaint_attempted.clear();"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "async_prepaint_defers_images_gates_can_prepaint_cancels_on_scroll_and_bounds_eviction"]
+
+[[mutant]]
+name = "proxy_drop_forgets_to_cancel_pending_commit"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """impl Drop for ProxyImpl {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending_commit.take() {
+            pending.cancel.cancel();
+        }"""
+to = """impl Drop for ProxyImpl {
+    fn drop(&mut self) {
+        let _ = self.pending_commit.take();"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "pending_commit_handles_hide_context_lost_eviction_and_drop"]
+
+[[mutant]]
+name = "collect_visible_skips_unrastered_programmatic_scroll"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = """                let all_visible_ready = vis_rows.clone().all(|r| {
+                    vis_cols.clone().all(|c| {
+                        prev_layer
+                            .tiling
+                            .tiles
+                            .get(&(r, c))
+                            .is_some_and(|t| t.draw_info.is_some())
+                    })
+                });
+                if all_visible_ready {"""
+to = """                let _ = (vis_rows, vis_cols);
+                if true {"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "pending_commit_fast_decode_draws_within_deadline_and_programmatic_scroll_scans_new_tiles"]
+
+[[mutant]]
+name = "prepaint_defer_overreports_tile_memory"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = """            if !uncached.is_empty() {
+                self.tile_memory = actual_tile_memory(&tree.layers, &visible);
+                self.needs_prepaint = true;
+                return uncached;
+            }"""
+to = """            if !uncached.is_empty() {
+                self.needs_prepaint = true;
+                return uncached;
+            }"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "async_prepaint_defers_images_gates_can_prepaint_cancels_on_scroll_and_bounds_eviction"]

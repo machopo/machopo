@@ -8867,6 +8867,7 @@ pub(crate) mod tests {
             system_colors: gfx::SystemColors::DEFAULT,
             num_raster_threads: None,
             num_style_threads: None,
+            num_image_decode_threads: None,
             tile_memory_limit: None,
             caret_blink_interval: None,
             parser_budget: Default::default(),

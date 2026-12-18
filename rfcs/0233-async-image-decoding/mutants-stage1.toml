@@ -1,0 +1,143 @@
+timeout = 180
+
+[[mutant]]
+name = "should_decode_async_ignores_decoded_snapshot"
+file = "crates/raster/src/lib.rs"
+from = """    if data.decoded.is_some() {
+        return false;
+    }"""
+to = """    if false && data.decoded.is_some() {
+        return false;
+    }"""
+test = ["cargo", "test", "-p", "raster", "--lib", "should_decode_async_thresholds_formats_and_animation_frames"]
+
+[[mutant]]
+name = "should_decode_async_off_by_one_threshold"
+file = "crates/raster/src/lib.rs"
+from = "        || bytes.len() >= ASYNC_DECODE_MIN_BYTES"
+to = "        || bytes.len() > ASYNC_DECODE_MIN_BYTES"
+test = ["cargo", "test", "-p", "raster", "--lib", "should_decode_async_thresholds_formats_and_animation_frames"]
+
+[[mutant]]
+name = "should_decode_async_ignores_avif"
+file = "crates/raster/src/lib.rs"
+from = "        || image_decode::is_avif_ftyp(bytes)"
+to = "        || false"
+test = ["cargo", "test", "-p", "raster", "--lib", "should_decode_async_thresholds_formats_and_animation_frames"]
+
+[[mutant]]
+name = "should_decode_async_ignores_nonzero_frame"
+file = "crates/raster/src/lib.rs"
+from = "    data.frame_index > 0"
+to = "    false"
+test = ["cargo", "test", "-p", "raster", "--lib", "should_decode_async_thresholds_formats_and_animation_frames"]
+
+[[mutant]]
+name = "is_image_ready_ignores_mipmap_level"
+file = "crates/raster/src/vello_backend.rs"
+from = "        made.get().is_some()"
+to = "        true"
+test = ["cargo", "test", "-p", "raster", "--lib", "predecode_image_populates_base_mipmap_and_negative_cache"]
+
+[[mutant]]
+name = "is_image_ready_treats_negative_cache_as_unready"
+file = "crates/raster/src/vello_backend.rs"
+from = """        let Some(image) = decoded else {
+            // Corrupt/unrecognized image already negative-cached; do not retry.
+            return true;
+        };"""
+to = """        let Some(image) = decoded else {
+            // Corrupt/unrecognized image already negative-cached; do not retry.
+            return false;
+        };"""
+test = ["cargo", "test", "-p", "raster", "--lib", "predecode_image_populates_base_mipmap_and_negative_cache"]
+
+[[mutant]]
+name = "collect_uncached_skips_tiled_shader"
+file = "crates/raster/src/vello_backend.rs"
+from = """            ShaderImage::Image(data) => {
+                let target =
+                    tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
+                self.record_if_uncached(data, target);
+            }"""
+to = """            ShaderImage::Image(_data) => {
+                let _ = (local, tiled.tile, tiled.filter);
+            }"""
+test = ["cargo", "test", "-p", "raster", "--lib", "collect_uncached_images_handles_transforms_tiled_records_and_dedup"]
+
+[[mutant]]
+name = "collect_uncached_skips_draw_record"
+file = "crates/raster/src/vello_backend.rs"
+from = """                self.saves.push(self.transform);
+                self.scan_slice(record.ops(), depth.saturating_add(1));
+                self.saves.truncate(saved_len);
+                self.base = saved_base;
+                self.transform = saved_transform;
+            }
+            PaintOp::ClipRect { .. }"""
+to = """                self.saves.push(self.transform);
+                let _ = (record, depth);
+                self.saves.truncate(saved_len);
+                self.base = saved_base;
+                self.transform = saved_transform;
+            }
+            PaintOp::ClipRect { .. }"""
+test = ["cargo", "test", "-p", "raster", "--lib", "collect_uncached_images_handles_transforms_tiled_records_and_dedup"]
+
+[[mutant]]
+name = "playback_skip_uncached_fails_to_skip"
+file = "crates/raster/src/vello_backend.rs"
+from = """                let target = draw_image_mipmap_target(self.transform, *src, *dst, *filter);
+                if self.skip_uncached_images
+                    && should_decode_async(image)
+                    && !self.cache.is_image_ready(image, target)
+                {"""
+to = """                let target = draw_image_mipmap_target(self.transform, *src, *dst, *filter);
+                if false
+                    && self.skip_uncached_images
+                    && should_decode_async(image)
+                    && !self.cache.is_image_ready(image, target)
+                {"""
+test = ["cargo", "test", "-p", "raster", "--lib", "playback_skip_uncached_images_draws_non_image_ops_and_reports_skipped"]
+
+[[mutant]]
+name = "pool_does_not_clamp_max_threads"
+file = "crates/compositor/src/image_decode_pool.rs"
+from = "            num_threads: num_threads.min(MAX_IMAGE_DECODE_THREADS),"
+to = "            num_threads,"
+test = ["cargo", "test", "-p", "compositor", "--lib", "image_decode_pool::tests"]
+
+[[mutant]]
+name = "pool_pops_prepaint_before_visible"
+file = "crates/compositor/src/image_decode_pool.rs"
+from = """fn pop_next_key(state: &mut QueueState) -> Option<InFlightKey> {
+    state
+        .visible_queue
+        .pop_front()
+        .or_else(|| state.prepaint_queue.pop_front())
+}"""
+to = """fn pop_next_key(state: &mut QueueState) -> Option<InFlightKey> {
+    state
+        .prepaint_queue
+        .pop_front()
+        .or_else(|| state.visible_queue.pop_front())
+}"""
+test = ["cargo", "test", "-p", "compositor", "--lib", "image_decode_pool::tests"]
+
+[[mutant]]
+name = "pool_decodes_cancelled_queued_entry"
+file = "crates/compositor/src/image_decode_pool.rs"
+from = "        if !entry_has_live_waiter(state, &entry.waiter_ids) {"
+to = "        if false && !entry_has_live_waiter(state, &entry.waiter_ids) {"
+test = ["cargo", "test", "-p", "compositor", "--lib", "image_decode_pool::tests"]
+
+[[mutant]]
+name = "cli_rejects_zero_image_decode_threads"
+file = "crates/shell/src/main.rs"
+from = """            "--num-image-decode-threads" => {
+                let v = value("--num-image-decode-threads")?;
+                let parsed = v.parse::<usize>().ok();"""
+to = """            "--num-image-decode-threads" => {
+                let v = value("--num-image-decode-threads")?;
+                let parsed = v.parse::<usize>().ok().filter(|n| *n > 0);"""
+test = ["cargo", "test", "-p", "shell", "--bin", "machopo", "values_come_after_an_equals_sign_too"]

@@ -1,8 +1,11 @@
 //! `cc::ProxyImpl`, with the part of `cc::Scheduler` machopo has so far: the impl
 //! side of a threaded `LayerTreeHost`, which lives on the compositor thread.
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base::SequenceNumber;
 use gfx::PointF;
 use protocol::input::InputEvent;
 use protocol::viz::BeginFrameArgs;
@@ -12,6 +15,7 @@ use protocol::renderer::RendererHostMsg;
 
 use crate::DocumentId;
 use crate::begin_frame_observers::{BeginFrameObservers, ObserverOp};
+use crate::image_decode_pool::{DecodeCancelToken, DecodePriority, ImageDecodeScheduler};
 use crate::input_handler::{self, EventDisposition};
 use crate::layer_tree_host_impl::{CommitState, LayerTreeHostImpl};
 use crate::{ElementId, LayerTreeFrameSink, LayerTreeSettings, SwapPromise};
@@ -114,6 +118,38 @@ pub struct CompositorScrollDelta {
 /// task type, so whoever starts the compositor thread hands this in.
 pub(crate) type PostToMainThread = Box<dyn FnMut(ToMainThread) + Send>;
 
+/// Identifies which asynchronous image decode batch finished so [`ProxyImpl`]
+/// can match completion notifications against the current generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeKind {
+    PendingCommit,
+    Prepaint,
+}
+
+/// Wakes the compositor thread when an asynchronous image decode batch finishes
+/// on the worker pool.
+pub(crate) type NotifyDecodeDone = Arc<dyn Fn(DecodeKind, u64) + Send + Sync>;
+
+/// Cap on per-scroll/commit attempted prepaint image keys before falling back
+/// to synchronous prepaint raster, guaranteeing bounded memory and finite
+/// termination under cache pressure.
+const MAX_PREPAINT_ATTEMPTED: usize = 4_096;
+
+/// A main-frame commit held off `active_tree` while its visible async-eligible
+/// images decode on `ImageDecodePool` (so scrolling and input keep running at
+/// 60 fps against `active_tree`).
+struct PendingCommit {
+    state: Box<CommitState>,
+    generation: u64,
+    cancel: DecodeCancelToken,
+}
+
+/// An in-flight offscreen `PrepaintChunk` image decode batch.
+struct PendingPrepaintDecode {
+    generation: u64,
+    cancel: DecodeCancelToken,
+}
+
 /// `cc::ProxyImpl`: owns the impl side of a threaded `LayerTreeHost` and
 /// decides what each of Viz's `BeginFrame`s does.
 ///
@@ -124,8 +160,10 @@ pub(crate) type PostToMainThread = Box<dyn FnMut(ToMainThread) + Send>;
 /// nothing is already waiting to redraw, it waits up to that short deadline in
 /// `REGULAR` mode (preempted immediately by compositor scrolls, hide, or
 /// context loss) so fast main frames commit on the same `BeginFrame` while slow
-/// main threads still leave scrolling unblocked. Raster runs inline, so a
-/// commit is activated as soon as it arrives.
+/// main threads still leave scrolling unblocked. When a non-sync commit
+/// contains uncached visible images eligible for async decoding, it is held in
+/// `pending_commit` while worker threads decode into `RasterCache` and
+/// activates as soon as the batch finishes.
 ///
 /// Plain methods, no thread: the compositor thread calls one for each task,
 /// and tests drive them step by step.
@@ -136,6 +174,23 @@ pub(crate) struct ProxyImpl {
     /// callback, which Blink runs from the compositor thread for what it
     /// handled there), so they don't wait for a busy main thread.
     to_browser: BrowserSender,
+    /// Off-compositor image decode scheduler (process-wide `ImageDecodePool` in
+    /// production; deterministic stub in state-machine unit tests).
+    decode_scheduler: Arc<dyn ImageDecodeScheduler>,
+    /// Posts `CompositorTask::ImageDecodeFinished` back to the compositor loop.
+    notify_decode_done: NotifyDecodeDone,
+    /// Monotonic generation tag distinguishing current async decode batches
+    /// from cancelled or superseded completions.
+    next_decode_generation: SequenceNumber<u64>,
+    /// Main-frame commit waiting for visible image decodes before activating.
+    pending_commit: Option<PendingCommit>,
+    /// In-flight offscreen prepaint image decode batch (at most one per local
+    /// root).
+    pending_prepaint: Option<PendingPrepaintDecode>,
+    /// `(image_id, frame_index)` keys already sent through async prepaint since
+    /// the last commit/scroll/hide/context-loss, preventing infinite loops if
+    /// `RasterCache` evicts an image under memory pressure.
+    prepaint_attempted: HashSet<(u64, u32)>,
     /// The main thread wants main frames (it has animation frame callbacks,
     /// or something changed). The main thread sets and clears it.
     needs_begin_main_frame: bool,
@@ -201,16 +256,27 @@ impl ProxyImpl {
         frame_sink: Box<dyn LayerTreeFrameSink>,
         post_to_main_thread: PostToMainThread,
         to_browser: BrowserSender,
+        notify_decode_done: NotifyDecodeDone,
     ) -> Self {
+        let wait_for_all_pipeline_stages_before_draw =
+            settings.wait_for_all_pipeline_stages_before_draw;
+        let begin_impl_frame_deadline = settings.begin_impl_frame_deadline;
+        let host_impl = LayerTreeHostImpl::new(settings, frame_sink);
+        let decode_scheduler: Arc<dyn ImageDecodeScheduler> = host_impl.image_decode_pool();
         Self {
-            wait_for_all_pipeline_stages_before_draw: settings
-                .wait_for_all_pipeline_stages_before_draw,
-            begin_impl_frame_deadline: settings.begin_impl_frame_deadline,
+            wait_for_all_pipeline_stages_before_draw,
+            begin_impl_frame_deadline,
             commit_deadline: None,
             prepaint_not_before: None,
-            host_impl: LayerTreeHostImpl::new(settings, frame_sink),
+            host_impl,
             post_to_main_thread,
             to_browser,
+            decode_scheduler,
+            notify_decode_done,
+            next_decode_generation: SequenceNumber::starting_at(1),
+            pending_commit: None,
+            pending_prepaint: None,
+            prepaint_attempted: HashSet::new(),
             needs_begin_main_frame: false,
             main_frame_in_flight: false,
             begin_frame_pending: false,
@@ -222,6 +288,22 @@ impl ProxyImpl {
         }
     }
 
+    #[cfg(test)]
+    fn set_decode_scheduler(
+        &mut self,
+        decode_scheduler: Arc<dyn ImageDecodeScheduler>,
+        notify_decode_done: NotifyDecodeDone,
+    ) {
+        self.decode_scheduler = decode_scheduler;
+        self.notify_decode_done = notify_decode_done;
+    }
+
+    fn cancel_pending_prepaint(&mut self) {
+        if let Some(pending) = self.pending_prepaint.take() {
+            pending.cancel.cancel();
+        }
+    }
+
     /// `DidLoseLayerTreeFrameSink`: the GPU was lost and Viz has a new one,
     /// or Viz has no room for this process's images. The tiles on the old
     /// one are rastered again and drawn at the next `BeginFrame`, or, if a
@@ -230,6 +312,10 @@ impl ProxyImpl {
     /// every local root a context lost goes to has let its tiles go, and
     /// each is told what those drawn before it took, before it rasters.
     pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
+        self.cancel_pending_prepaint();
+        self.prepaint_attempted.clear();
+        // Keep `pending_commit` alive: `RasterCache` is CPU memory unaffected
+        // by GPU context loss, and activating after decode restores tiles cleanly.
         self.host_impl.did_lose_layer_tree_frame_sink();
         self.needs_redraw = true;
         if self.commit_deadline.is_some() {
@@ -275,8 +361,20 @@ impl ProxyImpl {
         self.host_impl.set_visible(visible);
         if visible {
             self.needs_redraw = true;
-        } else if self.commit_deadline.take().is_some() {
-            self.finish_begin_frame();
+        } else {
+            self.cancel_pending_prepaint();
+            self.prepaint_attempted.clear();
+            if let Some(pending) = self.pending_commit.take() {
+                pending.cancel.cancel();
+                // Commit and activate without rastering tiles (tile memory
+                // limit is zero while hidden) so the main-frame pipeline
+                // unlocks and pending input acks break immediately below.
+                self.host_impl.commit(*pending.state);
+                self.host_impl.activate();
+            }
+            if self.commit_deadline.take().is_some() {
+                self.finish_begin_frame();
+            }
         }
         self.break_input_acks_if_hidden();
         self.update_needs_begin_frame();
@@ -341,7 +439,8 @@ impl ProxyImpl {
         );
         let wants_main_frame =
             self.needs_begin_main_frame || self.host_impl.scroll_needs_main_frame();
-        let starts_main_frame = wants_main_frame && !self.main_frame_in_flight;
+        let starts_main_frame =
+            wants_main_frame && !self.main_frame_in_flight && self.pending_commit.is_none();
         if starts_main_frame {
             self.send_begin_main_frame(args);
         }
@@ -487,6 +586,11 @@ impl ProxyImpl {
     /// right away by preempting an active `REGULAR` commit deadline), and
     /// handed to the main thread with the next main frame or forwarded input.
     fn did_scroll(&mut self) {
+        // Offscreen prepaint targets the pre-scroll interest rect; cancel it
+        // while keeping any `pending_commit` alive (`SyncedScrollOffset` merges
+        // accumulated scroll deltas when the commit activates).
+        self.cancel_pending_prepaint();
+        self.prepaint_attempted.clear();
         self.needs_redraw = true;
         if self.commit_deadline.take().is_some() {
             self.finish_begin_frame();
@@ -532,7 +636,44 @@ impl ProxyImpl {
     pub(crate) fn commit_at(&mut self, state: CommitState, now: Instant) {
         // What it confirms of the scrolling handed over relies on this.
         debug_assert!(self.main_frame_in_flight, "a commit ends a main frame");
+        debug_assert!(
+            self.pending_commit.is_none(),
+            "no second main frame starts while a pending commit decodes"
+        );
         self.main_frame_in_flight = false;
+        if !self.wait_for_all_pipeline_stages_before_draw
+            && self.visible
+            && self.decode_scheduler.is_async()
+        {
+            let uncached = self.host_impl.collect_uncached_visible_images(&state);
+            if !uncached.is_empty() {
+                let generation = self.next_decode_generation.get_next();
+                let notify = Arc::clone(&self.notify_decode_done);
+                let cancel = self.decode_scheduler.schedule_batch(
+                    self.host_impl.raster_cache(),
+                    uncached,
+                    DecodePriority::Visible,
+                    Box::new(move || notify(DecodeKind::PendingCommit, generation)),
+                );
+                // Cancel stale prepaint after scheduling the Visible batch so
+                // any shared in-flight image is promoted rather than dropped.
+                self.cancel_pending_prepaint();
+                self.prepaint_attempted.clear();
+                self.pending_commit = Some(PendingCommit {
+                    state: Box::new(state),
+                    generation,
+                    cancel,
+                });
+                self.update_needs_begin_frame();
+                return;
+            }
+        }
+        self.cancel_pending_prepaint();
+        self.prepaint_attempted.clear();
+        self.finish_commit_at(state, now);
+    }
+
+    fn finish_commit_at(&mut self, state: CommitState, now: Instant) {
         self.host_impl.commit(state);
         // A main frame that started before the tab was hidden.
         self.break_input_acks_if_hidden();
@@ -555,6 +696,53 @@ impl ProxyImpl {
         self.update_needs_begin_frame();
     }
 
+    /// Handles completion of an off-compositor image decode batch.
+    pub(crate) fn on_image_decode_finished(&mut self, kind: DecodeKind, generation: u64) {
+        self.on_image_decode_finished_at(kind, generation, Instant::now());
+    }
+
+    /// Deterministic counterpart to [`Self::on_image_decode_finished`] taking
+    /// an explicit `now` timestamp for testing post-resize prepaint deferral.
+    pub(crate) fn on_image_decode_finished_at(
+        &mut self,
+        kind: DecodeKind,
+        generation: u64,
+        now: Instant,
+    ) {
+        match kind {
+            DecodeKind::PendingCommit => {
+                if self
+                    .pending_commit
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+                {
+                    return;
+                }
+                let Some(pending) = self.pending_commit.take() else {
+                    return;
+                };
+                if !self.visible {
+                    self.host_impl.commit(*pending.state);
+                    self.host_impl.activate();
+                    self.break_input_acks_if_hidden();
+                    self.update_needs_begin_frame();
+                    return;
+                }
+                self.finish_commit_at(*pending.state, now);
+            }
+            DecodeKind::Prepaint => {
+                if self
+                    .pending_prepaint
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+                {
+                    return;
+                }
+                self.pending_prepaint = None;
+            }
+        }
+    }
+
     /// Whether this local root has offscreen prepaint (`SOON`) tiles waiting
     /// and is idle enough for `CompositorRunner` to schedule background work
     /// without contending with an active frame.
@@ -564,6 +752,8 @@ impl ProxyImpl {
             && !self.begin_frame_pending
             && !self.needs_redraw
             && !self.main_frame_in_flight
+            && self.pending_commit.is_none()
+            && self.pending_prepaint.is_none()
             && self.host_impl.needs_prepaint()
     }
 
@@ -583,14 +773,37 @@ impl ProxyImpl {
 
     /// Rasters one nearest-first chunk of offscreen prepaint tiles on the
     /// active tree (`cc::TileManager` background `SOON` work) and reports any
-    /// raster failure to the main thread.
+    /// raster failure to the main thread. When async image decoding is enabled
+    /// and the planned chunk contains uncached async-eligible images, defers
+    /// rastering and schedules a low-priority `Prepaint` decode batch instead.
     pub(crate) fn prepaint_tiles_chunk(&mut self) {
         if !self.can_prepaint() {
             return;
         }
         self.prepaint_not_before = None;
         let max_jobs = self.host_impl.prepaint_chunk_size();
-        self.host_impl.prepare_prepaint_chunk(max_jobs);
+        let skip_attempted = (self.decode_scheduler.is_async()
+            && self.prepaint_attempted.len() < MAX_PREPAINT_ATTEMPTED)
+            .then_some(&self.prepaint_attempted);
+        let uncached = self
+            .host_impl
+            .prepare_prepaint_chunk_or_collect_images(max_jobs, skip_attempted);
+        if !uncached.is_empty() {
+            for req in &uncached {
+                self.prepaint_attempted
+                    .insert((req.image.id, req.image.frame_index));
+            }
+            let generation = self.next_decode_generation.get_next();
+            let notify = Arc::clone(&self.notify_decode_done);
+            let cancel = self.decode_scheduler.schedule_batch(
+                self.host_impl.raster_cache(),
+                uncached,
+                DecodePriority::Prepaint,
+                Box::new(move || notify(DecodeKind::Prepaint, generation)),
+            );
+            self.pending_prepaint = Some(PendingPrepaintDecode { generation, cancel });
+            return;
+        }
         self.tell_raster_failure();
     }
 
@@ -654,6 +867,15 @@ impl ProxyImpl {
             self.needs_begin_frame = needs;
             self.host_impl.frame_sink().set_needs_begin_frame(needs);
         }
+    }
+}
+
+impl Drop for ProxyImpl {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending_commit.take() {
+            pending.cancel.cancel();
+        }
+        self.cancel_pending_prepaint();
     }
 }
 
@@ -784,6 +1006,7 @@ mod tests {
             Box::new(viz.clone()),
             Box::new(move |task| posted.lock().unwrap().push(task)),
             acks.into(),
+            Arc::new(|_, _| {}),
         );
         let mut host = LayerTreeHost::with_proxy(());
         host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
@@ -3179,6 +3402,655 @@ mod tests {
             needs_next: false,
         });
         assert!(s.viz.take().is_empty());
+    }
+
+    struct FakeDecodeJob {
+        cache: Arc<raster::RasterCache>,
+        requests: Vec<raster::ImageDecodeRequest>,
+        priority: DecodePriority,
+        cancel: DecodeCancelToken,
+        on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
+    }
+
+    #[derive(Default)]
+    struct FakeImageDecodeScheduler {
+        jobs: Mutex<Vec<FakeDecodeJob>>,
+        tokens: Mutex<Vec<DecodeCancelToken>>,
+    }
+
+    impl FakeImageDecodeScheduler {
+        fn pending_count(&self) -> usize {
+            self.jobs.lock().unwrap().len()
+        }
+
+        fn pending_priorities(&self) -> Vec<DecodePriority> {
+            self.jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|j| j.priority)
+                .collect()
+        }
+
+        fn token_cancelled(&self, index: usize) -> bool {
+            self.tokens.lock().unwrap()[index].is_cancelled()
+        }
+
+        fn complete_next(&self, populate_cache: bool) -> bool {
+            let job = {
+                let mut jobs = self.jobs.lock().unwrap();
+                if jobs.is_empty() {
+                    return false;
+                }
+                jobs.remove(0)
+            };
+            if job.cancel.is_cancelled() {
+                return true;
+            }
+            if populate_cache {
+                for req in &job.requests {
+                    job.cache.predecode_image(&req.image, &req.targets);
+                }
+            }
+            if let Some(on_done) = job.on_done {
+                on_done();
+            }
+            true
+        }
+    }
+
+    impl ImageDecodeScheduler for FakeImageDecodeScheduler {
+        fn is_async(&self) -> bool {
+            true
+        }
+
+        fn schedule_batch(
+            &self,
+            cache: Arc<raster::RasterCache>,
+            requests: Vec<raster::ImageDecodeRequest>,
+            priority: DecodePriority,
+            on_done: Box<dyn FnOnce() + Send + 'static>,
+        ) -> DecodeCancelToken {
+            let cancel = DecodeCancelToken::default();
+            self.tokens.lock().unwrap().push(cancel.clone());
+            self.jobs.lock().unwrap().push(FakeDecodeJob {
+                cache,
+                requests,
+                priority,
+                cancel: cancel.clone(),
+                on_done: Some(on_done),
+            });
+            cancel
+        }
+    }
+
+    fn large_test_png(seed: u8) -> gfx::ImageData {
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        let mut s = 0x9E37_79B9u32 ^ u32::from(seed);
+        for _ in 0..(64 * 64) {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            pixels.extend_from_slice(&[(s >> 24) as u8, (s >> 16) as u8, (s >> 8) as u8, 255]);
+        }
+        let encoded = raster::encode_png(&pixels, Size::new(64, 64), true).unwrap();
+        let img = gfx::ImageData::new(encoded);
+        assert!(
+            raster::should_decode_async(&img),
+            "test fixture must exceed async decode threshold"
+        );
+        img
+    }
+
+    fn display_list_with_image(
+        color: Color,
+        image: gfx::ImageData,
+        dst: RectF,
+    ) -> Arc<DisplayItemList> {
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 100.0, 300.0),
+            flags: PaintFlags::fill(color),
+        });
+        for y in (0..10).map(|i| i as f32 * 32.0 + 1.0) {
+            for x in (0..4).map(|i| i as f32 * 32.0 + 1.0) {
+                list.push_op(PaintOp::DrawRect {
+                    rect: RectF::new(x, y, 1.0, 1.0),
+                    flags: PaintFlags::fill(Color::BLACK),
+                });
+            }
+        }
+        list.push_op(PaintOp::DrawImage {
+            image,
+            src: None,
+            dst,
+            filter: compositor_paint::FilterQuality::Medium,
+            flags: None,
+        });
+        list.finalize();
+        Arc::new(list)
+    }
+
+    type DecodeNotifications = Arc<Mutex<Vec<(DecodeKind, u64)>>>;
+
+    fn setup_async_decode(
+        wait: bool,
+        deadline: Option<Duration>,
+    ) -> (Setup, Arc<FakeImageDecodeScheduler>, DecodeNotifications) {
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: wait,
+            begin_impl_frame_deadline: deadline,
+            ..LayerTreeSettings::default()
+        });
+        let scheduler = Arc::new(FakeImageDecodeScheduler::default());
+        let notified = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&notified);
+        s.proxy.set_decode_scheduler(
+            Arc::clone(&scheduler) as Arc<dyn ImageDecodeScheduler>,
+            Arc::new(move |kind, generation| sink.lock().unwrap().push((kind, generation))),
+        );
+        (s, scheduler, notified)
+    }
+
+    #[test]
+    fn pending_commit_scrolls_active_tree_at_60fps_and_merges_scroll_on_decode() {
+        let deadline = Duration::from_millis(8);
+        let (mut s, scheduler, notified) = setup_async_decode(false, Some(deadline));
+        let t0 = Instant::now();
+
+        // 1. Initial scrollable page without images activates synchronously.
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t0);
+        s.to_main.lock().unwrap().clear();
+        let initial_frames = s.viz.take();
+        assert!(
+            initial_frames
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { top, .. } if *top == 0.0)),
+            "initial frame draws at top 0: {initial_frames:?}"
+        );
+
+        // 2. Second commit carries a visible >= 8 KiB PNG + SwapPromise.
+        let img = large_test_png(1);
+        let (commit2_promise, commit2_calls) = promise();
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::rgb(0, 200, 0),
+            img.clone(),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        let t1 = t0 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(2), t1);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.to_main.lock().unwrap().clear();
+        s.viz.take();
+
+        s.proxy.commit_at(
+            commit(&mut s.host, vec![commit2_promise]),
+            t1 + Duration::from_millis(2),
+        );
+        // Enters PendingCommit: schedules Visible decode, keeps REGULAR deadline,
+        // blocks prepaint, and holds commit2's SwapPromise until activation.
+        assert_eq!(scheduler.pending_priorities(), [DecodePriority::Visible]);
+        assert_eq!(s.proxy.commit_deadline(), Some(t1 + deadline));
+        assert!(!s.proxy.can_prepaint());
+        assert!(commit2_calls.lock().unwrap().is_empty());
+        assert!(s.viz.take().is_empty());
+
+        // 3. Slow decode outlasts the 8 ms REGULAR deadline: deadline answers Viz
+        //    with DidNotProduceFrame without requesting idle BeginFrames, and
+        //    prepaint stays gated while PendingCommit decodes.
+        s.proxy.on_begin_frame_deadline();
+        assert_eq!(s.proxy.commit_deadline(), None);
+        assert!(!s.proxy.needs_begin_frame);
+        assert!(
+            !s.proxy.can_prepaint(),
+            "must not start offscreen prepaint while PendingCommit decodes"
+        );
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+
+        // 4. Even if main thread wants another frame while decoding, no second
+        //    BeginMainFrame starts until PendingCommit activates.
+        s.proxy.set_needs_begin_main_frame(true);
+        s.viz.take();
+        s.proxy
+            .begin_frame_at(args(3), t1 + Duration::from_millis(16));
+        assert!(
+            s.to_main.lock().unwrap().is_empty(),
+            "must not start a second BeginMainFrame while PendingCommit decodes"
+        );
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.viz.take();
+
+        // 5. User scrolls active_tree while PendingCommit is still decoding:
+        //    draws smoothly at top = -30 without cancelling PendingCommit or
+        //    prematurely fulfilling commit2's SwapPromise.
+        assert!(s.proxy.scroll_viewport(down(30.0)));
+        assert!(!scheduler.token_cancelled(0));
+        s.viz.take();
+        s.proxy
+            .begin_frame_at(args(4), t1 + Duration::from_millis(32));
+        assert!(
+            s.to_main.lock().unwrap().is_empty(),
+            "scroll while PendingCommit decodes must not start a second main frame"
+        );
+        let scroll_frame = s.viz.take();
+        assert!(
+            scroll_frame
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { top, .. } if *top == -30.0)),
+            "active_tree must scroll smoothly at 60 fps while decoding: {scroll_frame:?}"
+        );
+        assert!(commit2_calls.lock().unwrap().is_empty());
+
+        // 6. Worker finishes decoding: stale generation is ignored, matching
+        //    generation activates commit 2 with accumulated scroll preserved.
+        assert!(scheduler.complete_next(true));
+        let done = std::mem::take(&mut *notified.lock().unwrap());
+        assert_eq!(done.len(), 1);
+        let (kind, generation) = done[0];
+        assert_eq!(kind, DecodeKind::PendingCommit);
+
+        s.proxy.on_image_decode_finished_at(
+            DecodeKind::PendingCommit,
+            generation + 99,
+            t1 + Duration::from_millis(40),
+        );
+        assert!(
+            s.proxy.pending_commit.is_some(),
+            "stale generation must be ignored"
+        );
+
+        s.proxy.on_image_decode_finished_at(
+            DecodeKind::PendingCommit,
+            generation,
+            t1 + Duration::from_millis(40),
+        );
+        assert!(s.proxy.pending_commit.is_none());
+        assert!(
+            s.proxy
+                .host_impl
+                .raster_cache()
+                .is_image_ready(&img, raster::MipmapTarget::BaseOnly)
+        );
+        s.viz.take();
+
+        // 7. Next BeginFrame draws commit 2 at -30 (no scroll jump!), fulfills
+        //    commit2's SwapPromise, and sends BeginMainFrame with the +30 delta.
+        s.proxy
+            .begin_frame_at(args(5), t1 + Duration::from_millis(48));
+        let final_frame = s.viz.take();
+        assert!(
+            final_frame
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { top, .. } if *top == -30.0)),
+            "activated commit must keep accumulated scroll offset: {final_frame:?}"
+        );
+        assert_eq!(commit2_calls.lock().unwrap().len(), 1);
+        assert!(commit2_calls.lock().unwrap()[0].is_some());
+        let posted = std::mem::take(&mut *s.to_main.lock().unwrap());
+        assert!(matches!(
+            posted.as_slice(),
+            [ToMainThread::BeginMainFrame { scroll: Some(delta), .. }] if delta.viewport == down(30.0)
+        ));
+    }
+
+    #[test]
+    fn pending_commit_fast_decode_draws_within_deadline_and_programmatic_scroll_scans_new_tiles() {
+        let deadline = Duration::from_millis(8);
+        let (mut s, scheduler, notified) = setup_async_decode(false, Some(deadline));
+        let t0 = Instant::now();
+
+        // 1. Fast decode finishes inside the 8 ms REGULAR commit deadline and
+        //    answers the SAME BeginFrame immediately.
+        let top_img = large_test_png(2);
+        let bottom_img = large_test_png(3);
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 100.0, 300.0),
+            flags: PaintFlags::fill(Color::WHITE),
+        });
+        list.push_op(PaintOp::DrawImage {
+            image: top_img.clone(),
+            src: None,
+            dst: RectF::new(0.0, 0.0, 64.0, 64.0),
+            filter: compositor_paint::FilterQuality::Medium,
+            flags: None,
+        });
+        list.push_op(PaintOp::DrawImage {
+            image: bottom_img.clone(),
+            src: None,
+            dst: RectF::new(0.0, 200.0, 64.0, 64.0),
+            filter: compositor_paint::FilterQuality::Medium,
+            flags: None,
+        });
+        list.finalize();
+        let shared_list = Arc::new(list);
+
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        s.host.set_root_layer(layer(Arc::clone(&shared_list)));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.viz.take();
+
+        s.proxy.commit_at(
+            commit(&mut s.host, Vec::new()),
+            t0 + Duration::from_millis(2),
+        );
+        assert_eq!(scheduler.pending_count(), 1);
+        assert_eq!(s.proxy.commit_deadline(), Some(t0 + deadline));
+        assert!(s.viz.take().is_empty());
+
+        assert!(scheduler.complete_next(true));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        s.proxy
+            .on_image_decode_finished_at(kind, generation, t0 + Duration::from_millis(4));
+        assert_eq!(s.proxy.commit_deadline(), None);
+        let drawn = s.viz.take();
+        assert!(
+            drawn.iter().any(|v| matches!(v, ToViz::Frame { .. })),
+            "fast decode inside deadline must draw on the same BeginFrame: {drawn:?}"
+        );
+
+        // 2. Programmatic scrollTo on the EXACT same display list exposes
+        //    unrastered tiles containing `bottom_img` at y = 200 -> triggers
+        //    async Visible decode even though `rasters_like` is true.
+        s.host.set_root_scroll_offset(down(180.0));
+        s.host.set_needs_commit();
+        s.proxy.set_needs_begin_main_frame(true);
+        let t1 = t0 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(2), t1);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.viz.take();
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t1);
+        assert_eq!(
+            scheduler.pending_priorities(),
+            [DecodePriority::Visible],
+            "programmatic scroll into unrastered tiles must still decode asynchronously"
+        );
+        assert!(scheduler.complete_next(true));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        s.proxy.on_image_decode_finished_at(kind, generation, t1);
+        assert!(
+            s.viz
+                .take()
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { .. }))
+        );
+
+        // 3. Small scroll staying inside already-resident tiles skips scanning
+        //    and activates synchronously with 0 decode jobs.
+        s.host.set_root_scroll_offset(down(185.0));
+        s.host.set_needs_commit();
+        s.proxy.set_needs_begin_main_frame(true);
+        let t2 = t1 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(3), t2);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.viz.take();
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t2);
+        assert_eq!(scheduler.pending_count(), 0);
+        assert!(
+            s.viz
+                .take()
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { .. }))
+        );
+
+        // 4. `wait_for_all_pipeline_stages_before_draw == true` always runs
+        //    synchronously and never queues onto `ImageDecodeScheduler`.
+        let (mut sync_s, sync_sched, _) = setup_async_decode(true, Some(deadline));
+        sync_s.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            large_test_png(4),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        sync_s.proxy.set_needs_begin_main_frame(true);
+        sync_s.proxy.begin_frame_at(args(1), t0);
+        sync_s.proxy.set_needs_begin_main_frame(false);
+        sync_s.viz.take();
+        sync_s
+            .proxy
+            .commit_at(commit(&mut sync_s.host, Vec::new()), t0);
+        assert_eq!(sync_sched.pending_count(), 0);
+        assert!(
+            sync_s
+                .viz
+                .take()
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { .. }))
+        );
+    }
+
+    #[test]
+    fn pending_commit_handles_hide_context_lost_eviction_and_drop() {
+        let deadline = Duration::from_millis(8);
+        let t0 = Instant::now();
+
+        // 1. SetVisible(false) cancels decode, commits & activates without
+        //    rastering tiles, breaks input acks, and unlocks main frames.
+        let (mut s, scheduler, _notified) = setup_async_decode(false, Some(deadline));
+        let (ack_p, ack_calls) = input_ack_promise();
+        let (swap_p, swap_calls) = promise();
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            large_test_png(5),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.viz.take();
+        s.proxy
+            .commit_at(commit(&mut s.host, vec![ack_p, swap_p]), t0);
+        assert_eq!(scheduler.pending_count(), 1);
+        assert!(!scheduler.token_cancelled(0));
+
+        s.proxy.set_visible(false);
+        assert!(scheduler.token_cancelled(0));
+        assert!(s.proxy.pending_commit.is_none());
+        assert_eq!(s.proxy.host_impl.resident_tiles(), 0);
+        assert_eq!(*ack_calls.lock().unwrap(), [None]);
+        assert!(swap_calls.lock().unwrap().is_empty());
+        assert!(!s.proxy.needs_begin_frame);
+        assert_eq!(s.viz.take(), [ToViz::DidNotProduceFrame]);
+
+        // Stale completion after hide is a no-op; unhiding draws the committed
+        // tree, fulfills the non-input SwapPromise, and allows new main frames.
+        s.proxy
+            .on_image_decode_finished_at(DecodeKind::PendingCommit, 1, t0);
+        s.proxy.set_visible(true);
+        s.proxy.set_needs_begin_main_frame(true);
+        s.to_main.lock().unwrap().clear();
+        s.viz.take();
+        s.proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(16));
+        assert_eq!(
+            *s.to_main.lock().unwrap(),
+            [main_frame(2)],
+            "main-frame pipeline must be unlocked after hide"
+        );
+        assert_eq!(swap_calls.lock().unwrap().len(), 1);
+        assert!(swap_calls.lock().unwrap()[0].is_some());
+        s.proxy.begin_main_frame_aborted();
+        s.proxy.set_needs_begin_main_frame(false);
+        s.viz.take();
+
+        // 2. ContextLost keeps PendingCommit alive (RasterCache is CPU memory).
+        let (mut s2, sched2, notif2) = setup_async_decode(false, Some(deadline));
+        s2.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            large_test_png(6),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        s2.proxy.set_needs_begin_main_frame(true);
+        s2.proxy.begin_frame_at(args(1), t0);
+        s2.proxy.set_needs_begin_main_frame(false);
+        s2.proxy.commit_at(commit(&mut s2.host, Vec::new()), t0);
+        s2.proxy.did_lose_layer_tree_frame_sink();
+        assert!(
+            !sched2.token_cancelled(0),
+            "GPU context loss must not cancel CPU image decoding"
+        );
+        assert!(s2.proxy.pending_commit.is_some());
+        assert!(sched2.complete_next(true));
+        let (kind, generation) = notif2.lock().unwrap().remove(0);
+        s2.viz.take();
+        s2.proxy.on_image_decode_finished_at(kind, generation, t0);
+        assert!(s2.proxy.pending_commit.is_none());
+        assert!(
+            s2.viz
+                .take()
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { .. }))
+        );
+
+        // 3. Cache eviction fallback: even if worker completion leaves the image
+        //    uncached in RasterCache, PendingCommit activates unconditionally in
+        //    one round and never re-schedules.
+        let (mut s3, sched3, notif3) = setup_async_decode(false, Some(deadline));
+        s3.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            large_test_png(7),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        s3.proxy.set_needs_begin_main_frame(true);
+        s3.proxy.begin_frame_at(args(1), t0);
+        s3.proxy.set_needs_begin_main_frame(false);
+        s3.proxy.commit_at(commit(&mut s3.host, Vec::new()), t0);
+        assert!(sched3.complete_next(false));
+        let (kind, generation) = notif3.lock().unwrap().remove(0);
+        s3.proxy.on_image_decode_finished_at(kind, generation, t0);
+        assert!(s3.proxy.pending_commit.is_none());
+        assert_eq!(sched3.pending_count(), 0);
+
+        // 4. Dropping ProxyImpl cancels any in-flight PendingCommit token.
+        let (mut s4, sched4, _) = setup_async_decode(false, Some(deadline));
+        s4.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            large_test_png(8),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        s4.proxy.set_needs_begin_main_frame(true);
+        s4.proxy.begin_frame_at(args(1), t0);
+        s4.proxy.set_needs_begin_main_frame(false);
+        s4.proxy.commit_at(commit(&mut s4.host, Vec::new()), t0);
+        assert!(!sched4.token_cancelled(0));
+        drop(s4);
+        assert!(sched4.token_cancelled(0));
+    }
+
+    #[test]
+    fn async_prepaint_defers_images_gates_can_prepaint_cancels_on_scroll_and_bounds_eviction() {
+        let (mut s, scheduler, notified) =
+            setup_async_decode(false, Some(Duration::from_millis(8)));
+        let t0 = Instant::now();
+
+        // Offscreen image at y = 140 (outside 100x100 viewport, inside interest rect).
+        let offscreen_a = large_test_png(9);
+        s.host.set_viewport_scroll_node(Some(viewport_node()));
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            offscreen_a.clone(),
+            RectF::new(0.0, 140.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t0);
+        s.viz.take();
+
+        // Initial commit had no visible uncached image: activates synchronously.
+        assert_eq!(scheduler.pending_count(), 0);
+        assert!(s.proxy.can_prepaint());
+        let visible_tiles = s.proxy.host_impl.resident_tiles();
+        let visible_mem = s.proxy.tile_memory();
+        assert!(visible_tiles > 0);
+
+        // 1. First prepaint chunk finds the offscreen image -> dispatches
+        //    Prepaint decode, does not raster yet, keeps tile_memory exact,
+        //    and gates `can_prepaint()` to prevent CompositorRunner spinning.
+        s.proxy.prepaint_tiles_chunk();
+        assert_eq!(scheduler.pending_priorities(), [DecodePriority::Prepaint]);
+        assert!(!s.proxy.can_prepaint());
+        assert_eq!(s.proxy.host_impl.resident_tiles(), visible_tiles);
+        assert_eq!(s.proxy.tile_memory(), visible_mem);
+
+        // 2. Stale Prepaint generation ignored; matching generation re-enables
+        //    prepaint so the next chunk rasters the cached offscreen tiles.
+        assert!(scheduler.complete_next(true));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        assert_eq!(kind, DecodeKind::Prepaint);
+        s.proxy
+            .on_image_decode_finished_at(DecodeKind::Prepaint, generation + 5, t0);
+        assert!(!s.proxy.can_prepaint());
+
+        s.proxy
+            .on_image_decode_finished_at(DecodeKind::Prepaint, generation, t0);
+        assert!(s.proxy.can_prepaint());
+        s.proxy.prepaint_tiles_chunk();
+        assert_eq!(scheduler.pending_count(), 0);
+        assert!(s.proxy.host_impl.resident_tiles() > visible_tiles);
+
+        // 3. Eviction termination guard: commit a new offscreen image; simulate
+        //    cache eviction (`populate_cache = false`) on completion; next
+        //    prepaint chunk must raster synchronously in 1 round without looping.
+        let offscreen_b = large_test_png(10);
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::rgb(240, 240, 240),
+            offscreen_b,
+            RectF::new(0.0, 140.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        let t1 = t0 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(2), t1);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t1);
+        s.viz.take();
+        let after_commit_tiles = s.proxy.host_impl.resident_tiles();
+
+        s.proxy.prepaint_tiles_chunk();
+        assert_eq!(scheduler.pending_count(), 1);
+        assert!(scheduler.complete_next(false));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        s.proxy.on_image_decode_finished_at(kind, generation, t1);
+        assert!(s.proxy.can_prepaint());
+        s.proxy.prepaint_tiles_chunk();
+        assert_eq!(
+            scheduler.pending_count(),
+            0,
+            "evicted prepaint image must not re-schedule infinitely"
+        );
+        assert!(s.proxy.host_impl.resident_tiles() > after_commit_tiles);
+
+        // 4. Scrolling cancels an in-flight Prepaint decode batch and clears
+        //    `prepaint_attempted`.
+        let offscreen_c = large_test_png(11);
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::rgb(230, 230, 230),
+            offscreen_c,
+            RectF::new(0.0, 140.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        let t2 = t1 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(3), t2);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t2);
+        s.viz.take();
+
+        s.proxy.prepaint_tiles_chunk();
+        let cancel_idx = scheduler.tokens.lock().unwrap().len() - 1;
+        assert!(!scheduler.token_cancelled(cancel_idx));
+        assert!(s.proxy.scroll_viewport(down(20.0)));
+        assert!(
+            scheduler.token_cancelled(cancel_idx),
+            "scrolling must cancel stale Prepaint decode"
+        );
+        assert!(s.proxy.pending_prepaint.is_none());
+        assert!(s.proxy.prepaint_attempted.is_empty());
     }
 
     #[test]

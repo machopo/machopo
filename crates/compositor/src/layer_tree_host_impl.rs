@@ -654,12 +654,15 @@ pub struct LayerTreeHostImpl {
     resource_ids: SequenceNumber<u64>,
     /// From 1, in order: what the browser and headless compare.
     frame_tokens: SequenceNumber<u64>,
-    /// This compositor's own: no other renderer shares it. Its raster
-    /// workers do.
-    raster_cache: raster::RasterCache,
+    /// This compositor's own: no other renderer shares it. Wrapped in one `Arc`
+    /// per `LayerTreeHostImpl` (off the hot path) so background image decode
+    /// workers in `ImageDecodePool` can populate decoded frames directly.
+    raster_cache: Arc<raster::RasterCache>,
     /// Shared tile raster worker pool (`cc::CategorizedWorkerPool`), made
     /// the first time there are tiles for more than one worker.
     raster_pool: Arc<RasterPool>,
+    /// Shared lazy off-compositor image decode worker pool.
+    image_decode_pool: Arc<crate::ImageDecodePool>,
 }
 
 /// A tile to raster: which, how, and with which of its list's ops. With
@@ -697,6 +700,11 @@ impl LayerTreeHostImpl {
             .raster_pool
             .clone()
             .unwrap_or_else(|| Arc::new(RasterPool::new(settings.num_raster_threads)));
+        let image_decode_pool = settings.image_decode_pool.clone().unwrap_or_else(|| {
+            Arc::new(crate::ImageDecodePool::new(
+                settings.num_image_decode_threads,
+            ))
+        });
         Self {
             settings,
             frame_sink,
@@ -717,9 +725,21 @@ impl LayerTreeHostImpl {
             drawn_at: None,
             resource_ids: SequenceNumber::starting_at(1),
             frame_tokens: SequenceNumber::starting_at(1),
-            raster_cache: raster::RasterCache::default(),
+            raster_cache: Arc::new(raster::RasterCache::default()),
             raster_pool,
+            image_decode_pool,
         }
+    }
+
+    /// Shared handle to this local root's [`raster::RasterCache`] for
+    /// background decode workers.
+    pub(crate) fn raster_cache(&self) -> Arc<raster::RasterCache> {
+        Arc::clone(&self.raster_cache)
+    }
+
+    /// Shared handle to the process-wide [`crate::ImageDecodePool`].
+    pub(crate) fn image_decode_pool(&self) -> Arc<crate::ImageDecodePool> {
+        Arc::clone(&self.image_decode_pool)
     }
 
     /// Builds the pending tree from a commit. Each layer keeps the tiles its
@@ -1331,12 +1351,12 @@ impl LayerTreeHostImpl {
 
     /// What maps `properties`' layer's space (CSS px, from its origin)
     /// into the document's, with the containers at `offsets`.
-    fn layer_to_document(
-        tree: &LayerTreeImpl,
+    fn layer_to_document_in(
+        property_trees: &PropertyTrees,
         offsets: &ScrollOffsets,
         properties: &LayerProperties,
     ) -> Transform {
-        tree.property_trees
+        property_trees
             .to_document(properties.transform, offsets)
             .then(&Transform::translate(
                 f64::from(properties.origin.x),
@@ -1345,22 +1365,22 @@ impl LayerTreeHostImpl {
     }
 
     /// What maps `properties`' layer's content space (physical pixels at
-    /// `contents_scale`, from its origin) into `tree`'s document's physical
+    /// `contents_scale`, from its origin) into the document's physical
     /// pixels, with the containers at `offsets` (cc's draw transform, but
     /// for the viewport's scroll `scroll`, which the draw takes off). A
     /// layer only moved is moved to whole pixels, its content at the
     /// device's scale (cc's `TransformTree::UpdateSnapping`), so its tiles
     /// land on the pixel grid.
-    fn content_to_document(
-        tree: &LayerTreeImpl,
+    fn content_to_document_in(
+        property_trees: &PropertyTrees,
+        scale: f32,
         offsets: &ScrollOffsets,
         properties: &LayerProperties,
         scroll: PointF,
         contents_scale: Vector2dF,
     ) -> Transform {
         let properties = *properties;
-        let layer = Self::layer_to_document(tree, offsets, &properties);
-        let scale = tree.device_scale_factor;
+        let layer = Self::layer_to_document_in(property_trees, offsets, &properties);
         // A layer fixed to the viewport stays where it is drawn: the
         // scroll offset the draw takes off again goes back in here (RFC
         // 0013's decision 16).
@@ -1384,6 +1404,186 @@ impl LayerTreeHostImpl {
         }
     }
 
+    fn content_to_document(
+        tree: &LayerTreeImpl,
+        offsets: &ScrollOffsets,
+        properties: &LayerProperties,
+        scroll: PointF,
+        contents_scale: Vector2dF,
+    ) -> Transform {
+        Self::content_to_document_in(
+            &tree.property_trees,
+            tree.device_scale_factor,
+            offsets,
+            properties,
+            scroll,
+            contents_scale,
+        )
+    }
+
+    /// Scans the visible viewport region of `state` without mutating
+    /// `active_tree` or scroll offsets and returns deduplicated async-eligible
+    /// images not yet ready in `self.raster_cache`.
+    ///
+    /// Layers whose display list and raster parameters match the existing tree
+    /// and whose visible tiles are already resident reuse all visible tiles and
+    /// are skipped in O(1) so scroll/transform commits take the zero-overhead
+    /// synchronous path.
+    pub(crate) fn collect_uncached_visible_images(
+        &self,
+        state: &CommitState,
+    ) -> Vec<raster::ImageDecodeRequest> {
+        let previous = self.pending_tree.as_ref().or(self.active_tree.as_ref());
+        let same_document = previous.is_some_and(|tree| tree.document_id == state.document_id);
+        let scale = state.device_scale_factor;
+        let root_scroll_css = if same_document {
+            self.scroll.preview_after_commit(
+                state.root_scroll_offset,
+                state.viewport_scroll_node.as_ref(),
+            )
+        } else {
+            state.root_scroll_offset
+        };
+        let viewport_css = sub(root_scroll_css, state.root_scroll_origin);
+        let scroll = PointF::new(
+            (viewport_css.x * scale).round(),
+            (viewport_css.y * scale).round(),
+        );
+        let snap = |v: f32| (v * scale).round() / scale;
+        let mut offsets =
+            ScrollOffsets::with_capacity(state.property_trees.scroll.len().saturating_add(1));
+        for node in &state.property_trees.scroll {
+            let base = state
+                .scroll_offsets
+                .get(&node.element)
+                .copied()
+                .unwrap_or_default();
+            let current = if same_document {
+                self.container_scrolls
+                    .get(&node.element)
+                    .map_or(base, |existing| {
+                        existing.preview_after_commit(base, Some(&node.scroller))
+                    })
+            } else {
+                base
+            };
+            offsets.insert(node.element, PointF::new(snap(current.x), snap(current.y)));
+        }
+        offsets.insert(
+            ElementId::VIEWPORT,
+            PointF::new(snap(viewport_css.x), snap(viewport_css.y)),
+        );
+
+        let full_viewport = RectF::from_size(state.viewport_size.to_f32());
+        let viewport = match state.viewport_intersection {
+            Some(intersection) => intersection.intersect(&full_viewport),
+            None => full_viewport,
+        };
+        if viewport.is_empty() {
+            return Vec::new();
+        }
+        let drawn = drawn_effects(&state.property_trees);
+        let to_screen = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
+            .then(&Transform::scale(f64::from(scale), f64::from(scale)));
+
+        let mut collected: Vec<raster::ImageDecodeRequest> = Vec::new();
+        let mut index_by_key: HashMap<(u64, u32), usize> = HashMap::new();
+        for layer in &state.layers {
+            let Layer::Picture(layer) = layer else {
+                continue;
+            };
+            if drawn.get(layer.properties.effect.0) != Some(&true)
+                || state
+                    .property_trees
+                    .is_backface_culled(layer.properties.transform, &offsets)
+                || state
+                    .property_trees
+                    .is_singular(layer.properties.transform, &offsets)
+            {
+                continue;
+            }
+            let contents_scale = ideal_contents_scale(
+                &state.property_trees,
+                &layer.properties,
+                layer.bounds,
+                scale,
+            );
+            let Some(from_target) =
+                Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
+                    .then(&Self::content_to_document_in(
+                        &state.property_trees,
+                        scale,
+                        &offsets,
+                        &layer.properties,
+                        scroll,
+                        contents_scale,
+                    ))
+                    .inverse_2d_projection()
+            else {
+                continue;
+            };
+            let grown_viewport = grown_by_filters(
+                &state.property_trees,
+                &offsets,
+                layer.properties.effect,
+                &to_screen,
+                viewport,
+            );
+            let vis_rect = map_rect(&from_target, grown_viewport);
+            let layer_bounds = RectF::new(
+                0.0,
+                0.0,
+                layer.bounds.width * contents_scale.x,
+                layer.bounds.height * contents_scale.y,
+            );
+            let vis_rect = vis_rect.intersect(&layer_bounds);
+            if vis_rect.is_empty() {
+                continue;
+            }
+            if same_document
+                && let Some(prev_tree) = previous
+                && let Some(LayerImpl::Picture(prev_layer)) =
+                    prev_tree.layers.iter().find(|l| l.id() == layer.id)
+                && prev_layer.rasters_like(layer, contents_scale)
+            {
+                let (vis_rows, vis_cols) = prev_layer.tiling.tiles_in(vis_rect);
+                let all_visible_ready = vis_rows.clone().all(|r| {
+                    vis_cols.clone().all(|c| {
+                        prev_layer
+                            .tiling
+                            .tiles
+                            .get(&(r, c))
+                            .is_some_and(|t| t.draw_info.is_some())
+                    })
+                });
+                if all_visible_ready {
+                    continue;
+                }
+            }
+            let params = PlaybackParams {
+                content_rect: vis_rect,
+                contents_scale,
+                clear_color: if layer.contents_opaque {
+                    layer.background_color
+                } else {
+                    Color::TRANSPARENT
+                },
+            };
+            let ops = raster::ops_for(&layer.display_list, &params);
+            let found = raster::collect_uncached_images(
+                &layer.display_list,
+                &ops,
+                &params,
+                &self.raster_cache,
+            );
+            merge_decode_requests(&mut collected, &mut index_by_key, found);
+            if collected.len() >= raster::MAX_COLLECTED_IMAGES {
+                break;
+            }
+        }
+        collected
+    }
+
     /// `TileManager::PrepareTiles`: raster each tile near the viewport that
     /// has no resource yet, and let go of the ones far from it. "Near" is
     /// the interest rect: the visible rect grown by a viewport on each
@@ -1391,7 +1591,7 @@ impl LayerTreeHostImpl {
     /// there is one, so it can be activated; else the active tree's. Runs
     /// inline, on whichever thread the impl side is on.
     pub(crate) fn prepare_tiles(&mut self) {
-        self.prepare_tiles_with_mode(PrepareTilesMode::FullInterest);
+        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::FullInterest, None);
     }
 
     /// Visible-only (`cc::TilePriorityBin::NOW`) tile preparation: rasters
@@ -1400,15 +1600,33 @@ impl LayerTreeHostImpl {
     /// while retaining already-rastered tiles across the full interest rect
     /// and marking `needs_prepaint` if offscreen tiles remain to fill when idle.
     pub(crate) fn prepare_tiles_visible(&mut self) {
-        self.prepare_tiles_with_mode(PrepareTilesMode::VisibleOnly);
+        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::VisibleOnly, None);
     }
 
     /// Incremental background prepaint (`cc::TilePriorityBin::SOON`): rasters
     /// up to `max_jobs` nearest-to-viewport unrastered tiles on the active
     /// tree so `CompositorRunner` can interleave prepaint with incoming frames
     /// and input without starving active resizes or scrolls.
+    #[cfg(test)]
     pub(crate) fn prepare_prepaint_chunk(&mut self, max_jobs: usize) {
-        self.prepare_tiles_with_mode(PrepareTilesMode::PrepaintChunk(max_jobs.max(1)));
+        let _ =
+            self.prepare_tiles_with_mode(PrepareTilesMode::PrepaintChunk(max_jobs.max(1)), None);
+    }
+
+    /// Like [`Self::prepare_prepaint_chunk`], but when `async_skip_attempted`
+    /// is `Some`, scans the planned `max_jobs` chunk for uncached async-eligible
+    /// images not yet in `async_skip_attempted`. If any are found, returns them
+    /// immediately without rastering so the caller can predecode them at
+    /// `Prepaint` priority off the compositor thread.
+    pub(crate) fn prepare_prepaint_chunk_or_collect_images(
+        &mut self,
+        max_jobs: usize,
+        async_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
+    ) -> Vec<raster::ImageDecodeRequest> {
+        self.prepare_tiles_with_mode(
+            PrepareTilesMode::PrepaintChunk(max_jobs.max(1)),
+            async_skip_attempted,
+        )
     }
 
     /// Default tile batch per idle prepaint slice: one parallel wave across
@@ -1436,11 +1654,15 @@ impl LayerTreeHostImpl {
             })
     }
 
-    fn prepare_tiles_with_mode(&mut self, mode: PrepareTilesMode) {
+    fn prepare_tiles_with_mode(
+        &mut self,
+        mode: PrepareTilesMode,
+        prepaint_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
+    ) -> Vec<raster::ImageDecodeRequest> {
         let Some(tree) = (match mode {
             PrepareTilesMode::PrepaintChunk(_) => {
                 if self.pending_tree.is_some() {
-                    return;
+                    return Vec::new();
                 }
                 self.active_tree.as_ref()
             }
@@ -1449,7 +1671,7 @@ impl LayerTreeHostImpl {
             }
         }) else {
             self.needs_prepaint = false;
-            return;
+            return Vec::new();
         };
         let offsets = self.drawn_offsets(tree);
         let scroll = self.scroll_offset_in_pixels(tree);
@@ -1484,7 +1706,7 @@ impl LayerTreeHostImpl {
             }
         }) else {
             self.needs_prepaint = false;
-            return;
+            return Vec::new();
         };
         let _span = match mode {
             PrepareTilesMode::PrepaintChunk(_) => {
@@ -1722,9 +1944,35 @@ impl LayerTreeHostImpl {
             }
         }
 
+        if let (PrepareTilesMode::PrepaintChunk(_), Some(attempted)) =
+            (mode, prepaint_skip_attempted)
+        {
+            let mut uncached: Vec<raster::ImageDecodeRequest> = Vec::new();
+            let mut index_by_key: HashMap<(u64, u32), usize> = HashMap::new();
+            for job in &jobs {
+                let found = raster::collect_uncached_images(
+                    &job.list,
+                    &job.ops,
+                    &job.params,
+                    &self.raster_cache,
+                )
+                .into_iter()
+                .filter(|req| !attempted.contains(&(req.image.id, req.image.frame_index)));
+                merge_decode_requests(&mut uncached, &mut index_by_key, found);
+                if uncached.len() >= raster::MAX_COLLECTED_IMAGES {
+                    break;
+                }
+            }
+            if !uncached.is_empty() {
+                self.tile_memory = actual_tile_memory(&tree.layers, &visible);
+                self.needs_prepaint = true;
+                return uncached;
+            }
+        }
+
         // Raster, on the shared pool's threads if there are tiles for more than
         // one; reading each tile's pixels for one color there too.
-        let cache = &self.raster_cache;
+        let cache = self.raster_cache.as_ref();
         // Done with each tile where it was rastered: its pixels go to the
         // GPU, or into what is kept, right away, not all of a frame's at
         // once on this thread.
@@ -1785,7 +2033,7 @@ impl LayerTreeHostImpl {
             }
         }) else {
             self.needs_prepaint = false;
-            return;
+            return Vec::new();
         };
         for (job, result) in jobs.into_iter().zip(rastered) {
             if matches!(result, Rastered::Gone) {
@@ -1866,6 +2114,7 @@ impl LayerTreeHostImpl {
             PrepareTilesMode::VisibleOnly => has_unprepared_prepaint,
             PrepareTilesMode::PrepaintChunk(_) => has_more_prepaint,
         };
+        Vec::new()
     }
 
     /// Prepares the active tree's tiles again if the impl side scrolled
@@ -3377,6 +3626,60 @@ enum PrepareTilesMode {
 /// is of one color takes none either, rather than a tile's worth. The
 /// tiles to raster, by layer and tile, with what was looked at, and what
 /// the tiles that fit hold.
+/// Merges `incoming` decode requests into `out`, deduplicating by
+/// `(image.id, image.frame_index)` and respecting `raster::MAX_COLLECTED_IMAGES`.
+fn merge_decode_requests(
+    out: &mut Vec<raster::ImageDecodeRequest>,
+    index_by_key: &mut HashMap<(u64, u32), usize>,
+    incoming: impl IntoIterator<Item = raster::ImageDecodeRequest>,
+) {
+    for req in incoming {
+        let key = (req.image.id, req.image.frame_index);
+        if let Some(&idx) = index_by_key.get(&key) {
+            if let Some(existing) = out.get_mut(idx) {
+                for target in req.targets {
+                    existing.merge_target(target);
+                }
+            }
+            continue;
+        }
+        if out.len() >= raster::MAX_COLLECTED_IMAGES {
+            break;
+        }
+        let idx = out.len();
+        out.push(req);
+        index_by_key.insert(key, idx);
+    }
+}
+
+/// Counts bytes and shared images actually held by materialized
+/// `TileDrawInfo::Resource` tiles in `layers` (used when an idle prepaint
+/// chunk defers rastering to predecode images asynchronously).
+fn actual_tile_memory(layers: &[LayerImpl], visible: &[Option<RectF>]) -> TileMemory {
+    let mut mem = TileMemory::default();
+    for (layer, vis) in layers.iter().zip(visible) {
+        let LayerImpl::Picture(layer) = layer else {
+            continue;
+        };
+        let vis = vis.unwrap_or_default();
+        for tile in layer.tiling.tiles.values() {
+            if !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..))) {
+                continue;
+            }
+            let bytes = clamp_ceil::<u64>(tile.raster_rect.width)
+                .saturating_mul(clamp_ceil(tile.raster_rect.height))
+                .saturating_mul(4);
+            let held = Held { bytes, images: 1 };
+            if !tile.content_rect.intersect(&vis).is_empty() {
+                mem.visible = mem.visible.plus(held);
+            } else {
+                mem.prepaint = mem.prepaint.plus(held);
+            }
+        }
+    }
+    mem
+}
+
 type TileKey = (usize, (u64, u64));
 
 fn assign_tile_memory(

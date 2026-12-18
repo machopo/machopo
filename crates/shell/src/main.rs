@@ -54,14 +54,16 @@ const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 
 const USAGE: &str = "\
 usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts]
-           [--num-raster-threads N] [--num-style-threads N] [--user-data-dir DIR]
+           [--num-raster-threads N] [--num-style-threads N]
+           [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
            [--wait-for-all-pipeline-stages-before-draw]] [--scale F]
            [--host-resolver-rules RULES] [--additional-trust-anchors PEM] [--test-fonts]
-           [--num-raster-threads N] [--num-style-threads N] [--user-data-dir DIR]
+           [--num-raster-threads N] [--num-style-threads N]
+           [--num-image-decode-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
@@ -134,6 +136,12 @@ Options:
                       stays on the renderer main thread; N > 1 spawns N - 1
                       background workers plus the main thread; default:
                       automatic based on logical CPU count, capped at 4).
+  --num-image-decode-threads N
+                      Background worker threads each renderer process shares
+                      for off-compositor image decoding and mipmap scaling
+                      (0 decodes synchronously on the compositor thread;
+                      default: automatic based on logical CPU count, 1 or 2,
+                      capped at 16).
   --remote-debugging-pipe
                       Be driven through a pipe, as Chrome's switch, by
                       machopo's WebDriver driver (machopodriver), the
@@ -283,6 +291,8 @@ struct Args {
     num_raster_threads: Option<usize>,
     /// `--num-style-threads`; `None`: automatic default.
     num_style_threads: Option<usize>,
+    /// `--num-image-decode-threads`; `None`: automatic default.
+    num_image_decode_threads: Option<usize>,
     /// Not `--single-process`: each tab's renderer is a process of its
     /// own.
     process_per_tab: bool,
@@ -355,6 +365,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut additional_trust_anchors = None;
     let mut num_raster_threads = None;
     let mut num_style_threads = None;
+    let mut num_image_decode_threads = None;
     let mut single_process = false;
     let mut process_per_tab = false;
     let mut no_sandbox = false;
@@ -419,6 +430,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 let parsed = v.parse::<usize>().ok().filter(|n| *n > 0);
                 num_style_threads = Some(parsed.ok_or_else(|| {
                     format!("--num-style-threads wants a whole number from 1, like 4, not {v:?}")
+                })?);
+            }
+            "--num-image-decode-threads" => {
+                let v = value("--num-image-decode-threads")?;
+                let parsed = v.parse::<usize>().ok();
+                num_image_decode_threads = Some(parsed.ok_or_else(|| {
+                    format!(
+                        "--num-image-decode-threads wants a whole number from 0, like 2, not {v:?}"
+                    )
                 })?);
             }
             "--single-process" => single_process = true,
@@ -567,6 +587,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         test_fonts,
         num_raster_threads,
         num_style_threads,
+        num_image_decode_threads,
         process_per_tab,
         no_sandbox,
         allow_third_party_modules,
@@ -909,6 +930,7 @@ fn main() -> ExitCode {
             test_fonts: args.test_fonts,
             num_raster_threads: args.num_raster_threads,
             num_style_threads: args.num_style_threads,
+            num_image_decode_threads: args.num_image_decode_threads,
             process_per_tab: args.process_per_tab,
             network,
             pipe: Some(pipe),
@@ -924,6 +946,7 @@ fn main() -> ExitCode {
                 network,
                 num_raster_threads: args.num_raster_threads,
                 num_style_threads: args.num_style_threads,
+                num_image_decode_threads: args.num_image_decode_threads,
                 process_per_tab: args.process_per_tab,
                 wait_for_all_pipeline_stages_before_draw: args_pipe
                     .wait_for_all_pipeline_stages_before_draw,
@@ -943,6 +966,7 @@ fn main() -> ExitCode {
             test_fonts: args.test_fonts,
             num_raster_threads: args.num_raster_threads,
             num_style_threads: args.num_style_threads,
+            num_image_decode_threads: args.num_image_decode_threads,
             process_per_tab: args.process_per_tab,
             network,
             pipe: None,
@@ -1100,6 +1124,7 @@ mod tests {
         assert!(!args.test_fonts);
         assert_eq!(args.num_raster_threads, None);
         assert_eq!(args.num_style_threads, None);
+        assert_eq!(args.num_image_decode_threads, None);
         assert!(args.process_per_tab);
         assert!(!args.use_mock_keychain);
         assert_eq!(parse(&["x", "--help"]), Ok(Command::Help));
@@ -1207,12 +1232,15 @@ mod tests {
             "3",
             "--num-style-threads",
             "4",
+            "--num-image-decode-threads",
+            "0",
             "about:blank",
         ]);
         assert_eq!(args.url, "about:blank");
         assert!(args.test_fonts);
         assert_eq!(args.num_raster_threads, Some(3));
         assert_eq!(args.num_style_threads, Some(4));
+        assert_eq!(args.num_image_decode_threads, Some(0));
     }
 
     /// Chrome's `--name=value`, as well as `--name value`; a switch
@@ -1266,12 +1294,26 @@ mod tests {
         let args = run(&[
             "--num-raster-threads=2",
             "--num-style-threads=6",
+            "--num-image-decode-threads=2",
             "about:blank?a=b",
         ]);
         assert_eq!(args.url, "about:blank?a=b");
         assert_eq!(args.num_raster_threads, Some(2));
         assert_eq!(args.num_style_threads, Some(6));
+        assert_eq!(args.num_image_decode_threads, Some(2));
         assert!(parse(&["--num-style-threads=0"]).is_err());
+        assert_eq!(
+            run(&["--num-image-decode-threads=0"]).num_image_decode_threads,
+            Some(0)
+        );
+        for n in ["-1", "two"] {
+            assert!(
+                parse(&["--num-image-decode-threads", n])
+                    .unwrap_err()
+                    .contains("whole number from 0"),
+                "{n}"
+            );
+        }
         let args = run(&["--remote-debugging-pipe", "--headless", "--scale=1.5"]);
         assert_eq!(args.pipe.map(|pipe| pipe.scale), Some(1.5));
         let err = |args: &[&str]| parse(args).unwrap_err();
@@ -1487,6 +1529,7 @@ mod tests {
             "--additional-trust-anchors",
             "--num-raster-threads",
             "--num-style-threads",
+            "--num-image-decode-threads",
             "--user-data-dir",
             "--block-loopback-port",
             "--use-mock-keychain",

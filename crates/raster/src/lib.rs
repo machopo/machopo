@@ -35,11 +35,111 @@ mod playback_tests;
 /// Name of the raster backend, for logs.
 pub const BACKEND: &str = "vello";
 
+/// Minimum encoded byte size for a still non-AVIF image to qualify for
+/// off-compositor asynchronous decoding (`cc::CheckerImageTracker` threshold).
+/// Smaller static icons decode synchronously in well under 0.1 ms without
+/// spawning background worker threads.
+pub const ASYNC_DECODE_MIN_BYTES: usize = 8 * 1024;
+
+/// Defensive cap on paint operations scanned per [`collect_uncached_images`]
+/// call so pathological display lists stay bounded on the compositor thread.
+pub const MAX_COLLECT_SCAN_OPS: usize = 16_384;
+
+/// Defensive cap on distinct uncached images collected per
+/// [`collect_uncached_images`] call.
+pub const MAX_COLLECTED_IMAGES: usize = 256;
+
+/// Maximum distinct [`MipmapTarget`] entries retained per
+/// [`ImageDecodeRequest`].
+const MAX_TARGETS_PER_REQUEST: usize = 8;
+
+/// Returns `true` when `data` is an encoded image that should be decoded on a
+/// background worker rather than blocking the compositor thread:
+/// - already-decoded canvas snapshots (`data.decoded.is_some()`) return `false`;
+/// - non-zero animation frames (`frame_index > 0`), AVIF images (including
+///   small AVIFs), and encoded payloads of at least [`ASYNC_DECODE_MIN_BYTES`]
+///   return `true`.
+pub fn should_decode_async(data: &gfx::ImageData) -> bool {
+    if data.decoded.is_some() {
+        return false;
+    }
+    let bytes = data.as_bytes();
+    data.frame_index > 0
+        || bytes.len() >= ASYNC_DECODE_MIN_BYTES
+        || image_decode::is_avif_ftyp(bytes)
+}
+
+/// Target mipmap resolution required when predecoding an image on a background
+/// worker (`cc::SoftwareImageDecodeCache` mipmap pre-scaling).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MipmapTarget {
+    /// Only the base decoded pixmap is needed (`FilterQuality::None | Low`).
+    BaseOnly,
+    /// Full image drawn into `(width, height)` device pixels (`Medium | High`,
+    /// `src == None` or tiled shader).
+    TargetPixels(u16, u16),
+    /// Explicit device-pixels-per-image-pixel scale (`Medium | High`,
+    /// `src == Some(...)`).
+    PixelScale(f64, f64),
+}
+
+impl MipmapTarget {
+    pub(crate) fn same_as(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::BaseOnly, Self::BaseOnly) => true,
+            (Self::TargetPixels(w1, h1), Self::TargetPixels(w2, h2)) => w1 == w2 && h1 == h2,
+            (Self::PixelScale(x1, y1), Self::PixelScale(x2, y2)) => {
+                x1.to_bits() == x2.to_bits() && y1.to_bits() == y2.to_bits()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// One deduplicated uncached image frame and the mipmap targets it will be
+/// drawn at.
+#[derive(Debug, Clone)]
+pub struct ImageDecodeRequest {
+    pub image: gfx::ImageData,
+    pub targets: Vec<MipmapTarget>,
+}
+
+impl ImageDecodeRequest {
+    /// Creates a decode request for `image` with one initial `target`.
+    pub fn new(image: gfx::ImageData, target: MipmapTarget) -> Self {
+        Self {
+            image,
+            targets: vec![target],
+        }
+    }
+
+    /// Merges `target` into `self.targets` if not already present (bounded to
+    /// prevent unbounded growth on pathological repeated draws).
+    pub fn merge_target(&mut self, target: MipmapTarget) {
+        if self.targets.len() >= MAX_TARGETS_PER_REQUEST {
+            return;
+        }
+        if !self.targets.iter().any(|existing| existing.same_as(target)) {
+            self.targets.push(target);
+        }
+    }
+}
+
+/// Options controlling optional playback behaviors such as `CheckerImaging`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaybackOptions {
+    /// When `true`, skip drawing encoded images that satisfy
+    /// [`should_decode_async`] and are not yet ready in [`RasterCache`],
+    /// returning them in [`Played::skipped_images`] so the compositor can draw
+    /// text and layout immediately at 60 fps and fill in images once decoded.
+    pub skip_uncached_images: bool,
+}
+
 /// What raster keeps between playbacks: fonts and decoded images. One per
 /// compositor (cc's `ImageDecodeCache`, which a `LayerTreeHostImpl` owns):
 /// renderers share none of it, as they won't share a process. The
-/// compositor's raster workers share it: a lock around its tables, held
-/// only to look up or add an entry, not while decoding or drawing.
+/// compositor's raster and decode workers share it: a lock around its tables,
+/// held only to look up or add an entry, not while decoding or drawing.
 ///
 /// And what became of the playbacks that panicked ([`RasterFailure`]),
 /// counted here for whoever draws with it to tell the page's log.
@@ -137,6 +237,19 @@ impl RasterCache {
             vello: vello_backend::VelloCache::with_image_budget(max_image_bytes),
             failures: Failures::default(),
         }
+    }
+
+    /// Returns `true` if `data` (at its `(id, frame_index)`) and any mipmap
+    /// level required by `target` are already ready in this cache (including
+    /// negative-cached corrupt images), without triggering decoding.
+    pub fn is_image_ready(&self, data: &gfx::ImageData, target: MipmapTarget) -> bool {
+        self.vello.is_image_ready(data, target)
+    }
+
+    /// Decodes `data` and builds any mipmap levels required by `targets` into
+    /// this cache, safe to invoke from background worker threads.
+    pub fn predecode_image(&self, data: &gfx::ImageData, targets: &[MipmapTarget]) {
+        self.vello.predecode_image(data, targets);
     }
 
     /// Total decoded image + mipmap bytes currently held in this cache.
@@ -306,12 +419,26 @@ impl CpuOnly {
 }
 
 /// What [`playback_into`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Played {
     /// The size of the pixels.
     pub size: Size,
     /// None of it, where the playback panicked.
     pub cpu_only: CpuOnly,
+    /// Async-eligible uncached images skipped when
+    /// [`PlaybackOptions::skip_uncached_images`] was set.
+    pub skipped_images: Vec<ImageDecodeRequest>,
+}
+
+/// Scans `ops` of `list` under `params` without constructing a raster context
+/// and returns deduplicated async-eligible images not yet ready in `cache`.
+pub fn collect_uncached_images(
+    list: &DisplayItemList,
+    ops: &[usize],
+    params: &PlaybackParams,
+    cache: &RasterCache,
+) -> Vec<ImageDecodeRequest> {
+    vello_backend::collect_uncached_images(list, ops, params, &cache.vello)
 }
 
 /// Rasters `list` according to `params`, with what earlier playbacks left
@@ -386,6 +513,23 @@ pub fn playback_into_slice(
     cache: &RasterCache,
     pixels: &mut [u8],
 ) -> Played {
+    playback_into_slice_with_options(list, ops, params, cache, pixels, PlaybackOptions::default())
+}
+
+/// Like [`playback_into_slice`], with explicit [`PlaybackOptions`] (such as
+/// skipping uncached async-eligible images during fast scroll).
+///
+/// # Panics
+///
+/// If `pixels` isn't [`playback_size`]'s byte length.
+pub fn playback_into_slice_with_options(
+    list: &DisplayItemList,
+    ops: &[usize],
+    params: &PlaybackParams,
+    cache: &RasterCache,
+    pixels: &mut [u8],
+    options: PlaybackOptions,
+) -> Played {
     let size = playback_size(params);
     assert_eq!(
         Some(pixels.len()),
@@ -400,12 +544,18 @@ pub fn playback_into_slice(
         of = list.ops().len()
     );
     let mut cpu_only = CpuOnly::default();
+    let mut skipped_images = Vec::new();
     if size.is_empty() {
-        return Played { size, cpu_only };
+        return Played {
+            size,
+            cpu_only,
+            skipped_images,
+        };
     }
     let origin = (params.content_rect.x, params.content_rect.y);
     let drawn = guarded(cache, origin, size, || {
-        cpu_only = vello_backend::playback(list, ops, params, &cache.vello, size, pixels);
+        (cpu_only, skipped_images) =
+            vello_backend::playback(list, ops, params, &cache.vello, size, pixels, options);
     });
     if !drawn {
         // Not what the buffer had from the tile before, nor the part of
@@ -414,8 +564,13 @@ pub fn playback_into_slice(
         for pixel in pixels.as_chunks_mut::<4>().0 {
             *pixel = clear;
         }
+        skipped_images.clear();
     }
-    Played { size, cpu_only }
+    Played {
+        size,
+        cpu_only,
+        skipped_images,
+    }
 }
 
 /// Plays `list` back onto a canvas's bitmap, `pixels` of `size` (RGBA8

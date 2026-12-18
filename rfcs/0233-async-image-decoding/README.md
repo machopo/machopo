@@ -1,7 +1,7 @@
 # RFC 0233：非同步背景圖片解碼與非阻塞合成（Off-Compositor Async Image Decoding）
 
 - 開始日期：2026-12-18
-- 狀態：👍 已接受：2026-12-18
+- 狀態：🚧 已排程：2026-12-18
 - 細節：`details.md`
 
 ## 摘要
@@ -165,10 +165,15 @@
 3. **3A（2026-12-18）：每 renderer process 共用惰性 `ImageDecodePool`（純 `std::thread` + 優先序可取消佇列），預設 `(核心數 / 2).clamp(1, 2)` 條，並提供 `--num-image-decode-threads N`（`0` 為全同步退路，Browser UI 固定 `0`）**。不用 `tokio` 或 `rayon`，零新外部 crate。
 4. **4A（2026-12-18）：非同步門檻採「編碼大小 `>= 8 KiB`、或為 AVIF、或為動圖（`frame_index > 0`）」**。小於 8 KiB 的靜態非 AVIF 圖示同步即解，避免無圖／小圖示頁啟動背景執行緒。
 5. **5B（2026-12-18）：於第 3 階段納入動圖 1 格低優先權預解**。由 `AnimatedImageController` 透過 `CommitState` 帶出輕量 `animated_next_frames` 提示（不複製 `AnimationInfo` 至 `compositor`），複用 `ImageDecodePool` 的 in-flight 去重與取消機制。
+6. **1-1A（2026-12-18）：`ImageDecodeRequest` 攜帶 `MipmapTarget`（`BaseOnly`／`TargetPixels`／`PixelScale`），於背景 worker 一併完成基圖解碼與 `shrunk()` mipmap 計算**；`is_image_ready` 同步檢查對應 mipmap level 是否已填妥，讓 Compositor 端真正達 0 ms 圖片計算。
+7. **1-2A（2026-12-18）：佇列依 `(cache_id, image_id, frame_index)` 合併同圖多尺度需求，並於 `collect_uncached_images` 設防禦性掃描上限（單次最多掃描 16,384 個 op／收集 256 張不同未命中圖）**，避免極端病理頁拖慢 Compositor 掃描。
+8. **1-3A（2026-12-18）：`--num-image-decode-threads N` 接受 `0` 以上整數（`0`＝全同步退路；未指定時 renderer 預設 `(核心數 / 2).clamp(1, 2)`，Browser UI 固定 `0`），實際執行緒數上限夾為 `16`**。
+9. **2-1A（2026-12-18）：`PendingCommit` 進入等待時保留當下 `REGULAR` `commit_deadline`（8 ms）不提前結束**；快圖在 deadline 內解完可直接命中當拍 VSync，慢圖超時照常由 `on_begin_frame_deadline()` 回答 Viz 且滾輪輸入照舊立刻搶佔畫出 60 fps 捲動。
+10. **2-2A（2026-12-18）：每個 local root 最多維持 1 批在途 `Prepaint` 解碼（對應當輪最近的 `prepaint_chunk_size()` 塊離屏候選 tile），並以 `prepaint_attempted` 守衛有限終止**，解完後於下一個閒置 slice 光柵該批再推進下一波，隱藏／捲動／新 commit 時取消單一 token。
 
 ## 待決定
 
-每階段開工前再確認細部實作選擇（例如第 1 階段 `collect_uncached_images` 對超大 `DisplayItemList` 的掃描上限、第 2 階段 `PendingCommit` 在 `REGULAR` `commit_deadline` 下的互動細節、第 3 階段單次 `CheckerImaging` 最多追蹤的未完成 tile 與去重表上限）。
+第 3 階段開工前確認 `CheckerImaging` 未完成 tile 追蹤上限。
 
 ## 之後的可能
 

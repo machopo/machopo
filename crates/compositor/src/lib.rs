@@ -38,6 +38,7 @@ mod begin_frame_observers;
 #[cfg(test)]
 mod fake_gpu;
 mod frame_sink;
+mod image_decode_pool;
 mod input_handler;
 mod layer;
 mod layer_tree_host;
@@ -55,6 +56,10 @@ mod synced_scroll_offset;
 
 pub use begin_frame_observers::{BeginFrameNotify, BeginFrameRegistrar, BeginFrameSubscription};
 pub use frame_sink::LayerTreeFrameSink;
+pub use image_decode_pool::{
+    DecodeCancelToken, DecodePriority, ImageDecodePool, ImageDecodeScheduler,
+    MAX_IMAGE_DECODE_THREADS, default_image_decode_threads,
+};
 pub use layer::{Layer, LayerId, LayerProperties, PictureLayer, SurfaceLayer};
 pub use layer_tree_host::{
     DEFAULT_BEGIN_IMPL_FRAME_DEADLINE, DocumentId, LayerTreeHost, LayerTreeSettings,

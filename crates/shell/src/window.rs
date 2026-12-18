@@ -295,6 +295,7 @@ struct App {
     test_fonts: bool,
     num_raster_threads: Option<usize>,
     num_style_threads: Option<usize>,
+    num_image_decode_threads: Option<usize>,
     process_per_tab: bool,
     /// The window's profile (`--user-data-dir`, or the user's own).
     profile: browser::Profile,
@@ -618,6 +619,7 @@ impl App {
                 network,
                 num_raster_threads: self.num_raster_threads,
                 num_style_threads: self.num_style_threads,
+                num_image_decode_threads: self.num_image_decode_threads,
                 process_per_tab: self.process_per_tab,
                 wait_for_all_pipeline_stages_before_draw: false,
                 caret_blink_interval,
@@ -1304,6 +1306,7 @@ pub struct Options {
     pub test_fonts: bool,
     pub num_raster_threads: Option<usize>,
     pub num_style_threads: Option<usize>,
+    pub num_image_decode_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
     /// Network service settings (cookie encryption for disk profiles, blocked
@@ -1333,6 +1336,7 @@ pub fn run(options: Options) -> Result<(), String> {
         test_fonts,
         num_raster_threads,
         num_style_threads,
+        num_image_decode_threads,
         process_per_tab,
         network,
         pipe,
@@ -1354,6 +1358,7 @@ pub fn run(options: Options) -> Result<(), String> {
         test_fonts,
         num_raster_threads,
         num_style_threads,
+        num_image_decode_threads,
         process_per_tab,
         profile,
         network,

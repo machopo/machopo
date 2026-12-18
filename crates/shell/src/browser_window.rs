@@ -33,6 +33,8 @@ pub struct Options {
     pub num_raster_threads: Option<usize>,
     /// `RendererFlags::num_style_threads`.
     pub num_style_threads: Option<usize>,
+    /// `RendererFlags::num_image_decode_threads`.
+    pub num_image_decode_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
     /// `RendererFlags::wait_for_all_pipeline_stages_before_draw`: wait for each
@@ -146,6 +148,7 @@ impl BrowserWindow {
                 system_colors: crate::system_colors::for_window(options.test_fonts),
                 num_raster_threads: options.num_raster_threads,
                 num_style_threads: options.num_style_threads,
+                num_image_decode_threads: options.num_image_decode_threads,
                 tile_memory_limit: Some(tile_memory_limit),
                 caret_blink_interval: options.caret_blink_interval,
                 parser_budget: Default::default(),
@@ -524,6 +527,7 @@ mod tests {
                 system_colors: gfx::SystemColors::DEFAULT,
                 num_raster_threads: None,
                 num_style_threads: None,
+                num_image_decode_threads: None,
                 tile_memory_limit: None,
                 caret_blink_interval: None,
                 parser_budget: Default::default(),

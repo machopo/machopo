@@ -16,7 +16,7 @@ use protocol::renderer::{CompositorMsg, Routed};
 
 use crate::begin_frame_observers::{BeginFrameRegistrar, ObserverOp};
 use crate::layer_tree_host_impl::{CommitState, TileMemory};
-use crate::proxy_impl::{ProxyImpl, ToMainThread};
+use crate::proxy_impl::{DecodeKind, NotifyDecodeDone, ProxyImpl, ToMainThread};
 use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, SwapPromise};
 
 /// One task for the compositor thread. Everything it does arrives here, in
@@ -42,6 +42,12 @@ pub(crate) enum CompositorTask {
     /// Register, update, acknowledge, or remove an in-process `BeginFrame`
     /// observer bound to a local root.
     Observer(LocalFrameToken, ObserverOp),
+    /// An off-compositor image decode batch finished on `ImageDecodePool`.
+    ImageDecodeFinished {
+        local_root: LocalFrameToken,
+        kind: DecodeKind,
+        generation: u64,
+    },
     /// One local root's main side has gone (`ProxyMain::Stop`). Removes
     /// only that `ProxyImpl`; the compositor thread stays alive for other
     /// local roots until [`CompositorTask::Exit`].
@@ -124,14 +130,19 @@ pub struct CompositorReceiver {
 
 impl CompositorReceiver {
     /// Splits the receiver into the main-thread [`CompositorHandle`] (with
-    /// the process-wide lazy [`RasterPool`]) and the [`CompositorRunner`]
-    /// that runs on the compositor thread.
-    pub fn split(self, num_raster_threads: usize) -> (CompositorHandle, CompositorRunner) {
+    /// the process-wide lazy [`RasterPool`] and [`crate::ImageDecodePool`])
+    /// and the [`CompositorRunner`] that runs on the compositor thread.
+    pub fn split(
+        self,
+        num_raster_threads: usize,
+        num_image_decode_threads: usize,
+    ) -> (CompositorHandle, CompositorRunner) {
         let CompositorReceiver { rx, tx } = self;
         (
             CompositorHandle {
                 tx,
                 raster_pool: Arc::new(RasterPool::new(num_raster_threads)),
+                image_decode_pool: Arc::new(crate::ImageDecodePool::new(num_image_decode_threads)),
                 next_observer_id: Arc::new(base::AtomicSequenceNumber::<u64>::starting_at(1)),
                 thread: None,
             },
@@ -141,14 +152,15 @@ impl CompositorReceiver {
 }
 
 /// The main thread's handle to the renderer process's single compositor
-/// thread and its shared [`RasterPool`]. Every local root's
-/// [`LayerTreeHost<ProxyMain>`] registers against this handle; dropping all
-/// hosts first posts [`CompositorTask::Shutdown`] for each local root, and
-/// dropping this handle (or calling [`CompositorHandle::shutdown`]) posts
-/// [`CompositorTask::Exit`] and joins the compositor thread.
+/// thread and its shared [`RasterPool`] and [`crate::ImageDecodePool`]. Every
+/// local root's [`LayerTreeHost<ProxyMain>`] registers against this handle;
+/// dropping all hosts first posts [`CompositorTask::Shutdown`] for each local
+/// root, and dropping this handle (or calling [`CompositorHandle::shutdown`])
+/// posts [`CompositorTask::Exit`] and joins the compositor thread.
 pub struct CompositorHandle {
     tx: Sender<CompositorTask>,
     raster_pool: Arc<RasterPool>,
+    image_decode_pool: Arc<crate::ImageDecodePool>,
     /// Per-compositor observer id counter (never process-global so in-process
     /// renderers remain isolated).
     next_observer_id: Arc<base::AtomicSequenceNumber<u64>>,
@@ -158,8 +170,12 @@ pub struct CompositorHandle {
 impl CompositorHandle {
     /// Spawns the `"Compositor"` thread running `receiver`'s loop and returns
     /// the main-thread handle to it.
-    pub fn spawn(receiver: CompositorReceiver, num_raster_threads: usize) -> std::io::Result<Self> {
-        let (mut handle, runner) = receiver.split(num_raster_threads);
+    pub fn spawn(
+        receiver: CompositorReceiver,
+        num_raster_threads: usize,
+        num_image_decode_threads: usize,
+    ) -> std::io::Result<Self> {
+        let (mut handle, runner) = receiver.split(num_raster_threads, num_image_decode_threads);
         let thread = std::thread::Builder::new()
             .name("Compositor".into())
             .spawn(move || runner.run())?;
@@ -171,6 +187,12 @@ impl CompositorHandle {
     /// compositor thread.
     pub fn raster_pool(&self) -> Arc<RasterPool> {
         Arc::clone(&self.raster_pool)
+    }
+
+    /// The process-wide shared lazy image decode worker pool attached to this
+    /// compositor thread.
+    pub fn image_decode_pool(&self) -> Arc<crate::ImageDecodePool> {
+        Arc::clone(&self.image_decode_pool)
     }
 
     /// Returns a cloneable [`BeginFrameRegistrar`] targeting this compositor
@@ -410,6 +432,15 @@ impl CompositorRunner {
                         early_observers.entry(token).or_default().push(op);
                     }
                 }
+                CompositorTask::ImageDecodeFinished {
+                    local_root,
+                    kind,
+                    generation,
+                } => {
+                    if let Some(proxy) = proxies.get_mut(&local_root) {
+                        proxy.on_image_decode_finished(kind, generation);
+                    }
+                }
             }
         }
         tracing::debug!("compositor thread exiting");
@@ -475,6 +506,9 @@ impl LayerTreeHost<ProxyMain> {
         if settings.raster_pool.is_none() {
             settings.raster_pool = Some(compositor.raster_pool());
         }
+        if settings.image_decode_pool.is_none() {
+            settings.image_decode_pool = Some(compositor.image_decode_pool());
+        }
         let proxy = ProxyMain {
             local_root,
             to_impl: compositor.tx.clone(),
@@ -482,11 +516,25 @@ impl LayerTreeHost<ProxyMain> {
             committed_scroll_offset: PointF::new(0.0, 0.0),
             visible: true,
         };
+        let notify_tx = compositor.tx.clone();
+        let notify_decode_done: NotifyDecodeDone = Arc::new(move |kind, generation| {
+            if notify_tx
+                .send(CompositorTask::ImageDecodeFinished {
+                    local_root,
+                    kind,
+                    generation,
+                })
+                .is_err()
+            {
+                tracing::debug!("compositor thread is gone; dropping decode notification");
+            }
+        });
         let impl_side = ProxyImpl::new(
             settings,
             frame_sink,
             Box::new(post_to_main_thread),
             to_browser,
+            notify_decode_done,
         );
         proxy.post(CompositorTask::Initialize(local_root, Box::new(impl_side)));
         Self::with_proxy(proxy)
@@ -638,7 +686,7 @@ mod tests {
         Receiver<CompositorTask>,
     ) {
         let (_viz, compositor) = channel();
-        let (handle, runner) = compositor.split(1);
+        let (handle, runner) = compositor.split(1, 0);
         let root = token(1);
         let host = LayerTreeHost::new_threaded(
             root,
@@ -690,6 +738,7 @@ mod tests {
                 CompositorTask::Observer(_, ObserverOp::Unregister { .. }) => {
                     "Observer::Unregister"
                 }
+                CompositorTask::ImageDecodeFinished { .. } => "ImageDecodeFinished",
                 CompositorTask::Shutdown(_) => "Shutdown",
                 CompositorTask::Barrier(_) => "Barrier",
                 CompositorTask::Exit => "Exit",
@@ -821,7 +870,7 @@ mod tests {
         let (main_tx, main) = unbounded();
         let (viz_sender, compositor) = channel();
         let gpu = FakeGpu::default();
-        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
         let root = token(1);
         let mut host = LayerTreeHost::new_threaded(
             root,
@@ -920,7 +969,7 @@ mod tests {
         let (viz_tx, viz) = unbounded();
         let (main_tx, main) = unbounded();
         let (viz_sender, compositor) = channel();
-        let (handle, runner) = compositor.split(1);
+        let (handle, runner) = compositor.split(1, 0);
         let root = token(7);
         let click = InputEvent::mouse_down(
             1.0,
@@ -974,7 +1023,7 @@ mod tests {
         let (main_a_tx, main_a) = unbounded();
         let (main_b_tx, main_b) = unbounded();
         let (viz_sender, compositor) = channel();
-        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
         let root_a = token(10);
         let root_b = token(20);
 
@@ -1129,12 +1178,18 @@ mod tests {
         let (main_a_tx, main_a) = unbounded();
         let (main_b_tx, main_b) = unbounded();
         let (viz_sender, compositor) = channel();
-        let handle = CompositorHandle::spawn(compositor, 2).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 2, 2).unwrap();
         let pool = handle.raster_pool();
+        let decode_pool = handle.image_decode_pool();
         assert_eq!(pool.num_threads(), 2);
+        assert_eq!(decode_pool.num_threads(), 2);
         assert!(
             !pool.is_initialized(),
             "raster pool stays lazy before multi-tile raster"
+        );
+        assert!(
+            !decode_pool.is_initialized(),
+            "image decode pool stays lazy on image-free pages"
         );
 
         let root_a = token(30);
@@ -1225,7 +1280,7 @@ mod tests {
         let (main_slow_tx, main_slow) = unbounded();
         let (main_fast_tx, main_fast) = unbounded();
         let (viz_sender, compositor) = channel();
-        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
 
         let root_slow = token(40);
         let root_fast = token(41);
@@ -1325,7 +1380,7 @@ mod tests {
         let gpu_on_submit = Arc::clone(&gpu);
         let (main_tx, main_rx) = unbounded();
         let (viz_sender, compositor) = channel();
-        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
 
         let root = token(42);
         let mut host = LayerTreeHost::new_threaded(
@@ -1423,7 +1478,7 @@ mod tests {
     fn two_local_roots_share_the_tile_memory_visible_tiles_first() {
         const TILE: u64 = 64 * 64 * 4;
         let (viz_sender, compositor) = channel();
-        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
         // A local root drawn once: its host, its shared images, and how
         // many there were when its frame went.
         let open = |byte| {
@@ -1496,7 +1551,7 @@ mod tests {
     fn local_roots_drawn_at_one_deadline_share_the_tile_memory() {
         const TILE: u64 = 64 * 64 * 4;
         let (viz_sender, compositor) = channel();
-        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
         // How many of its shared images each had when its frame went.
         let (alive_tx, alive_rx) = unbounded::<usize>();
         let mut roots: Vec<_> = (1..=3)
@@ -1585,7 +1640,7 @@ mod tests {
         let on_submit = Arc::clone(&gpu);
         let (main_tx, main_rx) = unbounded();
         let (viz_sender, compositor) = channel();
-        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
         let root = token(1);
         let mut host = LayerTreeHost::new_threaded(
             root,
@@ -1697,7 +1752,7 @@ mod tests {
         let (tick_tx, tick_rx) = unbounded();
         let (main_tx, main_rx) = unbounded();
         let (viz_sender, compositor) = channel();
-        let handle = CompositorHandle::spawn(compositor, 1).unwrap();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
         let registrar = handle.begin_frame_registrar();
         let root = token(77);
 
@@ -1762,7 +1817,7 @@ mod tests {
         }
 
         let (viz_sender, receiver) = channel();
-        let handle = CompositorHandle::spawn(receiver, 1).expect("spawn compositor");
+        let handle = CompositorHandle::spawn(receiver, 1, 0).expect("spawn compositor");
         let (to_browser_tx, to_browser_rx) = unbounded();
         let (main_tx, _main_rx) = unbounded();
         let root = token(88);
@@ -1806,6 +1861,210 @@ mod tests {
         }));
         assert_eq!(done2_rx.recv_timeout(TIMEOUT), Ok(()));
         assert!(to_browser_rx.try_iter().next().is_none());
+        assert!(handle.shutdown());
+    }
+
+    #[test]
+    fn async_image_decode_pool_decodes_visible_and_prepaint_images_on_worker_thread() {
+        fn large_png(seed: u8) -> gfx::ImageData {
+            let mut pixels = Vec::with_capacity(64 * 64 * 4);
+            let mut s = 0x9E37_79B9u32 ^ u32::from(seed);
+            for _ in 0..(64 * 64) {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                pixels.extend_from_slice(&[(s >> 24) as u8, (s >> 16) as u8, (s >> 8) as u8, 255]);
+            }
+            let encoded = raster::encode_png(&pixels, Size::new(64, 64), true).unwrap();
+            gfx::ImageData::new(encoded)
+        }
+
+        enum SinkEvent {
+            Frame(usize),
+            DidNotProduce,
+            NeedsBeginFrame(bool),
+        }
+        struct RecordingSink(Sender<SinkEvent>);
+        impl LayerTreeFrameSink for RecordingSink {
+            fn submit_compositor_frame(
+                &mut self,
+                _: LocalSurfaceId,
+                frame: CompositorFrame,
+            ) -> bool {
+                let _ = self.0.send(SinkEvent::Frame(frame.resource_list.len()));
+                true
+            }
+            fn did_not_produce_frame(&mut self) {
+                let _ = self.0.send(SinkEvent::DidNotProduce);
+            }
+            fn set_needs_begin_frame(&mut self, needs: bool) {
+                let _ = self.0.send(SinkEvent::NeedsBeginFrame(needs));
+            }
+        }
+
+        let (sink_tx, sink_rx) = unbounded::<SinkEvent>();
+        let (main_tx, main_rx) = unbounded::<ToMainThread>();
+        let (viz, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1, 2).expect("spawn compositor");
+        let decode_pool = handle.image_decode_pool();
+        assert!(
+            !decode_pool.is_initialized(),
+            "ImageDecodePool must stay lazy before any async image arrives"
+        );
+
+        let root = token(42);
+        let mut host = LayerTreeHost::new_threaded(
+            root,
+            LayerTreeSettings {
+                default_tile_size: 64,
+                wait_for_all_pipeline_stages_before_draw: false,
+                begin_impl_frame_deadline: Some(crate::DEFAULT_BEGIN_IMPL_FRAME_DEADLINE),
+                ..LayerTreeSettings::default()
+            },
+            Box::new(RecordingSink(sink_tx)),
+            &handle,
+            move |task| {
+                let _ = main_tx.send(task);
+            },
+            unbounded().0.into(),
+        );
+        host.set_viewport_rect_and_scale(Size::new(100, 100), 1.0, LocalSurfaceId::default());
+
+        let wait_frame = |seq: &mut u64| -> usize {
+            let mut answered = false;
+            let mut pending_needs = false;
+            loop {
+                match sink_rx.recv_timeout(TIMEOUT).expect("compositor response") {
+                    SinkEvent::Frame(count) => return count,
+                    SinkEvent::DidNotProduce => {
+                        answered = true;
+                        if pending_needs {
+                            pending_needs = false;
+                            *seq += 1;
+                            viz.send(
+                                Some(root),
+                                CompositorMsg::BeginFrame(BeginFrameArgs {
+                                    sequence: *seq,
+                                    frame_time: (*seq as f64) * 16.0,
+                                    interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                                }),
+                            )
+                            .unwrap();
+                            answered = false;
+                        }
+                    }
+                    SinkEvent::NeedsBeginFrame(true) => {
+                        if answered {
+                            *seq += 1;
+                            viz.send(
+                                Some(root),
+                                CompositorMsg::BeginFrame(BeginFrameArgs {
+                                    sequence: *seq,
+                                    frame_time: (*seq as f64) * 16.0,
+                                    interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+                                }),
+                            )
+                            .unwrap();
+                            answered = false;
+                        } else {
+                            pending_needs = true;
+                        }
+                    }
+                    SinkEvent::NeedsBeginFrame(false) => {
+                        pending_needs = false;
+                    }
+                }
+            }
+        };
+
+        // 1. Plain layer without images must not initialize ImageDecodePool.
+        let mut seq = 1u64;
+        host.set_root_layer(two_tone_layer(100.0, 300.0));
+        host.set_needs_begin_main_frame(true);
+        viz.send(
+            Some(root),
+            CompositorMsg::BeginFrame(BeginFrameArgs {
+                sequence: seq,
+                frame_time: 16.0,
+                interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            main_rx.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame { .. })
+        ));
+        host.set_needs_begin_main_frame(false);
+        host.commit(Vec::new());
+        assert!(wait_frame(&mut seq) > 0);
+        // Drain any trailing NeedsBeginFrame(false) from the first frame.
+        while sink_rx.try_recv().is_ok() {}
+        assert!(
+            !decode_pool.is_initialized(),
+            "image-free commits must not spawn ImageDecodeWorker threads"
+        );
+
+        // 2. Commit with visible + offscreen >= 8 KiB PNGs triggers lazy worker
+        //    pool initialization, decodes off the compositor thread, and draws.
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 100.0, 300.0),
+            flags: PaintFlags::fill(Color::WHITE),
+        });
+        list.push_op(PaintOp::DrawImage {
+            image: large_png(1),
+            src: None,
+            dst: RectF::new(0.0, 0.0, 64.0, 64.0),
+            filter: compositor_paint::FilterQuality::Medium,
+            flags: None,
+        });
+        list.push_op(PaintOp::DrawImage {
+            image: large_png(2),
+            src: None,
+            dst: RectF::new(0.0, 140.0, 64.0, 64.0),
+            filter: compositor_paint::FilterQuality::Medium,
+            flags: None,
+        });
+        list.finalize();
+        host.set_root_layer(PictureLayer {
+            id: LayerId(1),
+            bounds: SizeF::new(100.0, 300.0),
+            display_list: Arc::new(list),
+            contents_opaque: true,
+            background_color: Color::WHITE,
+            invalidation: None,
+            properties: Default::default(),
+        });
+        host.set_needs_begin_main_frame(true);
+        seq += 1;
+        viz.send(
+            Some(root),
+            CompositorMsg::BeginFrame(BeginFrameArgs {
+                sequence: seq,
+                frame_time: (seq as f64) * 16.0,
+                interval_ms: DEFAULT_BEGIN_FRAME_INTERVAL_MS,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            main_rx.recv_timeout(TIMEOUT),
+            Ok(ToMainThread::BeginMainFrame { .. })
+        ));
+        host.set_needs_begin_main_frame(false);
+        host.commit(Vec::new());
+
+        let resources = wait_frame(&mut seq);
+        assert!(resources > 0);
+        assert!(
+            decode_pool.is_initialized(),
+            "async image commit must initialize ImageDecodePool"
+        );
+
+        // Flush compositor loop with a barrier before shutting down cleanly.
+        let (done_tx, done_rx) = unbounded();
+        assert!(handle.post_barrier(move || {
+            let _ = done_tx.send(());
+        }));
+        assert_eq!(done_rx.recv_timeout(TIMEOUT), Ok(()));
+        drop(host);
         assert!(handle.shutdown());
     }
 }

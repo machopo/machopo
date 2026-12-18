@@ -50,6 +50,15 @@ pub struct LayerTreeSettings {
     /// When `None`, the `LayerTreeHostImpl` creates a private pool sized to
     /// `num_raster_threads`.
     pub raster_pool: Option<Arc<crate::RasterPool>>,
+    /// Background image decode threads (`--num-image-decode-threads`). `0`
+    /// decodes inline on the compositor thread (the default for `SingleThreadProxy`
+    /// and isolated unit tests); renderer compositors default to
+    /// [`crate::default_image_decode_threads`].
+    pub num_image_decode_threads: usize,
+    /// Shared process-level lazy image decode worker pool. When `None`, the
+    /// `LayerTreeHostImpl` creates a private pool sized to
+    /// `num_image_decode_threads`.
+    pub image_decode_pool: Option<Arc<crate::ImageDecodePool>>,
     /// The bytes of tiles' pixels kept (cc's
     /// `ManagedMemoryPolicy::bytes_limit_when_visible`, which the browser
     /// gives each renderer for its screen and machine), by all of the
@@ -76,6 +85,8 @@ impl std::fmt::Debug for LayerTreeSettings {
             .field("begin_impl_frame_deadline", &self.begin_impl_frame_deadline)
             .field("num_raster_threads", &self.num_raster_threads)
             .field("raster_pool", &self.raster_pool.is_some())
+            .field("num_image_decode_threads", &self.num_image_decode_threads)
+            .field("image_decode_pool", &self.image_decode_pool.is_some())
             .field("tile_memory_limit", &self.tile_memory_limit)
             .field("tile_image_limit", &self.tile_image_limit)
             .finish()
@@ -91,6 +102,8 @@ impl Default for LayerTreeSettings {
             shared_images: crate::SharedImages::new(|_| Ok(())),
             num_raster_threads: 1,
             raster_pool: None,
+            num_image_decode_threads: 0,
+            image_decode_pool: None,
             tile_memory_limit: protocol::viz::DEFAULT_TILE_MEMORY_LIMIT,
             tile_image_limit: protocol::viz::TILE_IMAGES_PER_PROCESS,
         }

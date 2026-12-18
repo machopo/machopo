@@ -3470,3 +3470,310 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         }
     );
 }
+
+/// Encodes a valid `w x h` PNG whose encoded byte size exceeds `min_bytes`
+/// by varying pixel colors across a deterministic hash while keeping solid red
+/// (`rgba`) at `(0, 0)` or across the top-left when desired.
+fn big_valid_png(w: u32, h: u32, r_base: u8, g_base: u8, b_base: u8) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    let mut state = 0x1234_5678u32 ^ (u32::from(r_base) << 16) ^ u32::from(b_base);
+    for y in 0..h {
+        for x in 0..w {
+            if x < 8 && y < 8 {
+                pixels.extend_from_slice(&[r_base, g_base, b_base, 255]);
+            } else {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                pixels.extend_from_slice(&[
+                    (state >> 24) as u8,
+                    (state >> 16) as u8,
+                    (state >> 8) as u8,
+                    255,
+                ]);
+            }
+        }
+    }
+    let png = crate::encode_png(&pixels, Size::new(w, h), true).expect("encode big png");
+    assert!(
+        png.len() >= crate::ASYNC_DECODE_MIN_BYTES,
+        "expected >= {} bytes, got {}",
+        crate::ASYNC_DECODE_MIN_BYTES,
+        png.len()
+    );
+    png
+}
+
+#[test]
+fn should_decode_async_thresholds_formats_and_animation_frames() {
+    // Large (> 8 KiB) already-decoded canvas snapshot must still stay synchronous.
+    let decoded = ImageData::decoded(Size::new(64, 64), vec![255; 64 * 64 * 4]);
+    assert!(decoded.as_bytes().len() >= crate::ASYNC_DECODE_MIN_BYTES);
+    assert!(!crate::should_decode_async(&decoded));
+
+    let just_below = ImageData::new(vec![0u8; crate::ASYNC_DECODE_MIN_BYTES - 1]);
+    assert!(!crate::should_decode_async(&just_below));
+
+    let at_threshold = ImageData::new(vec![0u8; crate::ASYNC_DECODE_MIN_BYTES]);
+    assert!(crate::should_decode_async(&at_threshold));
+
+    // Small AVIF (< 8 KiB) still qualifies for async decoding.
+    let small_avif = ImageData::new(crate::animation::tests::ANIM_AVIF_RED_BLUE.to_vec());
+    assert!(small_avif.as_bytes().len() < crate::ASYNC_DECODE_MIN_BYTES);
+    assert!(crate::should_decode_async(&small_avif));
+
+    // Non-zero animation frame qualifies even for tiny encoded bytes.
+    let anim_frame1 = just_below.with_frame_index(1);
+    assert!(crate::should_decode_async(&anim_frame1));
+}
+
+#[test]
+fn predecode_image_populates_base_mipmap_and_negative_cache() {
+    let cache = RasterCache::default();
+    let png = big_valid_png(64, 64, 255, 0, 0);
+    let img = ImageData::new(png);
+    let base = crate::MipmapTarget::BaseOnly;
+    let level2 = crate::MipmapTarget::TargetPixels(16, 16);
+
+    assert!(!cache.is_image_ready(&img, base));
+    assert!(!cache.is_image_ready(&img, level2));
+
+    // Predecoding BaseOnly makes BaseOnly ready without eagerly building level 2.
+    cache.predecode_image(&img, &[base]);
+    assert!(cache.is_image_ready(&img, base));
+    assert!(!cache.is_image_ready(&img, level2));
+    assert_eq!(cache.vello.decodes(), 1);
+
+    // Predecoding with TargetPixels(16, 16) builds level 2 without re-decoding base.
+    cache.predecode_image(&img, &[level2]);
+    assert!(cache.is_image_ready(&img, level2));
+    assert_eq!(cache.vello.decodes(), 1);
+
+    // Corrupt encoded bytes are negative-cached so is_image_ready becomes true
+    // and never triggers infinite async retries.
+    let broken = ImageData::new(vec![0xDEu8; crate::ASYNC_DECODE_MIN_BYTES + 16]);
+    assert!(!cache.is_image_ready(&broken, base));
+    cache.predecode_image(&broken, &[base]);
+    assert!(cache.is_image_ready(&broken, base));
+}
+
+#[test]
+fn collect_uncached_images_handles_transforms_tiled_records_and_dedup() {
+    let cache = RasterCache::default();
+    let img_a = ImageData::new(big_valid_png(64, 64, 255, 0, 0));
+    let img_b = ImageData::new(big_valid_png(64, 64, 0, 255, 0));
+    let img_c = ImageData::new(big_valid_png(64, 64, 0, 0, 255));
+    let small_avif = ImageData::new(crate::animation::tests::ANIM_AVIF_RED_BLUE.to_vec());
+    let tiny_png = ImageData::new(
+        crate::encode_png(&[255, 255, 0, 255].repeat(4), Size::new(2, 2), true).unwrap(),
+    );
+    assert!(tiny_png.as_bytes().len() < crate::ASYNC_DECODE_MIN_BYTES);
+
+    let predecoded = ImageData::new(big_valid_png(64, 64, 200, 100, 50));
+    cache.predecode_image(&predecoded, &[crate::MipmapTarget::TargetPixels(32, 32)]);
+
+    let record = Arc::new(list_of(vec![PaintOp::DrawImage {
+        image: img_c.clone(),
+        src: None,
+        dst: RectF::new(0.0, 0.0, 20.0, 20.0),
+        filter: FilterQuality::Medium,
+        flags: None,
+    }]));
+
+    let ops = vec![
+        // Scaled 2x -> 16x16 dst becomes 32x32 target pixels.
+        PaintOp::Save,
+        PaintOp::Concat {
+            transform: Affine::scale(2.0, 2.0),
+        },
+        PaintOp::DrawImage {
+            image: img_a.clone(),
+            src: None,
+            dst: RectF::new(0.0, 0.0, 16.0, 16.0),
+            filter: FilterQuality::Medium,
+            flags: None,
+        },
+        PaintOp::Restore,
+        // Same img_a drawn unscaled at 16x16 -> merged into img_a's single request.
+        PaintOp::DrawImage {
+            image: img_a.clone(),
+            src: None,
+            dst: RectF::new(0.0, 0.0, 16.0, 16.0),
+            filter: FilterQuality::Medium,
+            flags: None,
+        },
+        // Tiled background shader image.
+        PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 40.0, 40.0),
+            flags: PaintFlags {
+                shader: Some(Arc::new(PaintShader::Tiled(TiledShader {
+                    image: ShaderImage::Image(img_b.clone()),
+                    tile: RectF::new(0.0, 0.0, 24.0, 24.0),
+                    spacing: gfx::SizeF::new(0.0, 0.0),
+                    repeat_x: true,
+                    repeat_y: true,
+                    decal: false,
+                    transform: Affine::IDENTITY,
+                    filter: FilterQuality::Medium,
+                }))),
+                ..PaintFlags::fill(Color::WHITE)
+            },
+        },
+        // Clipped small AVIF.
+        PaintOp::DrawClipped {
+            polygon: vec![
+                PointF::new(0.0, 0.0),
+                PointF::new(32.0, 0.0),
+                PointF::new(32.0, 32.0),
+                PointF::new(0.0, 32.0),
+            ]
+            .into(),
+            op: Box::new(PaintOp::DrawImage {
+                image: small_avif.clone(),
+                src: None,
+                dst: RectF::new(0.0, 0.0, 4.0, 2.0),
+                filter: FilterQuality::Low,
+                flags: None,
+            }),
+        },
+        // Nested DrawRecord with img_c.
+        PaintOp::DrawRecord {
+            record,
+            size: gfx::SizeF::new(20.0, 20.0),
+            dst: RectF::new(0.0, 0.0, 40.0, 40.0),
+        },
+        // Tiny PNG (< 8 KiB) -> ignored.
+        PaintOp::DrawImage {
+            image: tiny_png,
+            src: None,
+            dst: RectF::new(0.0, 0.0, 2.0, 2.0),
+            filter: FilterQuality::Low,
+            flags: None,
+        },
+        // Already predecoded at TargetPixels(32, 32) -> ignored.
+        PaintOp::DrawImage {
+            image: predecoded,
+            src: None,
+            dst: RectF::new(0.0, 0.0, 32.0, 32.0),
+            filter: FilterQuality::Medium,
+            flags: None,
+        },
+    ];
+    let list = list_of(ops);
+    let all: Vec<usize> = (0..list.ops().len()).collect();
+    let params = PlaybackParams {
+        content_rect: RectF::new(0.0, 0.0, 64.0, 64.0),
+        contents_scale: Vector2dF::new(1.0, 1.0),
+        clear_color: Color::WHITE,
+    };
+
+    let reqs = crate::collect_uncached_images(&list, &all, &params, &cache);
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[0].image.id, img_a.id);
+    assert_eq!(
+        reqs[0].targets,
+        vec![
+            crate::MipmapTarget::TargetPixels(32, 32),
+            crate::MipmapTarget::TargetPixels(16, 16),
+        ]
+    );
+    assert_eq!(reqs[1].image.id, img_b.id);
+    assert_eq!(
+        reqs[1].targets,
+        vec![crate::MipmapTarget::TargetPixels(24, 24)]
+    );
+    assert_eq!(reqs[2].image.id, small_avif.id);
+    assert_eq!(reqs[2].targets, vec![crate::MipmapTarget::BaseOnly]);
+    assert_eq!(reqs[3].image.id, img_c.id);
+    assert_eq!(
+        reqs[3].targets,
+        vec![crate::MipmapTarget::TargetPixels(40, 40)]
+    );
+    // Collection must never trigger decoding.
+    assert_eq!(cache.vello.decodes(), 1);
+}
+
+#[test]
+fn playback_skip_uncached_images_draws_non_image_ops_and_reports_skipped() {
+    let cache = RasterCache::default();
+    let big_red = ImageData::new(big_valid_png(64, 64, 255, 0, 0));
+    let tiny_blue = ImageData::new(
+        crate::encode_png(&[0, 0, 255, 255].repeat(16), Size::new(4, 4), true).unwrap(),
+    );
+    assert!(tiny_blue.as_bytes().len() < crate::ASYNC_DECODE_MIN_BYTES);
+
+    let ops = vec![
+        // Solid green rect on left half: must draw immediately.
+        PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 16.0, 16.0),
+            flags: PaintFlags::fill(Color::rgb(0, 255, 0)),
+        },
+        // Tiny blue PNG (< 8 KiB) at bottom-left: must draw synchronously.
+        PaintOp::DrawImage {
+            image: tiny_blue,
+            src: None,
+            dst: RectF::new(0.0, 12.0, 4.0, 4.0),
+            filter: FilterQuality::Low,
+            flags: None,
+        },
+        // Large red PNG (>= 8 KiB) on right half: skipped when uncached.
+        PaintOp::DrawImage {
+            image: big_red.clone(),
+            src: None,
+            dst: RectF::new(16.0, 0.0, 16.0, 16.0),
+            filter: FilterQuality::Medium,
+            flags: None,
+        },
+    ];
+    let list = list_of(ops);
+    let all: Vec<usize> = (0..list.ops().len()).collect();
+    let params = PlaybackParams {
+        content_rect: RectF::new(0.0, 0.0, 32.0, 16.0),
+        contents_scale: Vector2dF::new(1.0, 1.0),
+        clear_color: Color::WHITE,
+    };
+    let mut pixels = vec![0u8; 32 * 16 * 4];
+    let played = crate::playback_into_slice_with_options(
+        &list,
+        &all,
+        &params,
+        &cache,
+        &mut pixels,
+        crate::PlaybackOptions {
+            skip_uncached_images: true,
+        },
+    );
+    let bmp = crate::Bitmap {
+        size: played.size,
+        pixels: pixels.clone(),
+    };
+    assert_eq!(bmp.pixel(4, 4), [0, 255, 0, 255]);
+    assert_eq!(bmp.pixel(2, 14), [0, 0, 255, 255]);
+    // Right half stayed clear white because big_red was skipped.
+    assert_eq!(bmp.pixel(17, 1), [255, 255, 255, 255]);
+    assert_eq!(played.skipped_images.len(), 1);
+    assert_eq!(played.skipped_images[0].image.id, big_red.id);
+    // Only tiny_blue was decoded synchronously.
+    assert_eq!(cache.vello.decodes(), 1);
+
+    // Predecode the skipped image, then replay with skip_uncached_images=true.
+    let req = &played.skipped_images[0];
+    cache.predecode_image(&req.image, &req.targets);
+    assert_eq!(cache.vello.decodes(), 2);
+
+    let replayed = crate::playback_into_slice_with_options(
+        &list,
+        &all,
+        &params,
+        &cache,
+        &mut pixels,
+        crate::PlaybackOptions {
+            skip_uncached_images: true,
+        },
+    );
+    assert!(replayed.skipped_images.is_empty());
+    let bmp2 = crate::Bitmap {
+        size: replayed.size,
+        pixels,
+    };
+    assert_eq!(bmp2.pixel(17, 1), [255, 0, 0, 255]);
+    assert_eq!(cache.vello.decodes(), 2);
+}

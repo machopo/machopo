@@ -107,6 +107,25 @@ impl SyncedScrollOffset {
         }
     }
 
+    /// Predicts [`Self::current`] after `push_from_main(base, node)` without
+    /// mutating `self` or allocating.
+    pub(crate) fn preview_after_commit(&self, base: PointF, node: Option<&ScrollNode>) -> PointF {
+        let Some(node) = node else {
+            return self
+                .after
+                .iter()
+                .fold(add(base, self.unsent), |sum, a| add(sum, *a));
+        };
+        let max = node.max_scroll_offset();
+        let mut at = base;
+        for &part in self.after.iter().chain(std::iter::once(&self.unsent)) {
+            let mut p = part;
+            clamp_part(&mut at.x, &mut p.x, max.width);
+            clamp_part(&mut at.y, &mut p.y, max.height);
+        }
+        at
+    }
+
     /// The main thread's offset, with nothing scrolled here: another
     /// document's, or a single-threaded host's.
     pub(crate) fn reset(&mut self, base: PointF) {

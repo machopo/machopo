@@ -69,6 +69,8 @@ pub struct Options {
     pub num_raster_threads: Option<usize>,
     /// `RendererFlags::num_style_threads`.
     pub num_style_threads: Option<usize>,
+    /// `RendererFlags::num_image_decode_threads`.
+    pub num_image_decode_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
     /// `RendererFlags::wait_for_all_pipeline_stages_before_draw`.
@@ -94,6 +96,7 @@ impl Default for Options {
             network: NetworkContextParams::default(),
             num_raster_threads: None,
             num_style_threads: None,
+            num_image_decode_threads: None,
             process_per_tab: false,
             wait_for_all_pipeline_stages_before_draw: false,
             remote_debugging: None,
@@ -245,6 +248,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
             network: options.network,
             num_raster_threads: options.num_raster_threads,
             num_style_threads: options.num_style_threads,
+            num_image_decode_threads: options.num_image_decode_threads,
             process_per_tab: options.process_per_tab,
             wait_for_all_pipeline_stages_before_draw: options
                 .wait_for_all_pipeline_stages_before_draw,

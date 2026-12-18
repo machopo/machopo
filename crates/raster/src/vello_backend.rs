@@ -40,7 +40,10 @@ use vello_cpu::{
 };
 
 use crate::animation::AnimState;
-use crate::{CpuOnly, PlaybackParams};
+use crate::{
+    CpuOnly, ImageDecodeRequest, MAX_COLLECT_SCAN_OPS, MAX_COLLECTED_IMAGES, MipmapTarget,
+    PlaybackOptions, PlaybackParams, should_decode_async,
+};
 
 /// Default decoded image + mipmap cache budget per compositor (128 MiB,
 /// matching Chromium's `cc::SoftwareImageDecodeCache::kNormalMaxDecodedImageBytes`).
@@ -175,6 +178,84 @@ fn coverage(from: u16, to: u16) -> Vec<(usize, Vec<f32>)> {
         .collect()
 }
 
+/// Resolves a [`MipmapTarget`] against an image's decoded `(width, height)`
+/// into the mipmap level (`0` = base image).
+fn level_for_target(size: (u16, u16), target: MipmapTarget) -> u32 {
+    match target {
+        MipmapTarget::BaseOnly => 0,
+        MipmapTarget::TargetPixels(tw, th) => level_for(size, (tw.max(1), th.max(1))),
+        MipmapTarget::PixelScale(sx, sy) => {
+            let tw = clamp_round::<u16>(f64::from(size.0) * sx.abs()).max(1);
+            let th = clamp_round::<u16>(f64::from(size.1) * sy.abs()).max(1);
+            level_for(size, (tw, th))
+        }
+    }
+}
+
+/// Computes the [`MipmapTarget`] for a `PaintOp::DrawImage` under `transform`.
+fn draw_image_mipmap_target(
+    transform: Affine,
+    src: Option<RectF>,
+    dst: RectF,
+    filter: FilterQuality,
+) -> MipmapTarget {
+    if !matches!(filter, FilterQuality::Medium | FilterQuality::High) {
+        return MipmapTarget::BaseOnly;
+    }
+    let seen = axis_scales(transform);
+    match src {
+        Some(src) if src.width > 0.0 && src.height > 0.0 => MipmapTarget::PixelScale(
+            seen.0 * f64::from(dst.width) / f64::from(src.width),
+            seen.1 * f64::from(dst.height) / f64::from(src.height),
+        ),
+        Some(_) => MipmapTarget::BaseOnly,
+        None => MipmapTarget::TargetPixels(
+            clamp_round::<u16>((seen.0 * f64::from(dst.width)).abs()).max(1),
+            clamp_round::<u16>((seen.1 * f64::from(dst.height)).abs()).max(1),
+        ),
+    }
+}
+
+/// Computes the [`MipmapTarget`] for a `TiledShader` image under `transform * local`.
+fn tiled_image_mipmap_target(
+    transform: Affine,
+    local: Affine,
+    tile: RectF,
+    filter: FilterQuality,
+) -> MipmapTarget {
+    if !matches!(filter, FilterQuality::Medium | FilterQuality::High) {
+        return MipmapTarget::BaseOnly;
+    }
+    let seen = axis_scales(transform * local);
+    MipmapTarget::TargetPixels(
+        clamp_round::<u16>((seen.0 * f64::from(tile.width)).abs()).max(1),
+        clamp_round::<u16>((seen.1 * f64::from(tile.height)).abs()).max(1),
+    )
+}
+
+/// Merges `(image, target)` into a deduplicated request list, respecting
+/// `MAX_COLLECTED_IMAGES`.
+fn push_decode_request(
+    requests: &mut Vec<ImageDecodeRequest>,
+    index_by_key: &mut HashMap<(u64, u32), usize>,
+    image: &ImageData,
+    target: MipmapTarget,
+) {
+    let key = (image.id, image.frame_index);
+    if let Some(&idx) = index_by_key.get(&key) {
+        if let Some(req) = requests.get_mut(idx) {
+            req.merge_target(target);
+        }
+        return;
+    }
+    if requests.len() >= MAX_COLLECTED_IMAGES {
+        return;
+    }
+    let idx = requests.len();
+    requests.push(ImageDecodeRequest::new(image.clone(), target));
+    index_by_key.insert(key, idx);
+}
+
 /// `pixmap` made `width` by `height`, each pixel the average of those it
 /// covers (premultiplied, as they are).
 ///
@@ -303,6 +384,92 @@ impl VelloCache {
             .clone()
     }
 
+    /// Ensures mipmap `level` (`>= 1`) exists on `slot` and charges its bytes.
+    fn ensure_level(
+        &self,
+        key: ImageKey,
+        slot: &ImageSlot,
+        image: &Arc<Pixmap>,
+        level: u32,
+    ) -> Option<(Arc<Pixmap>, (f64, f64))> {
+        let size = (image.width(), image.height());
+        let made = level
+            .checked_sub(1)
+            .and_then(|index| slot.levels.get(usize::try_from(index).ok()?))?;
+        let (width, height) = (level_side(size.0, level), level_side(size.1, level));
+        let mut newly_allocated = false;
+        let small = made
+            .get_or_init(|| {
+                newly_allocated = true;
+                let pixmap = Arc::new(shrunk(image, width, height));
+                let level_bytes = usize::from(width)
+                    .saturating_mul(usize::from(height))
+                    .saturating_mul(4);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "per-slot mipmap byte total: a single image's mipmaps stay well below usize::MAX"
+                )]
+                let _ = slot.bytes.fetch_add(level_bytes, Ordering::Relaxed);
+                pixmap
+            })
+            .clone();
+        if newly_allocated {
+            self.sync_charge_and_evict(key, slot);
+        }
+        let ratio = (
+            f64::from(width) / f64::from(size.0),
+            f64::from(height) / f64::from(size.1),
+        );
+        Some((small, ratio))
+    }
+
+    /// Returns `true` if `data` and any mipmap level required by `target` are
+    /// already cached (including negative-cached corrupt images), without
+    /// triggering decoding.
+    pub(crate) fn is_image_ready(&self, data: &ImageData, target: MipmapTarget) -> bool {
+        if data.decoded.is_some() {
+            return true;
+        }
+        let slot = {
+            let tables = self.tables();
+            let Some(entry) = tables.images.get(&(data.id, data.frame_index)) else {
+                return false;
+            };
+            entry.slot.clone()
+        };
+        let Some(decoded) = slot.pixels.get() else {
+            return false;
+        };
+        let Some(image) = decoded else {
+            // Corrupt/unrecognized image already negative-cached; do not retry.
+            return true;
+        };
+        let level = level_for_target((image.width(), image.height()), target);
+        let Some(index) = level.checked_sub(1) else {
+            return true;
+        };
+        let Some(made) = usize::try_from(index).ok().and_then(|i| slot.levels.get(i)) else {
+            return true;
+        };
+        made.get().is_some()
+    }
+
+    /// Decodes `data` and computes any mipmap levels required by `targets`
+    /// into this cache (`cc::SoftwareImageDecodeCache` worker entry point).
+    pub(crate) fn predecode_image(&self, data: &ImageData, targets: &[MipmapTarget]) {
+        let Some((slot, image)) = self.decoded(data) else {
+            return;
+        };
+        let key = (data.id, data.frame_index);
+        let size = (image.width(), image.height());
+        for &target in targets {
+            let level = level_for_target(size, target);
+            if level > 0 {
+                let _ = self.ensure_level(key, &slot, &image, level);
+            }
+        }
+    }
+
     /// `data`'s pixels to draw it from with `filter`, `scale` device
     /// pixels to each of its own: the image, or what of it is the level
     /// that size takes if `filter` has one (cc's decode cache scales an
@@ -327,37 +494,13 @@ impl VelloCache {
                 level_for(size, (target(size.0, scale.0), target(size.1, scale.1)))
             }
         };
-        let Some(made) = level
-            .checked_sub(1)
-            .and_then(|index| slot.levels.get(usize::try_from(index).ok()?))
-        else {
+        if level == 0 {
             return Some((image, (1.0, 1.0)));
-        };
-        let (width, height) = (level_side(size.0, level), level_side(size.1, level));
-        let mut newly_allocated = false;
-        let small = made
-            .get_or_init(|| {
-                newly_allocated = true;
-                let pixmap = Arc::new(shrunk(&image, width, height));
-                let level_bytes = usize::from(width)
-                    .saturating_mul(usize::from(height))
-                    .saturating_mul(4);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "per-slot mipmap byte total: a single image's mipmaps stay well below usize::MAX"
-                )]
-                let _ = slot.bytes.fetch_add(level_bytes, Ordering::Relaxed);
-                pixmap
-            })
-            .clone();
-        if newly_allocated {
-            self.sync_charge_and_evict((data.id, data.frame_index), &slot);
         }
-        let ratio = (
-            f64::from(width) / f64::from(size.0),
-            f64::from(height) / f64::from(size.1),
-        );
-        Some((small, ratio))
+        Some(
+            self.ensure_level((data.id, data.frame_index), &slot, &image, level)
+                .unwrap_or((image, (1.0, 1.0))),
+        )
     }
 
     fn image(&self, data: &ImageData) -> Option<Arc<Pixmap>> {
@@ -597,8 +740,200 @@ fn skipped(what: &'static str) {
     });
 }
 
+/// Maximum recursion depth for nested `DrawRecord` / `DrawClipped` /
+/// `ShaderImage::Record` scans in [`collect_uncached_images`].
+const MAX_COLLECT_DEPTH: usize = 32;
+
+struct ImageCollector<'a> {
+    cache: &'a VelloCache,
+    base: Affine,
+    transform: Affine,
+    saves: Vec<Affine>,
+    scanned_ops: usize,
+    requests: Vec<ImageDecodeRequest>,
+    index_by_key: HashMap<(u64, u32), usize>,
+}
+
+impl<'a> ImageCollector<'a> {
+    fn new(cache: &'a VelloCache, base: Affine) -> Self {
+        Self {
+            cache,
+            base,
+            transform: base,
+            saves: vec![base],
+            scanned_ops: 0,
+            requests: Vec::new(),
+            index_by_key: HashMap::new(),
+        }
+    }
+
+    fn record_if_uncached(&mut self, image: &ImageData, target: MipmapTarget) {
+        if should_decode_async(image) && !self.cache.is_image_ready(image, target) {
+            push_decode_request(&mut self.requests, &mut self.index_by_key, image, target);
+        }
+    }
+
+    fn inspect_flags(&mut self, flags: &PaintFlags, depth: usize) {
+        let Some(PaintShader::Tiled(tiled)) = flags.shader.as_deref() else {
+            return;
+        };
+        let local = affine(&tiled.transform);
+        match &tiled.image {
+            ShaderImage::Image(data) => {
+                let target =
+                    tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
+                self.record_if_uncached(data, target);
+            }
+            ShaderImage::Record { record, size } => {
+                if depth >= MAX_COLLECT_DEPTH || size.width <= 0.0 || size.height <= 0.0 {
+                    return;
+                }
+                let saved_transform = self.transform;
+                let saved_base = self.base;
+                let saved_len = self.saves.len();
+                self.transform = self.transform
+                    * local
+                    * Affine::translate((f64::from(tiled.tile.x), f64::from(tiled.tile.y)))
+                    * Affine::scale_non_uniform(
+                        f64::from(tiled.tile.width) / f64::from(size.width),
+                        f64::from(tiled.tile.height) / f64::from(size.height),
+                    );
+                self.base = self.transform;
+                self.saves.push(self.transform);
+                self.scan_slice(record.ops(), depth.saturating_add(1));
+                self.saves.truncate(saved_len);
+                self.base = saved_base;
+                self.transform = saved_transform;
+            }
+            ShaderImage::Gradient(_) => {}
+        }
+    }
+
+    fn scan_op(&mut self, op: &PaintOp, depth: usize) {
+        if self.scanned_ops >= MAX_COLLECT_SCAN_OPS || self.requests.len() >= MAX_COLLECTED_IMAGES {
+            return;
+        }
+        self.scanned_ops = self.scanned_ops.saturating_add(1);
+        match op {
+            PaintOp::Save | PaintOp::SaveLayer { .. } | PaintOp::SaveLayerAlpha { .. } => {
+                self.saves.push(self.transform);
+            }
+            PaintOp::Restore => {
+                if self.saves.len() > 1
+                    && let Some(prev) = self.saves.pop()
+                {
+                    self.transform = prev;
+                }
+            }
+            PaintOp::Translate { dx, dy } => {
+                self.transform *= Affine::translate((f64::from(*dx), f64::from(*dy)));
+            }
+            PaintOp::Concat { transform } => {
+                self.transform *= affine(transform);
+            }
+            PaintOp::SetMatrix { transform } => {
+                self.transform = self.base * affine(transform);
+            }
+            PaintOp::DrawImage {
+                image,
+                src,
+                dst,
+                filter,
+                ..
+            } => {
+                let target = draw_image_mipmap_target(self.transform, *src, *dst, *filter);
+                self.record_if_uncached(image, target);
+            }
+            PaintOp::DrawRect { flags, .. }
+            | PaintOp::DrawRRect { flags, .. }
+            | PaintOp::DrawDRRect { flags, .. }
+            | PaintOp::DrawLine { flags, .. }
+            | PaintOp::DrawShadow { flags, .. }
+            | PaintOp::DrawPath { flags, .. }
+            | PaintOp::DrawGlyphs { flags, .. } => {
+                self.inspect_flags(flags, depth);
+            }
+            PaintOp::DrawClipped { op, .. } => {
+                if depth < MAX_COLLECT_DEPTH {
+                    self.scan_op(op, depth.saturating_add(1));
+                }
+            }
+            PaintOp::DrawRecord { record, size, dst } => {
+                if depth >= MAX_COLLECT_DEPTH || size.width <= 0.0 || size.height <= 0.0 {
+                    return;
+                }
+                let saved_transform = self.transform;
+                let saved_base = self.base;
+                let saved_len = self.saves.len();
+                self.transform = self.transform
+                    * Affine::translate((f64::from(dst.x), f64::from(dst.y)))
+                    * Affine::scale_non_uniform(
+                        f64::from(dst.width) / f64::from(size.width),
+                        f64::from(dst.height) / f64::from(size.height),
+                    );
+                self.base = self.transform;
+                self.saves.push(self.transform);
+                self.scan_slice(record.ops(), depth.saturating_add(1));
+                self.saves.truncate(saved_len);
+                self.base = saved_base;
+                self.transform = saved_transform;
+            }
+            PaintOp::ClipRect { .. }
+            | PaintOp::ClipRRect { .. }
+            | PaintOp::ClipPath { .. }
+            | PaintOp::ClipPaths { .. }
+            | PaintOp::DrawColor { .. }
+            | PaintOp::ClearRect { .. }
+            | PaintOp::WritePixels { .. } => {}
+        }
+    }
+
+    fn scan_slice(&mut self, ops: &[PaintOp], depth: usize) {
+        for op in ops {
+            if self.scanned_ops >= MAX_COLLECT_SCAN_OPS
+                || self.requests.len() >= MAX_COLLECTED_IMAGES
+            {
+                break;
+            }
+            self.scan_op(op, depth);
+        }
+    }
+}
+
+/// Scans `ops` of `list` under `params` and returns deduplicated async-eligible
+/// images not yet ready in `cache`.
+pub(crate) fn collect_uncached_images(
+    list: &DisplayItemList,
+    ops: &[usize],
+    params: &PlaybackParams,
+    cache: &VelloCache,
+) -> Vec<ImageDecodeRequest> {
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    let scale = params.contents_scale;
+    let base = Affine::translate((
+        -f64::from(params.content_rect.x),
+        -f64::from(params.content_rect.y),
+    )) * Affine::scale_non_uniform(f64::from(scale.x), f64::from(scale.y));
+    let mut collector = ImageCollector::new(cache, base);
+    let all = list.ops();
+    for &op_idx in ops {
+        if collector.scanned_ops >= MAX_COLLECT_SCAN_OPS
+            || collector.requests.len() >= MAX_COLLECTED_IMAGES
+        {
+            break;
+        }
+        if let Some(op) = all.get(op_idx) {
+            collector.scan_op(op, 0);
+        }
+    }
+    collector.requests
+}
+
 /// Plays `ops` of `list` back into `pixels` (`size`, RGBA8 premultiplied),
-/// cleared first, as `params` says. Returns what of it only a CPU draws.
+/// cleared first, as `params` says. Returns what of it only a CPU draws and
+/// any uncached async-eligible images skipped under `options`.
 pub(crate) fn playback(
     list: &DisplayItemList,
     ops: &[usize],
@@ -606,11 +941,12 @@ pub(crate) fn playback(
     cache: &VelloCache,
     size: Size,
     pixels: &mut [u8],
-) -> CpuOnly {
+    options: PlaybackOptions,
+) -> (CpuOnly, Vec<ImageDecodeRequest>) {
     // A context's side is a `u16`.
     let (Ok(width), Ok(height)) = (u16::try_from(size.width), u16::try_from(size.height)) else {
         skipped("pixels with a side over 65535");
-        return CpuOnly::default();
+        return (CpuOnly::default(), Vec::new());
     };
     CONTEXT.with_borrow_mut(|slot| {
         let (context, resources) =
@@ -626,14 +962,16 @@ pub(crate) fn playback(
         // and the render (pixels filled and blended), which it doesn't.
         let scene = trace_event::trace_event!("raster::scene");
         let mut player = Player::new(context, resources, cache, base);
+        player.skip_uncached_images = options.skip_uncached_images;
         let all = list.ops();
         let ops: Vec<&PaintOp> = ops.iter().map(|&op| &all[op]).collect();
         player.play(&ops);
         player.finish();
         let cpu_only = player.cpu_only;
+        let skipped_images = player.skipped_images;
         drop(scene);
         let Some(target) = PixmapMut::new(width, height, pixels) else {
-            return cpu_only;
+            return (cpu_only, skipped_images);
         };
         let _render = trace_event::trace_event!("raster::render");
         context.flush();
@@ -642,7 +980,7 @@ pub(crate) fn playback(
             resources,
             settings(TargetInit::Clear(color(params.clear_color))),
         );
-        cpu_only
+        (cpu_only, skipped_images)
     })
 }
 
@@ -756,6 +1094,11 @@ struct Player<'a> {
     canvas: Option<&'a mut [u8]>,
     /// What was drawn so far that only a CPU draws.
     cpu_only: CpuOnly,
+    /// When `true`, skip drawing uncached async-eligible images and record them
+    /// in `skipped_images` (`CheckerImaging`).
+    skip_uncached_images: bool,
+    skipped_images: Vec<ImageDecodeRequest>,
+    skipped_index: HashMap<(u64, u32), usize>,
 }
 
 fn color(c: Color) -> peniko::Color {
@@ -1237,6 +1580,26 @@ impl<'a> Player<'a> {
             decal: false,
             canvas: None,
             cpu_only: CpuOnly::default(),
+            skip_uncached_images: false,
+            skipped_images: Vec::new(),
+            skipped_index: HashMap::new(),
+        }
+    }
+
+    fn record_skipped_image(&mut self, image: &ImageData, target: MipmapTarget) {
+        push_decode_request(
+            &mut self.skipped_images,
+            &mut self.skipped_index,
+            image,
+            target,
+        );
+    }
+
+    fn merge_skipped_images(&mut self, skipped: Vec<ImageDecodeRequest>) {
+        for req in skipped {
+            for target in req.targets {
+                self.record_skipped_image(&req.image, target);
+            }
         }
     }
 
@@ -1446,12 +1809,17 @@ impl<'a> Player<'a> {
         // What is drawn there is drawn here, as far as what a GPU could
         // draw goes.
         let mut inside = CpuOnly::default();
+        let mut inside_skipped = Vec::new();
+        let skip_uncached = self.skip_uncached_images;
         let pixmap = render_pixmap(self.cache, grown(width)?, grown(height)?, base, |player| {
+            player.skip_uncached_images = skip_uncached;
             player.set_transform(transform);
             draw(player);
             inside = player.cpu_only;
+            inside_skipped = std::mem::take(&mut player.skipped_images);
         });
         self.cpu_only.add(inside);
+        self.merge_skipped_images(inside_skipped);
         Some(pixmap)
     }
 
@@ -1535,6 +1903,15 @@ impl<'a> Player<'a> {
         let gaps = tiled.spacing.width != 0.0 || tiled.spacing.height != 0.0;
         match &tiled.image {
             ShaderImage::Image(data) if !gaps => {
+                let target =
+                    tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
+                if self.skip_uncached_images
+                    && should_decode_async(data)
+                    && !self.cache.is_image_ready(data, target)
+                {
+                    self.record_skipped_image(data, target);
+                    return false;
+                }
                 let Some(whole) = self.cache.image(data) else {
                     return false;
                 };
@@ -1569,6 +1946,17 @@ impl<'a> Player<'a> {
                     .set_paint_transform(local * tile * affine(&shader.transform));
             }
             image => {
+                if let ShaderImage::Image(data) = image {
+                    let target =
+                        tiled_image_mipmap_target(self.transform, local, tiled.tile, tiled.filter);
+                    if self.skip_uncached_images
+                        && should_decode_async(data)
+                        && !self.cache.is_image_ready(data, target)
+                    {
+                        self.record_skipped_image(data, target);
+                        return false;
+                    }
+                }
                 let cell = (
                     f64::from(tiled.tile.width) + f64::from(tiled.spacing.width),
                     f64::from(tiled.tile.height) + f64::from(tiled.spacing.height),
@@ -1584,36 +1972,43 @@ impl<'a> Player<'a> {
                 let content = RectF::new(0.0, 0.0, tiled.tile.width, tiled.tile.height);
                 let filter = tiled.filter;
                 self.cpu_only.patterns = true;
+                let skip_uncached = self.skip_uncached_images;
+                let mut pattern_skipped = Vec::new();
                 let pixmap = render_pixmap(
                     self.cache,
                     width,
                     height,
                     Affine::scale_non_uniform(scale.0, scale.1),
-                    |player| match image {
-                        ShaderImage::Image(data) => player.draw(&PaintOp::DrawImage {
-                            image: data.clone(),
-                            src: None,
-                            dst: content,
-                            filter,
-                            flags: None,
-                        }),
-                        ShaderImage::Gradient(shader) => {
-                            player.context.set_paint(gradient(shader));
-                            player
-                                .context
-                                .set_paint_transform(affine(&shader.transform));
-                            player.context.fill_rect(&rect(content));
-                            player.reset_flags();
-                        }
-                        ShaderImage::Record { record, size } => {
-                            player.draw(&PaintOp::DrawRecord {
-                                record: record.clone(),
-                                size: *size,
+                    |player| {
+                        player.skip_uncached_images = skip_uncached;
+                        match image {
+                            ShaderImage::Image(data) => player.draw(&PaintOp::DrawImage {
+                                image: data.clone(),
+                                src: None,
                                 dst: content,
-                            });
+                                filter,
+                                flags: None,
+                            }),
+                            ShaderImage::Gradient(shader) => {
+                                player.context.set_paint(gradient(shader));
+                                player
+                                    .context
+                                    .set_paint_transform(affine(&shader.transform));
+                                player.context.fill_rect(&rect(content));
+                                player.reset_flags();
+                            }
+                            ShaderImage::Record { record, size } => {
+                                player.draw(&PaintOp::DrawRecord {
+                                    record: record.clone(),
+                                    size: *size,
+                                    dst: content,
+                                });
+                            }
                         }
+                        pattern_skipped = std::mem::take(&mut player.skipped_images);
                     },
                 );
+                self.merge_skipped_images(pattern_skipped);
                 self.context.set_paint(Image {
                     image: ImageSource::Pixmap(Arc::new(pixmap)),
                     sampler: ImageSampler {
@@ -1948,6 +2343,14 @@ impl<'a> Player<'a> {
                 filter,
                 flags,
             } => {
+                let target = draw_image_mipmap_target(self.transform, *src, *dst, *filter);
+                if self.skip_uncached_images
+                    && should_decode_async(image)
+                    && !self.cache.is_image_ready(image, target)
+                {
+                    self.record_skipped_image(image, target);
+                    return;
+                }
                 let Some(whole) = self.cache.image(image) else {
                     return;
                 };

@@ -462,6 +462,7 @@ fn drive_with_partition(
             system_colors: gfx::SystemColors::DEFAULT,
             num_raster_threads,
             num_style_threads: None,
+            num_image_decode_threads: None,
             // The compositor's default: a web test's viewport (800x600) is
             // given the least anyway.
             tile_memory_limit: None,

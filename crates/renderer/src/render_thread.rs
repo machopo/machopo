@@ -145,6 +145,10 @@ pub struct RendererFlags {
     /// Style worker threads (`--num-style-threads`, passed by the browser to
     /// its renderers); `None`: [`style::StylePool::default_num_threads`].
     pub num_style_threads: Option<usize>,
+    /// Off-compositor image decode worker threads (`--num-image-decode-threads`,
+    /// passed by the browser to its renderers); `0` decodes synchronously on the
+    /// compositor thread, `None` uses [`compositor::default_image_decode_threads`].
+    pub num_image_decode_threads: Option<usize>,
     /// The bytes of tiles the compositor keeps (cc's
     /// `ManagedMemoryPolicy`, which the browser works out for the screen
     /// and the machine: a renderer in its sandbox knows neither); `None`:
@@ -372,6 +376,7 @@ pub fn spawn_renderer_main_thread(
 struct CompositorFlags {
     wait_for_all_pipeline_stages_before_draw: bool,
     num_raster_threads: Option<usize>,
+    num_image_decode_threads: Option<usize>,
     tile_memory_limit: Option<u64>,
 }
 
@@ -898,6 +903,7 @@ impl RenderThread {
             wait_for_all_pipeline_stages_before_draw: flags
                 .wait_for_all_pipeline_stages_before_draw,
             num_raster_threads: flags.num_raster_threads,
+            num_image_decode_threads: flags.num_image_decode_threads,
             tile_memory_limit: flags.tile_memory_limit,
         };
         let style_pool = Arc::new(style::StylePool::new(
@@ -2019,7 +2025,13 @@ impl RenderThread {
                 .compositor_flags
                 .num_raster_threads
                 .unwrap_or(defaults.num_raster_threads);
-            match CompositorHandle::spawn(compositor, num_raster_threads) {
+            let num_image_decode_threads = self
+                .thread
+                .compositor_flags
+                .num_image_decode_threads
+                .unwrap_or_else(compositor::default_image_decode_threads);
+            match CompositorHandle::spawn(compositor, num_raster_threads, num_image_decode_threads)
+            {
                 Ok(handle) => {
                     self.thread
                         .workers
@@ -2064,6 +2076,11 @@ impl RenderThread {
                             .compositor_flags
                             .num_raster_threads
                             .unwrap_or(defaults.num_raster_threads),
+                        num_image_decode_threads: self
+                            .thread
+                            .compositor_flags
+                            .num_image_decode_threads
+                            .unwrap_or_else(compositor::default_image_decode_threads),
                         tile_memory_limit: self
                             .thread
                             .compositor_flags
@@ -5290,6 +5307,7 @@ mod tests {
             system_colors: gfx::SystemColors::default(),
             num_raster_threads: Some(1),
             num_style_threads: Some(1),
+            num_image_decode_threads: Some(0),
             tile_memory_limit: None,
             caret_blink_interval: None,
             parser_budget: ParserBudget::default(),
