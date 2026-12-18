@@ -4,7 +4,7 @@ them here), what they upload (counted, then dropped), and what they report.
 
 One port, at 127.0.0.1: `localhost` there is another site than
 `127.0.0.1`, so a page at one has its frames of the other in another
-renderer. A connection has a thread of its own: a body that stalls holds
+renderer; the browsers resolve every `*.test` host here too. A connection has a thread of its own: a body that stalls holds
 only its own.
 
 What a page can ask for (the pages' helpers are in `tests/boundary/harness.js`):

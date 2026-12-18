@@ -1,11 +1,13 @@
 # A hundred and forty `fetch()` uploads of the same blob of 8 MiB at once,
-# to a server that reads none of them until the page says so: the browser
+# to 24 hosts (a host takes six requests at once) of a server that reads
+# none of them until the page says so: the browser
 # pulls each through a ring of 512 KiB the renderer writes, which stays
 # the upload's until its body is all sent, and the rings it pulls a
 # renderer's uploads through are 64 MiB at most, so the last dozen find
 # none and are network errors. Once the server reads the rest, their rings
 # are free, and the next upload goes. (Chrome has no such limit: none of
-# its uploads fail, so that check fails there.)
+# its uploads fail, so that check fails there; and it has some 420 more
+# files open, past `files_limit`, for the same 140 connections.)
 page = "uploads-past-the-ring-limit.html"
 # The browser holds the rings, 64 MiB, and as much again: for each upload,
 # what its connection has yet to write of the body (hyper takes chunks

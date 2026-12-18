@@ -1,8 +1,9 @@
 # RFC 0203：process 邊界的路線圖（訊息、資源和檢查）
 
 - 開始日期：2026-12-12
-- 狀態：👍 已接受：2026-12-12
+- 狀態：✅ 已完成：2026-12-18（子 RFC 的連結和完成的日期在 `roadmap.md`；C2 只做了「每個 renderer 沒完成的載入數」，其餘延後（第 22 條）；`sanity.py` 只能變短的清單沒有清空（第 23 條）；沒做完的都在「之後的可能」）
 - 路線圖：`roadmap.md`
+- 收尾的檢查：`progress.md`
 - 細節：`details.md`
 - 訊息清單：`inventory.md`（由 `inventory.py` 列出訊息，再逐一讀程式填的）
 - 依據和重現：`audit/`（三輪盤點讀程式的原始報告）、`probes/`（實測用的頁面和腳本）；怎麼用見 `roadmap.md` 的「接手一份子 RFC 時」
@@ -20,7 +21,9 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 
 判斷一件事在不在範圍裡的基準：它是不是 `ipc` 的使用（訊息怎麼送、怎麼收、收了之後留什麼）正確、安全、高效的一部分。不是的移出去；是但不重要的記在 `docs/limitations.md`。
 
-性質、規則、範圍、切法和順序在 2026-12-12 確認（「已決定的事項」）；每一份子 RFC 裡面的做法在它開始時再定。
+性質、規則、範圍、切法和順序在 2026-12-12 確認（「已決定的事項」）；每一份子 RFC 裡面的做法在它開始時定，記在它自己的「已決定的事項」。
+
+**做完時**（2026-12-18）：三層「做完得到什麼」（`roadmap.md` 的「先後的層次」）都達到。子資源的 body 由 renderer 收齊，太大的有結果；`details.md` 裡實測到的情況（renderer 被結束、Browser 的記憶體沒有上限、資料給了別的網站）都修掉，K2 的壓力測試剩下的預期失敗各有寫明的理由（`progress.md`）；性質 5 讀程式找到的缺口補上，有寫明的例外。沒有做完的有三樣：C2 只做了每個 renderer 沒完成的載入數；K1 的只能變短的清單沒有清空，舊的訊息裡沒有上限的欄位、丟掉送的結果的地方還在，靠一則訊息和佇列的上限擋；預算表只有 blob 一項。這些和各份子 RFC 縮小或交給別份而沒有人接的，都列在「之後的可能」。
 
 ## 動機
 
@@ -122,7 +125,7 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 1. **熱路徑的數字有寫下來，而且有測試守著**：renderer 同步等 Browser 的每一個地方，每個畫面、每個輸入事件、每個子資源各送幾則訊息、過幾條 thread，大內容每一條路複製幾次。這張清單是 K2 的第一個交付物，每一項對照 Chromium 的做法；數得出來的寫成會失敗的測試。
 2. **吞吐量和延遲不比改之前差**：在本機量，每一份子 RFC 驗收時對基準的數字。
 
-清單列出來之後比 Chromium 差的地方，重要的排進已有的那一份，不重要的記在 `docs/limitations.md`。這次的盤點沒有做這張清單，所以現在說不出 machopo 在哪些路上比 Chromium 多做了事。
+清單列出來之後比 Chromium 差的地方，重要的排進已有的那一份，不重要的記在 `docs/limitations.md`。清單由 K2 列出（`docs/hot-paths.md`，每一列對照 Chromium、有數著它的測試）；盤點的時候還沒有。
 
 ### 九條規則
 
@@ -162,7 +165,7 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 - **授權的盤點只讀了程式**。要攻破 renderer 才碰得到的缺口沒有用假的 renderer 送過；判成有檢查的 173 列也可能有錯。這一輪也沒有對照其他瀏覽器的原始碼。
 - **renderer 自己 process 裡的隔離**（同一個 process 裡不同來源的文件、Spectre 這一類）不在這份的範圍。
 - **`protocol` 之外新開的路**（新的通道、新的共用記憶體）不在訊息清單裡，要靠「跨 process 的通道只在固定的幾個地方建立」這條檢查擋。
-- **只在 Linux 的 headless 上測過**。
+- **壓力測試大多只在 Linux 的 headless 上跑**：macOS 和 Windows 在 2026-12-14 各跑過一次整套（`roadmap.md` 的 K2），之後的子 RFC 大多只在 Linux 上驗收；視窗模式（有 GPU 的 shared image）沒有實測。
 
 ### 路線圖這一層的選擇
 
@@ -243,7 +246,7 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 6. **路線圖這一層的七個選擇**照「詳細設計」的那一節：先讓規則可以檢查（現有的違反列成只能變短的清單）；先把結果做對再改資料怎麼走；一則訊息和佇列的上限留著當最後的防線；什麼內容用哪一種方式帶；Browser 不替伺服器收齊 body；量過再改；兩邊都能結束的物件用同一套「結束的握手」。
 7. **論證用形式化驗證加強的地方**：15 份裡 7 份帶模型或證明（`roadmap.md` 的「哪幾份需要模型或證明」）；模型的不變式同時是壓力測試和 debug build 的斷言；模型和證明在本機跑（見 2026-12-13 第 16 條），協定改了而模型沒改由 `sanity.py` 擋。不對 `browser`、`renderer` 的程式本身做證明，不用模型證明授權，預算表也不引入 Verus（見 2026-12-13 第 11 條）。
 8. **之後的實作不打破這份達成的**靠 K1 和 K2：帶上限與複合預算封裝的型別和編譯時大小檢查（`MaxWireLen`）、不能丟掉的送訊結果（5 個邊界 crate 的 per-crate `clippy::let_underscore_must_use` 與 `sanity.py` 舊債控管）、`BadMessageReason` 編譯期窮舉表與非預設訊息的精簡標註、每一個檢查的反面測試和熱路徑的計數測試在 `cargo test` 裡（每次 push 的 CI 跑），壓力測試在本機跑（見 2026-12-13 第 16 條）；性質和規則寫進 `docs/architecture.md`、`protocol` 的 README 和 process 邊界的 skill。
-9. **做完的定義**：`sanity.py` 裡現有違反的清單是空的；K2 的壓力測試和熱路徑的測試都過（計數測試在 `cargo test` 裡，壓力測試在本機跑過）；模型和證明在本機跑過；所有非固定或帶狀態的訊息都有標註，且總覽由程式產生在 `crates/protocol/`（不回寫已凍結的 RFC）；這份列的 `docs/limitations.md` 項目都刪掉或更新了。
+9. **做完的定義**：`sanity.py` 裡現有違反的清單是空的；K2 的壓力測試和熱路徑的測試都過（計數測試在 `cargo test` 裡，壓力測試在本機跑過）；模型和證明在本機跑過；所有非固定或帶狀態的訊息都有標註，且總覽由程式產生在 `crates/protocol/`（不回寫已凍結的 RFC）；這份列的 `docs/limitations.md` 項目都刪掉或更新了。（第一項由第 23 條改：收尾時清單沒有清空。）
 
 2026-12-13 審核修訂（對照實際程式碼與工具鏈調整，原本寫進 K1 的空架子移到實際使用它的子 RFC）：
 
@@ -277,14 +280,29 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 
 22. **C2 縮小，連線和載入的個數另開一份**：C2 裡正常的頁面碰得到的只有「每個 renderer 沒完成的載入數」（K2 的 `small-fetches-at-once`、`fetches-to-a-silent-server`、`fetches-unread-at-once`），它和第 4 條移出去的 `net` 連線數上限一起由 [RFC 0225](../0225-connection-and-load-limits/README.md) 做。這是從 C2 拆出來的，不是新的盤點，第 5 條不變。C2 其他的項目（Browser 裡的佇列、輸入事件在等待時的合併、frame／worker／port 的個數、佇列裡跟著訊息的 fd、字型的 thread、共用的 IO 和 Viz thread 上一個 renderer 能佔的時間、一直開分頁）延後：要攻破 renderer 才碰得到，或照盤點的實測沒有發生；之後碰到了再排。第 17 條 C2 的「對齊 fd 的安全水位」由 RFC 0225 照 Chromium 調高 Browser 的 fd 上限回答。
 
+2026-12-18（收尾）：
+
+23. **收尾時只能變短的清單不清空，沒做完的列進「之後的可能」**：第 9 條的「`sanity.py` 裡現有違反的清單是空的」沒有達到。型別上沒有上限的欄位、丟掉送的結果的 `#[expect]`、Browser 裡沒有上限的佇列都還有（K1 上線時和收尾時的數字在 `progress.md`）；剩下的在盤點和 K2 的實測裡都沒有出事：導覽、`network` 的請求和回應、WebDriver 和 DevTools、shared worker 的啟動參數、blob、字型、鍵盤事件的訊息，和 renderer 送給 Browser、只在 Browser 不在或拒絕那一則時才失敗的地方。每一份子 RFC 清掉了它碰到的，清單照舊擋住新的違反。選擇照實收尾：路線圖改成已完成，沒做完的（這幾張清單、C2 延後的、各份子 RFC 縮小或交給別份而沒有人接的）都列進「之後的可能」，之後改到那一則訊息或那一段送的程式時順手清。不選先開一份清舊債的子 RFC 再收尾：規模約 M，每個欄位要定上限、每一處要定送不出去時怎麼辦，又是一輪逐則訊息的工作，修的卻是沒有出事的路。不選留在「已接受」等清完：路線圖會一直沒有結，第 5 條也已經不再加子 RFC。
+
 ## 待決定
 
-- 每一份子 RFC 裡面的做法（`roadmap.md` 的「每一份開始時要定的」），各份開始時列選項、確認（K1 已於 2026-12-13 在 [RFC 0204](../0204-process-boundary-checks/README.md) 完成；E3 已於 2026-12-13 在 [RFC 0206](../0206-cross-origin-data-filtering/README.md) 完成；K2 同一天在 [RFC 0205](../0205-boundary-stress-suite/README.md) 完成）。
-- 盤點裡還沒查清楚的（`details.md` 的「還沒查的」）由相關的那一份開始時回答；`inventory.md` 裡只讀了程式的判定，由處理那一種訊息的那一份實測確認。
+無：每一份子 RFC 的做法定在它自己的「已決定的事項」；盤點裡沒有人回答的（`details.md` 的「還沒查的」、`inventory.md` 只讀了程式的判定）列在下面。
 
 ## 之後的可能
 
-- data pipe 換成共用記憶體的 ring（基準的數字說值得的話）。
+路線圖排了而沒做完的（第 23 條）：
+
+- **K1 的只能變短的清單清空**：型別上沒有上限的欄位改成帶上限的型別（導覽的 `CommitNavigation`、`BeginNavigation`、`NavigationLoad`；`network` 的 `ResourceRequest`、`ResponseHead`、`RedirectInfo` 的 URL 和標頭，A2 延後的回應的 URL 在這裡；WebDriver 和 DevTools 的訊息；shared worker 的啟動參數；blob、字型、鍵盤事件；A2 交給 A4 和 C2、兩份都沒做的 `<select>` 的選項清單）。丟掉送的結果的地方逐一定送不出去時怎麼辦（大多是 renderer 送給 Browser 的）。Browser 裡沒有上限的佇列加界（和下一項一起）。清完時 `legacy_unbounded` 和這幾張表一起拿掉。
+- **C2 延後的**（第 22 條）：IO thread 交給 UI thread、`net`、Viz 的佇列，和 Viz 交給 GPU thread 的，加界、合流或照功能給額度（不停讀整條通道，第 19 條），帶著 `roadmap.md` 排給它的 TLA+ 模型；輸入事件在等待時的合併；frame、worker、port 的個數，和 B5 交過來的 shared image、frame sink 的個數；佇列裡跟著訊息的 fd 算進上限；字型的 thread 不讓一個 renderer 擋住別人；共用的 IO 和 Viz thread 上一個 renderer 一輪能佔的時間；被攻破的 renderer 一直開分頁的節流（E1 也交到這裡）。B4 量到的「IO thread 交給 UI thread 的佇列沒有上限」屬於第一項（`docs/limitations.md` 有記）。
+- **預算表補齊**：現在只有 blob 一項。port router、WebSocket、`BroadcastChannel`、DOM storage、Viz 的 shared image 各有自己的上限，A1 排給 B4、B5、C2 搬進來，三份都沒有搬。被攻破的對端的 fuzzer 也還沒有「不超過預算」的斷言（RFC 0205 第 11 條等的就是這張表）。
+- **renderer 之間的小訊息每個接收端的額度**：B4 只讓大的內容不排在佇列裡，每則 64 KiB 以下的則數沒有上限（RFC 0231 第 8、15 條；`docs/limitations.md` 有記）。
+- **Browser 按文件取消載入的保底**：A3 只由 renderer 取消（RFC 0229 第 1 條不選的 (B)），之後發現 renderer 有漏送的路再做。
+- **`docs/hot-paths.md` 裡比 Chromium 多做的路**：例如讀 `document.cookie`、`navigator.cookieEnabled` 每次都同步等 Browser（Chromium 有版本號，沒變就不問；`cookieEnabled` 不問）。「高效的定義」要它們排進子 RFC 或記進 `docs/limitations.md`，都還沒有。
+- **沒量的**：Browser 的 IO thread 的佔用（`bench.py ipc` 量吞吐量和延遲，CPU 只對 canvas 的 case 量整個 process tree）；B1 的「分頁 A 大量下載時分頁 B 的輸入延遲」（headless 量不到，只量了小訊息的延遲；第 21 條）。
+- **盤點裡沒有人回答的**（`details.md` 的「還沒查的」）：Viz 在視窗模式（有 GPU 的 shared image）下的實測；cookie 附在 `no-cors` 請求上的規則（`SameSite`、分割）；Firefox 和 WebKit 實際跑；`window.name` 為什麼比 Chromium 多一倍；`localStorage` 的批次寫入之後 Browser 的記憶體會不會降；255 條 WebSocket 同時各拿一則訊息；renderer 之間 transfer 的 `ArrayBuffer`、`ImageBitmap`、`OffscreenCanvas`、帶著 blob 的訊息、對別的 process 的 frame 設很長的 `location`、shared worker 有很多個 client 的情境；B4 之後的情境在 macOS 和 Windows 上重跑；`inventory.md` 只讀了程式的判定，和標「讀」、「推」的每一項。
+
+原本就不在這份的：
+
 - 單條控制通道的優先權／QoS 分流（互動與控制面與大量 `PipeData` 分開排程；B1／B2 做完後若實測大下載／上傳拖慢同分頁輸入或掉幀再做）。
 - 共用記憶體 region pool 的閒置回收、縮容與防階級碎片化（避免長時間開啟多分頁滯留或前期小塊佔滿 64 MiB 後大訊息被迫退回 inline）。
 - Browser UI thread 關分頁非同步回收（拿掉 5 秒同步等）與 Hang Monitor（偵測卡住但不再送新訊息的 renderer）。

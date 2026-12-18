@@ -56,6 +56,12 @@ SAMPLE_SECONDS = 1.0
 GIVEN_BACK_SECONDS = 5.0
 
 
+# Every `*.test` host is the server too: a page that needs more hosts than
+# `127.0.0.1` and `localhost` (more connections than a host's six at once)
+# names them.
+HOST_RESOLVER_RULES = "MAP *.test 127.0.0.1"
+
+
 class Browser:
     """A browser started for one scenario: `kind` is `machopo` or `chrome`."""
 
@@ -64,11 +70,12 @@ class Browser:
         self.job = None
         if kind == "machopo":
             command = [*processes.limit_wrapper(HARD_LIMIT_MIB), str(binary), "--remote-debugging-pipe",
-                       "--headless", "--user-data-dir", str(profile), "--use-mock-keychain"]
+                       "--headless", "--user-data-dir", str(profile), "--use-mock-keychain",
+                       "--host-resolver-rules", HOST_RESOLVER_RULES]
         else:
             command = [*processes.limit_wrapper(HARD_LIMIT_MIB), str(common.chrome_binary()),
                        "--remote-debugging-pipe", "--headless=new", "--no-first-run", "--no-default-browser-check",
-                       f"--user-data-dir={profile}", "about:blank"]
+                       f"--host-resolver-rules={HOST_RESOLVER_RULES}", f"--user-data-dir={profile}", "about:blank"]
         process, to_browser, from_browser = common.start_with_pipe(
             command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         if sys.platform == "win32":

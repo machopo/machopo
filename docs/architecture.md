@@ -147,7 +147,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 | 4 兩邊都檢查 | 收的一方檢查的每個上限，送的一方先檢查，讓頁面看到規範或主流瀏覽器的行為 | 1 | `crates/browser/src/bad_message.rs` 的 `BadMessageReason::sender_guard()` 編譯期窮舉登記送端檢查與測試（全部理由皆為 `SenderChecked` 或 `CompromisedOnly`，`LegacyPending` 鎖定為 0 由測試與 `sanity.py boundary` 守住）；fuzzer |
 | 5 跟著主人 | 載入、連線、登記的東西有一個主人（文件、worker、renderer），主人不在了就收掉；送不出去的訊息帶的東西收得回來 | 2、3 | 生命週期模型與離開頁面／移除元素測試（之後補齊） |
 | 6 互不拖累 | 別的 renderer 或伺服器造成的流量各有接收端預算；佇列滿不記成收的一方的壞訊息 | 1、4 | 佇列滿：`browser` 的 `renderer_process` 測試（不讀的 renderer 記成佇列滿、不是壞訊息）和壓力測試的 `killed:QueueFull`；接收端預算的扇出模型與雙分頁壓力測試（之後補齊） |
-| 7 個數有界 | 單一頁面能造成的訊息、連線、物件數量有上限或節流 | 3、4 | 預算表裡個數的項目與壓力測試（之後補齊；預算表現在只有位元組的兩項，見規則 3） |
+| 7 個數有界 | 單一頁面能造成的訊息、連線、物件數量有上限或節流 | 3、4 | 預算表裡個數的項目與壓力測試（之後補齊；預算表現在只有 blob 的位元組一項，見規則 3） |
 | 8 Browser 自己查 | 訊息裡的編號歸屬、renderer 宣稱（來源、URL、操作）與權限由 Browser 對照自身權威狀態決定 | 5 | `protocol::Unverified<T>` 與 `browser::renderer_claim` 集中驗宣稱與視口 clamp、`navigation_id`／`local_root`／主框／DevTools session 與 `SinkAuth::retired_owned` 歸屬核對、`net::BlockedLoopbackPorts` 封鎖本機管理 port、`crates/browser/tests/it/authorization.rs` 與 `bad_messages` 假 renderer 反面測試 |
 | 9 只給該看的 | Browser 送給 renderer 的資料只包含該 renderer 網站該看到的內容 | 5 | `browser::origin_bound` 的 `OriginBound<T>` 與 `RedirectChain`（送訊與匯出 Blob 前強制來源過濾，取代 `history.state` 裸欄位與 `RedirectHop` 陣列）、最小化 `FrameReplicationState`、Browser 直送 `ContentsEvent::CspViolation` 與雙網站測試（不透明／`no-cors` 回應過濾另行補齊） |
 

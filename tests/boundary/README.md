@@ -141,7 +141,9 @@ done.
 
 The server (`scripts/boundary/server.py`, whose docstring lists what it
 serves) is at `127.0.0.1` and `localhost`, which are different sites: a
-page at one has its frames of the other in another renderer. What the
+page at one has its frames of the other in another renderer. The
+browsers resolve every `*.test` host to it as well, for a page that needs
+more hosts (a browser sends a host six requests at once). What the
 server does is chosen by the URL a page asks for: bodies of a size, at a
 rate, stalled or gzipped, a request never answered, a huge header,
 WebSockets, uploads counted and dropped, and a redirect a page turns on

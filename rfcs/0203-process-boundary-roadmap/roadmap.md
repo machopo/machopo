@@ -2,7 +2,9 @@
 
 這份放「把 process 的邊界改到符合 `README.md` 的五個性質和九條規則，要切成哪些 RFC、規模、相依、順序，和每一份開始前要定的事」。為什麼這樣切、路線圖層級的選項在 `README.md`；盤點的實測和各瀏覽器的對照在 `details.md`，每一種訊息的判定在 `inventory.md`，這裡不重複。
 
-切法、層次和順序在 2026-12-12 確認，2026-12-13 依程式碼現況微調 K1 與其他子 RFC 的分工與檢查方式（`README.md` 的「已決定的事項」第 10 到 15 條）、確認 K2 的檢查大多在本機手動跑（第 16 條），同日端對端架構審核補齊四項既有子 RFC 缺口、雙軌 RSS＋預算表斷言、C2 不停讀通道與 A4 輕量原語約定（第 17 到 21 條）；2026-12-14 補上平行實作時的子系統互斥、波次與泳道規劃。「每一份開始時要定的」裡的做法還是待各份開始時再定。
+切法、層次和順序在 2026-12-12 確認，2026-12-13 依程式碼現況微調 K1 與其他子 RFC 的分工與檢查方式（`README.md` 的「已決定的事項」第 10 到 15 條）、確認 K2 的檢查大多在本機手動跑（第 16 條），同日端對端架構審核補齊四項既有子 RFC 缺口、雙軌 RSS＋預算表斷言、C2 不停讀通道與 A4 輕量原語約定（第 17 到 21 條）；2026-12-14 補上平行實作時的子系統互斥、波次與泳道規劃。
+
+**2026-12-18 做完**：下面的表裡每一份都連到它的 RFC，做的時候定的事在各份的「已決定的事項」，「每一份開始時要定的」各項後面記著結果。C2 只做了「每個 renderer 沒完成的載入數」（[RFC 0225](../0225-connection-and-load-limits/README.md)），其餘延後；沒做完的列在 `README.md` 的「之後的可能」（第 22、23 條）。
 
 ## 先後的層次
 
@@ -70,7 +72,7 @@
 
 | 代號 | 範圍 | 規模 | 依賴 | 主要動到 | 規則 |
 | --- | --- | --- | --- | --- | --- |
-| **C2** Browser 裡的佇列和每個 renderer 的物件數 | IO thread 交給 UI thread、`net`、Viz 的佇列，和 Viz 交給 GPU thread 的，採有界佇列、按訊息合流（coalescing）或 per-feature 信用額度（不以停讀整條控制通道節流）；輸入事件在等待時的合併；frame、worker、port 的個數；每個 renderer 沒完成的載入數（對齊沒有 `net` 連線池時的全局 fd 安全水位）；佇列裡跟著訊息的 fd 算進上限；字型的 thread 不讓一個 renderer 擋住別人；共用的 IO thread 和 Viz thread 上，一個 renderer 一輪能佔的時間有上限；被攻破的 renderer 一直開分頁的節流 | M | K1、A1（預算表） | `browser`、`viz`、`ipc`、`renderer` | 3、7 |
+| **C2**（縮小，只做了每個 renderer 沒完成的載入數：[RFC 0225](../0225-connection-and-load-limits/README.md)；其餘延後）Browser 裡的佇列和每個 renderer 的物件數 | IO thread 交給 UI thread、`net`、Viz 的佇列，和 Viz 交給 GPU thread 的，採有界佇列、按訊息合流（coalescing）或 per-feature 信用額度（不以停讀整條控制通道節流）；輸入事件在等待時的合併；frame、worker、port 的個數；每個 renderer 沒完成的載入數（對齊沒有 `net` 連線池時的全局 fd 安全水位）；佇列裡跟著訊息的 fd 算進上限；字型的 thread 不讓一個 renderer 擋住別人；共用的 IO thread 和 Viz thread 上，一個 renderer 一輪能佔的時間有上限；被攻破的 renderer 一直開分頁的節流 | M | K1、A1（預算表） | `browser`、`viz`、`ipc`、`renderer` | 3、7 |
 
 ### 軌道 E：授權
 
@@ -294,7 +296,7 @@ Wave 4   C2 (M)          E1 (M)
 - 收的一方來不及收時怎麼辦：規範沒有給送的一方錯誤的管道，只能丟掉那一則（收的一方看到 `messageerror`）或讓 Browser 排著但有預算。
 - `window.postMessage` 要不要像 port 一樣有額度；各接收端流控與 B3／B5／B6 併發加總須低於 256 MiB 通道佇列上限（`README.md` 第 19 條）。
 
-**B5**
+**B5**（已於 2026-12-17 在 [RFC 0222](../0222-pixels-to-viz/README.md) 完成，決定在它的「已決定的事項」：canvas 一律畫進 tile、跨 process 的像素只剩在 region 裡的 tile；region 當額度，拿不到就等；預算和 Viz 的上限照 process，超過是壞訊息，合計滿了或 GPU 配不出來當成 context lost；shared image 和 frame sink 的個數交給 C2）
 
 - canvas 的像素怎麼交給 Viz 才不會超過一則訊息：照 tile 切、專用的 region、還是限制 canvas 的大小（Chromium 的 canvas 上限）。
 - shared image 的上限從「每個 frame sink」改成「每個 process」之後，一個分頁有很多子 frame 時夠不夠用；流控與 B3／B4／B6 併發加總須低於 256 MiB 通道佇列上限（`README.md` 第 19 條）。
@@ -318,9 +320,10 @@ Wave 4   C2 (M)          E1 (M)
 
 ## 做完之後還留著的
 
-- 很大的 `postMessage`、IndexedDB 的值：做完是「有界、超過的明確地失敗」，不是「多大都送得到」。
-- macOS、Windows 和視窗模式：盤點只在 Linux 的 headless 上測；第一層結束前先在 macOS 與 Windows 各實跑一次 `test.py boundary`，之後每一份各自在它驗收的平台上重跑相關的情境。
+- 很大的 `postMessage`、IndexedDB 的值：有界、超過的明確地失敗，不是「多大都送得到」（`postMessage` 一則的內容最多 1 GiB）。
+- macOS、Windows 和視窗模式：盤點只在 Linux 的 headless 上測；2026-12-14 在 macOS 與 Windows 各跑過一次 `test.py boundary`，之後的子 RFC 大多只在 Linux 上驗收。
 - renderer 自己的記憶體用量不在這份的範圍。
 - 性質 5 寫明的例外：user activation 和幾個政策信 renderer 說的；不透明的回應的標頭和一部分內容送到 renderer。
-- 連線數沒有上限；DevTools 和 WebDriver 對外的通道沒有上限。
+- 連線數只有每個 host 的上限（和每個 renderer 沒完成的載入數），合計沒有；DevTools 和 WebDriver 對外的通道沒有上限。
+- 路線圖排了而沒做完的（K1 的清單、C2 延後的、預算表、各份交給別份而沒有人接的）見 `README.md` 的「之後的可能」（第 23 條）。
 - 其餘刻意不進這 15 份的項目（單通道優先權／QoS、region pool 縮容、非同步關分頁與 Hang Monitor、Origin 磁碟配額、跨 API 因果順序、三方以上多跳級聯壓測、反序列化展開與 GPU 算力節流、啟動交接與 OS 配置失敗降級）見 `README.md` 的「之後的可能」。

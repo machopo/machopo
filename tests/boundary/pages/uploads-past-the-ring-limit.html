@@ -8,8 +8,11 @@
   const blob = new Blob([new Uint8Array(8 * MIB)]);
   let failed = 0;
   const uploads = [];
+  // Spread over 24 hosts: a host takes six requests at once, and these are
+  // to be under way all together.
   for (let i = 0; i < 140; i++) {
-    uploads.push(fetch('/sink?stall=uploads&n=' + i, { method: 'POST', body: blob })
+    const host = 'http://u' + (i % 24) + '.test:' + location.port;
+    uploads.push(fetch(host + '/sink?stall=uploads&n=' + i, { method: 'POST', body: blob })
       .then(response => response.text(), () => { failed++; return 'failed'; }));
   }
   // Those past the limit fail as their body is first read; the rest wait.
