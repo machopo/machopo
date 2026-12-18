@@ -184,6 +184,7 @@ pub fn handle_blob_read_finish<H: ScriptHost>(
                     id: job_id,
                     source: canvas::bitmap::ImageBitmapSourceData::Encoded {
                         bytes: std::sync::Arc::new(bytes),
+                        frame_index: 0,
                         origin_clean: true,
                     },
                     options,

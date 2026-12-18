@@ -254,7 +254,7 @@ impl Browser {
     }
 
     /// [`Self::attach`], to the tab `target`.
-    fn attach_to(&mut self, target: &str) -> String {
+    pub(crate) fn attach_to(&mut self, target: &str) -> String {
         let attached = self
             .call(
                 None,

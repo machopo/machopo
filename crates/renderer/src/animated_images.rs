@@ -1,0 +1,573 @@
+//! Animated image playback scheduling and visibility throttling
+//! (`cc::ImageAnimationController`).
+//!
+//! One [`AnimatedImageController`] lives on each local root's `FrameView` and
+//! tracks one shared timeline per `image_id` across all `<img>` elements,
+//! CSS `background-image`s, and `<canvas>.drawImage()` snapshots within that
+//! local root. Only animated images with at least one painted display item
+//! intersecting the visible viewport (and on a visible, unthrottled local root)
+//! schedule `InternalTask::AnimatedImage`; offscreen or hidden animations pause
+//! cleanly at their current frame and resume from that frame when visible again.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use compositor_paint::{PaintOp, PaintShader, ShaderImage};
+use gfx::{NodeId, PointF, RectF};
+use raster::{AnimationInfo, RepetitionCount};
+
+/// Upper bound on cached non-animated image IDs before resetting the set so
+/// long-lived pages with thousands of distinct static images stay bounded.
+const MAX_KNOWN_STILL_IDS: usize = 4_096;
+
+/// Defensive cap on paused offscreen animation tracks retained per local root.
+const MAX_TRACKED_ANIMATIONS: usize = 1_024;
+
+/// Output of one [`AnimatedImageController::advance`] tick.
+#[derive(Debug, Default)]
+pub(crate) struct AdvanceResult {
+    /// Element clients whose cached paint items must be re-recorded for the
+    /// newly advanced frames (all painted clients of each advancing image,
+    /// including those inside `cull_rect` outside the viewport, so incremental
+    /// paint stays identical to a fresh paint).
+    pub(crate) invalidated_nodes: Vec<NodeId>,
+    /// True if an advancing image was painted by an item with `client == None`.
+    pub(crate) invalidate_all: bool,
+    /// `(image_id, new_frame_index)` pairs to sync into `dom::Dom` so
+    /// `canvas.drawImage`, `createPattern`, and `createImageBitmap` observe the
+    /// active frame.
+    pub(crate) frame_updates: Vec<(u64, u32)>,
+    /// Earliest next deadline across all active tracks, if any.
+    pub(crate) next_due: Option<Instant>,
+}
+
+impl AdvanceResult {
+    pub(crate) fn has_changes(&self) -> bool {
+        !self.frame_updates.is_empty()
+    }
+}
+
+struct AnimationTrack {
+    info: AnimationInfo,
+    current_frame: u32,
+    completed_loops: u32,
+    finished: bool,
+    in_viewport: bool,
+    next_due: Option<Instant>,
+    clients: Vec<NodeId>,
+    has_anonymous_client: bool,
+}
+
+impl AnimationTrack {
+    fn new(info: AnimationInfo) -> Self {
+        let finished = info.frame_durations_ms.len() < 2
+            || matches!(info.repetition_count, RepetitionCount::Finite(0));
+        Self {
+            info,
+            current_frame: 0,
+            completed_loops: 0,
+            finished,
+            in_viewport: false,
+            next_due: None,
+            clients: Vec::new(),
+            has_anonymous_client: false,
+        }
+    }
+
+    fn frame_count(&self) -> u32 {
+        u32::try_from(self.info.frame_durations_ms.len()).unwrap_or(u32::MAX)
+    }
+
+    fn current_duration(&self) -> Duration {
+        let idx = usize::try_from(self.current_frame).unwrap_or(0);
+        let ms = self
+            .info
+            .frame_durations_ms
+            .get(idx)
+            .copied()
+            .unwrap_or(100);
+        Duration::from_millis(u64::from(ms))
+    }
+
+    fn is_final_loop(&self) -> bool {
+        match self.info.repetition_count {
+            RepetitionCount::Infinite => false,
+            RepetitionCount::Finite(limit) => self.completed_loops.saturating_add(1) >= limit,
+        }
+    }
+
+    /// Advances this track if `now >= self.next_due`.
+    ///
+    /// While continuously visible, catches up across elapsed frame durations
+    /// (capped at one full cycle per tick so long main-thread stalls do not
+    /// spin unboundedly). Returns `true` if `current_frame` changed.
+    fn advance(&mut self, now: Instant) -> bool {
+        if self.finished {
+            self.next_due = None;
+            return false;
+        }
+        let Some(mut due) = self.next_due else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        let frame_count = self.frame_count();
+        if frame_count < 2 {
+            self.finished = true;
+            self.next_due = None;
+            return false;
+        }
+
+        let old_frame = self.current_frame;
+        let mut steps = 0u32;
+        while now >= due && !self.finished && steps < frame_count {
+            let next = self.current_frame.saturating_add(1);
+            if next < frame_count {
+                self.current_frame = next;
+                // Entering the last frame on the final play: stay on this frame
+                // permanently without scheduling another timer.
+                if self.current_frame.saturating_add(1) >= frame_count && self.is_final_loop() {
+                    self.completed_loops = self.completed_loops.saturating_add(1);
+                    self.finished = true;
+                    self.next_due = None;
+                    break;
+                }
+            } else {
+                self.completed_loops = self.completed_loops.saturating_add(1);
+                if matches!(
+                    self.info.repetition_count,
+                    RepetitionCount::Finite(limit) if self.completed_loops >= limit
+                ) {
+                    self.finished = true;
+                    self.next_due = None;
+                    break;
+                }
+                self.current_frame = 0;
+            }
+            let Some(next_due) = due.checked_add(self.current_duration()) else {
+                self.finished = true;
+                self.next_due = None;
+                break;
+            };
+            due = next_due;
+            steps = steps.saturating_add(1);
+        }
+
+        if !self.finished {
+            if due <= now {
+                // Main thread stalled longer than a full loop: schedule the
+                // next frame from `now` so we do not immediately refire.
+                due = now.checked_add(self.current_duration()).unwrap_or(now);
+            }
+            self.next_due = Some(due);
+        }
+
+        self.current_frame != old_frame
+    }
+}
+
+/// Per-local-root controller for animated raster images.
+pub(crate) struct AnimatedImageController {
+    visible: bool,
+    known_still: HashSet<u64>,
+    tracks: HashMap<u64, AnimationTrack>,
+}
+
+impl Default for AnimatedImageController {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl AnimatedImageController {
+    pub(crate) fn new(visible: bool) -> Self {
+        Self {
+            visible,
+            known_still: HashSet::new(),
+            tracks: HashMap::new(),
+        }
+    }
+
+    /// Current animation frame index for `image_id` (`0` if still or unknown).
+    pub(crate) fn frame_index(&self, image_id: u64) -> u32 {
+        self.tracks
+            .get(&image_id)
+            .map_or(0, |track| track.current_frame)
+    }
+
+    /// Earliest scheduled frame transition across all active tracks, if any.
+    pub(crate) fn next_due(&self) -> Option<Instant> {
+        if !self.visible {
+            return None;
+        }
+        self.tracks.values().filter_map(|t| t.next_due).min()
+    }
+
+    /// Updates local-root visibility (`!hidden && !throttled`).
+    ///
+    /// Pausing clears all deadlines while retaining each track's paused
+    /// `current_frame` and `completed_loops`; becoming visible resumes from the
+    /// paused frame at `now + current_duration` without catch-up bursts.
+    pub(crate) fn set_visible(&mut self, visible: bool, now: Instant) -> Option<Instant> {
+        if self.visible == visible {
+            return self.next_due();
+        }
+        self.visible = visible;
+        if !visible {
+            for track in self.tracks.values_mut() {
+                track.next_due = None;
+            }
+            return None;
+        }
+        for track in self.tracks.values_mut() {
+            if track.in_viewport && !track.finished && track.next_due.is_none() {
+                track.next_due = now.checked_add(track.current_duration());
+            }
+        }
+        self.next_due()
+    }
+
+    /// Scans `artifact` to discover newly painted animated images, refresh
+    /// painted client lists, and update per-image viewport visibility against
+    /// `pre`, `viewport_scroll`, and `viewport`.
+    ///
+    /// Called on both freshly painted frames and compositor-scrolled early-exit
+    /// frames so scrolling an animated image into or out of the viewport starts
+    /// or pauses playback immediately.
+    pub(crate) fn sync_painted_artifact(
+        &mut self,
+        artifact: &paint::PaintArtifact,
+        pre: &paint::PrePaint,
+        viewport_scroll: PointF,
+        viewport: RectF,
+        now: Instant,
+    ) -> Option<Instant> {
+        for track in self.tracks.values_mut() {
+            track.clients.clear();
+            track.has_anonymous_client = false;
+            track.in_viewport = false;
+        }
+
+        for chunk in &artifact.chunks {
+            let Some(items) = artifact.items.get(chunk.items.clone()) else {
+                continue;
+            };
+            for item in items {
+                let Some(image) = op_image(&item.op) else {
+                    continue;
+                };
+                if image.decoded.is_some() || self.known_still.contains(&image.id) {
+                    continue;
+                }
+                if !self.tracks.contains_key(&image.id) {
+                    match raster::image_animation_info(image.as_bytes()) {
+                        Some(info) => {
+                            if self.tracks.len() >= MAX_TRACKED_ANIMATIONS {
+                                self.tracks
+                                    .retain(|_, t| !t.clients.is_empty() || t.has_anonymous_client);
+                            }
+                            if self.tracks.len() < MAX_TRACKED_ANIMATIONS {
+                                self.tracks.insert(image.id, AnimationTrack::new(info));
+                            } else {
+                                continue;
+                            }
+                        }
+                        None => {
+                            if self.known_still.len() >= MAX_KNOWN_STILL_IDS {
+                                self.known_still.clear();
+                            }
+                            self.known_still.insert(image.id);
+                            continue;
+                        }
+                    }
+                }
+                let Some(track) = self.tracks.get_mut(&image.id) else {
+                    continue;
+                };
+                match item.client {
+                    Some(node) => {
+                        if !track.clients.contains(&node) {
+                            track.clients.push(node);
+                        }
+                    }
+                    None => track.has_anonymous_client = true,
+                }
+                if !track.in_viewport
+                    && item_intersects_viewport(
+                        item.visual_rect,
+                        &chunk.state,
+                        pre,
+                        viewport_scroll,
+                        viewport,
+                    )
+                {
+                    track.in_viewport = true;
+                }
+            }
+        }
+
+        for track in self.tracks.values_mut() {
+            if self.visible && track.in_viewport && !track.finished {
+                if track.next_due.is_none() {
+                    track.next_due = now.checked_add(track.current_duration());
+                }
+            } else {
+                track.next_due = None;
+            }
+        }
+
+        self.next_due()
+    }
+
+    /// Advances all due active tracks at `now` and returns the affected paint
+    /// clients, DOM frame updates, and next earliest timer deadline.
+    pub(crate) fn advance(&mut self, now: Instant) -> AdvanceResult {
+        if !self.visible {
+            return AdvanceResult::default();
+        }
+        let mut out = AdvanceResult::default();
+        for (&image_id, track) in &mut self.tracks {
+            if !track.in_viewport || track.finished {
+                track.next_due = None;
+                continue;
+            }
+            if track.advance(now) {
+                out.frame_updates.push((image_id, track.current_frame));
+                out.invalidated_nodes.extend(track.clients.iter().copied());
+                out.invalidate_all |= track.has_anonymous_client;
+            }
+        }
+        out.next_due = self.next_due();
+        out
+    }
+
+    /// Number of currently active (visible, in-viewport, unfinished) animated
+    /// image tracks. Exposed for unit and integration tests.
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.tracks
+            .values()
+            .filter(|t| t.next_due.is_some())
+            .count()
+    }
+}
+
+/// Extracts the raster `ImageData` referenced by a display item op, if any.
+fn op_image(op: &PaintOp) -> Option<&gfx::ImageData> {
+    match op {
+        PaintOp::DrawImage { image, .. } => Some(image),
+        PaintOp::DrawRect { flags, .. }
+        | PaintOp::DrawRRect { flags, .. }
+        | PaintOp::DrawDRRect { flags, .. }
+        | PaintOp::DrawLine { flags, .. }
+        | PaintOp::DrawShadow { flags, .. }
+        | PaintOp::DrawPath { flags, .. }
+        | PaintOp::DrawGlyphs { flags, .. } => match flags.shader.as_deref() {
+            Some(PaintShader::Tiled(tiled)) => match &tiled.image {
+                ShaderImage::Image(image) => Some(image),
+                ShaderImage::Record { .. } | ShaderImage::Gradient(_) => None,
+            },
+            _ => None,
+        },
+        PaintOp::DrawClipped { op, .. } => op_image(op),
+        PaintOp::Save
+        | PaintOp::Restore
+        | PaintOp::Translate { .. }
+        | PaintOp::ClipRect { .. }
+        | PaintOp::ClipRRect { .. }
+        | PaintOp::ClipPath { .. }
+        | PaintOp::ClipPaths { .. }
+        | PaintOp::Concat { .. }
+        | PaintOp::SetMatrix { .. }
+        | PaintOp::SaveLayerAlpha { .. }
+        | PaintOp::SaveLayer { .. }
+        | PaintOp::DrawColor { .. }
+        | PaintOp::ClearRect { .. }
+        | PaintOp::WritePixels { .. }
+        | PaintOp::DrawRecord { .. } => None,
+    }
+}
+
+fn intersect_rect(a: RectF, b: RectF) -> RectF {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = (a.x + a.width).min(b.x + b.width);
+    let y2 = (a.y + a.height).min(b.y + b.height);
+    RectF::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
+}
+
+fn map_to_viewport(
+    rect: RectF,
+    space: paint::TransformNodeId,
+    trees: &paint::PropertyTrees,
+    viewport_scroll: PointF,
+) -> Option<RectF> {
+    let to_root = trees.to_root().get(space.0)?;
+    let mapped = to_root.map_rect(rect);
+    if trees.is_fixed(space) {
+        Some(mapped)
+    } else {
+        Some(mapped.offset(-viewport_scroll.x, -viewport_scroll.y))
+    }
+}
+
+/// Returns `true` when `visual_rect` under `state` has a non-empty geometric
+/// intersection with `viewport` after applying transforms and ancestor clips.
+fn item_intersects_viewport(
+    visual_rect: RectF,
+    state: &paint::PropertyTreeState,
+    pre: &paint::PrePaint,
+    viewport_scroll: PointF,
+    viewport: RectF,
+) -> bool {
+    if visual_rect.is_empty() || viewport.is_empty() {
+        return false;
+    }
+    let trees = &pre.trees;
+    if trees.is_backface_culled(state.transform) || trees.is_singular(state.transform) {
+        return false;
+    }
+    let Some(mapped) = map_to_viewport(visual_rect, state.transform, trees, viewport_scroll) else {
+        return false;
+    };
+    let mut bounds = intersect_rect(mapped, viewport);
+    if bounds.is_empty() {
+        return false;
+    }
+    for clip_id in trees.clip_chain(state.clip) {
+        let Some(clip) = trees.clip.get(clip_id.0) else {
+            continue;
+        };
+        let Some(clip_rect) = clip.rect else {
+            continue;
+        };
+        if let Some(mapped_clip) =
+            map_to_viewport(clip_rect, clip.transform, trees, viewport_scroll)
+        {
+            bounds = intersect_rect(bounds, mapped_clip);
+            if bounds.is_empty() {
+                return false;
+            }
+        }
+    }
+    !bounds.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track_with(durations: &[u32], rep: RepetitionCount) -> AnimationTrack {
+        AnimationTrack::new(AnimationInfo {
+            frame_durations_ms: durations.to_vec(),
+            repetition_count: rep,
+        })
+    }
+
+    #[test]
+    fn finite_animation_stops_on_last_frame_without_extra_timer() {
+        let t0 = Instant::now();
+        let mut track = track_with(&[100, 100, 100], RepetitionCount::Finite(1));
+        track.in_viewport = true;
+        track.next_due = Some(t0 + Duration::from_millis(100));
+
+        assert!(!track.advance(t0 + Duration::from_millis(99)));
+        assert_eq!(track.current_frame, 0);
+
+        assert!(track.advance(t0 + Duration::from_millis(100)));
+        assert_eq!(track.current_frame, 1);
+        assert!(!track.finished);
+        assert_eq!(track.next_due, Some(t0 + Duration::from_millis(200)));
+
+        // Entering last frame (2) on play 1 of Finite(1) finishes immediately.
+        assert!(track.advance(t0 + Duration::from_millis(200)));
+        assert_eq!(track.current_frame, 2);
+        assert!(track.finished);
+        assert_eq!(track.next_due, None);
+    }
+
+    #[test]
+    fn finite_two_loops_wraps_once_and_stops_on_second_last_frame() {
+        let t0 = Instant::now();
+        let mut track = track_with(&[100, 50], RepetitionCount::Finite(2));
+        track.in_viewport = true;
+        track.next_due = Some(t0 + Duration::from_millis(100));
+
+        // Play 1: 0 -> 1
+        assert!(track.advance(t0 + Duration::from_millis(100)));
+        assert_eq!(track.current_frame, 1);
+        assert!(!track.finished);
+        assert_eq!(track.next_due, Some(t0 + Duration::from_millis(150)));
+
+        // Wrap to Play 2: 1 -> 0
+        assert!(track.advance(t0 + Duration::from_millis(150)));
+        assert_eq!(track.current_frame, 0);
+        assert_eq!(track.completed_loops, 1);
+        assert!(!track.finished);
+        assert_eq!(track.next_due, Some(t0 + Duration::from_millis(250)));
+
+        // Play 2 last frame: 0 -> 1, stops immediately
+        assert!(track.advance(t0 + Duration::from_millis(250)));
+        assert_eq!(track.current_frame, 1);
+        assert!(track.finished);
+        assert_eq!(track.next_due, None);
+    }
+
+    #[test]
+    fn continuous_stall_catches_up_capped_at_one_cycle() {
+        let t0 = Instant::now();
+        let mut track = track_with(&[100, 100, 100], RepetitionCount::Infinite);
+        track.in_viewport = true;
+        track.next_due = Some(t0 + Duration::from_millis(100));
+
+        // 250ms elapsed from t0 -> should jump from frame 0 to frame 2, next due at t0 + 300ms.
+        assert!(track.advance(t0 + Duration::from_millis(250)));
+        assert_eq!(track.current_frame, 2);
+        assert_eq!(track.next_due, Some(t0 + Duration::from_millis(300)));
+
+        // Huge 5s stall -> advances at most 1 full cycle (3 steps) and resets due from `now`.
+        let huge = t0 + Duration::from_secs(5);
+        track.advance(huge);
+        assert_eq!(track.next_due, Some(huge + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn hide_and_show_pauses_and_resumes_from_current_frame_without_catchup() {
+        let t0 = Instant::now();
+        let mut ctrl = AnimatedImageController::new(true);
+        let mut track = track_with(&[100, 100, 100], RepetitionCount::Infinite);
+        track.in_viewport = true;
+        track.next_due = Some(t0 + Duration::from_millis(100));
+        track.clients.push(NodeId::from_raw(7));
+        ctrl.tracks.insert(42, track);
+
+        // Advance to frame 1 while visible.
+        let res = ctrl.advance(t0 + Duration::from_millis(100));
+        assert_eq!(res.frame_updates, vec![(42, 1)]);
+        assert_eq!(ctrl.frame_index(42), 1);
+
+        // Hide tab: clears timer, retains frame 1.
+        assert_eq!(
+            ctrl.set_visible(false, t0 + Duration::from_millis(120)),
+            None
+        );
+        assert_eq!(ctrl.active_count(), 0);
+        assert_eq!(ctrl.frame_index(42), 1);
+
+        // Even 10 seconds later while hidden, advance does nothing.
+        let hidden_res = ctrl.advance(t0 + Duration::from_secs(10));
+        assert!(!hidden_res.has_changes());
+        assert_eq!(ctrl.frame_index(42), 1);
+
+        // Show tab at t0 + 10s: resumes from frame 1, next due = t0 + 10.1s (no catch-up!).
+        let resume_at = t0 + Duration::from_secs(10);
+        assert_eq!(
+            ctrl.set_visible(true, resume_at),
+            Some(resume_at + Duration::from_millis(100))
+        );
+        assert_eq!(ctrl.frame_index(42), 1);
+        let next_res = ctrl.advance(resume_at + Duration::from_millis(100));
+        assert_eq!(next_res.frame_updates, vec![(42, 2)]);
+    }
+}

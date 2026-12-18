@@ -249,10 +249,14 @@ pub(crate) fn build_image_bitmap(
         }
         ImageBitmapSourceData::Encoded {
             bytes,
+            frame_index,
             origin_clean,
         } => {
-            let (decoded_size, mut raw) =
-                raster::decode_rgba8(bytes.as_ref().as_ref(), apply_exif)?;
+            let (decoded_size, mut raw) = if frame_index == 0 {
+                raster::decode_rgba8(bytes.as_ref().as_ref(), apply_exif)?
+            } else {
+                raster::decode_frame_rgba8(bytes.as_ref().as_ref(), frame_index, apply_exif)?
+            };
             let src_size = (decoded_size.width, decoded_size.height);
             if options.crop.is_none() {
                 if !canvas::is_valid_bitmap_size(src_size) {

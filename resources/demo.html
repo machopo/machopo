@@ -2030,6 +2030,41 @@
         }
       })();
     </script>
+    <p class="layer-note">Modern image formats and animated images: <code>&lt;picture&gt;</code>
+       selects AVIF, <code>image-set(type())</code> picks WebP/AVIF, and animated GIF, WebP,
+       APNG, and AVIF (<code>.avis</code>) play side by side while pausing offscreen. The button
+       captures the animated GIF's active frame onto a canvas and exports it as lossless
+       <code>image/webp</code>.</p>
+    <div id="modern-images" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 12px 0">
+      <picture>
+        <source type="image/avif" srcset="data:image/avif;base64,AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUEAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEAAAAdAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAAoAAAAHgAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EgAAAAAAATY29scm5jbHgAAgACAACAAAAAF2lwbWEAAAAAAAAAAQABBAECgwQAAAAlbWRhdAoIOBUn62gIaAEyERAAADhMjBTP4/L9uJP4e+0g">
+        <img id="modern-avif" alt="Static AVIF" width="40" height="30" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" style="border: 1px solid #ccc">
+      </picture>
+      <img id="anim-gif" alt="Animated GIF" width="32" height="32" style="border: 1px solid #ccc; image-rendering: pixelated"
+           src="data:image/gif;base64,R0lGODlhBAACAIAAAOpDNUKF9CH/C05FVFNDQVBFMi4wAwEAAAAh+QQEKAAAACwAAAAABAACAAACBQQIECBQACH5BAQoAAAALAAAAAAEAAIAAAIFTJgwYVIAOw==">
+      <img id="anim-webp" alt="Animated WebP" width="32" height="32" style="border: 1px solid #ccc; image-rendering: pixelated"
+           src="data:image/webp;base64,UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAwAAAQAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAAMAAAEAAMIBAAJWUDhMDwAAAC8DQAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAMAAAEAAMIBAABWUDhMDwAAAC8DQAAABxDR//4HIqL/AQA=">
+      <img id="anim-apng" alt="Animated APNG" width="32" height="32" style="border: 1px solid #ccc; image-rendering: pixelated"
+           src="data:image/apng;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1jAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAAEAAAAAgAAAAAAAAAAAC0AZAAAM/DzPAAAABJJREFUeNpjMFkR/B8ZM6ALAAAgcRFxdNtgXwAAABpmY1RMAAAAAQAAAAQAAAACAAAAAAAAAAAALQBkAACogxnoAAAAFmZkQVQAAAACeNpj+L2H9T8yZkAXAAB2NRXZPlDBnwAAAABJRU5ErkJggg==">
+      <img id="anim-avif" alt="Animated AVIF" width="32" height="32" style="border: 1px solid #ccc; image-rendering: pixelated"
+           src="data:image/avif;base64,AAAALGZ0eXBhdmlzAAAAAGF2aXNhdmlmbXNmMWlzbzhtaWYxbWlhZk1BMUEAAAD5bWV0YQAAAAAAAAAvaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAA9gAAAAjAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAAEAAAAAgAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EgAAAAAAATY29scm5jbHgAAgACAACAAAAAF2lwbWEAAAAAAAAAAQABBAECgwQAAAKrbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAMgAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAjd0cmFrAAAAaHRraGQBAAADAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAf/////////8AAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAQAAAACAAAAAAAkZWR0cwAAABxlbHN0AAAAAQAAAAEAAADIAAAAAAABAAAAAAGjbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAoAAAACABVxAAAAAAAL2hkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAAAABQaWN0dXJlSGFuZGxlcgAAAAFMbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABDHN0YmwAAACMc3RzZAAAAAAAAAABAAAAfGF2MDEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAABAACAEgAAABIAAAAAAAAAAEXTGF2YzYzLjEuMTAxIGxpYmFvbS1hdjEAAAAAAAAAAAAY//8AAAAMYXYxQ4EgAAAAAAAKZmllbAEAAAAAEGNjc3QAAAAAfAAAAAAAABhzdHRzAAAAAAAAAAEAAAACAAAEAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAIwAAABgAAAAUc3RjbwAAAAAAAAABAAAD2AAAAENtZGF0CgsgAAAAhz6+aAhoATIUEACAAAAP+j9adAx6kYPdyns2ULAyFjADwIAAAEaAAQAflZjQHtHRpX4cdZA=">
+      <div id="anim-bg" style="width: 32px; height: 32px; border: 1px solid #ccc; background: url(data:image/webp;base64,UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAwAAAQAAQU5JTQYAAAD/////AABBTk1GKAAAAAAAAAAAAAMAAAEAAMIBAAJWUDhMDwAAAC8DQAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAMAAAEAAMIBAABWUDhMDwAAAC8DQAAABxDR//4HIqL/AQA=) 0 0 / 32px 32px no-repeat"></div>
+      <canvas id="anim-snap-canvas" width="32" height="32" style="border: 1px solid #ccc"></canvas>
+      <button id="anim-snap-btn" type="button">Snapshot &amp; WebP</button>
+    </div>
+    <p id="anim-snap-note">Not captured yet.</p>
+    <script>
+      document.getElementById("anim-snap-btn").addEventListener("click", () => {
+        const img = document.getElementById("anim-gif");
+        const canvas = document.getElementById("anim-snap-canvas");
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, 32, 32);
+        const url = canvas.toDataURL("image/webp");
+        const avif = document.getElementById("modern-avif");
+        document.getElementById("anim-snap-note").textContent =
+          `avif=${avif.naturalWidth}x${avif.naturalHeight}, webp=${url.startsWith("data:image/webp;base64,")}`;
+      });
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

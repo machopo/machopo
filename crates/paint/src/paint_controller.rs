@@ -563,6 +563,13 @@ impl PaintController {
         self.invalidated.extend(nodes);
     }
 
+    /// Drops the cached previous paint so the next paint walks the tree fresh
+    /// while preserving `scroll_records` (fallback when an invalidated item
+    /// has no element client `NodeId`).
+    pub fn invalidate_all(&mut self) {
+        self.previous = None;
+    }
+
     /// The caret in the boxes of the elements in `blocks` came, went,
     /// moved or blinked: the stacking contexts they are in are walked
     /// next time, not taken whole, but the boxes take what they painted

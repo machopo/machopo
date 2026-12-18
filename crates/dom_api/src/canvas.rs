@@ -799,6 +799,7 @@ fn snapshot_bitmap_source<'gc, O: OpFront>(
                 } else {
                     Ok(ImageBitmapSourceData::Encoded {
                         bytes: data.bytes,
+                        frame_index: data.frame_index,
                         origin_clean,
                     })
                 }
@@ -941,6 +942,7 @@ fn snapshot_bitmap_source<'gc, O: OpFront>(
             .ok_or_else(|| invalid_state("The input ImageBitmap has been detached.")),
         ImageBitmapSourceParam::Blob(blob) => Ok(ImageBitmapSourceData::Encoded {
             bytes: Arc::new(cx.blob_data(blob).shared_bytes()),
+            frame_index: 0,
             origin_clean: true,
         }),
         ImageBitmapSourceParam::ImageData(image_data) => {

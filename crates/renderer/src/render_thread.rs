@@ -1284,6 +1284,11 @@ impl RenderThread {
                     active.blink_caret();
                 }
             }
+            InternalTask::AnimatedImage(root) => {
+                if let Some(mut active) = self.active_root(root) {
+                    active.advance_animated_images();
+                }
+            }
             InternalTask::DragAutoscroll(root) => {
                 if let Some(mut active) = self.active_root(root) {
                     active.tick_drag_autoscroll();
@@ -3898,6 +3903,16 @@ impl ActiveRoot<'_> {
         if let Some(widget) = self.widget_opt() {
             widget.layer_tree_host.set_visible(visible);
         }
+        if let Some((_, frame)) = documents::engine_frame(self.engine, self.root.root_frame)
+            && let Some(due) = frame
+                .view
+                .set_animated_images_visible(visible, Instant::now())
+        {
+            let token = self.root.token;
+            self.thread
+                .scheduler
+                .post_internal_once_at(InternalTask::AnimatedImage(token), due);
+        }
         if !visible {
             self.dispatch_mouse_move();
             if let Some(widget) = self.widget_opt() {
@@ -4096,6 +4111,25 @@ impl ActiveRoot<'_> {
             .scheduler
             .post_internal_at(InternalTask::CaretBlink(token), next);
         self.request_main_frame();
+    }
+
+    fn advance_animated_images(&mut self) {
+        if !self.effective_compositor_visible() {
+            return;
+        }
+        let Some((dom, frame)) = documents::engine_frame(self.engine, self.root.root_frame) else {
+            return;
+        };
+        let (changed, next_due) = frame.view.advance_animated_images(dom, Instant::now());
+        if let Some(due) = next_due {
+            let token = self.root.token;
+            self.thread
+                .scheduler
+                .post_internal_once_at(InternalTask::AnimatedImage(token), due);
+        }
+        if changed {
+            self.request_main_frame();
+        }
     }
 
     fn set_focus(&mut self, focused: bool) -> bool {

@@ -816,10 +816,89 @@ fn blend_over_straight(dst: &mut [u8; 4], src: [u8; 4]) {
     dst[3] = ((out_a + 127) / 255).min(255) as u8;
 }
 
+/// Locates the byte range of the next GIF frame's optional GCE and its `0x2C`
+/// image block starting at `*pos`, advancing `*pos` past that image block.
+fn next_gif_frame_slice(
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<(Option<std::ops::Range<usize>>, std::ops::Range<usize>)> {
+    let mut gce: Option<std::ops::Range<usize>> = None;
+    while let Some(&introducer) = bytes.get(*pos) {
+        let block_start = *pos;
+        *pos = pos.checked_add(1)?;
+        match introducer {
+            0x3B => return None,
+            0x21 => {
+                let &label = bytes.get(*pos)?;
+                *pos = pos.checked_add(1)?;
+                skip_gif_sub_blocks(bytes, pos)?;
+                if label == 0xF9 {
+                    gce = Some(block_start..*pos);
+                }
+            }
+            0x2C => {
+                let desc_end = pos.checked_add(9)?;
+                let desc = bytes.get(*pos..desc_end)?;
+                let lct = gif_color_table_bytes(desc[8]);
+                *pos = desc_end.checked_add(lct)?.checked_add(1)?;
+                if *pos > bytes.len() {
+                    return None;
+                }
+                skip_gif_sub_blocks(bytes, pos)?;
+                return Some((gce, block_start..*pos));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Decodes one isolated GIF frame (`header_gct + optional GCE + image_block + trailer`)
+/// with a fresh `gif::Decoder`. Used as a fallback when `gif` crate's streaming
+/// decoder fails with `LzwError` while draining trailing bits past a previous
+/// frame's final pixel (a common legacy GIF encoder quirk when EOI sits on a
+/// code-width boundary).
+fn decode_single_gif_frame(
+    bytes: &[u8],
+    header_end: usize,
+    gce: Option<std::ops::Range<usize>>,
+    image_block: std::ops::Range<usize>,
+) -> Option<gif::Frame<'static>> {
+    let header = bytes.get(..header_end)?;
+    let gce_slice = match gce {
+        Some(range) => bytes.get(range)?,
+        None => &[],
+    };
+    let img_slice = bytes.get(image_block)?;
+    let total = header
+        .len()
+        .checked_add(gce_slice.len())?
+        .checked_add(img_slice.len())?
+        .checked_add(1)?;
+    let mut single = Vec::new();
+    single.try_reserve_exact(total).ok()?;
+    single.extend_from_slice(header);
+    single.extend_from_slice(gce_slice);
+    single.extend_from_slice(img_slice);
+    single.push(0x3B);
+
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::RGBA);
+    if let Some(limit) = std::num::NonZeroU64::new(MAX_ALLOC) {
+        opts.set_memory_limit(gif::MemoryLimit::Bytes(limit));
+    }
+    let mut dec = opts.read_info(std::io::Cursor::new(single)).ok()?;
+    let frame = dec.read_next_frame().ok()??;
+    Some(frame.clone())
+}
+
 // --- GIF sequential decoder ---
 
 struct GifAnimDecoder {
-    decoder: gif::Decoder<WeakCursor>,
+    decoder: Option<gif::Decoder<WeakCursor>>,
+    bytes: Weak<dyn AsRef<[u8]> + Send + Sync>,
+    header_end: usize,
+    next_pos: usize,
     size: Size,
     canvas: Vec<u8>,
     previous: Option<Vec<u8>>,
@@ -828,6 +907,14 @@ struct GifAnimDecoder {
 
 impl GifAnimDecoder {
     fn open(bytes: &Arc<dyn AsRef<[u8]> + Send + Sync>) -> Option<Self> {
+        let slice = (**bytes).as_ref();
+        if slice.len() < 13 {
+            return None;
+        }
+        let header_end = 13usize.checked_add(gif_color_table_bytes(slice[10]))?;
+        if header_end > slice.len() {
+            return None;
+        }
         let mut opts = gif::DecodeOptions::new();
         opts.set_color_output(gif::ColorOutput::RGBA);
         if let Some(limit) = std::num::NonZeroU64::new(MAX_ALLOC) {
@@ -837,12 +924,36 @@ impl GifAnimDecoder {
         let size = checked_dims(u32::from(decoder.width()), u32::from(decoder.height()))?;
         let byte_size = size.checked_byte_size()?;
         Some(Self {
-            decoder,
+            decoder: Some(decoder),
+            bytes: Arc::downgrade(bytes),
+            header_end,
+            next_pos: header_end,
             size,
             canvas: vec![0u8; byte_size],
             previous: None,
             pending_dispose: None,
         })
+    }
+
+    fn read_frame_with_fallback(&mut self) -> Option<gif::Frame<'static>> {
+        let shared = self.bytes.upgrade()?;
+        let slice = (*shared).as_ref();
+        let frame_slice = next_gif_frame_slice(slice, &mut self.next_pos);
+        if let Some(decoder) = self.decoder.as_mut() {
+            match decoder.read_next_frame() {
+                Ok(Some(frame)) => return Some(frame.clone()),
+                Ok(None) => return None,
+                Err(gif::DecodingError::LzwError(_)) => {
+                    // Disable the streaming decoder whose LZW reader tripped on
+                    // trailing bits after the prior frame's final pixel, and
+                    // decode this and subsequent frames individually.
+                    self.decoder = None;
+                }
+                Err(_) => return None,
+            }
+        }
+        let (gce, image_block) = frame_slice?;
+        decode_single_gif_frame(slice, self.header_end, gce, image_block)
     }
 
     fn next_frame_rgba8(&mut self) -> Option<(Size, Vec<u8>)> {
@@ -865,7 +976,7 @@ impl GifAnimDecoder {
             }
         }
 
-        let frame = self.decoder.read_next_frame().ok()??;
+        let frame = self.read_frame_with_fallback()?;
         let left = usize::from(frame.left);
         let top = usize::from(frame.top);
         let fw = usize::from(frame.width);
@@ -1411,6 +1522,32 @@ pub(crate) mod tests {
         assert!(state.decode_frame_premultiplied(&shared, 4).is_none());
         let d0_again = state.decode_frame_premultiplied(&shared, 0).unwrap();
         assert_eq!(d0_again.pixels, d0.pixels);
+    }
+
+    #[test]
+    fn gif_reset_no_gce_resets_transparency_for_frame_without_gce() {
+        // Exact 90-byte 3-frame non-looping GIF where frame 0 is red (transparent=0),
+        // frame 1 is transparent green (transparent=2), and frame 2 has NO GCE so
+        // green (index 2) must be opaque.
+        let bytes: &[u8] = &[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x02, 0x00, 0x02, 0x00, 0xf1, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x21, 0xf9, 0x04,
+            0x09, 0x14, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00,
+            0x00, 0x02, 0x03, 0x8c, 0xa3, 0x00, 0x00, 0x21, 0xf9, 0x04, 0x09, 0x14, 0x00, 0x02,
+            0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x02, 0x03, 0x94,
+            0xa5, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x02,
+            0x03, 0x94, 0xa5, 0x00, 0x00, 0x3b,
+        ];
+        let info = image_animation_info(bytes).expect("animated gif");
+        assert_eq!(info.frame_durations_ms, vec![200, 200, 100]);
+        assert_eq!(info.repetition_count, RepetitionCount::Finite(1));
+        let (_, p0) = decode_frame_rgba8(bytes, 0, true).expect("frame 0");
+        let (_, p1) = decode_frame_rgba8(bytes, 1, true).expect("frame 1");
+        let (_, p2) = decode_frame_rgba8(bytes, 2, true).expect("frame 2");
+        assert_eq!(&p0[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&p1[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&p2[0..4], &[0, 255, 0, 255]);
+        assert!(decode_frame_rgba8(bytes, 3, true).is_none());
     }
 
     #[test]

@@ -7656,8 +7656,13 @@ input-events/textarea-insertfrompaste-type-inputevent-data-withnewline-atend.htm
 input-events/textarea-insertfrompaste-type-inputevent-data-withnewline-atstart.html
 input-events/textarea-insertfrompaste-type-inputevent-data.html
 
-# APNG `<source type="image/apng">` recognition.
+# APNG `<source type="image/apng">` recognition and animated playback.
+apng/animated-png-timeout.html
 apng/supported-in-source-type.html
 
-# Static AVIF decoding (progressive `lsel` with layer_id 0xffff).
+# Static AVIF decoding (progressive `lsel` with layer_id 0xffff) and animated AVIF playback.
+avif/animated-avif-timeout.html
 avif/lsel-layer-id-ffff.html
+
+# Animated GIF playback (non-looping frame without Graphics Control Extension).
+gif/reset-no-gce-1.html

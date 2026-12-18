@@ -188,9 +188,11 @@ impl ImageBitmapData {
 /// off-thread `createImageBitmap()` execution.
 #[derive(Clone)]
 pub enum ImageBitmapSourceData {
-    /// Encoded image file bytes (`Blob` or undecoded `HTMLImageElement`).
+    /// Encoded image file bytes (`Blob` or undecoded `HTMLImageElement`), with
+    /// the frame index to decode (`0` for still images or `Blob` sources).
     Encoded {
         bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        frame_index: u32,
         origin_clean: bool,
     },
     /// Decoded RGBA8 pixels (`HTMLCanvasElement`, `OffscreenCanvas`,
@@ -213,8 +215,13 @@ pub enum ImageBitmapSourceData {
 impl std::fmt::Debug for ImageBitmapSourceData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Encoded { origin_clean, .. } => f
+            Self::Encoded {
+                frame_index,
+                origin_clean,
+                ..
+            } => f
                 .debug_struct("Encoded")
+                .field("frame_index", frame_index)
                 .field("origin_clean", origin_clean)
                 .finish_non_exhaustive(),
             Self::Pixels {

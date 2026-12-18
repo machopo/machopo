@@ -154,6 +154,9 @@ pub(crate) enum InternalTask {
     RetryBlockedScripts(LocalFrameToken),
     /// The caret blinks (Blink's `FrameCaret` timer).
     CaretBlink(LocalFrameToken),
+    /// One or more visible animated raster images are due to advance a frame
+    /// (`cc::ImageAnimationController`).
+    AnimatedImage(LocalFrameToken),
     /// Periodic 50 ms autoscroll tick during an active pointer drag selection
     /// outside viewport or scroll container bounds (Blink's
     /// `AutoscrollController`).
@@ -191,6 +194,7 @@ impl InternalTask {
             | Self::ChildCommit(..)
             | Self::RetryBlockedScripts(_)
             | Self::CaretBlink(_)
+            | Self::AnimatedImage(_)
             | Self::DragAutoscroll(_)
             | Self::Intersections(_)
             | Self::NavigationCancellationWindowEnded(..)

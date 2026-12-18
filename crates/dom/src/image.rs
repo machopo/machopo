@@ -294,6 +294,11 @@ pub(crate) struct ImageCache {
     /// element's request delays it by its count instead), and one no such
     /// document still uses is no longer wanted (`take_unwanted_images`).
     backgrounds: HashMap<ImageCacheKey, Vec<NodeId>>,
+    /// Current animation frame index per `(local_root_document, image_id)`
+    /// updated by the renderer's animation controller so `canvas.drawImage`,
+    /// `createPattern`, and `createImageBitmap` read the currently shown frame
+    /// without storing per-frame state on DOM nodes.
+    animated_frames: HashMap<(NodeId, u64), u32>,
 }
 
 impl ImageCache {
@@ -420,6 +425,28 @@ impl Dom {
     /// (`Cx::image_fetched`).
     pub fn take_image_fetches(&self) -> Vec<ImageFetch> {
         std::mem::take(&mut self.changes.images.borrow_mut().fetches)
+    }
+
+    /// Records the currently playing animation frame index for `image_id`
+    /// within the local root owning `root_document` (`0` clears the override).
+    pub fn set_animated_image_frame(&self, root_document: NodeId, image_id: u64, frame_index: u32) {
+        let mut cache = self.changes.images.borrow_mut();
+        if frame_index == 0 {
+            cache.animated_frames.remove(&(root_document, image_id));
+        } else {
+            cache
+                .animated_frames
+                .insert((root_document, image_id), frame_index);
+        }
+    }
+
+    /// Removes all recorded animation frame overrides owned by `root_document`.
+    pub fn clear_animated_image_frames(&self, root_document: NodeId) {
+        self.changes
+            .images
+            .borrow_mut()
+            .animated_frames
+            .retain(|&(doc, _), _| doc != root_document);
     }
 
     /// Takes only the image fetches whose `document` satisfies `pred`, in
@@ -1052,8 +1079,10 @@ impl<'gc> Cx<'_, 'gc> {
             entries,
             users,
             backgrounds,
+            animated_frames,
             ..
         } = &mut *cache;
+        animated_frames.retain(|&(doc, _), _| doc != id);
         let mut loading = Vec::new();
         users.retain(|key, documents| {
             let had = documents.len();
@@ -1920,12 +1949,32 @@ impl<'gc> Cx<'_, 'gc> {
             }
         });
         match found {
-            Ok((data, size, density, origin_clean)) => ImageForCanvas::Image {
-                data,
-                size,
-                density,
-                origin_clean,
-            },
+            Ok((data, size, density, origin_clean)) => {
+                let doc = self.document_of(element);
+                let root_doc = self
+                    .frame_of_document(doc)
+                    .and_then(|frame| self.frame_document(self.frame_local_root(frame)))
+                    .map_or_else(|| self.node_id(doc), |root| self.node_id(root));
+                let frame_index = self
+                    .changes
+                    .images
+                    .borrow()
+                    .animated_frames
+                    .get(&(root_doc, data.id))
+                    .copied()
+                    .unwrap_or(0);
+                let data = if frame_index == data.frame_index {
+                    data
+                } else {
+                    data.with_frame_index(frame_index)
+                };
+                ImageForCanvas::Image {
+                    data,
+                    size,
+                    density,
+                    origin_clean,
+                }
+            }
             Err(true) => ImageForCanvas::Broken,
             Err(false) => ImageForCanvas::Nothing,
         }

@@ -180,6 +180,9 @@ pub(crate) struct FrameView {
     /// Cached origin partition key for this view's document, refreshed during
     /// style update so layout and canvas shaping do not need `&Cx`.
     origin_key: crate::web_fonts::FontOriginKey,
+    /// Per-local-root animated raster image playback state
+    /// (`cc::ImageAnimationController`).
+    animated_images: crate::animated_images::AnimatedImageController,
 }
 
 /// Active surface binding and activation deadline for an attached remote
@@ -368,14 +371,27 @@ struct FrameImages<'a> {
     composition: Option<(NodeId, paint::CompositionUnderline)>,
     caret: Option<paint::Caret>,
     system_colors: gfx::SystemColors,
+    animated_images: &'a crate::animated_images::AnimatedImageController,
 }
 
 impl paint::BackgroundImages for FrameImages<'_> {
     fn image(&self, url: &str) -> Option<(gfx::ImageData, gfx::Size)> {
         match self.images.iter().find_map(|images| images.get(url))? {
-            dom::Image::Raster(data, size) => Some((data.clone(), *size)),
+            dom::Image::Raster(data, size) => {
+                let frame = self.animated_images.frame_index(data.id);
+                let current = if frame == data.frame_index {
+                    data.clone()
+                } else {
+                    data.with_frame_index(frame)
+                };
+                Some((current, *size))
+            }
             dom::Image::Svg(..) => None,
         }
+    }
+
+    fn image_frame(&self, image_id: u64) -> u32 {
+        self.animated_images.frame_index(image_id)
     }
 
     fn svg_url(&self, url: &str) -> Option<(u64, layout::SvgNaturalSize)> {
@@ -507,6 +523,7 @@ impl FrameView {
             output: None,
             web_fonts: crate::web_fonts::WebFonts::default(),
             origin_key: crate::web_fonts::FontOriginKey::Opaque(document_node),
+            animated_images: crate::animated_images::AnimatedImageController::default(),
         }
     }
 
@@ -1070,6 +1087,62 @@ impl FrameView {
     /// An image the DOM's list of available images fetched came: the
     /// backgrounds that wait for one look again (an `<img>`'s boxes are
     /// built again as its element's request says).
+    /// Visible viewport slice in this local root's CSS coordinates for
+    /// animated-image offscreen throttling.
+    fn animated_image_viewport(&self) -> RectF {
+        self.parent_viewport_intersection
+            .unwrap_or_else(|| RectF::new(0.0, 0.0, self.viewport.width, self.viewport.height))
+    }
+
+    /// Updates local-root visibility (`!hidden && !throttled`) for animated
+    /// image playback, returning the earliest scheduled transition when visible.
+    pub(crate) fn set_animated_images_visible(
+        &mut self,
+        visible: bool,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        self.animated_images.set_visible(visible, now)
+    }
+
+    /// Earliest scheduled animated image frame transition for this local root.
+    pub(crate) fn next_animated_image_due(&self) -> Option<std::time::Instant> {
+        self.animated_images.next_due()
+    }
+
+    /// Advances all due visible animated images at `now`, syncing their active
+    /// frame indices into `dom` for canvas sources and marking only the
+    /// affected paint clients dirty (zero style/layout).
+    pub(crate) fn advance_animated_images(
+        &mut self,
+        dom: &Dom,
+        now: std::time::Instant,
+    ) -> (bool, Option<std::time::Instant>) {
+        let res = self.animated_images.advance(now);
+        let changed = res.has_changes();
+        if changed {
+            for (image_id, frame_index) in res.frame_updates {
+                dom.set_animated_image_frame(self.document_node, image_id, frame_index);
+            }
+            if res.invalidate_all {
+                self.paint_controller.invalidate_all();
+            } else if !res.invalidated_nodes.is_empty() {
+                self.paint_controller.invalidate(res.invalidated_nodes);
+            }
+            self.paint_dirty = true;
+        }
+        (changed, res.next_due)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn animated_image_frame(&self, image_id: u64) -> u32 {
+        self.animated_images.frame_index(image_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_animated_images(&self) -> usize {
+        self.animated_images.active_count()
+    }
+
     pub(crate) fn images_changed(&mut self) {
         self.images_came = true;
         for child in &mut self.children {
@@ -1908,6 +1981,16 @@ impl FrameView {
                     canvas_background: last.canvas_background,
                 }));
             }
+            if let Some(artifact) = self.paint_controller.last_artifact() {
+                let anim_viewport = self.animated_image_viewport();
+                let _ = self.animated_images.sync_painted_artifact(
+                    artifact,
+                    pre,
+                    self.scroll.viewport,
+                    anim_viewport,
+                    std::time::Instant::now(),
+                );
+            }
             return;
         }
         // The paint alone: what goes to the compositor after it is the
@@ -1937,6 +2020,7 @@ impl FrameView {
             composition: self.composition.clone(),
             caret: self.caret.filter(|_| self.caret_shown),
             system_colors: self.style.system_colors(),
+            animated_images: &self.animated_images,
         };
         let mut artifact =
             self.paint_controller
@@ -1961,6 +2045,14 @@ impl FrameView {
                 .paint(fragment, painted, self.document_size, &images);
         }
         drop(paint_tree);
+        let anim_viewport = self.animated_image_viewport();
+        let _ = self.animated_images.sync_painted_artifact(
+            &artifact,
+            pre,
+            self.scroll.viewport,
+            anim_viewport,
+            std::time::Instant::now(),
+        );
         let region = trace_event::in_scope(
             trace_event::trace_event!("paint::main_thread_scroll_hit_test_region"),
             || paint::main_thread_scroll_hit_test_region(&artifact, pre, &layers),
@@ -8922,5 +9014,258 @@ mod tests {
         page.update(SIZE, 1.0);
         assert!(!page.view.has_caret());
         assert!(page.view.composition.is_none());
+    }
+
+    /// 140-byte lossless 2-frame 4x2 animated WebP: frame 0 red, frame 1 blue,
+    /// 100 ms per frame, `loop_count = 0` (patched to infinite below for tests).
+    #[rustfmt::skip]
+    const ANIM_WEBP_RED_BLUE_INF: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x84, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58,
+        0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x41, 0x4e,
+        0x49, 0x4d, 0x06, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x41, 0x4e, 0x4d, 0x46,
+        0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x64, 0x00, 0x00, 0x02, 0x56, 0x50, 0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x40, 0x00,
+        0x00, 0x07, 0x10, 0xfd, 0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00, 0x41, 0x4e, 0x4d, 0x46,
+        0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x64, 0x00, 0x00, 0x00, 0x56, 0x50, 0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x40, 0x00,
+        0x00, 0x07, 0x10, 0xd1, 0xff, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00,
+    ];
+
+    fn painted_frame_indices(page: &Page, image_id: u64) -> Vec<u32> {
+        use compositor_paint::{PaintOp, PaintShader, ShaderImage};
+        let artifact = page.view.paint_controller.last_artifact().expect("painted");
+        artifact
+            .items
+            .iter()
+            .filter_map(|item| match &item.op {
+                PaintOp::DrawImage { image, .. } if image.id == image_id => Some(image.frame_index),
+                PaintOp::DrawRect { flags, .. } | PaintOp::DrawRRect { flags, .. } => {
+                    match flags.shader.as_deref() {
+                        Some(PaintShader::Tiled(tiled)) => match &tiled.image {
+                            ShaderImage::Image(image) if image.id == image_id => {
+                                Some(image.frame_index)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn load_animated_webp(page: &mut Page, url: &str) -> u64 {
+        let data = gfx::ImageData::new(ANIM_WEBP_RED_BLUE_INF.to_vec());
+        let id = data.id;
+        let image = dom::Image::Raster(data, gfx::Size::new(4, 2));
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let win = cx.create_window(doc);
+            if cx.document_page(cx.window_document(win)).is_none() {
+                let p = cx.create_page(None, false, false);
+                cx.set_frame_document(cx.create_frame(Some(p)), cx.window_document(win));
+            }
+            let updates = cx.take_image_updates();
+            for el in updates {
+                let selected = cx.image_src(el);
+                cx.run_image_update(el, selected);
+            }
+            cx.image_fetched(url, Some(image), true);
+        });
+        page.view.images_changed();
+        id
+    }
+
+    /// An `<img>` and a CSS `background-image` referencing the same animated
+    /// URL share one timeline per local root, advance frames via paint-only
+    /// invalidation with zero layout/pre-paint, and sync the active frame into
+    /// `dom::Cx::image_for_canvas`.
+    #[test]
+    fn animated_img_and_background_share_timeline_and_advance_with_zero_layout() {
+        let mut page = Page::new(
+            "<!doctype html><style>.bg { width: 20px; height: 10px; background-image: url(anim.webp); }</style>\
+             <body style='margin:0'><img id=i src='anim.webp' width=20 height=10><div class=bg></div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        // First update collects background URL + runs `<img>` fetch.
+        page.update(SIZE, 1.0);
+        let image_id = load_animated_webp(&mut page, "https://example.test/anim.webp");
+        page.update(SIZE, 1.0);
+
+        assert_eq!(page.view.active_animated_images(), 1);
+        assert_eq!(page.view.animated_image_frame(image_id), 0);
+        assert_eq!(painted_frame_indices(&page, image_id), vec![0, 0]);
+
+        let frag_before = Arc::clone(page.view.fragment.as_ref().expect("laid out"));
+        let pre_paints_before = page.view.pre_paints();
+
+        let due = page
+            .view
+            .next_animated_image_due()
+            .expect("animated image scheduled");
+        let (changed, next_due) = page.view.advance_animated_images(&page.dom, due);
+        assert!(changed);
+        assert!(next_due.is_some());
+        assert_eq!(page.view.animated_image_frame(image_id), 1);
+
+        // `canvas.drawImage` / `createImageBitmap` source immediately sees frame 1.
+        let canvas_frame = page.dom.read(|cx| {
+            let doc = document.get(cx.gc);
+            let img = cx.element_by_id(doc, "i").unwrap();
+            match cx.image_for_canvas(img) {
+                dom::ImageForCanvas::Image { data, .. } => data.frame_index,
+                _ => panic!("expected available raster image"),
+            }
+        });
+        assert_eq!(canvas_frame, 1);
+
+        // Next lifecycle update repaints both items to frame 1 with ZERO layout and ZERO pre-paint.
+        page.update(SIZE, 1.0);
+        assert_eq!(painted_frame_indices(&page, image_id), vec![1, 1]);
+        assert!(Arc::ptr_eq(
+            &frag_before,
+            page.view.fragment.as_ref().expect("laid out")
+        ));
+        assert_eq!(page.view.pre_paints(), pre_paints_before);
+    }
+
+    /// An animated image below the viewport (even while inside `cull_rect`'s
+    /// 4000 px expansion) schedules no timers until scrolled into view, pauses
+    /// at its current frame when scrolled back out, and resumes from that
+    /// paused frame on scroll-in.
+    #[test]
+    fn offscreen_animated_image_throttles_until_scrolled_into_view() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin:0'>\
+             <div style='height:1500px'></div>\
+             <img id=i src='anim.webp' width=20 height=20>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        page.update(SIZE, 1.0);
+        let image_id = load_animated_webp(&mut page, "https://example.test/anim.webp");
+        page.update(SIZE, 1.0);
+
+        // At scroll y=0 in a 200x100 viewport, y=1500 is inside cull_rect (4000 px)
+        // yet outside the visible viewport -> must be throttled!
+        assert_eq!(painted_frame_indices(&page, image_id), vec![0]);
+        assert_eq!(page.view.active_animated_images(), 0);
+        assert!(page.view.next_animated_image_due().is_none());
+
+        // Scroll viewport down to y=1480 via compositor scroll delta (fast path, no repaint!).
+        page.view.apply_compositor_scroll(&CompositorScrollDelta {
+            document: page.view.document_id(),
+            viewport: PointF::new(0.0, 1480.0),
+            containers: Vec::new(),
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.active_animated_images(), 1);
+        let due = page
+            .view
+            .next_animated_image_due()
+            .expect("scheduled once visible");
+        let (changed, _) = page.view.advance_animated_images(&page.dom, due);
+        assert!(changed);
+        assert_eq!(page.view.animated_image_frame(image_id), 1);
+
+        // Scroll back to y=0: pauses at frame 1 with zero timers.
+        page.view.apply_compositor_scroll(&CompositorScrollDelta {
+            document: page.view.document_id(),
+            viewport: PointF::new(0.0, -1480.0),
+            containers: Vec::new(),
+        });
+        assert_eq!(page.view.scroll.viewport.y, 0.0);
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.active_animated_images(), 0);
+        assert!(page.view.next_animated_image_due().is_none());
+        assert_eq!(page.view.animated_image_frame(image_id), 1);
+
+        // Scroll back to y=1480: resumes from frame 1 (does not reset to 0).
+        page.view.apply_compositor_scroll(&CompositorScrollDelta {
+            document: page.view.document_id(),
+            viewport: PointF::new(0.0, 1480.0),
+            containers: Vec::new(),
+        });
+        assert!(page.view.scroll.viewport.y > 1400.0);
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.active_animated_images(), 1);
+        assert_eq!(page.view.animated_image_frame(image_id), 1);
+    }
+
+    /// An animated image clipped outside an `overflow: auto` scroll container's
+    /// viewport (while still inside the page viewport `SIZE`) is throttled
+    /// until the container scrolls it into view.
+    #[test]
+    fn animated_image_clipped_inside_overflow_scroll_container_throttles() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin:0'>\
+             <div id=sc style='width:100px;height:40px;overflow:auto'>\
+               <div style='height:50px'></div>\
+               <img src='anim.webp' width=20 height=20>\
+             </div>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        page.update(SIZE, 1.0);
+        let _image_id = load_animated_webp(&mut page, "https://example.test/anim.webp");
+        page.update(SIZE, 1.0);
+
+        // At scroll y=0 the image sits at y=50..70, which is inside `SIZE`
+        // (200x100) yet clipped by `#sc` (height 40px) -> must be throttled.
+        assert_eq!(page.view.active_animated_images(), 0);
+        assert!(page.view.next_animated_image_due().is_none());
+
+        let sc_node = page.dom.read(|cx| {
+            let doc = document.get(cx.gc);
+            cx.node_id(cx.element_by_id(doc, "sc").unwrap())
+        });
+        page.view.apply_compositor_scroll(&CompositorScrollDelta {
+            document: page.view.document_id(),
+            viewport: PointF::new(0.0, 0.0),
+            containers: vec![(compositing::element_id(sc_node), PointF::new(0.0, 40.0))],
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.active_animated_images(), 1);
+        assert!(page.view.next_animated_image_due().is_some());
+    }
+
+    /// When one `<img>` is inside the viewport and a second `<img>` sharing the
+    /// same animated URL sits inside `cull_rect` below the viewport, advancing
+    /// invalidates both clients so incremental paint matches a full paint.
+    #[test]
+    fn animated_image_shared_visible_and_offviewport_invalidates_both_clients() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin:0'>\
+             <img src='anim.webp' width=20 height=20>\
+             <div style='height:1500px'></div>\
+             <img src='anim.webp' width=20 height=20>",
+        );
+        let document = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.set_document_url(document.get(cx.gc), "https://example.test/");
+        });
+        page.update(SIZE, 1.0);
+        let image_id = load_animated_webp(&mut page, "https://example.test/anim.webp");
+        page.update(SIZE, 1.0);
+
+        assert_eq!(painted_frame_indices(&page, image_id), vec![0, 0]);
+        let due = page
+            .view
+            .next_animated_image_due()
+            .expect("visible copy drives animation");
+        let (changed, _) = page.view.advance_animated_images(&page.dom, due);
+        assert!(changed);
+        // Debug cross-check asserts incremental paint == fresh full paint here!
+        page.update(SIZE, 1.0);
+        assert_eq!(painted_frame_indices(&page, image_id), vec![1, 1]);
     }
 }

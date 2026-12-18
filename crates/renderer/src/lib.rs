@@ -32,6 +32,7 @@
     )
 )]
 
+mod animated_images;
 mod blob;
 mod body_collector;
 mod broadcast_channel;

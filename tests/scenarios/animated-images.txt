@@ -1,0 +1,16 @@
+# about:demo's modern image formats and animated images: AVIF <picture>,
+# animated GIF/WebP/APNG/AVIF playback once scrolled into view, and canvas
+# drawImage + image/webp export.
+window size=800x600
+navigate about:demo
+wait-loaded
+scroll-to #modern-images
+capture before
+expect-differs before #anim-gif
+expect-differs before #anim-webp
+expect-differs before #anim-apng
+expect-differs before #anim-avif
+expect-differs before #anim-bg
+click #anim-snap-btn
+wait-text #anim-snap-note "avif=40x30, webp=true"
+screenshot animated-images

@@ -3424,10 +3424,16 @@ impl Painter<'_> {
             )
         });
         if let Some(image) = fragment.image.as_ref().filter(|_| visible) {
+            let frame_index = self.images.image_frame(image.id);
+            let current = if frame_index == image.frame_index {
+                image.clone()
+            } else {
+                image.with_frame_index(frame_index)
+            };
             self.image(
                 fragment.node,
                 DisplayItemKind::Image,
-                image,
+                &current,
                 FilterQuality::Medium,
                 object,
                 properties.contents,

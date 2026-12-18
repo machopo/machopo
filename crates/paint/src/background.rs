@@ -127,6 +127,13 @@ pub enum RemoteFramePaint {
 pub trait BackgroundImages {
     fn image(&self, url: &str) -> Option<(ImageData, Size)>;
 
+    /// Current animation frame index for raster image `image_id` (`0` for
+    /// still images or animations on their first frame).
+    fn image_frame(&self, image_id: u64) -> u32 {
+        let _ = image_id;
+        0
+    }
+
     /// The snapshot of the canvas `element`'s bitmap (Blink's
     /// `HTMLCanvasElement::Snapshot`), decoded pixels; `None` if it shows
     /// nothing (no context, or nothing drawn on a transparent one). The

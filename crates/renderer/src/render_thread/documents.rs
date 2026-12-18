@@ -646,6 +646,10 @@ impl ActiveRoot<'_> {
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_web_fonts(self.thread.web_fonts.clone());
         view.set_is_main_frame(self.root.is_main_frame);
+        let _ = view.set_animated_images_visible(
+            !self.root.hidden && !self.root.visual_properties.throttled,
+            std::time::Instant::now(),
+        );
         let mut lr = engine.local_root(top).expect("local root");
         match lr
             .dom_and_layout()
@@ -724,6 +728,10 @@ impl ActiveRoot<'_> {
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_web_fonts(self.thread.web_fonts.clone());
         view.set_is_main_frame(self.root.is_main_frame);
+        let _ = view.set_animated_images_visible(
+            !self.root.hidden && !self.root.visual_properties.throttled,
+            std::time::Instant::now(),
+        );
         let Some(mut lr) = engine.local_root(top) else {
             return;
         };
@@ -4201,6 +4209,12 @@ impl ActiveRoot<'_> {
                     .scheduler
                     .post_internal_at(InternalTask::CaretBlink(token), due);
             }
+        }
+        if let Some(due) = frame.view.next_animated_image_due() {
+            let token = self.root.token;
+            self.thread
+                .scheduler
+                .post_internal_once_at(InternalTask::AnimatedImage(token), due);
         }
         let Frame { view, widget, .. } = frame;
         let mut promises = std::mem::take(&mut widget.pending_input_acks);

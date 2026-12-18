@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use net::test_server::Route;
 use shell::headless;
 
-use crate::automation_pipe::{Browser, server};
+use crate::automation_pipe::{Browser, script, server};
 
 /// A page with `html` in this test's scratch directory; its `file:` URL.
 fn page(name: &str, html: &str) -> String {
@@ -579,4 +579,310 @@ const waitImg = (img) => new Promise((resolve, reject) => {
         img_req.header("accept"),
         Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
     );
+}
+
+/// 72-byte 4x2 2-frame non-looping GIF89a: frame 0 red (50 ms), frame 1 blue (stays).
+const ANIM_GIF_ONCE: &[u8] = &[
+    71, 73, 70, 56, 57, 97, 4, 0, 2, 0, 128, 0, 0, 255, 0, 0, 0, 0, 255, 33, 249, 4, 4, 5, 0, 0, 0,
+    44, 0, 0, 0, 0, 4, 0, 2, 0, 0, 2, 5, 4, 8, 16, 32, 80, 0, 33, 249, 4, 4, 5, 0, 0, 0, 44, 0, 0,
+    0, 0, 4, 0, 2, 0, 0, 2, 5, 76, 152, 48, 97, 82, 0, 59,
+];
+
+/// 204-byte 4x2 2-frame non-looping APNG: frame 0 red (50 ms), frame 1 blue (stays).
+const ANIM_APNG_ONCE: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0,
+    0, 0, 127, 168, 125, 99, 0, 0, 0, 8, 97, 99, 84, 76, 0, 0, 0, 2, 0, 0, 0, 1, 132, 138, 163,
+    230, 0, 0, 0, 26, 102, 99, 84, 76, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 5, 0, 100, 0, 0, 194, 65, 151, 249, 0, 0, 0, 18, 73, 68, 65, 84, 120, 218, 99, 248, 207,
+    192, 240, 31, 25, 51, 160, 11, 0, 0, 15, 33, 15, 241, 254, 69, 20, 99, 0, 0, 0, 26, 102, 99,
+    84, 76, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 100, 0, 0, 89, 50,
+    125, 45, 0, 0, 0, 21, 102, 100, 65, 84, 0, 0, 0, 2, 120, 218, 99, 96, 96, 248, 255, 31, 21,
+    163, 9, 0, 0, 255, 34, 15, 241, 222, 76, 18, 92, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+/// 140-byte 4x2 2-frame non-looping lossless animated WebP: frame 0 red (50 ms), frame 1 blue (stays).
+#[rustfmt::skip]
+const ANIM_WEBP_ONCE: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x84, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58,
+    0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x41, 0x4e,
+    0x49, 0x4d, 0x06, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x41, 0x4e, 0x4d, 0x46,
+    0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00,
+    0x32, 0x00, 0x00, 0x02, 0x56, 0x50, 0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x40, 0x00,
+    0x00, 0x07, 0x10, 0xfd, 0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00, 0x41, 0x4e, 0x4d, 0x46,
+    0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00,
+    0x32, 0x00, 0x00, 0x00, 0x56, 0x50, 0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x03, 0x40, 0x00,
+    0x00, 0x07, 0x10, 0xd1, 0xff, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00,
+];
+
+/// End-to-end animated image playback: GIF, WebP, APNG, and CSS `background-image`
+/// all advance visually from frame 0 (red) to frame 1 (blue) on screen, and
+/// `canvas.drawImage`, `createPattern`, and `createImageBitmap` capture the active
+/// frame rather than frame 0.
+#[test]
+fn animated_images_advance_on_screen_and_in_canvas_apis() {
+    let visual_html = r#"<!DOCTYPE html>
+<html class="reftest-wait">
+<body style="margin:0;background:white">
+<img id="g" src="/anim.gif" style="position:absolute;left:0;top:0;width:40px;height:40px">
+<img id="w" src="/anim.webp" style="position:absolute;left:50px;top:0;width:40px;height:40px">
+<img id="p" src="/anim.png" style="position:absolute;left:100px;top:0;width:40px;height:40px">
+<div style="position:absolute;left:150px;top:0;width:40px;height:40px;background:url(/anim.webp) 0 0/40px 40px no-repeat"></div>
+<script>
+window.addEventListener("load", () => {
+  setTimeout(() => document.documentElement.classList.remove("reftest-wait"), 300);
+});
+</script>
+</body></html>"#;
+
+    let canvas_html = r#"<!DOCTYPE html><body style="margin:0">
+<img id="a" src="/anim.gif" width="20" height="20">
+<script>
+window.addEventListener("load", () => {
+  setTimeout(async () => {
+    const img = document.getElementById("a");
+    const c = document.createElement("canvas");
+    c.width = 4;
+    c.height = 2;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(img, 0, 0);
+    const drawn = Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+
+    ctx.clearRect(0, 0, 4, 2);
+    ctx.fillStyle = ctx.createPattern(img, "no-repeat");
+    ctx.fillRect(0, 0, 4, 2);
+    const pat = Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+
+    const bmp = await createImageBitmap(img);
+    ctx.clearRect(0, 0, 4, 2);
+    ctx.drawImage(bmp, 0, 0);
+    const bmpPx = Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+
+    testRunner.reportHarnessResults(`draw:${drawn}|pat:${pat}|bmp:${bmpPx}`);
+  }, 300);
+});
+</script>"#;
+
+    let srv = server(&[
+        ("/visual", Route::ok("text/html", visual_html)),
+        ("/canvas", Route::ok("text/html", canvas_html)),
+        ("/anim.gif", Route::ok("image/gif", ANIM_GIF_ONCE)),
+        ("/anim.webp", Route::ok("image/webp", ANIM_WEBP_ONCE)),
+        ("/anim.png", Route::ok("image/apng", ANIM_APNG_ONCE)),
+    ]);
+
+    let size = gfx::Size::new(220, 60);
+    let frame = headless::render(&srv.url("/visual"), size, 1.0, Default::default())
+        .expect("rendered visual page");
+    let pixels = &frame.pixels;
+    let sample = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * size.width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    for (name, x) in [("gif", 20), ("webp", 70), ("apng", 120), ("bg-webp", 170)] {
+        let px = sample(x, 20);
+        assert!(
+            px[0] == 0 && px[1] == 0 && px[2] >= 254 && px[3] == 255,
+            "{name} should have advanced to blue frame 1, got {px:?}"
+        );
+    }
+
+    assert_eq!(
+        report(&srv.url("/canvas")),
+        "draw:0,0,255,255|pat:0,0,255,255|bmp:0,0,255,255"
+    );
+}
+
+/// An animated image positioned below the viewport stays paused on frame 0
+/// (red) until scrolled into view, then advances to frame 1 (blue).
+#[test]
+fn animated_image_throttles_offscreen_until_scrolled_into_view() {
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+<div style="height:2000px"></div>
+<img id="a" src="/anim.gif" width="20" height="20">
+<script>
+const sample = () => {
+  const c = document.createElement("canvas");
+  c.width = 4;
+  c.height = 2;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(document.getElementById("a"), 0, 0);
+  return Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+};
+window.addEventListener("load", () => {
+  setTimeout(() => {
+    const before = sample();
+    window.scrollTo(0, 2000);
+    setTimeout(() => {
+      const after = sample();
+      testRunner.reportHarnessResults(`before:${before}|after:${after}`);
+    }, 300);
+  }, 250);
+});
+</script>"#;
+
+    let srv = server(&[
+        ("/", Route::ok("text/html", html)),
+        ("/anim.gif", Route::ok("image/gif", ANIM_GIF_ONCE)),
+    ]);
+    assert_eq!(
+        report(&srv.url("/")),
+        "before:255,0,0,255|after:0,0,255,255"
+    );
+}
+
+/// A background tab (`WasHidden`) pauses animated image timers at frame 0 (red)
+/// and resumes playback to frame 1 (blue) once activated (`WasShown`).
+#[test]
+fn animated_image_pauses_in_background_tab_and_resumes_on_activate() {
+    use serde_json::json;
+
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+<img id="a" src="/anim.gif" width="20" height="20">
+<script>
+window.sampleAnim = () => {
+  const img = document.getElementById("a");
+  if (!img.complete || img.naturalWidth === 0) return "loading";
+  const c = document.createElement("canvas");
+  c.width = 4;
+  c.height = 2;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(img, 0, 0);
+  return Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+};
+</script>"#;
+
+    let srv = server(&[
+        ("/", Route::ok("text/html", html)),
+        ("/anim.gif", Route::ok("image/gif", ANIM_GIF_ONCE)),
+    ]);
+
+    let mut browser = Browser::start_with_env(&[]);
+    let created = browser
+        .call(
+            None,
+            "Target.createTarget",
+            json!({ "url": "about:blank", "background": true }),
+        )
+        .unwrap();
+    let bg_target = created["targetId"].as_str().unwrap().to_owned();
+    let bg_session = browser.attach_to(&bg_target);
+    let _ = browser
+        .call(
+            Some(&bg_session),
+            "Page.navigate",
+            json!({ "url": srv.url("/") }),
+        )
+        .unwrap();
+
+    // Wait for the image to load while the tab stays hidden in the background.
+    let load_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(val) = script(
+            &mut browser,
+            &bg_session,
+            "return window.sampleAnim ? window.sampleAnim() : 'loading'",
+            json!([]),
+        ) && val != json!("loading")
+        {
+            assert_eq!(val, json!("255,0,0,255"));
+            break;
+        }
+        assert!(Instant::now() < load_deadline, "background image loaded");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Even well past the 50 ms frame duration, a hidden tab must stay on frame 0 (red).
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        script(
+            &mut browser,
+            &bg_session,
+            "return window.sampleAnim()",
+            json!([])
+        ),
+        Ok(json!("255,0,0,255")),
+        "hidden tab must not advance animated images"
+    );
+
+    // Activating the tab delivers `WasShown` and resumes playback to frame 1 (blue).
+    let _ = browser
+        .call(
+            None,
+            "Target.activateTarget",
+            json!({ "targetId": bg_target }),
+        )
+        .unwrap();
+    let play_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if script(
+            &mut browser,
+            &bg_session,
+            "return window.sampleAnim()",
+            json!([]),
+        ) == Ok(json!("0,0,255,255"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < play_deadline,
+            "activated tab must advance animated image to blue frame 1"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(browser.end().success());
+}
+
+/// A completely idle, script-free page with an animated image advances on
+/// screen solely from `RenderThread::advance_animated_images` calling
+/// `request_main_frame()` — verified via `Machopo.captureWindow({ now: true })`
+/// which reads Viz's current output without requesting a visual state.
+#[test]
+fn animated_image_repaints_idle_page_without_dom_mutations() {
+    use base64::Engine as _;
+    use serde_json::json;
+
+    let html = r#"<!DOCTYPE html><body style="margin:0;background:white">
+<img src="/anim.gif" style="position:fixed;inset:0;width:100%;height:100%">
+</body>"#;
+
+    let srv = server(&[
+        ("/", Route::ok("text/html", html)),
+        ("/anim.gif", Route::ok("image/gif", ANIM_GIF_ONCE)),
+    ]);
+
+    let mut browser = Browser::start_with_env(&[]);
+    let session = browser.attach();
+    let _ = browser
+        .call(
+            Some(&session),
+            "Page.navigate",
+            json!({ "url": srv.url("/") }),
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last_px = [0u8; 4];
+    let mut saw_blue = false;
+    while Instant::now() < deadline {
+        let frame = browser
+            .call(None, "Machopo.captureWindow", json!({ "now": true }))
+            .unwrap();
+        let w = frame["width"].as_u64().unwrap() as usize;
+        let h = frame["height"].as_u64().unwrap() as usize;
+        let pixels = base64::engine::general_purpose::STANDARD
+            .decode(frame["data"].as_str().unwrap())
+            .unwrap();
+        let i = ((h / 2) * w + (w / 2)) * 4;
+        last_px = [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]];
+        if last_px[0] == 0 && last_px[1] == 0 && last_px[2] >= 254 && last_px[3] == 255 {
+            saw_blue = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_blue,
+        "idle animated image must request a main frame to display blue frame 1, last center pixel: {last_px:?}"
+    );
+    assert!(browser.end().success());
 }
