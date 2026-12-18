@@ -1,7 +1,8 @@
 # RFC 0234：CSS Container Queries（尺寸容器查詢、`cq*` 單位與交錯式 Style／Layout）
 
 - 開始日期：2026-12-18
-- 狀態：🚧 已排程：2026-12-18
+- 完成日期：2026-12-18
+- 狀態：✅ 已完成：2026-12-18（分 3 階段於 macOS Apple Silicon 全部完成，驗收與突變測試結果見 `progress.md`，剩餘限制見 `docs/limitations.md`）
 - 細節：無（主要設計比較與架構皆收錄於本檔）
 
 ## 摘要
@@ -38,13 +39,13 @@
 - **`::part()` 與尚未實作之選擇器／`@import`**：與容器查詢正交，維持既有行為。
 - **`dom_wasm` WIT 擴張**：與其他 CSSOM 規則介面一致，僅對 JS 暴露。
 
-### 本 RFC 要解決的 `docs/limitations.md` 限制
+### 本 RFC 解決的 `docs/limitations.md` 限制
 
-做完時須更新或移除 `docs/limitations.md` 中下列條目：
+完成時已同步更新 `docs/limitations.md`：
 
-- 「Parser 和載入」：移除「沒有……`@container`……」對 `@container` 的限制，並補齊 CSS Nesting 巢狀 `@container` 說明。
-- 「Style」：移除「長度沒有 container 的單位」，並更新 `<color>` 通道內 `calc()` 關於 `cqw` 的說明。
-- 「Style」：於 stylesheet CSSOM 規則清單加入 `@container` 與 `CSSContainerRule`（`containerName`、`containerQuery`、`conditions`），並於限制處註明尚未支援 `style()` 與 `scroll-state()` 查詢。
+- 「Parser 和載入」：移除 `@container` 丟棄限制，補齊尺寸容器查詢（含 `cq*` 單位與 CSS Nesting 巢狀 `@container`）現況及剩餘限制（`style()`、`scroll-state()`、垂直 `writing-mode`、`@container` prelude 內 `var()`）。
+- 「Style」：移除「長度沒有 container 的單位」，更新 `<color>` 通道內 `calc()` 對 `cqw` 的支援、stylesheet CSSOM 的 `CSSContainerRule` 清單，並移除子 iframe `getAnimations()` 不先 layout 父 document 的舊限制。
+- 「Layout」與「自動化和除錯」：更新 `contain` 的 `container-type` 隱含 containment 行為，移除 DevTools 對 `@container` 的丟棄描述。
 
 ## 設計概要
 
@@ -143,10 +144,10 @@
   `BoxTree::layout_with_containers` 以區域包裝型別 `LayoutRunner<'a> { tree: &'a mut BoxTree, callback: Option<&'a mut dyn ContainerLayoutCallback> }` 實作 `taffy::LayoutPartialTree`，不改動 `taffy` fork、不使用 `unsafe` 或 `Rc<RefCell>`。
 
 - **容器狀態與查詢快取（`style`）**：
-  - `StyleEngine` 維護 `containers: FxHashMap<NodeId, ContainerState>`（無容器頁面維持空表，O(1) 早退 `has_size_containers()`）。
+  - `StyleEngine` 維護 `containers: FxHashMap<NodeId, ContainerState>`（無容器頁面維持空表，O(1) 早退 `has_size_containers()`）與 `pending_containers: FxHashMap<NodeId, PendingContainerWalk>`（集中記錄待排版補算之延後走訪參數：`parent_changed`、`force`、`rules_changed`、`viewport_changed`、`font_metrics_changed`）。
   - `ContainerState` 保存：
     - `query_size: ContainerQuerySize`（`Ineligible` 或 `Sized { inline: f32, block: Option<f32> }`）；
-    - `container_font: Option<FontRelativeMetrics>` 與 `font_size: f32`、`line_height: f32`（容器字型相對長度求值與變更偵測）；
+    - `container_font: Option<FontRelativeMetrics>` 與 `font_size: f32`、`line_height: f32`（容器字型相對長度求值與變更偵測，非延後路徑同步回寫）；
     - `evaluator_cache: FxHashMap<QueryCacheKey, bool>`（對此容器求值過的 `@container` 結果表）；
     - `referenced_units: ContainerUnitAxes`（後代是否對此容器使用了 `inline` / `block` 軸 `cq*` 單位）；
     - `restyle_pending: bool`（預排版跳過待排版補算，或外層容器變更待穿透傳播）。
@@ -155,47 +156,49 @@
 
 - **預排版階段（`StyleEngine::recalc_style`）**：
   - 當 `Walk` 遇見**合格**尺寸容器 `C`（`container_type != Normal`、`parents.rendered`、非 `display: none`/`contents`/`inline`、非 table-part、非 replaced element、非內部 SVG）：
-    - 若 `C` 尚未有快取尺寸，或 `C` 自身樣式發生影響排版之變更，或 `ancestor_layout_dirty == true`（任一祖先發生影響排版之變更或 viewport 改變）：只計算 `C` 自身樣式，將 `C` 標記 `restyle_pending = true`（並記下 `parent_changed`／重算模式），**跳過 `C` 的偽元素與後代**，待排版時由 `lay_out_box` 一次完成。
-    - 若 `C` 已有有效快取尺寸且 `C` 自身與祖先均無排版變更（例如 JS 僅改容器內部某個按鈕的 class／`color`）：直接將 `C` 的快取尺寸壓入 `active_containers` 並照常重算內部髒節點；若變更為 paint-only，完全不觸發 layout！
+    - 若 `C` 尚未有快取尺寸，或 `C` 自身樣式發生影響排版／容器屬性／容器字型變更，或 `viewport_changed`／`font_metrics_changed`／文件 `style_recalc_root` 位於容器之外：只計算 `C` 自身樣式，將 `C` 標記 `restyle_pending = true` 並將 `PendingContainerWalk`（含 `viewport_changed` 與 `font_metrics_changed` 合併旗標）寫入 `pending_containers`，**跳過 `C` 的偽元素與後代**，待排版時由 `lay_out_box` 一次完成（避免同一輪樣式變更觸發兩次 style change event）。
+    - 若 `C` 已有有效快取尺寸且 `C` 自身與外部均無排版變更（例如 JS 僅改容器內部某個按鈕的 class／`color`）：直接將 `C` 的快取尺寸壓入 `active_containers` 並照常重算內部髒節點；若變更為 paint-only，完全不觸發 layout。
   - 若 `C` 為**不合格**尺寸容器（例如 `display: none`、`display: contents`、`display: inline`、table-part）：不跳過後代，立即以 `ContainerQuerySize::Ineligible` 壓入 `active_containers` 繼續走訪（`@container` 選中 `C` 得 `unknown`，`cq*` 跳過 `C` 續找外層）。若 `C` 原本有快取尺寸但本次變為 `Ineligible`（或 `container-type` 由 `size`/`inline-size` 改為 `normal`，或 `container-name` 改變），強制失效 `C` 的後代子樹。
 
 - **排版中交錯回呼（`BoxTree::lay_out_box`）**：
   - 進入 `lay_out_box(id, inputs, block_ctx)` 且盒子的元素為尺寸容器時：
-    - `RunMode::ComputeSize`：若為 `container-type: size`，其寬高完全獨立於子樹，不須呼叫回呼、直接依 size containment 計算；若為 `container-type: inline-size` 且僅問 `Horizontal` 軸亦同；僅於 `Vertical`/`Both` 軸或 `RunMode::PerformLayout` 須排子樹時，解出確定的 content-box 寬度（與 `size` 容器之確定高度）。
+    - `RunMode::ComputeSize`：若為 `container-type: size`，其寬高完全獨立於子樹，不須呼叫回呼、直接依 size containment 計算；若為 `container-type: inline-size` 且僅問 `Horizontal` 軸亦同；僅於 `Vertical`/`Both` 軸或 `RunMode::PerformLayout` 須排子樹時，先預解確定的 content-box 寬度（扣除 border/padding，與 `size` 容器之確定高度）。
     - 若該容器為 `restyle_pending` 或解出的 `(inline_size, block_size)` 與 `ContainerState` 上次記錄不同：
       - 呼叫 `ContainerLayoutCallback::update_container_subtree(tree, element, box_index, inline_size, block_size)`：
         1. `StyleEngine::recalc_container_subtree` 先檢查 `ContainerQueryEvaluator`：若 `!restyle_pending` 且所有已快取 `@container` 查詢結果不變且無 `referenced_units` 受影響軸變動，**O(1) 早退**（僅更新快取尺寸，零後代重算、零 box 更新）。
-        2. 否則自 `element` 的 flat-tree 祖先重建 `active_containers`（加上 `element` 自身新尺寸），重算 `element` 的偽元素與後代子樹（遇內層合格容器 `C2` 則重算 `C2` 自身並標記 `C2.restyle_pending = true` 後停止，交給稍後排到 `C2` 時處理；對內層未遮蔽之具名／跨軸依賴亦標記穿透傳播）。
+        2. 否則自 `element` 的 flat-tree 祖先重建 `active_containers`（加上 `element` 自身新尺寸），帶著已合併的 `viewport_changed`／`font_metrics_changed` 重算 `element` 的偽元素與後代子樹（並對直接子元素檢查 `animations_moved_on` 以免遺漏已推進的動畫旗標；遇內層合格容器 `C2` 則重算 `C2` 自身並標記 `C2.restyle_pending = true` 後停止，交給稍後排到 `C2` 時處理；對內層未遮蔽之具名／跨軸依賴亦標記穿透傳播）。
         3. `BoxTree::update_container_subtree` 僅在 `box_index` 底下執行局部增量 `update` 與容器內 style-contained counter 重算，保持 `box_index` 與所有外層 `taffy::NodeId` 有效。
-      - 確保標記了 `restyle_pending` 的容器不走 `taffy` 舊排版快取（透過清除該盒 cache）。
-    - 回到 `lay_out_box` 後照常執行 `compute_content` / `compute_inline`；debug build 驗證實際 `output.size` 扣除 border/padding 與預解尺寸一致（若罕見比例／網格交互出現偏差，容許單次重試以確保精確）。
+      - 確保標記了 `restyle_pending` 的容器不走 `taffy` 舊排版快取（透過清除通往該盒之 cache）。
+    - 回到 `lay_out_box` 後照常執行 `compute_content` / `compute_inline`；若實際 `output.size` 扣除 border/padding 與預解尺寸出現偏差，容許單次重試並計入 `BoxTree::container_layout_retries_for_testing()` 供測試確認常規容器零重試。
   - **排版後安全排空（Safety Drain）**：`FrameView::update_style_and_layout_only` 在 `layout_with_containers` 結束後，若仍有未進 `lay_out_box` 的 `restyle_pending` 容器（例如位於 replaced element 內部或特殊不排版分支），立即以 `Ineligible` 完成其樣式重算，保證 `assert_tree_style_clean` 恆真。
 
-- **Top Layer 互動**：位於容器後代的 top-layer 元素（`<dialog>`、popover、`:fullscreen`）其 `LayoutBox` 掛於 `LAYOUT_VIEW` 尾端（排在 `root_box` 之後）。當外層容器於 `root_box` 排版中重算並更新 top-layer 元素樣式與盒子後，`LAYOUT_VIEW` 接著排 top-layer 盒子時即可直接取得最新樣式，同樣單趟完成。
+- **Top Layer 互動**：位於容器後代的 top-layer 元素（`<dialog>`、popover、`:fullscreen`）其 `LayoutBox` 掛於 `LAYOUT_VIEW` 尾端（排在 `root_box` 之後）。當外層容器於 `root_box` 排版中重算並更新 top-layer 元素樣式與盒子後，`BoxTree::update_container_subtree` 原地替換 `LAYOUT_VIEW.children` 對應槽位並回收過期槽位，讓 `LAYOUT_VIEW` 接著排 top-layer 盒子時直接取得最新樣式，同樣單趟完成。
 
 ### 4. `getComputedStyle`、快取、平行 Style 與 DevTools 整合
 
-- **`getComputedStyle`（`dom_api/src/computed_style.rs`、`renderer/src/frame_view.rs`）**：
-  - `FrameLayout::update_style` 新增可選目標元素（或 `update_style_for_element`）：當 `!frame.style.has_size_containers()` 時維持原樣純 style-only；當文件存在 size container 且目標元素或任一 flat-tree 祖先為 size container（或存在未解之 `restyle_pending` / 髒排版）時，自動升級呼叫 `update_style_and_layout_for_selected`（同時涵蓋子 iframe 與 `display: none` 後代對存活祖先容器之查詢）。
+- **`getComputedStyle` 與動畫 API（`dom_api/src/computed_style.rs`、`renderer/src/frame_view.rs`）**：
+  - `FrameLayout::update_style_for_element(cx, node)`（由 `ApiCx::with_style` 呼叫）：當目標為子 `<iframe>` 內節點且 `ancestor_layout_dirty_to` 發現任一祖先文件存在髒樣式／變更樣式表／待決容器／髒排版時，先沿祖先鏈執行 `update_style_and_layout_for` 更新父層排版與子 frame 視口（同時修復子 iframe 縮放後的 `getComputedStyle()` 與 `getAnimations()`）；於目標文件本身，無尺寸容器時維持原樣純 style-only，存在尺寸容器時沿 flat-tree 包含式祖先檢查，僅在涉及尺寸容器或待決狀態時條件升級為 `update_style_and_layout_for_selected`。
 - **MPC（`style_resolver::cascade::MatchedPropertiesCache`）**：
-  - `MatchedPropertiesCache::takes` 排除 `style.unit_flags.has_container_units()`（含 partial hit 檢查），與 `FONT_METRIC` 處理同型；僅受 `@container` 條件篩選但不含 `cq*` 的元素仍照常命中 MPC。
+  - `MatchedPropertiesCache::takes` 排除 `style.unit_flags.has_container_units()`（含 partial-hit backfill 檢查），與 `FONT_METRIC` 處理同型；僅受 `@container` 條件篩選但不含 `cq*` 的元素仍照常命中 MPC。
 - **平行 Style（`style/src/parallel.rs`）**：
   - 無容器且無 `@container` 規則的頁面維持 100% 原速平行 `FlatTree`。
   - `FlatTree` 掃描遇 `container_type != Normal` 標記 `WorkMode::DelegateSubtree` 交由主執行緒 `Walk`；活躍 `RuleIndex` 含 `@container` 規則時於容器作用域內走單執行緒 `Walk`。
 - **動畫與 `@keyframes`**：
-  - `@keyframes` 使用 `cq*` 單位時標記 `CONTAINER_UNITS`，當所依賴容器縮放時觸發 keyframe 重算；單趟交錯保證容器與內層容器同幀縮放屬單一 style change event，不誤觸 CSS transition。
+  - `animation::KeyframeSource` 記錄求值當下的 `ContainerUnitSizes`（以 `bits_eq` 精確比對）並於 `cq*` 使用時標記 `CONTAINER_UNITS`，當所依賴容器縮放時自動觸發 keyframe 重算；單趟交錯保證容器與內層容器同幀縮放屬單一 style change event，不誤觸 CSS transition。
 - **DevTools `StyleEngine::explain()`**：
   - 傳入 `StyleEngine::containers` 快取狀態建立 `active_containers`，讓 `CSS.getMatchedStylesForNode` 精確反映目前命中的 `@container` 規則。
 
 ### 測試
 
-- **單元測試**：
+完整驗收結果、WPT 納管明細、情境驗證與全部 32 項突變測試紀錄見 `progress.md`。
+
+- **單元與整合測試**：
   - `crates/css`：`container-type` / `container-name` / `container` shorthand、`@container` 單／多條件／range syntax／三值邏輯／`<general-enclosed>`／字型單位與 `calc()` 解析與序列化、`cq*` 單位解析與求值。
-  - `crates/style`：容器選取（具名／匿名／純名稱／不合格容器／Shadow DOM／偽元素）、`ContainerQueryEvaluator` 非跨越斷點零重算、MPC 排除 `cq*`、失效傳播（含跨軸嵌套容器）。
-  - `crates/layout` + `crates/renderer`：單趟交錯排版（含多層巢狀、`inline-size` 自動高度、flex／grid／float／OOF 容器、`top-layer`）、`getComputedStyle` 條件升級排版、`display: none`/`contents` 動態切換、單一 style change event 不誤觸 transition。
-- **突變測試（`test.py mutate`）**：每個階段對新增核心邏輯（解析、求值、交錯回呼、失效條件、MPC 守衛、`getComputedStyle` 升級條件）跑 mutation spec，確保所有突變被殺掉。
-- **WPT**：本機跑整套 `css/css-conditional/container-queries/`（233 支），將穩定通過者納管進 `tests/wpt/include.txt`。
-- **端對端情境與視覺驗證**：於 `resources/demo.html` 新增 `#container-queries-demo`，並於 `tests/scenarios/` 新增 `container-queries` 情境（驗證寬／窄容器切換、`cqi` 字級與雙欄／單欄響應版面），於 macOS 視窗／截圖人工確認視覺正確。
+  - `crates/style`：容器選取（具名／匿名／純名稱／不合格容器／Shadow DOM／偽元素）、`ContainerQueryEvaluator` 非跨越斷點零重算、`PendingContainerWalk` 動畫與視口傳播、MPC 排除 `cq*`、`@keyframes` `cq*` 重算與 4 執行緒 `StylePool` 委派一致性。
+  - `crates/layout` + `crates/renderer`：單趟交錯排版（含多層巢狀、`inline-size` 自動高度、flex／grid／float／OOF 容器、`top-layer`、零 retry 核對）、`getComputedStyle` 條件升級排版與子 iframe 縮放同步、單一 style change event 不誤觸 transition。
+- **突變測試（`test.py mutate`）**：3 個階段皆對新增核心邏輯跑 mutation spec 並全數抓到，完成後已移除暫存 spec。
+- **WPT**：本機全量跑 `css/css-conditional/container-queries/`（319 支）並掃描既有相關套件，修補 3 處實測缺陷後納管穩定通過測試至 `tests/wpt/include.txt` 並收斂既有 `.ini` 檔。
+- **端對端情境與視覺驗證**：於 `resources/demo.html` 新增 `#container-queries-demo`，並於 `tests/scenarios/container-queries.txt` 驗證寬／窄容器切換、`50cqw`／`50cqh`、`clamp(14px, 4cqi, 22px)`、巢狀 `aspect-ratio` 容器與 `CSSContainerRule` CSSOM，人工檢查截圖視覺正確。
 
 ### 分階段
 
@@ -219,7 +222,7 @@
 
 - **排版與樣式耦合點增加**：`FrameView` 必須管理預排版跳過狀態、`ContainerLayoutCallback` 與 post-layout safety drain，維護者改動 `StyleEngine::recalc_style`、`BoxTree::update` 或 `lay_out_box` 時須守住交錯不變式。
 - **預解容器尺寸邏輯須與 `taffy` 一致**：`lay_out_box` 在進入 `compute_content` 前預先推算容器 content-box 寬高；雖有 debug build 斷言與單次重試護欄，若未來升級 `taffy` 調整 sizing 邊角（如 `aspect-ratio`＋`min-content`），須同步維護預解函式。
-- **大型容器子樹暫走單執行緒 Style**：第 2 階段先於容器作用域內退回單執行緒 `Walk` 以簡化正確性與快取共享；若未來實測有頁面在單一容器內放置數萬節點且成為效能瓶頸，須再將唯讀容器堆疊快照導入 `FlatTree` 平行化。
+- **大型容器子樹暫走單執行緒 Style**：目前於容器作用域內退回單執行緒 `Walk` 以簡化正確性與快取共享；若未來實測有頁面在單一容器內放置數萬節點且成為效能瓶頸，須再將唯讀容器堆疊快照導入 `FlatTree` 平行化。
 - **不含 `style()`、`scroll-state()` 與垂直 `writing-mode`**：涵蓋範圍鎖定在最主流的水平書寫尺寸容器查詢與 `cq*` 單位，其餘進階特性待相依底座就緒後補齊。
 
 ## 理由和其他做法
@@ -257,7 +260,7 @@
 
 ## 待決定
 
-無（各階段若有局部細節決策，將於該階段開始前補記於「已決定的事項」）。
+無。
 
 ## 之後的可能
 

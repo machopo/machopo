@@ -65,6 +65,12 @@ pub(crate) struct PendingContainerWalk {
     /// (first layout, `container-type`/`container-name` change, or ancestor
     /// container invalidation).
     pub(crate) force_subtree: bool,
+    /// True if a viewport resize occurred while this container was deferred,
+    /// so descendants using viewport units (or `cq*` small-viewport fallback)
+    /// and nested containers with viewport-dependent queries still update.
+    pub(crate) viewport_changed: bool,
+    /// True if font metrics changed while this container was deferred.
+    pub(crate) font_metrics_changed: bool,
 }
 
 /// Per-container state stored in `StyleEngine::containers` (Blink's

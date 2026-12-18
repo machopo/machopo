@@ -982,8 +982,8 @@ impl FrameView {
             .find_map(|child| child.view_of_mut(document))
     }
 
-    /// Whether any ancestor frame strictly above `target` has dirty layout that
-    /// could resize `target`'s viewport.
+    /// Whether any ancestor frame strictly above `target` has dirty style or
+    /// layout that could resize `target`'s viewport.
     fn ancestor_layout_dirty_to(&self, target: NodeId, cx: &Cx<'_, '_>) -> bool {
         if self.document_node == target {
             return false;
@@ -993,7 +993,10 @@ impl FrameView {
                 let doc = self.document.get(cx.gc);
                 let own_dirty = self.needs_layout
                     || self.box_tree.is_none()
-                    || cx.layout_tree_flags(doc) != dom::LayoutTreeFlags::CLEAN;
+                    || cx.style_flags(doc) != dom::StyleFlags::CLEAN
+                    || cx.layout_tree_flags(doc) != dom::LayoutTreeFlags::CLEAN
+                    || cx.has_changed_style_sheets(doc)
+                    || self.style.has_pending_containers();
                 return own_dirty || child.ancestor_layout_dirty_to(target, cx);
             }
         }
@@ -1838,6 +1841,19 @@ impl FrameView {
     ) {
         if selected == self.document_node {
             self.set_viewport_unstyled(viewport, device_scale_factor);
+        } else if self.ancestor_layout_dirty_to(selected, cx) {
+            // Ancestor style/layout changes can resize a child `<iframe>`'s
+            // viewport (affecting `@media`, viewport units, `cq*` fallback, and
+            // `@container` inside the child); bring the ancestor chain up to
+            // date first (Blink's `Document::UpdateStyleAndLayoutTreeForNode`).
+            self.update_style_and_layout_for(
+                cx,
+                token,
+                text,
+                viewport,
+                device_scale_factor,
+                selected,
+            );
         }
         let frame = if self.view_of(selected).is_some() {
             self.view_of_mut(selected).expect("just found")
@@ -9906,6 +9922,100 @@ mod tests {
         assert!(
             mid.r > 100 && mid.r < 160 && mid.b > 100 && mid.b < 160,
             "expected midpoint transition color, got {mid:?}"
+        );
+    }
+
+    #[test]
+    fn container_queries_child_iframe_resize_updates_on_get_computed_style() {
+        use dom_api::FrameId;
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+               <iframe id=f style='display: block; width: 200px; height: 80px; border: 0'></iframe>\
+             </body>",
+        );
+        let top = page.view.document.clone();
+        let iframe_id = page
+            .dom
+            .read(|cx| cx.node_id(cx.element_by_id(top.get(cx.gc), "f").unwrap()));
+        let child_doc = html::parser::parse_document(
+            &mut page.dom,
+            "<!doctype html><style>\
+               body { margin: 0; }\
+               #c { container-type: inline-size; }\
+               #t { color: rgb(255, 0, 0); margin-top: 10cqh; }\
+               @container (width >= 300px) { #t { color: rgb(0, 128, 0); } }\
+             </style>\
+             <body><div id=c><div id=t></div></div></body>",
+            true,
+        )
+        .root()
+        .clone();
+        let child_doc_id = page.dom.read(|cx| cx.node_id(child_doc.get(cx.gc)));
+        let child_view = FrameView::new(
+            child_doc.clone(),
+            child_doc_id,
+            DocumentId::default(),
+            gfx::SystemColors::DEFAULT,
+        );
+        page.view
+            .show_child(None, child_view.into_child(FrameId(1), iframe_id));
+        let t_id = page
+            .dom
+            .read(|cx| cx.node_id(cx.element_by_id(child_doc.get(cx.gc), "t").unwrap()));
+
+        // Before first parent layout, querying `#t` inside child iframe must lay out the
+        // ancestor frame so `#c` gets the 200px iframe width and `10cqh` gets 8px.
+        let query_t = |page: &mut Page| {
+            let Page {
+                dom,
+                token,
+                text,
+                view,
+                ..
+            } = page;
+            dom.mutate(|cx| {
+                view.update_style_for_element(
+                    cx,
+                    token,
+                    text,
+                    SizeF::new(800.0, 600.0),
+                    1.0,
+                    child_doc_id,
+                    t_id,
+                );
+            });
+            page.dom.read(|cx| {
+                cx.computed_style(cx.node_by_id(t_id).unwrap(), &page.token)
+                    .unwrap()
+                    .clone()
+            })
+        };
+        let initial = query_t(&mut page);
+        assert_eq!(initial.color.to_srgb(), gfx::Color::rgb(255, 0, 0));
+        assert_eq!(
+            initial.surround.margin.top,
+            computed_style::LengthPercentageOrAuto::LengthPercentage(
+                computed_style::LengthPercentage::Px(8.0)
+            )
+        );
+
+        // Mutate parent iframe width & height (parent has style dirty, layout not run yet)
+        // and immediately query `#t` inside the child iframe.
+        page.dom.mutate(|cx| {
+            let iframe = cx.node_by_id(iframe_id).unwrap();
+            cx.set_attribute(
+                iframe,
+                "style",
+                "display: block; width: 400px; height: 120px; border: 0",
+            );
+        });
+        let resized = query_t(&mut page);
+        assert_eq!(resized.color.to_srgb(), gfx::Color::rgb(0, 128, 0));
+        assert_eq!(
+            resized.surround.margin.top,
+            computed_style::LengthPercentageOrAuto::LengthPercentage(
+                computed_style::LengthPercentage::Px(12.0)
+            )
         );
     }
 }

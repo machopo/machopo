@@ -1606,18 +1606,36 @@ impl StyleEngine {
             return ContainerRecalcOutcome::default();
         }
 
-        let (below_mode, moved, changed_flag, restyle_pseudos) = match pending {
+        let (
+            below_mode,
+            moved,
+            changed_flag,
+            restyle_pseudos,
+            pending_viewport_changed,
+            pending_font_metrics_changed,
+        ) = match pending {
             Some(p) => {
                 let mode = if eval_changed || p.force_subtree {
                     Mode::Subtree
                 } else {
                     p.below_mode
                 };
-                let pseudos =
-                    eval_changed || p.force_subtree || p.own_restyled || mode != Mode::Clean;
-                (mode, p.moved, p.changed || eval_changed, pseudos)
+                let pseudos = eval_changed
+                    || p.force_subtree
+                    || p.own_restyled
+                    || mode != Mode::Clean
+                    || p.viewport_changed
+                    || p.font_metrics_changed;
+                (
+                    mode,
+                    p.moved,
+                    p.changed || eval_changed,
+                    pseudos,
+                    p.viewport_changed,
+                    p.font_metrics_changed,
+                )
             }
-            None => (Mode::Subtree, false, true, true),
+            None => (Mode::Subtree, false, true, true, false, false),
         };
 
         let elem_active = self
@@ -1704,9 +1722,9 @@ impl StyleEngine {
             pass1_root: None,
             pass1_earlier_at_root: false,
             pass1_marked_outside: false,
-            viewport_changed: false,
+            viewport_changed: pending_viewport_changed,
             viewport_used: self.viewport_used,
-            font_metrics_changed: false,
+            font_metrics_changed: pending_font_metrics_changed,
             font_metrics_used: self.font_metrics_used,
             root_font_metrics_used: self.root_font_metrics_used,
             containers: &mut self.containers,
@@ -1741,15 +1759,19 @@ impl StyleEngine {
             .cloned()
             .unwrap_or(elem_style);
 
-        let has_dirty_children = cx
-            .flat_tree_children(element)
-            .any(|c| !cx.style_flags(c).is_clean())
-            || (cx.is_shadow_host(element)
-                && cx
-                    .shadow_root(element)
-                    .is_some_and(|sr| cx.style_flags(sr).contains(StyleFlags::CHILDREN_CHANGED)));
+        let has_dirty_children = cx.flat_tree_children(element).any(|c| {
+            !cx.style_flags(c).is_clean()
+                || (cx.kind(c) == NodeKind::Element && cx.animations_moved_on(c))
+        }) || (cx.is_shadow_host(element)
+            && cx
+                .shadow_root(element)
+                .is_some_and(|sr| cx.style_flags(sr).contains(StyleFlags::CHILDREN_CHANGED)));
         let animated_children = changed_flag && walk.has_animated_elements;
-        let visit_children = below_mode != Mode::Clean || animated_children || has_dirty_children;
+        let visit_children = below_mode != Mode::Clean
+            || animated_children
+            || has_dirty_children
+            || pending_viewport_changed
+            || pending_font_metrics_changed;
 
         if visit_children {
             let child_parents = Parents {
@@ -4876,6 +4898,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         changed,
                         own_restyled: own,
                         force_subtree,
+                        viewport_changed: self.viewport_changed,
+                        font_metrics_changed: self.font_metrics_changed,
                     };
                     state.pending = Some(match state.pending {
                         Some(prev) => container::PendingContainerWalk {
@@ -4884,6 +4908,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             changed: prev.changed || next.changed,
                             own_restyled: prev.own_restyled || next.own_restyled,
                             force_subtree: prev.force_subtree || next.force_subtree,
+                            viewport_changed: prev.viewport_changed || next.viewport_changed,
+                            font_metrics_changed: prev.font_metrics_changed
+                                || next.font_metrics_changed,
                         },
                         None => next,
                     });

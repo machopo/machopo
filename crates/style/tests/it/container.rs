@@ -433,3 +433,80 @@ fn keyframes_with_cq_units_update_on_container_resize_and_safety_drain_cleans() 
         NodeKind::Element
     );
 }
+
+#[test]
+fn deferred_container_consumes_direct_child_animations_moved_on_and_propagates_viewport() {
+    let mut page = Page::parsed(
+        "<style>\
+           @keyframes fade { from { opacity: 0.2; } to { opacity: 1.0; } }\
+           #outer { container-type: inline-size; }\
+           #inner { container-type: size; }\
+           #anim { animation: fade 1s linear; }\
+           #vp_cq { margin-top: 10cqh; color: rgb(255, 0, 0); }\
+           @container (height = 25cqh) { #vp_cq { color: rgb(0, 128, 0); } }\
+         </style>\
+         <div id=outer>\
+           <div id=anim></div>\
+           <div id=inner><div id=vp_cq></div></div>\
+         </div>",
+    );
+    page.set_viewport(SizeF::new(800.0, 400.0), 1.0);
+    let doc_root = page.document.clone();
+    page.dom.mutate(|cx| {
+        cx.start_timeline(doc_root.get(cx.gc), 0.0);
+    });
+    page.recalc();
+    let _ = resolve_container(&mut page, "outer", 200.0, None);
+    // `#inner` is 100x100; viewport height is 400 -> 25cqh = 100px == height -> green,
+    // `#vp_cq` margin-top = 10cqh of `#inner` (10px). Also test small-viewport fallback
+    // on `#outer` directly via `#anim` below after ticking animations.
+    let _ = resolve_container(&mut page, "inner", 100.0, Some(100.0));
+    assert_eq!(color_rgb(&page.style("vp_cq")), (0, 128, 0));
+
+    // Start pending animations on `#anim`, tick timeline so `animations_moved_on` is set
+    // on direct child `#anim` (leaving `#anim`'s StyleFlags::CLEAN), then dirty an outside
+    // sibling/body so `#outer` is deferred with `below_mode == Clean`.
+    page.dom.mutate(|cx| {
+        let doc = doc_root.get(cx.gc);
+        cx.start_pending_animations(doc);
+        cx.tick_animations(doc, 500.0);
+    });
+    page.with("outer", |cx, el| {
+        // Touch body outside `#outer` so `#outer` defers via `is_outside_dirty`.
+        let body = cx.parent(el).unwrap();
+        cx.set_attribute(body, "data-ping", "1");
+    });
+    page.recalc();
+    assert!(page.engine.is_container_pending(node_id_of(&page, "outer")));
+    // Resolve `#outer` at unchanged width 200px (`eval_changed == false`): must still visit
+    // direct child `#anim` to consume `animations_moved_on`!
+    let _ = resolve_container(&mut page, "outer", 200.0, None);
+    let anim_moved_on = page
+        .dom
+        .read(|cx| cx.animations_moved_on(find(cx, doc_root.get(cx.gc), "anim").unwrap()));
+    assert!(
+        !anim_moved_on,
+        "deferred container must consume direct child animations_moved_on"
+    );
+    // Subsequent recalc must pass debug `assert_tree_style_clean` cleanly.
+    page.with("outer", |cx, el| {
+        let body = cx.parent(el).unwrap();
+        cx.set_attribute(body, "data-ping", "2");
+    });
+    page.recalc();
+
+    // Now resize viewport height 400 -> 800 while `#outer` (200px) and `#inner` (100x100)
+    // keep identical sizes: `PendingContainerWalk` must propagate `viewport_changed` through
+    // `#outer` down into `#inner` so `@container (height = 25cqh)` flips from green to red!
+    page.set_viewport(SizeF::new(800.0, 800.0), 1.0);
+    page.recalc();
+    assert!(page.engine.is_container_pending(node_id_of(&page, "outer")));
+    let (_, newly_pending) = resolve_container(&mut page, "outer", 200.0, None);
+    assert_eq!(newly_pending, vec![node_id_of(&page, "inner")]);
+    let _ = resolve_container(&mut page, "inner", 100.0, Some(100.0));
+    assert_eq!(
+        color_rgb(&page.style("vp_cq")),
+        (255, 0, 0),
+        "viewport resize must propagate through unchanged outer container into inner @container"
+    );
+}

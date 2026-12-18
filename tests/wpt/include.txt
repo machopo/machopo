@@ -1265,8 +1265,7 @@ css/css-variables/
 # `css/css-values/` about `calc()`, `min()`, `max()`, `clamp()`, the other math
 # functions, lengths, font-relative units (`ex`, `cap`, `ch`, `ic`, `lh` and
 # their root variants), angles and viewport units that pass whole (most of the
-# rest wait for properties machopo doesn't have, vertical writing modes or
-# container units).
+# rest wait for properties machopo doesn't have or vertical writing modes).
 css/css-values/absolute-length-units-001.html
 css/css-values/acos-asin-atan-atan2-invalid.html
 css/css-values/angle-units-001.html
@@ -1436,10 +1435,10 @@ css/css-values/viewport-units-scrollbars-scroll-vw-002.html
 css/css-values/viewport-units-scrollbars-scroll-vw-003.html
 
 # @media and @supports, in stylesheets and `CSS.supports()`, and media
-# queries: the tests of `css/css-conditional/` (but container queries, which
-# machopo doesn't have) and of `css/mediaqueries/` that pass whole (the rest of
-# them wait for `document.styleSheets`, `@namespace`, `@font-face`, nesting,
-# css-conditional-5 and the media features machopo doesn't have).
+# queries: the tests of `css/css-conditional/` (size container queries are
+# listed in their own section below) and of `css/mediaqueries/` that pass whole
+# (the rest of them wait for `document.styleSheets`, `@namespace`, `@font-face`,
+# nesting, css-conditional-5 and the media features machopo doesn't have).
 css/css-conditional/at-media-001.html
 css/css-conditional/at-media-002.html
 css/css-conditional/at-media-content-001.html
@@ -4367,8 +4366,8 @@ compat/webkit-box-z-index.html
 css/css-display/display-flow-root-001.html
 
 # `contain` (css/css-contain): the parsing tests and crashtests whole, and
-# the others but those of what machopo hasn't (`ch`, multi-column layout,
-# `<select>`, ruby, vertical writing, quotes, `container-type`), and those whose
+# the others but those of what machopo hasn't (multi-column layout,
+# `<select>`, ruby, vertical writing, quotes), and those whose
 # scripts time out reaching an element by its `id` as a global. Not `content-visibility`.
 css/css-contain/parsing/
 css/css-contain/crashtests/
@@ -6832,7 +6831,7 @@ css/css-cascade/revert-val-011.html
 
 # CSS Nesting 1 (including `CSSNestedDeclarations` and
 # `CSSStyleRule : CSSGroupingRule`). Two metadata files cover subtests that
-# need `@container`, `@scope`, or `revert-rule`.
+# need `@scope` or `revert-rule`.
 css/css-nesting/
 
 # Encoding: TextEncoder / TextDecoder, HTML URL query encoding overrides, and
@@ -7856,3 +7855,186 @@ avif/lsel-layer-id-ffff.html
 
 # Animated GIF playback (non-looping frame without Graphics Control Extension).
 gif/reset-no-gce-1.html
+
+# CSS Container Queries (size queries, `container-type` / `container-name` /
+# `container`, `cq*` length units, and `CSSContainerRule`): the tests of
+# `css/css-conditional/container-queries/` that pass whole (`no-layout-containment-scroll.html`
+# is already listed above). Excludes `style()` and `scroll-state()` queries,
+# vertical `writing-mode`, multi-column fragmentation, `::first-line` /
+# `::first-letter` / `::highlight()` / `::part()` / `::cue`, `@property` /
+# `var()` in `@container` preludes, Typed OM, `<canvas>` fallback content, and
+# SVG `<foreignObject>`.
+css/css-conditional/container-queries/animation-container-size.html
+css/css-conditional/container-queries/animation-container-type-dynamic.html
+css/css-conditional/container-queries/animation-nested-animation.html
+css/css-conditional/container-queries/animation-nested-transition.html
+css/css-conditional/container-queries/aspect-ratio-feature-evaluation.html
+css/css-conditional/container-queries/at-container-parsing.html
+css/css-conditional/container-queries/at-container-serialization.html
+css/css-conditional/container-queries/auto-scrollbars.html
+css/css-conditional/container-queries/backdrop-invalidation.html
+css/css-conditional/container-queries/calc-evaluation.html
+css/css-conditional/container-queries/change-display-in-container.html
+css/css-conditional/container-queries/chrome-legacy-skip-recalc.html
+css/css-conditional/container-queries/comma-separated-skip-invalid.html
+css/css-conditional/container-queries/conditional-container-status.html
+css/css-conditional/container-queries/container-computed.html
+css/css-conditional/container-queries/container-inheritance.html
+css/css-conditional/container-queries/container-inside-multicol-with-table.html
+css/css-conditional/container-queries/container-name-computed.html
+css/css-conditional/container-queries/container-name-invalidation.html
+css/css-conditional/container-queries/container-name-parsing.html
+css/css-conditional/container-queries/container-name-tree-scoped.html
+css/css-conditional/container-queries/container-nested.html
+css/css-conditional/container-queries/container-parsing.html
+css/css-conditional/container-queries/container-rule-cssom.html
+css/css-conditional/container-queries/container-selection.html
+css/css-conditional/container-queries/container-size-invalidation-after-load.html
+css/css-conditional/container-queries/container-size-invalidation.html
+css/css-conditional/container-queries/container-size-nested-invalidation.html
+css/css-conditional/container-queries/container-size-rem-change.html
+css/css-conditional/container-queries/container-size-shadow-invalidation.html
+css/css-conditional/container-queries/container-type-computed.html
+css/css-conditional/container-queries/container-type-containment.html
+css/css-conditional/container-queries/container-type-invalidation.html
+css/css-conditional/container-queries/container-type-layout-invalidation.html
+css/css-conditional/container-queries/container-type-parsing.html
+css/css-conditional/container-queries/container-units-animation.html
+css/css-conditional/container-queries/container-units-auto.html
+css/css-conditional/container-queries/container-units-basic.html
+css/css-conditional/container-queries/container-units-content-box.html
+css/css-conditional/container-queries/container-units-gradient-invalidation.html
+css/css-conditional/container-queries/container-units-gradient.html
+css/css-conditional/container-queries/container-units-in-at-container-dynamic.html
+css/css-conditional/container-queries/container-units-in-at-container-fallback.html
+css/css-conditional/container-queries/container-units-invalidation.html
+css/css-conditional/container-queries/container-units-media-queries.html
+css/css-conditional/container-queries/container-units-rule-cache.html
+css/css-conditional/container-queries/container-units-shadow.html
+css/css-conditional/container-queries/container-units-sharing-via-rule-node.html
+css/css-conditional/container-queries/container-units-small-viewport-fallback.html
+css/css-conditional/container-queries/counters-in-container-dynamic.html
+css/css-conditional/container-queries/counters-in-container.html
+css/css-conditional/container-queries/crashtests/br-crash.html
+css/css-conditional/container-queries/crashtests/canvas-as-container-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-1289718-000-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-1289718-001-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-1346969-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-1362391-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-1429955-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-1505250-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-346264227-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-372358471-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-385317081-crash.html
+css/css-conditional/container-queries/crashtests/chrome-bug-491994185-crash.html
+css/css-conditional/container-queries/crashtests/chrome-custom-highlight-crash.html
+css/css-conditional/container-queries/crashtests/chrome-layout-root-crash.html
+css/css-conditional/container-queries/crashtests/chrome-quotes-crash.html
+css/css-conditional/container-queries/crashtests/chrome-remove-insert-evaluator-crash.html
+css/css-conditional/container-queries/crashtests/columns-in-table-001-crash.html
+css/css-conditional/container-queries/crashtests/columns-in-table-002-crash.html
+css/css-conditional/container-queries/crashtests/container-in-canvas-crash.html
+css/css-conditional/container-queries/crashtests/container-query-nested-oof-invalidation-crash.html
+css/css-conditional/container-queries/crashtests/container-type-change-chrome-legacy-crash.html
+css/css-conditional/container-queries/crashtests/dialog-backdrop-crash.html
+css/css-conditional/container-queries/crashtests/dialog-backdrop-display-none-crash.html
+css/css-conditional/container-queries/crashtests/dirty-rowgroup-crash.html
+css/css-conditional/container-queries/crashtests/flex-in-columns-000-crash.html
+css/css-conditional/container-queries/crashtests/flex-in-columns-001-crash.html
+css/css-conditional/container-queries/crashtests/flex-in-columns-002-crash.html
+css/css-conditional/container-queries/crashtests/flex-in-columns-003-crash.html
+css/css-conditional/container-queries/crashtests/focus-inside-content-visibility-crash.html
+css/css-conditional/container-queries/crashtests/force-sibling-style-crash.html
+css/css-conditional/container-queries/crashtests/grid-in-columns-000-crash.html
+css/css-conditional/container-queries/crashtests/grid-in-columns-001-crash.html
+css/css-conditional/container-queries/crashtests/grid-in-columns-002-crash.html
+css/css-conditional/container-queries/crashtests/grid-in-columns-003-crash.html
+css/css-conditional/container-queries/crashtests/iframe-init-crash.html
+css/css-conditional/container-queries/crashtests/inline-multicol-inside-container-crash.html
+css/css-conditional/container-queries/crashtests/inline-with-columns-000-crash.html
+css/css-conditional/container-queries/crashtests/inline-with-columns-001-crash.html
+css/css-conditional/container-queries/crashtests/input-column-group-container-crash.html
+css/css-conditional/container-queries/crashtests/input-placeholder-inline-size-crash.html
+css/css-conditional/container-queries/crashtests/marker-gcs-after-disconnect-crash.html
+css/css-conditional/container-queries/crashtests/math-block-container-child-crash.html
+css/css-conditional/container-queries/crashtests/mathml-container-type-crash.html
+css/css-conditional/container-queries/crashtests/orthogonal-replaced-crash.html
+css/css-conditional/container-queries/crashtests/pseudo-container-crash.html
+css/css-conditional/container-queries/crashtests/remove-dom-child-change-style.html
+css/css-conditional/container-queries/crashtests/reversed-ol-crash.html
+css/css-conditional/container-queries/crashtests/size-change-during-transition-crash.html
+css/css-conditional/container-queries/crashtests/svg-layout-root-crash.html
+css/css-conditional/container-queries/crashtests/svg-resource-in-container-crash.html
+css/css-conditional/container-queries/crashtests/svg-text-crash.html
+css/css-conditional/container-queries/crashtests/table-in-columns-000-crash.html
+css/css-conditional/container-queries/crashtests/table-in-columns-001-crash.html
+css/css-conditional/container-queries/crashtests/table-in-columns-002-crash.html
+css/css-conditional/container-queries/crashtests/table-in-columns-003-crash.html
+css/css-conditional/container-queries/crashtests/table-in-columns-004-crash.html
+css/css-conditional/container-queries/crashtests/table-in-columns-005-crash.html
+css/css-conditional/container-queries/crashtests/top-layer-crash.html
+css/css-conditional/container-queries/crashtests/top-layer-nested-crash.html
+css/css-conditional/container-queries/deep-nested-inline-size-containers.html
+css/css-conditional/container-queries/dialog-backdrop-create.html
+css/css-conditional/container-queries/dialog-backdrop-remove.html
+css/css-conditional/container-queries/display-contents.html
+css/css-conditional/container-queries/display-in-container.html
+css/css-conditional/container-queries/display-none.html
+css/css-conditional/container-queries/fieldset-legend-change.html
+css/css-conditional/container-queries/flex-basis-with-container-type.html
+css/css-conditional/container-queries/font-relative-calc-dynamic.html
+css/css-conditional/container-queries/font-relative-units-dynamic.html
+css/css-conditional/container-queries/font-relative-units.html
+css/css-conditional/container-queries/get-animations.html
+css/css-conditional/container-queries/grid-container.html
+css/css-conditional/container-queries/grid-item-container.html
+css/css-conditional/container-queries/iframe-in-container-invalidation.html
+css/css-conditional/container-queries/iframe-invalidation.html
+css/css-conditional/container-queries/ineligible-containment.html
+css/css-conditional/container-queries/inheritance-from-container.html
+css/css-conditional/container-queries/inline-size-and-min-width.html
+css/css-conditional/container-queries/inline-size-bfc-floats.html
+css/css-conditional/container-queries/inline-size-containment.html
+css/css-conditional/container-queries/layout-dependent-focus.html
+css/css-conditional/container-queries/multicol-container-001.html
+css/css-conditional/container-queries/multiple-conditions-001.html
+css/css-conditional/container-queries/multiple-size-containers-comma-separated-queries.html
+css/css-conditional/container-queries/never-match-container.html
+css/css-conditional/container-queries/no-layout-containment-abspos-dynamic.html
+css/css-conditional/container-queries/no-layout-containment-abspos.html
+css/css-conditional/container-queries/no-layout-containment-baseline.html
+css/css-conditional/container-queries/no-layout-containment-fixedpos-dynamic.html
+css/css-conditional/container-queries/no-layout-containment-fixedpos.html
+css/css-conditional/container-queries/no-layout-containment-subgrid-crash.html
+css/css-conditional/container-queries/position-sticky-crash.html
+css/css-conditional/container-queries/pseudo-elements-001.html
+css/css-conditional/container-queries/pseudo-elements-002.html
+css/css-conditional/container-queries/query-container-name-dynamic.html
+css/css-conditional/container-queries/query-container-name.html
+css/css-conditional/container-queries/query-evaluation.html
+css/css-conditional/container-queries/reattach-container-with-dirty-child.html
+css/css-conditional/container-queries/resize-while-content-visibility-hidden.html
+css/css-conditional/container-queries/scrollbar-container-units-block.html
+css/css-conditional/container-queries/scrollbar-container-units-inline.html
+css/css-conditional/container-queries/sibling-layout-dependency.html
+css/css-conditional/container-queries/size-container-auto-height.html
+css/css-conditional/container-queries/size-container-no-principal-box.html
+css/css-conditional/container-queries/size-container-popover-change.html
+css/css-conditional/container-queries/size-container-with-quotes.html
+css/css-conditional/container-queries/style-change-in-container.html
+css/css-conditional/container-queries/style-not-sharing-float.html
+css/css-conditional/container-queries/svg-foreignobject-no-size-container.html
+css/css-conditional/container-queries/svg-g-no-size-container.html
+css/css-conditional/container-queries/svg-root-size-container.html
+css/css-conditional/container-queries/table-inside-container-changing-display.html
+css/css-conditional/container-queries/top-layer-dialog-backdrop.html
+css/css-conditional/container-queries/top-layer-dialog-container.html
+css/css-conditional/container-queries/top-layer-dialog.html
+css/css-conditional/container-queries/top-layer-nested-dialog.html
+css/css-conditional/container-queries/transition-scrollbars.html
+css/css-conditional/container-queries/transition-style-change-event-002.html
+css/css-conditional/container-queries/transition-style-change-event.html
+css/css-conditional/container-queries/unsupported-axis.html
+css/css-conditional/container-queries/viewport-units-dynamic.html
+css/css-conditional/container-queries/viewport-units.html
+css/css-conditional/container-queries/whitespace-update-after-removal.html

@@ -2142,6 +2142,77 @@
         measure(false);
       })();
     </script>
+    <div class="script" id="container-queries-demo">
+      <p>CSS Container Queries: a named <code>container: card / inline-size</code> wrapper switches
+         its card between horizontal and stacked layouts via <code>@container card (width &gt;= 360px)</code>,
+         scales its bar with <code>50cqw</code> and title with <code>clamp(14px, 4cqi, 22px)</code>,
+         and nests a <code>size</code> container queried by <code>aspect-ratio</code> and
+         <code>50cqh</code>.</p>
+      <style id="cq-demo-style">
+        #cq-host { container: card / inline-size; width: 460px; box-sizing: content-box;
+                   padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px;
+                   background: #f8fafc; }
+        #cq-host.compact { width: 260px; }
+        #cq-card { display: flex; flex-direction: column; gap: 8px; padding: 10px;
+                   border: 2px solid #e8710a; border-radius: 6px; background: #fef7e0; }
+        #cq-title { font-weight: 700; font-size: clamp(14px, 4cqi, 22px); color: #b06000; }
+        #cq-bar { width: 50cqw; height: 20px; line-height: 20px; padding-left: 6px;
+                  box-sizing: border-box; font-size: 12px; color: #fff; background: #e8710a; }
+        #cq-badge-wrap { container: badge / size; width: 120px; height: 48px; flex: none;
+                         border: 1px dashed #94a3b8; display: flex; align-items: center;
+                         justify-content: center; box-sizing: content-box; }
+        #cq-badge { height: 50cqh; line-height: 50cqh; padding: 0 8px; font-size: 12px;
+                    border-radius: 4px; color: #fff; background: #64748b; }
+        @container card (width >= 360px) {
+          #cq-card { flex-direction: row; align-items: center; justify-content: space-between;
+                     border-color: #1a73e8; background: #e8f0fe; }
+          #cq-title { color: #174ea6; }
+          #cq-bar { background: #1a73e8; }
+        }
+        @container badge (aspect-ratio >= 2/1) {
+          #cq-badge { background: #188038; }
+        }
+      </style>
+      <div id="cq-host">
+        <div id="cq-card">
+          <div>
+            <div id="cq-title">Container Card</div>
+            <div id="cq-bar">50cqw</div>
+          </div>
+          <div id="cq-badge-wrap"><span id="cq-badge">50cqh</span></div>
+        </div>
+      </div>
+      <p>
+        <button id="cq-toggle" type="button">Toggle container width</button>
+        <span id="cq-note">Measuring...</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        const host = document.getElementById("cq-host");
+        const card = document.getElementById("cq-card");
+        const bar = document.getElementById("cq-bar");
+        const badge = document.getElementById("cq-badge");
+        const note = document.getElementById("cq-note");
+        const styleEl = document.getElementById("cq-demo-style");
+        const cssomOk = (() => {
+          const rules = styleEl && styleEl.sheet ? Array.from(styleEl.sheet.cssRules) : [];
+          const cq = rules.find((r) => typeof CSSContainerRule === "function" && r instanceof CSSContainerRule);
+          return Boolean(cq && cq.containerName === "card" && cq.containerQuery === "(width >= 360px)");
+        })();
+        const measure = () => {
+          const mode = getComputedStyle(card).flexDirection;
+          const barW = Math.round(bar.getBoundingClientRect().width);
+          const badgeH = Math.round(badge.getBoundingClientRect().height);
+          note.textContent = `mode=${mode}, bar=${barW}px, badge=${badgeH}px, cssom=${cssomOk ? "ok" : "bad"}.`;
+        };
+        document.getElementById("cq-toggle").addEventListener("click", () => {
+          host.classList.toggle("compact");
+          measure();
+        });
+        measure();
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a
