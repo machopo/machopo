@@ -27,6 +27,7 @@ fn width(page: &mut Page, id: &str) -> computed_style::Size {
             .expect("styled")
             .box_data
             .width
+            .clone()
     })
 }
 

@@ -267,7 +267,7 @@ fn specified_text(value: &LengthPercentage) -> String {
 
 fn computed_text(value: &ComputedLengthPercentage) -> String {
     let mut text = String::new();
-    computed_length_percentage_to_css(*value, &mut text);
+    computed_length_percentage_to_css(value, &mut text);
     text
 }
 
@@ -414,12 +414,12 @@ impl SpecifiedBasicShape {
             Some(radii) => radii
                 .each_ref()
                 .map(|(x, y)| (x.compute(cx), y.compute(cx))),
-            None => {
-                [(
+            None => std::array::from_fn(|_| {
+                (
                     ComputedLengthPercentage::ZERO,
                     ComputedLengthPercentage::ZERO,
-                ); 4]
-            }
+                )
+            }),
         };
         let percent = ComputedLengthPercentage::Percent;
         match self {
@@ -436,8 +436,8 @@ impl SpecifiedBasicShape {
                 BasicShape::Inset {
                     insets: [
                         edge(0, 0.0),
-                        from_end(edge(1, 100.0)),
-                        from_end(edge(2, 100.0)),
+                        from_end(&edge(1, 100.0)),
+                        from_end(&edge(2, 100.0)),
                         edge(3, 0.0),
                     ],
                     radii: radii(r),
@@ -446,8 +446,10 @@ impl SpecifiedBasicShape {
             // `inset(y calc(100% - x - w) calc(100% - y - h) x)`.
             Self::Xywh { values, radii: r } => {
                 let [x, y, w, h] = values.each_ref().map(|v| v.compute(cx));
+                let right = from_end(&add(&x, &w));
+                let bottom = from_end(&add(&y, &h));
                 BasicShape::Inset {
-                    insets: [y, from_end(add(x, w)), from_end(add(y, h)), x],
+                    insets: [y, right, bottom, x],
                     radii: radii(r),
                 }
             }
@@ -602,21 +604,36 @@ fn path_to_css(fill_rule: FillRule, segments: &[PathSegment], dest: &mut String)
 }
 
 /// `a + b`, computed, as it only goes into [`from_end`].
-fn add(a: ComputedLengthPercentage, b: ComputedLengthPercentage) -> ComputedLengthPercentage {
-    calc(parts(a).0 + parts(b).0, parts(a).1 + parts(b).1)
+fn add(a: &ComputedLengthPercentage, b: &ComputedLengthPercentage) -> ComputedLengthPercentage {
+    if let (Some((apx, ap)), Some((bpx, bp))) = (parts(a), parts(b)) {
+        return calc(apx + bpx, ap + bp);
+    }
+    computed_style::CalcExprNode::sum(vec![
+        computed_style::CalcExprNode::from_length_percentage(a),
+        computed_style::CalcExprNode::from_length_percentage(b),
+    ])
+    .into_length_percentage(false)
 }
 
 /// `100% - v`, computed.
-fn from_end(v: ComputedLengthPercentage) -> ComputedLengthPercentage {
-    calc(-parts(v).0, 100.0 - parts(v).1)
+fn from_end(v: &ComputedLengthPercentage) -> ComputedLengthPercentage {
+    if let Some((px, percent)) = parts(v) {
+        return calc(-px, 100.0 - percent);
+    }
+    computed_style::CalcExprNode::sum(vec![
+        computed_style::CalcExprNode::Percent(100.0),
+        computed_style::CalcExprNode::from_length_percentage(v).negate(),
+    ])
+    .into_length_percentage(false)
 }
 
-/// Its px and its percentage.
-fn parts(v: ComputedLengthPercentage) -> (f32, f32) {
+/// Its px and its percentage, if linear.
+fn parts(v: &ComputedLengthPercentage) -> Option<(f32, f32)> {
     match v {
-        ComputedLengthPercentage::Px(px) => (px, 0.0),
-        ComputedLengthPercentage::Percent(percent) => (0.0, percent),
-        ComputedLengthPercentage::Calc { px, percent, .. } => (px, percent),
+        ComputedLengthPercentage::Px(px) => Some((*px, 0.0)),
+        ComputedLengthPercentage::Percent(percent) => Some((0.0, *percent)),
+        ComputedLengthPercentage::Calc { px, percent, .. } => Some((*px, *percent)),
+        ComputedLengthPercentage::Expr(_) => None,
     }
 }
 
@@ -633,7 +650,7 @@ fn calc(px: f32, percent: f32) -> ComputedLengthPercentage {
     }
 }
 
-fn computed_radius_to_css(radius: ShapeRadius, dest: &mut String) {
+fn computed_radius_to_css(radius: &ShapeRadius, dest: &mut String) {
     match radius {
         ShapeRadius::Length(length) => computed_length_percentage_to_css(length, dest),
         ShapeRadius::ClosestSide => dest.push_str("closest-side"),
@@ -645,7 +662,7 @@ fn computed_radius_to_css(radius: ShapeRadius, dest: &mut String) {
 /// `closest-side` and a center not given left out.
 pub(crate) fn computed_shape_to_css(shape: &BasicShape, dest: &mut String) {
     // ` at x y` after what is before it, if there is a center.
-    let center_to_css = |center: Option<computed_style::Position2D>, dest: &mut String| {
+    let center_to_css = |center: Option<&computed_style::Position2D>, dest: &mut String| {
         let Some(center) = center else {
             return;
         };
@@ -653,9 +670,9 @@ pub(crate) fn computed_shape_to_css(shape: &BasicShape, dest: &mut String) {
             dest.push(' ');
         }
         dest.push_str("at ");
-        position_component_to_css(center.x, dest);
+        position_component_to_css(&center.x, dest);
         dest.push(' ');
-        position_component_to_css(center.y, dest);
+        position_component_to_css(&center.y, dest);
     };
     match shape {
         BasicShape::Inset { insets, radii } => {
@@ -667,19 +684,19 @@ pub(crate) fn computed_shape_to_css(shape: &BasicShape, dest: &mut String) {
         BasicShape::Circle { radius, center } => {
             dest.push_str("circle(");
             if *radius != ShapeRadius::ClosestSide {
-                computed_radius_to_css(*radius, dest);
+                computed_radius_to_css(radius, dest);
             }
-            center_to_css(*center, dest);
+            center_to_css(center.as_ref(), dest);
             dest.push(')');
         }
         BasicShape::Ellipse { radii, center } => {
             dest.push_str("ellipse(");
             if *radii != (ShapeRadius::ClosestSide, ShapeRadius::ClosestSide) {
-                computed_radius_to_css(radii.0, dest);
+                computed_radius_to_css(&radii.0, dest);
                 dest.push(' ');
-                computed_radius_to_css(radii.1, dest);
+                computed_radius_to_css(&radii.1, dest);
             }
-            center_to_css(*center, dest);
+            center_to_css(center.as_ref(), dest);
             dest.push(')');
         }
         BasicShape::Polygon {

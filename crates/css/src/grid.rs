@@ -479,19 +479,7 @@ impl LengthToCss for LengthPercentage {
 
 impl LengthToCss for computed_style::LengthPercentage {
     fn to_css(&self, dest: &mut String) {
-        match *self {
-            computed_style::LengthPercentage::Px(px) => {
-                crate::values::write_number(dest, px.into());
-                dest.push_str("px");
-            }
-            computed_style::LengthPercentage::Percent(percent) => {
-                crate::values::write_number(dest, percent.into());
-                dest.push('%');
-            }
-            computed_style::LengthPercentage::Calc { px, percent, .. } => {
-                crate::calc::write_computed(px, percent, dest);
-            }
-        }
+        crate::computed::length_percentage(self, dest);
     }
 }
 

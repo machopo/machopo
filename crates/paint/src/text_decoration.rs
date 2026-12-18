@@ -41,7 +41,9 @@ pub(crate) fn line_ops(
             run.underline_size() * dsf
         }
         TextDecorationThickness::FromFont => font_size / 10.0,
-        TextDecorationThickness::Length(length) => (length.resolve(run.font_size()) * dsf).round(),
+        TextDecorationThickness::Length(ref length) => {
+            (length.resolve(run.font_size()) * dsf).round()
+        }
     }
     .max(1.0);
     // From the top of the text: `TextDecorationOffset`.
@@ -95,6 +97,7 @@ fn underline_offset(
     let ascent = run.ascent() * dsf;
     let moved = decoration
         .underline_offset
+        .as_ref()
         .map_or(0.0, |offset| offset.resolve(run.font_size()) * dsf);
     let auto = || {
         let gap = if decoration.underline_offset.is_none() {

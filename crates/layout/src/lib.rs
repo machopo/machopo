@@ -1028,24 +1028,38 @@ fn replaced_taffy_style(
     // the ratio (`Replaced::fills_width`).
     if replaced.fills_width(style) {
         let (mut px, mut percent) = (-(style.border.width.left + style.border.width.right), 100.0);
-        let mut leave = |value: LengthPercentage| match value {
-            LengthPercentage::Px(v) => px -= v,
-            LengthPercentage::Percent(p) => percent -= p,
+        let mut expr_subtractions: Vec<computed_style::CalcExprNode> = Vec::new();
+        let mut leave = |value: &LengthPercentage| match value {
+            LengthPercentage::Px(v) => px -= *v,
+            LengthPercentage::Percent(p) => percent -= *p,
             LengthPercentage::Calc {
                 px: v, percent: p, ..
             } => {
-                px -= v;
-                percent -= p;
+                px -= *v;
+                percent -= *p;
+            }
+            LengthPercentage::Expr(expr) => {
+                expr_subtractions.push(expr.root.clone().negate());
             }
         };
-        for margin in [style.surround.margin.left, style.surround.margin.right] {
+        for margin in [&style.surround.margin.left, &style.surround.margin.right] {
             if let LengthPercentageOrAuto::LengthPercentage(margin) = margin {
                 leave(margin);
             }
         }
-        leave(style.surround.padding.left);
-        leave(style.surround.padding.right);
-        taffy_style.size.width = Dimension::calc(calcs.handle(px, percent, true));
+        leave(&style.surround.padding.left);
+        leave(&style.surround.padding.right);
+        taffy_style.size.width = if expr_subtractions.is_empty() {
+            Dimension::calc(calcs.handle(px, percent, true))
+        } else {
+            expr_subtractions.push(computed_style::CalcExprNode::Percent(percent));
+            expr_subtractions.push(computed_style::CalcExprNode::Px(px));
+            let expr = Arc::new(computed_style::CalcExpression::new(
+                computed_style::CalcExprNode::sum(expr_subtractions),
+                true,
+            ));
+            Dimension::calc(calcs.handle_expr(&expr))
+        };
         taffy_style.size.height = Dimension::auto();
         taffy_style.box_sizing = taffy::BoxSizing::ContentBox;
         taffy_style.aspect_ratio = effective_ratio;
@@ -1067,7 +1081,7 @@ fn replaced_taffy_style(
         + style.surround.padding.bottom.px().unwrap_or(0.0);
     // The intrinsic size keywords are its natural size, as `auto`.
     // A percentage (or a `calc()` with one) stays as `taffy_style` has it.
-    taffy_style.size.width = match style.box_data.width {
+    taffy_style.size.width = match &style.box_data.width {
         Size::LengthPercentage(v) if v.has_percent() => taffy_style.size.width,
         Size::Stretch => taffy_style.size.width,
         _ => Dimension::length(known.width + if border_box_ratio { pad_border_x } else { 0.0 }),
@@ -1078,12 +1092,12 @@ fn replaced_taffy_style(
     );
     let height_depends_on_parent = matches!(style.box_data.height, Size::Stretch)
         || matches!(
-            style.box_data.height,
+            &style.box_data.height,
             Size::LengthPercentage(v) if v.has_percent()
         );
     let width_depends_on_parent = matches!(style.box_data.width, Size::Stretch)
         || matches!(
-            style.box_data.width,
+            &style.box_data.width,
             Size::LengthPercentage(v) if v.has_percent()
         );
     // `min-width` or `max-width` may change the width taffy lays it out at.
@@ -3253,9 +3267,9 @@ impl BoxTree {
             // still applies.
             let compressible = inputs.available_space.width == AvailableSpace::MinContent
                 && inputs.known_dimensions.width.is_none()
-                && (matches!(style.box_data.width, Size::LengthPercentage(v) if v.has_percent())
+                && (matches!(&style.box_data.width, Size::LengthPercentage(v) if v.has_percent())
                     || matches!(
-                        style.box_data.max_width,
+                        &style.box_data.max_width,
                         MaxSize::LengthPercentage(v) if v.has_percent()
                     ));
             let mut inputs = inputs;
@@ -3804,33 +3818,39 @@ fn grid_track(track: &GridTrack, calcs: &CalcValues) -> taffy::GridTemplateCompo
 fn track_size(size: &TrackSize, calcs: &CalcValues) -> taffy::TrackSizingFunction {
     use taffy::{MaxTrackSizingFunction as Max, MinTrackSizingFunction as Min};
 
-    let min = |b: TrackBreadth| match b {
-        TrackBreadth::LengthPercentage(LengthPercentage::Px(px)) => Min::length(px),
-        TrackBreadth::LengthPercentage(LengthPercentage::Percent(p)) => Min::percent(p / 100.0),
+    let min = |b: &TrackBreadth| match b {
+        TrackBreadth::LengthPercentage(LengthPercentage::Px(px)) => Min::length(*px),
+        TrackBreadth::LengthPercentage(LengthPercentage::Percent(p)) => Min::percent(*p / 100.0),
         TrackBreadth::LengthPercentage(LengthPercentage::Calc {
             px,
             percent,
             non_negative,
-        }) => Min::calc(calcs.handle(px, percent, non_negative)),
+        }) => Min::calc(calcs.handle(*px, *percent, *non_negative)),
+        TrackBreadth::LengthPercentage(LengthPercentage::Expr(expr)) => {
+            Min::calc(calcs.handle_expr(expr))
+        }
         // Not a minimum.
         TrackBreadth::Flex(_) | TrackBreadth::Auto => Min::auto(),
         TrackBreadth::MinContent => Min::min_content(),
         TrackBreadth::MaxContent => Min::max_content(),
     };
-    let max = |b: TrackBreadth| match b {
-        TrackBreadth::LengthPercentage(LengthPercentage::Px(px)) => Max::length(px),
-        TrackBreadth::LengthPercentage(LengthPercentage::Percent(p)) => Max::percent(p / 100.0),
+    let max = |b: &TrackBreadth| match b {
+        TrackBreadth::LengthPercentage(LengthPercentage::Px(px)) => Max::length(*px),
+        TrackBreadth::LengthPercentage(LengthPercentage::Percent(p)) => Max::percent(*p / 100.0),
         TrackBreadth::LengthPercentage(LengthPercentage::Calc {
             px,
             percent,
             non_negative,
-        }) => Max::calc(calcs.handle(px, percent, non_negative)),
-        TrackBreadth::Flex(fr) => Max::fr(fr),
+        }) => Max::calc(calcs.handle(*px, *percent, *non_negative)),
+        TrackBreadth::LengthPercentage(LengthPercentage::Expr(expr)) => {
+            Max::calc(calcs.handle_expr(expr))
+        }
+        TrackBreadth::Flex(fr) => Max::fr(*fr),
         TrackBreadth::Auto => Max::auto(),
         TrackBreadth::MinContent => Max::min_content(),
         TrackBreadth::MaxContent => Max::max_content(),
     };
-    match *size {
+    match size {
         TrackSize::Breadth(b) => taffy::MinMax {
             min: min(b),
             max: max(b),
@@ -3842,13 +3862,14 @@ fn track_size(size: &TrackSize, calcs: &CalcValues) -> taffy::TrackSizingFunctio
         TrackSize::FitContent(limit) => taffy::MinMax {
             min: Min::auto(),
             max: match limit {
-                LengthPercentage::Px(px) => Max::fit_content_px(px),
-                LengthPercentage::Percent(p) => Max::fit_content_percent(p / 100.0),
+                LengthPercentage::Px(px) => Max::fit_content_px(*px),
+                LengthPercentage::Percent(p) => Max::fit_content_percent(*p / 100.0),
                 LengthPercentage::Calc {
                     px,
                     percent,
                     non_negative,
-                } => Max::fit_content_calc(calcs.handle(px, percent, non_negative)),
+                } => Max::fit_content_calc(calcs.handle(*px, *percent, *non_negative)),
+                LengthPercentage::Expr(expr) => Max::fit_content_calc(calcs.handle_expr(expr)),
             },
         },
     }
@@ -4379,35 +4400,33 @@ fn button_taffy_style(
 fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
     use taffy::{Dimension, LengthPercentageAuto as Lpa};
 
-    let lp = |v: LengthPercentage| match v {
-        LengthPercentage::Px(px) => taffy::LengthPercentage::length(px),
-        LengthPercentage::Percent(p) => taffy::LengthPercentage::percent(p / 100.0),
+    let lp = |v: &LengthPercentage| match v {
+        LengthPercentage::Px(px) => taffy::LengthPercentage::length(*px),
+        LengthPercentage::Percent(p) => taffy::LengthPercentage::percent(*p / 100.0),
         LengthPercentage::Calc {
             px,
             percent,
             non_negative,
-        } => taffy::LengthPercentage::calc(calcs.handle(px, percent, non_negative)),
+        } => taffy::LengthPercentage::calc(calcs.handle(*px, *percent, *non_negative)),
+        LengthPercentage::Expr(expr) => taffy::LengthPercentage::calc(calcs.handle_expr(expr)),
     };
-    let lpa = |v: LengthPercentageOrAuto| match v {
+    let lpa = |v: &LengthPercentageOrAuto| match v {
         LengthPercentageOrAuto::Auto => Lpa::auto(),
         LengthPercentageOrAuto::LengthPercentage(v) => lp(v).into(),
     };
-    let dimension = |v: LengthPercentageOrAuto| match v {
-        LengthPercentageOrAuto::Auto => Dimension::auto(),
-        LengthPercentageOrAuto::LengthPercentage(v) => lp(v).into(),
-    };
-    let fit_content_limit = |v: LengthPercentage| match v {
-        LengthPercentage::Px(px) => Dimension::fit_content_px(px),
-        LengthPercentage::Percent(p) => Dimension::fit_content_percent(p / 100.0),
+    let fit_content_limit = |v: &LengthPercentage| match v {
+        LengthPercentage::Px(px) => Dimension::fit_content_px(*px),
+        LengthPercentage::Percent(p) => Dimension::fit_content_percent(*p / 100.0),
         LengthPercentage::Calc {
             px,
             percent,
             non_negative,
-        } => Dimension::fit_content_calc(calcs.handle(px, percent, non_negative)),
+        } => Dimension::fit_content_calc(calcs.handle(*px, *percent, *non_negative)),
+        LengthPercentage::Expr(expr) => Dimension::fit_content_calc(calcs.handle_expr(expr)),
     };
-    let sized = |v: Size| match v {
+    let sized = |v: &Size| match v {
         Size::Auto => Dimension::auto(),
-        Size::LengthPercentage(v) => dimension(LengthPercentageOrAuto::LengthPercentage(v)),
+        Size::LengthPercentage(v) => lp(v).into(),
         Size::MinContent => Dimension::min_content(),
         Size::MaxContent => Dimension::max_content(),
         Size::FitContent => Dimension::fit_content(),
@@ -4415,9 +4434,9 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         Size::Stretch => Dimension::stretch(),
     };
     // taffy spells `none` as `auto` here.
-    let max = |v: MaxSize| match v {
+    let max = |v: &MaxSize| match v {
         MaxSize::None => Dimension::auto(),
-        MaxSize::LengthPercentage(v) => dimension(LengthPercentageOrAuto::LengthPercentage(v)),
+        MaxSize::LengthPercentage(v) => lp(v).into(),
         MaxSize::MinContent => Dimension::min_content(),
         MaxSize::MaxContent => Dimension::max_content(),
         MaxSize::FitContent => Dimension::fit_content(),
@@ -4523,7 +4542,7 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         },
         flex_grow: style.flex.flex_grow,
         flex_shrink: style.flex.flex_shrink,
-        flex_basis: match style.flex.flex_basis {
+        flex_basis: match &style.flex.flex_basis {
             FlexBasis::Content => Dimension::content(),
             FlexBasis::Size(size) => sized(size),
         },
@@ -4532,8 +4551,8 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         align_items: item_alignment(style.flex.align_items),
         align_self: style.flex.align_self.map(item_alignment),
         gap: taffy::Size {
-            width: lp(style.flex.column_gap),
-            height: lp(style.flex.row_gap),
+            width: lp(&style.flex.column_gap),
+            height: lp(&style.flex.row_gap),
         },
         box_sizing: match style.box_data.box_sizing {
             BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
@@ -4551,22 +4570,22 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
         },
         aspect_ratio_uses_content_box: style.rare.aspect_ratio.uses_content_box(),
         size: taffy::Size {
-            width: sized(style.box_data.width),
-            height: sized(style.box_data.height),
+            width: sized(&style.box_data.width),
+            height: sized(&style.box_data.height),
         },
         min_size: taffy::Size {
-            width: sized(style.box_data.min_width),
-            height: sized(style.box_data.min_height),
+            width: sized(&style.box_data.min_width),
+            height: sized(&style.box_data.min_height),
         },
         max_size: taffy::Size {
-            width: max(style.box_data.max_width),
-            height: max(style.box_data.max_height),
+            width: max(&style.box_data.max_width),
+            height: max(&style.box_data.max_height),
         },
         margin: taffy::Rect {
-            top: lpa(style.surround.margin.top),
-            right: lpa(style.surround.margin.right),
-            bottom: lpa(style.surround.margin.bottom),
-            left: lpa(style.surround.margin.left),
+            top: lpa(&style.surround.margin.top),
+            right: lpa(&style.surround.margin.right),
+            bottom: lpa(&style.surround.margin.bottom),
+            left: lpa(&style.surround.margin.left),
         },
         // An out-of-flow box goes up to its containing block, which taffy
         // lays it out against; a static one's inset is ignored. A sticky
@@ -4582,10 +4601,10 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             taffy::Rect::auto()
         } else {
             taffy::Rect {
-                top: lpa(style.surround.inset.top),
-                right: lpa(style.surround.inset.right),
-                bottom: lpa(style.surround.inset.bottom),
-                left: lpa(style.surround.inset.left),
+                top: lpa(&style.surround.inset.top),
+                right: lpa(&style.surround.inset.right),
+                bottom: lpa(&style.surround.inset.bottom),
+                left: lpa(&style.surround.inset.left),
             }
         },
         // Read by taffy's block layout only: a flex or grid item doesn't
@@ -4602,10 +4621,10 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             Clear::Both => taffy::Clear::Both,
         },
         padding: taffy::Rect {
-            top: lp(style.surround.padding.top),
-            right: lp(style.surround.padding.right),
-            bottom: lp(style.surround.padding.bottom),
-            left: lp(style.surround.padding.left),
+            top: lp(&style.surround.padding.top),
+            right: lp(&style.surround.padding.right),
+            bottom: lp(&style.surround.padding.bottom),
+            left: lp(&style.surround.padding.left),
         },
         // A scroll container establishes a block formatting context, and
         // a flex item's automatic minimum size is 0; a `clip` axis neither
@@ -4778,7 +4797,7 @@ impl AtomicInlines for InlineChildren<'_, '_, '_> {
 /// `ComputeInlineSizeFromKeyword`). `fit-content` is the room, as `auto`
 /// is: the shrink-to-fit width.
 fn keyword_space(style: &ComputedStyle, space: AvailableSpace) -> AvailableSpace {
-    match style.box_data.width {
+    match &style.box_data.width {
         Size::MinContent => AvailableSpace::MinContent,
         Size::MaxContent => AvailableSpace::MaxContent,
         Size::FitContentLimit(v) => match (v.px(), space) {

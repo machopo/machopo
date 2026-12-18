@@ -339,7 +339,7 @@ pub(crate) fn source_to_css(style: &ComputedStyle, dest: &mut String) {
 pub(crate) fn width_to_css(width: &Sides<BorderImageWidth>, dest: &mut String) {
     sides_to_css(side_refs(width), dest, |value, dest| match value {
         BorderImageWidth::Number(number) => write_number(dest, (*number).into()),
-        BorderImageWidth::LengthPercentage(v) => crate::computed::length_percentage(*v, dest),
+        BorderImageWidth::LengthPercentage(v) => crate::computed::length_percentage(v, dest),
         BorderImageWidth::Auto => dest.push_str("auto"),
     });
 }

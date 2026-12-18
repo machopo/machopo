@@ -70,7 +70,7 @@ impl SpecifiedThickness {
     }
 }
 
-pub(crate) fn computed_thickness_to_css(thickness: TextDecorationThickness, dest: &mut String) {
+pub(crate) fn computed_thickness_to_css(thickness: &TextDecorationThickness, dest: &mut String) {
     match thickness {
         TextDecorationThickness::Auto => dest.push_str("auto"),
         TextDecorationThickness::FromFont => dest.push_str("from-font"),

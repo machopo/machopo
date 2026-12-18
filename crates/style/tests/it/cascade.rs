@@ -71,9 +71,9 @@ fn style_of<'a>(
 
 /// `#id`'s width, which these tests give as `auto` or a length.
 fn width(styles: &BTreeMap<String, Option<ComputedStyle>>, id: &str) -> LengthPercentageOrAuto {
-    match style_of(styles, id).box_data.width {
+    match &style_of(styles, id).box_data.width {
         Size::Auto => LengthPercentageOrAuto::Auto,
-        Size::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
+        Size::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v.clone()),
         other => panic!("#{id}'s width is {other:?}"),
     }
 }
@@ -511,9 +511,9 @@ fn flex_properties() {
         (
             initial.flex.flex_grow,
             initial.flex.flex_shrink,
-            initial.flex.flex_basis
+            &initial.flex.flex_basis
         ),
-        (0.0, 1.0, FlexBasis::Size(Size::Auto))
+        (0.0, 1.0, &FlexBasis::Size(Size::Auto))
     );
     assert_eq!(initial.flex.order, 0);
     assert_eq!(initial.flex.justify_content, ContentAlignment::Normal);
@@ -545,8 +545,8 @@ fn flex_properties() {
         (FlexDirection::Column, FlexWrap::Wrap)
     );
     assert_eq!(
-        (f.flex.row_gap, f.flex.column_gap),
-        (LengthPercentage::Px(3.0), LengthPercentage::Percent(4.0))
+        (&f.flex.row_gap, &f.flex.column_gap),
+        (&LengthPercentage::Px(3.0), &LengthPercentage::Percent(4.0))
     );
     let f = style_of(&s, "flow-wrap-only");
     assert_eq!(
@@ -554,8 +554,8 @@ fn flex_properties() {
         (FlexDirection::Row, FlexWrap::Wrap)
     );
     assert_eq!(
-        (f.flex.row_gap, f.flex.column_gap),
-        (LengthPercentage::Px(5.0), LengthPercentage::Px(5.0))
+        (&f.flex.row_gap, &f.flex.column_gap),
+        (&LengthPercentage::Px(5.0), &LengthPercentage::Px(5.0))
     );
 
     // Every invalid one is dropped; the valid `row-reverse` stays.
@@ -568,8 +568,8 @@ fn flex_properties() {
             i.flex.justify_content,
             i.flex.align_items,
             i.flex.align_self,
-            i.flex.row_gap,
-            i.flex.flex_basis
+            &i.flex.row_gap,
+            &i.flex.flex_basis
         ),
         (
             0.0,
@@ -578,8 +578,8 @@ fn flex_properties() {
             ContentAlignment::Normal,
             ItemAlignment::Normal,
             None,
-            LengthPercentage::ZERO,
-            FlexBasis::Size(Size::Auto)
+            &LengthPercentage::ZERO,
+            &FlexBasis::Size(Size::Auto)
         )
     );
     assert_eq!(i.flex.flex_direction, FlexDirection::RowReverse);
@@ -609,22 +609,22 @@ fn flex_shorthand() {
         (
             style.flex.flex_grow,
             style.flex.flex_shrink,
-            style.flex.flex_basis,
+            style.flex.flex_basis.clone(),
         )
     };
     let percent = |p| FlexBasis::Size(Size::LengthPercentage(LengthPercentage::Percent(p)));
-    let auto = FlexBasis::Size(Size::Auto);
+    let auto = || FlexBasis::Size(Size::Auto);
     let px = |v| FlexBasis::Size(size_px(v));
-    assert_eq!(flex("none"), (0.0, 0.0, auto));
-    assert_eq!(flex("auto"), (1.0, 1.0, auto));
+    assert_eq!(flex("none"), (0.0, 0.0, auto()));
+    assert_eq!(flex("auto"), (1.0, 1.0, auto()));
     assert_eq!(flex("one"), (1.0, 1.0, percent(0.0)));
     assert_eq!(flex("grow-shrink"), (2.0, 0.0, percent(0.0)));
     assert_eq!(flex("zeros"), (0.0, 0.0, px(0.0)));
     assert_eq!(flex("basis-first"), (3.0, 1.0, px(10.0)));
     assert_eq!(flex("basis-only"), (1.0, 1.0, px(80.0)));
-    assert_eq!(flex("initial"), (0.0, 1.0, auto));
+    assert_eq!(flex("initial"), (0.0, 1.0, auto()));
     assert_eq!(flex("invalid"), (3.0, 1.0, percent(0.0)));
-    assert_eq!(flex("negative"), (0.0, 1.0, auto));
+    assert_eq!(flex("negative"), (0.0, 1.0, auto()));
 }
 
 #[test]
@@ -678,19 +678,22 @@ fn values() {
         all.background_color,
         StyleColor::Rgba(Color::rgba(0, 255, 0, 128))
     );
-    assert_eq!(style_of(&s, "one").surround.margin, Sides::all(px(7.0)));
+    assert_eq!(
+        style_of(&s, "one").surround.margin,
+        Sides::all_cloned(px(7.0))
+    );
     assert_eq!(
         style_of(&s, "one").surround.padding,
-        Sides::all(LengthPercentage::ZERO)
+        Sides::all_cloned(LengthPercentage::ZERO)
     );
-    let auto = LengthPercentageOrAuto::Auto;
+    let auto = || LengthPercentageOrAuto::Auto;
     assert_eq!(
         style_of(&s, "two").surround.margin,
         Sides {
             top: px(1.0),
-            right: auto,
+            right: auto(),
             bottom: px(1.0),
-            left: auto
+            left: auto()
         }
     );
     assert_eq!(
@@ -717,12 +720,12 @@ fn css_wide_keywords() {
     assert_eq!(width(&s, "inherit"), px(40.0));
     assert_eq!(
         style_of(&s, "inherit").surround.padding,
-        Sides::all(LengthPercentage::Px(2.0))
+        Sides::all_cloned(LengthPercentage::Px(2.0))
     );
     assert_eq!(width(&s, "initial"), LengthPercentageOrAuto::Auto);
     assert_eq!(
         style_of(&s, "initial").surround.padding,
-        Sides::all(LengthPercentage::ZERO)
+        Sides::all_cloned(LengthPercentage::ZERO)
     );
     // Nothing supported is inherited yet, so `unset` is `initial`.
     assert_eq!(width(&s, "unset"), LengthPercentageOrAuto::Auto);
@@ -751,8 +754,11 @@ fn what_is_ignored() {
     assert_eq!(d.box_data.height, size_px(2.0));
     assert_eq!(d.display, Display::Block);
     // An invalid declaration doesn't override an earlier valid one.
-    assert_eq!(d.surround.padding, Sides::all(LengthPercentage::Px(5.0)));
-    assert_eq!(d.surround.margin, Sides::all(px(0.0)));
+    assert_eq!(
+        d.surround.padding,
+        Sides::all_cloned(LengthPercentage::Px(5.0))
+    );
+    assert_eq!(d.surround.margin, Sides::all_cloned(px(0.0)));
     assert_eq!(d.box_data.min_width, Size::Auto);
     // `type=text/css` is case-insensitive; other types are not CSS.
     assert_eq!(
@@ -1414,10 +1420,10 @@ fn user_agent_box_rules() {
         "<body id=body><p id=p></p><ul id=ul><li><ul id=nested></ul></ul>
          <a id=a href=x></a><hr id=hr><blockquote id=bq></blockquote>",
     );
-    let margin = |id| style_of(&s, id).surround.margin;
-    assert_eq!(margin("body"), Sides::all(px(8.0)));
+    let margin = |id| &style_of(&s, id).surround.margin;
+    assert_eq!(*margin("body"), Sides::all_cloned(px(8.0)));
     assert_eq!(
-        margin("p"),
+        *margin("p"),
         Sides {
             top: px(16.0),
             right: px(0.0),
@@ -1537,13 +1543,13 @@ fn text_decorations_propagate() {
         thickness: TextDecorationThickness::Auto,
         underline_offset: None,
     };
-    assert_eq!(applied("u"), [red_underline]);
+    assert_eq!(applied("u"), std::slice::from_ref(&red_underline));
     // Not inherited, but the ancestors' decorations still apply.
     assert!(!style_of(&s, "child").text_decoration_line.underline);
     assert_eq!(
         applied("child"),
         [
-            red_underline,
+            red_underline.clone(),
             AppliedTextDecoration {
                 lines: TextDecorationLine {
                     line_through: true,
@@ -1900,14 +1906,14 @@ fn flex_values(s: &ComputedStyle) -> String {
             s.flex.flex_wrap,
             s.flex.flex_grow,
             s.flex.flex_shrink,
-            s.flex.flex_basis,
+            &s.flex.flex_basis,
             s.flex.order,
             s.flex.justify_content,
             s.flex.align_content,
             s.flex.align_items,
             s.flex.align_self,
-            s.flex.row_gap,
-            s.flex.column_gap,
+            &s.flex.row_gap,
+            &s.flex.column_gap,
         )
     )
 }
@@ -2001,16 +2007,16 @@ fn position_insets_and_z_index_on_positioned_boxes() {
     assert_eq!(parent.position, Position::Relative);
     assert_eq!(
         [
-            parent.surround.inset.top,
-            parent.surround.inset.right,
-            parent.surround.inset.bottom,
-            parent.surround.inset.left
+            &parent.surround.inset.top,
+            &parent.surround.inset.right,
+            &parent.surround.inset.bottom,
+            &parent.surround.inset.left
         ],
         [
-            px(1.0),
-            LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Percent(2.0)),
-            px(3.0),
-            LengthPercentageOrAuto::Auto
+            &px(1.0),
+            &LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Percent(2.0)),
+            &px(3.0),
+            &LengthPercentageOrAuto::Auto
         ]
     );
     // `z-index` applies to a positioned box, which is a stacking context
@@ -2021,10 +2027,10 @@ fn position_insets_and_z_index_on_positioned_boxes() {
     assert_eq!(
         (
             inherit.position,
-            inherit.surround.inset.top,
+            &inherit.surround.inset.top,
             inherit.box_data.effective_z_index
         ),
-        (Position::Relative, px(1.0), Some(4))
+        (Position::Relative, &px(1.0), Some(4))
     );
     // `-webkit-sticky` is `sticky` (Chrome's alias). A sticky box is in
     // flow, positioned and a stacking context even with `z-index: auto`;
@@ -2050,12 +2056,12 @@ fn position_insets_and_z_index_on_positioned_boxes() {
     let one = style_of(&s, "one");
     assert_eq!(
         [
-            one.surround.inset.top,
-            one.surround.inset.right,
-            one.surround.inset.bottom,
-            one.surround.inset.left
+            &one.surround.inset.top,
+            &one.surround.inset.right,
+            &one.surround.inset.bottom,
+            &one.surround.inset.left
         ],
-        [px(5.0), px(5.0), px(5.0), LengthPercentageOrAuto::Auto]
+        [&px(5.0), &px(5.0), &px(5.0), &LengthPercentageOrAuto::Auto]
     );
 }
 
@@ -2081,13 +2087,13 @@ fn intrinsic_size_keywords() {
     );
     let min = style_of(&s, "min");
     assert_eq!(
-        (min.box_data.width, min.box_data.height),
-        (Size::MinContent, Size::MaxContent)
+        (&min.box_data.width, &min.box_data.height),
+        (&Size::MinContent, &Size::MaxContent)
     );
     let fit = style_of(&s, "fit");
     assert_eq!(
-        (fit.box_data.width, fit.box_data.height),
-        (Size::FitContent, Size::FitContent)
+        (&fit.box_data.width, &fit.box_data.height),
+        (&Size::FitContent, &Size::FitContent)
     );
     assert_eq!(
         style_of(&s, "basis").flex.flex_basis,
@@ -2099,9 +2105,9 @@ fn intrinsic_size_keywords() {
         (
             flex.flex.flex_grow,
             flex.flex.flex_shrink,
-            flex.flex.flex_basis
+            &flex.flex.flex_basis
         ),
-        (1.0, 1.0, FlexBasis::Content)
+        (1.0, 1.0, &FlexBasis::Content)
     );
     let ext = style_of(&s, "ext");
     assert_eq!(ext.box_data.width, Size::Stretch);
@@ -2128,8 +2134,8 @@ fn intrinsic_size_keywords() {
     // is unsupported, and margins do not accept sizing keywords.
     let i = style_of(&s, "invalid");
     assert_eq!(
-        (i.box_data.width, i.box_data.height),
-        (size_px(1.0), size_px(2.0))
+        (&i.box_data.width, &i.box_data.height),
+        (&size_px(1.0), &size_px(2.0))
     );
     assert_eq!(i.box_data.min_width, size_px(3.0));
     assert_eq!(
@@ -2319,13 +2325,13 @@ fn place_and_gap_shorthands() {
         (ContentAlignment::Center, ContentAlignment::FlexEnd)
     );
     assert_eq!(
-        (two.flex.row_gap, two.flex.column_gap),
-        (LengthPercentage::Px(3.0), LengthPercentage::Px(4.0))
+        (&two.flex.row_gap, &two.flex.column_gap),
+        (&LengthPercentage::Px(3.0), &LengthPercentage::Px(4.0))
     );
     let legacy = style_of(&s, "legacy");
     assert_eq!(
-        (legacy.flex.row_gap, legacy.flex.column_gap),
-        (LengthPercentage::Px(5.0), LengthPercentage::Px(6.0))
+        (&legacy.flex.row_gap, &legacy.flex.column_gap),
+        (&LengthPercentage::Px(5.0), &LengthPercentage::Px(6.0))
     );
 }
 

@@ -882,144 +882,11 @@ pub fn fill_mix_weights(raw: &[Option<f64>]) -> Vec<f64> {
 }
 
 /// Rounding mode for [`RelativeMathFn::Round`] (CSS Values 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RelativeRounding {
-    Nearest,
-    Up,
-    Down,
-    ToZero,
-}
+pub type RelativeRounding = crate::calc::CalcRounding;
 
 /// Scalar CSS Values 4 math function retained inside an unresolved
 /// [`RelativeColor`] when `origin` references `currentcolor`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RelativeMathFn {
-    Round(RelativeRounding),
-    Mod,
-    Rem,
-    Abs,
-    Sign,
-    Sin,
-    Cos,
-    Tan,
-    Asin,
-    Acos,
-    Atan,
-    Atan2,
-    Pow,
-    Sqrt,
-    Hypot,
-    Log,
-    Exp,
-}
-
-impl RelativeMathFn {
-    /// Applies this math function to evaluated `f64` operands (`angle_arg` is
-    /// `true` when trig inputs are degrees rather than dimensionless radians).
-    pub fn apply(self, angle_arg: bool, values: &[f64]) -> f64 {
-        let a = values[0];
-        let b = values.get(1).copied();
-        let radians = |v: f64| if angle_arg { v.to_radians() } else { v };
-        match self {
-            Self::Round(rounding) => css_round(rounding, a, b.unwrap_or(1.0)),
-            Self::Mod => css_modulus(a, b.unwrap_or(f64::NAN), true),
-            Self::Rem => css_modulus(a, b.unwrap_or(f64::NAN), false),
-            Self::Abs => a.abs(),
-            Self::Sign => {
-                if a == 0.0 || a.is_nan() {
-                    a
-                } else {
-                    a.signum()
-                }
-            }
-            Self::Sin => radians(a).sin(),
-            Self::Cos => radians(a).cos(),
-            Self::Tan => {
-                let degrees = angle_arg.then(|| a.rem_euclid(360.0));
-                if degrees == Some(90.0) {
-                    f64::INFINITY
-                } else if degrees == Some(270.0) {
-                    f64::NEG_INFINITY
-                } else {
-                    radians(a).tan()
-                }
-            }
-            Self::Asin => a.asin().to_degrees(),
-            Self::Acos => a.acos().to_degrees(),
-            Self::Atan => a.atan().to_degrees(),
-            Self::Atan2 => a.atan2(b.unwrap_or(f64::NAN)).to_degrees(),
-            Self::Pow => a.powf(b.unwrap_or(f64::NAN)),
-            Self::Sqrt => a.sqrt(),
-            Self::Hypot => values.iter().fold(0.0, |sum: f64, v| sum.hypot(*v)),
-            Self::Log => match b {
-                Some(base) => a.ln() / base.ln(),
-                None => a.ln(),
-            },
-            Self::Exp => a.exp(),
-        }
-    }
-}
-
-fn css_round(rounding: RelativeRounding, a: f64, b: f64) -> f64 {
-    if a.is_infinite() && b.is_infinite() {
-        return f64::NAN;
-    }
-    if a.is_infinite() {
-        return a;
-    }
-    if b.is_infinite() {
-        let zero = if a.is_sign_negative() { -0.0 } else { 0.0 };
-        return match rounding {
-            RelativeRounding::Up if a > 0.0 => f64::INFINITY,
-            RelativeRounding::Down if a < 0.0 => f64::NEG_INFINITY,
-            _ => zero,
-        };
-    }
-    let b = b.abs();
-    let lower = (a / b).floor() * b;
-    if lower == a {
-        return a;
-    }
-    let upper = lower + b;
-    let rounded = match rounding {
-        RelativeRounding::Up => upper,
-        RelativeRounding::Down => lower,
-        RelativeRounding::ToZero if a < 0.0 => upper,
-        RelativeRounding::ToZero => lower,
-        RelativeRounding::Nearest if a - lower < upper - a => lower,
-        RelativeRounding::Nearest => upper,
-    };
-    if rounded != 0.0 {
-        rounded
-    } else if rounded == upper {
-        -0.0
-    } else {
-        0.0
-    }
-}
-
-fn css_modulus(a: f64, b: f64, floored: bool) -> f64 {
-    if b == 0.0 || a.is_infinite() {
-        return f64::NAN;
-    }
-    if b.is_infinite() {
-        return if floored && a.is_sign_negative() != b.is_sign_negative() {
-            f64::NAN
-        } else {
-            a
-        };
-    }
-    let r = a % b;
-    if !floored {
-        r
-    } else if r == 0.0 {
-        0.0_f64.copysign(b)
-    } else if (r < 0.0) != (b < 0.0) {
-        r + b
-    } else {
-        r
-    }
-}
+pub type RelativeMathFn = crate::calc::CalcMathFn;
 
 #[inline]
 fn canonical_f64_bits(v: f64) -> u64 {
@@ -1057,24 +924,7 @@ pub enum RelativeChannelExpr {
 
 impl RelativeChannelExpr {
     pub fn eval(&self, channels: [f64; 4]) -> f64 {
-        let nan_min = |a: f64, b: f64| {
-            if a.is_nan() || b.is_nan() {
-                f64::NAN
-            } else if a == 0.0 && b == 0.0 {
-                if a.is_sign_negative() { a } else { b }
-            } else {
-                a.min(b)
-            }
-        };
-        let nan_max = |a: f64, b: f64| {
-            if a.is_nan() || b.is_nan() {
-                f64::NAN
-            } else if a == 0.0 && b == 0.0 {
-                if a.is_sign_positive() { a } else { b }
-            } else {
-                a.max(b)
-            }
-        };
+        use crate::calc::{nan_max_f64 as nan_max, nan_min_f64 as nan_min};
         match self {
             Self::Const(v) => *v,
             Self::Channel(idx) => channels.get(usize::from(*idx)).copied().unwrap_or(0.0),

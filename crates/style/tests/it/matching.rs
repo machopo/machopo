@@ -692,7 +692,11 @@ fn attribute_subject_bloom_handles_present_absent_svg_case_and_cssom_style() {
     let initial_width = page.dom.read(|cx| {
         let wrap = crate::find(cx, page.document.get(cx.gc), "wrap").unwrap();
         let div = cx.first_child(wrap).unwrap();
-        cx.computed_style(div, &page.token).unwrap().box_data.width
+        cx.computed_style(div, &page.token)
+            .unwrap()
+            .box_data
+            .width
+            .clone()
     });
     assert_eq!(initial_width, Size::Auto);
     page.with("wrap", |cx, wrap| {
@@ -705,7 +709,11 @@ fn attribute_subject_bloom_handles_present_absent_svg_case_and_cssom_style() {
     let updated_width = page.dom.read(|cx| {
         let wrap = crate::find(cx, page.document.get(cx.gc), "wrap").unwrap();
         let div = cx.first_child(wrap).unwrap();
-        cx.computed_style(div, &page.token).unwrap().box_data.width
+        cx.computed_style(div, &page.token)
+            .unwrap()
+            .box_data
+            .width
+            .clone()
     });
     assert_eq!(updated_width, px(42.0));
 }

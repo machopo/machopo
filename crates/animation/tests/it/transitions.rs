@@ -38,8 +38,8 @@ fn transitions(properties: &[&str], duration: f32, delay: f32) -> Arc<Transition
 }
 
 fn width(style: &ComputedStyle) -> f32 {
-    match style.box_data.width {
-        Size::LengthPercentage(LengthPercentage::Px(px)) => px,
+    match &style.box_data.width {
+        Size::LengthPercentage(LengthPercentage::Px(px)) => *px,
         other => panic!("{other:?}"),
     }
 }
@@ -393,7 +393,7 @@ fn matching_names() {
         let mut style = ComputedStyle::initial();
         let px = computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(px));
         let margin = &mut style.surround_mut().margin;
-        margin.left = px;
+        margin.left = px.clone();
         margin.top = px;
         style.transitions = transitions(properties, 1.0, 0.0);
         style.transitions_mut().duration = durations.into();

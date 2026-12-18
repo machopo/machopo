@@ -420,17 +420,7 @@ impl LengthPercentage {
         match self {
             Self::Length(length) => ComputedLengthPercentage::Px(length.to_px(cx)),
             Self::Percent(percent) => ComputedLengthPercentage::Percent(clamp(*percent)),
-            Self::Calc(calc) => {
-                let value = calc.compute(cx);
-                match calc.kind {
-                    CalcKind::Percent => ComputedLengthPercentage::Percent(clamp(value.percent)),
-                    _ => ComputedLengthPercentage::Calc {
-                        px: clamp(value.px),
-                        percent: clamp(value.percent),
-                        non_negative: calc.non_negative,
-                    },
-                }
-            }
+            Self::Calc(calc) => calc.compute_length_percentage(cx),
         }
     }
 
@@ -454,7 +444,9 @@ impl LengthPercentage {
             )
         }) {
             return Ok(match calc.kind {
-                CalcKind::Length => Self::Length(Length::Calc(Arc::new(calc))),
+                CalcKind::Length if !calc.contains_percent() => {
+                    Self::Length(Length::Calc(Arc::new(calc)))
+                }
                 _ => Self::Calc(Arc::new(calc)),
             });
         }

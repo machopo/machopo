@@ -41,7 +41,7 @@ struct TextElement {
     servers: [Option<SourceServer>; 2],
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct CharPosition {
     x: Option<LengthPercentage>,
     y: Option<LengthPercentage>,
@@ -158,10 +158,10 @@ impl SourceText {
                 .collect();
             for (k, &i) in mine.iter().enumerate() {
                 let c = &mut chars[i];
-                c.x = lists.x.get(k).copied().or(c.x);
-                c.y = lists.y.get(k).copied().or(c.y);
-                c.dx = lists.dx.get(k).copied().or(c.dx);
-                c.dy = lists.dy.get(k).copied().or(c.dy);
+                c.x = lists.x.get(k).cloned().or_else(|| c.x.take());
+                c.y = lists.y.get(k).cloned().or_else(|| c.y.take());
+                c.dx = lists.dx.get(k).cloned().or_else(|| c.dx.take());
+                c.dy = lists.dy.get(k).cloned().or_else(|| c.dy.take());
                 // Past the list, its last value goes on.
                 if let Some(&last) = lists.rotate.last() {
                     c.rotate = Some(lists.rotate.get(k).copied().unwrap_or(last));
@@ -500,25 +500,25 @@ impl SourceText {
     /// `dy`; a character with an `x` or `y` starts a text chunk, which its
     /// first cluster's `text-anchor` places against its start.
     pub(crate) fn lay_out(&self, viewport: SizeF, glyph_ink: &mut text::GlyphInk) -> SvgText {
-        let resolve = |value: LengthPercentage, base: f32| value.resolve(base);
+        let resolve = |value: &LengthPercentage, base: f32| value.resolve(base);
         let mut pen = PointF::default();
         let mut placed: Vec<PointF> = Vec::with_capacity(self.clusters.len());
         let mut chunks: Vec<usize> = Vec::new();
         for (i, cluster) in self.clusters.iter().enumerate() {
             let c = &self.chars[cluster.char_index];
             let mut starts = i == 0;
-            if let Some(x) = c.x {
+            if let Some(x) = &c.x {
                 pen.x = resolve(x, viewport.width);
                 starts = true;
             }
-            if let Some(y) = c.y {
+            if let Some(y) = &c.y {
                 pen.y = resolve(y, viewport.height);
                 starts = true;
             }
-            if let Some(dx) = c.dx {
+            if let Some(dx) = &c.dx {
                 pen.x += resolve(dx, viewport.width);
             }
-            if let Some(dy) = c.dy {
+            if let Some(dy) = &c.dy {
                 pen.y += resolve(dy, viewport.height);
             }
             if starts {
@@ -601,14 +601,14 @@ impl SourceText {
                     glyphs: Vec::new(),
                     positions: Vec::new(),
                     rotations: Vec::new(),
-                    stroke_width: resolve(style.svg.stroke_width, diagonal).max(0.0),
+                    stroke_width: resolve(&style.svg.stroke_width, diagonal).max(0.0),
                     dashes: style
                         .svg
                         .stroke_dasharray
                         .iter()
-                        .map(|&dash| resolve(dash, diagonal))
+                        .map(|dash| resolve(dash, diagonal))
                         .collect(),
-                    dash_offset: resolve(style.svg.stroke_dashoffset, diagonal),
+                    dash_offset: resolve(&style.svg.stroke_dashoffset, diagonal),
                     fill_server: server(&element.servers[0]),
                     stroke_server: server(&element.servers[1]),
                     bounds: RectF::default(),

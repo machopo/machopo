@@ -1164,12 +1164,12 @@ impl BoxTree {
             BoxSizing::ContentBox => px + inset,
             BoxSizing::BorderBox => px.max(inset),
         };
-        let (width, percent) = match style.box_data.width {
+        let (width, percent) = match &style.box_data.width {
             Size::LengthPercentage(v) if let Some(p) = percent_width(v) => (None, Some(p.max(0.0))),
             Size::LengthPercentage(v) => (v.px().map(border_box), None),
             _ => (None, None),
         };
-        let min_width = match style.box_data.min_width {
+        let min_width = match &style.box_data.min_width {
             Size::LengthPercentage(v) => v.px().map(border_box),
             Size::MinContent => Some(min_content),
             Size::MaxContent => Some(max_content),
@@ -1180,7 +1180,7 @@ impl BoxTree {
         };
         // A `max-width` under the `min-width` is the `min-width` (Blink's
         // `InlineSizesFromStyle`).
-        let max_width = match style.box_data.max_width {
+        let max_width = match &style.box_data.max_width {
             MaxSize::LengthPercentage(v) => v.px().map(border_box),
             MaxSize::MinContent => Some(min_content),
             MaxSize::MaxContent => Some(max_content),
@@ -1298,10 +1298,10 @@ impl BoxTree {
     /// The `width` column definition `def` gives its columns: its own, or
     /// its column group's fixed one if it has none (Blink's
     /// `default_inline_size`).
-    fn column_width(&self, def: ColumnDef) -> Size {
-        let own = self.boxes[def.index].style.box_data.width;
+    fn column_width(&self, def: ColumnDef) -> &Size {
+        let own = &self.boxes[def.index].style.box_data.width;
         match (own, def.group) {
-            (Size::Auto, Some(group)) => match self.boxes[group].style.box_data.width {
+            (Size::Auto, Some(group)) => match &self.boxes[group].style.box_data.width {
                 width @ Size::LengthPercentage(v) if v.px().is_some() => width,
                 _ => own,
             },
@@ -1320,7 +1320,7 @@ impl BoxTree {
             collapsed: style.visibility == Visibility::Collapse,
             ..Column::default()
         };
-        if let Size::LengthPercentage(v) = style.box_data.min_width
+        if let Size::LengthPercentage(v) = &style.box_data.min_width
             && let Some(px) = v.px().filter(|&px| px > 0.0)
         {
             column.min = px;
@@ -1389,7 +1389,7 @@ impl BoxTree {
             let edge = self.cell_edge(cell.index, 0.0);
             let inset =
                 edge.padding.left + edge.padding.right + edge.border.left + edge.border.right;
-            match style.box_data.width {
+            match &style.box_data.width {
                 Size::LengthPercentage(v) if let Some(p) = percent_width(v) => {
                     // A spanning cell shares out its percentage, not its
                     // padding (Blink's).
@@ -1524,17 +1524,17 @@ impl BoxTree {
             BoxSizing::ContentBox => px + inset,
             BoxSizing::BorderBox => px.max(inset),
         };
-        let resolve = |v: LengthPercentage, base: Option<f32>| match v.px() {
+        let resolve = |v: &LengthPercentage, base: Option<f32>| match v.px() {
             Some(px) => Some(px),
             None => base.map(|base| v.resolve(base)),
         };
         let (parent_width, parent_height) = (inputs.parent_size.width, inputs.parent_size.height);
         let available_width = inputs.available_space.width.into_option();
-        let fit_limit = |v: LengthPercentage| {
+        let fit_limit = |v: &LengthPercentage| {
             resolve(v, parent_width)
                 .map(|w| border_box(w, inset_x).min(intrinsic_max).max(table_min))
         };
-        let css_width = match style.box_data.width {
+        let css_width = match &style.box_data.width {
             Size::LengthPercentage(v) => resolve(v, parent_width).map(|w| border_box(w, inset_x)),
             Size::MinContent => Some(table_min),
             Size::MaxContent => Some(intrinsic_max),
@@ -1542,7 +1542,7 @@ impl BoxTree {
             Size::Stretch => available_width.map(|w| w.max(table_min)),
             Size::Auto | Size::FitContent => None,
         };
-        let min_width = match style.box_data.min_width {
+        let min_width = match &style.box_data.min_width {
             Size::LengthPercentage(v) => resolve(v, parent_width).map(|w| border_box(w, inset_x)),
             Size::MinContent => Some(table_min),
             Size::MaxContent => Some(intrinsic_max),
@@ -1551,7 +1551,7 @@ impl BoxTree {
             Size::Stretch => available_width,
             Size::Auto => None,
         };
-        let max_width = match style.box_data.max_width {
+        let max_width = match &style.box_data.max_width {
             MaxSize::LengthPercentage(v) => {
                 resolve(v, parent_width).map(|w| border_box(w, inset_x))
             }
@@ -1565,18 +1565,18 @@ impl BoxTree {
         let stretch_height = || {
             let h = parent_height?;
             let margin_base = parent_width.unwrap_or(0.0);
-            let m = |side: LengthPercentageOrAuto| match side {
+            let m = |side: &LengthPercentageOrAuto| match side {
                 LengthPercentageOrAuto::Auto => 0.0,
                 LengthPercentageOrAuto::LengthPercentage(v) => v.resolve(margin_base),
             };
-            Some((h - m(style.surround.margin.top) - m(style.surround.margin.bottom)).max(0.0))
+            Some((h - m(&style.surround.margin.top) - m(&style.surround.margin.bottom)).max(0.0))
         };
-        let css_height = match style.box_data.height {
+        let css_height = match &style.box_data.height {
             Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
             Size::Stretch => stretch_height(),
             _ => None,
         };
-        let min_height = match style.box_data.min_height {
+        let min_height = match &style.box_data.min_height {
             Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
             Size::Stretch => stretch_height(),
             _ => None,
@@ -1948,7 +1948,8 @@ impl BoxTree {
         let mut sections = Vec::with_capacity(grid.sections.len());
         // Each row group's own fixed `height` (a percentage only takes
         // what the table's `height` leaves, below).
-        let own_height = |tree: &Self, index: usize| match tree.boxes[index].style.box_data.height {
+        let own_height = |tree: &Self, index: usize| match &tree.boxes[index].style.box_data.height
+        {
             Size::LengthPercentage(v) => v.px(),
             _ => None,
         };
@@ -1994,7 +1995,7 @@ impl BoxTree {
         let mut content = content;
         if definite {
             for (section, rows) in grid.sections.iter().zip(sections.iter_mut()) {
-                let Size::LengthPercentage(v) = self.boxes[section.index].style.box_data.height
+                let Size::LengthPercentage(v) = &self.boxes[section.index].style.box_data.height
                 else {
                     continue;
                 };
@@ -2024,7 +2025,7 @@ impl BoxTree {
                 .iter()
                 .zip(&sections)
                 .map(
-                    |(section, rows)| match self.boxes[section.index].style.box_data.height {
+                    |(section, rows)| match &self.boxes[section.index].style.box_data.height {
                         Size::LengthPercentage(v) if v.px().is_none() => 2,
                         Size::LengthPercentage(_) => 1,
                         _ if rows.constrained.iter().any(|&c| c) => 1,
@@ -2251,9 +2252,9 @@ impl BoxTree {
             let style = &self.boxes[usize::from(child)].style;
             !style.is_out_of_flow()
                 && (matches!(style.box_data.height, Size::Stretch)
-                    || matches!(style.box_data.height, Size::LengthPercentage(v) if v.has_percent())
+                    || matches!(&style.box_data.height, Size::LengthPercentage(v) if v.has_percent())
                     || matches!(style.box_data.min_height, Size::Stretch)
-                    || matches!(style.box_data.min_height, Size::LengthPercentage(v) if v.has_percent())
+                    || matches!(&style.box_data.min_height, Size::LengthPercentage(v) if v.has_percent())
                     || matches!(style.box_data.max_height, MaxSize::Stretch))
         });
         let narrowed;
@@ -2406,7 +2407,7 @@ impl BoxTree {
         let mut cells = Vec::new();
         for (r, row) in section.rows.iter().enumerate() {
             let row_style = self.boxes[row.index].style.clone();
-            let own = match row_style.box_data.height {
+            let own = match &row_style.box_data.height {
                 Size::LengthPercentage(v) => v.px(),
                 _ => None,
             };
@@ -2539,7 +2540,7 @@ impl BoxTree {
         }
         let content_height = output.size.height;
         let inset_y = p.top + p.bottom + b.top + b.bottom;
-        let css_height = match style.box_data.height {
+        let css_height = match &style.box_data.height {
             Size::LengthPercentage(v) => v.px().map_or(0.0, |px| match style.box_data.box_sizing {
                 BoxSizing::ContentBox => px + inset_y,
                 BoxSizing::BorderBox => px.max(inset_y),
@@ -2666,12 +2667,12 @@ struct RowCell {
 
 /// A cell's or column's `width` as a percentage: a `calc()` of one and
 /// 0px is the percentage alone, any other `calc()` with one isn't one.
-fn percent_width(v: LengthPercentage) -> Option<f32> {
+fn percent_width(v: &LengthPercentage) -> Option<f32> {
     match v {
-        LengthPercentage::Percent(p) => Some(p),
+        LengthPercentage::Percent(p) => Some(*p),
         LengthPercentage::Calc {
             px: 0.0, percent, ..
-        } => Some(percent),
+        } => Some(*percent),
         _ => None,
     }
 }

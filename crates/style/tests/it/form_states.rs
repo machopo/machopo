@@ -17,7 +17,7 @@ fn px(value: f32) -> Size {
 }
 
 fn width(page: &mut Page, id: &str) -> Size {
-    page.style(id).box_data.width
+    page.style(id).box_data.width.clone()
 }
 
 #[test]
@@ -256,7 +256,7 @@ fn required_optional_read_write_read_only() {
     );
     assert_eq!(width(&mut page, "c"), px(2.0));
     assert_eq!(width(&mut page, "s"), px(2.0));
-    let height = |page: &mut Page, id: &str| page.style(id).box_data.height;
+    let height = |page: &mut Page, id: &str| page.style(id).box_data.height.clone();
     assert_eq!(height(&mut page, "t"), px(1.0));
     assert_eq!(height(&mut page, "a"), px(1.0));
     assert_eq!(height(&mut page, "c"), px(2.0), "`readonly` doesn't apply");
@@ -287,7 +287,7 @@ fn editable_elements_are_read_write() {
          <input id=r readonly></div><div id=plain><i id=i>z</i></div>\
          <div id=kept contenteditable style='overflow-wrap: normal'><i id=k>w</i></div>",
     );
-    let height = |page: &mut Page, id: &str| page.style(id).box_data.height;
+    let height = |page: &mut Page, id: &str| page.style(id).box_data.height.clone();
     for (id, want) in [
         ("host", 1.0),
         ("p", 1.0),
@@ -503,7 +503,10 @@ fn an_options_checked_default_and_disabled() {
     page.with("a", |cx, a| cx.set_attribute(a, "selected", ""));
     page.recalc();
     assert_eq!(
-        (width(&mut page, "a"), page.style("a").box_data.height),
+        (
+            width(&mut page, "a"),
+            page.style("a").box_data.height.clone()
+        ),
         (Size::Auto, px(2.0))
     );
     // Disabled by its select, the select's fieldset: the optgroup noted
@@ -649,9 +652,9 @@ fn validity_and_range_pseudo_classes_and_invalidation() {
          <fieldset id=solo><div id=slot></div></fieldset>\
          <input id=ext form=f1>",
     );
-    let height = |page: &mut Page, id: &str| page.style(id).box_data.height;
-    let margin_left = |page: &mut Page, id: &str| page.style(id).box_data.width;
-    let margin_top = |page: &mut Page, id: &str| page.style(id).box_data.height;
+    let height = |page: &mut Page, id: &str| page.style(id).box_data.height.clone();
+    let margin_left = |page: &mut Page, id: &str| page.style(id).box_data.width.clone();
+    let margin_top = |page: &mut Page, id: &str| page.style(id).box_data.height.clone();
 
     assert_eq!(width(&mut page, "req"), px(20.0));
     assert_eq!(width(&mut page, "f1"), px(20.0));

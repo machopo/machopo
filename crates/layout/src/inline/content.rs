@@ -877,7 +877,7 @@ impl InlineContent {
             breaks,
             layout,
             text_align: container.text_align,
-            text_indent: container.rare_inherited.text_indent,
+            text_indent: container.rare_inherited.text_indent.clone(),
             elements,
             element_spans,
             tag_bytes,
@@ -1226,7 +1226,7 @@ impl InlineContent {
             return *size;
         }
         atomics.count_line_break();
-        let indent = indent_px(self.text_indent, width);
+        let indent = indent_px(&self.text_indent, width);
         let mut beside = bands.clone();
         self.layout.begin_breaking();
         match width {
@@ -1427,7 +1427,7 @@ impl InlineContent {
         }
         // The indent counts, a percentage as 0 (Blink's `ComputeMinMaxSizes`
         // resolves it against an indefinite width).
-        let indent = indent_px(self.text_indent, None);
+        let indent = indent_px(&self.text_indent, None);
         self.resize_for_widths(AvailableSpace::MinContent, atomics);
         atomics.count_content_widths();
         let (mut min, mut max) = self.layout.compute_content_widths(indent);
@@ -1692,7 +1692,7 @@ impl BlockTabs {
 /// (the font's, for `normal`).
 fn vertical_align(cx: &mut TextContext, style: &ComputedStyle) -> VerticalAlign {
     use computed_style::VerticalAlign as Css;
-    match style.box_data.vertical_align {
+    match &style.box_data.vertical_align {
         Css::Baseline => VerticalAlign::Baseline,
         Css::Sub => VerticalAlign::Sub,
         Css::Super => VerticalAlign::Super,
@@ -1702,18 +1702,16 @@ fn vertical_align(cx: &mut TextContext, style: &ComputedStyle) -> VerticalAlign 
         Css::Top => VerticalAlign::Top,
         Css::Bottom => VerticalAlign::Bottom,
         Css::Length(length) => {
-            let mut percent = |p: f32| {
-                let line_height = match style.line_height {
-                    LineHeight::Px(px) => px,
-                    LineHeight::Number(n) => LineHeight::number_px(n, style.font.size),
-                    LineHeight::Normal => normal_line_height(cx, style),
-                };
-                line_height * p / 100.0
+            let mut line_height = || match style.line_height {
+                LineHeight::Px(px) => px,
+                LineHeight::Number(n) => LineHeight::number_px(n, style.font.size),
+                LineHeight::Normal => normal_line_height(cx, style),
             };
             VerticalAlign::Length(match length {
-                LengthPercentage::Px(px) => px,
-                LengthPercentage::Percent(p) => percent(p),
-                LengthPercentage::Calc { px, percent: p, .. } => px + percent(p),
+                LengthPercentage::Px(px) => *px,
+                LengthPercentage::Percent(p) => line_height() * *p / 100.0,
+                LengthPercentage::Calc { px, percent: p, .. } => *px + line_height() * *p / 100.0,
+                LengthPercentage::Expr(expr) => expr.evaluate(line_height()),
             })
         }
     }
@@ -1721,12 +1719,13 @@ fn vertical_align(cx: &mut TextContext, style: &ComputedStyle) -> VerticalAlign 
 
 /// `text-indent` in px for lines broken at `width` (`None`: no definite
 /// width, a percentage is 0).
-fn indent_px(indent: LengthPercentage, width: Option<f32>) -> f32 {
+fn indent_px(indent: &LengthPercentage, width: Option<f32>) -> f32 {
     let percent = |percent: f32| width.map_or(0.0, |width| width * percent / 100.0);
     match indent {
-        LengthPercentage::Px(px) => px,
-        LengthPercentage::Percent(p) => percent(p),
-        LengthPercentage::Calc { px, percent: p, .. } => px + percent(p),
+        LengthPercentage::Px(px) => *px,
+        LengthPercentage::Percent(p) => percent(*p),
+        LengthPercentage::Calc { px, percent: p, .. } => *px + percent(*p),
+        LengthPercentage::Expr(expr) => expr.evaluate(width.unwrap_or(0.0)),
     }
 }
 

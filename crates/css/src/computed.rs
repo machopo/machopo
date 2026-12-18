@@ -142,7 +142,7 @@ fn write_matrix(matrix: &gfx::Transform, dest: &mut String) {
 /// `perspective-origin`'s resolved value: the vanishing point in px against
 /// `border_box` (`ComputedStyleUtils::ValueForPerspectiveOrigin`).
 pub fn resolved_perspective_origin(style: &ComputedStyle, border_box: SizeF) -> String {
-    let origin = style.rare.perspective_origin;
+    let origin = &style.rare.perspective_origin;
     let mut out = String::new();
     write_number(&mut out, origin.x.resolve(border_box.width).into());
     out.push_str("px ");
@@ -156,7 +156,7 @@ pub fn resolved_perspective_origin(style: &ComputedStyle, border_box: SizeF) -> 
 /// `ComputedStyleUtils::ValueForTransformOrigin`), and the depth if it
 /// isn't 0.
 pub fn resolved_transform_origin(style: &ComputedStyle, reference: SizeF) -> String {
-    let origin = style.effects.transform_origin;
+    let origin = &style.effects.transform_origin;
     let mut out = String::new();
     for (i, value) in [
         origin.x.resolve(reference.width),
@@ -221,7 +221,7 @@ pub fn shorthand_from_style(style: &ComputedStyle, property: &str) -> Option<Str
     let rare = &style.rare;
     if rare.text_decoration_thickness != computed_style::TextDecorationThickness::Auto {
         part(&|dest| {
-            crate::text_decor::computed_thickness_to_css(rare.text_decoration_thickness, dest)
+            crate::text_decor::computed_thickness_to_css(&rare.text_decoration_thickness, dest)
         });
     }
     if rare.text_decoration_style != computed_style::TextDecorationStyle::Solid {
@@ -320,15 +320,18 @@ pub fn shorthand_value(property: &str, values: &[(&str, String)]) -> Option<Stri
 }
 
 /// `length`, as a computed length or percentage is written: `10px`, `50%`.
-pub(crate) fn length_percentage(value: LengthPercentage, dest: &mut String) {
+pub(crate) fn length_percentage(value: &LengthPercentage, dest: &mut String) {
     match value {
-        LengthPercentage::Px(px) => px_to_css(px, dest),
+        LengthPercentage::Px(px) => px_to_css(*px, dest),
         LengthPercentage::Percent(percent) => {
-            write_number(dest, percent.into());
+            write_number(dest, (*percent).into());
             dest.push('%');
         }
         LengthPercentage::Calc { px, percent, .. } => {
-            crate::calc::write_computed(px, percent, dest);
+            crate::calc::write_computed(*px, *percent, dest);
+        }
+        LengthPercentage::Expr(expr) => {
+            crate::calc::write_computed_expr(expr, dest);
         }
     }
 }
@@ -377,7 +380,7 @@ fn style_color_to_css(style: &ComputedStyle, value: &StyleColor, dest: &mut Stri
     }
 }
 
-fn size_to_css(size: Size, dest: &mut String) {
+fn size_to_css(size: &Size, dest: &mut String) {
     match size {
         Size::Auto => dest.push_str("auto"),
         Size::LengthPercentage(value) => length_percentage(value, dest),
@@ -393,7 +396,7 @@ fn size_to_css(size: Size, dest: &mut String) {
     }
 }
 
-fn max_size_to_css(size: MaxSize, dest: &mut String) {
+fn max_size_to_css(size: &MaxSize, dest: &mut String) {
     match size {
         MaxSize::None => dest.push_str("none"),
         MaxSize::LengthPercentage(value) => length_percentage(value, dest),
@@ -434,16 +437,16 @@ fn transform_to_css(functions: &[TransformOperation], dest: &mut String) {
         match function {
             TransformOperation::Translate(x, y) => {
                 dest.push_str("translate(");
-                length_percentage(*x, dest);
+                length_percentage(x, dest);
                 dest.push_str(", ");
-                length_percentage(*y, dest);
+                length_percentage(y, dest);
                 dest.push(')');
             }
             TransformOperation::Translate3d(x, y, z) => {
                 dest.push_str("translate3d(");
-                length_percentage(*x, dest);
+                length_percentage(x, dest);
                 dest.push_str(", ");
-                length_percentage(*y, dest);
+                length_percentage(y, dest);
                 dest.push_str(", ");
                 px_to_css(*z, dest);
                 dest.push(')');
@@ -528,7 +531,7 @@ fn transform_to_css(functions: &[TransformOperation], dest: &mut String) {
 fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
     use LonghandId::*;
 
-    let auto_or = |value: LengthPercentageOrAuto, dest: &mut String| match value {
+    let auto_or = |value: &LengthPercentageOrAuto, dest: &mut String| match value {
         LengthPercentageOrAuto::Auto => dest.push_str("auto"),
         LengthPercentageOrAuto::LengthPercentage(value) => length_percentage(value, dest),
     };
@@ -550,25 +553,25 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         ListStyleImage => dest.push_str("none"),
         // The computed value; Chrome's resolved value for a positioned box
         // is the used offset, which needs the box.
-        Top => auto_or(style.surround.inset.top, dest),
-        Right => auto_or(style.surround.inset.right, dest),
-        Bottom => auto_or(style.surround.inset.bottom, dest),
-        Left => auto_or(style.surround.inset.left, dest),
+        Top => auto_or(&style.surround.inset.top, dest),
+        Right => auto_or(&style.surround.inset.right, dest),
+        Bottom => auto_or(&style.surround.inset.bottom, dest),
+        Left => auto_or(&style.surround.inset.left, dest),
         BoxSizing => dest.push_str(box_sizing_name(style.box_data.box_sizing)),
-        Width => size_to_css(style.box_data.width, dest),
-        Height => size_to_css(style.box_data.height, dest),
-        MinWidth => size_to_css(style.box_data.min_width, dest),
-        MinHeight => size_to_css(style.box_data.min_height, dest),
-        MaxWidth => max_size_to_css(style.box_data.max_width, dest),
-        MaxHeight => max_size_to_css(style.box_data.max_height, dest),
-        MarginTop => auto_or(style.surround.margin.top, dest),
-        MarginRight => auto_or(style.surround.margin.right, dest),
-        MarginBottom => auto_or(style.surround.margin.bottom, dest),
-        MarginLeft => auto_or(style.surround.margin.left, dest),
-        PaddingTop => length_percentage(style.surround.padding.top, dest),
-        PaddingRight => length_percentage(style.surround.padding.right, dest),
-        PaddingBottom => length_percentage(style.surround.padding.bottom, dest),
-        PaddingLeft => length_percentage(style.surround.padding.left, dest),
+        Width => size_to_css(&style.box_data.width, dest),
+        Height => size_to_css(&style.box_data.height, dest),
+        MinWidth => size_to_css(&style.box_data.min_width, dest),
+        MinHeight => size_to_css(&style.box_data.min_height, dest),
+        MaxWidth => max_size_to_css(&style.box_data.max_width, dest),
+        MaxHeight => max_size_to_css(&style.box_data.max_height, dest),
+        MarginTop => auto_or(&style.surround.margin.top, dest),
+        MarginRight => auto_or(&style.surround.margin.right, dest),
+        MarginBottom => auto_or(&style.surround.margin.bottom, dest),
+        MarginLeft => auto_or(&style.surround.margin.left, dest),
+        PaddingTop => length_percentage(&style.surround.padding.top, dest),
+        PaddingRight => length_percentage(&style.surround.padding.right, dest),
+        PaddingBottom => length_percentage(&style.surround.padding.bottom, dest),
+        PaddingLeft => length_percentage(&style.surround.padding.left, dest),
         BorderTopWidth => px_to_css(style.border.width.top, dest),
         BorderRightWidth => px_to_css(style.border.width.right, dest),
         BorderBottomWidth => px_to_css(style.border.width.bottom, dest),
@@ -581,12 +584,12 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         BorderRightColor => style_color_to_css(style, &style.border.color.right, dest),
         BorderBottomColor => style_color_to_css(style, &style.border.color.bottom, dest),
         BorderLeftColor => style_color_to_css(style, &style.border.color.left, dest),
-        BorderTopLeftRadius => corner_radius_to_css(style.rare.border_radius.top_left, dest),
-        BorderTopRightRadius => corner_radius_to_css(style.rare.border_radius.top_right, dest),
+        BorderTopLeftRadius => corner_radius_to_css(&style.rare.border_radius.top_left, dest),
+        BorderTopRightRadius => corner_radius_to_css(&style.rare.border_radius.top_right, dest),
         BorderBottomRightRadius => {
-            corner_radius_to_css(style.rare.border_radius.bottom_right, dest)
+            corner_radius_to_css(&style.rare.border_radius.bottom_right, dest)
         }
-        BorderBottomLeftRadius => corner_radius_to_css(style.rare.border_radius.bottom_left, dest),
+        BorderBottomLeftRadius => corner_radius_to_css(&style.rare.border_radius.bottom_left, dest),
         BoxShadow => shadows_to_css(style, &style.effects.box_shadow, true, dest),
         OutlineColor => style_color_to_css(style, &style.rare.outline_color, dest),
         OutlineStyle => dest.push_str(outline_style_name(style.rare.outline_style)),
@@ -610,10 +613,11 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             style.rare.text_decoration_style,
         )),
         TextDecorationColor => style_color_to_css(style, &style.rare.text_decoration_color, dest),
-        TextDecorationThickness => {
-            crate::text_decor::computed_thickness_to_css(style.rare.text_decoration_thickness, dest)
-        }
-        TextUnderlineOffset => match style.rare_inherited.text_underline_offset {
+        TextDecorationThickness => crate::text_decor::computed_thickness_to_css(
+            &style.rare.text_decoration_thickness,
+            dest,
+        ),
+        TextUnderlineOffset => match &style.rare_inherited.text_underline_offset {
             None => dest.push_str("auto"),
             Some(offset) => length_percentage(offset, dest),
         },
@@ -643,15 +647,15 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         Translate => match style.translate() {
             None => dest.push_str("none"),
             Some(t) => {
-                length_percentage(t.x, dest);
+                length_percentage(&t.x, dest);
                 if t.z != 0.0 {
                     dest.push(' ');
-                    length_percentage(t.y, dest);
+                    length_percentage(&t.y, dest);
                     dest.push(' ');
                     px_to_css(t.z, dest);
                 } else if t.y != LengthPercentage::Px(0.0) {
                     dest.push(' ');
-                    length_percentage(t.y, dest);
+                    length_percentage(&t.y, dest);
                 }
             }
         },
@@ -705,10 +709,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             }
         },
         TransformOrigin => {
-            let origin = style.effects.transform_origin;
-            length_percentage(origin.x, dest);
+            let origin = &style.effects.transform_origin;
+            length_percentage(&origin.x, dest);
             dest.push(' ');
-            length_percentage(origin.y, dest);
+            length_percentage(&origin.y, dest);
             if origin.z != 0.0 {
                 dest.push(' ');
                 write_number(dest, origin.z.into());
@@ -723,10 +727,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             Some(d) => px_to_css(d, dest),
         },
         PerspectiveOrigin => {
-            let position = style.rare.perspective_origin;
-            crate::background::position_component_to_css(position.x, dest);
+            let position = &style.rare.perspective_origin;
+            crate::background::position_component_to_css(&position.x, dest);
             dest.push(' ');
-            crate::background::position_component_to_css(position.y, dest);
+            crate::background::position_component_to_css(&position.y, dest);
         }
         BackfaceVisibility => dest.push_str(crate::effects::backface_visibility_name(
             style.effects.backface_visibility,
@@ -736,10 +740,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         )),
         ObjectFit => dest.push_str(crate::serialize::object_fit_name(style.rare.object_fit)),
         ObjectPosition => {
-            let position = style.rare.object_position;
-            crate::background::position_component_to_css(position.x, dest);
+            let position = &style.rare.object_position;
+            crate::background::position_component_to_css(&position.x, dest);
             dest.push(' ');
-            crate::background::position_component_to_css(position.y, dest);
+            crate::background::position_component_to_css(&position.y, dest);
         }
         AspectRatio => crate::serialize::aspect_ratio_to_css(style.rare.aspect_ratio, dest),
         WebkitBoxOrient => dest.push_str(crate::serialize::box_orient_name(style.rare.box_orient)),
@@ -767,7 +771,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         FlexWrap => dest.push_str(flex_wrap_name(style.flex.flex_wrap)),
         FlexGrow => write_number(dest, style.flex.flex_grow.into()),
         FlexShrink => write_number(dest, style.flex.flex_shrink.into()),
-        FlexBasis => match style.flex.flex_basis {
+        FlexBasis => match &style.flex.flex_basis {
             computed_style::FlexBasis::Content => dest.push_str("content"),
             computed_style::FlexBasis::Size(size) => size_to_css(size, dest),
         },
@@ -779,8 +783,8 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             None => dest.push_str("auto"),
             Some(alignment) => dest.push_str(item_alignment_name(alignment)),
         },
-        RowGap => length_percentage(style.flex.row_gap, dest),
-        ColumnGap => length_percentage(style.flex.column_gap, dest),
+        RowGap => length_percentage(&style.flex.row_gap, dest),
+        ColumnGap => length_percentage(&style.flex.column_gap, dest),
         GridTemplateColumns => track_list_to_css(&style.rare.grid_template_columns, dest),
         GridTemplateRows => track_list_to_css(&style.rare.grid_template_rows, dest),
         GridAutoColumns => track_sizes_to_css(&style.rare.grid_auto_columns, dest),
@@ -864,7 +868,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         TextAlign => dest.push_str(text_align_name(style.text_align)),
         Direction => dest.push_str(direction_name(style.rare_inherited.direction)),
         UnicodeBidi => dest.push_str(unicode_bidi_name(style.unicode_bidi)),
-        VerticalAlign => match style.box_data.vertical_align {
+        VerticalAlign => match &style.box_data.vertical_align {
             computed_style::VerticalAlign::Length(length) => length_percentage(length, dest),
             keyword => dest.push_str(vertical_align_name(keyword)),
         },
@@ -882,7 +886,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             computed_style::TabSize::Spaces(spaces) => write_number(dest, spaces.into()),
             computed_style::TabSize::Px(px) => px_to_css(px, dest),
         },
-        TextIndent => length_percentage(style.rare_inherited.text_indent, dest),
+        TextIndent => length_percentage(&style.rare_inherited.text_indent, dest),
         WordBreak => dest.push_str(word_break_name(style.rare_inherited.word_break)),
         OverflowWrap => dest.push_str(overflow_wrap_name(style.rare_inherited.overflow_wrap)),
         Fill => paint_to_css(style, &style.svg.fill, dest),
@@ -894,7 +898,7 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         FillRule => dest.push_str(fill_rule_name(style.svg.fill_rule)),
         ClipRule => dest.push_str(fill_rule_name(style.svg.clip_rule)),
         TextAnchor => dest.push_str(crate::serialize::text_anchor_name(style.svg.text_anchor)),
-        StrokeWidth => length_percentage(style.svg.stroke_width, dest),
+        StrokeWidth => length_percentage(&style.svg.stroke_width, dest),
         StrokeLinecap => dest.push_str(stroke_linecap_name(style.svg.stroke_linecap)),
         StrokeLinejoin => dest.push_str(stroke_linejoin_name(style.svg.stroke_linejoin)),
         StrokeMiterlimit => write_number(dest, style.svg.stroke_miterlimit.into()),
@@ -906,17 +910,17 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
                 if i > 0 {
                     dest.push_str(", ");
                 }
-                length_percentage(*dash, dest);
+                length_percentage(dash, dest);
             }
         }
-        StrokeDashoffset => length_percentage(style.svg.stroke_dashoffset, dest),
-        Cx => length_percentage(style.svg_non_inherited.cx, dest),
-        Cy => length_percentage(style.svg_non_inherited.cy, dest),
-        R => length_percentage(style.svg_non_inherited.r, dest),
-        Rx => auto_or(style.svg_non_inherited.rx, dest),
-        Ry => auto_or(style.svg_non_inherited.ry, dest),
-        X => length_percentage(style.svg_non_inherited.x, dest),
-        Y => length_percentage(style.svg_non_inherited.y, dest),
+        StrokeDashoffset => length_percentage(&style.svg.stroke_dashoffset, dest),
+        Cx => length_percentage(&style.svg_non_inherited.cx, dest),
+        Cy => length_percentage(&style.svg_non_inherited.cy, dest),
+        R => length_percentage(&style.svg_non_inherited.r, dest),
+        Rx => auto_or(&style.svg_non_inherited.rx, dest),
+        Ry => auto_or(&style.svg_non_inherited.ry, dest),
+        X => length_percentage(&style.svg_non_inherited.x, dest),
+        Y => length_percentage(&style.svg_non_inherited.y, dest),
         D => d_to_css(style.svg_non_inherited.d.as_deref(), dest),
         Visibility => dest.push_str(visibility_name(style.visibility)),
         WebkitTextSecurity => dest.push_str(crate::serialize::text_security_name(
@@ -1103,10 +1107,10 @@ fn contain_intrinsic_size_to_css(value: computed_style::ContainIntrinsicSize, de
 }
 
 /// One radius when both are the same, else both.
-fn corner_radius_to_css(radius: computed_style::CornerRadius, dest: &mut String) {
-    length_percentage(radius.x, dest);
+fn corner_radius_to_css(radius: &computed_style::CornerRadius, dest: &mut String) {
+    length_percentage(&radius.x, dest);
     if radius.y != radius.x {
         dest.push(' ');
-        length_percentage(radius.y, dest);
+        length_percentage(&radius.y, dest);
     }
 }

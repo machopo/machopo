@@ -180,7 +180,7 @@ fn shorthands_substitute_into_each_longhand() {
         }
     );
     // The shorthand doesn't substitute: every longhand is `unset`.
-    assert_eq!(s["b"].surround.margin, Sides::all(lp(0.0)));
+    assert_eq!(s["b"].surround.margin, Sides::all_cloned(lp(0.0)));
     assert_eq!(s["c"].border.width, Sides::all(2.0));
     assert_eq!(s["c"].border.color.top, StyleColor::Rgba(rgb(1, 2, 3)));
     // A longhand that doesn't substitute: only it is `unset`.

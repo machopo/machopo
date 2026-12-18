@@ -220,7 +220,7 @@ pub(crate) struct LayerPaint {
 }
 
 /// `length`, against `basis` for a percentage.
-fn resolve(length: LengthPercentage, basis: f32) -> f32 {
+fn resolve(length: &LengthPercentage, basis: f32) -> f32 {
     length.resolve(basis)
 }
 
@@ -254,7 +254,7 @@ impl Natural {
 /// `background-size` gives, an axis it leaves `auto` through the natural
 /// ratio, else the natural dimension, else the positioning area's; `cover`
 /// and `contain` scale the ratio to the area, without one the area.
-fn tile_size(size: BackgroundSize, natural: Natural, area: SizeF) -> SizeF {
+fn tile_size(size: &BackgroundSize, natural: Natural, area: SizeF) -> SizeF {
     let ratio = natural.ratio.filter(|r| *r > 0.0 && r.is_finite());
     match size {
         BackgroundSize::Cover | BackgroundSize::Contain => {
@@ -267,7 +267,7 @@ fn tile_size(size: BackgroundSize, natural: Natural, area: SizeF) -> SizeF {
                 _ => SizeF::new(r, 1.0),
             };
             let (sx, sy) = (area.width / n.width, area.height / n.height);
-            let scale = if size == BackgroundSize::Cover {
+            let scale = if *size == BackgroundSize::Cover {
                 sx.max(sy)
             } else {
                 sx.min(sy)
@@ -275,7 +275,7 @@ fn tile_size(size: BackgroundSize, natural: Natural, area: SizeF) -> SizeF {
             SizeF::new(n.width * scale, n.height * scale)
         }
         BackgroundSize::Explicit(width, height) => {
-            let length = |v: LengthPercentageOrAuto, basis: f32| match v {
+            let length = |v: &LengthPercentageOrAuto, basis: f32| match v {
                 LengthPercentageOrAuto::Auto => None,
                 LengthPercentageOrAuto::LengthPercentage(v) => Some(resolve(v, basis).max(0.0)),
             };
@@ -294,7 +294,7 @@ fn tile_size(size: BackgroundSize, natural: Natural, area: SizeF) -> SizeF {
                     (Some(w), None, Some(r)) => SizeF::new(w, w / r),
                     (None, Some(h), Some(r)) => SizeF::new(h * r, h),
                     // A ratio alone: contained in the area.
-                    (None, None, Some(_)) => tile_size(BackgroundSize::Contain, natural, area),
+                    (None, None, Some(_)) => tile_size(&BackgroundSize::Contain, natural, area),
                     (w, h, None) => SizeF::new(w.unwrap_or(area.width), h.unwrap_or(area.height)),
                 },
             }
@@ -320,7 +320,7 @@ fn axis(
     size: f32,
     origin: f32,
     extent: f32,
-    position: computed_style::PositionComponent,
+    position: &computed_style::PositionComponent,
 ) -> Axis {
     let positioned = origin + position.resolve(extent - size);
     match repeat {
@@ -417,10 +417,10 @@ pub(crate) fn layer_paint(
         return None;
     }
     let area = SizeF::new(positioning.width, positioning.height);
-    let mut tile = tile_size(layer.size, natural, area);
+    let mut tile = tile_size(&layer.size, natural, area);
     let (repeat_x, repeat_y) = layer.repeat;
-    let auto = |v: LengthPercentageOrAuto| v == LengthPercentageOrAuto::Auto;
-    let (auto_width, auto_height) = match layer.size {
+    let auto = |v: &LengthPercentageOrAuto| *v == LengthPercentageOrAuto::Auto;
+    let (auto_width, auto_height) = match &layer.size {
         BackgroundSize::Explicit(w, h) => (auto(w), auto(h)),
         _ => (false, false),
     };
@@ -455,14 +455,14 @@ pub(crate) fn layer_paint(
         tile.width,
         positioning.x,
         area.width,
-        layer.position_x,
+        &layer.position_x,
     );
     let y = axis(
         repeat_y,
         tile.height,
         positioning.y,
         area.height,
-        layer.position_y,
+        &layer.position_y,
     );
     // The tile starts on a device pixel, as Blink snaps the phase.
     let tile_rect = RectF::new(snap(x.start), snap(y.start), x.size, y.size);
@@ -532,13 +532,13 @@ pub(crate) fn gradient_shader(
     size: SizeF,
 ) -> GradientShader {
     let (w, h) = (size.width, size.height);
-    match gradient.kind {
+    match &gradient.kind {
         GradientKind::Linear(direction) => {
             // The direction as an angle, clockwise from up: a corner's is
             // perpendicular to the diagonal between the two corners next
             // to it, into its quadrant (Blink turns it into an angle too,
             // so a corner and its angle draw the same pixels).
-            let degrees = match direction {
+            let degrees = match *direction {
                 LinearDirection::Angle(degrees) => f64::from(degrees),
                 LinearDirection::To(x, y) => {
                     let sx = match x {
@@ -589,7 +589,7 @@ pub(crate) fn gradient_shader(
             position,
         } => {
             let center = PointF::new(position.x.resolve(w), position.y.resolve(h));
-            let (rx, ry) = radii(shape, extent, center, size);
+            let (rx, ry) = radii(*shape, extent, center, size);
             // A degenerate shape is drawn as a tiny one: the last color
             // everywhere, as css-images asks.
             const TINY: f32 = 1e-3;
@@ -625,7 +625,7 @@ fn tile_mode(gradient: &Gradient) -> TileMode {
 }
 
 /// A radial gradient's ending shape's radii (css-images 3, "radial-size").
-fn radii(shape: RadialShape, size: RadialSize, center: PointF, area: SizeF) -> (f32, f32) {
+fn radii(shape: RadialShape, size: &RadialSize, center: PointF, area: SizeF) -> (f32, f32) {
     let (w, h) = (area.width, area.height);
     let (left, right, top, bottom) = (
         center.x.abs(),
@@ -638,13 +638,13 @@ fn radii(shape: RadialShape, size: RadialSize, center: PointF, area: SizeF) -> (
         (pick(left, right), pick(top, bottom))
     };
     match size {
-        RadialSize::Circle(r) => (r, r),
+        RadialSize::Circle(r) => (*r, *r),
         RadialSize::Ellipse(x, y) => (resolve(x, w), resolve(y, h)),
         RadialSize::ClosestSide | RadialSize::FarthestSide => {
-            let (x, y) = side(size == RadialSize::ClosestSide);
+            let (x, y) = side(*size == RadialSize::ClosestSide);
             match shape {
                 RadialShape::Circle => {
-                    let r = if size == RadialSize::ClosestSide {
+                    let r = if *size == RadialSize::ClosestSide {
                         x.min(y)
                     } else {
                         x.max(y)
@@ -655,7 +655,7 @@ fn radii(shape: RadialShape, size: RadialSize, center: PointF, area: SizeF) -> (
             }
         }
         RadialSize::ClosestCorner | RadialSize::FarthestCorner => {
-            let closest = size == RadialSize::ClosestCorner;
+            let closest = *size == RadialSize::ClosestCorner;
             // The corner's offsets from the center: the nearest (or
             // farthest) side on each axis.
             let (dx, dy) = side(closest);
@@ -698,7 +698,7 @@ fn place_stops(
             GradientItem::Stop(color, position) => {
                 stops.push((
                     style.resolve_css(color),
-                    position.map(|p| resolve(p, length)),
+                    position.as_ref().map(|p| resolve(p, length)),
                 ));
             }
             GradientItem::Hint(position) => {
@@ -707,7 +707,7 @@ fn place_stops(
                     reason = "a hint comes after a stop (the gradient's grammar)"
                 )]
                 let after = stops.len() - 1;
-                hints.push((after, resolve(*position, length)))
+                hints.push((after, resolve(position, length)))
             }
         }
     }
@@ -1151,31 +1151,31 @@ mod tests {
     fn sizes_keep_the_ratio_unless_both_are_given() {
         let natural = Natural::of_size(SizeF::new(40.0, 20.0));
         let area = SizeF::new(100.0, 100.0);
-        let auto = LengthPercentageOrAuto::Auto;
-        let size = |w, h| tile_size(BackgroundSize::Explicit(w, h), natural, area);
-        assert_eq!(size(auto, auto), SizeF::new(40.0, 20.0));
-        assert_eq!(size(px(80.0), auto), SizeF::new(80.0, 40.0));
-        assert_eq!(size(auto, px(10.0)), SizeF::new(20.0, 10.0));
+        let auto = || LengthPercentageOrAuto::Auto;
+        let size = |w, h| tile_size(&BackgroundSize::Explicit(w, h), natural, area);
+        assert_eq!(size(auto(), auto()), SizeF::new(40.0, 20.0));
+        assert_eq!(size(px(80.0), auto()), SizeF::new(80.0, 40.0));
+        assert_eq!(size(auto(), px(10.0)), SizeF::new(20.0, 10.0));
         assert_eq!(size(px(10.0), px(30.0)), SizeF::new(10.0, 30.0));
         assert_eq!(
-            tile_size(BackgroundSize::Cover, natural, area),
+            tile_size(&BackgroundSize::Cover, natural, area),
             SizeF::new(200.0, 100.0)
         );
         assert_eq!(
-            tile_size(BackgroundSize::Contain, natural, area),
+            tile_size(&BackgroundSize::Contain, natural, area),
             SizeF::new(100.0, 50.0)
         );
         // A gradient has no natural size: the area's.
         assert_eq!(
             tile_size(
-                BackgroundSize::Explicit(px(10.0), auto),
+                &BackgroundSize::Explicit(px(10.0), auto()),
                 Natural::default(),
                 area
             ),
             SizeF::new(10.0, 100.0)
         );
         assert_eq!(
-            tile_size(BackgroundSize::Cover, Natural::default(), area),
+            tile_size(&BackgroundSize::Cover, Natural::default(), area),
             area
         );
     }
@@ -1185,36 +1185,36 @@ mod tests {
     #[test]
     fn sizes_from_what_an_svg_image_has() {
         let area = SizeF::new(60.0, 30.0);
-        let auto = LengthPercentageOrAuto::Auto;
+        let auto = || LengthPercentageOrAuto::Auto;
         let natural = |width, height, ratio| Natural {
             width,
             height,
             ratio,
         };
-        let size = |n, w, h| tile_size(BackgroundSize::Explicit(w, h), n, area);
+        let size = |n, w, h| tile_size(&BackgroundSize::Explicit(w, h), n, area);
         // A ratio alone: contained.
         let square = natural(None, None, Some(1.0));
-        assert_eq!(size(square, auto, auto), SizeF::new(30.0, 30.0));
-        assert_eq!(size(square, px(10.0), auto), SizeF::new(10.0, 10.0));
+        assert_eq!(size(square, auto(), auto()), SizeF::new(30.0, 30.0));
+        assert_eq!(size(square, px(10.0), auto()), SizeF::new(10.0, 10.0));
         // Neither: the area's, or what is given of it.
         let none = natural(None, None, None);
-        assert_eq!(size(none, auto, auto), area);
-        assert_eq!(size(none, px(10.0), auto), SizeF::new(10.0, 30.0));
+        assert_eq!(size(none, auto(), auto()), area);
+        assert_eq!(size(none, px(10.0), auto()), SizeF::new(10.0, 30.0));
         // One dimension: the other through the ratio, else the area's.
         assert_eq!(
-            size(natural(Some(20.0), None, Some(2.0)), auto, auto),
+            size(natural(Some(20.0), None, Some(2.0)), auto(), auto()),
             SizeF::new(20.0, 10.0)
         );
         assert_eq!(
-            size(natural(None, Some(20.0), Some(2.0)), auto, auto),
+            size(natural(None, Some(20.0), Some(2.0)), auto(), auto()),
             SizeF::new(40.0, 20.0)
         );
         assert_eq!(
-            size(natural(Some(20.0), None, None), auto, auto),
+            size(natural(Some(20.0), None, None), auto(), auto()),
             SizeF::new(20.0, 30.0)
         );
         assert_eq!(
-            tile_size(BackgroundSize::Cover, square, area),
+            tile_size(&BackgroundSize::Cover, square, area),
             SizeF::new(60.0, 60.0)
         );
     }
@@ -1222,7 +1222,7 @@ mod tests {
     #[test]
     fn space_and_round_fit_whole_tiles() {
         let start = PositionComponent::START;
-        let space = axis(BackgroundRepeat::Space, 30.0, 5.0, 100.0, start);
+        let space = axis(BackgroundRepeat::Space, 30.0, 5.0, 100.0, &start);
         // Three fit: 10px left over, shared by the two gaps.
         assert_eq!(
             (space.start, space.spacing, space.repeats),
@@ -1233,7 +1233,7 @@ mod tests {
             60.0,
             0.0,
             100.0,
-            PositionComponent::CENTER,
+            &PositionComponent::CENTER,
         );
         assert_eq!((one.start, one.repeats), (20.0, false));
         assert_eq!(rounded(30.0, 100.0), 100.0 / 3.0);
@@ -1472,7 +1472,7 @@ mod tests {
         let with_method = |items: Vec<GradientItem>,
                            method: Option<ColorInterpolationMethod>,
                            repeating: bool| Gradient {
-            kind: to_bottom,
+            kind: to_bottom.clone(),
             interpolation: method,
             repeating,
             items: items.into(),
@@ -1673,20 +1673,25 @@ mod tests {
         let center = PointF::new(20.0, 30.0);
         let area = SizeF::new(100.0, 50.0);
         assert_eq!(
-            radii(RadialShape::Ellipse, RadialSize::ClosestSide, center, area),
+            radii(RadialShape::Ellipse, &RadialSize::ClosestSide, center, area),
             (20.0, 20.0)
         );
         assert_eq!(
-            radii(RadialShape::Circle, RadialSize::FarthestSide, center, area),
+            radii(RadialShape::Circle, &RadialSize::FarthestSide, center, area),
             (80.0, 80.0)
         );
         assert_eq!(
-            radii(RadialShape::Circle, RadialSize::ClosestCorner, center, area),
+            radii(
+                RadialShape::Circle,
+                &RadialSize::ClosestCorner,
+                center,
+                area
+            ),
             (800.0f32.sqrt(), 800.0f32.sqrt())
         );
         let (rx, ry) = radii(
             RadialShape::Ellipse,
-            RadialSize::FarthestCorner,
+            &RadialSize::FarthestCorner,
             center,
             area,
         );
@@ -1695,7 +1700,7 @@ mod tests {
         assert_eq!(
             radii(
                 RadialShape::Ellipse,
-                RadialSize::Ellipse(LengthPercentage::Percent(50.0), LengthPercentage::Px(5.0)),
+                &RadialSize::Ellipse(LengthPercentage::Percent(50.0), LengthPercentage::Px(5.0)),
                 center,
                 area
             ),

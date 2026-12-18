@@ -35,6 +35,7 @@
 )]
 
 mod animation;
+mod calc;
 mod color_space;
 mod path_data;
 mod variables;
@@ -45,6 +46,10 @@ pub use crate::animation::{
     AnimationName, AnimationPlayState, AnimationRangeBoundary, AnimationTimeline, AnimationTiming,
     Animations, EasingFunction, FillMode, LinearStop, PlaybackDirection, StepPosition,
     TransitionBehavior, TransitionProperty, Transitions,
+};
+pub use crate::calc::{
+    CalcExprNode, CalcExpression, CalcMathFn, CalcRounding, css_modulus, css_round, nan_max_f32,
+    nan_max_f64, nan_min_f32, nan_min_f64,
 };
 pub use crate::color_space::{
     ColorInterpolationMethod, ColorMix, ColorMixItem, ColorSpace, ComputedColor, CssColor,
@@ -90,8 +95,11 @@ pub fn clamp_css_length(px: f32) -> f32 {
 }
 
 /// `<length-percentage>`, computed: absolute lengths in px, within
-/// [`clamp_css_length`]'s range.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// [`clamp_css_length`]'s range. Inline variants cover pure lengths, pure
+/// percentages, and linear `px + percent` sums with zero heap allocation;
+/// non-linear mixed math functions (`min()`, `max()`, `clamp()`, `round()`,
+/// ...) are held behind `Arc` in [`Self::Expr`].
+#[derive(Debug, Clone)]
 pub enum LengthPercentage {
     Px(f32),
     Percent(f32),
@@ -104,6 +112,34 @@ pub enum LengthPercentage {
         percent: f32,
         non_negative: bool,
     },
+    /// A computed math expression tree mixing lengths and percentages (Blink's
+    /// `CalculationValue` holding a `CalculationExpressionNode` tree).
+    Expr(Arc<CalcExpression>),
+}
+
+const _: () = assert!(std::mem::size_of::<LengthPercentage>() == 16);
+
+impl PartialEq for LengthPercentage {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Px(a), Self::Px(b)) => a == b,
+            (Self::Percent(a), Self::Percent(b)) => a == b,
+            (
+                Self::Calc {
+                    px: ap,
+                    percent: apc,
+                    non_negative: ann,
+                },
+                Self::Calc {
+                    px: bp,
+                    percent: bpc,
+                    non_negative: bnn,
+                },
+            ) => ap == bp && apc == bpc && ann == bnn,
+            (Self::Expr(a), Self::Expr(b)) => arc_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl LengthPercentage {
@@ -112,40 +148,62 @@ impl LengthPercentage {
     /// Its length in px, percentages of `basis`: in the range a computed
     /// length is (Blink's `CalculationValue::Evaluate`, then its
     /// `LayoutUnit`).
-    pub fn resolve(self, basis: f32) -> f32 {
+    pub fn resolve(&self, basis: f32) -> f32 {
         let v = match self {
-            Self::Px(px) => px,
-            Self::Percent(percent) => percent / 100.0 * basis,
+            Self::Px(px) => *px,
+            Self::Percent(percent) => *percent / 100.0 * basis,
             Self::Calc {
                 px,
                 percent,
                 non_negative,
             } => {
-                let v = px + percent / 100.0 * basis;
-                if non_negative { v.max(0.0) } else { v }
+                let v = *px + *percent / 100.0 * basis;
+                if *non_negative { v.max(0.0) } else { v }
             }
+            Self::Expr(expr) => return expr.evaluate(basis),
         };
         clamp_css_length(v)
     }
 
     /// Its length in px if it needs no basis: a length, not a percentage
     /// or a `calc()` with one.
-    pub fn px(self) -> Option<f32> {
+    pub fn px(&self) -> Option<f32> {
         match self {
-            Self::Px(px) => Some(px),
-            Self::Percent(_) | Self::Calc { .. } => None,
+            Self::Px(px) => Some(*px),
+            Self::Percent(_) | Self::Calc { .. } | Self::Expr(_) => None,
         }
     }
 
-    /// Whether it depends on a basis (a percentage, or a `calc()` with
+    /// Whether it depends on a basis (a percentage, or a math expression with
     /// one): what layout treats as `auto` where there is no definite one.
-    pub fn has_percent(self) -> bool {
+    pub fn has_percent(&self) -> bool {
         !matches!(self, Self::Px(_))
+    }
+
+    /// Enforces non-negativity on this value (clamping inline leaves to `>= 0`
+    /// and setting `non_negative = true` on `Calc` / `Expr`).
+    pub fn clamp_non_negative(&mut self) {
+        match self {
+            Self::Px(px) => *px = px.max(0.0),
+            Self::Percent(percent) => *percent = percent.max(0.0),
+            Self::Calc { non_negative, .. } => *non_negative = true,
+            Self::Expr(expr) => {
+                if !expr.non_negative {
+                    Arc::make_mut(expr).non_negative = true;
+                }
+            }
+        }
+    }
+
+    /// Returns a copy of `self` with non-negativity enforced.
+    pub fn into_non_negative(mut self) -> Self {
+        self.clamp_non_negative();
+        self
     }
 }
 
 /// `auto | <length-percentage>`: `margin-*`, `top`, `right`, `bottom`, `left`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LengthPercentageOrAuto {
     Auto,
     LengthPercentage(LengthPercentage),
@@ -154,7 +212,7 @@ pub enum LengthPercentageOrAuto {
 /// `width`, `height`, `min-width`, `min-height` (css-sizing 3/4): `auto`,
 /// a length or percentage, an intrinsic size keyword, `fit-content(<lp>)`,
 /// or `stretch` (Blink's `Length`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Size {
     Auto,
     LengthPercentage(LengthPercentage),
@@ -167,7 +225,7 @@ pub enum Size {
 
 impl Size {
     /// The length or percentage, if it is one.
-    pub fn length_percentage(self) -> Option<LengthPercentage> {
+    pub fn length_percentage(&self) -> Option<&LengthPercentage> {
         match self {
             Self::LengthPercentage(v) => Some(v),
             _ => None,
@@ -177,7 +235,7 @@ impl Size {
 
 /// `max-width` / `max-height` (css-sizing 3/4): `none`, a length or
 /// percentage, an intrinsic size keyword, `fit-content(<lp>)`, or `stretch`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MaxSize {
     None,
     LengthPercentage(LengthPercentage),
@@ -190,7 +248,7 @@ pub enum MaxSize {
 
 impl MaxSize {
     /// The length or percentage, if it is one.
-    pub fn length_percentage(self) -> Option<LengthPercentage> {
+    pub fn length_percentage(&self) -> Option<&LengthPercentage> {
         match self {
             Self::LengthPercentage(v) => Some(v),
             _ => None,
@@ -294,7 +352,7 @@ impl ContainIntrinsicSize {
 }
 
 /// `flex-basis`: `content`, or a size as for `width`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FlexBasis {
     Content,
     Size(Size),
@@ -302,7 +360,7 @@ pub enum FlexBasis {
 
 /// `<track-breadth>` (css-grid 2): how big a grid track wants to be. `L`
 /// is the length type: computed here, as declared in `style`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TrackBreadth<L = LengthPercentage> {
     LengthPercentage(L),
     /// `fr`: a share of the free space.
@@ -313,7 +371,7 @@ pub enum TrackBreadth<L = LengthPercentage> {
 }
 
 /// `<track-size>`: a breadth, `minmax()` or `fit-content()`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TrackSize<L = LengthPercentage> {
     Breadth(TrackBreadth<L>),
     MinMax(TrackBreadth<L>, TrackBreadth<L>),
@@ -1004,7 +1062,7 @@ impl TransformOperation {
     /// The function as a 4×4 `f64` matrix, percentages against `basis` (the
     /// reference box's size).
     pub fn matrix(&self, basis: SizeF) -> Transform {
-        match *self {
+        match self {
             Self::Translate(x, y) => Transform::translate(
                 f64::from(x.resolve(basis.width)),
                 f64::from(y.resolve(basis.height)),
@@ -1012,34 +1070,35 @@ impl TransformOperation {
             Self::Translate3d(x, y, z) => Transform::translate_3d(
                 f64::from(x.resolve(basis.width)),
                 f64::from(y.resolve(basis.height)),
-                f64::from(z),
+                f64::from(*z),
             ),
-            Self::Scale(x, y) => Transform::scale(f64::from(x), f64::from(y)),
-            Self::Scale3d(x, y, z) => Transform::scale_3d(f64::from(x), f64::from(y), f64::from(z)),
-            Self::Rotate(degrees) => Transform::rotate_z(f64::from(degrees)),
-            Self::Rotate3d(x, y, z, degrees) => {
-                Transform::rotate_3d(f64::from(x), f64::from(y), f64::from(z), f64::from(degrees))
+            Self::Scale(x, y) => Transform::scale(f64::from(*x), f64::from(*y)),
+            Self::Scale3d(x, y, z) => {
+                Transform::scale_3d(f64::from(*x), f64::from(*y), f64::from(*z))
             }
-            Self::Skew(x, y) => Transform::skew(f64::from(x), f64::from(y)),
-            Self::SkewX(x) => Transform::skew(f64::from(x), 0.0),
-            Self::SkewY(y) => Transform::skew(0.0, f64::from(y)),
+            Self::Rotate(degrees) => Transform::rotate_z(f64::from(*degrees)),
+            Self::Rotate3d(x, y, z, degrees) => Transform::rotate_3d(
+                f64::from(*x),
+                f64::from(*y),
+                f64::from(*z),
+                f64::from(*degrees),
+            ),
+            Self::Skew(x, y) => Transform::skew(f64::from(*x), f64::from(*y)),
+            Self::SkewX(x) => Transform::skew(f64::from(*x), 0.0),
+            Self::SkewY(y) => Transform::skew(0.0, f64::from(*y)),
             // CSS Transforms 2 §4.2: lengths < 1px clamp to 1px when computing the matrix.
             Self::Perspective(None) => Transform::IDENTITY,
-            Self::Perspective(Some(d)) => Transform::perspective(f64::from(d).max(1.0)),
-            Self::Matrix(m) => Transform::from_2d(Affine(m)),
-            Self::Matrix3d(ref m) => Transform(**m),
-            Self::Interpolated {
-                ref from,
-                ref to,
-                progress,
-            } => {
+            Self::Perspective(Some(d)) => Transform::perspective(f64::from(*d).max(1.0)),
+            Self::Matrix(m) => Transform::from_2d(Affine(*m)),
+            Self::Matrix3d(m) => Transform(**m),
+            Self::Interpolated { from, to, progress } => {
                 let (from, to) = (
                     transform_list_matrix(from, basis),
                     transform_list_matrix(to, basis),
                 );
                 // One that can't be inverted steps at the middle (css-
                 // transforms 2, "Interpolation of Matrices").
-                Transform::blend(&from, &to, progress.into()).unwrap_or(if progress < 0.5 {
+                Transform::blend(&from, &to, (*progress).into()).unwrap_or(if *progress < 0.5 {
                     from
                 } else {
                     to
@@ -1068,7 +1127,7 @@ pub fn transform_list_affine(operations: &[TransformOperation], basis: SizeF) ->
 }
 
 /// `translate` property's computed value (css-transforms 2 §4.1).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Translate {
     pub x: LengthPercentage,
     pub y: LengthPercentage,
@@ -1083,7 +1142,7 @@ impl Translate {
         z: 0.0,
     };
 
-    pub fn matrix(self, basis: SizeF) -> Transform {
+    pub fn matrix(&self, basis: SizeF) -> Transform {
         Transform::translate_3d(
             f64::from(self.x.resolve(basis.width)),
             f64::from(self.y.resolve(basis.height)),
@@ -1185,7 +1244,7 @@ impl IndividualTransforms {
 
 /// `transform-origin`'s computed value: the 3D point in the reference box
 /// the transform is about (`x`, `y` relative to reference box; `z` in px).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TransformOrigin {
     pub x: LengthPercentage,
     pub y: LengthPercentage,
@@ -1230,7 +1289,7 @@ pub enum GeometryBox {
 }
 
 /// A `<shape-radius>` (css-shapes 1), computed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ShapeRadius {
     Length(LengthPercentage),
     ClosestSide,
@@ -1809,7 +1868,7 @@ impl WhiteSpace {
 }
 
 /// `vertical-align`, for an inline-level box (CSS 2's values).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum VerticalAlign {
     Baseline,
     Sub,
@@ -1947,7 +2006,7 @@ pub enum TextDecorationStyle {
 }
 
 /// `text-decoration-thickness` (Blink's `TextDecorationThickness`).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum TextDecorationThickness {
     /// A tenth of the font size.
     #[default]
@@ -1972,7 +2031,7 @@ pub struct TextUnderlinePosition {
 /// (css-text-decor 3, "decorating box"; Blink's `AppliedTextDecoration`):
 /// its lines in its style, color (`currentcolor` its own `color`) and
 /// thickness, and its `text-underline-offset`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppliedTextDecoration {
     pub lines: TextDecorationLine,
     pub style: TextDecorationStyle,
@@ -2105,7 +2164,7 @@ pub struct Gradient {
     pub items: Arc<[GradientItem]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GradientKind {
     Linear(LinearDirection),
     Radial {
@@ -2144,7 +2203,7 @@ pub enum RadialShape {
 }
 
 /// How big a radial gradient's ending shape is.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RadialSize {
     ClosestSide,
     FarthestSide,
@@ -2170,7 +2229,7 @@ pub enum GradientItem {
 /// `right` / `bottom` (`right 10px` is `calc(100% - 10px)`, which has no
 /// other form without `calc()`). Keywords and percentages from the end
 /// side come to percentages from the start.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PositionComponent {
     pub from_end: bool,
     pub offset: LengthPercentage,
@@ -2188,14 +2247,14 @@ impl PositionComponent {
 
     /// Where in `area` px the component puts its point (for
     /// `background-position`, `area` is the room left beside the image).
-    pub fn resolve(self, area: f32) -> f32 {
+    pub fn resolve(&self, area: f32) -> f32 {
         let offset = self.offset.resolve(area);
         if self.from_end { area - offset } else { offset }
     }
 }
 
 /// A `<position>` (a radial gradient's center), computed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Position2D {
     pub x: PositionComponent,
     pub y: PositionComponent,
@@ -2209,7 +2268,7 @@ impl Position2D {
 }
 
 /// `background-size` for one layer.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundSize {
     Cover,
     Contain,
@@ -2266,7 +2325,7 @@ pub struct BackgroundLayer {
 
 /// One corner's `border-*-radius`: its horizontal and vertical radii,
 /// percentages of the border box's width and height.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CornerRadius {
     pub x: LengthPercentage,
     pub y: LengthPercentage,
@@ -2299,6 +2358,17 @@ impl<T: Copy> Corners<T> {
     }
 }
 
+impl<T: Clone> Corners<T> {
+    pub fn all_cloned(value: T) -> Self {
+        Self {
+            top_left: value.clone(),
+            top_right: value.clone(),
+            bottom_right: value.clone(),
+            bottom_left: value,
+        }
+    }
+}
+
 /// A number or a percentage, as written: `border-image-slice`'s sides.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NumberOrPercentage {
@@ -2316,7 +2386,7 @@ pub struct BorderImageSlice {
 
 /// `border-image-width`'s side: a multiple of the border's width, a length
 /// or percentage, or the image's own size.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BorderImageWidth {
     Number(f32),
     LengthPercentage(LengthPercentage),
@@ -2360,7 +2430,7 @@ impl BorderImage {
                 sides: Sides::all(NumberOrPercentage::Percent(100.0)),
                 fill: false,
             },
-            width: Sides::all(BorderImageWidth::Number(1.0)),
+            width: Sides::all_cloned(BorderImageWidth::Number(1.0)),
             outset: Sides::all(BorderImageOutset::Number(0.0)),
             repeat: (BorderImageRepeat::Stretch, BorderImageRepeat::Stretch),
         }
@@ -3037,10 +3107,10 @@ pub struct SurroundData {
 impl SurroundData {
     pub fn initial() -> Self {
         Self {
-            margin: Sides::all(LengthPercentageOrAuto::LengthPercentage(
+            margin: Sides::all_cloned(LengthPercentageOrAuto::LengthPercentage(
                 LengthPercentage::ZERO,
             )),
-            padding: Sides::all(LengthPercentage::ZERO),
+            padding: Sides::all_cloned(LengthPercentage::ZERO),
             inset: Sides {
                 top: LengthPercentageOrAuto::Auto,
                 right: LengthPercentageOrAuto::Auto,
@@ -3448,12 +3518,12 @@ impl HighlightStyle {
             text_decoration_line: style.text_decoration_line,
             text_decoration_style: style.rare.text_decoration_style,
             text_decoration_color: style.rare.text_decoration_color.clone(),
-            text_decoration_thickness: style.rare.text_decoration_thickness,
-            text_underline_offset: style.rare_inherited.text_underline_offset,
+            text_decoration_thickness: style.rare.text_decoration_thickness.clone(),
+            text_underline_offset: style.rare_inherited.text_underline_offset.clone(),
             text_shadow: style.rare_inherited.text_shadow.clone(),
             fill: style.svg.fill.clone(),
             stroke: style.svg.stroke.clone(),
-            stroke_width: style.svg.stroke_width,
+            stroke_width: style.svg.stroke_width.clone(),
             author_colors: false,
         }
     }
@@ -3474,14 +3544,14 @@ impl HighlightStyle {
         let rare = style.rare_mut();
         rare.text_decoration_style = self.text_decoration_style;
         rare.text_decoration_color = self.text_decoration_color.clone();
-        rare.text_decoration_thickness = self.text_decoration_thickness;
+        rare.text_decoration_thickness = self.text_decoration_thickness.clone();
         let rare_inherited = style.rare_inherited_mut();
-        rare_inherited.text_underline_offset = self.text_underline_offset;
+        rare_inherited.text_underline_offset = self.text_underline_offset.clone();
         rare_inherited.text_shadow = self.text_shadow.clone();
         let svg = style.svg_mut();
         svg.fill = self.fill.clone();
         svg.stroke = self.stroke.clone();
-        svg.stroke_width = self.stroke_width;
+        svg.stroke_width = self.stroke_width.clone();
     }
 }
 
@@ -3842,7 +3912,7 @@ impl ComputedStyle {
                 grid_row_end: GridLine::Auto,
                 grid_column_start: GridLine::Auto,
                 grid_column_end: GridLine::Auto,
-                border_radius: Corners::all(CornerRadius::ZERO),
+                border_radius: Corners::all_cloned(CornerRadius::ZERO),
                 counter_reset: Arc::new([]),
                 counter_increment: Arc::new([]),
                 counter_set: Arc::new([]),
@@ -4267,8 +4337,8 @@ impl ComputedStyle {
     pub fn is_sticky_constrained(&self) -> bool {
         let inset = &self.surround.inset;
         self.position == Position::Sticky
-            && [inset.top, inset.right, inset.bottom, inset.left]
-                .iter()
+            && [&inset.top, &inset.right, &inset.bottom, &inset.left]
+                .into_iter()
                 .any(|v| *v != LengthPercentageOrAuto::Auto)
     }
 
@@ -4374,7 +4444,10 @@ impl ComputedStyle {
 
     /// Whether any corner is rounded.
     pub fn has_border_radius(&self) -> bool {
-        self.rare.border_radius != Corners::all(CornerRadius::ZERO)
+        let r = &self.rare.border_radius;
+        [&r.top_left, &r.top_right, &r.bottom_right, &r.bottom_left]
+            .into_iter()
+            .any(|corner| *corner != CornerRadius::ZERO)
     }
 
     /// `color` with `currentcolor` resolved against this style.
@@ -4408,10 +4481,10 @@ impl ComputedStyle {
             lines: self.text_decoration_line,
             style: self.rare.text_decoration_style,
             color: self.resolve(&self.rare.text_decoration_color),
-            thickness: self.rare.text_decoration_thickness,
-            underline_offset: self.rare_inherited.text_underline_offset,
+            thickness: self.rare.text_decoration_thickness.clone(),
+            underline_offset: self.rare_inherited.text_underline_offset.clone(),
         };
-        parent.iter().copied().chain([own]).collect()
+        parent.iter().cloned().chain([own]).collect()
     }
 
     /// Whether any transform property (`transform`, `translate`, `scale`,
@@ -4478,11 +4551,11 @@ impl ComputedStyle {
             && !self.forces_flat_transform_style()
     }
 
-    pub fn translate(&self) -> Option<Translate> {
+    pub fn translate(&self) -> Option<&Translate> {
         self.effects
             .individual_transforms
             .as_deref()
-            .and_then(|t| t.translate)
+            .and_then(|t| t.translate.as_ref())
     }
 
     pub fn scale(&self) -> Option<Scale> {
@@ -4502,7 +4575,7 @@ impl ComputedStyle {
     /// Sets `translate`, collapsing `individual_transforms` back to `None` when
     /// all three individual properties are `None`.
     pub fn set_translate(&mut self, value: Option<Translate>) {
-        if self.translate() == value {
+        if self.translate() == value.as_ref() {
             return;
         }
         let effects = self.effects_mut();
@@ -4601,7 +4674,7 @@ impl ComputedStyle {
     pub fn combined_transform_matrix(&self, size: SizeF) -> Transform {
         let mut matrix = Transform::IDENTITY;
         if let Some(ind) = &self.effects.individual_transforms {
-            if let Some(t) = ind.translate {
+            if let Some(ref t) = ind.translate {
                 matrix = matrix.then(&t.matrix(size));
             }
             if let Some(r) = ind.rotate {
@@ -4626,7 +4699,7 @@ impl ComputedStyle {
         if !self.has_transform() {
             return None;
         }
-        let origin = self.effects.transform_origin;
+        let origin = &self.effects.transform_origin;
         let ox = f64::from(reference.x) + f64::from(origin.x.resolve(reference.width));
         let oy = f64::from(reference.y) + f64::from(origin.y.resolve(reference.height));
         let oz = f64::from(origin.z);

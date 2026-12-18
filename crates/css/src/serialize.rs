@@ -173,7 +173,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::TextAlign(v) => keyword(dest, text_align_name(*v)),
         Value::Direction(v) => keyword(dest, direction_name(*v)),
         Value::UnicodeBidi(v) => keyword(dest, unicode_bidi_name(*v)),
-        Value::VerticalAlign(v) => keyword(dest, vertical_align_name(*v)),
+        Value::VerticalAlign(v) => keyword(dest, vertical_align_name(v)),
         Value::WhiteSpaceCollapse(v) => keyword(dest, white_space_collapse_name(*v)),
         Value::TextWrapMode(v) => keyword(dest, text_wrap_mode_name(*v)),
         Value::TextTransform(v) => keyword(dest, text_transform_name(*v)),
@@ -1220,7 +1220,7 @@ pub(crate) fn white_space_name(white_space: WhiteSpace) -> &'static str {
 }
 
 /// A keyword's name; a length is written as one.
-pub(crate) fn vertical_align_name(align: VerticalAlign) -> &'static str {
+pub(crate) fn vertical_align_name(align: &VerticalAlign) -> &'static str {
     match align {
         VerticalAlign::Baseline => "baseline",
         VerticalAlign::Sub => "sub",

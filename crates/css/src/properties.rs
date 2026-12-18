@@ -5220,10 +5220,8 @@ pub fn apply(
         ) => {
             let (x, y) = *radii;
             let x = x.compute(cx);
-            let radius = computed_style::CornerRadius {
-                x,
-                y: y.map_or(x, |y| y.compute(cx)),
-            };
+            let y = y.map_or_else(|| x.clone(), |y| y.compute(cx));
+            let radius = computed_style::CornerRadius { x, y };
             *corner_mut(&mut style.rare_mut().border_radius, corner(id)) = radius;
         }
         (BoxShadow, Value::BoxShadows(v)) => {
@@ -5876,12 +5874,12 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             )
         }
         ListStyleImage => {}
-        Width => set_box!(to, width, from.box_data.width),
-        Height => set_box!(to, height, from.box_data.height),
-        MinWidth => set_box!(to, min_width, from.box_data.min_width),
-        MinHeight => set_box!(to, min_height, from.box_data.min_height),
-        MaxWidth => set_box!(to, max_width, from.box_data.max_width),
-        MaxHeight => set_box!(to, max_height, from.box_data.max_height),
+        Width => set_box!(to, width, from.box_data.width.clone()),
+        Height => set_box!(to, height, from.box_data.height.clone()),
+        MinWidth => set_box!(to, min_width, from.box_data.min_width.clone()),
+        MinHeight => set_box!(to, min_height, from.box_data.min_height.clone()),
+        MaxWidth => set_box!(to, max_width, from.box_data.max_width.clone()),
+        MaxHeight => set_box!(to, max_height, from.box_data.max_height.clone()),
         BoxShadow => set_effects!(to, box_shadow, from.effects.box_shadow.clone()),
         OutlineWidth => set_rare!(to, outline_width, from.rare.outline_width),
         OutlineStyle => set_rare!(to, outline_style, from.rare.outline_style),
@@ -5923,11 +5921,11 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.rare_mut().text_decoration_color = from.rare.text_decoration_color.clone()
         }
         TextDecorationThickness => {
-            to.rare_mut().text_decoration_thickness = from.rare.text_decoration_thickness
+            to.rare_mut().text_decoration_thickness = from.rare.text_decoration_thickness.clone()
         }
         TextUnderlineOffset => {
             to.rare_inherited_mut().text_underline_offset =
-                from.rare_inherited.text_underline_offset
+                from.rare_inherited.text_underline_offset.clone()
         }
         TextUnderlinePosition => {
             to.rare_inherited_mut().text_underline_position =
@@ -5944,13 +5942,17 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         OverflowX => to.overflow_x = from.overflow_x,
         OverflowY => to.overflow_y = from.overflow_y,
         Transform => set_effects!(to, transform, from.effects.transform.clone()),
-        Translate => to.set_translate(from.translate()),
+        Translate => to.set_translate(from.translate().cloned()),
         Scale => to.set_scale(from.scale()),
         Rotate => to.set_rotate(from.rotate()),
-        TransformOrigin => set_effects!(to, transform_origin, from.effects.transform_origin),
+        TransformOrigin => {
+            set_effects!(to, transform_origin, from.effects.transform_origin.clone())
+        }
         TransformBox => set_effects!(to, transform_box, from.effects.transform_box),
         Perspective => set_rare!(to, perspective, from.rare.perspective),
-        PerspectiveOrigin => set_rare!(to, perspective_origin, from.rare.perspective_origin),
+        PerspectiveOrigin => {
+            set_rare!(to, perspective_origin, from.rare.perspective_origin.clone())
+        }
         BackfaceVisibility => {
             set_effects!(to, backface_visibility, from.effects.backface_visibility)
         }
@@ -5958,7 +5960,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             set_effects!(to, transform_style, from.effects.transform_style)
         }
         ObjectFit => to.rare_mut().object_fit = from.rare.object_fit,
-        ObjectPosition => to.rare_mut().object_position = from.rare.object_position,
+        ObjectPosition => to.rare_mut().object_position = from.rare.object_position.clone(),
         AspectRatio => to.rare_mut().aspect_ratio = from.rare.aspect_ratio,
         WebkitBoxOrient => to.rare_mut().box_orient = from.rare.box_orient,
         WebkitBoxDirection => to.rare_mut().box_direction = from.rare.box_direction,
@@ -5984,14 +5986,14 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         FlexWrap => set_flex!(to, flex_wrap, from.flex.flex_wrap),
         FlexGrow => set_flex!(to, flex_grow, from.flex.flex_grow),
         FlexShrink => set_flex!(to, flex_shrink, from.flex.flex_shrink),
-        FlexBasis => set_flex!(to, flex_basis, from.flex.flex_basis),
+        FlexBasis => set_flex!(to, flex_basis, from.flex.flex_basis.clone()),
         Order => set_flex!(to, order, from.flex.order),
         JustifyContent => set_flex!(to, justify_content, from.flex.justify_content),
         AlignContent => set_flex!(to, align_content, from.flex.align_content),
         AlignItems => set_flex!(to, align_items, from.flex.align_items),
         AlignSelf => set_flex!(to, align_self, from.flex.align_self),
-        RowGap => set_flex!(to, row_gap, from.flex.row_gap),
-        ColumnGap => set_flex!(to, column_gap, from.flex.column_gap),
+        RowGap => set_flex!(to, row_gap, from.flex.row_gap.clone()),
+        ColumnGap => set_flex!(to, column_gap, from.flex.column_gap.clone()),
         ZIndex => set_box!(to, z_index, from.box_data.z_index),
         GridTemplateColumns => {
             to.rare_mut().grid_template_columns = from.rare.grid_template_columns.clone()
@@ -6045,7 +6047,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         TextAlign => to.text_align = from.text_align,
         Direction => to.rare_inherited_mut().direction = from.rare_inherited.direction,
         UnicodeBidi => to.unicode_bidi = from.unicode_bidi,
-        VerticalAlign => set_box!(to, vertical_align, from.box_data.vertical_align),
+        VerticalAlign => set_box!(to, vertical_align, from.box_data.vertical_align.clone()),
         WhiteSpaceCollapse => to.white_space_collapse = from.white_space_collapse,
         TextWrapMode => to.text_wrap_mode = from.text_wrap_mode,
         TextTransform => to.text_transform = from.text_transform,
@@ -6056,7 +6058,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         WordSpacing => to.rare_inherited_mut().word_spacing = from.rare_inherited.word_spacing,
         TabSize => to.rare_inherited_mut().tab_size = from.rare_inherited.tab_size,
-        TextIndent => to.rare_inherited_mut().text_indent = from.rare_inherited.text_indent,
+        TextIndent => to.rare_inherited_mut().text_indent = from.rare_inherited.text_indent.clone(),
         WordBreak => to.rare_inherited_mut().word_break = from.rare_inherited.word_break,
         OverflowWrap => to.rare_inherited_mut().overflow_wrap = from.rare_inherited.overflow_wrap,
         Fill => to.svg_mut().fill = from.svg.fill.clone(),
@@ -6072,19 +6074,19 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         StopOpacity => {
             to.svg_non_inherited_mut().stop_opacity = from.svg_non_inherited.stop_opacity
         }
-        StrokeWidth => to.svg_mut().stroke_width = from.svg.stroke_width,
+        StrokeWidth => to.svg_mut().stroke_width = from.svg.stroke_width.clone(),
         StrokeLinecap => to.svg_mut().stroke_linecap = from.svg.stroke_linecap,
         StrokeLinejoin => to.svg_mut().stroke_linejoin = from.svg.stroke_linejoin,
         StrokeMiterlimit => to.svg_mut().stroke_miterlimit = from.svg.stroke_miterlimit,
         StrokeDasharray => to.svg_mut().stroke_dasharray = from.svg.stroke_dasharray.clone(),
-        StrokeDashoffset => to.svg_mut().stroke_dashoffset = from.svg.stroke_dashoffset,
-        Cx => to.svg_non_inherited_mut().cx = from.svg_non_inherited.cx,
-        Cy => to.svg_non_inherited_mut().cy = from.svg_non_inherited.cy,
-        R => to.svg_non_inherited_mut().r = from.svg_non_inherited.r,
-        Rx => to.svg_non_inherited_mut().rx = from.svg_non_inherited.rx,
-        Ry => to.svg_non_inherited_mut().ry = from.svg_non_inherited.ry,
-        X => to.svg_non_inherited_mut().x = from.svg_non_inherited.x,
-        Y => to.svg_non_inherited_mut().y = from.svg_non_inherited.y,
+        StrokeDashoffset => to.svg_mut().stroke_dashoffset = from.svg.stroke_dashoffset.clone(),
+        Cx => to.svg_non_inherited_mut().cx = from.svg_non_inherited.cx.clone(),
+        Cy => to.svg_non_inherited_mut().cy = from.svg_non_inherited.cy.clone(),
+        R => to.svg_non_inherited_mut().r = from.svg_non_inherited.r.clone(),
+        Rx => to.svg_non_inherited_mut().rx = from.svg_non_inherited.rx.clone(),
+        Ry => to.svg_non_inherited_mut().ry = from.svg_non_inherited.ry.clone(),
+        X => to.svg_non_inherited_mut().x = from.svg_non_inherited.x.clone(),
+        Y => to.svg_non_inherited_mut().y = from.svg_non_inherited.y.clone(),
         D => to.svg_non_inherited_mut().d = from.svg_non_inherited.d.clone(),
         Visibility => to.visibility = from.visibility,
         WebkitTextSecurity => {
@@ -6142,7 +6144,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.rare_mut().border_image.source = from.rare.border_image.source.clone()
         }
         BorderImageSlice => to.rare_mut().border_image.slice = from.rare.border_image.slice,
-        BorderImageWidth => to.rare_mut().border_image.width = from.rare.border_image.width,
+        BorderImageWidth => to.rare_mut().border_image.width = from.rare.border_image.width.clone(),
         BorderImageOutset => to.rare_mut().border_image.outset = from.rare.border_image.outset,
         BorderImageRepeat => to.rare_mut().border_image.repeat = from.rare.border_image.repeat,
         TransitionProperty => set_transitions!(to, property, from.transitions.property.clone()),
@@ -6187,19 +6189,19 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         _ => {
             if let Some(i) = side_of(MARGIN) {
-                let value = *side(&from.surround.margin, i);
-                if *side(&to.surround.margin, i) != value {
-                    *side_mut(&mut to.surround_mut().margin, i) = value;
+                let value = side(&from.surround.margin, i);
+                if side(&to.surround.margin, i) != value {
+                    *side_mut(&mut to.surround_mut().margin, i) = value.clone();
                 }
             } else if let Some(i) = side_of(PADDING) {
-                let value = *side(&from.surround.padding, i);
-                if *side(&to.surround.padding, i) != value {
-                    *side_mut(&mut to.surround_mut().padding, i) = value;
+                let value = side(&from.surround.padding, i);
+                if side(&to.surround.padding, i) != value {
+                    *side_mut(&mut to.surround_mut().padding, i) = value.clone();
                 }
             } else if let Some(i) = side_of(INSET) {
-                let value = *side(&from.surround.inset, i);
-                if *side(&to.surround.inset, i) != value {
-                    *side_mut(&mut to.surround_mut().inset, i) = value;
+                let value = side(&from.surround.inset, i);
+                if side(&to.surround.inset, i) != value {
+                    *side_mut(&mut to.surround_mut().inset, i) = value.clone();
                 }
             } else if let Some(i) = side_of(BORDER_WIDTH) {
                 let value = *side(&from.border.width, i);
@@ -6219,7 +6221,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             } else if BORDER_RADIUS.contains(&id) {
                 let i = corner(id);
                 *corner_mut(&mut to.rare_mut().border_radius, i) =
-                    *corner_ref(&from.rare.border_radius, i);
+                    corner_ref(&from.rare.border_radius, i).clone();
             } else {
                 unreachable!("{id:?} has no copy rule")
             }

@@ -1,51 +1,83 @@
-//! `calc()` lengths for taffy. A computed `calc()` of a length and a
-//! percentage (`LengthPercentage::Calc`) has no taffy value of its own:
-//! taffy takes an opaque handle for it and asks the tree to resolve the
-//! handle against a basis (`LayoutPartialTree::resolve_calc_value`). The
-//! handles are indexes into the box tree's table of the values, each once.
+//! `calc()` lengths for taffy. A computed mixed length-percentage
+//! (`LengthPercentage::Calc` or `LengthPercentage::Expr`) has no taffy value of
+//! its own: taffy takes an opaque handle for it and asks the tree to resolve
+//! the handle against a basis (`LayoutPartialTree::resolve_calc_value`). The
+//! handles are indexes into the box tree's table of values, deduplicated once.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use computed_style::CalcExpression;
 
 /// The `calc()` values of a box tree's taffy styles.
 #[derive(Debug, Default)]
 pub(crate) struct CalcValues {
-    values: RefCell<Vec<Calc>>,
-    /// Each value's index, by its bits.
-    index: RefCell<HashMap<(u32, u32, bool), usize>>,
+    values: RefCell<Vec<CalcEntry>>,
+    /// Each linear value's index, by its bits.
+    linear_index: RefCell<HashMap<(u32, u32, bool), usize>>,
+    /// Each expression tree's index, by structural `Eq`/`Hash`.
+    expr_index: RefCell<HashMap<Arc<CalcExpression>, usize>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Calc {
-    px: f32,
-    percent: f32,
-    non_negative: bool,
+#[derive(Debug, Clone)]
+enum CalcEntry {
+    Linear {
+        px: f32,
+        percent: f32,
+        non_negative: bool,
+    },
+    Expr(Arc<CalcExpression>),
 }
 
 /// taffy keeps its tag in a handle's low 3 bits.
 const SHIFT: u32 = 3;
 
 impl CalcValues {
-    /// The handle for `px` plus `percent` of the basis: never zero, its
-    /// low bits clear, as taffy needs.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "index is one of the values kept, far fewer than u64::MAX >> SHIFT"
     )]
-    pub(crate) fn handle(&self, px: f32, percent: f32, non_negative: bool) -> taffy::CalcHandle {
-        let key = (px.to_bits(), percent.to_bits(), non_negative);
-        let index = *self.index.borrow_mut().entry(key).or_insert_with(|| {
-            let mut values = self.values.borrow_mut();
-            let index = values.len();
-            values.push(Calc {
-                px,
-                percent,
-                non_negative,
-            });
-            index
-        });
+    fn make_handle(index: usize) -> taffy::CalcHandle {
         let slot = u64::try_from(index + 1).expect("calc table index fits in u64");
         taffy::CalcHandle::from_bits(slot << SHIFT)
+    }
+
+    /// The handle for `px` plus `percent` of the basis: never zero, its
+    /// low bits clear, as taffy needs.
+    pub(crate) fn handle(&self, px: f32, percent: f32, non_negative: bool) -> taffy::CalcHandle {
+        let key = (px.to_bits(), percent.to_bits(), non_negative);
+        let index = *self
+            .linear_index
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                let mut values = self.values.borrow_mut();
+                let index = values.len();
+                values.push(CalcEntry::Linear {
+                    px,
+                    percent,
+                    non_negative,
+                });
+                index
+            });
+        Self::make_handle(index)
+    }
+
+    /// The handle for a computed [`CalcExpression`] tree, structurally
+    /// deduplicated so equal expressions share one taffy handle.
+    pub(crate) fn handle_expr(&self, expr: &Arc<CalcExpression>) -> taffy::CalcHandle {
+        let mut expr_index = self.expr_index.borrow_mut();
+        let index = if let Some(&index) = expr_index.get(expr) {
+            index
+        } else {
+            let mut values = self.values.borrow_mut();
+            let index = values.len();
+            values.push(CalcEntry::Expr(Arc::clone(expr)));
+            expr_index.insert(Arc::clone(expr), index);
+            index
+        };
+        Self::make_handle(index)
     }
 
     /// The length `handle` stands for, its percentage of `basis`.
@@ -56,14 +88,24 @@ impl CalcValues {
         )]
         let slot = (handle.to_bits() >> SHIFT) - 1;
         let index = usize::try_from(slot).expect("handle came from a Vec index in this process");
-        let calc = self.values.borrow()[index];
-        let v = calc.px + calc.percent / 100.0 * basis;
-        if calc.non_negative { v.max(0.0) } else { v }
+        match &self.values.borrow()[index] {
+            CalcEntry::Linear {
+                px,
+                percent,
+                non_negative,
+            } => {
+                let v = *px + *percent / 100.0 * basis;
+                if *non_negative { v.max(0.0) } else { v }
+            }
+            CalcEntry::Expr(expr) => expr.evaluate(basis),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use computed_style::CalcExprNode;
+
     use super::*;
 
     #[test]
@@ -81,5 +123,31 @@ mod tests {
         assert_eq!(values.resolve(b, 200.0), 180.0);
         // Clamped at 0 when it takes no negative value.
         assert_eq!(values.resolve(b, 10.0), 0.0);
+    }
+
+    #[test]
+    fn expr_handles_deduplicate_structurally_and_resolve() {
+        let values = CalcValues::default();
+        let expr1 = Arc::new(CalcExpression::new(
+            CalcExprNode::min(vec![CalcExprNode::Percent(100.0), CalcExprNode::Px(600.0)]),
+            true,
+        ));
+        // Structurally identical but distinct Arc instance.
+        let expr2 = Arc::new(CalcExpression::new(
+            CalcExprNode::min(vec![CalcExprNode::Percent(100.0), CalcExprNode::Px(600.0)]),
+            true,
+        ));
+        let expr3 = Arc::new(CalcExpression::new(
+            CalcExprNode::min(vec![CalcExprNode::Percent(100.0), CalcExprNode::Px(600.0)]),
+            false,
+        ));
+        let h1 = values.handle_expr(&expr1);
+        let h2 = values.handle_expr(&expr2);
+        let h3 = values.handle_expr(&expr3);
+        assert_eq!(h1, h2, "structurally equal expressions share a handle");
+        assert_ne!(h1, h3, "non_negative distinguishes handles");
+        assert_eq!(h1.to_bits() & 0b111, 0);
+        assert_eq!(values.resolve(h1, 400.0), 400.0);
+        assert_eq!(values.resolve(h1, 900.0), 600.0);
     }
 }

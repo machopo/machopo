@@ -808,31 +808,45 @@ fn animate_length_percentage(
     zero_is_length: bool,
 ) -> LengthPercentage {
     type Lp = LengthPercentage;
-    // Each as px and a percentage, and whether it is a length alone.
-    let parts = |v: &Lp| match *v {
-        Lp::Px(px) => (px, 0.0, true),
-        Lp::Percent(percent) => (0.0, percent, zero_is_length && percent == 0.0),
-        Lp::Calc { px, percent, .. } => (px, percent, false),
+    // Fast path: neither endpoint holds an expression tree.
+    let parts = |v: &Lp| match v {
+        Lp::Px(px) => Some((*px, 0.0, true)),
+        Lp::Percent(percent) => Some((0.0, *percent, zero_is_length && *percent == 0.0)),
+        Lp::Calc { px, percent, .. } => Some((*px, *percent, false)),
+        Lp::Expr(_) => None,
     };
-    let (a_px, a_percent, a_is_px) = parts(a);
-    let (b_px, b_percent, b_is_px) = parts(b);
-    let px = f32_from_f64(lerp(a_px.into(), b_px.into(), progress));
-    let percent = f32_from_f64(lerp(a_percent.into(), b_percent.into(), progress));
-    // Lengths make a length. A mix whose length comes to 0 is its
-    // percentage alone, as Chrome simplifies it (`40%`, not `calc(40% +
-    // 0px)`; a zero percentage stays: `calc(0% + 40px)`), which two
-    // percentages always are.
-    if a_is_px && b_is_px {
-        Lp::Px(px)
-    } else if px == 0.0 {
-        Lp::Percent(percent)
-    } else {
-        Lp::Calc {
-            px,
-            percent,
-            non_negative: false,
-        }
+    if let (Some((a_px, a_percent, a_is_px)), Some((b_px, b_percent, b_is_px))) =
+        (parts(a), parts(b))
+    {
+        let px = f32_from_f64(lerp(a_px.into(), b_px.into(), progress));
+        let percent = f32_from_f64(lerp(a_percent.into(), b_percent.into(), progress));
+        // Lengths make a length. A mix whose length comes to 0 is its
+        // percentage alone, as Chrome simplifies it (`40%`, not `calc(40% +
+        // 0px)`; a zero percentage stays: `calc(0% + 40px)`), which two
+        // percentages always are.
+        return if a_is_px && b_is_px {
+            Lp::Px(px)
+        } else if px == 0.0 {
+            Lp::Percent(percent)
+        } else {
+            Lp::Calc {
+                px,
+                percent,
+                non_negative: false,
+            }
+        };
     }
+    if progress == 0.0 || a == b {
+        return a.clone();
+    }
+    if progress == 1.0 {
+        return b.clone();
+    }
+    let left =
+        computed_style::CalcExprNode::from_length_percentage(a).scale(f32_from_f64(1.0 - progress));
+    let right =
+        computed_style::CalcExprNode::from_length_percentage(b).scale(f32_from_f64(progress));
+    computed_style::CalcExprNode::sum(vec![left, right]).into_length_percentage(false)
 }
 
 impl Animate for LengthPercentageOrAuto {
@@ -940,7 +954,7 @@ impl Animate for CornerRadius {
 }
 
 /// Each side, if every side interpolates.
-fn animate_sides<T: Copy>(
+fn animate_sides<T>(
     a: &computed_style::Sides<T>,
     b: &computed_style::Sides<T>,
     side: impl Fn(&T, &T) -> Option<T>,
@@ -1063,13 +1077,15 @@ impl Animate for LineHeight {
 /// `0px` (Blink's `CSSLengthInterpolationType` for it).
 impl Animate for VerticalAlign {
     fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
-        let length = |v: &Self| match v {
-            Self::Length(length) => Some(*length),
-            Self::Baseline => Some(LengthPercentage::ZERO),
-            _ => None,
-        };
+        fn length(v: &VerticalAlign) -> Option<&LengthPercentage> {
+            match v {
+                VerticalAlign::Length(length) => Some(length),
+                VerticalAlign::Baseline => Some(&LengthPercentage::ZERO),
+                _ => None,
+            }
+        }
         let (a, b) = (length(self)?, length(other)?);
-        Some(Self::Length(a.animate(&b, progress, cx)?))
+        Some(Self::Length(a.animate(b, progress, cx)?))
     }
 }
 
@@ -1243,20 +1259,25 @@ impl Animate for PositionComponent {
     fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
         let from_start = |c: &Self| {
             if !c.from_end {
-                return c.offset;
+                return c.offset.clone();
             }
-            match c.offset {
+            match &c.offset {
                 LengthPercentage::Px(px) => LengthPercentage::Calc {
-                    px: -px,
+                    px: -*px,
                     percent: 100.0,
                     non_negative: false,
                 },
-                LengthPercentage::Percent(percent) => LengthPercentage::Percent(100.0 - percent),
+                LengthPercentage::Percent(percent) => LengthPercentage::Percent(100.0 - *percent),
                 LengthPercentage::Calc { px, percent, .. } => LengthPercentage::Calc {
-                    px: -px,
-                    percent: 100.0 - percent,
+                    px: -*px,
+                    percent: 100.0 - *percent,
                     non_negative: false,
                 },
+                LengthPercentage::Expr(expr) => computed_style::CalcExprNode::sum(vec![
+                    computed_style::CalcExprNode::Percent(100.0),
+                    expr.root.clone().negate(),
+                ])
+                .into_length_percentage(false),
             }
         };
         Some(Self {
@@ -1280,7 +1301,7 @@ impl Animate for BackgroundSize {
             }
             // The same keyword (`contain`, `cover`) on both sides stays:
             // the rest of the list interpolates.
-            _ if self == other => Some(*self),
+            _ if self == other => Some(self.clone()),
             _ => None,
         }
     }
@@ -1426,9 +1447,10 @@ fn identity_of(op: &TransformOperation) -> Option<TransformOperation> {
 
 /// Whether the function's matrix needs the box (a percentage).
 fn depends_on_box(op: &TransformOperation) -> bool {
-    let percent = |v: &LengthPercentage| match *v {
+    let percent = |v: &LengthPercentage| match v {
         LengthPercentage::Px(_) => false,
-        LengthPercentage::Percent(p) | LengthPercentage::Calc { percent: p, .. } => p != 0.0,
+        LengthPercentage::Percent(p) | LengthPercentage::Calc { percent: p, .. } => *p != 0.0,
+        LengthPercentage::Expr(_) => true,
     };
     match op {
         TransformOperation::Translate(x, y) | TransformOperation::Translate3d(x, y, _) => {
@@ -1615,8 +1637,8 @@ impl Animate for Option<computed_style::Translate> {
         if self.is_none() && other.is_none() {
             return Some(None);
         }
-        let a = self.unwrap_or(computed_style::Translate::ZERO);
-        let b = other.unwrap_or(computed_style::Translate::ZERO);
+        let a = self.as_ref().unwrap_or(&computed_style::Translate::ZERO);
+        let b = other.as_ref().unwrap_or(&computed_style::Translate::ZERO);
         Some(Some(computed_style::Translate {
             x: animate_length_percentage(&a.x, &b.x, progress, true),
             y: animate_length_percentage(&a.y, &b.y, progress, true),
@@ -1769,8 +1791,8 @@ impl Animate for computed_style::BasicShape {
                     center: bc,
                 },
             ) => Circle {
-                radius: animate_shape_radius(*ar, *br, progress)?,
-                center: animate_center(*ac, *bc, progress, cx)?,
+                radius: animate_shape_radius(ar, br, progress)?,
+                center: animate_center(ac.as_ref(), bc.as_ref(), progress, cx)?,
             },
             (
                 Ellipse {
@@ -1783,10 +1805,10 @@ impl Animate for computed_style::BasicShape {
                 },
             ) => Ellipse {
                 radii: (
-                    animate_shape_radius(ar.0, br.0, progress)?,
-                    animate_shape_radius(ar.1, br.1, progress)?,
+                    animate_shape_radius(&ar.0, &br.0, progress)?,
+                    animate_shape_radius(&ar.1, &br.1, progress)?,
                 ),
-                center: animate_center(*ac, *bc, progress, cx)?,
+                center: animate_center(ac.as_ref(), bc.as_ref(), progress, cx)?,
             },
             (
                 Polygon {
@@ -1989,34 +2011,31 @@ fn animate_path_data(
 
 /// Two centers, one not given the reference box's.
 fn animate_center(
-    a: Option<computed_style::Position2D>,
-    b: Option<computed_style::Position2D>,
+    a: Option<&computed_style::Position2D>,
+    b: Option<&computed_style::Position2D>,
     progress: f64,
     cx: Context,
 ) -> Option<Option<computed_style::Position2D>> {
     if a.is_none() && b.is_none() {
         return Some(None);
     }
-    let center = computed_style::Position2D::CENTER;
-    Some(Some(a.unwrap_or(center).animate(
-        &b.unwrap_or(center),
-        progress,
-        cx,
-    )?))
+    let a = a.unwrap_or(&computed_style::Position2D::CENTER);
+    let b = b.unwrap_or(&computed_style::Position2D::CENTER);
+    Some(Some(a.animate(b, progress, cx)?))
 }
 
 /// Two `<shape-radius>`es: lengths interpolate; a keyword steps, even
 /// with itself (Blink's `BasicShapeInterpolationFunctions` takes only
 /// lengths).
 fn animate_shape_radius(
-    a: computed_style::ShapeRadius,
-    b: computed_style::ShapeRadius,
+    a: &computed_style::ShapeRadius,
+    b: &computed_style::ShapeRadius,
     progress: f64,
 ) -> Option<computed_style::ShapeRadius> {
     use computed_style::ShapeRadius::Length;
     match (a, b) {
         (Length(a), Length(b)) => Some(Length(non_negative(animate_length_percentage(
-            &a, &b, progress, false,
+            a, b, progress, false,
         )))),
         _ => None,
     }
@@ -2025,15 +2044,7 @@ fn animate_shape_radius(
 /// `v`, never below 0 (an easing that overshoots can take a radius
 /// there).
 fn non_negative(v: LengthPercentage) -> LengthPercentage {
-    match v {
-        LengthPercentage::Px(px) => LengthPercentage::Px(px.max(0.0)),
-        LengthPercentage::Percent(percent) => LengthPercentage::Percent(percent.max(0.0)),
-        LengthPercentage::Calc { px, percent, .. } => LengthPercentage::Calc {
-            px,
-            percent,
-            non_negative: true,
-        },
-    }
+    v.into_non_negative()
 }
 
 /// `transform-origin`: each length.
@@ -2052,11 +2063,7 @@ impl Animate for computed_style::TransformOrigin {
 /// 0 to 1, `font-weight` in 1 to 1000.
 fn clamp(id: LonghandId, style: &mut ComputedStyle) {
     use LonghandId::*;
-    let lp = |v: &mut LengthPercentage| match v {
-        LengthPercentage::Px(px) => *px = px.max(0.0),
-        LengthPercentage::Percent(percent) => *percent = percent.max(0.0),
-        LengthPercentage::Calc { non_negative, .. } => *non_negative = true,
-    };
+    let lp = |v: &mut LengthPercentage| v.clamp_non_negative();
     let lp_or_auto = |v: &mut LengthPercentageOrAuto| {
         if let LengthPercentageOrAuto::LengthPercentage(v) = v {
             lp(v)
@@ -2261,6 +2268,32 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
                 }
             }
         }};
+        (@accessor_ref $get:ident, $set:ident) => {{
+            let (a, b) = (from.$get(), to.$get());
+            match op {
+                Op::Same => a == b,
+                Op::Interpolable => Animate::animate(&a.cloned(), &b.cloned(), 0.5, cx).is_some(),
+                Op::Write(progress, out) => {
+                    let interpolated =
+                        match Animate::animate(&a.cloned(), &b.cloned(), progress, cx) {
+                            Some(value) => {
+                                out.$set(value);
+                                true
+                            }
+                            None => {
+                                out.$set(if progress < 0.5 {
+                                    a.cloned()
+                                } else {
+                                    b.cloned()
+                                });
+                                false
+                            }
+                        };
+                    clamp(physical, out);
+                    interpolated
+                }
+            }
+        }};
         // A value that only steps, whatever its type.
         (@step [$($read:tt)+] [$($write:tt)+]) => {{
             let (a, b) = (&from.$($read)+, &to.$($read)+);
@@ -2369,7 +2402,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         OverflowX => field!(overflow_x),
         OverflowY => field!(overflow_y),
         Transform => field!(effects.transform),
-        Translate => field!(@accessor translate, set_translate),
+        Translate => field!(@accessor_ref translate, set_translate),
         Scale => field!(@accessor scale, set_scale),
         Rotate => field!(@accessor rotate, set_rotate),
         TransformOrigin => field!(effects.transform_origin),

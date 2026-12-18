@@ -328,6 +328,7 @@ fn dynamic_dir_bdi_contenteditable_and_svg_single_pass_hints() {
             .surround
             .padding
             .left
+            .clone()
     });
     assert_eq!(zero_attr_td_padding, LengthPercentage::Px(4.0));
     assert_eq!(

@@ -595,7 +595,7 @@ impl SpecifiedGradient {
             } => {
                 let size = match size {
                     None => RadialSize::FarthestCorner,
-                    Some(SpecifiedRadialSize::Extent(extent)) => *extent,
+                    Some(SpecifiedRadialSize::Extent(extent)) => extent.clone(),
                     Some(SpecifiedRadialSize::Circle(length)) => {
                         RadialSize::Circle(length.to_px(cx))
                     }
@@ -665,7 +665,7 @@ impl SpecifiedGradient {
                 match size {
                     None => {}
                     Some(SpecifiedRadialSize::Extent(extent)) => {
-                        prelude.push(extent_name(*extent).to_owned())
+                        prelude.push(extent_name(extent).to_owned())
                     }
                     Some(SpecifiedRadialSize::Circle(length)) => {
                         let mut text = String::new();
@@ -732,7 +732,7 @@ fn shape_name(shape: RadialShape) -> &'static str {
     }
 }
 
-fn extent_name(size: RadialSize) -> &'static str {
+fn extent_name(size: &RadialSize) -> &'static str {
     match size {
         RadialSize::ClosestSide => "closest-side",
         RadialSize::FarthestSide => "farthest-side",
@@ -859,16 +859,16 @@ fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String
     dest.push_str(gradient_name(gradient.repeating, radial));
     dest.push('(');
     let mut prelude = Vec::new();
-    match gradient.kind {
+    match &gradient.kind {
         GradientKind::Linear(LinearDirection::To(None, Some(VerticalSide::Bottom))) => {}
         GradientKind::Linear(LinearDirection::Angle(degrees)) => {
             let mut text = String::new();
-            write_number(&mut text, degrees.into());
+            write_number(&mut text, (*degrees).into());
             text.push_str("deg");
             prelude.push(text);
         }
         GradientKind::Linear(LinearDirection::To(x, y)) => {
-            prelude.push(side_or_corner_to_css(x, y));
+            prelude.push(side_or_corner_to_css(*x, *y));
         }
         GradientKind::Radial {
             shape,
@@ -877,13 +877,13 @@ fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String
         } => {
             match size {
                 RadialSize::FarthestCorner => {
-                    if shape == RadialShape::Circle {
+                    if *shape == RadialShape::Circle {
                         prelude.push("circle".to_owned());
                     }
                 }
                 RadialSize::Circle(px) => {
                     let mut text = String::new();
-                    write_number(&mut text, px.into());
+                    write_number(&mut text, (*px).into());
                     text.push_str("px");
                     prelude.push(text);
                 }
@@ -895,17 +895,17 @@ fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String
                     prelude.push(text);
                 }
                 extent => {
-                    if shape == RadialShape::Circle {
+                    if *shape == RadialShape::Circle {
                         prelude.push("circle".to_owned());
                     }
                     prelude.push(extent_name(extent).to_owned());
                 }
             }
-            if position != Position2D::CENTER {
+            if *position != Position2D::CENTER {
                 let mut text = String::from("at ");
-                position_component_to_css(position.x, &mut text);
+                position_component_to_css(&position.x, &mut text);
                 text.push(' ');
-                position_component_to_css(position.y, &mut text);
+                position_component_to_css(&position.y, &mut text);
                 prelude.push(text);
             }
         }
@@ -928,30 +928,18 @@ fn gradient_to_css(style: &ComputedStyle, gradient: &Gradient, dest: &mut String
     list_to_css(&gradient.items, dest, |item, dest| match item {
         GradientItem::Stop(color, position) => {
             crate::color::write_css_color(dest, &style.resolve_css(color));
-            if let Some(position) = *position {
+            if let Some(position) = position {
                 dest.push(' ');
                 length_percentage_to_css(position, dest);
             }
         }
-        GradientItem::Hint(position) => length_percentage_to_css(*position, dest),
+        GradientItem::Hint(position) => length_percentage_to_css(position, dest),
     });
     dest.push(')');
 }
 
-fn length_percentage_to_css(value: ComputedLengthPercentage, dest: &mut String) {
-    match value {
-        ComputedLengthPercentage::Px(px) => {
-            write_number(dest, px.into());
-            dest.push_str("px");
-        }
-        ComputedLengthPercentage::Percent(percent) => {
-            write_number(dest, percent.into());
-            dest.push('%');
-        }
-        ComputedLengthPercentage::Calc { px, percent, .. } => {
-            crate::calc::write_computed(px, percent, dest);
-        }
-    }
+fn length_percentage_to_css(value: &ComputedLengthPercentage, dest: &mut String) {
+    crate::computed::length_percentage(value, dest);
 }
 
 /// `background-image`'s computed value: absolute URLs, gradients with
@@ -1027,6 +1015,13 @@ impl SpecifiedPositionComponent {
                         non_negative: false,
                     })
                 }
+                ComputedLengthPercentage::Expr(expr) => {
+                    let root = computed_style::CalcExprNode::sum(vec![
+                        computed_style::CalcExprNode::Percent(100.0),
+                        expr.root.clone().negate(),
+                    ]);
+                    start(root.into_length_percentage(false))
+                }
                 px => PositionComponent {
                     from_end: true,
                     offset: px,
@@ -1077,22 +1072,29 @@ impl SpecifiedPositionComponent {
 
 /// A computed `<position>` component, as Chrome writes it: an offset from
 /// the end side as `calc(100% - …)`.
-pub(crate) fn position_component_to_css(value: PositionComponent, dest: &mut String) {
-    match (value.from_end, value.offset) {
+pub(crate) fn position_component_to_css(value: &PositionComponent, dest: &mut String) {
+    match (value.from_end, &value.offset) {
         (false, offset) => length_percentage_to_css(offset, dest),
-        (true, ComputedLengthPercentage::Px(0.0)) => dest.push_str("100%"),
+        (true, ComputedLengthPercentage::Px(px)) if *px == 0.0 => dest.push_str("100%"),
         (true, ComputedLengthPercentage::Px(px)) => {
-            let sign = if px < 0.0 { '+' } else { '-' };
+            let sign = if *px < 0.0 { '+' } else { '-' };
             dest.push_str(&format!("calc(100% {sign} "));
             write_number(dest, px.abs().into());
             dest.push_str("px)");
         }
         (true, ComputedLengthPercentage::Percent(percent)) => {
-            write_number(dest, (100.0 - percent).into());
+            write_number(dest, (100.0 - *percent).into());
             dest.push('%');
         }
         (true, ComputedLengthPercentage::Calc { px, percent, .. }) => {
-            crate::calc::write_computed(-px, 100.0 - percent, dest);
+            crate::calc::write_computed(-*px, 100.0 - *percent, dest);
+        }
+        (true, ComputedLengthPercentage::Expr(expr)) => {
+            let root = computed_style::CalcExprNode::sum(vec![
+                computed_style::CalcExprNode::Percent(100.0),
+                expr.root.clone().negate(),
+            ]);
+            length_percentage_to_css(&root.into_length_percentage(false), dest);
         }
     }
 }
@@ -1350,11 +1352,11 @@ impl SpecifiedBackgroundSize {
 }
 
 pub(crate) fn sizes_to_css(sizes: &[BackgroundSize], dest: &mut String) {
-    let auto_or = |v: LengthPercentageOrAuto, dest: &mut String| match v {
+    let auto_or = |v: &LengthPercentageOrAuto, dest: &mut String| match v {
         LengthPercentageOrAuto::Auto => dest.push_str("auto"),
         LengthPercentageOrAuto::LengthPercentage(v) => length_percentage_to_css(v, dest),
     };
-    list_to_css(sizes, dest, |size, dest| match *size {
+    list_to_css(sizes, dest, |size, dest| match size {
         BackgroundSize::Cover => dest.push_str("cover"),
         BackgroundSize::Contain => dest.push_str("contain"),
         BackgroundSize::Explicit(LengthPercentageOrAuto::Auto, LengthPercentageOrAuto::Auto) => {
@@ -1474,7 +1476,7 @@ pub(crate) fn boxes_to_css(boxes: &[BackgroundBox], dest: &mut String) {
 
 pub(crate) fn position_components_to_css(components: &[PositionComponent], dest: &mut String) {
     list_to_css(components, dest, |component, dest| {
-        position_component_to_css(*component, dest)
+        position_component_to_css(component, dest)
     });
 }
 

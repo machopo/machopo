@@ -1332,11 +1332,16 @@ css/css-values/getComputedStyle-calc-mixed-units-001.html
 css/css-values/hypot-pow-sqrt-invalid.html
 css/css-values/max-20-arguments.html
 css/css-values/max-function-crash.html
+css/css-values/max-length-percent-001.html
 css/css-values/max-unitless-zero-invalid.html
+css/css-values/min-length-percent-001.html
+css/css-values/min-max-percentage-length-interpolation.html
 css/css-values/minmax-angle-invalid.html
 css/css-values/minmax-integer-computed.html
 css/css-values/minmax-length-invalid.html
 css/css-values/minmax-length-percent-invalid.html
+css/css-values/minmax-length-percent-serialize.html
+css/css-values/minmax-length-serialize.html
 css/css-values/minmax-number-invalid.html
 css/css-values/minmax-percentage-computed.html
 css/css-values/minmax-percentage-invalid.html
@@ -1347,6 +1352,7 @@ css/css-values/percentage-rem-low.html
 css/css-values/percentage-without-context.html
 css/css-values/rem-length-degrees-crash.html
 css/css-values/rem-root-font-size-restyle-1.html
+css/css-values/round-function.html
 css/css-values/round-length-degrees-crash.html
 css/css-values/round-mod-rem-invalid.html
 css/css-values/signed-zero.html

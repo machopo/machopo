@@ -4202,14 +4202,14 @@ impl Painter<'_> {
                 lines: highlight.text_decoration_line,
                 style: highlight.text_decoration_style,
                 color: highlight.text_decoration_color.resolve_srgb(&selected.text),
-                thickness: highlight.text_decoration_thickness,
-                underline_offset: highlight.text_underline_offset,
+                thickness: highlight.text_decoration_thickness.clone(),
+                underline_offset: highlight.text_underline_offset.clone(),
             });
             let decorations: Vec<AppliedTextDecoration> = decorations
                 .iter()
                 .map(|decoration| AppliedTextDecoration {
                     color: selected_text_srgb,
-                    ..*decoration
+                    ..decoration.clone()
                 })
                 .chain(own)
                 .collect();
@@ -5143,10 +5143,10 @@ impl BoxGeometry {
 /// radii, a percentage of the box's width or height (before they are made
 /// to fit, which `RRectF::new` does).
 pub(crate) fn border_radii(style: &ComputedStyle, size: SizeF) -> [SizeF; 4] {
-    let resolve = |v: computed_style::LengthPercentage, basis: f32| v.resolve(basis);
+    let resolve = |v: &computed_style::LengthPercentage, basis: f32| v.resolve(basis);
     let r = &style.rare.border_radius;
-    [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
-        .map(|c| SizeF::new(resolve(c.x, size.width), resolve(c.y, size.height)))
+    [&r.top_left, &r.top_right, &r.bottom_right, &r.bottom_left]
+        .map(|c| SizeF::new(resolve(&c.x, size.width), resolve(&c.y, size.height)))
 }
 
 /// `fragment`'s border box at `offset`, snapped, with its corners.

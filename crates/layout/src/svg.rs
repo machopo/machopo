@@ -715,7 +715,7 @@ impl SourceNode {
     fn lay_out(
         &self,
         viewport: SizeF,
-        sized_by: Option<(Option<LengthPercentage>, Option<LengthPercentage>)>,
+        sized_by: Option<(Option<&LengthPercentage>, Option<&LengthPercentage>)>,
         glyph_ink: &mut text::GlyphInk,
     ) -> SvgNode {
         let style = &self.style;
@@ -728,35 +728,41 @@ impl SourceNode {
             // Placed at its `x` and `y`, after its own `transform`.
             SourceKind::Use(width, height) => {
                 content_transform = Affine::translate(
-                    units.x(style.svg_non_inherited.x),
-                    units.y(style.svg_non_inherited.y),
+                    units.x(&style.svg_non_inherited.x),
+                    units.y(&style.svg_non_inherited.y),
                 );
                 SvgNodeKind::Container(
                     self.children
                         .iter()
-                        .map(|child| child.lay_out(viewport, Some((*width, *height)), glyph_ink))
+                        .map(|child| {
+                            child.lay_out(
+                                viewport,
+                                Some((width.as_ref(), height.as_ref())),
+                                glyph_ink,
+                            )
+                        })
                         .collect(),
                 )
             }
             SourceKind::Svg(nested) | SourceKind::Symbol(nested) => {
                 // `width` and `height` are `auto` as 100%; a `<use>`'s
                 // win where they aren't.
-                let size_of = |size: Size, used: Option<LengthPercentage>, base: f32| match used
-                    .or(size.length_percentage())
+                let size_of = |size: &Size, used: Option<&LengthPercentage>, base: f32| match used
+                    .or_else(|| size.length_percentage())
                 {
                     Some(lp) => units.resolve(lp, base).max(0.0),
                     None => base,
                 };
                 let rect = RectF::new(
-                    units.x(style.svg_non_inherited.x),
-                    units.y(style.svg_non_inherited.y),
+                    units.x(&style.svg_non_inherited.x),
+                    units.y(&style.svg_non_inherited.y),
                     size_of(
-                        style.box_data.width,
+                        &style.box_data.width,
                         sized_by.and_then(|(w, _)| w),
                         viewport.width,
                     ),
                     size_of(
-                        style.box_data.height,
+                        &style.box_data.height,
                         sized_by.and_then(|(_, h)| h),
                         viewport.height,
                     ),
@@ -796,14 +802,14 @@ impl SourceNode {
                     ),
                     path,
                     bbox,
-                    stroke_width: units.diagonal(style.svg.stroke_width).max(0.0),
+                    stroke_width: units.diagonal(&style.svg.stroke_width).max(0.0),
                     dashes: style
                         .svg
                         .stroke_dasharray
                         .iter()
-                        .map(|&dash| units.diagonal(dash))
+                        .map(|dash| units.diagonal(dash))
                         .collect(),
-                    dash_offset: units.diagonal(style.svg.stroke_dashoffset),
+                    dash_offset: units.diagonal(&style.svg.stroke_dashoffset),
                 })
             }
         };
@@ -995,20 +1001,20 @@ struct Units {
 }
 
 impl Units {
-    fn resolve(&self, value: LengthPercentage, base: f32) -> f32 {
+    fn resolve(&self, value: &LengthPercentage, base: f32) -> f32 {
         value.resolve(base)
     }
 
-    fn x(&self, value: LengthPercentage) -> f32 {
+    fn x(&self, value: &LengthPercentage) -> f32 {
         self.resolve(value, self.viewport.width)
     }
 
-    fn y(&self, value: LengthPercentage) -> f32 {
+    fn y(&self, value: &LengthPercentage) -> f32 {
         self.resolve(value, self.viewport.height)
     }
 
     /// The other lengths (`r`, `stroke-width`): of √((w² + h²) / 2).
-    fn diagonal(&self, value: LengthPercentage) -> f32 {
+    fn diagonal(&self, value: &LengthPercentage) -> f32 {
         let SizeF { width, height } = self.viewport;
         self.resolve(value, ((width * width + height * height) / 2.0).sqrt())
     }
@@ -1079,24 +1085,24 @@ fn empty_shape_bbox(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> 
     let svg = &style.svg_non_inherited;
     let (rx, ry) = match kind {
         SourceKind::Rect => {
-            let length = |size: Size, base: f32| match size {
+            let length = |size: &Size, base: f32| match size {
                 Size::LengthPercentage(lp) => units.resolve(lp, base).max(0.0),
                 _ => 0.0,
             };
             return Some(RectF::new(
-                units.x(svg.x),
-                units.y(svg.y),
-                length(style.box_data.width, units.viewport.width),
-                length(style.box_data.height, units.viewport.height),
+                units.x(&svg.x),
+                units.y(&svg.y),
+                length(&style.box_data.width, units.viewport.width),
+                length(&style.box_data.height, units.viewport.height),
             ));
         }
         SourceKind::Circle => {
-            let r = units.diagonal(svg.r).max(0.0);
+            let r = units.diagonal(&svg.r).max(0.0);
             (r, r)
         }
         SourceKind::Ellipse => {
-            let rx = auto_or(svg.rx, |v| units.x(v));
-            let ry = auto_or(svg.ry, |v| units.y(v));
+            let rx = auto_or(&svg.rx, |v| units.x(v));
+            let ry = auto_or(&svg.ry, |v| units.y(v));
             match (rx, ry) {
                 (Some(rx), Some(ry)) => (rx, ry),
                 (Some(r), None) | (None, Some(r)) => (r, r),
@@ -1106,7 +1112,7 @@ fn empty_shape_bbox(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> 
         _ => return None,
     };
     let (rx, ry) = (rx.max(0.0), ry.max(0.0));
-    let (cx, cy) = (units.x(svg.cx), units.y(svg.cy));
+    let (cx, cy) = (units.x(&svg.cx), units.y(&svg.cy));
     Some(RectF::new(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry))
 }
 
@@ -1116,20 +1122,20 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
     let mut path = Path::new();
     match kind {
         SourceKind::Rect => {
-            let length = |size: Size, base: f32| match size {
+            let length = |size: &Size, base: f32| match size {
                 Size::LengthPercentage(lp) => units.resolve(lp, base),
                 _ => 0.0,
             };
-            let (x, y) = (units.x(svg.x), units.y(svg.y));
-            let w = length(style.box_data.width, units.viewport.width);
-            let h = length(style.box_data.height, units.viewport.height);
+            let (x, y) = (units.x(&svg.x), units.y(&svg.y));
+            let w = length(&style.box_data.width, units.viewport.width);
+            let h = length(&style.box_data.height, units.viewport.height);
             if w <= 0.0 || h <= 0.0 {
                 return None;
             }
             // An `auto` radius is the other's; both are at most half the
             // side (SVG 2, "the rect element").
-            let rx = auto_or(svg.rx, |v| units.x(v));
-            let ry = auto_or(svg.ry, |v| units.y(v));
+            let rx = auto_or(&svg.rx, |v| units.x(v));
+            let ry = auto_or(&svg.ry, |v| units.y(v));
             let (rx, ry) = match (rx, ry) {
                 (None, None) => (0.0, 0.0),
                 (Some(rx), None) => (rx, rx),
@@ -1147,20 +1153,20 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
             }
         }
         SourceKind::Circle => {
-            let r = units.diagonal(svg.r);
+            let r = units.diagonal(&svg.r);
             if r <= 0.0 {
                 return None;
             }
             oval(
                 &mut path,
-                PointF::new(units.x(svg.cx), units.y(svg.cy)),
+                PointF::new(units.x(&svg.cx), units.y(&svg.cy)),
                 r,
                 r,
             );
         }
         SourceKind::Ellipse => {
-            let rx = auto_or(svg.rx, |v| units.x(v));
-            let ry = auto_or(svg.ry, |v| units.y(v));
+            let rx = auto_or(&svg.rx, |v| units.x(v));
+            let ry = auto_or(&svg.ry, |v| units.y(v));
             // An `auto` radius is the other's (SVG 2).
             let (rx, ry) = match (rx, ry) {
                 (Some(rx), Some(ry)) => (rx, ry),
@@ -1172,14 +1178,14 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
             }
             oval(
                 &mut path,
-                PointF::new(units.x(svg.cx), units.y(svg.cy)),
+                PointF::new(units.x(&svg.cx), units.y(&svg.cy)),
                 rx,
                 ry,
             );
         }
         SourceKind::Line([x1, y1, x2, y2]) => {
-            path.move_to(PointF::new(units.x(*x1), units.y(*y1)));
-            path.line_to(PointF::new(units.x(*x2), units.y(*y2)));
+            path.move_to(PointF::new(units.x(x1), units.y(y1)));
+            path.line_to(PointF::new(units.x(x2), units.y(y2)));
         }
         SourceKind::Poly { points, closed } => {
             let (first, rest) = points.split_first()?;
@@ -1205,8 +1211,8 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
 }
 
 fn auto_or(
-    value: LengthPercentageOrAuto,
-    resolve: impl Fn(LengthPercentage) -> f32,
+    value: &LengthPercentageOrAuto,
+    resolve: impl Fn(&LengthPercentage) -> f32,
 ) -> Option<f32> {
     match value {
         LengthPercentageOrAuto::Auto => None,

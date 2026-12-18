@@ -1095,7 +1095,7 @@ pub(crate) fn relative_offset(style: &ComputedStyle, width: f32, height: Option<
     if style.position != Position::Relative {
         return PointF::new(0.0, 0.0);
     }
-    let resolve = |v: LengthPercentageOrAuto, base: Option<f32>| match v {
+    let resolve = |v: &LengthPercentageOrAuto, base: Option<f32>| match v {
         LengthPercentageOrAuto::Auto => None,
         LengthPercentageOrAuto::LengthPercentage(v) => match v.px() {
             Some(px) => Some(px),
@@ -1104,11 +1104,11 @@ pub(crate) fn relative_offset(style: &ComputedStyle, width: f32, height: Option<
         },
     };
     let inset = &style.surround.inset;
-    let x = resolve(inset.left, Some(width))
-        .or_else(|| resolve(inset.right, Some(width)).map(|right| -right))
+    let x = resolve(&inset.left, Some(width))
+        .or_else(|| resolve(&inset.right, Some(width)).map(|right| -right))
         .unwrap_or(0.0);
-    let y = resolve(inset.top, height)
-        .or_else(|| resolve(inset.bottom, height).map(|bottom| -bottom))
+    let y = resolve(&inset.top, height)
+        .or_else(|| resolve(&inset.bottom, height).map(|bottom| -bottom))
         .unwrap_or(0.0);
     PointF::new(x, y)
 }
@@ -1124,24 +1124,24 @@ pub(crate) struct Edge {
 
 impl Edge {
     pub(crate) fn of(style: &ComputedStyle, percent_base: f32) -> Self {
-        let lp = |v: LengthPercentage| v.resolve(percent_base);
+        let lp = |v: &LengthPercentage| v.resolve(percent_base);
         // `auto` margins are 0 on inline boxes (CSS 2 § 10.3.1).
-        let lpa = |v: LengthPercentageOrAuto| match v {
+        let lpa = |v: &LengthPercentageOrAuto| match v {
             LengthPercentageOrAuto::Auto => 0.0,
             LengthPercentageOrAuto::LengthPercentage(v) => lp(v),
         };
         Self {
             margin: Sides {
-                top: lpa(style.surround.margin.top),
-                right: lpa(style.surround.margin.right),
-                bottom: lpa(style.surround.margin.bottom),
-                left: lpa(style.surround.margin.left),
+                top: lpa(&style.surround.margin.top),
+                right: lpa(&style.surround.margin.right),
+                bottom: lpa(&style.surround.margin.bottom),
+                left: lpa(&style.surround.margin.left),
             },
             padding: Sides {
-                top: lp(style.surround.padding.top),
-                right: lp(style.surround.padding.right),
-                bottom: lp(style.surround.padding.bottom),
-                left: lp(style.surround.padding.left),
+                top: lp(&style.surround.padding.top),
+                right: lp(&style.surround.padding.right),
+                bottom: lp(&style.surround.padding.bottom),
+                left: lp(&style.surround.padding.left),
             },
             border: style.border.width,
         }

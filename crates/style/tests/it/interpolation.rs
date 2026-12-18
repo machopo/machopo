@@ -1234,3 +1234,110 @@ fn contain_intrinsic_size_interpolation() {
         "auto none"
     ));
 }
+
+#[test]
+fn mixed_calc_expression_interpolation() {
+    use computed_style::{
+        BasicShape, ClipPath, LengthPercentageOrAuto, ShapeRadius, Size, TransformOperation,
+    };
+
+    let interp_style = |property: &str, from: &str, to: &str, progress: f64| {
+        let (a, b) = (
+            style(&format!("{property}: {from}")),
+            style(&format!("{property}: {to}")),
+        );
+        let mut out = a.clone();
+        interpolate(id(property), &a, &b, progress, &mut out);
+        out
+    };
+
+    // Expr <-> Px
+    assert!(interpolates("width", "min(50%, 100px)", "200px"));
+    let mid = interp_style("width", "min(50%, 100px)", "200px", 0.5);
+    let Size::LengthPercentage(lp) = &mid.box_data.width else {
+        panic!("expected length-percentage, got {:?}", mid.box_data.width);
+    };
+    assert_eq!(lp.resolve(100.0), 125.0);
+    assert_eq!(lp.resolve(400.0), 150.0);
+    assert_eq!(
+        at("width", "min(50%, 100px)", "200px", 0.0),
+        "min(50%, 100px)"
+    );
+    assert_eq!(at("width", "min(50%, 100px)", "200px", 1.0), "200px");
+
+    // Expr <-> Expr
+    let both = interp_style("width", "min(50%, 100px)", "max(20%, 40px)", 0.25);
+    let Size::LengthPercentage(lp) = &both.box_data.width else {
+        panic!("expected length-percentage");
+    };
+    // At basis=100: min=50, max=40 -> 0.75*50 + 0.25*40 = 47.5
+    // At basis=400: min=100, max=80 -> 0.75*100 + 0.25*80 = 95.0
+    assert_eq!(lp.resolve(100.0), 47.5);
+    assert_eq!(lp.resolve(400.0), 95.0);
+
+    // Equal expressions short-circuit without duplicating nodes.
+    assert_eq!(
+        at("width", "min(50%, 100px)", "min(50%, 100px)", 0.5),
+        "min(50%, 100px)"
+    );
+
+    // Overshoot: padding clamps to >= 0 while margin keeps negative values.
+    let pad_over = interp_style("padding-left", "min(50%, 10px)", "min(50%, 100px)", -0.5);
+    // At basis=400: 1.5*10 - 0.5*100 = -35 -> clamped to 0 for padding.
+    assert_eq!(pad_over.surround.padding.left.resolve(400.0), 0.0);
+    let margin_over = interp_style("margin-left", "min(50%, 10px)", "min(50%, 100px)", -0.5);
+    let LengthPercentageOrAuto::LengthPercentage(m_lp) = &margin_over.surround.margin.left else {
+        panic!("expected margin length-percentage");
+    };
+    assert_eq!(m_lp.resolve(400.0), -35.0);
+
+    // `background-position-x` with `right <expr>`.
+    let bg = interp_style(
+        "background-position-x",
+        "right min(10%, 20px)",
+        "left 40px",
+        0.5,
+    );
+    // At basis=100: from = 90, to = 40 -> 65. At basis=500: from = 480, to = 40 -> 260.
+    assert_eq!(bg.backgrounds.background_position_x[0].resolve(100.0), 65.0);
+    assert_eq!(
+        bg.backgrounds.background_position_x[0].resolve(500.0),
+        260.0
+    );
+
+    // `clip-path: circle(<expr>)`
+    let clip = interp_style(
+        "clip-path",
+        "circle(min(50%, 40px) at 50% 50%)",
+        "circle(80px at 50% 50%)",
+        0.5,
+    );
+    let ClipPath::Shape(shape, _) = &clip.rare.clip_path else {
+        panic!(
+            "expected interpolated circle shape, got {:?}",
+            clip.rare.clip_path
+        );
+    };
+    let BasicShape::Circle {
+        radius: ShapeRadius::Length(r),
+        ..
+    } = shape.as_ref()
+    else {
+        panic!("expected circle shape, got {shape:?}");
+    };
+    assert_eq!(r.resolve(60.0), 55.0);
+    assert_eq!(r.resolve(200.0), 60.0);
+
+    // `transform: translateX(<expr>)`
+    let tx = interp_style(
+        "transform",
+        "translateX(min(50%, 40px))",
+        "translateX(100px)",
+        0.5,
+    );
+    let [TransformOperation::Translate(x, _)] = tx.effects.transform.as_ref() else {
+        panic!("expected translate op, got {:?}", tx.effects.transform);
+    };
+    assert_eq!(x.resolve(40.0), 60.0);
+    assert_eq!(x.resolve(200.0), 70.0);
+}

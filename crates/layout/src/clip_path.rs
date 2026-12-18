@@ -129,7 +129,7 @@ fn css_reference_box(
 /// `border-radius`'s corners for a box `size` big.
 fn border_radii(style: &ComputedStyle, size: SizeF) -> [SizeF; 4] {
     let r = &style.rare.border_radius;
-    [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+    [&r.top_left, &r.top_right, &r.bottom_right, &r.bottom_left]
         .map(|c| SizeF::new(c.x.resolve(size.width), c.y.resolve(size.height)))
 }
 
@@ -154,13 +154,14 @@ pub(crate) fn basic_shape_path(shape: &BasicShape, reference: RectF) -> Path {
                 (w - left - right).max(0.0),
                 (h - top - bottom).max(0.0),
             );
-            let radii =
-                radii.map(|(x, y)| SizeF::new(x.resolve(w).max(0.0), y.resolve(h).max(0.0)));
+            let radii = radii
+                .each_ref()
+                .map(|(x, y)| SizeF::new(x.resolve(w).max(0.0), y.resolve(h).max(0.0)));
             let rrect = RRectF::new(rect, radii);
             path.add_round_rect(rrect.rect, rrect.radii, true);
         }
         BasicShape::Circle { radius, center } => {
-            let center = center.unwrap_or(Position2D::CENTER);
+            let center = center.as_ref().unwrap_or(&Position2D::CENTER);
             let (cx, cy) = (center.x.resolve(w), center.y.resolve(h));
             let r = match radius {
                 ShapeRadius::Length(length) => length.resolve(((w * w + h * h) / 2.0).sqrt()),
@@ -180,9 +181,9 @@ pub(crate) fn basic_shape_path(shape: &BasicShape, reference: RectF) -> Path {
             path.add_oval(RectF::new(c.x - r, c.y - r, 2.0 * r, 2.0 * r), true, 1);
         }
         BasicShape::Ellipse { radii, center } => {
-            let center = center.unwrap_or(Position2D::CENTER);
+            let center = center.as_ref().unwrap_or(&Position2D::CENTER);
             let (cx, cy) = (center.x.resolve(w), center.y.resolve(h));
-            let radius = |radius: ShapeRadius, c: f32, side: f32| {
+            let radius = |radius: &ShapeRadius, c: f32, side: f32| {
                 match radius {
                     ShapeRadius::Length(length) => length.resolve(side),
                     ShapeRadius::ClosestSide => c.abs().min((side - c).abs()),
@@ -190,7 +191,7 @@ pub(crate) fn basic_shape_path(shape: &BasicShape, reference: RectF) -> Path {
                 }
                 .max(0.0)
             };
-            let (rx, ry) = (radius(radii.0, cx, w), radius(radii.1, cy, h));
+            let (rx, ry) = (radius(&radii.0, cx, w), radius(&radii.1, cy, h));
             let c = at(cx, cy);
             path.add_oval(RectF::new(c.x - rx, c.y - ry, 2.0 * rx, 2.0 * ry), true, 1);
         }

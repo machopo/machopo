@@ -2316,7 +2316,7 @@ fn a_loaded_links_sheet_follows_its_attributes() {
         Page::new("<!DOCTYPE html><link rel=stylesheet href=a.css id=link><div id=d></div>");
     crate::give_link_sheet(&mut page, "link", "#d { width: 5px }");
     page.recalc();
-    let width = |page: &mut Page| page.styles()["d"].box_data.width;
+    let width = |page: &mut Page| page.styles()["d"].box_data.width.clone();
     assert_eq!(width(&mut page), px(5.0));
     for (name, value) in [("disabled", ""), ("rel", "alternate stylesheet")] {
         change_attribute(&mut page, "link", name, value);

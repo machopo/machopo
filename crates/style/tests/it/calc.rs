@@ -88,16 +88,32 @@ fn what_doesnt_parse() {
         "clamp(1px, 2px)",
         "foo(1px)",
         "calc(1deg)",
-        // Lengths and percentages mixed in min(), max() or clamp() (see
-        // the limitations).
-        "min(100%, 600px)",
-        "max(calc(10% + 1px), 2px)",
-        "clamp(1px, 50%, 3px)",
     ] {
         assert_eq!(specified("width", value), None, "{value}");
     }
-    // Where only lengths go, no percentage.
+    // Where only lengths go, no percentage — even inside sign()/atan2()
+    // whose outer result is a length.
     assert_eq!(specified("border-top-width", "calc(10% + 1px)"), None);
+    assert_eq!(specified("border-top-width", "min(100%, 10px)"), None);
+    assert_eq!(
+        specified("border-top-width", "calc(10px * sign(50% - 10px))"),
+        None
+    );
+    assert_eq!(
+        specified("border-top-width", "calc(10px * cos(atan2(50%, 10px)))"),
+        None
+    );
+    // Where only percentages/numbers/angles/colors go, no mixed length-percentage.
+    assert_eq!(specified("opacity", "calc(50% * sign(10px + 50%))"), None);
+    assert_eq!(specified("transform", "rotate(atan2(50%, 10px))"), None);
+    assert_eq!(
+        specified("color", "rgb(calc(50% * sign(10px + 50%)) 0% 0%)"),
+        None
+    );
+    assert_eq!(
+        specified("color", "rgb(calc(50% * cos(atan2(10px, 50%))) 0% 0%)"),
+        None
+    );
     assert_eq!(
         specified("border-top-width", "calc(1px + 1em)").as_deref(),
         Some("calc(1em + 1px)")
@@ -541,12 +557,11 @@ fn the_other_math_functions_written_back() {
     }
 }
 
-/// Their arguments' kinds as css-values-4 has them: one kind for all,
+/// Their arguments' kinds as css-values-4 has them: one kind for all
+/// (or mixed length-percentage where `<length-percentage>` is accepted),
 /// numbers or angles for the trigonometric ones, numbers for the inverse
 /// and exponential ones, a step for `round()` only of a number; and, in
-/// machopo, no length mixed with a percentage, nor a number only an element
-/// works out where a number is taken (Chrome takes both: see the
-/// limitations).
+/// machopo, no number only an element works out where a number is taken.
 #[test]
 fn the_other_math_functions_that_dont_parse() {
     for value in [
@@ -565,8 +580,6 @@ fn the_other_math_functions_that_dont_parse() {
         "hypot()",
         "calc(10px * sign(1em) * 2px)",
         "calc(10px / round(1em, 3px))",
-        "round(1em, 3%)",
-        "abs(10% - 1px)",
     ] {
         assert_eq!(specified("width", value), None, "{value}");
     }
@@ -643,4 +656,134 @@ fn the_other_math_functions_computed() {
         s["b"].box_data.width,
         Size::LengthPercentage(LengthPercentage::Percent(10.0))
     );
+}
+
+#[test]
+fn mixed_length_percentage_math_functions() {
+    // Specified-value roundtrip for mixed length/percentage math functions.
+    for (value, written) in [
+        ("min(100%, 600px)", "min(100%, 600px)"),
+        ("max(calc(10% + 1px), 2px)", "max(10% + 1px, 2px)"),
+        ("clamp(1px, 50%, 3px)", "clamp(1px, 50%, 3px)"),
+        ("round(1em, 3%)", "round(1em, 3%)"),
+        ("abs(10% - 1px)", "abs(10% - 1px)"),
+        ("mod(50%, 30px)", "mod(50%, 30px)"),
+        ("rem(50%, 30px)", "rem(50%, 30px)"),
+        ("hypot(30%, 40px)", "hypot(30%, 40px)"),
+        (
+            "calc(10px * sign(50% - 100px))",
+            "calc(10px * sign(50% - 100px))",
+        ),
+        (
+            "calc(10px * cos(atan2(50%, 100px)))",
+            "calc(10px * cos(atan2(50%, 100px)))",
+        ),
+        (
+            "max((min(10%, 30px) + 10px) * 2 + 10px, 5em + 5%)",
+            "max(10px + (2 * (10px + min(10%, 30px))), 5% + 5em)",
+        ),
+    ] {
+        assert_eq!(
+            specified("width", value).as_deref(),
+            Some(written),
+            "{value}"
+        );
+    }
+
+    let s = styles(
+        "<div style='font-size: 10px'>
+           <p id=min style='width: min(100%, 600px)'>
+           <p id=max style='width: max(calc(10% + 1em), 50px)'>
+           <p id=clamp style='width: clamp(10px, 50%, 100px)'>
+           <p id=round style='width: round(up, 50%, 30px)'>
+           <p id=mod style='margin-left: mod(50%, 30px)'>
+           <p id=rem style='margin-left: rem(-50%, 30px)'>
+           <p id=abs style='margin-left: abs(50% - 100px)'>
+           <p id=hypot style='width: hypot(30%, 40px)'>
+           <p id=sign style='margin-left: calc(10px * sign(50% - 100px))'>
+           <p id=atan2 style='margin-left: calc(10px * cos(atan2(0%, 100px)))'>
+           <p id=inf style='margin-left: calc(min(1px, -infinity * 1%))'>
+           <p id=nonneg style='padding-left: min(50%, -10px); margin-left: min(50%, -10px)'>
+           <p id=eq1 style='width: min(50%, 100px)'>
+           <p id=eq2 style='width: min(50%, 10em)'>
+           <p id=fs style='font-size: clamp(12px, 150%, 20px); line-height: min(150%, 20px)'>
+           <p id=bg style='background-position: right min(10%, 20px) bottom clamp(5px, 10%, 15px)'>
+           <p id=clip style='clip-path: xywh(min(10%, 20px) 0px 50% 50%)'>
+         </div>",
+    );
+
+    let width_lp = |id: &str| match &s[id].box_data.width {
+        Size::LengthPercentage(lp) => lp,
+        other => panic!("{id}: {other:?}"),
+    };
+    let margin_lp = |id: &str| match &s[id].surround.margin.left {
+        LengthPercentageOrAuto::LengthPercentage(lp) => lp,
+        other => panic!("{id}: {other:?}"),
+    };
+
+    assert!(matches!(width_lp("min"), LengthPercentage::Expr(_)));
+    assert_eq!(width_lp("min").resolve(400.0), 400.0);
+    assert_eq!(width_lp("min").resolve(800.0), 600.0);
+    assert_eq!(
+        computed_value(&s["min"], "width").as_deref(),
+        Some("min(100%, 600px)")
+    );
+
+    assert_eq!(width_lp("max").resolve(200.0), 50.0);
+    assert_eq!(width_lp("max").resolve(1000.0), 110.0);
+    assert_eq!(
+        computed_value(&s["max"], "width").as_deref(),
+        Some("max(10% + 10px, 50px)")
+    );
+
+    assert_eq!(width_lp("clamp").resolve(10.0), 10.0);
+    assert_eq!(width_lp("clamp").resolve(100.0), 50.0);
+    assert_eq!(width_lp("clamp").resolve(300.0), 100.0);
+    assert_eq!(
+        computed_value(&s["clamp"], "width").as_deref(),
+        Some("clamp(10px, 50%, 100px)")
+    );
+
+    assert_eq!(width_lp("round").resolve(100.0), 60.0);
+    assert_eq!(width_lp("round").resolve(140.0), 90.0);
+
+    assert_eq!(margin_lp("mod").resolve(100.0), 20.0);
+    assert_eq!(margin_lp("rem").resolve(100.0), -20.0);
+    assert_eq!(margin_lp("abs").resolve(100.0), 50.0);
+    assert_eq!(margin_lp("abs").resolve(200.0), 0.0);
+    assert_eq!(margin_lp("abs").resolve(300.0), 50.0);
+    assert_eq!(width_lp("hypot").resolve(100.0), 50.0);
+    assert_eq!(margin_lp("sign").resolve(100.0), -10.0);
+    assert_eq!(margin_lp("sign").resolve(200.0), 0.0);
+    assert_eq!(margin_lp("sign").resolve(300.0), 10.0);
+    assert_eq!(margin_lp("atan2").resolve(100.0), 10.0);
+    assert_eq!(
+        margin_lp("inf").resolve(100.0),
+        -computed_style::MAX_CSS_LENGTH
+    );
+
+    // Non-negative clamping applies to padding but not margin.
+    assert_eq!(s["nonneg"].surround.padding.left.resolve(100.0), 0.0);
+    assert_eq!(margin_lp("nonneg").resolve(100.0), -10.0);
+
+    // Distinct Arc<CalcExpression> with equal structure compare equal.
+    assert_eq!(s["eq1"].box_data.width, s["eq2"].box_data.width);
+
+    // Eager percentage resolution for font-size and line-height.
+    assert_eq!(s["fs"].font.size, 15.0);
+    assert_eq!(s["fs"].line_height, computed_style::LineHeight::Px(20.0));
+
+    // `background-position: right <expr>` computes `100% - <expr>`.
+    let bg_x = &s["bg"].backgrounds.background_position_x[0];
+    let bg_y = &s["bg"].backgrounds.background_position_y[0];
+    assert_eq!(bg_x.resolve(100.0), 90.0);
+    assert_eq!(bg_x.resolve(500.0), 480.0);
+    assert_eq!(bg_y.resolve(100.0), 90.0);
+    assert_eq!(bg_y.resolve(300.0), 285.0);
+
+    // `clip-path: xywh(...)` carries expression lengths through to computed style.
+    assert!(matches!(
+        s["clip"].rare.clip_path,
+        computed_style::ClipPath::Shape(_, _)
+    ));
 }

@@ -436,29 +436,29 @@ fn check_boxes_and_radio_buttons_are_the_themes_size() {
     let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
     for id in ["checkbox", "radio"] {
         assert_eq!(
-            (s[id].box_data.width, s[id].box_data.height),
-            (px(13.0), px(13.0)),
+            (&s[id].box_data.width, &s[id].box_data.height),
+            (&px(13.0), &px(13.0)),
             "#{id}"
         );
     }
     assert_eq!(
-        (s["wide"].box_data.width, s["wide"].box_data.height),
-        (px(20.0), px(13.0))
+        (&s["wide"].box_data.width, &s["wide"].box_data.height),
+        (&px(20.0), &px(13.0))
     );
     assert_eq!(
-        (s["tall"].box_data.width, s["tall"].box_data.height),
+        (&s["tall"].box_data.width, &s["tall"].box_data.height),
         (
-            px(13.0),
-            Size::LengthPercentage(LengthPercentage::Percent(50.0))
+            &px(13.0),
+            &Size::LengthPercentage(LengthPercentage::Percent(50.0))
         )
     );
     assert_eq!(
-        (s["none"].box_data.width, s["none"].box_data.height),
-        (Size::Auto, Size::Auto)
+        (&s["none"].box_data.width, &s["none"].box_data.height),
+        (&Size::Auto, &Size::Auto)
     );
     assert_eq!(
-        (s["range"].box_data.width, s["range"].box_data.height),
-        (Size::Auto, Size::Auto)
+        (&s["range"].box_data.width, &s["range"].box_data.height),
+        (&Size::Auto, &Size::Auto)
     );
 }
 

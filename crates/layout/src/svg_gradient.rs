@@ -135,17 +135,19 @@ impl<'t, 'd, 'gc> Capture<'t, 'd, 'gc> {
                 y2: length(SvgAttr::Y2).unwrap_or(percent(0.0)),
             }
         } else {
-            let half = LengthPercentage::Percent(50.0);
+            let half = || LengthPercentage::Percent(50.0);
             let (cx, cy) = (
-                length(SvgAttr::Cx).unwrap_or(half),
-                length(SvgAttr::Cy).unwrap_or(half),
+                length(SvgAttr::Cx).unwrap_or_else(half),
+                length(SvgAttr::Cy).unwrap_or_else(half),
             );
+            let fx = length(SvgAttr::Fx).unwrap_or_else(|| cx.clone());
+            let fy = length(SvgAttr::Fy).unwrap_or_else(|| cy.clone());
             Geometry::Radial {
                 cx,
                 cy,
-                r: length(SvgAttr::R).unwrap_or(half),
-                fx: length(SvgAttr::Fx).unwrap_or(cx),
-                fy: length(SvgAttr::Fy).unwrap_or(cy),
+                r: length(SvgAttr::R).unwrap_or_else(half),
+                fx,
+                fy,
                 fr: length(SvgAttr::Fr).unwrap_or(LengthPercentage::Percent(0.0)),
             }
         };
@@ -273,7 +275,7 @@ pub(crate) struct SourceGradient {
     stops: Vec<(f32, Color)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Geometry {
     Linear {
         x1: LengthPercentage,
@@ -357,10 +359,10 @@ impl SourceServer {
         } else {
             (Affine::IDENTITY, viewport)
         };
-        let resolve = |value: LengthPercentage, base: f32| value.resolve(base);
+        let resolve = |value: &LengthPercentage, base: f32| value.resolve(base);
         let diagonal = ((units.width * units.width + units.height * units.height) / 2.0).sqrt();
         let last = gradient.stops.last().unwrap().1;
-        let kind = match gradient.geometry {
+        let kind = match &gradient.geometry {
             Geometry::Linear { x1, y1, x2, y2 } => {
                 let start = PointF::new(resolve(x1, units.width), resolve(y1, units.height));
                 let end = PointF::new(resolve(x2, units.width), resolve(y2, units.height));

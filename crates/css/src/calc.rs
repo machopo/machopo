@@ -16,13 +16,19 @@
 //! percentages, the functions of those, and products and quotients by a
 //! number that is one of them (`10px * sign(1em)`).
 //!
-//! A computed length-percentage is a length plus a percentage (Blink's
-//! `PixelsAndPercent`), so `min()`, `max()` and `clamp()` mixing lengths
-//! and percentages, which only layout could work out, don't parse.
+//! A computed length-percentage uses zero-allocation inline variants for pure
+//! lengths, pure percentages and linear `px + percent` sums, and retains a
+//! [`computed_style::CalcExpression`] tree for non-linear mixed math functions
+//! (`min()`, `max()`, `clamp()`, `round()`, `mod()`, `rem()`, `abs()`,
+//! `sign()`, `hypot()`, ...).
 
 use std::cmp::Ordering;
 
 use base::numerics::f32_from_f64;
+use computed_style::{
+    CalcExprNode, CalcExpression, CalcMathFn, CalcRounding, nan_max_f32 as nan_max,
+    nan_min_f32 as nan_min,
+};
 use cssparser::{Parser, Token, match_ignore_ascii_case};
 
 use crate::values::{ComputeContext, LengthUnit, ParseResult, finite, write_number};
@@ -181,125 +187,7 @@ impl Function {
     /// angle it gives), with css-values-4's infinities, NaN and signed
     /// zeros.
     fn apply(self, arg: Kind, values: &[f64]) -> f64 {
-        let a = values[0];
-        let b = values.get(1).copied();
-        let radians = |v: f64| {
-            if arg == Kind::Angle {
-                v.to_radians()
-            } else {
-                v
-            }
-        };
-        match self {
-            Self::Round(rounding) => round(rounding, a, b.unwrap_or(1.0)),
-            Self::Mod => modulus(a, b.unwrap_or(f64::NAN), true),
-            Self::Rem => modulus(a, b.unwrap_or(f64::NAN), false),
-            Self::Abs => a.abs(),
-            // `signum` is ±1 of a zero: a zero's sign is kept.
-            Self::Sign => {
-                if a == 0.0 || a.is_nan() {
-                    a
-                } else {
-                    a.signum()
-                }
-            }
-            Self::Sin => radians(a).sin(),
-            Self::Cos => radians(a).cos(),
-            // At its asymptotes, as Chrome 152's: ±infinity (an angle in
-            // degrees there is exact; radians never are).
-            Self::Tan => {
-                let degrees = (arg == Kind::Angle).then(|| a.rem_euclid(360.0));
-                if degrees == Some(90.0) {
-                    f64::INFINITY
-                } else if degrees == Some(270.0) {
-                    f64::NEG_INFINITY
-                } else {
-                    radians(a).tan()
-                }
-            }
-            Self::Asin => a.asin().to_degrees(),
-            Self::Acos => a.acos().to_degrees(),
-            Self::Atan => a.atan().to_degrees(),
-            Self::Atan2 => a.atan2(b.unwrap_or(f64::NAN)).to_degrees(),
-            Self::Pow => a.powf(b.unwrap_or(f64::NAN)),
-            Self::Sqrt => a.sqrt(),
-            Self::Hypot => values.iter().fold(0.0, |sum: f64, v| sum.hypot(*v)),
-            Self::Log => match b {
-                Some(base) => a.ln() / base.ln(),
-                None => a.ln(),
-            },
-            Self::Exp => a.exp(),
-        }
-    }
-}
-
-/// `round(rounding, a, b)` (css-values-4): to a multiple of `b`; NaN by
-/// 0 (as `a / 0` times 0 is) or of two infinities, an infinite `a` as it
-/// is, by an infinite `b` 0 (or an infinity, rounding away from 0) with
-/// `a`'s sign; a 0 it rounds up to is -0, one it rounds down to +0.
-fn round(rounding: Rounding, a: f64, b: f64) -> f64 {
-    if a.is_infinite() && b.is_infinite() {
-        return f64::NAN;
-    }
-    if a.is_infinite() {
-        return a;
-    }
-    if b.is_infinite() {
-        let zero = if a.is_sign_negative() { -0.0 } else { 0.0 };
-        return match rounding {
-            Rounding::Up if a > 0.0 => f64::INFINITY,
-            Rounding::Down if a < 0.0 => f64::NEG_INFINITY,
-            _ => zero,
-        };
-    }
-    let b = b.abs();
-    let lower = (a / b).floor() * b;
-    if lower == a {
-        return a;
-    }
-    let upper = lower + b;
-    let rounded = match rounding {
-        Rounding::Up => upper,
-        Rounding::Down => lower,
-        Rounding::ToZero if a < 0.0 => upper,
-        Rounding::ToZero => lower,
-        // A tie goes up.
-        Rounding::Nearest if a - lower < upper - a => lower,
-        Rounding::Nearest => upper,
-    };
-    if rounded != 0.0 {
-        rounded
-    } else if rounded == upper {
-        -0.0
-    } else {
-        0.0
-    }
-}
-
-/// `mod(a, b)` (`floored`: with `b`'s sign) or `rem(a, b)` (with `a`'s),
-/// css-values-4's: NaN by 0 or of an infinite `a`; by an infinite `b`,
-/// `a` (`mod()`: NaN if their signs differ).
-fn modulus(a: f64, b: f64, floored: bool) -> f64 {
-    if b == 0.0 || a.is_infinite() {
-        return f64::NAN;
-    }
-    if b.is_infinite() {
-        return if floored && a.is_sign_negative() != b.is_sign_negative() {
-            f64::NAN
-        } else {
-            a
-        };
-    }
-    // `%` keeps `a`'s sign, a 0's too.
-    let r = a % b;
-    if !floored {
-        r
-    } else if r == 0.0 {
-        0.0_f64.copysign(b)
-    } else if (r < 0.0) != (b < 0.0) {
-        r + b
-    } else {
-        r
+        to_calc_math_fn(self).apply(arg == Kind::Angle, values)
     }
 }
 
@@ -362,8 +250,12 @@ impl Calc {
         channels: Option<&[&'static str; 4]>,
     ) -> ParseResult<'i, Self> {
         let name = name.to_ascii_lowercase();
+        let env = ParseEnv {
+            channels,
+            allow_length_percent: allowed.contains(&Kind::LengthPercent),
+        };
         let (node, kind) =
-            input.parse_nested_block(|input| parse_function_args(&name, input, channels))?;
+            input.parse_nested_block(|input| parse_function_args(&name, input, env))?;
         if !allowed.contains(&kind) {
             return Err(input.new_custom_error(()));
         }
@@ -372,6 +264,30 @@ impl Calc {
             kind,
             non_negative,
         })
+    }
+
+    /// Whether any descendant leaf is a percentage.
+    pub(crate) fn contains_percent(&self) -> bool {
+        contains_percent(&self.node)
+    }
+
+    /// Computes a `<length-percentage>` math function against `cx`: folds all
+    /// percentage-free subtrees to `Px`, returns inline `Px`/`Percent`/`Calc`
+    /// whenever the simplified result is linear, and retains a
+    /// [`CalcExpression`] tree only for non-linear mixed expressions.
+    pub(crate) fn compute_length_percentage(
+        &self,
+        cx: &ComputeContext,
+    ) -> computed_style::LengthPercentage {
+        if !contains_percent(&self.node) {
+            let px = computed_style::clamp_css_length(self.evaluate(cx).px);
+            return computed_style::LengthPercentage::Px(if self.non_negative {
+                px.max(0.0)
+            } else {
+                px
+            });
+        }
+        lower_node_length_percentage(&self.node, cx).into_length_percentage(self.non_negative)
     }
 
     /// Its value for an element: a number, or px and a percentage.
@@ -452,16 +368,22 @@ fn invalid<'i, T>(input: &Parser<'i, '_>) -> ParseResult<'i, T> {
     Err(input.new_custom_error(()))
 }
 
+#[derive(Clone, Copy)]
+struct ParseEnv<'a> {
+    channels: Option<&'a [&'static str; 4]>,
+    allow_length_percent: bool,
+}
+
 fn parse_function_args<'i>(
     name: &str,
     input: &mut Parser<'i, '_>,
-    channels: Option<&[&'static str; 4]>,
+    env: ParseEnv<'_>,
 ) -> ParseResult<'i, (Node, Kind)> {
     match name {
-        "calc" => parse_sum(input, channels),
+        "calc" => parse_sum(input, env),
         "min" | "max" => {
-            let args = input.parse_comma_separated(|i| parse_sum(i, channels))?;
-            let kind = same_kind(input, &args)?;
+            let args = input.parse_comma_separated(|i| parse_sum(i, env))?;
+            let kind = same_kind(input, &args, env)?;
             let nodes = args.into_iter().map(|(node, _)| node).collect();
             let node = if name == "min" {
                 min_max(nodes, true)
@@ -471,11 +393,11 @@ fn parse_function_args<'i>(
             Ok((node, kind))
         }
         "clamp" => {
-            let args = input.parse_comma_separated(|i| parse_sum(i, channels))?;
+            let args = input.parse_comma_separated(|i| parse_sum(i, env))?;
             if args.len() != 3 {
                 return invalid(input);
             }
-            let kind = same_kind(input, &args)?;
+            let kind = same_kind(input, &args, env)?;
             let mut nodes = args.into_iter().map(|(node, _)| node);
             let [lo, value, hi] = [(); 3].map(|()| nodes.next().expect("three"));
             Ok((clamp(lo, value, hi), kind))
@@ -495,12 +417,12 @@ fn parse_function_args<'i>(
                     Ok(rounding)
                 })
                 .unwrap_or(Rounding::Nearest);
-            let mut args = input.parse_comma_separated(|i| parse_sum(i, channels))?;
+            let mut args = input.parse_comma_separated(|i| parse_sum(i, env))?;
             // A number's step is 1 if it isn't given.
             if args.len() == 1 && args[0].1 == Kind::Number {
                 args.push((Node::Number(1.0), Kind::Number));
             }
-            math_function(input, Function::Round(rounding), args, 2..=2)
+            math_function(input, Function::Round(rounding), args, 2..=2, env)
         }
         _ => {
             let (function, arity) = match name {
@@ -522,8 +444,8 @@ fn parse_function_args<'i>(
                 "exp" => (Function::Exp, 1..=1),
                 _ => return invalid(input),
             };
-            let args = input.parse_comma_separated(|i| parse_sum(i, channels))?;
-            math_function(input, function, args, arity)
+            let args = input.parse_comma_separated(|i| parse_sum(i, env))?;
+            math_function(input, function, args, arity, env)
         }
     }
 }
@@ -537,11 +459,12 @@ fn math_function<'i>(
     function: Function,
     args: Vec<(Node, Kind)>,
     arity: std::ops::RangeInclusive<usize>,
+    env: ParseEnv<'_>,
 ) -> ParseResult<'i, (Node, Kind)> {
     if !arity.contains(&args.len()) {
         return invalid(input);
     }
-    let kind = same_kind(input, &args)?;
+    let kind = same_kind(input, &args, env)?;
     if !function.takes(kind) {
         return invalid(input);
     }
@@ -578,11 +501,28 @@ fn canonical_leaf(kind: Kind, value: f32) -> Node {
     }
 }
 
-/// The one kind of every argument of `min()`, `max()` or `clamp()`. A
-/// length-percentage can't be compared without layout (see the module).
-fn same_kind<'i>(input: &Parser<'i, '_>, args: &[(Node, Kind)]) -> ParseResult<'i, Kind> {
-    let kind = args[0].1;
-    if kind == Kind::LengthPercent || args.iter().any(|(_, k)| *k != kind) {
+/// The combined kind of every argument of `min()`, `max()`, `clamp()`, or a
+/// math function. Lengths and percentages combine into `Kind::LengthPercent`
+/// when `env.allow_length_percent` permits percentages to resolve to lengths.
+fn same_kind<'i>(
+    input: &Parser<'i, '_>,
+    args: &[(Node, Kind)],
+    env: ParseEnv<'_>,
+) -> ParseResult<'i, Kind> {
+    let mut kind = args[0].1;
+    for &(_, arg_kind) in &args[1..] {
+        if arg_kind == kind {
+            continue;
+        }
+        if env.allow_length_percent
+            && let Some(combined) = kind.add(arg_kind)
+        {
+            kind = combined;
+        } else {
+            return invalid(input);
+        }
+    }
+    if !env.allow_length_percent && kind == Kind::LengthPercent {
         return invalid(input);
     }
     Ok(kind)
@@ -590,11 +530,8 @@ fn same_kind<'i>(input: &Parser<'i, '_>, args: &[(Node, Kind)]) -> ParseResult<'
 
 /// `<calc-sum> = <calc-product> [ [ '+' | '-' ] <calc-product> ]*`, the
 /// operators with white space on both sides.
-fn parse_sum<'i>(
-    input: &mut Parser<'i, '_>,
-    channels: Option<&[&'static str; 4]>,
-) -> ParseResult<'i, (Node, Kind)> {
-    let (first, mut kind) = parse_product(input, channels)?;
+fn parse_sum<'i>(input: &mut Parser<'i, '_>, env: ParseEnv<'_>) -> ParseResult<'i, (Node, Kind)> {
+    let (first, mut kind) = parse_product(input, env)?;
     let mut terms = vec![first];
     loop {
         let operator = input.try_parse(|input| {
@@ -610,8 +547,9 @@ fn parse_sum<'i>(
         let Ok(subtract) = operator else {
             break;
         };
-        let (term, term_kind) = parse_product(input, channels)?;
+        let (term, term_kind) = parse_product(input, env)?;
         kind = match kind.add(term_kind) {
+            Some(Kind::LengthPercent) if !env.allow_length_percent => return invalid(input),
             Some(kind) => kind,
             None => return invalid(input),
         };
@@ -635,9 +573,9 @@ fn negate(node: Node) -> Node {
 /// side of each a number.
 fn parse_product<'i>(
     input: &mut Parser<'i, '_>,
-    channels: Option<&[&'static str; 4]>,
+    env: ParseEnv<'_>,
 ) -> ParseResult<'i, (Node, Kind)> {
-    let (mut node, mut kind) = parse_value(input, channels)?;
+    let (mut node, mut kind) = parse_value(input, env)?;
     loop {
         let operator = input.try_parse(|input| match input.next()? {
             Token::Delim('*') => Ok(false),
@@ -647,7 +585,7 @@ fn parse_product<'i>(
         let Ok(divide) = operator else {
             break;
         };
-        let (other, other_kind) = parse_value(input, channels)?;
+        let (other, other_kind) = parse_value(input, env)?;
         (node, kind) = if divide {
             // Division by a number (by 0 is ±infinity or NaN per css-values-4),
             // or CSS Values 4 typed division of two canonical same-dimension
@@ -689,10 +627,7 @@ fn parse_product<'i>(
 
 /// A number, a dimension, a percentage, a sum in parentheses, or a math
 /// function.
-fn parse_value<'i>(
-    input: &mut Parser<'i, '_>,
-    channels: Option<&[&'static str; 4]>,
-) -> ParseResult<'i, (Node, Kind)> {
+fn parse_value<'i>(input: &mut Parser<'i, '_>, env: ParseEnv<'_>) -> ParseResult<'i, (Node, Kind)> {
     let location = input.current_source_location();
     let token = input.next()?.clone();
     Ok(match token {
@@ -716,15 +651,15 @@ fn parse_value<'i>(
                 return Err(location.new_custom_error(()));
             }
         }
-        Token::ParenthesisBlock => input.parse_nested_block(|i| parse_sum(i, channels))?,
+        Token::ParenthesisBlock => input.parse_nested_block(|i| parse_sum(i, env))?,
         Token::Function(ref name) if is_math_function(name) => {
             let name = name.to_ascii_lowercase();
-            input.parse_nested_block(|input| parse_function_args(&name, input, channels))?
+            input.parse_nested_block(|input| parse_function_args(&name, input, env))?
         }
         // css-values-4's constants and (inside relative color syntax) origin
         // channel keywords: all evaluate as dimensionless `<number>`.
         Token::Ident(ref ident) => {
-            if let Some(names) = channels
+            if let Some(names) = env.channels
                 && let Some((idx, &canonical)) = names
                     .iter()
                     .enumerate()
@@ -767,10 +702,10 @@ fn scale(node: Node, k: f32) -> Node {
         Node::Angle(v) => Node::Angle(v * k),
         Node::Time(v) => Node::Time(v * k),
         Node::Resolution(v) => Node::Resolution(v * k),
-        // Do not distribute non-finite factors (`±infinity`, `NaN`) over a sum:
-        // `(49.44 - l) * infinity` must evaluate the difference first instead
-        // of turning into `infinity - infinity = NaN`.
-        Node::Sum(terms) if k.is_finite() => {
+        // Do not distribute over sums with non-leaf terms (e.g. `min()`/`max()`):
+        // CSS Values 4 § 10.9.1 keeps `2 * (10px + min(10%, 30px))` factored,
+        // and non-finite factors must evaluate the sum first before scaling.
+        Node::Sum(terms) if k.is_finite() && terms.iter().all(|t| leaf_key(t).is_some()) => {
             Node::Sum(terms.into_iter().map(|t| scale(t, k)).collect())
         }
         Node::Product(j, node) => product(j * k, *node),
@@ -908,27 +843,27 @@ fn value_of(leaf: &Node) -> f32 {
     }
 }
 
-/// `min()` (or `max()`) of `nodes`: worked out if they are leaves of one
-/// unit, else kept.
+/// `min()` (or `max()`) of `nodes`: merges leaves sharing a unit in place
+/// (e.g. `min(10px, 20px, 50%)` → `min(10px, 50%)`), unwrapping if one remains.
 fn min_max(nodes: Vec<Node>, min: bool) -> Node {
-    let first = leaf_key(&nodes[0]);
-    if first.is_some() && nodes.iter().all(|node| leaf_key(node) == first) {
-        let pick = |a: f32, b: f32| if min { nan_min(a, b) } else { nan_max(a, b) };
-        let best = nodes
-            .iter()
-            .map(value_of)
-            .reduce(pick)
-            .expect("an argument");
-        return with_value(&nodes[0], best);
+    let pick = if min { nan_min } else { nan_max };
+    let mut out: Vec<Node> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(key) = leaf_key(&node) else {
+            out.push(node);
+            continue;
+        };
+        if let Some(existing) = out.iter_mut().find(|n| leaf_key(n) == Some(key)) {
+            let merged = pick(value_of(existing), value_of(&node));
+            *existing = with_value(existing, merged);
+        } else {
+            out.push(node);
+        }
     }
-    if nodes.len() == 1 {
-        return nodes.into_iter().next().expect("one");
+    if out.len() == 1 {
+        return out.into_iter().next().expect("one");
     }
-    if min {
-        Node::Min(nodes)
-    } else {
-        Node::Max(nodes)
-    }
+    if min { Node::Min(out) } else { Node::Max(out) }
 }
 
 fn clamp(lo: Node, value: Node, hi: Node) -> Node {
@@ -1103,30 +1038,6 @@ fn times(a: Linear, b: Linear) -> Linear {
         number: value.number * n,
         px: value.px * n,
         percent: value.percent * n,
-    }
-}
-
-/// The smaller of two numbers, NaN if either is (css-values-4's `min()`);
-/// of two zeros, -0 if either is.
-fn nan_min(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        f32::NAN
-    } else if a == 0.0 && b == 0.0 {
-        if a.is_sign_negative() { a } else { b }
-    } else {
-        a.min(b)
-    }
-}
-
-/// The bigger of two numbers, NaN if either is; of two zeros, +0 if
-/// either is.
-fn nan_max(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        f32::NAN
-    } else if a == 0.0 && b == 0.0 {
-        if a.is_sign_positive() { a } else { b }
-    } else {
-        a.max(b)
     }
 }
 
@@ -1320,6 +1231,152 @@ pub(crate) fn write_computed(px: f32, percent: f32, dest: &mut String) {
     dest.push_str("px)");
 }
 
+/// Serializes a computed [`CalcExpression`] per CSS Values 4 § 10.9.
+pub(crate) fn write_computed_expr(expr: &CalcExpression, dest: &mut String) {
+    match &expr.root {
+        node @ (CalcExprNode::Min(_)
+        | CalcExprNode::Max(_)
+        | CalcExprNode::Clamp(_)
+        | CalcExprNode::Call { .. }) => write_expr_node(node, dest),
+        node => {
+            dest.push_str("calc(");
+            write_expr_node(node, dest);
+            dest.push(')');
+        }
+    }
+}
+
+fn expr_is_negative_leaf(node: &CalcExprNode) -> bool {
+    matches!(
+        node,
+        CalcExprNode::Px(v)
+            | CalcExprNode::Percent(v)
+            | CalcExprNode::Number(v)
+            | CalcExprNode::Angle(v)
+            if *v < 0.0
+    )
+}
+
+fn write_expr_leaf_negated(node: &CalcExprNode, dest: &mut String) {
+    match *node {
+        CalcExprNode::Number(v) => write_calc_number(dest, -v),
+        CalcExprNode::Percent(v) => write_dimension(dest, -v, "%"),
+        CalcExprNode::Px(v) => write_dimension(dest, -v, "px"),
+        CalcExprNode::Angle(v) => write_dimension(dest, -v, "deg"),
+        _ => write_expr_node(node, dest),
+    }
+}
+
+fn write_expr_node(node: &CalcExprNode, dest: &mut String) {
+    match node {
+        CalcExprNode::Number(v) => write_calc_number(dest, *v),
+        CalcExprNode::Percent(v) => write_dimension(dest, *v, "%"),
+        CalcExprNode::Px(v) => write_dimension(dest, *v, "px"),
+        CalcExprNode::Angle(v) => write_dimension(dest, *v, "deg"),
+        CalcExprNode::Sum(terms) => {
+            let write_term = |term: &CalcExprNode, dest: &mut String| {
+                if matches!(
+                    term,
+                    CalcExprNode::Product(..) | CalcExprNode::Multiply(_) | CalcExprNode::Divide(_)
+                ) {
+                    dest.push('(');
+                    write_expr_node(term, dest);
+                    dest.push(')');
+                } else {
+                    write_expr_node(term, dest);
+                }
+            };
+            for (i, term) in terms.iter().enumerate() {
+                if let CalcExprNode::Negate(inner) = term
+                    && i > 0
+                {
+                    dest.push_str(" - ");
+                    write_term(inner, dest);
+                } else if i == 0 {
+                    write_term(term, dest);
+                } else if expr_is_negative_leaf(term) {
+                    dest.push_str(" - ");
+                    write_expr_leaf_negated(term, dest);
+                } else {
+                    dest.push_str(" + ");
+                    write_term(term, dest);
+                }
+            }
+        }
+        CalcExprNode::Product(k, inner) => {
+            write_calc_number(dest, *k);
+            dest.push_str(" * ");
+            write_expr_factor(inner, dest);
+        }
+        CalcExprNode::Min(args) | CalcExprNode::Max(args) => {
+            dest.push_str(if matches!(node, CalcExprNode::Min(_)) {
+                "min("
+            } else {
+                "max("
+            });
+            write_expr_args(args, dest);
+            dest.push(')');
+        }
+        CalcExprNode::Clamp(args) => {
+            dest.push_str("clamp(");
+            write_expr_args(&args[..], dest);
+            dest.push(')');
+        }
+        CalcExprNode::Call { func, args, .. } => {
+            dest.push_str(func.name());
+            dest.push('(');
+            let rounding = match func {
+                CalcMathFn::Round(CalcRounding::Up) => Some("up"),
+                CalcMathFn::Round(CalcRounding::Down) => Some("down"),
+                CalcMathFn::Round(CalcRounding::ToZero) => Some("to-zero"),
+                _ => None,
+            };
+            if let Some(rounding) = rounding {
+                dest.push_str(rounding);
+                dest.push_str(", ");
+            }
+            write_expr_args(args, dest);
+            dest.push(')');
+        }
+        CalcExprNode::Multiply(factors) => {
+            for (i, factor) in factors.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(" * ");
+                }
+                write_expr_factor(factor, dest);
+            }
+        }
+        CalcExprNode::Divide(parts) => {
+            write_expr_factor(&parts[0], dest);
+            dest.push_str(" / ");
+            write_expr_factor(&parts[1], dest);
+        }
+        CalcExprNode::Negate(inner) => {
+            dest.push_str("-1 * ");
+            write_expr_factor(inner, dest);
+        }
+    }
+}
+
+fn write_expr_factor(node: &CalcExprNode, dest: &mut String) {
+    if matches!(node, CalcExprNode::Sum(_)) {
+        dest.push('(');
+        write_expr_node(node, dest);
+        dest.push(')');
+    } else {
+        write_expr_node(node, dest);
+    }
+}
+
+fn write_expr_args(nodes: &[CalcExprNode], dest: &mut String) {
+    for (i, node) in nodes.iter().enumerate() {
+        if i > 0 {
+            dest.push_str(", ");
+        }
+        write_expr_node(node, dest);
+    }
+}
+
 /// An angle unit's size in degrees.
 fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
     Some(match_ignore_ascii_case! { unit,
@@ -1426,29 +1483,114 @@ fn contains_channel(node: &Node) -> bool {
     }
 }
 
-fn to_relative_math_fn(func: Function) -> computed_style::RelativeMathFn {
-    use computed_style::{RelativeMathFn, RelativeRounding};
+fn to_calc_math_fn(func: Function) -> CalcMathFn {
     match func {
-        Function::Round(Rounding::Nearest) => RelativeMathFn::Round(RelativeRounding::Nearest),
-        Function::Round(Rounding::Up) => RelativeMathFn::Round(RelativeRounding::Up),
-        Function::Round(Rounding::Down) => RelativeMathFn::Round(RelativeRounding::Down),
-        Function::Round(Rounding::ToZero) => RelativeMathFn::Round(RelativeRounding::ToZero),
-        Function::Mod => RelativeMathFn::Mod,
-        Function::Rem => RelativeMathFn::Rem,
-        Function::Abs => RelativeMathFn::Abs,
-        Function::Sign => RelativeMathFn::Sign,
-        Function::Sin => RelativeMathFn::Sin,
-        Function::Cos => RelativeMathFn::Cos,
-        Function::Tan => RelativeMathFn::Tan,
-        Function::Asin => RelativeMathFn::Asin,
-        Function::Acos => RelativeMathFn::Acos,
-        Function::Atan => RelativeMathFn::Atan,
-        Function::Atan2 => RelativeMathFn::Atan2,
-        Function::Pow => RelativeMathFn::Pow,
-        Function::Sqrt => RelativeMathFn::Sqrt,
-        Function::Hypot => RelativeMathFn::Hypot,
-        Function::Log => RelativeMathFn::Log,
-        Function::Exp => RelativeMathFn::Exp,
+        Function::Round(Rounding::Nearest) => CalcMathFn::Round(CalcRounding::Nearest),
+        Function::Round(Rounding::Up) => CalcMathFn::Round(CalcRounding::Up),
+        Function::Round(Rounding::Down) => CalcMathFn::Round(CalcRounding::Down),
+        Function::Round(Rounding::ToZero) => CalcMathFn::Round(CalcRounding::ToZero),
+        Function::Mod => CalcMathFn::Mod,
+        Function::Rem => CalcMathFn::Rem,
+        Function::Abs => CalcMathFn::Abs,
+        Function::Sign => CalcMathFn::Sign,
+        Function::Sin => CalcMathFn::Sin,
+        Function::Cos => CalcMathFn::Cos,
+        Function::Tan => CalcMathFn::Tan,
+        Function::Asin => CalcMathFn::Asin,
+        Function::Acos => CalcMathFn::Acos,
+        Function::Atan => CalcMathFn::Atan,
+        Function::Atan2 => CalcMathFn::Atan2,
+        Function::Pow => CalcMathFn::Pow,
+        Function::Sqrt => CalcMathFn::Sqrt,
+        Function::Hypot => CalcMathFn::Hypot,
+        Function::Log => CalcMathFn::Log,
+        Function::Exp => CalcMathFn::Exp,
+    }
+}
+
+fn node_kind(node: &Node) -> Kind {
+    match node {
+        Node::Number(_) | Node::Channel(..) => Kind::Number,
+        Node::Percent(_) => Kind::Percent,
+        Node::Length(..) => Kind::Length,
+        Node::Angle(_) => Kind::Angle,
+        Node::Time(_) => Kind::Time,
+        Node::Resolution(_) => Kind::Resolution,
+        Node::Negate(inner) | Node::Product(_, inner) => node_kind(inner),
+        Node::Sum(items) | Node::Min(items) | Node::Max(items) => items
+            .iter()
+            .map(node_kind)
+            .reduce(|a, b| a.add(b).unwrap_or(a))
+            .unwrap_or(Kind::Length),
+        Node::Clamp(triple) => triple
+            .iter()
+            .map(node_kind)
+            .reduce(|a, b| a.add(b).unwrap_or(a))
+            .unwrap_or(Kind::Length),
+        Node::Function(func, arg_kind, _) => func.result(*arg_kind),
+        Node::Multiply(factors) => factors
+            .iter()
+            .map(node_kind)
+            .find(|k| *k != Kind::Number)
+            .unwrap_or(Kind::Number),
+        Node::Divide(parts) => node_kind(&parts[0]),
+    }
+}
+
+fn lower_node_length_percentage(node: &Node, cx: &ComputeContext) -> CalcExprNode {
+    if !contains_percent(node) {
+        let lin = evaluate(node, cx);
+        return match node_kind(node) {
+            Kind::Length => CalcExprNode::Px(lin.px),
+            Kind::Angle => CalcExprNode::Angle(lin.number),
+            _ => CalcExprNode::Number(lin.number),
+        };
+    }
+    match node {
+        Node::Percent(p) => CalcExprNode::Percent(*p),
+        Node::Sum(terms) => CalcExprNode::sum(
+            terms
+                .iter()
+                .map(|t| lower_node_length_percentage(t, cx))
+                .collect(),
+        ),
+        Node::Negate(inner) => lower_node_length_percentage(inner, cx).negate(),
+        Node::Product(k, inner) => lower_node_length_percentage(inner, cx).scale(*k),
+        Node::Multiply(factors) => CalcExprNode::multiply(
+            factors
+                .iter()
+                .map(|f| lower_node_length_percentage(f, cx))
+                .collect(),
+        ),
+        Node::Divide(parts) => CalcExprNode::divide(
+            lower_node_length_percentage(&parts[0], cx),
+            lower_node_length_percentage(&parts[1], cx),
+        ),
+        Node::Min(items) => CalcExprNode::min(
+            items
+                .iter()
+                .map(|i| lower_node_length_percentage(i, cx))
+                .collect(),
+        ),
+        Node::Max(items) => CalcExprNode::max(
+            items
+                .iter()
+                .map(|i| lower_node_length_percentage(i, cx))
+                .collect(),
+        ),
+        Node::Clamp(triple) => CalcExprNode::clamp(
+            lower_node_length_percentage(&triple[0], cx),
+            lower_node_length_percentage(&triple[1], cx),
+            lower_node_length_percentage(&triple[2], cx),
+        ),
+        Node::Function(func, kind, args) => CalcExprNode::call(
+            to_calc_math_fn(*func),
+            *kind == Kind::Angle,
+            args.iter()
+                .map(|a| lower_node_length_percentage(a, cx))
+                .collect(),
+        ),
+        _ => unreachable!("percentage-free nodes returned above"),
     }
 }
 
@@ -1479,7 +1621,7 @@ fn lower_node_relative(node: &Node, cx: &ComputeContext) -> computed_style::Rela
             lower_node_relative(&triple[2], cx),
         ])),
         Node::Function(func, kind, args) => E::Call {
-            func: to_relative_math_fn(*func),
+            func: to_calc_math_fn(*func),
             angle_arg: *kind == Kind::Angle,
             args: args.iter().map(|a| lower_node_relative(a, cx)).collect(),
         },

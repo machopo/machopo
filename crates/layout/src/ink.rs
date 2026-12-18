@@ -223,8 +223,8 @@ fn run_ink(run: &TextFragment, line: RectF) -> RectF {
                     run,
                     d.lines,
                     d.style,
-                    d.thickness,
-                    d.underline_offset,
+                    &d.thickness,
+                    d.underline_offset.as_ref(),
                 ))
             });
     let drawn = text.union(&decorations);
@@ -238,8 +238,8 @@ fn run_ink(run: &TextFragment, line: RectF) -> RectF {
             run,
             highlight.text_decoration_line,
             highlight.text_decoration_style,
-            highlight.text_decoration_thickness,
-            highlight.text_underline_offset,
+            &highlight.text_decoration_thickness,
+            highlight.text_underline_offset.as_ref(),
         );
         ink = ink.union(&shadowed(drawn.union(&own), &highlight.text_shadow));
     }
@@ -268,8 +268,8 @@ fn decoration(
     run: &TextFragment,
     lines: TextDecorationLine,
     style: TextDecorationStyle,
-    thickness: TextDecorationThickness,
-    underline_offset: Option<LengthPercentage>,
+    thickness: &TextDecorationThickness,
+    underline_offset: Option<&LengthPercentage>,
 ) -> RectF {
     let width = run.visible_advance;
     let size = run.font_size();
