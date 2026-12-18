@@ -16,6 +16,7 @@ mod animations;
 mod calc;
 mod cascade;
 mod computed;
+mod container;
 mod css_animations;
 mod explain;
 mod fonts;

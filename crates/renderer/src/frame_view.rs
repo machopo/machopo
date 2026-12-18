@@ -982,6 +982,24 @@ impl FrameView {
             .find_map(|child| child.view_of_mut(document))
     }
 
+    /// Whether any ancestor frame strictly above `target` has dirty layout that
+    /// could resize `target`'s viewport.
+    fn ancestor_layout_dirty_to(&self, target: NodeId, cx: &Cx<'_, '_>) -> bool {
+        if self.document_node == target {
+            return false;
+        }
+        for child in &self.children {
+            if child.view_of(target).is_some() {
+                let doc = self.document.get(cx.gc);
+                let own_dirty = self.needs_layout
+                    || self.box_tree.is_none()
+                    || cx.layout_tree_flags(doc) != dom::LayoutTreeFlags::CLEAN;
+                return own_dirty || child.ancestor_layout_dirty_to(target, cx);
+            }
+        }
+        false
+    }
+
     /// `view` (a child frame's: `into_child`) shown in the frame, this one
     /// or one below, that shows the document whose id is `parent`, if it
     /// has none for that frame yet.
@@ -1704,32 +1722,7 @@ impl FrameView {
         // The images the backgrounds styled since show: those the list of
         // available images has drawn, the others fetched (Blink's style
         // loads its pending images), and looked for again once some came.
-        let background_urls = style.take_background_image_urls();
-        if !background_urls.is_empty() {
-            let document_id = cx.node_id(document.get(cx.gc));
-            for (element, image) in background_urls {
-                let url = String::from(&*image.url);
-                if self.background_images.contains_key(&url) {
-                    continue;
-                }
-                // Its stylesheet asked, for DevTools and `Referer`.
-                match cx.background_image_with_policy(
-                    &url,
-                    document_id,
-                    image.referrer.as_ref(),
-                    image.referrer_policy,
-                ) {
-                    Some(image) => {
-                        self.background_images.insert(url, image);
-                    }
-                    None => self
-                        .awaited_backgrounds
-                        .entry(url)
-                        .or_default()
-                        .push(element),
-                }
-            }
-        }
+        self.collect_style_background_images(cx);
         if std::mem::take(&mut self.images_came) {
             let Self {
                 document,
@@ -1824,6 +1817,115 @@ impl FrameView {
         }
     }
 
+    /// Style brought up to date for `node` in `selected`'s frame (Blink's
+    /// `Document::UpdateStyleAndLayoutTreeForElement`): runs style-only first
+    /// and upgrades to layout only when `node` (or an inclusive flat-tree
+    /// ancestor) depends on a size query container whose layout is pending or
+    /// dirty.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors update_style_and_layout_for plus target node"
+    )]
+    pub(crate) fn update_style_for_element(
+        &mut self,
+        cx: &Cx<'_, '_>,
+        token: &mut LocalToken,
+        text: &mut TextContext,
+        viewport: SizeF,
+        device_scale_factor: f32,
+        selected: NodeId,
+        node: NodeId,
+    ) {
+        if selected == self.document_node {
+            self.set_viewport_unstyled(viewport, device_scale_factor);
+        }
+        let frame = if self.view_of(selected).is_some() {
+            self.view_of_mut(selected).expect("just found")
+        } else {
+            &mut *self
+        };
+        frame.update_style(cx, token, text);
+        let frame = self.view_of(selected).unwrap_or(&*self);
+        if !frame.style.has_size_containers() {
+            return;
+        }
+        let Some(node_ref) = cx.node_by_id(node) else {
+            return;
+        };
+        let frame_doc = frame.document.get(cx.gc);
+        let parent_dirty =
+            selected != self.document_node && self.ancestor_layout_dirty_to(selected, cx);
+        let frame_needs_layout = frame.needs_layout || frame.box_tree.is_none() || parent_dirty;
+        let needs_upgrade = if cx.kind(node_ref) == dom::NodeKind::Document {
+            frame_needs_layout
+                || frame.style.has_pending_containers()
+                || cx.layout_tree_flags(frame_doc) != dom::LayoutTreeFlags::CLEAN
+        } else {
+            let mut upgrade = false;
+            let mut at = Some(node_ref);
+            while let Some(cur) = at {
+                if cx.kind(cur) == dom::NodeKind::Element {
+                    let id = cx.node_id(cur);
+                    if frame.style.is_container_pending(id) {
+                        upgrade = true;
+                        break;
+                    }
+                    if frame.style.is_size_container(id)
+                        && (frame_needs_layout
+                            || container_outside_layout_dirty(cx, frame_doc, cur))
+                    {
+                        upgrade = true;
+                        break;
+                    }
+                }
+                at = cx.flat_tree_parent(cur);
+            }
+            upgrade
+        };
+        if needs_upgrade {
+            self.update_style_and_layout_for(
+                cx,
+                token,
+                text,
+                viewport,
+                device_scale_factor,
+                selected,
+            );
+        }
+    }
+
+    /// Fetches or records newly referenced `background-image` URLs from style
+    /// (called after both pre-layout `update_style` and interleaved container
+    /// layout so `@container`-matched background images fetch on frame 1).
+    fn collect_style_background_images(&mut self, cx: &Cx<'_, '_>) {
+        let background_urls = self.style.take_background_image_urls();
+        if background_urls.is_empty() {
+            return;
+        }
+        let document_id = cx.node_id(self.document.get(cx.gc));
+        for (element, image) in background_urls {
+            let url = String::from(&*image.url);
+            if self.background_images.contains_key(&url) {
+                continue;
+            }
+            match cx.background_image_with_policy(
+                &url,
+                document_id,
+                image.referrer.as_ref(),
+                image.referrer_policy,
+            ) {
+                Some(image) => {
+                    self.background_images.insert(url, image);
+                }
+                None => self
+                    .awaited_backgrounds
+                    .entry(url)
+                    .or_default()
+                    .push(element),
+            }
+        }
+    }
+
     fn update_style_and_layout_only(
         &mut self,
         cx: &Cx<'_, '_>,
@@ -1845,7 +1947,8 @@ impl FrameView {
             self.style.set_viewport(viewport, device_scale_factor);
         }
         self.update_style(cx, token, text);
-        layout_dirty |= std::mem::take(&mut self.needs_layout);
+        layout_dirty |=
+            std::mem::take(&mut self.needs_layout) || self.style.has_pending_containers();
         let mut final_fragment = None;
         let mut first_anchoring = None;
         // Re-run synchronously when matched `Unloaded` faces settle at once via
@@ -1854,7 +1957,6 @@ impl FrameView {
         for attempt in 0..MAX_SYNC_FONT_PASSES {
             let snapshot = self.web_fonts.borrow().snapshot(self.document_node);
             let (updated, fragment) = text.with_document_fonts(snapshot, |text| {
-                let token = &*token;
                 let document = self.document.get(cx.gc);
                 let updated = match &mut self.box_tree {
                     Some(tree) => {
@@ -1866,7 +1968,7 @@ impl FrameView {
                         if cx.layout_tree_flags(document) == dom::LayoutTreeFlags::CLEAN {
                             #[cfg(debug_assertions)]
                             {
-                                let update = tree.update(cx, token, document, text);
+                                let update = tree.update(cx, &*token, document, text);
                                 debug_assert!(
                                     !update.full
                                         && update.built == 0
@@ -1877,16 +1979,16 @@ impl FrameView {
                             }
                             false
                         } else {
-                            let _ = tree.update(cx, token, document, text);
+                            let _ = tree.update(cx, &*token, document, text);
                             true
                         }
                     }
                     None => {
-                        self.box_tree = Some(BoxTree::build(cx, token, document, text));
+                        self.box_tree = Some(BoxTree::build(cx, &*token, document, text));
                         true
                     }
                 };
-                layout_dirty |= updated;
+                layout_dirty |= updated || self.style.has_pending_containers();
                 if !layout_dirty {
                     return (false, None);
                 }
@@ -1895,12 +1997,36 @@ impl FrameView {
                 if first_anchoring.is_none() {
                     if let Some(last) = &self.fragment {
                         self.scroll
-                            .pick_scroll_anchors(cx, token, document, last, viewport, &anchoring);
+                            .pick_scroll_anchors(cx, &*token, document, last, viewport, &anchoring);
                     }
                     first_anchoring = Some(anchoring);
                 }
-                (true, Some(box_tree.layout(viewport, text)))
+                let fragment = if self.style.has_size_containers() {
+                    for id in self.style.pending_container_ids() {
+                        box_tree.mark_element_needs_layout(id);
+                    }
+                    let mut callback = FrameContainerCallback {
+                        cx,
+                        token,
+                        document,
+                        style: &mut self.style,
+                        any_updated: false,
+                    };
+                    let fragment = box_tree.layout_with_containers(viewport, text, &mut callback);
+                    let any_updated = callback.any_updated;
+                    let drained =
+                        self.style
+                            .drain_pending_containers(cx, token, document, Some(text));
+                    if any_updated || drained {
+                        box_tree.clear_stale_container_layout_flags(cx, document);
+                    }
+                    fragment
+                } else {
+                    box_tree.layout(viewport, text)
+                };
+                (true, Some(fragment))
             });
+            self.collect_style_background_images(cx);
             let pending = text.take_pending_web_fonts();
             if !pending.is_empty() {
                 let outcome = self.web_fonts.borrow_mut().activate_faces(
@@ -3993,6 +4119,87 @@ fn advance_screen_portrait(last: &mut Option<bool>, next: Option<bool>) -> bool 
     changed
 }
 
+/// Interleaved style/layout callback bridging `BoxTree::layout_with_containers`
+/// and `StyleEngine::recalc_container_subtree` inside `FrameView`.
+struct FrameContainerCallback<'a, 'b, 'gc> {
+    cx: &'a Cx<'a, 'gc>,
+    token: &'b mut LocalToken,
+    document: NodeRef<'gc>,
+    style: &'b mut style::StyleEngine,
+    any_updated: bool,
+}
+
+impl layout::ContainerLayoutCallback for FrameContainerCallback<'_, '_, '_> {
+    fn needs_container_layout(&self, element: NodeId) -> bool {
+        self.style.is_container_pending(element)
+    }
+
+    fn update_container_subtree(
+        &mut self,
+        box_tree: &mut BoxTree,
+        text: &mut TextContext,
+        element: NodeId,
+        box_index: usize,
+        inline_size: f32,
+        block_size: Option<f32>,
+    ) -> bool {
+        let outcome = self.style.recalc_container_subtree(
+            self.cx,
+            self.token,
+            self.document,
+            element,
+            inline_size,
+            block_size,
+            Some(text),
+        );
+        if outcome.changed {
+            self.any_updated = true;
+            if let Some(el_node) = self.cx.node_by_id(element) {
+                let _ = box_tree.update_container_subtree(
+                    self.cx,
+                    self.token,
+                    self.document,
+                    el_node,
+                    box_index,
+                    text,
+                );
+            }
+        }
+        for nested in outcome.newly_pending {
+            box_tree.mark_element_needs_layout(nested);
+        }
+        outcome.changed
+    }
+}
+
+/// Whether dirty layout flags in `document` exist outside `container` (so an
+/// ancestor or sibling change could resize `container`). Changes strictly
+/// inside a size-contained element can never alter its queried size.
+fn container_outside_layout_dirty<'gc>(
+    cx: &Cx<'_, 'gc>,
+    document: NodeRef<'gc>,
+    container: NodeRef<'gc>,
+) -> bool {
+    if cx.layout_tree_flags(document) == dom::LayoutTreeFlags::CLEAN {
+        return false;
+    }
+    if cx.layout_tree_flags(container) != dom::LayoutTreeFlags::CHILD_NEEDS_UPDATE {
+        return true;
+    }
+    let doc_id = cx.node_id(document);
+    let mut at = cx.flat_tree_parent(container);
+    while let Some(anc) = at {
+        if cx.node_id(anc) == doc_id {
+            break;
+        }
+        if cx.layout_tree_flags(anc) != dom::LayoutTreeFlags::CHILD_NEEDS_UPDATE {
+            return true;
+        }
+        at = cx.flat_tree_parent(anc);
+    }
+    false
+}
+
 impl dom_api::FrameLayout for Frame {
     fn font_loading(&mut self) -> Option<&mut dyn dom_api::FontLoadingHost> {
         Some(self)
@@ -4092,6 +4299,28 @@ impl dom_api::FrameLayout for Frame {
             view
         };
         shared.with_both(|token, text| frame.update_style(cx, token, text));
+    }
+
+    fn update_style_for_element(&mut self, cx: &Cx<'_, '_>, node: NodeId) {
+        let selected = self.selected;
+        let Self {
+            view,
+            shared,
+            viewport,
+            device_scale_factor,
+            ..
+        } = self;
+        shared.with_both(|token, text| {
+            view.update_style_for_element(
+                cx,
+                token,
+                text,
+                *viewport,
+                *device_scale_factor,
+                selected,
+                node,
+            );
+        });
     }
 
     fn element_box(&self, node: NodeId) -> Option<ElementBox> {
@@ -9463,5 +9692,220 @@ mod tests {
             .fragment;
         assert_eq!(body_after.children[3].fragment.size.width, 200.0);
         assert_eq!(body_after.children[4].fragment.size.width, 200.0);
+    }
+
+    #[test]
+    fn container_queries_get_computed_style_conditional_layout_upgrade() {
+        let mut page = Page::new(
+            "<!doctype html><style>\
+               body { margin: 0; }\
+               #c { container-type: inline-size; width: 200px; }\
+               #inside { color: rgb(1, 0, 0); width: 50cqw; }\
+               #outside { color: rgb(2, 0, 0); }\
+               @container (width >= 400px) {\
+                 #inside { color: rgb(0, 128, 0); }\
+                 #c.show::before { content: 'hi'; width: 10cqw; }\
+               }\
+             </style>\
+             <body>\
+               <div id=c><div id=inside></div></div>\
+               <div id=outside></div>\
+             </body>",
+        );
+        let doc = page.view.document.clone();
+        let doc_id = page.view.document_node;
+        let (c_id, inside_id, outside_id) = page.dom.read(|cx| {
+            let doc_ref = doc.get(cx.gc);
+            (
+                cx.node_id(cx.element_by_id(doc_ref, "c").unwrap()),
+                cx.node_id(cx.element_by_id(doc_ref, "inside").unwrap()),
+                cx.node_id(cx.element_by_id(doc_ref, "outside").unwrap()),
+            )
+        });
+        let vp = SizeF::new(800.0, 600.0);
+        let query = |page: &mut Page, node: NodeId| {
+            let Page {
+                dom,
+                token,
+                text,
+                view,
+                ..
+            } = page;
+            dom.mutate(|cx| view.update_style_for_element(cx, token, text, vp, 1.0, doc_id, node));
+        };
+
+        // First query on `#inside` upgrades to layout and resolves 50cqw of 200px = 100px.
+        query(&mut page, inside_id);
+        let frag_after_first = page.view.fragment.clone().expect("upgraded to layout");
+        let inside_style = page.dom.read(|cx| {
+            cx.computed_style(cx.node_by_id(inside_id).unwrap(), &page.token)
+                .cloned()
+                .unwrap()
+        });
+        assert_eq!(inside_style.color.to_srgb(), gfx::Color::rgb(1, 0, 0));
+        assert_eq!(
+            inside_style.box_data.width,
+            computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(100.0))
+        );
+
+        // Resize `#c` to 500px, then query unrelated `#outside`: must NOT trigger layout!
+        page.dom.mutate(|cx| {
+            let c = cx.node_by_id(c_id).unwrap();
+            cx.set_attribute(c, "style", "width: 500px");
+        });
+        query(&mut page, outside_id);
+        assert!(
+            Arc::ptr_eq(&frag_after_first, page.view.fragment.as_ref().unwrap()),
+            "getComputedStyle on outside sibling must not trigger layout"
+        );
+        assert!(
+            page.view.style.is_container_pending(c_id),
+            "container stays pending until queried or frame lays out"
+        );
+
+        // Now query `#inside`: upgrades to layout -> green and 50cqw of 500px = 250px!
+        query(&mut page, inside_id);
+        let frag_after_resize = page.view.fragment.clone().unwrap();
+        assert!(!Arc::ptr_eq(&frag_after_first, &frag_after_resize));
+        let inside_style = page.dom.read(|cx| {
+            cx.computed_style(cx.node_by_id(inside_id).unwrap(), &page.token)
+                .cloned()
+                .unwrap()
+        });
+        assert_eq!(inside_style.color.to_srgb(), gfx::Color::rgb(0, 128, 0));
+        assert_eq!(
+            inside_style.box_data.width,
+            computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(250.0))
+        );
+
+        // Paint-only edit strictly inside `#c`: querying `#inside` updates style WITHOUT layout!
+        page.dom.mutate(|cx| {
+            let inside = cx.node_by_id(inside_id).unwrap();
+            cx.set_attribute(inside, "style", "opacity: 0.5");
+        });
+        query(&mut page, inside_id);
+        assert!(
+            Arc::ptr_eq(&frag_after_resize, page.view.fragment.as_ref().unwrap()),
+            "paint-only mutation strictly inside sized container must not trigger layout"
+        );
+        let inside_style = page.dom.read(|cx| {
+            cx.computed_style(cx.node_by_id(inside_id).unwrap(), &page.token)
+                .cloned()
+                .unwrap()
+        });
+        assert_eq!(inside_style.opacity, 0.5);
+
+        // Adding class on `#c` toggles `#c::before` querying `#c` itself (10cqw = 50px).
+        page.dom.mutate(|cx| {
+            let c = cx.node_by_id(c_id).unwrap();
+            cx.set_attribute(c, "class", "show");
+        });
+        query(&mut page, c_id);
+        let before_width = page.dom.read(|cx| {
+            let c = cx.node_by_id(c_id).unwrap();
+            cx.element_style(c, &page.token)
+                .and_then(|s| s.pseudo.as_ref())
+                .and_then(|p| p.get(computed_style::PseudoId::Before))
+                .map(|s| s.box_data.width.clone())
+        });
+        assert_eq!(
+            before_width,
+            Some(computed_style::Size::LengthPercentage(
+                computed_style::LengthPercentage::Px(50.0)
+            ))
+        );
+    }
+
+    #[test]
+    fn container_queries_single_style_change_event_starts_transition() {
+        let mut page = Page::new(
+            "<!doctype html><style>\
+               body { margin: 0; }\
+               #flex { display: flex; width: 500px; }\
+               #sib { width: 300px; flex: none; }\
+               #c { container-type: inline-size; flex: 1; }\
+               #t { color: rgb(255, 0, 0); transition: color 1s linear; }\
+               #noop { color: rgb(255, 0, 0); transition: color 1s linear; }\
+               #noop.alt { color: rgb(0, 255, 0); }\
+               @container (width >= 350px) {\
+                 #t { color: rgb(0, 0, 255); }\
+                 #noop.alt { color: rgb(255, 0, 0); }\
+               }\
+             </style>\
+             <body>\
+               <div id=flex>\
+                 <div id=c><div id=t></div><div id=noop></div></div>\
+                 <div id=sib></div>\
+               </div>\
+             </body>",
+        );
+        let doc = page.view.document.clone();
+        page.dom.mutate(|cx| {
+            cx.start_timeline(doc.get(cx.gc), 0.0);
+        });
+        page.update(SizeF::new(800.0, 600.0), 1.0);
+        let (t_id, noop_id) = page.dom.read(|cx| {
+            let doc_ref = doc.get(cx.gc);
+            (
+                cx.node_id(cx.element_by_id(doc_ref, "t").unwrap()),
+                cx.node_id(cx.element_by_id(doc_ref, "noop").unwrap()),
+            )
+        });
+        let initial_color = page.dom.read(|cx| {
+            cx.computed_style(cx.node_by_id(t_id).unwrap(), &page.token)
+                .unwrap()
+                .color
+                .to_srgb()
+        });
+        assert_eq!(initial_color, gfx::Color::rgb(255, 0, 0));
+
+        // Simultaneously shrink following flex sibling `#sib` (growing `#c` from 200px to 400px)
+        // AND dirty `#t` and `#noop`: pre-layout must defer `#c` so `#noop` never sees the
+        // intermediate green color (single style change event -> no spurious transition on `#noop`),
+        // while `#t` transitions cleanly from red to blue.
+        page.dom.mutate(|cx| {
+            let doc_ref = doc.get(cx.gc);
+            let sib = cx.element_by_id(doc_ref, "sib").unwrap();
+            let t = cx.element_by_id(doc_ref, "t").unwrap();
+            let noop = cx.element_by_id(doc_ref, "noop").unwrap();
+            cx.set_attribute(sib, "style", "width: 100px; flex: none");
+            cx.set_attribute(t, "class", "touched");
+            cx.set_attribute(noop, "class", "alt");
+        });
+        page.update(SizeF::new(800.0, 600.0), 1.0);
+        page.dom.mutate(|cx| {
+            let doc_ref = doc.get(cx.gc);
+            cx.start_pending_animations(doc_ref);
+        });
+        let (t_anims, noop_anims) = page.dom.read(|cx| {
+            (
+                cx.element_has_animations(cx.node_by_id(t_id).unwrap()),
+                cx.element_has_animations(cx.node_by_id(noop_id).unwrap()),
+            )
+        });
+        assert!(
+            t_anims,
+            "transition must start on single style change event"
+        );
+        assert!(
+            !noop_anims,
+            "pre-layout deferral must prevent spurious intermediate style change event on `#noop`"
+        );
+
+        // Advance timeline to 500ms (half of 1s): color must be midpoint between red and blue.
+        page.dom.mutate(|cx| {
+            cx.tick_animations(doc.get(cx.gc), 500.0);
+        });
+        page.update(SizeF::new(800.0, 600.0), 1.0);
+        let mid = page.dom.read(|cx| {
+            cx.computed_style(cx.node_by_id(t_id).unwrap(), &page.token)
+                .unwrap()
+                .color
+                .to_srgb()
+        });
+        assert!(
+            mid.r > 100 && mid.r < 160 && mid.b > 100 && mid.b < 160,
+            "expected midpoint transition color, got {mid:?}"
+        );
     }
 }

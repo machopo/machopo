@@ -228,6 +228,94 @@ pub struct BoxTree {
     /// those ids: made again when one finds another element, or what one
     /// found changed (Blink's `SVGResources`' clients).
     svg_clients: NodeIdHashMap<svg_gradient::Lookups>,
+    /// Set during interleaved container layout when a top-layer descendant
+    /// box under `LAYOUT_VIEW` was rebuilt in place, signaling `LAYOUT_VIEW`
+    /// to refresh its top-layer OOF candidates before `compute_oof_layout`.
+    top_layer_dirty: bool,
+    /// Number of container boxes whose predicted content-box size differed
+    /// from actual layout size and required a single retry in the last layout.
+    container_layout_retries: u32,
+}
+
+/// Interleaved style/layout hook invoked while laying out an eligible size
+/// query container box (Blink's `BlockNode::Layout` calling
+/// `StyleEngine::UpdateStyleAndLayoutTreeForContainer`).
+///
+/// Implemented by the caller (`renderer::FrameView`) so `layout` stays
+/// independent of `style` without circular dependencies or interior
+/// mutability.
+pub trait ContainerLayoutCallback {
+    /// Whether `element` has deferred container style work (`restyle_pending`)
+    /// that must bypass `taffy`'s cached layout result.
+    fn needs_container_layout(&self, element: NodeId) -> bool;
+
+    /// Re-evaluates `@container` queries and `cq*` units for `element`'s
+    /// subtree at the resolved content-box dimensions (`inline_size`, and
+    /// `block_size` for `container-type: size`) and updates `box_tree`
+    /// beneath `box_index` in place.
+    ///
+    /// Returns `true` if any descendant or pseudo-element style or box changed.
+    fn update_container_subtree(
+        &mut self,
+        box_tree: &mut BoxTree,
+        text: &mut TextContext,
+        element: NodeId,
+        box_index: usize,
+        inline_size: f32,
+        block_size: Option<f32>,
+    ) -> bool;
+}
+
+/// Single-pass layout driver borrowing [`BoxTree`], an optional
+/// [`TextContext`], and an optional [`ContainerLayoutCallback`] as disjoint
+/// fields so container callbacks can mutate `BoxTree` and shape text in place
+/// without interior mutability or `unsafe`.
+pub(crate) struct LayoutRunner<'t, 'x, 'c> {
+    tree: &'t mut BoxTree,
+    text: Option<&'x mut TextContext>,
+    callback: Option<&'c mut dyn ContainerLayoutCallback>,
+}
+
+impl LayoutRunner<'_, '_, '_> {
+    fn invoke_container_callback(
+        &mut self,
+        element: NodeId,
+        box_index: usize,
+        inline_size: f32,
+        block_size: Option<f32>,
+    ) -> bool {
+        let (Some(cb), Some(text)) = (self.callback.as_deref_mut(), self.text.as_deref_mut())
+        else {
+            return false;
+        };
+        std::mem::swap(&mut self.tree.glyph_ink, &mut text.fonts.glyph_ink);
+        let changed = cb.update_container_subtree(
+            self.tree,
+            text,
+            element,
+            box_index,
+            inline_size,
+            block_size,
+        );
+        std::mem::swap(&mut self.tree.glyph_ink, &mut text.fonts.glyph_ink);
+        changed
+    }
+}
+
+impl std::ops::Deref for LayoutRunner<'_, '_, '_> {
+    type Target = BoxTree;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.tree
+    }
+}
+
+impl std::ops::DerefMut for LayoutRunner<'_, '_, '_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.tree
+    }
 }
 
 /// What the whole box tree depends on: an update builds everything again
@@ -1178,6 +1266,8 @@ impl BoxTree {
             measuring_width: false,
             scroll_anchoring: ScrollAnchoringChanges::default(),
             svg_clients: NodeIdHashMap::default(),
+            top_layer_dirty: false,
+            container_layout_retries: 0,
         }
     }
 
@@ -1197,23 +1287,6 @@ impl BoxTree {
         if !lists {
             self.lists = list_items::ListOrdinals::default();
         }
-    }
-
-    /// Grid `id`'s size measured in `inputs` as if it had no items: its
-    /// explicit tracks and its edges.
-    fn empty_grid_size(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> taffy::Size<f32> {
-        let index = usize::from(id);
-        let ordered = self.boxes[index].ordered.replace(Vec::new());
-        let measured = compute_grid_layout(
-            self,
-            id,
-            LayoutInput {
-                run_mode: RunMode::ComputeSize,
-                ..inputs
-            },
-        );
-        self.boxes[index].ordered = ordered;
-        measured.size
     }
 
     /// Whether there is an out-of-flow box among box `index`'s
@@ -1236,6 +1309,29 @@ impl BoxTree {
             .children
             .iter()
             .any(|&child| self.boxes[usize::from(child)].role == BoxRole::AnonymousTable)
+    }
+
+    /// Clears layout caches and marks layout dirty from `element`'s box up to
+    /// the root so an interleaved layout pass is guaranteed to revisit it
+    /// (including through fixed-size non-container wrappers).
+    pub fn mark_element_needs_layout(&mut self, element: NodeId) {
+        if let Some(&index) = self.elements.get(&element) {
+            self.clear_caches_to_root(index);
+        }
+    }
+
+    fn clear_caches_to_root(&mut self, index: usize) {
+        let mut next = Some(index);
+        while let Some(idx) = next {
+            let b = &mut self.boxes[idx];
+            b.needs_layout = true;
+            b.needs_fragment = true;
+            b.cache.clear();
+            if let Some(inline) = &mut b.inline {
+                inline.atomics_changed();
+            }
+            next = b.parent;
+        }
     }
 
     /// Box `index` is laid out again, and so are its ancestors
@@ -1616,10 +1712,38 @@ impl BoxTree {
         self.document.viewport_overflow
     }
 
+    /// Number of container boxes whose predicted content-box size differed
+    /// from actual layout size and required a safety retry during the last
+    /// layout pass.
+    pub fn container_layout_retries_for_testing(&self) -> u32 {
+        self.container_layout_retries
+    }
+
     /// Lays the tree out for a viewport of `viewport` CSS px and returns
     /// the `LayoutView`'s fragment; its text's ink is measured with the
     /// glyphs' ink `text`'s fonts keep.
     pub fn layout(&mut self, viewport: SizeF, text: &mut TextContext) -> Arc<BoxFragment> {
+        self.layout_inner(viewport, text, None)
+    }
+
+    /// Lays the tree out for a viewport of `viewport` CSS px while invoking
+    /// `callback` synchronously when eligible size query containers resolve
+    /// their content-box dimensions (single-pass interleaved style/layout).
+    pub fn layout_with_containers(
+        &mut self,
+        viewport: SizeF,
+        text: &mut TextContext,
+        callback: &mut dyn ContainerLayoutCallback,
+    ) -> Arc<BoxFragment> {
+        self.layout_inner(viewport, text, Some(callback))
+    }
+
+    fn layout_inner(
+        &mut self,
+        viewport: SizeF,
+        text: &mut TextContext,
+        callback: Option<&mut dyn ContainerLayoutCallback>,
+    ) -> Arc<BoxFragment> {
         let _span = trace_event::trace_event!("Layout");
         std::mem::swap(&mut self.glyph_ink, &mut text.fonts.glyph_ink);
         let size = taffy::Size {
@@ -1631,16 +1755,25 @@ impl BoxTree {
         // doesn't change are kept.
         self.boxes[LAYOUT_VIEW].taffy_style.size = size;
         self.last_layout = LayoutUpdate::default();
+        self.top_layer_dirty = false;
+        self.container_layout_retries = 0;
         // Only this layout's: not those measured for others since.
         self.glyph_ink.take_measured();
-        compute_root_layout(
-            self,
-            LAYOUT_VIEW.into(),
-            taffy::Size {
-                width: AvailableSpace::Definite(viewport.width),
-                height: AvailableSpace::Definite(viewport.height),
-            },
-        );
+        {
+            let mut runner = LayoutRunner {
+                tree: self,
+                text: Some(text),
+                callback,
+            };
+            compute_root_layout(
+                &mut runner,
+                LAYOUT_VIEW.into(),
+                taffy::Size {
+                    width: AvailableSpace::Definite(viewport.width),
+                    height: AvailableSpace::Definite(viewport.height),
+                },
+            );
+        }
         let fragment = self.fragment(LAYOUT_VIEW.into());
         self.last_layout.glyph_inks_measured = self.glyph_ink.take_measured();
         std::mem::swap(&mut self.glyph_ink, &mut text.fonts.glyph_ink);
@@ -2058,7 +2191,14 @@ impl BoxTree {
             .filter(|at| (at - width).abs() <= WIDTH_NOISE)
             .unwrap_or(width);
         let broken = self.last_layout.lines_broken;
-        inline.break_lines(Some(at), &beside, self);
+        {
+            let mut runner = LayoutRunner {
+                tree: self,
+                text: None,
+                callback: None,
+            };
+            inline.break_lines(Some(at), &beside, &mut runner);
+        }
         if self.last_layout.lines_broken != broken {
             let update = &mut self.last_layout;
             update.lines_broken_for_fragments = update.lines_broken_for_fragments.wrapping_add(1);
@@ -2078,6 +2218,25 @@ impl BoxTree {
         }
         self.boxes[index].inline = Some(inline);
         lines
+    }
+}
+
+impl LayoutRunner<'_, '_, '_> {
+    /// Grid `id`'s size measured in `inputs` as if it had no items: its
+    /// explicit tracks and its edges.
+    fn empty_grid_size(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> taffy::Size<f32> {
+        let index = usize::from(id);
+        let ordered = self.boxes[index].ordered.replace(Vec::new());
+        let measured = compute_grid_layout(
+            self,
+            id,
+            LayoutInput {
+                run_mode: RunMode::ComputeSize,
+                ..inputs
+            },
+        );
+        self.boxes[index].ordered = ordered;
+        measured.size
     }
 
     /// Lays out inline formatting context `index`: a leaf to taffy, whose
@@ -2251,7 +2410,9 @@ impl BoxTree {
         self.boxes[index].inline = Some(inline);
         output
     }
+}
 
+impl BoxTree {
     /// Puts the floats of box `index`'s `inline`, laid out for real, where
     /// its lines placed them: from its border box, `size` big, its content
     /// box `inset` into it (the lines place them from the content box's top
@@ -2457,7 +2618,9 @@ impl BoxTree {
             baseline.map(|baseline| child.layout.location.y + baseline)
         })
     }
+}
 
+impl LayoutRunner<'_, '_, '_> {
     /// taffy's `compute_child_layout` (as `TaffyTree` does it). Nested
     /// blocks share their parent's block formatting context through
     /// `block_ctx`; only floats use it, and they are off. Margin collapsing
@@ -2476,6 +2639,24 @@ impl BoxTree {
         }
         let index = usize::from(id);
         let mut block_ctx = block_ctx;
+        // If this box is an eligible size container with deferred style work
+        // (`restyle_pending`) and this layout pass will need its children,
+        // clear any stale taffy cache entry so `lay_out_box` invokes the
+        // container callback.
+        if let Some(node) = self.boxes[index].node
+            && self
+                .callback
+                .as_deref()
+                .is_some_and(|cb| cb.needs_container_layout(node))
+        {
+            let contain = applied_containment(&self.boxes[index].style);
+            let needs_children = inputs.run_mode == RunMode::PerformLayout
+                || (!contain.contains(computed_style::Contain::SIZE)
+                    && inputs.axis != RequestedAxis::Horizontal);
+            if needs_children {
+                self.boxes[index].cache.clear();
+            }
+        }
         // taffy's cache keys on `inputs` alone, not on the floats around:
         // a box next to floats, or that put floats of its own into the
         // block formatting context it shares, is laid out every time, and
@@ -2497,6 +2678,329 @@ impl BoxTree {
         self.boxes[index].places_floats = block_ctx
             .is_some_and(|ctx| ctx.floated_content_height_contribution() > f32::NEG_INFINITY);
         output
+    }
+
+    /// Resolves an eligible size query container's content-box `(inline_size,
+    /// block_size)` prior to laying out its children, matching CSS Conditional
+    /// 5 §3.1 (content box excluding border, padding, and scrollbars).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards pre-computed lay_out_box containment inputs without redundant lookups"
+    )]
+    fn resolve_container_content_size(
+        &mut self,
+        id: taffy::NodeId,
+        inputs: &LayoutInput,
+        contain: computed_style::Contain,
+        ciw: Option<f32>,
+        cih: Option<f32>,
+        has_aspect_ratio: bool,
+        grid: bool,
+    ) -> (f32, Option<f32>) {
+        let index = usize::from(id);
+        let parent_w = inputs.parent_size.width;
+        let parent_h = inputs.parent_size.height;
+        let (
+            size_w,
+            min_w,
+            max_w,
+            size_h,
+            min_h,
+            max_h,
+            box_sizing,
+            inset,
+            sb_x,
+            sb_y,
+            ratio,
+            ar_content,
+        ) = {
+            let b = &self.boxes[index];
+            let ts = &b.taffy_style;
+            let sw = ts.scrollbar_width;
+            let sb_x = if ts.overflow.y == taffy::Overflow::Scroll {
+                sw
+            } else {
+                0.0
+            };
+            let sb_y = if ts.overflow.x == taffy::Overflow::Scroll {
+                sw
+            } else {
+                0.0
+            };
+            (
+                ts.size.width,
+                ts.min_size.width,
+                ts.max_size.width,
+                ts.size.height,
+                ts.min_size.height,
+                ts.max_size.height,
+                ts.box_sizing,
+                content_box_inset(ts, parent_w),
+                sb_x,
+                sb_y,
+                b.style.rare.aspect_ratio.layout_ratio(),
+                b.style.rare.aspect_ratio.uses_content_box()
+                    || ts.box_sizing == taffy::BoxSizing::ContentBox,
+            )
+        };
+        let inset_x = inset.left + inset.right + sb_x;
+        let inset_y = inset.top + inset.bottom + sb_y;
+        let calc = |handle, basis| self.tree.calcs.resolve(handle, basis);
+        let extra_x = if box_sizing == taffy::BoxSizing::ContentBox {
+            inset_x
+        } else {
+            0.0
+        };
+        let bb_width = if let Some(w) = inputs.known_dimensions.width {
+            w.max(inset_x)
+        } else {
+            let (min_w, max_w) = if inputs.sizing_mode == SizingMode::InherentSize {
+                (
+                    min_w.maybe_resolve(parent_w, calc),
+                    max_w.maybe_resolve(parent_w, calc),
+                )
+            } else {
+                (None, None)
+            };
+            match size_w.maybe_resolve(parent_w, calc) {
+                Some(raw) => (raw + extra_x)
+                    .maybe_clamp(min_w.map(|v| v + extra_x), max_w.map(|v| v + extra_x))
+                    .max(inset_x),
+                None => contained_size(inset_x, ciw.unwrap_or(0.0), box_sizing, min_w, max_w),
+            }
+        };
+        let content_inline = (bb_width - inset_x).max(0.0);
+        if !contain.contains(computed_style::Contain::SIZE) {
+            return (content_inline, None);
+        }
+        let extra_y = if box_sizing == taffy::BoxSizing::ContentBox {
+            inset_y
+        } else {
+            0.0
+        };
+        let bb_height = if let Some(h) = inputs.known_dimensions.height {
+            h.max(inset_y)
+        } else {
+            let (min_h, max_h) = if inputs.sizing_mode == SizingMode::InherentSize {
+                (
+                    min_h.maybe_resolve(parent_h, calc),
+                    max_h.maybe_resolve(parent_h, calc),
+                )
+            } else {
+                (None, None)
+            };
+            if let Some(raw) = size_h.maybe_resolve(parent_h, calc) {
+                (raw + extra_y)
+                    .maybe_clamp(min_h.map(|v| v + extra_y), max_h.map(|v| v + extra_y))
+                    .max(inset_y)
+            } else if has_aspect_ratio
+                && let Some(r) = ratio
+                && r > 0.0
+            {
+                let raw_bb = if ar_content {
+                    (content_inline / r) + inset_y
+                } else {
+                    bb_width / r
+                };
+                raw_bb
+                    .maybe_clamp(min_h.map(|v| v + extra_y), max_h.map(|v| v + extra_y))
+                    .max(inset_y)
+            } else {
+                match cih {
+                    Some(intrinsic) => contained_size(inset_y, intrinsic, box_sizing, min_h, max_h),
+                    None if grid => {
+                        let known = taffy::Size {
+                            width: Some(bb_width),
+                            height: None,
+                        };
+                        let grid_inputs = LayoutInput {
+                            known_dimensions: known,
+                            ..*inputs
+                        };
+                        self.empty_grid_size(id, grid_inputs).height
+                    }
+                    None => contained_size(inset_y, 0.0, box_sizing, min_h, max_h),
+                }
+            }
+        };
+        let content_block = (bb_height - inset_y).max(0.0);
+        (content_inline, Some(content_block))
+    }
+
+    /// Runs box `index`'s child layout (marker, table/inline/block/flex/grid,
+    /// control centering, line clamp, and `contain: size` height override).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "splits inner layout pass cleanly for rare container-size retry without extra structs"
+    )]
+    fn lay_out_box_inner(
+        &mut self,
+        id: taffy::NodeId,
+        index: usize,
+        inputs: LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+        contain: computed_style::Contain,
+        cih: Option<f32>,
+        has_aspect_ratio: bool,
+        grid: bool,
+    ) -> LayoutOutput {
+        if matches!(
+            self.boxes[index].taffy_style.display,
+            taffy::Display::Flex | taffy::Display::Grid
+        ) {
+            self.order_children(index);
+        }
+        // A list item without lines is as tall as its marker at least, at
+        // the top of its content box (Blink's `ListMarker::
+        // AddToBoxWithoutLineBoxes`): one with no content at all here.
+        let marker_height = match self.boxes[index].marker {
+            Some(marker) => {
+                self.lay_out(marker, AvailableSpace::MaxContent, None)
+                    .margin_box
+                    .height
+            }
+            None => 0.0,
+        };
+        let mut output = if table::TablePart::of(self.boxes[index].style.display)
+            == Some(table::TablePart::Table)
+        {
+            self.compute_table(index, inputs)
+        } else if self.boxes[index].inline.is_some() {
+            self.compute_inline(index, inputs, block_ctx)
+        } else {
+            self.compute_content(id, inputs, block_ctx, marker_height)
+        };
+        if inputs.run_mode == RunMode::PerformLayout {
+            // A flex or grid button lays its items out as the container
+            // does. A text field's line is in the middle, where it
+            // doesn't fit too.
+            let b = &self.boxes[index];
+            let centered = if b.button && !b.style.display.is_flexible_or_grid() {
+                Some(true)
+            } else {
+                b.control
+                    .as_ref()
+                    .and_then(control::Control::centers_content)
+            };
+            if let Some(safe) = centered {
+                let inset =
+                    content_box_inset(&self.boxes[index].taffy_style, inputs.parent_size.width);
+                self.center_content(index, inset, &output, safe);
+            }
+            self.place_slider_thumbs(index, inputs.parent_size.width, &output);
+            if let Some(lines) = self.boxes[index].style.line_clamp() {
+                self.clamp_lines(index, lines as usize, &inputs, &mut output);
+            }
+        }
+        // Size containment: with no height given or of its own, use the
+        // explicit `contain-intrinsic-height` inner size (or 0 / empty grid
+        // tracks), leaving laid-out descendants to overflow.
+        if contain.contains(computed_style::Contain::SIZE)
+            && inputs.known_dimensions.height.is_none()
+            && !has_aspect_ratio
+        {
+            let parent = inputs.parent_size.height;
+            let parent_w = inputs.parent_size.width;
+            let (size_h, min_h, max_h, box_sizing, inset) = {
+                let style = &self.boxes[index].taffy_style;
+                (
+                    style.size.height,
+                    style.min_size.height,
+                    style.max_size.height,
+                    style.box_sizing,
+                    content_box_inset(style, parent_w),
+                )
+            };
+            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
+            if size_h.maybe_resolve(parent, calc).is_none() {
+                let (min_h, max_h) = if inputs.sizing_mode == SizingMode::InherentSize {
+                    (
+                        min_h.maybe_resolve(parent, calc),
+                        max_h.maybe_resolve(parent, calc),
+                    )
+                } else {
+                    (None, None)
+                };
+                output.size.height = match cih {
+                    Some(intrinsic) => contained_size(
+                        inset.top + inset.bottom,
+                        intrinsic,
+                        box_sizing,
+                        min_h,
+                        max_h,
+                    ),
+                    None if grid => {
+                        let known = taffy::Size {
+                            width: Some(output.size.width),
+                            height: None,
+                        };
+                        let inputs = LayoutInput {
+                            known_dimensions: known,
+                            ..inputs
+                        };
+                        self.empty_grid_size(id, inputs).height
+                    }
+                    None => contained_size(inset.top + inset.bottom, 0.0, box_sizing, min_h, max_h),
+                };
+                if output.size.height > 0.0 {
+                    output.margins_can_collapse_through = false;
+                }
+            }
+        }
+        output
+    }
+
+    /// Replaces stale top-layer OOF candidates on `LAYOUT_VIEW` with the
+    /// refreshed top-layer children rebuilt during interleaved container layout.
+    fn refresh_top_layer_candidates(&self, output: &mut LayoutOutput) {
+        let mut kept = OofCandidates::new();
+        let old = output.oof_candidates.take();
+        for cand in old.iter().copied() {
+            let idx = usize::from(cand.node);
+            if idx < self.boxes.len()
+                && !self.boxes[idx].top_layer
+                && self.boxes[idx].parent.is_some()
+                && !self.unused.contains(&idx)
+            {
+                kept.push(cand);
+            }
+        }
+        let justify_items = self.boxes[LAYOUT_VIEW].taffy_style.justify_items;
+        let container_dir = taffy_direction(&self.boxes[LAYOUT_VIEW].style);
+        let line_zero = taffy::Line {
+            start: 0.0,
+            end: 0.0,
+        };
+        for (order, &child) in self.boxes[LAYOUT_VIEW].children.iter().enumerate() {
+            let child_box = &self.boxes[usize::from(child)];
+            if !child_box.top_layer {
+                continue;
+            }
+            let style = &child_box.taffy_style;
+            let own_dir = taffy_direction(&child_box.style);
+            let justify = style
+                .justify_self
+                .unwrap_or(justify_items)
+                .resolve_self_relative(own_dir, container_dir, true);
+            let align = style
+                .align_self
+                .unwrap_or(taffy::AlignItems::NORMAL)
+                .resolve_self_relative(own_dir, container_dir, false);
+            kept.push(OofCandidate {
+                node: child,
+                order: base::numerics::saturated_cast(order),
+                position: style.position,
+                static_position: taffy::Point {
+                    x: AxisStaticPosition::from_alignment(
+                        justify,
+                        line_zero,
+                        container_dir == taffy::Direction::Rtl,
+                    ),
+                    y: AxisStaticPosition::from_alignment(align, line_zero, false),
+                },
+            });
+        }
+        output.oof_candidates = kept;
     }
 
     /// Lays box `id` out, not from taffy's cache: its content, then, laid
@@ -2637,115 +3141,126 @@ impl BoxTree {
             self.boxes[index].content_shift = 0.0;
             self.last_layout.laid_out = self.last_layout.laid_out.wrapping_add(1);
         }
-        if matches!(
-            self.boxes[index].taffy_style.display,
-            taffy::Display::Flex | taffy::Display::Grid
-        ) {
-            self.order_children(index);
-        }
-        // A list item without lines is as tall as its marker at least, at
-        // the top of its content box (Blink's `ListMarker::
-        // AddToBoxWithoutLineBoxes`): one with no content at all here.
-        let marker_height = match self.boxes[index].marker {
-            Some(marker) => {
-                self.lay_out(marker, AvailableSpace::MaxContent, None)
-                    .margin_box
-                    .height
-            }
-            None => 0.0,
-        };
-        let mut output = if table::TablePart::of(self.boxes[index].style.display)
-            == Some(table::TablePart::Table)
-        {
-            self.compute_table(index, inputs)
-        } else if self.boxes[index].inline.is_some() {
-            self.compute_inline(index, inputs, block_ctx)
-        } else {
-            self.compute_content(id, inputs, block_ctx, marker_height)
-        };
-        if inputs.run_mode == RunMode::PerformLayout {
-            // A flex or grid button lays its items out as the container
-            // does. A text field's line is in the middle, where it
-            // doesn't fit too.
-            let b = &self.boxes[index];
-            let centered = if b.button && !b.style.display.is_flexible_or_grid() {
-                Some(true)
-            } else {
-                b.control
-                    .as_ref()
-                    .and_then(control::Control::centers_content)
-            };
-            if let Some(safe) = centered {
-                let inset =
-                    content_box_inset(&self.boxes[index].taffy_style, inputs.parent_size.width);
-                self.center_content(index, inset, &output, safe);
-            }
-            self.place_slider_thumbs(index, inputs.parent_size.width, &output);
-            if let Some(lines) = self.boxes[index].style.line_clamp() {
-                self.clamp_lines(index, lines as usize, &inputs, &mut output);
-            }
-        }
-        // Size containment: with no height given or of its own, use the
-        // explicit `contain-intrinsic-height` inner size (or 0 / empty grid
-        // tracks), leaving laid-out descendants to overflow.
-        if contain.contains(computed_style::Contain::SIZE)
-            && inputs.known_dimensions.height.is_none()
-            && !has_aspect_ratio
-        {
-            let parent = inputs.parent_size.height;
-            let parent_w = inputs.parent_size.width;
-            let (size_h, min_h, max_h, box_sizing, inset) = {
-                let style = &self.boxes[index].taffy_style;
-                (
-                    style.size.height,
-                    style.min_size.height,
-                    style.max_size.height,
-                    style.box_sizing,
-                    content_box_inset(style, parent_w),
-                )
-            };
-            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
-            if size_h.maybe_resolve(parent, calc).is_none() {
-                let (min_h, max_h) = if inputs.sizing_mode == SizingMode::InherentSize {
-                    (
-                        min_h.maybe_resolve(parent, calc),
-                        max_h.maybe_resolve(parent, calc),
-                    )
-                } else {
-                    (None, None)
-                };
-                output.size.height = match cih {
-                    Some(intrinsic) => contained_size(
-                        inset.top + inset.bottom,
-                        intrinsic,
-                        box_sizing,
-                        min_h,
-                        max_h,
-                    ),
-                    None if grid => {
-                        let known = taffy::Size {
-                            width: Some(output.size.width),
-                            height: None,
-                        };
-                        let inputs = LayoutInput {
-                            known_dimensions: known,
-                            ..inputs
-                        };
-                        self.empty_grid_size(id, inputs).height
-                    }
-                    None => contained_size(inset.top + inset.bottom, 0.0, box_sizing, min_h, max_h),
-                };
-                if output.size.height > 0.0 {
-                    output.margins_can_collapse_through = false;
+        let mut block_ctx = block_ctx;
+        // Interleaved size query container callback (Blink's `BlockNode::Layout`
+        // calling `StyleEngine::UpdateStyleAndLayoutTreeForContainer`): when an
+        // eligible size container needs its children laid out, resolve its
+        // content-box dimensions and invoke the style/box-tree callback once
+        // before laying out its descendants.
+        let container_target = self
+            .callback
+            .is_some()
+            .then(|| {
+                let b = &self.boxes[index];
+                let element = b.node?;
+                if !b.style.rare.container_type.is_size_container()
+                    || !contain.contains(computed_style::Contain::INLINE_SIZE)
+                    || b.replaced.as_ref().is_some_and(|r| r.svg.is_none())
+                    || b.control
+                        .as_ref()
+                        .is_some_and(control::Control::ignores_children)
+                {
+                    return None;
                 }
+                let is_size = contain.contains(computed_style::Contain::SIZE);
+                let run_cb = match inputs.run_mode {
+                    RunMode::PerformLayout => true,
+                    RunMode::ComputeSize => !is_size && inputs.axis != RequestedAxis::Horizontal,
+                    RunMode::PerformHiddenLayout => false,
+                };
+                run_cb.then_some((element, is_size))
+            })
+            .flatten();
+        let pre_container_size = if let Some((element, is_size)) = container_target {
+            let (pre_inline, pre_block) = self.resolve_container_content_size(
+                id,
+                &inputs,
+                contain,
+                ciw,
+                cih,
+                has_aspect_ratio,
+                grid,
+            );
+            self.invoke_container_callback(element, index, pre_inline, pre_block);
+            Some((element, is_size, pre_inline, pre_block))
+        } else {
+            None
+        };
+        let mut output = self.lay_out_box_inner(
+            id,
+            index,
+            inputs,
+            block_ctx.as_deref_mut(),
+            contain,
+            cih,
+            has_aspect_ratio,
+            grid,
+        );
+        // Safety guard: if an edge case (e.g. aspect-ratio transfer or empty
+        // grid sizing) produced a different content-box size than predicted,
+        // update the container subtree once at the exact actual size and re-run
+        // child layout.
+        if let Some((element, is_size, pre_inline, pre_block)) = pre_container_size {
+            let ts = &self.boxes[index].taffy_style;
+            let inset = content_box_inset(ts, inputs.parent_size.width);
+            let sw = ts.scrollbar_width;
+            let sb_x = if ts.overflow.y == taffy::Overflow::Scroll {
+                sw
+            } else {
+                0.0
+            };
+            let sb_y = if ts.overflow.x == taffy::Overflow::Scroll {
+                sw
+            } else {
+                0.0
+            };
+            let actual_inline = (output.size.width - (inset.left + inset.right + sb_x)).max(0.0);
+            let actual_block =
+                is_size.then(|| (output.size.height - (inset.top + inset.bottom + sb_y)).max(0.0));
+            let differs = (actual_inline - pre_inline).abs() > 1e-3
+                || match (actual_block, pre_block) {
+                    (Some(a), Some(b)) => (a - b).abs() > 1e-3,
+                    (a, b) => a != b,
+                };
+            if differs
+                && self.invoke_container_callback(element, index, actual_inline, actual_block)
+            {
+                self.container_layout_retries = self.container_layout_retries.saturating_add(1);
+                let retry_inputs = LayoutInput {
+                    known_dimensions: taffy::Size {
+                        width: Some(output.size.width),
+                        height: if is_size {
+                            Some(output.size.height)
+                        } else {
+                            inputs.known_dimensions.height
+                        },
+                    },
+                    ..inputs
+                };
+                output = self.lay_out_box_inner(
+                    id,
+                    index,
+                    retry_inputs,
+                    block_ctx,
+                    contain,
+                    cih,
+                    has_aspect_ratio,
+                    grid,
+                );
             }
         }
         if inputs.run_mode == RunMode::PerformLayout {
+            if index == LAYOUT_VIEW && self.top_layer_dirty {
+                self.refresh_top_layer_candidates(&mut output);
+                self.top_layer_dirty = false;
+            }
             compute_oof_layout(self, id, &mut output);
         }
         output
     }
+}
 
+impl BoxTree {
     /// Whether a box around box `index` is the containing block of a
     /// fixed box in it ([`contains_out_of_flow`]): the viewport isn't.
     fn contains_fixed_above(&self, index: usize) -> bool {
@@ -3074,7 +3589,9 @@ impl BoxTree {
         let shift = (room - height) / 2.0;
         self.shift_content(index, if safe { shift.max(0.0) } else { shift });
     }
+}
 
+impl LayoutRunner<'_, '_, '_> {
     /// Box `id`'s own content: block, flex or grid, as its `display` says
     /// (what taffy's algorithms do with its children).
     fn compute_content(
@@ -3404,7 +3921,9 @@ impl BoxTree {
             compute_flexbox_layout(self, id, inputs)
         })
     }
+}
 
+impl BoxTree {
     /// Box `index`'s children in the order layout takes them: a flex
     /// container's in `order`-modified document order. The out-of-flow
     /// ones among them only get their static positions there.
@@ -4733,21 +5252,25 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
 /// `ctx` (Blink's `ExclusionSpace`, which `LineBreaker::HandleFloat`
 /// positions them in): from the border box of the box it is for, its
 /// content box `inset` into it.
-struct InlineChildren<'t, 'c, 'b> {
-    tree: &'t mut BoxTree,
+struct InlineChildren<'t, 'l1, 'l2, 'l3, 'c, 'b> {
+    tree: &'t mut LayoutRunner<'l1, 'l2, 'l3>,
     ctx: &'c mut BlockContext<'b>,
     inset: taffy::Rect<f32>,
 }
 
-impl<'t, 'c, 'b> InlineChildren<'t, 'c, 'b> {
-    fn new(tree: &'t mut BoxTree, ctx: &'c mut BlockContext<'b>, inset: taffy::Rect<f32>) -> Self {
+impl<'t, 'l1, 'l2, 'l3, 'c, 'b> InlineChildren<'t, 'l1, 'l2, 'l3, 'c, 'b> {
+    fn new(
+        tree: &'t mut LayoutRunner<'l1, 'l2, 'l3>,
+        ctx: &'c mut BlockContext<'b>,
+        inset: taffy::Rect<f32>,
+    ) -> Self {
         // A float's containing block is the content box.
         ctx.apply_content_box_inset(taffy::FloatInsets::new(inset.left, inset.right));
         Self { tree, ctx, inset }
     }
 }
 
-impl AtomicInlines for InlineChildren<'_, '_, '_> {
+impl AtomicInlines for InlineChildren<'_, '_, '_, '_, '_, '_> {
     fn count_line_break(&mut self) {
         self.tree.count_line_break();
     }
@@ -4824,7 +5347,7 @@ fn keyword_space(style: &ComputedStyle, space: AvailableSpace) -> AvailableSpace
 /// Resolves a sizing keyword on an atomic inline's `min-width` or `max-width`
 /// (which has no enclosing taffy parent to resolve keyword bounds for it).
 fn atomic_keyword_width_bound(
-    tree: &mut BoxTree,
+    tree: &mut LayoutRunner<'_, '_, '_>,
     id: taffy::NodeId,
     bound: taffy::Dimension,
     stretch_width: Option<f32>,
@@ -4872,7 +5395,7 @@ fn atomic_keyword_width_bound(
     )
 }
 
-impl AtomicInlines for BoxTree {
+impl AtomicInlines for LayoutRunner<'_, '_, '_> {
     fn count_line_break(&mut self) {
         self.last_layout.lines_broken = self.last_layout.lines_broken.wrapping_add(1);
     }
@@ -5132,8 +5655,11 @@ impl AtomicInlines for BoxTree {
     }
 }
 
-impl TraversePartialTree for BoxTree {
-    type ChildIter<'a> = std::iter::Copied<std::slice::Iter<'a, taffy::NodeId>>;
+impl TraversePartialTree for LayoutRunner<'_, '_, '_> {
+    type ChildIter<'a>
+        = std::iter::Copied<std::slice::Iter<'a, taffy::NodeId>>
+    where
+        Self: 'a;
 
     fn child_ids(&self, parent: taffy::NodeId) -> Self::ChildIter<'_> {
         self.layout_children(usize::from(parent)).iter().copied()
@@ -5148,8 +5674,11 @@ impl TraversePartialTree for BoxTree {
     }
 }
 
-impl LayoutPartialTree for BoxTree {
-    type CoreContainerStyle<'a> = ContainerStyle<'a>;
+impl LayoutPartialTree for LayoutRunner<'_, '_, '_> {
+    type CoreContainerStyle<'a>
+        = ContainerStyle<'a>
+    where
+        Self: 'a;
     // taffy's default with `std` (named grid lines; unused).
     type CustomIdent = String;
 
@@ -5175,7 +5704,7 @@ impl LayoutPartialTree for BoxTree {
     }
 }
 
-impl CacheTree for BoxTree {
+impl CacheTree for LayoutRunner<'_, '_, '_> {
     fn cache_get(&self, id: taffy::NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         self.boxes[usize::from(id)].cache.get(input)
     }
@@ -5189,9 +5718,15 @@ impl CacheTree for BoxTree {
     }
 }
 
-impl LayoutBlockContainer for BoxTree {
-    type BlockContainerStyle<'a> = &'a taffy::Style;
-    type BlockItemStyle<'a> = &'a taffy::Style;
+impl LayoutBlockContainer for LayoutRunner<'_, '_, '_> {
+    type BlockContainerStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+    type BlockItemStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
 
     fn get_block_container_style(&self, id: taffy::NodeId) -> &taffy::Style {
         &self.boxes[usize::from(id)].taffy_style
@@ -5215,9 +5750,15 @@ impl LayoutBlockContainer for BoxTree {
     }
 }
 
-impl LayoutGridContainer for BoxTree {
-    type GridContainerStyle<'a> = &'a taffy::Style;
-    type GridItemStyle<'a> = &'a taffy::Style;
+impl LayoutGridContainer for LayoutRunner<'_, '_, '_> {
+    type GridContainerStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+    type GridItemStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
 
     fn get_grid_container_style(&self, id: taffy::NodeId) -> &taffy::Style {
         &self.boxes[usize::from(id)].taffy_style
@@ -5232,8 +5773,11 @@ impl LayoutGridContainer for BoxTree {
     }
 }
 
-impl LayoutContainingBlock for BoxTree {
-    type OofItemStyle<'a> = &'a taffy::Style;
+impl LayoutContainingBlock for LayoutRunner<'_, '_, '_> {
+    type OofItemStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
 
     fn get_oof_item_style(&self, id: taffy::NodeId) -> &taffy::Style {
         &self.boxes[usize::from(id)].taffy_style
@@ -5254,9 +5798,15 @@ impl LayoutContainingBlock for BoxTree {
     }
 }
 
-impl LayoutFlexboxContainer for BoxTree {
-    type FlexboxContainerStyle<'a> = &'a taffy::Style;
-    type FlexboxItemStyle<'a> = &'a taffy::Style;
+impl LayoutFlexboxContainer for LayoutRunner<'_, '_, '_> {
+    type FlexboxContainerStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
+    type FlexboxItemStyle<'a>
+        = &'a taffy::Style
+    where
+        Self: 'a;
 
     fn get_flexbox_container_style(&self, id: taffy::NodeId) -> &taffy::Style {
         &self.boxes[usize::from(id)].taffy_style

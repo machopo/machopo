@@ -239,6 +239,16 @@ pub trait FrameLayout: Any {
         self.update_style_and_layout(cx);
     }
 
+    /// Style brought up to date for `node` (Blink's
+    /// `Document::UpdateStyleAndLayoutTreeForElement`): stays style-only when
+    /// no size query container affects `node`, and upgrades to layout when
+    /// `node` (or an inclusive flat-tree ancestor) depends on a size container
+    /// whose layout is pending or dirty.
+    fn update_style_for_element(&mut self, cx: &Cx<'_, '_>, node: NodeId) {
+        let _ = node;
+        self.update_style(cx);
+    }
+
     /// `node`'s box as last laid out, if it has one.
     fn element_box(&self, node: NodeId) -> Option<ElementBox>;
 

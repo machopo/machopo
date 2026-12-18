@@ -716,6 +716,12 @@ impl ContainerUnitSizes {
         inline: None,
         block: None,
     };
+
+    #[inline]
+    pub fn bits_eq(self, other: Self) -> bool {
+        self.inline.map(f32::to_bits) == other.inline.map(f32::to_bits)
+            && self.block.map(f32::to_bits) == other.block.map(f32::to_bits)
+    }
 }
 
 impl LengthUnit {

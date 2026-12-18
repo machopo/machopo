@@ -46,7 +46,7 @@ use crate::logical::{
 };
 use crate::{
     BoxRole, BoxTree, Child, CollapsedBorder, CollapsedBorders, ContentContext, LayoutBox,
-    TableColumn, border_rect, content_box_inset,
+    LayoutRunner, TableColumn, border_rect, content_box_inset,
 };
 
 /// The boxes of a table, by their `display`.
@@ -950,7 +950,7 @@ struct LaidOutCell {
     output: LayoutOutput,
 }
 
-impl BoxTree {
+impl LayoutRunner<'_, '_, '_> {
     /// Table `index`'s structure.
     fn grid(&self, index: usize) -> Grid {
         let parts = |of: usize, part: TablePart| -> Vec<usize> {
@@ -2562,7 +2562,9 @@ impl BoxTree {
             output,
         }
     }
+}
 
+impl BoxTree {
     /// Moves cell `index`'s content by `shift` along its block direction
     /// from where its layout put it: its in-flow children by what they
     /// aren't moved already, its lines when its fragment is made.
@@ -2587,7 +2589,9 @@ impl BoxTree {
         b.content_shift = shift;
         b.needs_fragment = true;
     }
+}
 
+impl LayoutRunner<'_, '_, '_> {
     /// Lays out the out-of-flow boxes among `candidates` that row group or
     /// row `index`, `size` big, is the containing block of (a positioned
     /// one), and returns the others.

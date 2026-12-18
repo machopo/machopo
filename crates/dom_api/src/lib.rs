@@ -400,15 +400,15 @@ impl<'a, 'gc> ApiCx<'a, 'gc> {
     }
 
     /// `f` with the layout of `node`'s document's frame, its style brought
-    /// up to date first and nothing laid out (`FrameLayout::update_style`);
-    /// none as `with_layout`'s.
+    /// up to date first (upgrading to layout only when a size query container
+    /// affecting `node` requires it); none as `with_layout`'s.
     pub(crate) fn with_style<R>(
         &self,
         node: NodeRef<'gc>,
         f: impl FnOnce(&mut dyn FrameLayout) -> R,
     ) -> Option<R> {
         self.lend_layout(node, |layout| {
-            layout.update_style(self.dom);
+            layout.update_style_for_element(self.dom, self.dom.node_id(node));
             f(layout)
         })
     }

@@ -4,7 +4,7 @@
 
 use gfx::{PointF, RectF, SizeF};
 
-use crate::page::{Page, lay_out};
+use crate::page::{Page, find, lay_out};
 
 const AHEM: &str = "<style>body { margin: 0; font: 20px/1 Ahem }</style>";
 
@@ -447,5 +447,171 @@ fn container_type_implicit_containment() {
     assert_eq!(
         counters.fragment("cq").style.rare.contain,
         computed_style::Contain::NONE
+    );
+}
+
+/// Single-pass interleaved container layout: `inline-size` auto-height adapts in
+/// one pass, content-box sizing excludes border+padding, nested containers
+/// propagate through fixed-size wrappers, and non-breakpoint resizes hit the
+/// O(1) evaluator skip while matching from-scratch `BoxTree::build`.
+#[test]
+fn container_query_interleaved_single_pass_and_nested() {
+    let mut page = Page::new(
+        "<style>\
+           body { margin: 0; }\
+           #card { container-type: inline-size; width: 340px; padding: 20px; box-sizing: border-box; }\
+           #body_child { height: 40px; width: 50cqw; }\
+           @container (width >= 300px) { #body_child { height: 120px; } }\
+           @container (width >= 301px) { #body_child { height: 200px; } }\
+           #outer { container: outer / inline-size; width: 500px; }\
+           #wrapper { width: 200px; }\
+           #inner { container: inner / inline-size; }\
+           #deep { height: 20px; width: 25cqw; }\
+           @container outer (width >= 400px) { #deep { height: 60px; } }\
+           @container inner (width = 200px) { #deep { margin-left: 10px; } }\
+         </style>\
+         <div id=card><div id=body_child></div></div>\
+         <div id=outer><div id=wrapper><div id=inner><div id=deep></div></div></div></div>",
+    );
+    assert_eq!(
+        page.tree.container_layout_retries_for_testing(),
+        0,
+        "border-box padded container must resolve exact content-box width on first try without retry"
+    );
+    let laid = page.lay_out();
+    // `#card` border-box 340px - 40px padding = 300px content-box: matches `>= 300px`
+    // (120px) and NOT `>= 301px`; `#card` auto-height = 120px + 40px padding = 160px.
+    assert_eq!(laid.rect("body_child").size(), SizeF::new(150.0, 120.0));
+    assert_eq!(laid.rect("card").size(), SizeF::new(340.0, 160.0));
+    // Nested `#deep` inside fixed-width `#wrapper` (200px) matches BOTH `outer >= 400px`
+    // and `inner = 200px`, with `25cqw` = 50px.
+    assert_eq!(laid.rect("deep").size(), SizeF::new(50.0, 60.0));
+    assert_eq!(laid.rect("deep").x, 10.0);
+
+    // Non-breakpoint resize of `#outer` (500px -> 450px, still >= 400px) hits O(1) evaluator skip.
+    let skips_before = page.engine.container_evaluator_skips_for_testing();
+    page.change(|cx, doc| {
+        cx.set_attribute(find(cx, doc, "outer"), "style", "width: 450px");
+    });
+    assert!(
+        page.engine.container_evaluator_skips_for_testing() > skips_before,
+        "non-breakpoint resize of `#outer` must skip in O(1)"
+    );
+    assert_eq!(page.lay_out().rect("deep").height, 60.0);
+
+    // Cross `#outer` breakpoint (450px -> 350px < 400px): must penetrate fixed `#wrapper`
+    // and restyle `#deep` inside `#inner` in the same single pass (`Page::change` runs `check()`).
+    page.change(|cx, doc| {
+        cx.set_attribute(find(cx, doc, "outer"), "style", "width: 350px");
+    });
+    let laid = page.lay_out();
+    assert_eq!(laid.rect("deep").size(), SizeF::new(50.0, 20.0));
+    assert_eq!(laid.rect("deep").x, 10.0);
+}
+
+/// Flex item, grid item, and float size containers resolve their children in one
+/// pass, and dynamically toggling `display: contents` or `container-type: normal`
+/// updates boxes and styles cleanly.
+#[test]
+fn container_query_flex_grid_float_and_dynamic_eligibility() {
+    let mut page = Page::new(
+        "<style>\
+           body { margin: 0; }\
+           #flex { display: flex; width: 500px; }\
+           #sib { width: 100px; flex: none; }\
+           #flex_c { container-type: inline-size; flex: 1; }\
+           #flex_child { height: 30px; }\
+           @container (width >= 350px) { #flex_child { height: 90px; } }\
+           #grid { display: grid; grid-template-columns: 250px; }\
+           #grid_c { container-type: inline-size; }\
+           #grid_child { height: 20px; width: 40cqw; }\
+           @container (width >= 200px) { #grid_child { height: 70px; } }\
+           #toggle { container-type: inline-size; width: 300px; }\
+           #toggle_child { height: 15px; }\
+           @container (width >= 250px) { #toggle_child { height: 55px; } }\
+         </style>\
+         <div id=flex><div id=sib></div><div id=flex_c><div id=flex_child></div></div></div>\
+         <div id=grid><div id=grid_c><div id=grid_child></div></div></div>\
+         <div id=toggle><div id=toggle_child></div></div>",
+    );
+    let laid = page.lay_out();
+    // Flex container gives `#flex_c` 400px (>= 350px) -> child 90px -> flex row height 90px!
+    assert_eq!(laid.rect("flex_c").size(), SizeF::new(400.0, 90.0));
+    assert_eq!(laid.rect("flex").height, 90.0);
+    // Grid item gives `#grid_c` 250px (>= 200px) -> child 100x70.
+    assert_eq!(laid.rect("grid_child").size(), SizeF::new(100.0, 70.0));
+    assert_eq!(laid.rect("toggle_child").height, 55.0);
+
+    // Growing `#sib` to 200px shrinks `#flex_c` to 300px (< 350px) -> child & row shrink to 30px!
+    page.change(|cx, doc| {
+        cx.set_attribute(find(cx, doc, "sib"), "style", "width: 200px; flex: none");
+    });
+    let laid = page.lay_out();
+    assert_eq!(laid.rect("flex_c").size(), SizeF::new(300.0, 30.0));
+    assert_eq!(laid.rect("flex").height, 30.0);
+
+    // Switching `#toggle` to `display: contents` makes it ineligible -> `@container` yields unknown.
+    page.change(|cx, doc| {
+        cx.set_attribute(find(cx, doc, "toggle"), "style", "display: contents");
+    });
+    assert_eq!(page.lay_out().rect("toggle_child").height, 15.0);
+
+    // Restoring `display: block` makes it eligible again -> back to 55px.
+    page.change(|cx, doc| {
+        cx.remove_attribute(find(cx, doc, "toggle"), "style");
+    });
+    assert_eq!(page.lay_out().rect("toggle_child").height, 55.0);
+
+    // Switching `container-type: normal` removes container -> back to 15px.
+    page.change(|cx, doc| {
+        cx.set_attribute(find(cx, doc, "toggle"), "style", "container-type: normal");
+    });
+    assert_eq!(page.lay_out().rect("toggle_child").height, 15.0);
+}
+
+/// A top-layer `<dialog>` inside a size container refreshes its top-layer box
+/// and `::backdrop` in place under `LAYOUT_VIEW` in the same layout pass.
+#[test]
+fn container_query_top_layer_dialog_inside_container() {
+    let mut page = Page::build_with(
+        "<style>\
+           body { margin: 0; }\
+           #c { container-type: inline-size; width: 500px; }\
+           dialog { margin: 0; padding: 0; border: 0; width: 100px; height: 40px; }\
+           dialog::backdrop { display: none; }\
+           @container (width >= 400px) {\
+             dialog { width: 50cqw; height: 80px; }\
+             dialog::backdrop { display: block; background: rgba(0, 0, 0, 0.5); }\
+           }\
+         </style>\
+         <div id=c><dialog id=d open></dialog></div>",
+        |cx, doc| {
+            let dialog = find(cx, doc, "d");
+            cx.add_to_top_layer(doc, dialog);
+        },
+    );
+    page.check();
+    let laid = page.lay_out();
+    assert_eq!(laid.rect("d").size(), SizeF::new(250.0, 80.0));
+    assert!(
+        laid.view
+            .top_layer
+            .iter()
+            .any(|f| f.pseudo == Some(computed_style::PseudoId::Backdrop)),
+        "expected `::backdrop` box under LAYOUT_VIEW when container >= 400px"
+    );
+
+    // Shrink `#c` to 300px (< 400px): dialog shrinks to 100x40 and backdrop disappears in one pass.
+    page.change(|cx, doc| {
+        cx.set_attribute(find(cx, doc, "c"), "style", "width: 300px");
+    });
+    let laid = page.lay_out();
+    assert_eq!(laid.rect("d").size(), SizeF::new(100.0, 40.0));
+    assert!(
+        laid.view
+            .top_layer
+            .iter()
+            .all(|f| f.pseudo != Some(computed_style::PseudoId::Backdrop)),
+        "`::backdrop` box must be removed when `@container` stops matching"
     );
 }

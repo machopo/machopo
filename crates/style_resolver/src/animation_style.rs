@@ -41,6 +41,10 @@ pub trait Restyle {
     fn font_generation(&self) -> (u64, u64);
     /// The viewport's width and height, in px.
     fn viewport(&self) -> (f32, f32);
+    /// Nearest eligible ancestor container sizes for `cq*` units.
+    fn container_sizes(&self) -> css::values::ContainerUnitSizes {
+        css::values::ContainerUnitSizes::NONE
+    }
 }
 
 /// The `@keyframes` an element's `animation-name` names.
@@ -154,6 +158,10 @@ impl Restyle for Recascade<'_, '_> {
 
     fn viewport(&self) -> (f32, f32) {
         (self.env.viewport.width, self.env.viewport.height)
+    }
+
+    fn container_sizes(&self) -> css::values::ContainerUnitSizes {
+        self.fonts.container_sizes
     }
 }
 
@@ -461,10 +469,11 @@ fn computed_effect(
     previous: Option<&Arc<KeyframeEffect>>,
     restyle: &dyn Restyle,
 ) -> Arc<KeyframeEffect> {
-    let (root_font, font_generation, viewport) = (
+    let (root_font, font_generation, viewport, container_sizes) = (
         restyle.root_font(),
         restyle.font_generation(),
         restyle.viewport(),
+        restyle.container_sizes(),
     );
     if let Some(previous) = previous
         && previous.source.as_ref().is_some_and(|source| {
@@ -475,6 +484,7 @@ fn computed_effect(
                 root_font,
                 font_generation,
                 viewport,
+                container_sizes,
             )
         })
     {
@@ -520,6 +530,7 @@ fn computed_effect(
         root_font,
         font_generation,
         viewport,
+        container_sizes,
     };
     Arc::new(KeyframeEffect::new(source, &keyframes, easing))
 }

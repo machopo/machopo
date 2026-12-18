@@ -1354,14 +1354,17 @@ fn flatten_element<'gc>(
     info: &FlattenInfo<'_, 'gc>,
 ) -> u32 {
     let flags = cx.style_flags(element);
-    let has_existing_style = cx.computed_style(element, token).is_some();
+    let existing_style = cx.computed_style(element, token);
+    let has_existing_style = existing_style.is_some();
 
-    // Shadow hosts, `<slot>` elements, UA shadow controls, moved subtrees, and
-    // elements with existing animations delegate cleanly to single-threaded
-    // `Walk` in Phase 3 while still occupying a shallow node for sibling links.
+    // Shadow hosts, `<slot>` elements, UA shadow controls, query containers,
+    // moved subtrees, and elements with existing animations delegate cleanly
+    // to single-threaded `Walk` in Phase 3 while still occupying a shallow
+    // node for sibling links.
     let must_delegate = cx.is_shadow_host(element)
         || cx.is_slot(element)
         || cx.user_agent_shadow_root(element).is_some()
+        || existing_style.is_some_and(|s| crate::container::is_container_style(s))
         || info.moved
         || (info.has_seen_animations
             && (cx.element_has_animations(element)
@@ -2779,9 +2782,12 @@ fn style_single_node<'s>(
     };
 
     let element_rendered = parents.rendered && style.display != Display::None;
-    // If this element would start a new CSS animation or transition, delegate
-    // it (and its subtree) cleanly to single-threaded `Walk` in Phase 3.
-    if animation_style::may_start_change(old, &style, element_rendered, false) {
+    // If this element establishes a query container or would start a new CSS
+    // animation/transition, delegate it (and its subtree) cleanly to
+    // single-threaded `Walk` in Phase 3.
+    if crate::container::is_container_style(&style)
+        || animation_style::may_start_change(old, &style, element_rendered, false)
+    {
         delegate_node(out_slot);
         return None;
     }

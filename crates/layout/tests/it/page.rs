@@ -9,8 +9,8 @@ use std::sync::Arc;
 use dom::{Cx, Dom, LayoutTreeFlags, LocalToken, NodeKind, NodeRef, NodeRoot, QualName};
 use gfx::{NodeId, PointF, RectF, SizeF};
 use layout::{
-    BoxFragment, BoxTree, BoxTreeUpdate, FragmentLink, LayoutUpdate, OutOfFlowPlace, RunFont,
-    TextContext, TextFragment,
+    BoxFragment, BoxTree, BoxTreeUpdate, ContainerLayoutCallback, FragmentLink, LayoutUpdate,
+    OutOfFlowPlace, RunFont, TextContext, TextFragment,
 };
 use style::StyleEngine;
 
@@ -147,11 +147,17 @@ impl Page {
             dom,
             document,
             token,
+            engine,
             text,
             tree,
             viewport,
             ..
         } = self;
+        let got = if engine.has_size_containers() {
+            layout_with_engine(dom, document, token, engine, tree, *viewport, text)
+        } else {
+            tree.layout(*viewport, text)
+        };
         let mut fresh = dom.read(|cx| {
             let document = document.get(cx.gc);
             // What layout walks: a node no slot takes keeps what it has.
@@ -165,7 +171,7 @@ impl Page {
             });
             BoxTree::build(cx, token, document, text)
         });
-        let (got, want): (Vec<_>, Vec<_>) = dom.read(|cx| {
+        let (got_nodes, want_nodes): (Vec<_>, Vec<_>) = dom.read(|cx| {
             let mut nodes = Vec::new();
             each_node(cx, document.get(cx.gc), &mut |node| {
                 nodes.push(cx.node_id(node))
@@ -182,10 +188,10 @@ impl Page {
         });
         // The block of each, by its element: the index of what a
         // selection goes over points at the boxes in the tree.
-        assert_eq!(got, want, "rendered, and in the block of");
+        assert_eq!(got_nodes, want_nodes, "rendered, and in the block of");
         assert_eq!(tree.texts_for_testing(), fresh.texts_for_testing());
         assert_eq!(tree.inlines_for_testing(), fresh.inlines_for_testing());
-        let (got, want) = (tree.layout(*viewport, text), fresh.layout(*viewport, text));
+        let want = fresh.layout(*viewport, text);
         // Built anew, the boxes are numbered as they are made; updated, a
         // box takes the number of one gone.
         assert!(
@@ -219,7 +225,19 @@ impl Page {
 
     /// The tree laid out at the viewport, and its elements' boxes by `id`.
     pub fn lay_out(&mut self) -> Laid {
-        let view = self.tree.layout(self.viewport, &mut self.text);
+        let view = if self.engine.has_size_containers() {
+            layout_with_engine(
+                &mut self.dom,
+                &self.document,
+                &mut self.token,
+                &mut self.engine,
+                &mut self.tree,
+                self.viewport,
+                &mut self.text,
+            )
+        } else {
+            self.tree.layout(self.viewport, &mut self.text)
+        };
         assert_found_from_boxes(&self.tree, &view, self.viewport);
         let layout = self.tree.last_layout();
         Laid::new(view, self.ids(), layout)
@@ -385,6 +403,88 @@ pub fn raster(width: u32, height: u32) -> dom::Image {
 /// `html` laid out once, each form control with its UA shadow tree.
 pub fn lay_out(html: &str) -> Laid {
     Page::build(html).lay_out()
+}
+
+struct TestContainerCallback<'a, 'b, 'gc> {
+    cx: &'a Cx<'a, 'gc>,
+    token: &'b mut LocalToken,
+    document: NodeRef<'gc>,
+    engine: &'b mut StyleEngine,
+    any_updated: bool,
+}
+
+impl ContainerLayoutCallback for TestContainerCallback<'_, '_, '_> {
+    fn needs_container_layout(&self, element: NodeId) -> bool {
+        self.engine.is_container_pending(element)
+    }
+
+    fn update_container_subtree(
+        &mut self,
+        box_tree: &mut BoxTree,
+        text: &mut TextContext,
+        element: NodeId,
+        box_index: usize,
+        inline_size: f32,
+        block_size: Option<f32>,
+    ) -> bool {
+        let outcome = self.engine.recalc_container_subtree(
+            self.cx,
+            self.token,
+            self.document,
+            element,
+            inline_size,
+            block_size,
+            Some(text),
+        );
+        if outcome.changed {
+            self.any_updated = true;
+            if let Some(el_node) = self.cx.node_by_id(element) {
+                let _ = box_tree.update_container_subtree(
+                    self.cx,
+                    self.token,
+                    self.document,
+                    el_node,
+                    box_index,
+                    text,
+                );
+            }
+        }
+        for nested in outcome.newly_pending {
+            box_tree.mark_element_needs_layout(nested);
+        }
+        outcome.changed
+    }
+}
+
+fn layout_with_engine(
+    dom: &mut Dom,
+    document: &NodeRoot,
+    token: &mut LocalToken,
+    engine: &mut StyleEngine,
+    tree: &mut BoxTree,
+    viewport: SizeF,
+    text: &mut TextContext,
+) -> Arc<BoxFragment> {
+    for id in engine.pending_container_ids() {
+        tree.mark_element_needs_layout(id);
+    }
+    dom.mutate(|cx| {
+        let doc = document.get(cx.gc);
+        let mut callback = TestContainerCallback {
+            cx,
+            token,
+            document: doc,
+            engine,
+            any_updated: false,
+        };
+        let fragment = tree.layout_with_containers(viewport, text, &mut callback);
+        let any_updated = callback.any_updated;
+        let drained = engine.drain_pending_containers(cx, token, doc, Some(text));
+        if any_updated || drained {
+            tree.clear_stale_container_layout_flags(cx, doc);
+        }
+        fragment
+    })
 }
 
 /// What geometry's walk rests on: the boxes fixed to the viewport are the

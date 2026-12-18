@@ -136,11 +136,12 @@ pub struct KeyframeSource {
     pub base: Arc<ComputedStyle>,
     /// What the keyframes inherit from.
     pub parent: Arc<ComputedStyle>,
-    /// What `rem`, root font-metric units, font-relative units, and viewport
-    /// units are of.
+    /// What `rem`, root font-metric units, font-relative units, viewport
+    /// units, and container query units are of.
     pub root_font: css::RootFontMetrics,
     pub font_generation: (u64, u64),
     pub viewport: (f32, f32),
+    pub container_sizes: css::values::ContainerUnitSizes,
 }
 
 impl std::fmt::Debug for KeyframeSource {
@@ -157,6 +158,10 @@ impl std::fmt::Debug for KeyframeSource {
 
 impl KeyframeSource {
     /// Whether keyframes computed from `self` are those of the rest.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "compares all KeyframeSource cache-key inputs without allocating a temporary struct"
+    )]
     pub fn is(
         &self,
         input: &KeyframesInput,
@@ -165,11 +170,13 @@ impl KeyframeSource {
         root_font: css::RootFontMetrics,
         font_generation: (u64, u64),
         viewport: (f32, f32),
+        container_sizes: css::values::ContainerUnitSizes,
     ) -> bool {
         self.input.is(input)
             && self.root_font.bits_eq(root_font)
             && self.font_generation == font_generation
             && self.viewport == viewport
+            && self.container_sizes.bits_eq(container_sizes)
             && *self.base == *base
             && *self.parent == *parent
     }

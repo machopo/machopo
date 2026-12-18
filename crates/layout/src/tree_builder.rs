@@ -615,6 +615,200 @@ impl BoxTree {
         stats
     }
 
+    /// Incrementally updates only the layout box subtree rooted at container
+    /// `(element, box_index)` during interleaved container layout (Blink's
+    /// container subtree layout-tree rebuild).
+    ///
+    /// Preserves `box_index` and every ancestor `taffy::NodeId`. When a
+    /// top-layer descendant inside `element` needs rebuilding, refreshes
+    /// `LAYOUT_VIEW`'s top-layer boxes in place and sets `top_layer_dirty` so
+    /// `LAYOUT_VIEW` lays out the fresh top-layer boxes in the same pass.
+    pub fn update_container_subtree<'gc>(
+        &mut self,
+        dom: &Cx<'_, 'gc>,
+        token: &LocalToken,
+        document: NodeRef<'gc>,
+        element: NodeRef<'gc>,
+        box_index: usize,
+        text: &mut TextContext,
+    ) -> BoxTreeUpdate {
+        let reader = Reader { dom, token };
+        let mut walk = Walk::new(reader);
+        let id = reader.id(element);
+        let flags = dom.layout_tree_flags(element);
+        dom.clear_layout_tree_flags(element);
+        walk.children_changed |= flags.contains(LayoutTreeFlags::CHILDREN_CHANGED);
+        let pseudo_styles_changed = flags.contains(LayoutTreeFlags::PSEUDO_STYLES_CHANGED);
+        if dom.is_in_top_layer(element) && pseudo_styles_changed {
+            let existing_backdrop = self.top_layer_backdrops.get(&id).copied();
+            let next_backdrop = reader
+                .pseudo_style(element, PseudoId::Backdrop)
+                .filter(|s| s.display != Display::None);
+            match (existing_backdrop, next_backdrop) {
+                (Some(b_idx), Some(next_style)) => {
+                    if self.boxes[b_idx].style != next_style {
+                        match StyleDifference::between(&self.boxes[b_idx].style, &next_style) {
+                            StyleDifference::Paint => {
+                                self.boxes[b_idx].style = next_style;
+                                self.mark_needs_fragment(b_idx);
+                                walk.restyled = walk.restyled.wrapping_add(1);
+                            }
+                            StyleDifference::Layout => {
+                                let taffy =
+                                    role_taffy_style(&next_style, BoxRole::Other, &self.calcs);
+                                let block_item = block_item_style(&next_style, &taffy);
+                                let b = &mut self.boxes[b_idx];
+                                b.taffy_style = taffy;
+                                b.block_item_style = block_item;
+                                b.style = next_style;
+                                self.mark_needs_layout(b_idx);
+                                walk.restyled = walk.restyled.wrapping_add(1);
+                            }
+                            StyleDifference::Reattach => {
+                                walk.full = true;
+                            }
+                        }
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    walk.full = true;
+                }
+            }
+        }
+        if flags.contains(LayoutTreeFlags::CHILDREN_CHANGED)
+            && (dom.is_slot(element) || dom.is_shadow_host(element))
+            && has_top_layer_descendant(reader, element)
+        {
+            walk.full = true;
+        }
+        if pseudo_styles_changed {
+            let lists = self.counters.lists;
+            if !walk.counters_changed {
+                walk.counters_changed = counters::directives(reader, element, lists).as_ref()
+                    != self.counters.relevant.get(&id);
+            }
+            if lists
+                && let Some(style) = reader.style(element)
+                && !list_items::regular(reader, element, &style)
+            {
+                walk.irregular = true;
+            }
+        }
+        let container = Container::Box(element, box_index);
+        if flags.contains(LayoutTreeFlags::CHILDREN_CHANGED) || pseudo_styles_changed {
+            walk.collect(container);
+        }
+        if flags.contains(LayoutTreeFlags::CHILD_NEEDS_UPDATE) {
+            for child in reader.children(element) {
+                self.walk(&mut walk, child, container);
+            }
+        }
+        self.update_counters(document, &mut walk);
+        self.update_svg_clients(&mut walk, text);
+        let document_boxes_copy = DocumentBoxes {
+            root: self.document.root,
+            body: self.document.body,
+            propagated: self.document.propagated,
+            viewport_overflow: self.document.viewport_overflow,
+            viewport_direction: self.document.viewport_direction,
+            top_layer_version: self.document.top_layer_version,
+        };
+        let mut cx = BuildContext::new(reader, &document_boxes_copy, text, &walk.rebuild);
+        for &(el, idx) in &walk.dirty {
+            self.collect_again(&mut cx, el, idx);
+        }
+        if walk.full {
+            self.refresh_top_layer_boxes(&mut cx, document, box_index);
+        }
+        if self.document.root == Some(id) {
+            let refreshed = document_boxes(reader, document);
+            self.document.viewport_overflow = refreshed.viewport_overflow;
+            self.document.propagated = refreshed.propagated;
+        }
+        self.boxes[box_index].needs_fragment = true;
+        #[cfg(debug_assertions)]
+        self.check_counters(reader, document);
+        BoxTreeUpdate {
+            restyled: walk.restyled,
+            ..cx.stats
+        }
+    }
+
+    /// Rebuilds `LAYOUT_VIEW`'s top-layer boxes in place without disturbing
+    /// `root_box` or `skip_box` (the container currently being laid out).
+    fn refresh_top_layer_boxes<'gc>(
+        &mut self,
+        cx: &mut BuildContext<'_, 'gc>,
+        document: NodeRef<'gc>,
+        skip_box: usize,
+    ) {
+        let preserved_skip = self.boxes[skip_box].top_layer.then_some(skip_box);
+        let old_children = std::mem::take(&mut self.boxes[LAYOUT_VIEW].children);
+        let mut to_release = Vec::new();
+        for child in old_children {
+            let idx = usize::from(child);
+            if self.boxes[idx].top_layer {
+                if preserved_skip != Some(idx) {
+                    to_release.push(idx);
+                }
+            } else {
+                self.boxes[LAYOUT_VIEW].children.push(child);
+            }
+        }
+        for idx in to_release {
+            self.release(idx);
+        }
+        let dom = cx.dom;
+        if dom.dom.has_top_layer(document) {
+            for top_el in dom.dom.top_layer_elements(document) {
+                if self.document.root == Some(dom.id(top_el)) || !is_top_layer_visible(dom, top_el)
+                {
+                    continue;
+                }
+                let top_id = dom.id(top_el);
+                if let Some(backdrop_style) = dom.pseudo_style(top_el, PseudoId::Backdrop)
+                    && backdrop_style.display != Display::None
+                {
+                    let mut backdrop_box =
+                        LayoutBox::new(Some(top_id), BoxRole::Other, backdrop_style, &self.calcs);
+                    backdrop_box.pseudo = Some(PseudoId::Backdrop);
+                    backdrop_box.top_layer = true;
+                    let backdrop_idx = self.allocate(backdrop_box);
+                    self.top_layer_backdrops.insert(top_id, backdrop_idx);
+                    self.boxes[LAYOUT_VIEW].children.push(backdrop_idx.into());
+                    self.boxes[backdrop_idx].parent = Some(LAYOUT_VIEW);
+                }
+                if let Some(skip) = preserved_skip
+                    && self.elements.get(&top_id).copied() == Some(skip)
+                {
+                    self.boxes[LAYOUT_VIEW].children.push(skip.into());
+                    self.boxes[skip].parent = Some(LAYOUT_VIEW);
+                    continue;
+                }
+                if let Some(top_box) = self.build_block(cx, top_el, BoxRole::Other) {
+                    let top_idx = usize::from(top_box);
+                    self.boxes[top_idx].top_layer = true;
+                    self.boxes[LAYOUT_VIEW].children.push(top_box);
+                    self.boxes[top_idx].parent = Some(LAYOUT_VIEW);
+                }
+            }
+        }
+        self.top_layer_dirty = true;
+        self.boxes[LAYOUT_VIEW].needs_fragment = true;
+    }
+
+    /// Clears lingering `CHILD_NEEDS_UPDATE` layout tree flags left on
+    /// ancestors after interleaved container layout has consumed all subtree
+    /// updates.
+    pub fn clear_stale_container_layout_flags<'gc>(
+        &self,
+        dom: &Cx<'_, 'gc>,
+        document: NodeRef<'gc>,
+    ) {
+        clear_layout_tree_flags(dom, document);
+    }
+
     fn build_document<'gc>(
         dom: Reader<'_, 'gc>,
         document: NodeRef<'gc>,
