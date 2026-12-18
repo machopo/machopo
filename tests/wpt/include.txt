@@ -1100,6 +1100,14 @@ fetch/cross-origin-resource-policy/
 fetch/orb/
 fetch/corb/
 
+# `X-Content-Type-Options: nosniff`, Fetch `Content-Type` extraction/parsing,
+# and Fetch security checks (embedded credentials, cross-origin credentialed
+# redirects). Experimental `fetch/security/dangling-markup/` is `disabled` in
+# its `__dir__.ini`.
+fetch/nosniff/
+fetch/content-type/
+fetch/security/
+
 # Fetch Metadata request headers (`Sec-Fetch-Site`, `-Mode`, `-Dest`, `-User`):
 # those files of `fetch/metadata/` that don't depend on `window.open`,
 # `document.open()`, SVG `<image>`, `<video>`/`<audio>`/`<form>`/`@font-face`/

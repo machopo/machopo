@@ -144,10 +144,8 @@ fn safelisted(mime_type: &str) -> bool {
 /// `image/svg`, where Fetch's parser takes it for none; of every value,
 /// the last that is a `type/subtype` but `*/*`. None if there is none.
 fn mime_type(headers: &[(String, String)]) -> Option<String> {
-    headers
-        .iter()
-        .filter(|(name, _)| name == "content-type")
-        .flat_map(|(_, value)| crate::mime::split_header_values(value))
+    site::mime::get_decode_and_split(headers, "content-type")?
+        .into_iter()
         .filter_map(|value| {
             let value = value.trim_start_matches([' ', '\t']);
             let end = value.find([' ', '\t', ';', '(']).unwrap_or(value.len());
@@ -156,15 +154,6 @@ fn mime_type(headers: &[(String, String)]) -> Option<String> {
             (!kind.is_empty() && !subtype.is_empty() && essence != "*/*").then_some(essence)
         })
         .next_back()
-}
-
-/// The first value of `X-Content-Type-Options` is `nosniff`, any case.
-fn nosniff(headers: &[(String, String)]) -> bool {
-    headers
-        .iter()
-        .find(|(name, _)| name == "x-content-type-options")
-        .and_then(|(_, value)| value.split(',').next())
-        .is_some_and(|first| first.trim().eq_ignore_ascii_case("nosniff"))
 }
 
 /// A `206` of the middle of a resource: its `Content-Range` starts after
@@ -191,7 +180,9 @@ fn decide(mime_type: Option<&str>, status: u16, headers: &[(String, String)]) ->
         }
         match kind(mime_type) {
             Kind::NeverSniffed => return Decision::Block(Blocked::NeverSniffedMimeType),
-            Kind::Html | Kind::Json | Kind::Plain | Kind::Xml if nosniff(headers) => {
+            Kind::Html | Kind::Json | Kind::Plain | Kind::Xml
+                if site::mime::is_nosniff(headers) =>
+            {
                 return Decision::Block(Blocked::NoSniffHeader);
             }
             _ => {}

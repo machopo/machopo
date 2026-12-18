@@ -309,14 +309,26 @@ pub(crate) async fn load(
     // Following redirects here, not in the transport, keeps every hop in
     // one place whatever the transport is.
     for hops in 0..=MAX_REDIRECTS {
-        if is_event_source {
-            check_event_source_security(request, &url)?;
-        }
         // Extract URL userinfo for a single HTTP Basic 401 challenge retry on
         // this hop, then strip it from the URL passed to caches, cookies, the
         // HTTP transport, and `ResponseHead.url` so credentials never leak.
         let hop_basic_auth = basic_auth_header(&url);
         let wire_url = strip_credentials(&url);
+        // Fetch §2.9 "block a bad port" (Chromium's `IsPortAllowedForScheme`):
+        // reject restricted TCP ports on every HTTP(S) request and redirect hop
+        // before consulting the HTTP cache, cookies, or CORS preflight.
+        if wire_url
+            .port_or_known_default()
+            .is_some_and(crate::security::is_blocked_port)
+        {
+            return Err(NetError::new(
+                NetErrorCode::UnsafePort,
+                format!("{wire_url}: unsafe port"),
+            ));
+        }
+        if is_event_source {
+            check_event_source_security(request, &wire_url)?;
+        }
         // Reject blocked local control-server ports before checking the HTTP
         // cache (covers initial loads and redirects alike).
         if transport.blocks_url_host(&wire_url) {
@@ -753,8 +765,7 @@ pub(crate) async fn load(
                 // and gives its group's turn back, before waiting for the
                 // client.
                 if let Some(redirects) = &mut redirects {
-                    let mime = content_type(&raw.headers)
-                        .unwrap_or_else(|| (mime::sniff(b"").into(), None));
+                    let mime = content_type(&raw.headers).unwrap_or_else(|| (String::new(), None));
                     let (response, body) =
                         split(url.clone(), raw, hops > 0, mime, hop_referer, false);
                     drop(body);
@@ -799,6 +810,10 @@ pub(crate) async fn load(
                     && !matches!(raw.status, 204 | 205)
                     && crate::cookies::parse_activate_storage_access(&raw.headers)
                         == Some(crate::cookies::ActivateStorageAccess::Load);
+                let is_navigation = matches!(
+                    request.destination,
+                    RequestDestination::Document | RequestDestination::Iframe
+                );
                 let response = filter(
                     &cors,
                     respond(
@@ -807,7 +822,7 @@ pub(crate) async fn load(
                         hops > 0,
                         hop_referer,
                         permanent_redirect_url,
-                        is_event_source,
+                        is_navigation,
                         activate_storage_access_load,
                     )
                     .await?,
@@ -1110,41 +1125,18 @@ pub(crate) fn local_timing(start: TimeTicks) -> LoadTiming {
 }
 
 /// `Content-Type`'s MIME type and charset, if it has a usable one (Fetch's
-/// "extract a MIME type", Chromium's `GetMimeTypeAndCharset`): of every
-/// value (each header's, split at the commas outside quotes), the last
-/// usable one but `*/*`, with the charset of the last of the same type
-/// that had one. A server that sends two (`application/json`, then
-/// `text/html`) gets the last.
+/// "extract a MIME type", Chromium's `GetMimeTypeAndCharset`).
 fn content_type(headers: &[(String, String)]) -> Option<(String, Option<String>)> {
-    let values = headers
-        .iter()
-        .filter(|(name, _)| name == "content-type")
-        .flat_map(|(_, value)| mime::split_header_values(value));
-    let mut found: Option<(String, Option<String>)> = None;
-    for (essence, charset) in values.filter_map(mime::parse_content_type) {
-        if essence == "*/*" {
-            continue;
-        }
-        found = Some(match found {
-            Some((previous, kept)) if previous == essence && charset.is_none() => (essence, kept),
-            _ => (essence, charset),
-        });
-    }
-    found
+    site::mime::extract_mime_type_from_headers(headers).map(|parsed| {
+        let charset = parsed.charset().map(str::to_owned);
+        (parsed.essence, charset)
+    })
 }
 
-/// Enforces Fetch §2.9 bad-port blocking and Mixed Content Level 2 for an
-/// `EventSource` hop (initial URL and each redirect target).
+/// Enforces Mixed Content Level 2 for an `EventSource` hop (initial URL and
+/// each redirect target); Fetch §2.9 bad-port blocking runs uniformly at the
+/// top of `load`'s hop loop for all HTTP(S) requests.
 fn check_event_source_security(request: &ResourceRequest, target: &Url) -> Result<(), NetError> {
-    if target
-        .port_or_known_default()
-        .is_some_and(crate::security::is_blocked_port)
-    {
-        return Err(NetError::new(
-            NetErrorCode::BlockedByClient,
-            format!("{target}: blocked port"),
-        ));
-    }
     let initiator_origin = request.initiator.as_deref().and_then(|s| {
         if s == "null" {
             Some(url::Origin::new_opaque())
@@ -1169,19 +1161,23 @@ fn check_event_source_security(request: &ResourceRequest, target: &Url) -> Resul
     Ok(())
 }
 
-/// The final response: its head, once its type is known: from
-/// `Content-Type`, or sniffed from the start of its body (Chromium's
-/// `network::URLLoader` sniffs before it gives the head too).
+/// The final response: its head, once its type is known from `Content-Type`.
+/// Only navigations (`Document`/`Iframe`) without `X-Content-Type-Options:
+/// nosniff` read ahead and sniff markup vs. plain text; navigations with
+/// `nosniff` fall back to `text/plain` without sniffing, and subresources /
+/// `fetch()` leave `mime_type` empty so streaming responses are never stalled
+/// and downstream `nosniff`/MIME checks can distinguish missing `Content-Type`.
 async fn respond(
     url: Url,
     raw: RawResponse,
     redirected: bool,
     effective_referrer: Option<String>,
     permanent_redirect_url: Option<String>,
-    skip_sniff: bool,
+    is_navigation: bool,
     activate_storage_access_load: bool,
 ) -> Result<Response, NetError> {
     let content_type = content_type(&raw.headers);
+    let nosniff = site::mime::is_nosniff(&raw.headers);
     let (mut head, body) = split(
         url,
         raw,
@@ -1193,7 +1189,8 @@ async fn respond(
     let mut body = Body::http(body);
     (head.mime_type, head.charset) = match content_type {
         Some(parsed) => parsed,
-        None if skip_sniff => (String::new(), None),
+        None if !is_navigation => (String::new(), None),
+        None if nosniff => ("text/plain".to_owned(), None),
         None => {
             let start = body.read_ahead(SNIFF_LENGTH).await?;
             let sniffed = start.get(..SNIFF_LENGTH).unwrap_or(&start);

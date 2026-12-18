@@ -7,7 +7,6 @@
 
 use dom::{BodyData, DomString, ExecutionContext, ObjectRef, ObjectRoot, Request, Response};
 use elise::Persistent;
-use protocol::header_list;
 
 use crate::blob::{BlobReadKind, start_promise_blob_read_host};
 use crate::typed::{BodyArg, BodyOutcome, BodyStreamState, OpFront, ScriptHost};
@@ -76,16 +75,6 @@ impl BodyRoot {
                 take(&mut data.body, data.body_is_stream, &mut data.body_used)
             }),
         }
-    }
-
-    /// Its `Content-Type`, the values joined.
-    fn content_type(&self, cx: &ApiCx<'_, '_>) -> String {
-        let headers = match self {
-            Self::Request(request) => cx.request_headers(request.get(cx.gc)),
-            Self::Response(response) => cx.response_headers(response.get(cx.gc)),
-        };
-        cx.with_header_list(headers, |list| header_list::get(list, "Content-Type"))
-            .unwrap_or_default()
     }
 
     /// Its `Content-Type` header values in order (for MIME type extraction).
@@ -302,7 +291,9 @@ pub(crate) fn blob<H: ScriptHost>(
     host: &mut H,
     body: &BodyRoot,
 ) -> Result<BodyOutcome<Persistent<dom::Blob>>, ApiError> {
-    let content_type = crate::blob::normalize_type(&host.read(|cx| body.content_type(cx)));
+    // Fetch §5.2 ("package data"): use the extracted and serialized MIME type
+    // from the `Content-Type` header list, or empty string on failure.
+    let content_type = host.read(|cx| extract_blob_mime_type(&body.content_type_values(cx)));
     match consume(host, body, "blob")? {
         ConsumeSource::Stream(target) => {
             let promise = host.mutate(|cx| cx.new_promise_number());
@@ -343,4 +334,30 @@ pub(crate) fn form_data<H: ScriptHost>(
             })
         },
     )
+}
+
+fn extract_blob_mime_type(values: &[String]) -> String {
+    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+    site::mime::extract_mime_type(&refs)
+        .map(|mime| mime.serialize())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_blob_mime_type;
+
+    #[test]
+    fn body_blob_extracts_and_serializes_mime_type() {
+        assert_eq!(
+            extract_blob_mime_type(&[r#"Text/HTML; Charset="UTF-8""#.to_owned()]),
+            "text/html;charset=UTF-8"
+        );
+        assert_eq!(
+            extract_blob_mime_type(&["text/html;x=\"".to_owned(), "text/plain".to_owned()]),
+            "text/html;x=\", text/plain\""
+        );
+        assert_eq!(extract_blob_mime_type(&["not-a-mime".to_owned()]), "");
+        assert_eq!(extract_blob_mime_type(&[]), "");
+    }
 }

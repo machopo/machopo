@@ -516,12 +516,27 @@ pub(crate) fn respond(
     if let Some(content_range) = content_range {
         headers.push(("content-range".to_owned(), content_range));
     }
-    // A blob of no type is sniffed inline when already resident; streaming
-    // entries avoid blocking the IO thread and fall back to sniffing empty.
-    let (essence, charset) = mime::parse_content_type(&mime_type).unwrap_or_else(|| {
-        let sample = sniff_sample.as_deref().unwrap_or(&[]);
-        (mime::sniff(sample).to_owned(), None)
-    });
+    // A navigation to a blob of no usable type is sniffed inline when already
+    // resident; non-navigation loads leave `mime_type` empty so strict MIME
+    // checks (e.g. `importScripts`) see the absence of a valid MIME type.
+    let is_navigation = matches!(
+        request.destination,
+        protocol::network::RequestDestination::Document
+            | protocol::network::RequestDestination::Iframe
+    );
+    let (essence, charset) = site::mime::parse_mime_type(&mime_type)
+        .map(|parsed| {
+            let charset = parsed.charset().map(str::to_owned);
+            (parsed.essence, charset)
+        })
+        .unwrap_or_else(|| {
+            if is_navigation {
+                let sample = sniff_sample.as_deref().unwrap_or(&[]);
+                (mime::sniff(sample).to_owned(), None)
+            } else {
+                (String::new(), None)
+            }
+        });
     let effective_referrer = request
         .trusted
         .as_ref()

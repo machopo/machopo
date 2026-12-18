@@ -280,10 +280,9 @@ fn a_worker_s_script_and_its_imports_are_loaded() {
 }
 
 /// Its script isn't had from another origin (asked for, or redirected
-/// to), with a status that isn't ok, or of a MIME type no script is
-/// (`image/`, `text/csv`), or not JavaScript's under `nosniff`: an `error`
-/// at its `Worker`. Another MIME type runs (`text/plain`, as Chrome lets
-/// it), as any `data:` URL's does.
+/// to), with a status that isn't ok, or of a non-JavaScript MIME type for
+/// HTTP(S) (HTML's "fetch a classic worker script"): an `error` at its
+/// `Worker`. A `data:` URL's script runs regardless of MIME type.
 #[test]
 fn a_worker_s_script_is_had_as_chrome_has_it() {
     let ran = "postMessage('ran');";
@@ -321,14 +320,14 @@ fn a_worker_s_script_is_had_as_chrome_has_it() {
             &[("/w.js", js(ran))],
         ),
         "csv error, data ran, image error, missing error, nosniff error, nosniff-js ran, other error, \
-         plain ran, redirected error"
+         plain error, redirected error"
     );
 }
 
 /// `importScripts()` of a script that can't be had (a status that isn't
-/// ok, a MIME type no script is, or not JavaScript's under `nosniff`) throws a `NetworkError`, as one of
-/// another origin's that throws does (its errors muted); what one of its
-/// own throws, it throws.
+/// ok, or a non-JavaScript MIME type on HTTP(S) or local schemes) throws a
+/// `NetworkError`, as one of another origin's that throws does (its errors
+/// muted); what one of its own throws, it throws.
 #[test]
 fn import_scripts_throws_as_html_says() {
     assert_eq!(
@@ -342,7 +341,8 @@ fn import_scripts_throws_as_html_says() {
                             "const tried = url => {{ try {{ importScripts(url); return 'ran'; }} \
                                catch (e) {{ return e === self ? 'self' : e.name; }} }}; \
                              postMessage(['/missing.js', '/image.js', '/throws.js', \
-                               '{other}/throws.js', '/plain.js', '/nosniff.js'].map(tried).join());"
+                               '{other}/throws.js', '/plain.js', '/nosniff.js', \
+                               'data:text/plain,', 'data:text/javascript,'].map(tried).join());"
                         )),
                     ),
                     ("/missing.js", Route::new(404, "")),
@@ -358,7 +358,7 @@ fn import_scripts_throws_as_html_says() {
             },
             &[("/throws.js", js("throw self;"))],
         ),
-        "NetworkError,NetworkError,self,NetworkError,ran,NetworkError"
+        "NetworkError,NetworkError,self,NetworkError,NetworkError,NetworkError,NetworkError,ran"
     );
 }
 

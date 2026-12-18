@@ -156,10 +156,10 @@ fn blocks_bad_ports_mixed_content_and_marks_cors_errors() {
     ]);
     let network = NetworkContext::start(NetworkContextParams::default()).unwrap();
 
-    // Bad port (22) blocked with BlockedByClient.
+    // Bad port (22) blocked with UnsafePort.
     let bad_port = es_request("http://127.0.0.1:22/events", "http://127.0.0.1", None);
     let err = fetch_sync(&network, bad_port).unwrap_err();
-    assert_eq!(err.code, NetErrorCode::BlockedByClient);
+    assert_eq!(err.code, NetErrorCode::UnsafePort);
     assert!(!err.is_cors_error);
 
     // Mixed content: https initiator -> insecure non-loopback http target.

@@ -920,6 +920,77 @@ pub struct RenderProcessHost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProcessLockMismatch;
 
+/// Embedded HTTP(S) URL credentials (`user:pass@`) carried by a top-level
+/// document's committed navigation URL, used to enforce Fetch §4.5 / Chromium
+/// `BlockCredentialedSubresources`: subresource requests whose initial URL
+/// includes credentials are rejected as network errors unless they are
+/// same-origin with the top-level document and carry identical credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EmbeddedCredentials {
+    pub(crate) origin: url::Origin,
+    pub(crate) username: String,
+    pub(crate) password: Option<String>,
+}
+
+impl EmbeddedCredentials {
+    pub(crate) fn from_url(url: &url::Url) -> Option<Self> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        if url.username().is_empty() && url.password().is_none() {
+            return None;
+        }
+        let origin = url.origin();
+        origin.is_tuple().then(|| Self {
+            origin,
+            username: url.username().to_owned(),
+            password: url.password().map(str::to_owned),
+        })
+    }
+
+    pub(crate) fn from_url_str(raw: &str) -> Option<Self> {
+        let parsed = url::Url::parse(raw).ok()?;
+        Self::from_url(&parsed)
+    }
+
+    pub(crate) fn matches(&self, url: &url::Url) -> bool {
+        url.origin() == self.origin
+            && url.username() == self.username
+            && url.password() == self.password.as_deref()
+    }
+}
+
+/// Whether `raw_url` carries embedded HTTP(S) credentials that Fetch §4.5 /
+/// Chromium `BlockCredentialedSubresources` rejects as a subresource network
+/// error.
+///
+/// `Document` and `Iframe` navigations are exempt, and `RequestDestination::Empty`
+/// is exempt because `fetch()` rejects credentialed URLs in `Request`'s
+/// constructor while `XMLHttpRequest.open(..., user, pass)` explicitly allows
+/// credentialed HTTP requests.
+fn blocks_embedded_credentials(
+    destination: RequestDestination,
+    raw_url: &str,
+    top_level: Option<&EmbeddedCredentials>,
+) -> bool {
+    if matches!(
+        destination,
+        RequestDestination::Document | RequestDestination::Iframe | RequestDestination::Empty
+    ) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return false;
+    }
+    !top_level.is_some_and(|creds| creds.matches(&parsed))
+}
+
 /// The params of a loader the browser gives a document as it commits
 /// (Chromium's `URLLoaderFactoryParams`): the origin its requests'
 /// initiator is to be (`request_initiator_origin_lock`), and what its
@@ -952,6 +1023,9 @@ pub(crate) struct LoaderParams {
     /// to look up top-level `Accept-CH` opt-ins for subresource and worker
     /// requests.
     pub(crate) top_level_origin: Option<url::Origin>,
+    /// Embedded HTTP(S) credentials of the top-level document when this
+    /// document or worker is same-origin with that top-level document.
+    pub(crate) top_level_credentials: Option<EmbeddedCredentials>,
     /// The top-level document its keepalive requests are counted under (a
     /// frame's top-level document as it commits, a dedicated worker's
     /// document's, a shared worker's own: Chromium's `top_frame_id`).
@@ -1071,6 +1145,7 @@ impl Worker {
                     origin.clone(),
                 )),
                 top_level_origin: owner.top_level_origin.clone(),
+                top_level_credentials: None,
                 top_frame: owner.top_frame,
                 origin,
                 trusted,
@@ -1361,6 +1436,9 @@ struct CheckedRequest {
     client_hints: net::ClientHintContext,
     /// What `net` counts a keepalive request under: its loader's.
     top_frame: net::TopFrameId,
+    /// Top-level document's embedded credentials when eligible for subresource
+    /// matching (`None` for opaque/cross-origin contexts).
+    top_level_credentials: Option<EmbeddedCredentials>,
 }
 
 /// Validated metadata for creating a dedicated worker from either a document
@@ -1466,6 +1544,7 @@ fn check_request(
             blob_partition,
             client_hints,
             top_frame: params.top_frame,
+            top_level_credentials: (!opaque).then_some(params.top_level_credentials).flatten(),
         }));
     }
     let params = loaders
@@ -1504,6 +1583,9 @@ fn check_request(
         blob_partition,
         client_hints,
         top_frame: params.top_frame,
+        top_level_credentials: (!opaque)
+            .then(|| params.top_level_credentials.clone())
+            .flatten(),
     }))
 }
 
@@ -3229,6 +3311,9 @@ pub(crate) struct CommittedDocument {
     /// Access inheritance (`None` unless the frame already held Storage Access
     /// and stayed same-origin across every redirect hop).
     pub(crate) storage_access_inherit_origin: Option<url::Origin>,
+    /// Embedded HTTP(S) credentials on the committed navigation URL (`None`
+    /// for built-ins, error pages, or URLs without credentials).
+    pub(crate) embedded_credentials: Option<EmbeddedCredentials>,
 }
 
 impl CommittedDocument {
@@ -3254,6 +3339,7 @@ impl CommittedDocument {
             post_initiator: None,
             activate_storage_access_load: false,
             storage_access_inherit_origin: None,
+            embedded_credentials: None,
         }
     }
 
@@ -4152,6 +4238,21 @@ impl IoThreadHost {
                             .respond(|_| load.answer(Vec::new(), denied));
                     }
                     Ok(Some(created)) => {
+                        if blocks_embedded_credentials(
+                            request.destination,
+                            &request.url,
+                            (!created.owner_opaque)
+                                .then_some(created.owner_params.top_level_credentials.as_ref())
+                                .flatten(),
+                        ) {
+                            let blocked = Err(NetError::new(
+                                NetErrorCode::BlockedByClient,
+                                "embedded credentials in subresource URL",
+                            ));
+                            load.responder(&self.to_renderer)
+                                .respond(|_| load.answer(Vec::new(), blocked));
+                            return;
+                        }
                         let is_data_url = request
                             .url
                             .get(..5)
@@ -4759,6 +4860,17 @@ impl IoThreadHost {
             reply_error(NetError::new(NetErrorCode::AccessDenied, request.url));
             return;
         };
+        if blocks_embedded_credentials(
+            request.destination,
+            &request.url,
+            checked.top_level_credentials.as_ref(),
+        ) {
+            reply_error(NetError::new(
+                NetErrorCode::BlockedByClient,
+                "embedded credentials in subresource URL",
+            ));
+            return;
+        }
         let upload_body = if let Some(body) = request.body.take() {
             match crate::storage_partition::resolve_request_body(
                 &self.blobs,
@@ -5463,6 +5575,7 @@ pub(crate) mod tests {
                     a_origin.clone(),
                 )),
                 top_level_origin: Some(a_origin.clone()),
+                top_level_credentials: None,
                 storage_key: site::StorageKey::first_party(&a_origin),
                 origin: a_origin,
                 trusted: TrustedParams {
@@ -5499,6 +5612,7 @@ pub(crate) mod tests {
                     opaque_origin.clone(),
                 )),
                 top_level_origin: None,
+                top_level_credentials: None,
                 storage_key: site::StorageKey::first_party(&opaque_origin),
                 origin: opaque_origin,
                 trusted: TrustedParams::default(),
@@ -7332,6 +7446,7 @@ pub(crate) mod tests {
                 opaque_origin.clone(),
             )),
             top_level_origin: None,
+            top_level_credentials: None,
             origin: opaque_origin.clone(),
             storage_key: site::StorageKey::first_party(&opaque_origin),
             trusted: opaque_context(&host.loaders.lock().unwrap().params[&1].trusted),
@@ -9004,6 +9119,7 @@ pub(crate) mod tests {
                     origin.clone(),
                 )),
                 top_level_origin: Some(origin.clone()),
+                top_level_credentials: None,
                 storage_key: site::StorageKey::first_party(&origin),
                 origin: origin.clone(),
                 trusted: TrustedParams {
@@ -9083,6 +9199,7 @@ pub(crate) mod tests {
                     origin.clone(),
                 )),
                 top_level_origin: origin.is_tuple().then(|| origin.clone()),
+                top_level_credentials: None,
                 storage_key: site::StorageKey::first_party(&origin),
                 origin: origin.clone(),
                 trusted: TrustedParams {
@@ -9379,6 +9496,7 @@ pub(crate) mod tests {
             isolation: None,
             permissions_policy: Arc::new(site::PermissionsPolicy::default_for_opaque()),
             top_level_origin: None,
+            top_level_credentials: None,
             storage_key: site::StorageKey::first_party(&origin),
             origin,
             trusted: TrustedParams {
@@ -9499,6 +9617,7 @@ pub(crate) mod tests {
                     origin.clone(),
                 )),
                 top_level_origin: None,
+                top_level_credentials: None,
                 storage_key: site::StorageKey::first_party(&origin),
                 origin,
                 trusted: TrustedParams {
@@ -11091,6 +11210,99 @@ pub(crate) mod tests {
             ),
             Ok(None)
         ));
+    }
+
+    #[test]
+    fn embedded_credentials_block_non_matching_subresources_and_exempt_navigations_and_xhr() {
+        let top = EmbeddedCredentials::from_url_str("https://user:pass@a.example/page").unwrap();
+        assert_eq!(top.username, "user");
+        assert_eq!(top.password.as_deref(), Some("pass"));
+        assert!(EmbeddedCredentials::from_url_str("https://a.example/page").is_none());
+        assert!(EmbeddedCredentials::from_url_str("data:text/plain,hi").is_none());
+        let user_only = EmbeddedCredentials::from_url_str("http://alice@a.example/").unwrap();
+        assert_eq!(user_only.username, "alice");
+        assert_eq!(user_only.password, None);
+
+        // Exempt destinations: Document, Iframe, Empty (fetch rejects in Request ctor; XHR allows).
+        for exempt in [
+            RequestDestination::Document,
+            RequestDestination::Iframe,
+            RequestDestination::Empty,
+        ] {
+            assert!(!blocks_embedded_credentials(
+                exempt,
+                "https://user:pass@b.example/x",
+                None
+            ));
+        }
+
+        // Subresources without credentials are never blocked.
+        assert!(!blocks_embedded_credentials(
+            RequestDestination::Image,
+            "https://b.example/pic.png",
+            None
+        ));
+
+        // Subresources with credentials are blocked unless matching top-level origin + user + pass.
+        for dest in [
+            RequestDestination::Image,
+            RequestDestination::Script,
+            RequestDestination::Style,
+            RequestDestination::Font,
+            RequestDestination::Worker,
+            RequestDestination::SharedWorker,
+        ] {
+            assert!(
+                blocks_embedded_credentials(dest, "https://user:pass@a.example/res", None),
+                "{dest:?} without top creds"
+            );
+            assert!(
+                !blocks_embedded_credentials(dest, "https://user:pass@a.example/res", Some(&top)),
+                "{dest:?} matching top creds"
+            );
+            assert!(
+                blocks_embedded_credentials(dest, "https://user:pass@b.example/res", Some(&top)),
+                "{dest:?} cross-origin"
+            );
+            assert!(
+                blocks_embedded_credentials(dest, "https://other:pass@a.example/res", Some(&top)),
+                "{dest:?} different username"
+            );
+            assert!(
+                blocks_embedded_credentials(dest, "https://user:wrong@a.example/res", Some(&top)),
+                "{dest:?} different password"
+            );
+        }
+
+        // End-to-end IO thread host: returns BlockedByClient without BadMessage or credential leak.
+        let (mut host, forwarded, renderer_rx) = io_thread_host();
+        let mut req = ResourceRequest::try_new(
+            "https://secretuser:secretpass@b.example/pic.png",
+            RequestDestination::Image,
+        )
+        .unwrap();
+        req.initiator = Some("https://a.example".to_owned());
+        host.on_message(routed(RendererHostMsg::FetchResource {
+            request_id: 99,
+            worker: None,
+            loader: 1,
+            request: req,
+        }));
+        assert!(forwarded.try_recv().is_err(), "must not trigger BadMessage");
+        let msgs = renderer_rx.drain_browser_messages_for_testing();
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0].1 {
+            RendererMsg::ResourceResponse {
+                request_id: 99,
+                result: Err(err),
+                ..
+            } => {
+                assert_eq!(err.code, NetErrorCode::BlockedByClient);
+                assert!(!err.detail.contains("secretuser"));
+                assert!(!err.detail.contains("secretpass"));
+            }
+            other => panic!("expected BlockedByClient ResourceResponse, got {other:?}"),
+        }
     }
 }
 

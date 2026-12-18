@@ -1123,8 +1123,11 @@ pub enum NetErrorCode {
     /// which it may not have (opaque response blocking).
     BlockedByOrb,
     /// Blocked locally by a client security policy such as Mixed Content Level 2
-    /// or Fetch §2.9 bad-port restrictions (Chromium's `ERR_BLOCKED_BY_CLIENT`).
+    /// or a blocked local control-server port (Chromium's `ERR_BLOCKED_BY_CLIENT`).
     BlockedByClient,
+    /// Blocked because the target URL uses a Fetch §2.9 restricted bad port
+    /// (Chromium's `ERR_UNSAFE_PORT`).
+    UnsafePort,
     /// The browser has no room for what the load needs it to keep: a body
     /// it takes whole that one message can't carry, or that is past what
     /// it keeps for the renderer (Chromium's, for a process past its
@@ -1160,6 +1163,7 @@ impl NetErrorCode {
             Self::BlockedByResponse => "ERR_BLOCKED_BY_RESPONSE",
             Self::BlockedByOrb => "ERR_BLOCKED_BY_ORB",
             Self::BlockedByClient => "ERR_BLOCKED_BY_CLIENT",
+            Self::UnsafePort => "ERR_UNSAFE_PORT",
             Self::CertCommonNameInvalid => "ERR_CERT_COMMON_NAME_INVALID",
             Self::CertInvalid => "ERR_CERT_INVALID",
             Self::ContentDecodingFailed => "ERR_CONTENT_DECODING_FAILED",
@@ -1477,6 +1481,11 @@ mod net_error_tests {
     fn a_load_a_policy_refused_is_named_and_given_its_reason() {
         let refused = NetError::new(NetErrorCode::BlockedByCsp, "");
         assert_eq!(NetErrorCode::BlockedByCsp.name(), "ERR_BLOCKED_BY_CSP");
+        assert_eq!(NetErrorCode::UnsafePort.name(), "ERR_UNSAFE_PORT");
+        assert_eq!(
+            NetError::new(NetErrorCode::UnsafePort, "").devtools_blocked_reason(),
+            None
+        );
         assert_eq!(refused.devtools_blocked_reason(), Some("csp"));
         assert_eq!(
             NetError::new(NetErrorCode::BlockedByOrb, "").devtools_blocked_reason(),

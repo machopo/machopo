@@ -709,6 +709,7 @@ mod tests {
         for fatal in [
             NetErrorCode::Aborted,
             NetErrorCode::BlockedByClient,
+            NetErrorCode::UnsafePort,
             NetErrorCode::AccessDenied,
             NetErrorCode::UnknownUrlScheme,
             NetErrorCode::InvalidUrl,

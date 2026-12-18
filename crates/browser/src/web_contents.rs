@@ -1728,6 +1728,7 @@ impl WebContents {
                 .origin
                 .is_tuple()
                 .then(|| initial_committed.origin.clone()),
+            top_level_credentials: None,
             storage_key: site::StorageKey::of_frame(&initial_committed.origin, std::iter::empty()),
             trusted: protocol::network::TrustedParams {
                 site_for_cookies: initial_site_str.clone(),
@@ -4340,6 +4341,7 @@ impl WebContents {
                     post_data: None,
                     post_initiator: None,
                     storage_access_inherit_origin: None,
+                    current_url_credentials: None,
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(before);
@@ -4488,6 +4490,8 @@ impl WebContents {
                 },
             }
         };
+        let current_url_credentials =
+            crate::render_process_host::EmbeddedCredentials::from_url_str(&url);
         let has_begin = asked.begin.is_some();
         let navigation = NavigationRequest {
             id: navigation_id,
@@ -4510,6 +4514,7 @@ impl WebContents {
             post_data: nav_post_data,
             post_initiator,
             storage_access_inherit_origin,
+            current_url_credentials,
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(before),
@@ -6121,13 +6126,20 @@ impl WebContents {
         loader_params.isolation = self.isolation_of(frame, &document, &origin);
         // A child frame's keepalive requests are counted under its top-level
         // document's, as it is now (the main frame's commit makes a new one).
-        if frame != self.frame_tree.root()
-            && let Some(top) = self
-                .frame_tree
-                .current_loader(self.frame_tree.root())
-                .and_then(|(renderer, loader)| hosts.host_by_id(renderer)?.loader_params(loader))
+        // Top-level embedded credentials propagate only to same-origin frames.
+        if frame == self.frame_tree.root() {
+            loader_params.top_level_credentials = document.embedded_credentials.clone();
+        } else if let Some(top) = self
+            .frame_tree
+            .current_loader(self.frame_tree.root())
+            .and_then(|(renderer, loader)| hosts.host_by_id(renderer)?.loader_params(loader))
         {
             loader_params.top_frame = top.top_frame;
+            if let Some(creds) = top.top_level_credentials
+                && origin.origin == creds.origin
+            {
+                loader_params.top_level_credentials = Some(creds);
+            }
         }
         // Browser-authoritative Permissions Policy for this document (W3C §7.3,
         // Chromium's `RenderFrameHostImpl::CommitNavigation`): computed from
@@ -6549,6 +6561,8 @@ impl WebContents {
             return;
         };
         navigation.redirects.push(redirect);
+        navigation.current_url_credentials =
+            crate::render_process_host::EmbeddedCredentials::from_url_str(&redirect.new_url);
         if navigation.is_post && !redirect.new_method.eq_ignore_ascii_case("POST") {
             navigation.is_post = false;
             navigation.post_data = None;
@@ -6887,6 +6901,7 @@ impl WebContents {
             post_data,
             post_initiator,
             storage_access_inherit_origin,
+            current_url_credentials,
             ..
         } = navigation;
         let source = CommitSource {
@@ -7161,6 +7176,7 @@ impl WebContents {
             post_initiator,
             activate_storage_access_load: head.activate_storage_access_load,
             storage_access_inherit_origin,
+            embedded_credentials: current_url_credentials,
         };
         commit_params.set_opener_policy_swap(
             opener_policy

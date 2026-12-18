@@ -155,11 +155,12 @@ impl<'gc> Cx<'_, 'gc> {
         self.qualified_name(node) == Some(QualifiedName::html(names::local::LINK))
     }
 
-    /// Whether `node`'s `type` is CSS's: none, empty, or `text/css`.
+    /// Whether `node`'s `type` is CSS's: none, empty, or `text/css`
+    /// (HTML ASCII case-insensitive match without trimming whitespace).
     fn is_css_type(&self, node: NodeRef<'gc>) -> bool {
         self.get_attribute(node, "type").is_none_or(|kind| {
             let kind = kind.to_str();
-            kind.is_empty() || kind.trim().eq_ignore_ascii_case("text/css")
+            kind.is_empty() || kind.eq_ignore_ascii_case("text/css")
         })
     }
 
@@ -970,4 +971,50 @@ fn replace_font_face_in_rule(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Dom, QualName};
+
+    #[test]
+    fn style_and_link_type_rejects_surrounding_whitespace() {
+        let mut dom = Dom::new();
+        dom.mutate(|cx| {
+            let doc = cx.create_document(true);
+            let make_style = |ty: Option<&str>| {
+                let el = cx.create_element(doc, QualName::html("style"));
+                if let Some(ty) = ty {
+                    cx.set_attribute(el, "type", ty);
+                }
+                el
+            };
+            assert!(cx.owns_sheet(make_style(None)));
+            assert!(cx.owns_sheet(make_style(Some(""))));
+            assert!(cx.owns_sheet(make_style(Some("text/css"))));
+            assert!(cx.owns_sheet(make_style(Some("TEXT/CSS"))));
+            assert!(!cx.owns_sheet(make_style(Some(" text/css "))));
+            assert!(!cx.owns_sheet(make_style(Some("text/css "))));
+            assert!(!cx.owns_sheet(make_style(Some(" text/css"))));
+
+            let make_link = |ty: Option<&str>| {
+                let el = cx.create_element(doc, QualName::html("link"));
+                cx.set_attribute(el, "rel", "stylesheet");
+                cx.set_attribute(el, "href", "/a.css");
+                if let Some(ty) = ty {
+                    cx.set_attribute(el, "type", ty);
+                }
+                el
+            };
+            assert!(cx.stylesheet_link_href(make_link(None)).is_some());
+            assert!(
+                cx.stylesheet_link_href(make_link(Some("TEXT/CSS")))
+                    .is_some()
+            );
+            assert!(
+                cx.stylesheet_link_href(make_link(Some(" text/css ")))
+                    .is_none()
+            );
+        });
+    }
 }

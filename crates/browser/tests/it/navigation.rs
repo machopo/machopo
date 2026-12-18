@@ -2895,11 +2895,9 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
         web_contents.shutdown();
     }
 
-    /// `Blob`, bodies of bytes and blob URLs as Chrome 152 has them (the
-    /// page, `resources/blob.html`, ran there, and the line is what it
-    /// logged): reading a blob settles in a task, after the microtasks
-    /// queued before; a body's `blob()` type is its `Content-Type`,
-    /// lowercased; `fetch()` of a blob URL gives the blob, its type and
+    /// `Blob`, bodies of bytes and blob URLs (Fetch's extracted/serialized
+    /// MIME type for a body's `blob()`, otherwise as Chrome 152 has them):
+    /// reading a blob settles in a task, after the microtasks queued before; `fetch()` of a blob URL gives the blob, its type and
     /// length, a range of it, not to a `POST`, and not once revoked, but a
     /// `fetch()`, a script or an iframe asked for before the revoke still
     /// gets it (an `<img>` resolves its URL later, after the revoke), and a
@@ -2931,7 +2929,7 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
         assert_eq!(
             title,
             "text \"h\u{e9}!\" micro,text | arrayBuffer ArrayBuffer 187,191,104 | bytes Uint8Array 7 true | \
-             response blob 2 text/html; charset=\"utf-8\" true | \
+             response blob 2 text/html;charset=UTF-8 true | \
              response bytes 97,98 239,187,191,104,195,169,33 | blob of no type \"\" | \
              request blob a/b 2,1 | \
              fetch 200 \"OK\" text/plain;charset=utf-8 5 basic true hello | \

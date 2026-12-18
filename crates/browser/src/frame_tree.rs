@@ -1727,6 +1727,7 @@ impl FrameTree {
             },
             permissions_policy,
             top_level_origin: top.is_tuple().then(|| top.clone()),
+            top_level_credentials: None,
             // A top-level document of its own: a child frame's commit
             // counts it under its top-level document's instead.
             top_frame: net::TopFrameId::unique(),
@@ -3815,6 +3816,7 @@ mod tests {
             post_data: None,
             post_initiator: None,
             storage_access_inherit_origin: None,
+            current_url_credentials: None,
             cancellation_window: false,
             held: None,
         };
@@ -4322,6 +4324,7 @@ mod tests {
                 post_data: None,
                 post_initiator: None,
                 storage_access_inherit_origin: None,
+                current_url_credentials: None,
             };
         assert!(
             tree.set_navigation(root, make_nav(10, 1, local(0), 7))
@@ -4984,6 +4987,7 @@ mod tests {
             post_data: None,
             post_initiator: None,
             storage_access_inherit_origin: None,
+            current_url_credentials: None,
             cancellation_window: false,
             held: None,
         };

@@ -569,6 +569,7 @@ impl SharedWorkerService {
                 worker_origin.clone(),
             )),
             top_level_origin: worker_origin.is_tuple().then(|| worker_origin.clone()),
+            top_level_credentials: None,
             // It has no top-level document: its keepalive requests are
             // counted under its own (Chromium's worker factories make one).
             top_frame: net::TopFrameId::unique(),
@@ -1276,6 +1277,7 @@ mod tests {
                         parsed.clone(),
                     )),
                     top_level_origin: top.is_tuple().then(|| top.clone()),
+                    top_level_credentials: None,
                     origin: parsed,
                     storage_key,
                     trusted: TrustedParams::default(),

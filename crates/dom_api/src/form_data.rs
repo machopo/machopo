@@ -817,14 +817,6 @@ pub(crate) fn serialize_text_plain(
     dom::encoding::encode_html(out_encoding, &text).into_owned()
 }
 
-fn is_http_whitespace(b: u8) -> bool {
-    matches!(b, b'\t' | b'\n' | b'\r' | b' ')
-}
-
-fn trim_http_whitespace(s: &str) -> &str {
-    s.trim_matches(['\t', '\n', '\r', ' '])
-}
-
 fn trim_ows_bytes(mut bytes: &[u8]) -> &[u8] {
     while let Some(&first) = bytes.first() {
         if first == b' ' || first == b'\t' {
@@ -843,81 +835,7 @@ fn trim_ows_bytes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn is_http_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-fn is_http_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_http_token_byte)
-}
-
-fn is_http_quoted_string_token_value(s: &str) -> bool {
-    s.chars()
-        .all(|c| matches!(c, '\t' | '\u{20}'..='\u{7E}' | '\u{80}'..='\u{FF}'))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedMimeType {
-    pub(crate) essence: String,
-    pub(crate) params: Vec<(String, String)>,
-}
-
-impl ParsedMimeType {
-    pub(crate) fn param(&self, name: &str) -> Option<&str> {
-        self.params
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
-    }
-
-    pub(crate) fn boundary(&self) -> Option<&str> {
-        self.param("boundary")
-    }
-
-    pub(crate) fn charset(&self) -> Option<&str> {
-        self.param("charset")
-    }
-
-    /// MIME Sniffing Standard §4.6 "serialize a MIME type".
-    pub(crate) fn serialize(&self) -> String {
-        let mut out = self.essence.clone();
-        for (name, value) in &self.params {
-            out.push(';');
-            out.push_str(name);
-            out.push('=');
-            if value.is_empty() || !is_http_token(value) {
-                out.push('"');
-                for ch in value.chars() {
-                    if ch == '"' || ch == '\\' {
-                        out.push('\\');
-                    }
-                    out.push(ch);
-                }
-                out.push('"');
-            } else {
-                out.push_str(value);
-            }
-        }
-        out
-    }
-}
+pub(crate) use site::mime::{extract_mime_type, parse_mime_type};
 
 /// WHATWG XHR §4.5.7 step 4.6: if `raw` parses as a MIME type with a `charset`
 /// parameter whose value is not ASCII case-insensitively `"UTF-8"`, replaces
@@ -930,141 +848,6 @@ pub(crate) fn replace_mime_charset_utf8(raw: &str) -> Option<String> {
     }
     "UTF-8".clone_into(&mut entry.1);
     Some(parsed.serialize())
-}
-
-/// MIME Sniffing Standard §4.4 "parse a MIME type".
-pub(crate) fn parse_mime_type(input: &str) -> Option<ParsedMimeType> {
-    let trimmed = trim_http_whitespace(input);
-    let (ty, rest) = trimmed.split_once('/')?;
-    if !is_http_token(ty) {
-        return None;
-    }
-    let (subtype_raw, params_raw) = match rest.split_once(';') {
-        Some((sub, params)) => (sub, params),
-        None => (rest, ""),
-    };
-    let subtype = subtype_raw.trim_end_matches(['\t', '\n', '\r', ' ']);
-    if !is_http_token(subtype) {
-        return None;
-    }
-    let essence = format!(
-        "{}/{}",
-        ty.to_ascii_lowercase(),
-        subtype.to_ascii_lowercase()
-    );
-
-    let mut params: Vec<(String, String)> = Vec::new();
-    let bytes = params_raw.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        while bytes.get(pos).copied().is_some_and(is_http_whitespace) {
-            pos = pos.saturating_add(1);
-        }
-        let name_start = pos;
-        while let Some(&b) = bytes.get(pos) {
-            if b == b';' || b == b'=' {
-                break;
-            }
-            pos = pos.saturating_add(1);
-        }
-        let param_name = params_raw[name_start..pos].to_ascii_lowercase();
-        match bytes.get(pos).copied() {
-            Some(b';') => {
-                pos = pos.saturating_add(1);
-                continue;
-            }
-            Some(b'=') => {
-                pos = pos.saturating_add(1);
-            }
-            _ => break,
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        let param_value = if bytes.get(pos) == Some(&b'"') {
-            pos = pos.saturating_add(1);
-            let mut val = String::new();
-            while let Some(&b) = bytes.get(pos) {
-                if b == b'"' {
-                    pos = pos.saturating_add(1);
-                    break;
-                }
-                if b == b'\\' {
-                    pos = pos.saturating_add(1);
-                    if let Some(ch) = params_raw[pos..].chars().next() {
-                        val.push(ch);
-                        pos = pos.saturating_add(ch.len_utf8());
-                    } else {
-                        val.push('\\');
-                        break;
-                    }
-                    continue;
-                }
-                let ch = params_raw[pos..].chars().next()?;
-                val.push(ch);
-                pos = pos.saturating_add(ch.len_utf8());
-            }
-            while let Some(&b) = bytes.get(pos) {
-                pos = pos.saturating_add(1);
-                if b == b';' {
-                    break;
-                }
-            }
-            val
-        } else {
-            let val_start = pos;
-            while let Some(&b) = bytes.get(pos) {
-                if b == b';' {
-                    break;
-                }
-                pos = pos.saturating_add(1);
-            }
-            let raw = &params_raw[val_start..pos];
-            if bytes.get(pos) == Some(&b';') {
-                pos = pos.saturating_add(1);
-            }
-            let cleaned = raw.trim_end_matches(['\t', '\n', '\r', ' ']);
-            if cleaned.is_empty() {
-                continue;
-            }
-            cleaned.to_owned()
-        };
-        if is_http_token(&param_name)
-            && is_http_quoted_string_token_value(&param_value)
-            && !params.iter().any(|(seen, _)| seen == &param_name)
-        {
-            params.push((param_name, param_value));
-        }
-    }
-    Some(ParsedMimeType { essence, params })
-}
-
-/// Fetch Standard §2.2.5 "extract a MIME type" over all `Content-Type` header
-/// values in order, preserving the last non-empty `charset` when a subsequent
-/// header keeps the same essence (per step 11.4).
-pub(crate) fn extract_mime_type(values: &[&str]) -> Option<ParsedMimeType> {
-    let mut mime_type: Option<ParsedMimeType> = None;
-    let mut charset: Option<String> = None;
-    for value in values {
-        let Some(mut parsed) = parse_mime_type(value) else {
-            continue;
-        };
-        if parsed.essence == "*/*" {
-            continue;
-        }
-        let same_essence = mime_type
-            .as_ref()
-            .is_some_and(|prev| prev.essence == parsed.essence);
-        if let Some(cs) = parsed.charset() {
-            charset = Some(cs.to_owned());
-        } else if same_essence && let Some(prev_cs) = charset.as_ref() {
-            parsed.params.push(("charset".to_owned(), prev_cs.clone()));
-        } else {
-            charset = None;
-        }
-        mime_type = Some(parsed);
-    }
-    mime_type
 }
 
 fn parse_error() -> ApiError {
@@ -1270,7 +1053,12 @@ pub(crate) fn parse_multipart(
             }
             let colon = line.iter().position(|&b| b == b':')?;
             let header_name = &line[..colon];
-            if header_name.is_empty() || !header_name.iter().copied().all(is_http_token_byte) {
+            if header_name.is_empty()
+                || !header_name
+                    .iter()
+                    .copied()
+                    .all(site::mime::is_http_token_byte)
+            {
                 return None;
             }
             let header_value = trim_ows_bytes(&line[colon.saturating_add(1)..]);

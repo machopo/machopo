@@ -1,16 +1,17 @@
 # RFC 0240：Fetch 安全檢查補完（Bad Port、`nosniff` 與 MIME、Embedded Credentials、ORB 缺口）
 
 - 開始日期：2026-12-19
-- 狀態：👍 已接受：2026-12-19（已決定的事項第 1 到 5 條與第 1 階段 1-1A、1-2B）
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 7 條）
 - 路線圖：RFC 0237 的 F（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：`details.md`
+- 進度：`progress.md`
 
 ## 摘要
 
 補齊 RFC 0237 路線圖中不依賴 CSP 卻屬同一批 Fetch 網路與子資源安全邊界的四項缺口（純 safe Rust、零新外部 crate、零新 `unsafe`、零 `legacy_unbounded`、`dom_wasm` WIT 零擴張，並維持既有 `reqwest`/`hyper` HTTP 傳輸層不動）：
 
 1. **全請求 Fetch §2.9 Bad Port 阻擋**：將既有 83 個 bad port 檢查自 `EventSource` 專屬路徑提升至 `net::url_loader::load` redirect 迴圈最頂端（HTTP cache、cookie、CORS preflight 之前），一次覆蓋所有 HTTP(S) 請求（導覽、`fetch()`、sync/async XHR、子資源、Dedicated／Shared Worker、`sendBeacon`、keepalive、CORS preflight 與每一跳轉址），並新增 `NetErrorCode::UnsafePort`（`ERR_UNSAFE_PORT`）。
-2. **共用嚴格 `nosniff` 與 `Content-Type` 解析及子資源／導覽 MIME 檢查**：於 `site` 建立單一共用 Fetch `nosniff` 解析器（嚴格 HTTP whitespace）與符合 MIME Sniffing §4.4／Fetch §2.2.5 的 `Content-Type` 解析器，淘汰重複實作；補齊 classic `<script>` `nosniff`、stylesheet `nosniff` 與 quirks mode 僅限最終 URL 同源放寬、導覽在 `nosniff` 下禁止 HTML 嗅探（且子資源／`fetch()` 缺 `Content-Type` 時不再強制預讀 1,024 bytes，同步修復無 `Content-Type` 串流回應），並將 DedicatedWorker classic 主腳本與 `importScripts()` 的 HTTP(S) 回應收緊為無條件強制 JavaScript MIME type（對齊 HTML 規範與 SharedWorker）。
+2. **共用嚴格 `nosniff` 與 `Content-Type` 解析及子資源／導覽 MIME 檢查**：於 `site` 建立單一共用 Fetch `nosniff` 解析器（嚴格 HTTP whitespace）與符合 MIME Sniffing §4.4／Fetch §2.2.5 的 `Content-Type` 解析器，淘汰重複實作；補齊 classic `<script>` `nosniff`、stylesheet `nosniff` 與 quirks mode 僅限 CORS-same-origin（`!opaque`）放寬、導覽在 `nosniff` 下禁止 HTML 嗅探（且子資源／`fetch()` 缺 `Content-Type` 時不再強制預讀 1,024 bytes，同步修復無 `Content-Type` 串流回應），並將 DedicatedWorker classic HTTP(S) 主腳本與 `importScripts()`（全 scheme 含 `data:`/`blob:`）收緊為無條件強制 JavaScript MIME type（對齊 HTML 規範與 SharedWorker）。
 3. **子資源 Embedded Credentials 與 `fetch/security/` 納管**：依 Fetch §4.5 封鎖子資源初始 URL 含 `user:pass@`（除非與頂層文件同源且憑證相符）與 CORS 跨源轉址帶憑證，納管 `fetch/nosniff/`、`fetch/content-type/` 與 `fetch/security/`。
 4. **ORB 缺口補齊（不含 JS parser）**：補齊 MIME Sniffing §6.1/6.2 圖片與影音 magic-byte sniffer，安全收緊無 `Content-Type` 回應（非圖／影音時有 `nosniff` 直接擋、無 `nosniff` 跑 HTML/XML/JSON/script-breaking 嗅探）、非 safelist／非 JS／未知 MIME 搭 `nosniff`、`font/*`、`206` 搭 blocklisted MIME、non-ok（非 2xx）跨源 opaque 回應與移掉 `safelisted()` 4 項非規範型別；並覆寫 RFC 0128 第 2 條決定，將 `RequestDestination::Empty`（`fetch(..., { mode: "no-cors" })`）納入 ORB 並於阻擋時一律回傳網路錯誤（對齊 Fetch ORB 規範與 WPT）。
 

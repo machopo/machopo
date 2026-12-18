@@ -85,6 +85,14 @@ Content Security Policy 的型別、parser 和「URL 合不合來源清單」（
 - `is_supported_image_resource_mime`：上述點陣圖片加上 `image/svg+xml`。
 - `image_mime_for_extension`：副檔名（不含前導點，ASCII 不分大小寫）對應標準圖片 MIME。
 
+## `mime`
+
+全專案單一來源的 Fetch / MIME Sniffing 標頭解析器（對應 Chromium 的 `//net/http/http_util.cc` 與 `//services/network/public/cpp/header_util.cc`；非測試碼開啟不可信輸入 panic lint），由 `net`、`dom_api` 與 `renderer` 共用：
+
+- `split_header_values`、`get_decode_and_split`：實作 Fetch §2.2.2「get, decode, and split」（以 `", "` 合併同名標頭、引號感知逗號切分、僅移除 HTTP tab/space `0x09`/`0x20`）。
+- `is_nosniff`：實作 Fetch §4.9「determine nosniff」，檢查首個切分值是否為 `"nosniff"`（不區分大小寫，拒絕引號、參數與 `\x0B`/`\x0C`/Unicode 空白）。
+- `ParsedMimeType`、`parse_mime_type`、`extract_mime_type`、`extract_mime_type_from_headers`：實作 MIME Sniffing §4.4 / §4.6 與 Fetch §2.2.5「extract a MIME type」（驗證 HTTP token 與 quoted-string token、正確處理引號內 `;` 與 `\` 轉義、略過 `*/*`、最後一個有效值勝出並跨相同本質型別保留 `charset`）。
+
 ## 測試
 
-`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，`user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化，`image_mime` 的 MIME 比對與副檔名查表，以及 `csp` 的解析（policy、directive、來源、nonce、hash、關鍵字和每一條訊息）、fallback 的鏈和 URL 的比對（Chromium 的 `csp_source_unittest.cc` 的 scheme、host、port、path、轉址的案例）。
+`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，`user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化，`image_mime` 的 MIME 比對與副檔名查表，`mime` 的 `is_nosniff`、`parse_mime_type` 與 `extract_mime_type` 邊界案例，以及 `csp` 的解析（policy、directive、來源、nonce、hash、關鍵字和每一條訊息）、fallback 的鏈和 URL 的比對（Chromium 的 `csp_source_unittest.cc` 的 scheme、host、port、path、轉址的案例）。

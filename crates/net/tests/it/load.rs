@@ -1540,3 +1540,94 @@ fn basic_auth_401_challenge_retry_author_precedence_and_cors_block() {
         NetErrorCode::Failed
     );
 }
+
+#[test]
+fn bad_ports_are_blocked_on_initial_and_redirect_hops() {
+    let srv = server(&[("/to-bad", Route::redirect(302, "http://127.0.0.1:6667/irc"))]);
+    let network = NetworkContext::start(params()).unwrap();
+
+    for destination in [
+        RequestDestination::Empty,
+        RequestDestination::Document,
+        RequestDestination::Script,
+        RequestDestination::Style,
+    ] {
+        let err = fetch(&network, "http://127.0.0.1:22/ssh", destination)
+            .expect_err("port 22 must be rejected");
+        assert_eq!(err.code, NetErrorCode::UnsafePort);
+    }
+
+    // Credentials must be stripped before formatting the error detail.
+    let cred_err = fetch(
+        &network,
+        "http://alice:s3cr3t@127.0.0.1:25/mail",
+        RequestDestination::Empty,
+    )
+    .expect_err("port 25 must be rejected");
+    assert_eq!(cred_err.code, NetErrorCode::UnsafePort);
+    assert!(!cred_err.detail.contains("alice"));
+    assert!(!cred_err.detail.contains("s3cr3t"));
+
+    // Redirect hop pointing at a bad port must also fail with UnsafePort.
+    let redir_err = fetch(&network, &srv.url("/to-bad"), RequestDestination::Empty)
+        .expect_err("redirect to port 6667 must be rejected");
+    assert_eq!(redir_err.code, NetErrorCode::UnsafePort);
+}
+
+#[test]
+fn missing_content_type_sniffs_navigations_only_without_nosniff() {
+    let srv = server(&[
+        (
+            "/html-no-ct",
+            Route::new(200, "<html><script>1</script></html>"),
+        ),
+        (
+            "/html-nosniff",
+            Route::new(200, "<html><script>1</script></html>")
+                .with_header("X-Content-Type-Options", "nosniff"),
+        ),
+        (
+            "/html-second-nosniff",
+            Route::new(200, "<html>hi</html>")
+                .with_header("X-Content-Type-Options", "other, nosniff"),
+        ),
+    ]);
+    let network = NetworkContext::start(params()).unwrap();
+
+    // Without nosniff: navigations sniff HTML; non-navigations leave mime_type empty.
+    for dest in [RequestDestination::Document, RequestDestination::Iframe] {
+        let resp = fetch(&network, &srv.url("/html-no-ct"), dest).unwrap();
+        assert_eq!(resp.head.mime_type, "text/html");
+    }
+    for dest in [
+        RequestDestination::Empty,
+        RequestDestination::Script,
+        RequestDestination::Style,
+    ] {
+        let resp = fetch(&network, &srv.url("/html-no-ct"), dest).unwrap();
+        assert_eq!(resp.head.mime_type, "");
+    }
+
+    // With nosniff: navigations never sniff HTML and report text/plain;
+    // non-navigations still leave mime_type empty.
+    for dest in [RequestDestination::Document, RequestDestination::Iframe] {
+        let resp = fetch(&network, &srv.url("/html-nosniff"), dest).unwrap();
+        assert_eq!(resp.head.mime_type, "text/plain");
+    }
+    let script_resp = fetch(
+        &network,
+        &srv.url("/html-nosniff"),
+        RequestDestination::Script,
+    )
+    .unwrap();
+    assert_eq!(script_resp.head.mime_type, "");
+
+    // Only the first comma-separated item of X-Content-Type-Options enables nosniff.
+    let second = fetch(
+        &network,
+        &srv.url("/html-second-nosniff"),
+        RequestDestination::Document,
+    )
+    .unwrap();
+    assert_eq!(second.head.mime_type, "text/html");
+}

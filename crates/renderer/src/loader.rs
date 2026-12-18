@@ -584,26 +584,6 @@ pub(crate) fn sync_xhr_outcome(result: LoadResult) -> dom_api::SyncXhrOutcome {
     }
 }
 
-/// Whether `headers` (names lowercase) say `X-Content-Type-Options:
-/// nosniff`: the first value's first item, without regard to ASCII case
-/// (Fetch's "determine nosniff", Blink's `ParseContentTypeOptionsHeader`).
-pub(crate) fn is_nosniff(headers: &[(String, String)]) -> bool {
-    headers
-        .iter()
-        .find(|(name, _)| name == "x-content-type-options")
-        .and_then(|(_, value)| value.split(',').next())
-        .is_some_and(|first| first.trim().eq_ignore_ascii_case("nosniff"))
-}
-
-/// Whether a response of MIME type `essence` (lowercase) is blocked as a
-/// classic script, a worker's or `importScripts()`'s too: `image/`,
-/// `audio/`, `video/` and `text/csv`, which Fetch's "should response to
-/// request be blocked due to its MIME type?" names; any other passes (Blink's
-/// `AllowedByNosniff::MimeTypeAsScript`, lax for elements and workers).
-pub(crate) fn is_blocked_as_script(essence: &str) -> bool {
-    dom_api::subresource::is_blocked_as_script(essence)
-}
-
 /// A module's response as HTML's "fetch a single module script" takes it
 /// (`dom_api::subresource::module_loaded`).
 pub(crate) fn module_loaded(result: &LoadResult) -> Option<dom_api::module::FetchedModule> {
@@ -624,6 +604,7 @@ pub(crate) fn subresource<'a>(
         charset: response.head.charset.as_deref(),
         url: &response.head.url,
         opaque: response.head.tainting == protocol::network::ResponseTainting::Opaque,
+        nosniff: site::mime::is_nosniff(&response.head.headers),
         body: &response.body,
         referrer_policy: protocol::network::ReferrerPolicy::parse_header(&response.head.headers),
     })

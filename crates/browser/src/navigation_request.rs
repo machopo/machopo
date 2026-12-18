@@ -122,6 +122,10 @@ pub(crate) struct NavigationRequest {
     /// Origin eligible for same-origin child-frame self-navigation Storage
     /// Access inheritance; cleared permanently if any redirect changes origin.
     pub(crate) storage_access_inherit_origin: Option<url::Origin>,
+    /// Embedded HTTP(S) credentials (`user:pass@`) on the navigation's current
+    /// hop URL (updated on every redirect), tracked browser-side because
+    /// `ResponseHead.url` strips credentials before committing.
+    pub(crate) current_url_credentials: Option<crate::render_process_host::EmbeddedCredentials>,
 }
 
 /// A navigation's commit, ready but held till its cancellation window

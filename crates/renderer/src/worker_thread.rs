@@ -1301,7 +1301,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             request.initiator.as_deref(),
         );
         let result = self.load(request)?;
-        let script = worker_script(&result)?;
+        let script = imported_worker_script(&result)?;
         Some(dom_api::ImportedScript {
             source: script.source,
             url: script.url.into(),
@@ -1645,10 +1645,10 @@ fn run(thread: WorkerThread) {
     if shared.stopping() {
         return;
     }
-    // A classic worker's script, or a module worker's graph's root (as a
-    // module script is taken: a JavaScript MIME type, whatever its URL).
+    // A classic worker's script (JavaScript MIME type for HTTP(S)), or a
+    // module worker's graph's root (JavaScript MIME type, whatever its URL).
     let main = match start.module {
-        None => worker_script(&result).map(MainScript::Classic),
+        None => classic_worker_script(&result).map(MainScript::Classic),
         Some(credentials) => {
             crate::loader::module_loaded(&result).map(|root| MainScript::Module(root, credentials))
         }
@@ -2959,26 +2959,12 @@ struct WorkerScript {
     tainting: ResponseTainting,
 }
 
-/// A worker's script as Chrome takes it (`WorkerClassicScriptLoader`):
-/// none for a failed load (a network error, another origin's main
-/// script), a status that isn't ok, or a MIME type no script is (lax, as
-/// for a `<script>`: HTML asks for a JavaScript one), or that isn't
-/// JavaScript's under `X-Content-Type-Options: nosniff`; not checked for a
-/// `data:` or `blob:` URL's, whose text the worker could have had anyway.
-/// Its text decoded as a `<script>`'s with UTF-8 to fall back on (a BOM,
-/// the response's charset; HTML decodes it as UTF-8 whatever it says).
 /// Validates a fetched classic `SharedWorker` main script (HTTP 2xx, strict
 /// JavaScript MIME type for `http:`/`https:` per HTML's "fetch a classic
 /// worker script", allowing any MIME type for `data:` and `blob:`) and decodes
 /// its text using BOM/charset with UTF-8 fallback. Returns `(source, final_url)`.
 pub(crate) fn decode_classic_worker_script(result: &LoadResult) -> Option<(String, url::Url)> {
-    let response = result.as_ref().ok()?;
-    let script = worker_script(result)?;
-    if matches!(script.url.scheme(), "http" | "https")
-        && !dom_api::is_javascript_mime_type(response.head.mime_type.as_str())
-    {
-        return None;
-    }
+    let script = classic_worker_script(result)?;
     Some((script.source, script.url))
 }
 
@@ -2990,18 +2976,43 @@ pub(crate) fn decode_module_worker_script(result: &LoadResult) -> Option<(String
     Some((fetched.source, fetched.url))
 }
 
-fn worker_script(result: &LoadResult) -> Option<WorkerScript> {
+/// HTML's "fetch a classic worker script" (`WorkerClassicScriptLoader`):
+/// requires HTTP 2xx and, for `http:`/`https:` URLs, a JavaScript MIME type
+/// (local `data:` and `blob:` schemes allow any MIME type so untyped `Blob`
+/// workers continue to run). Decodes using BOM/charset with UTF-8 fallback.
+fn classic_worker_script(result: &LoadResult) -> Option<WorkerScript> {
     let response = result.as_ref().ok()?;
     if !(200..300).contains(&response.head.status) {
         return None;
     }
     let url = url::Url::parse(&response.head.url).ok()?;
     let mime = response.head.mime_type.as_str();
-    if !matches!(url.scheme(), "data" | "blob")
-        && (crate::loader::is_blocked_as_script(mime)
-            || (crate::loader::is_nosniff(&response.head.headers)
-                && !dom_api::is_javascript_mime_type(mime)))
-    {
+    if matches!(url.scheme(), "http" | "https") && !dom_api::is_javascript_mime_type(mime) {
+        return None;
+    }
+    let source = dom_api::encoding::decode_script(
+        response.head.charset.as_deref(),
+        &response.body,
+        encoding_rs::UTF_8,
+    );
+    Some(WorkerScript {
+        source,
+        url,
+        tainting: response.head.tainting,
+    })
+}
+
+/// HTML's "fetch a classic worker-imported script" (`importScripts()`):
+/// requires HTTP 2xx and a JavaScript MIME type for all schemes including
+/// `data:` and `blob:` URLs. Decodes using BOM/charset with UTF-8 fallback.
+fn imported_worker_script(result: &LoadResult) -> Option<WorkerScript> {
+    let response = result.as_ref().ok()?;
+    if !(200..300).contains(&response.head.status) {
+        return None;
+    }
+    let url = url::Url::parse(&response.head.url).ok()?;
+    let mime = response.head.mime_type.as_str();
+    if !dom_api::is_javascript_mime_type(mime) {
         return None;
     }
     let source = dom_api::encoding::decode_script(
@@ -3238,6 +3249,24 @@ mod tests {
         }
         assert!(classic(&script(data, 200, "text/plain")).is_some());
         assert!(module(&script(data, 200, "text/plain")).is_none());
+
+        // `classic_worker_script` matches `decode_classic_worker_script`
+        // (strict JS MIME for HTTP(S), any MIME for `data:`/`blob:`);
+        // `imported_worker_script` requires JS MIME on all schemes.
+        let blob = "blob:https://a.test/1234";
+        assert!(classic_worker_script(&script(http, 200, "text/javascript")).is_some());
+        assert!(classic_worker_script(&script(http, 200, "text/plain")).is_none());
+        assert!(classic_worker_script(&script(http, 200, "")).is_none());
+        assert!(classic_worker_script(&script(data, 200, "text/plain")).is_some());
+        assert!(classic_worker_script(&script(blob, 200, "")).is_some());
+
+        assert!(imported_worker_script(&script(http, 200, "text/javascript")).is_some());
+        assert!(imported_worker_script(&script(http, 200, "text/plain")).is_none());
+        assert!(imported_worker_script(&script(data, 200, "text/plain")).is_none());
+        assert!(imported_worker_script(&script(data, 200, "text/javascript")).is_some());
+        assert!(imported_worker_script(&script(blob, 200, "")).is_none());
+        assert!(imported_worker_script(&script(blob, 200, "text/plain")).is_none());
+        assert!(imported_worker_script(&script(blob, 200, "application/javascript")).is_some());
     }
 
     /// As the renderer goes, it stops its workers and waits for their
