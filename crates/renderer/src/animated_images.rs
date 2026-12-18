@@ -47,13 +47,27 @@ impl AdvanceResult {
     }
 }
 
+/// Scheduling state of an [`AnimationTrack`], enforcing at the type level that
+/// a track waiting for paint confirmation cannot simultaneously carry an armed
+/// timer deadline (`cc::ImageAnimationController` backpressure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackTimer {
+    /// Paused (hidden, offscreen, finished) or not yet painted.
+    Idle,
+    /// Armed to advance to the next frame at the given instant.
+    Due(Instant),
+    /// Advanced at `last_due`; waiting for `sync_painted_artifact()` to confirm
+    /// the new frame reached the compositor before arming the next deadline.
+    AwaitingPaint { last_due: Instant },
+}
+
 struct AnimationTrack {
     info: AnimationInfo,
     current_frame: u32,
     completed_loops: u32,
     finished: bool,
     in_viewport: bool,
-    next_due: Option<Instant>,
+    timer: TrackTimer,
     clients: Vec<NodeId>,
     has_anonymous_client: bool,
 }
@@ -68,9 +82,16 @@ impl AnimationTrack {
             completed_loops: 0,
             finished,
             in_viewport: false,
-            next_due: None,
+            timer: TrackTimer::Idle,
             clients: Vec::new(),
             has_anonymous_client: false,
+        }
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        match self.timer {
+            TrackTimer::Due(due) => Some(due),
+            TrackTimer::Idle | TrackTimer::AwaitingPaint { .. } => None,
         }
     }
 
@@ -96,17 +117,19 @@ impl AnimationTrack {
         }
     }
 
-    /// Advances this track if `now >= self.next_due`.
+    /// Advances this track by a single frame if `self.timer` is `Due(due)` with
+    /// `now >= due`, then enters `AwaitingPaint` until `on_painted()` fires.
     ///
-    /// While continuously visible, catches up across elapsed frame durations
-    /// (capped at one full cycle per tick so long main-thread stalls do not
-    /// spin unboundedly). Returns `true` if `current_frame` changed.
+    /// Advancing at most one frame per paint cycle guarantees bounded O(1)
+    /// decode work per compositor frame even when sequential decoding is slower
+    /// than the image's nominal frame rate, matching `cc::ImageAnimationController`
+    /// backpressure. Returns `true` if `current_frame` changed.
     fn advance(&mut self, now: Instant) -> bool {
         if self.finished {
-            self.next_due = None;
+            self.timer = TrackTimer::Idle;
             return false;
         }
-        let Some(mut due) = self.next_due else {
+        let TrackTimer::Due(due) = self.timer else {
             return false;
         };
         if now < due {
@@ -115,55 +138,58 @@ impl AnimationTrack {
         let frame_count = self.frame_count();
         if frame_count < 2 {
             self.finished = true;
-            self.next_due = None;
+            self.timer = TrackTimer::Idle;
             return false;
         }
 
-        let old_frame = self.current_frame;
-        let mut steps = 0u32;
-        while now >= due && !self.finished && steps < frame_count {
-            let next = self.current_frame.saturating_add(1);
-            if next < frame_count {
-                self.current_frame = next;
-                // Entering the last frame on the final play: stay on this frame
-                // permanently without scheduling another timer.
-                if self.current_frame.saturating_add(1) >= frame_count && self.is_final_loop() {
-                    self.completed_loops = self.completed_loops.saturating_add(1);
-                    self.finished = true;
-                    self.next_due = None;
-                    break;
-                }
-            } else {
+        let next = self.current_frame.saturating_add(1);
+        if next < frame_count {
+            self.current_frame = next;
+            // Entering the last frame on the final play: stay on this frame
+            // permanently without scheduling another timer.
+            if self.current_frame.saturating_add(1) >= frame_count && self.is_final_loop() {
                 self.completed_loops = self.completed_loops.saturating_add(1);
-                if matches!(
-                    self.info.repetition_count,
-                    RepetitionCount::Finite(limit) if self.completed_loops >= limit
-                ) {
-                    self.finished = true;
-                    self.next_due = None;
-                    break;
-                }
-                self.current_frame = 0;
-            }
-            let Some(next_due) = due.checked_add(self.current_duration()) else {
                 self.finished = true;
-                self.next_due = None;
-                break;
-            };
-            due = next_due;
-            steps = steps.saturating_add(1);
-        }
-
-        if !self.finished {
-            if due <= now {
-                // Main thread stalled longer than a full loop: schedule the
-                // next frame from `now` so we do not immediately refire.
-                due = now.checked_add(self.current_duration()).unwrap_or(now);
+                self.timer = TrackTimer::Idle;
+                return true;
             }
-            self.next_due = Some(due);
+        } else {
+            self.completed_loops = self.completed_loops.saturating_add(1);
+            if matches!(
+                self.info.repetition_count,
+                RepetitionCount::Finite(limit) if self.completed_loops >= limit
+            ) {
+                self.finished = true;
+                self.timer = TrackTimer::Idle;
+                return true;
+            }
+            self.current_frame = 0;
         }
 
-        self.current_frame != old_frame
+        self.timer = TrackTimer::AwaitingPaint { last_due: due };
+        true
+    }
+
+    /// Rearms the next deadline once the current frame has been painted and
+    /// handed to the compositor, preserving drift-free cadence when painting
+    /// keeps up and anchoring to `now + current_duration()` when behind.
+    fn on_painted(&mut self, now: Instant) {
+        if self.finished {
+            self.timer = TrackTimer::Idle;
+            return;
+        }
+        let duration = self.current_duration();
+        self.timer = match self.timer {
+            TrackTimer::AwaitingPaint { last_due } => last_due
+                .checked_add(duration)
+                .filter(|&d| d > now)
+                .or_else(|| now.checked_add(duration))
+                .map_or(TrackTimer::Idle, TrackTimer::Due),
+            TrackTimer::Idle => now
+                .checked_add(duration)
+                .map_or(TrackTimer::Idle, TrackTimer::Due),
+            TrackTimer::Due(due) => TrackTimer::Due(due),
+        };
     }
 }
 
@@ -201,7 +227,10 @@ impl AnimatedImageController {
         if !self.visible {
             return None;
         }
-        self.tracks.values().filter_map(|t| t.next_due).min()
+        self.tracks
+            .values()
+            .filter_map(AnimationTrack::next_due)
+            .min()
     }
 
     /// Updates local-root visibility (`!hidden && !throttled`).
@@ -216,13 +245,15 @@ impl AnimatedImageController {
         self.visible = visible;
         if !visible {
             for track in self.tracks.values_mut() {
-                track.next_due = None;
+                track.timer = TrackTimer::Idle;
             }
             return None;
         }
         for track in self.tracks.values_mut() {
-            if track.in_viewport && !track.finished && track.next_due.is_none() {
-                track.next_due = now.checked_add(track.current_duration());
+            if track.in_viewport && !track.finished && matches!(track.timer, TrackTimer::Idle) {
+                track.timer = now
+                    .checked_add(track.current_duration())
+                    .map_or(TrackTimer::Idle, TrackTimer::Due);
             }
         }
         self.next_due()
@@ -309,11 +340,9 @@ impl AnimatedImageController {
 
         for track in self.tracks.values_mut() {
             if self.visible && track.in_viewport && !track.finished {
-                if track.next_due.is_none() {
-                    track.next_due = now.checked_add(track.current_duration());
-                }
+                track.on_painted(now);
             } else {
-                track.next_due = None;
+                track.timer = TrackTimer::Idle;
             }
         }
 
@@ -329,7 +358,7 @@ impl AnimatedImageController {
         let mut out = AdvanceResult::default();
         for (&image_id, track) in &mut self.tracks {
             if !track.in_viewport || track.finished {
-                track.next_due = None;
+                track.timer = TrackTimer::Idle;
                 continue;
             }
             if track.advance(now) {
@@ -348,7 +377,7 @@ impl AnimatedImageController {
     pub(crate) fn active_count(&self) -> usize {
         self.tracks
             .values()
-            .filter(|t| t.next_due.is_some())
+            .filter(|t| t.next_due().is_some())
             .count()
     }
 }
@@ -470,7 +499,7 @@ mod tests {
         let t0 = Instant::now();
         let mut track = track_with(&[100, 100, 100], RepetitionCount::Finite(1));
         track.in_viewport = true;
-        track.next_due = Some(t0 + Duration::from_millis(100));
+        track.timer = TrackTimer::Due(t0 + Duration::from_millis(100));
 
         assert!(!track.advance(t0 + Duration::from_millis(99)));
         assert_eq!(track.current_frame, 0);
@@ -478,13 +507,22 @@ mod tests {
         assert!(track.advance(t0 + Duration::from_millis(100)));
         assert_eq!(track.current_frame, 1);
         assert!(!track.finished);
-        assert_eq!(track.next_due, Some(t0 + Duration::from_millis(200)));
+        assert_eq!(
+            track.timer,
+            TrackTimer::AwaitingPaint {
+                last_due: t0 + Duration::from_millis(100)
+            }
+        );
+        assert_eq!(track.next_due(), None);
+        track.on_painted(t0 + Duration::from_millis(101));
+        assert_eq!(track.next_due(), Some(t0 + Duration::from_millis(200)));
 
         // Entering last frame (2) on play 1 of Finite(1) finishes immediately.
         assert!(track.advance(t0 + Duration::from_millis(200)));
         assert_eq!(track.current_frame, 2);
         assert!(track.finished);
-        assert_eq!(track.next_due, None);
+        assert_eq!(track.timer, TrackTimer::Idle);
+        assert_eq!(track.next_due(), None);
     }
 
     #[test]
@@ -492,44 +530,71 @@ mod tests {
         let t0 = Instant::now();
         let mut track = track_with(&[100, 50], RepetitionCount::Finite(2));
         track.in_viewport = true;
-        track.next_due = Some(t0 + Duration::from_millis(100));
+        track.timer = TrackTimer::Due(t0 + Duration::from_millis(100));
 
         // Play 1: 0 -> 1
         assert!(track.advance(t0 + Duration::from_millis(100)));
         assert_eq!(track.current_frame, 1);
         assert!(!track.finished);
-        assert_eq!(track.next_due, Some(t0 + Duration::from_millis(150)));
+        track.on_painted(t0 + Duration::from_millis(101));
+        assert_eq!(track.next_due(), Some(t0 + Duration::from_millis(150)));
 
         // Wrap to Play 2: 1 -> 0
         assert!(track.advance(t0 + Duration::from_millis(150)));
         assert_eq!(track.current_frame, 0);
         assert_eq!(track.completed_loops, 1);
         assert!(!track.finished);
-        assert_eq!(track.next_due, Some(t0 + Duration::from_millis(250)));
+        track.on_painted(t0 + Duration::from_millis(151));
+        assert_eq!(track.next_due(), Some(t0 + Duration::from_millis(250)));
 
         // Play 2 last frame: 0 -> 1, stops immediately
         assert!(track.advance(t0 + Duration::from_millis(250)));
         assert_eq!(track.current_frame, 1);
         assert!(track.finished);
-        assert_eq!(track.next_due, None);
+        assert_eq!(track.next_due(), None);
     }
 
     #[test]
-    fn continuous_stall_catches_up_capped_at_one_cycle() {
+    fn slow_decode_or_stall_advances_single_frame_with_paint_backpressure() {
         let t0 = Instant::now();
-        let mut track = track_with(&[100, 100, 100], RepetitionCount::Infinite);
+        let mut track = track_with(&[16, 16, 16, 16], RepetitionCount::Infinite);
         track.in_viewport = true;
-        track.next_due = Some(t0 + Duration::from_millis(100));
+        track.timer = TrackTimer::Due(t0 + Duration::from_millis(16));
 
-        // 250ms elapsed from t0 -> should jump from frame 0 to frame 2, next due at t0 + 300ms.
-        assert!(track.advance(t0 + Duration::from_millis(250)));
+        // Even after a 500 ms stall, advance moves strictly 1 frame and pauses
+        // timers until `on_painted()` confirms the frame reached the compositor.
+        let stall = t0 + Duration::from_millis(500);
+        assert!(track.advance(stall));
+        assert_eq!(track.current_frame, 1);
+        assert_eq!(
+            track.timer,
+            TrackTimer::AwaitingPaint {
+                last_due: t0 + Duration::from_millis(16)
+            }
+        );
+        assert_eq!(track.next_due(), None);
+
+        // Repeated ticks before paint must not accumulate skipped frames.
+        assert!(!track.advance(t0 + Duration::from_secs(5)));
+        assert_eq!(track.current_frame, 1);
+
+        // Once painted while behind schedule, re-anchors cleanly from `now + duration`.
+        let painted_late = t0 + Duration::from_millis(530);
+        track.on_painted(painted_late);
+        assert_eq!(
+            track.next_due(),
+            Some(painted_late + Duration::from_millis(16))
+        );
+
+        // When painting keeps up on time, keeps drift-free `last_due + duration`.
+        let on_time_due = painted_late + Duration::from_millis(16);
+        assert!(track.advance(on_time_due));
         assert_eq!(track.current_frame, 2);
-        assert_eq!(track.next_due, Some(t0 + Duration::from_millis(300)));
-
-        // Huge 5s stall -> advances at most 1 full cycle (3 steps) and resets due from `now`.
-        let huge = t0 + Duration::from_secs(5);
-        track.advance(huge);
-        assert_eq!(track.next_due, Some(huge + Duration::from_millis(100)));
+        track.on_painted(on_time_due + Duration::from_millis(2));
+        assert_eq!(
+            track.next_due(),
+            Some(on_time_due + Duration::from_millis(16))
+        );
     }
 
     #[test]
@@ -538,20 +603,26 @@ mod tests {
         let mut ctrl = AnimatedImageController::new(true);
         let mut track = track_with(&[100, 100, 100], RepetitionCount::Infinite);
         track.in_viewport = true;
-        track.next_due = Some(t0 + Duration::from_millis(100));
+        track.timer = TrackTimer::Due(t0 + Duration::from_millis(100));
         track.clients.push(NodeId::from_raw(7));
         ctrl.tracks.insert(42, track);
 
-        // Advance to frame 1 while visible.
+        // Advance to frame 1 while visible (now awaiting paint before next timer).
         let res = ctrl.advance(t0 + Duration::from_millis(100));
         assert_eq!(res.frame_updates, vec![(42, 1)]);
         assert_eq!(ctrl.frame_index(42), 1);
+        assert!(matches!(
+            ctrl.tracks[&42].timer,
+            TrackTimer::AwaitingPaint { .. }
+        ));
+        assert_eq!(ctrl.next_due(), None);
 
-        // Hide tab: clears timer, retains frame 1.
+        // Hide tab: resets timer to Idle, retains frame 1.
         assert_eq!(
             ctrl.set_visible(false, t0 + Duration::from_millis(120)),
             None
         );
+        assert_eq!(ctrl.tracks[&42].timer, TrackTimer::Idle);
         assert_eq!(ctrl.active_count(), 0);
         assert_eq!(ctrl.frame_index(42), 1);
 

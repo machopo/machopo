@@ -9110,7 +9110,8 @@ mod tests {
             .expect("animated image scheduled");
         let (changed, next_due) = page.view.advance_animated_images(&page.dom, due);
         assert!(changed);
-        assert!(next_due.is_some());
+        // Paint backpressure: no timer is re-armed until the advanced frame paints.
+        assert!(next_due.is_none());
         assert_eq!(page.view.animated_image_frame(image_id), 1);
 
         // `canvas.drawImage` / `createImageBitmap` source immediately sees frame 1.
@@ -9124,9 +9125,11 @@ mod tests {
         });
         assert_eq!(canvas_frame, 1);
 
-        // Next lifecycle update repaints both items to frame 1 with ZERO layout and ZERO pre-paint.
+        // Next lifecycle update repaints both items to frame 1 with ZERO layout and ZERO pre-paint,
+        // and re-arms the next transition deadline.
         page.update(SIZE, 1.0);
         assert_eq!(painted_frame_indices(&page, image_id), vec![1, 1]);
+        assert!(page.view.next_animated_image_due().is_some());
         assert!(Arc::ptr_eq(
             &frag_before,
             page.view.fragment.as_ref().expect("laid out")

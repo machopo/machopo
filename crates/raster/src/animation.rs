@@ -114,14 +114,12 @@ pub fn decode_frame_rgba8(
         }
         let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes.to_vec());
         let mut decoder = AnimatedDecoder::open(&shared, apply_exif)?;
-        let mut current = 0u32;
-        loop {
-            let frame = decoder.next_frame_rgba8()?;
-            if current == frame_index {
-                return Some(frame);
+        for _ in 0..frame_index {
+            if !decoder.skip_frame() {
+                return None;
             }
-            current = current.checked_add(1)?;
         }
+        decoder.next_frame_rgba8()
     })
     .ok()
     .flatten()
@@ -710,20 +708,22 @@ impl AnimState {
                 self.next_index = 0;
             }
             let decoder = self.decoder.as_mut()?;
-            while self.next_index <= frame_index {
-                let Some((size, mut pixels)) = decoder.next_frame_rgba8() else {
+            while self.next_index < frame_index {
+                if !decoder.skip_frame() {
                     self.decoder = None;
                     self.next_index = 0;
                     return None;
-                };
-                let decoded_index = self.next_index;
-                self.next_index = self.next_index.saturating_add(1);
-                if decoded_index == frame_index {
-                    premultiply(&mut pixels);
-                    return Some(Decoded { size, pixels });
                 }
+                self.next_index = self.next_index.saturating_add(1);
             }
-            None
+            let Some((size, mut pixels)) = decoder.next_frame_rgba8() else {
+                self.decoder = None;
+                self.next_index = 0;
+                return None;
+            };
+            self.next_index = self.next_index.saturating_add(1);
+            premultiply(&mut pixels);
+            Some(Decoded { size, pixels })
         }))
         .ok()
         .flatten()
@@ -750,6 +750,15 @@ impl AnimatedDecoder {
             AvifAnimDecoder::open(bytes).map(|d| Self::Avif(Box::new(d)))
         } else {
             None
+        }
+    }
+
+    fn skip_frame(&mut self) -> bool {
+        match self {
+            Self::Gif(d) => d.skip_frame(),
+            Self::Webp(d) => d.skip_frame(),
+            Self::Apng(d) => d.skip_frame(),
+            Self::Avif(d) => d.skip_frame(),
         }
     }
 
@@ -956,7 +965,7 @@ impl GifAnimDecoder {
         decode_single_gif_frame(slice, self.header_end, gce, image_block)
     }
 
-    fn next_frame_rgba8(&mut self) -> Option<(Size, Vec<u8>)> {
+    fn advance_canvas(&mut self) -> Option<()> {
         let canvas_w = usize::try_from(self.size.width).ok()?;
         let canvas_h = usize::try_from(self.size.height).ok()?;
 
@@ -1026,6 +1035,15 @@ impl GifAnimDecoder {
         }
 
         self.pending_dispose = Some((frame.dispose, left, top, rw, rh));
+        Some(())
+    }
+
+    fn skip_frame(&mut self) -> bool {
+        self.advance_canvas().is_some()
+    }
+
+    fn next_frame_rgba8(&mut self) -> Option<(Size, Vec<u8>)> {
+        self.advance_canvas()?;
         Some((self.size, self.canvas.clone()))
     }
 }
@@ -1069,6 +1087,18 @@ impl WebpAnimDecoder {
             remaining,
             orientation,
         })
+    }
+
+    fn skip_frame(&mut self) -> bool {
+        let Some(rem) = self.remaining.checked_sub(1) else {
+            return false;
+        };
+        self.remaining = rem;
+        let Some(buf_len) = self.decoder.output_buffer_size() else {
+            return false;
+        };
+        let mut raw = vec![0u8; buf_len];
+        self.decoder.read_frame(&mut raw).is_ok()
     }
 
     fn next_frame_rgba8(&mut self) -> Option<(Size, Vec<u8>)> {
@@ -1145,7 +1175,7 @@ impl ApngAnimDecoder {
         })
     }
 
-    fn next_frame_rgba8(&mut self) -> Option<(Size, Vec<u8>)> {
+    fn advance_canvas(&mut self) -> Option<()> {
         self.remaining = self.remaining.checked_sub(1)?;
         let canvas_w = usize::try_from(self.size.width).ok()?;
         let canvas_h = usize::try_from(self.size.height).ok()?;
@@ -1268,6 +1298,15 @@ impl ApngAnimDecoder {
         }
 
         self.pending_dispose = Some((dispose, x_off, y_off, rw, rh));
+        Some(())
+    }
+
+    fn skip_frame(&mut self) -> bool {
+        self.advance_canvas().is_some()
+    }
+
+    fn next_frame_rgba8(&mut self) -> Option<(Size, Vec<u8>)> {
+        self.advance_canvas()?;
         Some((self.size, self.canvas.clone()))
     }
 }
@@ -1309,6 +1348,10 @@ impl AvifAnimDecoder {
         };
         let reader = heifer::decode_sequence_reader_with_options(cursor, &avif_options()).ok()?;
         Some(Self { reader })
+    }
+
+    fn skip_frame(&mut self) -> bool {
+        matches!(self.reader.next(), Some(Ok(_)))
     }
 
     fn next_frame_rgba8(&mut self) -> Option<(Size, Vec<u8>)> {
@@ -1836,6 +1879,163 @@ pub(crate) mod tests {
                 let _ = decode_frame_rgba8(prefix, 0, true);
                 let _ = decode_frame_rgba8(prefix, 1, true);
             }
+        }
+    }
+
+    #[test]
+    fn anim_state_skip_frame_matches_sequential_decode_across_formats() {
+        // GIF with Background and Previous disposal across 4 frames.
+        let gif = build_gif(
+            2,
+            1,
+            Some(gif::Repeat::Infinite),
+            &[
+                (
+                    10,
+                    gif::DisposalMethod::Keep,
+                    0,
+                    0,
+                    2,
+                    1,
+                    &[255, 0, 0, 255, 0, 255, 0, 255],
+                ),
+                (
+                    10,
+                    gif::DisposalMethod::Background,
+                    0,
+                    0,
+                    1,
+                    1,
+                    &[0, 0, 255, 255],
+                ),
+                (
+                    10,
+                    gif::DisposalMethod::Previous,
+                    0,
+                    0,
+                    2,
+                    1,
+                    &[255, 255, 0, 255, 255, 0, 255, 255],
+                ),
+                (
+                    10,
+                    gif::DisposalMethod::Keep,
+                    1,
+                    0,
+                    1,
+                    1,
+                    &[255, 255, 255, 255],
+                ),
+            ],
+        );
+
+        // APNG with Background, Over blend, and Previous disposal across 4 frames.
+        let apng = build_apng(
+            2,
+            1,
+            0,
+            &[
+                (
+                    10,
+                    100,
+                    png::DisposeOp::None,
+                    png::BlendOp::Source,
+                    0,
+                    0,
+                    2,
+                    1,
+                    &[255, 0, 0, 255, 0, 255, 0, 255],
+                ),
+                (
+                    10,
+                    100,
+                    png::DisposeOp::Background,
+                    png::BlendOp::Source,
+                    0,
+                    0,
+                    1,
+                    1,
+                    &[0, 0, 255, 255],
+                ),
+                (
+                    10,
+                    100,
+                    png::DisposeOp::Previous,
+                    png::BlendOp::Over,
+                    0,
+                    0,
+                    2,
+                    1,
+                    &[255, 0, 0, 128, 255, 0, 0, 128],
+                ),
+                (
+                    10,
+                    100,
+                    png::DisposeOp::None,
+                    png::BlendOp::Source,
+                    1,
+                    0,
+                    1,
+                    1,
+                    &[255, 255, 255, 255],
+                ),
+            ],
+        );
+
+        let four_frame_cases: [(&str, Vec<u8>); 2] = [("gif", gif), ("apng", apng)];
+        for (label, data) in four_frame_cases {
+            let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
+            let mut seq = AnimState::default();
+            let expected: Vec<Decoded> = (0..4)
+                .map(|i| seq.decode_frame_premultiplied(&shared, i).unwrap())
+                .collect();
+
+            // Direct jump 0 -> 3 via skip_frame() preserves disposal state.
+            let mut jump = AnimState::default();
+            let f3 = jump.decode_frame_premultiplied(&shared, 3).unwrap();
+            assert_eq!(f3.size, expected[3].size, "{label} direct jump size");
+            assert_eq!(f3.pixels, expected[3].pixels, "{label} direct jump pixels");
+
+            // Wrap around to 0, skip 1 -> decode 2, then sequential 3.
+            let f0 = jump.decode_frame_premultiplied(&shared, 0).unwrap();
+            assert_eq!(f0.pixels, expected[0].pixels, "{label} wrap to 0");
+            let f2 = jump.decode_frame_premultiplied(&shared, 2).unwrap();
+            assert_eq!(f2.pixels, expected[2].pixels, "{label} skip 1 -> 2");
+            let f3_again = jump.decode_frame_premultiplied(&shared, 3).unwrap();
+            assert_eq!(
+                f3_again.pixels, expected[3].pixels,
+                "{label} sequential 2 -> 3"
+            );
+
+            // Skipping past EOF returns None and leaves AnimState recoverable.
+            assert!(
+                jump.decode_frame_premultiplied(&shared, 5).is_none(),
+                "{label} eof"
+            );
+            let recovered = jump.decode_frame_premultiplied(&shared, 1).unwrap();
+            assert_eq!(
+                recovered.pixels, expected[1].pixels,
+                "{label} recover after eof"
+            );
+        }
+
+        // WebP and AVIF 2-frame animations: direct jump to frame 1 via skip_frame().
+        for (label, bytes) in [("webp", ANIM_WEBP_RED_BLUE), ("avif", ANIM_AVIF_RED_BLUE)] {
+            let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes.to_vec());
+            let mut seq = AnimState::default();
+            let seq0 = seq.decode_frame_premultiplied(&shared, 0).unwrap();
+            let seq1 = seq.decode_frame_premultiplied(&shared, 1).unwrap();
+
+            let mut jump = AnimState::default();
+            let skip1 = jump.decode_frame_premultiplied(&shared, 1).unwrap();
+            assert_eq!(skip1.size, seq1.size, "{label} skip->1 size");
+            assert_eq!(skip1.pixels, seq1.pixels, "{label} skip->1 pixels");
+            assert!(
+                jump.decode_frame_premultiplied(&shared, 3).is_none(),
+                "{label} eof"
+            );
+            let wrap0 = jump.decode_frame_premultiplied(&shared, 0).unwrap();
+            assert_eq!(wrap0.pixels, seq0.pixels, "{label} wrap->0");
         }
     }
 }
