@@ -186,6 +186,9 @@ pub(super) struct ChildCommit<'a> {
     /// History state with immediately adopted browser blob grants extracted
     /// when `CommitNavigation` was received.
     pub(super) history_state: Option<dom::StoredSerializedValue>,
+    /// Navigation load type (Standard / Reload / BackForward) for history
+    /// scroll restoration.
+    pub(super) navigation_type: protocol::renderer::FrameLoadType,
     /// The loader the browser gave it.
     pub(super) loader: u64,
     /// What it is sandboxed by, as the browser worked it out.
@@ -453,7 +456,7 @@ impl ActiveRoot<'_> {
         time_origin: f64,
         timing: &crate::navigation_timing::NavigationTiming,
         loader: u64,
-        bypass_cache: bool,
+        navigation_type: protocol::renderer::FrameLoadType,
         sandbox: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
         is_secure_context: bool,
@@ -466,10 +469,18 @@ impl ActiveRoot<'_> {
         answer: Responder<BrowserSender>,
     ) {
         let _span = trace_event::info_event!("commit_navigation", %url);
+        let bypass_cache =
+            navigation_type == protocol::renderer::FrameLoadType::ReloadBypassingCache;
         let document_id = crate::frame_view::next_document_id();
         let wasm = self.thread.script_engine.wasm_engine.is_some()
             && script_engine == ScriptEngineKind::Wasm;
         let had_document = self.root.render_frames.top_document().is_some();
+        if had_document {
+            // Flush the outgoing document's (and local subframes') viewport
+            // scroll offsets to the browser before `DidCommitNavigation`
+            // advances the active session history entry.
+            self.sync_scroll_state(true);
+        }
         let previous = self.top_document_url();
         let top = self
             .root
@@ -643,6 +654,11 @@ impl ActiveRoot<'_> {
             node,
             document_id,
             self.thread.system_colors,
+        );
+        view.configure_history_scroll_restoration(
+            navigation_type,
+            history.manual_scroll_restoration,
+            history.scroll_offset,
         );
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_web_fonts(self.thread.web_fonts.clone());
@@ -1458,12 +1474,25 @@ impl ActiveRoot<'_> {
                 .is_some_and(|next| next.navigation_id == document)
         });
         let token = frame.and_then(|frame| self.frame_token(frame));
-        let (Some(frame), Ok(new_url), Some(engine), Some(page)) = (
-            frame,
-            Url::parse(url),
-            self.engine.as_mut(),
-            self.page.page_id,
-        ) else {
+        let (Some(frame), Ok(new_url), Some(page)) = (frame, Url::parse(url), self.page.page_id)
+        else {
+            answer.respond(|_| RendererHostMsg::SameDocumentNavigationFailed { navigation_id });
+            return;
+        };
+        let doc_node = self
+            .doc(frame)
+            .map(|doc| doc.document.clone())
+            .and_then(|doc| {
+                self.engine
+                    .as_mut()
+                    .map(|engine| engine.dom_mut().read(|cx| cx.node_id(doc.get(cx.gc))))
+            });
+        // Flush the outgoing entry's latest viewport scroll offset before
+        // `DidCommitSameDocumentNavigation` advances the browser's active entry.
+        if let Some(doc_node) = doc_node {
+            self.sync_frame_scroll_state(doc_node, true);
+        }
+        let Some(engine) = self.engine.as_mut() else {
             answer.respond(|_| RendererHostMsg::SameDocumentNavigationFailed { navigation_id });
             return;
         };
@@ -1493,17 +1522,25 @@ impl ActiveRoot<'_> {
                 });
             }
         };
+        let target_scroll_offset = history.scroll_offset;
         if !engine.traverse_within_document(
             frame,
             url,
             history_state,
             history.manual_scroll_restoration,
+            target_scroll_offset,
             &mut committed,
         ) {
             if let Some(answer) = answer {
                 answer.respond(|_| RendererHostMsg::SameDocumentNavigationFailed { navigation_id });
             }
             return;
+        }
+        if target_scroll_offset.is_none()
+            && let Some(doc_node) = doc_node
+            && let Some((_, frame_layout)) = engine_frame(self.engine, self.root.root_frame)
+        {
+            frame_layout.view.reset_last_reported_scroll(doc_node);
         }
         self.request_next_frame_if_dom_changed();
         self.send_harness_results();
@@ -1679,6 +1716,15 @@ impl ActiveRoot<'_> {
             && let Some(token) = self.child_token(frame)
         {
             self.root.uncommitted_swapped_locals.remove(&token);
+        }
+        // Flush the outgoing child frame's (and its nested subframes') scroll
+        // offsets before replacing the view and sending `DidCommitNavigation`.
+        if navigation.is_some()
+            && let Some(old_doc) = self.doc(frame).map(|doc| doc.document.clone())
+            && let Some(engine) = self.engine.as_mut()
+        {
+            let old_doc_node = engine.dom_mut().read(|cx| cx.node_id(old_doc.get(cx.gc)));
+            self.sync_frame_scroll_state(old_doc_node, true);
         }
         let Some((parent, owner)) = self.child_parent(frame) else {
             return;
@@ -1930,6 +1976,13 @@ impl ActiveRoot<'_> {
             document_id,
             self.thread.system_colors,
         );
+        if let Some(navigation) = &navigation {
+            view.configure_history_scroll_restoration(
+                navigation.navigation_type,
+                navigation.history.manual_scroll_restoration,
+                navigation.history.scroll_offset,
+            );
+        }
         view.set_style_pool(Arc::clone(&self.thread.style_pool));
         view.set_web_fonts(self.thread.web_fonts.clone());
         let view = view.into_child(frame, owner_id);
@@ -4075,6 +4128,9 @@ impl ActiveRoot<'_> {
         } else if observed || scrolled {
             self.request_main_frame();
         }
+        if scrolled {
+            self.schedule_scroll_state_sync();
+        }
         self.tell_activation_consumed();
         self.tell_scroll_to_embedder();
     }
@@ -4470,6 +4526,7 @@ impl ActiveRoot<'_> {
         if due.is_empty() {
             return;
         }
+        self.schedule_scroll_state_sync();
         self.request_main_frame();
         let Some(engine) = self.engine.as_mut() else {
             return;
@@ -4489,9 +4546,84 @@ impl ActiveRoot<'_> {
         let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) else {
             return;
         };
-        if frame.view.document_id() == scroll.document && frame.view.apply_compositor_scroll(scroll)
-        {
+        let repaint = frame.view.document_id() == scroll.document
+            && frame.view.apply_compositor_scroll(scroll);
+        if repaint {
             self.request_main_frame();
+        }
+        self.schedule_scroll_state_sync();
+    }
+
+    /// Schedules a throttled `UpdateState` sync (~500 ms) whenever this local
+    /// root or any same-process child frame has a settled viewport scroll
+    /// offset differing from what was last reported to the browser.
+    fn schedule_scroll_state_sync(&mut self) {
+        const SCROLL_STATE_SYNC_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+        let has_dirty = engine_frame(self.engine, self.root.root_frame)
+            .is_some_and(|(_, frame)| frame.view.has_dirty_scroll_offset());
+        if has_dirty
+            && let Some(due) = std::time::Instant::now().checked_add(SCROLL_STATE_SYNC_DELAY)
+        {
+            let token = self.root.token;
+            self.thread
+                .scheduler
+                .post_internal_once_at(InternalTask::SyncScrollState(token), due);
+        }
+    }
+
+    /// Sends `RendererHostMsg::UpdateState` for every eligible dirty frame in
+    /// this local root (`force = true` flushes even unchanged settled offsets,
+    /// e.g. right before a navigation commits over a `pushState` entry).
+    pub(super) fn sync_scroll_state(&mut self, force: bool) {
+        let mut dirty = Vec::new();
+        if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
+            frame.view.collect_dirty_scroll_offsets(&mut dirty, force);
+        }
+        self.send_scroll_state_updates(dirty);
+    }
+
+    /// Like [`Self::sync_scroll_state`], scoped to the frame subtree rooted at
+    /// `document_node`.
+    fn sync_frame_scroll_state(&mut self, document_node: dom::NodeId, force: bool) {
+        let mut dirty = Vec::new();
+        if let Some((_, frame)) = engine_frame(self.engine, self.root.root_frame) {
+            frame
+                .view
+                .collect_frame_dirty_scroll_offsets(document_node, &mut dirty, force);
+        }
+        self.send_scroll_state_updates(dirty);
+    }
+
+    fn send_scroll_state_updates(&mut self, dirty: Vec<(dom::NodeId, PointF)>) {
+        if dirty.is_empty() {
+            return;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let mut updates = Vec::with_capacity(dirty.len());
+        for (doc_node, offset) in dirty {
+            let Some(frame_id) = engine.frame_of_document(doc_node) else {
+                continue;
+            };
+            let manual = engine.dom_mut().read(|cx| {
+                cx.node_by_id(doc_node)
+                    .and_then(|doc| cx.window_of(doc))
+                    .is_some_and(|w| cx.window_manual_scroll_restoration(w))
+            });
+            updates.push((frame_id, manual, offset));
+        }
+        for (frame_id, manual, offset) in updates {
+            let Some(token) = self.frame_token(frame_id) else {
+                continue;
+            };
+            if let Err(err) = self.root.to_browser.send(RendererHostMsg::UpdateState {
+                frame: token,
+                manual_scroll_restoration: manual,
+                scroll_offset: Some(protocol::Unverified::new(offset)),
+            }) {
+                tracing::debug!(?err, "UpdateState send failed");
+            }
         }
     }
 
@@ -6371,6 +6503,17 @@ impl dom_api::FrameClient for RendererFrameClient {
                 // Every frame's: a child frame's URL is the browser's too
                 // (what its reload loads).
                 if let Some(frame) = asked.frame {
+                    // Flush the outgoing entry's scroll offset before pushing
+                    // or replacing the same-document entry.
+                    if let Some(offset) = asked.scroll_offset
+                        && let Err(err) = self.to_browser.send(RendererHostMsg::UpdateState {
+                            frame,
+                            manual_scroll_restoration: asked.manual_scroll_restoration,
+                            scroll_offset: Some(protocol::Unverified::new(offset)),
+                        })
+                    {
+                        tracing::debug!(?err, "UpdateState send failed");
+                    }
                     let (wire_state, wire_blobs, blob_guards) = match state.as_ref() {
                         Some(stored) => match (
                             protocol::BoundedHistoryState::try_new(stored.bytes.clone()),
@@ -6473,6 +6616,15 @@ impl dom_api::FrameClient for RendererFrameClient {
             // `NavigateBackForward` of the window's frame), which asks.
             FrameNavigation::GoToOffset(delta) => {
                 if let Some(frame) = asked.frame {
+                    if let Some(offset) = asked.scroll_offset
+                        && let Err(err) = self.to_browser.send(RendererHostMsg::UpdateState {
+                            frame,
+                            manual_scroll_restoration: asked.manual_scroll_restoration,
+                            scroll_offset: Some(protocol::Unverified::new(offset)),
+                        })
+                    {
+                        tracing::debug!(?err, "UpdateState send failed");
+                    }
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "legacy unhandled send result"
@@ -6486,15 +6638,14 @@ impl dom_api::FrameClient for RendererFrameClient {
                 return None;
             }
             FrameNavigation::ScrollRestoration { manual } => {
-                if let Some(frame) = asked.frame {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = self.to_browser.send(RendererHostMsg::UpdateState {
+                if let Some(frame) = asked.frame
+                    && let Err(err) = self.to_browser.send(RendererHostMsg::UpdateState {
                         frame,
                         manual_scroll_restoration: *manual,
-                    });
+                        scroll_offset: None,
+                    })
+                {
+                    tracing::debug!(?err, "UpdateState send failed");
                 }
                 return None;
             }
@@ -6557,6 +6708,15 @@ impl dom_api::FrameClient for RendererFrameClient {
             tracing::warn!(?kind, "a navigation of a frame the browser doesn't know");
             return None;
         };
+        if let Some(offset) = asked.scroll_offset
+            && let Err(err) = self.to_browser.send(RendererHostMsg::UpdateState {
+                frame,
+                manual_scroll_restoration: asked.manual_scroll_restoration,
+                scroll_offset: Some(protocol::Unverified::new(offset)),
+            })
+        {
+            tracing::debug!(?err, "UpdateState send failed");
+        }
         let id = self.scheduler.next_request_id();
         let sent = self.to_browser.send(RendererHostMsg::BeginNavigation {
             frame: protocol::FrameToken::Local(frame),
@@ -6728,6 +6888,16 @@ impl dom_api::FrameClient for RendererFrameClient {
             tracing::warn!(?kind, "a navigation of a frame the browser doesn't know");
             return None;
         };
+        if !asked.initial
+            && let (protocol::FrameToken::Local(local), Some(offset)) = (frame, asked.scroll_offset)
+            && let Err(err) = self.to_browser.send(RendererHostMsg::UpdateState {
+                frame: local,
+                manual_scroll_restoration: asked.manual_scroll_restoration,
+                scroll_offset: Some(protocol::Unverified::new(offset)),
+            })
+        {
+            tracing::debug!(?err, "UpdateState send failed");
+        }
         if asked.initial
             && self.page_agent.any_enabled()
             && let (protocol::FrameToken::Local(local), Some(doc)) = (frame, asked.document)

@@ -82,7 +82,7 @@
 
 - **第 1 階段（歷史捲動還原）**：
   - `tests/wpt/metadata/html/browsers/browsing-the-web/history-traversal/scroll-restoration-order.html.ini`
-  - `tests/wpt/metadata/html/browsers/browsing-the-web/history-traversal/persisted-user-state-restoration/scroll-restoration-fragment-scrolling-cross-origin.html.ini`
+  - `html/browsers/browsing-the-web/history-traversal/persisted-user-state-restoration/scroll-restoration-fragment-scrolling-cross-origin.html`（已於第 1 階段轉綠並移除對應 `.ini`）
   - `tests/wpt/metadata/css/css-scroll-anchoring/history-restore-anchors.html.ini`
 - **第 2 階段（平滑捲動與 `scrollend`）**：
   - `tests/wpt/metadata/css/cssom-view/scroll-behavior-smooth-navigation.html.ini`

@@ -50,8 +50,8 @@ pub enum BadMessageReason {
     /// (Chromium's `RFH_CREATE_NEW_WINDOW_FROM_SANDBOXED_FRAME`: its
     /// renderer is to refuse it first).
     NewTabOfSandboxedFrame,
-    /// A scroll restoration mode (`UpdateState`) of a frame the tab
-    /// doesn't have (Chromium's comes from the frame's own host).
+    /// A scroll restoration mode or scroll offset (`UpdateState`) of a frame
+    /// the tab doesn't have (Chromium's comes from the frame's own host).
     StateOfUnknownFrame,
     /// A focus notification (`DidFocusFrame` or `FocusRemoteFrame`) naming a
     /// frame token this renderer does not own.

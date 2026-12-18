@@ -435,6 +435,58 @@ pub trait FrameLayout: Any {
         let _ = (document, element);
     }
 
+    /// Scrolls `element` of `document` into view as a fragment target
+    /// immediately against the current layout (for synchronous same-document
+    /// history traversal before `hashchange`). Falls back to
+    /// [`Self::scroll_to_fragment`] by default.
+    fn scroll_to_fragment_now(&mut self, document: NodeId, element: NodeId) {
+        self.scroll_to_fragment(document, element);
+    }
+
+    /// Current viewport scroll offset (CSS px) eligible for persisting to
+    /// session history for `document`, or `None` if `document` has not yet
+    /// settled initial history restoration.
+    fn history_scroll_offset(&self, document: NodeId) -> Option<PointF> {
+        let _ = document;
+        None
+    }
+
+    /// Restores a persisted session-history viewport scroll offset for
+    /// `document` immediately against the current layout (clamped to the
+    /// scrollable range, cancelling any pending fragment scroll).
+    fn restore_scroll_offset(&mut self, document: NodeId, offset: PointF) {
+        let _ = (document, offset);
+    }
+
+    /// Updates `document`'s scroll restoration mode (`"manual"` vs `"auto"`)
+    /// so a loading document can suppress pending history or fragment scrolls
+    /// if script switches to `"manual"` before restoration finishes.
+    fn set_manual_scroll_restoration(&mut self, document: NodeId, manual: bool) {
+        let _ = (document, manual);
+    }
+
+    /// Whether `document` should perform initial `#fragment` scrolling after
+    /// `DOMContentLoaded` (`false` when history restoration is `"manual"` or a
+    /// persisted scroll offset takes precedence).
+    fn should_scroll_to_fragment(&self, document: NodeId) -> bool {
+        let _ = document;
+        true
+    }
+
+    /// Whether `document` still has an unapplied cross-document history scroll
+    /// offset awaiting a post-`load` final layout pass.
+    fn has_pending_history_scroll(&self, document: NodeId) -> bool {
+        let _ = document;
+        false
+    }
+
+    /// Finalizes any remaining cross-document history scroll restoration for
+    /// `document` once its `load` event has completed, clearing the pending
+    /// target so later DOM mutations are not overridden.
+    fn finish_history_scroll_restoration(&mut self, document: NodeId) {
+        let _ = document;
+    }
+
     /// Child frame `frame` gone with its iframe, and the frames in it with
     /// it: no longer shown (Blink's `LocalFrame::Detach` disposes of its
     /// `LocalFrameView`). Nothing by default.

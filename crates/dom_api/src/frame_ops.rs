@@ -25,6 +25,13 @@ pub fn navigate_child<H: ScriptHost>(
 ) -> Option<url::Url> {
     let wanted = host.with_frames(|_, dom| dom.request_stacks_wanted());
     let stack = wanted.then(|| host.script_stack()).flatten();
+    let child_scroll_offset = host.read(|cx| {
+        let owner_node = owner.get(cx.gc);
+        let child_doc = cx.content_document(owner_node)?;
+        let child_id = cx.node_id(child_doc);
+        cx.lend_layout(child_doc, |layout| layout.history_scroll_offset(child_id))
+            .flatten()
+    });
     // The document of the frame here whose navigation its host took.
     let mut sent = None;
     let fragment = host.with_frames(|frames, dom| {
@@ -44,8 +51,13 @@ pub fn navigate_child<H: ScriptHost>(
             let (id, initial, frame_document) = (frame.id, frame.initial, frame.document.clone());
             let local_root = frames.local_root_of(dom, id)?;
             let parent = dom.read(|cx| crate::frame_tree::local_parent(cx, id));
-            let here = dom.read(|cx| {
-                crate::child_navigation_here(cx, frame_document.get(cx.gc), &navigation)
+            let (here, manual_scroll_restoration) = dom.read(|cx| {
+                let doc = frame_document.get(cx.gc);
+                (
+                    crate::child_navigation_here(cx, doc, &navigation),
+                    cx.window_of(doc)
+                        .is_some_and(|w| cx.window_manual_scroll_restoration(w)),
+                )
             });
             let token = frames.token(dom, id);
             let asked = crate::ChildNavigationAsked {
@@ -58,6 +70,8 @@ pub fn navigate_child<H: ScriptHost>(
                 here: here.is_some(),
                 stack: stack.as_deref(),
                 has_user_activation,
+                manual_scroll_restoration,
+                scroll_offset: if initial { None } else { child_scroll_offset },
             };
             let begin_id = frames
                 .local_root_data_mut(local_root)
@@ -131,6 +145,8 @@ pub fn navigate_child<H: ScriptHost>(
             here: false,
             stack: stack.as_deref(),
             has_user_activation,
+            manual_scroll_restoration: false,
+            scroll_offset: None,
         };
         if let Some(client) = frames
             .local_root_data_mut(local_root)
@@ -1411,12 +1427,17 @@ impl<E: FrameEngine> Frames<E> {
             navigation,
             dom::ReferrerPolicy::Default,
             false,
+            None,
         );
     }
 
     /// [`Self::navigate`] carrying an explicit element-level referrer policy
     /// and `noreferrer` flag (for hyperlink activation). Whether its host
     /// took it, to another document: booked on the frame.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "navigation request fields forwarded from DOM to FrameClient"
+    )]
     pub fn navigate_with_referrer(
         &mut self,
         dom: &mut Dom,
@@ -1425,14 +1446,18 @@ impl<E: FrameEngine> Frames<E> {
         navigation: dom::FrameNavigation,
         referrer_policy: dom::ReferrerPolicy,
         noreferrer: bool,
+        scroll_offset: Option<gfx::PointF>,
     ) -> bool {
-        let (id, by, has_user_activation) = dom.read(|cx| {
+        let (id, by, has_user_activation, manual_scroll_restoration) = dom.read(|cx| {
+            let doc = document.get(cx.gc);
             let initiator = initiator.get(cx.gc);
             (
-                cx.node_id(document.get(cx.gc)),
+                cx.node_id(doc),
                 cx.node_id(initiator),
                 cx.window_of(initiator)
                     .is_some_and(|window| cx.has_transient_activation(window)),
+                cx.window_of(doc)
+                    .is_some_and(|window| cx.window_manual_scroll_restoration(window)),
             )
         });
         let Some((frame, local_root)) = self
@@ -1468,6 +1493,8 @@ impl<E: FrameEngine> Frames<E> {
             has_user_activation,
             referrer_policy: effective_request_policy,
             noreferrer,
+            manual_scroll_restoration,
+            scroll_offset,
         };
         let begin_id = self
             .local_root_data_mut(local_root)

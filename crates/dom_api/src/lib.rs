@@ -242,6 +242,7 @@ pub use fullscreen::{
     handle_browser_enter_fullscreen, handle_browser_exit_fullscreen,
     handle_browser_fullscreen_rejected, run_fullscreen_steps,
 };
+pub use gfx::PointF;
 pub use history::{
     can_have_url_rewritten, fragment_target, indicated_element, restore_history,
     traverse_within_document, update_target_element,
@@ -489,6 +490,48 @@ impl<'a, 'gc> ApiCx<'a, 'gc> {
         }
         let document = self.node_id(self.document_of(node));
         self.lend_document_layout(document, f)
+    }
+
+    /// Requests a navigation of `document`'s frame, snapshotting its current
+    /// history-eligible viewport scroll offset from layout before queuing.
+    pub(crate) fn request_navigation(
+        &self,
+        document: NodeRef<'gc>,
+        navigation: dom::FrameNavigation,
+    ) {
+        self.request_navigation_with_referrer(
+            document,
+            dom::NavigationInitiator::Document(document),
+            navigation,
+            dom::ReferrerPolicy::Default,
+            false,
+        );
+    }
+
+    /// Requests a navigation of `document`'s frame with explicit initiator,
+    /// referrer policy, and `noreferrer` flag, snapshotting its current
+    /// history-eligible viewport scroll offset from layout before queuing.
+    pub(crate) fn request_navigation_with_referrer(
+        &self,
+        document: NodeRef<'gc>,
+        initiator: dom::NavigationInitiator<'gc>,
+        navigation: dom::FrameNavigation,
+        referrer_policy: dom::ReferrerPolicy,
+        noreferrer: bool,
+    ) {
+        let scroll_offset = self
+            .lend_layout(document, |layout| {
+                layout.history_scroll_offset(self.node_id(document))
+            })
+            .flatten();
+        self.dom.request_navigation_with_scroll_offset(
+            document,
+            initiator,
+            navigation,
+            referrer_policy,
+            noreferrer,
+            scroll_offset,
+        );
     }
 
     /// Whether `element` is an HTML element in an HTML document: whose

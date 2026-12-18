@@ -974,6 +974,7 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
                 state: None,
                 blobs: protocol::BoundedHistoryBlobs::new(),
                 manual_scroll_restoration: false,
+                scroll_offset: None,
             },
             navigation_start: ipc::TimeTicks::now(),
             loaded: None,

@@ -35,16 +35,20 @@ use net::policy_container::PolicyContainer;
 /// Renderer-authored history entry state stored behind [`OriginBound`] so it
 /// cannot be sent over IPC or have its blobs exported to a document of another
 /// origin.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SavedHistoryState {
     pub(crate) state: Option<protocol::BoundedHistoryState>,
     pub(crate) blobs: Option<crate::storage_partition::ResolvedBlobs>,
     pub(crate) manual_scroll_restoration: bool,
+    pub(crate) scroll_offset: Option<gfx::PointF>,
 }
 
 impl SavedHistoryState {
     fn is_empty(&self) -> bool {
-        self.state.is_none() && self.blobs.is_none() && !self.manual_scroll_restoration
+        self.state.is_none()
+            && self.blobs.is_none()
+            && !self.manual_scroll_restoration
+            && self.scroll_offset.is_none()
     }
 }
 
@@ -54,6 +58,12 @@ impl AccountedBytes for SavedHistoryState {
         let blob_bytes = self.blobs.as_ref().map_or(0, |b| b.inline_bytes());
         state_bytes.saturating_add(blob_bytes)
     }
+
+    fn evict_accounted_bytes(&mut self) -> bool {
+        self.state = None;
+        self.blobs = None;
+        self.is_empty()
+    }
 }
 
 fn build_saved_history(
@@ -61,11 +71,13 @@ fn build_saved_history(
     state: Option<protocol::BoundedHistoryState>,
     blobs: Option<crate::storage_partition::ResolvedBlobs>,
     manual_scroll_restoration: bool,
+    scroll_offset: Option<gfx::PointF>,
 ) -> Option<OriginBound<SavedHistoryState>> {
     let saved = SavedHistoryState {
         state,
         blobs,
         manual_scroll_restoration,
+        scroll_offset,
     };
     if saved.is_empty() {
         return None;
@@ -75,7 +87,7 @@ fn build_saved_history(
 
 /// `content::FrameNavigationEntry`: a frame's history item, which the
 /// entries it is in share.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FrameNavigationEntry {
     /// Its item sequence number: the controller's name for it.
     pub item: u64,
@@ -142,6 +154,12 @@ impl FrameNavigationEntry {
             .as_ref()
             .and_then(|saved| saved.as_for_origin(origin))
             .is_some_and(|saved| saved.manual_scroll_restoration)
+    }
+
+    /// Returns the persisted viewport scroll offset iff it was authored by
+    /// `origin`.
+    pub fn scroll_offset_for(&self, origin: &url::Origin) -> Option<gfx::PointF> {
+        self.saved.as_ref()?.as_for_origin(origin)?.scroll_offset
     }
 
     pub(crate) fn saved_clone(&self) -> Option<OriginBound<SavedHistoryState>> {
@@ -526,6 +544,7 @@ impl NavigationController {
         {
             params.state = saved.state;
             params.manual_scroll_restoration = saved.manual_scroll_restoration;
+            params.scroll_offset = saved.scroll_offset;
         }
         params
     }
@@ -565,6 +584,7 @@ impl NavigationController {
                 state: None,
                 blobs: protocol::BoundedHistoryBlobs::new(),
                 manual_scroll_restoration: false,
+                scroll_offset: None,
                 index: count(index),
                 length: count(length),
                 // `WebContents`'s, which goes in as it commits.
@@ -1027,7 +1047,7 @@ impl NavigationController {
             if path.is_empty() {
                 let entry = self.new_entry(url, 0, false, origin.clone());
                 let item = self.items.get_mut(&entry.root.item).expect("just made");
-                item.saved = build_saved_history(origin, state, state_blobs, false);
+                item.saved = build_saved_history(origin, state, state_blobs, false, None);
                 let evicted = self.push(entry);
                 self.enforce_state_budget();
                 return evicted;
@@ -1039,10 +1059,12 @@ impl NavigationController {
             .root
             .find(&path)
             .map(|node| self.item(node.item).clone());
-        let prev_manual = origin
+        let (prev_manual, prev_scroll_offset) = origin
             .as_ref()
             .and_then(|origin| before.as_ref()?.saved.as_ref()?.as_for_origin(origin))
-            .is_some_and(|saved| saved.manual_scroll_restoration);
+            .map_or((false, None), |saved| {
+                (saved.manual_scroll_restoration, saved.scroll_offset)
+            });
         match before {
             Some(before) if replace => {
                 let item = self.items.get_mut(&before.item).expect("an entry's");
@@ -1050,14 +1072,20 @@ impl NavigationController {
                 if origin.is_some() {
                     item.origin = origin.clone();
                 }
-                item.saved = build_saved_history(origin, state, state_blobs, prev_manual);
+                item.saved = build_saved_history(
+                    origin,
+                    state,
+                    state_blobs,
+                    prev_manual,
+                    prev_scroll_offset,
+                );
                 self.enforce_state_budget();
                 return 0;
             }
             None if replace => {
                 let item = self.new_item(url, 0, origin.clone());
                 let entry_item = self.items.get_mut(&item).expect("just made");
-                entry_item.saved = build_saved_history(origin, state, state_blobs, false);
+                entry_item.saved = build_saved_history(origin, state, state_blobs, false, None);
                 self.entries[current].root.place(&path, item);
                 self.sweep();
                 self.enforce_state_budget();
@@ -1069,7 +1097,7 @@ impl NavigationController {
         let mut root = base.root.clone_live(tree, tree.root());
         let title = base.title.clone();
         let item = self.item_numbers.get_next();
-        let saved = build_saved_history(origin.clone(), state, state_blobs, prev_manual);
+        let saved = build_saved_history(origin.clone(), state, state_blobs, prev_manual, None);
         self.items.insert(
             item,
             FrameNavigationEntry {
@@ -1275,9 +1303,10 @@ impl NavigationController {
         }
     }
 
-    /// `frame`'s scroll restoration mode in the current entry
-    /// (`UpdateState`): nothing for a frame with no place there (one
-    /// showing its initial `about:blank`).
+    /// `frame`'s scroll restoration mode and optional persisted viewport scroll
+    /// offset in the current entry (`UpdateState`): nothing for a frame with no
+    /// place there (one showing its initial `about:blank`). When `scroll_offset`
+    /// is `None`, any previously stored scroll offset is preserved.
     #[expect(
         clippy::indexing_slicing,
         clippy::expect_used,
@@ -1287,11 +1316,12 @@ impl NavigationController {
                   is in `items` (`new_item` puts it there, `sweep` drops only those no place \
                   names)"
     )]
-    pub(crate) fn set_manual_scroll_restoration(
+    pub(crate) fn update_state(
         &mut self,
         tree: &FrameTree,
         frame: FrameTreeNodeId,
         manual: bool,
+        scroll_offset: Option<gfx::PointF>,
     ) {
         let Some(current) = self.current else {
             return;
@@ -1312,22 +1342,36 @@ impl NavigationController {
         {
             Some(saved) => {
                 saved.manual_scroll_restoration = manual;
+                if let Some(offset) = scroll_offset {
+                    saved.scroll_offset = Some(offset);
+                }
                 if saved.is_empty() {
                     item.saved = None;
                 }
             }
-            None if manual => {
+            None if manual || scroll_offset.is_some() => {
                 item.saved = Some(OriginBound::new(
                     origin,
                     SavedHistoryState {
                         state: None,
                         blobs: None,
-                        manual_scroll_restoration: true,
+                        manual_scroll_restoration: manual,
+                        scroll_offset,
                     },
                 ));
             }
             None => {}
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_manual_scroll_restoration(
+        &mut self,
+        tree: &FrameTree,
+        frame: FrameTreeNodeId,
+        manual: bool,
+    ) {
+        self.update_state(tree, frame, manual, None);
     }
 
     /// The title of the entry shown.
@@ -1529,7 +1573,13 @@ impl NavigationController {
                 if let Some(item) = self.items.get_mut(&item_id) {
                     let bytes = item.saved_bytes();
                     if bytes > 0 {
-                        item.saved = None;
+                        if item
+                            .saved
+                            .as_mut()
+                            .is_some_and(OriginBound::evict_accounted_bytes)
+                        {
+                            item.saved = None;
+                        }
                         total = total.saturating_sub(bytes);
                     }
                 }
@@ -2981,7 +3031,7 @@ mod tests {
         // Entries 2 (current) and 3 remain!
         let item0 = controller.entry(0).unwrap().root().item;
         controller.items.get_mut(&item0).unwrap().saved =
-            build_saved_history(Some(origin.clone()), mk_state(9, 10), None, false);
+            build_saved_history(Some(origin.clone()), mk_state(9, 10), None, false, None);
         controller.enforce_state_budget_to(2 * chunk);
         assert_eq!(controller.entry(0).unwrap().root().state_for(&origin), None);
         assert_eq!(controller.entry(4).unwrap().root().state_for(&origin), None);
@@ -3068,6 +3118,193 @@ mod tests {
                 .item_at(&tree, root, 0)
                 .map(|item| item.url.as_str()),
             Some("https://a.test/one#restored")
+        );
+    }
+
+    #[test]
+    fn scroll_offset_persists_survives_state_budget_eviction_and_isolates_origins() {
+        let mut tree = new_tree();
+        let root = tree.root();
+        let origin_a = url::Url::parse("https://a.test/").unwrap().origin();
+        let origin_b = url::Url::parse("https://b.test/").unwrap().origin();
+        let mut controller = NavigationController::default();
+
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            1,
+            NavigationType::NewEntry,
+            "https://a.test/one",
+            origin_a.clone(),
+        );
+
+        // Persist scroll offset on entry 0 and verify Reload & BackForward see it.
+        let pos0 = gfx::PointF::new(12.0, 340.0);
+        controller.update_state(&tree, root, false, Some(pos0));
+        assert_eq!(
+            controller
+                .entry_params(&tree, root, NavigationType::Reload)
+                .scroll_offset,
+            Some(pos0)
+        );
+        assert_eq!(
+            controller
+                .entry_params(&tree, root, NavigationType::HistoryIndex(0))
+                .scroll_offset,
+            Some(pos0)
+        );
+        // Fresh navigations never carry a previous entry's scroll offset.
+        assert_eq!(
+            controller
+                .entry_params(&tree, root, NavigationType::NewEntry)
+                .scroll_offset,
+            None
+        );
+
+        // Changing scrollRestoration with scroll_offset=None preserves stored offset.
+        controller.update_state(&tree, root, true, None);
+        assert!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .manual_scroll_restoration_for(&origin_a)
+        );
+        assert_eq!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .scroll_offset_for(&origin_a),
+            Some(pos0)
+        );
+
+        // replaceState preserves both manual_scroll_restoration and scroll_offset.
+        let big = Some(protocol::BoundedHistoryState::try_new(vec![b'x'; 2048]).unwrap());
+        controller.did_commit_same_document_with_blobs(
+            &tree,
+            root,
+            "https://a.test/one#r".into(),
+            true,
+            big.clone(),
+            None,
+        );
+        assert!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .manual_scroll_restoration_for(&origin_a)
+        );
+        assert_eq!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .scroll_offset_for(&origin_a),
+            Some(pos0)
+        );
+
+        // pushState keeps entry 0's scroll_offset and starts entry 1 with scroll_offset=None.
+        controller.did_commit_same_document_with_blobs(
+            &tree,
+            root,
+            "https://a.test/one#2".into(),
+            false,
+            big,
+            None,
+        );
+        assert_eq!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .scroll_offset_for(&origin_a),
+            Some(pos0)
+        );
+        assert!(
+            controller
+                .entry(1)
+                .unwrap()
+                .root()
+                .manual_scroll_restoration_for(&origin_a)
+        );
+        assert_eq!(
+            controller
+                .entry(1)
+                .unwrap()
+                .root()
+                .scroll_offset_for(&origin_a),
+            None
+        );
+
+        // 64 MiB state budget eviction clears entry 0's bulky `state` while
+        // preserving its `manual_scroll_restoration` and `scroll_offset`.
+        controller.enforce_state_budget_to(0);
+        assert_eq!(
+            controller.entry(0).unwrap().root().state_for(&origin_a),
+            None
+        );
+        assert!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .manual_scroll_restoration_for(&origin_a)
+        );
+        assert_eq!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .scroll_offset_for(&origin_a),
+            Some(pos0)
+        );
+
+        // Cross-origin unwrapping sees neither state nor scroll_offset.
+        let (wire, bound) =
+            controller.entry_params_with_saved(&tree, root, NavigationType::HistoryIndex(0));
+        assert_eq!(wire.scroll_offset, None);
+        assert!(
+            bound
+                .clone()
+                .and_then(|b| b.into_for_origin(&origin_b))
+                .is_none()
+        );
+        assert_eq!(
+            bound
+                .and_then(|b| b.into_for_origin(&origin_a))
+                .unwrap()
+                .scroll_offset,
+            Some(pos0)
+        );
+
+        // Cross-origin reuse on BackForward wipes origin-bound saved metadata.
+        commit_origin(
+            &mut controller,
+            &mut tree,
+            root,
+            2,
+            NavigationType::HistoryIndex(0),
+            "https://b.test/redirected",
+            origin_b.clone(),
+        );
+        assert_eq!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .scroll_offset_for(&origin_a),
+            None
+        );
+        assert_eq!(
+            controller
+                .entry(0)
+                .unwrap()
+                .root()
+                .scroll_offset_for(&origin_b),
+            None
         );
     }
 }

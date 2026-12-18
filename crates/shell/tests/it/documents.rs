@@ -842,10 +842,11 @@ fn animations_of_a_frame_made_while_starting_others() {
 /// navigation to a fragment scrolls with the next frames and fires
 /// `popstate` as the setter returns, then `hashchange` in a task; `history.back()` is the browser's
 /// traversal, whose `popstate` has the entry's state (`history.state`'s
-/// object) and which scrolls to the fragment unless the mode is manual.
+/// object) and which restores the entry's saved scroll position unless the
+/// mode is manual.
 #[test]
 fn history_through_the_browser() {
-    for (mode, scrolled) in [("auto", "true"), ("manual", "false")] {
+    for (mode, expected_y) in [("auto", "500"), ("manual", "0")] {
         let url = site(
             &format!("history-{mode}"),
             &[(
@@ -862,6 +863,7 @@ fn history_through_the_browser() {
                        log.push(location.hash, history.state.n, history.state === history.state, history.length);\
                        frames(2, () => {{\
                          log.push(scrollY);\
+                         scrollTo(0, 500);\
                          addEventListener('hashchange', (e) => log.push('hashchange ' + e.newURL.split('#')[1]), {{ once: true }});\
                          addEventListener('popstate', (e) => log.push('popstate ' + e.state), {{ once: true }});\
                          location.hash = '#far2';\
@@ -870,7 +872,7 @@ fn history_through_the_browser() {
                            log.push(scrollY > 3000);\
                            scrollTo(0, 0);\
                            addEventListener('popstate', (e) => frames(2, () => {{\
-                             log.push('back ' + location.hash, e.state.n, e.state === history.state, scrollY > 0);\
+                             log.push('back ' + location.hash, e.state.n, e.state === history.state, Math.round(scrollY));\
                              testRunner.reportHarnessResults(log.join(' / '));\
                            }}));\
                            history.back();\
@@ -883,7 +885,7 @@ fn history_through_the_browser() {
         assert_eq!(
             run(&url),
             format!(
-                "#far / 1 / true / 2 / 0 / popstate null / #far2 / hashchange far2 / true / back #far / 1 / true / {scrolled}"
+                "#far / 1 / true / 2 / 0 / popstate null / #far2 / hashchange far2 / true / back #far / 1 / true / {expected_y}"
             ),
             "{mode}"
         );

@@ -3271,8 +3271,9 @@ impl CommitParams {
     /// Unwraps and applies `saved_history` onto `self.history` iff its
     /// authoring origin matches `origin`, returning any resolved blobs to
     /// export. On mismatch (cross-origin redirect, error page, newly sandboxed
-    /// opaque origin), resets `history.state`, `history.blobs`, and
-    /// `manual_scroll_restoration` to defaults and returns `None`.
+    /// opaque origin), resets `history.state`, `history.blobs`,
+    /// `manual_scroll_restoration`, and `scroll_offset` to defaults and
+    /// returns `None`.
     pub(crate) fn apply_saved_history_for_origin(
         &mut self,
         origin: &url::Origin,
@@ -3280,12 +3281,14 @@ impl CommitParams {
         self.history.state = None;
         self.history.blobs.clear();
         self.history.manual_scroll_restoration = false;
+        self.history.scroll_offset = None;
         let saved = self
             .saved_history
             .take()
             .and_then(|bound| bound.into_for_origin(origin))?;
         self.history.state = saved.state;
         self.history.manual_scroll_restoration = saved.manual_scroll_restoration;
+        self.history.scroll_offset = saved.scroll_offset;
         saved.blobs
     }
 

@@ -113,13 +113,16 @@ pub enum BlobUrlRequest {
 /// A navigation script asked for (`location`, `history`): of the frame
 /// showing `document`, asked for by `initiator`'s (HTML's source
 /// document; `document` itself for what isn't asked by another).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NavigationRequest {
     pub document: NodeId,
     pub initiator: NodeId,
     pub navigation: FrameNavigation,
     pub referrer_policy: crate::ReferrerPolicy,
     pub noreferrer: bool,
+    /// Snapshotted viewport scroll offset of `document` at the moment the
+    /// navigation was requested, if eligible for persisting to session history.
+    pub scroll_offset: Option<gfx::PointF>,
 }
 
 /// A navigation of a frame of another process to `url`, asked for by
@@ -472,6 +475,27 @@ impl<'gc> Cx<'_, 'gc> {
         referrer_policy: crate::ReferrerPolicy,
         noreferrer: bool,
     ) {
+        self.request_navigation_with_scroll_offset(
+            document,
+            initiator,
+            navigation,
+            referrer_policy,
+            noreferrer,
+            None,
+        );
+    }
+
+    /// `request_navigation_with_referrer` also recording the frame's
+    /// snapshotted viewport scroll offset right before leaving the entry.
+    pub fn request_navigation_with_scroll_offset(
+        &self,
+        document: NodeRef<'gc>,
+        initiator: NavigationInitiator<'gc>,
+        navigation: FrameNavigation,
+        referrer_policy: crate::ReferrerPolicy,
+        noreferrer: bool,
+        scroll_offset: Option<gfx::PointF>,
+    ) {
         let initiator = match initiator {
             NavigationInitiator::Document(initiator) => initiator,
             NavigationInitiator::Context(context) => self
@@ -486,6 +510,7 @@ impl<'gc> Cx<'_, 'gc> {
             navigation,
             referrer_policy,
             noreferrer,
+            scroll_offset,
         });
         state.navigations.set(navigations);
         self.changes

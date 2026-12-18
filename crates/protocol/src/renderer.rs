@@ -276,7 +276,7 @@ impl Default for VisualProperties {
 /// What the session history has of the entry a commit shows, and where it
 /// is (Chromium's `CommitNavigationParams`: the entry's `PageState`,
 /// `current_history_list_offset` and `current_history_list_length`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct HistoryEntryParams {
     /// The classic history API's state, as the renderer's engine serialized
     /// it; `None` is `null`.
@@ -288,6 +288,9 @@ pub struct HistoryEntryParams {
     pub blobs: crate::BoundedHistoryBlobs,
     /// Its scroll restoration mode is `"manual"`.
     pub manual_scroll_restoration: bool,
+    /// Persisted viewport scroll offset (CSS px) to restore when traversing
+    /// to or reloading this entry with `"auto"` scroll restoration.
+    pub scroll_offset: Option<gfx::PointF>,
     /// The entry's index, and how many entries there are.
     pub index: u32,
     pub length: u32,
@@ -2547,12 +2550,17 @@ pub enum RendererHostMsg {
         frame: crate::LocalFrameToken,
         name: crate::BoundedFrameName,
     },
-    /// `FrameHost::UpdateState`: script in `frame` changed its item's
-    /// scroll restoration mode in the current entry
-    /// (`history.scrollRestoration`).
+    /// `FrameHost::UpdateState`: `frame` updated its item's scroll restoration
+    /// mode (`history.scrollRestoration`) and/or persisted viewport scroll
+    /// offset (`PageState`) in the current entry. `scroll_offset` is `None`
+    /// when the frame is not yet ready to report an offset (e.g. before first
+    /// layout or while history scroll restoration is still pending), avoiding
+    /// overwriting a stored offset with `(0, 0)`.
+    /// @boundary size=bounded(fixed); retain=history; auth=frame-owner
     UpdateState {
         frame: crate::LocalFrameToken,
         manual_scroll_restoration: bool,
+        scroll_offset: Option<crate::Unverified<gfx::PointF>>,
     },
     /// `blink.mojom.LocalFrameHost::Stop`: script called `window.stop()` on
     /// `frame`, requesting that non-traversal pending navigations and active

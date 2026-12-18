@@ -461,6 +461,7 @@ fn spoofed_renderer_id_cannot_mutate_or_kill_main_renderer() {
         RendererHostMsg::UpdateState {
             frame: main_token,
             manual_scroll_restoration: true,
+            scroll_offset: None,
         },
         RendererHostMsg::DidCommitSameDocumentNavigation {
             frame: main_token,

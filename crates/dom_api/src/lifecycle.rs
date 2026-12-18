@@ -215,8 +215,29 @@ pub fn document_ready<H: ScriptHost>(
                 fire_load(host, &window, &target);
                 mark(host, NavigationMilestone::LoadEventEnd);
             }
-            // HTML's completely loaded: its `load` is over.
-            host.read(|cx| cx.set_completely_loaded(document.get(cx.gc)));
+            // HTML's completely loaded: its `load` is over. If a history
+            // scroll restoration is still pending (e.g. awaiting content built
+            // during `load` or a page shorter than the saved offset), perform
+            // one final layout pass and clear the pending target.
+            let needs_final_restore = host.mutate(|cx| {
+                let doc = document.get(cx.gc);
+                cx.set_completely_loaded(doc);
+                let id = cx.node_id(doc);
+                let mut pending = false;
+                cx.lend_layout(doc, |layout| {
+                    pending = layout.has_pending_history_scroll(id);
+                });
+                pending
+            });
+            if needs_final_restore {
+                host.mutate(|cx| {
+                    let doc = document.get(cx.gc);
+                    let id = cx.node_id(doc);
+                    cx.with_layout(doc, |layout| {
+                        layout.finish_history_scroll_restoration(id);
+                    });
+                });
+            }
             // Navigation Timing's "queue the navigation timing entry": its
             // observers have it once its `load` is over.
             crate::performance::load_ended(host, document);

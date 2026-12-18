@@ -598,6 +598,12 @@ pub struct ChildNavigationAsked<'a> {
     /// (HTML's `has transient activation`, read without consuming), for
     /// Fetch Metadata's `Sec-Fetch-User`.
     pub has_user_activation: bool,
+    /// Current `history.scrollRestoration == "manual"` of the navigated local
+    /// child frame (`false` for remote child frames).
+    pub manual_scroll_restoration: bool,
+    /// Persisted viewport scroll offset of the navigated local child frame
+    /// right before leaving the current entry, if eligible.
+    pub scroll_offset: Option<gfx::PointF>,
 }
 
 /// Maximum combined `max_byte_length` (1 GiB) across all resizable
@@ -880,6 +886,11 @@ pub struct NavigationAsked<'a> {
     pub referrer_policy: protocol::network::ReferrerPolicy,
     /// Whether the navigation came from a `rel="noreferrer"` hyperlink.
     pub noreferrer: bool,
+    /// Current `history.scrollRestoration == "manual"` of the navigated frame.
+    pub manual_scroll_restoration: bool,
+    /// Persisted viewport scroll offset of the navigated frame right before
+    /// leaving the current entry, if eligible.
+    pub scroll_offset: Option<gfx::PointF>,
 }
 
 /// Where a `fetch()` comes from, as the engine knows it as it is sent:
@@ -2142,9 +2153,10 @@ pub trait ScriptEngine: ParserHost {
 
     /// The browser's traversal to another entry of `frame`'s document
     /// (`traverse_within_document`): its URL `url`, its history's state
-    /// (serialized; none: `null`) and scroll restoration mode; `committed`
-    /// called then, before `popstate` fires (for the host to tell the
-    /// browser first), `hashchange` in a task if the fragment changed.
+    /// (serialized; none: `null`), scroll restoration mode, and persisted
+    /// viewport scroll offset; `committed` called then, before `popstate`
+    /// fires (for the host to tell the browser first), scroll restored after
+    /// `popstate` and before `hashchange` in a task if the fragment changed.
     /// Whether the frame shows a document with a window.
     fn traverse_within_document(
         &mut self,
@@ -2152,6 +2164,7 @@ pub trait ScriptEngine: ParserHost {
         url: &str,
         state: Option<dom::StoredSerializedValue>,
         manual_scroll_restoration: bool,
+        scroll_offset: Option<gfx::PointF>,
         committed: &mut dyn FnMut(),
     ) -> bool;
 

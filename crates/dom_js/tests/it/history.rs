@@ -405,6 +405,7 @@ fn the_hosts_traversal_and_restored_state() {
         "https://example.test/a.html#y",
         Some(state.clone()),
         true,
+        None,
         &mut || {}
     ));
     assert_eq!(page.eval("log.join()"), "7,true,#y,y,manual");

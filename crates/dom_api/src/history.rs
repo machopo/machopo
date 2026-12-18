@@ -357,6 +357,10 @@ pub(crate) fn set_scroll_restoration<'gc>(
         _ => return Ok(()),
     };
     cx.set_history_manual_scroll_restoration(this, manual);
+    let document_id = cx.node_id(document);
+    cx.lend_layout(document, |layout| {
+        layout.set_manual_scroll_restoration(document_id, manual);
+    });
     cx.request_navigation(document, FrameNavigation::ScrollRestoration { manual });
     Ok(())
 }
@@ -788,6 +792,7 @@ pub(crate) fn update_navigations<H: ScriptHost>(host: &mut H) {
                 request.navigation,
                 request.referrer_policy,
                 request.noreferrer,
+                request.scroll_offset,
             )
         });
         // On its way to another document, the one it leaves is aborted
@@ -842,11 +847,13 @@ fn flush_forwarded_window_messages<H: ScriptHost>(host: &mut H, document: &NodeR
 /// The host's traversal to another entry of `document` (HTML's "update
 /// document for history step application"; Blink's
 /// `CommitSameDocumentNavigation` of a history navigation): its URL is
-/// `url`, its history's state `state` and mode `manual`, its target
-/// element the fragment's; `committed` is called, then `popstate` fires
-/// (Blink tells the browser of the commit, `DidFinishSameDocumentNavigation`,
-/// before it dispatches `popstate`: what its handlers ask of the browser
-/// comes after); `hashchange` is queued if the fragment changed. Whether
+/// `url`, its history's state `state`, mode `manual`, and persisted viewport
+/// scroll offset `scroll_offset`, its target element the fragment's;
+/// `committed` is called, then `popstate` fires (Blink tells the browser of
+/// the commit, `DidFinishSameDocumentNavigation`, before it dispatches
+/// `popstate`: what its handlers ask of the browser comes after); scroll
+/// position is restored immediately after `popstate` (reading the latest
+/// `scrollRestoration` mode) before the queued `hashchange` task runs. Whether
 /// the document has a window.
 pub fn traverse_within_document<H: ScriptHost>(
     host: &mut H,
@@ -854,6 +861,7 @@ pub fn traverse_within_document<H: ScriptHost>(
     url: &str,
     state: Option<dom::StoredSerializedValue>,
     manual: bool,
+    scroll_offset: Option<gfx::PointF>,
     committed: &mut dyn FnMut(),
 ) -> bool {
     let Ok(new_url) = Url::parse(url) else {
@@ -880,17 +888,28 @@ pub fn traverse_within_document<H: ScriptHost>(
     };
     committed();
     fire_pop_state(host, &window);
-    // Its fragment scrolled to, unless the mode is manual (as its URL is
-    // after `popstate`'s handlers), drawn at the next frame.
+    // Restore the persisted scroll offset (or fragment if none was saved)
+    // synchronously after `popstate` and before the queued `hashchange` task,
+    // respecting any `history.scrollRestoration` change made inside `popstate`.
     host.mutate(|cx| {
         let document = document.get(cx.gc);
-        if !manual
-            && new_url.fragment().is_some()
-            && let Some(url) = document_url(cx, document)
-            && let Some(target) = fragment_target(cx, document, &url)
-        {
+        let current_manual = cx
+            .window_of(document)
+            .is_some_and(|w| cx.window_manual_scroll_restoration(w));
+        if !current_manual {
             let id = cx.node_id(document);
-            cx.lend_layout(document, |layout| layout.scroll_to_fragment(id, target));
+            if let Some(offset) = scroll_offset {
+                cx.with_layout(document, |layout| {
+                    layout.restore_scroll_offset(id, offset);
+                });
+            } else if new_url.fragment().is_some()
+                && let Some(url) = document_url(cx, document)
+                && let Some(target) = fragment_target(cx, document, &url)
+            {
+                cx.with_layout(document, |layout| {
+                    layout.scroll_to_fragment_now(id, target);
+                });
+            }
         }
         cx.lend_layout(document, |layout| layout.schedule_frame());
     });

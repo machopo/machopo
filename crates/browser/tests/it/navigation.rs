@@ -6424,6 +6424,7 @@ document.querySelector('base').setAttribute('href', '/later/');
             |_, _| RendererHostMsg::UpdateState {
                 frame: LocalFrameToken([0xEE; 16]),
                 manual_scroll_restoration: true,
+                scroll_offset: None,
             },
             // A commit of a navigation the browser didn't send, the
             // renderer's own of the main frame, one at another URL than
@@ -10360,6 +10361,268 @@ document.body.append(big);
         web_contents.frame_tree().total_srcdoc_bytes(),
         browser::MAX_TAB_SRCDOC_BYTES
     );
+    assert!(!web_contents.is_crashed());
+    web_contents.shutdown();
+}
+
+#[test]
+fn history_scroll_restoration_same_doc_cross_doc_reload_and_manual_e2e() {
+    let page_a = r#"<!doctype html>
+<style>body { margin: 0; width: 2000px; height: 3000px; }</style>
+<div style="height: 900px"></div>
+<div id="frag" style="height: 200px">frag</div>
+<script>
+const log = [];
+window.addEventListener('popstate', () => {
+  log.push('pop:' + location.hash + ':' + Math.round(scrollX) + ',' + Math.round(scrollY));
+});
+window.addEventListener('hashchange', () => {
+  log.push('hash:' + location.hash + ':' + Math.round(scrollX) + ',' + Math.round(scrollY));
+  if (location.hash === '#1') {
+    document.title = 'same-doc:' + log.join('|');
+  }
+});
+window.addEventListener('load', () => {
+  const step = sessionStorage.getItem('step') || 'init';
+  if (step === 'init') {
+    history.pushState('s1', '', '#1');
+    scrollTo(30, 120);
+    history.pushState('s2', '', '#2');
+    scrollTo(60, 240);
+    setTimeout(() => history.back(), 0);
+  } else if (step === 'reloaded') {
+    document.title = 'reloaded:' + Math.round(scrollX) + ',' + Math.round(scrollY);
+  } else if (step === 'backed') {
+    document.title = 'backed:' + Math.round(scrollX) + ',' + Math.round(scrollY);
+  } else if (step === 'manual-backed') {
+    document.title = 'manual:' + history.scrollRestoration + ':' + Math.round(scrollX) + ',' + Math.round(scrollY);
+  }
+});
+</script>"#;
+
+    let page_b = r#"<!doctype html>
+<script>
+window.addEventListener('load', () => {
+  document.title = 'on-b';
+});
+</script>"#;
+
+    let srv = server(&[
+        ("/a", Route::ok("text/html", page_a)),
+        ("/b", Route::ok("text/html", page_b)),
+    ]);
+    let (mut web_contents, host_rx) = tab();
+    let wait_title = |wc: &mut TestTab, rx: &_, prefix: &str| -> String {
+        let mut seen = Vec::new();
+        loop {
+            let msg = next_message(wc, rx, TIMEOUT)
+                .unwrap_or_else(|e| panic!("renderer answers for {prefix}: {e}; seen={seen:?}"));
+            wc.on_renderer_message(&msg);
+            if let RendererHostMsg::UpdateTitle(t) = msg {
+                if t.starts_with(prefix) {
+                    return t.into_inner();
+                }
+                seen.push(t.into_inner());
+            }
+        }
+    };
+
+    // 1. Same-document traversal: popstate sees old scroll (60, 240), hashchange sees restored (30, 120).
+    web_contents.navigate(srv.url("/a"));
+    let same_doc = wait_title(&mut web_contents, &host_rx, "same-doc:");
+    assert_eq!(same_doc, "same-doc:pop:#1:60,240|hash:#1:30,120");
+
+    // 2. Reload restores (30, 120).
+    let reload_page = r#"<!doctype html>
+<style>body { margin: 0; width: 2000px; height: 3000px; }</style>
+<div style="height: 900px"></div>
+<div id="frag" style="height: 200px">frag</div>
+<script>
+window.addEventListener('load', () => {
+  const phase = sessionStorage.getItem('phase') || 'first';
+  if (phase === 'first') {
+    sessionStorage.setItem('phase', 'reloaded');
+    scrollTo(45, 420);
+    location.reload();
+  } else if (phase === 'reloaded') {
+    sessionStorage.setItem('phase', 'cross');
+    document.title = 'reload-ok:' + Math.round(scrollX) + ',' + Math.round(scrollY);
+    setTimeout(() => { location.href = '/b'; }, 0);
+  } else if (phase === 'cross') {
+    document.title = 'back-ok:' + Math.round(scrollX) + ',' + Math.round(scrollY);
+  }
+});
+</script>"#;
+    let manual_page = r#"<!doctype html>
+<style>body { margin: 0; width: 2000px; height: 3000px; }</style>
+<div style="height: 900px"></div>
+<div id="frag" style="height: 200px">frag</div>
+<script>
+window.addEventListener('load', () => {
+  const m = sessionStorage.getItem('manual-phase') || 'first';
+  if (m === 'first') {
+    sessionStorage.setItem('manual-phase', 'back');
+    history.scrollRestoration = 'manual';
+    setTimeout(() => { location.href = '/b'; }, 0);
+  } else {
+    requestAnimationFrame(() => {
+      document.title = 'manual-ok:' + history.scrollRestoration + ':' + Math.round(scrollX) + ',' + Math.round(scrollY);
+    });
+  }
+});
+</script>"#;
+    let srv2 = server(&[
+        ("/reload", Route::ok("text/html", reload_page)),
+        ("/manual", Route::ok("text/html", manual_page)),
+        ("/b", Route::ok("text/html", page_b)),
+    ]);
+
+    web_contents.navigate(srv2.url("/reload"));
+    let reloaded = wait_title(&mut web_contents, &host_rx, "reload-ok:");
+    assert_eq!(reloaded, "reload-ok:45,420");
+    let _ = wait_title(&mut web_contents, &host_rx, "on-b");
+
+    // 3. Cross-document Back restores (45, 420).
+    assert!(web_contents.go_back());
+    let backed = wait_title(&mut web_contents, &host_rx, "back-ok:");
+    assert_eq!(backed, "back-ok:45,420");
+
+    // 4. Cross-document Back with history.scrollRestoration = 'manual' suppresses #frag scroll.
+    web_contents.navigate(srv2.url("/manual#frag"));
+    let _ = wait_title(&mut web_contents, &host_rx, "on-b");
+    assert!(web_contents.go_back());
+    let manual = wait_title(&mut web_contents, &host_rx, "manual-ok:");
+    assert_eq!(manual, "manual-ok:manual:0,0");
+
+    assert!(!web_contents.is_crashed());
+    web_contents.shutdown();
+}
+
+#[test]
+fn history_scroll_restoration_popstate_manual_subframe_and_cross_site_sync_e2e() {
+    let popstate_manual_page = r#"<!doctype html>
+<style>body { margin: 0; width: 2000px; height: 3000px; }</style>
+<script>
+const log = [];
+window.addEventListener('popstate', () => {
+  log.push('pop:' + Math.round(scrollY));
+  history.scrollRestoration = 'manual';
+});
+window.addEventListener('hashchange', () => {
+  log.push('hash:' + history.scrollRestoration + ':' + Math.round(scrollY));
+  document.title = 'pop-manual:' + log.join('|');
+});
+window.addEventListener('load', () => {
+  history.pushState('a', '', '#a');
+  scrollTo(0, 150);
+  history.pushState('b', '', '#b');
+  scrollTo(0, 400);
+  setTimeout(() => history.back(), 0);
+});
+</script>"#;
+
+    let child_page = r#"<!doctype html>
+<style>body { margin: 0; height: 1500px; }</style>
+<script>
+window.addEventListener('load', () => {
+  const phase = sessionStorage.getItem('sub') || 'init';
+  if (phase === 'init') {
+    sessionStorage.setItem('sub', 'nav');
+    scrollTo(0, 260);
+    setTimeout(() => { location.href = '/child-b'; }, 0);
+  } else {
+    parent.postMessage('child-back:' + Math.round(scrollY), '*');
+  }
+});
+</script>"#;
+
+    let child_b = r#"<!doctype html>
+<script>
+window.addEventListener('load', () => {
+  parent.postMessage('child-on-b', '*');
+});
+</script>"#;
+
+    let host_page = r#"<!doctype html>
+<style>iframe { width: 200px; height: 200px; }</style>
+<iframe src="/child-a"></iframe>
+<script>
+window.addEventListener('message', (e) => {
+  if (e.data === 'child-on-b') {
+    history.back();
+  } else if (typeof e.data === 'string' && e.data.startsWith('child-back:')) {
+    document.title = e.data;
+  }
+});
+</script>"#;
+
+    // Cross-site test using browser-initiated navigate() after the 500ms
+    // throttled SyncScrollState timer flushes UpdateState to Browser.
+    let throttled_page = r#"<!doctype html>
+<style>body { margin: 0; height: 2500px; }</style>
+<script>
+window.addEventListener('load', () => {
+  const phase = sessionStorage.getItem('xsite') || 'first';
+  if (phase === 'first') {
+    sessionStorage.setItem('xsite', 'back');
+    scrollTo(0, 380);
+    setTimeout(() => { document.title = 'throttled-ready'; }, 650);
+  } else {
+    document.title = 'xsite-back:' + Math.round(scrollY);
+  }
+});
+</script>"#;
+
+    let remote_page = r#"<!doctype html>
+<script>
+window.addEventListener('load', () => { document.title = 'remote-loaded'; });
+</script>"#;
+
+    let srv_a = server(&[
+        ("/pop-manual", Route::ok("text/html", popstate_manual_page)),
+        ("/host", Route::ok("text/html", host_page)),
+        ("/child-a", Route::ok("text/html", child_page)),
+        ("/child-b", Route::ok("text/html", child_b)),
+        ("/throttled", Route::ok("text/html", throttled_page)),
+    ]);
+    let srv_b = server(&[("/remote", Route::ok("text/html", remote_page))]);
+
+    let (mut web_contents, host_rx) = tab();
+    let wait_title = |wc: &mut TestTab, rx: &_, prefix: &str| -> String {
+        let mut seen = Vec::new();
+        loop {
+            let msg = next_message(wc, rx, TIMEOUT)
+                .unwrap_or_else(|e| panic!("renderer answers for {prefix}: {e}; seen={seen:?}"));
+            wc.on_renderer_message(&msg);
+            if let RendererHostMsg::UpdateTitle(t) = msg {
+                if t.starts_with(prefix) {
+                    return t.into_inner();
+                }
+                seen.push(t.into_inner());
+            }
+        }
+    };
+
+    // 1. popstate flipping history.scrollRestoration = 'manual' suppresses restoration.
+    web_contents.navigate(srv_a.url("/pop-manual"));
+    let pop_manual = wait_title(&mut web_contents, &host_rx, "pop-manual:");
+    assert_eq!(pop_manual, "pop-manual:pop:400|hash:manual:400");
+
+    // 2. Subframe history traversal restores the iframe's viewport scroll offset.
+    web_contents.navigate(srv_a.url("/host"));
+    let child_back = wait_title(&mut web_contents, &host_rx, "child-back:");
+    assert_eq!(child_back, "child-back:260");
+
+    // 3. Cross-site browser-initiated navigate() after 500ms throttled sync, then go_back().
+    web_contents.navigate(srv_a.url("/throttled"));
+    let _ = wait_title(&mut web_contents, &host_rx, "throttled-ready");
+    let remote_url = srv_b.url("/remote").replace("127.0.0.1", "localhost");
+    web_contents.navigate(remote_url);
+    let _ = wait_title(&mut web_contents, &host_rx, "remote-loaded");
+    assert!(web_contents.go_back());
+    let xsite_back = wait_title(&mut web_contents, &host_rx, "xsite-back:");
+    assert_eq!(xsite_back, "xsite-back:380");
+
     assert!(!web_contents.is_crashed());
     web_contents.shutdown();
 }

@@ -1300,6 +1300,11 @@ impl RenderThread {
                     active.tick_drag_autoscroll();
                 }
             }
+            InternalTask::SyncScrollState(root) => {
+                if let Some(mut active) = self.active_root(root) {
+                    active.sync_scroll_state(false);
+                }
+            }
             InternalTask::Intersections(root) => {
                 if let Some(mut active) = self.active_root(root) {
                     active.intersections_due_now();
@@ -3805,8 +3810,6 @@ impl ActiveRoot<'_> {
             .thread
             .clock
             .before_now(ipc::TimeTicks::now().saturating_since(navigation_start));
-        let bypass_cache =
-            navigation_type == protocol::renderer::FrameLoadType::ReloadBypassingCache;
         let document_url = if error_page {
             protocol::renderer::ERROR_PAGE_URL.to_owned()
         } else {
@@ -3852,7 +3855,7 @@ impl ActiveRoot<'_> {
                 time_origin,
                 timing,
                 loader,
-                bypass_cache,
+                navigation_type,
                 sandbox_flags,
                 cross_origin_isolated,
                 is_secure_context,
@@ -3888,6 +3891,7 @@ impl ActiveRoot<'_> {
                     origin_source: None,
                     history,
                     history_state,
+                    navigation_type,
                     loader,
                     sandbox: sandbox_flags,
                     cross_origin_isolated,
@@ -3978,7 +3982,7 @@ impl ActiveRoot<'_> {
         time_origin: f64,
         timing: NavigationTiming,
         loader: u64,
-        bypass_cache: bool,
+        navigation_type: protocol::renderer::FrameLoadType,
         sandbox: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
         is_secure_context: bool,
@@ -4015,7 +4019,7 @@ impl ActiveRoot<'_> {
             time_origin,
             &timing,
             loader,
-            bypass_cache,
+            navigation_type,
             sandbox,
             cross_origin_isolated,
             is_secure_context,
@@ -5169,6 +5173,7 @@ mod tests {
             _: &str,
             _: Option<dom::StoredSerializedValue>,
             _: bool,
+            _: Option<gfx::PointF>,
             _: &mut dyn FnMut(),
         ) -> bool {
             false
@@ -5370,6 +5375,7 @@ mod tests {
                 state: None,
                 blobs: protocol::BoundedHistoryBlobs::new(),
                 manual_scroll_restoration: false,
+                scroll_offset: None,
             },
             navigation_start: ipc::TimeTicks::now(),
             loaded: None,
@@ -6266,6 +6272,8 @@ mod tests {
                 has_user_activation: false,
                 referrer_policy: protocol::network::ReferrerPolicy::Default,
                 noreferrer: false,
+                manual_scroll_restoration: false,
+                scroll_offset: None,
             },
             &dom,
         );
@@ -6287,6 +6295,8 @@ mod tests {
                 here: false,
                 stack: None,
                 has_user_activation: false,
+                manual_scroll_restoration: false,
+                scroll_offset: None,
             },
             &dom,
         );
@@ -6302,6 +6312,8 @@ mod tests {
                 here: false,
                 stack: None,
                 has_user_activation: false,
+                manual_scroll_restoration: false,
+                scroll_offset: None,
             },
             &dom,
         );
@@ -6317,6 +6329,8 @@ mod tests {
                 here: false,
                 stack: None,
                 has_user_activation: false,
+                manual_scroll_restoration: false,
+                scroll_offset: None,
             },
             &dom,
         );
@@ -6386,6 +6400,8 @@ mod tests {
                 has_user_activation: false,
                 referrer_policy: protocol::network::ReferrerPolicy::Default,
                 noreferrer: false,
+                manual_scroll_restoration: false,
+                scroll_offset: None,
             },
             &dom,
         );
@@ -6415,6 +6431,8 @@ mod tests {
                     has_user_activation: false,
                     referrer_policy: protocol::network::ReferrerPolicy::Default,
                     noreferrer: false,
+                    manual_scroll_restoration: false,
+                    scroll_offset: None,
                 },
                 &dom,
             );
@@ -6480,6 +6498,8 @@ mod tests {
                     here: false,
                     stack: None,
                     has_user_activation: false,
+                    manual_scroll_restoration: false,
+                    scroll_offset: None,
                 },
                 &dom,
             );

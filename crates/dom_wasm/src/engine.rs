@@ -1776,6 +1776,7 @@ impl ScriptEngine for WasmEngine {
         url: &str,
         state: Option<dom::StoredSerializedValue>,
         manual_scroll_restoration: bool,
+        scroll_offset: Option<dom_api::PointF>,
         committed: &mut dyn FnMut(),
     ) -> bool {
         let Some(document) = self.root_document(frame) else {
@@ -1787,6 +1788,7 @@ impl ScriptEngine for WasmEngine {
             url,
             state,
             manual_scroll_restoration,
+            scroll_offset,
             committed,
         );
         self.perform_microtask_checkpoint();

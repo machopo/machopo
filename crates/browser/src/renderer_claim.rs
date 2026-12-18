@@ -19,6 +19,11 @@ use crate::site_info::{self, SiteInfo};
 /// overflowing downstream layout/offset arithmetic).
 const MAX_UNSIZED_COORD: f32 = 1_000_000.0;
 
+/// Maximum magnitude accepted for a renderer-reported session-history viewport
+/// scroll offset (CSS px). Both signs are permitted to preserve RTL and
+/// vertical-rl negative scroll offsets.
+pub(crate) const MAX_HISTORY_SCROLL_OFFSET: f32 = 10_000_000.0;
+
 /// Minimum allowed CSS font size for a browser-drawn `<select>` popup menu.
 pub(crate) const MIN_POPUP_FONT_SIZE: f32 = 1.0;
 
@@ -176,6 +181,25 @@ pub(crate) fn clamp_local_point(
     viewport: Option<SizeF>,
 ) -> Option<PointF> {
     claim.verify_with(|point| clamp_point_to_viewport(point, viewport))
+}
+
+/// Validates and clamps a renderer-supplied session-history viewport scroll
+/// offset (`UpdateState.scroll_offset`). Rejects non-finite coordinates
+/// (`None`), clamps finite values into
+/// `[-MAX_HISTORY_SCROLL_OFFSET, MAX_HISTORY_SCROLL_OFFSET]` (allowing
+/// negative offsets for RTL/vertical writing modes), and normalizes `-0.0` to
+/// `0.0`.
+pub(crate) fn verify_history_scroll_offset(claim: Unverified<PointF>) -> Option<PointF> {
+    claim.verify_with(|point| {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let clamp = |v: f32| {
+            let clamped = v.clamp(-MAX_HISTORY_SCROLL_OFFSET, MAX_HISTORY_SCROLL_OFFSET);
+            if clamped == 0.0 { 0.0 } else { clamped }
+        };
+        Some(PointF::new(clamp(point.x), clamp(point.y)))
+    })
 }
 
 /// Clamps a finite `point` into `viewport` (`0..=width`, `0..=height`) when
@@ -396,5 +420,38 @@ mod tests {
         let verified =
             verify_text_input_state(Unverified::new(state), Some(SizeF::new(300.0, 200.0)));
         assert_eq!(verified.caret_rect, Some(RectF::new(0.0, 0.0, 10.0, 10.0)));
+    }
+
+    #[test]
+    fn verify_history_scroll_offset_validates_clamps_and_preserves_rtl_negative() {
+        assert_eq!(
+            verify_history_scroll_offset(Unverified::new(PointF::new(42.5, 180.0))),
+            Some(PointF::new(42.5, 180.0))
+        );
+        // RTL / vertical-rl negative offsets are preserved.
+        assert_eq!(
+            verify_history_scroll_offset(Unverified::new(PointF::new(-320.0, 15.0))),
+            Some(PointF::new(-320.0, 15.0))
+        );
+        // Negative zero is normalized to +0.0.
+        let zero = verify_history_scroll_offset(Unverified::new(PointF::new(-0.0, -0.0))).unwrap();
+        assert!(zero.x.is_sign_positive() && zero.y.is_sign_positive());
+        // Extreme finite coordinates clamp to ±MAX_HISTORY_SCROLL_OFFSET.
+        assert_eq!(
+            verify_history_scroll_offset(Unverified::new(PointF::new(1e12, -1e12))),
+            Some(PointF::new(
+                MAX_HISTORY_SCROLL_OFFSET,
+                -MAX_HISTORY_SCROLL_OFFSET
+            ))
+        );
+        // Non-finite coordinates are rejected.
+        for bad in [
+            PointF::new(f32::NAN, 0.0),
+            PointF::new(0.0, f32::NAN),
+            PointF::new(f32::INFINITY, 10.0),
+            PointF::new(10.0, f32::NEG_INFINITY),
+        ] {
+            assert_eq!(verify_history_scroll_offset(Unverified::new(bad)), None);
+        }
     }
 }

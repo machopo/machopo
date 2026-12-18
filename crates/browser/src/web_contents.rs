@@ -2364,6 +2364,7 @@ impl WebContents {
                 .and_then(|saved| {
                     history.state = saved.state;
                     history.manual_scroll_restoration = saved.manual_scroll_restoration;
+                    history.scroll_offset = saved.scroll_offset;
                     saved.blobs
                 });
             self.controller.did_start(navigation_id, frame, kind);
@@ -10483,6 +10484,7 @@ impl WebContents {
             RendererHostMsg::UpdateState {
                 frame,
                 manual_scroll_restoration,
+                scroll_offset,
             } => {
                 let node = match self.frame_tree.lookup_local(renderer, *frame) {
                     Some(LocalLookup::Current(node)) => node,
@@ -10495,10 +10497,13 @@ impl WebContents {
                         );
                     }
                 };
-                self.controller.set_manual_scroll_restoration(
+                let scroll_offset =
+                    scroll_offset.and_then(crate::renderer_claim::verify_history_scroll_offset);
+                self.controller.update_state(
                     &self.frame_tree,
                     node,
                     *manual_scroll_restoration,
+                    scroll_offset,
                 );
             }
             RendererHostMsg::StopLoading { frame } => {
@@ -12609,6 +12614,7 @@ mod tests {
                 state: None,
                 blobs: protocol::BoundedHistoryBlobs::new(),
                 manual_scroll_restoration: false,
+                scroll_offset: None,
                 index: 0,
                 length: 1,
                 entries_heard: 0,
@@ -13052,6 +13058,7 @@ mod tests {
             RendererHostMsg::UpdateState {
                 frame: spec_token,
                 manual_scroll_restoration: true,
+                scroll_offset: None,
             },
             RendererHostMsg::DidOpenDocumentInputStream {
                 frame: spec_token,

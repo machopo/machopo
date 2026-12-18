@@ -241,6 +241,15 @@ impl<'gc> Cx<'_, 'gc> {
         history.manual_scroll_restoration.get()
     }
 
+    /// Whether `window`'s history has `"manual"` scroll restoration, without
+    /// allocating a `History` object if none has been accessed yet.
+    pub fn window_manual_scroll_restoration(&self, window: Gc<'gc, Window>) -> bool {
+        window
+            .history
+            .get(self.gc)
+            .is_some_and(|history| history.manual_scroll_restoration.get())
+    }
+
     pub fn set_history_manual_scroll_restoration(&self, history: Gc<'gc, History>, manual: bool) {
         history.manual_scroll_restoration.set(manual);
     }

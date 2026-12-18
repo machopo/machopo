@@ -52,12 +52,12 @@ onload = () => {
     assert_eq!(report(&url), "#far / 1 / 0 / true");
 }
 
-/// A traversal to an entry with a fragment scrolls there, unless its
-/// scroll restoration mode is manual (no position is restored);
-/// `history.back()` goes through the browser.
+/// A traversal to an entry restores its saved scroll position unless its
+/// scroll restoration mode is manual; `history.back()` goes through the
+/// browser.
 #[test]
-fn a_traversal_scrolls_to_the_fragment_unless_manual() {
-    for (mode, scrolled) in [("auto", "true"), ("manual", "false")] {
+fn a_traversal_restores_scroll_position_unless_manual() {
+    for (mode, expected_y) in [("auto", "500"), ("manual", "0")] {
         let url = page(
             &format!("traversal-{mode}.html"),
             &format!(
@@ -70,16 +70,18 @@ const frames = (n, then) => n ? requestAnimationFrame(() => frames(n - 1, then))
 onload = () => {{
   history.scrollRestoration = '{mode}';
   history.pushState(null, '', '#far');
+  scrollTo(0, 500);
   history.pushState(null, '', '#elsewhere');
+  scrollTo(0, 0);
   addEventListener('popstate', () => frames(2, () => {{
-    testRunner.reportHarnessResults([location.hash, scrollY > 0].join(' / '));
+    testRunner.reportHarnessResults([location.hash, Math.round(scrollY)].join(' / '));
   }}));
   history.back();
 }};
 </script>"#
             ),
         );
-        assert_eq!(report(&url), format!("#far / {scrolled}"), "{mode}");
+        assert_eq!(report(&url), format!("#far / {expected_y}"), "{mode}");
     }
 }
 

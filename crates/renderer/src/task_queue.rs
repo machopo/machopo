@@ -162,6 +162,9 @@ pub(crate) enum InternalTask {
     /// outside viewport or scroll container bounds (Blink's
     /// `AutoscrollController`).
     DragAutoscroll(LocalFrameToken),
+    /// Throttled session-history viewport scroll offset sync to the browser
+    /// (`UpdateState`).
+    SyncScrollState(LocalFrameToken),
     /// The intersection observers' `delay` is up: a frame for them (Blink's
     /// `ScheduleDelayedIntersection`).
     Intersections(LocalFrameToken),
@@ -197,6 +200,7 @@ impl InternalTask {
             | Self::CaretBlink(_)
             | Self::AnimatedImage(_)
             | Self::DragAutoscroll(_)
+            | Self::SyncScrollState(_)
             | Self::Intersections(_)
             | Self::NavigationCancellationWindowEnded(..)
             | Self::NewContentTimeout(_)

@@ -14,6 +14,12 @@ use crate::site_info::SiteInfo;
 /// revealing the payload's contents across origins.
 pub(crate) trait AccountedBytes {
     fn accounted_bytes(&self) -> usize;
+
+    /// Evicts bulk memory-accounted payloads while preserving small fixed
+    /// metadata (such as scroll restoration mode and scroll offset). Returns
+    /// `true` when the remaining value is completely empty and the enclosing
+    /// [`OriginBound`] wrapper itself can be dropped.
+    fn evict_accounted_bytes(&mut self) -> bool;
 }
 
 /// A value authored by a specific [`url::Origin`] that must not cross into a
@@ -53,6 +59,16 @@ impl<T> OriginBound<T> {
         T: AccountedBytes,
     {
         self.value.accounted_bytes()
+    }
+
+    /// Evicts bulk memory-accounted payloads from the wrapped value without
+    /// exposing its contents across origins. Returns `true` when nothing
+    /// remains and the wrapper itself may be dropped.
+    pub(crate) fn evict_accounted_bytes(&mut self) -> bool
+    where
+        T: AccountedBytes,
+    {
+        self.value.evict_accounted_bytes()
     }
 
     /// Consumes the wrapper and returns the value iff `target` is the exact

@@ -110,6 +110,20 @@ pub(crate) struct FrameView {
     /// The element to scroll into view once next laid out, as a fragment
     /// is.
     scroll_target: Option<NodeId>,
+    /// Whether this document committed via a `BackForward` or `Reload`
+    /// navigation (prevents reporting `(0, 0)` before the initial layout).
+    is_history_or_reload_load: bool,
+    /// Persisted viewport scroll offset awaiting restoration across layouts
+    /// (`blink::ScrollRestorer`). Cleared once reached within 0.5 CSS px,
+    /// after the post-`load` final layout pass, or upon any explicit
+    /// user/script viewport scroll.
+    pending_history_scroll: Option<PointF>,
+    /// Suppresses initial `#fragment` scrolling after `DOMContentLoaded` when
+    /// `history.scrollRestoration` is `"manual"` or a persisted scroll offset
+    /// takes precedence.
+    suppress_fragment_scroll: bool,
+    /// Last viewport scroll offset reported to the browser via `UpdateState`.
+    last_reported_scroll: Option<PointF>,
     /// Script, or a key, scrolled something since last asked
     /// (`take_scrolled_by_script`): the next frame paints or commits it (no
     /// DOM changed).
@@ -497,6 +511,10 @@ impl FrameView {
             painted_sticky: paint::StickyOffsets::default(),
             wheel_listeners_version: None,
             scroll_target: None,
+            is_history_or_reload_load: false,
+            pending_history_scroll: None,
+            suppress_fragment_scroll: false,
+            last_reported_scroll: None,
             scroll_to_embedder: None,
             scrolled_by_script: false,
             container_scrolls: Vec::new(),
@@ -1279,9 +1297,192 @@ impl FrameView {
         }
     }
 
-    /// Whether script scrolled anything since last asked.
+    /// Whether script, history restoration, or a key scrolled anything in this
+    /// frame or its child frames since last asked.
     pub(crate) fn take_scrolled_by_script(&mut self) -> bool {
-        std::mem::take(&mut self.scrolled_by_script)
+        let mut moved = std::mem::take(&mut self.scrolled_by_script);
+        for child in &mut self.children {
+            moved |= child.take_scrolled_by_script();
+        }
+        moved
+    }
+
+    /// Configures cross-document session-history scroll restoration for this
+    /// newly committed document (`blink::ScrollRestorer`).
+    pub(crate) fn configure_history_scroll_restoration(
+        &mut self,
+        navigation_type: protocol::renderer::FrameLoadType,
+        manual_scroll_restoration: bool,
+        scroll_offset: Option<PointF>,
+    ) {
+        let is_history_or_reload = matches!(
+            navigation_type,
+            protocol::renderer::FrameLoadType::BackForward
+                | protocol::renderer::FrameLoadType::Reload
+                | protocol::renderer::FrameLoadType::ReloadBypassingCache
+        );
+        self.is_history_or_reload_load = is_history_or_reload;
+        if !is_history_or_reload {
+            self.pending_history_scroll = None;
+            self.suppress_fragment_scroll = false;
+            return;
+        }
+        if manual_scroll_restoration {
+            self.pending_history_scroll = None;
+            self.suppress_fragment_scroll = true;
+        } else if let Some(offset) = scroll_offset {
+            self.pending_history_scroll = Some(offset);
+            self.suppress_fragment_scroll = true;
+        } else {
+            self.pending_history_scroll = None;
+            self.suppress_fragment_scroll = false;
+        }
+    }
+
+    /// Returns this view's viewport scroll offset if it is settled and safe to
+    /// persist to session history, or `None` while awaiting initial layout or
+    /// pending history restoration.
+    pub(crate) fn history_scroll_offset(&self) -> Option<PointF> {
+        if self.pending_history_scroll.is_some()
+            || (self.is_history_or_reload_load && self.fragment.is_none())
+        {
+            return None;
+        }
+        Some(self.scroll.viewport)
+    }
+
+    /// Whether this view or any local child frame has a settled viewport
+    /// scroll offset that differs from what was last reported to the browser.
+    pub(crate) fn has_dirty_scroll_offset(&self) -> bool {
+        self.history_scroll_offset()
+            .is_some_and(|offset| self.last_reported_scroll != Some(offset))
+            || self.children.iter().any(FrameView::has_dirty_scroll_offset)
+    }
+
+    /// Collects `(document_node, viewport_scroll_offset)` for this view and
+    /// its local child frames whenever eligible (and either `force` is true or
+    /// the offset changed since last reported), updating `last_reported_scroll`.
+    pub(crate) fn collect_dirty_scroll_offsets(
+        &mut self,
+        out: &mut Vec<(NodeId, PointF)>,
+        force: bool,
+    ) {
+        if let Some(offset) = self.history_scroll_offset()
+            && (force || self.last_reported_scroll != Some(offset))
+        {
+            self.last_reported_scroll = Some(offset);
+            out.push((self.document_node, offset));
+        }
+        for child in &mut self.children {
+            child.collect_dirty_scroll_offsets(out, force);
+        }
+    }
+
+    /// Collects dirty scroll offsets only for the subtree rooted at `document`.
+    pub(crate) fn collect_frame_dirty_scroll_offsets(
+        &mut self,
+        document: NodeId,
+        out: &mut Vec<(NodeId, PointF)>,
+        force: bool,
+    ) {
+        if let Some(frame) = self.view_of_mut(document) {
+            frame.collect_dirty_scroll_offsets(out, force);
+        }
+    }
+
+    /// Resets `last_reported_scroll` for `document` (e.g. after switching to a
+    /// different same-document history entry with no saved offset).
+    pub(crate) fn reset_last_reported_scroll(&mut self, document: NodeId) {
+        if let Some(frame) = self.view_of_mut(document) {
+            frame.last_reported_scroll = None;
+        }
+    }
+
+    /// Immediately restores a persisted session-history viewport scroll offset
+    /// for `document` against its current layout (clamped to scrollable
+    /// bounds).
+    pub(crate) fn restore_scroll_offset(&mut self, document: NodeId, offset: PointF) {
+        let Some(frame) = self.view_of_mut(document) else {
+            return;
+        };
+        frame.pending_history_scroll = None;
+        frame.scroll_target = None;
+        if let Some(node) = frame.scroll.viewport_node {
+            let clamped = node.clamp(offset);
+            if frame.scroll.set_viewport(clamped) {
+                frame.scrolled_by_script = true;
+            }
+            frame.last_reported_scroll = Some(frame.scroll.viewport);
+        }
+    }
+
+    /// Immediately scrolls `element` of `document` into view as a fragment
+    /// target against its current layout (used for synchronous same-document
+    /// history traversal before `hashchange`).
+    pub(crate) fn scroll_to_fragment_now(&mut self, document: NodeId, element: NodeId) {
+        let before = self.scroll_offsets();
+        let mut embedder = None;
+        let mut moved_viewport = false;
+        if let Some(frame) = self.view_of_mut(document) {
+            frame.pending_history_scroll = None;
+            frame.scroll_target = None;
+            if element == frame.document_node {
+                moved_viewport = frame.scroll.set_viewport(PointF::new(0.0, 0.0));
+            } else if let Some(fragment) = frame.fragment.clone()
+                && let Some(rect) =
+                    frame
+                        .scroll
+                        .scroll_into_view(&fragment, element, None, scroll::FRAGMENT_ANCHOR)
+            {
+                frame.paint_dirty = true;
+                moved_viewport = true;
+                if frame.owner.is_none() {
+                    embedder = Some((rect, scroll::FRAGMENT_ANCHOR));
+                }
+            }
+        }
+        if let Some(scroll_to_embedder) = embedder {
+            self.scroll_to_embedder = Some(scroll_to_embedder);
+        }
+        if self.containers_moved(&before) || moved_viewport {
+            self.scrolled_by_script = true;
+        }
+    }
+
+    /// Updates `document`'s scroll restoration mode: switching to `"manual"`
+    /// cancels any pending cross-document history restoration and suppresses
+    /// initial `#fragment` scrolling.
+    pub(crate) fn set_manual_scroll_restoration(&mut self, document: NodeId, manual: bool) {
+        if let Some(frame) = self.view_of_mut(document)
+            && manual
+        {
+            frame.pending_history_scroll = None;
+            frame.suppress_fragment_scroll = true;
+        }
+    }
+
+    /// Whether `document` should perform initial `#fragment` scrolling after
+    /// `DOMContentLoaded`.
+    pub(crate) fn should_scroll_to_fragment(&self, document: NodeId) -> bool {
+        self.view_of(document).is_none_or(|frame| {
+            !frame.suppress_fragment_scroll && frame.pending_history_scroll.is_none()
+        })
+    }
+
+    /// Whether `document` still has an unapplied cross-document history scroll
+    /// offset awaiting restoration.
+    pub(crate) fn has_pending_history_scroll(&self, document: NodeId) -> bool {
+        self.view_of(document)
+            .is_some_and(|frame| frame.pending_history_scroll.is_some())
+    }
+
+    /// Performs a final restoration attempt for `document` once its `load`
+    /// event has ended and clears any remaining pending history scroll target.
+    pub(crate) fn finish_history_scroll_restoration(&mut self, document: NodeId) {
+        if let Some(frame) = self.view_of_mut(document) {
+            frame.finish_scrolls(true);
+            frame.pending_history_scroll = None;
+        }
     }
 
     /// What was scrolled into view since last asked, as its embedder is to
@@ -1310,6 +1511,9 @@ impl FrameView {
             return;
         };
         let target = (target != document).then_some(target);
+        if target.is_none() {
+            frame.pending_history_scroll = None;
+        }
         if frame.scroll.scroll_to(&fragment, target, offset) {
             self.containers_moved(&before);
             self.scrolled_by_script = true;
@@ -1356,7 +1560,10 @@ impl FrameView {
             else {
                 break;
             };
-            moved |= frame.scroll.viewport != viewport;
+            if frame.scroll.viewport != viewport {
+                frame.pending_history_scroll = None;
+                moved = true;
+            }
             match frame.owner {
                 Some((iframe, _)) if !params.nearest_only => (target, inner) = (iframe, Some(rect)),
                 // The root of the tree: its embedder's from here.
@@ -1423,6 +1630,7 @@ impl FrameView {
     /// next laid out (an automated check's `ScrollIntoViewIfNeeded`); the
     /// document itself: its viewport to the top.
     pub(crate) fn scroll_into_view_after_layout(&mut self, element: NodeId) {
+        self.pending_history_scroll = None;
         self.scroll_target = Some(element);
     }
 
@@ -1584,10 +1792,13 @@ impl FrameView {
             }
             self.children = children;
         }
-        self.finish_scrolls();
+        let completely_loaded = cx
+            .node_by_id(self.document_node)
+            .is_some_and(|doc| cx.is_completely_loaded(doc));
+        self.finish_scrolls(completely_loaded);
     }
 
-    fn finish_scrolls(&mut self) {
+    fn finish_scrolls(&mut self, completely_loaded: bool) {
         if let Some(fragment) = &self.fragment {
             for (_, element) in std::mem::take(&mut self.container_scrolls) {
                 if self
@@ -1597,6 +1808,20 @@ impl FrameView {
                 {
                     self.paint_dirty = true;
                 }
+            }
+        }
+        if let Some(target) = self.pending_history_scroll
+            && let Some(node) = self.scroll.viewport_node
+        {
+            let clamped = node.clamp(target);
+            if self.scroll.set_viewport(clamped) {
+                self.scrolled_by_script = true;
+            }
+            let reached =
+                (clamped.x - target.x).abs() <= 0.5 && (clamped.y - target.y).abs() <= 0.5;
+            if reached || completely_loaded {
+                self.pending_history_scroll = None;
+                self.last_reported_scroll = Some(self.scroll.viewport);
             }
         }
         match self.scroll_target.take() {
@@ -3085,9 +3310,16 @@ impl FrameView {
                     return false;
                 };
                 let target = (child.document_node != element).then_some(element);
-                child.scroll.scroll_by(target, scroller, rest)
+                let moved = child.scroll.scroll_by(target, scroller, rest);
+                if moved && target.is_none() {
+                    child.pending_history_scroll = None;
+                }
+                moved
             },
         );
+        if scrolled.viewport {
+            self.pending_history_scroll = None;
+        }
         let moved = self.containers_moved(&before);
         (scrolled.viewport || moved, remaining)
     }
@@ -3123,9 +3355,16 @@ impl FrameView {
                     return false;
                 };
                 let target = (child.document_node != element).then_some(element);
-                child.scroll.scroll_by(target, scroller, step)
+                let moved = child.scroll.scroll_by(target, scroller, step);
+                if moved && target.is_none() {
+                    child.pending_history_scroll = None;
+                }
+                moved
             },
         );
+        if scrolled.viewport {
+            self.pending_history_scroll = None;
+        }
         let moved = self.containers_moved(&before) || scrolled.viewport;
         self.scrolled_by_script |= moved;
         moved
@@ -3248,6 +3487,9 @@ impl FrameView {
             return false;
         };
         let before = self.scroll_offsets();
+        if scroll.viewport.x != 0.0 || scroll.viewport.y != 0.0 {
+            self.pending_history_scroll = None;
+        }
         self.scroll
             .apply_compositor_delta(&fragment, scroll.viewport, &scroll.containers);
         apply_child_compositor_deltas(&mut self.children, &scroll.containers);
@@ -3302,6 +3544,9 @@ fn apply_child_compositor_deltas(
                 .iter()
                 .find(|(element, _)| *element == document)
                 .map_or(PointF::new(0.0, 0.0), |(_, delta)| *delta);
+            if viewport.x != 0.0 || viewport.y != 0.0 {
+                child.pending_history_scroll = None;
+            }
             child
                 .scroll
                 .apply_compositor_delta(&fragment, viewport, containers);
@@ -4638,6 +4883,7 @@ impl dom_api::FrameLayout for Frame {
                         return true;
                     }
                 } else if view.scroll.scroll_by(None, &viewport_scroller, &mut rest) {
+                    view.pending_history_scroll = None;
                     viewport_moved = true;
                 }
             }
@@ -4706,6 +4952,34 @@ impl dom_api::FrameLayout for Frame {
         if let Some(view) = self.view.view_of_mut(document) {
             view.scroll_into_view_after_layout(element);
         }
+    }
+
+    fn scroll_to_fragment_now(&mut self, document: NodeId, element: NodeId) {
+        self.view.scroll_to_fragment_now(document, element);
+    }
+
+    fn history_scroll_offset(&self, document: NodeId) -> Option<PointF> {
+        self.view.view_of(document)?.history_scroll_offset()
+    }
+
+    fn restore_scroll_offset(&mut self, document: NodeId, offset: PointF) {
+        self.view.restore_scroll_offset(document, offset);
+    }
+
+    fn set_manual_scroll_restoration(&mut self, document: NodeId, manual: bool) {
+        self.view.set_manual_scroll_restoration(document, manual);
+    }
+
+    fn should_scroll_to_fragment(&self, document: NodeId) -> bool {
+        self.view.should_scroll_to_fragment(document)
+    }
+
+    fn has_pending_history_scroll(&self, document: NodeId) -> bool {
+        self.view.has_pending_history_scroll(document)
+    }
+
+    fn finish_history_scroll_restoration(&mut self, document: NodeId) {
+        self.view.finish_history_scroll_restoration(document);
     }
 
     fn child_frame_removed(&mut self, frame: dom_api::FrameId) {
@@ -10017,5 +10291,179 @@ mod tests {
                 computed_style::LengthPercentage::Px(12.0)
             )
         );
+    }
+
+    #[test]
+    fn history_scroll_restoration_retries_across_layouts_and_clears_after_load() {
+        {
+            let mut page = Page::new(
+                "<!doctype html><body style='margin: 0'><div id=s style='height: 200px'></div>",
+            );
+            let doc_id = page.view.document_node;
+            page.view.configure_history_scroll_restoration(
+                protocol::renderer::FrameLoadType::BackForward,
+                false,
+                Some(PointF::new(0.0, 250.0)),
+            );
+            // Before first layout, history_scroll_offset is withheld and fragment
+            // scrolling is suppressed so the saved offset takes precedence.
+            assert_eq!(page.view.history_scroll_offset(), None);
+            assert!(!page.view.should_scroll_to_fragment(doc_id));
+            assert!(page.view.has_pending_history_scroll(doc_id));
+
+            // Layout #1: document is only 200px tall in a 100px viewport -> clamped
+            // to y=100, pending target stays active for later layouts.
+            page.update(SIZE, 1.0);
+            assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 100.0));
+            assert!(page.view.has_pending_history_scroll(doc_id));
+            assert_eq!(page.view.history_scroll_offset(), None);
+
+            // Grow content to 500px -> Layout #2 reaches y=250 and clears pending.
+            let spacer = page.dom.read(|cx| {
+                let doc = page.view.document.get(cx.gc);
+                let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+                cx.root(cx.first_child(body).unwrap())
+            });
+            page.dom.mutate(|cx| {
+                cx.set_attribute(spacer.get(cx.gc), "style", "height: 500px");
+            });
+            page.update(SIZE, 1.0);
+            assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 250.0));
+            assert!(!page.view.has_pending_history_scroll(doc_id));
+            assert_eq!(
+                page.view.history_scroll_offset(),
+                Some(PointF::new(0.0, 250.0))
+            );
+        }
+
+        // Reload whose document stays shorter than saved offset clears pending
+        // after `load` completes so subsequent DOM growth does not jump.
+        let mut short = Page::new(
+            "<!doctype html><body style='margin: 0'><div id=s style='height: 200px'></div>",
+        );
+        let short_doc_id = short.view.document_node;
+        short.view.configure_history_scroll_restoration(
+            protocol::renderer::FrameLoadType::Reload,
+            false,
+            Some(PointF::new(0.0, 500.0)),
+        );
+        short.update(SIZE, 1.0);
+        assert_eq!(short.view.viewport_scroll_offset(), PointF::new(0.0, 100.0));
+        assert!(short.view.has_pending_history_scroll(short_doc_id));
+        short.dom.read(|cx| {
+            cx.set_completely_loaded(short.view.document.get(cx.gc));
+        });
+        short.view.finish_history_scroll_restoration(short_doc_id);
+        assert!(!short.view.has_pending_history_scroll(short_doc_id));
+
+        let short_spacer = short.dom.read(|cx| {
+            let doc = short.view.document.get(cx.gc);
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            cx.root(cx.first_child(body).unwrap())
+        });
+        short.dom.mutate(|cx| {
+            cx.set_attribute(short_spacer.get(cx.gc), "style", "height: 900px");
+        });
+        short.update(SIZE, 1.0);
+        assert_eq!(short.view.viewport_scroll_offset(), PointF::new(0.0, 100.0));
+    }
+
+    #[test]
+    fn history_scroll_restoration_cancelled_by_user_script_or_manual_mode() {
+        {
+            let mut page = Page::new(
+                "<!doctype html><body style='margin: 0'><div style='height: 200px'></div>",
+            );
+            let doc_id = page.view.document_node;
+            page.view.configure_history_scroll_restoration(
+                protocol::renderer::FrameLoadType::BackForward,
+                false,
+                Some(PointF::new(0.0, 300.0)),
+            );
+            page.update(SIZE, 1.0);
+            assert!(page.view.has_pending_history_scroll(doc_id));
+
+            // Explicit script viewport scroll cancels pending history restoration.
+            page.view.scroll_to(doc_id, doc_id, PointF::new(0.0, 20.0));
+            assert!(!page.view.has_pending_history_scroll(doc_id));
+            let spacer = page.dom.read(|cx| {
+                let doc = page.view.document.get(cx.gc);
+                let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+                cx.root(cx.first_child(body).unwrap())
+            });
+            page.dom.mutate(|cx| {
+                cx.set_attribute(spacer.get(cx.gc), "style", "height: 600px");
+            });
+            page.update(SIZE, 1.0);
+            assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 20.0));
+        }
+
+        // Manual scroll restoration suppresses both pending offset and fragment.
+        {
+            let mut manual = Page::new(
+                "<!doctype html><body style='margin: 0'><div style='height: 600px'></div>",
+            );
+            let manual_id = manual.view.document_node;
+            manual.view.configure_history_scroll_restoration(
+                protocol::renderer::FrameLoadType::BackForward,
+                true,
+                Some(PointF::new(0.0, 300.0)),
+            );
+            assert!(!manual.view.should_scroll_to_fragment(manual_id));
+            assert!(!manual.view.has_pending_history_scroll(manual_id));
+            manual.update(SIZE, 1.0);
+            assert_eq!(manual.view.viewport_scroll_offset(), PointF::new(0.0, 0.0));
+        }
+
+        // Switching to manual mid-load cancels an active pending restoration.
+        let mut switched =
+            Page::new("<!doctype html><body style='margin: 0'><div style='height: 600px'></div>");
+        let switched_id = switched.view.document_node;
+        switched.view.configure_history_scroll_restoration(
+            protocol::renderer::FrameLoadType::BackForward,
+            false,
+            Some(PointF::new(0.0, 300.0)),
+        );
+        assert!(switched.view.has_pending_history_scroll(switched_id));
+        switched
+            .view
+            .set_manual_scroll_restoration(switched_id, true);
+        assert!(!switched.view.has_pending_history_scroll(switched_id));
+        assert!(!switched.view.should_scroll_to_fragment(switched_id));
+        switched.update(SIZE, 1.0);
+        assert_eq!(
+            switched.view.viewport_scroll_offset(),
+            PointF::new(0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn history_scroll_restoration_preserves_scroll_anchoring_after_reach() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin: 0'>\
+             <div id=changer style='height: 0px'></div>\
+             <div style='height: 200px'></div>\
+             <div id=anchor style='height: 400px'></div>",
+        );
+        let doc_id = page.view.document_node;
+        page.view.configure_history_scroll_restoration(
+            protocol::renderer::FrameLoadType::Reload,
+            false,
+            Some(PointF::new(0.0, 200.0)),
+        );
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 200.0));
+        assert!(!page.view.has_pending_history_scroll(doc_id));
+
+        let changer = page.dom.read(|cx| {
+            let doc = page.view.document.get(cx.gc);
+            let body = cx.last_child(cx.last_child(doc).unwrap()).unwrap();
+            cx.root(cx.first_child(body).unwrap())
+        });
+        page.dom.mutate(|cx| {
+            cx.set_attribute(changer.get(cx.gc), "style", "height: 50px");
+        });
+        page.update(SIZE, 1.0);
+        assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 250.0));
     }
 }
