@@ -202,6 +202,7 @@ fn fetches_say_who_asked() {
             cors: None,
             charset: None,
             referrer_policy: dom::ReferrerPolicy::Default,
+            metadata: Default::default(),
         };
         cx.queue_script(script, request("https://example.test/a.js"), false);
         cx.queue_module_fetch(

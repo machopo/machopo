@@ -1,7 +1,8 @@
 # RFC 0239：CSP 抓資源的 directive
 
 - 開始日期：2026-12-19
-- 狀態：👍 已接受：2026-12-19（已決定的事項第 1 到 3 條）
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 3 條；第 1 段完成）
+- 進度：[`progress.md`](progress.md)
 - 路線圖：RFC 0237 的 P2（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：[`details.md`](details.md)（每一種請求從哪裡送出、轉址誰跟、三家的做法和讀了哪些檔案、WPT）
 
@@ -71,9 +72,17 @@ Content-Security-Policy: default-src 'self'; connect-src https://api.example
 
 ### renderer：請求送出之前
 
-照 RFC 0238 的第 6 條和它第 3 段補的那一句：查的地方是 context「要」這個 URL 的時候，在共用的東西（圖片清單、module map）之前。一個函式（`dom` 的 `csp_allows_request`），每種請求在它送出的地方呼叫一次；清單在 `details.md` 的「每一種請求從哪裡送出」。現在它只吃文件，要改成也吃 worker 的 global（兩者都有一份 policy 清單和一個發事件的目標）。
+照 RFC 0238 的第 6 條和它第 3 段補的那一句：查的地方是 context「要」這個 URL 的時候，在幾份文件共用的東西（圖片清單、同 origin 的文件共用的字型快取）之前。module map 一個 realm 一份，照規範在它之後查（Chromium 也是）：map 裡已經有的 module 不再查，沒有的送出之前查，被擋的和其他抓不到的一樣離開 map。一個函式（`dom` 的 `csp_allows_request`），每種請求在它送出的地方呼叫一次；清單在 `details.md` 的「每一種請求從哪裡送出」。現在它只吃文件，要改成也吃 worker 的 global（兩者都有一份 policy 清單和一個發事件的目標）。
 
 被擋的請求照各自的規範失敗，和網路錯誤一樣：script 和 stylesheet 的元素發 `error`；字型那一個 `src` 當成載入失敗、試下一個；`fetch()` 的 promise 以 `TypeError` reject；XHR 是網路錯誤；`EventSource` 發 `error` 並關閉、不重連；`WebSocket` 發 `error` 和 `close`（1006）；`sendBeacon` 不送、回傳 `true`（Chromium 的 `SendBeaconCommon`：當成網路失敗）。
+
+失敗都走那一種請求原本的失敗的路，在另一個 task 裡（和 Blink 一樣是非同步的）：script 和 stylesheet 照樣拿一個請求的編號、記成送出了（`SentScript`、`SentSheet`），renderer 在那個編號上排一個 `ERR_BLOCKED_BY_CSP` 的回應（`LoadSink::refuse_subresource`）；`fetch()`、XHR、beacon 在 DOM 的佇列裡排成 `FetchHostRequest::Refused`，renderer 回網路錯誤；`EventSource`、`WebSocket` 各一個 `Refused` 的命令；同步的 XHR 在等之前查，不准的直接是網路錯誤。
+
+字型在 layout 和 canvas 裡挑 face 的時候才知道要哪個 URL，那裡沒有 `Cx`：renderer 的字型的 store 記著每份文件的 policy（view 每次 style 時更新），在查同 origin 的文件共用的快取之前查，違規留著，renderer 在送出字型的請求時交給文件。
+
+`'self'` 照 CSP3 給它的規則比（Blink 的 `CSPSourceMatchesAsSelf`），不再當成一個普通的來源（network service 的 `CheckCSPSource`）：RFC 0238 選了 network service 的比對，把 `'self'` 對 `ws`、`wss` 留給這份對 WPT 再定。兩者只在 `ws`、`wss` 和 `http`、`https` 交叉時不一樣，`http` 的頁面的 `connect-src 'self'` 要收同 host、同 port 的 `ws` 和 `wss`（WPT 的 `connect-src-websocket-self.sub.html`），`https` 的也收 `wss`。其他來源照舊是 network service 的比對。Browser 比的都是文件的 origin 和導覽的 URL，碰不到 socket，同一個函式兩邊都對。
+
+classic script 的 `import()` 帶的 nonce 和 parser 的標記放在它的 host-defined options 裡（Blink 的 `ReferrerScriptInfo`），在那個 script 開始跑時從元素讀（規範是 prepare 時的 fetch options；兩者之間改了 `nonce` 屬性才有差別，記在 `docs/limitations.md`）。
 
 **nonce 和 `'strict-dynamic'`**（已決定第 1 條）：`script-src`、`style-src` 對外部的 script 和 stylesheet 的檢查不只是 URL：元素的 `nonce` 合 policy 的 nonce 就准；`'strict-dynamic'` 在的時候 host 和 scheme 的來源不算，不是 parser 插入的 script 就准。
 

@@ -3,7 +3,8 @@
 //! sink, its URL against the document's; what each blocks as the DOM keeps
 //! it (the parser's of media that match blocks its scripts, one not
 //! alternate and not a shadow tree's its rendering); an `href` that
-//! doesn't parse, or a request that went nowhere, noted as failed.
+//! doesn't parse, or a request that went nowhere, noted as failed; one
+//! the document's `style-src-elem` refuses handed to the host refused.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -18,11 +19,13 @@ use dom_api::{FetchOrigin, FrameId, FrameLayout, LoadSink};
 use gfx::{ElementBox, PointF, RectF, Viewport};
 
 /// A sink that keeps what was asked: each sheet's URL and CORS settings,
-/// and the request's origin; a request that goes nowhere for `refused`.
+/// and the request's origin; a request that goes nowhere for `refused`;
+/// the URLs a policy refused.
 #[derive(Default)]
 struct Sink {
     sheets: Vec<(String, Option<ScriptCors>, Option<String>)>,
     refused: Option<String>,
+    refused_by_policy: Vec<String>,
     next: u64,
 }
 
@@ -47,6 +50,12 @@ impl LoadSink for Sink {
         }
         self.sheets
             .push((url.to_owned(), cors, request_origin.map(String::from)));
+        self.next += 1;
+        Some(self.next)
+    }
+
+    fn refuse_subresource(&mut self, _: FrameId, _: NodeId, url: &str) -> Option<u64> {
+        self.refused_by_policy.push(url.to_owned());
         self.next += 1;
         Some(self.next)
     }
@@ -371,4 +380,85 @@ fn a_request_that_went_nowhere_is_noted_failed() {
         assert!(!cx.has_load_requests(document));
         assert!(!cx.sheets_block_scripts(document));
     });
+}
+
+/// A sheet its document's `style-src-elem` (or what it falls back to)
+/// refuses is handed to the host refused, never asked for, and kept as
+/// sent, so that its failure unblocks what it blocks and fires its
+/// `error`; its `<link>`'s nonce lets one through, which the DOM keeps for
+/// its redirects. `'strict-dynamic'` counts for nothing for a sheet.
+#[test]
+fn a_sheet_its_documents_policy_refuses_is_handed_over_refused() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    dom.mutate(|cx| {
+        let own = site::csp::SelfSource::new("https", "example.test", Some(443));
+        let policies: Arc<[site::csp::Policy]> = [
+            "style-src 'self' 'nonce-abc'",
+            "default-src 'strict-dynamic' https://example.test 'nonce-abc'",
+        ]
+        .iter()
+        .map(|text| {
+            site::csp::Policy::parse(
+                text,
+                site::csp::Disposition::Enforce,
+                site::csp::Delivery::Header,
+                &own,
+            )
+        })
+        .collect();
+        cx.set_document_content_security_policies(document.get(cx.gc), policies);
+        let head = head(cx, &document);
+        link(cx, head, &[("rel", "stylesheet"), ("href", "a.css")], true);
+        link(
+            cx,
+            head,
+            &[("rel", "stylesheet"), ("href", "https://other.test/b.css")],
+            true,
+        );
+        link(
+            cx,
+            head,
+            &[
+                ("rel", "stylesheet"),
+                ("href", "https://other.test/c.css"),
+                ("nonce", "abc"),
+            ],
+            false,
+        );
+    });
+    let mut sink = Sink::default();
+    let mut layout = Layout { width: 800.0 };
+    dom_api::send_sheet_fetches(
+        &mut dom,
+        Some(&mut layout),
+        &mut sink,
+        FrameId(1),
+        None,
+        &document,
+    );
+    let sent: Vec<&str> = sink.sheets.iter().map(|(url, ..)| url.as_str()).collect();
+    assert_eq!(
+        sent,
+        ["https://example.test/dir/a.css", "https://other.test/c.css"]
+    );
+    assert_eq!(sink.refused_by_policy, ["https://other.test/b.css"]);
+    // Refused, it is kept as sent, blocking as it would, till it fails.
+    assert_eq!(blocks(&dom, 2), (true, true));
+    assert_eq!(dom.sent_sheet(2).unwrap().url, "https://other.test/b.css");
+    assert_eq!(dom.sent_sheet(3).unwrap().metadata.nonce, "abc");
+    let told: Vec<String> = dom
+        .take_console_notes()
+        .into_iter()
+        .map(|note| note.text)
+        .collect();
+    // Both policies refuse it: the second's `'strict-dynamic'` lets no
+    // sheet through.
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told.iter()
+            .all(|text| text
+                .starts_with("Loading the stylesheet 'https://other.test/b.css' violates")),
+        "{told:?}"
+    );
 }

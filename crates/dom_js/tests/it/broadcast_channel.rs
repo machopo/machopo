@@ -41,6 +41,8 @@ fn eval(engine: &mut crate::TestEngine, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }
@@ -518,6 +520,8 @@ fn structured_clone_blobs_sab_wasm_and_cross_agent_cluster_messageerror() {
         muted: false,
         use_credentials: false,
         referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
     });
     let w_channel_id = match w_cmds.borrow().as_slice() {
         [BroadcastChannelCommand::Register { channel_id, .. }] => *channel_id,
@@ -647,6 +651,8 @@ fn detached_iframe_and_closing_worker_eligibility() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         });
         assert_eq!(
             worker.take_harness_results().as_deref(),

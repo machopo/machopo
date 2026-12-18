@@ -20,13 +20,18 @@ use crate::history::Page;
 /// What a test's load sink was asked: a `fetch()`'s request sent, with
 /// where it came from; a request cancelled, by its number; an image's
 /// request sent, its URL, request's origin and where it came from; a
-/// queued script's, its request and where it came from.
+/// queued script's, its request and where it came from; a `fetch()`'s
+/// request its document's policy refused; a script's or a sheet's
+/// refused, its URL; a synchronous XHR's, its URL (a network error).
 #[derive(Debug)]
 pub(crate) enum Sent {
     Fetch(dom::FetchRequest, FetchOrigin),
     Cancel(u64),
     Image(String, Option<String>, FetchOrigin),
     Script(dom::ScriptRequest, FetchOrigin),
+    RefusedFetch(dom::FetchRequest),
+    Refused(String),
+    Sync(String),
 }
 
 /// A load sink that records what it is asked, numbering each request as
@@ -63,6 +68,28 @@ impl LoadSink for Sink {
 
     fn cancel_fetch(&mut self, request_id: u64) {
         self.0.borrow_mut().push(Sent::Cancel(request_id));
+    }
+
+    fn fetch_sync(
+        &mut self,
+        _: FrameId,
+        request: &dom::FetchRequest,
+        _: &FetchOrigin,
+    ) -> dom_api::SyncXhrOutcome {
+        self.0.borrow_mut().push(Sent::Sync(request.url.clone()));
+        dom_api::SyncXhrOutcome::NetworkError
+    }
+
+    fn refuse_fetch(&mut self, _: FrameId, request: &dom::FetchRequest) {
+        self.0
+            .borrow_mut()
+            .push(Sent::RefusedFetch(request.clone()));
+    }
+
+    fn refuse_subresource(&mut self, _: FrameId, _: dom::NodeId, url: &str) -> Option<u64> {
+        let mut sent = self.0.borrow_mut();
+        sent.push(Sent::Refused(url.to_owned()));
+        Some(u64::try_from(sent.len()).expect("fewer than 2^64 requests"))
     }
 
     fn start_image_fetch(

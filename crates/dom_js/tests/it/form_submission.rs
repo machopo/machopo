@@ -223,6 +223,8 @@ fn eval_on(engine: &mut crate::TestEngine, source: &str) -> String {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     engine.perform_microtask_checkpoint();

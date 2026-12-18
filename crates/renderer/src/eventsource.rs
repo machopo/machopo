@@ -186,6 +186,14 @@ impl EventSourceManager {
                     );
                 }
             }
+            // Its document's policy refused it as it was asked for (told
+            // to the console then): it fails, and isn't tried again.
+            EventSourceCommand::Refused { connection_id } => {
+                self.push_local_failure(
+                    connection_id,
+                    NetError::new(NetErrorCode::BlockedByCsp, ""),
+                );
+            }
             EventSourceCommand::Cancel { connection_id } => {
                 if let Some(entry) = self.by_connection.remove(&connection_id) {
                     self.by_request.remove(&entry.request_id);

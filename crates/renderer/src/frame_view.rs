@@ -2448,6 +2448,12 @@ impl FrameView {
         });
         let doc_ref = document.get(cx.gc);
         let origin_key = crate::web_fonts::origin_key_for(cx, doc_ref);
+        // What its faces' sources are asked of as they are tried, in
+        // layout and canvas text too, where no `Cx` is.
+        self.web_fonts.borrow_mut().set_content_security_policies(
+            self.document_node,
+            cx.document_content_security_policies(doc_ref),
+        );
         let font_rules = style.document_font_faces();
         // The images the backgrounds styled since show: those the list of
         // available images has drawn, the others fetched (Blink's style
@@ -4965,11 +4971,19 @@ impl dom_api::FontLoadingHost for Frame {
         document: NodeId,
         runtime_id: u64,
     ) -> (dom::FontFaceLoadStatus, Option<dom::FontFaceErrorKind>) {
-        let origin = cx
-            .node_by_id(document)
-            .map_or(crate::web_fonts::FontOriginKey::Opaque(document), |doc| {
+        let origin = cx.node_by_id(document).map_or(
+            crate::web_fonts::FontOriginKey::Opaque(document),
+            |doc| {
+                self.view
+                    .web_fonts()
+                    .borrow_mut()
+                    .set_content_security_policies(
+                        document,
+                        cx.document_content_security_policies(doc),
+                    );
                 crate::web_fonts::origin_key_for(cx, doc)
-            });
+            },
+        );
         let (status, rejection, affected) = self.shared.with_text(|text| {
             self.view.web_fonts().borrow_mut().load_face(
                 document,
@@ -7386,6 +7400,7 @@ mod tests {
                             url: "https://example.test/a.css".to_owned(),
                             blocks_render: true,
                             blocks_scripts: false,
+                            metadata: Default::default(),
                         },
                     );
                 } else {

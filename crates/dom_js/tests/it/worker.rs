@@ -169,6 +169,8 @@ fn run(engine: &mut V8WorkerEngine, source: &str) {
         muted: false,
         use_credentials: false,
         referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
     });
 }
 
@@ -643,6 +645,8 @@ fn a_worker_s_script_that_doesn_t_parse_runs_nothing() {
         muted: false,
         use_credentials: false,
         referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
     };
     assert_eq!(
         engine.run_classic_script(&script("postMessage(1); (")),
@@ -893,6 +897,8 @@ fn page_result(engine: &mut crate::TestEngine, source: &str) -> String {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     engine.take_harness_results().expect("a result")
@@ -1299,6 +1305,8 @@ fn shared_worker_global_scope_and_connect_event() {
         muted: false,
         use_credentials: false,
         referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
     };
     assert_eq!(
         engine.run_classic_script(&script("import './x.js';")),

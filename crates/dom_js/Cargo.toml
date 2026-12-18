@@ -35,6 +35,9 @@ flate2.workspace = true
 protocol.workspace = true
 # The string cache's map, by a string's address: no attacker chooses it.
 rustc-hash.workspace = true
+# What a module's request carries for its document's Content Security
+# Policy; the tests' permissions policy values.
+site.workspace = true
 # DevTools' `DOMDebugger.EventListener`s, as JSON.
 serde_json.workspace = true
 tracing.workspace = true
@@ -57,5 +60,3 @@ css.workspace = true
 gfx.workspace = true
 # Markup parsed into a window's document: its event handlers' lines.
 html.workspace = true
-# Permissions policy values installed directly on test documents.
-site.workspace = true

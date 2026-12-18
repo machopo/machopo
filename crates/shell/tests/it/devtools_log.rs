@@ -518,6 +518,125 @@ fn what_a_content_security_policy_refuses_is_logged_as_chrome_logs_it() {
     );
 }
 
+/// Each fetch directive's refusal is logged as Chrome words it, its kind
+/// of request named: a font's (found as the page is laid out, where no
+/// script is), a script's, a stylesheet's and a connection's, each
+/// falling back to `default-src`; a script `'strict-dynamic'` refuses
+/// whatever its URL says so.
+#[test]
+fn what_each_fetch_directive_refuses_is_logged_as_chrome_logs_it() {
+    let other = server(&[]);
+    let (font, script, sheet, data) = (
+        other.url("/g.woff"),
+        other.url("/x.js"),
+        other.url("/x.css"),
+        other.url("/data"),
+    );
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!DOCTYPE html><style>@font-face {{ font-family: g; src: url({font}); }}</style>\
+                     <p style='font-family: g'>page</p>"
+                ),
+            )
+            .with_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'"),
+        ),
+        (
+            "/dynamic",
+            Route::ok("text/html", "<!DOCTYPE html><script src='/x.js'></script>page")
+                .with_header(
+                    "Content-Security-Policy",
+                    "script-src 'self' 'strict-dynamic'",
+                ),
+        ),
+        ("/x.js", Route::ok("text/javascript", "")),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Log.enable", json!({}));
+    load(&mut page, &server.url("/"));
+    evaluate(&mut page, "document.body.offsetWidth", None);
+    let fallback = |directive: &str| {
+        format!(
+            "violates the following Content Security Policy directive: \"default-src 'self' 'unsafe-inline'\". \
+             Note that '{directive}' was not explicitly set, so 'default-src' is used as a fallback. \
+             The action has been blocked."
+        )
+    };
+    let security = |text: String, url: &str| json!({ "source": "security", "level": "error", "text": text, "url": url });
+    let page_url = server.url("/");
+    assert_eq!(
+        timeless(next_entry(&mut page)),
+        security(
+            format!("Loading the font '{font}' {}", fallback("font-src")),
+            &page_url
+        )
+    );
+    page.call(
+        None,
+        "Runtime.evaluate",
+        json!({
+            "expression": format!(
+                "(async () => {{
+                   const failed = (tag, attributes) => new Promise(resolve => {{
+                     const e = document.createElement(tag);
+                     for (const [name, value] of Object.entries(attributes)) {{
+                       e.setAttribute(name, value);
+                     }}
+                     e.onerror = resolve;
+                     document.head.append(e);
+                   }});
+                   await failed('script', {{ src: {script:?} }});
+                   await failed('link', {{ rel: 'stylesheet', href: {sheet:?} }});
+                   await fetch({data:?}).catch(() => 0);
+                 }})()"
+            ),
+            "awaitPromise": true,
+        }),
+    );
+    for expected in [
+        format!(
+            "Loading the script '{script}' {}",
+            fallback("script-src-elem")
+        ),
+        format!(
+            "Loading the stylesheet '{sheet}' {}",
+            fallback("style-src-elem")
+        ),
+        format!("Connecting to '{data}' {}", fallback("connect-src")),
+    ] {
+        assert_eq!(
+            timeless(next_entry(&mut page)),
+            security(expected, &page_url)
+        );
+    }
+
+    // The parser's script: its URL is the policy's, which the note says
+    // doesn't count.
+    let dynamic = server.url("/dynamic");
+    let parsers = server.url("/x.js");
+    load(&mut page, &dynamic);
+    assert_eq!(
+        timeless(next_entry(&mut page)),
+        security(
+            format!(
+                "Loading the script '{parsers}' violates the following Content Security Policy \
+                 directive: \"script-src 'self' 'strict-dynamic'\". Note that 'strict-dynamic' is \
+                 present, so host-based allowlisting is disabled. Note that 'script-src-elem' was \
+                 not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+            ),
+            &dynamic
+        )
+    );
+    assert!(
+        other.requests().is_empty(),
+        "nothing is asked of the other origin"
+    );
+}
+
 /// What ORB blocks isn't logged, as Blink leaves it to the network
 /// service's DevTools issues; what CORP blocks is, with its reason. The
 /// image CORP blocks is asked for once the one ORB blocks has failed, so

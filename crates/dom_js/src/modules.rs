@@ -94,6 +94,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
         credentials: ScriptCors,
         importer: Option<&Url>,
         referrer_policy: dom::ReferrerPolicy,
+        metadata: &site::csp::FetchMetadata,
     ) -> u64 {
         let document = match self.realm {
             Realm::Document(document) => document,
@@ -125,6 +126,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
             cors: Some(credentials),
             charset: None,
             referrer_policy: snapshotted_policy,
+            metadata: metadata.clone(),
         };
         let importer_url = importer.map(|importer| importer.as_str().to_owned());
         let initiator = if matches!(self.root, LoadInitiator::Script(_)) {
@@ -150,6 +152,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
         line: u32,
         credentials: ScriptCors,
         referrer_policy: dom::ReferrerPolicy,
+        metadata: &site::csp::FetchMetadata,
     ) -> CompiledModule {
         let scope = self.scope.scope();
         let context = v8::Local::new(scope, self.context);
@@ -168,8 +171,12 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
             source,
             location,
             base_url.as_str(),
-            Some(credentials_name(credentials)),
-            policy_str,
+            &bindings::ReferrerFetchOptions {
+                credentials: Some(credentials_name(credentials)),
+                referrer_policy: policy_str,
+                nonce: &metadata.nonce,
+                parser_inserted: metadata.parser_inserted,
+            },
         );
         CompiledModule {
             id: id(compiled.module),
@@ -552,6 +559,14 @@ pub(crate) fn import_dynamically<'s>(
         .as_deref()
         .and_then(dom::ReferrerPolicy::parse_token)
         .unwrap_or_default();
+    // The referencing script's nonce and parser metadata (HTML's
+    // descendant script fetch options); none for no script, the default
+    // ones.
+    let (nonce, parser_inserted) = bindings::referrer_fetch_metadata(scope, options);
+    let metadata = site::csp::FetchMetadata {
+        nonce,
+        parser_inserted,
+    };
     // Preserve non-HTTP(S) `resource_name` URLs (e.g. `data:`, `blob:`) so the
     // caller treats them as having no referrer rather than falling back to the
     // enclosing document's or worker's URL.
@@ -629,6 +644,7 @@ pub(crate) fn import_dynamically<'s>(
                     credentials,
                     importer.as_ref(),
                     referrer_policy,
+                    metadata,
                 )
             },
         ),
@@ -693,6 +709,7 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
                         start.credentials,
                         None,
                         start.referrer_policy,
+                        start.metadata,
                     ),
                     Err(_) => Vec::new(),
                 },
@@ -711,6 +728,7 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
                         start.key,
                         start.credentials,
                         start.referrer_policy,
+                        start.metadata,
                     )
                 }
             }
@@ -752,11 +770,17 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
                 _ => ScriptCors::Anonymous,
             };
             let referrer_policy = dom_api::element_referrer_policy(cx, element);
+            // HTML's "modulepreload": the link's nonce, not the parser's.
+            let metadata = site::csp::FetchMetadata {
+                nonce: attr(names::local::NONCE).unwrap_or_default(),
+                parser_inserted: false,
+            };
             Some((
                 cx.root(document),
                 url,
                 credentials,
                 referrer_policy,
+                metadata,
                 u64::from(cx.node_id(element).get()),
             ))
         })
@@ -766,7 +790,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
         let (state, _) = scope.state();
         LoadInitiator::Element(state.dom.read(|cx| cx.node_id(link.get(cx.gc))))
     };
-    let Some((document, url, credentials, referrer_policy, link)) = found else {
+    let Some((document, url, credentials, referrer_policy, metadata, link)) = found else {
         return;
     };
     with_modules(
@@ -782,6 +806,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
                 credentials,
                 None,
                 referrer_policy,
+                metadata,
             )
         },
     );

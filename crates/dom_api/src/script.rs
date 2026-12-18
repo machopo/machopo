@@ -13,6 +13,7 @@ use dom::{
     Cx, NodeId, NodeRef, NodeRoot, ScriptCors, ScriptFlags, ScriptRequest, ScriptResult,
     TargetRoot, names,
 };
+use site::csp::FetchMetadata;
 
 use crate::typed::DomStr;
 use crate::{ApiCx, ApiError, ClassicScript, ScriptHost};
@@ -60,6 +61,9 @@ pub struct ModuleStart {
     pub source: ModuleSource,
     pub credentials: ScriptCors,
     pub referrer_policy: dom::ReferrerPolicy,
+    /// Its element's nonce and parser metadata, which its graph's fetches
+    /// carry.
+    pub metadata: FetchMetadata,
     pub deferred: bool,
 }
 
@@ -139,6 +143,7 @@ pub fn prepare_wasm_script<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> Prepa
         cors,
         charset: None,
         referrer_policy,
+        metadata: fetch_metadata(cx, script, flags.parser_inserted),
     })
 }
 
@@ -263,6 +268,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         cors,
         charset: attr(names::local::CHARSET),
         referrer_policy,
+        metadata: fetch_metadata(cx, script, flags.parser_inserted),
     };
     // HTML's step that picks the list it waits in.
     if flags.parser_inserted && !is_async {
@@ -274,6 +280,30 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     }
     cx.queue_script(script, request, !is_async && !flags.non_blocking);
     Prepared::Queued
+}
+
+/// What `script`'s fetch options carry for its document's Content
+/// Security Policy: its nonce (its `nonce` attribute's) and parser
+/// metadata (the parser inserted it). An `import()` in its script carries
+/// them too.
+pub fn script_fetch_metadata<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> FetchMetadata {
+    fetch_metadata(cx, script, cx.script_flags(script).parser_inserted)
+}
+
+/// [`script_fetch_metadata`], with whether the parser inserted it as
+/// prepare has it.
+fn fetch_metadata<'gc>(
+    cx: &Cx<'_, 'gc>,
+    script: NodeRef<'gc>,
+    parser_inserted: bool,
+) -> FetchMetadata {
+    FetchMetadata {
+        nonce: cx
+            .attribute_value_by_id(script, names::local::NONCE)
+            .map(|value| value.borrow().to_str().into_owned())
+            .unwrap_or_default(),
+        parser_inserted,
+    }
 }
 
 /// Whether `script`'s fetch options' credentials mode is include (HTML's
@@ -308,6 +338,8 @@ fn queue_module<'gc>(
         source,
         credentials,
         referrer_policy,
+        // Its fetch options' nonce and parser metadata.
+        metadata: fetch_metadata(cx, script, flags.parser_inserted),
         deferred,
     })
 }
@@ -373,16 +405,18 @@ pub(crate) fn update_script<H: ScriptHost>(host: &mut H, script: NodeId) {
             base_url,
             uses_credentials(cx, script),
             crate::element_referrer_policy(cx, script),
+            script_fetch_metadata(cx, script),
         )))
     });
-    let (document, before, source, url, base_url, use_credentials, referrer_policy) = match ran {
-        Some(Ok(inline)) => inline,
-        Some(Err((document, start))) => {
-            host.start_module_graph(&document, start);
-            return;
-        }
-        None => return,
-    };
+    let (document, before, source, url, base_url, use_credentials, referrer_policy, metadata) =
+        match ran {
+            Some(Ok(inline)) => inline,
+            Some(Err((document, start))) => {
+                host.start_module_graph(&document, start);
+                return;
+            }
+            None => return,
+        };
     host.run_classic_script(
         &document,
         &ClassicScript {
@@ -393,6 +427,8 @@ pub(crate) fn update_script<H: ScriptHost>(host: &mut H, script: NodeId) {
             muted: false,
             use_credentials,
             referrer_policy,
+            nonce: &metadata.nonce,
+            parser_inserted: metadata.parser_inserted,
         },
     );
     // The document it was set on gets it back, if the script moved the
@@ -418,7 +454,7 @@ pub(crate) fn execute_inline<H: ScriptHost>(
     line: u32,
     base_url: Option<&str>,
 ) {
-    let (document, previous, url, use_credentials, referrer_policy) = host.mutate(|cx| {
+    let (document, previous, url, use_credentials, referrer_policy, metadata) = host.mutate(|cx| {
         let script = script.get(cx.gc);
         let document = cx.document_of(script);
         let current = cx
@@ -437,6 +473,7 @@ pub(crate) fn execute_inline<H: ScriptHost>(
             url,
             uses_credentials(cx, script),
             crate::element_referrer_policy(cx, script),
+            script_fetch_metadata(cx, script),
         )
     });
     host.run_classic_script(
@@ -449,6 +486,8 @@ pub(crate) fn execute_inline<H: ScriptHost>(
             muted: false,
             use_credentials,
             referrer_policy,
+            nonce: &metadata.nonce,
+            parser_inserted: metadata.parser_inserted,
         },
     );
     // The document it was set on gets it back, if the script moved the
@@ -494,7 +533,7 @@ pub fn run_script_task<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
         // A wasm document's are its parser's, which runs them itself.
         ScriptResult::Wasm { .. } => {}
         ScriptResult::Classic(loaded) => {
-            let (before, use_credentials, referrer_policy) = host.mutate(|cx| {
+            let (before, use_credentials, referrer_policy, metadata) = host.mutate(|cx| {
                 let script = element.get(cx.gc);
                 let current = cx
                     .containing_shadow_root(script)
@@ -507,6 +546,7 @@ pub fn run_script_task<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
                     before,
                     uses_credentials(cx, script),
                     crate::element_referrer_policy(cx, script),
+                    script_fetch_metadata(cx, script),
                 )
             });
             host.run_classic_script(
@@ -519,6 +559,8 @@ pub fn run_script_task<H: ScriptHost>(host: &mut H, element: &NodeRoot) {
                     muted: loaded.muted,
                     use_credentials,
                     referrer_policy,
+                    nonce: &metadata.nonce,
+                    parser_inserted: metadata.parser_inserted,
                 },
             );
             host.mutate(|cx| {
@@ -598,8 +640,12 @@ pub(crate) fn script_supports(_: &ApiCx<'_, '_>, kind: &str) -> Result<bool, Api
 /// PrepareScript` requests then), each from the frame `frame_of` finds
 /// showing the document that asked (and that frame's token and document:
 /// `engine::load_origin`); one whose document no frame shows is never
-/// fetched (its document's load waits for nothing). Recorded by the request
-/// each went as (`Dom::note_script_sent`).
+/// fetched (its document's load waits for nothing). One its document's
+/// Content Security Policy refuses (`script-src-elem`) is never sent and
+/// fails as one the browser refused would (Blink's `ResourceFetcher::
+/// PrepareRequest`): a module's leaves the module map, as any module that
+/// fails to fetch does. Recorded by the request each went as
+/// (`Dom::note_script_sent`).
 pub fn send_script_fetches(
     dom: &mut dom::Dom,
     sink: &mut dyn crate::LoadSink,
@@ -648,13 +694,28 @@ pub fn send_script_fetches_for(
             }),
         };
         origin.referrer_policy = fetch.request.referrer_policy;
-        if let Some(request_id) = sink.start_script_fetch(
-            frame,
-            fetch.document,
-            &fetch.request,
-            request_origin.as_deref(),
-            &origin,
-        ) {
+        let allowed = dom.read(|cx| {
+            cx.node_by_id(fetch.document).is_none_or(|document| {
+                cx.csp_allows_request(
+                    document,
+                    site::csp::RequestDestination::Script,
+                    &fetch.request.metadata,
+                    &fetch.request.url,
+                )
+            })
+        });
+        let sent = if allowed {
+            sink.start_script_fetch(
+                frame,
+                fetch.document,
+                &fetch.request,
+                request_origin.as_deref(),
+                &origin,
+            )
+        } else {
+            sink.refuse_subresource(frame, fetch.document, &fetch.request.url)
+        };
+        if let Some(request_id) = sent {
             dom.note_script_sent(
                 request_id,
                 dom::SentScript {
@@ -664,6 +725,7 @@ pub fn send_script_fetches_for(
                     charset: fetch.request.charset,
                     module: fetch.module,
                     wasm: fetch.wasm,
+                    metadata: fetch.request.metadata,
                 },
             );
         }

@@ -305,8 +305,8 @@ pub use resize_observer::{
 };
 pub use script::{
     ModuleSource, ModuleStart, Prepared, is_javascript_mime_type, prepare_script,
-    prepare_wasm_script, run_script_task, send_script_fetches, send_script_fetches_for,
-    uses_credentials,
+    prepare_wasm_script, run_script_task, script_fetch_metadata, send_script_fetches,
+    send_script_fetches_for, uses_credentials,
 };
 pub use selection::clear_selection_in_tree;
 pub use storage::{OpenedStorageArea, StorageHost, open_for_listeners};

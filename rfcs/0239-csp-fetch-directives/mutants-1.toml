@@ -1,0 +1,845 @@
+# Step 1: a document's subresources: the table of destinations, a script's
+# and a sheet's nonce and parser metadata, 'strict-dynamic', 'self' by
+# CSP3's rule, each kind of request refused where it is made and failed as
+# its kind fails, fonts in the store, and the redirects the renderer
+# follows.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+timeout = 1800
+
+[[mutant]]
+name = "a nonce is matched with its whitespace"
+file = "crates/site/src/csp.rs"
+from = '''let nonce = nonce.trim_matches(is_whitespace);'''
+to = '''let nonce = nonce;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "no nonce matches"
+file = "crates/site/src/csp.rs"
+from = '''        self.nonces.iter().any(|own| own == nonce)'''
+to = '''        false'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "a connection is asked of img-src"
+file = "crates/site/src/csp.rs"
+from = '''Self::Empty => Directive::ConnectSrc,'''
+to = '''Self::Empty => Directive::ImgSrc,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "a font is asked of img-src"
+file = "crates/site/src/csp.rs"
+from = '''Self::Font => Directive::FontSrc,'''
+to = '''Self::Font => Directive::ImgSrc,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "a script is asked of script-src"
+file = "crates/site/src/csp.rs"
+from = '''Self::Script => Directive::ScriptSrcElem,'''
+to = '''Self::Script => Directive::ScriptSrc,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "a sheet is asked of style-src"
+file = "crates/site/src/csp.rs"
+from = '''Self::Style => Directive::StyleSrcElem,'''
+to = '''Self::Style => Directive::StyleSrc,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "a nonce allows any request"
+file = "crates/site/src/csp.rs"
+from = '''    if matches!(
+        effective,
+        Directive::ScriptSrcElem | Directive::StyleSrcElem
+    ) && list.allows_nonce(&metadata.nonce)'''
+to = '''    if list.allows_nonce(&metadata.nonce)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "a nonce allows no sheet"
+file = "crates/site/src/csp.rs"
+from = '''        Directive::ScriptSrcElem | Directive::StyleSrcElem
+    ) && list.allows_nonce(&metadata.nonce)'''
+to = '''        Directive::ScriptSrcElem
+    ) && list.allows_nonce(&metadata.nonce)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "a nonce allows nothing"
+file = "crates/site/src/csp.rs"
+from = '''    ) && list.allows_nonce(&metadata.nonce)'''
+to = '''    ) && false'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "strict-dynamic is a sheet's too"
+file = "crates/site/src/csp.rs"
+from = '''if effective == Directive::ScriptSrcElem && list.allows_dynamic() {'''
+to = '''if list.allows_dynamic() {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "strict-dynamic is nothing"
+file = "crates/site/src/csp.rs"
+from = '''if effective == Directive::ScriptSrcElem && list.allows_dynamic() {'''
+to = '''if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "strict-dynamic refuses what the parser didn't insert"
+file = "crates/site/src/csp.rs"
+from = '''            .parser_inserted
+            .then_some('''
+to = '''            .parser_inserted
+            .eq(&false)
+            .then_some('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "strict-dynamic never notes"
+file = "crates/site/src/csp.rs"
+from = '''.then_some((governing, url_allowed.then_some(STRICT_DYNAMIC_NOTE)));'''
+to = '''.then_some((governing, None));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "strict-dynamic always notes"
+file = "crates/site/src/csp.rs"
+from = '''.then_some((governing, url_allowed.then_some(STRICT_DYNAMIC_NOTE)));'''
+to = '''.then_some((governing, Some(STRICT_DYNAMIC_NOTE)));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "the note isn't told"
+file = "crates/site/src/csp.rs"
+from = '''    message.push_str(note.unwrap_or_default());
+'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "no self is any self"
+file = "crates/site/src/csp.rs"
+from = '''    if own.scheme.is_empty() {
+        return false;
+    }
+    if own.scheme == "file"'''
+to = '''    if own.scheme == "file"'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "a file self is every URL"
+file = "crates/site/src/csp.rs"
+from = '''        return url.scheme() == "file";'''
+to = '''        return true;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "self is any host"
+file = "crates/site/src/csp.rs"
+from = '''    if host != own.host {
+        return false;
+    }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "self needs an upgrade"
+file = "crates/site/src/csp.rs"
+from = '''    if url.scheme() == own.scheme && port == own.port {
+        return true;
+    }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "self is the same scheme on any port"
+file = "crates/site/src/csp.rs"
+from = '''    if url.scheme() == own.scheme && port == own.port {'''
+to = '''    if url.scheme() == own.scheme {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "self's default port is any"
+file = "crates/site/src/csp.rs"
+from = '''    let own_default = own.port.is_none() || own.port.map(u32::from) == default_port(&own.scheme);'''
+to = '''    let own_default = true;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "the url's port is a default"
+file = "crates/site/src/csp.rs"
+from = '''    let url_default = url.port().is_none();'''
+to = '''    let url_default = true;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "self's own port isn't enough for an upgrade"
+file = "crates/site/src/csp.rs"
+from = '''    (port == own.port || (own_default && url_default))'''
+to = '''    (own_default && url_default)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "self doesn't match wss"
+file = "crates/site/src/csp.rs"
+from = '''        && (matches!(url.scheme(), "https" | "wss") || own.scheme == "http")'''
+to = '''        && (matches!(url.scheme(), "https") || own.scheme == "http")'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "an http self matches no upgrade"
+file = "crates/site/src/csp.rs"
+from = '''        && (matches!(url.scheme(), "https" | "wss") || own.scheme == "http")'''
+to = '''        && matches!(url.scheme(), "https" | "wss")'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "any self matches a downgrade"
+file = "crates/site/src/csp.rs"
+from = '''        && (matches!(url.scheme(), "https" | "wss") || own.scheme == "http")'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "an image's redirect is a connection's"
+file = "crates/dom/src/csp.rs"
+from = '''                destination: RequestDestination::Image,'''
+to = '''                destination: RequestDestination::Empty,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a script's redirect carries nothing"
+file = "crates/dom/src/csp.rs"
+from = '''                metadata: script.metadata,'''
+to = '''                metadata: FetchMetadata::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a script's redirect is a sheet's"
+file = "crates/dom/src/csp.rs"
+from = '''                destination: RequestDestination::Script,'''
+to = '''                destination: RequestDestination::Style,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a sheet's redirect is a script's"
+file = "crates/dom/src/csp.rs"
+from = '''                destination: RequestDestination::Style,'''
+to = '''                destination: RequestDestination::Script,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a sheet's redirect carries nothing"
+file = "crates/dom/src/csp.rs"
+from = '''                metadata: sheet.metadata,'''
+to = '''                metadata: FetchMetadata::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a fetch's redirect is an image's"
+file = "crates/dom/src/csp.rs"
+from = '''            destination: RequestDestination::Empty,'''
+to = '''            destination: RequestDestination::Image,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a fetch's redirect isn't asked"
+file = "crates/dom/src/csp.rs"
+from = '''        let fetch = self.sent_fetch(request_id)?;'''
+to = '''        let fetch = self.sent_fetch(request_id).filter(|_| false)?;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a request's metadata isn't asked"
+file = "crates/dom/src/csp.rs"
+from = '''            metadata,
+            &url,
+            &url,
+            false,'''
+to = '''            &FetchMetadata::default(),
+            &url,
+            &url,
+            false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a redirect's metadata isn't asked"
+file = "crates/dom/src/csp.rs"
+from = '''            metadata,
+            &url,
+            &asked,
+            true,'''
+to = '''            &FetchMetadata::default(),
+            &url,
+            &asked,
+            true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "violations found elsewhere aren't told"
+file = "crates/dom/src/csp.rs"
+from = '''    pub fn report_csp_violations(&self, document: NodeRef<'gc>, violations: Vec<Violation>) {
+        for violation in violations {
+            self.report_csp_violation(document, violation);
+        }'''
+to = '''    pub fn report_csp_violations(&self, document: NodeRef<'gc>, violations: Vec<Violation>) {
+        let _ = (document, violations);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a fetch is never refused"
+file = "crates/dom/src/fetch.rs"
+from = '''                if !self.csp_allows_fetch(&start) {'''
+to = '''                if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a worker's fetch is refused"
+file = "crates/dom/src/fetch.rs"
+from = '''            .is_none_or(|document| {
+                self.csp_allows_request('''
+to = '''            .is_some_and(|document| {
+                self.csp_allows_request('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a fetch is asked of img-src"
+file = "crates/dom/src/fetch.rs"
+from = '''                    site::csp::RequestDestination::Empty,
+                    &site::csp::FetchMetadata::default(),
+                    &request.url,'''
+to = '''                    site::csp::RequestDestination::Image,
+                    &site::csp::FetchMetadata::default(),
+                    &request.url,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "an event source is never refused"
+file = "crates/dom_api/src/eventsource.rs"
+from = '''    if owner_doc.is_some_and(|doc| {'''
+to = '''    if owner_doc.is_some_and(|_| false) && owner_doc.is_some_and(|doc| {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a socket is never refused"
+file = "crates/dom_api/src/websocket.rs"
+from = '''    cx.submit_websocket_command(if refused {'''
+to = '''    cx.submit_websocket_command(if false && refused {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a synchronous XHR is never refused"
+file = "crates/dom_api/src/xhr.rs"
+from = '''            let outcome = if host.mutate(|cx| cx.csp_allows_fetch(&self.request)) {'''
+to = '''            let outcome = if true {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a sheet is never refused"
+file = "crates/dom_api/src/link_style.rs"
+from = '''        let sent = if allowed {
+            sink.start_sheet_fetch('''
+to = '''        let sent = if true {
+            sink.start_sheet_fetch('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "a sheet's nonce isn't asked"
+file = "crates/dom_api/src/link_style.rs"
+from = '''            nonce: link.nonce,
+            parser_inserted: false,'''
+to = '''            nonce: String::new(),
+            parser_inserted: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "a refused sheet is never sent nor failed"
+file = "crates/dom_api/src/link_style.rs"
+from = '''            sink.refuse_subresource(frame, document_id, url.as_str())'''
+to = '''            None'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "link_style::"]
+
+[[mutant]]
+name = "a script is never refused"
+file = "crates/dom_api/src/script.rs"
+from = '''        let sent = if allowed {
+            sink.start_script_fetch('''
+to = '''        let sent = if true {
+            sink.start_script_fetch('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a refused script is sent"
+file = "crates/dom_api/src/script.rs"
+from = '''            sink.refuse_subresource(frame, fetch.document, &fetch.request.url)'''
+to = '''            sink.start_script_fetch(frame, fetch.document, &fetch.request, request_origin.as_deref(), &origin)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a refused script's request isn't kept"
+file = "crates/dom_api/src/script.rs"
+from = '''                    metadata: fetch.request.metadata,'''
+to = '''                    metadata: Default::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a script's nonce isn't carried"
+file = "crates/dom_api/src/script.rs"
+from = '''        nonce: cx
+            .attribute_value_by_id(script, names::local::NONCE)'''
+to = '''        nonce: cx
+            .attribute_value_by_id(script, names::local::NONCE).filter(|_| false)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a script is never the parser's"
+file = "crates/dom_api/src/script.rs"
+from = '''        metadata: fetch_metadata(cx, script, flags.parser_inserted),
+    };'''
+to = '''        metadata: fetch_metadata(cx, script, false),
+    };'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a wasm script carries nothing"
+file = "crates/dom_api/src/script.rs"
+from = '''        metadata: fetch_metadata(cx, script, flags.parser_inserted),
+    })
+}'''
+to = '''        metadata: FetchMetadata::default(),
+    })
+}'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "scripts::"]
+
+[[mutant]]
+name = "a running script is never the parser's"
+file = "crates/dom_api/src/script.rs"
+from = '''    fetch_metadata(cx, script, cx.script_flags(script).parser_inserted)'''
+to = '''    fetch_metadata(cx, script, false)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "the parser's inline script carries nothing"
+file = "crates/dom_api/src/document_loader.rs"
+from = '''            crate::script_fetch_metadata(cx, script),'''
+to = '''            site::csp::FetchMetadata::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a module's metadata isn't queued"
+file = "crates/dom_api/src/script.rs"
+from = '''        metadata: fetch_metadata(cx, script, flags.parser_inserted),
+        deferred,'''
+to = '''        metadata: FetchMetadata::default(),
+        deferred,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a descendant's request carries nothing"
+file = "crates/dom_api/src/module.rs"
+from = '''                    referrer_policy,
+                    &entry.metadata,'''
+to = '''                    referrer_policy,
+                    &FetchMetadata::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--lib", "module::"]
+
+[[mutant]]
+name = "a descendant is compiled with nothing"
+file = "crates/dom_api/src/module.rs"
+from = '''                        metadata: entry.metadata.clone(),'''
+to = '''                        metadata: FetchMetadata::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--lib", "module::"]
+
+[[mutant]]
+name = "a fetched module is compiled with nothing"
+file = "crates/dom_api/src/module.rs"
+from = '''                policy,
+                &metadata,
+            )'''
+to = '''                policy,
+                &FetchMetadata::default(),
+            )'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--lib", "module::"]
+
+[[mutant]]
+name = "an inline root is compiled with nothing"
+file = "crates/dom_api/src/module.rs"
+from = '''            referrer_policy,
+            &metadata,
+        );
+        let linker = self.new_linker(GraphFor::Script(script)'''
+to = '''            referrer_policy,
+            &FetchMetadata::default(),
+        );
+        let linker = self.new_linker(GraphFor::Script(script)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--lib", "module::"]
+
+[[mutant]]
+name = "an inline root's descendants carry nothing"
+file = "crates/dom_api/src/module.rs"
+from = '''        let linker = self.new_linker(GraphFor::Script(script), credentials, metadata);'''
+to = '''        let linker = self.new_linker(GraphFor::Script(script), credentials, FetchMetadata::default());'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--lib", "module::"]
+
+[[mutant]]
+name = "a tree carries nothing"
+file = "crates/dom_api/src/module.rs"
+from = '''        let linker = self.new_linker(target, credentials, metadata);'''
+to = '''        let linker = self.new_linker(target, credentials, FetchMetadata::default());'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--lib", "module::"]
+
+[[mutant]]
+name = "a linker keeps nothing"
+file = "crates/dom_api/src/module.rs"
+from = '''                credentials,
+                metadata,
+                root: None,'''
+to = '''                credentials,
+                metadata: FetchMetadata::default(),
+                root: None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--lib", "module::"]
+
+[[mutant]]
+name = "compiling carries nothing"
+file = "crates/dom_api/src/module.rs"
+from = '''            referrer_policy,
+            metadata,
+        );
+        let children'''
+to = '''            referrer_policy,
+            &FetchMetadata::default(),
+        );
+        let children'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--lib", "module::"]
+
+[[mutant]]
+name = "a font's source is never refused"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''                            if blocked {
+                                continue;
+                            }'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts::"]
+
+[[mutant]]
+name = "a font's source is never asked"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''                    if let Some(policies) = self.policies.get(&document)
+                        && let Ok(parsed)'''
+to = '''                    if let Some(policies) = self.policies.get(&document).filter(|_| false)
+                        && let Ok(parsed)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts::"]
+
+[[mutant]]
+name = "a report-only font refusal refuses"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''let blocked = violations.iter().any(site::csp::Violation::blocks);'''
+to = '''let blocked = true;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts::"]
+
+[[mutant]]
+name = "font violations are dropped"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''        std::mem::take(&mut self.csp_violations)'''
+to = '''        self.csp_violations.clear();
+        Vec::new()'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts::"]
+
+[[mutant]]
+name = "font violations aren't work"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''            || !self.csp_violations.is_empty()
+'''
+to = ''''''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts::"]
+
+[[mutant]]
+name = "a font's request has no requester"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''        Some((entry.requester, key.url.as_str()))'''
+to = '''        let _ = entry;
+        None'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts::"]
+
+[[mutant]]
+name = "a released document's policies stay"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''        self.policies.remove(&document);
+        self.csp_violations'''
+to = '''        self.csp_violations'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts::"]
+
+[[mutant]]
+name = "no policies keep an entry"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''        if policies.is_empty() {
+            self.policies.remove(&document);
+        } else {
+            self.policies.insert(document, policies);
+        }'''
+to = '''        self.policies.insert(document, policies);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "web_fonts::"]
+
+[[mutant]]
+name = "a styled document's policies aren't given to its fonts"
+file = "crates/renderer/src/frame_view.rs"
+from = '''            self.document_node,
+            cx.document_content_security_policies(doc_ref),'''
+to = '''            self.document_node,
+            {
+                let _ = doc_ref;
+                std::sync::Arc::from([])
+            },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a FontFace's document's policies aren't given"
+file = "crates/renderer/src/frame_view.rs"
+from = '''                        document,
+                        cx.document_content_security_policies(doc),'''
+to = '''                        document,
+                        {
+                            let _ = doc;
+                            std::sync::Arc::from([])
+                        },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "font violations aren't told"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                        cx.report_csp_violations(document, violations);'''
+to = '''                        let _ = (document, violations);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "no redirect is asked"
+file = "crates/renderer/src/render_thread.rs"
+from = '''        let sent = dom.sent_request(request_id).or_else(|| {'''
+to = '''        let sent = dom.sent_request(request_id).filter(|_| false).or_else(|| {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a font's redirect isn't asked"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            let (document, url) = fonts.requester_of(request_id)?;'''
+to = '''            let (document, url) = fonts.requester_of(request_id).filter(|_| false)?;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a refused fetch never fails"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        self.scheduler
+            .post_fetch_failed(self.local_root, request.id);'''
+to = '''        let _ = request;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a refused subresource isn't in the table"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''    fn refuse(&self, request_id: u64, url: &str) {
+        self.request_urls
+            .sent_by_sink(request_id, self.local_root, false);'''
+to = '''    fn refuse(&self, request_id: u64, url: &str) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a refused subresource never fails"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        self.scheduler.post_request_refused(request_id, url);'''
+to = '''        let _ = url;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a refused subresource fails as a connection refused"
+file = "crates/renderer/src/task_queue.rs"
+from = '''                        protocol::network::NetErrorCode::BlockedByCsp,
+                        url,'''
+to = '''                        protocol::network::NetErrorCode::ConnectionRefused,
+                        url,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a refused event source never fails"
+file = "crates/renderer/src/eventsource.rs"
+from = '''                self.push_local_failure(
+                    connection_id,
+                    NetError::new(NetErrorCode::BlockedByCsp, ""),
+                );'''
+to = '''                let _ = connection_id;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a refused socket never closes"
+file = "crates/renderer/src/websocket.rs"
+from = '''            WebSocketCommand::Refused { socket_id } => {
+                self.push_local_closed(socket_id);'''
+to = '''            WebSocketCommand::Refused { socket_id } => {
+                let _ = socket_id;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "devtools_network::each_fetch_directive", "devtools_log::what_each_fetch_directive", "devtools_log::what_a_content_security_policy"]
+
+[[mutant]]
+name = "a module request carries nothing"
+file = "crates/dom_js/src/modules.rs"
+from = '''            metadata: metadata.clone(),'''
+to = '''            metadata: Default::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a module's import() carries no nonce"
+file = "crates/dom_js/src/modules.rs"
+from = '''                nonce: &metadata.nonce,
+                parser_inserted: metadata.parser_inserted,'''
+to = '''                nonce: "",
+                parser_inserted: metadata.parser_inserted,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a module's import() is never the parser's"
+file = "crates/dom_js/src/modules.rs"
+from = '''                nonce: &metadata.nonce,
+                parser_inserted: metadata.parser_inserted,'''
+to = '''                nonce: &metadata.nonce,
+                parser_inserted: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "import() carries nothing"
+file = "crates/dom_js/src/modules.rs"
+from = '''    let metadata = site::csp::FetchMetadata {
+        nonce,
+        parser_inserted,
+    };'''
+to = '''    let _ = (nonce, parser_inserted);
+    let metadata = site::csp::FetchMetadata::default();'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "an external graph's root carries nothing"
+file = "crates/dom_js/src/modules.rs"
+from = '''                        start.referrer_policy,
+                        start.metadata,
+                    ),
+                    Err'''
+to = '''                        start.referrer_policy,
+                        Default::default(),
+                    ),
+                    Err'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "an inline graph's root carries nothing"
+file = "crates/dom_js/src/modules.rs"
+from = '''                        start.credentials,
+                        start.referrer_policy,
+                        start.metadata,
+                    )
+                }'''
+to = '''                        start.credentials,
+                        start.referrer_policy,
+                        Default::default(),
+                    )
+                }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a preload carries no nonce"
+file = "crates/dom_js/src/modules.rs"
+from = '''                nonce: attr(names::local::NONCE).unwrap_or_default(),
+                parser_inserted: false,'''
+to = '''                nonce: String::new(),
+                parser_inserted: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a preload is the parser's"
+file = "crates/dom_js/src/modules.rs"
+from = '''                nonce: attr(names::local::NONCE).unwrap_or_default(),
+                parser_inserted: false,'''
+to = '''                nonce: attr(names::local::NONCE).unwrap_or_default(),
+                parser_inserted: true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a classic script's import() carries no nonce"
+file = "crates/dom_js/src/frames.rs"
+from = '''        nonce: script.nonce,
+        parser_inserted: script.parser_inserted,'''
+to = '''        nonce: "",
+        parser_inserted: script.parser_inserted,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a classic script's import() is never the parser's"
+file = "crates/dom_js/src/frames.rs"
+from = '''        nonce: script.nonce,
+        parser_inserted: script.parser_inserted,'''
+to = '''        nonce: script.nonce,
+        parser_inserted: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a refused fetch isn't handed to the sink"
+file = "crates/dom_js/src/frames.rs"
+from = '''                    sink.refuse_fetch(frame, &request);'''
+to = '''                    let _ = (frame, &request);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "a parser's script without a nonce carries nothing"
+file = "crates/bindings/src/script_state.rs"
+from = '''    let len = if !options.nonce.is_empty() || options.parser_inserted {'''
+to = '''    let len = if !options.nonce.is_empty() {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "options never carry a nonce"
+file = "crates/bindings/src/script_state.rs"
+from = '''    let len = if !options.nonce.is_empty() || options.parser_inserted {'''
+to = '''    let len = if false {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "the parser's mark is never set"
+file = "crates/bindings/src/script_state.rs"
+from = '''        let parser_inserted = v8::Boolean::new(scope, options.parser_inserted);'''
+to = '''        let parser_inserted = v8::Boolean::new(scope, false);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "the long options have no credentials"
+file = "crates/bindings/src/script_state.rs"
+from = '''    if !matches!(options.length(), 2 | 3 | 5) {'''
+to = '''    if !matches!(options.length(), 2 | 3) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "the long options have no referrer policy"
+file = "crates/bindings/src/script_state.rs"
+from = '''    if !matches!(options.length(), 3 | 5) {'''
+to = '''    if !matches!(options.length(), 3) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "the long options have no base URL"
+file = "crates/bindings/src/script_state.rs"
+from = '''    if !matches!(options.length(), 1 | 2 | 3 | 5) {'''
+to = '''    if !matches!(options.length(), 1 | 2 | 3) {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "the long options carry no metadata"
+file = "crates/bindings/src/script_state.rs"
+from = '''        if options.length() != 5 {'''
+to = '''        if options.length() != 6 {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]
+
+[[mutant]]
+name = "the parser's mark is never read"
+file = "crates/bindings/src/script_state.rs"
+from = '''        Some((nonce.to_rust_string_lossy(scope), parser_inserted.is_true()))'''
+to = '''        Some((nonce.to_rust_string_lossy(scope), parser_inserted.is_false()))'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "csp::", "scripts::", "document_write::", "fetch::", "worker::"]

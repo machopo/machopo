@@ -7,18 +7,20 @@
 //! stopped at runs, so a sheet before it blocks it) and as the host asks
 //! (`ScriptEngine::send_sheet_fetches`, after a task).
 
-use dom::{Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentSheet};
+use dom::{Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentSheet, names};
 
 use crate::{DevToolsFrameToken, FrameId, FrameLayout, LoadSink};
 
 /// A `<link>` whose sheet is to be asked for: its `href`, its CORS
-/// settings (none: no CORS), whether it blocks nothing (an alternate one,
-/// a shadow tree's), whether the parser made it, and its `media`.
+/// settings (none: no CORS), its nonce (empty for none), whether it
+/// blocks nothing (an alternate one, a shadow tree's), whether the parser
+/// made it, and its `media`.
 struct LinkToLoad {
     link: NodeRoot,
     id: NodeId,
     href: String,
     cors: Option<ScriptCors>,
+    nonce: String,
     blocks_nothing: bool,
     parser_inserted: bool,
     media: Option<String>,
@@ -74,6 +76,10 @@ pub fn send_sheet_fetches(
                         id: cx.node_id(at),
                         href,
                         cors,
+                        nonce: cx
+                            .attribute_value_by_id(at, names::local::NONCE)
+                            .map(|value| value.borrow().to_str().into_owned())
+                            .unwrap_or_default(),
                         blocks_nothing: in_shadow || cx.is_alternate_stylesheet(at),
                         parser_inserted: cx.script_flags(at).parser_inserted,
                         media: cx
@@ -126,14 +132,34 @@ pub fn send_sheet_fetches(
         origin.referrer =
             dom.read(|cx| crate::fetch::document_referrer_url(cx, document.get(cx.gc)));
         origin.referrer_policy = link.referrer_policy;
-        let Some(request_id) = sink.start_sheet_fetch(
-            frame,
-            document_id,
-            url.as_str(),
-            link.cors,
-            request_origin.as_deref(),
-            &origin,
-        ) else {
+        // Its document's Content Security Policy (`style-src-elem`), its
+        // nonce the `<link>`'s: one refused is never sent and fails as one
+        // the browser refused would, its `error` fired.
+        let metadata = site::csp::FetchMetadata {
+            nonce: link.nonce,
+            parser_inserted: false,
+        };
+        let allowed = dom.read(|cx| {
+            cx.csp_allows_request(
+                document.get(cx.gc),
+                site::csp::RequestDestination::Style,
+                &metadata,
+                url.as_str(),
+            )
+        });
+        let sent = if allowed {
+            sink.start_sheet_fetch(
+                frame,
+                document_id,
+                url.as_str(),
+                link.cors,
+                request_origin.as_deref(),
+                &origin,
+            )
+        } else {
+            sink.refuse_subresource(frame, document_id, url.as_str())
+        };
+        let Some(request_id) = sent else {
             dom.mutate(|cx| cx.note_load_failed(document.get(cx.gc), url.to_string()));
             continue;
         };
@@ -147,6 +173,7 @@ pub fn send_sheet_fetches(
                     url: url.to_string(),
                     blocks_render: !link.blocks_nothing,
                     blocks_scripts,
+                    metadata,
                 },
             );
         });

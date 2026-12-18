@@ -129,7 +129,13 @@ impl ThenScript for SendScriptRoot {
         if self.synchronous {
             let timeout = (self.timeout_ms > 0)
                 .then(|| std::time::Duration::from_millis(u64::from(self.timeout_ms)));
-            let outcome = host.fetch_xhr_sync(&self.request, timeout);
+            // Its document's Content Security Policy refuses it before it
+            // blocks: a network error, never sent.
+            let outcome = if host.mutate(|cx| cx.csp_allows_fetch(&self.request)) {
+                host.fetch_xhr_sync(&self.request, timeout)
+            } else {
+                SyncXhrOutcome::NetworkError
+            };
             finish_sync_send(host, &self.xhr, self.generation, &self.request.url, outcome);
             return;
         }

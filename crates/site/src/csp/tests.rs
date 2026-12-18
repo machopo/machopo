@@ -411,6 +411,63 @@ fn self_is_the_policys_origin() {
     assert!(list("https:").allows_url(&url("https://a.example/"), &none, false));
 }
 
+/// `'self'` by CSP3's rule for it: a socket of the same host on its
+/// scheme's default port matches an `https:` page's (`wss:`) and an
+/// `http:` one's (`ws:`, `wss:`); a secure page's doesn't match an
+/// insecure URL. Blink's `CSPSourceMatchesAsSelf` cases.
+#[test]
+fn self_matches_its_hosts_sockets() {
+    for (own, target, expected) in [
+        ("http://example.com", "http://example.com:80/", true),
+        ("https://example.com", "https://example.com:443/", true),
+        (
+            "https://example.com:4545",
+            "https://example.com:4545/",
+            true,
+        ),
+        ("http://example.com", "http://example2.com:80/", false),
+        ("http://example.com:8080", "https://example.com:443/", false),
+        ("http://example.com", "wss://example.com:8443/", false),
+        ("http://example.com", "https://example.com:443/", true),
+        ("http://example.com", "ws://example.com:80/", true),
+        ("http://example.com", "wss://example.com:443/", true),
+        ("ws://example.com", "https://example.com:443/", true),
+        ("wss://example.com", "https://example.com:443/", true),
+        ("https://example.com", "wss://example.com:443/", true),
+        ("https://example.com", "wss://example.com/", true),
+        // The same origin, of any scheme: a socket's own.
+        ("ws://example.com", "ws://example.com/", true),
+        // The same port, not a default: an upgrade still.
+        ("http://example.com:8080", "ws://example.com:8080/", true),
+        ("https://example.com:4545", "wss://example.com:4545/", true),
+        ("https://example.com", "ws://example.com/", false),
+        ("https://example.com", "http://example.com/", false),
+        (
+            "http://example.com",
+            "https://example.com:443/some-path-here",
+            true,
+        ),
+        ("http://example.com", "custom-scheme://example.com/", false),
+        (
+            "https://example.com",
+            "custom-scheme://example.com:443/",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            list("'self'").allows_url(&url(target), &self_of(own), false),
+            expected,
+            "'self' of {own}, {target}"
+        );
+    }
+    // A redirect doesn't change it.
+    assert!(list("'self'").allows_url(
+        &url("wss://example.com/x"),
+        &self_of("https://example.com/"),
+        true
+    ));
+}
+
 #[test]
 fn self_source_is_the_urls_scheme_host_and_port() {
     let of = |text: &str| {
@@ -858,6 +915,23 @@ fn keywords_nonces_and_hashes_are_read() {
     assert!(HashAlgorithm::Sha384 < HashAlgorithm::Sha512);
 }
 
+/// An element's nonce matches one of the list's exactly, its whitespace
+/// stripped first (as Chromium does); an empty one matches nothing.
+#[test]
+fn a_nonce_matches_one_of_the_lists() {
+    let own = list("'nonce-abc' 'nonce-Zm9v' https://b.example");
+    assert!(own.allows_nonce("abc"));
+    assert!(own.allows_nonce("Zm9v"));
+    assert!(own.allows_nonce(" abc\t\n"));
+    assert!(!own.allows_nonce("ABC"), "case counts");
+    assert!(!own.allows_nonce("ab"));
+    assert!(!own.allows_nonce("abcd"));
+    assert!(!own.allows_nonce("a bc"));
+    assert!(!own.allows_nonce(""));
+    assert!(!own.allows_nonce("  "));
+    assert!(!list("https://b.example").allows_nonce("abc"));
+}
+
 /// What isn't a source of any kind is left out and said so.
 #[test]
 fn what_isnt_a_source_says_so() {
@@ -1198,7 +1272,14 @@ fn report_only(text: &str) -> Policy {
 
 fn image_violations(policies: &[Policy], target: &str) -> Vec<Violation> {
     let target = url(target);
-    violations_of_request(policies, RequestDestination::Image, &target, &target, false)
+    violations_of_request(
+        policies,
+        RequestDestination::Image,
+        &FetchMetadata::default(),
+        &target,
+        &target,
+        false,
+    )
 }
 
 /// A request violates each policy that refuses its URL, in the policies'
@@ -1250,6 +1331,7 @@ fn a_redirected_requests_violation_names_the_url_first_asked_for() {
         violations_of_request(
             &policies,
             RequestDestination::Image,
+            &FetchMetadata::default(),
             target,
             &asked,
             redirected,
@@ -1305,6 +1387,235 @@ fn a_violation_is_told_as_chromium_tells_it() {
     );
 }
 
+fn violations_of(
+    policies: &[Policy],
+    destination: RequestDestination,
+    nonce: &str,
+    parser_inserted: bool,
+    target: &str,
+) -> Vec<Violation> {
+    let target = url(target);
+    let metadata = FetchMetadata {
+        nonce: nonce.to_owned(),
+        parser_inserted,
+    };
+    violations_of_request(policies, destination, &metadata, &target, &target, false)
+}
+
+/// Each kind of request is asked of its directive, which falls back along
+/// its chain.
+#[test]
+fn each_destination_is_asked_of_its_directive() {
+    for (destination, directive, words) in [
+        (
+            RequestDestination::Empty,
+            Directive::ConnectSrc,
+            "Connecting to '",
+        ),
+        (
+            RequestDestination::Font,
+            Directive::FontSrc,
+            "Loading the font '",
+        ),
+        (
+            RequestDestination::Image,
+            Directive::ImgSrc,
+            "Loading the image '",
+        ),
+        (
+            RequestDestination::Script,
+            Directive::ScriptSrcElem,
+            "Loading the script '",
+        ),
+        (
+            RequestDestination::Style,
+            Directive::StyleSrcElem,
+            "Loading the stylesheet '",
+        ),
+    ] {
+        assert_eq!(destination.directive(), directive);
+        let own = policy(&format!("{} 'self'", directive.name()));
+        let got = violations_of(&[own], destination, "", false, "https://b.example/x");
+        let [violation] = got.as_slice() else {
+            panic!("{destination:?}: one violation: {got:?}");
+        };
+        assert_eq!(violation.effective_directive, directive);
+        assert!(
+            violation.message.starts_with(words),
+            "{}",
+            violation.message
+        );
+        assert!(
+            violations_of(
+                &[policy(&format!("{} 'self'", directive.name()))],
+                destination,
+                "",
+                false,
+                "https://a.example/x"
+            )
+            .is_empty(),
+            "{destination:?}"
+        );
+        // Another kind's directive says nothing of it.
+        assert!(
+            violations_of(
+                &[policy("media-src 'none'")],
+                destination,
+                "",
+                false,
+                "https://b.example/x"
+            )
+            .is_empty()
+        );
+        let fallen = violations_of(
+            &[policy("default-src 'none'")],
+            destination,
+            "",
+            false,
+            "https://b.example/x",
+        );
+        assert_eq!(fallen.len(), 1, "{destination:?}");
+        assert!(
+            fallen[0]
+                .message
+                .contains("so 'default-src' is used as a fallback"),
+            "{}",
+            fallen[0].message
+        );
+    }
+    // A script's and a stylesheet's elements' directives fall back to
+    // `script-src` and `style-src` before `default-src`.
+    let got = violations_of(
+        &[policy("default-src *; script-src 'self'; style-src 'self'")],
+        RequestDestination::Script,
+        "",
+        false,
+        "https://b.example/s.js",
+    );
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].effective_directive, Directive::ScriptSrcElem);
+    assert!(
+        got[0].message.ends_with("\"script-src 'self'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."),
+        "{}",
+        got[0].message
+    );
+    assert_eq!(
+        violations_of(
+            &[policy("default-src 'none'; style-src https://b.example")],
+            RequestDestination::Style,
+            "",
+            false,
+            "https://b.example/s.css",
+        ),
+        []
+    );
+}
+
+/// A script's or a stylesheet's element whose nonce the governing list
+/// has is allowed whatever its URL; any other request's nonce doesn't
+/// count, nor does a nonce another directive has.
+#[test]
+fn a_nonce_allows_a_scripts_or_a_stylesheets_request() {
+    for (destination, name) in [
+        (RequestDestination::Script, "script-src"),
+        (RequestDestination::Style, "style-src"),
+    ] {
+        let policies = [policy(&format!("{name} 'nonce-abc' 'self'"))];
+        let elsewhere = "https://b.example/x";
+        assert!(violations_of(&policies, destination, "abc", true, elsewhere).is_empty());
+        assert!(violations_of(&policies, destination, "abc", false, elsewhere).is_empty());
+        assert_eq!(
+            violations_of(&policies, destination, "abd", false, elsewhere).len(),
+            1
+        );
+        assert_eq!(
+            violations_of(&policies, destination, "", false, elsewhere).len(),
+            1
+        );
+        // The fallback's nonces, the governing list's.
+        let fallen = [policy("default-src 'nonce-abc'")];
+        assert!(violations_of(&fallen, destination, "abc", true, elsewhere).is_empty());
+        // Not the other kind's.
+        let other = if name == "script-src" {
+            "style-src"
+        } else {
+            "script-src"
+        };
+        let others = [policy(&format!("default-src 'self'; {other} 'nonce-abc'"))];
+        assert_eq!(
+            violations_of(&others, destination, "abc", true, elsewhere).len(),
+            1
+        );
+    }
+    for destination in [
+        RequestDestination::Empty,
+        RequestDestination::Font,
+        RequestDestination::Image,
+    ] {
+        let policies = [policy("default-src 'nonce-abc'")];
+        assert_eq!(
+            violations_of(&policies, destination, "abc", false, "https://a.example/x").len(),
+            1,
+            "{destination:?}"
+        );
+    }
+}
+
+/// With `'strict-dynamic'`, a script the parser didn't insert is allowed
+/// and one it did is refused, whatever the list's places say; a nonce
+/// still allows either. A stylesheet's list's `'strict-dynamic'` counts
+/// for nothing.
+#[test]
+fn strict_dynamic_counts_whether_the_parser_inserted_a_script() {
+    let policies = [policy(
+        "script-src 'strict-dynamic' 'nonce-abc' https://a.example",
+    )];
+    let listed = "https://a.example/s.js";
+    let other = "https://b.example/s.js";
+    let script = RequestDestination::Script;
+    assert!(violations_of(&policies, script, "", false, other).is_empty());
+    assert!(violations_of(&policies, script, "", false, listed).is_empty());
+    assert!(violations_of(&policies, script, "abc", true, other).is_empty());
+    let got = violations_of(&policies, script, "", true, other);
+    assert_eq!(got.len(), 1);
+    assert!(
+        got[0].message.ends_with("https://a.example\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."),
+        "{}",
+        got[0].message
+    );
+    // One its places allow is refused all the same, and said why.
+    let got = violations_of(&policies, script, "", true, listed);
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].message,
+        "Loading the script 'https://a.example/s.js' violates the following Content Security Policy directive: \"script-src 'strict-dynamic' 'nonce-abc' https://a.example\". Note that 'strict-dynamic' is present, so host-based allowlisting is disabled. Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+    );
+    // The fallback's, the governing list's.
+    let fallen = [policy("default-src 'strict-dynamic'")];
+    assert!(violations_of(&fallen, script, "", false, other).is_empty());
+    assert_eq!(violations_of(&fallen, script, "", true, other).len(), 1);
+    // Not a stylesheet's.
+    let styles = [policy("style-src 'strict-dynamic' https://a.example")];
+    let style = RequestDestination::Style;
+    assert_eq!(
+        violations_of(&styles, style, "", false, "https://b.example/s.css").len(),
+        1
+    );
+    assert!(violations_of(&styles, style, "", true, "https://a.example/s.css").is_empty());
+    // Nor any other kind's.
+    let connects = [policy("default-src 'strict-dynamic' https://a.example")];
+    assert!(
+        violations_of(
+            &connects,
+            RequestDestination::Empty,
+            "",
+            true,
+            "https://a.example/x"
+        )
+        .is_empty()
+    );
+}
+
 /// What each directive's message starts with, as Chromium has it.
 #[test]
 fn each_directive_has_chromiums_words_for_its_load() {
@@ -1355,6 +1666,7 @@ fn a_long_url_is_elided_in_the_middle() {
     let got = violations_of_request(
         &[policy("img-src 'none'")],
         RequestDestination::Image,
+        &FetchMetadata::default(),
         &target,
         &target,
         false,

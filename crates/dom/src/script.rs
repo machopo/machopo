@@ -47,6 +47,10 @@ pub struct ScriptRequest {
     /// Snapshotted referrer policy (`<script referrerpolicy>` or referencing
     /// module's policy, falling back to its document's policy).
     pub referrer_policy: crate::ReferrerPolicy,
+    /// What its document's Content Security Policy asks of besides its URL
+    /// (HTML's script fetch options' cryptographic nonce and parser
+    /// metadata): its element's, or a module's root's.
+    pub metadata: site::csp::FetchMetadata,
 }
 
 /// A `crossorigin` attribute's credentials mode (HTML's CORS settings

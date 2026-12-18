@@ -689,6 +689,147 @@ fn a_redirect_a_policy_refuses_fails_with_its_reason() {
     assert_eq!(other.requests().len(), 0);
 }
 
+/// Each fetch directive refuses its kind of request before it leaves,
+/// and fails it as that kind fails: a script's and a sheet's element gets
+/// `error`, a `fetch()` rejects, a font face doesn't load, a socket and an
+/// event source error. A same-origin request redirected where the
+/// directive refuses fails at the redirect, `csp` its reason (a font's
+/// too, whose redirects the renderer asks of apart from the DOM's
+/// requests); a script whose nonce the policy has loads from anywhere.
+/// The other origin is asked for that script alone.
+#[test]
+fn each_fetch_directive_refuses_its_requests_and_their_redirects() {
+    let other = server(&[("/ok.js", Route::ok("text/javascript", "window.ok = 1;"))]);
+    let elsewhere = |path: &str| other.url(path);
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html>page").with_header(
+                "Content-Security-Policy",
+                "script-src 'self' 'nonce-n'; style-src 'self'; connect-src 'self'; font-src 'self'",
+            ),
+        ),
+        ("/hop.js", Route::redirect(302, &elsewhere("/x.js"))),
+        ("/hop.css", Route::redirect(302, &elsewhere("/x.css"))),
+        ("/hop", Route::redirect(302, &elsewhere("/data"))),
+        ("/hop.woff", Route::redirect(302, &elsewhere("/h.woff"))),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    load(&mut page, &server.url("/"));
+    page.call(None, "Network.enable", json!({}));
+    let socket = elsewhere("/ws").replacen("http", "ws", 1);
+    let answer = page.call(
+        None,
+        "Runtime.evaluate",
+        json!({
+            "expression": format!(
+                "(async () => {{
+                   const element = (tag, attributes) => new Promise(resolve => {{
+                     const e = document.createElement(tag);
+                     for (const [name, value] of Object.entries(attributes)) {{
+                       e.setAttribute(name, value);
+                     }}
+                     e.onload = () => resolve('load');
+                     e.onerror = () => resolve('error');
+                     document.head.append(e);
+                   }});
+                   const settled = p => p.then(() => 'ok', e => e.name);
+                   return [
+                     await element('script', {{ src: {x_js:?} }}),
+                     await element('script', {{ src: '/hop.js' }}),
+                     await element('script', {{ src: {ok_js:?}, nonce: 'n' }}),
+                     await element('link', {{ rel: 'stylesheet', href: {x_css:?} }}),
+                     await element('link', {{ rel: 'stylesheet', href: '/hop.css' }}),
+                     await settled(fetch({data:?})),
+                     await settled(fetch('/hop')),
+                     await settled(new FontFace('f', 'url({font})').load()),
+                     await settled(new FontFace('h', 'url(/hop.woff)').load()),
+                     await new Promise(resolve => {{
+                       const ws = new WebSocket({socket:?});
+                       ws.onopen = () => resolve('open');
+                       ws.onerror = () => resolve('error');
+                     }}),
+                     await new Promise(resolve => {{
+                       const es = new EventSource({events:?});
+                       es.onerror = () => resolve(es.readyState);
+                     }}),
+                   ];
+                 }})()",
+                x_js = elsewhere("/x.js"),
+                ok_js = elsewhere("/ok.js"),
+                x_css = elsewhere("/x.css"),
+                data = elsewhere("/data"),
+                font = elsewhere("/f.woff"),
+                events = elsewhere("/events"),
+            ),
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    );
+    assert_eq!(
+        answer["result"]["result"]["value"],
+        json!([
+            "error",
+            "error",
+            "load",
+            "error",
+            "error",
+            "TypeError",
+            "TypeError",
+            "NetworkError",
+            "NetworkError",
+            "error",
+            2
+        ]),
+        "{answer}"
+    );
+    let paths: Vec<String> = other.requests().into_iter().map(|r| r.target).collect();
+    assert_eq!(paths, ["/ok.js"]);
+
+    // The four redirects failed, the nonce's script loaded; nothing else
+    // was sent.
+    let events = network_events(&mut page, 5);
+    let sent: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["method"] == "Network.requestWillBeSent")
+        .map(|event| &event["params"])
+        .collect();
+    let urls: Vec<&str> = sent
+        .iter()
+        .map(|sent| sent["request"]["url"].as_str().unwrap())
+        .collect();
+    let hops = [
+        server.url("/hop.js"),
+        server.url("/hop.css"),
+        server.url("/hop"),
+        server.url("/hop.woff"),
+    ];
+    assert_eq!(
+        urls,
+        [
+            hops[0].as_str(),
+            elsewhere("/ok.js").as_str(),
+            &hops[1],
+            &hops[2],
+            &hops[3]
+        ],
+        "{events:#?}"
+    );
+    for hop in &hops {
+        let id = &sent
+            .iter()
+            .find(|sent| sent["request"]["url"] == hop.as_str())
+            .unwrap()["requestId"];
+        let failed = of(&events, "Network.loadingFailed", id);
+        assert_eq!(
+            (&failed["errorText"], &failed["blockedReason"]),
+            (&json!("net::ERR_BLOCKED_BY_CSP"), &json!("csp")),
+            "{hop}: {failed}"
+        );
+    }
+}
+
 /// Each session keeps its own: what it turned on, its limits, the bodies
 /// it holds and the requests' bodies; one without `Network` on hears of
 /// nothing.

@@ -25,6 +25,8 @@ fn eval_script(engine: &mut crate::TestEngine, url: &str, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use dom::{LoadedScript, ScriptFetch};
 use dom_api::LoadSink;
 use dom_api::document_loader::{ParseOutcome, ParseRun};
+use dom_api::module::FetchedModule;
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 
 const URL: &str = "https://example.test/a/";
@@ -158,6 +159,8 @@ impl Page {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
     }
@@ -543,6 +546,95 @@ fn an_external_script_writes_nothing_with_no_insertion_point() {
     assert_eq!(page.body_children(), "script end");
     page.run("document.write('<p id=after></p>');");
     assert_eq!(page.body_children(), "after");
+}
+
+/// The parser's scripts' requests carry that the parser inserted them,
+/// and their nonces; a module's graph its root's.
+#[test]
+fn the_parsers_scripts_requests_say_the_parser_inserted_them() {
+    let mut page = Page::new();
+    page.body(
+        "<body><script async src=\"b.js\"></script>\
+         <script type=module nonce=def src=\"m.mjs\"></script>\
+         <script nonce=abc src=\"a.js\"></script>",
+        true,
+    );
+    page.parse();
+    let mut carried: Vec<_> = page
+        .fetches()
+        .into_iter()
+        .map(|fetch| {
+            (
+                fetch.request.url,
+                fetch.request.metadata.nonce,
+                fetch.request.metadata.parser_inserted,
+            )
+        })
+        .collect();
+    carried.sort();
+    let url = |path: &str| format!("{URL}{path}");
+    assert_eq!(
+        carried,
+        [
+            (url("a.js"), "abc".to_owned(), true),
+            (url("b.js"), String::new(), true),
+            (url("m.mjs"), "def".to_owned(), true),
+        ]
+    );
+}
+
+/// An `import()` in a script the parser inserted carries that, and its
+/// nonce: an inline one's, an external one's (no nonce), a module's (its
+/// graph's root's; an `async` one, which runs once its graph is in).
+#[test]
+fn the_parsers_scripts_imports_say_the_parser_inserted_them() {
+    let mut page = Page::new();
+    page.body(
+        "<body><script nonce=abc>import('./inline.mjs')</script>\
+         <script src=\"ext.js\"></script>\
+         <script type=module async nonce=def src=\"m.mjs\"></script>",
+        true,
+    );
+    page.parse();
+    let url = |path: &str| format!("{URL}{path}");
+    let mut fetches = page.fetches();
+    fetches.sort_by(|a, b| a.request.url.cmp(&b.request.url));
+    let carried = |fetch: &ScriptFetch| {
+        (
+            fetch.request.url.clone(),
+            fetch.request.metadata.nonce.clone(),
+            fetch.request.metadata.parser_inserted,
+        )
+    };
+    assert_eq!(
+        fetches.iter().map(carried).collect::<Vec<_>>(),
+        [
+            (url("ext.js"), String::new(), true),
+            (url("inline.mjs"), "abc".to_owned(), true),
+        ]
+    );
+    page.fetched(&fetches[0], "import('./ext.mjs')");
+    page.parse();
+    let mut fetches = page.fetches();
+    fetches.sort_by(|a, b| a.request.url.cmp(&b.request.url));
+    assert_eq!(
+        fetches.iter().map(carried).collect::<Vec<_>>(),
+        [
+            (url("ext.mjs"), String::new(), true),
+            (url("m.mjs"), "def".to_owned(), true),
+        ]
+    );
+    let module = FetchedModule {
+        url: url::Url::parse(&fetches[1].request.url).expect("a URL"),
+        source: "import('./dyn.mjs')".to_owned(),
+        referrer_policy: None,
+    };
+    assert!(page.engine().module_fetched(fetches[1].key, Some(module)));
+    page.tasks();
+    assert_eq!(
+        page.fetches().iter().map(carried).collect::<Vec<_>>(),
+        [(url("dyn.mjs"), "def".to_owned(), true)]
+    );
 }
 
 /// A module script, inline too, writes nothing either.
@@ -1350,6 +1442,7 @@ fn a_sheet_blocks_a_script_written_from_outside_the_parser() {
                 url: "https://example.test/a/a.css".to_owned(),
                 blocks_render: true,
                 blocks_scripts: true,
+                metadata: Default::default(),
             },
         );
     });

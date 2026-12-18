@@ -493,26 +493,70 @@ pub fn script_options_with_referrer<'s>(
     credentials: Option<&str>,
     referrer_policy: Option<&str>,
 ) -> Option<v8::Local<'s, v8::Data>> {
+    script_options_with_fetch(
+        scope,
+        base_url,
+        &ReferrerFetchOptions {
+            credentials,
+            referrer_policy,
+            ..ReferrerFetchOptions::default()
+        },
+    )
+}
+
+/// The fetch options of a script an `import()` in it fetches with (HTML's
+/// referencing script's fetch options; Blink's `ReferrerScriptInfo`), as
+/// its host-defined options carry them ([`script_options_with_fetch`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReferrerFetchOptions<'a> {
+    /// Its credentials mode's name; none for a script without one.
+    pub credentials: Option<&'a str>,
+    /// Its referrer policy's token; none (or empty) when unset.
+    pub referrer_policy: Option<&'a str>,
+    /// Its cryptographic nonce, empty for none.
+    pub nonce: &'a str,
+    /// Its parser metadata: the parser inserted its element.
+    pub parser_inserted: bool,
+}
+
+/// [`script_options`] with all of a script's `options`: slot 0 its base
+/// URL, 1 its credentials mode, 2 its referrer policy, 3 its nonce and 4
+/// whether the parser inserted it (Blink's `ReferrerScriptInfo::
+/// ToV8HostDefinedOptions`, which carries the same). As short as what it
+/// carries allows: most scripts have no nonce and aren't the parser's.
+pub fn script_options_with_fetch<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    base_url: &str,
+    options: &ReferrerFetchOptions<'_>,
+) -> Option<v8::Local<'s, v8::Data>> {
     let base_url = v8::String::new(scope, base_url)?;
-    let policy = referrer_policy.filter(|p| !p.is_empty());
-    let len = if policy.is_some() {
+    let policy = options.referrer_policy.filter(|p| !p.is_empty());
+    let len = if !options.nonce.is_empty() || options.parser_inserted {
+        5
+    } else if policy.is_some() {
         3
-    } else if credentials.is_some() {
+    } else if options.credentials.is_some() {
         2
     } else {
         1
     };
-    let options = v8::PrimitiveArray::new(scope, len);
-    options.set(scope, 0, base_url.into());
+    let array = v8::PrimitiveArray::new(scope, len);
+    array.set(scope, 0, base_url.into());
     if len >= 2 {
-        let cred = v8::String::new(scope, credentials.unwrap_or(""))?;
-        options.set(scope, 1, cred.into());
+        let cred = v8::String::new(scope, options.credentials.unwrap_or(""))?;
+        array.set(scope, 1, cred.into());
     }
-    if let Some(policy) = policy {
-        let policy = v8::String::new(scope, policy)?;
-        options.set(scope, 2, policy.into());
+    if len >= 3 {
+        let policy = v8::String::new(scope, policy.unwrap_or(""))?;
+        array.set(scope, 2, policy.into());
     }
-    Some(options.into())
+    if len == 5 {
+        let nonce = v8::String::new(scope, options.nonce)?;
+        array.set(scope, 3, nonce.into());
+        let parser_inserted = v8::Boolean::new(scope, options.parser_inserted);
+        array.set(scope, 4, parser_inserted.into());
+    }
+    Some(array.into())
 }
 
 /// The credentials mode a script was compiled with
@@ -523,7 +567,7 @@ pub fn referrer_credentials(
     options: v8::Local<'_, v8::Data>,
 ) -> Option<String> {
     let options = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
-    if !(2..=3).contains(&options.length()) {
+    if !matches!(options.length(), 2 | 3 | 5) {
         return None;
     }
     let credentials = options.get(scope, 1)?;
@@ -541,7 +585,7 @@ pub fn referrer_policy(
     options: v8::Local<'_, v8::Data>,
 ) -> Option<String> {
     let options = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
-    if options.length() != 3 {
+    if !matches!(options.length(), 3 | 5) {
         return None;
     }
     let policy = options.get(scope, 2)?;
@@ -549,6 +593,29 @@ pub fn referrer_policy(
     let policy = v8::Local::<v8::String>::try_from(policy).ok()?;
     let value = policy.to_rust_string_lossy(scope);
     (!value.is_empty()).then_some(value)
+}
+
+/// The nonce a script was compiled with and whether the parser inserted
+/// it ([`script_options_with_fetch`]), from the host-defined options V8
+/// hands the dynamic import callback; no nonce, not the parser's, for a
+/// script without them.
+pub fn referrer_fetch_metadata(
+    scope: &mut v8::PinScope<'_, '_>,
+    options: v8::Local<'_, v8::Data>,
+) -> (String, bool) {
+    let read = |scope: &mut v8::PinScope<'_, '_>| {
+        let options = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
+        if options.length() != 5 {
+            return None;
+        }
+        let nonce = options.get(scope, 3)?;
+        let nonce = v8::Local::<v8::Value>::try_from(nonce).ok()?;
+        let nonce = v8::Local::<v8::String>::try_from(nonce).ok()?;
+        let parser_inserted = options.get(scope, 4)?;
+        let parser_inserted = v8::Local::<v8::Value>::try_from(parser_inserted).ok()?;
+        Some((nonce.to_rust_string_lossy(scope), parser_inserted.is_true()))
+    };
+    read(scope).unwrap_or_default()
 }
 
 /// The base URL a script was compiled with, from the host-defined options
@@ -561,7 +628,7 @@ pub fn referrer_base_url(
     // A `PrimitiveArray` is a `FixedArray` inside V8, and comes back as
     // one.
     let options = v8::Local::<v8::FixedArray>::try_from(options).ok()?;
-    if !(1..=3).contains(&options.length()) {
+    if !matches!(options.length(), 1 | 2 | 3 | 5) {
         return None;
     }
     let base_url = options.get(scope, 0)?;

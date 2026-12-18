@@ -241,6 +241,7 @@ fn queued_scripts_take_their_turns() {
                     cors: None,
                     charset: None,
                     referrer_policy: dom::ReferrerPolicy::Default,
+                    metadata: Default::default(),
                 };
                 // `a` as soon as it can; the rest in order.
                 cx.queue_script(script, request, *name != "a");
@@ -333,6 +334,7 @@ fn a_moved_scripts_turn_is_its_first_documents() {
             cors: None,
             charset: None,
             referrer_policy: dom::ReferrerPolicy::Default,
+            metadata: Default::default(),
         };
         cx.queue_script(script, request, false);
         let other = cx.create_document(true);

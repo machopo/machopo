@@ -39,6 +39,7 @@ mod node;
 mod query;
 mod ranges;
 mod resize;
+mod scripts;
 mod scroll;
 mod shadow;
 mod table;

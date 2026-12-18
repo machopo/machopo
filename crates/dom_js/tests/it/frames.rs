@@ -42,6 +42,8 @@ fn run_at(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) 
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }
@@ -909,6 +911,8 @@ fn a_frames_window_proxy_stays() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     assert_eq!(log(&mut engine), "true / true");
@@ -2047,6 +2051,8 @@ fn run_in(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) 
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }

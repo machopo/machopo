@@ -4941,6 +4941,20 @@ impl ActiveRoot<'_> {
         if !self.thread.web_fonts.borrow().has_queued_work() {
             return;
         }
+        // What the documents' policies refused of their faces' sources,
+        // told to each (its console and its `securitypolicyviolation`).
+        let violations = self.thread.web_fonts.borrow_mut().take_csp_violations();
+        if let Some(engine) = self.engine.as_mut()
+            && !violations.is_empty()
+        {
+            engine.dom_mut().mutate(|cx| {
+                for (document, violations) in violations {
+                    if let Some(document) = cx.node_by_id(document) {
+                        cx.report_csp_violations(document, violations);
+                    }
+                }
+            });
+        }
         self.cancel_orphan_web_font_fetches();
         let binary_decodes = self.thread.web_fonts.borrow_mut().take_binary_decodes();
         for (decode_id, bytes) in binary_decodes {
@@ -7386,6 +7400,17 @@ fn concat_bytes(pieces: Vec<bytes::Bytes>) -> bytes::Bytes {
     }
 }
 
+impl RendererLoadSink {
+    /// Request `request_id`, for `url`, which its document's Content
+    /// Security Policy refused: in the table as one sent, it fails as the
+    /// browser refusing it would, in a task of its own.
+    fn refuse(&self, request_id: u64, url: &str) {
+        self.request_urls
+            .sent_by_sink(request_id, self.local_root, false);
+        self.scheduler.post_request_refused(request_id, url);
+    }
+}
+
 impl dom_api::LoadSink for RendererLoadSink {
     fn start_fetch(
         &mut self,
@@ -7471,6 +7496,17 @@ impl dom_api::LoadSink for RendererLoadSink {
                 .post_fetch_failed(self.local_root, request.id);
             return None;
         }
+        Some(request_id)
+    }
+
+    fn refuse_fetch(&mut self, _: FrameId, request: &dom::FetchRequest) {
+        self.scheduler
+            .post_fetch_failed(self.local_root, request.id);
+    }
+
+    fn refuse_subresource(&mut self, _: FrameId, _: dom::NodeId, url: &str) -> Option<u64> {
+        let request_id = self.scheduler.next_request_id();
+        self.refuse(request_id, url);
         Some(request_id)
     }
 

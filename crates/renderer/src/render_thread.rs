@@ -4411,22 +4411,34 @@ impl ActiveRoot<'_> {
 
     /// Whether the policies of the document that sent request
     /// `request_id` let it go on to where `redirect` leads, by what the
-    /// request is for: an image's by `img-src`. The kinds no directive is
-    /// asked of yet go on.
+    /// request is for and carries (`Dom::sent_request`; a font's, by the
+    /// document whose face asked for it first: the documents of an origin
+    /// share it). The kinds no directive is asked of yet go on.
     fn csp_allows_redirect(&mut self, request_id: u64, redirect: &RedirectInfo) -> bool {
         let Some(engine) = self.engine.as_mut() else {
             return true;
         };
         let dom = engine.dom_mut();
-        let Some(sent) = dom.sent_image(request_id) else {
+        let sent = dom.sent_request(request_id).or_else(|| {
+            let fonts = self.thread.web_fonts.borrow();
+            let (document, url) = fonts.requester_of(request_id)?;
+            Some(dom::SentRequest {
+                document,
+                destination: site::csp::RequestDestination::Font,
+                metadata: site::csp::FetchMetadata::default(),
+                url: url.to_owned(),
+            })
+        });
+        let Some(sent) = sent else {
             return true;
         };
         dom.mutate(|cx| {
             cx.node_by_id(sent.document).is_none_or(|document| {
                 cx.csp_allows_redirect(
                     document,
-                    site::csp::RequestDestination::Image,
-                    &sent.key.url,
+                    sent.destination,
+                    &sent.metadata,
+                    &sent.url,
                     &redirect.new_url,
                 )
             })

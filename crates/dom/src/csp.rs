@@ -8,13 +8,17 @@
 //! A request is checked as it is made, in the document that makes it,
 //! before anything the documents of this DOM share is looked at (the list
 //! of available images is one for all of them): an image another document
-//! was allowed isn't one this one is.
+//! was allowed isn't one this one is. Its redirects the host follows are
+//! checked as each comes, by what the DOM kept of the request
+//! (`Dom::sent_request`).
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use elise::{Gc, GcObject, LocalExternal};
-use site::csp::{Delivery, Disposition, Policy, RequestDestination, SelfSource, Violation};
+use site::csp::{
+    Delivery, Disposition, FetchMetadata, Policy, RequestDestination, SelfSource, Violation,
+};
 use url::Url;
 
 use crate::{
@@ -66,15 +70,67 @@ pub struct SecurityPolicyViolationEventData {
     values: LocalExternal<SecurityPolicyViolationEventValues>,
 }
 
+/// What the DOM kept of a request its host sent (`Dom::sent_request`),
+/// for its document's policies to be asked again as a redirect of it
+/// comes: whose it is, what for, what it carries, and its URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentRequest {
+    pub document: NodeId,
+    pub destination: RequestDestination,
+    pub metadata: FetchMetadata,
+    pub url: String,
+}
+
+impl crate::Dom {
+    /// The request numbered `request_id` the host sent for this DOM, if
+    /// it is one a fetch directive governs and is on its way: an image's,
+    /// a script's, a `<link>`'s sheet's or a `fetch()`'s (an XHR's, a
+    /// beacon's).
+    pub fn sent_request(&self, request_id: u64) -> Option<SentRequest> {
+        if let Some(image) = self.sent_image(request_id) {
+            return Some(SentRequest {
+                document: image.document,
+                destination: RequestDestination::Image,
+                metadata: FetchMetadata::default(),
+                url: image.key.url,
+            });
+        }
+        if let Some(script) = self.sent_script(request_id) {
+            return Some(SentRequest {
+                document: script.document,
+                destination: RequestDestination::Script,
+                metadata: script.metadata,
+                url: script.url,
+            });
+        }
+        if let Some(sheet) = self.sent_sheet(request_id) {
+            return Some(SentRequest {
+                document: sheet.document,
+                destination: RequestDestination::Style,
+                metadata: sheet.metadata,
+                url: sheet.url,
+            });
+        }
+        let fetch = self.sent_fetch(request_id)?;
+        Some(SentRequest {
+            document: fetch.document,
+            destination: RequestDestination::Empty,
+            metadata: FetchMetadata::default(),
+            url: fetch.url,
+        })
+    }
+}
+
 impl<'gc> Cx<'_, 'gc> {
     /// Whether `document`'s policies let it ask for `url`, a
-    /// `destination`'s. Each policy that refuses it is told to the
-    /// console, an enforced one's refusal the request's. A URL that
-    /// doesn't parse is let through: its load fails by itself.
+    /// `destination`'s carrying `metadata`. Each policy that refuses it is
+    /// told to the console, an enforced one's refusal the request's. A URL
+    /// that doesn't parse is let through: its load fails by itself.
     pub fn csp_allows_request(
         &self,
         document: NodeRef<'gc>,
         destination: RequestDestination,
+        metadata: &FetchMetadata,
         url: &str,
     ) -> bool {
         let policies = self.document_content_security_policies(document);
@@ -85,19 +141,28 @@ impl<'gc> Cx<'_, 'gc> {
         let Ok(url) = Url::parse(url) else {
             return true;
         };
-        self.csp_check(document, &policies, destination, &url, &url, false)
+        self.csp_check(
+            document,
+            &policies,
+            destination,
+            metadata,
+            &url,
+            &url,
+            false,
+        )
     }
 
     /// Whether `document`'s policies let its request for `asked`, a
-    /// `destination`'s, follow a redirect to `url` (CSP3's "should
-    /// response to request be blocked", which Blink asks as the redirect
-    /// comes: `ResourceLoader::WillFollowRedirect`). Told as
-    /// [`Self::csp_allows_request`] tells, of `asked`: where the redirect
-    /// led isn't the page's to know.
+    /// `destination`'s carrying `metadata`, follow a redirect to `url`
+    /// (CSP3's "should response to request be blocked", which Blink asks
+    /// as the redirect comes: `ResourceLoader::WillFollowRedirect`). Told
+    /// as [`Self::csp_allows_request`] tells, of `asked`: where the
+    /// redirect led isn't the page's to know.
     pub fn csp_allows_redirect(
         &self,
         document: NodeRef<'gc>,
         destination: RequestDestination,
+        metadata: &FetchMetadata,
         asked: &str,
         url: &str,
     ) -> bool {
@@ -111,7 +176,24 @@ impl<'gc> Cx<'_, 'gc> {
         // What was asked for parsed as it was sent; were it not to, the
         // redirect's own URL stands for it.
         let asked = Url::parse(asked).unwrap_or_else(|_| url.clone());
-        self.csp_check(document, &policies, destination, &url, &asked, true)
+        self.csp_check(
+            document,
+            &policies,
+            destination,
+            metadata,
+            &url,
+            &asked,
+            true,
+        )
+    }
+
+    /// `violations` of `document`'s policies, found where no `Cx` was at
+    /// hand (as a font's face is matched in layout), told as
+    /// [`Self::csp_allows_request`] would have told them.
+    pub fn report_csp_violations(&self, document: NodeRef<'gc>, violations: Vec<Violation>) {
+        for violation in violations {
+            self.report_csp_violation(document, violation);
+        }
     }
 
     /// Whether [`Self::csp_allows_request`] would let the request be,
@@ -130,16 +212,28 @@ impl<'gc> Cx<'_, 'gc> {
         let Ok(url) = Url::parse(url) else {
             return true;
         };
-        !site::csp::violations_of_request(&policies, destination, &url, &url, false)
-            .iter()
-            .any(Violation::blocks)
+        !site::csp::violations_of_request(
+            &policies,
+            destination,
+            &FetchMetadata::default(),
+            &url,
+            &url,
+            false,
+        )
+        .iter()
+        .any(Violation::blocks)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CSP3's request check: each is the request's or its document's"
+    )]
     fn csp_check(
         &self,
         document: NodeRef<'gc>,
         policies: &[Policy],
         destination: RequestDestination,
+        metadata: &FetchMetadata,
         url: &Url,
         before_redirects: &Url,
         redirected: bool,
@@ -147,6 +241,7 @@ impl<'gc> Cx<'_, 'gc> {
         let violations = site::csp::violations_of_request(
             policies,
             destination,
+            metadata,
             url,
             before_redirects,
             redirected,

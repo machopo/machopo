@@ -208,6 +208,8 @@ pub(crate) fn run_javascript_urls<H: ScriptHost>(host: &mut H, document: &NodeRo
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
     }

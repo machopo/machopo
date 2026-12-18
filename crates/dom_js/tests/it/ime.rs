@@ -77,6 +77,8 @@ fn run(engine: &mut TestEngine, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     engine.perform_microtask_checkpoint();

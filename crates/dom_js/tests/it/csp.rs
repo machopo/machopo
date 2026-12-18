@@ -2,7 +2,10 @@
 //! then on and told to the frame's client, an image a policy refuses
 //! (never fetched, `error`, the console, a `securitypolicyviolation` at
 //! the document), a report-only policy that only tells, and
-//! `SecurityPolicyViolationEvent`.
+//! `SecurityPolicyViolationEvent`. What `connect-src` refuses never
+//! leaves; a script or a stylesheet `script-src-elem` or `style-src-elem`
+//! refuses is handed to the host refused, a nonce or `'strict-dynamic'`
+//! letting one through.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -447,4 +450,193 @@ fn the_events_constructor() {
     ] {
         assert_eq!(page.eval(script), value, "{script}");
     }
+}
+
+/// What `connect-src` refuses never leaves: a `fetch()`'s, an XHR's (a
+/// synchronous one's before it blocks: a `NetworkError`) and a beacon's
+/// requests are handed to the host as refused (a beacon still says it was
+/// queued), an `EventSource` and a `WebSocket` as refused connections;
+/// each told. What it allows goes as ever.
+#[test]
+fn connect_src_refuses_fetches_and_connections_before_they_leave() {
+    let (mut page, _) = page("https://example.test/page");
+    let sink = crate::fetch::Sink::on(&mut page);
+    let sources = Rc::new(RefCell::new(Vec::new()));
+    let sockets = Rc::new(RefCell::new(Vec::new()));
+    {
+        let sources = sources.clone();
+        page.engine
+            .dom_mut()
+            .set_event_source_submitter(Box::new(move |command| {
+                sources.borrow_mut().push(command);
+            }));
+        let sockets = sockets.clone();
+        page.engine
+            .dom_mut()
+            .set_websocket_submitter(Box::new(move |command| {
+                sockets.borrow_mut().push(command);
+            }));
+    }
+    page.eval("meta(\"connect-src 'self'\"); 0");
+    assert_eq!(
+        page.eval(
+            "fetch('https://other.test/a').catch(() => {}); fetch('/b'); \
+             var x = new XMLHttpRequest(); x.open('GET', 'https://other.test/x'); x.send(); \
+             var beacon = navigator.sendBeacon('https://other.test/beacon', 'x'); \
+             var y = new XMLHttpRequest(); y.open('GET', 'https://other.test/sync', false); \
+             try { y.send(); } catch (e) { log.push(e.name); } \
+             var z = new XMLHttpRequest(); z.open('GET', '/sync', false); \
+             try { z.send(); } catch (e) { log.push(e.name); } \
+             new EventSource('https://other.test/es'); new EventSource('/es'); \
+             new WebSocket('wss://other.test/ws'); new WebSocket('wss://example.test/ws'); \
+             String(beacon)"
+        ),
+        "true"
+    );
+    let sent: Vec<String> = sink
+        .take()
+        .into_iter()
+        .map(|sent| match sent {
+            crate::fetch::Sent::Fetch(request, _) => format!("sent {}", request.url),
+            crate::fetch::Sent::RefusedFetch(request) => format!("refused {}", request.url),
+            crate::fetch::Sent::Sync(url) => format!("sync {url}"),
+            other => panic!("a fetch's: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "refused https://other.test/a",
+            "sent https://example.test/b",
+            "refused https://other.test/x",
+            "refused https://other.test/beacon",
+            "sync https://example.test/sync",
+        ]
+    );
+    let sources: Vec<String> = sources
+        .take()
+        .into_iter()
+        .map(|command| match command {
+            dom::EventSourceCommand::Connect { url, .. } => format!("connect {url}"),
+            dom::EventSourceCommand::Refused { .. } => "refused".to_owned(),
+            other => panic!("a connection's: {other:?}"),
+        })
+        .collect();
+    assert_eq!(sources, ["refused", "connect https://example.test/es"]);
+    let sockets: Vec<String> = sockets
+        .take()
+        .into_iter()
+        .map(|command| match command {
+            dom::WebSocketCommand::Open { url, .. } => format!("open {url}"),
+            dom::WebSocketCommand::Refused { .. } => "refused".to_owned(),
+            other => panic!("a connection's: {other:?}"),
+        })
+        .collect();
+    assert_eq!(sockets, ["refused", "open wss://example.test/ws"]);
+    turn(&mut page);
+    let blocked = [
+        "https://other.test/a",
+        "https://other.test/x",
+        "https://other.test/beacon",
+        "https://other.test/sync",
+        "https://other.test/es",
+        "wss://other.test/ws",
+    ];
+    assert_eq!(
+        log(&mut page),
+        std::iter::once("NetworkError".to_owned())
+            .chain(std::iter::once("NetworkError".to_owned()))
+            .chain(
+                blocked
+                    .iter()
+                    .map(|url| format!("true {url} connect-src enforce"))
+            )
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    let told = console(&mut page);
+    assert_eq!(told.len(), blocked.len());
+    assert!(
+        told.iter()
+            .zip(blocked)
+            .all(|((_, text), url)| text.starts_with(&format!("Connecting to '{url}'"))),
+        "{told:?}"
+    );
+}
+
+/// A script `script-src-elem` (or what it falls back to) refuses is
+/// handed to the host refused, its request never made, and told; its
+/// element's nonce lets one through, as does `'strict-dynamic'` for one
+/// script inserted; a module's graph and an `import()` too.
+#[test]
+fn script_src_refuses_a_script_a_nonce_or_strict_dynamic_allows() {
+    let (mut page, _) = page("https://example.test/page");
+    let sink = crate::fetch::Sink::on(&mut page);
+    page.eval(
+        "meta(\"script-src 'self' 'nonce-abc'\"); \
+         function script(src, nonce, type) { var s = document.createElement('script'); \
+           s.src = src; if (nonce) s.setAttribute('nonce', nonce); if (type) s.type = type; \
+           s.onerror = () => log.push('error ' + src); document.body.appendChild(s); } \
+         script('https://other.test/a.js'); script('https://other.test/b.js', 'abc'); \
+         script('/c.js'); script('https://other.test/m.mjs', '', 'module'); \
+         script('https://other.test/n.mjs', ' abc ', 'module'); 0",
+    );
+    let sent = |sink: &crate::fetch::Sink| -> Vec<String> {
+        let mut sent: Vec<String> = sink
+            .take()
+            .into_iter()
+            .map(|sent| match sent {
+                crate::fetch::Sent::Script(request, _) => format!("sent {}", request.url),
+                crate::fetch::Sent::Refused(url) => format!("refused {url}"),
+                other => panic!("a script's: {other:?}"),
+            })
+            .collect();
+        sent.sort();
+        sent
+    };
+    assert_eq!(
+        sent(&sink),
+        [
+            "refused https://other.test/a.js",
+            "refused https://other.test/m.mjs",
+            "sent https://example.test/c.js",
+            "sent https://other.test/b.js",
+            "sent https://other.test/n.mjs",
+        ]
+    );
+    // What each kept carries, for its redirects to be asked of: a refused
+    // one's too, until it fails.
+    let kept: Vec<(String, String)> = (1..=5)
+        .filter_map(|id| page.engine.dom_mut().sent_request(id))
+        .map(|sent| (sent.url, sent.metadata.nonce))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("https://other.test/a.js".to_owned(), String::new()),
+            ("https://other.test/b.js".to_owned(), "abc".to_owned()),
+            ("https://example.test/c.js".to_owned(), String::new()),
+            ("https://other.test/m.mjs".to_owned(), String::new()),
+            ("https://other.test/n.mjs".to_owned(), " abc ".to_owned()),
+        ]
+    );
+    turn(&mut page);
+    let told = log(&mut page);
+    assert!(
+        told.contains("true https://other.test/a.js script-src-elem enforce")
+            && told.contains("true https://other.test/m.mjs script-src-elem enforce"),
+        "{told}"
+    );
+
+    // `'strict-dynamic'`: what script inserts goes, whatever its URL; the
+    // places listed count for nothing.
+    let (mut dynamic, _) = self::page("https://example.test/page");
+    let sink = crate::fetch::Sink::on(&mut dynamic);
+    dynamic.eval(
+        "meta(\"script-src 'strict-dynamic' https://example.test\"); \
+         var s = document.createElement('script'); s.src = 'https://other.test/d.js'; \
+         document.body.appendChild(s); 0",
+    );
+    assert_eq!(sent(&sink), ["sent https://other.test/d.js"]);
+    assert!(console(&mut dynamic).is_empty());
 }

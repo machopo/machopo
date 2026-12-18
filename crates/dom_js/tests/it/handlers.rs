@@ -21,6 +21,8 @@ fn run_in(engine: &mut dom_js::V8Engine, frame: dom_api::FrameId, source: &str) 
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     engine.perform_microtask_checkpoint();

@@ -423,6 +423,12 @@ impl WebSocketManager {
             WebSocketCommand::Abort { socket_id } => {
                 self.abort_and_remove_socket(socket_id);
             }
+            // Its document's policy refused it as it was made (told to the
+            // console then): the browser never hears of it, and it fails
+            // as the browser failing it would.
+            WebSocketCommand::Refused { socket_id } => {
+                self.push_local_closed(socket_id);
+            }
         }
     }
 

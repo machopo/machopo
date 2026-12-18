@@ -55,6 +55,7 @@ fn send<'gc>(
             url: "https://example.test/a.css".to_owned(),
             blocks_render,
             blocks_scripts,
+            metadata: Default::default(),
         },
     );
 }

@@ -950,6 +950,27 @@ impl MainThreadScheduler {
         );
     }
 
+    /// The network error of request `request_id`, for `url`, which its
+    /// document's Content Security Policy refused before it was sent:
+    /// after the browser's messages posted before, as the browser refusing
+    /// it would have answered (`ERR_BLOCKED_BY_CSP`).
+    pub(crate) fn post_request_refused(&self, request_id: u64, url: &str) {
+        self.post_best_effort(
+            TaskQueue::Browser,
+            MainThreadTask::Browser {
+                local_root: None,
+                msg: Box::new(RendererMsg::ResourceResponse {
+                    request_id,
+                    worker: None,
+                    result: Err(protocol::network::NetError::new(
+                        protocol::network::NetErrorCode::BlockedByCsp,
+                        url,
+                    )),
+                }),
+            },
+        );
+    }
+
     /// The network error of request `request_id`, which went nowhere (a
     /// revoked blob URL's script): after the browser's messages posted
     /// before, as the browser's answer would have been, with its error

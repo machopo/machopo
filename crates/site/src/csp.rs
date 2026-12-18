@@ -307,17 +307,6 @@ impl SelfSource {
     pub fn port(&self) -> Option<u16> {
         self.port
     }
-
-    /// As a source: one of a scheme alone without a host.
-    fn source(&self) -> Source {
-        Source {
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            host_wildcard: false,
-            port: self.port.map(|port| Port::Number(u32::from(port))),
-            path: String::new(),
-        }
-    }
 }
 
 /// A port of a host source.
@@ -539,6 +528,16 @@ impl SourceList {
         &self.nonces
     }
 
+    /// Whether `nonce`, an element's, is one of its nonce sources' (CSP3's
+    /// "does nonce match source list"; Chromium's `CSPSourceListAllowNonce`,
+    /// which strips the element's of whitespace first). The parser keeps
+    /// no empty one, so an element without a nonce matches none.
+    #[must_use]
+    pub fn allows_nonce(&self, nonce: &str) -> bool {
+        let nonce = nonce.trim_matches(is_whitespace);
+        self.nonces.iter().any(|own| own == nonce)
+    }
+
     /// Its hash sources.
     #[must_use]
     pub fn hashes(&self) -> &[Hash] {
@@ -561,7 +560,7 @@ impl SourceList {
         {
             return true;
         }
-        if self.allow_self && source_allows(&self_source.source(), url, self_scheme, redirected) {
+        if self.allow_self && self_allows(self_source, url) {
             return true;
         }
         self.sources
@@ -968,11 +967,16 @@ pub fn strip_url_for_report(url: &Url) -> String {
 }
 
 /// What a request is for, of the kinds a fetch directive governs (Fetch's
-/// request destination). A new kind is a row here and where its requests
-/// are made.
+/// request destination): `Empty` is the empty string, a `fetch()`'s, an
+/// XHR's, a beacon's, an `EventSource`'s and a `WebSocket`'s. A new kind
+/// is a row here and where its requests are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestDestination {
+    Empty,
+    Font,
     Image,
+    Script,
+    Style,
 }
 
 impl RequestDestination {
@@ -981,9 +985,26 @@ impl RequestDestination {
     #[must_use]
     pub const fn directive(self) -> Directive {
         match self {
+            Self::Empty => Directive::ConnectSrc,
+            Self::Font => Directive::FontSrc,
             Self::Image => Directive::ImgSrc,
+            Self::Script => Directive::ScriptSrcElem,
+            Self::Style => Directive::StyleSrcElem,
         }
     }
+}
+
+/// What a request carries for the policies besides its URL (Fetch's
+/// request's cryptographic nonce metadata and parser metadata): the nonce
+/// of the element it is for (empty for none), and whether the HTML parser
+/// inserted that element. Only a script's and a stylesheet's are asked
+/// of; every other request has the default, a module's descendants and
+/// an `import()` their referencing script's (HTML's descendant script
+/// fetch options).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct FetchMetadata {
+    pub nonce: String,
+    pub parser_inserted: bool,
 }
 
 /// A request a policy refuses (CSP3's violation): what the console, the
@@ -1012,16 +1033,17 @@ impl Violation {
     }
 }
 
-/// The violations of `policies` by a request for `url`, a `destination`'s,
-/// one for each policy that refuses it (CSP3's "does request violate
-/// policy", for each policy of the list). `before_redirects` is the URL
-/// first asked for, `url` itself unless `redirected`, which is as in
-/// [`SourceList::allows_url`]. The request is refused if one of them
-/// [`Violation::blocks`].
+/// The violations of `policies` by a request for `url`, a `destination`'s
+/// carrying `metadata`, one for each policy that refuses it (CSP3's "does
+/// request violate policy", for each policy of the list).
+/// `before_redirects` is the URL first asked for, `url` itself unless
+/// `redirected`, which is as in [`SourceList::allows_url`]. The request is
+/// refused if one of them [`Violation::blocks`].
 #[must_use]
 pub fn violations_of_request(
     policies: &[Policy],
     destination: RequestDestination,
+    metadata: &FetchMetadata,
     url: &Url,
     before_redirects: &Url,
     redirected: bool,
@@ -1030,25 +1052,64 @@ pub fn violations_of_request(
     policies
         .iter()
         .filter_map(|policy| {
-            let refusal = policy.refuses_url(effective, url, redirected)?;
+            let (refusal, note) = refusal_of_request(policy, effective, metadata, url, redirected)?;
             Some(Violation {
                 effective_directive: effective,
                 original_policy: policy.text.clone(),
                 disposition: policy.disposition,
                 blocked_url: before_redirects.clone(),
-                message: url_violation_message(policy, effective, &refusal, url),
+                message: url_violation_message(policy, effective, &refusal, note, url),
             })
         })
         .collect()
 }
 
+/// What Chromium adds to a violation's message when `'strict-dynamic'`
+/// refused a script whose URL its list matches.
+const STRICT_DYNAMIC_NOTE: &str =
+    " Note that 'strict-dynamic' is present, so host-based allowlisting is disabled.";
+
+/// The directive of `policy` that refuses a request `effective` is asked
+/// of, for `url` and carrying `metadata`, with what its message notes, if
+/// one does (CSP3's pre-request checks; Chromium's
+/// `CSPDirectiveListAllowFromSource`). A script's or a stylesheet's
+/// element's nonce the list has allows it whatever its URL; for a script,
+/// `'strict-dynamic'` allows one the parser didn't insert and refuses one
+/// it did, its URL not counting (the list's places are for browsers
+/// without it).
+fn refusal_of_request<'p>(
+    policy: &'p Policy,
+    effective: Directive,
+    metadata: &FetchMetadata,
+    url: &Url,
+    redirected: bool,
+) -> Option<(Refusal<'p>, Option<&'static str>)> {
+    let governing = policy.governing(effective)?;
+    let list = governing.list;
+    if matches!(
+        effective,
+        Directive::ScriptSrcElem | Directive::StyleSrcElem
+    ) && list.allows_nonce(&metadata.nonce)
+    {
+        return None;
+    }
+    let url_allowed = list.allows_url(url, &policy.self_source, redirected);
+    if effective == Directive::ScriptSrcElem && list.allows_dynamic() {
+        return metadata
+            .parser_inserted
+            .then_some((governing, url_allowed.then_some(STRICT_DYNAMIC_NOTE)));
+    }
+    (!url_allowed).then_some((governing, None))
+}
+
 /// What Chromium's `ReportViolationForCheckSource` tells the console of
 /// `url`, which `refusal`, the directive governing `effective` in
-/// `policy`, doesn't match.
+/// `policy`, refused, `note` first among what it notes.
 fn url_violation_message(
     policy: &Policy,
     effective: Directive,
     refusal: &Refusal<'_>,
+    note: Option<&str>,
     url: &Url,
 ) -> String {
     let mut message = format!(
@@ -1058,6 +1119,7 @@ fn url_violation_message(
         refusal.directive.name(),
         refusal.value,
     );
+    message.push_str(note.unwrap_or_default());
     if refusal.directive != effective {
         message.push_str(&format!(
             " Note that '{}' was not explicitly set, so '{}' is used as a fallback.",
@@ -1467,6 +1529,45 @@ fn source_allows(source: &Source, url: &Url, self_scheme: &str, redirected: bool
         return false;
     }
     host_allows(source, url) && (redirected || path_allows(source, url))
+}
+
+/// Whether `url` matches `'self'`, `own`, by CSP3's rule for it (step 4
+/// of "does url match expression in origin with redirect count"; Blink's
+/// `CSPSourceMatchesAsSelf`): the same origin; or the same host, on the
+/// same port or both schemes' defaults, where `url` is `https:` or `wss:`,
+/// or `own` is `http:`. So an `https:` page's `'self'` is its `wss:`
+/// sockets' too, and an `http:` page's its `https:`, `ws:` and `wss:`
+/// ones'. A `file:` one is any `file:` URL. Its path is never asked of: a
+/// redirect changes nothing. (Chromium's browser matches `'self'` as any
+/// source, which tells the same of what it is asked of: navigations,
+/// never to a socket.)
+fn self_allows(own: &SelfSource, url: &Url) -> bool {
+    if own.scheme.is_empty() {
+        return false;
+    }
+    if own.scheme == "file" {
+        return url.scheme() == "file";
+    }
+    let host = if matches!(
+        url.scheme(),
+        "http" | "https" | "ws" | "wss" | "ftp" | "file"
+    ) {
+        url.host_str().unwrap_or_default()
+    } else {
+        ""
+    };
+    if host != own.host {
+        return false;
+    }
+    let port = url.port_or_known_default();
+    if url.scheme() == own.scheme && port == own.port {
+        return true;
+    }
+    let own_default = own.port.is_none() || own.port.map(u32::from) == default_port(&own.scheme);
+    // `url` keeps no port that is its scheme's default.
+    let url_default = url.port().is_none();
+    (port == own.port || (own_default && url_default))
+        && (matches!(url.scheme(), "https" | "wss") || own.scheme == "http")
 }
 
 #[cfg(test)]

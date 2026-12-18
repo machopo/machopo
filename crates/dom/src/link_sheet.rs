@@ -32,6 +32,9 @@ pub struct SentSheet {
     pub url: String,
     pub blocks_render: bool,
     pub blocks_scripts: bool,
+    /// What its document's policies were asked of besides its URL (its
+    /// `<link>`'s nonce), asked again at each redirect.
+    pub metadata: site::csp::FetchMetadata,
 }
 
 impl Dom {

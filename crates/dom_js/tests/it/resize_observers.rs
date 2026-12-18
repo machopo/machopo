@@ -50,6 +50,8 @@ impl Page {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
     }

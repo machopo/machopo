@@ -279,6 +279,10 @@ pub enum FetchHostRequest {
     /// The request of the fetch the number names, aborted: cancelled, if
     /// it went.
     Cancel(u64),
+    /// A request its document's Content Security Policy refused (told to
+    /// its console as it was asked for): never sent, its fetch fails as
+    /// one the network failed would (Fetch's main fetch, a network error).
+    Refused(FetchRequest),
 }
 
 /// A `fetch()`'s request that the host sent (`Dom::note_fetch_sent`): its
@@ -398,6 +402,9 @@ pub struct SentScript {
     pub charset: Option<String>,
     pub module: bool,
     pub wasm: bool,
+    /// What its document's policies were asked of besides its URL, asked
+    /// again at each redirect.
+    pub metadata: site::csp::FetchMetadata,
 }
 
 impl crate::Dom {
@@ -799,11 +806,41 @@ impl<'gc> Cx<'_, 'gc> {
         total
     }
 
-    /// A request for the host (`FetchHostRequest`), queued.
+    /// Whether `request`'s document's Content Security Policy lets it go
+    /// (`connect-src`), each policy that refuses it told to its console: a
+    /// `fetch()`'s, an XHR's (a synchronous one's too) or a beacon's. A
+    /// worker's has no document here: its host asks its own policies.
+    pub fn csp_allows_fetch(&self, request: &FetchRequest) -> bool {
+        request
+            .document
+            .and_then(|document| self.node_by_id(document))
+            .is_none_or(|document| {
+                self.csp_allows_request(
+                    document,
+                    site::csp::RequestDestination::Empty,
+                    &site::csp::FetchMetadata::default(),
+                    &request.url,
+                )
+            })
+    }
+
+    /// A request for the host (`FetchHostRequest`), queued; one its
+    /// document's Content Security Policy refuses (`connect-src`) as
+    /// refused, never sent (Blink's `FetchManager::Loader::Start` asks as
+    /// `fetch()` is called). A worker's has no document: its own policies
+    /// are its host's.
     pub fn request_fetch(&self, request: FetchHostRequest) {
-        if let FetchHostRequest::Start(start) = &request {
-            self.asked_for_load(crate::StackAsker::Fetch(start.id));
-        }
+        let request = match request {
+            FetchHostRequest::Start(start) => {
+                if !self.csp_allows_fetch(&start) {
+                    FetchHostRequest::Refused(start)
+                } else {
+                    self.asked_for_load(crate::StackAsker::Fetch(start.id));
+                    FetchHostRequest::Start(start)
+                }
+            }
+            other => other,
+        };
         let state = &self.changes.frames.fetches;
         let mut requests = state.take();
         requests.push(request);

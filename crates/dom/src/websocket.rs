@@ -131,6 +131,13 @@ pub enum WebSocketCommand {
     Abort {
         socket_id: u64,
     },
+    /// A connection its document's Content Security Policy refused
+    /// (`connect-src`, told to its console as it was asked for): never
+    /// made, it fails as one the network failed would (Blink's
+    /// `WebSocketCommon::Connect`, an asynchronous error).
+    Refused {
+        socket_id: u64,
+    },
 }
 
 /// Inbound WebSocket event queued onto the owning [`ExecutionContext`] task

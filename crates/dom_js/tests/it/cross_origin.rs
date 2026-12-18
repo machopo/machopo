@@ -55,6 +55,8 @@ fn run(engine: &mut crate::TestEngine, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }
@@ -70,6 +72,8 @@ fn run_in(engine: &mut dom_js::V8Engine, frame: FrameId, url: &str, source: &str
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }

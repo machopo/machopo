@@ -206,6 +206,8 @@ fn cross_frame_window_open_and_location_use_entry_encoding() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     let child = crate::child_frames(&mut engine)[0];
@@ -230,6 +232,8 @@ fn cross_frame_window_open_and_location_use_entry_encoding() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 
@@ -306,6 +310,8 @@ fn window_open_and_workers_use_document_encoding() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 

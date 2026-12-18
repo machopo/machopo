@@ -115,6 +115,8 @@ fn eval_str(engine: &mut V8Engine, frame: FrameId, url: &str, expr: &str) -> Str
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     let mut results = Vec::new();
@@ -221,6 +223,8 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         }),
         dom_api::ScriptRunOutcome::Ran
     );
@@ -441,6 +445,8 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         let child_id = swap_engine.child_frames(root)[0];

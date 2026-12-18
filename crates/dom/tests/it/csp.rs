@@ -2,15 +2,17 @@
 //! in the document that asks, before the list of available images its
 //! DOM's documents share; a background's request too; a redirect's, told
 //! of by the URL first asked for; what a refusal leaves for the console
-//! and for the document's `securitypolicyviolation` task.
+//! and for the document's `securitypolicyviolation` task. A `fetch()`'s
+//! request refused is queued as refused; what the DOM keeps of each
+//! request sent is what its redirects are asked of.
 
 use std::sync::Arc;
 
 use dom::{
-    ConsoleLevel, ConsoleSource, Cx, Dom, ElementTaskKind, ImageState, ImageTaskAction, NodeRef,
-    QualName, RefusedByPolicy,
+    ConsoleLevel, ConsoleSource, Cx, Dom, ElementTaskKind, FetchHostRequest, FetchRequest,
+    ImageState, ImageTaskAction, NodeRef, QualName, RefusedByPolicy, SentRequest,
 };
-use site::csp::{Delivery, Disposition, Policy, RequestDestination, SelfSource};
+use site::csp::{Delivery, Disposition, FetchMetadata, Policy, RequestDestination, SelfSource};
 
 /// A document with a window, at `https://example.test/page`, with
 /// `policies` as its response's.
@@ -271,15 +273,16 @@ fn a_redirect_is_asked_of_the_policy_and_told_by_the_url_first_asked_for() {
             ],
         );
         let image = RequestDestination::Image;
+        let none = &FetchMetadata::default();
         let asked = "https://a.test/hop?to=1#f";
         // Its path doesn't count once redirected; the report-only policy
         // tells of it.
-        assert!(cx.csp_allows_redirect(strict, image, asked, "https://b.test/elsewhere.png"));
+        assert!(cx.csp_allows_redirect(strict, image, none, asked, "https://b.test/elsewhere.png"));
         assert_eq!(
             tasks(cx, strict),
             ["violation https://a.test/hop?to=1 report"]
         );
-        assert!(!cx.csp_allows_request(strict, image, "https://b.test/elsewhere.png"));
+        assert!(!cx.csp_allows_request(strict, image, none, "https://b.test/elsewhere.png"));
         assert_eq!(
             tasks(cx, strict),
             [
@@ -287,7 +290,7 @@ fn a_redirect_is_asked_of_the_policy_and_told_by_the_url_first_asked_for() {
                 "violation https://b.test/elsewhere.png report"
             ]
         );
-        assert!(!cx.csp_allows_redirect(strict, image, asked, "https://c.test/images/c.png"));
+        assert!(!cx.csp_allows_redirect(strict, image, none, asked, "https://c.test/images/c.png"));
         assert_eq!(
             tasks(cx, strict),
             [
@@ -295,12 +298,12 @@ fn a_redirect_is_asked_of_the_policy_and_told_by_the_url_first_asked_for() {
                 "violation https://a.test/hop?to=1 report"
             ]
         );
-        assert!(cx.csp_allows_redirect(strict, image, asked, "https://a.test/there.png"));
-        assert!(cx.csp_allows_redirect(strict, image, asked, "not a url"));
-        assert!(cx.csp_allows_request(strict, image, "not a url"));
+        assert!(cx.csp_allows_redirect(strict, image, none, asked, "https://a.test/there.png"));
+        assert!(cx.csp_allows_redirect(strict, image, none, asked, "not a url"));
+        assert!(cx.csp_allows_request(strict, image, none, "not a url"));
         // What it asked for told as the redirect's own, were it not to
         // parse.
-        assert!(!cx.csp_allows_redirect(strict, image, "not a url", "https://c.test/c.png"));
+        assert!(!cx.csp_allows_redirect(strict, image, none, "not a url", "https://c.test/c.png"));
         assert_eq!(
             tasks(cx, strict),
             [
@@ -363,6 +366,7 @@ fn asking_whether_a_request_would_be_allowed_tells_nothing() {
     let mut dom = crate::run::dom();
     dom.mutate(|cx| {
         let image = RequestDestination::Image;
+        let none = &FetchMetadata::default();
         let strict = document(cx, &[("img-src 'none'", Disposition::Enforce)]);
         let reported = document(cx, &[("img-src 'none'", Disposition::Report)]);
         let free = document(cx, &[]);
@@ -370,7 +374,7 @@ fn asking_whether_a_request_would_be_allowed_tells_nothing() {
         assert!(cx.csp_would_allow_request(reported, image, "https://a.test/a.png"));
         assert!(cx.csp_would_allow_request(free, image, "https://a.test/a.png"));
         assert!(cx.csp_would_allow_request(strict, image, "not a url"));
-        assert!(cx.csp_allows_request(free, image, "https://a.test/a.png"));
+        assert!(cx.csp_allows_request(free, image, none, "https://a.test/a.png"));
         for document in [strict, reported, free] {
             assert!(tasks(cx, document).is_empty());
         }
@@ -390,7 +394,8 @@ fn a_violation_is_queued_with_what_the_event_tells() {
         cx.set_document_url(strict, "https://u:p@example.test/page?q#frag");
         cx.set_document_referrer(strict, "https://from.test/x");
         let image = RequestDestination::Image;
-        assert!(!cx.csp_allows_request(strict, image, "https://u:p@a.test/a.png?x#y"));
+        let none = &FetchMetadata::default();
+        assert!(!cx.csp_allows_request(strict, image, none, "https://u:p@a.test/a.png?x#y"));
         let window = cx.window_of(strict).unwrap();
         let taken = crate::run::take_element_tasks(cx, &[cx.window_context(window)]);
         let [(_, ElementTaskKind::SecurityPolicyViolation(values), _)] = taken.as_slice() else {
@@ -421,7 +426,7 @@ fn a_violation_is_queued_with_what_the_event_tells() {
             detached,
             cx.document_content_security_policies(strict),
         );
-        assert!(!cx.csp_allows_request(detached, image, "https://a.test/a.png"));
+        assert!(!cx.csp_allows_request(detached, image, none, "https://a.test/a.png"));
     });
     let told = dom.take_console_notes();
     assert_eq!(told.len(), 2);
@@ -458,4 +463,240 @@ fn a_meta_gives_no_policy_to_a_document_without_a_window() {
         assert_eq!(shown[0].delivery(), Delivery::Meta);
         assert!(with_meta(false).is_empty());
     });
+}
+
+fn fetch_request(id: u64, document: Option<dom::NodeId>, url: &str) -> FetchRequest {
+    FetchRequest {
+        id,
+        document,
+        url: url.into(),
+        method: "GET".into(),
+        headers: Vec::new(),
+        body: None,
+        mode: dom::RequestMode::Cors,
+        credentials: dom::RequestCredentials::SameOrigin,
+        redirect: dom::RequestRedirect::Follow,
+        cache: dom::RequestCache::Default,
+        initiator: "https://example.test".into(),
+        referrer: None,
+        referrer_policy: dom::ReferrerPolicy::Default,
+        keepalive: false,
+        use_cors_preflight: false,
+        is_xhr: false,
+        is_beacon: false,
+    }
+}
+
+/// A `fetch()`'s request its document's policy refuses (`connect-src`,
+/// falling back to `default-src`) is queued as refused, never to be
+/// sent, and told; one it allows, a report-only one's, a worker's (no
+/// document here) and an abort are queued as they were asked for.
+#[test]
+fn a_fetch_a_policy_refuses_is_queued_as_refused_and_told() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let strict = document(
+            cx,
+            &[
+                ("default-src 'self'", Disposition::Enforce),
+                ("connect-src 'none'", Disposition::Report),
+            ],
+        );
+        let id = Some(cx.node_id(strict));
+        cx.request_fetch(FetchHostRequest::Start(fetch_request(
+            1,
+            id,
+            "https://other.test/data",
+        )));
+        cx.request_fetch(FetchHostRequest::Start(fetch_request(
+            2,
+            id,
+            "https://example.test/data",
+        )));
+        cx.request_fetch(FetchHostRequest::Start(fetch_request(
+            3,
+            None,
+            "https://other.test/data",
+        )));
+        cx.request_fetch(FetchHostRequest::Cancel(2));
+        let queued: Vec<String> = cx
+            .take_fetch_requests()
+            .into_iter()
+            .map(|request| match request {
+                FetchHostRequest::Start(start) => format!("start {}", start.id),
+                FetchHostRequest::Refused(refused) => format!("refused {}", refused.id),
+                FetchHostRequest::Cancel(id) => format!("cancel {id}"),
+            })
+            .collect();
+        assert_eq!(queued, ["refused 1", "start 2", "start 3", "cancel 2"]);
+        assert_eq!(
+            tasks(cx, strict),
+            [
+                "violation https://other.test/data enforce",
+                "violation https://other.test/data report",
+                "violation https://example.test/data report",
+            ]
+        );
+        assert!(!cx.csp_allows_fetch(&fetch_request(4, id, "https://other.test/")));
+        assert!(cx.csp_allows_fetch(&fetch_request(5, None, "https://other.test/")));
+    });
+    let told = console(&dom);
+    assert_eq!(told.len(), 5, "{told:?}");
+    assert_eq!(
+        told[0].2, "Connecting to 'https://other.test/data",
+        "{told:?}"
+    );
+}
+
+/// A script's request is asked with what it carries, as it is made and
+/// at each redirect: its nonce lets it go anywhere; under
+/// `'strict-dynamic'` one the parser inserted is refused wherever it
+/// goes, one a script inserted allowed.
+#[test]
+fn a_requests_nonce_and_parser_metadata_are_asked_at_each_hop() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let nonced = document(
+            cx,
+            &[("script-src 'self' 'nonce-abc'", Disposition::Enforce)],
+        );
+        let dynamic = document(
+            cx,
+            &[(
+                "script-src 'strict-dynamic' https://other.test",
+                Disposition::Enforce,
+            )],
+        );
+        let script = RequestDestination::Script;
+        let none = &FetchMetadata::default();
+        let with_nonce = &FetchMetadata {
+            nonce: "abc".into(),
+            parser_inserted: false,
+        };
+        let parsers = &FetchMetadata {
+            nonce: String::new(),
+            parser_inserted: true,
+        };
+        let (asked, elsewhere) = ("https://example.test/a.js", "https://other.test/b.js");
+
+        assert!(cx.csp_allows_request(nonced, script, with_nonce, elsewhere));
+        assert!(!cx.csp_allows_request(nonced, script, none, elsewhere));
+        assert!(cx.csp_allows_redirect(nonced, script, with_nonce, asked, elsewhere));
+        assert!(!cx.csp_allows_redirect(nonced, script, none, asked, elsewhere));
+
+        assert!(cx.csp_allows_request(dynamic, script, none, asked));
+        assert!(!cx.csp_allows_request(dynamic, script, parsers, elsewhere));
+        assert!(cx.csp_allows_redirect(dynamic, script, none, elsewhere, asked));
+        assert!(!cx.csp_allows_redirect(dynamic, script, parsers, elsewhere, elsewhere));
+    });
+}
+
+/// What the DOM keeps of each request its host sent tells what its
+/// redirects are asked of: the document, the directive's destination,
+/// what it carries and the URL it asked for.
+#[test]
+fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
+    let mut dom = crate::run::dom();
+    let (document, link) = dom.mutate(|cx| {
+        let document = document(cx, &[]);
+        let link = cx.create_element(document, QualName::html("link"));
+        (cx.node_id(document), cx.root(link))
+    });
+    let carried = FetchMetadata {
+        nonce: "abc".into(),
+        parser_inserted: true,
+    };
+    dom.note_image_sent(
+        1,
+        dom::SentImage {
+            key: dom::ImageCacheKey {
+                url: "https://a.test/i.png".into(),
+                cors: None,
+                origin: dom::ImageOriginKey::Document(document),
+            },
+            document,
+        },
+    );
+    dom.note_script_sent(
+        2,
+        dom::SentScript {
+            url: "https://a.test/s.js".into(),
+            key: 7,
+            document,
+            charset: None,
+            module: false,
+            wasm: false,
+            metadata: carried.clone(),
+        },
+    );
+    dom.mutate(|cx| {
+        cx.sheet_sent(
+            link.get(cx.gc),
+            3,
+            dom::SentSheet {
+                link: cx.node_id(link.get(cx.gc)),
+                document,
+                url: "https://a.test/s.css".into(),
+                blocks_render: false,
+                blocks_scripts: false,
+                metadata: FetchMetadata {
+                    nonce: "def".into(),
+                    parser_inserted: false,
+                },
+            },
+        );
+    });
+    dom.note_fetch_sent(
+        4,
+        dom::SentFetch {
+            fetch: 9,
+            document,
+            url: "https://a.test/data".into(),
+            keepalive: false,
+            is_xhr: true,
+            is_beacon: false,
+        },
+    );
+    let sent = |destination, metadata, url: &str| SentRequest {
+        document,
+        destination,
+        metadata,
+        url: url.into(),
+    };
+    assert_eq!(
+        dom.sent_request(1),
+        Some(sent(
+            RequestDestination::Image,
+            FetchMetadata::default(),
+            "https://a.test/i.png"
+        ))
+    );
+    assert_eq!(
+        dom.sent_request(2),
+        Some(sent(
+            RequestDestination::Script,
+            carried,
+            "https://a.test/s.js"
+        ))
+    );
+    assert_eq!(
+        dom.sent_request(3),
+        Some(sent(
+            RequestDestination::Style,
+            FetchMetadata {
+                nonce: "def".into(),
+                parser_inserted: false,
+            },
+            "https://a.test/s.css"
+        ))
+    );
+    assert_eq!(
+        dom.sent_request(4),
+        Some(sent(
+            RequestDestination::Empty,
+            FetchMetadata::default(),
+            "https://a.test/data"
+        ))
+    );
+    assert_eq!(dom.sent_request(5), None);
 }

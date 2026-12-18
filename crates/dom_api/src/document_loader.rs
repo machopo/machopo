@@ -972,24 +972,26 @@ fn run_inline(
     engine.perform_microtask_checkpoint();
     // The document it was set on gets none back, if the script moved the
     // element meanwhile.
-    let (document, url, use_credentials, referrer_policy) = engine.dom_mut().mutate(|cx| {
-        let script = script.get(cx.gc);
-        let document = cx.document_of(script);
-        let current = cx
-            .containing_shadow_root(script)
-            .is_none()
-            .then_some(script);
-        cx.set_current_script(document, current);
-        let url = cx
-            .document_url(document)
-            .map_or_else(|| "about:blank".to_owned(), |url| url.to_string());
-        (
-            cx.root(document),
-            url,
-            crate::uses_credentials(cx, script),
-            crate::element_referrer_policy(cx, script),
-        )
-    });
+    let (document, url, use_credentials, referrer_policy, metadata) =
+        engine.dom_mut().mutate(|cx| {
+            let script = script.get(cx.gc);
+            let document = cx.document_of(script);
+            let current = cx
+                .containing_shadow_root(script)
+                .is_none()
+                .then_some(script);
+            cx.set_current_script(document, current);
+            let url = cx
+                .document_url(document)
+                .map_or_else(|| "about:blank".to_owned(), |url| url.to_string());
+            (
+                cx.root(document),
+                url,
+                crate::uses_credentials(cx, script),
+                crate::element_referrer_policy(cx, script),
+                crate::script_fetch_metadata(cx, script),
+            )
+        });
     engine.run_classic_script(
         frame,
         &ClassicScript {
@@ -1000,6 +1002,8 @@ fn run_inline(
             muted: false,
             use_credentials,
             referrer_policy,
+            nonce: &metadata.nonce,
+            parser_inserted: metadata.parser_inserted,
         },
     );
     engine.dom_mut().mutate(|cx| {

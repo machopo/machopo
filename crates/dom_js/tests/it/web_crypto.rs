@@ -48,6 +48,8 @@ fn eval_script(engine: &mut crate::TestEngine, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }
@@ -181,6 +183,8 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             });
             if secure {
                 let jobs: Vec<_> = submitted.borrow_mut().drain(..).collect();

@@ -125,6 +125,8 @@ impl ScreenPage {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         self.engine.perform_microtask_checkpoint();
@@ -142,6 +144,8 @@ impl ScreenPage {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         self.engine.perform_microtask_checkpoint();
@@ -378,6 +382,8 @@ fn report_error_semantics_cross_realm_reentrancy_and_detached() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     let expected_row = "true:https://example.test/reporter.js:true:true:false:true:true";

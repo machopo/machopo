@@ -566,6 +566,9 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
             match fetch {
                 dom::FetchHostRequest::Start(request) => host.start_fetch(&request),
                 dom::FetchHostRequest::Cancel(id) => host.cancel_fetch(id),
+                // Never: a worker's requests have no document whose
+                // policies would refuse them in the DOM.
+                dom::FetchHostRequest::Refused(_) => {}
             }
         }
         return;
@@ -598,6 +601,18 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                             is_beacon: request.is_beacon,
                         },
                     );
+                }
+            }
+            dom::FetchHostRequest::Refused(request) => {
+                let Some((frame, local_root, _)) = resolve_fetch_target(state, &request) else {
+                    continue;
+                };
+                if let Some(sink) = state
+                    .frames
+                    .local_root_data_mut(local_root)
+                    .and_then(|data| data.load_sink.as_mut())
+                {
+                    sink.refuse_fetch(frame, &request);
                 }
             }
             dom::FetchHostRequest::Cancel(id) => {
@@ -757,11 +772,10 @@ pub(crate) fn run_classic_script(
         return;
     };
     let line_offset = i32::try_from(script.line.saturating_sub(1)).unwrap_or(i32::MAX);
-    let options = bindings::script_options_with_referrer(
+    let options = bindings::script_options_with_fetch(
         scope,
         import_base_url(script),
-        Some(credentials_of(script)),
-        referrer_policy_of(script),
+        &fetch_options_of(script),
     );
     let origin = v8::ScriptOrigin::new(
         scope,
@@ -794,8 +808,21 @@ pub(crate) fn import_base_url<'a>(script: &dom_api::ClassicScript<'a>) -> &'a st
     }
 }
 
+/// A classic script's fetch options, as its host-defined options carry
+/// them for an `import()` in it.
+pub(crate) fn fetch_options_of<'a>(
+    script: &dom_api::ClassicScript<'a>,
+) -> bindings::ReferrerFetchOptions<'a> {
+    bindings::ReferrerFetchOptions {
+        credentials: Some(credentials_of(script)),
+        referrer_policy: referrer_policy_of(script),
+        nonce: script.nonce,
+        parser_inserted: script.parser_inserted,
+    }
+}
+
 /// A classic script's fetch options' credentials mode.
-pub(crate) fn credentials_of(script: &dom_api::ClassicScript<'_>) -> &'static str {
+fn credentials_of(script: &dom_api::ClassicScript<'_>) -> &'static str {
     if script.use_credentials {
         "include"
     } else {
@@ -805,7 +832,7 @@ pub(crate) fn credentials_of(script: &dom_api::ClassicScript<'_>) -> &'static st
 
 /// A classic script's fetch options' referrer policy token, if explicitly set
 /// (`None` for [`dom::ReferrerPolicy::Default`]).
-pub(crate) fn referrer_policy_of(script: &dom_api::ClassicScript<'_>) -> Option<&'static str> {
+fn referrer_policy_of(script: &dom_api::ClassicScript<'_>) -> Option<&'static str> {
     match script.referrer_policy {
         dom::ReferrerPolicy::Default => None,
         other => Some(other.as_str()),

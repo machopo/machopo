@@ -52,6 +52,8 @@ fn run(engine: &mut crate::TestEngine, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }
@@ -327,6 +329,7 @@ fn an_external_scripts_fetch() {
         cors,
         charset: charset.map(str::to_owned),
         referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+        metadata: Default::default(),
     };
     assert_eq!(
         requests,
@@ -510,6 +513,199 @@ fn html_script_elements_members() {
         "true / true / false / false / true /  / false / false / xy / 1 / z / \
          https://example.test/a/b.js / window / true / use-credentials / false /  /  /  / \
          true / false / true"
+    );
+}
+
+/// The fetches the DOM queued, taken: each one's URL, and its nonce and
+/// whether the parser inserted what it is for, in URL order.
+fn carried(engine: &mut dom_js::V8Engine) -> Vec<(String, String, bool)> {
+    let mut carried: Vec<_> = fetches(engine)
+        .into_iter()
+        .map(|fetch| {
+            (
+                fetch.request.url,
+                fetch.request.metadata.nonce,
+                fetch.request.metadata.parser_inserted,
+            )
+        })
+        .collect();
+    carried.sort();
+    carried
+}
+
+/// What a script's requests carry for its document's Content Security
+/// Policy: its element's nonce, not the parser's (script inserted it); a
+/// module graph's descendants the root's; an `import()` its referencing
+/// script's (a classic one's as it runs, its element's; a module's as
+/// its graph fetched it); a `modulepreload` its link's nonce; an
+/// `import()` from a script with no element (an event handler's) neither.
+#[test]
+fn a_scripts_requests_carry_its_nonce_and_parser_metadata() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "for (const [src, type, nonce] of [['c.js', '', 'abc'], ['m.mjs', 'module', 'def'], ['p.js', '', '']]) {
+             const s = document.createElement('script');
+             s.src = src;
+             if (type) s.type = type;
+             if (nonce) s.setAttribute('nonce', nonce);
+             document.body.appendChild(s);
+         }
+         const l = document.createElement('link');
+         l.rel = 'modulepreload';
+         l.href = 'pre.mjs';
+         l.setAttribute('nonce', 'ghi');
+         document.body.appendChild(l);",
+    );
+    let roots = fetches(&mut engine);
+    let of = |url: &str| {
+        roots
+            .iter()
+            .find(|fetch| fetch.request.url == format!("https://example.test/a/{url}"))
+            .unwrap_or_else(|| panic!("{url} fetched"))
+    };
+    let metadata = |url: &str| {
+        let fetch = of(url);
+        (
+            fetch.request.metadata.nonce.clone(),
+            fetch.request.metadata.parser_inserted,
+        )
+    };
+    assert_eq!(roots.len(), 4);
+    assert_eq!(metadata("c.js"), ("abc".to_owned(), false));
+    assert_eq!(metadata("m.mjs"), ("def".to_owned(), false));
+    assert_eq!(metadata("p.js"), (String::new(), false));
+    assert_eq!(metadata("pre.mjs"), ("ghi".to_owned(), false));
+
+    // The module's import and its `import()` carry its root's.
+    module_fetched(
+        &mut engine,
+        of("m.mjs"),
+        Some("import './dep.mjs'; import('./dyn.mjs');"),
+    );
+    let deps = fetches(&mut engine);
+    assert_eq!(deps.len(), 1);
+    assert_eq!(deps[0].request.metadata.nonce, "def");
+    module_fetched(&mut engine, &deps[0], Some(""));
+    engine.run_due_tasks();
+    assert_eq!(
+        carried(&mut engine),
+        [(
+            "https://example.test/a/dyn.mjs".to_owned(),
+            "def".to_owned(),
+            false
+        )]
+    );
+
+    // The classic one's `import()` its element's, as it runs.
+    fetched(
+        &mut engine,
+        of("c.js"),
+        Some("import('./from-c.mjs')"),
+        false,
+    );
+    engine.run_due_tasks();
+    assert_eq!(
+        carried(&mut engine),
+        [(
+            "https://example.test/a/from-c.mjs".to_owned(),
+            "abc".to_owned(),
+            false
+        )]
+    );
+
+    // A classic script's options as the host runs it, its base URL too
+    // (not the document's).
+    engine.run_classic_script(
+        engine.top_frame(),
+        &ClassicScript {
+            source: "import('./parsers.mjs'); import('./plain.mjs', {}); 0",
+            url: "https://example.test/b/",
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: true,
+            referrer_policy: dom::ReferrerPolicy::NoReferrer,
+            nonce: "xyz",
+            parser_inserted: true,
+        },
+    );
+    let mut both = fetches(&mut engine);
+    both.sort_by(|a, b| a.request.url.cmp(&b.request.url));
+    assert_eq!(
+        both.iter()
+            .map(|fetch| fetch.request.url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://example.test/b/parsers.mjs",
+            "https://example.test/b/plain.mjs"
+        ]
+    );
+    for fetch in &both {
+        assert_eq!(fetch.request.metadata.nonce, "xyz");
+        assert!(fetch.request.metadata.parser_inserted);
+        // What else its options carry, as before.
+        assert_eq!(fetch.request.cors, Some(ScriptCors::UseCredentials));
+        assert_eq!(
+            fetch.request.referrer_policy,
+            dom::ReferrerPolicy::NoReferrer
+        );
+    }
+
+    // The parser's without a nonce: still the parser's.
+    engine.run_classic_script(
+        engine.top_frame(),
+        &ClassicScript {
+            source: "import('./bare.mjs'); 0",
+            url: "https://example.test/a/",
+            base_url: None,
+            line: 1,
+            muted: false,
+            use_credentials: false,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: true,
+        },
+    );
+    assert_eq!(
+        carried(&mut engine),
+        [(
+            "https://example.test/a/bare.mjs".to_owned(),
+            String::new(),
+            true
+        )]
+    );
+
+    // An inline module's graph: its element's.
+    run(
+        &mut engine,
+        "const inline = document.createElement('script');
+         inline.type = 'module';
+         inline.setAttribute('nonce', 'jkl');
+         inline.text = \"import './inline-dep.mjs';\";
+         document.body.appendChild(inline);",
+    );
+    assert_eq!(
+        carried(&mut engine),
+        [(
+            "https://example.test/a/inline-dep.mjs".to_owned(),
+            "jkl".to_owned(),
+            false
+        )]
+    );
+
+    // An event handler's: none.
+    run(
+        &mut engine,
+        "document.body.setAttribute('onclick', \"import('./handler.mjs')\"); document.body.click();",
+    );
+    assert_eq!(
+        carried(&mut engine),
+        [(
+            "https://example.test/a/handler.mjs".to_owned(),
+            String::new(),
+            false
+        )]
     );
 }
 
@@ -929,6 +1125,8 @@ fn a_muted_scripts_import_has_no_base_url() {
             muted: true,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     engine.perform_microtask_checkpoint();

@@ -466,6 +466,8 @@ fn worker_has_no_send_beacon_and_enforces_keepalive_quota() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         });
         engine.run_classic_script(&ClassicScript {
             source: "testRunner.reportHarnessResults(globalThis._res.join(','));",
@@ -475,6 +477,8 @@ fn worker_has_no_send_beacon_and_enforces_keepalive_quota() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         });
         assert_eq!(
             engine.take_harness_results().as_deref(),

@@ -1494,6 +1494,7 @@ impl<'gc> Cx<'_, 'gc> {
         if !self.csp_allows_request(
             self.document_of(element),
             site::csp::RequestDestination::Image,
+            &site::csp::FetchMetadata::default(),
             &key.url,
         ) {
             self.image_request_done(element, loader, &key, None, true);
@@ -1576,7 +1577,12 @@ impl<'gc> Cx<'_, 'gc> {
         // an element's request's: the list is every document's of this
         // DOM.
         if let Some(doc) = doc
-            && !self.csp_allows_request(doc, site::csp::RequestDestination::Image, url)
+            && !self.csp_allows_request(
+                doc,
+                site::csp::RequestDestination::Image,
+                &site::csp::FetchMetadata::default(),
+                url,
+            )
         {
             return Err(RefusedByPolicy);
         }

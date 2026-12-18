@@ -505,6 +505,9 @@ struct CacheEntry {
     state: CacheEntryState,
     waiters: Vec<(NodeId, u64)>,
     refs: NodeIdHashSet,
+    /// The document whose face asked for it first: whose policies its
+    /// request's redirects are asked of.
+    requester: NodeId,
 }
 
 /// Main-thread shared handle to [`WebFontStore`].
@@ -539,6 +542,13 @@ pub(crate) struct WebFontStore {
     pending_rules_synced: NodeIdHashSet,
     pending_status_changes: Vec<dom_api::FontFaceStatusChange>,
     pending_recheck_load: bool,
+    /// Each document's Content Security Policies, of those that have
+    /// some, as its view last styled it (`set_content_security_policies`):
+    /// what a face's `src` is asked of, where no `Cx` is at hand.
+    policies: NodeIdHashMap<Arc<[site::csp::Policy]>>,
+    /// Violations of them found since the renderer last took them
+    /// (`take_csp_violations`), to tell each document.
+    csp_violations: Vec<(NodeId, Vec<site::csp::Violation>)>,
     next_face_id: SequenceNumber<u64>,
     next_decode_id: SequenceNumber<u64>,
     next_snapshot_id: SequenceNumber<u64>,
@@ -562,6 +572,8 @@ impl Default for WebFontStore {
             pending_rules_synced: NodeIdHashSet::default(),
             pending_status_changes: Vec::new(),
             pending_recheck_load: false,
+            policies: NodeIdHashMap::default(),
+            csp_violations: Vec::new(),
             next_face_id: SequenceNumber::starting_at(1),
             next_decode_id: SequenceNumber::starting_at(1),
             next_snapshot_id: SequenceNumber::starting_at(1),
@@ -632,7 +644,36 @@ impl WebFontStore {
             || !self.orphan_cancels.is_empty()
             || !self.pending_rules_synced.is_empty()
             || !self.pending_status_changes.is_empty()
+            || !self.csp_violations.is_empty()
             || self.pending_recheck_load
+    }
+
+    /// `document`'s Content Security Policies, as of now: its faces'
+    /// remote sources are asked of them as each is tried.
+    pub(crate) fn set_content_security_policies(
+        &mut self,
+        document: NodeId,
+        policies: Arc<[site::csp::Policy]>,
+    ) {
+        if policies.is_empty() {
+            self.policies.remove(&document);
+        } else {
+            self.policies.insert(document, policies);
+        }
+    }
+
+    /// The violations of documents' policies found since the last call,
+    /// by document, in the order found.
+    pub(crate) fn take_csp_violations(&mut self) -> Vec<(NodeId, Vec<site::csp::Violation>)> {
+        std::mem::take(&mut self.csp_violations)
+    }
+
+    /// The document whose policies request `request_id`'s redirects are
+    /// asked of, and the URL it asked for, while it is in flight.
+    pub(crate) fn requester_of(&self, request_id: u64) -> Option<(NodeId, &str)> {
+        let key = self.by_request.get(&request_id)?;
+        let entry = self.entries.get(key)?;
+        Some((entry.requester, key.url.as_str()))
     }
 
     pub(crate) fn take_binary_decodes(&mut self) -> Vec<(u64, Vec<u8>)> {
@@ -1346,6 +1387,8 @@ impl WebFontStore {
     /// Returns `true` if the document previously had tracked `@font-face` state.
     pub(crate) fn release_document(&mut self, document: NodeId) -> bool {
         let removed = self.documents.remove(&document).is_some();
+        self.policies.remove(&document);
+        self.csp_violations.retain(|(owner, _)| *owner != document);
         self.font_api_active.remove(&document);
         self.pending_rules_synced.remove(&document);
         self.pending_status_changes
@@ -1514,8 +1557,30 @@ impl WebFontStore {
                     referrer,
                     referrer_policy,
                 } => {
-                    if url::Url::parse(&url).is_err() {
-                        continue;
+                    // Its document's Content Security Policy (`font-src`),
+                    // before the cache an origin's documents share is
+                    // looked at: a font another document was allowed isn't
+                    // one this one is. One refused fails as a source that
+                    // can't be had: the next is tried. A URL that doesn't
+                    // parse is let through: its load fails by itself.
+                    if let Some(policies) = self.policies.get(&document)
+                        && let Ok(parsed) = url::Url::parse(&url)
+                    {
+                        let violations = site::csp::violations_of_request(
+                            policies,
+                            site::csp::RequestDestination::Font,
+                            &site::csp::FetchMetadata::default(),
+                            &parsed,
+                            &parsed,
+                            false,
+                        );
+                        if !violations.is_empty() {
+                            let blocked = violations.iter().any(site::csp::Violation::blocks);
+                            self.csp_violations.push((document, violations));
+                            if blocked {
+                                continue;
+                            }
+                        }
                     }
                     let key = FontCacheKey {
                         url,
@@ -1561,6 +1626,7 @@ impl WebFontStore {
                                 state: CacheEntryState::Queued,
                                 waiters: vec![(document, face_id)],
                                 refs,
+                                requester: document,
                             },
                         );
                         self.queued_fetches.push(QueuedFontFetch {
@@ -1990,6 +2056,120 @@ mod tests {
         assert!(end.recheck_load);
         assert_eq!(end.affected_documents, vec![exhausted]);
         assert!(!store.has_pending_load(exhausted));
+    }
+
+    /// A face's remote source its document's `font-src` refuses is never
+    /// fetched, nor taken from the cache another document of its origin
+    /// filled: the next source is tried, and the violation is kept for the
+    /// renderer to tell. A report-only policy's is told and refuses
+    /// nothing. The first document to ask is whose policies a fetch's
+    /// redirects are asked of.
+    #[test]
+    fn font_src_refuses_a_source_before_the_shared_cache() {
+        let mut store = WebFontStore::default();
+        let root = LocalFrameToken([3; 16]);
+        let origin = FontOriginKey::Tuple("https://a.example".into());
+        let now = Instant::now();
+        let own = site::csp::SelfSource::new("https", "a.example", Some(443));
+        let policy = |text: &str, disposition| -> Arc<[site::csp::Policy]> {
+            Arc::from([site::csp::Policy::parse(
+                text,
+                disposition,
+                site::csp::Delivery::Header,
+                &own,
+            )])
+        };
+        let rules = parse_rules(
+            r#"@font-face { font-family: Brand; src: url("https://cdn.example/f.ttf"), url("own.ttf"); }"#,
+        );
+
+        // A document with no policy loads the CDN's font into the cache.
+        let free = doc(20);
+        store.sync_rules(free, rules.clone());
+        store.set_content_security_policies(free, Arc::from([]));
+        let ids = face_ids(&store, free);
+        store.activate_faces(free, &ids, &origin, now, |_| None);
+        let queued = store.take_queued_fetches_matching(|_| true);
+        assert_eq!(queued.len(), 1);
+        assert!(store.mark_fetch_sent(&queued[0].key, root, 600));
+        assert_eq!(
+            store.requester_of(600),
+            Some((free, "https://cdn.example/f.ttf"))
+        );
+        let decode = store.begin_decode(600).unwrap();
+        store.on_decoded(decode, Some(AHEM.to_vec()), now, |_| None);
+        assert!(store.take_csp_violations().is_empty());
+
+        // One of the same origin whose policy refuses the CDN doesn't get
+        // it from the cache: its own is fetched.
+        let strict = doc(21);
+        store.sync_rules(strict, rules.clone());
+        store.set_content_security_policies(
+            strict,
+            policy("font-src 'self'", site::csp::Disposition::Enforce),
+        );
+        let ids = face_ids(&store, strict);
+        let outcome = store.activate_faces(strict, &ids, &origin, now, |_| None);
+        assert!(!outcome.sync_resolved);
+        let queued = store.take_queued_fetches_matching(|_| true);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].key.url, "https://a.example/own.ttf");
+        assert!(store.has_queued_work());
+        let told = store.take_csp_violations();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].0, strict);
+        assert_eq!(told[0].1.len(), 1);
+        assert_eq!(
+            told[0].1[0].effective_directive,
+            site::csp::Directive::FontSrc
+        );
+        assert_eq!(
+            told[0].1[0].blocked_url.as_str(),
+            "https://cdn.example/f.ttf"
+        );
+
+        // Report-only: told, and the cache's font taken.
+        let reported = doc(22);
+        store.sync_rules(reported, rules.clone());
+        store.set_content_security_policies(
+            reported,
+            policy("font-src 'none'", site::csp::Disposition::Report),
+        );
+        let ids = face_ids(&store, reported);
+        let outcome = store.activate_faces(reported, &ids, &origin, now, |_| None);
+        assert!(outcome.sync_resolved);
+        let told = store.take_csp_violations();
+        assert_eq!(told.len(), 1);
+        assert!(!told[0].1[0].blocks());
+
+        // Every source refused: the face fails; policies set empty again
+        // refuse nothing.
+        let none = doc(23);
+        store.sync_rules(none, rules);
+        store.set_content_security_policies(
+            none,
+            policy("default-src 'none'", site::csp::Disposition::Enforce),
+        );
+        let ids = face_ids(&store, none);
+        let outcome = store.activate_faces(none, &ids, &origin, now, |_| None);
+        assert!(outcome.sync_resolved);
+        assert!(!store.has_pending_load(none));
+        assert!(store.take_queued_fetches_matching(|_| true).is_empty());
+        // The rest it queued taken, the violations alone are work: the
+        // renderer comes for them.
+        let _ = store.take_api_updates();
+        let _ = store.take_queued_timers();
+        let _ = store.take_pending_recheck_load();
+        let _ = store.take_binary_decodes();
+        assert!(store.has_queued_work());
+        // One violation for each source.
+        assert_eq!(store.take_csp_violations().len(), 2);
+        assert!(!store.has_queued_work());
+        store.set_content_security_policies(none, Arc::from([]));
+        assert!(!store.policies.contains_key(&none));
+        // Released, its policies go.
+        store.release_document(strict);
+        assert!(!store.policies.contains_key(&strict));
     }
 
     #[test]

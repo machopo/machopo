@@ -103,6 +103,14 @@ pub trait LoadSink {
     /// its document gone): no response is wanted.
     fn cancel_fetch(&mut self, request_id: u64);
 
+    /// `request`, of `frame`'s realm's `fetch()`, which its document's
+    /// Content Security Policy refused: never sent, the host gives a
+    /// network error back in a task of its own, as for one that went
+    /// nowhere. Nothing by default.
+    fn refuse_fetch(&mut self, frame: crate::FrameId, request: &dom::FetchRequest) {
+        let _ = (frame, request);
+    }
+
     /// Performs a synchronous `XMLHttpRequest` fetch on behalf of `frame`,
     /// blocking until the browser answers (or the local root is destroyed /
     /// renderer shuts down). Returns [`crate::SyncXhrOutcome::NetworkError`] by
@@ -152,6 +160,21 @@ pub trait LoadSink {
         origin: &FetchOrigin,
     ) -> Option<u64> {
         let _ = (frame, document, request, request_origin, origin);
+        None
+    }
+
+    /// The request for `url`, a script's or a `<link>`'s sheet's of
+    /// `document` (`frame`'s), which its document's Content Security
+    /// Policy refused: never sent, it fails as one the browser refused
+    /// would, in a task of its own: its request's number, by which it
+    /// fails. None by default.
+    fn refuse_subresource(
+        &mut self,
+        frame: crate::FrameId,
+        document: dom::NodeId,
+        url: &str,
+    ) -> Option<u64> {
+        let _ = (frame, document, url);
         None
     }
 
@@ -1074,6 +1097,11 @@ pub struct ClassicScript<'a> {
     /// `Default` to inherit the document's / worker's policy): what an
     /// `import()` in it fetches with.
     pub referrer_policy: dom::ReferrerPolicy,
+    /// Its fetch options' cryptographic nonce (empty for none) and parser
+    /// metadata (`script_fetch_metadata`): what an `import()` in it carries
+    /// for its document's Content Security Policy.
+    pub nonce: &'a str,
+    pub parser_inserted: bool,
 }
 
 /// One page (tab / browsing context group's top-level navigable chain)

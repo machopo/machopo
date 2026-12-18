@@ -30,6 +30,8 @@ fn run_in(engine: &mut V8Engine, frame: FrameId, url: &str, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     engine.perform_microtask_checkpoint();
@@ -433,6 +435,7 @@ fn two_pages_and_two_local_roots_isolate_state_layouts_subtrees_and_fetches() {
                 cors: None,
                 charset: None,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                metadata: Default::default(),
             },
             false,
         );
@@ -443,6 +446,7 @@ fn two_pages_and_two_local_roots_isolate_state_layouts_subtrees_and_fetches() {
                 cors: None,
                 charset: None,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                metadata: Default::default(),
             },
             false,
         );

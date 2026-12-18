@@ -130,12 +130,17 @@ impl ModuleRecords {
         location: ScriptLocation<'_>,
         base_url: &str,
     ) -> Compiled {
-        self.compile_with(scope, source, location, base_url, None, None)
+        self.compile_with(
+            scope,
+            source,
+            location,
+            base_url,
+            &crate::ReferrerFetchOptions::default(),
+        )
     }
 
-    /// [`compile`](Self::compile), with the credentials mode and serialized
-    /// referrer policy of its fetch options too
-    /// ([`crate::script_options_with_referrer`]): what an `import()` in it
+    /// [`compile`](Self::compile), with its fetch `options` too
+    /// ([`crate::script_options_with_fetch`]): what an `import()` in it
     /// fetches with.
     pub fn compile_with(
         &mut self,
@@ -143,8 +148,7 @@ impl ModuleRecords {
         source: &str,
         location: ScriptLocation<'_>,
         base_url: &str,
-        credentials: Option<&str>,
-        referrer_policy: Option<&str>,
+        options: &crate::ReferrerFetchOptions<'_>,
     ) -> Compiled {
         let _span = trace_event::trace_event!("ModuleRecords::compile", url = location.url);
         v8::tc_scope!(let tc, scope);
@@ -153,8 +157,7 @@ impl ModuleRecords {
             let line_offset = i32::try_from(location.line.saturating_sub(1)).unwrap_or(i32::MAX);
             // An `import()` in it resolves against its base URL and inherits
             // its fetch options.
-            let options =
-                crate::script_options_with_referrer(tc, base_url, credentials, referrer_policy);
+            let options = crate::script_options_with_fetch(tc, base_url, options);
             let origin = v8::ScriptOrigin::new(
                 tc,
                 name.into(),

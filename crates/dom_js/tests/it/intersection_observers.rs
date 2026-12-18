@@ -232,6 +232,8 @@ fn the_task_calls_the_observers_back() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
     };

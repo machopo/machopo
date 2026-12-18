@@ -24,6 +24,8 @@ fn run(source: &str) -> String {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
     };
@@ -1521,6 +1523,8 @@ fn blob_stream_remote_lazy_async_sync_byob_cancel_error_and_gc() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         engine.perform_microtask_checkpoint();
@@ -1939,6 +1943,8 @@ fn fetch_body_static_lazy_fetch_abort_gc_and_cross_realm() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         engine.perform_microtask_checkpoint();
@@ -2165,6 +2171,8 @@ fn fetch_stream_source_sync_async_byob_abort_gc_and_drop() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         engine.perform_microtask_checkpoint();
@@ -2344,6 +2352,8 @@ fn a_fetch_body_that_comes_after_read_settles_its_promise_in_script() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         engine.perform_microtask_checkpoint();
@@ -2600,6 +2610,8 @@ fn encoding_streams_cross_realm_detached_and_codec_cleanup() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         engine.perform_microtask_checkpoint();
@@ -2889,6 +2901,8 @@ fn compression_streams_strict_errors_shared_reject_and_cleanup() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
         engine.perform_microtask_checkpoint();
@@ -3031,6 +3045,8 @@ fn exec_and_drain(engine: &mut crate::TestEngine, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     for _ in 0..64 {

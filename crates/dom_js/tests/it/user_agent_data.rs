@@ -67,6 +67,8 @@ fn worker_eval(kind: dom::WorkerKind, url: &str, setup: &str, expr: &str) -> Str
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         });
     }
     let script = format!(
@@ -81,6 +83,8 @@ fn worker_eval(kind: dom::WorkerKind, url: &str, setup: &str, expr: &str) -> Str
         muted: false,
         use_credentials: false,
         referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
     });
     engine.take_harness_results().expect("worker result")
 }

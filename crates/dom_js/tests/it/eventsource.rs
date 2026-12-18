@@ -40,6 +40,8 @@ fn eval(engine: &mut crate::TestEngine, source: &str) {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
 }
@@ -524,6 +526,8 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         });
         let conn_id = match commands.borrow_mut().remove(0) {
             EventSourceCommand::Connect {

@@ -69,6 +69,8 @@ fn worker_eval(kind: dom::WorkerKind, url: &str, expr: &str) -> String {
         muted: false,
         use_credentials: false,
         referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
     });
     engine.take_harness_results().expect("worker result")
 }

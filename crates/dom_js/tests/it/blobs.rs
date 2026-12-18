@@ -23,6 +23,8 @@ fn run(source: &str) -> String {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
     };
@@ -180,6 +182,8 @@ fn a_read_settles_in_a_task() {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
     };
@@ -220,6 +224,8 @@ fn structured_clone_messaging_performance_detail_and_history_state_preserve_blob
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             },
         );
     };
@@ -337,6 +343,8 @@ fn cross_process_blob_message_forwards_blob_side_table() {
             muted: false,
             use_credentials: false,
             referrer_policy: dom::ReferrerPolicy::Default,
+            nonce: "",
+            parser_inserted: false,
         },
     );
     assert!(engine.run_due_tasks());

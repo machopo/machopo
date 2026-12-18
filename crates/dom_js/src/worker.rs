@@ -361,11 +361,10 @@ impl WorkerEngine for V8WorkerEngine {
                 return ScriptRunOutcome::ParseError;
             };
             let line_offset = i32::try_from(script.line.saturating_sub(1)).unwrap_or(i32::MAX);
-            let options = bindings::script_options_with_referrer(
+            let options = bindings::script_options_with_fetch(
                 scope,
                 crate::frames::import_base_url(script),
-                Some(crate::frames::credentials_of(script)),
-                crate::frames::referrer_policy_of(script),
+                &crate::frames::fetch_options_of(script),
             );
             let origin = v8::ScriptOrigin::new(
                 scope,

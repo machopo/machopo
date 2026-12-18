@@ -1846,6 +1846,8 @@ fn run(thread: WorkerThread) {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             }) == ScriptRunOutcome::Ran,
         ),
         MainScript::Module(root, credentials) => {
@@ -2158,6 +2160,8 @@ fn run_shared(thread: SharedWorkerThread) {
                 muted: false,
                 use_credentials: false,
                 referrer_policy: dom::ReferrerPolicy::Default,
+                nonce: "",
+                parser_inserted: false,
             }) == ScriptRunOutcome::Ran,
         )
     };

@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use base::SequenceNumber;
 
 use dom::ScriptCors as CredentialsMode;
+use site::csp::FetchMetadata;
 use url::Url;
 
 /// A module of a realm, by the engine's number for it.
@@ -68,7 +69,8 @@ pub trait ModuleHost {
     /// graph, not an `import()`'s: a document's `load` waits for it (as in
     /// Blink), a module worker's is fetched for its owner (HTML's outside
     /// settings, as its root is). `importer`: the module whose `import` it
-    /// is, `None` for a graph's root.
+    /// is, `None` for a graph's root. `metadata`: what its document's
+    /// Content Security Policy asks of besides its URL, the graph's root's.
     fn fetch(
         &mut self,
         url: &Url,
@@ -76,10 +78,15 @@ pub trait ModuleHost {
         credentials: CredentialsMode,
         importer: Option<&Url>,
         referrer_policy: dom::ReferrerPolicy,
+        metadata: &FetchMetadata,
     ) -> u64;
     /// Compiles a module (its URL, base URL, first line), whose fetch
-    /// options are `credentials` and `referrer_policy` (what an `import()` in
-    /// it fetches with).
+    /// options are `credentials`, `referrer_policy` and `metadata` (what an
+    /// `import()` in it fetches with).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a module and HTML's fetch options for it: each is the module's"
+    )]
     fn compile(
         &mut self,
         source: &str,
@@ -88,6 +95,7 @@ pub trait ModuleHost {
         line: u32,
         credentials: CredentialsMode,
         referrer_policy: dom::ReferrerPolicy,
+        metadata: &FetchMetadata,
     ) -> CompiledModule;
     /// `ScriptEngine::set_module_parse_error`.
     fn set_parse_error(&mut self, module: ModuleScriptId, error: ModuleParseError);
@@ -178,6 +186,9 @@ struct Linker {
     /// The credentials mode of its fetches (HTML's fetch options, which
     /// the descendants take from the root's).
     credentials: CredentialsMode,
+    /// What its fetches carry for the Content Security Policy (HTML's
+    /// fetch options' nonce and parser metadata, the root's too).
+    metadata: FetchMetadata,
     /// `None` until the root is fetched.
     root: Option<ModuleScriptId>,
     /// The URLs it has asked for (HTML's visited set), so a cycle, or a
@@ -185,6 +196,16 @@ struct Linker {
     visited: HashSet<Url>,
     /// Modules it asked for that haven't arrived.
     incomplete: usize,
+}
+
+/// A module request in flight: its URL, and the fetch options the module
+/// gets (the first linker's).
+#[derive(Debug)]
+struct PendingFetch {
+    url: Url,
+    credentials: CredentialsMode,
+    referrer_policy: dom::ReferrerPolicy,
+    metadata: FetchMetadata,
 }
 
 /// The module system of a document.
@@ -198,7 +219,7 @@ pub struct Modulator {
     linker_ids: SequenceNumber<u64>,
     /// The URL each module request in flight is for, and its fetch
     /// options (the first linker's: the module's).
-    fetches: HashMap<u64, (Url, CredentialsMode, dom::ReferrerPolicy)>,
+    fetches: HashMap<u64, PendingFetch>,
     /// Modules a linker waits for that have arrived (none: failed), to
     /// hand it in order (not from inside another linker's step).
     arrived: VecDeque<(u64, Option<ModuleScriptId>)>,
@@ -224,13 +245,16 @@ impl Modulator {
             credentials,
             None,
             dom::ReferrerPolicy::Default,
+            FetchMetadata::default(),
         )
     }
 
     /// [`Self::fetch_tree`] carrying an explicit referencing script `importer`
     /// URL (for dynamic `import()`) and fetch options' `referrer_policy` (from
     /// `<script referrerpolicy>`, `<link rel=modulepreload referrerpolicy>`, or
-    /// the referencing script's fetch options).
+    /// the referencing script's fetch options) and `metadata` (the
+    /// element's, or the referencing script's).
+    #[expect(clippy::too_many_arguments, reason = "HTML's own: each is the graph's")]
     pub fn fetch_tree_with_referrer(
         &mut self,
         host: &mut dyn ModuleHost,
@@ -239,8 +263,9 @@ impl Modulator {
         credentials: CredentialsMode,
         importer: Option<&Url>,
         referrer_policy: dom::ReferrerPolicy,
+        metadata: FetchMetadata,
     ) -> Vec<Finished> {
-        let linker = self.new_linker(target, credentials);
+        let linker = self.new_linker(target, credentials, metadata);
         let entry = self.linkers.get_mut(&linker).expect("just made");
         entry.visited.insert(url.clone());
         entry.incomplete = 1;
@@ -252,7 +277,8 @@ impl Modulator {
     /// (the browser loads a worker's main script, as Chromium's
     /// `WorkerScriptFetcher`): `root` goes in the map as the module at
     /// `url` (its request's URL; the response's is its base URL), and its
-    /// descendants are fetched by CORS with `credentials`.
+    /// descendants are fetched by CORS with `credentials` (with no nonce,
+    /// not the parser's: HTML's "fetch a module worker script graph").
     pub fn fetch_worker_tree(
         &mut self,
         host: &mut dyn ModuleHost,
@@ -269,9 +295,10 @@ impl Modulator {
             1,
             credentials,
             root_policy,
+            &FetchMetadata::default(),
         );
         self.map.insert(url.clone(), Entry::Fetched(module));
-        let linker = self.new_linker(GraphFor::Worker, credentials);
+        let linker = self.new_linker(GraphFor::Worker, credentials, FetchMetadata::default());
         let entry = self.linkers.get_mut(&linker).expect("just made");
         entry.visited.insert(url);
         entry.root = Some(module);
@@ -305,12 +332,13 @@ impl Modulator {
             script,
             credentials,
             dom::ReferrerPolicy::Default,
+            FetchMetadata::default(),
         )
     }
 
     /// [`Self::fetch_inline_tree`] with the `<script type=module>` element's
     /// `referrer_policy` attribute state (`Default` inherits the document's
-    /// policy container).
+    /// policy container) and `metadata`.
     #[expect(clippy::too_many_arguments, reason = "HTML's own: each is the graph's")]
     pub fn fetch_inline_tree_with_referrer(
         &mut self,
@@ -322,6 +350,7 @@ impl Modulator {
         script: u64,
         credentials: CredentialsMode,
         referrer_policy: dom::ReferrerPolicy,
+        metadata: FetchMetadata,
     ) -> Vec<Finished> {
         let module = self.create(
             host,
@@ -331,8 +360,9 @@ impl Modulator {
             line,
             credentials,
             referrer_policy,
+            &metadata,
         );
-        let linker = self.new_linker(GraphFor::Script(script), credentials);
+        let linker = self.new_linker(GraphFor::Script(script), credentials, metadata);
         self.linkers.get_mut(&linker).expect("just made").root = Some(module);
         self.fetch_descendants(host, linker, module);
         let done = self.check_done(host, linker);
@@ -351,7 +381,12 @@ impl Modulator {
         request_id: u64,
         response: Option<FetchedModule>,
     ) -> Option<Vec<Finished>> {
-        let (url, credentials, options_policy) = self.fetches.remove(&request_id)?;
+        let PendingFetch {
+            url,
+            credentials,
+            referrer_policy: options_policy,
+            metadata,
+        } = self.fetches.remove(&request_id)?;
         let module = response.map(|module| {
             let policy = module.referrer_policy.unwrap_or(options_policy);
             self.create(
@@ -362,6 +397,7 @@ impl Modulator {
                 1,
                 credentials,
                 policy,
+                &metadata,
             )
         });
         let entry = match module {
@@ -384,13 +420,19 @@ impl Modulator {
         self.fetches.contains_key(&request_id)
     }
 
-    fn new_linker(&mut self, target: GraphFor, credentials: CredentialsMode) -> u64 {
+    fn new_linker(
+        &mut self,
+        target: GraphFor,
+        credentials: CredentialsMode,
+        metadata: FetchMetadata,
+    ) -> u64 {
         let id = self.linker_ids.get_next();
         self.linkers.insert(
             id,
             Linker {
                 target,
                 credentials,
+                metadata,
                 root: None,
                 visited: HashSet::new(),
                 incomplete: 0,
@@ -421,10 +463,16 @@ impl Modulator {
                     entry.credentials,
                     importer,
                     referrer_policy,
+                    &entry.metadata,
                 );
                 self.fetches.insert(
                     request_id,
-                    (url.clone(), entry.credentials, referrer_policy),
+                    PendingFetch {
+                        url: url.clone(),
+                        credentials: entry.credentials,
+                        referrer_policy,
+                        metadata: entry.metadata.clone(),
+                    },
                 );
                 self.map.insert(url, Entry::Fetching(vec![linker]));
             }
@@ -446,8 +494,17 @@ impl Modulator {
         line: u32,
         credentials: CredentialsMode,
         referrer_policy: dom::ReferrerPolicy,
+        metadata: &FetchMetadata,
     ) -> ModuleScriptId {
-        let compiled = host.compile(source, url, base_url, line, credentials, referrer_policy);
+        let compiled = host.compile(
+            source,
+            url,
+            base_url,
+            line,
+            credentials,
+            referrer_policy,
+            metadata,
+        );
         let children = compiled.requests.and_then(|requests| {
             let resolved = requests
                 .iter()
@@ -695,11 +752,15 @@ mod tests {
         credentials: Vec<CredentialsMode>,
         /// Each fetch's referrer policy.
         referrer_policies: Vec<dom::ReferrerPolicy>,
+        /// What each fetch carries for the Content Security Policy.
+        metadata: Vec<FetchMetadata>,
         compiled: Vec<(Url, Url, u32)>,
         /// Each compiled module's fetch options.
         compiled_credentials: Vec<CredentialsMode>,
         /// Each compiled module's effective fetch-options referrer policy.
         compiled_referrer_policies: Vec<dom::ReferrerPolicy>,
+        /// What each compiled module's `import()` carries.
+        compiled_metadata: Vec<FetchMetadata>,
         parse_errors: Vec<(u32, ModuleParseError)>,
         requests: Vec<(u32, Vec<u32>)>,
         links: Vec<(u32, Option<u32>)>,
@@ -714,7 +775,9 @@ mod tests {
             credentials: CredentialsMode,
             importer: Option<&Url>,
             referrer_policy: dom::ReferrerPolicy,
+            metadata: &FetchMetadata,
         ) -> u64 {
+            self.metadata.push(metadata.clone());
             self.importers.push(importer.cloned());
             self.fetched.push(url.clone());
             self.delays_load.push(delays_load);
@@ -731,7 +794,9 @@ mod tests {
             line: u32,
             credentials: CredentialsMode,
             referrer_policy: dom::ReferrerPolicy,
+            metadata: &FetchMetadata,
         ) -> CompiledModule {
+            self.compiled_metadata.push(metadata.clone());
             self.compiled.push((url.clone(), base_url.clone(), line));
             self.compiled_credentials.push(credentials);
             self.compiled_referrer_policies.push(referrer_policy);
@@ -1325,6 +1390,7 @@ mod tests {
             SAME,
             None,
             ReferrerPolicy::Origin,
+            FetchMetadata::default(),
         );
         assert_eq!(host.importers, [None]);
         assert_eq!(host.referrer_policies, [ReferrerPolicy::Origin]);
@@ -1382,6 +1448,7 @@ mod tests {
             2,
             SAME,
             ReferrerPolicy::SameOrigin,
+            FetchMetadata::default(),
         );
         assert_eq!(host.fetched[3], url("c.mjs"));
         assert_eq!(host.importers[3], Some(url("page.html")));
@@ -1395,6 +1462,7 @@ mod tests {
             SAME,
             Some(&url("caller.mjs")),
             ReferrerPolicy::UnsafeUrl,
+            FetchMetadata::default(),
         );
         assert_eq!(host.fetched[4], url("dyn.mjs"));
         assert_eq!(host.importers[4], Some(url("caller.mjs")));
@@ -1424,5 +1492,69 @@ mod tests {
             SAME,
         );
         assert_eq!(host.referrer_policies[6], ReferrerPolicy::NoReferrer);
+    }
+
+    /// A graph's modules are fetched carrying its root's nonce and parser
+    /// metadata, and compiled with them for their `import()`s; a module
+    /// from the map keeps the first graph's. A worker's carry neither.
+    #[test]
+    fn descendants_carry_the_roots_nonce_and_parser_metadata() {
+        let mut modulator = Modulator::default();
+        let mut host = Host::default();
+        let parsers = FetchMetadata {
+            nonce: "abc".to_owned(),
+            parser_inserted: true,
+        };
+        modulator.fetch_tree_with_referrer(
+            &mut host,
+            url("root.mjs"),
+            GraphFor::Script(1),
+            SAME,
+            None,
+            dom::ReferrerPolicy::Default,
+            parsers.clone(),
+        );
+        answer(&mut modulator, &mut host, "root.mjs", Some("./a.mjs"));
+        answer(&mut modulator, &mut host, "a.mjs", Some(""));
+        assert_eq!(host.metadata, [parsers.clone(), parsers.clone()]);
+        assert_eq!(host.compiled_metadata, [parsers.clone(), parsers.clone()]);
+
+        // An inline root's descendants too.
+        let inserted = FetchMetadata {
+            nonce: "def".to_owned(),
+            parser_inserted: false,
+        };
+        modulator.fetch_inline_tree_with_referrer(
+            &mut host,
+            "./b.mjs\n./a.mjs",
+            &url("page.html"),
+            &url("page.html"),
+            1,
+            2,
+            SAME,
+            dom::ReferrerPolicy::Default,
+            inserted.clone(),
+        );
+        assert_eq!(host.metadata[2..], *std::slice::from_ref(&inserted));
+        assert_eq!(
+            host.compiled_metadata[2..],
+            *std::slice::from_ref(&inserted)
+        );
+        answer(&mut modulator, &mut host, "b.mjs", Some(""));
+        assert_eq!(host.compiled_metadata[3..], [inserted]);
+
+        // A worker's graph: neither.
+        modulator.fetch_worker_tree(
+            &mut host,
+            url("w.mjs"),
+            FetchedModule {
+                url: url("w.mjs"),
+                source: "./w-dep.mjs".to_owned(),
+                referrer_policy: None,
+            },
+            SAME,
+        );
+        assert_eq!(host.metadata[3..], [FetchMetadata::default()]);
+        assert_eq!(host.compiled_metadata[4..], [FetchMetadata::default()]);
     }
 }
