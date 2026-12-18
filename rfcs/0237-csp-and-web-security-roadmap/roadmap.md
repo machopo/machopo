@@ -17,7 +17,7 @@
 | R | Reporting API | `Reporting-Endpoints`、`report-to`、`ReportingObserver`、報告的排隊和送出；`report-uri`；COOP、COEP 的 report-only 和回報 | M | P1 | `net`、`browser`、`dom_api`、`protocol` | M2 |
 | X | Mixed Content 補完 | 所有種類的請求（`fetch()`、XHR、script、stylesheet、圖片、字型、iframe、worker、表單）照 Mixed Content 擋或升級（圖片等的自動升級）；`upgrade-insecure-requests`、`block-all-mixed-content` | M | directive 的部分要 P1 | `net`、`browser`、`renderer` | M2 |
 | I | SRI | `integrity` 過 process 的邊界；script、stylesheet、modulepreload、`fetch()` 收完 body 之後驗；和 P3 共用 hash 的解析和比對 | S–M | P3 的 hash | `dom_api`、`renderer`、`protocol` | M3 |
-| F | Fetch 的檢查補完 | classic script 和 stylesheet 的 `nosniff` 和 MIME 檢查（含 quirks 的 stylesheet 只收同源的）；bad port 蓋到所有的請求；ORB 的缺口（沒有 `Content-Type` 的、認不出種類的） | S–M | — | `net`、`dom_api` | M3 |
+| F：[RFC 0240](../0240-fetch-security-checks/README.md) | Fetch 的檢查補完 | classic script 和 stylesheet 的 `nosniff` 和 MIME 檢查（含 quirks 的 stylesheet 只收同源的）；bad port 蓋到所有的請求；ORB 的缺口（沒有 `Content-Type` 的、認不出種類的） | S–M | — | `site`、`protocol`、`net`、`browser`、`dom`、`dom_api`、`renderer` | M3 |
 
 ### 每一份開始時要定的（先記下來）
 
