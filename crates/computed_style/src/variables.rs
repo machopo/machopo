@@ -138,6 +138,20 @@ impl ComputedCustomValue {
             Self::CommaList(_) => 17,
         }
     }
+
+    /// Compares two computed custom property values for `@container style(...)`
+    /// equality (uses CSS Color 4 § 12 color equivalence for `<color>` items).
+    pub fn style_query_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Color(a), Self::Color(b)) => a.style_query_eq(b),
+            (Self::SpaceList(a), Self::SpaceList(b)) | (Self::CommaList(a), Self::CommaList(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(x, y)| x.style_query_eq(y)))
+            }
+            _ => self == other,
+        }
+    }
 }
 
 impl PartialEq for ComputedCustomValue {
@@ -774,5 +788,23 @@ mod tests {
             "rotate3d(1, 0, 0, 0deg)".into(),
         );
         assert_ne!(rot_x, rot_3d);
+
+        // `style_query_eq` compares `<color>` items by CSS Color 4 equivalence,
+        // including inside `+` / `#` lists.
+        let black_rgba = ComputedCustomValue::Color(StyleColor::Rgba(gfx::Color::BLACK));
+        let black_p3 = ComputedCustomValue::Color(StyleColor::from_css(crate::CssColor::new(
+            crate::ColorSpace::DisplayP3,
+            [0.0, 0.0, 0.0, 1.0],
+            0,
+        )));
+        assert_ne!(black_rgba, black_p3);
+        assert!(black_rgba.style_query_eq(&black_p3));
+        let list_a = ComputedCustomValue::SpaceList(Arc::new([black_rgba.clone()]));
+        let list_b = ComputedCustomValue::SpaceList(Arc::new([black_p3.clone()]));
+        assert!(list_a.style_query_eq(&list_b));
+        let comma_a = ComputedCustomValue::CommaList(Arc::new([black_rgba]));
+        let comma_b = ComputedCustomValue::CommaList(Arc::new([black_p3]));
+        assert!(comma_a.style_query_eq(&comma_b));
+        assert!(!list_a.style_query_eq(&comma_a));
     }
 }

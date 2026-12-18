@@ -1429,7 +1429,7 @@ fn write_expr_args(nodes: &[CalcExprNode], dest: &mut String) {
 }
 
 /// An angle unit's size in degrees.
-fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
+pub(crate) fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
     Some(match_ignore_ascii_case! { unit,
         "deg" => value,
         "grad" => value * 0.9,
@@ -1451,7 +1451,7 @@ pub(crate) fn resolution_dppx(value: f32, unit: &str) -> Option<f32> {
 }
 
 /// A time unit's size in seconds.
-fn time_seconds(value: f32, unit: &str) -> Option<f32> {
+pub(crate) fn time_seconds(value: f32, unit: &str) -> Option<f32> {
     Some(match_ignore_ascii_case! { unit,
         "s" => value,
         "ms" => value / 1000.0,
@@ -1752,6 +1752,28 @@ pub(crate) fn parse_scalar_calc<'i>(
         return Err(input.new_custom_error(()));
     }
     Calc::parse_function(&name, input, &[kind], false).map(std::sync::Arc::new)
+}
+
+/// Parses a math function (`calc()`, `min()`, `mod()`, etc.) for a CSS
+/// `@container style(...)` range operand: allows any single comparable
+/// dimension (`Number`, `Length`, `Percent`, `Angle`, `Time`, `Resolution`)
+/// and rejects mixed `LengthPercent`.
+pub(crate) fn parse_range_calc<'i>(
+    name: &str,
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, Calc> {
+    const RANGE_KINDS: &[Kind] = &[
+        Kind::Number,
+        Kind::Length,
+        Kind::Percent,
+        Kind::Angle,
+        Kind::Time,
+        Kind::Resolution,
+    ];
+    if !is_math_function(name) {
+        return Err(input.new_custom_error(()));
+    }
+    Calc::parse_function(name, input, RANGE_KINDS, false)
 }
 
 /// A `<number>` written as a math function (`calc(1 / 3)`).

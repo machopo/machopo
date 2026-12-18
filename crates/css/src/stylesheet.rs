@@ -951,10 +951,22 @@ fn resolve_rule_urls(rules: &mut [CssRule], base: &UrlContext) {
                 resolve_rule_urls(&mut rules, base);
                 *rule = rule.with_child_rules(rules);
             }
-            CssRule::Container(container) if has_unresolved_urls(&container.rules) => {
+            CssRule::Container(container)
+                if container.query.has_unresolved_urls()
+                    || has_unresolved_urls(&container.rules) =>
+            {
+                let mut query = (*container.query).clone();
+                if query.has_unresolved_urls() {
+                    query.resolve_urls(base);
+                }
                 let mut rules = container.rules.clone();
-                resolve_rule_urls(&mut rules, base);
-                *rule = rule.with_child_rules(rules);
+                if has_unresolved_urls(&rules) {
+                    resolve_rule_urls(&mut rules, base);
+                }
+                *rule = CssRule::Container(Arc::new(ContainerRule {
+                    query: Arc::new(query),
+                    rules,
+                }));
             }
             CssRule::LayerBlock(layer) if has_unresolved_urls(&layer.rules) => {
                 let mut rules = layer.rules.clone();
@@ -991,7 +1003,9 @@ fn has_unresolved_urls(rules: &[CssRule]) -> bool {
         CssRule::Keyframe(keyframe) => keyframe.block.has_unresolved_urls(),
         CssRule::Media(media) => has_unresolved_urls(&media.rules),
         CssRule::Supports(supports) => has_unresolved_urls(&supports.rules),
-        CssRule::Container(container) => has_unresolved_urls(&container.rules),
+        CssRule::Container(container) => {
+            container.query.has_unresolved_urls() || has_unresolved_urls(&container.rules)
+        }
         CssRule::LayerBlock(layer) => has_unresolved_urls(&layer.rules),
         CssRule::LayerStatement(_) => false,
         CssRule::Keyframes(keyframes) => has_unresolved_urls(&keyframes.rules),

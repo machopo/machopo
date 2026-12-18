@@ -124,7 +124,7 @@ pub(crate) fn check_declaration_value<'i, E>(
 }
 
 /// The arguments of a `var()`.
-fn check_var<'i, E>(input: &mut Parser<'i, '_>) -> Result<(), ParseError<'i, E>> {
+pub(crate) fn check_var<'i, E>(input: &mut Parser<'i, '_>) -> Result<(), ParseError<'i, E>> {
     let name = input.expect_ident()?.clone();
     if !crate::property_set::is_custom_property_name(&name) {
         return Err(input.new_unexpected_token_error(Token::Ident(name)));

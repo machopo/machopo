@@ -215,6 +215,7 @@
 3. **動態失效與快取策略（3A）**：具名／尺寸容器經 `ContainerState::evaluator_cache` 精準重驗、僅結果翻轉才升級 `Mode::Subtree`；匿名父元素僅在 `has_style_container_queries` 時對非繼承自訂屬性變更設 `Mode::Element` 並搭配 `Walk` 單槽 per-parent 求值快取；含 `style()` 頁面 `StylePool` 退回單執行緒 `Walk`。不選 3B。
 4. **Guaranteed-Invalid 與 IACVT 語意（4A）**：對齊 Chrome 152——已註冊非 `*` 自訂屬性查詢值語法失敗或 `var()` 失敗（IACVT）直接回 `false`（絕不退回 `initial-value`）；未註冊自訂屬性查詢值 `var(--unknown)` 產生 guaranteed-invalid 時與未設定自訂屬性比對為 `true`；`revert`/`revert-layer` 永遠回 `false`。不選 4B。
 5. **未實作之 `attr()`／`env()` 處理（5A）**：解析期接受結構合法的 `attr(...)` 與 `env(...)` 為已知 `<style-feature>`／`<style-range-value>`（不降級為 `<general-enclosed>` `unknown`），求值期在 range 中安全退回 `false`。不選 5B。
+6. **第 2 階段 WPT 納管策略（2-1A）**：將 `css/css-conditional/container-queries/` 中所有 100% 通過、零 `.ini` 的 `style()` 測試納入 `tests/wpt/include.txt`；對少數因範圍外特性（`attr()`、`env()`、`writing-mode: vertical-rl`、`ascent-override`、`::part()`、declarative shadow DOM、`zoom`）僅部分子測試失敗但主體覆蓋率高的關鍵整合測試（如 `query-evaluation-style.html`、`style-range-dynamic.html`、`style-query-registered-custom-root-relative-units-change.html`），以最小 `.ini` 一併納管防回歸，其餘純範圍外檔案暫不納管。不選 2-1B。
 
 ## 待決定
 

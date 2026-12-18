@@ -650,6 +650,106 @@ impl CssColor {
             acc
         }
     }
+
+    /// Bitmask of powerless color components for CSS Color 4 § 4.4.1 / § 12
+    /// color equivalence comparison (inclusive `<=` epsilon thresholds).
+    fn powerless_mask(&self) -> u8 {
+        match self.space {
+            ColorSpace::Lch if !self.is_missing(1) && self.components[1] <= 0.0015_f32 => {
+                MISSING_C2
+            }
+            ColorSpace::Oklch if !self.is_missing(1) && self.components[1] <= 0.000004_f32 => {
+                MISSING_C2
+            }
+            ColorSpace::Hsl => {
+                let mut mask = 0u8;
+                if !self.is_missing(1) && self.components[1] <= 0.0_f32 {
+                    mask |= MISSING_C0;
+                }
+                if !self.is_missing(2)
+                    && (self.components[2] <= 0.0_f32 || self.components[2] >= 100.0_f32)
+                {
+                    mask |= MISSING_C0 | MISSING_C1;
+                }
+                mask
+            }
+            ColorSpace::Hwb
+                if !self.is_missing(1)
+                    && !self.is_missing(2)
+                    && self.components[1] + self.components[2] >= 100.0_f32 =>
+            {
+                MISSING_C0
+            }
+            _ => 0,
+        }
+    }
+
+    /// CSS Color 4 § 12 color equivalence (`Comparing Color Values`) used by
+    /// `@container style(...)` for registered `<color>` custom properties.
+    pub fn css_color_equal(&self, other: &Self) -> bool {
+        const COMPONENT_EPS: f64 = 1e-5;
+        const HUE_EPS: f64 = 1e-3;
+
+        let same_space = self.space == other.space
+            || (matches!(self.space, ColorSpace::SrgbLegacy | ColorSpace::Srgb)
+                && matches!(other.space, ColorSpace::SrgbLegacy | ColorSpace::Srgb));
+
+        if same_space {
+            let a_miss = self.missing | self.powerless_mask();
+            let b_miss = other.missing | other.powerless_mask();
+            if a_miss != b_miss {
+                return false;
+            }
+            let hue_idx = self.space.hue_index();
+            for i in 0..4 {
+                if a_miss & missing_bit(i) != 0 {
+                    continue;
+                }
+                let a = f64::from(self.components[i]);
+                let b = f64::from(other.components[i]);
+                if hue_idx == Some(i) {
+                    let diff = (normalize_hue(a) - normalize_hue(b)).abs();
+                    let dist = diff.min(360.0 - diff);
+                    if dist > HUE_EPS || dist.is_nan() {
+                        return false;
+                    }
+                } else if a != b {
+                    let delta = (a - b).abs();
+                    if delta > COMPONENT_EPS || delta.is_nan() {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        // Cross-space comparison: an explicit `none` component never matches a
+        // color in a different color space (CSS Color 4 § 12).
+        if self.missing != 0 || other.missing != 0 {
+            return false;
+        }
+
+        // Convert both concrete colors to Oklab and compare per-component.
+        let a = self.convert(ColorSpace::Oklab);
+        let b = other.convert(ColorSpace::Oklab);
+        if a.missing != b.missing {
+            return false;
+        }
+        for i in 0..4 {
+            if a.is_missing(i) {
+                continue;
+            }
+            let ca = f64::from(a.components[i]);
+            let cb = f64::from(b.components[i]);
+            if ca != cb {
+                let delta = (ca - cb).abs();
+                if delta > COMPONENT_EPS || delta.is_nan() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 impl PartialEq for CssColor {
@@ -1345,6 +1445,34 @@ impl StyleColor {
             Self::CurrentColor => current.clone(),
             Self::Rgba(c) => ComputedColor::Rgba(*c),
             Self::Extended(ext) => ComputedColor::from_css(ext.resolve_css(current)),
+        }
+    }
+
+    /// CSS Color 4 § 12 color equivalence for `@container style(...)` queries.
+    pub fn style_query_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::CurrentColor, Self::CurrentColor) => true,
+            (Self::Rgba(a), Self::Rgba(b)) => a == b,
+            (Self::Rgba(a), Self::Extended(ext)) => match ext.as_ref() {
+                ExtendedColor::Css(b) => CssColor::from_legacy_srgb(*a).css_color_equal(&b.color),
+                _ => false,
+            },
+            (Self::Extended(ext), Self::Rgba(b)) => match ext.as_ref() {
+                ExtendedColor::Css(a) => a.color.css_color_equal(&CssColor::from_legacy_srgb(*b)),
+                _ => false,
+            },
+            (Self::Extended(a), Self::Extended(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    return true;
+                }
+                match (a.as_ref(), b.as_ref()) {
+                    (ExtendedColor::Css(ca), ExtendedColor::Css(cb)) => {
+                        ca.color.css_color_equal(&cb.color)
+                    }
+                    _ => a == b,
+                }
+            }
+            _ => false,
         }
     }
 }
@@ -2769,5 +2897,117 @@ mod tests {
             ColorScheme::from_tokens(vec![T::Custom("brand".into())], false).used(),
             UsedColorScheme::Light
         );
+    }
+
+    #[test]
+    fn css_color_equal_cross_space_missing_and_powerless_hues() {
+        let black = CssColor::from_legacy_srgb(Color::BLACK);
+        // Equivalent blacks across color spaces (WPT `query-style-color.html`).
+        for equiv in [
+            CssColor::new(ColorSpace::Srgb, [0.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::SrgbLinear, [0.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::DisplayP3, [0.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::XyzD65, [0.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::Lab, [0.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::Oklch, [0.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::Oklab, [0.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::Hsl, [0.0, 0.0, 0.0, 1.0], 0),
+            CssColor::new(ColorSpace::Hwb, [0.0, 0.0, 100.0, 1.0], 0),
+        ] {
+            assert!(black.css_color_equal(&equiv), "expected black == {equiv:?}");
+            assert!(equiv.css_color_equal(&black), "expected {equiv:?} == black");
+        }
+
+        // Explicit `none` components are NOT equivalent to `black` (WPT `query-style-color.html`).
+        for non_equiv in [
+            CssColor::new(ColorSpace::Hwb, [0.0, 0.0, 100.0, 1.0], MISSING_C0),
+            CssColor::new(ColorSpace::Hsl, [0.0, 0.0, 0.0, 1.0], MISSING_C0),
+            CssColor::new(ColorSpace::Srgb, [0.0, 0.0, 0.0, 1.0], MISSING_C0),
+            CssColor::new(ColorSpace::SrgbLinear, [0.0, 0.0, 0.0, 1.0], MISSING_C1),
+            CssColor::new(ColorSpace::Oklch, [0.0, 0.0, 0.0, 1.0], MISSING_C2),
+            CssColor::new(
+                ColorSpace::Oklab,
+                [0.0, 0.0, 0.0, 1.0],
+                MISSING_C1 | MISSING_C2,
+            ),
+        ] {
+            assert!(
+                !black.css_color_equal(&non_equiv),
+                "expected black != {non_equiv:?}"
+            );
+            assert!(
+                !non_equiv.css_color_equal(&black),
+                "expected {non_equiv:?} != black"
+            );
+        }
+
+        // Powerless hue inclusive epsilon boundaries (WPT `query-style-color-powerless.html`).
+        assert!(
+            CssColor::new(ColorSpace::Oklch, [0.5, 0.0, 40.0, 1.0], 0)
+                .css_color_equal(&CssColor::new(ColorSpace::Oklch, [0.5, 0.0, 200.0, 1.0], 0))
+        );
+        assert!(
+            CssColor::new(ColorSpace::Oklch, [0.5, 0.000004, 40.0, 1.0], 0).css_color_equal(
+                &CssColor::new(ColorSpace::Oklch, [0.5, 0.000004, 200.0, 1.0], 0)
+            )
+        );
+        assert!(
+            !CssColor::new(ColorSpace::Oklch, [0.5, 0.000005, 40.0, 1.0], 0).css_color_equal(
+                &CssColor::new(ColorSpace::Oklch, [0.5, 0.000005, 200.0, 1.0], 0)
+            )
+        );
+        assert!(
+            CssColor::new(ColorSpace::Lch, [50.0, 0.001, 30.0, 1.0], 0).css_color_equal(
+                &CssColor::new(ColorSpace::Lch, [50.0, 0.001, 200.0, 1.0], 0)
+            )
+        );
+        assert!(
+            CssColor::new(ColorSpace::Lch, [50.0, 0.0015, 30.0, 1.0], 0).css_color_equal(
+                &CssColor::new(ColorSpace::Lch, [50.0, 0.0015, 200.0, 1.0], 0)
+            )
+        );
+        assert!(
+            !CssColor::new(ColorSpace::Lch, [50.0, 0.0016, 30.0, 1.0], 0).css_color_equal(
+                &CssColor::new(ColorSpace::Lch, [50.0, 0.0016, 200.0, 1.0], 0)
+            )
+        );
+        assert!(
+            CssColor::new(ColorSpace::Hsl, [0.0, 0.0, 50.0, 1.0], 0)
+                .css_color_equal(&CssColor::new(ColorSpace::Hsl, [200.0, 0.0, 50.0, 1.0], 0))
+        );
+        assert!(
+            CssColor::new(ColorSpace::Hsl, [0.0, 50.0, 0.0, 1.0], 0)
+                .css_color_equal(&CssColor::new(ColorSpace::Hsl, [200.0, 80.0, 0.0, 1.0], 0))
+        );
+        assert!(
+            CssColor::new(ColorSpace::Hwb, [30.0, 60.0, 40.0, 1.0], 0)
+                .css_color_equal(&CssColor::new(ColorSpace::Hwb, [200.0, 60.0, 40.0, 1.0], 0))
+        );
+        assert!(
+            !CssColor::new(ColorSpace::Hwb, [30.0, 20.0, 20.0, 1.0], 0)
+                .css_color_equal(&CssColor::new(ColorSpace::Hwb, [200.0, 20.0, 20.0, 1.0], 0))
+        );
+
+        // Hue wrap-around across 0/360 and alpha inequality.
+        assert!(
+            CssColor::new(ColorSpace::Oklch, [0.5, 0.2, 359.9999, 1.0], 0)
+                .css_color_equal(&CssColor::new(ColorSpace::Oklch, [0.5, 0.2, 0.0, 1.0], 0))
+        );
+        assert!(
+            !CssColor::from_legacy_srgb(Color::rgba(0, 0, 0, 255))
+                .css_color_equal(&CssColor::from_legacy_srgb(Color::rgba(0, 0, 0, 128)))
+        );
+
+        // StyleColor wrapper delegates across Rgba / Extended / CurrentColor.
+        let s_black = StyleColor::Rgba(Color::BLACK);
+        let s_p3_black = StyleColor::from_css(CssColor::new(
+            ColorSpace::DisplayP3,
+            [0.0, 0.0, 0.0, 1.0],
+            0,
+        ));
+        assert!(s_black.style_query_eq(&s_p3_black));
+        assert!(s_p3_black.style_query_eq(&s_black));
+        assert!(StyleColor::CurrentColor.style_query_eq(&StyleColor::CurrentColor));
+        assert!(!StyleColor::CurrentColor.style_query_eq(&s_black));
     }
 }

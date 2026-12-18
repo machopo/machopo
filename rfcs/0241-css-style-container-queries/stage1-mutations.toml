@@ -1,0 +1,157 @@
+test = ["cargo", "test", "-q", "-p", "css", "--lib", "container::tests::"]
+timeout = 120
+
+[[mutant]]
+name = "lch powerless hue threshold strict lt"
+file = "crates/computed_style/src/color_space.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "color_space::tests::"]
+from = '''ColorSpace::Lch if !self.is_missing(1) && self.components[1] <= 0.0015_f32 => {'''
+to = '''ColorSpace::Lch if !self.is_missing(1) && self.components[1] < 0.0015_f32 => {'''
+
+[[mutant]]
+name = "oklch powerless hue threshold strict lt"
+file = "crates/computed_style/src/color_space.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "color_space::tests::"]
+from = '''ColorSpace::Oklch if !self.is_missing(1) && self.components[1] <= 0.000004_f32 => {'''
+to = '''ColorSpace::Oklch if !self.is_missing(1) && self.components[1] < 0.000004_f32 => {'''
+
+[[mutant]]
+name = "cross-space explicit missing check removed"
+file = "crates/computed_style/src/color_space.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "color_space::tests::"]
+from = '''if self.missing != 0 || other.missing != 0 {
+            return false;
+        }'''
+to = '''if false && (self.missing != 0 || other.missing != 0) {
+            return false;
+        }'''
+
+[[mutant]]
+name = "cross-space oklab conversion bypassed"
+file = "crates/computed_style/src/color_space.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "color_space::tests::"]
+from = '''let a = self.convert(ColorSpace::Oklab);
+        let b = other.convert(ColorSpace::Oklab);'''
+to = '''if true { return false; }
+        let a = self.convert(ColorSpace::Oklab); let b = other.convert(ColorSpace::Oklab);'''
+
+[[mutant]]
+name = "hue circular wraparound distance removed"
+file = "crates/computed_style/src/color_space.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "color_space::tests::"]
+from = '''let dist = diff.min(360.0 - diff);'''
+to = '''let dist = diff;'''
+
+[[mutant]]
+name = "custom value list style_query_eq uses structural eq"
+file = "crates/computed_style/src/variables.rs"
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "variables::tests::"]
+from = '''&& a.iter().zip(b.iter()).all(|(x, y)| x.style_query_eq(y)))'''
+to = '''&& a.iter().zip(b.iter()).all(|(x, y)| x == y))'''
+
+[[mutant]]
+name = "style unknown feature not propagated"
+file = "crates/css/src/container.rs"
+from = '''Self::Style(style) => style.has_unknown_feature(),'''
+to = '''Self::Style(_) => false,'''
+
+[[mutant]]
+name = "style boolean feature inverted"
+file = "crates/css/src/container.rs"
+from = '''!variable_values_style_eq(actual.as_ref(), initial.as_ref())'''
+to = '''variable_values_style_eq(actual.as_ref(), initial.as_ref())'''
+
+[[mutant]]
+name = "style empty value matches guaranteed-invalid"
+file = "crates/css/src/container.rs"
+from = '''matches!(
+                            actual.as_ref(),
+                            Some(VariableValue::Raw(s)) if s.trim_matches(is_css_white_space).is_empty()
+                        )'''
+to = '''matches!(
+                            actual.as_ref(),
+                            None | Some(VariableValue::Raw(_))
+                        )'''
+
+[[mutant]]
+name = "registered IACVT returns true instead of false"
+file = "crates/css/src/container.rs"
+from = '''let Some(mut spec) =
+                                SpecifiedCustomValue::parse_for_syntax(&sub, &reg.syntax)
+                            else {
+                                return false;
+                            };'''
+to = '''let Some(mut spec) =
+                                SpecifiedCustomValue::parse_for_syntax(&sub, &reg.syntax)
+                            else {
+                                return true;
+                            };'''
+
+[[mutant]]
+name = "style revert keyword does not always fail"
+file = "crates/css/src/container.rs"
+from = '''CssWideKeyword::Revert | CssWideKeyword::RevertLayer => None,'''
+to = '''CssWideKeyword::Revert | CssWideKeyword::RevertLayer => Some(None),'''
+
+[[mutant]]
+name = "style unset ignores non-inherited registration"
+file = "crates/css/src/container.rs"
+from = '''if reg.is_none_or(|r| r.inherits) {
+                Some(resolve_inherit(style_cx))
+            } else {'''
+to = '''if reg.is_none_or(|r| r.inherits) || true {
+                Some(resolve_inherit(style_cx))
+            } else {'''
+
+[[mutant]]
+name = "style range allows mixed comparison directions"
+file = "crates/css/src/container.rs"
+from = '''if first_lower != second_lower
+                || first_cmp == RangeComparison::Eq
+                || second_cmp == RangeComparison::Eq
+            {
+                return invalid(input);
+            }'''
+to = '''if false && (first_lower != second_lower
+                || first_cmp == RangeComparison::Eq
+                || second_cmp == RangeComparison::Eq)
+            {
+                return invalid(input);
+            }'''
+
+[[mutant]]
+name = "style range bare zero cannot compare with length"
+file = "crates/css/src/container.rs"
+from = '''(R::BareZero, R::Number(x)) | (R::BareZero, R::Length(x)) => cmp.holds_f64(0.0, x),'''
+to = '''(R::BareZero, R::Number(x)) => cmp.holds_f64(0.0, x),'''
+
+[[mutant]]
+name = "style range skips second chained comparison"
+file = "crates/css/src/container.rs"
+from = '''if let Some((second_cmp, third)) = second_part {
+                    let Some(c) = third.resolve(second.custom_property_name(), cx, style_cx) else {
+                        return false;
+                    };
+                    if !compare_range_values(b, *second_cmp, c) {
+                        return false;
+                    }
+                }'''
+to = '''if false {
+                    let _ = second_part;
+                }'''
+
+[[mutant]]
+name = "rule_set skips setting has_style_container_queries"
+file = "crates/css/src/rule_set.rs"
+from = '''self.has_style_container_queries = true;'''
+to = '''self.has_style_container_queries = false;'''
+
+[[mutant]]
+name = "stylesheet skips resolving container style query URLs"
+file = "crates/css/src/stylesheet.rs"
+from = '''if query.has_unresolved_urls() {
+                    query.resolve_urls(base);
+                }'''
+to = '''if false && query.has_unresolved_urls() {
+                    query.resolve_urls(base);
+                }'''

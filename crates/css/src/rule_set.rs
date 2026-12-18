@@ -468,6 +468,12 @@ pub struct RuleSet {
     /// Overflow map when a sheet has `>= u16::MAX` distinct `@container` blocks,
     /// mapping `rule_index` to its 1-based index into `container_queries`.
     container_query_overflow: FxHashMap<u32, u32>,
+    /// Whether any `@container` query in this set contains a `style(...)`
+    /// feature (allows zero-overhead fast paths on pages without style queries).
+    has_style_container_queries: bool,
+    /// Whether any `style(...)` query in this set uses `inherit` or `unset`
+    /// keywords (which depend on the queried container's parent element).
+    has_style_inherit_queries: bool,
 }
 
 impl RuleSet {
@@ -552,6 +558,12 @@ impl RuleSet {
                     }
                 }
                 CssRule::Container(container) => {
+                    if container.query.has_style_feature() {
+                        self.has_style_container_queries = true;
+                        if container.query.uses_inherit_keyword() {
+                            self.has_style_inherit_queries = true;
+                        }
+                    }
                     self.container_queries.push(ContainerQueryNode {
                         parent: current_container,
                         query: container.query.clone(),
@@ -720,6 +732,18 @@ impl RuleSet {
     #[inline]
     pub fn has_container_queries(&self) -> bool {
         !self.container_queries.is_empty()
+    }
+
+    /// Whether any `@container` block in this set contains a `style(...)` query.
+    #[inline]
+    pub fn has_style_container_queries(&self) -> bool {
+        self.has_style_container_queries
+    }
+
+    /// Whether any `style(...)` query in this set uses `inherit` or `unset`.
+    #[inline]
+    pub fn has_style_inherit_queries(&self) -> bool {
+        self.has_style_inherit_queries
     }
 
     /// Returns the 1-based [`ContainerQueryNode`] index for `rule_index`, or

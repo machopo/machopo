@@ -866,12 +866,14 @@ fn container_rule_cssom() {
                '@container Name (width > 300px) { @container \\\\!-inner (inline-size >= 100px) { .a { color: lime; } } } \
                 @container (width > 300px), Name (height < 200px) { .b { color: red; } } \
                 @container Solo {} \
-                @container STYLE(--x: 1) {}'\
+                @container STYLE(--x: 1) {} \
+                @container UNKNOWN(foo) {}'\
              ); \
              var r0 = sheet.cssRules[0]; \
              var r1 = sheet.cssRules[1]; \
              var r2 = sheet.cssRules[2]; \
              var r3 = sheet.cssRules[3]; \
+             var r4 = sheet.cssRules[4]; \
              [String(r0), r0 instanceof CSSContainerRule, r0 instanceof CSSConditionRule, \
               r0 instanceof CSSGroupingRule, r0 instanceof CSSRule, r0.type, \
               Object.getPrototypeOf(CSSContainerRule.prototype) === CSSConditionRule.prototype].join('|')",
@@ -895,8 +897,8 @@ fn container_rule_cssom() {
             "Solo|Solo||Solo|",
         ),
         (
-            "[r3.containerName, r3.containerQuery, r3.conditions[0].query].join('|')",
-            "|STYLE(--x: 1)|STYLE(--x: 1)",
+            "[r3.containerName, r3.containerQuery, r3.conditions[0].query, r4.containerQuery].join('|')",
+            "|style(--x: 1)|style(--x: 1)|UNKNOWN(foo)",
         ),
         (
             "var inner = r0.cssRules[0]; \
