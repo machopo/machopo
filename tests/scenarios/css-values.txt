@@ -1,0 +1,17 @@
+# about:demo's CSS Values 4 section: mixed length-percentage math functions
+# (`min(100%, 300px)` and `clamp(180px, 65%, 280px)`) and font-relative units
+# (`10ch`, `2lh`, `1ex + 1cap + 1ic`, and root-relative `1rlh`). Toggling narrows
+# the track and enlarges the local font/line-height so local units grow while
+# `1rlh` stays tied to the root element.
+navigate about:demo
+wait-loaded
+scroll-to #css-values-demo
+wait-text #cv-note "min=300px, clamp=260px, 2lh=48px, units=ok."
+screenshot css-values-initial
+capture initial
+click #cv-toggle
+wait-text #cv-note "min=240px, clamp=180px, 2lh=72px, units=grown."
+expect-differs initial #css-values-demo
+screenshot css-values-toggled
+click #cv-toggle
+wait-text #cv-note "min=300px, clamp=260px, 2lh=48px, units=ok."

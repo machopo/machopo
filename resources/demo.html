@@ -2065,6 +2065,83 @@
           `avif=${avif.naturalWidth}x${avif.naturalHeight}, webp=${url.startsWith("data:image/webp;base64,")}`;
       });
     </script>
+    <div class="script" id="css-values-demo">
+      <p>CSS Values 4 mixed math functions and font-relative units: the blue bar uses
+         <code>width: min(100%, 300px)</code> and the green bar uses
+         <code>width: clamp(180px, 65%, 280px)</code> inside a resizable track, while the
+         typography card sizes its width in <code>ch</code>, its height in <code>2lh</code>, and
+         its gap in <code>1rlh</code> (alongside <code>ex</code>, <code>cap</code>, and
+         <code>ic</code>).</p>
+      <style>
+        #cv-track { width: 400px; padding: 8px; border: 1px solid #cbd5e1; border-radius: 6px;
+                    background: #f8fafc; box-sizing: content-box; }
+        #cv-track.narrow { width: 240px; }
+        #cv-min { width: min(100%, 300px); height: 22px; line-height: 22px; margin-bottom: 6px;
+                  background: #1a73e8; color: #fff; font-size: 12px; padding-left: 6px;
+                  box-sizing: border-box; }
+        #cv-clamp { width: clamp(180px, 65%, 280px); height: 22px; line-height: 22px;
+                    background: #188038; color: #fff; font-size: 12px; padding-left: 6px;
+                    box-sizing: border-box; }
+        #cv-font-box { display: flex; align-items: flex-start; gap: 1rlh; margin-top: 8px;
+                       font-family: monospace; font-size: 16px; line-height: 24px; }
+        #cv-font-box.large { font-size: 24px; line-height: 36px; }
+        #cv-ch { width: 10ch; height: 2lh; background: #e8f0fe; border: 1px solid #1a73e8;
+                 color: #174ea6; box-sizing: content-box; overflow: hidden; }
+        #cv-metrics { width: calc(1ex + 1cap + 1ic); height: 1rlh; background: #fef7e0;
+                      border: 1px solid #e8710a; box-sizing: content-box; }
+      </style>
+      <div id="cv-track">
+        <div id="cv-min">min(100%, 300px)</div>
+        <div id="cv-clamp">clamp(180px, 65%, 280px)</div>
+      </div>
+      <div id="cv-font-box">
+        <div id="cv-ch">0123456789</div>
+        <div id="cv-metrics"></div>
+      </div>
+      <p>
+        <button id="cv-toggle" type="button">Toggle layout and font</button>
+        <span id="cv-note">Measuring...</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        const track = document.getElementById("cv-track");
+        const fontBox = document.getElementById("cv-font-box");
+        const minBar = document.getElementById("cv-min");
+        const clampBar = document.getElementById("cv-clamp");
+        const chBox = document.getElementById("cv-ch");
+        const metricsBox = document.getElementById("cv-metrics");
+        const note = document.getElementById("cv-note");
+        let baseCh = 0;
+        let baseMetrics = 0;
+        let baseRlh = 0;
+        const measure = (toggled) => {
+          const minW = Math.round(minBar.getBoundingClientRect().width);
+          const clampW = Math.round(clampBar.getBoundingClientRect().width);
+          const chRect = chBox.getBoundingClientRect();
+          const mRect = metricsBox.getBoundingClientRect();
+          const lhH = Math.round(parseFloat(getComputedStyle(chBox).height));
+          const rlhH = Math.round(parseFloat(getComputedStyle(metricsBox).height));
+          let unitState;
+          if (!toggled) {
+            baseCh = chRect.width;
+            baseMetrics = mRect.width;
+            baseRlh = rlhH;
+            unitState = baseCh > 0 && baseMetrics > 0 && baseRlh > 0 ? "ok" : "bad";
+          } else {
+            const grew = chRect.width > baseCh && mRect.width > baseMetrics && rlhH === baseRlh;
+            unitState = grew ? "grown" : "bad";
+          }
+          note.textContent = `min=${minW}px, clamp=${clampW}px, 2lh=${lhH}px, units=${unitState}.`;
+        };
+        document.getElementById("cv-toggle").addEventListener("click", () => {
+          const active = track.classList.toggle("narrow");
+          fontBox.classList.toggle("large", active);
+          measure(active);
+        });
+        measure(false);
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a
