@@ -633,6 +633,7 @@ impl NavigationController {
     ) -> Option<PolicyContainer> {
         self.kept_item(tree, frame, navigation_id, url)?
             .policy_container
+            .clone()
     }
 
     /// The referrer URL and request referrer policy kept by the history item

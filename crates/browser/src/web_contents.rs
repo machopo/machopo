@@ -1430,7 +1430,7 @@ impl NewWindowParams {
             disposition: WindowOpenDisposition::NewForegroundTab,
             initiator: self.initiator.clone(),
             sandbox: self.sandbox,
-            policy_container: self.policy_container,
+            policy_container: self.policy_container.clone(),
             has_user_activation: self.has_user_activation,
             referrer: self.referrer.clone(),
             referrer_policy: self.referrer_policy,
@@ -1743,7 +1743,7 @@ impl WebContents {
                 referrer: None,
                 referrer_policy: Default::default(),
             },
-            policy_container: params.policy_container,
+            policy_container: params.policy_container.clone(),
             // Its opener's browsing instance's, which it shares.
             isolation: (params.policy_container.opener_policy
                 == CrossOriginOpenerPolicy::SameOriginPlusCoep)
@@ -1763,7 +1763,7 @@ impl WebContents {
             FrameHost::new_local_root(site_instance, handle.clone(), local_root, frame_sink_id),
         );
         frame_tree.set_main_frame_sandbox(params.sandbox);
-        frame_tree.set_initial_origin(params.initiator.clone(), params.policy_container);
+        frame_tree.set_initial_origin(params.initiator.clone(), params.policy_container.clone());
         frame_tree.set_initial_loader(handle.id(), initial_loader);
         frame_tree.set_name(root, params.name.clone());
         if frame_tree.may_open_local_files(root) {
@@ -2190,7 +2190,7 @@ impl WebContents {
                 elsewhere: Some(InitiatorState {
                     origin: params.initiator.clone(),
                     sandbox: protocol::sandbox::SandboxFlags::NONE,
-                    policy_container: params.policy_container,
+                    policy_container: params.policy_container.clone(),
                     referrer: params.referrer.clone(),
                 }),
                 has_user_activation: params.has_user_activation,
@@ -4177,7 +4177,7 @@ impl WebContents {
                 asked
                     .elsewhere
                     .as_ref()
-                    .map(|elsewhere| elsewhere.policy_container)
+                    .map(|elsewhere| elsewhere.policy_container.clone())
             });
         // Authoritative navigation referrer URL & policy: reloads and history
         // traversals replay the history item's stored referrer (HTML's reload /
@@ -4256,7 +4256,7 @@ impl WebContents {
                 frame,
                 &url,
                 &asked,
-                initiator_policy_container,
+                initiator_policy_container.clone(),
                 nav_referrer.as_deref(),
                 effective_nav_policy,
             );
@@ -6046,8 +6046,10 @@ impl WebContents {
         let kept = is_local_scheme(&document.url)
             && !document.error_page
             && crate::loader::about_path(&document.url) != Some("srcdoc");
-        self.controller
-            .committing_policy_container(navigation_id, kept.then_some(document.policy_container));
+        self.controller.committing_policy_container(
+            navigation_id,
+            kept.then(|| document.policy_container.clone()),
+        );
         self.controller.committing_referrer(
             navigation_id,
             (!document.error_page && !document.referrer.is_empty())
@@ -6160,7 +6162,7 @@ impl WebContents {
             protocol::permissions_policy::WirePermissionsPolicy::from_site(&permissions_policy),
         );
         params.set_is_secure_context(document.policy_container.is_web_secure_context);
-        loader_params.policy_container = document.policy_container;
+        loader_params.policy_container = document.policy_container.clone();
         loader_params.permissions_policy = Arc::new(permissions_policy.clone());
         let commit_has_storage_access = frame != self.frame_tree.root()
             && origin.origin.is_tuple()
@@ -6211,7 +6213,7 @@ impl WebContents {
             &document.url,
             origin,
             sandbox,
-            document.policy_container,
+            document.policy_container.clone(),
         );
         self.frame_tree.set_committing_loader(
             frame,
@@ -6806,6 +6808,7 @@ impl WebContents {
         &self,
         frame: FrameTreeNodeId,
         head: &ResponseHead,
+        policies: &[site::csp::Policy],
     ) -> (Option<net::frame_ancestors::Refused>, Vec<String>) {
         if matches!(head.status, 204 | 205) {
             return (None, Vec::new());
@@ -6816,7 +6819,7 @@ impl WebContents {
         let ancestors = self.frame_tree.ancestor_origins(frame);
         let origins: Vec<url::Origin> =
             ancestors.iter().map(|(_, origin)| origin.clone()).collect();
-        let checked = net::frame_ancestors::check(&url, &head.headers, &origins);
+        let checked = net::frame_ancestors::check(&url, &head.headers, policies, &origins);
         for (at, message) in checked.violations {
             if let Some((ancestor, _)) = ancestors.get(at)
                 && let Some(host) = self.frame_tree.host(*ancestor)
@@ -6910,11 +6913,11 @@ impl WebContents {
         // response's, its embedder policy in a secure context alone.
         let blob = crate::render_process_host::is_blob_url(&head.url);
         let inherited_policy_container = if blob {
-            Some(blob_policy_container)
+            Some(blob_policy_container.clone())
         } else {
             is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default())
         };
-        let document_embedder_policy = inherited_policy_container.map_or_else(
+        let document_embedder_policy = inherited_policy_container.as_ref().map_or_else(
             || self.embedder_policy_of_response(frame, &head.url, &head.headers),
             |inherited| inherited.embedder_policy,
         );
@@ -6945,9 +6948,47 @@ impl WebContents {
             );
             return;
         }
+        // The response's Content Security Policies, parsed once for the
+        // ancestors' check and the document's policy container. More than a
+        // document carries refuses the response: leaving an enforced policy
+        // out would allow what it refuses.
+        let self_source = url::Url::parse(&head.url).map_or_else(
+            |_| site::csp::SelfSource::new("", "", None),
+            |url| site::csp::SelfSource::of_url(&url),
+        );
+        let policies = site::csp::fit(
+            site::csp::of_headers(&self_source, &head.headers),
+            site::csp::MAX_POLICIES,
+        );
+        let site::csp::Fitted { policies, left_out } = match policies {
+            Ok(fitted) => fitted,
+            Err(over) => {
+                let error = NetError::new(
+                    NetErrorCode::BlockedByResponse,
+                    format!(
+                        "{}: its Content Security Policy is more than a document carries ({over:?})",
+                        head.url
+                    ),
+                );
+                tracing::warn!(url = %head.url, ?over, "a response's policies refused");
+                drop((body, load));
+                self.commit_refused(
+                    hosts,
+                    peers,
+                    frame,
+                    navigation_id,
+                    commit_params,
+                    source,
+                    head.url,
+                    error,
+                );
+                return;
+            }
+        };
         // A child frame's response its ancestors aren't allowed to show: its
         // error page commits in its place, the response's body let go.
-        let (refused, deferred) = self.check_ancestors(frame, &head);
+        let (refused, mut deferred) = self.check_ancestors(frame, &head, &policies);
+        deferred.extend(left_out);
         if let Some(refused) = refused {
             let error = NetError::new(
                 NetErrorCode::BlockedByResponse,
@@ -7060,6 +7101,7 @@ impl WebContents {
             content_encoding,
             end,
         };
+        let inherits = inherited_policy_container.is_some();
         let policy_container = match inherited_policy_container {
             // Its maker's opener policy is a top-level document's alone.
             Some(inherited) if blob => net::policy_container::PolicyContainer {
@@ -7071,15 +7113,21 @@ impl WebContents {
                 opener_policy: policy,
                 embedder_policy: document_embedder_policy,
                 referrer_policy: net::referrer::parse_header(&head.headers).unwrap_or_default(),
+                // What parsing said of them is the renderer's to tell,
+                // which parses them again.
+                content_security_policies: policies
+                    .into_iter()
+                    .map(site::csp::Policy::without_errors)
+                    .collect(),
                 ..Default::default()
             },
         };
-        let origin_agent_cluster_header = if inherited_policy_container.is_some() {
+        let origin_agent_cluster_header = if inherits {
             net::origin_agent_cluster::OriginAgentClusterValue::Absent
         } else {
             net::origin_agent_cluster::parse(&head.headers)
         };
-        let permissions_policy_header = if inherited_policy_container.is_some() {
+        let permissions_policy_header = if inherits {
             None
         } else {
             let values = head.headers.iter().filter_map(|(name, value)| {
@@ -13509,6 +13557,84 @@ mod tests {
         contents.shutdown(&mut hosts);
     }
 
+    /// A commit carries its document's Content Security Policies to the
+    /// renderer, as their text and what they were delivered with: here an
+    /// `about:blank`'s, which are its initiator's, `'self'` still the
+    /// initiator's origin.
+    #[test]
+    fn a_commit_carries_its_documents_content_security_policies() {
+        use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let main = contents.renderer_id();
+        let root = contents.frame_tree.root_local_token();
+        let frame = contents.frame_tree.root();
+        let initiator = SelfSource::new("https", "initiator.test", Some(8443));
+        let policies: Arc<[Policy]> = [
+            Policy::parse(
+                "img-src 'self' data:",
+                Disposition::Enforce,
+                Delivery::Header,
+                &initiator,
+            ),
+            Policy::parse(
+                "font-src 'none'",
+                Disposition::Report,
+                Delivery::Meta,
+                &initiator,
+            ),
+        ]
+        .into();
+        contents
+            .frame_tree
+            .set_content_security_policies_for_testing(frame, policies.clone());
+        let drain = |hosts: &RenderProcessHosts| {
+            hosts
+                .host_by_id(main)
+                .unwrap()
+                .drain_detached_messages_for_testing()
+        };
+        let _ = drain(&hosts);
+        contents.on_renderer_message_for_root(
+            &mut hosts,
+            main,
+            Some(root),
+            &RendererHostMsg::BeginNavigation {
+                frame: FrameToken::Local(root),
+                initiator: root,
+                id: 9,
+                kind: BeginNavigationKind::To {
+                    url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
+                    replace: false,
+                    post_data: None,
+                },
+                devtools_initiator: None,
+                history_in_new_child_frame: false,
+                load_flags: Default::default(),
+                has_user_activation: false,
+                referrer_policy: Default::default(),
+            },
+        );
+        contents.on_renderer_message_from(
+            &mut hosts,
+            main,
+            &RendererHostMsg::NavigationCancellationWindowEnded { ids: vec![9] },
+        );
+        let carried = drain(&hosts)
+            .into_iter()
+            .find_map(|(_, msg)| match msg {
+                RendererMsg::CommitNavigation {
+                    content_security_policies,
+                    ..
+                } => Some(content_security_policies),
+                _ => None,
+            })
+            .expect("a commit sent");
+        assert!(!carried.and_deny_all);
+        assert_eq!(carried.to_site(), policies.as_ref());
+        let _ = contents.shutdown(&mut hosts);
+    }
+
     /// A commit waited for past its deadline has the renderer not
     /// responding till it is answered; the tab closing lets go of what it
     /// waited for, of a renderer that stays (a worker keeps it).
@@ -14755,7 +14881,7 @@ mod tests {
             &doc_a.url,
             origin_a.clone(),
             SandboxFlags::NONE,
-            doc_a.policy_container,
+            doc_a.policy_container.clone(),
         );
         let _ = contents.frame_tree.did_commit(root, 1, &doc_a.url);
 

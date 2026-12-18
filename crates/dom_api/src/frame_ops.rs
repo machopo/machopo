@@ -901,6 +901,12 @@ pub fn create_child<H: FrameHost>(host: &mut H, owner: &NodeRoot) -> Option<Node
                 child_origin,
             );
             cx.set_document_permissions_policy(doc, child_policy);
+            // Its parent's Content Security Policies, as the rest of its
+            // policy container (HTML's "create a new child navigable").
+            cx.set_document_content_security_policies(
+                doc,
+                cx.document_content_security_policies(parent_doc),
+            );
             // Its browsing context's name: its iframe's `name` attribute
             // as made.
             if let Some(frame) = cx.frame(id.0) {
@@ -1154,6 +1160,10 @@ pub fn swap_remote_to_local<H: FrameHost>(
                 child_origin,
             );
             cx.set_document_permissions_policy(doc, child_policy);
+            cx.set_document_content_security_policies(
+                doc,
+                cx.document_content_security_policies(parent_doc),
+            );
             crate::fill_initial_about_blank(cx, doc);
             if let Some(shown) = cx.frame(id.0) {
                 cx.set_frame_document(shown, doc);

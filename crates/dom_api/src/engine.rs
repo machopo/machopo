@@ -2629,6 +2629,10 @@ pub struct WorkerGlobalParams {
     /// (propagated as `owner_referrer_policy` to nested dedicated module
     /// workers).
     pub referrer_policy: dom::ReferrerPolicy,
+    /// This worker global scope's Content Security Policies, of its policy
+    /// container: its script's response's, or its owner's for a script of
+    /// a local scheme.
+    pub content_security_policies: std::sync::Arc<[site::csp::Policy]>,
 }
 
 /// Outcome of running a worker's classic main script.

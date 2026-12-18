@@ -31,6 +31,21 @@ use base64::Engine as _;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use url::Url;
 
+/// The most bytes of a policy's text a document carries: each policy
+/// crosses between the browser and a renderer as its text, and a message's
+/// fields are bounded. The longest the HTTP Archive saw in 2021 was 43,488
+/// bytes.
+pub const MAX_POLICY_TEXT_BYTES: usize = 64 * 1024;
+
+/// The most policies a document carries, its headers' and its `<meta>`s'
+/// together.
+pub const MAX_POLICIES: usize = 32;
+
+/// The most bytes of the scheme and of the host `'self'` is: a longer one
+/// is of no URL a response comes from, and `'self'` is then nothing.
+pub const MAX_SELF_SCHEME_BYTES: usize = 64;
+pub const MAX_SELF_HOST_BYTES: usize = 255;
+
 /// Whether a policy is enforced (`Content-Security-Policy`) or only
 /// reported (`Content-Security-Policy-Report-Only`): a report-only one
 /// blocks nothing.
@@ -221,22 +236,48 @@ impl SelfSource {
     #[must_use]
     pub fn of_url(url: &Url) -> Self {
         if url.scheme() == "file" {
+            return Self::new("file", "", None);
+        }
+        Self::new(
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.port_or_known_default(),
+        )
+    }
+
+    /// One of these parts, as another process was told them
+    /// ([`Self::scheme`], [`Self::host`], [`Self::port`]). A scheme or a
+    /// host past its limit makes it none: matching nothing is the strict
+    /// way to fail.
+    #[must_use]
+    pub fn new(scheme: &str, host: &str, port: Option<u16>) -> Self {
+        if scheme.len() > MAX_SELF_SCHEME_BYTES || host.len() > MAX_SELF_HOST_BYTES {
             return Self {
-                scheme: "file".to_owned(),
+                scheme: String::new(),
                 host: String::new(),
                 port: None,
             };
         }
         Self {
-            scheme: url.scheme().to_owned(),
-            host: url.host_str().unwrap_or_default().to_owned(),
-            port: url.port_or_known_default(),
+            scheme: scheme.to_owned(),
+            host: host.to_owned(),
+            port,
         }
     }
 
     #[must_use]
     pub fn scheme(&self) -> &str {
         &self.scheme
+    }
+
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    #[must_use]
+    pub fn port(&self) -> Option<u16> {
+        self.port
     }
 
     /// As a source: one of a scheme alone without a host.
@@ -562,8 +603,10 @@ impl Policy {
     /// directives between semicolons, a name and a value each; a name
     /// that isn't a directive's, a second of a name, a value with a
     /// character that isn't printable ASCII, and what a report-only
-    /// policy or a `<meta>` doesn't take, left out and said so.
-    fn parse(
+    /// policy or a `<meta>` doesn't take, left out and said so. Also how
+    /// a policy another process sent as its text is read again.
+    #[must_use]
+    pub fn parse(
         text: &str,
         disposition: Disposition,
         delivery: Delivery,
@@ -644,6 +687,15 @@ impl Policy {
             });
         }
         policy
+    }
+
+    /// The policy without what parsing said of it, as the browser keeps
+    /// it: the renderer it sends the text to parses it again, and tells
+    /// its console. The messages of a long policy are many times its text.
+    #[must_use]
+    pub fn without_errors(mut self) -> Self {
+        self.errors = Vec::new();
+        self
     }
 
     /// The policy as it was delivered (a violation's `originalPolicy`).
@@ -754,7 +806,13 @@ pub fn parse(
 /// then the report-only ones.
 #[must_use]
 pub fn of_response(url: &Url, headers: &[(String, String)]) -> Vec<Policy> {
-    let self_source = SelfSource::of_url(url);
+    of_headers(&SelfSource::of_url(url), headers)
+}
+
+/// The policies of a response's `headers`, as [`of_response`] reads them,
+/// for one whose `'self'` is `self_source`.
+#[must_use]
+pub fn of_headers(self_source: &SelfSource, headers: &[(String, String)]) -> Vec<Policy> {
     [
         ("content-security-policy", Disposition::Enforce),
         ("content-security-policy-report-only", Disposition::Report),
@@ -766,8 +824,70 @@ pub fn of_response(url: &Url, headers: &[(String, String)]) -> Vec<Policy> {
             .filter(move |(name, _)| name == header)
             .map(move |(_, value)| (value, disposition))
     })
-    .flat_map(|(value, disposition)| parse(value, disposition, Delivery::Header, &self_source))
+    .flat_map(|(value, disposition)| parse(value, disposition, Delivery::Header, self_source))
     .collect()
+}
+
+/// The policy that stands for one a document can't carry: nothing loads,
+/// nothing runs, no form is sent. Refusing more than was asked is the one
+/// way to fail that lets nothing through.
+#[must_use]
+pub fn deny_all(self_source: &SelfSource) -> Policy {
+    Policy::parse(
+        "default-src 'none'; base-uri 'none'; form-action 'none'",
+        Disposition::Enforce,
+        Delivery::Header,
+        self_source,
+    )
+}
+
+/// Why a response's policies are more than a document carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverLimit {
+    /// An enforced policy's text is past [`MAX_POLICY_TEXT_BYTES`].
+    PolicyTooLong,
+    /// Its enforced policies are more than there is room for.
+    TooManyPolicies,
+}
+
+/// Policies within the limits, and what to tell the console of those left
+/// out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Fitted {
+    pub policies: Vec<Policy>,
+    pub left_out: Vec<String>,
+}
+
+/// `policies` (a response's, the enforced ones first) as a document with
+/// room for `room` more carries them. An enforced policy that doesn't fit
+/// is an error, the caller's to fail closed on: leaving it out would allow
+/// what it refuses. A report-only one that doesn't fit is left out and
+/// said so: it refuses nothing.
+pub fn fit(policies: Vec<Policy>, room: usize) -> Result<Fitted, OverLimit> {
+    let mut fitted = Fitted::default();
+    for policy in policies {
+        let enforced = policy.disposition == Disposition::Enforce;
+        if policy.text.len() > MAX_POLICY_TEXT_BYTES {
+            if enforced {
+                return Err(OverLimit::PolicyTooLong);
+            }
+            fitted.left_out.push(format!(
+                "A report-only Content Security Policy is longer than {MAX_POLICY_TEXT_BYTES} bytes and was ignored."
+            ));
+            continue;
+        }
+        if fitted.policies.len() >= room {
+            if enforced {
+                return Err(OverLimit::TooManyPolicies);
+            }
+            fitted.left_out.push(format!(
+                "A document has at most {MAX_POLICIES} Content Security Policies: a report-only one was ignored."
+            ));
+            continue;
+        }
+        fitted.policies.push(policy);
+    }
+    Ok(fitted)
 }
 
 /// What Chromium's `UnrecognizedDirectiveErrorMessage` says of a name no

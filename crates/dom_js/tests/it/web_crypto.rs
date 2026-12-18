@@ -160,6 +160,7 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
                     is_secure_context: secure,
                     agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                     referrer_policy: dom::ReferrerPolicy::Default,
+                    content_security_policies: std::sync::Arc::default(),
                 },
                 Box::new(NoopWorkerHost),
             );

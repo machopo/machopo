@@ -1123,6 +1123,10 @@ pub struct SharedWorkerInit {
     /// Parsed `Referrer-Policy` response header from the worker's main HTTP(S)
     /// script, if any (`None` when absent/invalid or for local schemes).
     pub response_referrer_policy: Option<crate::network::ReferrerPolicy>,
+    /// The worker's Content Security Policies, of its policy container: its
+    /// script's response's, or for a local scheme's script the ones it
+    /// inherits.
+    pub content_security_policies: crate::content_security_policy::WireContentSecurityPolicies,
 }
 
 /// A message routed to or from a single local root instance inside a
@@ -1537,6 +1541,12 @@ pub enum RendererMsg {
         /// header declarations; Chromium's `PolicyContainerPolicies` /
         /// `CommitNavigationParams`).
         permissions_policy: crate::permissions_policy::WirePermissionsPolicy,
+        /// The committed document's Content Security Policies from its
+        /// `PolicyContainer` (Chromium's `PolicyContainerPolicies::
+        /// content_security_policies`): its response's, or for a local
+        /// scheme's document the ones it inherits, each with the `'self'`
+        /// it was delivered with.
+        content_security_policies: crate::content_security_policy::WireContentSecurityPolicies,
     },
     /// `URLLoaderClient::OnComplete` of the load of the document navigation
     /// `navigation_id` committed in `frame`, which hadn't ended when it

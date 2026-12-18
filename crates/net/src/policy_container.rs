@@ -2,14 +2,16 @@
 //! `PolicyContainerPolicies`): the policies it has from its response, or
 //! from the document it inherits them from (an `about:blank`'s or a
 //! `data:` URL's initiator, an `about:srcdoc`'s parent, a blob URL's
-//! maker), copied whole. Sandbox flags are kept apart, and CSP is not yet
-//! stored here.
+//! maker), copied whole. Sandbox flags are kept apart.
+
+use std::sync::Arc;
 
 use protocol::network::{CrossOriginEmbedderPolicy, ReferrerPolicy};
+use site::csp::Policy;
 
 use crate::cross_origin_opener_policy::CrossOriginOpenerPolicy;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PolicyContainer {
     /// Its `Cross-Origin-Opener-Policy`: a top-level document's (a child
     /// frame's document has none, whatever it says).
@@ -24,4 +26,13 @@ pub struct PolicyContainer {
     /// top-level document's URL is potentially trustworthy, as it commits.
     /// A dedicated worker's is its owner's.
     pub is_web_secure_context: bool,
+    /// Its Content Security Policies (Chromium's `PolicyContainerPolicies::
+    /// content_security_policies`), within the limits a document carries
+    /// (`site::csp::fit`). The list never changes: a `<meta>`'s policy
+    /// makes a new one. It is shared, not owned by one holder: a frame's
+    /// node, each of its loaders, the blob URLs it made, its history entry
+    /// and its workers all have it, the blob URLs and the entry for longer
+    /// than the document, and the loaders' and the blob URLs' tables are
+    /// read on the IO thread.
+    pub content_security_policies: Arc<[Policy]>,
 }

@@ -1021,3 +1021,168 @@ fn what_isnt_a_place_is_no_source() {
     assert_eq!(parse_port("2147483648"), None);
     assert_eq!(parse_port("0"), Some(Port::Number(0)));
 }
+
+/// A policy of `length` bytes of text.
+fn policy_of_length(length: usize, disposition: Disposition) -> Policy {
+    let text = format!("img-src {}", "a".repeat(length - "img-src ".len()));
+    assert_eq!(text.len(), length);
+    Policy::parse(
+        &text,
+        disposition,
+        Delivery::Header,
+        &self_of("https://a.example/"),
+    )
+}
+
+/// An enforced policy past the limit is an error (leaving it out would
+/// allow what it refuses); a report-only one is left out and said so.
+#[test]
+fn a_policy_longer_than_a_document_carries_isnt_left_out_unsaid() {
+    let at_limit = policy_of_length(MAX_POLICY_TEXT_BYTES, Disposition::Enforce);
+    let fitted = fit(vec![at_limit.clone()], MAX_POLICIES).unwrap();
+    assert_eq!(fitted.policies, [at_limit]);
+    assert!(fitted.left_out.is_empty());
+
+    let past = policy_of_length(MAX_POLICY_TEXT_BYTES + 1, Disposition::Enforce);
+    assert_eq!(
+        fit(vec![policy("img-src 'self'"), past], MAX_POLICIES),
+        Err(OverLimit::PolicyTooLong)
+    );
+
+    let kept = policy("img-src 'self'");
+    let past = policy_of_length(MAX_POLICY_TEXT_BYTES + 1, Disposition::Report);
+    let fitted = fit(vec![kept.clone(), past], MAX_POLICIES).unwrap();
+    assert_eq!(fitted.policies, [kept]);
+    assert_eq!(
+        fitted.left_out,
+        ["A report-only Content Security Policy is longer than 65536 bytes and was ignored."]
+    );
+}
+
+/// As many policies as there is room for: one enforced more is an error,
+/// a report-only one more is left out and said so.
+#[test]
+fn policies_past_a_documents_room_arent_left_out_unsaid() {
+    let enforced = || policy("img-src 'self'");
+    let reported = || policy_of_length(16, Disposition::Report);
+    let full: Vec<Policy> = (0..MAX_POLICIES).map(|_| enforced()).collect();
+    let fitted = fit(full.clone(), MAX_POLICIES).unwrap();
+    assert_eq!(fitted.policies.len(), MAX_POLICIES);
+    assert!(fitted.left_out.is_empty());
+
+    let mut one_more = full.clone();
+    one_more.push(enforced());
+    assert_eq!(fit(one_more, MAX_POLICIES), Err(OverLimit::TooManyPolicies));
+
+    let mut reports_more = full;
+    reports_more.push(reported());
+    reports_more.push(reported());
+    let fitted = fit(reports_more, MAX_POLICIES).unwrap();
+    assert_eq!(fitted.policies.len(), MAX_POLICIES);
+    assert_eq!(
+        fitted.left_out,
+        [
+            "A document has at most 32 Content Security Policies: a report-only one was ignored.",
+            "A document has at most 32 Content Security Policies: a report-only one was ignored."
+        ]
+    );
+
+    // The room is what the document has left, not the limit.
+    assert_eq!(
+        fit(vec![enforced(), enforced()], 1),
+        Err(OverLimit::TooManyPolicies)
+    );
+    assert_eq!(
+        fit(vec![enforced(), reported()], 1).unwrap().policies.len(),
+        1
+    );
+    assert_eq!(fit(vec![reported()], 0).unwrap().policies, []);
+}
+
+/// What parsing said is the renderer's to tell, which parses the text
+/// again: the browser's policy doesn't carry it, and is otherwise the
+/// same. Fitting leaves it.
+#[test]
+fn a_policy_without_its_parsing_messages_is_otherwise_the_same() {
+    let noisy = policy("img-src 'self'; nonsense x; img-src *");
+    assert_eq!(noisy.errors().len(), 2);
+    let fitted = fit(vec![noisy.clone()], MAX_POLICIES).unwrap();
+    assert_eq!(fitted.policies.as_slice(), std::slice::from_ref(&noisy));
+    let kept = &noisy.clone().without_errors();
+    assert!(kept.errors().is_empty());
+    assert_eq!(kept.text(), noisy.text());
+    assert_eq!(kept.value(Directive::ImgSrc), Some("'self'"));
+    assert_eq!(kept.self_source(), noisy.self_source());
+}
+
+/// The policy that stands for one that can't be carried refuses every
+/// load, script, base URL and form.
+#[test]
+fn deny_all_refuses_everything() {
+    let denying = deny_all(&self_of("https://a.example/"));
+    assert_eq!(denying.disposition(), Disposition::Enforce);
+    assert!(denying.errors().is_empty());
+    let own = url("https://a.example/x");
+    for directive in [
+        Directive::ImgSrc,
+        Directive::ScriptSrcElem,
+        Directive::StyleSrcAttr,
+        Directive::ConnectSrc,
+        Directive::FontSrc,
+        Directive::FrameSrc,
+        Directive::WorkerSrc,
+        Directive::ObjectSrc,
+        Directive::MediaSrc,
+        Directive::ManifestSrc,
+        Directive::BaseUri,
+        Directive::FormAction,
+    ] {
+        let refusal = denying.refuses_url(directive, &own, false);
+        assert!(refusal.is_some(), "{directive:?}");
+        let list = denying.governing(directive).unwrap().list;
+        assert!(
+            !list.allows_inline() && !list.allows_eval(),
+            "{directive:?}"
+        );
+    }
+}
+
+/// `'self'` from its parts, as another process was told them, is what it
+/// was; a scheme or a host past its limit is no `'self'` at all.
+#[test]
+fn self_source_is_rebuilt_from_its_parts_within_the_limits() {
+    let own = self_of("https://a.example:8443/x");
+    assert_eq!(
+        (own.scheme(), own.host(), own.port()),
+        ("https", "a.example", Some(8443))
+    );
+    assert_eq!(SelfSource::new(own.scheme(), own.host(), own.port()), own);
+    let file = self_of("file:///x");
+    assert_eq!(
+        (file.scheme(), file.host(), file.port()),
+        ("file", "", None)
+    );
+
+    let none = SelfSource::new("", "", None);
+    let host = "a".repeat(MAX_SELF_HOST_BYTES);
+    let at_limit = SelfSource::new("https", &host, Some(443));
+    assert_eq!(at_limit.host(), host);
+    assert_eq!(
+        SelfSource::new("https", &format!("{host}a"), Some(443)),
+        none
+    );
+    let scheme = "s".repeat(MAX_SELF_SCHEME_BYTES);
+    assert_eq!(SelfSource::new(&scheme, "a.example", None).scheme(), scheme);
+    assert_eq!(
+        SelfSource::new(&format!("{scheme}s"), "a.example", None),
+        none
+    );
+    // None matches nothing, `'self'` and `*`'s own scheme too.
+    let list = list("'self' *");
+    assert!(!list.allows_url(&url("custom://a.example/"), &none, false));
+    assert!(list.allows_url(
+        &url("custom://a.example/"),
+        &SelfSource::new("custom", "a.example", None),
+        false
+    ));
+}

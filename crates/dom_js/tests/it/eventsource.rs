@@ -504,6 +504,7 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
                 is_secure_context: false,
                 agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                 referrer_policy: dom::ReferrerPolicy::Default,
+                content_security_policies: std::sync::Arc::default(),
             },
             Box::new(NoopWorkerHost),
         );

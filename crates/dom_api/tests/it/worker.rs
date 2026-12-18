@@ -106,6 +106,7 @@ fn a_worker_starts_its_worker() {
             owner_agent_cluster: Box::new(cluster),
             owner_referrer: Some("https://example.test/dir/page.html".to_owned()),
             owner_referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
+            owner_content_security_policies: std::sync::Arc::default(),
         })]
     );
     dom.read(|cx| {
@@ -122,6 +123,38 @@ fn a_worker_starts_its_worker() {
     // No name: an empty one.
     construct(&mut dom, &[Arg::Str("https://example.test/other.js")]).unwrap();
     assert!(matches!(&calls(&dom)[..], [WorkerCall::Start(start)] if start.name.is_empty()));
+}
+
+/// A worker a document starts is given the document's Content Security
+/// Policies as its owner's (the same list, not a copy): its own, should
+/// its script be of a local scheme.
+#[test]
+fn a_worker_is_given_its_owners_content_security_policies() {
+    use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+    let mut dom = page(true);
+    let policies: std::sync::Arc<[Policy]> = [Policy::parse(
+        "img-src 'self'",
+        Disposition::Enforce,
+        Delivery::Header,
+        &SelfSource::new("https", "example.test", Some(443)),
+    )]
+    .into();
+    dom.read(|cx| {
+        let window = dom.1.current_window.borrow();
+        let window = window.as_ref().unwrap().get(cx.gc);
+        cx.set_document_content_security_policies(cx.window_document(window), policies.clone());
+    });
+    construct(&mut dom, &[Arg::Str("w.js")]).expect("a worker");
+    let calls = calls(&dom);
+    let [WorkerCall::Start(start)] = calls.as_slice() else {
+        panic!("one worker started");
+    };
+    assert_eq!(start.owner_content_security_policies.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(
+        &start.owner_content_security_policies,
+        &policies
+    ));
 }
 
 /// A URL that doesn't parse is a `SyntaxError`, a `type` or `credentials`

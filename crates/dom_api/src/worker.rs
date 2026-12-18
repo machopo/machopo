@@ -60,6 +60,10 @@ pub struct WorkerStart {
     /// cannot race; the parent worker's resolved policy for nested dedicated
     /// workers so their static module imports inherit outside settings).
     pub owner_referrer_policy: dom::ReferrerPolicy,
+    /// Content Security Policies of the realm that made this worker, as it
+    /// was made: its own, if its script is of a local scheme (HTML's
+    /// "initialize a worker global scope's policy container").
+    pub owner_content_security_policies: std::sync::Arc<[site::csp::Policy]>,
 }
 
 /// A shared worker connection request (HTML's `new SharedWorker()` inputs).
@@ -360,6 +364,7 @@ pub(crate) fn construct<'gc, O: OpFront>(
         owner_agent_cluster: Box::new(cx.context_agent_cluster(context)),
         owner_referrer,
         owner_referrer_policy,
+        owner_content_security_policies: cx.context_content_security_policies(context),
     };
     let host = op
         .worker_host()

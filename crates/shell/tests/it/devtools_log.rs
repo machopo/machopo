@@ -376,6 +376,57 @@ fn what_the_browser_refuses_is_logged_as_chrome_logs_it() {
     assert_eq!(entries(&mut page), Vec::<Value>::new());
 }
 
+/// A report-only Content Security Policy longer than a document carries
+/// is left out, and the document's console told so (a document's message,
+/// as an invalid `X-Frame-Options`'s is); an enforced one refuses the
+/// response, and its error page shows in the document's place.
+#[test]
+fn a_content_security_policy_past_the_limits_is_said_or_refuses_the_document() {
+    let too_long = format!("img-src {}", "a".repeat(64 * 1024));
+    let server = server(&[
+        (
+            "/report",
+            Route::ok("text/html", "<!DOCTYPE html><title>kept</title>")
+                .with_header("Content-Security-Policy-Report-Only", &too_long),
+        ),
+        (
+            "/enforced",
+            Route::ok("text/html", "<!DOCTYPE html><title>shown</title>")
+                .with_header("Content-Security-Policy", &too_long),
+        ),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Log.enable", json!({}));
+    load(&mut page, &server.url("/report"));
+    assert_eq!(
+        timeless(next_entry(&mut page)),
+        json!({
+            "source": "other",
+            "level": "error",
+            "text": "A report-only Content Security Policy is longer than 65536 bytes and was ignored.",
+            "url": server.url("/report"),
+            "lineNumber": 0,
+        })
+    );
+    assert_eq!(evaluate(&mut page, "document.title", None), "kept");
+    assert_eq!(entries(&mut page), Vec::<Value>::new());
+
+    page.call(None, "Page.enable", json!({}));
+    page.take_events("");
+    page.call(
+        None,
+        "Page.navigate",
+        json!({ "url": server.url("/enforced") }),
+    );
+    let navigated = page.event("Page.frameNavigated");
+    assert_eq!(
+        navigated["params"]["frame"]["url"],
+        "chrome-error://chromewebdata/"
+    );
+    assert_ne!(evaluate(&mut page, "document.title", None), "shown");
+}
+
 /// What ORB blocks isn't logged, as Blink leaves it to the network
 /// service's DevTools issues; what CORP blocks is, with its reason. The
 /// image CORP blocks is asked for once the one ORB blocks has failed, so

@@ -320,7 +320,9 @@ impl BlobUrlRegistry {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries
             .get(&key)
-            .map_or_else(PolicyContainer::default, |entry| entry.policy_container)
+            .map_or_else(PolicyContainer::default, |entry| {
+                entry.policy_container.clone()
+            })
     }
 
     /// Revokes `url` for subresource loads if `requester` matches its
@@ -600,12 +602,20 @@ mod tests {
     }
 
     /// The policy container of the document that made `URL`.
-    const MAKERS: PolicyContainer = PolicyContainer {
-        opener_policy: CrossOriginOpenerPolicy::SameOrigin,
-        embedder_policy: CrossOriginEmbedderPolicy::RequireCorp,
-        referrer_policy: protocol::network::ReferrerPolicy::Origin,
-        is_web_secure_context: true,
-    };
+    fn makers() -> PolicyContainer {
+        let url = url::Url::parse("https://a.test/").unwrap();
+        let headers = [(
+            "content-security-policy".to_owned(),
+            "img-src 'self'".to_owned(),
+        )];
+        PolicyContainer {
+            opener_policy: CrossOriginOpenerPolicy::SameOrigin,
+            embedder_policy: CrossOriginEmbedderPolicy::RequireCorp,
+            referrer_policy: protocol::network::ReferrerPolicy::Origin,
+            is_web_secure_context: true,
+            content_security_policies: site::csp::of_response(&url, &headers).into(),
+        }
+    }
 
     const URL: &str = "blob:https://a.test/0f5c7f0e-5a1e-4c4b-9f6b-3b8a3b9c0d1e";
 
@@ -637,7 +647,7 @@ mod tests {
                 URL,
                 "text/plain;charset=utf-8".into(),
                 Bytes::from_static(b"hello"),
-                MAKERS,
+                makers(),
             )
             .unwrap();
         registry
@@ -648,13 +658,13 @@ mod tests {
     #[test]
     fn a_urls_policy_container_is_its_makers() {
         let registry = registry();
-        assert_eq!(registry.policy_container(URL), MAKERS);
+        assert_eq!(registry.policy_container(URL), makers());
         assert_eq!(
             registry.policy_container(&format!("{URL}#fragment")),
-            MAKERS
+            makers()
         );
         registry.revoke(&partition_a(), URL);
-        assert_eq!(registry.policy_container(URL), MAKERS);
+        assert_eq!(registry.policy_container(URL), makers());
         assert_eq!(
             registry.policy_container("blob:https://a.test/another"),
             PolicyContainer::default()

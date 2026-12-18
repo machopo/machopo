@@ -208,6 +208,7 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
             is_secure_context: true,
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
             referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: std::sync::Arc::default(),
         },
         Box::new(NoopWorkerHost(sent.clone())),
     );
@@ -349,6 +350,60 @@ fn origin_agent_cluster_survives_iframe_removal_and_inherits_across_blank_popup_
             origin_keyed.to_string(),
             "popup origin_keyed={origin_keyed}"
         );
+    }
+
+    // And its opener's Content Security Policies (its policy container's):
+    // the same list, not a copy.
+    {
+        use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+        let mut popup_engine = V8Engine::new(EngineSettings { web_tests: true });
+        let page = popup_engine.create_page();
+        let tok = dom_api::new_frame_token();
+        let root = popup_engine.create_local_root(page, tok, DevToolsFrameToken(tok.0));
+        popup_engine
+            .local_root(root)
+            .unwrap()
+            .set_frame_client(Box::new(OpenClient));
+        let url = "https://a.example.test/opener";
+        let opener = popup_engine
+            .create_sandboxed_window(
+                root,
+                url,
+                Instant::now(),
+                SandboxFlags::NONE,
+                false,
+                true,
+                true,
+                None,
+            )
+            .expect("opener");
+        let policies: std::sync::Arc<[Policy]> = [Policy::parse(
+            "img-src 'self'",
+            Disposition::Enforce,
+            Delivery::Header,
+            &SelfSource::new("https", "a.example.test", Some(443)),
+        )]
+        .into();
+        popup_engine.dom_mut().read(|cx| {
+            cx.set_document_content_security_policies(opener.get(cx.gc), policies.clone());
+        });
+        assert_eq!(
+            eval_str(&mut popup_engine, root, url, "window.open().location.href"),
+            "about:blank"
+        );
+        let opened: Vec<std::sync::Arc<[Policy]>> = popup_engine.dom_mut().read(|cx| {
+            cx.pages()
+                .into_iter()
+                .filter_map(|page| cx.frame_document(cx.page_main_frame(page)?))
+                .filter(|document| cx.node_id(*document) != cx.node_id(opener.get(cx.gc)))
+                .map(|document| cx.document_content_security_policies(document))
+                .collect()
+        });
+        let [popup] = opened.as_slice() else {
+            panic!("one window opened: {}", opened.len());
+        };
+        assert!(std::sync::Arc::ptr_eq(popup, &policies));
     }
 
     // `swap_remote_to_local` initial `about:blank` inherits parent's `originAgentCluster`.

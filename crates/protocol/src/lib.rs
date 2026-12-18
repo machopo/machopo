@@ -56,6 +56,7 @@ mod big_buffer;
 pub mod blob;
 pub mod bounded;
 pub mod broadcast_channel;
+pub mod content_security_policy;
 pub mod control_channel;
 pub mod devtools_network;
 pub mod font;

@@ -1,7 +1,7 @@
 # RFC 0238：CSP 的底座
 
 - 開始日期：2026-12-18
-- 狀態：🚧 已排程：2026-12-18（已決定的事項第 1 到 3 條；第 1 段進行中）
+- 狀態：🚧 已排程：2026-12-18（已決定的事項第 1 到 5 條；第 1、2 段完成）
 - 進度和驗收：`progress.md`
 - 路線圖：RFC 0237 的 P1（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 
@@ -75,11 +75,14 @@ Content-Security-Policy: default-src 'self'
 ### policy 帶著走（第 2 段）
 
 - **Browser**：commit 時從最後的回應解析 CSP（現在 `frame-ancestors` 已經在同一個地方解析，改成解析一次、兩處用），放進文件的 policy 容器。local scheme 的文件照現有的規則繼承：`about:blank` 和 `data:` 拿發起者的、`about:srcdoc` 拿 parent 的、`blob:` 拿做它的文件的、history 回去的用那一筆存的。這些現在 COEP 和 referrer policy 已經在走，CSP 跟著同一個容器。
-- **`CommitNavigation`** 帶這份文件的 policy；worker 的建立訊息帶 worker 的（network scheme 的 worker 用它自己的回應的，local scheme 的用 owner 的，照 Chromium）。
-- **renderer**：文件和 worker 的 global 各有一份；查的時候從這裡拿。
+- **`CommitNavigation`** 帶這份文件的 policy；shared worker 的啟動訊息（`SharedWorkerInit`）帶 worker 的（network scheme 的 worker 用它自己的回應的，local scheme 的用 owner 的，照 Chromium）。
+- **dedicated worker 沒有啟動訊息可以帶**（做的時候改的）：它的腳本是 renderer 透過 Browser 的 loader 抓的，回應的 header 本來就到 renderer，Browser 沒有另外送一則「開始」。所以 renderer 照 `Referrer-Policy` 現在的做法自己算：network scheme 的腳本用同一個 parser 解析回應的 header、套同一個上限，local scheme 的拿 owner 的；Browser 在腳本的回應的 head 到的時候算同一份，記在 worker 的 loader 上（`WorkerScriptCheck::check_head`，和 COEP、`Referrer-Policy` 一起），超過上限時讓載入失敗。兩邊對同一份 header 跑同一段程式，結果一樣；不一樣的只有 `blob:` URL 的腳本（Browser 用做出 URL 的文件的，renderer 手上只有 owner 的），記在 `docs/limitations.md`。要兩邊完全一致得加一則訊息或讓腳本的回應帶著 Browser 算好的 policy，等 `worker-src` 那一份（P2）需要時一起看。
+- **renderer**：文件和 worker 的 global 各有一份；查的時候從這裡拿。renderer 自己做的文件（子 frame 和 `window.open` 的初始 `about:blank`、`javascript:` URL 的文件）拿做出它的文件的同一份清單。
+- **線上的型別**（`protocol::content_security_policy`）：每份 policy 是原文（`BoundedString`，上限是第 4 條的 64 KiB）、是不是 report-only、是不是 `<meta>` 來的、`'self'` 的 scheme、host、port；一份文件的是 `BoundedVec`（32 份）加一個旗標 `and_deny_all`。轉換不會失敗：Browser 已經把文件的 policy 收進上限裡，萬一有一份 enforce 的帶不過去（原文太長、份數太多、`'self'` 的 host 超過 255 bytes），不是漏掉它，而是立起旗標，收的那一側補一份什麼都不准的 policy。不選讓轉換回 `Result`：呼叫的地方（commit、worker 啟動）在上限檢查之後，那個錯誤分支走不到、也測不到；旗標讓「帶不過去」在型別裡有一個安全的結果。
+- **解析時的訊息誰說**：Browser 留著的 policy 不帶訊息（`Policy::without_errors`），renderer 再解析一次時有，第 3 段由它說到 console。理由：訊息的長度沒有上限的保證（一份 64 KiB 的 policy 可以有上千則），Browser 留著要算進每個 frame、loader、history 的記憶體，而它自己不說。
 - **`'self'` 是誰**：繼承來的 policy 的 `'self'` 是原本那份文件的 origin（Chromium 的 `self_origin` 存在每一份 policy 上），不是繼承它的文件的。
 
-線上傳每份 policy 的原文（已決定的事項第 2 條）。超過上限怎麼辦、policy 容器不再是 `Copy` 之後誰擁有，在第 2 段開始時定。
+線上傳每份 policy 的原文（已決定的事項第 2 條）；上限和超過時怎麼辦是第 4 條，誰擁有是第 5 條。
 
 ### `<meta>`、Report-Only、`img-src` 和違規（第 3 段）
 
@@ -93,7 +96,7 @@ Content-Security-Policy: default-src 'self'
 ### 測試
 
 - **第 1 段**：`site` 的單元測試（解析、比對、fallback；Chromium 的 `csp_source_unittest.cc`、`csp_source_list_unittest.cc` 的案例照搬）；`frame_ancestors.rs` 現有的測試和 WPT 的 `content-security-policy/frame-ancestors/` 不變。
-- **第 2 段**：Browser 加假的 renderer：每一種繼承（`about:blank`、`srcdoc`、`data:`、`blob:`、history、兩種 worker）commit 時帶的 policy 對不對；`protocol` 的上限的測試；`sanity.py boundary`。
+- **第 2 段**：Browser 的整合測試（真的 renderer）看 frame tree 上每一種繼承的 policy 對不對（`about:blank`、`srcdoc`、`data:`、`blob:`、`javascript:`、history），和超過上限的回應被拒絕；Browser 的單元測試看 commit 的訊息和 shared worker 的啟動訊息帶的 policy、worker 的三種腳本；`protocol` 的上限和來回的測試；renderer、`dom_api`、`dom_js` 的測試看文件和 worker 的 global 拿到的；`shell` 的端到端看 console 的訊息和錯誤頁；`sanity.py boundary`。
 - **第 3 段**：`dom_api`、`dom_js` 對假的 `LoadSink`（被擋的圖片沒有送出請求、轉址不跟、事件的每個欄位）；端到端的 console 訊息；WPT 的 `content-security-policy/` 的 `parsing/`、`meta/`、`inheritance/`、`generic/`、`securitypolicyviolation/`、`img-src/`、`blob/`（只用得到 `img-src` 和 `default-src` 的那些會過，其餘記成預期失敗，P2、P3 再收）。
 - 每一段：mutation test。
 
@@ -130,10 +133,17 @@ RFC 0237 的 `details.md` 的「三家的做法」。這份另外讀的（Chromi
 1. **這份帶 `img-src` 和 `default-src` 的 fallback**：RFC 0237 的路線圖原本寫 P1 不加新的 directive。理由：歸 P1 的 WPT 目錄大多靠 `img-src` 驗（出現的次數：`parsing/` 54、`generic/` 31、`inheritance/` 24、`securitypolicyviolation/` 23、`meta/` 9），沒有 directive 的話這份的 WPT 跑不出結果，違規的三個出口也沒有人呼叫；圖片的出發點只有一個（`dom_api` 的 `image.rs`，含 CSS 的圖片），轉址 renderer 每一跳都看得到，沒有 nonce 和 inline 的問題。不選不帶：`<meta>`、繼承、事件接錯了要到 P2 才知道。不選再帶 `script-src` 的網址部分：那幾個目錄的 `script-src` 大多是 inline 和 nonce 的（P3），而且 script 有四個出發點。
 2. **線上傳原文，兩邊用同一份 parser 各解析一次**：每份 policy 是一個有上限的字串，加上它是 header 還是 `<meta>` 來的、是不是 Report-Only、`'self'` 的 origin。改了 RFC 0237 的第 3 條裡「傳解析過的結構」那一句，其餘不變（parser 只有一份，檢查在哪一邊）。理由：事件的 `originalPolicy` 和報告要整份的原文，原文不管怎樣都要傳（Chromium 的結構是原文和解析過的都帶）；解析過的結構有四層（policy、directive、來源、字串），每一層都要一個上限和「超過了怎麼辦」，原文只有一層；`<meta>` 是 renderer 送給 Browser 的，送結構的話 Browser 要驗它是不是 parser 產得出來的，送原文的話 Browser 自己 parse。Firefox 和 WebKit 也傳原文。代價：renderer 每次 commit 多解析一次，第 2 段量。不選傳解析過的結構加原文（Chromium）：多一組線上的型別、兩個方向的轉換和一套驗證；Chromium 這樣做的理由推測是它的 parser 在 network service、Blink 用另一套字串型別（推測，原始碼裡沒有讀到寫明的），machopo 都沒有。不選只傳解析過的：`originalPolicy` 做不出來。
 3. **型別和 parser 放 `site` 的新模組 `csp`**：Permissions Policy 和 Referrer Policy 的 parser 已經在 `site`，`net`、`browser`、`protocol`、`dom`、`dom_api`、`renderer` 都已經依賴它；照它的 Permissions Policy 模組開 panic 類的 lint。hash 來源解 base64 用 workspace 已經有的 `base64`。不選新的 crate：多一個 crate 要加進依賴的圖和 lint 的清單，同類的 policy 分兩個地方放。不選放 `protocol`：它是線上的型別，不放 parser 和比對。
+4. **上限：每份 policy 的原文 64 KiB，一份文件最多 32 份（header 和 `<meta>` 合計）；超過時收緊，不放寬**（第 2 段開始時）：
+   - header 來的 enforce 的 policy 超過（太長，或份數超過）：導覽失敗、顯示錯誤頁，和 `frame-ancestors` 擋回應是同一個地方；worker 的 script 的回應也一樣，當成載入失敗。
+   - `<meta>` 來的超過：那一份換成「全部不准」的 policy（第 3 段）。
+   - Report-Only 的超過：丟掉、console 一條訊息，它本來就不擋東西。
+   - 依據：三家的 CSP 程式裡都沒有自己的上限（讀過的檔案裡找不到），header 的由 HTTP 的 header 上限擋著（machopo 用 hyper 的預設：HTTP/1 整個 head 8192 + 4096 × 100 bytes，HTTP/2 的 header list 16 KiB），`<meta>` 的三家都沒有；machopo 跨 process 的每個欄位都要有上限。HTTP Archive 的 Web Almanac 2021 的 Security 一章：CSP 的 header 中位數 75 bytes、第 90 百分位 389 bytes（desktop）、最長的 43,488 bytes，所以 64 KiB；32 份沒有數據，是估的（一個 commit 最壞多帶 2 MiB）。
+   - 不選一律換成「全部不准」：一條規則，但 P2、P3 做完之前它只擋得住圖片，頁面壞掉又沒有錯誤頁說明。不選靠 HTTP library 的上限：上限綁在別人的預設值上，`<meta>` 還是要另外定。
+5. **policy 容器裡放不可變的共用清單（`Arc<[Policy]>`）**（第 2 段開始時）：`PolicyContainer` 不再是 `Copy`；複製只加計數，`<meta>` 加一份時換一個新的清單。用 `Arc` 的理由：沒有單一的擁有者（frame 的節點、它的每個 loader、`blob:` URL、history 的一筆、worker 都拿著，`blob:` URL 和 history 活得比文件久），loader 的表和 `blob:` 的登記表 IO thread 也讀。不選每次深複製（Chromium 的 `mojo::Clone`；Firefox 的 `InitFromOther` 和 WebKit 的 `copyStateFrom` 是拿原文重新解析，也是各自一份）：每個 loader、每個 `blob:` URL 都複製一份原文和解析的結果。不選容器維持 `Copy`、只放編號、policy 放 Browser 的表：什麼時候釋放要自己管，等於手寫計數，IO thread 讀表要鎖。
 
 ## 待決定
 
-- 第 2 段開始時：policy 的份數和每份的長度的上限、超過時怎麼辦（丟掉一份 policy 等於放寬，不行）；policy 容器不再是 `Copy` 之後誰擁有。
+- 沒有。線上的 `'self'` 是 scheme、host、port 三個欄位（parser 吃的那三個）；`report-uri` 的相對 URL 對什麼解析留給 R。
 
 ## 之後的可能
 

@@ -4,7 +4,7 @@
 //! `X-Frame-Options`, which an enforced `frame-ancestors` overrides; and
 //! what the throttle tells the consoles of it, word for word.
 
-use site::csp::{self, Directive, Disposition, SourceList};
+use site::csp::{Directive, Disposition, Policy, SourceList};
 use url::{Origin, Url};
 
 /// Why a response is refused its frame.
@@ -118,9 +118,11 @@ fn violation(origin: &Origin, disposition: Disposition, list: &SourceList) -> St
     text
 }
 
-/// Whether the response at `url` with `headers` (names lowercase) may be
-/// shown in a child frame whose ancestors, from its parent up to the top,
-/// are of `ancestors`, and what the consoles are told of it. Each
+/// Whether the response at `url` with `headers` (names lowercase) and
+/// `policies` (its headers', parsed by the caller, which keeps them for
+/// the document) may be shown in a child frame whose ancestors, from its
+/// parent up to the top, are of `ancestors`, and what the consoles are
+/// told of it. Each
 /// ancestor, from the parent up, is checked against every policy's
 /// `frame-ancestors` (CSP3's "frame-ancestors Navigation Response Check"),
 /// each violation told to it: the first an enforced one doesn't allow
@@ -128,14 +130,18 @@ fn violation(origin: &Origin, disposition: Disposition, list: &SourceList) -> St
 /// refuses nothing. With an enforced `frame-ancestors`, `X-Frame-Options`
 /// counts for nothing, its messages too; else it decides. A main frame's
 /// response, of no ancestors, is never refused.
-pub fn check(url: &Url, headers: &[(String, String)], ancestors: &[Origin]) -> Checked {
+pub fn check(
+    url: &Url,
+    headers: &[(String, String)],
+    policies: &[Policy],
+    ancestors: &[Origin],
+) -> Checked {
     let mut checked = Checked::default();
     if ancestors.is_empty() {
         return checked;
     }
     let origin = url.origin();
-    let policies = csp::of_response(url, headers);
-    let policies: Vec<(&csp::Policy, &SourceList)> = policies
+    let policies: Vec<(&Policy, &SourceList)> = policies
         .iter()
         .filter_map(|policy| Some((policy, policy.governing(Directive::FrameAncestors)?.list)))
         .collect();
@@ -220,13 +226,25 @@ pub fn check(url: &Url, headers: &[(String, String)], ancestors: &[Origin]) -> C
 mod tests {
     use super::*;
 
+    /// `check` of the response's own policies, as the browser parses them.
+    fn check_response(url: &Url, headers: &[(String, String)], ancestors: &[Origin]) -> Checked {
+        check(
+            url,
+            headers,
+            &site::csp::of_response(url, headers),
+            ancestors,
+        )
+    }
+
     /// `check`'s refusal, as a result.
     fn refusal(
         url: &Url,
         headers: &[(String, String)],
         ancestors: &[Origin],
     ) -> Result<(), Refused> {
-        check(url, headers, ancestors).refused.map_or(Ok(()), Err)
+        check_response(url, headers, ancestors)
+            .refused
+            .map_or(Ok(()), Err)
     }
 
     fn origin(url: &str) -> Origin {
@@ -395,7 +413,7 @@ mod tests {
     /// `ancestors`, checked.
     fn checked(pairs: &[(&str, &str)], ancestors: &[&str]) -> Checked {
         let ancestors: Vec<Origin> = ancestors.iter().map(|url| origin(url)).collect();
-        check(
+        check_response(
             &Url::parse("https://a.example/x").unwrap(),
             &headers(pairs),
             &ancestors,
@@ -512,7 +530,7 @@ mod tests {
     /// scheme.
     #[test]
     fn a_star_that_didnt_match_has_a_note() {
-        let checked = check(
+        let checked = check_response(
             &Url::parse("https://a.example/x").unwrap(),
             &headers(&[("content-security-policy", "frame-ancestors * 'self'")]),
             &[Origin::new_opaque()],

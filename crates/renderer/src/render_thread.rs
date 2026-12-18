@@ -2871,6 +2871,7 @@ impl RenderThread {
                 referrer,
                 referrer_policy,
                 permissions_policy,
+                content_security_policies,
             } => {
                 // Adopt browser-exported blob grants before any early return so
                 // detached-root or stale commits release them cleanly.
@@ -2932,6 +2933,9 @@ impl RenderThread {
                     referrer,
                     referrer_policy,
                     permissions_policy,
+                    // Parsed again here, by the parser the browser read
+                    // them with.
+                    content_security_policies: content_security_policies.to_site().into(),
                     answer,
                 };
                 if let Some(mut active) = self.active_root(target) {
@@ -3822,6 +3826,7 @@ impl ActiveRoot<'_> {
             referrer,
             referrer_policy,
             permissions_policy,
+            content_security_policies,
             answer,
         } = commit;
         let time_origin = self
@@ -3883,6 +3888,7 @@ impl ActiveRoot<'_> {
                 &referrer,
                 referrer_policy,
                 &permissions_policy,
+                &content_security_policies,
                 answer,
             )
         } else {
@@ -3918,6 +3924,7 @@ impl ActiveRoot<'_> {
                     referrer: &referrer,
                     referrer_policy,
                     permissions_policy: &permissions_policy,
+                    content_security_policies: &content_security_policies,
                 },
             )
         };
@@ -4010,6 +4017,7 @@ impl ActiveRoot<'_> {
         referrer: &str,
         referrer_policy: protocol::network::ReferrerPolicy,
         permissions_policy: &protocol::permissions_policy::WirePermissionsPolicy,
+        content_security_policies: &Arc<[site::csp::Policy]>,
         answer: Responder<BrowserSender>,
     ) -> bool {
         if self
@@ -4047,6 +4055,7 @@ impl ActiveRoot<'_> {
             referrer,
             referrer_policy,
             permissions_policy,
+            content_security_policies,
             answer,
         );
         true
@@ -5411,6 +5420,7 @@ mod tests {
             referrer: String::new(),
             referrer_policy: protocol::network::ReferrerPolicy::Default,
             permissions_policy: protocol::permissions_policy::WirePermissionsPolicy::default(),
+            content_security_policies: Default::default(),
         }
     }
 
@@ -6781,6 +6791,102 @@ mod tests {
                 .iter()
                 .any(|e| e == &format!("set_remote_frame_surface:{remote}:true:false"))
         );
+    }
+
+    /// A committed document has the Content Security Policies its commit
+    /// carries, parsed again here with the `'self'` they were sent with
+    /// (not the document's own URL's); the next document has its own
+    /// commit's, none for a commit of none.
+    #[test]
+    fn a_committed_document_has_its_commits_content_security_policies() {
+        use protocol::content_security_policy::WireContentSecurityPolicies;
+        use site::csp::{Delivery, Directive, Disposition, Policy, SelfSource};
+
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let root = LocalFrameToken([0xC1; 16]);
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::CreateLocalRoot {
+                local_root: root,
+                devtools_frame_token: DevToolsFrameToken([0xC2; 16]),
+                page: PageToken(11),
+                is_main_frame: true,
+                parent: None,
+                replication: FrameReplicationState::default(),
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: 1,
+                },
+                visual_properties: VisualProperties::default(),
+                hidden: false,
+                focused: true,
+                is_focused_frame: true,
+                replaces: None,
+                opener: None,
+                opened_by_script: false,
+            },
+        ));
+        let committed_policies = |thread: &mut RenderThread| -> Arc<[Policy]> {
+            let active = thread.active_root(root).unwrap();
+            let document = active
+                .root
+                .render_frames
+                .top_document()
+                .unwrap()
+                .node()
+                .clone();
+            active
+                .engine
+                .as_mut()
+                .unwrap()
+                .dom_mut()
+                .read(|cx| cx.document_content_security_policies(document.get(cx.gc)))
+        };
+        // The policies of an `about:blank`'s creator, at another origin.
+        let creator = SelfSource::new("https", "creator.test", Some(8443));
+        let sent = [
+            Policy::parse(
+                "img-src 'self'; nonsense",
+                Disposition::Enforce,
+                Delivery::Header,
+                &creator,
+            ),
+            Policy::parse(
+                "font-src 'none'",
+                Disposition::Report,
+                Delivery::Meta,
+                &creator,
+            ),
+        ];
+        let mut commit = commit_msg(root, 1, "https://a.test/");
+        if let RendererMsg::CommitNavigation {
+            content_security_policies,
+            ..
+        } = &mut commit
+        {
+            *content_security_policies = WireContentSecurityPolicies::from_site(&sent);
+        }
+        assert!(thread.handle_message(Some(root), commit));
+        let got = committed_policies(&mut thread);
+        assert_eq!(got.as_ref(), sent.as_slice());
+        assert_eq!(got[0].self_source(), &creator);
+        assert_eq!(got[0].value(Directive::ImgSrc), Some("'self'"));
+        assert_eq!(got[0].errors().len(), 1, "told again, for the console");
+        assert_eq!(got[1].disposition(), Disposition::Report);
+        assert_eq!(got[1].delivery(), Delivery::Meta);
+
+        assert!(thread.handle_message(Some(root), commit_msg(root, 2, "https://a.test/next")));
+        assert!(committed_policies(&mut thread).is_empty());
+
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DestroyLocalRoot {
+                local_root: root,
+                swap: None,
+                retire_epoch: 0,
+            },
+        ));
+        shutdown_test_thread(thread);
     }
 
     #[test]

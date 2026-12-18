@@ -1,0 +1,619 @@
+# Step 2: the policies in the policy container, on the wire, and in the
+# renderer's documents and workers.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "site", "csp::"]
+timeout = 600
+
+# --- site::csp: the limits ---
+
+[[mutant]]
+name = "a policy at the text limit is over it"
+file = "crates/site/src/csp.rs"
+from = '''        if policy.text.len() > MAX_POLICY_TEXT_BYTES {
+            if enforced {'''
+to = '''        if policy.text.len() >= MAX_POLICY_TEXT_BYTES {
+            if enforced {'''
+
+[[mutant]]
+name = "no text limit"
+file = "crates/site/src/csp.rs"
+from = '''        if policy.text.len() > MAX_POLICY_TEXT_BYTES {
+            if enforced {'''
+to = '''        if false {
+            if enforced {'''
+
+[[mutant]]
+name = "an enforced policy too long is left out"
+file = "crates/site/src/csp.rs"
+from = '''            if enforced {
+                return Err(OverLimit::PolicyTooLong);
+            }'''
+to = '''            if false {
+                return Err(OverLimit::PolicyTooLong);
+            }'''
+
+[[mutant]]
+name = "a report-only policy too long refuses"
+file = "crates/site/src/csp.rs"
+from = '''            if enforced {
+                return Err(OverLimit::PolicyTooLong);
+            }'''
+to = '''            if true {
+                return Err(OverLimit::PolicyTooLong);
+            }'''
+
+[[mutant]]
+name = "a report-only policy too long is kept"
+file = "crates/site/src/csp.rs"
+from = '''                "A report-only Content Security Policy is longer than {MAX_POLICY_TEXT_BYTES} bytes and was ignored."
+            ));
+            continue;'''
+to = '''                "A report-only Content Security Policy is longer than {MAX_POLICY_TEXT_BYTES} bytes and was ignored."
+            ));
+'''
+
+[[mutant]]
+name = "the room is one more"
+file = "crates/site/src/csp.rs"
+from = '''        if fitted.policies.len() >= room {'''
+to = '''        if fitted.policies.len() > room {'''
+
+[[mutant]]
+name = "no room limit"
+file = "crates/site/src/csp.rs"
+from = '''        if fitted.policies.len() >= room {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "an enforced policy past the room is left out"
+file = "crates/site/src/csp.rs"
+from = '''            if enforced {
+                return Err(OverLimit::TooManyPolicies);
+            }'''
+to = '''            if false {
+                return Err(OverLimit::TooManyPolicies);
+            }'''
+
+[[mutant]]
+name = "a report-only policy past the room refuses"
+file = "crates/site/src/csp.rs"
+from = '''            if enforced {
+                return Err(OverLimit::TooManyPolicies);
+            }'''
+to = '''            if true {
+                return Err(OverLimit::TooManyPolicies);
+            }'''
+
+[[mutant]]
+name = "a report-only policy past the room is kept"
+file = "crates/site/src/csp.rs"
+from = '''                "A document has at most {MAX_POLICIES} Content Security Policies: a report-only one was ignored."
+            ));
+            continue;'''
+to = '''                "A document has at most {MAX_POLICIES} Content Security Policies: a report-only one was ignored."
+            ));
+'''
+
+[[mutant]]
+name = "without_errors keeps them"
+file = "crates/site/src/csp.rs"
+from = '''    pub fn without_errors(mut self) -> Self {
+        self.errors = Vec::new();'''
+to = '''    pub fn without_errors(mut self) -> Self {
+        '''
+
+[[mutant]]
+name = "deny_all leaves base-uri"
+file = "crates/site/src/csp.rs"
+from = '''        "default-src 'none'; base-uri 'none'; form-action 'none'",'''
+to = '''        "default-src 'none'; form-action 'none'",'''
+
+[[mutant]]
+name = "deny_all leaves form-action"
+file = "crates/site/src/csp.rs"
+from = '''        "default-src 'none'; base-uri 'none'; form-action 'none'",'''
+to = '''        "default-src 'none'; base-uri 'none'",'''
+
+[[mutant]]
+name = "deny_all leaves default-src"
+file = "crates/site/src/csp.rs"
+from = '''        "default-src 'none'; base-uri 'none'; form-action 'none'",'''
+to = '''        "base-uri 'none'; form-action 'none'",'''
+
+[[mutant]]
+name = "deny_all only reports"
+file = "crates/site/src/csp.rs"
+from = '''        "default-src 'none'; base-uri 'none'; form-action 'none'",
+        Disposition::Enforce,'''
+to = '''        "default-src 'none'; base-uri 'none'; form-action 'none'",
+        Disposition::Report,'''
+
+[[mutant]]
+name = "a self scheme at the limit is none"
+file = "crates/site/src/csp.rs"
+from = '''        if scheme.len() > MAX_SELF_SCHEME_BYTES || host.len() > MAX_SELF_HOST_BYTES {'''
+to = '''        if scheme.len() >= MAX_SELF_SCHEME_BYTES || host.len() > MAX_SELF_HOST_BYTES {'''
+
+[[mutant]]
+name = "a self host at the limit is none"
+file = "crates/site/src/csp.rs"
+from = '''        if scheme.len() > MAX_SELF_SCHEME_BYTES || host.len() > MAX_SELF_HOST_BYTES {'''
+to = '''        if scheme.len() > MAX_SELF_SCHEME_BYTES || host.len() >= MAX_SELF_HOST_BYTES {'''
+
+[[mutant]]
+name = "no self scheme limit"
+file = "crates/site/src/csp.rs"
+from = '''        if scheme.len() > MAX_SELF_SCHEME_BYTES || host.len() > MAX_SELF_HOST_BYTES {'''
+to = '''        if host.len() > MAX_SELF_HOST_BYTES {'''
+
+[[mutant]]
+name = "no self host limit"
+file = "crates/site/src/csp.rs"
+from = '''        if scheme.len() > MAX_SELF_SCHEME_BYTES || host.len() > MAX_SELF_HOST_BYTES {'''
+to = '''        if scheme.len() > MAX_SELF_SCHEME_BYTES {'''
+
+# --- protocol: the wire type ---
+
+[[mutant]]
+name = "wire: a report-only policy crosses enforced"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            report_only: policy.disposition() == Disposition::Report,'''
+to = '''            report_only: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: an enforced policy crosses report-only"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            report_only: policy.disposition() == Disposition::Report,'''
+to = '''            report_only: true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: a meta policy crosses as a header's"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            from_meta: policy.delivery() == Delivery::Meta,'''
+to = '''            from_meta: false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: a header policy crosses as a meta's"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            from_meta: policy.delivery() == Delivery::Meta,'''
+to = '''            from_meta: true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: self's port is left"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            self_port: own.port(),'''
+to = '''            self_port: None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: self's host is read as its scheme"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''                self.self_scheme.as_str(),
+                self.self_host.as_str(),'''
+to = '''                self.self_scheme.as_str(),
+                self.self_scheme.as_str(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: self's port isn't read"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''                self.self_host.as_str(),
+                self.self_port,'''
+to = '''                self.self_host.as_str(),
+                None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: read back as report-only"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            if self.report_only {
+                Disposition::Report
+            } else {
+                Disposition::Enforce
+            },'''
+to = '''            if self.report_only {
+                Disposition::Report
+            } else {
+                Disposition::Report
+            },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: read back as enforced"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            if self.report_only {
+                Disposition::Report
+            } else {
+                Disposition::Enforce
+            },'''
+to = '''            if self.report_only {
+                Disposition::Enforce
+            } else {
+                Disposition::Enforce
+            },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: read back as a header's"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            if self.from_meta {
+                Delivery::Meta
+            } else {
+                Delivery::Header
+            },'''
+to = '''            if self.from_meta {
+                Delivery::Header
+            } else {
+                Delivery::Header
+            },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: an enforced policy that can't be carried is left out"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            wire.and_deny_all |= enforced && !carried;'''
+to = '''            wire.and_deny_all |= false;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: a report-only policy that can't be carried denies all"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            wire.and_deny_all |= enforced && !carried;'''
+to = '''            wire.and_deny_all |= !carried;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: every enforced policy denies all"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            wire.and_deny_all |= enforced && !carried;'''
+to = '''            wire.and_deny_all |= enforced;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: the flag is the last policy's"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            wire.and_deny_all |= enforced && !carried;'''
+to = '''            wire.and_deny_all = enforced && !carried;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: the flag adds nothing"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''        if self.and_deny_all {
+            policies.push'''
+to = '''        if false {
+            policies.push'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+[[mutant]]
+name = "wire: deny all is always added"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''        if self.and_deny_all {
+            policies.push'''
+to = '''        if true {
+            policies.push'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "content_security_policy"]
+
+# --- browser: a document's policies ---
+
+[[mutant]]
+name = "browser: a response's policies aren't limited"
+file = "crates/browser/src/web_contents.rs"
+from = '''        let policies = site::csp::fit(
+            site::csp::of_headers(&self_source, &head.headers),
+            site::csp::MAX_POLICIES,
+        );'''
+to = '''        let policies = site::csp::fit(
+            site::csp::of_headers(&self_source, &head.headers),
+            usize::MAX,
+        );'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "browser: a response's policies have no self"
+file = "crates/browser/src/web_contents.rs"
+from = '''            |url| site::csp::SelfSource::of_url(&url),
+        );
+        let policies = site::csp::fit('''
+to = '''            |_| site::csp::SelfSource::new("", "", None),
+        );
+        let policies = site::csp::fit('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "browser: a document has no policies"
+file = "crates/browser/src/web_contents.rs"
+from = '''                content_security_policies: policies
+                    .into_iter()
+                    .map(site::csp::Policy::without_errors)
+                    .collect(),'''
+to = '''                content_security_policies: policies
+                    .into_iter()
+                    .map(site::csp::Policy::without_errors)
+                    .take(0).collect(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "browser: a document's policies keep what parsing said"
+file = "crates/browser/src/web_contents.rs"
+from = '''                content_security_policies: policies
+                    .into_iter()
+                    .map(site::csp::Policy::without_errors)
+                    .collect(),'''
+to = '''                content_security_policies: policies
+                    .into_iter()
+
+                    .collect(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::"]
+
+[[mutant]]
+name = "browser: what was left out isn't said"
+file = "crates/browser/src/web_contents.rs"
+from = '''        deferred.extend(left_out);'''
+to = '''        drop(left_out);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "a_content_security_policy_past_the_limits"]
+
+[[mutant]]
+name = "browser: a commit carries no policies"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                    &document.policy_container.content_security_policies,'''
+to = '''                    &[],'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "content_security_policies"]
+
+# --- browser: a worker's policies ---
+
+[[mutant]]
+name = "worker: a blob script's are its owner's"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        Ok(blob_maker
+            .unwrap_or(owner)
+            .content_security_policies
+            .clone())'''
+to = '''        Ok(Some(owner)
+            .unwrap_or(owner)
+            .content_security_policies
+            .clone())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "a_workers_policies"]
+
+[[mutant]]
+name = "worker: a blob script's are its response's"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    if scheme == Ok("blob") {
+        Ok(blob_maker
+            .unwrap_or(owner)'''
+to = '''    if false {
+        Ok(blob_maker
+            .unwrap_or(owner)'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "a_workers_policies"]
+
+[[mutant]]
+name = "worker: a data script's are its response's"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    } else if matches!(scheme, Ok("about" | "data")) {
+        Ok(owner.content_security_policies.clone())'''
+to = '''    } else if matches!(scheme, Ok("about")) {
+        Ok(owner.content_security_policies.clone())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "a_workers_policies"]
+
+[[mutant]]
+name = "worker: an about script's are its response's"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    } else if matches!(scheme, Ok("about" | "data")) {
+        Ok(owner.content_security_policies.clone())'''
+to = '''    } else if matches!(scheme, Ok("data")) {
+        Ok(owner.content_security_policies.clone())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "a_workers_policies"]
+
+[[mutant]]
+name = "worker: a script's policies have no self"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            |_| site::csp::SelfSource::new("", "", None),
+            site::csp::SelfSource::of_url,
+        );'''
+to = '''            |_| site::csp::SelfSource::new("", "", None),
+            |_| site::csp::SelfSource::new("", "", None),
+        );'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "a_workers_policies"]
+
+[[mutant]]
+name = "worker: a script's policies aren't limited"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            site::csp::of_headers(&self_source, headers),
+            site::csp::MAX_POLICIES,
+        )?;'''
+to = '''            site::csp::of_headers(&self_source, headers),
+            usize::MAX,
+        )?;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "a_workers_policies"]
+
+[[mutant]]
+name = "worker: a script's policies keep what parsing said"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        Ok(fitted
+            .policies
+            .into_iter()
+            .map(site::csp::Policy::without_errors)
+            .collect())'''
+to = '''        Ok(fitted
+            .policies
+            .into_iter()
+
+            .collect())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "a_workers_policies"]
+
+[[mutant]]
+name = "worker: the head's policies aren't kept"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        self.content_security_policies.get_or_init(|| policies);'''
+to = '''        drop(policies);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "a_workers_"]
+
+[[mutant]]
+name = "worker: its requests go by its owner's policies"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            content_security_policies: self.content_security_policies.get().map_or_else('''
+to = '''            content_security_policies: None::<&Arc<[site::csp::Policy]>>.map_or_else('''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "shared worker: its start carries no policies"
+file = "crates/browser/src/shared_worker.rs"
+from = '''            protocol::content_security_policy::WireContentSecurityPolicies::from_site(
+                &content_security_policies,
+            );'''
+to = '''            protocol::content_security_policy::WireContentSecurityPolicies::from_site(
+                &[],
+            );'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+[[mutant]]
+name = "shared worker: its policies are its owner's"
+file = "crates/browser/src/shared_worker.rs"
+from = '''            &owner_params.policy_container,
+            blob_maker.as_ref(),
+        ) else {
+            tracing::warn!(url = %response.head.url, "a shared worker's policies refused");'''
+to = '''            &owner_params.policy_container,
+            None,
+        ) else {
+            tracing::warn!(url = %response.head.url, "a shared worker's policies refused");'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "shared_worker::"]
+
+# --- renderer: documents ---
+
+[[mutant]]
+name = "renderer: a commit's policies are dropped"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                    content_security_policies: content_security_policies.to_site().into(),'''
+to = '''                    content_security_policies: Vec::new().into(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "content_security_policies"]
+
+[[mutant]]
+name = "renderer: a document isn't given its policies"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''        cx.set_document_content_security_policies(document, content_security_policies);'''
+to = '''        drop(content_security_policies);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "content_security_policies"]
+
+# --- renderer: workers ---
+
+[[mutant]]
+name = "renderer worker: a blob script's are its response's"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    if matches!(url.scheme(), "blob" | "about" | "data") {
+        return Arc::clone(owner);'''
+to = '''    if matches!(url.scheme(), "about" | "data") {
+        return Arc::clone(owner);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "a_dedicated_workers_policies"]
+
+[[mutant]]
+name = "renderer worker: a data script's are its response's"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    if matches!(url.scheme(), "blob" | "about" | "data") {
+        return Arc::clone(owner);'''
+to = '''    if matches!(url.scheme(), "blob" | "about") {
+        return Arc::clone(owner);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "a_dedicated_workers_policies"]
+
+[[mutant]]
+name = "renderer worker: an about script's are its response's"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    if matches!(url.scheme(), "blob" | "about" | "data") {
+        return Arc::clone(owner);'''
+to = '''    if matches!(url.scheme(), "blob" | "data") {
+        return Arc::clone(owner);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "a_dedicated_workers_policies"]
+
+[[mutant]]
+name = "renderer worker: every script's are its owner's"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''    if matches!(url.scheme(), "blob" | "about" | "data") {
+        return Arc::clone(owner);'''
+to = '''    if true {
+        return Arc::clone(owner);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "a_dedicated_workers_policies"]
+
+[[mutant]]
+name = "renderer worker: a script's policies aren't limited"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        site::csp::of_response(url, headers),
+        site::csp::MAX_POLICIES,'''
+to = '''        site::csp::of_response(url, headers),
+        usize::MAX,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "a_dedicated_workers_policies"]
+
+[[mutant]]
+name = "renderer worker: over the limit allows everything"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        Err(_) => [site::csp::deny_all(&site::csp::SelfSource::of_url(url))].into(),'''
+to = '''        Err(_) => Arc::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "a_dedicated_workers_policies"]
+
+# --- dom, dom_api, dom_js: where the policies are kept and handed on ---
+
+[[mutant]]
+name = "dom_api: a child frame's blank has no policies"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''            // policy container (HTML's "create a new child navigable").
+            cx.set_document_content_security_policies(
+                doc,
+                cx.document_content_security_policies(parent_doc),'''
+to = '''            // policy container (HTML's "create a new child navigable").
+            cx.set_document_content_security_policies(
+                doc,
+                std::sync::Arc::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "content_security_policies"]
+
+[[mutant]]
+name = "dom_api: a swapped frame's blank has no policies"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                cx.document_content_security_policies(parent_doc),
+            );
+            crate::fill_initial_about_blank(cx, doc);'''
+to = '''                std::sync::Arc::default(),
+            );
+            crate::fill_initial_about_blank(cx, doc);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "content_security_policies"]
+
+[[mutant]]
+name = "dom_api: a worker is given no policies of its owner"
+file = "crates/dom_api/src/worker.rs"
+from = '''        owner_content_security_policies: cx.context_content_security_policies(context),'''
+to = '''        owner_content_security_policies: std::sync::Arc::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_api", "--test", "it", "content_security_policies"]
+
+[[mutant]]
+name = "dom_api: an opened window's blank has no policies"
+file = "crates/dom_api/src/frame.rs"
+from = '''        cx.set_document_content_security_policies(
+            new_document,
+            cx.document_content_security_policies(opener_doc),
+        );'''
+to = '''        cx.set_document_content_security_policies(
+            new_document,
+            std::sync::Arc::default(),
+        );'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "origin_agent_cluster_survives"]
+
+[[mutant]]
+name = "dom_js: a worker's global isn't given its policies"
+file = "crates/dom_js/src/worker.rs"
+from = '''            cx.set_worker_global_content_security_policies(
+                global,
+                params.content_security_policies,
+            );'''
+to = '''            drop(params.content_security_policies);
+
+
+'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "a_workers_global_has_its_policies"]
+
+[[mutant]]
+name = "dom: a worker's context has no policies"
+file = "crates/dom/src/execution_context.rs"
+from = '''            return self.worker_global_content_security_policies(global);'''
+to = '''            return std::sync::Arc::default();'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "a_workers_global_has_its_policies"]

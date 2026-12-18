@@ -975,6 +975,13 @@ pub(crate) fn open_new_window<H: ScriptHost>(
         let new_document = new_document?.get(cx.gc);
         fill_initial_about_blank(cx, new_document);
         cx.set_document_referrer_policy(new_document, cx.document_referrer_policy(opener_doc));
+        // Its initial `about:blank` has its opener's policy container, its
+        // Content Security Policies too (HTML's "create a new top-level
+        // traversable": its creator's).
+        cx.set_document_content_security_policies(
+            new_document,
+            cx.document_content_security_policies(opener_doc),
+        );
         if let Some(base) = creator_base_url {
             cx.set_about_base_url(new_document, base);
         }

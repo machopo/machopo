@@ -60,6 +60,8 @@ pub(super) struct NavigationCommit {
     pub(super) referrer_policy: protocol::network::ReferrerPolicy,
     /// Browser-authoritative Permissions Policy of the committed document.
     pub(super) permissions_policy: protocol::permissions_policy::WirePermissionsPolicy,
+    /// The document's Content Security Policies, parsed from the commit's.
+    pub(super) content_security_policies: std::sync::Arc<[site::csp::Policy]>,
     /// What answers the commit, the browser's request: the frame's
     /// `DidCommitNavigation`; let go of unanswered (the commit was
     /// dropped), the browser hears the request failed.

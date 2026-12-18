@@ -811,6 +811,10 @@ impl RendererHandle {
                 referrer: document.referrer,
                 referrer_policy: document.policy_container.referrer_policy,
                 permissions_policy: params.permissions_policy,
+                content_security_policies:
+                    protocol::content_security_policy::WireContentSecurityPolicies::from_site(
+                        &document.policy_container.content_security_policies,
+                    ),
             },
         );
         sent.map(|()| completer)
@@ -1034,6 +1038,8 @@ struct Worker {
     embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
     /// Set alongside `embedder_policy` when the main script response arrives.
     referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
+    /// Its Content Security Policies, set alongside `embedder_policy`.
+    content_security_policies: Arc<OnceLock<Arc<[site::csp::Policy]>>>,
 }
 
 impl Worker {
@@ -1068,7 +1074,7 @@ impl Worker {
                 top_frame: owner.top_frame,
                 origin,
                 trusted,
-                policy_container: owner.policy_container,
+                policy_container: owner.policy_container.clone(),
                 isolation: owner.isolation.clone(),
             }
         } else {
@@ -1082,6 +1088,7 @@ impl Worker {
             blob_opaque_owner,
             embedder_policy: Arc::new(OnceLock::new()),
             referrer_policy: Arc::new(OnceLock::new()),
+            content_security_policies: Arc::new(OnceLock::new()),
         }
     }
 
@@ -1093,6 +1100,9 @@ impl Worker {
     ) -> Self {
         let embedder_policy = Arc::new(OnceLock::from(params.policy_container.embedder_policy));
         let referrer_policy = Arc::new(OnceLock::from(params.policy_container.referrer_policy));
+        let content_security_policies = Arc::new(OnceLock::from(
+            params.policy_container.content_security_policies.clone(),
+        ));
         Self {
             creator_loader: 0,
             params,
@@ -1101,6 +1111,7 @@ impl Worker {
             blob_opaque_owner: crate::shared_worker::shared_blob_opaque_owner(token, opaque),
             embedder_policy,
             referrer_policy,
+            content_security_policies,
         }
     }
 
@@ -1116,7 +1127,19 @@ impl Worker {
                 .get()
                 .copied()
                 .unwrap_or(self.params.policy_container.referrer_policy),
-            ..self.params.policy_container
+            // Its owner's until its script's response says: it runs no
+            // script, and so asks for nothing, before.
+            content_security_policies: self.content_security_policies.get().map_or_else(
+                || {
+                    self.params
+                        .policy_container
+                        .content_security_policies
+                        .clone()
+                },
+                Arc::clone,
+            ),
+            opener_policy: self.params.policy_container.opener_policy,
+            is_web_secure_context: self.params.policy_container.is_web_secure_context,
         }
     }
 
@@ -1153,6 +1176,45 @@ struct WorkerScriptCheck {
     blob_maker: Option<net::policy_container::PolicyContainer>,
     embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
     referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
+    content_security_policies: Arc<OnceLock<Arc<[site::csp::Policy]>>>,
+}
+
+/// Resolves a worker global scope's Content Security Policies from its main
+/// script response URL/headers, its creator's policy container, and (for
+/// `blob:` scripts) the blob creator's policy container (HTML's "initialize
+/// a worker global scope's policy container"): a `blob:` script's are what
+/// made the URL's, a local scheme's its owner's, another's its response's.
+/// More than a worker carries is an error: its script doesn't load.
+pub(crate) fn resolve_worker_content_security_policies(
+    response_url: &str,
+    headers: &[(String, String)],
+    owner: &net::policy_container::PolicyContainer,
+    blob_maker: Option<&net::policy_container::PolicyContainer>,
+) -> Result<Arc<[site::csp::Policy]>, site::csp::OverLimit> {
+    let url = url::Url::parse(response_url);
+    let scheme = url.as_ref().map(url::Url::scheme);
+    if scheme == Ok("blob") {
+        Ok(blob_maker
+            .unwrap_or(owner)
+            .content_security_policies
+            .clone())
+    } else if matches!(scheme, Ok("about" | "data")) {
+        Ok(owner.content_security_policies.clone())
+    } else {
+        let self_source = url.as_ref().map_or_else(
+            |_| site::csp::SelfSource::new("", "", None),
+            site::csp::SelfSource::of_url,
+        );
+        let fitted = site::csp::fit(
+            site::csp::of_headers(&self_source, headers),
+            site::csp::MAX_POLICIES,
+        )?;
+        Ok(fitted
+            .policies
+            .into_iter()
+            .map(site::csp::Policy::without_errors)
+            .collect())
+    }
 }
 
 /// Resolves a worker global scope's effective `ReferrerPolicy` from its main
@@ -1163,8 +1225,8 @@ struct WorkerScriptCheck {
 pub(crate) fn resolve_worker_referrer_policy(
     response_url: &str,
     headers: &[(String, String)],
-    owner: net::policy_container::PolicyContainer,
-    blob_maker: Option<net::policy_container::PolicyContainer>,
+    owner: &net::policy_container::PolicyContainer,
+    blob_maker: Option<&net::policy_container::PolicyContainer>,
 ) -> protocol::network::ReferrerPolicy {
     let scheme = url::Url::parse(response_url).map(|url| url.scheme().to_owned());
     if scheme.as_deref() == Ok("blob") {
@@ -1183,8 +1245,8 @@ pub(crate) fn resolve_worker_referrer_policy(
 pub(crate) fn resolve_worker_embedder_policy(
     response_url: &str,
     headers: &[(String, String)],
-    owner: net::policy_container::PolicyContainer,
-    blob_maker: Option<net::policy_container::PolicyContainer>,
+    owner: &net::policy_container::PolicyContainer,
+    blob_maker: Option<&net::policy_container::PolicyContainer>,
 ) -> protocol::network::CrossOriginEmbedderPolicy {
     use protocol::network::CrossOriginEmbedderPolicy;
     let scheme = url::Url::parse(response_url).map(|url| url.scheme().to_owned());
@@ -1206,8 +1268,12 @@ impl WorkerScriptCheck {
     /// Chromium's `DedicatedWorkerHost::CheckCOEP`, which fails the
     /// script's load as its head comes): else the worker's policy kept.
     fn check_head(&self, head: &ResponseHead) -> Result<(), NetError> {
-        let policy =
-            resolve_worker_embedder_policy(&head.url, &head.headers, self.owner, self.blob_maker);
+        let policy = resolve_worker_embedder_policy(
+            &head.url,
+            &head.headers,
+            &self.owner,
+            self.blob_maker.as_ref(),
+        );
         if self
             .owner
             .embedder_policy
@@ -1222,10 +1288,30 @@ impl WorkerScriptCheck {
                 ),
             ));
         }
-        let referrer_policy =
-            resolve_worker_referrer_policy(&head.url, &head.headers, self.owner, self.blob_maker);
+        let referrer_policy = resolve_worker_referrer_policy(
+            &head.url,
+            &head.headers,
+            &self.owner,
+            self.blob_maker.as_ref(),
+        );
+        let policies = resolve_worker_content_security_policies(
+            &head.url,
+            &head.headers,
+            &self.owner,
+            self.blob_maker.as_ref(),
+        )
+        .map_err(|over| {
+            NetError::new(
+                NetErrorCode::BlockedByResponse,
+                format!(
+                    "{}: its Content Security Policy is more than a worker carries ({over:?})",
+                    head.url
+                ),
+            )
+        })?;
         self.embedder_policy.get_or_init(|| policy);
         self.referrer_policy.get_or_init(|| referrer_policy);
+        self.content_security_policies.get_or_init(|| policies);
         Ok(())
     }
 }
@@ -4086,9 +4172,10 @@ impl IoThreadHost {
                             .then(|| self.network.blob_url_policy_container(&request.url));
                         let check = WorkerScriptCheck {
                             blob_maker,
-                            owner: created.owner_params.policy_container,
+                            owner: created.owner_params.policy_container.clone(),
                             embedder_policy: known.embedder_policy.clone(),
                             referrer_policy: known.referrer_policy.clone(),
+                            content_security_policies: known.content_security_policies.clone(),
                         };
                         self.workers.insert(token, known);
                         fetch_for_renderer(
@@ -5368,6 +5455,14 @@ pub(crate) mod tests {
                     embedder_policy: protocol::network::CrossOriginEmbedderPolicy::RequireCorp,
                     referrer_policy: protocol::network::ReferrerPolicy::Default,
                     is_web_secure_context: true,
+                    content_security_policies: site::csp::of_headers(
+                        &site::csp::SelfSource::new("https", "a.example", Some(443)),
+                        &[(
+                            "content-security-policy".to_owned(),
+                            "img-src 'self'".to_owned(),
+                        )],
+                    )
+                    .into(),
                 },
             },
         );
@@ -5535,15 +5630,16 @@ pub(crate) mod tests {
             ),
         ]);
         let url = "blob:https://a.example/0f5c";
-        let made = loaders.params[&1].policy_container;
+        let made = loaders.params[&1].policy_container.clone();
+        assert_eq!(made.content_security_policies.len(), 1);
         let expected_part = a_example_partition();
         assert_eq!(
             check_blob_url(7, &loaders, &workers, None, 1, url),
-            Ok(Some((made, expected_part.clone())))
+            Ok(Some((made.clone(), expected_part.clone())))
         );
         assert_eq!(
             check_blob_url(7, &loaders, &workers, Some(w7), 1, url),
-            Ok(Some((made, expected_part.clone()))),
+            Ok(Some((made.clone(), expected_part.clone()))),
             "a worker's, before its script has its own"
         );
         let _ = workers[&w7].embedder_policy.set(Coep::Credentialless);
@@ -5552,6 +5648,20 @@ pub(crate) mod tests {
             Ok(Some((
                 net::policy_container::PolicyContainer {
                     embedder_policy: Coep::Credentialless,
+                    ..made.clone()
+                },
+                expected_part.clone(),
+            )))
+        );
+        // The URL a worker makes has the worker's own policies once its
+        // script's response has said them, none here, not its owner's.
+        let _ = workers[&w7].content_security_policies.set(Arc::default());
+        assert_eq!(
+            check_blob_url(7, &loaders, &workers, Some(w7), 1, url),
+            Ok(Some((
+                net::policy_container::PolicyContainer {
+                    embedder_policy: Coep::Credentialless,
+                    content_security_policies: Arc::default(),
                     ..made
                 },
                 expected_part,
@@ -5626,6 +5736,7 @@ pub(crate) mod tests {
                 blob_maker,
                 embedder_policy: Arc::new(OnceLock::new()),
                 referrer_policy: Arc::new(OnceLock::new()),
+                content_security_policies: Arc::new(OnceLock::new()),
             };
             let head = response(url, coep).expect("a response").head;
             check
@@ -5939,6 +6050,148 @@ pub(crate) mod tests {
         );
     }
 
+    /// A worker's Content Security Policies: its script's response's, with
+    /// the response's `'self'` and without what parsing said; its owner's
+    /// for a `data:` or an `about:` script; what made the URL's for a
+    /// `blob:` one, its owner's without that. A response with more than a
+    /// worker carries is an error, and the script's load fails by it.
+    #[test]
+    fn a_workers_policies_are_its_scripts_responses_or_what_it_inherits() {
+        use net::policy_container::PolicyContainer;
+        use site::csp::{Disposition, MAX_POLICIES, MAX_POLICY_TEXT_BYTES, OverLimit, SelfSource};
+
+        let of = |host: &str, value: &str| -> PolicyContainer {
+            PolicyContainer {
+                content_security_policies: site::csp::of_headers(
+                    &SelfSource::new("https", host, Some(443)),
+                    &[("content-security-policy".to_owned(), value.to_owned())],
+                )
+                .into(),
+                ..PolicyContainer::default()
+            }
+        };
+        let owner = of("owner.example", "img-src 'self'");
+        let maker = of("maker.example", "img-src 'none'");
+        let texts = |policies: &Arc<[site::csp::Policy]>| -> Vec<(String, String)> {
+            policies
+                .iter()
+                .map(|policy| {
+                    (
+                        policy.text().to_owned(),
+                        policy.self_source().host().to_owned(),
+                    )
+                })
+                .collect()
+        };
+        let resolved = |url: &str, headers: &[(&str, &str)], maker: Option<&PolicyContainer>| {
+            let headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            resolve_worker_content_security_policies(url, &headers, &owner, maker)
+        };
+        let pair = |text: &str, host: &str| (text.to_owned(), host.to_owned());
+        let blob = "blob:https://owner.example/0f5c";
+        assert_eq!(
+            texts(&resolved(blob, &[], Some(&maker)).unwrap()),
+            [pair("img-src 'none'", "maker.example")]
+        );
+        assert_eq!(
+            texts(&resolved(blob, &[], None).unwrap()),
+            [pair("img-src 'self'", "owner.example")]
+        );
+        for local in ["data:text/javascript,", "about:blank"] {
+            assert_eq!(
+                texts(&resolved(local, &[], Some(&maker)).unwrap()),
+                [pair("img-src 'self'", "owner.example")],
+                "{local}"
+            );
+        }
+        // A local scheme's response has no headers to say otherwise.
+        let csp = "content-security-policy";
+        assert_eq!(
+            texts(&resolved(blob, &[(csp, "font-src *")], Some(&maker)).unwrap()),
+            [pair("img-src 'none'", "maker.example")]
+        );
+        let script = "https://script.example:8443/worker.js";
+        let own = resolved(
+            script,
+            &[
+                ("content-security-policy-report-only", "font-src 'none'"),
+                (csp, "script-src 'self'; nonsense"),
+            ],
+            Some(&maker),
+        )
+        .unwrap();
+        assert_eq!(
+            texts(&own),
+            [
+                pair("script-src 'self'; nonsense", "script.example"),
+                pair("font-src 'none'", "script.example")
+            ]
+        );
+        assert_eq!(own[0].self_source().port(), Some(8443));
+        assert_eq!(own[1].disposition(), Disposition::Report);
+        assert!(own[0].errors().is_empty(), "the renderer's to tell");
+        assert_eq!(texts(&resolved(script, &[], Some(&maker)).unwrap()), []);
+
+        let too_long = format!("img-src {}", "a".repeat(MAX_POLICY_TEXT_BYTES));
+        assert_eq!(
+            resolved(script, &[(csp, &too_long)], None).map(|_| ()),
+            Err(OverLimit::PolicyTooLong)
+        );
+        let too_many = vec!["img-src *"; MAX_POLICIES + 1].join(",");
+        assert_eq!(
+            resolved(script, &[(csp, &too_many)], None).map(|_| ()),
+            Err(OverLimit::TooManyPolicies)
+        );
+
+        // As the script's response comes: kept for the worker, or the
+        // load failed.
+        let head = |value: &str| protocol::network::ResponseHead {
+            url: script.to_owned(),
+            status: 200,
+            status_text: "OK".to_owned(),
+            redirected: false,
+            tainting: protocol::network::ResponseTainting::Basic,
+            mime_type: "text/javascript".to_owned(),
+            charset: None,
+            headers: vec![(csp.to_owned(), value.to_owned())],
+            timing: None,
+            remote_address: None,
+            protocol: String::new(),
+            encoded_headers_length: 0,
+            was_fetched_via_cache: false,
+            effective_referrer: None,
+            permanent_redirect_url: None,
+            activate_storage_access_load: false,
+        };
+        let check = || WorkerScriptCheck {
+            owner: owner.clone(),
+            blob_maker: None,
+            embedder_policy: Arc::new(OnceLock::new()),
+            referrer_policy: Arc::new(OnceLock::new()),
+            content_security_policies: Arc::new(OnceLock::new()),
+        };
+        let kept = check();
+        assert_eq!(kept.check_head(&head("script-src 'self'")), Ok(()));
+        assert_eq!(
+            texts(kept.content_security_policies.get().expect("kept")),
+            [pair("script-src 'self'", "script.example")]
+        );
+        let refused = check();
+        let error = refused.check_head(&head(&too_long)).unwrap_err();
+        assert_eq!(error.code, NetErrorCode::BlockedByResponse);
+        assert_eq!(
+            error.detail,
+            format!(
+                "{script}: its Content Security Policy is more than a worker carries (PolicyTooLong)"
+            )
+        );
+        assert!(refused.content_security_policies.get().is_none());
+        assert!(refused.embedder_policy.get().is_none(), "nothing kept");
+    }
+
     #[test]
     fn worker_referrer_policy_inheritance() {
         use net::policy_container::PolicyContainer;
@@ -5956,30 +6209,30 @@ pub(crate) mod tests {
 
         // `blob:` uses maker's policy container (or owner's when absent).
         assert_eq!(
-            resolve_worker_referrer_policy("blob:http://a.example/1", &[], owner, Some(maker)),
+            resolve_worker_referrer_policy("blob:http://a.example/1", &[], &owner, Some(&maker)),
             ReferrerPolicy::NoReferrer
         );
         assert_eq!(
-            resolve_worker_referrer_policy("blob:http://a.example/1", &[], owner, None),
+            resolve_worker_referrer_policy("blob:http://a.example/1", &[], &owner, None),
             ReferrerPolicy::Origin
         );
         // `data:` and `about:` inherit owner's policy.
         assert_eq!(
-            resolve_worker_referrer_policy("data:text/javascript,", &[], owner, None),
+            resolve_worker_referrer_policy("data:text/javascript,", &[], &owner, None),
             ReferrerPolicy::Origin
         );
         assert_eq!(
-            resolve_worker_referrer_policy("about:blank", &[], owner, None),
+            resolve_worker_referrer_policy("about:blank", &[], &owner, None),
             ReferrerPolicy::Origin
         );
         // HTTP(S) uses main script response header even in insecure contexts.
         let headers = vec![("referrer-policy".to_owned(), "same-origin".to_owned())];
         assert_eq!(
-            resolve_worker_referrer_policy("http://a.example/w.js", &headers, owner, None),
+            resolve_worker_referrer_policy("http://a.example/w.js", &headers, &owner, None),
             ReferrerPolicy::SameOrigin
         );
         assert_eq!(
-            resolve_worker_referrer_policy("http://a.example/w.js", &[], owner, None),
+            resolve_worker_referrer_policy("http://a.example/w.js", &[], &owner, None),
             ReferrerPolicy::Default
         );
     }
@@ -8000,6 +8253,7 @@ pub(crate) mod tests {
                 blob_maker: None,
                 embedder_policy: embedder_policy.clone(),
                 referrer_policy: referrer_policy.clone(),
+                content_security_policies: Arc::new(OnceLock::new()),
             };
             fetch_for_renderer(
                 &host.network,

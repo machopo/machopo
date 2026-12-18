@@ -221,6 +221,21 @@ impl<'gc> Cx<'_, 'gc> {
             })
     }
 
+    /// `context`'s Content Security Policies (CSP3's "CSP list" of its
+    /// global object): its worker global's, or its document's.
+    pub fn context_content_security_policies(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+    ) -> std::sync::Arc<[site::csp::Policy]> {
+        if let Some(global) = context.worker.get(self.gc) {
+            return self.worker_global_content_security_policies(global);
+        }
+        self.context_document(context)
+            .map_or_else(std::sync::Arc::default, |document| {
+                self.document_content_security_policies(document)
+            })
+    }
+
     /// `context`'s API URL character encoding (HTML's): its global's
     /// document's encoding for a window, and UTF-8 for a worker.
     pub fn context_encoding(

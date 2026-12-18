@@ -698,6 +698,13 @@ pub struct DocumentData {
     /// `ExecutionContext::permissions_policy_`). `None` until set on commit or
     /// initial child document creation.
     permissions_policy: LocalExternal<RefCell<Option<site::PermissionsPolicy>>>,
+    /// Its Content Security Policies (CSP3's "CSP list" of its policy
+    /// container; Blink's `ExecutionContext::GetContentSecurityPolicy`):
+    /// what it committed with, then its `<meta>`s'. The list never changes,
+    /// a new one replaces it: the documents that inherit it (an
+    /// `about:blank`, a `javascript:` URL's) and the workers it starts,
+    /// on their own threads, share it, and may outlive this one.
+    content_security_policies: LocalExternal<RefCell<Arc<[site::csp::Policy]>>>,
     /// Its `[SameObject]` `document.permissionsPolicy` JS reflector, lazily
     /// allocated on first access.
     pub(crate) permissions_policy_object: Member<crate::PermissionsPolicy>,

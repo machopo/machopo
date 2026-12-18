@@ -6,7 +6,8 @@
 //! from its document (its URL, its origin) it has itself, given as the
 //! worker's script is fetched (HTML's "run a worker").
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
@@ -45,6 +46,10 @@ pub struct WorkerGlobalScope {
     closing: Cell<bool>,
     /// Policy container referrer policy of this worker global scope.
     referrer_policy: LocalExternal<Cell<crate::ReferrerPolicy>>,
+    /// Its policy container's Content Security Policies: its script's
+    /// response's, or its owner's for a script of a local scheme. Shared
+    /// with the workers it starts, on their own threads.
+    content_security_policies: LocalExternal<RefCell<Arc<[site::csp::Policy]>>>,
     /// Parsed `OffscreenCanvas` 2D `font` strings cached per worker
     /// (Blink's `CanvasFontCache`).
     pub(crate) canvas_fonts: External<Cell<Option<Box<crate::canvas::CanvasFontCache>>>>,
@@ -90,6 +95,7 @@ impl<'gc> Cx<'_, 'gc> {
                 module: Cell::new(false),
                 closing: Cell::new(false),
                 referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
+                content_security_policies: LocalExternal::new(RefCell::new(Arc::default())),
                 canvas_fonts: External::new(Cell::new(None)),
                 location: None,
                 navigator: None,
@@ -161,6 +167,27 @@ impl<'gc> Cx<'_, 'gc> {
         policy: crate::ReferrerPolicy,
     ) {
         global.into_ref().referrer_policy.get().set(policy);
+    }
+
+    /// `global`'s Content Security Policies.
+    pub fn worker_global_content_security_policies(
+        &self,
+        global: Gc<'gc, WorkerGlobalScope>,
+    ) -> Arc<[site::csp::Policy]> {
+        Arc::clone(&global.into_ref().content_security_policies.get().borrow())
+    }
+
+    /// Sets `global`'s Content Security Policies.
+    pub fn set_worker_global_content_security_policies(
+        &self,
+        global: Gc<'gc, WorkerGlobalScope>,
+        policies: Arc<[site::csp::Policy]>,
+    ) {
+        *global
+            .into_ref()
+            .content_security_policies
+            .get()
+            .borrow_mut() = policies;
     }
 
     /// Whether `WorkerGlobalScope.close()` has set HTML's closing flag.

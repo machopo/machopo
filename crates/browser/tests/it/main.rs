@@ -12,6 +12,7 @@
 mod authorization;
 mod bad_messages;
 mod compromised_renderer_fuzz;
+mod content_security_policy;
 mod cookies;
 mod cross_origin_embedder_policy;
 mod cross_origin_isolation;

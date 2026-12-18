@@ -498,6 +498,7 @@ fn structured_clone_blobs_sab_wasm_and_cross_agent_cluster_messageerror() {
             is_secure_context: true,
             agent_cluster: dom::AgentCluster::unique(),
             referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: std::sync::Arc::default(),
         },
         Box::new(NoopWorkerHost),
     );
@@ -621,6 +622,7 @@ fn detached_iframe_and_closing_worker_eligibility() {
                 is_secure_context: false,
                 agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                 referrer_policy: dom::ReferrerPolicy::Default,
+                content_security_policies: std::sync::Arc::default(),
             },
             Box::new(NoopWorkerHost),
         );

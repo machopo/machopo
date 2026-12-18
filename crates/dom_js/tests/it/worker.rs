@@ -153,6 +153,7 @@ fn worker_with_global_kind(
             is_secure_context: dom_api::is_url_potentially_trustworthy(url.as_str()),
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
             referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: std::sync::Arc::default(),
         },
         Box::new(Host(sent.clone())),
     );
@@ -522,6 +523,57 @@ fn a_worker_s_errors_reach_its_onerror() {
     );
 }
 
+/// A worker's global has the Content Security Policies it was made with
+/// (its policy container's), and a worker it starts is given them as its
+/// owner's: the same list, not a copy.
+#[test]
+fn a_workers_global_has_its_policies_and_hands_them_to_the_workers_it_starts() {
+    use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+    let policies: std::sync::Arc<[Policy]> = [Policy::parse(
+        "img-src 'self'",
+        Disposition::Enforce,
+        Delivery::Header,
+        &SelfSource::new("https", "example.test", Some(443)),
+    )]
+    .into();
+    let mut engine = V8WorkerEngine::new(
+        EngineSettings { web_tests: true },
+        dom::WorkerKind::Dedicated,
+    );
+    TOKENS.with(|tokens| engine.set_task_waker(tokens.waker()));
+    let url = url::Url::parse("https://example.test/w.js").unwrap();
+    engine.create_global(
+        dom_api::WorkerGlobalParams {
+            url: url.clone(),
+            origin: url.origin(),
+            name: String::new(),
+            time_origin: Instant::now(),
+            user_agent: "Machopo/1".to_owned(),
+            webdriver: false,
+            module: false,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+            referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: policies.clone(),
+        },
+        Box::new(Host(Rc::default())),
+    );
+    let nested = Rc::new(Workers::default());
+    engine.set_worker_host(Box::new(OwnerHost(nested.clone())));
+    run(&mut engine, "globalThis.child = new Worker('child.js');");
+    let asked = nested.asked.borrow();
+    let [Asked::Start(start)] = asked.as_slice() else {
+        panic!("one worker started");
+    };
+    assert_eq!(start.owner_content_security_policies.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(
+        &start.owner_content_security_policies,
+        &policies
+    ));
+}
+
 /// `new Worker()` in a worker throws: its engine has no workers' host (no
 /// nested workers).
 #[test]
@@ -762,7 +814,8 @@ fn an_imported_script_s_errors_are_its_own() {
 /// What a window's workers' host was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
-    Start(WorkerStart),
+    // Boxed: it is many times the others' size.
+    Start(Box<WorkerStart>),
     Post(u64, Vec<u8>),
     Terminate(u64),
 }
@@ -781,7 +834,7 @@ struct OwnerHost(Rc<Workers>);
 impl WorkerHost for OwnerHost {
     fn start_worker(&self, start: WorkerStart) -> u64 {
         let mut asked = self.0.asked.borrow_mut();
-        asked.push(Asked::Start(start));
+        asked.push(Asked::Start(Box::new(start)));
         u64::try_from(
             asked
                 .iter()
@@ -1444,6 +1497,7 @@ fn workers_expose_is_secure_context_and_random_uuid_by_flag() {
                     is_secure_context: secure,
                     agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                     referrer_policy: dom::ReferrerPolicy::Default,
+                    content_security_policies: std::sync::Arc::default(),
                 },
                 Box::new(Host(sent.clone())),
             );
@@ -1482,6 +1536,7 @@ fn dedicated_worker_animation_frames_semantics_and_shared_worker_omission() {
             is_secure_context: true,
             agent_cluster: dom::AgentCluster::unique(),
             referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: std::sync::Arc::default(),
         },
         Box::new(Host(shared_sent)),
     );

@@ -208,6 +208,8 @@ pub(super) struct ChildCommit<'a> {
     pub(super) referrer_policy: protocol::network::ReferrerPolicy,
     /// Browser-authoritative Permissions Policy of the committed document.
     pub(super) permissions_policy: &'a protocol::permissions_policy::WirePermissionsPolicy,
+    /// Content Security Policies of the committed document.
+    pub(super) content_security_policies: &'a Arc<[site::csp::Policy]>,
 }
 
 enum DocumentPermissionsPolicy<'a> {
@@ -232,6 +234,7 @@ fn set_document_metadata(
     referrer: &str,
     referrer_policy: protocol::network::ReferrerPolicy,
     permissions_policy: DocumentPermissionsPolicy<'_>,
+    content_security_policies: Arc<[site::csp::Policy]>,
 ) {
     let essence = mime_type
         .split(';')
@@ -258,6 +261,7 @@ fn set_document_metadata(
             DocumentPermissionsPolicy::Preserved(policy) => policy,
         };
         cx.set_document_permissions_policy(document, policy);
+        cx.set_document_content_security_policies(document, content_security_policies);
     });
 }
 
@@ -470,6 +474,7 @@ impl ActiveRoot<'_> {
         referrer: &str,
         referrer_policy: protocol::network::ReferrerPolicy,
         permissions_policy: &protocol::permissions_policy::WirePermissionsPolicy,
+        content_security_policies: &Arc<[site::csp::Policy]>,
         answer: Responder<BrowserSender>,
     ) {
         let _span = trace_event::info_event!("commit_navigation", %url);
@@ -627,6 +632,7 @@ impl ActiveRoot<'_> {
             referrer,
             referrer_policy,
             DocumentPermissionsPolicy::Wire(permissions_policy),
+            Arc::clone(content_security_policies),
         );
         // Where its entry is in the session history, and its state.
         engine.set_session_history(
@@ -1786,13 +1792,20 @@ impl ActiveRoot<'_> {
         };
         let previous = self.document_url(frame);
         // A renderer-committed `javascript:` URL preserves the outgoing
-        // document's referrer, referrer policy, and permissions policy
-        // (HTML navigate-to-javascript).
-        let (child_referrer, child_referrer_policy, child_permissions_policy) = match &navigation {
+        // document's referrer, referrer policy, permissions policy, and
+        // Content Security Policies (HTML navigate-to-javascript: its
+        // policy container is the one it replaces').
+        let (
+            child_referrer,
+            child_referrer_policy,
+            child_permissions_policy,
+            child_content_security_policies,
+        ) = match &navigation {
             Some(navigation) => (
                 navigation.referrer.to_owned(),
                 navigation.referrer_policy,
                 DocumentPermissionsPolicy::Wire(navigation.permissions_policy),
+                Arc::clone(navigation.content_security_policies),
             ),
             None => self
                 .root
@@ -1809,6 +1822,7 @@ impl ActiveRoot<'_> {
                             DocumentPermissionsPolicy::Preserved(
                                 cx.document_permissions_policy(doc),
                             ),
+                            cx.document_content_security_policies(doc),
                         )
                     })
                 })
@@ -1819,6 +1833,7 @@ impl ActiveRoot<'_> {
                         DocumentPermissionsPolicy::Preserved(
                             site::PermissionsPolicy::default_for_opaque(),
                         ),
+                        Arc::default(),
                     )
                 }),
         };
@@ -1933,6 +1948,7 @@ impl ActiveRoot<'_> {
             &child_referrer,
             child_referrer_policy,
             child_permissions_policy,
+            child_content_security_policies,
         );
         // Where its entry is in the session history (every frame's), and
         // its item's state.

@@ -5,6 +5,7 @@
 //! document's.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
@@ -1696,6 +1697,28 @@ impl<'gc> Cx<'_, 'gc> {
         *data.into_ref().permissions_policy.get().borrow_mut() = Some(policy);
     }
 
+    /// `document`'s Content Security Policies (none for one that was given
+    /// none).
+    pub fn document_content_security_policies(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> Arc<[site::csp::Policy]> {
+        self.document_data(document)
+            .map_or_else(Arc::default, |data| {
+                Arc::clone(&data.into_ref().content_security_policies.get().borrow())
+            })
+    }
+
+    /// Sets `document`'s Content Security Policies.
+    pub fn set_document_content_security_policies(
+        &self,
+        document: NodeRef<'gc>,
+        policies: Arc<[site::csp::Policy]>,
+    ) {
+        let data = self.ensure_document_data(document);
+        *data.into_ref().content_security_policies.get().borrow_mut() = policies;
+    }
+
     /// Whether `feature` is enabled in `document`'s Permissions Policy without
     /// cloning the policy structure.
     pub fn document_allows_feature(
@@ -2194,6 +2217,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         referrer: LocalExternal::new(RefCell::new(Box::from(""))),
         referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
         permissions_policy: LocalExternal::new(RefCell::new(None)),
+        content_security_policies: LocalExternal::new(RefCell::new(Arc::default())),
         permissions_policy_object: None,
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),

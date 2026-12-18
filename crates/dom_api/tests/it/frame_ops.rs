@@ -1140,6 +1140,56 @@ fn a_window_openeds_realm_is_of_its_openers_sandbox_and_domain() {
     drop(tree);
 }
 
+/// The initial `about:blank` this renderer makes itself has the Content
+/// Security Policies of the document that made it (the same list, not a
+/// copy): a child frame's and a proxy swapped for a frame's its parent's.
+#[test]
+fn an_initial_about_blank_has_its_makers_content_security_policies() {
+    use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+    let (dom, tree) = hosted_tree(false);
+    let policies: std::sync::Arc<[Policy]> = [Policy::parse(
+        "img-src 'self'",
+        Disposition::Enforce,
+        Delivery::Header,
+        &SelfSource::new("https", "a.test", Some(443)),
+    )]
+    .into();
+    let has_them = |document: &dom::NodeRoot, what: &str| {
+        let got = dom.read(|cx| cx.document_content_security_policies(document.get(cx.gc)));
+        assert!(std::sync::Arc::ptr_eq(&got, &policies), "{what}");
+    };
+    // None yet: a child made now has none.
+    let before = new_iframe(&dom, &tree, &[]);
+    let document = crate::with_host(&dom, |host| dom_api::create_child(host, &before)).unwrap();
+    assert!(
+        dom.read(|cx| cx.document_content_security_policies(document.get(cx.gc)))
+            .is_empty()
+    );
+
+    dom.read(|cx| {
+        cx.set_document_content_security_policies(tree.document.get(cx.gc), policies.clone());
+    });
+    let owner = new_iframe(&dom, &tree, &[]);
+    let document = crate::with_host(&dom, |host| dom_api::create_child(host, &owner)).unwrap();
+    has_them(&document, "a child frame's");
+
+    let owner = dom.read(|cx| cx.root(dom_api::frame_tree::owner(cx, tree.remote).unwrap()));
+    crate::with_host(&dom, |host| {
+        dom_api::swap_remote_to_local(
+            host,
+            RemoteFrameToken(REMOTE),
+            LocalFrameToken([8; 16]),
+            dom_api::DevToolsFrameToken([6; 16]),
+            SandboxFlags::NONE,
+        )
+    })
+    .unwrap();
+    let document = dom.read(|cx| cx.root(cx.content_document(owner.get(cx.gc)).unwrap()));
+    has_them(&document, "a swapped proxy's");
+    drop(tree);
+}
+
 /// A proxy at an iframe swapped for a frame here: the proxy's frame goes,
 /// then the realm is made with the proxy's window to take its global
 /// proxy from, of its parent's origin; its frame, the inspector told (the

@@ -1553,6 +1553,29 @@ struct WorkerThread {
     begin_frame: Option<(LocalFrameToken, compositor::BeginFrameRegistrar)>,
 }
 
+/// A dedicated worker's Content Security Policies (HTML's "initialize a
+/// worker global scope's policy container"): its owner's for a script of a
+/// local scheme, else its script's response's (`headers`, the response at
+/// `url`), as the browser reads them for the worker's loader. The browser
+/// fails the load of a script with more policies than a worker carries;
+/// were one to come all the same, the worker is allowed nothing.
+fn dedicated_worker_content_security_policies(
+    url: &url::Url,
+    headers: &[(String, String)],
+    owner: &Arc<[site::csp::Policy]>,
+) -> Arc<[site::csp::Policy]> {
+    if matches!(url.scheme(), "blob" | "about" | "data") {
+        return Arc::clone(owner);
+    }
+    match site::csp::fit(
+        site::csp::of_response(url, headers),
+        site::csp::MAX_POLICIES,
+    ) {
+        Ok(fitted) => fitted.policies.into(),
+        Err(_) => [site::csp::deny_all(&site::csp::SelfSource::of_url(url))].into(),
+    }
+}
+
 /// A worker's thread: its engine made, its global, its script run, then
 /// its loop (its tasks due, the messages from its `Worker`, what the
 /// workers it made send) till it is stopped or closes itself; the workers
@@ -1662,6 +1685,13 @@ fn run(thread: WorkerThread) {
     } else {
         start.owner_referrer_policy
     };
+    let worker_content_security_policies = dedicated_worker_content_security_policies(
+        &url,
+        result
+            .as_ref()
+            .map_or(&[], |response| response.head.headers.as_slice()),
+        &start.owner_content_security_policies,
+    );
     let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
         to_browser.clone(),
         not_sent_in(&tasks, worker_token),
@@ -1772,6 +1802,7 @@ fn run(thread: WorkerThread) {
                 && (url.scheme() == "blob" || site::is_potentially_trustworthy_url(&url)),
             agent_cluster: (*start.owner_agent_cluster).clone(),
             referrer_policy: worker_referrer_policy,
+            content_security_policies: worker_content_security_policies,
         },
         Box::new(host),
     );
@@ -2086,6 +2117,8 @@ fn run_shared(thread: SharedWorkerThread) {
             // only with its own nested dedicated workers.
             agent_cluster: dom::AgentCluster::unique(),
             referrer_policy: init.referrer_policy,
+            // Parsed again here, by the parser the browser read them with.
+            content_security_policies: init.content_security_policies.to_site().into(),
         },
         Box::new(host),
     );
@@ -2987,6 +3020,78 @@ fn worker_script(result: &LoadResult) -> Option<WorkerScript> {
 mod tests {
     use super::*;
 
+    /// A dedicated worker's Content Security Policies: its owner's for a
+    /// script of a local scheme, whatever its response says; else its
+    /// script's response's, with the response's `'self'` and what parsing
+    /// said. A response with more than a worker carries, which the browser
+    /// doesn't let through, allows the worker nothing.
+    #[test]
+    fn a_dedicated_workers_policies_are_its_scripts_or_its_owners() {
+        use site::csp::{
+            Directive, Disposition, MAX_POLICIES, MAX_POLICY_TEXT_BYTES, Policy, SelfSource,
+        };
+
+        let owner: Arc<[Policy]> = site::csp::of_headers(
+            &SelfSource::new("https", "owner.test", Some(443)),
+            &[(
+                "content-security-policy".to_owned(),
+                "img-src 'self'".to_owned(),
+            )],
+        )
+        .into();
+        let policies = |url: &str, headers: &[(&str, &str)]| {
+            let headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            dedicated_worker_content_security_policies(
+                &url::Url::parse(url).unwrap(),
+                &headers,
+                &owner,
+            )
+        };
+        let csp = "content-security-policy";
+        for local in [
+            "blob:https://owner.test/0f5c",
+            "data:text/javascript,",
+            "about:blank",
+        ] {
+            let got = policies(local, &[(csp, "font-src *")]);
+            assert_eq!(got.as_ref(), owner.as_ref(), "{local}");
+        }
+        let script = "https://script.test:8443/worker.js";
+        let got = policies(
+            script,
+            &[
+                ("content-security-policy-report-only", "font-src 'none'"),
+                (csp, "script-src 'self'; nonsense"),
+            ],
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].text(), "script-src 'self'; nonsense");
+        assert_eq!(
+            got[0].self_source(),
+            &SelfSource::new("https", "script.test", Some(8443))
+        );
+        assert_eq!(got[0].errors().len(), 1, "for the console");
+        assert_eq!(got[1].disposition(), Disposition::Report);
+        assert!(policies(script, &[]).is_empty());
+        // Not its owner's: a `file:` script's response has none.
+        assert!(policies("file:///worker.js", &[]).is_empty());
+
+        let most = vec!["img-src *"; MAX_POLICIES].join(",");
+        assert_eq!(policies(script, &[(csp, &most)]).len(), MAX_POLICIES);
+        let too_many = vec!["img-src *"; MAX_POLICIES + 1].join(",");
+        let too_long = format!("img-src {}", "a".repeat(MAX_POLICY_TEXT_BYTES));
+        for over in [too_many, too_long] {
+            let got = policies(script, &[(csp, &over)]);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].disposition(), Disposition::Enforce);
+            let list = got[0].governing(Directive::ScriptSrcElem).unwrap().list;
+            assert_eq!(list.to_string(), "'none'");
+        }
+    }
+
     /// Set as the slow engine's drop ends.
     static ENGINE_GONE: AtomicBool = AtomicBool::new(false);
 
@@ -3170,6 +3275,7 @@ mod tests {
             owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
             owner_referrer: None,
             owner_referrer_policy: dom::ReferrerPolicy::Default,
+            owner_content_security_policies: Arc::default(),
         });
         workers.terminate_all();
         assert!(ENGINE_GONE.load(Ordering::Acquire));
@@ -3207,6 +3313,7 @@ mod tests {
             referrer_policy: protocol::network::ReferrerPolicy::Default,
             owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
             response_referrer_policy: None,
+            content_security_policies: Default::default(),
         };
         let shared_workers = |engine| {
             let scheduler = Arc::new(MainThreadScheduler::default());
@@ -3629,6 +3736,7 @@ mod tests {
             owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
             owner_referrer: None,
             owner_referrer_policy: dom::ReferrerPolicy::Default,
+            owner_content_security_policies: Arc::default(),
         };
         assert_eq!(WorkerLoaders::Documents.of(&make_start(None)), None);
         assert_eq!(WorkerLoaders::Documents.of(&make_start(Some(0))), None);

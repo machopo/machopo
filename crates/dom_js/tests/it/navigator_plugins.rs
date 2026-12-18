@@ -53,6 +53,7 @@ fn worker_eval(kind: dom::WorkerKind, url: &str, expr: &str) -> String {
             is_secure_context: dom_api::is_url_potentially_trustworthy(parsed.as_str()),
             agent_cluster: dom::AgentCluster::origin_keyed(0, parsed.origin()),
             referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: std::sync::Arc::default(),
         },
         Box::new(DummyWorkerHost),
     );

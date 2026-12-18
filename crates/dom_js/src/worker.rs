@@ -230,6 +230,10 @@ fn create_worker_realm<'s>(
                 cx.set_worker_global_module(global);
             }
             cx.set_worker_global_referrer_policy(global, params.referrer_policy);
+            cx.set_worker_global_content_security_policies(
+                global,
+                params.content_security_policies,
+            );
             wrap_new_object(&mut no_gc, cx, proxy, dom::ObjectRef::WorkerGlobal(global));
             Persistent::new(cx.gc, global)
         })

@@ -445,6 +445,7 @@ fn worker_has_no_send_beacon_and_enforces_keepalive_quota() {
                 is_secure_context: true,
                 agent_cluster: dom::AgentCluster::origin_keyed(0, parsed.origin()),
                 referrer_policy: dom::ReferrerPolicy::Default,
+                content_security_policies: std::sync::Arc::default(),
             },
             Box::new(DummyWorkerHost),
         );

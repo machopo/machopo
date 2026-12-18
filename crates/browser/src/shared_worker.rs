@@ -30,7 +30,8 @@ use crate::bad_message::BadMessageReason;
 use crate::port_router::PortRouting;
 use crate::render_process_host::{
     LoaderParams, RenderProcessHost, RendererId, RendererLauncher, is_blob_url, opaque_context,
-    origin_lock, resolve_worker_embedder_policy, resolve_worker_referrer_policy,
+    origin_lock, resolve_worker_content_security_policies, resolve_worker_embedder_policy,
+    resolve_worker_referrer_policy,
 };
 use crate::site_info::SiteInfo;
 use crate::site_instance::WorkerHostPool;
@@ -466,15 +467,31 @@ impl SharedWorkerService {
         let embedder_policy = resolve_worker_embedder_policy(
             &response.head.url,
             &response.head.headers,
-            owner_params.policy_container,
-            blob_maker,
+            &owner_params.policy_container,
+            blob_maker.as_ref(),
         );
         let referrer_policy = resolve_worker_referrer_policy(
             &response.head.url,
             &response.head.headers,
-            owner_params.policy_container,
-            blob_maker,
+            &owner_params.policy_container,
+            blob_maker.as_ref(),
         );
+        // Its script's response with more policies than a worker carries
+        // fails as a script that didn't load.
+        let Ok(content_security_policies) = resolve_worker_content_security_policies(
+            &response.head.url,
+            &response.head.headers,
+            &owner_params.policy_container,
+            blob_maker.as_ref(),
+        ) else {
+            tracing::warn!(url = %response.head.url, "a shared worker's policies refused");
+            fail_all(self, pending);
+            return;
+        };
+        let wire_policies =
+            protocol::content_security_policy::WireContentSecurityPolicies::from_site(
+                &content_security_policies,
+            );
         // Only HTTP(S) responses can override the module worker root's fetch
         // options referrer policy via a `Referrer-Policy` header; absent/invalid
         // headers leave it unset so static imports inherit `owner_referrer_policy`
@@ -484,7 +501,10 @@ impl SharedWorkerService {
             .filter(|url| matches!(url.scheme(), "http" | "https"))
             .and_then(|_| protocol::network::ReferrerPolicy::parse_header(&response.head.headers));
         let is_blob = is_blob_url(&response.head.url);
-        let blob_secure = !is_blob || blob_maker.is_none_or(|maker| maker.is_web_secure_context);
+        let blob_secure = !is_blob
+            || blob_maker
+                .as_ref()
+                .is_none_or(|maker| maker.is_web_secure_context);
         let url_secure = is_blob
             || url::Url::parse(&response.head.url)
                 .is_ok_and(|url| site::is_potentially_trustworthy_url(&url));
@@ -559,7 +579,8 @@ impl SharedWorkerService {
                 embedder_policy,
                 referrer_policy,
                 is_web_secure_context: worker_is_secure_context,
-                ..owner_params.policy_container
+                content_security_policies,
+                opener_policy: owner_params.policy_container.opener_policy,
             },
             isolation: worker_isolation,
         };
@@ -592,6 +613,7 @@ impl SharedWorkerService {
                 referrer_policy,
                 owner_referrer_policy: owner_params.policy_container.referrer_policy,
                 response_referrer_policy,
+                content_security_policies: wire_policies,
             }))
         });
         // Not sent (the renderer gone, or the channel refused the script):
@@ -1263,6 +1285,7 @@ mod tests {
                         embedder_policy: coep,
                         referrer_policy: protocol::network::ReferrerPolicy::Default,
                         is_web_secure_context,
+                        content_security_policies: Arc::default(),
                     },
                     isolation,
                 })
@@ -2366,6 +2389,162 @@ mod tests {
                 .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == closed))
         );
         assert!(f.events.try_recv().is_err());
+        p.close();
+    }
+
+    /// A shared worker's start carries its Content Security Policies to
+    /// its renderer: its script's response's, with the response's
+    /// `'self'`; what made the URL's for a `blob:` script. A response with
+    /// more policies than a worker carries fails the worker, as a script
+    /// that didn't load does.
+    #[test]
+    fn a_shared_workers_start_carries_its_content_security_policies() {
+        use net::test_server::{Route, TestServer};
+        use site::csp::{Delivery, Disposition, MAX_POLICIES, Policy, SelfSource};
+
+        let too_many = vec!["img-src *"; MAX_POLICIES + 1].join(", ");
+        let server = TestServer::start(HashMap::from([
+            (
+                "/sw.js".to_owned(),
+                Route::ok("text/javascript", "onconnect = () => {};")
+                    .with_header("Content-Security-Policy-Report-Only", "font-src 'none'")
+                    .with_header("Content-Security-Policy", "script-src 'self'"),
+            ),
+            (
+                "/over.js".to_owned(),
+                Route::ok("text/javascript", "onconnect = () => {};")
+                    .with_header("Content-Security-Policy", &too_many),
+            ),
+        ]))
+        .unwrap();
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let page = server.url("/");
+        let (r1, root1, l1) = f.add_client(&p, &page);
+        let page = url::Url::parse(&page).unwrap();
+        let of_response = SelfSource::of_url(&page);
+        assert!(of_response.port().is_some());
+
+        let (port1, _) = f.export_port(&p, r1, 1);
+        f.connect(
+            &p,
+            r1,
+            root1,
+            l1,
+            1,
+            &server.url("/sw.js"),
+            "own",
+            false,
+            CredentialsMode::SameOrigin,
+            port1,
+        )
+        .unwrap();
+        let carried = f.started_worker().content_security_policies;
+        assert!(!carried.and_deny_all);
+        assert_eq!(
+            carried.to_site(),
+            [
+                Policy::parse(
+                    "script-src 'self'",
+                    Disposition::Enforce,
+                    Delivery::Header,
+                    &of_response
+                ),
+                Policy::parse(
+                    "font-src 'none'",
+                    Disposition::Report,
+                    Delivery::Header,
+                    &of_response
+                ),
+            ]
+        );
+
+        let maker = SelfSource::new("https", "maker.test", Some(443));
+        let makers: Arc<[Policy]> = [Policy::parse(
+            "img-src 'none'",
+            Disposition::Enforce,
+            Delivery::Header,
+            &maker,
+        )]
+        .into();
+        let blob_partition =
+            BlobPartition::StorageKey(site::StorageKey::first_party(&page.origin()));
+        let blob_url = format!(
+            "blob:{}/44444444-4444-4444-4444-444444444444",
+            page.origin().ascii_serialization()
+        );
+        p.network()
+            .register_blob_url(
+                r1.0,
+                None,
+                blob_partition,
+                &blob_url,
+                "text/javascript".to_owned(),
+                b"onconnect = () => {};".to_vec().into(),
+                net::policy_container::PolicyContainer {
+                    content_security_policies: makers.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (port2, _) = f.export_port(&p, r1, 2);
+        f.connect(
+            &p,
+            r1,
+            root1,
+            l1,
+            2,
+            &blob_url,
+            "blob",
+            false,
+            CredentialsMode::SameOrigin,
+            port2,
+        )
+        .unwrap();
+        let carried = f.started_worker().content_security_policies;
+        assert_eq!(carried.to_site(), makers.as_ref());
+
+        let (port3, closed) = f.export_port(&p, r1, 3);
+        f.connect(
+            &p,
+            r1,
+            root1,
+            l1,
+            3,
+            &server.url("/over.js"),
+            "over",
+            false,
+            CredentialsMode::SameOrigin,
+            port3,
+        )
+        .unwrap();
+        let _ = f.drain_messages(r1);
+        let event = f
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let ContentsEvent::SharedWorkerScriptFetched {
+            worker,
+            result,
+            body_pipe,
+        } = event
+        else {
+            panic!("expected the script's head, got {event:?}");
+        };
+        assert!(result.is_ok(), "the response came: {result:?}");
+        f.hosts
+            .on_shared_worker_script_fetched(worker, *result, body_pipe);
+        assert!(f.hosts.shared_worker_renderer_for_testing(worker).is_none());
+        let msgs = f.drain_messages(r1);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, RendererMsg::SharedWorkerError { client_id: 3 })),
+            "{msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == closed))
+        );
         p.close();
     }
 

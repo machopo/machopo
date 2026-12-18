@@ -1628,7 +1628,9 @@ impl FrameTree {
     /// empty one for a frame the tree doesn't have.
     pub fn policy_container(&self, frame: FrameTreeNodeId) -> PolicyContainer {
         self.node(frame)
-            .map_or_else(PolicyContainer::default, |node| node.policy_container)
+            .map_or_else(PolicyContainer::default, |node| {
+                node.policy_container.clone()
+            })
     }
 
     /// Whether `frame` committed a document not at `about:blank`: a frame
@@ -1912,6 +1914,19 @@ impl FrameTree {
         node.pending_sandbox = sandbox | parent_sandbox;
         node.pending_container_policy = parsed_container_policy;
         Ok(())
+    }
+
+    /// Gives `frame`'s committed document `policies` as its Content
+    /// Security Policies, as a response's headers would have.
+    #[cfg(test)]
+    pub(crate) fn set_content_security_policies_for_testing(
+        &mut self,
+        frame: FrameTreeNodeId,
+        policies: std::sync::Arc<[site::csp::Policy]>,
+    ) {
+        if let Some(node) = self.node_mut(frame) {
+            node.policy_container.content_security_policies = policies;
+        }
     }
 
     /// Updates `frame`'s committed document's referrer policy in place
@@ -2462,7 +2477,7 @@ impl FrameTree {
                 (
                     CommittedOrigin::opaque(),
                     node.sandbox,
-                    node.policy_container,
+                    node.policy_container.clone(),
                     node.permissions_policy.clone(),
                     None,
                     false,
@@ -2741,7 +2756,7 @@ impl FrameTree {
                 } else {
                     CrossOriginOpenerPolicy::UnsafeNone
                 },
-                ..node.policy_container
+                ..node.policy_container.clone()
             };
             let permissions_policy = PermissionsPolicy::create_from_parent(
                 Some(&node.permissions_policy),
