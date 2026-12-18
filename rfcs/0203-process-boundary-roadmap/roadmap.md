@@ -326,4 +326,4 @@ Wave 4   C2 (M)          E1 (M)
 - 性質 5 寫明的例外：user activation 和幾個政策信 renderer 說的；不透明的回應的標頭和一部分內容送到 renderer。
 - 連線數只有每個 host 的上限（和每個 renderer 沒完成的載入數），合計沒有；DevTools 和 WebDriver 對外的通道沒有上限。
 - 路線圖排了而沒做完的（K1 的清單、C2 延後的、預算表、各份交給別份而沒有人接的）見 `README.md` 的「之後的可能」（第 23 條）。
-- 其餘刻意不進這 15 份的項目（單通道優先權／QoS、region pool 縮容、非同步關分頁與 Hang Monitor、Origin 磁碟配額、跨 API 因果順序、三方以上多跳級聯壓測、反序列化展開與 GPU 算力節流、啟動交接與 OS 配置失敗降級）見 `README.md` 的「之後的可能」。
+- 其餘刻意不進這 15 份的項目（單通道優先權／QoS、region pool 縮容、Hang Monitor 問使用者的那一半、Origin 磁碟配額、跨 API 因果順序、三方以上多跳級聯壓測、反序列化展開與 GPU 算力節流、啟動交接與 OS 配置失敗降級）見 `README.md` 的「之後的可能」。

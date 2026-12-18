@@ -305,7 +305,7 @@ Browser 和 renderer 之間的邊界（`protocol` 的每一種訊息、包含給
 
 - 單條控制通道的優先權／QoS 分流（互動與控制面與大量 `PipeData` 分開排程；B1／B2 做完後若實測大下載／上傳拖慢同分頁輸入或掉幀再做）。
 - 共用記憶體 region pool 的閒置回收、縮容與防階級碎片化（避免長時間開啟多分頁滯留或前期小塊佔滿 64 MiB 後大訊息被迫退回 inline）。
-- Browser UI thread 關分頁非同步回收（拿掉 5 秒同步等）與 Hang Monitor（偵測卡住但不再送新訊息的 renderer）。
+- Hang Monitor 給使用者看的那一半：沒有回應的 renderer 在視窗裡問使用者要等還是結束（Chromium 的做法；`docs/limitations.md` 有記）。關分頁不等 renderer 結束、輸入和 commit 沒有回答時記成「沒有回應」，A1 已經做了（RFC 0211）。
 - Origin 磁碟總空間配額（IndexedDB／Storage／Cookie 磁碟上限，與 `StorageManager` 一起考慮）。
 - 跨 API 通道的端對端因果順序（例如 `SetCookie`／`localStorage` 寫完立刻走 `MessagePort` 通知另一個 renderer）。
 - 三方以上多跳級聯（`A → B → C` 跨站嵌套中途 B 崩潰）與 `SharedWorker` 多對一扇入的壓力測試。
