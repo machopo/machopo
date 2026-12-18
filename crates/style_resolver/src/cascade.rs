@@ -87,6 +87,7 @@ impl CascadePriority {
     pub const LEVEL_ANIMATION: u8 = 3;
     pub const LEVEL_AUTHOR_IMPORTANT: u8 = 4;
     pub const LEVEL_UA_IMPORTANT: u8 = 5;
+    pub const LEVEL_TRANSITION: u8 = 6;
 
     /// Unlayered author/UA rules sit above every explicit `@layer` for normal
     /// declarations (and below every explicit `@layer` for `!important` via
@@ -141,6 +142,17 @@ impl CascadePriority {
     /// The animation origin's: a CSS animation's keyframe's declarations.
     pub const ANIMATION: Self = Self {
         level: Self::LEVEL_ANIMATION,
+        tree: 0,
+        style_attribute: false,
+        layer: 0,
+        specificity: 0,
+        order: 0,
+    };
+
+    /// The transition origin's: an active CSS transition's declarations
+    /// (outranks author `!important` per CSS Cascade 4 § 6.1).
+    pub const TRANSITION: Self = Self {
+        level: Self::LEVEL_TRANSITION,
         tree: 0,
         style_attribute: false,
         layer: 0,
@@ -646,24 +658,62 @@ pub fn cascade_blocks(
     cache: Option<&mut MatchedPropertiesCache>,
     fonts: CascadeFonts<'_>,
 ) -> Arc<ComputedStyle> {
+    cascade_blocks_animated(
+        blocks,
+        parent,
+        layout_parent,
+        position,
+        env,
+        applies,
+        animated_font_size,
+        &[],
+        shared_parent,
+        cache,
+        fonts,
+    )
+}
+
+/// [`cascade_blocks`] with optional sampled animated custom property overrides
+/// injected at the animation/transition cascade origin (`Recascade`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "style cascade entry point takes the distinct cascade inputs plus animated custom property overrides"
+)]
+pub(crate) fn cascade_blocks_animated(
+    blocks: &[Block<'_>],
+    parent: &ComputedStyle,
+    layout_parent: &ComputedStyle,
+    position: Position,
+    env: Environment,
+    applies: fn(LonghandId) -> bool,
+    animated_font_size: Option<f32>,
+    animated_custom: &[animation::AnimatedCustomProperty],
+    shared_parent: Option<&Arc<ComputedStyle>>,
+    cache: Option<&mut MatchedPropertiesCache>,
+    fonts: CascadeFonts<'_>,
+) -> Arc<ComputedStyle> {
     debug_assert!(
         blocks.is_sorted_by_key(|(priority, ..)| *priority),
         "cascade_blocks expects blocks sorted by CascadePriority"
     );
     let declarations = || {
-        cascade_declarations(
+        cascade_declarations_with_deps_animated(
             blocks,
             parent,
             position.is_root,
             env,
             applies,
             animated_font_size,
+            animated_custom,
             fonts,
         )
+        .cascaded
     };
     let styled = || Arc::new(adjust(declarations(), parent, layout_parent, position));
     let cache = cache.filter(|_| {
-        animated_font_size.is_none() && MatchedPropertiesCache::takes(blocks, position)
+        animated_font_size.is_none()
+            && animated_custom.is_empty()
+            && MatchedPropertiesCache::takes(blocks, position)
     });
     let Some(cache) = cache else {
         return styled();
@@ -943,6 +993,32 @@ fn cascade_declarations_with_deps(
     animated_font_size: Option<f32>,
     fonts: CascadeFonts<'_>,
 ) -> CascadeOutcome {
+    cascade_declarations_with_deps_animated(
+        blocks,
+        parent,
+        is_root,
+        env,
+        applies,
+        animated_font_size,
+        &[],
+        fonts,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cascade driver threads animated custom property overrides"
+)]
+fn cascade_declarations_with_deps_animated(
+    blocks: &[Block<'_>],
+    parent: &ComputedStyle,
+    is_root: bool,
+    env: Environment,
+    applies: fn(LonghandId) -> bool,
+    animated_font_size: Option<f32>,
+    animated_custom: &[animation::AnimatedCustomProperty],
+    fonts: CascadeFonts<'_>,
+) -> CascadeOutcome {
     let parents = parent.writing_direction();
     let outcome = cascade_as(
         blocks,
@@ -951,6 +1027,7 @@ fn cascade_declarations_with_deps(
         env,
         applies,
         animated_font_size,
+        animated_custom,
         fonts,
         parents,
     );
@@ -968,6 +1045,7 @@ fn cascade_declarations_with_deps(
         env,
         applies,
         animated_font_size,
+        animated_custom,
         fonts,
         own,
     )
@@ -1359,10 +1437,19 @@ fn cascade_as(
     env: Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
+    animated_custom: &[animation::AnimatedCustomProperty],
     fonts: CascadeFonts<'_>,
     writing_direction: computed_style::WritingDirectionMode,
 ) -> CascadeOutcome {
-    if let Some(registry) = fonts.property_registry.filter(|r| !r.is_empty()) {
+    if fonts.property_registry.is_some_and(|r| !r.is_empty()) || !animated_custom.is_empty() {
+        let empty;
+        let registry = match fonts.property_registry {
+            Some(reg) if !reg.is_empty() => reg,
+            _ => {
+                empty = css::PropertyRegistry::empty();
+                &empty
+            }
+        };
         return crate::registered_cascade::cascade_as_registered(
             blocks,
             parent,
@@ -1373,6 +1460,7 @@ fn cascade_as(
             fonts,
             writing_direction,
             registry,
+            animated_custom,
         );
     }
     let font_metrics = fonts.provider;

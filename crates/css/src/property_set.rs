@@ -332,11 +332,25 @@ impl CssPropertyValueSet {
     }
 
     /// Property `name`'s `value` alone (`Element.animate()`'s keyframe
-    /// values): its longhands, a shorthand's expanded; `None` if `name` is
-    /// no property machopo has, or `value` isn't one of its.
+    /// values): its longhands, a shorthand's expanded, or a custom property
+    /// (`--*`); `None` if `name` is no property machopo has, or `value` isn't
+    /// one of its.
     pub fn parse_value(name: &str, value: &str) -> Option<Self> {
         let mut input = ParserInput::new(value);
         let mut parser = Parser::new(&mut input);
+        if is_custom_property_name(name) {
+            let parsed = parse_custom_property_value::<()>(&mut parser).ok()?;
+            return Some(Self::from_values(vec![PropertyValue {
+                declaration: PropertyDeclaration::Custom(Box::new(CustomDeclaration {
+                    name: name.into(),
+                    value: parsed.into(),
+                    url_context: None,
+                })),
+                important: false,
+                implicit: false,
+                shorthand: None,
+            }]));
+        }
         let (shorthand, declarations) = parser
             .parse_entirely(|input| {
                 crate::properties::parse_declaration(name, input)
@@ -355,6 +369,18 @@ impl CssPropertyValueSet {
             })
             .collect();
         Some(Self::from_values(values))
+    }
+
+    /// Appends all declarations from `other` into `self` (later declarations
+    /// overwrite earlier ones of the same property key) and updates flags.
+    pub fn append_from(&mut self, other: Self) {
+        if other.values.is_empty() {
+            return;
+        }
+        for value in other.values {
+            self.set_without_flags(value);
+        }
+        self.flags = Self::compute_flags(&self.values);
     }
 
     pub fn parse_logged(css: &str, log: &mut ParseLog) -> Self {

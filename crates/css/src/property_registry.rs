@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use base::numerics::clamp_floor;
 use computed_style::{
-    BackgroundImage, ComputedCustomValue, ComputedStyle, GradientItem, ImageUrl,
+    BackgroundImage, ComputedCustomValue, ComputedStyle, CustomTransformOp, GradientItem, ImageUrl,
     LengthPercentage as ComputedLengthPercentage, StyleColor, TypedCustomValue, VariableValue,
 };
 use cssparser::{
@@ -483,7 +483,10 @@ impl SpecifiedCustomAtom {
             }
             Self::TransformFunction(func) => {
                 func.to_computed_css(cx, css);
-                ComputedCustomValue::TransformFunction(func.compute_one(cx))
+                ComputedCustomValue::TransformFunction(CustomTransformOp {
+                    kind: func.kind(),
+                    op: func.compute_one(cx),
+                })
             }
             Self::TransformList(list) => {
                 let mut ops = Vec::with_capacity(list.len());
@@ -492,7 +495,10 @@ impl SpecifiedCustomAtom {
                         css.push(' ');
                     }
                     func.to_computed_css(cx, css);
-                    ops.push(func.compute_one(cx));
+                    ops.push(CustomTransformOp {
+                        kind: func.kind(),
+                        op: func.compute_one(cx),
+                    });
                 }
                 ComputedCustomValue::TransformList(ops.into())
             }
@@ -1328,6 +1334,58 @@ impl PropertyRegistry {
         })
     }
 
+    /// Computes a registered property's initial [`VariableValue`] for `style`
+    /// against `viewport` and `system_colors`, using the pre-cached static
+    /// `Arc` when available.
+    pub fn initial_value_for_style(
+        &self,
+        name: &str,
+        style: &ComputedStyle,
+        viewport: gfx::SizeF,
+        system_colors: &gfx::SystemColors,
+    ) -> Option<VariableValue> {
+        let reg = self.get(name)?;
+        if let RegisteredInitialValue::Typed {
+            static_computed: Some(cached),
+            ..
+        } = &reg.initial_value
+        {
+            return Some(VariableValue::Typed(Arc::clone(cached)));
+        }
+        let viewport_used = std::cell::Cell::new(false);
+        let mut cx = ComputeContext::plain(style.font.size);
+        cx.viewport = Some((viewport, &viewport_used));
+        cx.system_colors = system_colors;
+        cx.color_scheme = style.used_color_scheme();
+        reg.compute_initial(&cx)
+    }
+
+    /// Resolves the effective [`VariableValue`] of custom property `name` on
+    /// `style` under this registry: checks the inherited or non-inherited
+    /// variable map per registration, falling back to the registered initial
+    /// value when absent (`None`), while preserving explicit guaranteed-invalid
+    /// entries (`Some(None)`) as `None`.
+    pub fn effective_value_for_style(
+        &self,
+        name: &str,
+        style: &ComputedStyle,
+        viewport: (f32, f32),
+        system_colors: &gfx::SystemColors,
+    ) -> Option<VariableValue> {
+        let reg = self.get(name);
+        let inherits = reg.is_none_or(|r| r.inherits);
+        match style.get_custom_property_state(name, inherits) {
+            Some(Some(val)) => Some(val.clone()),
+            Some(None) => None,
+            None => self.initial_value_for_style(
+                name,
+                style,
+                gfx::SizeF::new(viewport.0, viewport.1),
+                system_colors,
+            ),
+        }
+    }
+
     /// Computes a registered property's initial value for `getComputedStyle()`
     /// against `style`, `viewport`, and `system_colors`, resolving any
     /// `currentcolor` references against `style.color`.
@@ -1338,14 +1396,86 @@ impl PropertyRegistry {
         viewport: gfx::SizeF,
         system_colors: &gfx::SystemColors,
     ) -> Option<String> {
-        let reg = self.get(name)?;
-        let viewport_used = std::cell::Cell::new(false);
-        let mut cx = ComputeContext::plain(style.font.size);
-        cx.viewport = Some((viewport, &viewport_used));
-        cx.system_colors = system_colors;
-        cx.color_scheme = style.used_color_scheme();
-        let initial = reg.compute_initial(&cx)?;
+        let initial = self.initial_value_for_style(name, style, viewport, system_colors)?;
         Some(resolve_computed_custom_value_css(&initial, style))
+    }
+}
+
+/// Serializes a [`ComputedCustomValue`] into its canonical CSS computed-value
+/// string (preserving `currentcolor` as the keyword). Used by animation
+/// interpolation to rebuild [`TypedCustomValue::css`].
+pub fn serialize_computed_custom_value(value: &ComputedCustomValue) -> Arc<str> {
+    let mut out = String::new();
+    write_computed_custom_value(value, &mut out);
+    out.into()
+}
+
+/// Appends the canonical CSS computed serialization of `value` to `dest`.
+pub(crate) fn write_computed_custom_value(value: &ComputedCustomValue, dest: &mut String) {
+    match value {
+        ComputedCustomValue::Length(px) => crate::computed::px_to_css(normalize_zero(*px), dest),
+        ComputedCustomValue::Number(n) => write_number(dest, normalize_zero(*n).into()),
+        ComputedCustomValue::Percentage(pct) => {
+            write_number(dest, normalize_zero(*pct).into());
+            dest.push('%');
+        }
+        ComputedCustomValue::LengthPercentage(lp) => crate::computed::length_percentage(lp, dest),
+        ComputedCustomValue::Color(color) => {
+            crate::color::write_style_color_computed(dest, color);
+        }
+        ComputedCustomValue::Image(image) => {
+            crate::background::image_to_css(None, image, dest);
+        }
+        ComputedCustomValue::Url(url) => url_to_css(&url.url, dest),
+        ComputedCustomValue::Integer(v) => {
+            use std::fmt::Write;
+            let _ = write!(dest, "{v}");
+        }
+        ComputedCustomValue::Angle(deg) => {
+            write_number(dest, normalize_zero(*deg).into());
+            dest.push_str("deg");
+        }
+        ComputedCustomValue::Time(secs) => {
+            write_number(dest, normalize_zero(*secs).into());
+            dest.push('s');
+        }
+        ComputedCustomValue::Resolution(dppx) => {
+            write_number(dest, normalize_zero(*dppx).into());
+            dest.push_str("dppx");
+        }
+        ComputedCustomValue::TransformFunction(op) => {
+            crate::effects::write_custom_transform_op(op, dest);
+        }
+        ComputedCustomValue::TransformList(list) => {
+            for (i, op) in list.iter().enumerate() {
+                if i > 0 {
+                    dest.push(' ');
+                }
+                crate::effects::write_custom_transform_op(op, dest);
+            }
+        }
+        ComputedCustomValue::CustomIdent(ident) => {
+            let _ = serialize_identifier(ident, dest);
+        }
+        ComputedCustomValue::String(text) => {
+            let _ = serialize_string(text, dest);
+        }
+        ComputedCustomValue::SpaceList(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    dest.push(' ');
+                }
+                write_computed_custom_value(item, dest);
+            }
+        }
+        ComputedCustomValue::CommaList(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                write_computed_custom_value(item, dest);
+            }
+        }
     }
 }
 
@@ -1427,7 +1557,7 @@ fn write_resolved_custom_value(
                 write_resolved_custom_value(item, style, dest);
             }
         }
-        _ => {}
+        _ => write_computed_custom_value(value, dest),
     }
 }
 

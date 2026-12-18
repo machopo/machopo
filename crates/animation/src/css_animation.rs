@@ -14,14 +14,16 @@ use std::sync::Arc;
 
 use computed_style::{
     AnimationName, AnimationPlayState, AnimationTiming, ComputedStyle, EasingFunction,
+    VariableValue,
 };
-use css::interpolate::{AnimationType, interpolate};
+use css::interpolate::{AnimationType, interpolate, interpolate_custom_value};
 use css::properties::LonghandId;
 use css::{CssPropertyValueSet, KeyframesRule};
 
 use crate::animation::{Animation, CssAnimationOwner, Owner};
 use crate::event::AnimationEvent;
 use crate::timing::{Timing, TimingOverrides, milliseconds};
+use crate::{AnimatedCustomProperty, PropertyName};
 
 /// One keyframe as computed for an element, at one offset (a keyframe
 /// with several selectors is one of these for each).
@@ -33,6 +35,8 @@ pub struct Keyframe {
     pub style: Arc<ComputedStyle>,
     /// The longhands it declares, as written (logical ones too).
     pub properties: Vec<LonghandId>,
+    /// The custom properties it declares: `(name, inherits, effective_value)`.
+    pub custom_properties: Vec<(Arc<str>, bool, Option<VariableValue>)>,
     /// Its `animation-timing-function`, if it declares one: the easing
     /// from it to the next keyframe.
     pub easing: Option<EasingFunction>,
@@ -62,10 +66,19 @@ pub struct DeclaredKeyframes {
     pub keyframes: Vec<DeclaredKeyframe>,
 }
 
+/// One property's entry in a computed keyframe (`KeyframeEffect::computed_keyframes`).
+#[derive(Debug, Clone)]
+pub struct ComputedKeyframeValue {
+    pub property: PropertyName,
+    pub style: Arc<ComputedStyle>,
+    /// Resolved effective value when `property` is [`PropertyName::Custom`].
+    pub custom_value: Option<Option<VariableValue>>,
+}
+
 /// A keyframe as computed (`KeyframeEffect::computed_keyframes`): its
 /// offset, the easing from there, and its properties with the styles
 /// their values are in.
-pub type ComputedKeyframe = (f64, EasingFunction, Vec<(LonghandId, Arc<ComputedStyle>)>);
+pub type ComputedKeyframe = (f64, EasingFunction, Vec<ComputedKeyframeValue>);
 
 impl DeclaredKeyframes {
     /// Each keyframe's computed offset (web-animations 1, "compute missing
@@ -142,6 +155,13 @@ pub struct KeyframeSource {
     pub font_generation: (u64, u64),
     pub viewport: (f32, f32),
     pub container_sizes: css::values::ContainerUnitSizes,
+    /// Document `PropertyRegistry` generation when these keyframes were
+    /// cascaded: invalidates cached keyframes when `@property` or
+    /// `CSS.registerProperty()` changes.
+    pub property_registry_generation: u64,
+    /// Whether any keyframe block in `input` references `var()` (so another
+    /// animation's custom property value may require re-cascading).
+    pub has_var: bool,
 }
 
 impl std::fmt::Debug for KeyframeSource {
@@ -171,8 +191,10 @@ impl KeyframeSource {
         font_generation: (u64, u64),
         viewport: (f32, f32),
         container_sizes: css::values::ContainerUnitSizes,
+        property_registry_generation: u64,
     ) -> bool {
         self.input.is(input)
+            && self.property_registry_generation == property_registry_generation
             && self.root_font.bits_eq(root_font)
             && self.font_generation == font_generation
             && self.viewport == viewport
@@ -191,6 +213,24 @@ struct PropertyKeyframe {
     easing: EasingFunction,
 }
 
+/// One custom property's keyframe: its offset, cascaded style (used for
+/// `currentcolor` resolution), resolved effective value (including any
+/// registered initial value), and easing to the next keyframe.
+#[derive(Debug, Clone)]
+struct CustomPropertyKeyframe {
+    offset: f64,
+    style: Arc<ComputedStyle>,
+    value: Option<VariableValue>,
+    easing: EasingFunction,
+}
+
+#[derive(Debug, Clone)]
+struct CustomPropertyTrack {
+    name: Arc<str>,
+    inherits: bool,
+    frames: Vec<CustomPropertyKeyframe>,
+}
+
 /// An animation's keyframes for one element (Blink's
 /// `StringKeyframeEffectModel`, its values computed): for each property a
 /// keyframe declares, its keyframes by offset, from 0 to 1.
@@ -203,6 +243,9 @@ pub struct KeyframeEffect {
     /// (`KeyframeEffect::declared`).
     pub declared: Option<Arc<DeclaredKeyframes>>,
     properties: Vec<(LonghandId, Vec<PropertyKeyframe>)>,
+    /// Custom property (`--*`) tracks; empty (zero allocation) for standard
+    /// longhand-only animations.
+    custom_properties: Vec<CustomPropertyTrack>,
     /// Environment-dependent unit flags across keyframes (viewport, font
     /// metrics, root font metrics): propagated onto the element's style.
     unit_flags: computed_style::UnitFlags,
@@ -217,9 +260,15 @@ impl KeyframeEffect {
     /// animate is left out. A flow-relative one is the physical one of the
     /// element's writing direction (its base style's; a new base makes a
     /// new effect).
-    pub fn new(source: KeyframeSource, keyframes: &[Keyframe], easing: &EasingFunction) -> Self {
+    pub fn new(
+        source: KeyframeSource,
+        keyframes: &[Keyframe],
+        easing: &EasingFunction,
+        mut neutral_custom: impl FnMut(&str) -> (bool, Option<VariableValue>),
+    ) -> Self {
         let writing_direction = source.base.writing_direction();
         let mut properties: Vec<(LonghandId, Vec<PropertyKeyframe>)> = Vec::new();
+        let mut custom_properties: Vec<CustomPropertyTrack> = Vec::new();
         for keyframe in keyframes {
             for id in &keyframe.properties {
                 let id = id.physical_for(writing_direction);
@@ -243,6 +292,33 @@ impl KeyframeEffect {
                     None => frames.push(frame),
                 }
             }
+            for (name, inherits, value) in &keyframe.custom_properties {
+                let frame = CustomPropertyKeyframe {
+                    offset: keyframe.offset,
+                    style: keyframe.style.clone(),
+                    value: value.clone(),
+                    easing: keyframe.easing.clone().unwrap_or_else(|| easing.clone()),
+                };
+                let track = match custom_properties.iter_mut().find(|t| t.name == *name) {
+                    Some(track) => track,
+                    None => {
+                        custom_properties.push(CustomPropertyTrack {
+                            name: Arc::clone(name),
+                            inherits: *inherits,
+                            frames: Vec::new(),
+                        });
+                        custom_properties.last_mut().expect("just pushed")
+                    }
+                };
+                match track
+                    .frames
+                    .iter_mut()
+                    .find(|f| f.offset == keyframe.offset)
+                {
+                    Some(same) => *same = frame,
+                    None => track.frames.push(frame),
+                }
+            }
         }
         for (_, frames) in &mut properties {
             frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
@@ -258,6 +334,34 @@ impl KeyframeEffect {
                 frames.push(neutral(1.0));
             }
         }
+        for track in &mut custom_properties {
+            track.frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+            let needs_start = track.frames.first().is_none_or(|f| f.offset != 0.0);
+            let needs_end = track.frames.last().is_none_or(|f| f.offset != 1.0);
+            if needs_start || needs_end {
+                let (inherits, neutral_val) = neutral_custom(&track.name);
+                track.inherits = inherits;
+                if needs_start {
+                    track.frames.insert(
+                        0,
+                        CustomPropertyKeyframe {
+                            offset: 0.0,
+                            style: source.base.clone(),
+                            value: neutral_val.clone(),
+                            easing: easing.clone(),
+                        },
+                    );
+                }
+                if needs_end {
+                    track.frames.push(CustomPropertyKeyframe {
+                        offset: 1.0,
+                        style: source.base.clone(),
+                        value: neutral_val,
+                        easing: easing.clone(),
+                    });
+                }
+            }
+        }
         let unit_flags = keyframes
             .iter()
             .fold(computed_style::UnitFlags::NONE, |acc, k| {
@@ -270,6 +374,7 @@ impl KeyframeEffect {
             },
             source: Some(source),
             properties,
+            custom_properties,
             unit_flags,
         }
     }
@@ -290,6 +395,39 @@ impl KeyframeEffect {
             source: None,
             declared: None,
             properties: vec![(property, vec![frame(0.0, from), frame(1.0, to)])],
+            custom_properties: Vec::new(),
+            unit_flags: computed_style::UnitFlags::NONE,
+        }
+    }
+
+    /// A custom property transition's effect from `(from_style, from_value)` to
+    /// `(to_style, to_value)`.
+    pub fn transition_custom(
+        name: Arc<str>,
+        inherits: bool,
+        from_style: Arc<ComputedStyle>,
+        from_value: Option<VariableValue>,
+        to_style: Arc<ComputedStyle>,
+        to_value: Option<VariableValue>,
+    ) -> Self {
+        let frame = |offset, style, value| CustomPropertyKeyframe {
+            offset,
+            style,
+            value,
+            easing: EasingFunction::Linear,
+        };
+        Self {
+            source: None,
+            declared: None,
+            properties: Vec::new(),
+            custom_properties: vec![CustomPropertyTrack {
+                name,
+                inherits,
+                frames: vec![
+                    frame(0.0, from_style, from_value),
+                    frame(1.0, to_style, to_value),
+                ],
+            }],
             unit_flags: computed_style::UnitFlags::NONE,
         }
     }
@@ -301,6 +439,7 @@ impl KeyframeEffect {
             source: None,
             declared: Some(keyframes),
             properties: Vec::new(),
+            custom_properties: Vec::new(),
             unit_flags: computed_style::UnitFlags::NONE,
         }
     }
@@ -311,25 +450,65 @@ impl KeyframeEffect {
     }
 
     /// Whether style has to compute script's keyframes on an element whose
-    /// style without animations is `base`: not yet, or for another style.
-    pub fn needs_computing(&self, base: &Arc<ComputedStyle>) -> bool {
+    /// style without animations is `base` under `property_registry_generation`:
+    /// not yet, or for another style or property registry.
+    pub fn needs_computing(
+        &self,
+        base: &Arc<ComputedStyle>,
+        property_registry_generation: u64,
+    ) -> bool {
         self.declared.is_some()
-            && self
-                .source
-                .as_ref()
-                .is_none_or(|source| !Arc::ptr_eq(&source.base, base) && *source.base != **base)
+            && self.source.as_ref().is_none_or(|source| {
+                source.property_registry_generation != property_registry_generation
+                    || (!Arc::ptr_eq(&source.base, base) && *source.base != **base)
+            })
+    }
+
+    /// Whether any track animates a custom property (`--*`).
+    #[inline]
+    pub fn has_custom_properties(&self) -> bool {
+        !self.custom_properties.is_empty()
+    }
+
+    /// Whether any keyframe block in this effect references `var()`.
+    #[inline]
+    pub fn has_var(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.has_var)
     }
 
     /// The style a property's last keyframe is in (a transition's end
     /// value's).
-    pub fn last_style(&self, property: LonghandId) -> Option<&Arc<ComputedStyle>> {
-        let (_, frames) = self.properties.iter().find(|(id, _)| *id == property)?;
-        Some(&frames.last()?.style)
+    pub fn last_style(&self, property: &PropertyName) -> Option<&Arc<ComputedStyle>> {
+        match property {
+            PropertyName::Longhand(target) => {
+                let (_, frames) = self.properties.iter().find(|(id, _)| id == target)?;
+                Some(&frames.last()?.style)
+            }
+            PropertyName::Custom(target) => {
+                let track = self
+                    .custom_properties
+                    .iter()
+                    .find(|track| track.name == *target)?;
+                Some(&track.frames.last()?.style)
+            }
+        }
     }
 
-    /// The properties it animates.
-    pub fn properties(&self) -> impl Iterator<Item = LonghandId> + '_ {
+    /// The standard longhand properties it animates (zero-allocation fast path).
+    pub fn longhand_properties(&self) -> impl Iterator<Item = LonghandId> + '_ {
         self.properties.iter().map(|(id, _)| *id)
+    }
+
+    /// All properties (standard longhands and custom `--*` properties) it animates.
+    pub fn properties(&self) -> impl Iterator<Item = PropertyName> + '_ {
+        self.properties
+            .iter()
+            .map(|(id, _)| PropertyName::Longhand(*id))
+            .chain(
+                self.custom_properties
+                    .iter()
+                    .map(|track| PropertyName::Custom(Arc::clone(&track.name))),
+            )
     }
 
     /// Its keyframes as computed, by offset (`getKeyframes()` of a CSS
@@ -339,16 +518,33 @@ impl KeyframeEffect {
         let mut keyframes: Vec<ComputedKeyframe> = Vec::new();
         for (id, frames) in &self.properties {
             for frame in frames {
+                let entry = ComputedKeyframeValue {
+                    property: PropertyName::Longhand(*id),
+                    style: frame.style.clone(),
+                    custom_value: None,
+                };
                 match keyframes
                     .iter_mut()
                     .find(|(offset, _, _)| *offset == frame.offset)
                 {
-                    Some((_, _, values)) => values.push((*id, frame.style.clone())),
-                    None => keyframes.push((
-                        frame.offset,
-                        frame.easing.clone(),
-                        vec![(*id, frame.style.clone())],
-                    )),
+                    Some((_, _, values)) => values.push(entry),
+                    None => keyframes.push((frame.offset, frame.easing.clone(), vec![entry])),
+                }
+            }
+        }
+        for track in &self.custom_properties {
+            for frame in &track.frames {
+                let entry = ComputedKeyframeValue {
+                    property: PropertyName::Custom(Arc::clone(&track.name)),
+                    style: frame.style.clone(),
+                    custom_value: Some(frame.value.clone()),
+                };
+                match keyframes
+                    .iter_mut()
+                    .find(|(offset, _, _)| *offset == frame.offset)
+                {
+                    Some((_, _, values)) => values.push(entry),
+                    None => keyframes.push((frame.offset, frame.easing.clone(), vec![entry])),
                 }
             }
         }
@@ -381,7 +577,73 @@ impl KeyframeEffect {
             let eased = from.easing.evaluate(local, before);
             interpolate(*id, &from.style, &to.style, eased, style);
         }
+        for track in &self.custom_properties {
+            let value = sample_custom_track(track, progress, before);
+            if track.inherits {
+                style.variables.set_value(Arc::clone(&track.name), value);
+            } else {
+                style
+                    .rare_mut()
+                    .non_inherited_variables
+                    .set_value(Arc::clone(&track.name), value);
+            }
+        }
     }
+
+    /// Samples all custom property tracks at `progress` and upserts them into
+    /// `out` in composite order.
+    pub(crate) fn sample_custom_properties(
+        &self,
+        progress: f64,
+        before: bool,
+        is_transition: bool,
+        out: &mut Vec<AnimatedCustomProperty>,
+    ) {
+        for track in &self.custom_properties {
+            let value = sample_custom_track(track, progress, before);
+            if let Some(existing) = out.iter_mut().find(|e| e.name == track.name) {
+                existing.value = value;
+                existing.inherits = track.inherits;
+                existing.is_transition = is_transition;
+            } else {
+                out.push(AnimatedCustomProperty {
+                    name: Arc::clone(&track.name),
+                    value,
+                    inherits: track.inherits,
+                    is_transition,
+                });
+            }
+        }
+    }
+}
+
+fn sample_custom_track(
+    track: &CustomPropertyTrack,
+    progress: f64,
+    before: bool,
+) -> Option<VariableValue> {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "a property has two keyframes at least (at 0 and at 1), and i <= len - 2"
+    )]
+    let (from, to) = {
+        let i = track
+            .frames
+            .iter()
+            .rposition(|f| f.offset <= progress)
+            .unwrap_or(0)
+            .min(track.frames.len() - 2);
+        (&track.frames[i], &track.frames[i + 1])
+    };
+    let local = (progress - from.offset) / (to.offset - from.offset);
+    let eased = from.easing.evaluate(local, before);
+    interpolate_custom_value(
+        from.value.as_ref(),
+        to.value.as_ref(),
+        eased,
+        &from.style,
+        &to.style,
+    )
 }
 
 /// The `i`th animation's timing (css-animations 1: its easing is each
@@ -564,12 +826,28 @@ impl CssAnimations {
 
     /// Whether one animates `property`.
     pub fn animates(&self, property: LonghandId) -> bool {
-        self.properties().any(|id| id == property)
+        self.animations
+            .iter()
+            .any(|a| a.effect.longhand_properties().any(|id| id == property))
+    }
+
+    /// Whether any CSS animation animates a custom property (`--*`).
+    pub fn has_custom_properties(&self) -> bool {
+        self.animations
+            .iter()
+            .any(|a| a.effect.has_custom_properties())
     }
 
     /// The properties they animate.
-    pub fn properties(&self) -> impl Iterator<Item = LonghandId> + '_ {
+    pub fn properties(&self) -> impl Iterator<Item = PropertyName> + '_ {
         self.animations.iter().flat_map(|a| a.effect.properties())
+    }
+
+    /// Samples all custom properties animated by CSS animations at `now`.
+    pub(crate) fn sample_custom_properties(&self, now: f64, out: &mut Vec<AnimatedCustomProperty>) {
+        for animation in &self.animations {
+            animation.sample_custom_properties(now, false, out);
+        }
     }
 
     /// Union of environment-dependent unit flags used by any keyframe.

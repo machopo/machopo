@@ -9,18 +9,22 @@ use std::sync::Arc;
 
 use computed_style::{
     ComputedStyle, EasingFunction, FillMode, PlaybackDirection, TransitionBehavior,
-    TransitionProperty,
+    TransitionProperty, VariableValue,
 };
 use css::interpolate::{
-    AnimationType, diff_groups, interpolable, physical_animatable_all, same_value, style_group,
+    AnimationType, StyleGroupMask, diff_groups, interpolable, interpolable_custom_value,
+    physical_animatable_all, same_custom_value, same_value, style_group,
 };
 use css::properties::{LonghandId, for_each_longhand_of};
 
-use crate::animation::{Animation, Owner, ReplaceState, TransitionOwner};
+use crate::animation::{
+    Animation, CustomTransitionEndpoints, Owner, ReplaceState, TransitionOwner,
+};
 use crate::css_animation::{CssAnimations, KeyframeEffect};
 use crate::event::AnimationEvent;
 use crate::playback::PlayState;
 use crate::timing::{Timing, milliseconds};
+use crate::{AnimatedCustomProperty, CustomTransitionEnv, PropertyName};
 
 /// A target's animations and its style as the cascade last made it, which
 /// their values are applied to (Blink's `ElementAnimations` with its base
@@ -30,6 +34,10 @@ use crate::timing::{Timing, milliseconds};
 pub struct AnimatedStyle {
     pub animations: ElementAnimations,
     pub base: Arc<ComputedStyle>,
+    /// The document's [`css::PropertyRegistry`] as of the last style change
+    /// event (`None` before a newly attached script animation's first style
+    /// update), used to resolve before-change registered initial values.
+    pub base_registry: Option<Arc<css::PropertyRegistry>>,
 }
 
 fn owner(animation: &Animation) -> &TransitionOwner {
@@ -53,7 +61,13 @@ pub struct SampledAnimations {
 pub struct SampledAnimation {
     pub name: Option<Arc<str>>,
     pub style: ComputedStyle,
-    pub properties: Vec<LonghandId>,
+    pub properties: Vec<PropertyName>,
+}
+
+#[derive(Debug, Clone)]
+enum CompletedEnd {
+    Longhand(Arc<ComputedStyle>),
+    Custom(Option<VariableValue>),
 }
 
 /// An element's animations (Blink's `ElementAnimations`): its CSS
@@ -69,17 +83,20 @@ pub struct ElementAnimations {
     pub css_animations: CssAnimations,
     pub transitions: Vec<Animation>,
     pub others: Vec<Animation>,
-    completed: Vec<(LonghandId, Arc<ComputedStyle>)>,
+    completed: Vec<(PropertyName, CompletedEnd)>,
     /// All of them, once [`cancel_all`](Self::cancel_all) took them off
     /// it, for [`take_removed`](Self::take_removed).
     removed: Vec<Animation>,
 }
 
-/// The transition-property entry that matches each longhand, the last
-/// one that names it (css-transitions 1): its index in the lists.
-fn matching_transitions(style: &ComputedStyle) -> Vec<(LonghandId, usize)> {
-    const LINEAR_LIMIT: usize = 16;
-    let mut matched: Vec<(LonghandId, usize)> = Vec::new();
+/// The transition-property entry that matches each animatable physical
+/// longhand or registered non-universal custom property, the last one that
+/// names it (css-transitions 1): its index in the lists.
+fn matching_transitions(
+    style: &ComputedStyle,
+    after_registry: Option<&css::PropertyRegistry>,
+) -> Vec<(PropertyName, usize)> {
+    let mut matched: Vec<(PropertyName, usize)> = Vec::new();
     // Direct-index table lazily allocated only when `matched` exceeds
     // `LINEAR_LIMIT` (e.g. `transition-property: all`), avoiding a 4 KiB
     // allocation for small named property lists.
@@ -87,29 +104,51 @@ fn matching_transitions(style: &ComputedStyle) -> Vec<(LonghandId, usize)> {
     // A flow-relative one names the physical one of the element's writing
     // direction.
     let writing_direction = style.writing_direction();
-    let mut add_physical = |id: LonghandId, i: usize| {
+    fn add_physical(
+        matched: &mut Vec<(PropertyName, usize)>,
+        at: &mut Vec<Option<usize>>,
+        id: LonghandId,
+        i: usize,
+    ) {
+        const LINEAR_LIMIT: usize = 16;
         if at.is_empty() {
-            if let Some(entry) = matched.iter_mut().find(|(existing, _)| *existing == id) {
+            if let Some(entry) = matched
+                .iter_mut()
+                .find(|(existing, _)| *existing == PropertyName::Longhand(id))
+            {
                 entry.1 = i;
                 return;
             }
             if matched.len() < LINEAR_LIMIT {
-                matched.push((id, i));
+                matched.push((PropertyName::Longhand(id), i));
                 return;
             }
             at.resize(LonghandId::COUNT, None);
-            for (idx, &(existing, _)) in matched.iter().enumerate() {
-                at[existing.index()] = Some(idx);
+            for (idx, (existing, _)) in matched.iter().enumerate() {
+                if let PropertyName::Longhand(existing) = existing {
+                    at[existing.index()] = Some(idx);
+                }
             }
         }
         match at[id.index()] {
             Some(entry) => matched[entry].1 = i,
             None => {
                 at[id.index()] = Some(matched.len());
-                matched.push((id, i));
+                matched.push((PropertyName::Longhand(id), i));
             }
         }
-    };
+    }
+    fn add_custom(matched: &mut Vec<(PropertyName, usize)>, name: Arc<str>, i: usize) {
+        if let Some(entry) = matched
+            .iter_mut()
+            .find(|(existing, _)| matches!(existing, PropertyName::Custom(n) if *n == name))
+        {
+            entry.1 = i;
+        } else {
+            matched.push((PropertyName::Custom(name), i));
+        }
+    }
+    let mut sorted_registered_custom: Option<Vec<Arc<str>>> = None;
     for (i, property) in style.transitions.property.iter().enumerate() {
         match property {
             TransitionProperty::None => {}
@@ -118,16 +157,40 @@ fn matching_transitions(style: &ComputedStyle) -> Vec<(LonghandId, usize)> {
             // the exact same deduplicated list without per-element remapping.
             TransitionProperty::All => {
                 for &(id, _) in physical_animatable_all() {
-                    add_physical(id, i);
+                    add_physical(&mut matched, &mut at, id, i);
+                }
+                if let Some(registry) = after_registry
+                    && !registry.is_empty()
+                {
+                    let names = sorted_registered_custom.get_or_insert_with(|| {
+                        let mut names: Vec<Arc<str>> = registry
+                            .iter()
+                            .filter(|(_, reg)| !reg.syntax.is_universal())
+                            .map(|(name, _)| Arc::clone(name))
+                            .collect();
+                        names.sort_unstable();
+                        names
+                    });
+                    for name in names.iter() {
+                        add_custom(&mut matched, Arc::clone(name), i);
+                    }
                 }
             }
             TransitionProperty::Name(name) => {
-                for_each_longhand_of(name, |id| {
-                    let id = id.physical_for(writing_direction);
-                    if id.animation_type() != AnimationType::NotAnimatable {
-                        add_physical(id, i);
+                if css::is_valid_custom_property_name(name) {
+                    if let Some(reg) = after_registry.and_then(|r| r.get(name))
+                        && !reg.syntax.is_universal()
+                    {
+                        add_custom(&mut matched, Arc::clone(&reg.name), i);
                     }
-                });
+                } else {
+                    for_each_longhand_of(name, |id| {
+                        let id = id.physical_for(writing_direction);
+                        if id.animation_type() != AnimationType::NotAnimatable {
+                            add_physical(&mut matched, &mut at, id, i);
+                        }
+                    });
+                }
             }
         }
     }
@@ -158,18 +221,57 @@ impl ElementAnimations {
             || self.others.iter().any(Animation::is_running)
     }
 
-    /// Whether one of its animations animates `property`.
+    /// Whether one of its animations animates standard longhand `property`.
     pub fn animates(&self, property: LonghandId) -> bool {
-        self.properties().any(|id| id == property)
+        self.transitions
+            .iter()
+            .any(|t| owner(t).property == PropertyName::Longhand(property))
+            || self.css_animations.animates(property)
+            || self
+                .others
+                .iter()
+                .any(|a| a.effect.longhand_properties().any(|id| id == property))
+    }
+
+    /// Whether one of its animations animates any custom property (`--*`).
+    pub fn has_custom_properties(&self) -> bool {
+        self.transitions
+            .iter()
+            .any(|t| owner(t).property.is_custom())
+            || self.css_animations.has_custom_properties()
+            || self.others.iter().any(|a| a.effect.has_custom_properties())
     }
 
     /// The properties its animations animate.
-    pub fn properties(&self) -> impl Iterator<Item = LonghandId> + '_ {
+    pub fn properties(&self) -> impl Iterator<Item = PropertyName> + '_ {
         self.transitions
             .iter()
-            .map(|t| owner(t).property)
+            .map(|t| owner(t).property.clone())
             .chain(self.css_animations.properties())
             .chain(self.others.iter().flat_map(|a| a.effect.properties()))
+    }
+
+    /// Samples all active custom properties from CSS animations and script
+    /// animations (`others`) at `now`, in composite order.
+    pub fn sample_css_animation_custom_properties(&self, now: f64) -> Vec<AnimatedCustomProperty> {
+        let mut out = Vec::new();
+        self.css_animations.sample_custom_properties(now, &mut out);
+        if !self.others.is_empty() {
+            for animation in self.others_in_order() {
+                animation.sample_custom_properties(now, false, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Samples all active custom properties across CSS animations, script
+    /// animations, and running CSS transitions at `now`, in composite order.
+    pub fn sample_custom_properties(&self, now: f64) -> Vec<AnimatedCustomProperty> {
+        let mut out = self.sample_css_animation_custom_properties(now);
+        for t in &self.transitions {
+            t.sample_custom_properties(now, true, &mut out);
+        }
+        out
     }
 
     /// Each of its animations' values at `now`, each alone over `base`, for
@@ -208,7 +310,11 @@ impl ElementAnimations {
             SampledAnimation {
                 name: None,
                 style,
-                properties: self.transitions.iter().map(|t| owner(t).property).collect(),
+                properties: self
+                    .transitions
+                    .iter()
+                    .map(|t| owner(t).property.clone())
+                    .collect(),
             }
         });
         SampledAnimations {
@@ -257,13 +363,35 @@ impl ElementAnimations {
         order: &mut u64,
         events: &mut Vec<AnimationEvent>,
     ) {
+        self.style_change_with_registry(before, after, now, order, events, None);
+    }
+
+    /// [`style_change`](Self::style_change) with active before/after
+    /// [`css::PropertyRegistry`] context so registered custom properties
+    /// (including `initial-value` changes and `transition-property: all`)
+    /// start, reverse, replace, and cancel transitions per CSS Properties and
+    /// Values 1.
+    pub fn style_change_with_registry(
+        &mut self,
+        before: &Arc<ComputedStyle>,
+        after: &Arc<ComputedStyle>,
+        now: f64,
+        order: &mut u64,
+        events: &mut Vec<AnimationEvent>,
+        custom_env: Option<CustomTransitionEnv<'_>>,
+    ) {
         let diff = diff_groups(before, after);
+        let registry_changed = custom_env
+            .is_some_and(|env| env.before_registry.generation() != env.after_registry.generation());
+        let has_registered_after = custom_env.is_some_and(|env| !env.after_registry.is_empty());
+        let custom_possible = has_registered_after
+            && (diff.intersects(StyleGroupMask::VARIABLES) || registry_changed);
         // Zero-allocation fast paths when no running or completed transitions
         // exist yet: no cancellation or completion retention can happen, so
         // only properties whose `ComputedStyle` group actually differs between
         // `before` and `after` need inspection.
         if self.transitions.is_empty() && self.completed.is_empty() {
-            if diff.is_empty() {
+            if diff.is_empty() && !registry_changed {
                 #[cfg(debug_assertions)]
                 for &(property, _) in physical_animatable_all() {
                     debug_assert!(
@@ -306,11 +434,121 @@ impl ElementAnimations {
                             );
                         }
                     }
+                    if custom_possible && let Some(env) = custom_env {
+                        let mut names: Vec<Arc<str>> = env
+                            .after_registry
+                            .iter()
+                            .filter(|(_, reg)| !reg.syntax.is_universal())
+                            .map(|(name, _)| Arc::clone(name))
+                            .collect();
+                        names.sort_unstable();
+                        for name in names {
+                            let Some(reg) = env.after_registry.get(&name) else {
+                                continue;
+                            };
+                            let before_val = env.before_registry.effective_value_for_style(
+                                &name,
+                                before,
+                                env.viewport,
+                                env.system_colors,
+                            );
+                            let after_val = env.after_registry.effective_value_for_style(
+                                &name,
+                                after,
+                                env.viewport,
+                                env.system_colors,
+                            );
+                            if can_start_custom_transition(
+                                before_val.as_ref(),
+                                after_val.as_ref(),
+                                before,
+                                after,
+                                behavior,
+                            ) {
+                                let (duration, delay) = *timing_ms.get_or_insert_with(|| {
+                                    (milliseconds(raw_duration), milliseconds(raw_delay))
+                                });
+                                if duration.max(0.0) + delay <= 0.0 {
+                                    return;
+                                }
+                                self.start_custom(
+                                    name,
+                                    reg.inherits,
+                                    before,
+                                    before_val.clone(),
+                                    after,
+                                    after_val,
+                                    before,
+                                    before_val,
+                                    1.0,
+                                    delay,
+                                    duration,
+                                    easing,
+                                    now,
+                                    order,
+                                    generation,
+                                    events,
+                                );
+                            }
+                        }
+                    }
                     return;
                 }
                 [TransitionProperty::Name(name)] => {
                     let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(0);
                     if raw_duration <= 0.0 && raw_delay <= 0.0 {
+                        return;
+                    }
+                    if css::is_valid_custom_property_name(name) {
+                        if custom_possible
+                            && let Some(env) = custom_env
+                            && let Some(reg) = env.after_registry.get(name)
+                            && !reg.syntax.is_universal()
+                        {
+                            let before_val = env.before_registry.effective_value_for_style(
+                                name,
+                                before,
+                                env.viewport,
+                                env.system_colors,
+                            );
+                            let after_val = env.after_registry.effective_value_for_style(
+                                name,
+                                after,
+                                env.viewport,
+                                env.system_colors,
+                            );
+                            if can_start_custom_transition(
+                                before_val.as_ref(),
+                                after_val.as_ref(),
+                                before,
+                                after,
+                                behavior,
+                            ) {
+                                let (duration, delay) =
+                                    (milliseconds(raw_duration), milliseconds(raw_delay));
+                                if duration.max(0.0) + delay > 0.0 {
+                                    let generation = *order;
+                                    self.start_custom(
+                                        Arc::clone(&reg.name),
+                                        reg.inherits,
+                                        before,
+                                        before_val.clone(),
+                                        after,
+                                        after_val,
+                                        before,
+                                        before_val,
+                                        1.0,
+                                        delay,
+                                        duration,
+                                        easing,
+                                        now,
+                                        order,
+                                        generation,
+                                        events,
+                                    );
+                                }
+                            }
+                        }
                         return;
                     }
                     let writing_direction = after.writing_direction();
@@ -350,7 +588,8 @@ impl ElementAnimations {
                     // Multi-entry named `transition-property` lists (e.g.
                     // `color, background-color, border-color`) deduplicated on
                     // the stack with zero heap allocations up to 16 distinct
-                    // physical properties.
+                    // physical properties. Lists containing `--*` fall through
+                    // to the general matcher.
                     let mut stack = [(LonghandId::Display, 0usize); 16];
                     let mut len = 0usize;
                     let mut fits_stack = true;
@@ -363,6 +602,10 @@ impl ElementAnimations {
                                 break;
                             }
                             TransitionProperty::Name(name) => {
+                                if css::is_valid_custom_property_name(name) {
+                                    fits_stack = false;
+                                    break 'collect;
+                                }
                                 for_each_longhand_of(name, |id| {
                                     if !fits_stack {
                                         return;
@@ -426,7 +669,7 @@ impl ElementAnimations {
                 }
             }
         }
-        let matched = matching_transitions(after);
+        let matched = matching_transitions(after, custom_env.map(|env| env.after_registry));
         let generation = *order;
         // A running transition no entry matches any more is canceled; a
         // completed one forgotten.
@@ -461,92 +704,258 @@ impl ElementAnimations {
             *times[i].get_or_insert_with(|| (milliseconds(raw_duration), milliseconds(raw_delay)))
         };
         for (property, i) in matched {
-            // A completed transition to another value is forgotten.
-            if !self.completed.is_empty() {
-                self.completed
-                    .retain(|(id, end)| *id != property || same_value(property, end, after));
-            }
-            let running = self
-                .transitions
-                .iter()
-                .position(|t| owner(t).property == property);
-            let Some(r) = running else {
-                if !diff.intersects(style_group(property)) {
-                    debug_assert!(
-                        same_value(property, before, after),
-                        "diff_groups missed changed property {property:?}"
+            match property {
+                PropertyName::Longhand(longhand) => {
+                    let key = PropertyName::Longhand(longhand);
+                    // A completed transition to another value is forgotten.
+                    if !self.completed.is_empty() {
+                        self.completed.retain(|(id, end)| match end {
+                            CompletedEnd::Longhand(end) => {
+                                *id != key || same_value(longhand, end, after)
+                            }
+                            CompletedEnd::Custom(_) => *id != key,
+                        });
+                    }
+                    let running = self
+                        .transitions
+                        .iter()
+                        .position(|t| owner(t).property == key);
+                    let Some(r) = running else {
+                        if !diff.intersects(style_group(longhand)) {
+                            debug_assert!(
+                                same_value(longhand, before, after),
+                                "diff_groups missed changed property {longhand:?}"
+                            );
+                            continue;
+                        }
+                        let completed_here = self.completed.iter().any(|(id, _)| *id == key);
+                        if completed_here || same_value(longhand, before, after) {
+                            continue;
+                        }
+                        let (raw_duration, easing, raw_delay, behavior) =
+                            after.transitions.timing(i);
+                        if raw_duration <= 0.0 && raw_delay <= 0.0 {
+                            continue;
+                        }
+                        if !(interpolable(longhand, before, after)
+                            || behavior == TransitionBehavior::AllowDiscrete)
+                        {
+                            continue;
+                        }
+                        let (duration, delay) = timing_for(i, raw_duration, raw_delay);
+                        if duration.max(0.0) + delay > 0.0 {
+                            self.start(
+                                longhand, before, after, before, 1.0, delay, duration, easing, now,
+                                order, generation, events,
+                            );
+                        }
+                        continue;
+                    };
+                    if same_value(longhand, &owner(&self.transitions[r]).to, after) {
+                        continue;
+                    }
+                    // The current value is the before-change style's.
+                    let old = self.transitions.remove(r);
+                    let old_owner = owner(&old).clone();
+                    let progress = old.computed(now).progress.unwrap_or(0.0);
+                    canceled.push(old);
+                    if !diff.intersects(style_group(longhand))
+                        || same_value(longhand, before, after)
+                    {
+                        continue;
+                    }
+                    let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(i);
+                    if !(interpolable(longhand, before, after)
+                        || behavior == TransitionBehavior::AllowDiscrete)
+                    {
+                        continue;
+                    }
+                    let (duration, delay) = timing_for(i, raw_duration, raw_delay);
+                    if duration.max(0.0) + delay <= 0.0 {
+                        continue;
+                    }
+                    if same_value(longhand, &old_owner.reversing_adjusted_start, after) {
+                        // Back to where it came from: shorter, by how far it got.
+                        let factor = (progress * old_owner.reversing_shortening_factor + 1.0
+                            - old_owner.reversing_shortening_factor)
+                            .abs()
+                            .clamp(0.0, 1.0);
+                        let delay = if delay < 0.0 { delay * factor } else { delay };
+                        self.start(
+                            longhand,
+                            before,
+                            after,
+                            &old_owner.to,
+                            factor,
+                            delay,
+                            duration * factor,
+                            easing,
+                            now,
+                            order,
+                            generation,
+                            events,
+                        );
+                    } else {
+                        self.start(
+                            longhand, before, after, before, 1.0, delay, duration, easing, now,
+                            order, generation, events,
+                        );
+                    }
+                }
+                PropertyName::Custom(name) => {
+                    let Some(env) = custom_env else {
+                        continue;
+                    };
+                    let Some(reg) = env.after_registry.get(&name) else {
+                        continue;
+                    };
+                    let key = PropertyName::Custom(Arc::clone(&name));
+                    let before_val = env.before_registry.effective_value_for_style(
+                        &name,
+                        before,
+                        env.viewport,
+                        env.system_colors,
                     );
-                    continue;
-                }
-                let completed_here = self.completed.iter().any(|(id, _)| *id == property);
-                if completed_here || same_value(property, before, after) {
-                    continue;
-                }
-                let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(i);
-                if raw_duration <= 0.0 && raw_delay <= 0.0 {
-                    continue;
-                }
-                if !(interpolable(property, before, after)
-                    || behavior == TransitionBehavior::AllowDiscrete)
-                {
-                    continue;
-                }
-                let (duration, delay) = timing_for(i, raw_duration, raw_delay);
-                if duration.max(0.0) + delay > 0.0 {
-                    self.start(
-                        property, before, after, before, 1.0, delay, duration, easing, now, order,
-                        generation, events,
+                    let after_val = env.after_registry.effective_value_for_style(
+                        &name,
+                        after,
+                        env.viewport,
+                        env.system_colors,
                     );
+                    if !self.completed.is_empty() {
+                        self.completed.retain(|(id, end)| match end {
+                            CompletedEnd::Custom(end) => {
+                                *id != key || same_custom_value(end.as_ref(), after_val.as_ref())
+                            }
+                            CompletedEnd::Longhand(_) => *id != key,
+                        });
+                    }
+                    let running = self
+                        .transitions
+                        .iter()
+                        .position(|t| owner(t).property == key);
+                    let Some(r) = running else {
+                        let completed_here = self.completed.iter().any(|(id, _)| *id == key);
+                        if completed_here {
+                            continue;
+                        }
+                        let (raw_duration, easing, raw_delay, behavior) =
+                            after.transitions.timing(i);
+                        if raw_duration <= 0.0 && raw_delay <= 0.0 {
+                            continue;
+                        }
+                        if !can_start_custom_transition(
+                            before_val.as_ref(),
+                            after_val.as_ref(),
+                            before,
+                            after,
+                            behavior,
+                        ) {
+                            continue;
+                        }
+                        let (duration, delay) = timing_for(i, raw_duration, raw_delay);
+                        if duration.max(0.0) + delay > 0.0 {
+                            self.start_custom(
+                                name,
+                                reg.inherits,
+                                before,
+                                before_val.clone(),
+                                after,
+                                after_val,
+                                before,
+                                before_val,
+                                1.0,
+                                delay,
+                                duration,
+                                easing,
+                                now,
+                                order,
+                                generation,
+                                events,
+                            );
+                        }
+                        continue;
+                    };
+                    let running_to_same = owner(&self.transitions[r])
+                        .custom_endpoints
+                        .as_ref()
+                        .is_some_and(|ep| {
+                            ep.inherits == reg.inherits
+                                && same_custom_value(ep.to.as_ref(), after_val.as_ref())
+                        });
+                    if running_to_same {
+                        continue;
+                    }
+                    let old = self.transitions.remove(r);
+                    let old_owner = owner(&old).clone();
+                    let progress = old.computed(now).progress.unwrap_or(0.0);
+                    canceled.push(old);
+                    let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(i);
+                    if !can_start_custom_transition(
+                        before_val.as_ref(),
+                        after_val.as_ref(),
+                        before,
+                        after,
+                        behavior,
+                    ) {
+                        continue;
+                    }
+                    let (duration, delay) = timing_for(i, raw_duration, raw_delay);
+                    if duration.max(0.0) + delay <= 0.0 {
+                        continue;
+                    }
+                    let reverses = old_owner.custom_endpoints.as_ref().is_some_and(|ep| {
+                        same_custom_value(ep.reversing_adjusted_start.as_ref(), after_val.as_ref())
+                    });
+                    if reverses {
+                        let factor = (progress * old_owner.reversing_shortening_factor + 1.0
+                            - old_owner.reversing_shortening_factor)
+                            .abs()
+                            .clamp(0.0, 1.0);
+                        let delay = if delay < 0.0 { delay * factor } else { delay };
+                        let rev_val = old_owner
+                            .custom_endpoints
+                            .as_ref()
+                            .and_then(|ep| ep.to.clone());
+                        self.start_custom(
+                            name,
+                            reg.inherits,
+                            before,
+                            before_val,
+                            after,
+                            after_val,
+                            &old_owner.to,
+                            rev_val,
+                            factor,
+                            delay,
+                            duration * factor,
+                            easing,
+                            now,
+                            order,
+                            generation,
+                            events,
+                        );
+                    } else {
+                        self.start_custom(
+                            name,
+                            reg.inherits,
+                            before,
+                            before_val.clone(),
+                            after,
+                            after_val,
+                            before,
+                            before_val,
+                            1.0,
+                            delay,
+                            duration,
+                            easing,
+                            now,
+                            order,
+                            generation,
+                            events,
+                        );
+                    }
                 }
-                continue;
-            };
-            if same_value(property, &owner(&self.transitions[r]).to, after) {
-                continue;
-            }
-            // The current value is the before-change style's.
-            let old = self.transitions.remove(r);
-            let old_owner = owner(&old).clone();
-            let progress = old.computed(now).progress.unwrap_or(0.0);
-            canceled.push(old);
-            if !diff.intersects(style_group(property)) || same_value(property, before, after) {
-                continue;
-            }
-            let (raw_duration, easing, raw_delay, behavior) = after.transitions.timing(i);
-            if !(interpolable(property, before, after)
-                || behavior == TransitionBehavior::AllowDiscrete)
-            {
-                continue;
-            }
-            let (duration, delay) = timing_for(i, raw_duration, raw_delay);
-            if duration.max(0.0) + delay <= 0.0 {
-                continue;
-            }
-            if same_value(property, &old_owner.reversing_adjusted_start, after) {
-                // Back to where it came from: shorter, by how far it got.
-                let factor = (progress * old_owner.reversing_shortening_factor + 1.0
-                    - old_owner.reversing_shortening_factor)
-                    .abs()
-                    .clamp(0.0, 1.0);
-                let delay = if delay < 0.0 { delay * factor } else { delay };
-                self.start(
-                    property,
-                    before,
-                    after,
-                    &old_owner.to,
-                    factor,
-                    delay,
-                    duration * factor,
-                    easing,
-                    now,
-                    order,
-                    generation,
-                    events,
-                );
-            } else {
-                self.start(
-                    property, before, after, before, 1.0, delay, duration, easing, now, order,
-                    generation, events,
-                );
             }
         }
         for mut t in canceled {
@@ -616,10 +1025,11 @@ impl ElementAnimations {
             easing: easing.clone(),
         };
         let owner = Owner::Transition(TransitionOwner {
-            property,
+            property: PropertyName::Longhand(property),
             to: to.clone(),
             reversing_adjusted_start: reversing_adjusted_start.clone(),
             reversing_shortening_factor,
+            custom_endpoints: None,
             generation,
             ran: false,
         });
@@ -627,6 +1037,69 @@ impl ElementAnimations {
             property,
             from.clone(),
             to.clone(),
+        ));
+        self.transitions.push(Animation::new(
+            *order, effect, timing, owner, false, now, events,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_custom(
+        &mut self,
+        name: Arc<str>,
+        inherits: bool,
+        from: &Arc<ComputedStyle>,
+        from_value: Option<VariableValue>,
+        to: &Arc<ComputedStyle>,
+        to_value: Option<VariableValue>,
+        reversing_adjusted_start: &Arc<ComputedStyle>,
+        reversing_adjusted_start_value: Option<VariableValue>,
+        reversing_shortening_factor: f64,
+        delay: f64,
+        duration: f64,
+        easing: &EasingFunction,
+        now: f64,
+        order: &mut u64,
+        generation: u64,
+        events: &mut Vec<AnimationEvent>,
+    ) {
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "one per animation made: a u64 doesn't run out"
+        )]
+        {
+            *order += 1;
+        }
+        let timing = Timing {
+            delay,
+            end_delay: 0.0,
+            fill: FillMode::Backwards,
+            iteration_start: 0.0,
+            iterations: 1.0,
+            duration: duration.max(0.0),
+            direction: PlaybackDirection::Normal,
+            easing: easing.clone(),
+        };
+        let owner = Owner::Transition(TransitionOwner {
+            property: PropertyName::Custom(Arc::clone(&name)),
+            to: to.clone(),
+            reversing_adjusted_start: reversing_adjusted_start.clone(),
+            reversing_shortening_factor,
+            custom_endpoints: Some(CustomTransitionEndpoints {
+                inherits,
+                to: to_value.clone(),
+                reversing_adjusted_start: reversing_adjusted_start_value,
+            }),
+            generation,
+            ran: false,
+        });
+        let effect = Arc::new(KeyframeEffect::transition_custom(
+            name,
+            inherits,
+            from.clone(),
+            from_value,
+            to.clone(),
+            to_value,
         ));
         self.transitions.push(Animation::new(
             *order, effect, timing, owner, false, now, events,
@@ -660,7 +1133,11 @@ impl ElementAnimations {
                 PlayState::Finished => {
                     let owner = owner(&t);
                     self.completed.retain(|(id, _)| *id != owner.property);
-                    self.completed.push((owner.property, owner.to.clone()));
+                    let end = match &owner.custom_endpoints {
+                        Some(ep) => CompletedEnd::Custom(ep.to.clone()),
+                        None => CompletedEnd::Longhand(owner.to.clone()),
+                    };
+                    self.completed.push((owner.property.clone(), end));
                     self.others.push(t);
                 }
                 PlayState::Idle | PlayState::Running | PlayState::Paused => running.push(t),
@@ -763,7 +1240,7 @@ impl ElementAnimations {
             .filter(|&i| self.others[i].is_replaceable(now))
             .collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.others[i].global_order));
-        let mut replaced: HashSet<LonghandId> = HashSet::new();
+        let mut replaced: HashSet<PropertyName> = HashSet::new();
         for i in order {
             let animation = &mut self.others[i];
             let mut covered = true;
@@ -786,4 +1263,24 @@ impl ElementAnimations {
         }
         style
     }
+}
+
+fn can_start_custom_transition(
+    before_val: Option<&VariableValue>,
+    after_val: Option<&VariableValue>,
+    before: &ComputedStyle,
+    after: &ComputedStyle,
+    behavior: TransitionBehavior,
+) -> bool {
+    if same_custom_value(before_val, after_val) {
+        return false;
+    }
+    if interpolable_custom_value(before_val, after_val, before, after) {
+        return true;
+    }
+    behavior == TransitionBehavior::AllowDiscrete
+        && matches!(
+            (before_val, after_val),
+            (Some(VariableValue::Typed(_)), Some(VariableValue::Typed(_)))
+        )
 }

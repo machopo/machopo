@@ -30,6 +30,44 @@ fn f32_eq(a: f32, b: f32) -> bool {
     (a.is_nan() && b.is_nan()) || a == b
 }
 
+/// CSS transform function spelling preserved on a registered
+/// `<transform-function>` / `<transform-list>` custom property so interpolated
+/// values serialize with the canonical function name (`translateX(...)`,
+/// `scale(...)`, `rotate3d(...)`, etc.) per CSS Transforms 2 § 2.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformFunctionKind {
+    Translate,
+    TranslateX,
+    TranslateY,
+    TranslateZ,
+    Translate3d,
+    Scale,
+    ScaleX,
+    ScaleY,
+    ScaleZ,
+    Scale3d,
+    Rotate,
+    RotateZ,
+    RotateX,
+    RotateY,
+    Rotate3d,
+    Skew,
+    SkewX,
+    SkewY,
+    Perspective,
+    Matrix,
+    Matrix3d,
+}
+
+/// One computed transform function stored in a registered custom property:
+/// pairs the numeric [`TransformOperation`] with its original CSS function
+/// [`TransformFunctionKind`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomTransformOp {
+    pub kind: TransformFunctionKind,
+    pub op: TransformOperation,
+}
+
 /// Strongly typed computed value of a registered non-universal custom property
 /// (CSS Properties and Values API Level 1; corresponds to Blink's computed
 /// `CSSValue` held alongside `CSSVariableData`).
@@ -62,10 +100,11 @@ pub enum ComputedCustomValue {
     Time(f32),
     /// `<resolution>`: canonical `dppx` (`>= 0`).
     Resolution(f32),
-    /// `<transform-function>`: single computed transform operation.
-    TransformFunction(TransformOperation),
+    /// `<transform-function>`: single computed transform operation with its
+    /// CSS function kind.
+    TransformFunction(CustomTransformOp),
     /// `<transform-list>`: one or more computed transform operations.
-    TransformList(Arc<[TransformOperation]>),
+    TransformList(Arc<[CustomTransformOp]>),
     /// `<custom-ident>` or literal custom identifier syntax component
     /// (unescaped identifier text).
     CustomIdent(Arc<str>),
@@ -721,15 +760,17 @@ mod tests {
 
         // Distinct canonical spellings for equivalent transform ops stay unequal.
         let rot_x = TypedCustomValue::new(
-            ComputedCustomValue::TransformFunction(TransformOperation::Rotate3d(
-                1.0, 0.0, 0.0, 0.0,
-            )),
+            ComputedCustomValue::TransformFunction(CustomTransformOp {
+                kind: TransformFunctionKind::RotateX,
+                op: TransformOperation::Rotate3d(1.0, 0.0, 0.0, 0.0),
+            }),
             "rotateX(0deg)".into(),
         );
         let rot_3d = TypedCustomValue::new(
-            ComputedCustomValue::TransformFunction(TransformOperation::Rotate3d(
-                1.0, 0.0, 0.0, 0.0,
-            )),
+            ComputedCustomValue::TransformFunction(CustomTransformOp {
+                kind: TransformFunctionKind::Rotate3d,
+                op: TransformOperation::Rotate3d(1.0, 0.0, 0.0, 0.0),
+            }),
             "rotate3d(1, 0, 0, 0deg)".into(),
         );
         assert_ne!(rot_x, rot_3d);

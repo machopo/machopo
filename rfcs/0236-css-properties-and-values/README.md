@@ -1,8 +1,9 @@
 # RFC 0236：CSS Properties and Values API Level 1（`@property`、`CSS.registerProperty()`、`CSSPropertyRule`、型別化自訂屬性與動畫）
 
 - 開始日期：2026-12-18
-- 狀態：🚧 已排程：2026-12-18
-- 細節：無（主要選項比較與設計皆收錄於本檔）
+- 完成日期：2026-12-19
+- 狀態：✅ 已完成：2026-12-19
+- 細節：無（主要選項比較與設計皆收錄於本檔；驗收與檢查結果見 `progress.md`）
 
 ## 摘要
 
@@ -36,9 +37,9 @@ machopo 目前已支援 CSS Custom Properties Level 1（`--*` 與 `var()` 代換
 - **實驗性 CSS Values 5 `attr()`／`ident()` 函式與 `color-contrast()`**：與本 RFC 正交，不納入。
 - **`dom_wasm` WIT 擴張**：與其他 CSSOM 規則及 `CSS` namespace 一致，僅對 JS 暴露。
 
-### 本 RFC 要解決的 `docs/limitations.md` 限制
+### 本 RFC 解決的 `docs/limitations.md` 限制
 
-做完時須更新或移除 `docs/limitations.md` 中下列條目：
+已完成更新與移除 `docs/limitations.md` 中下列條目：
 
 - 「Parser 和載入」：移除「沒有……`@property`……」對 `@property` 的丟棄描述，並說明 `@property` 支援範圍與剩餘限制。
 - 「Style」自訂 property 和 `var()`：移除「沒有 `@property` 和 `CSS.registerProperty`（每個自訂 property 都是沒有型別、會繼承的 token）」，改寫為描述型別化註冊、非繼承與計算值行為。
@@ -221,10 +222,13 @@ CSS.registerProperty({
 - **2026-12-18（2-1A）**：將 `PropertyDeclaration::Custom` 擴充為 `Box<CustomDeclaration>`（內含 `name`、`value` 與 `url_context: Option<UrlContext>`），於 `CssPropertyValueSet::resolve_urls` 時僅對值內含 `url(` 或 `src(` 的自訂屬性寫入宣告來源 `UrlContext`；維持 `PropertyDeclaration` 單指標體積且一般變數零 clone 成本，並讓外部表、inline `style` 與 CSSOM `setProperty()` 的 `<url>`／`<image>` 皆依宣告當下 base URL 解析；不選在 cascade `Block` 加欄位的 2-1B。
 - **2026-12-18（2-2A）**：`MatchedPropertiesCache::Environment` 納入 `property_registry_generation: u64` 並保留全頁 full hit；於 `CacheEntry::flags` 新增 `ENTRY_HAS_NON_INHERITED_CUSTOM` 旗標，僅對含 `inherits: false` 自訂屬性宣告或在非空註冊表下使用 `var()` 的快取條目停用 partial hit，未觸及變數的一般節點完整保留 partial hit；不選註冊表非空即全面停用 partial hit 的 2-2B。
 - **2026-12-18（2-3A）**：`ComputedStyle` 不複製未覆寫的註冊初始值；於 `FrameLayout` 新增預設回傳 `None` 的 `property_registry(document)`，由 `style_resolver` 在 `getComputedStyle()` 枚舉與讀取時合併查詢 `PropertyRegistry`（靜態 O(1) 取快取、動態視口／`light-dark()` 即時求值，`<color>`／漸層內 `currentcolor` 依元素 `style.color` 解出）；不選在 cascade 結束時把全頁初始值寫進每個元素的 2-3B。
+- **2026-12-19（3-1A）**：於 `css::interpolate::StyleGroupMask` 新增 `VARIABLES` 位元（O(1) 指標比對）；`transition::style_change` 帶入前後兩版 `PropertyRegistry` 以偵測 `@property` `initial-value` 變更觸發 transition，`transition-property: all` 涵蓋所有已註冊非 `*` 自訂屬性，且不可插值註冊型別（`<custom-ident>`、`<url>`、`<image>`、長度不合之 `+`/`#` 清單、不同聯集分支）於 `transition-behavior: allow-discrete` 下支援離散 50% transition；移除 `@property` 或未註冊自訂屬性則直接套新值不觸發 transition；不選不追蹤初始值變更與不支援 `allow-discrete` 的 3-1B。
+- **2026-12-19（3-2A）**：`Recascade`／`Restyle` 以 `CascadePriority::ANIMATION` 注入本幀動畫自訂屬性覆寫表（低於作者 `!important`），讓元素自身標準屬性與其他自訂屬性（含未註冊與註冊）的 `var()` 皆讀到本幀插值；同一元素存在多個動畫且某 keyframe 區塊含 `var()` 時，先取樣獨立動畫自訂屬性再以該覆寫表重算相依 keyframe（最多 2 輪收斂，無 `var()` keyframe 零額外成本）；不選忽略跨動畫 keyframe `var()` 參照的 3-2B。
+- **2026-12-19（3-3A）**：於 `tests/wpt/include.txt` 整目錄納管 `css/css-properties-values-api/`（含 `animation/` 與 `crashtests/`），僅對超出本 RFC 範圍之檔案／子測試建立最小 `.ini` 預期，並同步收斂 `css/css-variables/`、`css/css-animations/` 與 `css/css-pseudo/highlight-cascade/` 中本次新增通過的 `.ini`；不選僅逐檔列出全過檔案的 3-3B。
 
-## 待決定
+## 驗收與實作紀錄
 
-第 1–3 階段開工前若有局部實作細節需確認，將逐段於開工前確認並補記於「已決定的事項」。
+完整分階段驗收項目、突變測試結果、WPT 覆蓋與 `about:demo` 情境檢視紀錄見 [`progress.md`](progress.md)；目前仍成立之範圍外限制（Typed OM、`composite: "add"`／`iterationComposite: "accumulate"`、實驗性 `mix()` 盒子尺寸 transform transition 與實驗性字型單位循環回退父度量）已記載於 `docs/limitations.md`。
 
 ## 之後的可能
 

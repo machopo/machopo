@@ -269,7 +269,7 @@ dom/ranges/
 # `highlight-styling-*`, `selection-*` and `highlight-cascade/`). What fails
 # needs what machopo doesn't have: the Custom Highlight API, `::first-line`,
 # `::first-letter`, `::target-text`, vertical writing modes, `:visited`,
-# `light-dark()`, `@property`, window's named properties, a tint
+# `light-dark()`, window's named properties, a tint
 # over selected images. Left out: seven reftests of `highlight-cascade/`
 # that load `support/selections.js` from beside them, which isn't there,
 # so neither they nor their references select anything.
@@ -1288,6 +1288,18 @@ css/cssom-view/
 # Custom properties and var(): the whole of `css/css-variables/`, but for
 # what is `disabled`.
 css/css-variables/
+
+# CSS Properties and Values API Level 1 (`@property`, `CSS.registerProperty()`,
+# `CSSPropertyRule`, typed custom properties, transitions, and animations):
+# the whole of `css/css-properties-values-api/`. Remaining failures wait for
+# out-of-scope features: Web Animations `composite: "add"` and
+# `iterationComposite: "accumulate"`, CSS Typed OM (`computedStyleMap()`),
+# CSS Values 5 / Color 5 / Images 5 (`sibling-index()`, `ident()`, `env()`,
+# `contrast-color()`, `light-dark()` `<image>`, dimensional `calc()` division),
+# tentative `mix()` box-size transform transitions, tentative font-property
+# unit-cycle resolution, 2D 180-degree matrix decomposition sign, and the
+# 800x526 headless viewport height on `10vh`.
+css/css-properties-values-api/
 
 # Math functions, font-relative units and viewport units: the tests of
 # `css/css-values/` about `calc()`, `min()`, `max()`, `clamp()`, the other math

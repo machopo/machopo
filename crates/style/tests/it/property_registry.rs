@@ -311,3 +311,288 @@ fn parallel_style_pool_matches_single_threaded_with_at_property() {
         LengthPercentage::Px(99.0)
     );
 }
+
+#[test]
+fn at_property_keyframes_transitions_var_propagation_and_redeclaration() {
+    let mut page = Page::new(
+        "<style id=s>
+           @property --len { syntax: '<length>'; inherits: true; initial-value: 100px; }
+           @property --local { syntax: '<length>'; inherits: false; initial-value: 10px; }
+           @property --angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+           @keyframes grow {
+             from { --len: 100px; --local: 20px; --angle: 0deg; }
+             to   { --len: 200px; --local: 60px; --angle: 180deg; }
+           }
+           @keyframes grow-neutral {
+             to { --local: 60px; }
+           }
+           #parent {
+             animation: grow 1000ms linear;
+             width: var(--len);
+             height: var(--local);
+             background: linear-gradient(var(--angle), black, white);
+           }
+           #child {
+             width: var(--len);
+             height: var(--local);
+           }
+           #imp {
+             --len: 77px !important;
+             animation: grow 1000ms -500ms linear paused;
+             width: var(--len);
+           }
+           #neutral {
+             animation: grow-neutral 1000ms -500ms linear paused;
+           }
+           #trans {
+             --len: 10px !important;
+             transition: --len 1000ms linear;
+             width: var(--len);
+           }
+           #trans.end {
+             --len: 90px !important;
+           }
+         </style>
+         <style id=s2> </style>
+         <div id=parent><div id=child></div></div>
+         <div id=imp></div>
+         <div id=neutral></div>
+         <div id=trans></div>",
+    );
+
+    let tick = |page: &mut Page, now: f64| {
+        let doc = page.document.clone();
+        page.dom.mutate(|cx| {
+            cx.start_pending_animations(doc.get(cx.gc));
+            cx.tick_animations(doc.get(cx.gc), now);
+        });
+        page.recalc();
+    };
+    let css_val = |page: &mut Page, id: &str, prop: &str| {
+        let style = page.style(id);
+        computed_value_with_registry(
+            &style,
+            prop,
+            page.engine.property_registry(),
+            SizeF::new(800.0, 600.0),
+            &SystemColors::DEFAULT,
+        )
+        .unwrap_or_default()
+    };
+
+    // Start pending animation at t = 0 and advance to t = 500ms (50%).
+    tick(&mut page, 0.0);
+    tick(&mut page, 500.0);
+
+    // Parent gets interpolated values AND `var()`-dependent standard properties
+    // (`width`, `height`, `background-image` gradient angle).
+    assert_eq!(css_val(&mut page, "parent", "--len"), "150px");
+    assert_eq!(css_val(&mut page, "parent", "--local"), "40px");
+    assert_eq!(css_val(&mut page, "parent", "--angle"), "90deg");
+    assert_eq!(page.style("parent").box_data.width, px(150.0));
+    assert_eq!(page.style("parent").box_data.height, px(40.0));
+    assert_eq!(
+        css_val(&mut page, "parent", "background-image"),
+        "linear-gradient(90deg, rgb(0, 0, 0), rgb(255, 255, 255))"
+    );
+
+    // Child inherits `--len` (`inherits: true`) every frame, while `--local`
+    // (`inherits: false`) stays at its initial `10px`.
+    assert_eq!(page.style("child").box_data.width, px(150.0));
+    assert_eq!(page.style("child").box_data.height, px(10.0));
+
+    // Author `!important` beats CSS animation (`LEVEL_ANIMATION < LEVEL_AUTHOR_IMPORTANT`).
+    assert_eq!(css_val(&mut page, "imp", "--len"), "77px");
+    assert_eq!(page.style("imp").box_data.width, px(77.0));
+
+    // Advance to t = 750ms (75%): both parent and inherited child update.
+    tick(&mut page, 750.0);
+    assert_eq!(page.style("parent").box_data.width, px(175.0));
+    assert_eq!(page.style("child").box_data.width, px(175.0));
+    assert_eq!(
+        css_val(&mut page, "parent", "background-image"),
+        "linear-gradient(135deg, rgb(0, 0, 0), rgb(255, 255, 255))"
+    );
+
+    // Redeclaring `@property --local` in a separate `<style>` sheet keeps
+    // `#neutral`'s `@keyframes` `Arc` and base `ComputedStyle` identical, so
+    // only `KeyframeSource::property_registry_generation` invalidates the
+    // cached implicit-0% keyframe (`10px -> 60px` at 50% = `35px` becomes
+    // `30px -> 60px` at 50% = `45px`).
+    assert_eq!(css_val(&mut page, "neutral", "--local"), "35px");
+    page.with("s2", |cx, style_el| {
+        if let Some(text) = cx.first_child(style_el) {
+            cx.set_data(
+                text,
+                "@property --local { syntax: '<length>'; inherits: false; initial-value: 30px; }",
+            );
+        }
+    });
+    page.recalc();
+    assert_eq!(css_val(&mut page, "neutral", "--local"), "45px");
+    assert_eq!(page.style("child").box_data.height, px(30.0));
+
+    // CSS transition (`LEVEL_TRANSITION`) beats author `!important` (`LEVEL_AUTHOR_IMPORTANT`)
+    // so `width: var(--len)` follows the interpolated custom property (`10px -> 90px` at 50% = `50px`).
+    assert_eq!(page.style("trans").box_data.width, px(10.0));
+    page.with("trans", |cx, el| cx.set_attribute(el, "class", "end"));
+    tick(&mut page, 1000.0);
+    tick(&mut page, 1500.0);
+    assert_eq!(css_val(&mut page, "trans", "--len"), "50px");
+    assert_eq!(page.style("trans").box_data.width, px(50.0));
+}
+
+#[test]
+fn cross_animation_keyframe_var_convergence() {
+    use animation::{KeyframeLike, OneOrList, ScriptKeyframes, Timing, process_keyframes};
+    use computed_style::{EasingFunction, FillMode, PlaybackDirection};
+
+    let mut page = Page::new(
+        "<style>
+           @property --test { syntax: '<number>'; inherits: false; initial-value: 0; }
+           @property --self-test { syntax: '<number>'; inherits: false; initial-value: 0; }
+           @property --static { syntax: '<number>'; inherits: false; initial-value: 0; }
+           @property --animated { syntax: '<number>'; inherits: false; initial-value: 0; }
+           #target { --static: 100; }
+         </style>
+         <div id=target></div>",
+    );
+
+    let make_anim = |id: u64, prop: &str, values: &[&str], hold_time: f64| {
+        let mut kf = KeyframeLike::default();
+        kf.properties.push((
+            prop.to_owned(),
+            OneOrList::List(values.iter().map(|s| (*s).to_owned()).collect()),
+        ));
+        let declared = process_keyframes(ScriptKeyframes::PropertyIndexed(kf)).expect("keyframes");
+        let effect = Arc::new(animation::KeyframeEffect::declared_only(Arc::new(
+            animation::DeclaredKeyframes {
+                keyframes: declared,
+            },
+        )));
+        let timing = Timing {
+            delay: 0.0,
+            end_delay: 0.0,
+            fill: FillMode::Both,
+            iteration_start: 0.0,
+            iterations: 1.0,
+            duration: 100.0,
+            direction: PlaybackDirection::Normal,
+            easing: EasingFunction::Linear,
+        };
+        let mut events = Vec::new();
+        let mut anim =
+            animation::Animation::idle(id, Some(id), effect, timing, animation::Owner::Script);
+        anim.global_order = id;
+        anim.control(0.0, &mut events, |pb, at, end, notices| {
+            pb.set_current_time(hold_time, at, end, notices);
+            Ok(())
+        })
+        .expect("seek");
+        anim
+    };
+
+    let a_test = make_anim(1, "--test", &["var(--static)", "var(--animated)"], 25.0);
+    let a_ref = make_anim(2, "--animated", &["200", "300"], 25.0);
+    let doc_root = page.document.clone();
+    let target_style = page.style("target");
+    page.with("target", |cx, el| {
+        let doc = doc_root.get(cx.gc);
+        cx.put_animation(doc, Some((el, None)), a_test, || target_style.clone());
+        cx.put_animation(doc, Some((el, None)), a_ref, || target_style.clone());
+    });
+    page.recalc();
+
+    let read_test = |page: &mut Page| {
+        let style = page.style("target");
+        computed_value_with_registry(
+            &style,
+            "--test",
+            page.engine.property_registry(),
+            SizeF::new(800.0, 600.0),
+            &SystemColors::DEFAULT,
+        )
+        .unwrap_or_default()
+    };
+    // lerp(100, lerp(200, 300, 0.25), 0.25) = 131.25
+    assert_eq!(read_test(&mut page), "131.25");
+
+    // Seek referenced animation to 75% (`--animated = 275`) -> lerp(100, 275, 0.25) = 143.75.
+    page.with("target", |cx, el| {
+        let doc = doc_root.get(cx.gc);
+        let mut events = Vec::new();
+        cx.with_animation(doc, 2, Some(el), |anim, _| {
+            anim.control(0.0, &mut events, |pb, at, end, notices| {
+                pb.set_current_time(75.0, at, end, notices);
+                Ok(())
+            })
+            .expect("seek");
+        });
+        cx.animations_changed(el);
+    });
+    page.recalc();
+    assert_eq!(read_test(&mut page), "143.75");
+
+    // An animation's own keyframe declaration (`--animated: 500`, `LEVEL_ANIMATION`)
+    // stays ahead of another animation's cross-animation override (`--animated: 275`,
+    // `LEVEL_ANIMATION`) when cascading that keyframe.
+    let mut self_kf = KeyframeLike::default();
+    self_kf.properties.push((
+        "--animated".to_owned(),
+        OneOrList::List(vec!["500".into(), "500".into()]),
+    ));
+    self_kf.properties.push((
+        "--self-test".to_owned(),
+        OneOrList::List(vec!["var(--animated)".into(), "var(--animated)".into()]),
+    ));
+    let self_declared =
+        process_keyframes(ScriptKeyframes::PropertyIndexed(self_kf)).expect("self keyframes");
+    let self_effect = Arc::new(animation::KeyframeEffect::declared_only(Arc::new(
+        animation::DeclaredKeyframes {
+            keyframes: self_declared,
+        },
+    )));
+    let self_timing = Timing {
+        delay: 0.0,
+        end_delay: 0.0,
+        fill: FillMode::Both,
+        iteration_start: 0.0,
+        iterations: 1.0,
+        duration: 100.0,
+        direction: PlaybackDirection::Normal,
+        easing: EasingFunction::Linear,
+    };
+    let mut self_events = Vec::new();
+    let mut a_self = animation::Animation::idle(
+        3,
+        Some(3),
+        self_effect,
+        self_timing,
+        animation::Owner::Script,
+    );
+    a_self.global_order = 3;
+    a_self
+        .control(0.0, &mut self_events, |pb, at, end, notices| {
+            pb.set_current_time(50.0, at, end, notices);
+            Ok(())
+        })
+        .expect("seek");
+    let target_style = page.style("target");
+    page.with("target", |cx, el| {
+        let doc = doc_root.get(cx.gc);
+        cx.put_animation(doc, Some((el, None)), a_self, || target_style.clone());
+    });
+    page.recalc();
+    let self_val = {
+        let style = page.style("target");
+        computed_value_with_registry(
+            &style,
+            "--self-test",
+            page.engine.property_registry(),
+            SizeF::new(800.0, 600.0),
+            &SystemColors::DEFAULT,
+        )
+        .unwrap_or_default()
+    };
+    assert_eq!(self_val, "500");
+}

@@ -1920,6 +1920,7 @@ pub(crate) struct ParallelShared<'s> {
     pub(crate) l2_pres: &'s style_resolver::PresentationAttributeCache<NameId>,
     pub(crate) l2_whole: &'s WholeElementPresentationCache,
     pub(crate) property_registry: &'s css::PropertyRegistry,
+    pub(crate) registry_changed: bool,
 }
 
 const _: () = {
@@ -2790,7 +2791,13 @@ fn style_single_node<'s>(
     // animation/transition, delegate it (and its subtree) cleanly to
     // single-threaded `Walk` in Phase 3.
     if crate::container::is_container_style(&style)
-        || animation_style::may_start_change(old, &style, element_rendered, false)
+        || animation_style::may_start_change(
+            old,
+            &style,
+            element_rendered,
+            false,
+            shared.registry_changed,
+        )
     {
         delegate_node(out_slot);
         return None;

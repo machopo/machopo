@@ -338,7 +338,7 @@ fn animations_of<'gc>(
                             1,
                             order,
                             position,
-                            "",
+                            std::borrow::Cow::Borrowed(""),
                             animation.id,
                             AnimationClass::CssAnimation,
                             element,
@@ -355,7 +355,14 @@ fn animations_of<'gc>(
                             0,
                             order,
                             owner.generation,
-                            owner.property.name(),
+                            match &owner.property {
+                                animation::PropertyName::Longhand(id) => {
+                                    std::borrow::Cow::Borrowed(id.name())
+                                }
+                                animation::PropertyName::Custom(name) => {
+                                    std::borrow::Cow::Owned(name.to_string())
+                                }
+                            },
                             animation.id,
                             AnimationClass::CssTransition,
                             element,
@@ -367,7 +374,7 @@ fn animations_of<'gc>(
                             2,
                             (0, 0),
                             animation.global_order,
-                            "",
+                            std::borrow::Cow::Borrowed(""),
                             animation.id,
                             AnimationClass::of(animation),
                             element,
@@ -383,7 +390,14 @@ fn animations_of<'gc>(
                             0,
                             order,
                             owner.generation,
-                            owner.property.name(),
+                            match &owner.property {
+                                animation::PropertyName::Longhand(id) => {
+                                    std::borrow::Cow::Borrowed(id.name())
+                                }
+                                animation::PropertyName::Custom(name) => {
+                                    std::borrow::Cow::Owned(name.to_string())
+                                }
+                            },
                             animation.id,
                             AnimationClass::CssTransition,
                             element,
@@ -393,7 +407,9 @@ fn animations_of<'gc>(
             }
         });
     }
-    found.sort_by_key(|&(class, order, place, name, id, _, _)| (class, order, place, name, id));
+    found.sort_by(|a, b| {
+        (a.0, a.1, a.2, a.3.as_ref(), a.4).cmp(&(b.0, b.1, b.2, b.3.as_ref(), b.4))
+    });
     found
         .into_iter()
         .map(|(_, _, _, _, id, class, element)| {
@@ -877,7 +893,17 @@ pub(crate) fn commit_styles<'gc>(
         }));
     }
     let now = cx.animation_time(document);
-    let values: Vec<(&'static str, String)> = cx
+    let doc_id = cx.node_id(document);
+    let style_ctx = cx.with_style(document, |layout| {
+        let registry = layout.property_registry(doc_id);
+        let viewport = layout
+            .media_environment(doc_id)
+            .map(|env| gfx::SizeF::new(env.width, env.height))
+            .unwrap_or_else(|| layout.viewport().size);
+        let system_colors = layout.system_colors();
+        (registry, viewport, system_colors)
+    });
+    let values: Vec<(String, String)> = cx
         .read_animations(element, |targets| {
             let target = targets[0].as_ref()?;
             let animation = target.animations.animations().find(|a| a.id == id)?;
@@ -887,11 +913,21 @@ pub(crate) fn commit_styles<'gc>(
                     .effect
                     .properties()
                     .map(|property| {
-                        let name = property.name();
-                        (
-                            name,
-                            style_resolver::computed_value(&style, name).unwrap_or_default(),
-                        )
+                        let name = property.name().to_owned();
+                        let value = match &style_ctx {
+                            Some((Some(reg), viewport, system_colors)) => {
+                                style_resolver::computed_value_with_registry(
+                                    &style,
+                                    &name,
+                                    reg,
+                                    *viewport,
+                                    system_colors,
+                                )
+                                .unwrap_or_default()
+                            }
+                            _ => style_resolver::computed_value(&style, &name).unwrap_or_default(),
+                        };
+                        (name, value)
                     })
                     .collect(),
             )
@@ -904,7 +940,7 @@ pub(crate) fn commit_styles<'gc>(
     let mut block = cx.take_inline_style(element);
     let mut changed = false;
     for (name, value) in values {
-        changed |= Arc::make_mut(&mut block).set_property(name, &value, "");
+        changed |= Arc::make_mut(&mut block).set_property(&name, &value, "");
     }
     if changed {
         cx.set_inline_style(element, block);
@@ -1146,10 +1182,10 @@ pub(crate) fn transition_property<'gc>(
 ) -> Result<DomStr<'gc>, ApiError> {
     Ok(DomStr::fresh(
         read_animation(cx, this, |a, _| match &a.owner {
-            Owner::Transition(owner) => owner.property.name(),
-            _ => "",
+            Owner::Transition(owner) => owner.property.name().to_owned(),
+            _ => String::new(),
         })
-        .unwrap_or(""),
+        .unwrap_or_default(),
     ))
 }
 

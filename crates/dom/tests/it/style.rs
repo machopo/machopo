@@ -995,6 +995,7 @@ fn node_more_animation_and_explicit_inheritance_flags() {
             *slot = Some(animation::AnimatedStyle {
                 animations: Default::default(),
                 base: Arc::new(ComputedStyle::initial()),
+                base_registry: None,
             });
         });
         assert!(cx.element_has_animations(el));

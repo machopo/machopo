@@ -2257,6 +2257,118 @@
         });
       })();
     </script>
+    <div class="script" id="at-property-demo">
+      <p>CSS Properties and Values API (<code>@property</code> &amp; <code>CSS.registerProperty()</code>):
+         typed <code>&lt;angle&gt;</code> and <code>&lt;color&gt;</code> custom properties animate a
+         <code>linear-gradient(var(--ap-angle), var(--ap-start), var(--ap-end))</code> swatch,
+         <code>inherits: false</code> isolates <code>--ap-local</code> between parent and child,
+         and <code>CSS.registerProperty()</code> drives a typed <code>&lt;length&gt;</code> bar.</p>
+      <style id="ap-demo-style">
+        @property --ap-angle {
+          syntax: "<angle>";
+          inherits: true;
+          initial-value: 30deg;
+        }
+        @property --ap-start {
+          syntax: "<color>";
+          inherits: true;
+          initial-value: #1a73e8;
+        }
+        @property --ap-end {
+          syntax: "<color>";
+          inherits: true;
+          initial-value: #34a853;
+        }
+        @property --ap-local {
+          syntax: "<length>";
+          inherits: false;
+          initial-value: 80px;
+        }
+        #ap-box { display: flex; flex-direction: column; gap: 8px; padding: 10px;
+                  border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; }
+        #ap-swatch { height: 42px; line-height: 42px; padding: 0 12px; border-radius: 6px;
+                     color: #fff; font-weight: 700; font-size: 13px;
+                     background: linear-gradient(var(--ap-angle), var(--ap-start), var(--ap-end)); }
+        #ap-parent { --ap-local: 200px; width: var(--ap-local); box-sizing: border-box;
+                     background: #dbeafe; border: 1px solid #1a73e8; border-radius: 4px;
+                     padding: 4px 0; font-size: 12px; color: #174ea6; }
+        #ap-parent.toggled { --ap-local: 280px; }
+        #ap-child { width: var(--ap-local); box-sizing: border-box; height: 20px; line-height: 20px;
+                    background: #1a73e8; color: #fff; padding-left: 6px; border-radius: 3px; }
+        #ap-prog-track { width: 220px; height: 20px; background: #e2e8f0; border-radius: 4px;
+                         overflow: hidden; }
+        #ap-prog-bar { width: var(--ap-prog); height: 20px; line-height: 20px;
+                       box-sizing: border-box; padding-left: 6px; font-size: 12px;
+                       color: #fff; background: #188038; }
+      </style>
+      <div id="ap-box">
+        <div id="ap-swatch">Typed @property gradient animation</div>
+        <div id="ap-parent"><div id="ap-child">child 80px</div></div>
+        <div id="ap-prog-track"><div id="ap-prog-bar">--ap-prog</div></div>
+      </div>
+      <p>
+        <button id="ap-toggle" type="button">Toggle @property state</button>
+        <span id="ap-note">Measuring...</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        CSS.registerProperty({
+          name: "--ap-prog",
+          syntax: "<length>",
+          inherits: false,
+          initialValue: "40px",
+        });
+        const swatch = document.getElementById("ap-swatch");
+        const parent = document.getElementById("ap-parent");
+        const child = document.getElementById("ap-child");
+        const progBar = document.getElementById("ap-prog-bar");
+        const note = document.getElementById("ap-note");
+        const styleEl = document.getElementById("ap-demo-style");
+        const cssomOk = (() => {
+          const rules = styleEl && styleEl.sheet ? Array.from(styleEl.sheet.cssRules) : [];
+          const pr = rules.find((r) => typeof CSSPropertyRule === "function" && r instanceof CSSPropertyRule);
+          return Boolean(
+            pr &&
+            pr.name === "--ap-angle" &&
+            pr.syntax === "<angle>" &&
+            pr.inherits === true &&
+            pr.initialValue === "30deg"
+          );
+        })();
+        const swatchAnim = swatch.animate(
+          {
+            "--ap-angle": ["0deg", "180deg"],
+            "--ap-start": ["rgb(26, 115, 232)", "rgb(232, 113, 10)"],
+            "--ap-end": ["rgb(52, 168, 83)", "rgb(147, 52, 230)"],
+          },
+          { duration: 1000, fill: "both", easing: "linear" }
+        );
+        swatchAnim.pause();
+        const progAnim = progBar.animate(
+          { "--ap-prog": ["40px", "200px"] },
+          { duration: 1000, fill: "both", easing: "linear" }
+        );
+        progAnim.pause();
+        let toggled = false;
+        const applyState = () => {
+          const t = toggled ? 750 : 250;
+          swatchAnim.currentTime = t;
+          progAnim.currentTime = t;
+          parent.classList.toggle("toggled", toggled);
+          const angle = getComputedStyle(swatch).getPropertyValue("--ap-angle");
+          const parentW = Math.round(parent.getBoundingClientRect().width);
+          const childW = Math.round(child.getBoundingClientRect().width);
+          const progW = Math.round(progBar.getBoundingClientRect().width);
+          note.textContent = `angle=${angle}, parent=${parentW}px, child=${childW}px, prog=${progW}px, cssom=${cssomOk ? "ok" : "bad"}.`;
+        };
+        document.getElementById("ap-toggle").addEventListener("click", () => {
+          toggled = !toggled;
+          applyState();
+        });
+        applyState();
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

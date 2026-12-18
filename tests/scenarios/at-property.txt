@@ -1,0 +1,16 @@
+# about:demo's CSS Properties and Values API section: `@property` typed
+# `<angle>` and `<color>` custom properties animating a `linear-gradient()`,
+# `inherits: false` isolation between parent and child, `CSS.registerProperty()`
+# typed `<length>` animation, and `CSSPropertyRule` CSSOM inspection.
+navigate about:demo
+wait-loaded
+scroll-to #at-property-demo
+wait-text #ap-note "angle=45deg, parent=200px, child=80px, prog=80px, cssom=ok."
+screenshot at-property-initial
+capture initial
+click #ap-toggle
+wait-text #ap-note "angle=135deg, parent=280px, child=80px, prog=160px, cssom=ok."
+expect-differs initial #at-property-demo
+screenshot at-property-toggled
+click #ap-toggle
+wait-text #ap-note "angle=45deg, parent=200px, child=80px, prog=80px, cssom=ok."

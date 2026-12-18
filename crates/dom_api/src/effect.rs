@@ -440,8 +440,12 @@ pub(crate) fn set_composite<'gc>(
     Ok(())
 }
 
-/// A property's script name (CSSOM's camel-cased attribute name).
+/// A property's script name (CSSOM's camel-cased attribute name, leaving
+/// custom properties `--*` verbatim per web-animations 1).
 fn camel_case(name: &str) -> String {
+    if css::is_valid_custom_property_name(name) {
+        return name.to_owned();
+    }
     if name == "float" {
         return "cssFloat".into();
     }
@@ -514,9 +518,16 @@ pub(crate) fn get_keyframes<'gc>(
                 ),
                 ("composite".into(), DictValue::String("auto".into())),
             ];
-            entries.extend(values.into_iter().map(|(id, style)| {
-                let value = style_resolver::computed_value(&style, id.name()).unwrap_or_default();
-                (camel_case(id.name()), DictValue::String(value))
+            entries.extend(values.into_iter().map(|entry| {
+                let value = match &entry.custom_value {
+                    Some(Some(val)) => {
+                        css::property_registry::resolve_computed_custom_value_css(val, &entry.style)
+                    }
+                    Some(None) => String::new(),
+                    None => style_resolver::computed_value(&entry.style, entry.property.name())
+                        .unwrap_or_default(),
+                };
+                (camel_case(entry.property.name()), DictValue::String(value))
             }));
             entries
         })

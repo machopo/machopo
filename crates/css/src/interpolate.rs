@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 use base::numerics::{clamp_floor, clamp_round, f32_from_f64};
 use computed_style::{
-    BackgroundSize, BoxShadow, ColorSpace, ComputedColor, ComputedStyle, CornerRadius, FlexBasis,
-    HueInterpolationMethod, LengthPercentage, LengthPercentageOrAuto, LineHeight, MaxSize,
-    PositionComponent, Size, StyleColor, SvgPaint, TransformOperation, VerticalAlign, Visibility,
+    BackgroundSize, BoxShadow, ColorSpace, ComputedColor, ComputedCustomValue, ComputedStyle,
+    CornerRadius, CustomTransformOp, FlexBasis, HueInterpolationMethod, LengthPercentage,
+    LengthPercentageOrAuto, LineHeight, MaxSize, PositionComponent, Size, StyleColor, SvgPaint,
+    TransformFunctionKind, TransformOperation, TypedCustomValue, VariableValue, VerticalAlign,
+    Visibility,
 };
 use gfx::Color;
 
@@ -205,6 +207,7 @@ impl StyleGroupMask {
     pub const RARE_INHERITED: Self = Self(1 << 9);
     pub const SVG: Self = Self(1 << 10);
     pub const SVG_NON_INHERITED: Self = Self(1 << 11);
+    pub const VARIABLES: Self = Self(1 << 12);
 
     #[inline]
     pub fn intersects(self, other: Self) -> bool {
@@ -281,6 +284,14 @@ pub fn diff_groups(a: &ComputedStyle, b: &ComputedStyle) -> StyleGroupMask {
     }
     if !Arc::ptr_eq(&a.svg_non_inherited, &b.svg_non_inherited) {
         mask |= StyleGroupMask::SVG_NON_INHERITED.0;
+    }
+    if !a.variables.same_map(&b.variables)
+        || (!Arc::ptr_eq(&a.rare, &b.rare)
+            && !a
+                .non_inherited_variables()
+                .same_map(b.non_inherited_variables()))
+    {
+        mask |= StyleGroupMask::VARIABLES.0;
     }
     StyleGroupMask(mask)
 }
@@ -524,6 +535,275 @@ pub fn interpolate(
     out: &mut ComputedStyle,
 ) {
     visit(id, from, to, Op::Write(progress, out));
+}
+
+/// Whether two computed custom property values are equal.
+#[inline]
+pub fn same_custom_value(a: Option<&VariableValue>, b: Option<&VariableValue>) -> bool {
+    a == b
+}
+
+/// Whether two computed custom property values can interpolate smoothly (as
+/// opposed to stepping discretely at 50%).
+pub fn interpolable_custom_value(
+    from: Option<&VariableValue>,
+    to: Option<&VariableValue>,
+    from_style: &ComputedStyle,
+    to_style: &ComputedStyle,
+) -> bool {
+    let (Some(VariableValue::Typed(a)), Some(VariableValue::Typed(b))) = (from, to) else {
+        return false;
+    };
+    let cx = Context {
+        from: &from_style.color,
+        to: &to_style.color,
+    };
+    animate_computed_custom_value(&a.value, &b.value, 0.5, cx).is_some()
+}
+
+/// Interpolates two computed custom property values at `progress`, falling
+/// back to a discrete 50% step when the pair cannot interpolate smoothly
+/// (`Raw`, `None`, `<custom-ident>`, `<url>`, `<image>`, mismatched syntax
+/// branches, or mismatched list lengths).
+pub fn interpolate_custom_value(
+    from: Option<&VariableValue>,
+    to: Option<&VariableValue>,
+    progress: f64,
+    from_style: &ComputedStyle,
+    to_style: &ComputedStyle,
+) -> Option<VariableValue> {
+    let discrete = || {
+        if progress < 0.5 {
+            from.cloned()
+        } else {
+            to.cloned()
+        }
+    };
+    let (Some(VariableValue::Typed(a)), Some(VariableValue::Typed(b))) = (from, to) else {
+        return discrete();
+    };
+    let cx = Context {
+        from: &from_style.color,
+        to: &to_style.color,
+    };
+    match animate_computed_custom_value(&a.value, &b.value, progress, cx) {
+        Some(value) => {
+            let css = crate::property_registry::serialize_computed_custom_value(&value);
+            Some(VariableValue::Typed(Arc::new(TypedCustomValue::new(
+                value, css,
+            ))))
+        }
+        None => discrete(),
+    }
+}
+
+#[inline]
+fn normalize_zero_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn promoted_transform_kind(op: &TransformOperation) -> TransformFunctionKind {
+    use TransformFunctionKind as K;
+    match op {
+        TransformOperation::Translate(..) => K::Translate,
+        TransformOperation::Translate3d(..) => K::Translate3d,
+        TransformOperation::Scale(..) => K::Scale,
+        TransformOperation::Scale3d(..) => K::Scale3d,
+        TransformOperation::Rotate(_) => K::Rotate,
+        TransformOperation::Rotate3d(..) => K::Rotate3d,
+        TransformOperation::Skew(..) => K::Skew,
+        TransformOperation::SkewX(_) => K::SkewX,
+        TransformOperation::SkewY(_) => K::SkewY,
+        TransformOperation::Perspective(_) => K::Perspective,
+        TransformOperation::Matrix(_) => K::Matrix,
+        TransformOperation::Matrix3d(_) | TransformOperation::Interpolated { .. } => K::Matrix3d,
+    }
+}
+
+fn combine_transform_kind(
+    a: TransformFunctionKind,
+    b: TransformFunctionKind,
+    op: &TransformOperation,
+) -> TransformFunctionKind {
+    if a == b {
+        a
+    } else {
+        promoted_transform_kind(op)
+    }
+}
+
+fn blended_matrix_to_custom_op(blended: gfx::Transform) -> CustomTransformOp {
+    if blended.is_2d() {
+        let m = blended.to_2d_f64();
+        CustomTransformOp {
+            kind: TransformFunctionKind::Matrix,
+            op: TransformOperation::Matrix([
+                f32_from_f64(m[0]),
+                f32_from_f64(m[1]),
+                f32_from_f64(m[2]),
+                f32_from_f64(m[3]),
+                f32_from_f64(m[4]),
+                f32_from_f64(m[5]),
+            ]),
+        }
+    } else {
+        CustomTransformOp {
+            kind: TransformFunctionKind::Matrix3d,
+            op: TransformOperation::Matrix3d(Box::new(blended.0)),
+        }
+    }
+}
+
+fn animate_custom_transform_op(
+    a: &CustomTransformOp,
+    b: &CustomTransformOp,
+    progress: f64,
+    cx: Context<'_>,
+) -> Option<CustomTransformOp> {
+    if same_primitive(&a.op, &b.op) {
+        if matches!(
+            (&a.op, &b.op),
+            (
+                TransformOperation::Matrix(_) | TransformOperation::Matrix3d(_),
+                TransformOperation::Matrix(_) | TransformOperation::Matrix3d(_),
+            )
+        ) {
+            let zero = gfx::SizeF::default();
+            let blended = gfx::Transform::blend(&a.op.matrix(zero), &b.op.matrix(zero), progress)?;
+            return Some(blended_matrix_to_custom_op(blended));
+        }
+        let op = a.op.animate(&b.op, progress, cx)?;
+        let kind = combine_transform_kind(a.kind, b.kind, &op);
+        return Some(CustomTransformOp { kind, op });
+    }
+    if depends_on_box(&a.op) || depends_on_box(&b.op) {
+        return None;
+    }
+    let zero = gfx::SizeF::default();
+    let blended = gfx::Transform::blend(&a.op.matrix(zero), &b.op.matrix(zero), progress)?;
+    Some(blended_matrix_to_custom_op(blended))
+}
+
+fn animate_custom_transform_list(
+    a: &[CustomTransformOp],
+    b: &[CustomTransformOp],
+    progress: f64,
+    cx: Context<'_>,
+) -> Option<Arc<[CustomTransformOp]>> {
+    if a.is_empty() && b.is_empty() {
+        return Some(Arc::from([]));
+    }
+    let shorter = a.len().min(b.len());
+    let prefix = match (0..shorter).find(|&i| !same_primitive(&a[i].op, &b[i].op)) {
+        Some(i) => i,
+        None if a
+            .iter()
+            .chain(b.iter())
+            .skip(shorter)
+            .all(|item| identity_of(&item.op).is_some()) =>
+        {
+            a.len().max(b.len())
+        }
+        None => shorter,
+    };
+    let mut out = Vec::with_capacity(prefix.saturating_add(1));
+    for i in 0..prefix {
+        let (left, right) = match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => (x.clone(), y.clone()),
+            (Some(x), None) => (
+                x.clone(),
+                CustomTransformOp {
+                    kind: x.kind,
+                    op: identity_of(&x.op)?,
+                },
+            ),
+            (None, Some(y)) => (
+                CustomTransformOp {
+                    kind: y.kind,
+                    op: identity_of(&y.op)?,
+                },
+                y.clone(),
+            ),
+            (None, None) => unreachable!("prefix stays within longer transform list"),
+        };
+        out.push(animate_custom_transform_op(&left, &right, progress, cx)?);
+    }
+    let rest_a = a.get(prefix..).unwrap_or(&[]);
+    let rest_b = b.get(prefix..).unwrap_or(&[]);
+    if !rest_a.is_empty() || !rest_b.is_empty() {
+        if rest_a
+            .iter()
+            .chain(rest_b.iter())
+            .any(|item| depends_on_box(&item.op))
+        {
+            return None;
+        }
+        let zero = gfx::SizeF::default();
+        let mut ma = gfx::Transform::IDENTITY;
+        for item in rest_a {
+            ma = ma.then(&item.op.matrix(zero));
+        }
+        let mut mb = gfx::Transform::IDENTITY;
+        for item in rest_b {
+            mb = mb.then(&item.op.matrix(zero));
+        }
+        let blended = gfx::Transform::blend(&ma, &mb, progress)?;
+        out.push(blended_matrix_to_custom_op(blended));
+    }
+    Some(out.into())
+}
+
+fn animate_computed_custom_value(
+    a: &ComputedCustomValue,
+    b: &ComputedCustomValue,
+    progress: f64,
+    cx: Context<'_>,
+) -> Option<ComputedCustomValue> {
+    use ComputedCustomValue as V;
+    match (a, b) {
+        (V::Length(x), V::Length(y)) => {
+            Some(V::Length(normalize_zero_f32(x.animate(y, progress, cx)?)))
+        }
+        (V::Number(x), V::Number(y)) => {
+            Some(V::Number(normalize_zero_f32(x.animate(y, progress, cx)?)))
+        }
+        (V::Percentage(x), V::Percentage(y)) => Some(V::Percentage(normalize_zero_f32(
+            x.animate(y, progress, cx)?,
+        ))),
+        (V::LengthPercentage(x), V::LengthPercentage(y)) => {
+            Some(V::LengthPercentage(x.animate(y, progress, cx)?))
+        }
+        (V::Color(x), V::Color(y)) => Some(V::Color(x.animate(y, progress, cx)?)),
+        (V::Integer(x), V::Integer(y)) => Some(V::Integer(x.animate(y, progress, cx)?)),
+        (V::Angle(x), V::Angle(y)) => {
+            Some(V::Angle(normalize_zero_f32(x.animate(y, progress, cx)?)))
+        }
+        (V::Time(x), V::Time(y)) => Some(V::Time(normalize_zero_f32(x.animate(y, progress, cx)?))),
+        (V::Resolution(x), V::Resolution(y)) => Some(V::Resolution(normalize_zero_f32(
+            x.animate(y, progress, cx)?.max(0.0),
+        ))),
+        (V::TransformFunction(x), V::TransformFunction(y)) => Some(V::TransformFunction(
+            animate_custom_transform_op(x, y, progress, cx)?,
+        )),
+        (V::TransformList(x), V::TransformList(y)) => Some(V::TransformList(
+            animate_custom_transform_list(x, y, progress, cx)?,
+        )),
+        (V::SpaceList(x), V::SpaceList(y)) if x.len() == y.len() => {
+            let mut items = Vec::with_capacity(x.len());
+            for (xi, yi) in x.iter().zip(y.iter()) {
+                items.push(animate_computed_custom_value(xi, yi, progress, cx)?);
+            }
+            Some(V::SpaceList(items.into()))
+        }
+        (V::CommaList(x), V::CommaList(y)) if x.len() == y.len() => {
+            let mut items = Vec::with_capacity(x.len());
+            for (xi, yi) in x.iter().zip(y.iter()) {
+                items.push(animate_computed_custom_value(xi, yi, progress, cx)?);
+            }
+            Some(V::CommaList(items.into()))
+        }
+        _ => None,
+    }
 }
 
 /// The colors `currentcolor` stands for in each style.
@@ -2753,5 +3033,184 @@ mod tests {
             assert!(diff.intersects(style_group(id)), "style_group for {id:?}");
             assert!(!same_value(id, &base, &mutated));
         }
+    }
+
+    #[test]
+    fn custom_property_interpolation_and_diff_groups() {
+        use crate::property_registry::{PropertySyntax, SpecifiedCustomValue};
+        use crate::values::ComputeContext;
+
+        // `diff_groups` detects inherited and non-inherited variable changes
+        // while staying empty for identical styles and unrelated `rare` changes.
+        let base = ComputedStyle::initial();
+        let mut inh = base.clone();
+        inh.variables.set("--a".into(), Some("10px".into()));
+        assert_eq!(diff_groups(&base, &inh), StyleGroupMask::VARIABLES);
+
+        let mut non_inh = base.clone();
+        non_inh
+            .rare_mut()
+            .non_inherited_variables
+            .set("--b".into(), Some("20px".into()));
+        assert_eq!(
+            diff_groups(&base, &non_inh),
+            StyleGroupMask(StyleGroupMask::RARE.0 | StyleGroupMask::VARIABLES.0)
+        );
+
+        let cx = ComputeContext::plain(16.0);
+        let parse_val = |syntax: &str, text: &str| -> VariableValue {
+            let syn = PropertySyntax::parse(syntax).expect("valid syntax");
+            let spec = SpecifiedCustomValue::parse_for_syntax(text, &syn).expect("valid value");
+            VariableValue::Typed(Arc::new(spec.compute(&cx)))
+        };
+        let interp = |syntax: &str, a: &str, b: &str, p: f64| -> (bool, String) {
+            let va = parse_val(syntax, a);
+            let vb = parse_val(syntax, b);
+            let ok = interpolable_custom_value(Some(&va), Some(&vb), &base, &base);
+            let out = interpolate_custom_value(Some(&va), Some(&vb), p, &base, &base)
+                .expect("interpolated value");
+            (ok, out.css_text().to_string())
+        };
+
+        assert_eq!(
+            interp("<length>", "100px", "200px", 0.5),
+            (true, "150px".into())
+        );
+        assert_eq!(interp("<number>", "10", "30", 0.25), (true, "15".into()));
+        assert_eq!(
+            interp("<percentage>", "20%", "80%", 0.5),
+            (true, "50%".into())
+        );
+        assert_eq!(
+            interp("<length-percentage>", "100px", "100%", 0.5),
+            (true, "calc(50% + 50px)".into())
+        );
+        assert_eq!(
+            interp("<color>", "rgb(100, 100, 100)", "rgb(200, 200, 200)", 0.5),
+            (true, "rgb(150, 150, 150)".into())
+        );
+        // Integer rounds halves toward +infinity (1.5 -> 2, -0.5 -> 0).
+        assert_eq!(interp("<integer>", "1", "2", 0.5), (true, "2".into()));
+        assert_eq!(interp("<integer>", "-1", "0", 0.5), (true, "0".into()));
+        assert_eq!(
+            interp("<angle>", "0deg", "180deg", 0.5),
+            (true, "90deg".into())
+        );
+        assert_eq!(interp("<time>", "1s", "3s", 0.5), (true, "2s".into()));
+        assert_eq!(
+            interp("<resolution>", "100dppx", "200dppx", 0.5),
+            (true, "150dppx".into())
+        );
+        // Overshoot below 0 clamps resolution to 0dppx.
+        assert_eq!(
+            interp("<resolution>", "10dppx", "20dppx", -2.0),
+            (true, "0dppx".into())
+        );
+
+        // Transform function preserves function spelling when kinds match,
+        // promotes when primitives match, and decomposes to matrix3d when mismatched.
+        assert_eq!(
+            interp(
+                "<transform-function>",
+                "translateX(100px)",
+                "translateX(200px)",
+                0.5
+            ),
+            (true, "translateX(150px)".into())
+        );
+        assert_eq!(
+            interp(
+                "<transform-function>",
+                "translateX(100px)",
+                "translateY(200px)",
+                0.5
+            ),
+            (true, "translate(50px, 100px)".into())
+        );
+        assert_eq!(
+            interp("<transform-function>", "translateZ(100px)", "scale(4)", 0.5),
+            (
+                true,
+                "matrix3d(2.5, 0, 0, 0, 0, 2.5, 0, 0, 0, 0, 1, 0, 0, 0, 50, 1)".into()
+            )
+        );
+        assert_eq!(
+            interp(
+                "<transform-list>",
+                "translateX(100px) scale(2)",
+                "translateX(200px) scale(4)",
+                0.5
+            ),
+            (true, "translateX(150px) scale(3)".into())
+        );
+
+        // Space (`+`) and comma (`#`) lists interpolate element-wise on equal length,
+        // and step discretely at 50% on mismatched length.
+        assert_eq!(
+            interp("<length>+", "10px 20px", "30px 60px", 0.5),
+            (true, "20px 40px".into())
+        );
+        assert_eq!(
+            interp("<angle>#", "10deg, 20deg", "50deg, 60deg", 0.5),
+            (true, "30deg, 40deg".into())
+        );
+        assert_eq!(
+            interp("<length>+", "10px 20px", "30px", 0.25),
+            (false, "10px 20px".into())
+        );
+        assert_eq!(
+            interp("<length>+", "10px 20px", "30px", 0.5),
+            (false, "30px".into())
+        );
+
+        // Non-interpolable types (`<custom-ident>`, mismatched union branches, `Raw`) step at 50%.
+        assert_eq!(
+            interp("<custom-ident>", "alpha", "beta", 0.49),
+            (false, "alpha".into())
+        );
+        assert_eq!(
+            interp("<custom-ident>", "alpha", "beta", 0.5),
+            (false, "beta".into())
+        );
+        assert_eq!(
+            interp("<number> | <percentage>", "10", "50%", 0.5),
+            (false, "50%".into())
+        );
+        assert_eq!(
+            interp(
+                "<transform-function> | <transform-list>",
+                "translateX(100px)",
+                "translateX(200px) rotate(90deg)",
+                0.5
+            ),
+            (false, "translateX(200px) rotate(90deg)".into())
+        );
+        let raw_a = VariableValue::Raw("one".into());
+        let raw_b = VariableValue::Raw("two".into());
+        assert!(!interpolable_custom_value(
+            Some(&raw_a),
+            Some(&raw_b),
+            &base,
+            &base
+        ));
+        assert_eq!(
+            interpolate_custom_value(Some(&raw_a), Some(&raw_b), 0.25, &base, &base),
+            Some(raw_a.clone())
+        );
+        assert_eq!(
+            interpolate_custom_value(Some(&raw_a), Some(&raw_b), 0.5, &base, &base),
+            Some(raw_b.clone())
+        );
+
+        // `<color>` resolves `currentcolor` against each endpoint style's `color`.
+        let mut from_s = base.clone();
+        from_s.color = ComputedColor::Rgba(Color::rgb(100, 100, 100));
+        let mut to_s = base.clone();
+        to_s.color = ComputedColor::Rgba(Color::rgb(100, 100, 100));
+        let cc = parse_val("<color>", "currentcolor");
+        let c200 = parse_val("<color>", "rgb(200, 200, 200)");
+        let mixed = interpolate_custom_value(Some(&cc), Some(&c200), 0.5, &from_s, &to_s)
+            .expect("currentcolor mixes");
+        assert_eq!(mixed.css_text().as_ref(), "rgb(150, 150, 150)");
     }
 }

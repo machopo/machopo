@@ -1383,17 +1383,30 @@ fn animated_styles<'gc>(
     };
     let sampled = cx
         .read_animations(element, |targets| {
-            targets[target]
-                .as_ref()
-                .map(|target| target.animations.sampled_alone(now, &target.base))
+            targets[target].as_ref().map(|target| {
+                (
+                    target.animations.sampled_alone(now, &target.base),
+                    target.base_registry.clone(),
+                )
+            })
         })
         .flatten();
-    let style = |style: &ComputedStyle, properties: &[css::properties::LonghandId]| {
-        let properties: Vec<Value> = properties
-            .iter()
-            .map(|property| {
-                let name = property.name();
-                let value = css::computed::computed_value(style, name).unwrap_or_default();
+    let registry = sampled.as_ref().and_then(|(_, reg)| reg.as_deref());
+    let style = |style: &ComputedStyle, names: Vec<&str>| {
+        let properties: Vec<Value> = names
+            .into_iter()
+            .map(|name| {
+                let value = match registry {
+                    Some(reg) if !reg.is_empty() => css::computed::computed_value_with_registry(
+                        style,
+                        name,
+                        reg,
+                        gfx::SizeF::default(),
+                        &gfx::SystemColors::DEFAULT,
+                    )
+                    .unwrap_or_default(),
+                    _ => css::computed::computed_value(style, name).unwrap_or_default(),
+                };
                 json!({ "name": name, "value": value })
             })
             .collect();
@@ -1401,9 +1414,10 @@ fn animated_styles<'gc>(
     };
     let animations: Vec<Value> = sampled
         .iter()
-        .flat_map(|sampled| &sampled.animations)
+        .flat_map(|(sampled, _)| &sampled.animations)
         .map(|animation| {
-            let mut entry = json!({ "style": style(&animation.style, &animation.properties) });
+            let names: Vec<&str> = animation.properties.iter().map(|p| p.name()).collect();
+            let mut entry = json!({ "style": style(&animation.style, names) });
             if let Some(name) = &animation.name {
                 entry["name"] = name.as_ref().into();
             }
@@ -1413,9 +1427,12 @@ fn animated_styles<'gc>(
     let mut result = json!({ "animationStyles": animations });
     // An element with animations has its transitions' style, empty with
     // none running (Blink's, of its `ElementAnimations`).
-    if let Some(sampled) = &sampled {
+    if let Some((sampled, _)) = &sampled {
         result["transitionsStyle"] = match &sampled.transitions {
-            Some(transitions) => style(&transitions.style, &transitions.properties),
+            Some(transitions) => {
+                let names: Vec<&str> = transitions.properties.iter().map(|p| p.name()).collect();
+                style(&transitions.style, names)
+            }
             None => json!({ "cssProperties": [], "shorthandEntries": [] }),
         };
     }

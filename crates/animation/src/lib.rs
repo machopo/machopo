@@ -28,12 +28,89 @@ mod timing;
 mod timing_input;
 mod transition;
 
-pub use computed_style::{FillMode, PlaybackDirection};
+use std::sync::Arc;
 
-pub use crate::animation::{Animation, CssAnimationOwner, Owner, ReplaceState, TransitionOwner};
+pub use computed_style::{FillMode, PlaybackDirection, VariableValue};
+use css::properties::LonghandId;
+
+/// Either a standard CSS longhand or a custom property (`--*`) animated by a
+/// transition, `@keyframes`, or Web Animations effect (Blink's
+/// `PropertyHandle`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PropertyName {
+    Longhand(LonghandId),
+    Custom(Arc<str>),
+}
+
+impl PropertyName {
+    /// The CSS property name (`"opacity"`, `"--angle"`, etc.).
+    #[inline]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Longhand(id) => id.name(),
+            Self::Custom(name) => name,
+        }
+    }
+
+    #[inline]
+    pub fn as_longhand(&self) -> Option<LonghandId> {
+        match self {
+            Self::Longhand(id) => Some(*id),
+            Self::Custom(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_custom(&self) -> Option<&str> {
+        match self {
+            Self::Longhand(_) => None,
+            Self::Custom(name) => Some(name),
+        }
+    }
+
+    #[inline]
+    pub fn is_custom(&self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+}
+
+impl From<LonghandId> for PropertyName {
+    #[inline]
+    fn from(id: LonghandId) -> Self {
+        Self::Longhand(id)
+    }
+}
+
+/// One custom property's sampled animation value for a frame, injected into
+/// `Recascade` so `var()` references in standard and other custom properties
+/// read the interpolated value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimatedCustomProperty {
+    pub name: Arc<str>,
+    pub value: Option<VariableValue>,
+    pub inherits: bool,
+    /// `true` when produced by a CSS transition (outranks author `!important`),
+    /// `false` when produced by a CSS/Web Animation (`LEVEL_ANIMATION`).
+    pub is_transition: bool,
+}
+
+/// Before-change and after-change property registries plus viewport/system
+/// colors used by CSS Transitions to resolve registered initial values and
+/// detect `@property` `initial-value` changes.
+#[derive(Clone, Copy)]
+pub struct CustomTransitionEnv<'a> {
+    pub before_registry: &'a css::PropertyRegistry,
+    pub after_registry: &'a css::PropertyRegistry,
+    pub viewport: (f32, f32),
+    pub system_colors: &'a css::SystemColors,
+}
+
+pub use crate::animation::{
+    Animation, CssAnimationOwner, CustomTransitionEndpoints, Owner, ReplaceState, TransitionOwner,
+};
 pub use crate::css_animation::{
-    CssAnimations, DeclaredKeyframe, DeclaredKeyframes, EffectFor, Keyframe, KeyframeEffect,
-    KeyframeSource, KeyframesInput,
+    ComputedKeyframe, ComputedKeyframeValue, CssAnimations, DeclaredKeyframe, DeclaredKeyframes,
+    EffectFor, Keyframe, KeyframeEffect, KeyframeSource, KeyframesInput,
 };
 pub use crate::event::{
     AnimationEvent, CssAnimationEvent, CssAnimationEventKind, PlaybackEvent, TransitionEvent,

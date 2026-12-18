@@ -5,8 +5,7 @@
 
 use std::sync::Arc;
 
-use css::properties::LonghandId;
-
+use crate::PropertyName;
 use crate::playback::Notice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +33,7 @@ impl TransitionEventKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransitionEvent {
     pub kind: TransitionEventKind,
-    pub property: LonghandId,
+    pub property: PropertyName,
     /// `elapsedTime`, in seconds.
     pub elapsed_time: f64,
     /// On the document timeline, in milliseconds.

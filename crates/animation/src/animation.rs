@@ -8,8 +8,7 @@
 
 use std::sync::Arc;
 
-use computed_style::ComputedStyle;
-use css::properties::LonghandId;
+use computed_style::{ComputedStyle, VariableValue};
 
 use crate::css_animation::KeyframeEffect;
 use crate::event::{
@@ -19,18 +18,30 @@ use crate::event::{
 use crate::playback::{Notice, PlayState, Playback, PlaybackError};
 use crate::timing::TimingOverrides;
 use crate::timing::{ComputedTiming, Phase, Timing};
+use crate::{AnimatedCustomProperty, PropertyName};
+
+/// Resolved custom-property endpoints stored on a [`TransitionOwner`] when the
+/// transitioning property is a registered custom property (`--*`).
+#[derive(Debug, Clone)]
+pub struct CustomTransitionEndpoints {
+    pub inherits: bool,
+    pub to: Option<VariableValue>,
+    pub reversing_adjusted_start: Option<VariableValue>,
+}
 
 /// A CSS transition's own data (css-transitions 1).
 #[derive(Debug, Clone)]
 pub struct TransitionOwner {
-    /// A physical longhand.
-    pub property: LonghandId,
+    /// A physical longhand or registered custom property.
+    pub property: PropertyName,
     /// The style the end value is in (the after-change style).
     pub to: Arc<ComputedStyle>,
     /// What a transition back to the start reverses (the
     /// reversing-adjusted start value), and by how much it is shorter.
     pub reversing_adjusted_start: Arc<ComputedStyle>,
     pub reversing_shortening_factor: f64,
+    /// Effective endpoints when `property` is [`PropertyName::Custom`].
+    pub custom_endpoints: Option<CustomTransitionEndpoints>,
     /// Its transition generation (css-transitions 2): the style change
     /// that started it, by the order of the last animation made before;
     /// those of one generation sort by their property's name.
@@ -244,6 +255,24 @@ impl Animation {
         }
     }
 
+    /// Samples this animation's custom properties at `now`, appending/overwriting
+    /// entries in `out` when the animation is active and not removed.
+    pub(crate) fn sample_custom_properties(
+        &self,
+        now: f64,
+        is_transition: bool,
+        out: &mut Vec<AnimatedCustomProperty>,
+    ) {
+        if self.replace_state == ReplaceState::Removed || !self.effect.has_custom_properties() {
+            return;
+        }
+        let timing = self.computed(now);
+        if let Some(progress) = timing.progress {
+            self.effect
+                .sample_custom_properties(progress, timing.before_flag, is_transition, out);
+        }
+    }
+
     /// Its pending task done at `now`, the time of the frame whose
     /// rendering first shows it; `true` if it had one. Without a timeline
     /// it waits (web-animations 1: it isn't ready).
@@ -332,7 +361,7 @@ impl Animation {
         };
         AnimationEvent::Transition(TransitionEvent {
             kind,
-            property: owner.property,
+            property: owner.property.clone(),
             elapsed_time: elapsed / 1000.0,
             scheduled_time: at,
             order: self.id,

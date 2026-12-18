@@ -1056,6 +1056,7 @@ impl StyleEngine {
             change = self.collect_sheets(cx, document, font_lookup);
             sheets_collected = true;
         }
+        let prev_property_registry = Arc::clone(&self.property_registry);
         let should_rebuild_registry = sheets_collected
             || shadow_collected
             || self.shadow_has_properties
@@ -1240,6 +1241,7 @@ impl StyleEngine {
             outside_dirty: true,
             walk_root_id: None,
             newly_pending_containers: Vec::new(),
+            before_property_registry: &prev_property_registry,
             property_registry: &self.property_registry,
         };
         let parents = Parents {
@@ -1773,6 +1775,7 @@ impl StyleEngine {
             outside_dirty: true,
             walk_root_id: None,
             newly_pending_containers: Vec::new(),
+            before_property_registry: &self.property_registry,
             property_registry: &self.property_registry,
         };
         for &anc in ancestors.iter().rev() {
@@ -1991,6 +1994,7 @@ impl StyleEngine {
             outside_dirty: false,
             walk_root_id: None,
             newly_pending_containers: Vec::new(),
+            before_property_registry: &self.property_registry,
             property_registry: &self.property_registry,
         };
         // The bloom filter and active container stack have its flat-tree
@@ -2239,6 +2243,7 @@ impl StyleEngine {
             outside_dirty: false,
             walk_root_id: None,
             newly_pending_containers: Vec::new(),
+            before_property_registry: &self.property_registry,
             property_registry: &self.property_registry,
         };
         let ancestors: Vec<NodeRef<'gc>> =
@@ -3443,8 +3448,11 @@ struct Walk<'s, 'a, 'gc> {
     walk_root_id: Option<NodeId>,
     /// Nested eligible size containers newly marked `pending` during this walk.
     newly_pending_containers: Vec<NodeId>,
+    /// Merged document custom property registry prior to this style update
+    /// (for detecting `@property` `initial-value` changes in transitions).
+    before_property_registry: &'s Arc<css::PropertyRegistry>,
     /// Active merged document custom property registry.
-    property_registry: &'s css::PropertyRegistry,
+    property_registry: &'s Arc<css::PropertyRegistry>,
 }
 
 /// Collects active `@property` registrations from one TreeScope's rule indexes
@@ -3507,7 +3515,12 @@ fn order_shadow_roots_in_tree_order<'gc>(
 impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     #[inline]
     fn active_property_registry(&self) -> Option<&'s css::PropertyRegistry> {
-        (!self.property_registry.is_empty()).then_some(self.property_registry)
+        (!self.property_registry.is_empty()).then_some(self.property_registry.as_ref())
+    }
+
+    #[inline]
+    fn registry_changed(&self) -> bool {
+        self.before_property_registry.generation() != self.property_registry.generation()
     }
     /// Verifies that all strict flat-tree ancestors of `root` up to `document`
     /// are styled elements with `StyleFlags::CHILD_NEEDS_STYLE_RECALC` only,
@@ -4269,7 +4282,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             l2_mpc: &self.cache,
             l2_pres: &self.presentation,
             l2_whole: &self.whole_presentation,
-            property_registry: self.property_registry,
+            property_registry: self.property_registry.as_ref(),
+            registry_changed: self.registry_changed(),
         };
 
         parallel::run_parallel_style(
@@ -4888,6 +4902,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                 .iter()
                                 .flatten()
                                 .map(|target| (&target.animations, &target.base)),
+                            self.property_registry.generation(),
                         ))
                         || (parents.changed && animation_style::animated(own))
                 })
@@ -6022,7 +6037,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 && (marker || backdrop || pseudo_style.rare.content != Content::None);
             let old = old_pseudo.as_ref().and_then(|old| old.get(pseudo));
             if self.cx.element_has_pseudo_animations(element)
-                || animation_style::may_start_change(old, &pseudo_style, rendered, moved)
+                || animation_style::may_start_change(
+                    old,
+                    &pseudo_style,
+                    rendered,
+                    moved,
+                    self.registry_changed(),
+                )
             {
                 pseudo_style = self.animate(
                     element,
@@ -6129,6 +6150,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         moved: target.moved,
                         restyle,
                         find: &find,
+                        before_registry: self.before_property_registry,
+                        after_registry: self.property_registry,
                     },
                     &mut Timeline {
                         now: self.now,
@@ -6664,6 +6687,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         &style,
                         element_rendered,
                         change.moved,
+                        self.registry_changed(),
                     ) =>
             {
                 self.animate(
@@ -6875,7 +6899,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     && (marker || backdrop || pseudo_style.rare.content != Content::None);
                 let old = change.old_pseudo.and_then(|old| old.get(pseudo));
                 if self.cx.element_has_pseudo_animations(element)
-                    || animation_style::may_start_change(old, &pseudo_style, rendered, change.moved)
+                    || animation_style::may_start_change(
+                        old,
+                        &pseudo_style,
+                        rendered,
+                        change.moved,
+                        self.registry_changed(),
+                    )
                 {
                     pseudo_style = self.animate(
                         element,

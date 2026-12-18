@@ -410,7 +410,10 @@ fn matching_names() {
                 let Owner::Transition(owner) = &t.owner else {
                     panic!("a transition");
                 };
-                (owner.property, t.timing.duration)
+                (
+                    owner.property.as_longhand().expect("longhand transition"),
+                    t.timing.duration,
+                )
             })
             .collect();
         found.sort_by_key(|(id, _)| id.index());
@@ -468,7 +471,9 @@ fn events_go_in_order() {
     let seen: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
-            AnimationEvent::Transition(e) => Some((e.kind, e.property)),
+            AnimationEvent::Transition(e) => {
+                Some((e.kind, e.property.as_longhand().expect("longhand")))
+            }
             AnimationEvent::Animation(e) => panic!("no CSS animations here: {e:?}"),
             AnimationEvent::Playback(_) => None,
         })
@@ -725,7 +730,7 @@ fn named_transition_fast_paths_and_large_lists() {
         .animations
         .transitions
         .iter()
-        .find(|t| matches!(&t.owner, Owner::Transition(o) if o.property == LonghandId::BorderTopWidth))
+        .find(|t| matches!(&t.owner, Owner::Transition(o) if o.property == LonghandId::BorderTopWidth.into()))
         .expect("border-top-width transition")
         .timing
         .duration;
@@ -733,7 +738,7 @@ fn named_transition_fast_paths_and_large_lists() {
         .animations
         .transitions
         .iter()
-        .find(|t| matches!(&t.owner, Owner::Transition(o) if o.property == LonghandId::Opacity))
+        .find(|t| matches!(&t.owner, Owner::Transition(o) if o.property == LonghandId::Opacity.into()))
         .expect("opacity transition")
         .timing
         .duration;
@@ -745,4 +750,227 @@ fn named_transition_fast_paths_and_large_lists() {
     e.tick(100.0);
     e.change(make_border(8.0, 0.5, props, durs), 100.0);
     assert_eq!(e.animations.transitions.len(), 2);
+}
+
+#[test]
+fn custom_property_transitions_all_initial_change_reverse_and_discrete() {
+    use animation::{CustomTransitionEnv, PropertyName};
+    use computed_style::VariableValue;
+    use css::{PropertyRegistration, PropertyRegistry, SystemColors};
+
+    let build_reg = |name: &str, syntax: &str, inherits: bool, init: &str, generation: u64| {
+        let reg = Arc::new(
+            PropertyRegistration::new(name, syntax, inherits, Some(init), None)
+                .expect("valid registration"),
+        );
+        PropertyRegistry::build([&reg], [], generation)
+    };
+    let typed = |reg: &PropertyRegistry, name: &str, val: &str| -> VariableValue {
+        let r = reg.get(name).expect("registered");
+        let spec = css::SpecifiedCustomValue::parse_for_syntax(val, &r.syntax).expect("parsed");
+        VariableValue::Typed(Arc::new(
+            spec.compute(&css::values::ComputeContext::plain(16.0)),
+        ))
+    };
+
+    // 1. `transition-property: all` transitions registered custom property,
+    //    emits `TransitionEvent` with `PropertyName::Custom("--len")`, reverses
+    //    with shortened duration, and cancels cleanly when `@property` is removed.
+    let reg1 = build_reg("--len", "<length>", false, "100px", 1);
+    let mut s0 = ComputedStyle::initial();
+    s0.transitions = transitions(&["all"], 1.0, 0.0);
+    let s0 = Arc::new(s0);
+
+    let mut s1 = (*s0).clone();
+    s1.rare_mut()
+        .non_inherited_variables
+        .set_value("--len".into(), Some(typed(&reg1, "--len", "200px")));
+    let s1 = Arc::new(s1);
+
+    let mut anims = ElementAnimations::default();
+    let mut order = 0u64;
+    let mut events = Vec::new();
+    let env_same = CustomTransitionEnv {
+        before_registry: &reg1,
+        after_registry: &reg1,
+        viewport: (800.0, 600.0),
+        system_colors: &SystemColors::DEFAULT,
+    };
+    anims.style_change_with_registry(&s0, &s1, 0.0, &mut order, &mut events, Some(env_same));
+    assert_eq!(anims.transitions.len(), 1);
+    assert!(anims.has_custom_properties());
+    anims.commit_pending(0.0, &mut events);
+    anims.tick(500.0, &mut events);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        AnimationEvent::Transition(t)
+            if t.kind == TransitionEventKind::Run
+                && t.property == PropertyName::Custom("--len".into())
+    )));
+    let mid = anims.apply(500.0, &s1);
+    assert_eq!(
+        mid.non_inherited_variables()
+            .get_value("--len")
+            .map(|v| v.css_text().as_ref()),
+        Some("150px")
+    );
+
+    // Reverse back to initial `100px` at t = 500ms -> shortened duration 500ms.
+    let mid_arc = Arc::new(mid);
+    anims.style_change_with_registry(
+        &mid_arc,
+        &s0,
+        500.0,
+        &mut order,
+        &mut events,
+        Some(env_same),
+    );
+    assert_eq!(anims.transitions.len(), 1);
+    assert!((anims.transitions[0].timing.duration - 500.0).abs() < 1e-6);
+    anims.commit_pending(500.0, &mut events);
+    let rev_mid = anims.apply(750.0, &s0);
+    assert_eq!(
+        rev_mid
+            .non_inherited_variables()
+            .get_value("--len")
+            .map(|v| v.css_text().as_ref()),
+        Some("125px")
+    );
+
+    // Removing `@property` cancels the running custom transition and snaps.
+    let empty_reg = PropertyRegistry::empty();
+    let env_removed = CustomTransitionEnv {
+        before_registry: &reg1,
+        after_registry: &empty_reg,
+        viewport: (800.0, 600.0),
+        system_colors: &SystemColors::DEFAULT,
+    };
+    let rev_mid_arc = Arc::new(rev_mid);
+    anims.style_change_with_registry(
+        &rev_mid_arc,
+        &s0,
+        750.0,
+        &mut order,
+        &mut events,
+        Some(env_removed),
+    );
+    assert!(anims.transitions.is_empty());
+
+    // 2. Changing `@property` `initial-value` (`100px` -> `200px`) with identical
+    //    `ComputedStyle` starts a transition via `before_registry` vs `after_registry`.
+    let reg2 = build_reg("--len", "<length>", false, "200px", 2);
+    let env_init_changed = CustomTransitionEnv {
+        before_registry: &reg1,
+        after_registry: &reg2,
+        viewport: (800.0, 600.0),
+        system_colors: &SystemColors::DEFAULT,
+    };
+    let mut anims_init = ElementAnimations::default();
+    anims_init.style_change_with_registry(
+        &s0,
+        &s0,
+        0.0,
+        &mut order,
+        &mut events,
+        Some(env_init_changed),
+    );
+    assert_eq!(anims_init.transitions.len(), 1);
+    anims_init.commit_pending(0.0, &mut events);
+    let init_mid = anims_init.apply(500.0, &s0);
+    assert_eq!(
+        init_mid
+            .non_inherited_variables()
+            .get_value("--len")
+            .map(|v| v.css_text().as_ref()),
+        Some("150px")
+    );
+
+    // 3. Discrete `<custom-ident>` requires `transition-behavior: allow-discrete`.
+    let reg_ident = build_reg("--kw", "<custom-ident>", false, "alpha", 3);
+    let env_ident = CustomTransitionEnv {
+        before_registry: &reg_ident,
+        after_registry: &reg_ident,
+        viewport: (800.0, 600.0),
+        system_colors: &SystemColors::DEFAULT,
+    };
+    let mut kw_from = ComputedStyle::initial();
+    kw_from.transitions = transitions(&["--kw"], 1.0, 0.0);
+    let mut kw_to = kw_from.clone();
+    kw_to
+        .rare_mut()
+        .non_inherited_variables
+        .set_value("--kw".into(), Some(typed(&reg_ident, "--kw", "beta")));
+    let mut anims_normal = ElementAnimations::default();
+    anims_normal.style_change_with_registry(
+        &Arc::new(kw_from.clone()),
+        &Arc::new(kw_to.clone()),
+        0.0,
+        &mut order,
+        &mut events,
+        Some(env_ident),
+    );
+    assert!(
+        anims_normal.transitions.is_empty(),
+        "normal behavior must not start discrete custom transition"
+    );
+
+    kw_to.transitions_mut().behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
+    let kw_to_arc = Arc::new(kw_to);
+    let mut anims_disc = ElementAnimations::default();
+    anims_disc.style_change_with_registry(
+        &Arc::new(kw_from),
+        &kw_to_arc,
+        0.0,
+        &mut order,
+        &mut events,
+        Some(env_ident),
+    );
+    assert_eq!(anims_disc.transitions.len(), 1);
+    anims_disc.commit_pending(0.0, &mut events);
+    assert_eq!(
+        anims_disc
+            .apply(400.0, &kw_to_arc)
+            .non_inherited_variables()
+            .get_value("--kw")
+            .map(|v| v.css_text().as_ref()),
+        Some("alpha")
+    );
+    assert_eq!(
+        anims_disc
+            .apply(500.0, &kw_to_arc)
+            .non_inherited_variables()
+            .get_value("--kw")
+            .map(|v| v.css_text().as_ref()),
+        Some("beta")
+    );
+
+    // 4. Universal `*` registered property must NOT transition under `all` or explicit name,
+    //    even with `transition-behavior: allow-discrete`.
+    let reg_univ = build_reg("--univ", "*", false, "foo", 4);
+    let env_univ = CustomTransitionEnv {
+        before_registry: &reg_univ,
+        after_registry: &reg_univ,
+        viewport: (800.0, 600.0),
+        system_colors: &SystemColors::DEFAULT,
+    };
+    let mut u_from = ComputedStyle::initial();
+    u_from.transitions = transitions(&["all"], 1.0, 0.0);
+    u_from.transitions_mut().behavior = Arc::new([TransitionBehavior::AllowDiscrete]);
+    let mut u_to = u_from.clone();
+    u_to.rare_mut()
+        .non_inherited_variables
+        .set_value("--univ".into(), Some(VariableValue::Raw("bar".into())));
+    let mut anims_univ = ElementAnimations::default();
+    anims_univ.style_change_with_registry(
+        &Arc::new(u_from),
+        &Arc::new(u_to),
+        0.0,
+        &mut order,
+        &mut events,
+        Some(env_univ),
+    );
+    assert!(
+        anims_univ.transitions.is_empty(),
+        "universal `*` registered property must not transition"
+    );
 }

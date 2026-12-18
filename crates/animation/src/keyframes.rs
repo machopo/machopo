@@ -43,6 +43,10 @@ pub enum ScriptKeyframes {
 /// property (web-animations 1): the attribute name of a property machopo
 /// animates (`cssFloat` for `float`). What an engine reads of the object.
 pub fn is_animation_property(name: &str) -> bool {
+    // Custom properties keep their verbatim `--*` CSS name (web-animations 1).
+    if css::is_valid_custom_property_name(name) {
+        return true;
+    }
     // The IDL attribute's name only: `fontSize`, never `font-size`.
     if name == "float" || name.contains('-') {
         return false;
@@ -114,19 +118,24 @@ fn declared(
     if !is_composite(&composite) {
         return Err("not a composite operation");
     }
-    let mut declarations = Vec::new();
+    let mut block = CssPropertyValueSet::default();
     let mut written = Vec::new();
     for (name, value) in values {
-        let Some(css) = css::property_set::css_property_for_attribute(name) else {
+        let css = if css::is_valid_custom_property_name(name) {
+            name.as_str()
+        } else {
+            let Some(css) = css::property_set::css_property_for_attribute(name) else {
+                continue;
+            };
+            css
+        };
+        let Some(parsed) = CssPropertyValueSet::parse_value(css, value) else {
             continue;
         };
-        let Some(block) = CssPropertyValueSet::parse_value(css, value) else {
-            continue;
-        };
-        declarations.extend(block.declarations(false).cloned());
         // As serialized (`rgb(1, 2, 3)` for `rgb(1,2,3)`), as
         // `getKeyframes()` gives it.
-        let serialized = block.property_value(css);
+        let serialized = parsed.property_value(css);
+        block.append_from(parsed);
         written.push((
             css.to_owned(),
             if serialized.is_empty() {
@@ -141,7 +150,7 @@ fn declared(
         easing,
         easing_text,
         composite,
-        block: Arc::new(CssPropertyValueSet::from_declarations(declarations)),
+        block: Arc::new(block),
         values: written,
     })
 }

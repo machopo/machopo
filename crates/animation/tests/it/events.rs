@@ -13,7 +13,7 @@ use css::properties::LonghandId;
 fn transition(at: f64, order: u64) -> AnimationEvent {
     AnimationEvent::Transition(TransitionEvent {
         kind: TransitionEventKind::End,
-        property: LonghandId::Width,
+        property: LonghandId::Width.into(),
         elapsed_time: 0.0,
         scheduled_time: at,
         order,

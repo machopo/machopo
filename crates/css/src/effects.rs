@@ -80,6 +80,35 @@ impl TransformFunction {
         self.any_unit(crate::values::LengthUnit::is_local_font_metric)
     }
 
+    /// Returns the CSS function spelling preserved for registered custom
+    /// properties.
+    pub(crate) fn kind(&self) -> computed_style::TransformFunctionKind {
+        use computed_style::TransformFunctionKind as K;
+        match self {
+            Self::Translate(..) => K::Translate,
+            Self::TranslateX(_) => K::TranslateX,
+            Self::TranslateY(_) => K::TranslateY,
+            Self::TranslateZ(_) => K::TranslateZ,
+            Self::Translate3d(..) => K::Translate3d,
+            Self::Scale(..) => K::Scale,
+            Self::ScaleX(_) => K::ScaleX,
+            Self::ScaleY(_) => K::ScaleY,
+            Self::ScaleZ(_) => K::ScaleZ,
+            Self::Scale3d(..) => K::Scale3d,
+            Self::Rotate(_, false) => K::Rotate,
+            Self::Rotate(_, true) => K::RotateZ,
+            Self::RotateX(_) => K::RotateX,
+            Self::RotateY(_) => K::RotateY,
+            Self::Rotate3d(..) => K::Rotate3d,
+            Self::Skew(..) => K::Skew,
+            Self::SkewX(_) => K::SkewX,
+            Self::SkewY(_) => K::SkewY,
+            Self::Perspective(_) => K::Perspective,
+            Self::Matrix(_) => K::Matrix,
+            Self::Matrix3d(_) => K::Matrix3d,
+        }
+    }
+
     /// Computes this single transform function into a [`TransformOperation`].
     pub(crate) fn compute_one(&self, cx: &ComputeContext) -> TransformOperation {
         let translate = |x: &LengthPercentage, y: &LengthPercentage| {
@@ -280,6 +309,168 @@ impl TransformFunction {
                 }
                 dest.push(')');
             }
+        }
+    }
+}
+
+/// Serializes an already-computed or interpolated [`CustomTransformOp`] in
+/// canonical CSS computed-value form, preserving its [`TransformFunctionKind`].
+pub(crate) fn write_custom_transform_op(op: &computed_style::CustomTransformOp, dest: &mut String) {
+    use computed_style::LengthPercentage as Lp;
+    use computed_style::TransformFunctionKind as K;
+    let deg = |d: f32, dest: &mut String| {
+        write_number(dest, if d == 0.0 { 0.0 } else { d }.into());
+        dest.push_str("deg");
+    };
+    let num = |n: f32, dest: &mut String| {
+        write_number(dest, if n == 0.0 { 0.0 } else { n }.into());
+    };
+    let is_zero_lp = |v: &Lp| matches!(v, Lp::Px(p) | Lp::Percent(p) if *p == 0.0);
+    match (&op.kind, &op.op) {
+        (K::TranslateX, TransformOperation::Translate(x, _)) => {
+            dest.push_str("translateX(");
+            crate::computed::length_percentage(x, dest);
+            dest.push(')');
+        }
+        (K::TranslateY, TransformOperation::Translate(_, y)) => {
+            dest.push_str("translateY(");
+            crate::computed::length_percentage(y, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Translate(x, y)) => {
+            dest.push_str("translate(");
+            crate::computed::length_percentage(x, dest);
+            if !is_zero_lp(y) {
+                dest.push_str(", ");
+                crate::computed::length_percentage(y, dest);
+            }
+            dest.push(')');
+        }
+        (K::TranslateZ, TransformOperation::Translate3d(_, _, z)) => {
+            dest.push_str("translateZ(");
+            crate::computed::px_to_css(if *z == 0.0 { 0.0 } else { *z }, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Translate3d(x, y, z)) => {
+            dest.push_str("translate3d(");
+            crate::computed::length_percentage(x, dest);
+            dest.push_str(", ");
+            crate::computed::length_percentage(y, dest);
+            dest.push_str(", ");
+            crate::computed::px_to_css(if *z == 0.0 { 0.0 } else { *z }, dest);
+            dest.push(')');
+        }
+        (K::ScaleX, TransformOperation::Scale(x, _)) => {
+            dest.push_str("scaleX(");
+            num(*x, dest);
+            dest.push(')');
+        }
+        (K::ScaleY, TransformOperation::Scale(_, y)) => {
+            dest.push_str("scaleY(");
+            num(*y, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Scale(x, y)) => {
+            dest.push_str("scale(");
+            num(*x, dest);
+            if *y != *x {
+                dest.push_str(", ");
+                num(*y, dest);
+            }
+            dest.push(')');
+        }
+        (K::ScaleZ, TransformOperation::Scale3d(_, _, z)) => {
+            dest.push_str("scaleZ(");
+            num(*z, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Scale3d(x, y, z)) => {
+            dest.push_str("scale3d(");
+            num(*x, dest);
+            dest.push_str(", ");
+            num(*y, dest);
+            dest.push_str(", ");
+            num(*z, dest);
+            dest.push(')');
+        }
+        (K::RotateZ, TransformOperation::Rotate(a)) => {
+            dest.push_str("rotateZ(");
+            deg(*a, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Rotate(a)) => {
+            dest.push_str("rotate(");
+            deg(*a, dest);
+            dest.push(')');
+        }
+        (K::RotateX, TransformOperation::Rotate3d(_, _, _, a)) => {
+            dest.push_str("rotateX(");
+            deg(*a, dest);
+            dest.push(')');
+        }
+        (K::RotateY, TransformOperation::Rotate3d(_, _, _, a)) => {
+            dest.push_str("rotateY(");
+            deg(*a, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Rotate3d(x, y, z, a)) => {
+            dest.push_str("rotate3d(");
+            num(*x, dest);
+            dest.push_str(", ");
+            num(*y, dest);
+            dest.push_str(", ");
+            num(*z, dest);
+            dest.push_str(", ");
+            deg(*a, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Skew(x, y)) => {
+            dest.push_str("skew(");
+            deg(*x, dest);
+            if *y != 0.0 {
+                dest.push_str(", ");
+                deg(*y, dest);
+            }
+            dest.push(')');
+        }
+        (_, TransformOperation::SkewX(x)) => {
+            dest.push_str("skewX(");
+            deg(*x, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::SkewY(y)) => {
+            dest.push_str("skewY(");
+            deg(*y, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Perspective(None)) => dest.push_str("perspective(none)"),
+        (_, TransformOperation::Perspective(Some(d))) => {
+            dest.push_str("perspective(");
+            crate::computed::px_to_css(if *d == 0.0 { 0.0 } else { *d }, dest);
+            dest.push(')');
+        }
+        (_, TransformOperation::Matrix(m)) => {
+            dest.push_str("matrix(");
+            for (i, v) in m.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                num(*v, dest);
+            }
+            dest.push(')');
+        }
+        (_, TransformOperation::Matrix3d(m)) => {
+            dest.push_str("matrix3d(");
+            for (i, v) in m.iter().enumerate() {
+                if i > 0 {
+                    dest.push_str(", ");
+                }
+                write_number(dest, if *v == 0.0 { 0.0 } else { *v });
+            }
+            dest.push(')');
+        }
+        (_, TransformOperation::Interpolated { .. }) => {
+            dest.push_str("matrix(1, 0, 0, 1, 0, 0)");
         }
     }
 }

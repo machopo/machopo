@@ -804,6 +804,7 @@ impl<'gc> Cx<'_, 'gc> {
             let entry = slot.get_or_insert_with(|| AnimatedStyle {
                 animations: Default::default(),
                 base: base(),
+                base_registry: None,
             });
             entry.animations.others.push(animation);
             entry

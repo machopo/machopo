@@ -58,7 +58,10 @@ pub use crate::color_space::{
     RelativeRounding, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, interpolate_hue,
     missing_bit, normalize_hue,
 };
-pub use crate::variables::{ComputedCustomValue, StyleVariables, TypedCustomValue, VariableValue};
+pub use crate::variables::{
+    ComputedCustomValue, CustomTransformOp, StyleVariables, TransformFunctionKind,
+    TypedCustomValue, VariableValue,
+};
 
 use gfx::{Affine, Color, FillRule, RectF, SizeF, Transform};
 

@@ -34,10 +34,19 @@ use crate::cascade::{
 use crate::theme;
 
 #[derive(Clone, Copy)]
+enum CustomCandidateSource<'a> {
+    Declared {
+        declared: CustomDeclared<'a>,
+        url_context: Option<&'a UrlContext>,
+    },
+    /// Pre-interpolated value injected from an active animation or transition.
+    Animated(Option<&'a VariableValue>),
+}
+
+#[derive(Clone, Copy)]
 struct CustomCandidate<'a> {
     priority: CascadePriority,
-    declared: CustomDeclared<'a>,
-    url_context: Option<&'a UrlContext>,
+    source: CustomCandidateSource<'a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,11 +161,12 @@ pub(crate) fn cascade_as_registered<'a, 'b>(
     fonts: CascadeFonts<'a>,
     writing_direction: computed_style::WritingDirectionMode,
     registry: &'a PropertyRegistry,
+    animated_custom: &'a [animation::AnimatedCustomProperty],
 ) -> CascadeOutcome {
-    let mut candidates: Vec<CustomCandidate<'b>> = Vec::new();
-    let mut spans: FxHashMap<&'b str, (usize, usize)> = FxHashMap::default();
+    let mut candidates: Vec<CustomCandidate<'a>> = Vec::new();
+    let mut spans: FxHashMap<&'a str, (usize, usize)> = FxHashMap::default();
     let mut next: Vec<usize> = Vec::new();
-    let mut names: Vec<&'b Arc<str>> = Vec::new();
+    let mut names: Vec<&'a Arc<str>> = Vec::new();
 
     for (priority, block, important, _) in blocks.iter().rev() {
         if !block.has_custom(*important) {
@@ -166,8 +176,10 @@ pub(crate) fn cascade_as_registered<'a, 'b>(
             let idx = candidates.len();
             candidates.push(CustomCandidate {
                 priority: *priority,
-                declared: CustomDeclared::new(value),
-                url_context,
+                source: CustomCandidateSource::Declared {
+                    declared: CustomDeclared::new(value),
+                    url_context,
+                },
             });
             next.push(usize::MAX);
             match spans.entry(&**name) {
@@ -179,6 +191,49 @@ pub(crate) fn cascade_as_registered<'a, 'b>(
                     let (_, last) = e.get_mut();
                     next[*last] = idx;
                     *last = idx;
+                }
+            }
+        }
+    }
+
+    // Splice sampled animated custom property overrides at their cascade origin
+    // (`ANIMATION` below author `!important`, or `TRANSITION` above it). Any
+    // block candidate with `priority >= ov_priority` stays ahead so author
+    // `!important` wins over CSS/Web Animations and a keyframe block's own
+    // declarations beat cross-animation overrides during keyframe cascading.
+    for ov in animated_custom {
+        let ov_priority = if ov.is_transition {
+            CascadePriority::TRANSITION
+        } else {
+            CascadePriority::ANIMATION
+        };
+        let idx = candidates.len();
+        candidates.push(CustomCandidate {
+            priority: ov_priority,
+            source: CustomCandidateSource::Animated(ov.value.as_ref()),
+        });
+        next.push(usize::MAX);
+        match spans.entry(&*ov.name) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((idx, idx));
+                names.push(&ov.name);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (first, last) = e.get_mut();
+                if candidates[*first].priority < ov_priority {
+                    next[idx] = *first;
+                    *first = idx;
+                } else {
+                    let mut prev = *first;
+                    while next[prev] != usize::MAX && candidates[next[prev]].priority >= ov_priority
+                    {
+                        prev = next[prev];
+                    }
+                    next[idx] = next[prev];
+                    next[prev] = idx;
+                    if next[idx] == usize::MAX {
+                        *last = idx;
+                    }
                 }
             }
         }
@@ -1202,7 +1257,19 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
             {
                 continue;
             }
-            let value_text: Arc<str> = match cand.declared {
+            let (declared, url_context) = match cand.source {
+                CustomCandidateSource::Animated(val) => {
+                    break match val {
+                        Some(v) => ResolvedCustomProp::Value(v.clone()),
+                        None => ResolvedCustomProp::GuaranteedInvalid,
+                    };
+                }
+                CustomCandidateSource::Declared {
+                    declared,
+                    url_context,
+                } => (declared, url_context),
+            };
+            let value_text: Arc<str> = match declared {
                 CustomDeclared::Revert => {
                     cutoff = Some(RevertCutoff::combine(
                         cutoff,
@@ -1282,7 +1349,7 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                     break self.iacvt_outcome(Some(reg));
                 };
                 if spec.has_unresolved_urls()
-                    && let Some(url_ctx) = cand.url_context
+                    && let Some(url_ctx) = url_context
                 {
                     spec.resolve_urls(url_ctx);
                 }

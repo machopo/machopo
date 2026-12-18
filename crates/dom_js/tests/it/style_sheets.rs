@@ -1050,3 +1050,21 @@ fn at_property_and_register_property() {
         )],
     );
 }
+
+#[test]
+fn at_property_web_animations_keyframe_names_and_commit_styles() {
+    let mut env = Page::new();
+    // `Element.animate` accepts custom properties (`--*`) verbatim without
+    // camel-casing, and `getKeyframes()` preserves `--*` property names.
+    env.check(&[(
+        "var el = document.createElement('div'); \
+         document.documentElement.appendChild(el); \
+         CSS.registerProperty({ name: '--shift', syntax: '<length>', inherits: false, initialValue: '0px' }); \
+         var anim = el.animate({ '--shift': ['10px', '30px'] }, { duration: 1000, fill: 'both' }); \
+         anim.pause(); \
+         anim.currentTime = 500; \
+         var kfs = anim.effect.getKeyframes(); \
+         [kfs.length, kfs[0]['--shift'], kfs[1]['--shift'], anim.effect.getTiming().duration].join('|')",
+        "2|10px|30px|1000",
+    )]);
+}
