@@ -33,7 +33,7 @@ hyper-util = { workspace = true, features = ["client-legacy"] }
 http-body-util.workspace = true
 ipc.workspace = true
 data-url.workspace = true
-# A CSP source's path, decoded as Chromium's parser decodes it.
+# A URL's username and password, decoded for HTTP authentication.
 percent-encoding.workspace = true
 protocol.workspace = true
 reqwest.workspace = true

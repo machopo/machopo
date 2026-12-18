@@ -1,0 +1,1023 @@
+use super::*;
+
+fn url(text: &str) -> Url {
+    Url::parse(text).unwrap()
+}
+
+fn self_of(text: &str) -> SelfSource {
+    SelfSource::of_url(&url(text))
+}
+
+/// `value` as `img-src`'s list (one that takes every kind of source).
+fn list(value: &str) -> SourceList {
+    SourceList::parse(Directive::ImgSrc, value, &mut Vec::new())
+}
+
+fn allows(value: &str, target: &str, protected: &str) -> bool {
+    list(value).allows_url(&url(target), &self_of(protected), false)
+}
+
+fn source(scheme: &str, host: &str, port: Option<Port>, path: &str, wildcard: bool) -> Source {
+    Source {
+        scheme: scheme.to_owned(),
+        host: host.to_owned(),
+        host_wildcard: wildcard,
+        port,
+        path: path.to_owned(),
+    }
+}
+
+/// Chromium's tests' `Allow`: `self_scheme` empty for no `'self'`.
+fn allow(source: &Source, target: &str, self_scheme: &str) -> bool {
+    source_allows(source, &url(target), self_scheme, false)
+}
+
+fn policy(text: &str) -> Policy {
+    Policy::parse(
+        text,
+        Disposition::Enforce,
+        Delivery::Header,
+        &self_of("https://a.example/"),
+    )
+}
+
+fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+/// Each header's value split at commas into policies, at semicolons into
+/// directives; names any case, the first of a name kept; a part of nothing
+/// no policy; the enforced ones before the report-only ones.
+#[test]
+fn policies_and_directives_are_split() {
+    let policies = of_response(
+        &url("https://a.example/x"),
+        &headers(&[
+            (
+                "content-security-policy-report-only",
+                "frame-ancestors 'none'",
+            ),
+            (
+                "content-security-policy",
+                "Frame-Ancestors 'self'; frame-ancestors 'none' , script-src x;;",
+            ),
+            ("content-security-policy", " , \t,"),
+            ("x-other", "frame-ancestors 'none'"),
+        ]),
+    );
+    let read: Vec<_> = policies
+        .iter()
+        .map(|policy| {
+            (
+                policy.disposition(),
+                policy.text(),
+                policy.value(Directive::FrameAncestors),
+                policy.value(Directive::ScriptSrc),
+            )
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (
+                Disposition::Enforce,
+                "Frame-Ancestors 'self'; frame-ancestors 'none'",
+                Some("'self'"),
+                None
+            ),
+            (Disposition::Enforce, "script-src x;;", None, Some("x")),
+            (
+                Disposition::Report,
+                "frame-ancestors 'none'",
+                Some("'none'"),
+                None
+            ),
+        ]
+    );
+    assert_eq!(
+        policies[0].errors(),
+        ["Ignoring duplicate Content-Security-Policy directive 'frame-ancestors'."]
+    );
+    assert!(policies.iter().all(|policy| {
+        policy.delivery() == Delivery::Header
+            && *policy.self_source() == self_of("https://a.example/")
+    }));
+}
+
+/// A name that isn't a directive's, one with a character no name has, and
+/// a value with one no value has, are left out and said so; the name of
+/// the last counts as seen.
+#[test]
+fn what_isnt_a_directive_is_left_out() {
+    let policy =
+        policy("img_src x; nope y; allow z; img-src caf\u{e9}; img-src 'self'; default-src");
+    assert_eq!(policy.value(Directive::ImgSrc), None);
+    assert_eq!(policy.value(Directive::DefaultSrc), Some(""));
+    let errors = policy.errors();
+    assert_eq!(errors.len(), 5, "{errors:?}");
+    assert!(errors[0].starts_with(
+        "The Content-Security-Policy directive name 'img_src' contains one or more invalid characters."
+    ));
+    assert_eq!(
+        errors[1],
+        "Unrecognized Content-Security-Policy directive 'nope'."
+    );
+    assert!(errors[2].starts_with("The 'allow' directive has been replaced with 'default-src'."));
+    assert!(errors[3].starts_with(
+        "The value for the Content-Security-Policy directive 'img-src' contains one or more invalid characters."
+    ));
+    assert_eq!(
+        errors[4],
+        "Ignoring duplicate Content-Security-Policy directive 'img-src'."
+    );
+    // A tab and a form feed are whitespace, not invalid.
+    assert_eq!(
+        self::policy("img-src\tx\x0Cy").value(Directive::ImgSrc),
+        Some("x\x0Cy")
+    );
+}
+
+/// A report-only policy takes no `sandbox` nor `upgrade-insecure-requests`;
+/// a `<meta>`'s no `frame-ancestors`, `report-uri` nor `sandbox`.
+#[test]
+fn what_a_delivery_doesnt_take_is_left_out() {
+    let text =
+        "sandbox; upgrade-insecure-requests; frame-ancestors 'none'; report-uri /r; img-src x";
+    let own = self_of("https://a.example/");
+    let has = |policy: &Policy| -> Vec<&'static str> {
+        Directive::ALL
+            .into_iter()
+            .filter(|directive| policy.value(*directive).is_some())
+            .map(Directive::name)
+            .collect()
+    };
+    let header = Policy::parse(text, Disposition::Enforce, Delivery::Header, &own);
+    assert_eq!(
+        has(&header),
+        [
+            "frame-ancestors",
+            "img-src",
+            "report-uri",
+            "sandbox",
+            "upgrade-insecure-requests"
+        ]
+    );
+    assert!(header.errors().is_empty());
+    let report = Policy::parse(text, Disposition::Report, Delivery::Header, &own);
+    assert_eq!(has(&report), ["frame-ancestors", "img-src", "report-uri"]);
+    assert_eq!(
+        report.errors(),
+        [
+            "The Content Security Policy directive 'sandbox' is ignored when delivered in a report-only policy.",
+            "The Content Security Policy directive 'upgrade-insecure-requests' is ignored when delivered in a report-only policy.",
+        ]
+    );
+    let meta = Policy::parse(text, Disposition::Enforce, Delivery::Meta, &own);
+    assert_eq!(has(&meta), ["img-src", "upgrade-insecure-requests"]);
+    assert_eq!(
+        meta.errors(),
+        [
+            "The Content Security Policy directive 'sandbox' is ignored when delivered via a <meta> element.",
+            "The Content Security Policy directive 'frame-ancestors' is ignored when delivered via a <meta> element.",
+            "The Content Security Policy directive 'report-uri' is ignored when delivered via a <meta> element.",
+        ]
+    );
+}
+
+#[test]
+fn a_flag_directive_with_a_value_counts_and_says_so() {
+    let policy = policy("upgrade-insecure-requests yes; block-all-mixed-content");
+    assert_eq!(
+        policy.value(Directive::UpgradeInsecureRequests),
+        Some("yes")
+    );
+    assert_eq!(policy.value(Directive::BlockAllMixedContent), Some(""));
+    assert_eq!(
+        policy.errors(),
+        [
+            "The Content Security Policy directive 'upgrade-insecure-requests' should be empty, but was delivered with a value of 'yes'. The directive has been applied, and the value ignored."
+        ]
+    );
+}
+
+#[test]
+fn every_directive_is_found_by_its_name() {
+    for directive in Directive::ALL {
+        assert_eq!(Directive::from_name(directive.name()), Some(directive));
+        assert_eq!(
+            Directive::from_name(&directive.name().to_ascii_uppercase()),
+            Some(directive)
+        );
+    }
+    assert_eq!(Directive::from_name("trusted-types"), None);
+    assert_eq!(Directive::from_name(""), None);
+}
+
+/// The chain each directive falls back along, as Chromium's
+/// `CSPFallbackDirective` gives it.
+#[test]
+fn a_directive_falls_back_along_its_chain() {
+    let chain = |asked: Directive| -> Vec<&'static str> {
+        let mut names = Vec::new();
+        let mut at = Some(asked);
+        while let Some(directive) = at {
+            names.push(directive.name());
+            at = directive.fallback(asked);
+        }
+        names
+    };
+    assert_eq!(chain(Directive::ImgSrc), ["img-src", "default-src"]);
+    assert_eq!(
+        chain(Directive::ScriptSrcElem),
+        ["script-src-elem", "script-src", "default-src"]
+    );
+    assert_eq!(
+        chain(Directive::ScriptSrcAttr),
+        ["script-src-attr", "script-src", "default-src"]
+    );
+    assert_eq!(
+        chain(Directive::StyleSrcElem),
+        ["style-src-elem", "style-src", "default-src"]
+    );
+    assert_eq!(
+        chain(Directive::StyleSrcAttr),
+        ["style-src-attr", "style-src", "default-src"]
+    );
+    assert_eq!(
+        chain(Directive::WorkerSrc),
+        ["worker-src", "child-src", "script-src", "default-src"]
+    );
+    assert_eq!(
+        chain(Directive::FrameSrc),
+        ["frame-src", "child-src", "default-src"]
+    );
+    assert_eq!(chain(Directive::ChildSrc), ["child-src", "default-src"]);
+    for to_default in [
+        Directive::ConnectSrc,
+        Directive::FontSrc,
+        Directive::ManifestSrc,
+        Directive::MediaSrc,
+        Directive::ObjectSrc,
+        Directive::ScriptSrc,
+        Directive::StyleSrc,
+    ] {
+        assert_eq!(chain(to_default), [to_default.name(), "default-src"]);
+    }
+    for alone in [
+        Directive::BaseUri,
+        Directive::BlockAllMixedContent,
+        Directive::DefaultSrc,
+        Directive::FormAction,
+        Directive::FrameAncestors,
+        Directive::ReportTo,
+        Directive::ReportUri,
+        Directive::Sandbox,
+        Directive::UpgradeInsecureRequests,
+    ] {
+        assert_eq!(chain(alone), [alone.name()]);
+    }
+}
+
+/// The directive that governs is the one asked of if the policy has it,
+/// else the first of its chain the policy has; a policy with none of them
+/// refuses nothing, and a directive without a source list governs nothing.
+#[test]
+fn the_first_directive_of_the_chain_governs() {
+    let other = url("https://b.example/i.png");
+    let own = url("https://a.example/i.png");
+    let both = policy("default-src 'none'; img-src 'self'");
+    let refusal = both
+        .refuses_url(Directive::ImgSrc, &other, false)
+        .expect("refused");
+    assert_eq!(refusal.directive, Directive::ImgSrc);
+    assert_eq!(refusal.value, "'self'");
+    assert!(both.refuses_url(Directive::ImgSrc, &own, false).is_none());
+    let refusal = both
+        .refuses_url(Directive::FontSrc, &own, false)
+        .expect("refused");
+    assert_eq!(refusal.directive, Directive::DefaultSrc);
+    assert_eq!(refusal.value, "'none'");
+
+    let worker = policy("script-src 'self'; default-src 'none'");
+    assert!(
+        worker
+            .refuses_url(Directive::WorkerSrc, &own, false)
+            .is_none()
+    );
+    assert_eq!(
+        worker
+            .refuses_url(Directive::FrameSrc, &own, false)
+            .map(|refusal| refusal.directive),
+        Some(Directive::DefaultSrc)
+    );
+
+    let unsaid = policy("script-src 'none'; sandbox");
+    assert!(
+        unsaid
+            .refuses_url(Directive::ImgSrc, &other, false)
+            .is_none()
+    );
+    assert!(unsaid.governing(Directive::Sandbox).is_none());
+    // `frame-ancestors` and `form-action` fall back to nothing.
+    let default = policy("default-src 'none'");
+    assert!(default.governing(Directive::FrameAncestors).is_none());
+    assert!(default.governing(Directive::FormAction).is_none());
+    assert!(default.governing(Directive::BaseUri).is_none());
+}
+
+/// The policy's own `'self'` is what its lists match by, not the caller's.
+#[test]
+fn a_policy_matches_by_the_self_it_was_parsed_with() {
+    let inherited = Policy::parse(
+        "img-src 'self' /x",
+        Disposition::Report,
+        Delivery::Meta,
+        &self_of("http://parent.example:8080/doc"),
+    );
+    let allowed = |target: &str| {
+        inherited
+            .refuses_url(Directive::ImgSrc, &url(target), false)
+            .is_none()
+    };
+    assert!(allowed("http://parent.example:8080/i.png"));
+    assert!(!allowed("http://parent.example/i.png"));
+    assert!(!allowed("https://a.example/i.png"));
+}
+
+#[test]
+fn none_allows_nothing() {
+    assert!(!allows("'none'", "https://a.example", "https://a.example"));
+    assert!(!allows("", "https://a.example", "https://a.example"));
+    assert!(!allows(
+        " 'NONE' ",
+        "https://a.example",
+        "https://a.example"
+    ));
+    assert!(allows(
+        "'none' 'self'",
+        "https://a.example",
+        "https://a.example"
+    ));
+}
+
+/// `'none'` beside another source counts for nothing and says so;
+/// `'report-sample'` beside it is no other source.
+#[test]
+fn none_beside_a_source_says_so() {
+    let errors_of = |value: &str| {
+        let mut errors = Vec::new();
+        let _ = SourceList::parse(Directive::ImgSrc, value, &mut errors);
+        errors
+    };
+    assert!(errors_of("'none'").is_empty());
+    assert!(errors_of("'none' 'report-sample'").is_empty());
+    assert_eq!(
+        errors_of("'none' 'self'"),
+        [
+            "The Content-Security-Policy directive 'img-src' contains the keyword 'none' alongside with other source expressions. The keyword 'none' must be the only source expression in the directive value, otherwise it is ignored."
+        ]
+    );
+}
+
+/// `'self'` is the policy's origin, or its upgrade to `https` on the
+/// default ports; not another port, host or scheme. A `file:` policy's is
+/// any `file:` URL; one of no scheme matches nothing.
+#[test]
+fn self_is_the_policys_origin() {
+    let resource = "http://a.example/x";
+    assert!(allows("'self'", "http://a.example", resource));
+    assert!(allows("'SELF'", "https://a.example/any/path", resource));
+    assert!(!allows("'self'", "http://a.example:8080", resource));
+    assert!(!allows("'self'", "http://www.a.example", resource));
+    assert!(!allows(
+        "'self'",
+        "https://a.example",
+        "http://a.example:8080/x"
+    ));
+    assert!(!allows("'self'", "http://a.example", "https://a.example/x"));
+    assert!(allows("'self'", "file:///b/c", "file:///a"));
+    assert!(!allows("'self'", "https://a.example", "file:///a"));
+    let none = SelfSource {
+        scheme: String::new(),
+        host: String::new(),
+        port: None,
+    };
+    for value in ["'self'", "a.example", "*.example"] {
+        assert!(!list(value).allows_url(&url("https://a.example/"), &none, false));
+    }
+    assert!(list("https:").allows_url(&url("https://a.example/"), &none, false));
+}
+
+#[test]
+fn self_source_is_the_urls_scheme_host_and_port() {
+    let of = |text: &str| {
+        let own = self_of(text);
+        (own.scheme.clone(), own.host.clone(), own.port)
+    };
+    assert_eq!(
+        of("https://A.example/x?y"),
+        ("https".into(), "a.example".into(), Some(443))
+    );
+    assert_eq!(
+        of("http://a.example:8080/"),
+        ("http".into(), "a.example".into(), Some(8080))
+    );
+    assert_eq!(of("file://host/x"), ("file".into(), String::new(), None));
+    assert_eq!(of("data:text/html,x"), ("data".into(), String::new(), None));
+    assert_eq!(self_of("https://a.example/").scheme(), "https");
+}
+
+/// `*` is any HTTP(S) or WebSocket URL and any of the policy's own scheme;
+/// no other.
+#[test]
+fn star_is_any_network_url() {
+    let resource = "https://a.example/x";
+    assert!(allows("*", "https://b.example", resource));
+    assert!(allows("*", "http://b.example:81/p", resource));
+    assert!(allows("*", "ws://b.example", resource));
+    assert!(allows("*", "wss://b.example", resource));
+    assert!(!allows("*", "file:///", resource));
+    assert!(!allows("*", "ftp://b.example", resource));
+    assert!(!allows("*", "data:image/png,x", resource));
+    assert!(!allows("*", "blob:https://a.example/1", resource));
+    assert!(allows("*", "file:///b", "file:///a"));
+    assert!(allows("*", "custom://b", "custom://a"));
+}
+
+/// Hosts exactly or by a wildcard of their subdomains (not the domain
+/// itself); ports the default without one, `:*` any, 80 upgraded to 443;
+/// a scheme, or the policy's with none.
+#[test]
+fn host_sources_match_by_scheme_host_and_port() {
+    let resource = "https://a.example/x";
+    assert!(allows("https://b.example", "https://b.example", resource));
+    assert!(allows("b.example", "https://b.example", resource));
+    assert!(!allows("b.example", "http://b.example", resource));
+    assert!(allows("http://b.example", "https://b.example", resource));
+    assert!(!allows("https://b.example", "http://b.example", resource));
+    assert!(allows("*.b.example", "https://www.b.example", resource));
+    assert!(!allows("*.b.example", "https://b.example", resource));
+    assert!(allows("https://*", "https://anything.example", resource));
+    assert!(!allows(
+        "https://b.example",
+        "https://b.example:8443",
+        resource
+    ));
+    assert!(allows(
+        "https://b.example:8443",
+        "https://b.example:8443",
+        resource
+    ));
+    assert!(allows(
+        "https://b.example:*",
+        "https://b.example:8443",
+        resource
+    ));
+    assert!(allows("http://b.example:80", "https://b.example", resource));
+    assert!(!allows(
+        "https://b.example:80",
+        "https://b.example",
+        resource
+    ));
+    assert!(!allows(
+        "http://b.example",
+        "http://b.example:443",
+        resource
+    ));
+    assert!(!allows(
+        "http://b.example:8080",
+        "https://b.example:8080",
+        resource
+    ));
+    assert!(allows("https://b.example/", "https://b.example", resource));
+    assert!(!allows(
+        "https://b.example/path",
+        "https://b.example",
+        resource
+    ));
+    assert!(allows("HTTPS://B.Example", "https://b.example", resource));
+}
+
+/// Chromium's `CSPSourceTest.AllowScheme`.
+#[test]
+fn a_scheme_matches_itself_or_its_upgrade() {
+    let http = source("http", "", None, "", false);
+    assert!(allow(&http, "http://a.com", ""));
+    assert!(allow(&http, "https://a.com", ""));
+    assert!(allow(&http, "https://a.com:80", ""));
+    assert!(!allow(&http, "ftp://a.com", ""));
+    assert!(!allow(&http, "ws://a.com", ""));
+    assert!(!allow(&http, "wss://a.com", ""));
+    let ws = source("ws", "", None, "", false);
+    assert!(!allow(&ws, "http://a.com", ""));
+    assert!(!allow(&ws, "https://a.com", ""));
+    assert!(allow(&ws, "ws://a.com", ""));
+    assert!(allow(&ws, "wss://a.com", ""));
+    // A scheme's default port is the one unsaid, `wss`' too.
+    let wss = source("wss", "a.com", None, "", false);
+    assert!(allow(&wss, "wss://a.com", ""));
+    assert!(allow(&wss, "wss://a.com:443", ""));
+    assert!(!allow(&wss, "wss://a.com:8443", ""));
+    let ftp = source("ftp", "", None, "", false);
+    assert!(allow(&ftp, "ftp://a.com", ""));
+    assert!(!allow(&ftp, "http://a.com", ""));
+    let https = source("https", "", None, "", false);
+    assert!(allow(&https, "https://a.com", ""));
+    assert!(!allow(&https, "http://a.com", ""));
+    let wss = source("wss", "", None, "", false);
+    assert!(allow(&wss, "wss://a.com", ""));
+    assert!(!allow(&wss, "ws://a.com", ""));
+    // A host source without a scheme takes the policy's.
+    let host = source("", "a.com", None, "", false);
+    assert!(!allow(&host, "http://a.com", ""));
+    assert!(allow(&host, "http://a.com", "http"));
+    assert!(allow(&host, "https://a.com", "http"));
+    assert!(!allow(&host, "ftp://a.com", "http"));
+    assert!(!allow(&host, "http://a.com", "https"));
+    assert!(allow(&host, "https://a.com", "https"));
+    assert!(!allow(&host, "http://a.com", "ftp"));
+    assert!(allow(&host, "ftp://a.com", "ftp"));
+    // A URL of a scheme that isn't special has no host to match.
+    assert!(!allow(
+        &host,
+        "non-standard-scheme://a.com",
+        "non-standard-scheme"
+    ));
+    assert!(!allow(&host, "data:text/html,hello", ""));
+    let custom = source("custom-scheme", "", None, "", false);
+    assert!(allow(&custom, "custom-scheme://a/b", ""));
+    assert!(!allow(&custom, "other-scheme://a/b", ""));
+    let custom_host = source("custom-scheme", "a", None, "/b", false);
+    assert!(!allow(&custom_host, "custom-scheme://a/b", ""));
+}
+
+/// Chromium's `CSPSourceTest.AllowHost`.
+#[test]
+fn a_host_matches_itself_or_under_its_wildcard() {
+    let any = source("http", "", None, "", true);
+    assert!(allow(&any, "http://a.com", "http"));
+    let under = source("", "foo.bar", None, "", true);
+    assert!(!allow(&under, "http://a.com", "http"));
+    assert!(!allow(&under, "http://bar", "http"));
+    assert!(!allow(&under, "http://foo.bar", "http"));
+    assert!(!allow(&under, "http://o.bar", "http"));
+    assert!(!allow(&under, "http://xfoo.bar", "http"));
+    assert!(allow(&under, "http://sub.foo.bar", "http"));
+    assert!(allow(&under, "http://sub.sub.foo.bar", "http"));
+    let exact = source("", "foo.bar", None, "", false);
+    assert!(allow(&exact, "http://foo.bar", "http"));
+    assert!(!allow(&exact, "http://sub.foo.bar", "http"));
+    assert!(!allow(&exact, "http://bar", "http"));
+}
+
+/// Chromium's `CSPSourceTest.AllowPort` and `UpgradeRequests`.
+#[test]
+fn a_port_matches_itself_the_default_or_its_upgrade() {
+    let unsaid = source("", "a.com", None, "", false);
+    assert!(allow(&unsaid, "http://a.com:80", "http"));
+    assert!(!allow(&unsaid, "http://a.com:8080", "http"));
+    assert!(!allow(&unsaid, "http://a.com:443", "http"));
+    assert!(!allow(&unsaid, "https://a.com:80", "http"));
+    assert!(!allow(&unsaid, "https://a.com:8080", "http"));
+    assert!(allow(&unsaid, "https://a.com:443", "http"));
+    assert!(!allow(&unsaid, "unknown://a.com:80", "http"));
+    assert!(allow(&unsaid, "http://a.com", "http"));
+    assert!(allow(&unsaid, "https://a.com", "http"));
+    let any = source("", "a.com", Some(Port::Any), "", false);
+    assert!(allow(&any, "http://a.com", "http"));
+    assert!(allow(&any, "http://a.com:80", "http"));
+    assert!(allow(&any, "http://a.com:8080", "http"));
+    assert!(allow(&any, "https://a.com:8080", "http"));
+    assert!(allow(&any, "https://a.com:0", "http"));
+    assert!(allow(&any, "https://a.com", "http"));
+    let eighty = source("", "a.com", Some(Port::Number(80)), "", false);
+    assert!(allow(&eighty, "http://a.com:80", "http"));
+    assert!(allow(&eighty, "http://a.com", "http"));
+    assert!(!allow(&eighty, "http://a.com:8080", "http"));
+    assert!(allow(&eighty, "https://a.com", "http"));
+    assert!(allow(&eighty, "https://a.com:443", "http"));
+    assert!(!allow(&eighty, "http://a.com:443", "http"));
+    let odd = source("http", "", Some(Port::Number(111)), "", true);
+    assert!(allow(&odd, "http://a.com:111", "http"));
+    assert!(!allow(&odd, "http://a.com:222", "http"));
+    // The scheme and the port upgrade together or not at all.
+    let both = source("http", "a.com", Some(Port::Number(80)), "", false);
+    assert!(allow(&both, "http://a.com:80", ""));
+    assert!(!allow(&both, "https://a.com:80", ""));
+    assert!(!allow(&both, "http://a.com:443", ""));
+    assert!(allow(&both, "https://a.com:443", ""));
+    assert!(allow(&both, "https://a.com", ""));
+    // A port past what a URL can have matches none.
+    let past = source("http", "a.com", Some(Port::Number(99999)), "", false);
+    assert!(!allow(&past, "http://a.com", ""));
+}
+
+/// The table `port_matching` is, row by row.
+#[test]
+fn port_matching_tells_how_a_port_matched() {
+    let with = |port| source("http", "a.com", port, "", false);
+    assert_eq!(
+        port_matching(&with(Some(Port::Any)), Some(1), "http"),
+        Matching::Wildcard
+    );
+    assert_eq!(
+        port_matching(&with(None), None, "custom"),
+        Matching::Wildcard
+    );
+    assert_eq!(
+        port_matching(&with(Some(Port::Number(8080))), Some(8080), "http"),
+        Matching::Exactly
+    );
+    assert_eq!(
+        port_matching(&with(None), Some(80), "http"),
+        Matching::Wildcard
+    );
+    assert_eq!(port_matching(&with(None), Some(81), "http"), Matching::No);
+    assert_eq!(
+        port_matching(&with(None), Some(443), "https"),
+        Matching::Wildcard
+    );
+    assert_eq!(
+        port_matching(&with(None), Some(21), "ftp"),
+        Matching::Wildcard
+    );
+    assert_eq!(port_matching(&with(None), Some(80), "custom"), Matching::No);
+    assert_eq!(
+        port_matching(&with(Some(Port::Number(80))), Some(443), "https"),
+        Matching::Upgrade
+    );
+    // A source of scheme `http` without a port is of port 80.
+    assert_eq!(
+        port_matching(&with(None), Some(443), "http"),
+        Matching::Upgrade
+    );
+    assert_eq!(
+        port_matching(
+            &source("https", "a.com", None, "", false),
+            Some(443),
+            "http"
+        ),
+        Matching::No
+    );
+    assert_eq!(
+        port_matching(&with(Some(Port::Number(81))), Some(443), "https"),
+        Matching::No
+    );
+    assert_eq!(
+        port_matching(&with(Some(Port::Number(80))), Some(444), "https"),
+        Matching::No
+    );
+    // A URL of a scheme without a default port has none to match one by.
+    assert_eq!(
+        port_matching(&with(Some(Port::Number(80))), None, "custom"),
+        Matching::No
+    );
+}
+
+/// Chromium's `CSPSourceTest.BasicMatching` and `AllowPath`.
+#[test]
+fn a_path_matches_itself_or_what_is_under_it() {
+    let basic = source(
+        "http",
+        "example.com",
+        Some(Port::Number(8000)),
+        "/foo/",
+        false,
+    );
+    assert!(allow(&basic, "http://example.com:8000/foo/", ""));
+    assert!(allow(&basic, "http://example.com:8000/foo/bar", ""));
+    assert!(allow(&basic, "HTTP://EXAMPLE.com:8000/foo/BAR", ""));
+    assert!(!allow(&basic, "http://example.com:8000/bar/", ""));
+    assert!(!allow(&basic, "https://example.com:8000/bar/", ""));
+    assert!(!allow(&basic, "http://example.com:9000/bar/", ""));
+    assert!(!allow(&basic, "HTTP://example.com:8000/FOO/bar", ""));
+    let file = source("", "a.com", None, "/path/to/file", false);
+    assert!(allow(&file, "http://a.com/path/to/file", "http"));
+    assert!(!allow(&file, "http://a.com/path/to/", "http"));
+    assert!(!allow(&file, "http://a.com/path/to/file/subpath", "http"));
+    assert!(!allow(&file, "http://a.com/path/to/something", "http"));
+    assert!(!allow(&file, "http://a.com/", "http"));
+    assert!(!allow(&file, "http://a.com", "http"));
+    let directory = source("", "a.com", None, "/path/to/", false);
+    assert!(allow(&directory, "http://a.com/path/to/file", "http"));
+    assert!(allow(&directory, "http://a.com/path/to/", "http"));
+    assert!(!allow(&directory, "http://a.com/path/", "http"));
+    assert!(!allow(&directory, "http://a.com/path/to", "http"));
+    assert!(!allow(&directory, "http://a.com/", "http"));
+    for path in ["", "/"] {
+        let any = source("", "a.com", None, path, false);
+        assert!(allow(&any, "http://a.com/path/to/file", "http"));
+        assert!(allow(&any, "http://a.com/path/to/", "http"));
+        assert!(allow(&any, "http://a.com/", "http"));
+        assert!(allow(&any, "http://a.com", "http"));
+    }
+    // Both paths are compared decoded.
+    let decoded = source("http", "a.com", None, "/Hello G\u{fc}nter", false);
+    assert!(allow(&decoded, "http://a.com/Hello%20G%C3%BCnter", "http"));
+    assert!(allow(&decoded, "http://a.com/Hello G\u{fc}nter", "http"));
+    // A URL without a path is under `/`.
+    let root = source("custom", "", None, "/", true);
+    assert!(allow(&root, "custom://x", ""));
+    assert!(!allow(
+        &source("custom", "", None, "/p", true),
+        "custom://x",
+        ""
+    ));
+    let wildcard = source("http", "", None, "/allowed-path", true);
+    assert!(allow(&wildcard, "http://a.com/allowed-path", "http"));
+    assert!(!allow(&wildcard, "http://a.com/disallowed-path", "http"));
+    assert!(allows(
+        "https://b.example/A%20b/",
+        "https://b.example/A%20b/c?q#f",
+        "https://a.example"
+    ));
+    assert!(!allows(
+        "https://b.example/A%20b/",
+        "https://b.example/a%20b/c",
+        "https://a.example"
+    ));
+}
+
+/// Chromium's `CSPSourceTest.RedirectMatching`: after a redirect the path
+/// doesn't count, the rest does.
+#[test]
+fn a_redirected_url_is_matched_without_its_path() {
+    let source = source("http", "a.com", Some(Port::Number(8000)), "/bar/", false);
+    let redirected =
+        |target: &str, redirected: bool| source_allows(&source, &url(target), "", redirected);
+    assert!(redirected("http://a.com:8000/", true));
+    assert!(redirected("http://a.com:8000/foo", true));
+    assert!(!redirected("https://a.com:8000/foo", true));
+    assert!(!redirected("http://not-a.com:8000/foo", true));
+    assert!(!redirected("http://a.com:9000/foo/", false));
+    assert!(!redirected("http://a.com:8000/foo", false));
+    let list = list("https://b.example/only");
+    let own = self_of("https://a.example");
+    assert!(!list.allows_url(&url("https://b.example/other"), &own, false));
+    assert!(list.allows_url(&url("https://b.example/other"), &own, true));
+    let policy = policy("img-src https://b.example/only");
+    let target = url("https://b.example/other");
+    assert!(
+        policy
+            .refuses_url(Directive::ImgSrc, &target, false)
+            .is_some()
+    );
+    assert!(
+        policy
+            .refuses_url(Directive::ImgSrc, &target, true)
+            .is_none()
+    );
+}
+
+#[test]
+fn scheme_sources_match_by_scheme() {
+    let resource = "https://a.example/x";
+    assert!(allows("https:", "https://b.example", resource));
+    assert!(allows("http:", "https://b.example", resource));
+    assert!(!allows("https:", "http://b.example", resource));
+    assert!(allows("data:", "data:image/png,x", resource));
+    assert!(allows("blob:", "blob:https://a.example/1", resource));
+    assert!(!allows("data:", "blob:https://a.example/1", resource));
+}
+
+/// The keywords, nonces and hashes of a list, any case of the keywords.
+#[test]
+fn keywords_nonces_and_hashes_are_read() {
+    let empty = list("https://b.example");
+    assert!(
+        !empty.allows_inline()
+            && !empty.allows_eval()
+            && !empty.allows_wasm_unsafe_eval()
+            && !empty.allows_dynamic()
+            && !empty.allows_unsafe_hashes()
+            && !empty.reports_sample()
+            && empty.nonces().is_empty()
+            && empty.hashes().is_empty()
+    );
+    for (keyword, read) in [
+        (
+            "'unsafe-inline'",
+            SourceList::allows_inline as fn(&SourceList) -> bool,
+        ),
+        ("'unsafe-eval'", SourceList::allows_eval),
+        ("'wasm-unsafe-eval'", SourceList::allows_wasm_unsafe_eval),
+        ("'strict-dynamic'", SourceList::allows_dynamic),
+        ("'unsafe-hashes'", SourceList::allows_unsafe_hashes),
+        ("'report-sample'", SourceList::reports_sample),
+    ] {
+        for value in [keyword.to_owned(), keyword.to_ascii_uppercase()] {
+            let one = list(&value);
+            assert!(read(&one), "{value}");
+            // That one alone.
+            assert_eq!(
+                [
+                    one.allows_inline(),
+                    one.allows_eval(),
+                    one.allows_wasm_unsafe_eval(),
+                    one.allows_dynamic(),
+                    one.allows_unsafe_hashes(),
+                    one.reports_sample(),
+                ]
+                .into_iter()
+                .filter(|set| *set)
+                .count(),
+                1,
+                "{value}"
+            );
+        }
+    }
+    let list = list(
+        "'nonce-abc+/-_=' 'NONCE-Zm9v' 'sha256-Zm9v' 'SHA-384-Zm9vYg==' 'sha512-_-8' 'sha512-/+8='",
+    );
+    assert_eq!(list.nonces(), ["abc+/-_=", "Zm9v"]);
+    assert_eq!(
+        list.hashes(),
+        [
+            Hash {
+                algorithm: HashAlgorithm::Sha256,
+                digest: b"foo".to_vec()
+            },
+            Hash {
+                algorithm: HashAlgorithm::Sha384,
+                digest: b"foob".to_vec()
+            },
+            Hash {
+                algorithm: HashAlgorithm::Sha512,
+                digest: vec![0xff, 0xef]
+            },
+            Hash {
+                algorithm: HashAlgorithm::Sha512,
+                digest: vec![0xff, 0xef]
+            },
+        ]
+    );
+    assert!(HashAlgorithm::Sha256 < HashAlgorithm::Sha384);
+    assert!(HashAlgorithm::Sha384 < HashAlgorithm::Sha512);
+}
+
+/// What isn't a source of any kind is left out and said so.
+#[test]
+fn what_isnt_a_source_says_so() {
+    for token in [
+        "'nonce-'",
+        "'nonce-abc",
+        "'nonce-===a'",
+        "'nonce-a==='",
+        "'nonce-a!'",
+        "'sha256-'",
+        "'sha256-a!'",
+        "'sha1-Zm9v'",
+        "'md5-Zm9v'",
+        "'sha256-Zm9v",
+        "'ed25519-Zm9v'",
+        "'unsafe-inlin'",
+        "'wasm-eval'",
+        "b_c.example",
+    ] {
+        let mut errors = Vec::new();
+        let list = SourceList::parse(Directive::ScriptSrc, token, &mut errors);
+        assert_eq!(list, SourceList::default(), "{token}");
+        assert_eq!(
+            errors,
+            [format!(
+                "The source list for the Content Security Policy directive 'script-src' contains an invalid source: '{token}'. It will be ignored."
+            )],
+            "{token}"
+        );
+    }
+    // Without its quotes a nonce or a hash is a host.
+    assert_eq!(
+        list("nonce-abc sha256-Zm9v").to_string(),
+        "nonce-abc sha256-zm9v"
+    );
+    let mut errors = Vec::new();
+    let list = SourceList::parse(Directive::ImgSrc, "script-src x", &mut errors);
+    assert_eq!(list.to_string(), "script-src x");
+    assert_eq!(
+        errors,
+        [
+            "The Content-Security-Policy directive 'img-src' contains 'script-src' as a source expression. Did you want to add it as a directive and forget a semicolon?"
+        ]
+    );
+}
+
+/// `frame-ancestors` takes places alone: the rest is left out, each said.
+#[test]
+fn frame_ancestors_takes_places_alone() {
+    let mut errors = Vec::new();
+    let list = SourceList::parse(
+        Directive::FrameAncestors,
+        "'unsafe-inline' 'nonce-abc' 'sha256-Zm9v' 'self' https://b.example b.example:port",
+        &mut errors,
+    );
+    assert_eq!(list.to_string(), "'self' https://b.example");
+    assert!(!list.allows_inline() && list.nonces().is_empty() && list.hashes().is_empty());
+    assert_eq!(
+        errors,
+        [
+            "The Content-Security-Policy directive 'frame-ancestors' does not support the source expression ''unsafe-inline''",
+            "The Content-Security-Policy directive 'frame-ancestors' does not support the source expression ''nonce-abc''",
+            "The Content-Security-Policy directive 'frame-ancestors' does not support the source expression ''sha256-Zm9v''",
+            "The Content-Security-Policy directive 'frame-ancestors' does not support the source expression 'b.example:port'",
+        ]
+    );
+}
+
+/// A list written as Chromium writes it: `'none'` for one with no place,
+/// `*` alone for one with it, `'self'` first, each source as parsed
+/// (lowercase scheme and host, the port as given, the path decoded, its
+/// query left out); what isn't a place left out.
+#[test]
+fn a_list_is_written_as_chromium_writes_it() {
+    let written = |value: &str| list(value).to_string();
+    assert_eq!(written(""), "'none'");
+    assert_eq!(written("'none'"), "'none'");
+    assert_eq!(written("'self'"), "'self'");
+    assert_eq!(written("'unsafe-inline' 'nonce-x'"), "'none'");
+    assert_eq!(written("https://b.example * 'self'"), "*");
+    assert_eq!(
+        written(
+            "HTTPS://B.Example:8443/A%20b?q=1 'self' *.c.example:* https: d.example. b_c.example"
+        ),
+        "'self' https://b.example:8443/A b *.c.example:* https: d.example."
+    );
+    assert_eq!(written("https://*"), "https://*");
+    assert_eq!(written("*:80"), "*:80");
+    // A scheme may have dots: a scheme source.
+    assert_eq!(written("b.example:"), "b.example:");
+    assert_eq!(written("b.example:99999"), "b.example:99999");
+    // Escapes that aren't UTF-8 decode a byte a character.
+    assert_eq!(
+        written("b.example/%E9t%C3%A9"),
+        "b.example/\u{e9}t\u{c3}\u{a9}"
+    );
+    assert_eq!(written("b.example/%C3%A9"), "b.example/\u{e9}");
+}
+
+/// A source's query or fragment is left out, and said so.
+#[test]
+fn a_sources_query_and_fragment_are_left_out() {
+    for (token, ignoring) in [
+        (
+            "b.example/p?q#f",
+            "The query component, including the '?', will be ignored.",
+        ),
+        (
+            "b.example/p#f?q",
+            "The fragment identifier, including the '#', will be ignored.",
+        ),
+    ] {
+        let mut errors = Vec::new();
+        let source = parse_source(Directive::ImgSrc, token, &mut errors).expect("a source");
+        assert_eq!(source.path, "/p");
+        let rest = token.strip_prefix("b.example").unwrap();
+        assert_eq!(
+            errors,
+            [format!(
+                "The source list for Content Security Policy directive 'img-src' contains a source with an invalid path: '{rest}'. {ignoring}"
+            )]
+        );
+    }
+    let mut errors = Vec::new();
+    assert!(parse_source(Directive::ImgSrc, "b.example/p", &mut errors).is_some());
+    assert!(errors.is_empty());
+}
+
+/// What Chromium's parser doesn't take: a scheme with one slash, empty
+/// labels but the last, a port that isn't digits or past an `int`, a path
+/// that isn't one, an empty host, an IPv6 address.
+#[test]
+fn what_isnt_a_place_is_no_source() {
+    for token in [
+        "https:/b.example",
+        "b..example",
+        ".b.example",
+        "b.example:8a",
+        "b.example:3000000000",
+        "b.example:+80",
+        "*.",
+        "*b.example",
+        "1https://b.example",
+        "https://",
+        "https://b.example:80?x",
+        "[::1]",
+        "https://[::1]:80",
+        "+a:",
+    ] {
+        assert_eq!(
+            parse_source(Directive::ImgSrc, token, &mut Vec::new()),
+            None,
+            "{token}"
+        );
+    }
+    assert_eq!(
+        parse_source(Directive::ImgSrc, "A+b-c.1:", &mut Vec::new()),
+        Some(source("a+b-c.1", "", None, "", false))
+    );
+    assert_eq!(parse_port("2147483647"), Some(Port::Number(2_147_483_647)));
+    assert_eq!(parse_port("2147483648"), None);
+    assert_eq!(parse_port("0"), Some(Port::Number(0)));
+}

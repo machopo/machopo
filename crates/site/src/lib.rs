@@ -16,6 +16,7 @@
     )
 )]
 
+pub mod csp;
 pub mod image_mime;
 pub mod permissions_policy;
 mod referrer_policy;

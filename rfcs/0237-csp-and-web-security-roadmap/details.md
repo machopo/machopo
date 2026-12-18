@@ -8,14 +8,14 @@
 
 2026-12-18，`main` 的 `c0a4c395`。前七條讀過，其餘是 agent 讀的。
 
-- **parser 在 `net`，只有 Browser 用**（`crates/net/src/csp.rs`，`mod csp` 是私有的）：讀 `Content-Security-Policy` 和 `-Report-Only`，逗號切 policy、分號切 directive、重複的留第一個；每份 policy 的 directive 是原文的名字和值，全部留著，只有 `frame-ancestors` 有人讀。
+- **parser 在 `net`，只有 Browser 用**（`net` 的 `csp.rs`，`mod csp` 是私有的；RFC 0238 的第 1 段搬到 `site`）：讀 `Content-Security-Policy` 和 `-Report-Only`，逗號切 policy、分號切 directive、重複的留第一個；每份 policy 的 directive 是原文的名字和值，全部留著，只有 `frame-ancestors` 有人讀。
 - **來源**：`'self'`、`*`、`'none'`、scheme、host（`*.` 開頭的萬用、port、`:*`、path 解碼過）。比對的是 **origin，不是 URL**：path 不是空的或 `/` 就一律不合；scheme 的升級只有 `http` 到 `https`、`ws` 到 `wss`。
 - **renderer 沒有任何 CSP 的狀態**：`CommitNavigation` 不帶回應的 header，只帶算好的 `sandbox_flags`、`referrer_policy`、`permissions_policy`、`is_secure_context`。
 - **policy 容器不帶 CSP**（`crates/net/src/policy_container.rs`，註解寫明「CSP is not yet stored here」）；它是 `Copy`，現在帶 COOP、COEP、referrer policy 和 secure context。
 - **Browser 的子資源檢查點拿得到 policy 容器**：`LoaderParams.policy_container`（`crates/browser/src/render_process_host.rs`）。
 - **元素沒有 `nonce`**：`dom`、`dom_api`、`html`、`renderer` 裡沒有這個字。
 - **V8 的 hook 沒接**，釘住的 rusty_v8（`44a64b1`）有 `Context::set_allow_generation_from_strings`、`Isolate::set_modify_code_generation_from_strings_callback`、`set_allow_wasm_code_generation_callback`，不用改 fork。
-- 沒有的：對 URL 的比對（path 的前綴和完全相等、轉址之後不看 path）、`'unsafe-inline'`、`'unsafe-eval'`、`'strict-dynamic'`、`'unsafe-hashes'`、`'wasm-unsafe-eval'`、`'report-sample'`、nonce、hash、fallback 的鏈、`report-uri`／`report-to`／`sandbox` 的值、`<meta>` 的限制、`*` 對 `ws`／`wss` 和自己的 scheme、IPv6 的 host。
+- 沒有的：對 URL 的比對（path 的前綴和完全相等、轉址之後不看 path）、`'unsafe-inline'`、`'unsafe-eval'`、`'strict-dynamic'`、`'unsafe-hashes'`、`'wasm-unsafe-eval'`、`'report-sample'`、nonce、hash、fallback 的鏈、`report-uri`／`report-to`／`sandbox` 的值、`<meta>` 的限制、`*` 對 `ws`／`wss` 和自己的 scheme。（盤點時把 IPv6 的 host 也列成缺的；規範的文法和 Chromium 的 parser 都沒有，不是缺。）
 - 違規的訊息只有一條路：Browser 直接送 DevTools（`ContentsEvent::CspViolation`）。`onsecuritypolicyviolation` 只有 handler 屬性，沒有 `SecurityPolicyViolationEvent`。
 
 ### 每個檢查接在哪裡

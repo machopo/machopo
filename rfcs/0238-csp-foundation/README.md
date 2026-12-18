@@ -1,7 +1,8 @@
 # RFC 0238：CSP 的底座
 
 - 開始日期：2026-12-18
-- 狀態：👍 已接受：2026-12-18（已決定的事項第 1 到 3 條）
+- 狀態：🚧 已排程：2026-12-18（已決定的事項第 1 到 3 條；第 1 段進行中）
+- 進度和驗收：`progress.md`
 - 路線圖：RFC 0237 的 P1（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 
 ## 摘要
@@ -55,17 +56,20 @@ Content-Security-Policy: default-src 'self'
 
 ### parser 和比對（第 1 段）
 
-從 `crates/net/src/csp.rs` 搬出來、補完整。對應 Chromium 的 `services/network/public/cpp/content_security_policy/`（`content_security_policy.cc`、`csp_source.cc`、`csp_source_list.cc`、`csp_context.cc`）。
+從 `net` 的 `csp.rs` 搬到 `crates/site/src/csp.rs`、補完整。對應 Chromium 的 `services/network/public/cpp/content_security_policy/`（`content_security_policy.cc`、`csp_source.cc`、`csp_source_list.cc`、`csp_context.cc`）。
 
-- **directive 的名字是固定的一組**（三家共同的 26 個，RFC 0237 的 `details.md`）：不認得的丟掉、重複的留第一個。所以一份 policy 的 directive 數有天然的上限。
-- **來源清單**：現有的（`'self'`、`*`、`'none'`、scheme、host）加上 nonce、hash（sha256／384／512，base64 和 base64url）、`'unsafe-inline'`、`'unsafe-eval'`、`'wasm-unsafe-eval'`、`'strict-dynamic'`、`'unsafe-hashes'`、`'report-sample'`；IPv6 的 host。
+- **directive 的名字是固定的一組**（24 個：RFC 0237 的 `details.md` 列的三家共同的 26 個，扣掉路線圖不做的 Trusted Types 的兩個，它們算不認得的）：不認得的丟掉、重複的留第一個。所以一份 policy 的 directive 數有天然的上限。
+- **來源清單**：現有的（`'self'`、`*`、`'none'`、scheme、host）加上 nonce、hash（sha256／384／512，base64 和 base64url）、`'unsafe-inline'`、`'unsafe-eval'`、`'wasm-unsafe-eval'`、`'strict-dynamic'`、`'unsafe-hashes'`、`'report-sample'`。來源沒有 IPv6 的 host：規範的文法（`host-part`）沒有，Chromium 的 `ParseHost` 也不收；IPv6 的 URL 只合 `*`、scheme 的來源和 `'self'`。
 - **URL 合不合來源**（CSP3 的「Does url match source list in origin with redirect count」）：
   - path：以 `/` 結尾的是前綴，否則完全相等；轉過址的不看 path。
-  - scheme：`http` 的來源也收 `https`，`ws` 的收 `wss`（Chromium 的 `MatchScheme`；現有的程式已經是這樣）。`'self'` 對 `ws`／`wss` 的規則、scheme 和 port 要一起升級的規則，第 1 段照規範和 Blink 的 `csp_source.cc` 逐條對。
-  - `*` 收 `http`、`https` 和文件自己的 scheme（Chromium 的 `CheckCSPSourceList`），不收 `data:`、`blob:`、`filesystem:`；`ws`／`wss` 在 Chromium 是另一個結果（`AllowedOnlyIfWildcardMatchesWs`），第 1 段對規範和 WPT 的 `connect-src/` 再定。
+  - scheme：`http` 的來源也收 `https`，`ws` 的收 `wss`（Chromium 的 `MatchScheme`；現有的程式已經是這樣）。scheme 升級了，port 也要是升級的（80 到 443）或沒寫的，反過來也是（`CheckCSPSource`）。
+  - **比對只有一份，照 Chromium 的 network service 那一份**（`csp_source.cc`、`csp_source_list.cc`），不是 Blink 的（`core/frame/csp/csp_source.cc`）：Chromium 自己有兩份，邊緣不一樣（Blink 的 `'self'` 收 `ws`／`wss`，port 的規則也不同），machopo 兩邊要同一個答案，選 Browser 也在用的那一份。`'self'` 對 `ws`／`wss` 留給 P2 做 `connect-src` 時對 WPT 再定：這份沒有會問它的 directive。
+  - `*` 收 `http`、`https` 和文件自己的 scheme（Chromium 的 `CheckCSPSourceList`），不收 `data:`、`blob:`、`filesystem:`；`ws`／`wss` 也收（Chromium 是另一個結果 `AllowedOnlyIfWildcardMatchesWs`，效果是准，只多記一筆用量）。
 - **fallback 的鏈**：`img-src` 沒有就看 `default-src`；`script-src-elem` 到 `script-src` 到 `default-src`；`worker-src` 到 `child-src` 到 `script-src` 到 `default-src`；`frame-src` 到 `child-src` 到 `default-src`……照 CSP3 的表。
-- **其他 directive 的值**：`sandbox` 的旗標（用現有的 `protocol::sandbox` 的解析）、`report-uri` 的 URL、`report-to` 的名字、`upgrade-insecure-requests` 和 `block-all-mixed-content` 的有無。只解析。
-- **`frame-ancestors`**：`net` 的 `frame_ancestors.rs` 改用新的型別。它比的是 origin，沿用現在的規則（規範對它另有一節），測試不變。
+- **其他 directive 的值**：`sandbox`、`report-uri`、`report-to` 留原文（`Policy::value`），`upgrade-insecure-requests` 和 `block-all-mixed-content` 看有無。`sandbox` 的旗標不在這裡解析：解析它的是 `protocol::sandbox`，`site` 在 `protocol` 底下，不能反過來依賴；用的人（P4）拿原文去解析。`report-uri` 的 URL 要對文件的 URL 解析，留給 R。
+- **`frame-ancestors`**：`net` 的 `frame_ancestors.rs` 改用新的型別，測試不變。祖先用它的 origin 寫成的 URL 去比（Chromium 的 `url::Origin::GetURL`），opaque 的什麼都不合；path 要算，所以帶 path 的來源不合任何祖先（規範的 redirect count 是 0；Chromium 傳的是這次導覽有沒有轉過址，轉過就不看 path，不照它）。
+- **一個回應的 policy 的順序**：先 enforce 的 header、再 report-only 的（Chromium 的 `AddContentSecurityPolicyFromHeaders` 的順序），不是 header 出現的順序；只影響訊息的先後。
+- **解析時的訊息照 Chromium 的文字**，留在 `Policy::errors`，第 3 段送到 console。
 - 這一段是 Browser 解析網路來的輸入：開 panic 類的 lint，照 `site::permissions_policy` 的寫法。
 
 ### policy 帶著走（第 2 段）
@@ -130,9 +134,7 @@ RFC 0237 的 `details.md` 的「三家的做法」。這份另外讀的（Chromi
 ## 待決定
 
 - 第 2 段開始時：policy 的份數和每份的長度的上限、超過時怎麼辦（丟掉一份 policy 等於放寬，不行）；policy 容器不再是 `Copy` 之後誰擁有。
-- 第 1 段沒有要先定的：和規範不一樣的地方照 Chromium（`frame-ancestors` 那時的做法），逐條寫進這份。
 
 ## 之後的可能
 
 - 路線圖的 P2、P3、P4、R。
-- CSP 的解析錯誤的 console 訊息做到和 Chromium 逐條一樣（這份只做不認得的 directive 和來源、`<meta>` 裡不算的那幾個）。

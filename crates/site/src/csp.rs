@@ -1,0 +1,1109 @@
+//! Content Security Policy (CSP3; Chromium's
+//! `services/network/public/cpp/content_security_policy/`): a policy as a
+//! header or a `<meta>` delivers it, parsed into its directives and their
+//! source lists, and whether a URL matches the list a directive is governed
+//! by.
+//!
+//! One parser for the browser and the renderers: a policy crosses between
+//! them as its text, and each side parses it here, so both read the same
+//! thing from it.
+//!
+//! Where Chromium's parser and matching differ from the specification's,
+//! this follows Chromium's (`content_security_policy.cc`, `csp_source.cc`,
+//! `csp_source_list.cc`).
+//!
+//! All non-test code is strictly panic-free (`unwrap_used`, `expect_used`,
+//! `indexing_slicing`, `panic`, `unreachable` warned): a policy is the
+//! network's, parsed in the browser.
+
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unreachable,
+    )
+)]
+
+use base64::Engine as _;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use url::Url;
+
+/// Whether a policy is enforced (`Content-Security-Policy`) or only
+/// reported (`Content-Security-Policy-Report-Only`): a report-only one
+/// blocks nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    Enforce,
+    Report,
+}
+
+/// How a policy came (Chromium's `ContentSecurityPolicySource`): a
+/// `<meta>`'s takes fewer directives than a header's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Header,
+    Meta,
+}
+
+/// A directive's name (Chromium's `CSPDirectiveName`): the ones a policy
+/// keeps. Any other name is not a directive of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Directive {
+    BaseUri,
+    BlockAllMixedContent,
+    ChildSrc,
+    ConnectSrc,
+    DefaultSrc,
+    FontSrc,
+    FormAction,
+    FrameAncestors,
+    FrameSrc,
+    ImgSrc,
+    ManifestSrc,
+    MediaSrc,
+    ObjectSrc,
+    ReportTo,
+    ReportUri,
+    Sandbox,
+    ScriptSrc,
+    ScriptSrcAttr,
+    ScriptSrcElem,
+    StyleSrc,
+    StyleSrcAttr,
+    StyleSrcElem,
+    UpgradeInsecureRequests,
+    WorkerSrc,
+}
+
+impl Directive {
+    const ALL: [Self; 24] = [
+        Self::BaseUri,
+        Self::BlockAllMixedContent,
+        Self::ChildSrc,
+        Self::ConnectSrc,
+        Self::DefaultSrc,
+        Self::FontSrc,
+        Self::FormAction,
+        Self::FrameAncestors,
+        Self::FrameSrc,
+        Self::ImgSrc,
+        Self::ManifestSrc,
+        Self::MediaSrc,
+        Self::ObjectSrc,
+        Self::ReportTo,
+        Self::ReportUri,
+        Self::Sandbox,
+        Self::ScriptSrc,
+        Self::ScriptSrcAttr,
+        Self::ScriptSrcElem,
+        Self::StyleSrc,
+        Self::StyleSrcAttr,
+        Self::StyleSrcElem,
+        Self::UpgradeInsecureRequests,
+        Self::WorkerSrc,
+    ];
+
+    /// Its name, as a policy and a violation write it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::BaseUri => "base-uri",
+            Self::BlockAllMixedContent => "block-all-mixed-content",
+            Self::ChildSrc => "child-src",
+            Self::ConnectSrc => "connect-src",
+            Self::DefaultSrc => "default-src",
+            Self::FontSrc => "font-src",
+            Self::FormAction => "form-action",
+            Self::FrameAncestors => "frame-ancestors",
+            Self::FrameSrc => "frame-src",
+            Self::ImgSrc => "img-src",
+            Self::ManifestSrc => "manifest-src",
+            Self::MediaSrc => "media-src",
+            Self::ObjectSrc => "object-src",
+            Self::ReportTo => "report-to",
+            Self::ReportUri => "report-uri",
+            Self::Sandbox => "sandbox",
+            Self::ScriptSrc => "script-src",
+            Self::ScriptSrcAttr => "script-src-attr",
+            Self::ScriptSrcElem => "script-src-elem",
+            Self::StyleSrc => "style-src",
+            Self::StyleSrcAttr => "style-src-attr",
+            Self::StyleSrcElem => "style-src-elem",
+            Self::UpgradeInsecureRequests => "upgrade-insecure-requests",
+            Self::WorkerSrc => "worker-src",
+        }
+    }
+
+    /// The directive of `name`, any case (Chromium's `ToCSPDirectiveName`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|directive| directive.name().eq_ignore_ascii_case(name))
+    }
+
+    /// Whether its value is a source list.
+    const fn takes_sources(self) -> bool {
+        !matches!(
+            self,
+            Self::BlockAllMixedContent
+                | Self::ReportTo
+                | Self::ReportUri
+                | Self::Sandbox
+                | Self::UpgradeInsecureRequests
+        )
+    }
+
+    /// Chromium's `SupportedInReportOnly`.
+    const fn counts_in_report_only(self) -> bool {
+        !matches!(self, Self::Sandbox | Self::UpgradeInsecureRequests)
+    }
+
+    /// Chromium's `SupportedInMeta`.
+    const fn counts_in_meta(self) -> bool {
+        !matches!(self, Self::FrameAncestors | Self::ReportUri | Self::Sandbox)
+    }
+
+    /// The directive that governs in its place when a policy doesn't have
+    /// it, `asked` being the one the check began from (Chromium's
+    /// `CSPFallbackDirective`): `child-src` falls back to `script-src`
+    /// for a worker, to `default-src` for a frame.
+    const fn fallback(self, asked: Self) -> Option<Self> {
+        match self {
+            Self::ConnectSrc
+            | Self::FontSrc
+            | Self::ImgSrc
+            | Self::ManifestSrc
+            | Self::MediaSrc
+            | Self::ObjectSrc
+            | Self::ScriptSrc
+            | Self::StyleSrc => Some(Self::DefaultSrc),
+            Self::ScriptSrcAttr | Self::ScriptSrcElem => Some(Self::ScriptSrc),
+            Self::StyleSrcAttr | Self::StyleSrcElem => Some(Self::StyleSrc),
+            Self::FrameSrc | Self::WorkerSrc => Some(Self::ChildSrc),
+            Self::ChildSrc => Some(if matches!(asked, Self::WorkerSrc) {
+                Self::ScriptSrc
+            } else {
+                Self::DefaultSrc
+            }),
+            Self::BaseUri
+            | Self::BlockAllMixedContent
+            | Self::DefaultSrc
+            | Self::FormAction
+            | Self::FrameAncestors
+            | Self::ReportTo
+            | Self::ReportUri
+            | Self::Sandbox
+            | Self::UpgradeInsecureRequests => None,
+        }
+    }
+}
+
+/// What `'self'` is for a policy (Chromium's `ContentSecurityPolicy::
+/// self_origin`, `ComputeSelfOrigin`): the scheme, host and port of the URL
+/// its response came from. A policy a document inherits keeps the one it
+/// was parsed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfSource {
+    /// Empty for none: `'self'` and sources without a scheme match nothing.
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+impl SelfSource {
+    /// `url`'s: its scheme alone for a `file:` one (its host is the
+    /// platform's to say), else its scheme, host and port (the scheme's
+    /// default without one).
+    #[must_use]
+    pub fn of_url(url: &Url) -> Self {
+        if url.scheme() == "file" {
+            return Self {
+                scheme: "file".to_owned(),
+                host: String::new(),
+                port: None,
+            };
+        }
+        Self {
+            scheme: url.scheme().to_owned(),
+            host: url.host_str().unwrap_or_default().to_owned(),
+            port: url.port_or_known_default(),
+        }
+    }
+
+    #[must_use]
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    /// As a source: one of a scheme alone without a host.
+    fn source(&self) -> Source {
+        Source {
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            host_wildcard: false,
+            port: self.port.map(|port| Port::Number(u32::from(port))),
+            path: String::new(),
+        }
+    }
+}
+
+/// A port of a host source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Port {
+    Any,
+    /// As written: more than a port can be is a port no URL has (as
+    /// Chromium keeps it).
+    Number(u32),
+}
+
+/// A source expression that names a place (CSP's host-source and
+/// scheme-source; Chromium's `CSPSource`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Source {
+    /// Lowercase; empty for a host source without one (the policy's
+    /// `'self'`'s then).
+    scheme: String,
+    /// Lowercase, without the `*.` of a wildcard; empty for a scheme
+    /// source, or `*` alone.
+    host: String,
+    /// `*.` before the host: its subdomains, not itself.
+    host_wildcard: bool,
+    /// None for none given: the scheme's default.
+    port: Option<Port>,
+    /// Decoded; empty for none given.
+    path: String,
+}
+
+impl Source {
+    /// A scheme source (`https:`): the scheme alone counts (Chromium's
+    /// `CSPSourceIsSchemeOnly`).
+    fn is_scheme_only(&self) -> bool {
+        self.host.is_empty() && !self.host_wildcard
+    }
+}
+
+impl std::fmt::Display for Source {
+    /// As Chromium's `ToString(CSPSource)` writes it, in a violation's
+    /// message.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_scheme_only() {
+            return write!(f, "{}:", self.scheme);
+        }
+        if !self.scheme.is_empty() {
+            write!(f, "{}://", self.scheme)?;
+        }
+        match (self.host_wildcard, self.host.is_empty()) {
+            (true, true) => f.write_str("*")?,
+            (true, false) => write!(f, "*.{}", self.host)?,
+            (false, _) => f.write_str(&self.host)?,
+        }
+        match self.port {
+            Some(Port::Any) => f.write_str(":*")?,
+            Some(Port::Number(port)) => write!(f, ":{port}")?,
+            None => {}
+        }
+        f.write_str(&self.path)
+    }
+}
+
+/// A hash source's algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HashAlgorithm {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+/// A hash source (`'sha256-…'`): what an inline script's or style's digest
+/// is to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hash {
+    pub algorithm: HashAlgorithm,
+    pub digest: Vec<u8>,
+}
+
+/// A directive's source list (Chromium's `CSPSourceList`): `'self'`, `*`,
+/// sources of places, nonces, hashes and keywords; `'none'` is none of
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceList {
+    allow_self: bool,
+    allow_star: bool,
+    sources: Vec<Source>,
+    nonces: Vec<String>,
+    hashes: Vec<Hash>,
+    allow_inline: bool,
+    allow_eval: bool,
+    allow_wasm_unsafe_eval: bool,
+    allow_dynamic: bool,
+    allow_unsafe_hashes: bool,
+    report_sample: bool,
+}
+
+impl SourceList {
+    /// `value` as `directive`'s source list (Chromium's `ParseSourceList`),
+    /// what is wrong with it told to `errors`. `frame-ancestors` takes
+    /// places alone.
+    fn parse(directive: Directive, value: &str, errors: &mut Vec<String>) -> Self {
+        let mut list = Self::default();
+        let name = directive.name();
+        let tokens = || value.split(is_whitespace).filter(|token| !token.is_empty());
+        let mut has_none = false;
+        for token in tokens() {
+            // `'none'` is no source: alone it leaves the list empty, with
+            // others it counts for nothing.
+            if token.eq_ignore_ascii_case("'none'") {
+                has_none = true;
+                continue;
+            }
+            if token.eq_ignore_ascii_case("'self'") {
+                list.allow_self = true;
+                continue;
+            }
+            if token == "*" {
+                list.allow_star = true;
+                continue;
+            }
+            if Directive::from_name(token).is_some() {
+                errors.push(format!(
+                    "The Content-Security-Policy directive '{name}' contains '{token}' as a source expression. Did you want to add it as a directive and forget a semicolon?"
+                ));
+            }
+            if let Some(source) = parse_source(directive, token, errors) {
+                list.sources.push(source);
+                continue;
+            }
+            if directive == Directive::FrameAncestors {
+                errors.push(format!(
+                    "The Content-Security-Policy directive 'frame-ancestors' does not support the source expression '{token}'"
+                ));
+                continue;
+            }
+            let keyword = [
+                ("'unsafe-inline'", &mut list.allow_inline),
+                ("'unsafe-eval'", &mut list.allow_eval),
+                ("'wasm-unsafe-eval'", &mut list.allow_wasm_unsafe_eval),
+                ("'strict-dynamic'", &mut list.allow_dynamic),
+                ("'unsafe-hashes'", &mut list.allow_unsafe_hashes),
+                ("'report-sample'", &mut list.report_sample),
+            ]
+            .into_iter()
+            .find(|(keyword, _)| token.eq_ignore_ascii_case(keyword));
+            if let Some((_, flag)) = keyword {
+                *flag = true;
+                continue;
+            }
+            if let Some(nonce) = parse_nonce(token) {
+                list.nonces.push(nonce.to_owned());
+                continue;
+            }
+            if let Some(hash) = parse_hash(token) {
+                list.hashes.push(hash);
+                continue;
+            }
+            errors.push(format!(
+                "The source list for the Content Security Policy directive '{name}' contains an invalid source: '{token}'. It will be ignored."
+            ));
+        }
+        if has_none
+            && tokens().any(|token| {
+                !token.eq_ignore_ascii_case("'none'")
+                    && !token.eq_ignore_ascii_case("'report-sample'")
+            })
+        {
+            errors.push(format!(
+                "The Content-Security-Policy directive '{name}' contains the keyword 'none' alongside with other source expressions. The keyword 'none' must be the only source expression in the directive value, otherwise it is ignored."
+            ));
+        }
+        list
+    }
+
+    /// Whether it has `*`, which a violation's message tells of.
+    #[must_use]
+    pub fn allows_star(&self) -> bool {
+        self.allow_star
+    }
+
+    /// `'unsafe-inline'`.
+    #[must_use]
+    pub fn allows_inline(&self) -> bool {
+        self.allow_inline
+    }
+
+    /// `'unsafe-eval'`.
+    #[must_use]
+    pub fn allows_eval(&self) -> bool {
+        self.allow_eval
+    }
+
+    /// `'wasm-unsafe-eval'`.
+    #[must_use]
+    pub fn allows_wasm_unsafe_eval(&self) -> bool {
+        self.allow_wasm_unsafe_eval
+    }
+
+    /// `'strict-dynamic'`.
+    #[must_use]
+    pub fn allows_dynamic(&self) -> bool {
+        self.allow_dynamic
+    }
+
+    /// `'unsafe-hashes'`.
+    #[must_use]
+    pub fn allows_unsafe_hashes(&self) -> bool {
+        self.allow_unsafe_hashes
+    }
+
+    /// `'report-sample'`.
+    #[must_use]
+    pub fn reports_sample(&self) -> bool {
+        self.report_sample
+    }
+
+    /// Its nonce sources' values.
+    #[must_use]
+    pub fn nonces(&self) -> &[String] {
+        &self.nonces
+    }
+
+    /// Its hash sources.
+    #[must_use]
+    pub fn hashes(&self) -> &[Hash] {
+        &self.hashes
+    }
+
+    /// Whether `url` matches (Chromium's `CheckCSPSourceList`), for a
+    /// policy whose `'self'` is `self_source`, `redirected` saying the
+    /// request got to `url` by a redirect (a source's path doesn't count
+    /// then: it would tell the page where a redirect led). `*` is any
+    /// HTTP(S) or WebSocket URL and any of the policy's own scheme, no
+    /// other (`data:`, `blob:`, `ftp:` are to be named); `'self'` the
+    /// policy's origin, or its `https:` upgrade; else one of the sources.
+    #[must_use]
+    pub fn allows_url(&self, url: &Url, self_source: &SelfSource, redirected: bool) -> bool {
+        let self_scheme = self_source.scheme.as_str();
+        if self.allow_star
+            && (matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+                || (!self_scheme.is_empty() && url.scheme() == self_scheme))
+        {
+            return true;
+        }
+        if self.allow_self && source_allows(&self_source.source(), url, self_scheme, redirected) {
+            return true;
+        }
+        self.sources
+            .iter()
+            .any(|source| source_allows(source, url, self_scheme, redirected))
+    }
+}
+
+impl std::fmt::Display for SourceList {
+    /// As Chromium's `ToString(CSPSourceList)` writes it, in a violation's
+    /// message: `'none'` for one with no place, `*` alone for one with it,
+    /// else `'self'` first and the sources in order.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.allow_star {
+            return f.write_str("*");
+        }
+        if !self.allow_self && self.sources.is_empty() {
+            return f.write_str("'none'");
+        }
+        let words = self
+            .allow_self
+            .then(|| "'self'".to_owned())
+            .into_iter()
+            .chain(self.sources.iter().map(Source::to_string));
+        f.write_str(&words.collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// A directive a policy has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    directive: Directive,
+    /// Its value as written, trimmed.
+    value: String,
+    /// Its source list, for one that takes one.
+    list: Option<SourceList>,
+}
+
+/// One policy (Chromium's `network::mojom::ContentSecurityPolicy`): a
+/// header value's part between commas, or a `<meta>`'s content's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    text: String,
+    disposition: Disposition,
+    delivery: Delivery,
+    self_source: SelfSource,
+    /// In order, the first of a name; without the ones that don't count
+    /// as it was delivered.
+    directives: Vec<Entry>,
+    errors: Vec<String>,
+}
+
+/// A directive of a policy that a URL doesn't match.
+#[derive(Debug, Clone, Copy)]
+pub struct Refusal<'a> {
+    /// The directive the policy has that governed: the one asked of, or
+    /// what it falls back to.
+    pub directive: Directive,
+    /// Its value as the policy wrote it.
+    pub value: &'a str,
+    pub list: &'a SourceList,
+}
+
+impl Policy {
+    /// `text` (no comma in it) as one policy (CSP3's "parse a serialized
+    /// CSP", Chromium's `AddContentSecurityPolicyFromHeader`): its
+    /// directives between semicolons, a name and a value each; a name
+    /// that isn't a directive's, a second of a name, a value with a
+    /// character that isn't printable ASCII, and what a report-only
+    /// policy or a `<meta>` doesn't take, left out and said so.
+    fn parse(
+        text: &str,
+        disposition: Disposition,
+        delivery: Delivery,
+        self_source: &SelfSource,
+    ) -> Self {
+        let mut policy = Self {
+            text: text.to_owned(),
+            disposition,
+            delivery,
+            self_source: self_source.clone(),
+            directives: Vec::new(),
+            errors: Vec::new(),
+        };
+        // A name seen counts as seen even when its directive is then left
+        // out: a later one of the name is a duplicate all the same.
+        let mut seen: Vec<Directive> = Vec::new();
+        for part in text.split(';') {
+            let part = part.trim_matches(is_whitespace);
+            if part.is_empty() {
+                continue;
+            }
+            let (name, value) = part.split_once(is_whitespace).unwrap_or((part, ""));
+            let value = value.trim_matches(is_whitespace);
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                policy.errors.push(format!(
+                    "The Content-Security-Policy directive name '{name}' contains one or more invalid characters. Only ASCII alphanumeric characters or dashes '-' are allowed in directive names."
+                ));
+                continue;
+            }
+            let Some(directive) = Directive::from_name(name) else {
+                policy.errors.push(unrecognized(name));
+                continue;
+            };
+            if seen.contains(&directive) {
+                policy.errors.push(format!(
+                    "Ignoring duplicate Content-Security-Policy directive '{name}'."
+                ));
+                continue;
+            }
+            seen.push(directive);
+            if !value
+                .chars()
+                .all(|c| is_whitespace(c) || matches!(c, '\x21'..='\x7E'))
+            {
+                policy.errors.push(format!(
+                    "The value for the Content-Security-Policy directive '{name}' contains one or more invalid characters. In a source expression, non-whitespace characters outside ASCII 0x21-0x7E must be Punycode-encoded, as described in RFC 3492 (https://tools.ietf.org/html/rfc3492), if part of the hostname and percent-encoded, as described in RFC 3986, section 2.1 (http://tools.ietf.org/html/rfc3986#section-2.1), if part of the path."
+                ));
+                continue;
+            }
+            if disposition == Disposition::Report && !directive.counts_in_report_only() {
+                policy.errors.push(format!(
+                    "The Content Security Policy directive '{name}' is ignored when delivered in a report-only policy."
+                ));
+                continue;
+            }
+            if delivery == Delivery::Meta && !directive.counts_in_meta() {
+                policy.errors.push(format!(
+                    "The Content Security Policy directive '{name}' is ignored when delivered via a <meta> element."
+                ));
+                continue;
+            }
+            let list = directive
+                .takes_sources()
+                .then(|| SourceList::parse(directive, value, &mut policy.errors));
+            if matches!(
+                directive,
+                Directive::UpgradeInsecureRequests | Directive::BlockAllMixedContent
+            ) && !value.is_empty()
+            {
+                policy.errors.push(format!(
+                    "The Content Security Policy directive '{name}' should be empty, but was delivered with a value of '{value}'. The directive has been applied, and the value ignored."
+                ));
+            }
+            policy.directives.push(Entry {
+                directive,
+                value: value.to_owned(),
+                list,
+            });
+        }
+        policy
+    }
+
+    /// The policy as it was delivered (a violation's `originalPolicy`).
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn disposition(&self) -> Disposition {
+        self.disposition
+    }
+
+    #[must_use]
+    pub fn delivery(&self) -> Delivery {
+        self.delivery
+    }
+
+    #[must_use]
+    pub fn self_source(&self) -> &SelfSource {
+        &self.self_source
+    }
+
+    /// What the parser found wrong with it, each a console message as
+    /// Chromium words it.
+    #[must_use]
+    pub fn errors(&self) -> &[String] {
+        &self.errors
+    }
+
+    /// `directive`'s value as written, if the policy has it (and it counts
+    /// as the policy was delivered): empty for one without a value.
+    #[must_use]
+    pub fn value(&self, directive: Directive) -> Option<&str> {
+        self.directives
+            .iter()
+            .find(|entry| entry.directive == directive)
+            .map(|entry| entry.value.as_str())
+    }
+
+    /// The directive that governs what `directive` is asked of (Chromium's
+    /// `GetSourceList`): itself if the policy has it, else the first it
+    /// has of what it falls back to. None for a policy that says nothing
+    /// of it: anything is allowed.
+    #[must_use]
+    pub fn governing(&self, directive: Directive) -> Option<Refusal<'_>> {
+        let mut at = Some(directive);
+        while let Some(name) = at {
+            let found = self.directives.iter().find_map(|entry| {
+                (entry.directive == name)
+                    .then_some(entry.list.as_ref())
+                    .flatten()
+                    .map(|list| Refusal {
+                        directive: name,
+                        value: entry.value.as_str(),
+                        list,
+                    })
+            });
+            if found.is_some() {
+                return found;
+            }
+            at = name.fallback(directive);
+        }
+        None
+    }
+
+    /// The directive that refuses `url` for what `directive` is asked of
+    /// (Chromium's `CheckContentSecurityPolicy`), if one does; whether
+    /// that blocks is the policy's disposition's to say. `redirected` as
+    /// in [`SourceList::allows_url`].
+    #[must_use]
+    pub fn refuses_url(
+        &self,
+        directive: Directive,
+        url: &Url,
+        redirected: bool,
+    ) -> Option<Refusal<'_>> {
+        self.governing(directive).filter(|governing| {
+            !governing
+                .list
+                .allows_url(url, &self.self_source, redirected)
+        })
+    }
+}
+
+/// The policies of `value`, a `Content-Security-Policy` header's or a
+/// `<meta>`'s content (CSP3's "parse a serialized CSP list", Chromium's
+/// `ParseContentSecurityPolicies`): its parts between commas (headers sent
+/// more than once may be joined with them, RFC 7230), a part of nothing
+/// but whitespace no policy.
+#[must_use]
+pub fn parse(
+    value: &str,
+    disposition: Disposition,
+    delivery: Delivery,
+    self_source: &SelfSource,
+) -> Vec<Policy> {
+    value
+        .split(',')
+        .map(|part| part.trim_matches(is_whitespace))
+        .filter(|part| !part.is_empty())
+        .map(|part| Policy::parse(part, disposition, delivery, self_source))
+        .collect()
+}
+
+/// The policies of the response at `url` with `headers` (names lowercase;
+/// Chromium's `AddContentSecurityPolicyFromHeaders`): the enforced ones,
+/// then the report-only ones.
+#[must_use]
+pub fn of_response(url: &Url, headers: &[(String, String)]) -> Vec<Policy> {
+    let self_source = SelfSource::of_url(url);
+    [
+        ("content-security-policy", Disposition::Enforce),
+        ("content-security-policy-report-only", Disposition::Report),
+    ]
+    .into_iter()
+    .flat_map(|(header, disposition)| {
+        headers
+            .iter()
+            .filter(move |(name, _)| name == header)
+            .map(move |(_, value)| (value, disposition))
+    })
+    .flat_map(|(value, disposition)| parse(value, disposition, Delivery::Header, &self_source))
+    .collect()
+}
+
+/// What Chromium's `UnrecognizedDirectiveErrorMessage` says of a name no
+/// directive has.
+fn unrecognized(name: &str) -> String {
+    let replaced = [
+        (
+            "allow",
+            "The 'allow' directive has been replaced with 'default-src'. Please use that directive instead, as 'allow' has no effect.",
+        ),
+        (
+            "options",
+            "The 'options' directive has been replaced with the 'unsafe-inline' and 'unsafe-eval' source expressions for the 'script-src' and 'style-src' directives. Please use those directives instead, as 'options' has no effect.",
+        ),
+        (
+            "policy-uri",
+            "The 'policy-uri' directive has been removed from the specification. Please specify a complete policy via the Content-Security-Policy header.",
+        ),
+        (
+            "plugin-types",
+            "The Content-Security-Policy directive 'plugin-types' has been removed from the specification. If you want to block plugins, consider specifying \"object-src 'none'\" instead.",
+        ),
+    ];
+    replaced
+        .into_iter()
+        .find(|(old, _)| name.eq_ignore_ascii_case(old))
+        .map_or_else(
+            || format!("Unrecognized Content-Security-Policy directive '{name}'."),
+            |(_, message)| message.to_owned(),
+        )
+}
+
+/// CSP's (and Infra's) ASCII whitespace.
+fn is_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r')
+}
+
+/// `text` without `prefix` before it, any ASCII case.
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| text.get(prefix.len()..))
+}
+
+/// Chromium's `IsBase64`: base64 or base64url characters, one at least,
+/// then two `=` at most.
+fn is_base64(text: &str) -> bool {
+    let data = text.trim_end_matches('=');
+    !data.is_empty()
+        && text.len().saturating_sub(data.len()) <= 2
+        && data
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_' | '/'))
+}
+
+/// A nonce source's value (`'nonce-…'`; Chromium's `ParseNonce`).
+fn parse_nonce(token: &str) -> Option<&str> {
+    strip_prefix_ignore_case(token, "'nonce-")?
+        .strip_suffix('\'')
+        .filter(|nonce| is_base64(nonce))
+}
+
+/// What a hash source's digest decodes with: base64url, padded or not,
+/// whatever its last character's spare bits (Chromium's `Base64UrlDecode`
+/// with `IGNORE_PADDING`).
+const HASH_ENGINE: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// A hash source (`'sha256-…'`; Chromium's `ParseHash`): an algorithm,
+/// with or without a dash after `sha`, and a digest in base64 or
+/// base64url.
+fn parse_hash(token: &str) -> Option<Hash> {
+    let token = token.strip_prefix('\'')?.strip_suffix('\'')?;
+    let (algorithm, digest) = [
+        ("sha256-", HashAlgorithm::Sha256),
+        ("sha384-", HashAlgorithm::Sha384),
+        ("sha512-", HashAlgorithm::Sha512),
+        ("sha-256-", HashAlgorithm::Sha256),
+        ("sha-384-", HashAlgorithm::Sha384),
+        ("sha-512-", HashAlgorithm::Sha512),
+    ]
+    .into_iter()
+    .find_map(|(prefix, algorithm)| {
+        strip_prefix_ignore_case(token, prefix).map(|digest| (algorithm, digest))
+    })?;
+    if !is_base64(digest) {
+        return None;
+    }
+    let digest = HASH_ENGINE
+        .decode(digest.replace('+', "-").replace('/', "_"))
+        .ok()?;
+    Some(Hash { algorithm, digest })
+}
+
+/// A scheme (CSP's `scheme-part`), lowercase; none for what isn't one.
+fn parse_scheme(text: &str) -> Option<String> {
+    let mut chars = text.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid.then(|| text.to_ascii_lowercase())
+}
+
+/// A host (CSP's `host-part`, Chromium's `ParseHost`): `*`, or labels of
+/// letters, digits and `-`, `*.` before them for a wildcard, the last one
+/// alone empty (a trailing dot); lowercase. The host and whether it is a
+/// wildcard, or none for what isn't one (an IPv6 address among them: the
+/// grammar has none).
+fn parse_host(text: &str) -> Option<(String, bool)> {
+    if text == "*" {
+        return Some((String::new(), true));
+    }
+    let (host, wildcard) = match text.strip_prefix("*.") {
+        Some(host) => (host, true),
+        None => (text, false),
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    let last = labels.len().saturating_sub(1);
+    let valid = !host.is_empty()
+        && labels.iter().enumerate().all(|(at, label)| {
+            (!label.is_empty() || at == last)
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    valid.then(|| (host.to_ascii_lowercase(), wildcard))
+}
+
+/// A port (CSP's `port-part`): `*`, or digits; none for what isn't one,
+/// or a number past what Chromium's `StringToInt` takes.
+fn parse_port(text: &str) -> Option<Port> {
+    if text == "*" {
+        return Some(Port::Any);
+    }
+    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i32>()
+        .ok()
+        .and_then(|port| u32::try_from(port).ok())
+        .map(Port::Number)
+}
+
+/// `text`'s percent-escapes decoded (Chromium's `DecodeUrlEscapeSequences`
+/// with `kUtf8OrIsomorphic`): as UTF-8, or each byte a character when the
+/// bytes aren't.
+fn decode_path(text: &str) -> String {
+    let bytes: Vec<u8> = percent_encoding::percent_decode_str(text).collect();
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect())
+}
+
+/// A source expression, as Chromium's `ParseSource` takes it: `scheme:`,
+/// or `[scheme://]host[:port][path]`, the path's `?` or `#` and what
+/// follows left out (and said so), the rest decoded; none for what isn't
+/// one.
+fn parse_source(directive: Directive, token: &str, errors: &mut Vec<String>) -> Option<Source> {
+    let mut source = Source {
+        scheme: String::new(),
+        host: String::new(),
+        host_wildcard: false,
+        port: None,
+        path: String::new(),
+    };
+    let mut rest = token;
+    if let Some(at) = rest.find([':', '/'])
+        && let Some(after) = rest.get(at..).and_then(|after| after.strip_prefix(':'))
+    {
+        if after.is_empty() {
+            source.scheme = parse_scheme(rest.get(..at)?)?;
+            return Some(source);
+        }
+        if let Some(after) = after.strip_prefix('/') {
+            source.scheme = parse_scheme(rest.get(..at)?)?;
+            rest = after.strip_prefix('/')?;
+        }
+    }
+    let host_end = rest.find([':', '/']).unwrap_or(rest.len());
+    (source.host, source.host_wildcard) = parse_host(rest.get(..host_end)?)?;
+    rest = rest.get(host_end..)?;
+    if let Some(port) = rest.strip_prefix(':') {
+        let port_end = port.find('/').unwrap_or(port.len());
+        source.port = Some(parse_port(port.get(..port_end)?)?);
+        rest = port.get(port_end..)?;
+    }
+    // What is left starts with `/`: the host and the port end there.
+    if !rest.is_empty() {
+        let path_end = rest.find(['?', '#']);
+        source.path = decode_path(rest.get(..path_end.unwrap_or(rest.len()))?);
+        if let Some(end) = path_end {
+            let ignoring = if rest.get(end..)?.starts_with('?') {
+                "The query component, including the '?', will be ignored."
+            } else {
+                "The fragment identifier, including the '#', will be ignored."
+            };
+            errors.push(format!(
+                "The source list for Content Security Policy directive '{}' contains a source with an invalid path: '{rest}'. {ignoring}",
+                directive.name()
+            ));
+        }
+    }
+    Some(source)
+}
+
+/// How a source's scheme or port matches a URL's (Chromium's
+/// `SchemeMatchingResult`, `PortMatchingResult`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Matching {
+    No,
+    Exactly,
+    /// `http` to `https`, port 80 to 443: allowed together.
+    Upgrade,
+    /// `:*`, or no port and the URL's scheme's default: an upgrade's too.
+    Wildcard,
+}
+
+/// Chromium's `MatchScheme`.
+fn scheme_matching(source: &str, url: &str) -> Matching {
+    match (source, url) {
+        (a, b) if a == b => Matching::Exactly,
+        ("http", "https") | ("ws", "wss") => Matching::Upgrade,
+        _ => Matching::No,
+    }
+}
+
+fn default_port(scheme: &str) -> Option<u32> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+
+/// Chromium's `SourceAllowPort`: `port` the URL's, its scheme's default
+/// without one (none for a scheme that has none). A source without a port
+/// takes the URL's scheme's default (so `http://b.example` matches
+/// `https://b.example`, upgraded).
+fn port_matching(source: &Source, port: Option<u32>, scheme: &str) -> Matching {
+    let source_port = match source.port {
+        Some(Port::Any) => return Matching::Wildcard,
+        Some(Port::Number(port)) => Some(port),
+        None => None,
+    };
+    if source_port == port {
+        return if source_port.is_none() {
+            Matching::Wildcard
+        } else {
+            Matching::Exactly
+        };
+    }
+    let default = default_port(scheme);
+    // One of the two is the scheme's default, unsaid.
+    if source_port.or(default) == port.or(default) {
+        return Matching::Wildcard;
+    }
+    if source_port.or_else(|| default_port(&source.scheme)) == Some(80)
+        && port.or(default) == Some(443)
+    {
+        return Matching::Upgrade;
+    }
+    Matching::No
+}
+
+/// Chromium's `SourceAllowHost`: a URL of a scheme that isn't special has
+/// no host to it.
+fn host_allows(source: &Source, url: &Url) -> bool {
+    let host = if matches!(
+        url.scheme(),
+        "http" | "https" | "ws" | "wss" | "ftp" | "file"
+    ) {
+        url.host_str().unwrap_or_default()
+    } else {
+        ""
+    };
+    if !source.host_wildcard {
+        return host == source.host;
+    }
+    source.host.is_empty()
+        || host
+            .strip_suffix(source.host.as_str())
+            .is_some_and(|subdomains| subdomains.ends_with('.'))
+}
+
+/// Chromium's `SourceAllowPath`: a source's path that ends with `/` is
+/// every path under it, any other that path alone; the URL's path decoded
+/// first.
+fn path_allows(source: &Source, url: &Url) -> bool {
+    if source.path.is_empty() {
+        return true;
+    }
+    let path = decode_path(url.path());
+    if source.path == "/" && path.is_empty() {
+        return true;
+    }
+    if source.path.ends_with('/') {
+        path.starts_with(&source.path)
+    } else {
+        path == source.path
+    }
+}
+
+/// Whether `source` matches `url` for a policy whose `'self'` is of scheme
+/// `self_scheme` (Chromium's `CheckCSPSource`): a scheme source by its
+/// scheme alone; a host source by its scheme (the policy's if it has none:
+/// an empty one matches none), host, port and path, an upgrade (`http` to
+/// `https`) of the scheme only with one of the port, and the other way
+/// round; the path not at all after a redirect.
+fn source_allows(source: &Source, url: &Url, self_scheme: &str, redirected: bool) -> bool {
+    let scheme = if source.scheme.is_empty() {
+        self_scheme
+    } else {
+        source.scheme.as_str()
+    };
+    let schemes = if scheme.is_empty() {
+        Matching::No
+    } else {
+        scheme_matching(scheme, url.scheme())
+    };
+    if source.is_scheme_only() || schemes == Matching::No {
+        return source.is_scheme_only() && schemes != Matching::No;
+    }
+    let port = url.port_or_known_default().map(u32::from);
+    let ports = port_matching(source, port, url.scheme());
+    // An upgraded scheme wants a port that may be upgraded, and an upgraded
+    // port an upgraded scheme.
+    if ports == Matching::No
+        || (schemes == Matching::Upgrade
+            && !matches!(ports, Matching::Upgrade | Matching::Wildcard))
+        || (ports == Matching::Upgrade && schemes != Matching::Upgrade)
+    {
+        return false;
+    }
+    host_allows(source, url) && (redirected || path_allows(source, url))
+}
+
+#[cfg(test)]
+mod tests;

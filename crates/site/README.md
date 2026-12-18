@@ -64,6 +64,16 @@ W3C Referrer Policy 的 1-byte `#[repr(u8)]` 列舉（`Default`、`NoReferrer`�
 - `BrandVersion`、`UserAgentMetadata`、`generate_brand_version_list`：Chromium 正式 GREASE 演算法三品牌（`"Chromium"`、`"Machopo"`、GREASE）、`{major}.0.0.0` 與固定平台常數 `platform_version`。
 - `ClientHint`、`ClientHintMask`、`parse_accept_ch_value`、`parse_accept_ch_response`：11 個 UA Client Hints 標頭與對應 `PermissionsPolicyFeature` 的對應、RFC 8941 序列化與 `Accept-CH` 標頭解析。
 
+## `csp`
+
+Content Security Policy 的型別、parser 和「URL 合不合來源清單」（對應 Chromium 的 `//services/network/public/cpp/content_security_policy/`），Browser 和 renderer 用同一份；非測試碼開啟不可信輸入 panic lint。和規範不一樣的地方照 Chromium 的 parser 和比對。
+
+- `parse`（一個 header 的值或一個 `<meta>` 的內容，逗號分開的每一份）、`of_response`（一個回應的 `Content-Security-Policy` 和 `-Report-Only`，先 enforce 的、再 report-only 的）產出 `Policy`：原文（`text`）、`Disposition`、`Delivery`（header 或 `<meta>`）、`'self'`（`SelfSource`：回應的 URL 的 scheme、host、port，policy 被繼承之後不變）、認得的 directive（`Directive`，24 個；不認得的、重複的、值裡有不是可印 ASCII 的、report-only 或 `<meta>` 不收的都丟掉）和解析時的訊息（`errors`，照 Chromium 的文字）。
+- `SourceList`：`'self'`、`*`、scheme 和 host 的來源（`*.` 的萬用、port、`:*`、path）、nonce、hash（sha256／384／512，base64 和 base64url）、`'unsafe-inline'`、`'unsafe-eval'`、`'wasm-unsafe-eval'`、`'strict-dynamic'`、`'unsafe-hashes'`、`'report-sample'`。`frame-ancestors` 只收地方的來源。來源沒有 IPv6 的 host（規範的文法沒有）。
+- `Policy::governing`：一個 directive 由誰管（自己，或 fallback 的鏈上 policy 有的第一個：`img-src` 到 `default-src`、`worker-src` 到 `child-src` 到 `script-src` 到 `default-src`……）；`Policy::refuses_url`：哪個 directive 不准這個 URL。擋不擋由呼叫的人看 `disposition`。
+- `SourceList::allows_url`：scheme 相同或升級（`http` 到 `https`、`ws` 到 `wss`，要和 port 的 80 到 443 一起）、host、port、path（以 `/` 結尾的是前綴，否則完全相等，兩邊都先解碼；轉過址的不看 path）；`*` 收 `http`、`https`、`ws`、`wss` 和 policy 自己的 scheme。
+- 新增一個 directive：加進 `Directive`（`ALL`、`name`、`fallback`，和它在 report-only、`<meta>` 裡算不算）；查它的地方呼叫 `refuses_url`（URL 的）或讀 `governing` 的 `SourceList`（inline、`eval` 的）。
+
 ## `image_mime`
 
 全專案單一來源的支援圖片 MIME 與副檔名對照表（對應 Chromium 的 `net::IsSupportedImageMimeType`、`blink::MIMETypeRegistry::IsSupportedImageResourceMIMEType` 與 `net::GetMimeTypeFromFile`），由 `net`、`computed_style`（CSS `image-set(type())`）與 `dom_api`（`<picture><source type>`）共用：
@@ -74,4 +84,4 @@ W3C Referrer Policy 的 1-byte `#[repr(u8)]` 列舉（`Default`、`NoReferrer`�
 
 ## 測試
 
-`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，`user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化，以及 `image_mime` 的 MIME 比對與副檔名查表。
+`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，`user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化，`image_mime` 的 MIME 比對與副檔名查表，以及 `csp` 的解析（policy、directive、來源、nonce、hash、關鍵字和每一條訊息）、fallback 的鏈和 URL 的比對（Chromium 的 `csp_source_unittest.cc` 的 scheme、host、port、path、轉址的案例）。

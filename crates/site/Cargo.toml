@@ -15,6 +15,10 @@ doctest = false
 workspace = true
 
 [dependencies]
+# A CSP hash source's digest.
+base64.workspace = true
+# A CSP source's path and a URL's, compared decoded.
+percent-encoding.workspace = true
 psl.workspace = true
 serde.workspace = true
 url.workspace = true

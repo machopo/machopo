@@ -4,9 +4,8 @@
 //! `X-Frame-Options`, which an enforced `frame-ancestors` overrides; and
 //! what the throttle tells the consoles of it, word for word.
 
+use site::csp::{self, Directive, Disposition, SourceList};
 use url::{Origin, Url};
-
-use crate::csp::{self, Disposition, SourceList};
 
 /// Why a response is refused its frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,18 +134,32 @@ pub fn check(url: &Url, headers: &[(String, String)], ancestors: &[Origin]) -> C
         return checked;
     }
     let origin = url.origin();
-    let policies: Vec<(Disposition, SourceList)> = csp::policies(headers)
+    let policies = csp::of_response(url, headers);
+    let policies: Vec<(&csp::Policy, &SourceList)> = policies
         .iter()
-        .filter_map(|policy| Some((policy.disposition, policy.frame_ancestors()?)))
+        .filter_map(|policy| Some((policy, policy.governing(Directive::FrameAncestors)?.list)))
         .collect();
     for (at, ancestor) in ancestors.iter().enumerate() {
+        // An ancestor is matched as its origin's URL (Chromium's
+        // `url::Origin::GetURL`); an opaque one has none, and matches
+        // nothing. The path counts, so a source with one names no
+        // ancestor: an origin's is `/` (the specification's redirect count
+        // of 0; Chromium passes whether the navigation was redirected, and
+        // so forgets the path then).
+        let ancestor = match ancestor {
+            Origin::Tuple(..) => Url::parse(&ancestor.ascii_serialization()).ok(),
+            Origin::Opaque(_) => None,
+        };
         let mut blocked = false;
-        for (disposition, list) in &policies {
-            if !list.allows(ancestor, &origin) {
+        for (policy, list) in &policies {
+            let allowed = ancestor
+                .as_ref()
+                .is_some_and(|ancestor| list.allows_url(ancestor, policy.self_source(), false));
+            if !allowed {
                 checked
                     .violations
-                    .push((at, violation(&origin, *disposition, list)));
-                blocked |= *disposition == Disposition::Enforce;
+                    .push((at, violation(&origin, policy.disposition(), list)));
+                blocked |= policy.disposition() == Disposition::Enforce;
             }
         }
         if blocked {
@@ -158,7 +171,7 @@ pub fn check(url: &Url, headers: &[(String, String)], ancestors: &[Origin]) -> C
     // count the rest): the same.
     if policies
         .iter()
-        .any(|(disposition, _)| *disposition == Disposition::Enforce)
+        .any(|(policy, _)| policy.disposition() == Disposition::Enforce)
     {
         return checked;
     }
@@ -327,6 +340,21 @@ mod tests {
         assert_eq!(
             check(
                 &[(csp, "frame-ancestors *"), (csp, "frame-ancestors 'self'")],
+                &["https://b.example"]
+            ),
+            Err(Refused::FrameAncestors)
+        );
+        // A source with a path names no ancestor; `/` is an origin's own.
+        assert_eq!(
+            check(
+                &[(csp, "frame-ancestors https://b.example/")],
+                &["https://b.example"]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                &[(csp, "frame-ancestors https://b.example/embed")],
                 &["https://b.example"]
             ),
             Err(Refused::FrameAncestors)
