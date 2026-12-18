@@ -1390,6 +1390,10 @@ pub struct ImageData {
     /// raster decodes.
     pub decoded: Option<Size>,
     pub id: u64,
+    /// Zero-based animation frame index for encoded multi-frame images
+    /// (always `0` for still images and decoded canvas snapshots; cc's
+    /// `PaintImage::frame_index_`).
+    pub frame_index: u32,
     /// A pending snapshot's pixels, the same as `bytes`.
     pending: Option<Arc<PendingPixels>>,
 }
@@ -1404,6 +1408,7 @@ impl ImageData {
             bytes: Arc::new(bytes),
             decoded: None,
             id: IMAGE_IDS.get_next(),
+            frame_index: 0,
             pending: None,
         }
     }
@@ -1415,6 +1420,7 @@ impl ImageData {
             bytes: Arc::new(bytes),
             decoded: None,
             id: IMAGE_IDS.get_next(),
+            frame_index: 0,
             pending: None,
         }
     }
@@ -1436,6 +1442,7 @@ impl ImageData {
             bytes: Arc::new(pixels),
             decoded: Some(size),
             id: IMAGE_IDS.get_next(),
+            frame_index: 0,
             pending: None,
         }
     }
@@ -1449,6 +1456,7 @@ impl ImageData {
             bytes: pending.clone(),
             decoded: Some(size),
             id: IMAGE_IDS.get_next(),
+            frame_index: 0,
             pending: Some(pending.clone()),
         };
         let filler = PixelsFiller {
@@ -1456,6 +1464,16 @@ impl ImageData {
             len: size.checked_byte_size(),
         };
         (image, filler)
+    }
+
+    /// Returns a cheap clone sharing the same encoded bytes and `id` but
+    /// selecting `frame_index` for raster playback (cc's
+    /// `PaintImageBuilder::set_frame_index`).
+    #[must_use]
+    pub fn with_frame_index(&self, frame_index: u32) -> Self {
+        let mut cloned = self.clone();
+        cloned.frame_index = frame_index;
+        cloned
     }
 
     /// Waits until the pixels can be read, if they are pending: whether
@@ -1481,7 +1499,7 @@ impl ImageData {
 
 impl PartialEq for ImageData {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && self.frame_index == other.frame_index
     }
 }
 
@@ -1490,6 +1508,7 @@ impl fmt::Debug for ImageData {
         // Not the bytes' length: a pending snapshot's can't be read yet.
         f.debug_struct("ImageData")
             .field("id", &self.id)
+            .field("frame_index", &self.frame_index)
             .field("decoded", &self.decoded)
             .field("pending", &self.pending.is_some())
             .finish()
@@ -1712,7 +1731,16 @@ mod tests {
         assert_ne!(image, again);
         assert_eq!(image, image.clone());
         let file = ImageData::new(&b"png"[..]);
-        assert_eq!((file.decoded, file.as_bytes()), (None, &b"png"[..]));
+        assert_eq!(
+            (file.decoded, file.frame_index, file.as_bytes()),
+            (None, 0, &b"png"[..])
+        );
+        let frame1 = file.with_frame_index(1);
+        assert_eq!(frame1.id, file.id);
+        assert_eq!(frame1.frame_index, 1);
+        assert!(Arc::ptr_eq(&frame1.bytes, &file.bytes));
+        assert_ne!(frame1, file);
+        assert_eq!(frame1, file.with_frame_index(1));
     }
 
     #[test]

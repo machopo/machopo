@@ -189,12 +189,15 @@
 6. **第 1 階段 HTTP `Accept` 標頭字串（`1-2A`）**：直接採用 Chromium 結構並先省略第 2 階段才加入的 `image/avif`：`Image` 送 `image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8`，`Document | Iframe` 送 `text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8`（不含 `signed-exchange`）。
 7. **第 2 階段純 Rust AVIF 解碼路線（`2-1A`）**：以寬鬆授權純 Rust crate 實作 AVIF 標頭量測與像素解碼，維持 `crates/raster` 純 safe Rust 零 `unsafe`、零系統 C 函式庫與無 `nasm` 依賴。實測結果：`avif-decode 3.0.0` 無條件啟用 `rav1d` 預設 `asm` feature（在 `x86_64` 強制要求外部 `nasm >= 2.14` 且無 safe Rust API），而 `avif-parse 2.1.0` 拒絕 `grid` 拼貼 AVIF；改選 `heifer 1.7.0`（`default-features = false, features = ["avif"]`），全堆疊（`heifer`、`heifer-av1-dec`、`heifer-isobmff`）採 `MIT OR Apache-2.0`、`#![forbid(unsafe_code)]`、零 build script、零外部 C/`nasm` 與零額外遞移依賴，且原生支援 8/10/12-bit、alpha、`grid`、`iovl`、`clap`、`irot`、`imir`、`lsel`、ICC/`nclx` sRGB 轉換與 DoS 上限。
 8. **第 2 階段 AVIF 格式協商對齊（`2-2A`）**：AVIF 解碼就緒後同步於 `crates/site` 加入 `"image/avif"` 與副檔名 `"avif"`、於 `net` 的 `Image` 與 `Document`/`Iframe` `Accept` 最前補上 `image/avif,`，更新 `crates/browser/tests/it/navigation.rs` 對齊 Chrome 選擇 `type="image/avif"`，並納管靜態 AVIF WPT。
+9. **第 3 階段 `VelloCache` 有界 LRU 預算與淘汰（`3-1A`）**：預設上限 128 MiB（測試可覆寫），快取鍵擴充為 `(image_id: u64, frame_index: u32)`（同步於 `gfx::ImageData` 新增 `frame_index: u32` 與 `with_frame_index`，`PartialEq` 比對 `(id, frame_index)`）；每個快取條目以 `AtomicU64` 記錄 `last_used` 時間戳，解碼、mipmap 縮小與被逐出 `Arc` 的釋放皆於 `Mutex<Tables>` 鎖外執行，並保護當次剛取用條目不因單張超預算而自逐。
+10. **第 3 階段動圖元資料掃描與順序解碼（`3-2A`）**：標頭元資料掃描（`raster::image_animation_info`）與像素解碼分離——容器標頭輕量解析 GIF／WebP／APNG／AVIS 的影格數、每格延遲與循環次數，不在主執行緒解像素；像素解碼於 `VelloCache` 依 `image_id` 維護獨立 `Arc<Mutex<AnimState>>` 順序推進（不同動圖並行不互卡），解出之每格 RGBA8 存入 `(image_id, frame_index)` 納入 128 MiB LRU。
+11. **第 3 階段最小影格延遲夾限（`3-3A`）**：對齊 Chromium 實務標準，GIF／WebP／APNG 宣告延遲 `< 11 ms`（`0..=10 ms`）一律夾為 `100 ms`，Animated AVIF（`.avis`）依 track timescale 計算並僅對 `0 ms` 保底 `16 ms`。
+12. **第 3 階段納入 Animated AVIF（`3-4A`）**：零新增依賴複用 `heifer 1.7.0` 內建之 `read_sequence` 與 `decode_sequence_frame_with_options`，同步支援 GIF、WebP、APNG 與 AVIF（`.avis`）四種動圖。
 
 ## 待決定
 
 各階段開工前逐段確認以下細部實作選擇：
 
-- **第 3 階段**：`VelloCache` 解碼快取記憶體上限值與多執行緒 raster worker 下的淘汰鎖設計；動圖順序解碼狀態與單圖影格快取策略；最小影格延遲夾限門檻；以及是否順帶支援 Animated AVIF（`avis`）。
 - **第 4 階段**：相同圖片 URL 跨多元素共享動圖時間軸的範圍、離屏與隱藏分頁恢復播放時是否重置或跳格同步，以及 `about:demo` 與 WPT 納管清單。
 
 ## 之後的可能

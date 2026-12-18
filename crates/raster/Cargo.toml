@@ -20,8 +20,10 @@ gfx.workspace = true
 compositor_paint.workspace = true
 tracing.workspace = true
 trace_event.workspace = true
-# A canvas's `toDataURL` and `toBlob` as PNG, as Blink encodes one.
+# A canvas's `toDataURL` and `toBlob` as PNG, as Blink encodes one, plus APNG decoding.
 png.workspace = true
+gif.workspace = true
+image-webp.workspace = true
 image.workspace = true
 heifer.workspace = true
 jpeg-encoder.workspace = true

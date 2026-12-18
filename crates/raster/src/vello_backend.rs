@@ -18,6 +18,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use base::numerics::{clamp_ceil, clamp_floor, clamp_round, f32_from_f64, saturated_cast};
@@ -38,20 +39,38 @@ use vello_cpu::{
     Resources, TargetInit,
 };
 
+use crate::animation::AnimState;
 use crate::{CpuOnly, PlaybackParams};
 
-/// What playback keeps between tiles: fonts as Vello takes them, and
-/// decoded images with the smaller versions of them that were drawn.
-#[derive(Default)]
+/// Default decoded image + mipmap cache budget per compositor (128 MiB,
+/// matching Chromium's `cc::SoftwareImageDecodeCache::kNormalMaxDecodedImageBytes`).
+pub(crate) const DEFAULT_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum number of parked per-image sequential animation decoders retained
+/// simultaneously in `VelloCache`.
+const MAX_ACTIVE_ANIM_DECODERS: usize = 16;
+
+/// What playback keeps between tiles: fonts as Vello takes them, decoded
+/// image frames bounded by an LRU byte budget, and parked per-image animation
+/// decoders.
 pub(crate) struct VelloCache {
     tables: Mutex<Tables>,
-    /// How many images were decoded.
+    max_image_bytes: usize,
+    /// Monotonic access tick for lock-free LRU timestamp updates on cache hit.
+    access_clock: AtomicU64,
+    /// How many images/frames were decoded.
     #[cfg(test)]
-    decodes: std::sync::atomic::AtomicUsize,
+    decodes: AtomicUsize,
     /// A test panics on the Nth op drawn (`1` = next op, `0` = off) to
     /// exercise mid-playback panic recovery after earlier ops have run.
     #[cfg(test)]
-    pub(crate) fail_on_op: std::sync::atomic::AtomicUsize,
+    pub(crate) fail_on_op: AtomicUsize,
+}
+
+impl Default for VelloCache {
+    fn default() -> Self {
+        Self::with_image_budget(DEFAULT_IMAGE_CACHE_BYTES)
+    }
 }
 
 #[derive(Default)]
@@ -60,25 +79,46 @@ struct Tables {
     /// the id of the blob it was handed, so each font is one blob.
     /// Each with whether it has bitmap glyphs.
     fonts: HashMap<(u64, u32), (peniko::FontData, bool)>,
-    /// By image id, each with a weak handle on its bytes: an entry goes
-    /// when a new one is added after its data did. Filled once, outside
-    /// the lock.
-    images: HashMap<u64, (ImageBytes, ImageSlot)>,
+    /// Decoded frames keyed by `(image_id, frame_index)`, each with a weak
+    /// handle on its encoded bytes. Filled once outside the lock and bounded
+    /// by `VelloCache::max_image_bytes`.
+    images: HashMap<ImageKey, CacheEntry>,
+    /// Total decoded pixel + mipmap bytes currently accounted for in `images`.
+    image_bytes: usize,
+    /// Parked per-image sequential animation decoders keyed by `image_id`,
+    /// each behind its own mutex so distinct animated images decode in
+    /// parallel without holding `Tables`.
+    animations: HashMap<u64, AnimEntry>,
 }
 
+type ImageKey = (u64, u32);
 type ImageBytes = Weak<dyn AsRef<[u8]> + Send + Sync>;
 type ImageSlot = Arc<Decoded>;
 
-/// An image's pixels, and those of it made smaller, by level (the first
-/// is level 1, half the size): each made once, when first drawn, and
-/// kept as long as the image (cc's `SoftwareImageDecodeCache` keeps an
-/// entry of its own for each, within a budget; all the levels of an
-/// image together are a third of it).
+struct CacheEntry {
+    bytes: ImageBytes,
+    slot: ImageSlot,
+    charged_bytes: usize,
+}
+
+struct AnimEntry {
+    bytes: ImageBytes,
+    state: Arc<Mutex<AnimState>>,
+    last_used: u64,
+}
+
+/// An image frame's pixels, and those of it made smaller, by level (the first
+/// is level 1, half the size): each made once, when first drawn, and kept
+/// within the cache's LRU byte budget (cc's `SoftwareImageDecodeCache`).
 #[derive(Default)]
 struct Decoded {
     pixels: OnceLock<Option<Arc<Pixmap>>>,
     /// A side is a `u16`: 16 halvings make it 1.
     levels: [OnceLock<Arc<Pixmap>>; 16],
+    /// Monotonic access tick updated via `Relaxed` store on every use.
+    last_used: AtomicU64,
+    /// Total decoded bytes held by `pixels` and initialized `levels`.
+    bytes: AtomicUsize,
 }
 
 /// A side of `side` pixels at `level`: halved that many times, rounded
@@ -171,10 +211,36 @@ fn shrunk(pixmap: &Pixmap, width: u16, height: u16) -> Pixmap {
 }
 
 impl VelloCache {
+    pub(crate) fn with_image_budget(max_image_bytes: usize) -> Self {
+        Self {
+            tables: Mutex::default(),
+            max_image_bytes,
+            access_clock: AtomicU64::new(1),
+            #[cfg(test)]
+            decodes: AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_on_op: AtomicUsize::new(0),
+        }
+    }
+
     fn tables(&self) -> std::sync::MutexGuard<'_, Tables> {
         self.tables
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "monotonic 64-bit LRU access tick: even at 1 billion accesses/s, wrapping takes > 500 years"
+    )]
+    fn next_tick(&self) -> u64 {
+        self.access_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn touch(&self, slot: &Decoded) -> u64 {
+        let tick = self.next_tick();
+        slot.last_used.store(tick, Ordering::Relaxed);
+        tick
     }
 
     /// How many fonts it holds.
@@ -182,19 +248,34 @@ impl VelloCache {
         self.tables().fonts.len()
     }
 
-    /// How many images it holds (decoded, or found not to be images).
+    /// How many image frame entries it holds (decoded, or found not to be images).
     pub(crate) fn image_count(&self) -> usize {
         self.tables().images.len()
     }
 
+    /// Total decoded image + mipmap bytes currently cached.
+    pub(crate) fn image_bytes(&self) -> usize {
+        self.tables().image_bytes
+    }
+
     #[cfg(test)]
     pub(crate) fn has_image(&self, id: u64) -> bool {
-        self.tables().images.contains_key(&id)
+        self.tables().images.keys().any(|&(img_id, _)| img_id == id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_image_frame(&self, id: u64, frame: u32) -> bool {
+        self.tables().images.contains_key(&(id, frame))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_animation_state(&self, id: u64) -> bool {
+        self.tables().animations.contains_key(&id)
     }
 
     #[cfg(test)]
     pub(crate) fn decodes(&self) -> usize {
-        self.decodes.load(std::sync::atomic::Ordering::Relaxed)
+        self.decodes.load(Ordering::Relaxed)
     }
 
     /// The size `data` is drawn from (decoding it if it isn't yet).
@@ -253,9 +334,25 @@ impl VelloCache {
             return Some((image, (1.0, 1.0)));
         };
         let (width, height) = (level_side(size.0, level), level_side(size.1, level));
+        let mut newly_allocated = false;
         let small = made
-            .get_or_init(|| Arc::new(shrunk(&image, width, height)))
+            .get_or_init(|| {
+                newly_allocated = true;
+                let pixmap = Arc::new(shrunk(&image, width, height));
+                let level_bytes = usize::from(width)
+                    .saturating_mul(usize::from(height))
+                    .saturating_mul(4);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "per-slot mipmap byte total: a single image's mipmaps stay well below usize::MAX"
+                )]
+                let _ = slot.bytes.fetch_add(level_bytes, Ordering::Relaxed);
+                pixmap
+            })
             .clone();
+        if newly_allocated {
+            self.sync_charge_and_evict((data.id, data.frame_index), &slot);
+        }
         let ratio = (
             f64::from(width) / f64::from(size.0),
             f64::from(height) / f64::from(size.1),
@@ -267,29 +364,162 @@ impl VelloCache {
         self.decoded(data).map(|(_, image)| image)
     }
 
+    /// Removes cache entries whose source `ImageData.bytes` have been dropped,
+    /// pushing evicted handles into `evicted_*` so they drop outside `tables`.
+    fn reap_dead(
+        tables: &mut Tables,
+        evicted_slots: &mut Vec<ImageSlot>,
+        evicted_anims: &mut Vec<Arc<Mutex<AnimState>>>,
+    ) {
+        let dead_keys: Vec<ImageKey> = tables
+            .images
+            .iter()
+            .filter_map(|(&k, entry)| (entry.bytes.strong_count() == 0).then_some(k))
+            .collect();
+        for key in dead_keys {
+            if let Some(entry) = tables.images.remove(&key) {
+                tables.image_bytes = tables.image_bytes.saturating_sub(entry.charged_bytes);
+                evicted_slots.push(entry.slot);
+            }
+        }
+        let dead_anims: Vec<u64> = tables
+            .animations
+            .iter()
+            .filter_map(|(&id, entry)| (entry.bytes.strong_count() == 0).then_some(id))
+            .collect();
+        for id in dead_anims {
+            if let Some(entry) = tables.animations.remove(&id) {
+                evicted_anims.push(entry.state);
+            }
+        }
+    }
+
+    /// Charges any newly allocated pixels/mipmaps of `(key, slot)` against
+    /// `Tables::image_bytes` and evicts least-recently-used entries outside
+    /// `key` until within `self.max_image_bytes`. All evicted `Arc`s drop after
+    /// releasing `tables`.
+    fn sync_charge_and_evict(&self, key: ImageKey, slot: &ImageSlot) {
+        let mut evicted_slots = Vec::new();
+        let mut evicted_anims = Vec::new();
+        {
+            let mut tables = self.tables();
+            let actual = slot.bytes.load(Ordering::Relaxed);
+            if let Some(entry) = tables.images.get_mut(&key)
+                && Arc::ptr_eq(&entry.slot, slot)
+                && actual > entry.charged_bytes
+            {
+                let delta = actual.saturating_sub(entry.charged_bytes);
+                entry.charged_bytes = actual;
+                tables.image_bytes = tables.image_bytes.saturating_add(delta);
+            }
+            if tables.image_bytes > self.max_image_bytes {
+                Self::reap_dead(&mut tables, &mut evicted_slots, &mut evicted_anims);
+            }
+            while tables.image_bytes > self.max_image_bytes {
+                let victim_key = tables
+                    .images
+                    .iter()
+                    .filter(|&(&k, entry)| k != key && entry.charged_bytes > 0)
+                    .min_by_key(|(_, entry)| entry.slot.last_used.load(Ordering::Relaxed))
+                    .map(|(&k, _)| k);
+                let Some(victim_key) = victim_key else {
+                    break;
+                };
+                if let Some(victim) = tables.images.remove(&victim_key) {
+                    tables.image_bytes = tables.image_bytes.saturating_sub(victim.charged_bytes);
+                    evicted_slots.push(victim.slot);
+                    let victim_id = victim_key.0;
+                    if !tables.images.keys().any(|&(id, _)| id == victim_id)
+                        && let Some(anim) = tables.animations.remove(&victim_id)
+                    {
+                        evicted_anims.push(anim.state);
+                    }
+                }
+            }
+        }
+        drop(evicted_slots);
+        drop(evicted_anims);
+    }
+
+    /// Returns the per-image sequential animation decoder for `data`, keeping
+    /// the number of parked decoders bounded and dropping evicted ones outside
+    /// `tables`.
+    fn anim_state(&self, data: &ImageData) -> Arc<Mutex<AnimState>> {
+        let tick = self.next_tick();
+        let mut evicted_slots = Vec::new();
+        let mut evicted_anims = Vec::new();
+        let state = {
+            let mut tables = self.tables();
+            if let Some(entry) = tables.animations.get_mut(&data.id) {
+                entry.last_used = tick;
+                entry.state.clone()
+            } else {
+                Self::reap_dead(&mut tables, &mut evicted_slots, &mut evicted_anims);
+                while tables.animations.len() >= MAX_ACTIVE_ANIM_DECODERS {
+                    let oldest = tables
+                        .animations
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_used)
+                        .map(|(&id, _)| id);
+                    let Some(oldest) = oldest else {
+                        break;
+                    };
+                    if let Some(entry) = tables.animations.remove(&oldest) {
+                        evicted_anims.push(entry.state);
+                    }
+                }
+                let state = Arc::new(Mutex::new(AnimState::default()));
+                tables.animations.insert(
+                    data.id,
+                    AnimEntry {
+                        bytes: Arc::downgrade(&data.bytes),
+                        state: state.clone(),
+                        last_used: tick,
+                    },
+                );
+                state
+            }
+        };
+        drop(evicted_slots);
+        drop(evicted_anims);
+        state
+    }
+
     fn decoded(&self, data: &ImageData) -> Option<(ImageSlot, Arc<Pixmap>)> {
         if !data.wait_ready() {
             return None;
         }
+        let key = (data.id, data.frame_index);
+        let mut evicted_slots = Vec::new();
+        let mut evicted_anims = Vec::new();
         let slot = {
             let mut tables = self.tables();
-            match tables.images.get(&data.id) {
-                Some((_, slot)) => slot.clone(),
+            match tables.images.get(&key) {
+                Some(entry) => entry.slot.clone(),
                 None => {
-                    tables
-                        .images
-                        .retain(|_, (bytes, _)| bytes.strong_count() > 0);
+                    Self::reap_dead(&mut tables, &mut evicted_slots, &mut evicted_anims);
                     let slot = ImageSlot::default();
-                    tables
-                        .images
-                        .insert(data.id, (Arc::downgrade(&data.bytes), slot.clone()));
+                    tables.images.insert(
+                        key,
+                        CacheEntry {
+                            bytes: Arc::downgrade(&data.bytes),
+                            slot: slot.clone(),
+                            charged_bytes: 0,
+                        },
+                    );
                     slot
                 }
             }
         };
+        drop(evicted_slots);
+        drop(evicted_anims);
+
+        let _ = self.touch(&slot);
+        let mut newly_allocated = false;
         let image = slot
             .pixels
             .get_or_init(|| {
+                newly_allocated = true;
                 let (size, pixels) = match data.decoded {
                     Some(size) => (size, data.as_bytes().to_vec()),
                     None => {
@@ -298,19 +528,38 @@ impl VelloCache {
                             clippy::disallowed_methods,
                             reason = "a count a test reads: it never gets near wrapping"
                         )]
-                        let _ = self
-                            .decodes
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let decoded = crate::image_decode::decode(data.as_bytes())?;
+                        let _ = self.decodes.fetch_add(1, Ordering::Relaxed);
+                        let is_animated = data.frame_index > 0
+                            || crate::animation::image_animation_info(data.as_bytes()).is_some();
+                        let decoded = if is_animated {
+                            let anim = self.anim_state(data);
+                            let mut guard =
+                                anim.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.decode_frame_premultiplied(&data.bytes, data.frame_index)?
+                        } else {
+                            crate::image_decode::decode(data.as_bytes())?
+                        };
                         (decoded.size, decoded.pixels)
                     }
                 };
                 let width = u16::try_from(size.width).ok()?;
                 let height = u16::try_from(size.height).ok()?;
-                Some(Arc::new(premultiplied_pixmap(pixels, width, height)))
+                let pixmap = Arc::new(premultiplied_pixmap(pixels, width, height));
+                let pixmap_bytes = usize::from(width)
+                    .saturating_mul(usize::from(height))
+                    .saturating_mul(4);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "per-slot byte total initialized once: stays well below usize::MAX"
+                )]
+                let _ = slot.bytes.fetch_add(pixmap_bytes, Ordering::Relaxed);
+                Some(pixmap)
             })
-            .clone()?;
-        Some((slot, image))
+            .clone();
+        if newly_allocated {
+            self.sync_charge_and_evict(key, &slot);
+        }
+        Some((slot, image?))
     }
 }
 
@@ -2209,7 +2458,7 @@ mod tests {
         let data = ImageData::decoded(Size::new(16, 16), vec![255; 16 * 16 * 4]);
         let made = |cache: &VelloCache| {
             let tables = cache.tables();
-            let (_, slot) = &tables.images[&data.id];
+            let slot = &tables.images[&(data.id, data.frame_index)].slot;
             slot.levels
                 .iter()
                 .map(|level| level.get().map(|pixmap| pixmap.width()))

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 第 1 階段：WebP 解碼、Canvas 無損 WebP 匯出與全路徑格式協商對齊 | 完成 | 2026-12-18 |
 | 第 2 階段：純 Rust AVIF 解碼與 AVIF 格式協商啟用 | 完成 | 2026-12-18 |
-| 第 3 階段：`VelloCache` 有界 LRU 預算與多影格動圖解碼底座 | 待開始 | |
+| 第 3 階段：`VelloCache` 有界 LRU 預算與多影格動圖解碼底座 | 完成 | 2026-12-18 |
 | 第 4 階段：Renderer 動圖排程、可見性／離屏節流、`canvas.drawImage` 整合與收尾 | 待開始 | |
 
 ## 驗收
@@ -20,6 +20,9 @@
 | Canvas `toDataURL("image/webp")`、`toBlob("image/webp")`、`OffscreenCanvas.convertToBlob("image/webp")`、`<picture><source type>` 與 `createImageBitmap`（WebP／AVIF）端對端驗證 | `cargo test -p canvas`; `cargo test -p browser --test it canvas_export`; `cargo test -p browser --test it srcset_and_picture`; `cargo test -p shell --test it images::webp_and_avif_picture_accept_and_canvas_roundtrip` |
 | 純 Rust AVIF 標頭量測與像素解碼（alpha、`irot`/`imir`、`mif1` 相容 brand、非 AVIF／非 AV1 拒絕、`MAX_PIXELS` 上限與 Vello playback） | `cargo test -p raster` |
 | WPT `avif/lsel-layer-id-ffff.html`、`image-set/`、`the-img-element/`（移除已全過之 `update-the-source-set.html.ini`）、`apng/supported-in-source-type.html`、`fetch/metadata/` 與 `canvas-host/` | `python3 scripts/test.py wpt avif/lsel-layer-id-ffff.html apng/supported-in-source-type.html css/css-images/image-set/ html/semantics/embedded-content/the-img-element/ fetch/metadata/generated/element-img.sub.html fetch/metadata/generated/element-picture.sub.html html/canvas/element/canvas-host/` |
+| `gfx::ImageData` 多影格 `frame_index`、`with_frame_index` 與 `(id, frame_index)` 相等性 | `cargo test -p gfx` |
+| GIF／WebP／APNG／AVIF（`.avis`）純標頭動圖元資料掃描、延遲夾限、循環次數、影格合成（disposal／blend／跳過 APNG 靜態 `IDAT` 縮圖）與 `Send` 順序解碼器 | `cargo test -p raster --lib animation::tests` |
+| `VelloCache` 預設 128 MiB 有界 LRU（含 mipmap 位元組記帳、LRU 淘汰順序、單張超預算防自逐、動圖迴圈重開與卸載清除 `AnimState`） | `cargo test -p raster --lib playback_tests` |
 
 ## 做過的檢查
 
@@ -41,3 +44,13 @@
   - 納管靜態 AVIF reftest `avif/lsel-layer-id-ffff.html` 至 `tests/wpt/include.txt`：首次即像素精準 PASS（1/1，0 unexpected）。
   - `avif/lsel-layer-id-ffff.html` ＋ `apng/supported-in-source-type.html` ＋ `css/css-images/image-set/` ＋ `html/semantics/embedded-content/the-img-element/` ＋ `fetch/metadata/generated/element-{img,picture}.sub.html`：186 支測試（1,581 項檢查）零回歸（32 併行下 4 支 `sizes/parse-a-sizes-attribute-*.html` 逾時，重跑 `sizes/` 14 支／809 checks 全數通過、0 unexpected）。
 - **全量檢查與工作區測試**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、全部 8 項 `scripts/sanity.py`（708 份文件）與 `scripts/protocol_overview.py --check` 皆通過；工作區測試全部通過（`cargo test --workspace -- --test-threads=8` 前 69 個 suite 共 8,094 passed / 0 failed / 3 ignored，`viz_platform` 22 項全過後行程卸載偶發 Windows DLL 結束碼 `0xc0000409`，單獨重跑 `viz_platform` 22 passed ＋ `webcrypto` 12 passed 皆以結束碼 0 通過，另補跑 `--doc` 驗證無遺漏）。
+
+### 第 3 階段（2026-12-18，Windows 11）
+
+- **實作範圍**：
+  - 於 `crates/gfx/src/lib.rs` 為 `ImageData` 新增 `frame_index: u32` 與零複製 `with_frame_index(u32)`，`PartialEq` 改比對 `(self.id, self.frame_index)`。
+  - 於根 `Cargo.toml` 與 `crates/raster/Cargo.toml` 提升既有 `Cargo.lock` 內的 `gif 0.14.2` 與 `image-webp 0.2.4` 為 `raster` 直接依賴（零新增 crate，避免 `image::Frames<'a>` 不滿足 `+ Send` 且補齊索引色／16-bit APNG 解碼）。
+  - 新增 `crates/raster/src/animation.rs`：實作純標頭動圖掃描 `image_animation_info`（`RepetitionCount`、`AnimationInfo`、上限 `65_536` 格與 `MAX_PIXELS`，GIF／WebP／APNG `< 11 ms` 夾為 `100 ms`，AVIF `.avis` 保底 `16 ms` 且相容 ffmpeg `tkhd` v1 `INT64_MAX` 無限循環修補 `normalize_avis_indefinite_tkhd`）、`decode_frame_rgba8`，以及基於弱參照 `WeakCursor`（避免與 `ImageData` 循環參照）之 `Send` 順序解碼器 `AnimState`（GIF89a `Keep`/`Background`/`Previous`、APNG `None`/`Background`/`Previous`＋直通整數 Porter-Duff `BlendOp::Over`＋跳過非動圖預設 `IDAT` 縮圖、WebP `image-webp` 與 AVIF `heifer::SequenceReader`）；新增 1,043 B 無損 2 格測試檔 `tests/reftests/images/resources/anim-red-blue-4x2.avif`。
+  - 於 `crates/raster/src/vello_backend.rs` 將 `VelloCache` 升級為 `(image_id, frame_index)` 鍵之預設 128 MiB 有界 LRU（含 mipmap 位元組記帳、`AtomicU64` `last_used`、單張超預算不自逐、最多 16 組 per-image `Arc<Mutex<AnimState>>`、所有解碼／mipmap／逐出 `Arc` 釋放皆於 `Mutex<Tables>` 鎖外執行），並於 `crates/raster/src/playback_tests.rs` 補齊四格式動圖渲染、LRU 淘汰與迴圈重開測試；同步更新 `docs/limitations.md` 與 `docs/architecture.md`。
+- **Mutation test**（`python3 scripts/test.py mutate rfcs/0230-modern-image-formats/mutants-stage3.toml`）：首輪抓到 `gif_metadata_delay_clamping_repetition_and_disposal_modes` 測試的 `Previous` 測試影格繪製透明像素未能實際變動畫布而漏抓 `GifAnimDecoder skips Previous disposal restore`；補強該影格改繪實色並改寫下一格座標後重跑，17 項突變 **17/17 全數抓到**（涵蓋 `ImageData::eq`、傳統與 AVIF 延遲夾限、GIF／WebP 循環數、APNG `delay_den == 0`、`normalize_avis_indefinite_tkhd`、APNG 跳縮圖與 `BlendOp::Over`、GIF `Background`/`Previous` disposal、`AnimState` 迴圈重開，以及 `VelloCache` LRU 淘汰／MRU 反轉／防自逐／mipmap 記帳／死亡 `AnimState` 清理）。
+- **全量檢查與工作區測試**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、全部 8 項 `scripts/sanity.py`（708 份文件）與 `scripts/protocol_overview.py --check` 皆通過；`cargo test --workspace -- --test-threads=4` 全部 **71 suites / 8,126 passed / 0 failed / 3 ignored**（含所有 doctests，首輪 `--test-threads=8` 下 `browser` 的 `dom_storage::a_tabs_session_storage_is_its_own` 偶發逾時，於 `--test-threads=4` 全量一次通過）。

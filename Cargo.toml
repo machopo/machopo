@@ -201,6 +201,11 @@ tower-service = "0.3"
 # reads into without a copy (in the tree already, through reqwest).
 bytes = { version = "1", features = ["serde"] }
 png = "0.18"
+# Direct access to `gif` and `image-webp` sequential animation decoders (in the
+# tree already, through `image`) so `VelloCache` can hold `Send` per-image
+# animation states without `unsafe`.
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image-webp = "0.2"
 # Images decoded and measured (raster): only the formats pages get, and not
 # its rayon. Its PNG decoder is `png`, its JPEG one zune-jpeg, its WebP one
 # `image-webp` (pure safe Rust).

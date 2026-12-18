@@ -490,6 +490,271 @@ fn an_image_is_decoded_once() {
     assert_eq!(decodes(&cache), 2);
 }
 
+/// Animated GIF, WebP, APNG, and AVIF images draw each frame via
+/// `ImageData::with_frame_index`, cache each decoded frame, and reap both
+/// cached frames and parked `AnimState` once `ImageData` is dropped (no
+/// reference cycle).
+#[test]
+fn animated_images_draw_each_frame_and_reap_anim_state_on_drop() {
+    use crate::animation::tests::{ANIM_AVIF_RED_BLUE, ANIM_WEBP_RED_BLUE, build_apng, build_gif};
+
+    let gif = build_gif(
+        4,
+        2,
+        Some(gif::Repeat::Infinite),
+        &[
+            (
+                5,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+                4,
+                2,
+                &[255, 0, 0, 255].repeat(8),
+            ),
+            (
+                5,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+                4,
+                2,
+                &[0, 0, 255, 255].repeat(8),
+            ),
+        ],
+    );
+    let apng = build_apng(
+        4,
+        2,
+        0,
+        &[
+            (
+                5,
+                100,
+                png::DisposeOp::None,
+                png::BlendOp::Source,
+                0,
+                0,
+                4,
+                2,
+                &[255, 0, 0, 255].repeat(8),
+            ),
+            (
+                5,
+                100,
+                png::DisposeOp::None,
+                png::BlendOp::Source,
+                0,
+                0,
+                4,
+                2,
+                &[0, 0, 255, 255].repeat(8),
+            ),
+        ],
+    );
+
+    let cache = RasterCache::default();
+    let rect = RectF::new(0.0, 0.0, 4.0, 2.0);
+    let size = Size::new(4, 2);
+    let mut anim_ids = Vec::new();
+    for (name, bytes) in [
+        ("gif", gif.as_slice()),
+        ("webp", ANIM_WEBP_RED_BLUE),
+        ("apng", apng.as_slice()),
+        ("avif", ANIM_AVIF_RED_BLUE),
+    ] {
+        let img = ImageData::new(bytes);
+        let id = img.id;
+        anim_ids.push(id);
+        let before = decodes(&cache);
+        let f0 = draw_with(&cache, img.with_frame_index(0), rect, size);
+        let f1 = draw_with(&cache, img.with_frame_index(1), rect, size);
+        assert_eq!(f0.pixel(1, 1), [255, 0, 0, 255], "{name} frame 0");
+        let [r, g, b, a] = f1.pixel(1, 1);
+        assert!(
+            r == 0 && g == 0 && b >= 254 && a == 255,
+            "{name} frame 1: {:?}",
+            [r, g, b, a]
+        );
+        assert_eq!(decodes(&cache), before + 2, "{name}");
+        assert!(cache.vello.has_image_frame(id, 0), "{name}");
+        assert!(cache.vello.has_image_frame(id, 1), "{name}");
+        assert!(cache.vello.has_animation_state(id), "{name}");
+
+        // Second draw of cached frames performs zero additional decodes.
+        let _ = draw_with(&cache, img.with_frame_index(0), rect, size);
+        let _ = draw_with(&cache, img.with_frame_index(1), rect, size);
+        assert_eq!(decodes(&cache), before + 2, "{name} cache hit");
+    }
+
+    // All animated `ImageData` handles dropped above: drawing a new image
+    // reaps both their decoded frames and their parked `AnimState` decoders.
+    draw_with(&cache, ImageData::new(GREEN_BLUE), rect, size);
+    for id in anim_ids {
+        assert!(!cache.vello.has_image(id));
+        assert!(!cache.vello.has_animation_state(id));
+    }
+}
+
+/// `VelloCache` keeps total decoded image + mipmap bytes within its LRU
+/// budget, evicting least-recently-used entries first while keeping the
+/// entry just drawn even if it alone exceeds the budget.
+#[test]
+fn image_cache_evicts_lru_within_budget_and_accounts_for_mipmaps() {
+    // 40x30 RGBA8 = 4,800 bytes each; budget fits two full images (9,600 B).
+    let one_image = 40 * 30 * 4;
+    let cache = RasterCache::with_image_budget(one_image * 2);
+    let rect = RectF::new(0.0, 0.0, 40.0, 30.0);
+    let size = Size::new(40, 30);
+
+    let a = ImageData::new(crate::image_decode::tests::PNG);
+    let b = ImageData::new(crate::image_decode::tests::PNG);
+    let c = ImageData::new(crate::image_decode::tests::PNG);
+
+    draw_with(&cache, a.clone(), rect, size);
+    draw_with(&cache, b.clone(), rect, size);
+    assert_eq!(cache.image_cache_bytes(), one_image * 2);
+    assert!(cache.vello.has_image(a.id));
+    assert!(cache.vello.has_image(b.id));
+
+    // Touch `a` so `b` becomes least recently used.
+    draw_with(&cache, a.clone(), rect, size);
+    assert_eq!(decodes(&cache), 2);
+
+    // Drawing `c` evicts `b` (LRU) while keeping `a` and `c`.
+    draw_with(&cache, c.clone(), rect, size);
+    assert!(cache.image_cache_bytes() <= one_image * 2);
+    assert!(cache.vello.has_image(a.id));
+    assert!(!cache.vello.has_image(b.id));
+    assert!(cache.vello.has_image(c.id));
+
+    // Re-drawing `b` decodes it again and evicts `a`.
+    let before = decodes(&cache);
+    let bmp = draw_with(&cache, b.clone(), rect, size);
+    assert_eq!(bmp.pixel(20, 15), [0, 128, 0, 255]);
+    assert_eq!(decodes(&cache), before + 1);
+    assert!(!cache.vello.has_image(a.id));
+    assert!(cache.vello.has_image(b.id));
+    assert!(cache.vello.has_image(c.id));
+
+    // Mipmap levels generated when drawing scaled down are accounted for in
+    // `image_cache_bytes()`.
+    let mip_cache = RasterCache::default();
+    let img = ImageData::new(crate::image_decode::tests::PNG);
+    draw_with(&mip_cache, img.clone(), rect, size);
+    let base_bytes = mip_cache.image_cache_bytes();
+    assert_eq!(base_bytes, one_image);
+    // Draw at half scale with High filter to generate mipmap level 1 (20x15 = 1,200 B).
+    let mut list = DisplayItemList::new();
+    list.push_op(PaintOp::DrawImage {
+        image: img,
+        src: None,
+        dst: RectF::new(0.0, 0.0, 20.0, 15.0),
+        filter: FilterQuality::High,
+        flags: None,
+    });
+    list.finalize();
+    let _ = crate::playback(
+        &list,
+        &PlaybackParams {
+            content_rect: RectF::new(0.0, 0.0, 20.0, 15.0),
+            contents_scale: Vector2dF::new(1.0, 1.0),
+            clear_color: Color::WHITE,
+        },
+        &mip_cache,
+    );
+    assert_eq!(mip_cache.image_cache_bytes(), base_bytes + 20 * 15 * 4);
+
+    // An image larger than the entire budget still draws and stays cached
+    // until a newer image displaces it.
+    let tiny = RasterCache::with_image_budget(100);
+    let big1 = ImageData::new(crate::image_decode::tests::PNG);
+    let big2 = ImageData::new(crate::image_decode::tests::PNG);
+    let bmp = draw_with(&tiny, big1.clone(), rect, size);
+    assert_eq!(bmp.pixel(20, 15), [0, 128, 0, 255]);
+    assert!(tiny.vello.has_image(big1.id));
+    draw_with(&tiny, big2.clone(), rect, size);
+    assert!(!tiny.vello.has_image(big1.id));
+    assert!(tiny.vello.has_image(big2.id));
+}
+
+/// Multi-frame animated playback stays strictly within a tight LRU budget and
+/// cleanly re-decodes evicted frames when looping back to frame 0.
+#[test]
+fn animated_frames_evict_under_budget_and_redecode_on_wrap() {
+    use crate::animation::tests::build_gif;
+
+    let gif = build_gif(
+        2,
+        1,
+        Some(gif::Repeat::Infinite),
+        &[
+            (
+                5,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+                2,
+                1,
+                &[255, 0, 0, 255, 255, 0, 0, 255],
+            ),
+            (
+                5,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+                2,
+                1,
+                &[0, 255, 0, 255, 0, 255, 0, 255],
+            ),
+            (
+                5,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+                2,
+                1,
+                &[0, 0, 255, 255, 0, 0, 255, 255],
+            ),
+            (
+                5,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+                2,
+                1,
+                &[255, 255, 0, 255, 255, 255, 0, 255],
+            ),
+        ],
+    );
+    // 2x1 RGBA8 = 8 bytes per frame; budget fits 2 frames (16 bytes).
+    let cache = RasterCache::with_image_budget(16);
+    let img = ImageData::new(gif);
+    let rect = RectF::new(0.0, 0.0, 2.0, 1.0);
+    let size = Size::new(2, 1);
+
+    let expected = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    ];
+    for (frame, &color) in expected.iter().enumerate() {
+        let bmp = draw_with(&cache, img.with_frame_index(frame as u32), rect, size);
+        assert_eq!(bmp.pixel(0, 0), color, "frame {frame}");
+        assert!(cache.image_cache_bytes() <= 16);
+    }
+    assert!(!cache.vello.has_image_frame(img.id, 0));
+    assert!(!cache.vello.has_image_frame(img.id, 1));
+    assert!(cache.vello.has_image_frame(img.id, 2));
+    assert!(cache.vello.has_image_frame(img.id, 3));
+
+    // Loop back to frame 0: reopens sequential decoder and draws red again.
+    let wrapped = draw_with(&cache, img.with_frame_index(0), rect, size);
+    assert_eq!(wrapped.pixel(0, 0), [255, 0, 0, 255]);
+    assert!(cache.image_cache_bytes() <= 16);
+}
+
 fn fill_with(shader: impl Into<PaintShader>, rect: RectF, size: Size) -> crate::Bitmap {
     let mut list = DisplayItemList::new();
     list.push_op(PaintOp::DrawRect {

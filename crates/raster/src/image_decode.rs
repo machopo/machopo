@@ -23,12 +23,12 @@ pub(crate) struct Decoded {
 /// The most pixels an image may have: its RGBA8 bytes stay below 2^31
 /// (Blink's `ImageDecoder::SizeCalculationMayOverflow`). A header that
 /// claims more isn't an image, so nothing is allocated for it.
-const MAX_PIXELS: u64 = (1 << 29) - 1;
+pub(crate) const MAX_PIXELS: u64 = (1 << 29) - 1;
 
 /// What the decoders may allocate for one image, on top of its pixels'
 /// own limit: twice its largest RGBA8 (a decoder's own rows and tables,
 /// then the pixels).
-const MAX_ALLOC: u64 = MAX_PIXELS * 4 * 2;
+pub(crate) const MAX_ALLOC: u64 = MAX_PIXELS * 4 * 2;
 
 /// An encoded image's size in pixels, from its header: no decoding. As it
 /// is shown: a JPEG whose EXIF orientation turns it a quarter has its
@@ -148,7 +148,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
 /// Whether `bytes` starts with an ISOBMFF `ftyp` box declaring an AVIF brand
 /// (`avif` or `avis`) as its major or compatible brand (Blink's
 /// `AVIFImageDecoder::MatchesAVIFSignature` / `avifPeekCompatibleFileType`).
-fn is_avif_ftyp(bytes: &[u8]) -> bool {
+pub(crate) fn is_avif_ftyp(bytes: &[u8]) -> bool {
     if bytes.len() < 16 || bytes.get(4..8) != Some(b"ftyp") {
         return false;
     }
@@ -199,7 +199,7 @@ fn is_avif_ftyp(bytes: &[u8]) -> bool {
 }
 
 /// Checks that an AVIF size is non-empty and fits within `MAX_PIXELS`.
-fn checked_avif_size(width: u32, height: u32) -> Option<Size> {
+pub(crate) fn checked_avif_size(width: u32, height: u32) -> Option<Size> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -210,7 +210,7 @@ fn checked_avif_size(width: u32, height: u32) -> Option<Size> {
 /// Whether `id` in `file` is backed exclusively by AV1 (`av01`) coded items,
 /// rejecting HEVC (`hvc1`) or uncompressed (`unci`) payloads wrapped in an
 /// `avif` brand.
-fn is_av1_backed(file: &heifer::HeifFile<'_>, id: heifer::ItemId, depth: u8) -> bool {
+pub(crate) fn is_av1_backed(file: &heifer::HeifFile<'_>, id: heifer::ItemId, depth: u8) -> bool {
     if depth > 4 {
         return false;
     }
@@ -233,7 +233,7 @@ fn is_av1_backed(file: &heifer::HeifFile<'_>, id: heifer::ItemId, depth: u8) -> 
 /// Decoder options shared by AVIF decode calls: single-threaded so tile raster
 /// workers never oversubscribe, bounded by `MAX_PIXELS`, and tolerant of
 /// unfamiliar ICC profiles by falling back to coded samples.
-fn avif_options() -> heifer::Options {
+pub(crate) fn avif_options() -> heifer::Options {
     heifer::Options::new()
         .with_max_threads(1)
         .with_max_pixels(MAX_PIXELS)
@@ -366,7 +366,7 @@ fn oriented(size: Size, orientation: Orientation) -> Size {
 
 /// RGBA8 pixels premultiplied in place, each channel rounded as Skia
 /// rounds it.
-fn premultiply(pixels: &mut [u8]) {
+pub(crate) fn premultiply(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = pixel[3];
         if alpha == 255 {

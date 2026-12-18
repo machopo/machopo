@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use compositor_paint::DisplayItemList;
 use gfx::{Color, RectF, Size, Vector2dF};
 
+mod animation;
 mod encode;
 mod image_decode;
 mod vello_backend;
@@ -129,6 +130,20 @@ impl Failures {
 }
 
 impl RasterCache {
+    /// Creates a cache with a custom decoded-image LRU byte budget (for tests).
+    #[cfg(test)]
+    pub(crate) fn with_image_budget(max_image_bytes: usize) -> Self {
+        Self {
+            vello: vello_backend::VelloCache::with_image_budget(max_image_bytes),
+            failures: Failures::default(),
+        }
+    }
+
+    /// Total decoded image + mipmap bytes currently held in this cache.
+    pub fn image_cache_bytes(&self) -> usize {
+        self.vello.image_bytes()
+    }
+
     /// The failure to tell the page's log of, if a playback with this
     /// cache failed since the last one taken and its count is one to tell.
     pub fn take_failure(&self) -> Option<RasterFailure> {
@@ -183,6 +198,7 @@ impl std::fmt::Debug for RasterCache {
             .finish()
     }
 }
+pub use animation::{AnimationInfo, RepetitionCount, decode_frame_rgba8, image_animation_info};
 pub use encode::{encode_jpeg, encode_png, encode_webp};
 pub use image_decode::{ResizeFilter, decode_rgba8, image_size, resize_rgba8};
 

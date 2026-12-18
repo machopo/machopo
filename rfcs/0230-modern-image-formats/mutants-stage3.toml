@@ -1,0 +1,182 @@
+timeout = 300
+
+[[mutant]]
+name = "gfx: ImageData PartialEq ignores frame_index"
+file = "crates/gfx/src/lib.rs"
+from = '''impl PartialEq for ImageData {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.frame_index == other.frame_index
+    }
+}'''
+to = '''impl PartialEq for ImageData {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib", "decoded_pixels_keep_their_size_and_each_image_its_own_id"]
+
+[[mutant]]
+name = "raster: clamp_legacy_delay_ms stops clamping < 11 ms to 100 ms"
+file = "crates/raster/src/animation.rs"
+from = '''fn clamp_legacy_delay_ms(ms: u32) -> u32 {
+    if ms < 11 { 100 } else { ms }
+}'''
+to = '''fn clamp_legacy_delay_ms(ms: u32) -> u32 {
+    ms
+}'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::gif_metadata_delay_clamping_repetition_and_disposal_modes"]
+
+[[mutant]]
+name = "raster: clamp_avif_delay_ms omits 16 ms floor for 0/invalid"
+file = "crates/raster/src/animation.rs"
+from = '''    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return 16;
+    }'''
+to = '''    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return 0;
+    }'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::animated_avif_metadata_and_frames_decode"]
+
+[[mutant]]
+name = "raster: gif NETSCAPE loop_count omits +1 total play offset"
+file = "crates/raster/src/animation.rs"
+from = '''                                        // NETSCAPE loop_count = repeats *after* first play.
+                                        RepetitionCount::Finite(u32::from(loops).saturating_add(1))'''
+to = '''                                        RepetitionCount::Finite(u32::from(loops))'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::gif_metadata_delay_clamping_repetition_and_disposal_modes"]
+
+[[mutant]]
+name = "raster: webp loop_count == 0 stops mapping to Infinite"
+file = "crates/raster/src/animation.rs"
+from = '''                repetition = if loop_count == 0 {
+                    RepetitionCount::Infinite
+                } else {
+                    RepetitionCount::Finite(u32::from(loop_count))
+                };'''
+to = '''                repetition = RepetitionCount::Finite(u32::from(loop_count));'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::animated_webp_metadata_clamping_and_frames_decode"]
+
+[[mutant]]
+name = "raster: apng delay_den == 0 defaults to 1 instead of 100"
+file = "crates/raster/src/animation.rs"
+from = '''                let den = if delay_den == 0 {
+                    100u64
+                } else {
+                    u64::from(delay_den)
+                };'''
+to = '''                let den = if delay_den == 0 {
+                    1u64
+                } else {
+                    u64::from(delay_den)
+                };'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::apng_metadata_blending_disposal_and_delay_clamping"]
+
+[[mutant]]
+name = "raster: normalize_avis_indefinite_tkhd disabled"
+file = "crates/raster/src/animation.rs"
+from = '''    if patch_offsets.is_empty() {
+        return None;
+    }'''
+to = '''    let _ = &patch_offsets;
+    return None;'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::animated_avif_metadata_and_frames_decode"]
+
+[[mutant]]
+name = "raster: ApngAnimDecoder fails to skip static IDAT thumbnail"
+file = "crates/raster/src/animation.rs"
+from = '''        if reader.info().frame_control().is_none() {
+            let skip_len = reader.output_buffer_size()?;
+            let mut skip_buf = vec![0u8; skip_len];
+            reader.next_frame(&mut skip_buf).ok()?;
+        }'''
+to = '''        if false && reader.info().frame_control().is_none() {
+            let skip_len = reader.output_buffer_size()?;
+            let mut skip_buf = vec![0u8; skip_len];
+            reader.next_frame(&mut skip_buf).ok()?;
+        }'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::apng_skips_static_idat_thumbnail_before_first_fctl"]
+
+[[mutant]]
+name = "raster: GifAnimDecoder skips Background disposal clear"
+file = "crates/raster/src/animation.rs"
+from = '''                gif::DisposalMethod::Background => {
+                    clear_rect_rgba8(&mut self.canvas, canvas_w, x, y, rw, rh);
+                }'''
+to = '''                gif::DisposalMethod::Background => {
+                    let _ = (x, y, rw, rh);
+                }'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::gif_metadata_delay_clamping_repetition_and_disposal_modes"]
+
+[[mutant]]
+name = "raster: GifAnimDecoder skips Previous disposal restore"
+file = "crates/raster/src/animation.rs"
+from = '''                gif::DisposalMethod::Previous => {
+                    if let Some(prev) = self.previous.take() {
+                        self.canvas = prev;
+                    }
+                }'''
+to = '''                gif::DisposalMethod::Previous => {
+                    let _ = self.previous.take();
+                }'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::gif_metadata_delay_clamping_repetition_and_disposal_modes"]
+
+[[mutant]]
+name = "raster: ApngAnimDecoder replaces instead of blending BlendOp::Over"
+file = "crates/raster/src/animation.rs"
+from = '''                    png::BlendOp::Source => *dst_px = src_px,
+                    png::BlendOp::Over => blend_over_straight(dst_px, src_px),'''
+to = '''                    png::BlendOp::Source => *dst_px = src_px,
+                    png::BlendOp::Over => *dst_px = src_px,'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "animation::tests::apng_metadata_blending_disposal_and_delay_clamping"]
+
+[[mutant]]
+name = "raster: AnimState fails to reopen decoder on wrap-around"
+file = "crates/raster/src/animation.rs"
+from = '''            if self.decoder.is_none() || self.next_index > frame_index {
+                self.decoder = AnimatedDecoder::open(bytes, true);
+                self.next_index = 0;
+            }'''
+to = '''            if self.decoder.is_none() {
+                self.decoder = AnimatedDecoder::open(bytes, true);
+                self.next_index = 0;
+            }'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "playback_tests::animated_frames_evict_under_budget_and_redecode_on_wrap"]
+
+[[mutant]]
+name = "raster: VelloCache omits LRU eviction loop"
+file = "crates/raster/src/vello_backend.rs"
+from = '''            while tables.image_bytes > self.max_image_bytes {'''
+to = '''            while false && tables.image_bytes > self.max_image_bytes {'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "playback_tests::image_cache_evicts_lru_within_budget_and_accounts_for_mipmaps"]
+
+[[mutant]]
+name = "raster: VelloCache evicts MRU instead of LRU victim"
+file = "crates/raster/src/vello_backend.rs"
+from = '''                    .min_by_key(|(_, entry)| entry.slot.last_used.load(Ordering::Relaxed))'''
+to = '''                    .max_by_key(|(_, entry)| entry.slot.last_used.load(Ordering::Relaxed))'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "playback_tests::image_cache_evicts_lru_within_budget_and_accounts_for_mipmaps"]
+
+[[mutant]]
+name = "raster: VelloCache self-evicts entry exceeding budget"
+file = "crates/raster/src/vello_backend.rs"
+from = '''                    .filter(|&(&k, entry)| k != key && entry.charged_bytes > 0)'''
+to = '''                    .filter(|&(_, entry)| entry.charged_bytes > 0)'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "playback_tests::image_cache_evicts_lru_within_budget_and_accounts_for_mipmaps"]
+
+[[mutant]]
+name = "raster: VelloCache omits mipmap byte charge"
+file = "crates/raster/src/vello_backend.rs"
+from = '''                let _ = slot.bytes.fetch_add(level_bytes, Ordering::Relaxed);'''
+to = '''                let _ = level_bytes;'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "playback_tests::image_cache_evicts_lru_within_budget_and_accounts_for_mipmaps"]
+
+[[mutant]]
+name = "raster: VelloCache omits reaping dead animation states"
+file = "crates/raster/src/vello_backend.rs"
+from = '''        for id in dead_anims {
+            if let Some(entry) = tables.animations.remove(&id) {
+                evicted_anims.push(entry.state);
+            }
+        }'''
+to = '''        let _ = dead_anims;'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "playback_tests::animated_images_draw_each_frame_and_reap_anim_state_on_drop"]
