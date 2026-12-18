@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -480,6 +480,13 @@ impl ContentSettings {
         }
     }
 
+    /// Returns a weak [`net::StorageAccessPolicy`] view for the detached
+    /// `NetworkService` thread so `CookieJar` never extends the lifetime of
+    /// this handle's disk writer thread past `StoragePartition` drop.
+    pub(crate) fn weak_storage_access_policy(&self) -> Arc<dyn net::StorageAccessPolicy> {
+        Arc::new(WeakStorageAccessPolicy(Arc::downgrade(&self.shared)))
+    }
+
     /// Whether the writer thread started by a disk-backed profile has exited
     /// by `deadline` (always `true` for in-memory profiles).
     pub fn closed_by(&self, deadline: Instant) -> bool {
@@ -490,6 +497,16 @@ impl ContentSettings {
             writer.ended.recv_deadline(deadline),
             Err(crossbeam_channel::RecvTimeoutError::Disconnected)
         )
+    }
+}
+
+struct WeakStorageAccessPolicy(Weak<Shared>);
+
+impl net::StorageAccessPolicy for WeakStorageAccessPolicy {
+    fn is_storage_access_allowed(&self, embedded_site: &Site, top_frame_site: &Site) -> bool {
+        self.0.upgrade().is_some_and(|shared| {
+            ContentSettings { shared }.is_storage_access_allowed(embedded_site, top_frame_site)
+        })
     }
 }
 
@@ -982,5 +999,24 @@ mod tests {
             settings.close();
             assert!(settings.closed_by(Instant::now() + Duration::from_secs(5)));
         }
+    }
+
+    #[test]
+    fn weak_storage_access_policy_reads_while_alive_and_does_not_keep_writer_alive() {
+        let temp = base::ScopedTempDir::new("content-settings-weak").unwrap();
+        let profile = Profile::open(temp.path()).unwrap();
+        let settings = ContentSettings::new(&profile).unwrap();
+        let policy = settings.weak_storage_access_policy();
+
+        let idp = Site::of(&url::Url::parse("https://idp.example/").unwrap().origin());
+        let news = Site::of(&url::Url::parse("https://news.example/").unwrap().origin());
+        assert!(!policy.is_storage_access_allowed(&idp, &news));
+        assert!(settings.set_storage_access(&idp, &news, StorageAccessDecision::Allow));
+        assert!(policy.is_storage_access_allowed(&idp, &news));
+
+        // Dropping `settings` must close its writer thread synchronously even
+        // though `policy` is still alive.
+        drop(settings);
+        assert!(!policy.is_storage_access_allowed(&idp, &news));
     }
 }

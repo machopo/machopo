@@ -133,6 +133,21 @@ fn canonical_thread(name: &str) -> &str {
 /// that begins there. The automation's own messages (`WebDriver…`,
 /// `DevTools…`), which drive the test, are no path's and aren't counted.
 fn between(file: &Path, from: Edge<'_>, to: Edge<'_>) -> Counted {
+    between_with_gpu_drain(file, from, to, None)
+}
+
+/// [`between`], optionally extending the end edge to `gpu_drained` for the
+/// asynchronous `CrGpuMain` pixel upload (`ipc::CopyFromSharedBuffer`) and
+/// return (`CompositorMsg::SharedImagePixelsReturned`) of frames committed
+/// inside `[from, to)`. Asserts that no new `CreateSharedImage` occurs in
+/// `[to, gpu_drained)` so the extended window captures only the in-flight tail
+/// of the measured frames.
+fn between_with_gpu_drain(
+    file: &Path,
+    from: Edge<'_>,
+    to: Edge<'_>,
+    gpu_drained: Option<Edge<'_>>,
+) -> Counted {
     let mut traces = vec![Trace::read(
         &std::fs::read(file).expect("the browser's trace"),
     )];
@@ -152,23 +167,39 @@ fn between(file: &Path, from: Edge<'_>, to: Edge<'_>) -> Counted {
         let Edge::Snapped { snap, .. } = edge else {
             return mark.time;
         };
-        // The last such slice on the mark's thread to begin before it: a
-        // mark is at most a resolution off, and the slices are a frame
-        // apart.
+        // The last such slice on the mark's thread to begin before it:
+        // `trace_entry` computes `ago = clamped(now) - clamped(start)` using
+        // two independently 100 µs-clamped `TimeClamper` reads, so a mark's
+        // trace timestamp can land up to ~200 µs before the `BeginMainFrame`
+        // that made it, while consecutive frames are a whole vsync apart.
         trace
             .events
             .iter()
             .filter(|event| event.kind == BEGIN && event.name == snap && event.track == mark.track)
             .map(|event| event.time)
-            .filter(|&time| time <= mark.time + 100_000)
+            .filter(|&time| time <= mark.time + 250_000)
             .max()
             .unwrap_or_else(|| panic!("no {snap} before the mark {name}"))
     };
     let (from, to) = (time(from), time(to));
-    assert!(from <= to);
+    let drained = gpu_drained.map(time).unwrap_or(to);
+    assert!(from <= to && to <= drained);
     let mut counted = Counted::default();
     for trace in &traces {
         for event in &trace.events {
+            if gpu_drained.is_some()
+                && event.kind == BEGIN
+                && event
+                    .name
+                    .contains("CompositorFrameSinkMsg::CreateSharedImage")
+                && event.time >= to
+                && event.time < drained
+            {
+                panic!(
+                    "unexpected CreateSharedImage during GPU drain window: {}",
+                    event.name
+                );
+            }
             let counts = [
                 "Send ",
                 "Receive ",
@@ -180,7 +211,16 @@ fn between(file: &Path, from: Edge<'_>, to: Edge<'_>) -> Counted {
             .iter()
             .any(|kind| event.name.starts_with(kind));
             let automation = event.name.contains("WebDriver") || event.name.contains("DevTools");
-            if event.kind != BEGIN || !counts || automation || event.time < from || event.time >= to
+            let gpu_return = event.name.starts_with("ipc::CopyFromSharedBuffer ")
+                || event
+                    .name
+                    .contains("CompositorMsg::SharedImagePixelsReturned");
+            let end = if gpu_return { drained } else { to };
+            if event.kind != BEGIN
+                || !counts
+                || automation
+                || event.time < from
+                || event.time >= end
             {
                 continue;
             }
@@ -1152,6 +1192,127 @@ fn a_large_message_to_another_sites_frame() {
     );
 }
 
+/// Drives ten animated frames with `--wait-for-all-pipeline-stages-before-draw`
+/// (eliminating the 8 ms commit-deadline race on busy machines) and causal
+/// boundaries for `CrGpuMain`'s asynchronous pixel upload and return:
+///
+/// 1. Three warmup frames populate the shared-memory tile pool, then stop;
+///    `browser.drawn()` drains `CrGpuMain` and one quiet `rAF` flushes the
+///    FIFO `CompositorMsg` channel strictly before `before` (`n == 0`).
+/// 2. Ten continuous mutated frames (`n = 0..10`) run between `before` and
+///    `after` (`n == 10`) while `rAF` stays active, so `BeginFrame`,
+///    `CreateSharedImage`, `DestroySharedImage`, and `SubmitCompositorFrame`
+///    each occur strictly ten times in `[from, to)` with zero
+///    `DidNotProduceFrame` or `SetNeedsBeginFrame`.
+/// 3. `n == 10` stops mutating and stops `rAF`; `Machopo.captureWindow`
+///    (`now: true`) drains frame 9's `CreateSharedImage` (`CopyFromSharedBuffer`
+///    and `Send SharedImagePixelsReturned`) on `CrGpuMain`, and two trailing
+///    quiet `rAF`s (`drained`) guarantee frame 9's `SharedImagePixelsReturned`
+///    has been received on both `Chrome_ChildIOThread` and `Compositor`.
+fn count_frames(
+    name: &str,
+    mode: &[&str],
+    routes: &[(&str, Route)],
+    setup: &str,
+    step: &str,
+    frames: usize,
+) -> Counted {
+    let server = server(routes);
+    let file = trace_file(name);
+    let mut args = mode.to_vec();
+    args.push("--wait-for-all-pipeline-stages-before-draw");
+    let mut browser = Browser::start_headless_or_not(
+        true,
+        true,
+        &[],
+        &args,
+        &[("MACHOPO_TRACE", file.as_os_str())],
+        Stdio::null(),
+    );
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    browser.drawn(&session);
+
+    let warmup = format!(
+        "return new Promise(resolve => {{
+            {setup}
+            let n = 0;
+            function frame() {{
+                if (n == 3) {{ resolve(true); return; }}
+                {step}
+                n++;
+                requestAnimationFrame(frame);
+            }}
+            requestAnimationFrame(frame);
+        }});"
+    );
+    script(&mut browser, &session, &warmup, json!([])).expect("warmup frames ran");
+    // Drain warmup's `CreateSharedImage` upload and `Send SharedImagePixelsReturned`
+    // on `CrGpuMain` before starting the measured sequence.
+    browser.drawn(&session);
+
+    let end_n = 5 + frames;
+    let measured = format!(
+        "return new Promise(resolve => {{
+            {setup}
+            // One quiet frame absorbs any BeginFrame issued before `drawn()`
+            // finished so `n == 5`'s BeginFrame is strictly behind warmup's
+            // `SharedImagePixelsReturned` on the FIFO compositor channel.
+            requestAnimationFrame(() => {{
+                let n = 5;
+                function frame() {{
+                    if (n == 5) performance.mark('before');
+                    if (n == {end_n}) {{ performance.mark('after'); resolve(true); return; }}
+                    {step}
+                    n++;
+                    requestAnimationFrame(frame);
+                }}
+                requestAnimationFrame(frame);
+            }});
+        }});"
+    );
+    script(&mut browser, &session, &measured, json!([])).expect("measured frames ran");
+
+    // The last measured frame's `CreateSharedImage` was already processed by
+    // `VizCompositorThread` before the `after` BeginFrame was sent; a
+    // `now: true` readback orders behind it on `CrGpuMain`'s FIFO queue
+    // without triggering renderer work.
+    browser
+        .call(None, "Machopo.captureWindow", json!({ "now": true }))
+        .expect("GPU drain capture succeeded");
+
+    // Two quiet frames guarantee the second `BeginFrame` was issued strictly
+    // after `captureWindow` returned (and thus behind the last measured
+    // frame's `SharedImagePixelsReturned` on the FIFO compositor channel).
+    let drain = "return new Promise(resolve => {
+        requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+                performance.mark('drained');
+                resolve(true);
+            });
+        });
+    });";
+    script(&mut browser, &session, drain, json!([])).expect("compositor drain ran");
+
+    assert!(browser.end().success());
+    let main_frame = "ProxyMain::BeginMainFrame";
+    between_with_gpu_drain(
+        &file,
+        Edge::Snapped {
+            mark: "before",
+            snap: main_frame,
+        },
+        Edge::Snapped {
+            mark: "after",
+            snap: main_frame,
+        },
+        Some(Edge::Snapped {
+            mark: "drained",
+            snap: main_frame,
+        }),
+    )
+}
+
 /// Ten frames of an animation the page drives by `requestAnimationFrame`
 /// (a box moved each frame, so one tile drawn again): from the main frame
 /// of one to that of the tenth after. Each frame is five messages: Viz's
@@ -1164,30 +1325,9 @@ fn ten_frames() {
     let page = "<!DOCTYPE html><div id=box \
         style='width: 100px; height: 100px; background: red'></div>";
     let routes = [("/", Route::ok("text/html", page))];
-    let body = r"return new Promise(resolve => {
-        let n = 0;
-        const box = document.getElementById('box');
-        function frame() {
-            box.style.marginLeft = n + 'px';
-            if (n == 5) performance.mark('before');
-            if (n == 15) { performance.mark('after'); resolve(true); return; }
-            n++;
-            requestAnimationFrame(frame);
-        }
-        requestAnimationFrame(frame);
-    });";
-    let main_frame = "ProxyMain::BeginMainFrame";
-    let edges = (
-        Edge::Snapped {
-            mark: "before",
-            snap: main_frame,
-        },
-        Edge::Snapped {
-            mark: "after",
-            snap: main_frame,
-        },
-    );
-    let counted = count("ten-frames", PROCESS, &routes, "/", edges, body);
+    let setup = "const box = document.getElementById('box');";
+    let step = "box.style.marginLeft = n + 'px';";
+    let counted = count_frames("ten-frames", PROCESS, &routes, setup, step, 10);
     assert_eq!(
         counted.lines(true, TILES),
         [
@@ -1209,7 +1349,7 @@ fn ten_frames() {
             "10 tiles ipc::CopyFromSharedBuffer [CrGpuMain]",
         ]
     );
-    let counted = count("ten-frames", THREADS, &routes, "/", edges, body);
+    let counted = count_frames("ten-frames", THREADS, &routes, setup, step, 10);
     assert_eq!(
         counted.lines(true, TILES),
         [
@@ -1227,6 +1367,32 @@ fn ten_frames() {
     );
 }
 
+/// `--wait-for-all-pipeline-stages-before-draw` waits for a slow main frame
+/// (past the 8 ms commit deadline) instead of answering Viz with
+/// `DidNotProduceFrame`.
+#[test]
+fn wait_for_all_pipeline_stages_before_draw_waits_past_commit_deadline() {
+    let page = "<!DOCTYPE html><div id=box \
+        style='width: 100px; height: 100px; background: red'></div>";
+    let routes = [("/", Route::ok("text/html", page))];
+    let setup = "const box = document.getElementById('box');";
+    let step = "const end = performance.now() + 20;
+                while (performance.now() < end) {}
+                box.style.marginLeft = n + 'px';";
+    let counted = count_frames("slow-frames", PROCESS, &routes, setup, step, 2);
+    let lines = counted.lines(true, TILES);
+    assert!(
+        !lines.iter().any(|line| line.contains("DidNotProduceFrame")),
+        "expected no DidNotProduceFrame with --wait-for-all-pipeline-stages-before-draw, got {lines:?}"
+    );
+    assert!(
+        lines.contains(
+            &"2 Send CompositorFrameSinkMsg::SubmitCompositorFrame [Compositor]".to_owned()
+        ),
+        "expected both slow frames to commit on their own BeginFrame, got {lines:?}"
+    );
+}
+
 /// Ten frames of a canvas drawn every frame: the same five messages a
 /// frame as a box moved, and the one tile under the canvas copied once
 /// onto the GPU. The canvas is painted into the page's layer, so only the
@@ -1238,33 +1404,12 @@ fn a_canvas_drawn_ten_frames() {
     let routes = [("/", Route::ok("text/html", page))];
     // Two colors, so the tile isn't one color (which goes to Viz as its
     // color, not its pixels).
-    let body = r"return new Promise(resolve => {
-        let n = 0;
-        const ctx = document.getElementById('c').getContext('2d');
-        function frame() {
-            ctx.fillStyle = `rgb(${n * 10}, 0, 0)`;
-            ctx.fillRect(0, 0, 100, 50);
-            ctx.fillStyle = 'blue';
-            ctx.fillRect(0, 50, 100, 50);
-            if (n == 5) performance.mark('before');
-            if (n == 15) { performance.mark('after'); resolve(true); return; }
-            n++;
-            requestAnimationFrame(frame);
-        }
-        requestAnimationFrame(frame);
-    });";
-    let main_frame = "ProxyMain::BeginMainFrame";
-    let edges = (
-        Edge::Snapped {
-            mark: "before",
-            snap: main_frame,
-        },
-        Edge::Snapped {
-            mark: "after",
-            snap: main_frame,
-        },
-    );
-    let counted = count("canvas-frames", PROCESS, &routes, "/", edges, body);
+    let setup = "const ctx = document.getElementById('c').getContext('2d');";
+    let step = "ctx.fillStyle = `rgb(${n * 10}, 0, 0)`;
+                ctx.fillRect(0, 0, 100, 50);
+                ctx.fillStyle = 'blue';
+                ctx.fillRect(0, 50, 100, 50);";
+    let counted = count_frames("canvas-frames", PROCESS, &routes, setup, step, 10);
     assert_eq!(
         counted.lines(true, TILES),
         [

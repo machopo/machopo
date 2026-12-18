@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Instant;
 
 use base::AtomicSequenceNumber;
@@ -656,6 +656,10 @@ pub struct StoragePartition {
     /// The partition-scoped `BroadcastChannel` broker shared by its renderers.
     broadcast_channels: crate::broadcast_channel::BroadcastChannelService,
     content_settings: ContentSettings,
+    /// Kept alive with the partition; `NetworkContext` holds only a weak view
+    /// so the detached `NetworkService` thread never keeps `DomStorageContext`
+    /// (and its `Profile` lock) or `IndexedDbHost` alive past partition drop.
+    _clear_site_data: Arc<PartitionClearSiteDataDelegate>,
 }
 
 impl StoragePartition {
@@ -667,7 +671,7 @@ impl StoragePartition {
         let content_settings = ContentSettings::new(profile)?;
         let storage_access_policy = network
             .storage_access_policy
-            .or_else(|| Some(Arc::new(content_settings.clone())));
+            .or_else(|| Some(content_settings.weak_storage_access_policy()));
         let network = NetworkContext::start(NetworkContextParams {
             data_directory: profile.dir().map(std::path::Path::to_path_buf),
             http_cache_directory: profile.cache_dir().map(|dir| dir.join(CACHE_DIRNAME)),
@@ -683,11 +687,14 @@ impl StoragePartition {
         );
         let dom_storage = DomStorageContext::new(profile)?;
         let indexed_db = IndexedDbHost::new(profile, blobs.clone(), live_renderers.clone());
-        network.set_clear_site_data_delegate(Arc::new(PartitionClearSiteDataDelegate {
+        let clear_site_data = Arc::new(PartitionClearSiteDataDelegate {
             dom_storage: dom_storage.clone(),
             indexed_db: indexed_db.clone(),
             live_renderers: live_renderers.clone(),
-        }));
+        });
+        network.set_clear_site_data_delegate(Arc::new(WeakClearSiteDataDelegate(Arc::downgrade(
+            &clear_site_data,
+        ))));
         Ok(Self {
             id: StoragePartitionId(STORAGE_PARTITION_IDS.get_next()),
             network,
@@ -701,6 +708,7 @@ impl StoragePartition {
             ports,
             broadcast_channels,
             content_settings,
+            _clear_site_data: clear_site_data,
         })
     }
 
@@ -899,6 +907,28 @@ impl Drop for ClearStoragePermit {
                 .take()
         {
             done();
+        }
+    }
+}
+
+/// Weak wrapper handed to `NetworkContext`'s detached `NetworkService` thread
+/// so `Clear-Site-Data` never extends storage backend lifetimes past
+/// [`StoragePartition`] drop (matches Chromium's network-to-browser Mojo pipe
+/// direction, where the network service does not own `StoragePartitionImpl`).
+struct WeakClearSiteDataDelegate(Weak<PartitionClearSiteDataDelegate>);
+
+impl ClearSiteDataDelegate for WeakClearSiteDataDelegate {
+    fn clear_storage(&self, storage_key: StorageKey, done: Box<dyn FnOnce() + Send>) {
+        if let Some(delegate) = self.0.upgrade() {
+            delegate.clear_storage(storage_key, done);
+        } else {
+            done();
+        }
+    }
+
+    fn clear_memory_cache(&self, origin: Origin) {
+        if let Some(delegate) = self.0.upgrade() {
+            delegate.clear_memory_cache(origin);
         }
     }
 }
@@ -1305,5 +1335,64 @@ mod tests {
         );
         rx2.recv_timeout(std::time::Duration::from_secs(2))
             .expect("storage clear barrier completes after shutdown");
+    }
+
+    #[test]
+    fn dropping_partition_releases_profile_lock_while_network_service_lives() {
+        let temp = base::ScopedTempDir::new("partition-profile-lock").unwrap();
+        let profile = Profile::open(temp.path()).unwrap();
+        let partition = StoragePartition::new(&profile, NetworkContextParams::default()).unwrap();
+        let idp = site::Site::of(&url::Url::parse("https://idp.example/").unwrap().origin());
+        let news = site::Site::of(&url::Url::parse("https://news.example/").unwrap().origin());
+        assert!(partition.content_settings().set_storage_access(
+            &idp,
+            &news,
+            crate::StorageAccessDecision::Allow,
+        ));
+        let policy = partition.content_settings().weak_storage_access_policy();
+        assert!(policy.is_storage_access_allowed(&idp, &news));
+        // Keep the detached `NetworkService` thread alive past partition drop
+        // so any strong reference from `NetworkService` back into
+        // `DomStorageContext` (and thus `Profile`) or `ContentSettings`
+        // deterministically stays alive.
+        let _network = partition.network().clone();
+        drop(partition);
+        drop(profile);
+
+        assert!(
+            !policy.is_storage_access_allowed(&idp, &news),
+            "dropping StoragePartition must drop ContentSettings even while NetworkService lives"
+        );
+        let reopened = Profile::open(temp.path())
+            .expect("dropping StoragePartition must synchronously release the profile lock");
+        drop(reopened);
+    }
+
+    #[test]
+    fn weak_clear_site_data_delegate_completes_after_partition_drops() {
+        let network = test_network();
+        let blobs = BlobStorageContext::new(network.runtime_handle());
+        let gate = LiveRendererGate::default();
+        let dom_storage = DomStorageContext::new(&Profile::in_memory()).unwrap();
+        let indexed_db = IndexedDbHost::new(&Profile::in_memory(), blobs, gate.clone());
+        let strong = Arc::new(PartitionClearSiteDataDelegate {
+            dom_storage,
+            indexed_db,
+            live_renderers: gate,
+        });
+        let weak = WeakClearSiteDataDelegate(Arc::downgrade(&strong));
+        drop(strong);
+
+        let origin = url::Url::parse("https://gone.example/").unwrap().origin();
+        weak.clear_memory_cache(origin.clone());
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        weak.clear_storage(
+            StorageKey::first_party(&origin),
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("weak delegate must still invoke done once partition has dropped");
     }
 }

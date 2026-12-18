@@ -35,6 +35,10 @@ pub struct Options {
     pub num_style_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
+    /// `RendererFlags::wait_for_all_pipeline_stages_before_draw`: wait for each
+    /// started main frame to commit instead of answering Viz on the short
+    /// commit deadline (for deterministic headless tests).
+    pub wait_for_all_pipeline_stages_before_draw: bool,
     /// `RendererFlags::caret_blink_interval`.
     pub caret_blink_interval: Option<std::time::Duration>,
     /// The network service's: the user agent is the browser's whatever it
@@ -133,8 +137,10 @@ impl BrowserWindow {
             flags: RendererFlags {
                 test_fonts: options.test_fonts,
                 web_tests: false,
-                // Scrolling goes on while the page's script runs.
-                wait_for_all_pipeline_stages_before_draw: false,
+                // Scrolling goes on while the page's script runs unless a
+                // headless test asks for deterministic full-pipeline commits.
+                wait_for_all_pipeline_stages_before_draw: options
+                    .wait_for_all_pipeline_stages_before_draw,
                 automation: options.automation,
                 user_agent,
                 system_colors: crate::system_colors::for_window(options.test_fonts),

@@ -424,8 +424,12 @@ fn new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap() 
         }
     };
 
+    // Wait for `opener`'s navigation to actually commit (not merely set
+    // `visible_url`, which flips as soon as `navigate` starts) so its renderer
+    // holds `a_server`'s process lock before `opened` shares it and navigates
+    // cross-site.
     pump(&mut [&mut opener], &mut hosts, &event_rx, &|tabs| {
-        tabs[0].visible_url() == Some(a_server.url("/").as_str())
+        tabs[0].last_committed_url() == Some(a_server.url("/").as_str())
     });
 
     let opener_tok = opener.frame_tree().root_local_token();

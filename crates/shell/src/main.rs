@@ -58,7 +58,8 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
-       machopo --remote-debugging-pipe [--headless [--hang-timeout MS]] [--scale F]
+       machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
+           [--wait-for-all-pipeline-stages-before-draw]] [--scale F]
            [--host-resolver-rules RULES] [--additional-trust-anchors PEM] [--test-fonts]
            [--num-raster-threads N] [--num-style-threads N] [--user-data-dir DIR]
            [--use-mock-keychain] [--single-process | --process-per-tab] [--no-sandbox]
@@ -154,6 +155,10 @@ Options:
                       unanswered before it counts as not responding
                       (Machopo.targetUnresponsive), for tests; else 30 s
                       for a commit and 15 s for input.
+  --wait-for-all-pipeline-stages-before-draw
+                      With --remote-debugging-pipe --headless: wait for each
+                      started main frame to commit before answering Viz's
+                      BeginFrame (no 8 ms commit deadline), for tests.
   --host-resolver-rules RULES
                       With --remote-debugging-pipe: hosts that resolve to a fixed
                       address, or not at all, as Chromium's switch; web
@@ -310,6 +315,10 @@ struct PipeArgs {
     /// `--hang-timeout`: how long a renderer may leave what the browser
     /// waits for of it unanswered, a test's in place of the defaults.
     hang_timeout: Option<std::time::Duration>,
+    /// `--wait-for-all-pipeline-stages-before-draw`: disable the short
+    /// `BeginImplFrame` commit deadline so every started main frame commits
+    /// on the `BeginFrame` that started it.
+    wait_for_all_pipeline_stages_before_draw: bool,
     /// `--remote-debugging-io-pipes`: on Windows, the pipe's two handles
     /// (elsewhere it is 3 and 4, whatever this says, as Chrome's).
     io_pipes: Option<String>,
@@ -324,6 +333,7 @@ impl Default for PipeArgs {
             host_resolver_rules: None,
             additional_trust_anchors: None,
             hang_timeout: None,
+            wait_for_all_pipeline_stages_before_draw: false,
             io_pipes: None,
         }
     }
@@ -340,6 +350,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut headless = false;
     let mut io_pipes = None;
     let mut hang_timeout = None;
+    let mut wait_for_all_pipeline_stages_before_draw = false;
     let mut host_resolver_rules = None;
     let mut additional_trust_anchors = None;
     let mut num_raster_threads = None;
@@ -440,6 +451,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                     || format!("--hang-timeout wants milliseconds from 1, like 500, not {v:?}"),
                 )?));
             }
+            "--wait-for-all-pipeline-stages-before-draw" => {
+                wait_for_all_pipeline_stages_before_draw = true;
+            }
             "--additional-trust-anchors" => {
                 additional_trust_anchors =
                     Some(PathBuf::from(value("--additional-trust-anchors")?));
@@ -524,6 +538,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     if hang_timeout.is_some() && !(pipe && headless) {
         return Err("--hang-timeout only applies with --remote-debugging-pipe --headless".into());
     }
+    if wait_for_all_pipeline_stages_before_draw && !(pipe && headless) {
+        return Err(
+            "--wait-for-all-pipeline-stages-before-draw only applies with \
+             --remote-debugging-pipe --headless"
+                .into(),
+        );
+    }
     if remote_debugging_port.is_none() && remote_allow_origins.is_some() {
         return Err("--remote-allow-origins only applies with --remote-debugging-port".into());
     }
@@ -559,6 +580,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             host_resolver_rules,
             additional_trust_anchors,
             hang_timeout,
+            wait_for_all_pipeline_stages_before_draw,
             io_pipes,
         }),
     })))
@@ -903,6 +925,8 @@ fn main() -> ExitCode {
                 num_raster_threads: args.num_raster_threads,
                 num_style_threads: args.num_style_threads,
                 process_per_tab: args.process_per_tab,
+                wait_for_all_pipeline_stages_before_draw: args_pipe
+                    .wait_for_all_pipeline_stages_before_draw,
                 remote_debugging: args.remote_debugging,
                 profile,
                 hang_timeouts: args_pipe.hang_timeout.map(|limit| browser::HangTimeouts {
@@ -1343,6 +1367,17 @@ mod tests {
             err(&["--remote-debugging-pipe", "--hang-timeout", "500"])
                 .contains("--remote-debugging-pipe --headless")
         );
+        assert!(
+            err(&["--wait-for-all-pipeline-stages-before-draw"])
+                .contains("--remote-debugging-pipe --headless")
+        );
+        assert!(
+            err(&[
+                "--remote-debugging-pipe",
+                "--wait-for-all-pipeline-stages-before-draw",
+            ])
+            .contains("--remote-debugging-pipe --headless")
+        );
         for bad in ["0", "-1", "1.5", "soon"] {
             assert!(
                 err(&[
@@ -1376,6 +1411,7 @@ mod tests {
                 host_resolver_rules: Some("MAP *.test 127.0.0.1".into()),
                 additional_trust_anchors: Some("ca.pem".into()),
                 hang_timeout: None,
+                wait_for_all_pipeline_stages_before_draw: false,
                 io_pipes: Some("12,34".into()),
             })
         );
@@ -1393,6 +1429,18 @@ mod tests {
             .pipe,
             Some(PipeArgs {
                 hang_timeout: Some(std::time::Duration::from_millis(250)),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            run(&[
+                "--remote-debugging-pipe",
+                "--headless",
+                "--wait-for-all-pipeline-stages-before-draw",
+            ])
+            .pipe,
+            Some(PipeArgs {
+                wait_for_all_pipeline_stages_before_draw: true,
                 ..Default::default()
             })
         );

@@ -71,6 +71,8 @@ pub struct Options {
     pub num_style_threads: Option<usize>,
     /// Each tab's renderer is a process of its own (`--process-per-tab`).
     pub process_per_tab: bool,
+    /// `RendererFlags::wait_for_all_pipeline_stages_before_draw`.
+    pub wait_for_all_pipeline_stages_before_draw: bool,
     /// `--remote-debugging-port`: other clients too, over HTTP and
     /// websockets.
     pub remote_debugging: Option<devtools_http_handler::Options>,
@@ -93,6 +95,7 @@ impl Default for Options {
             num_raster_threads: None,
             num_style_threads: None,
             process_per_tab: false,
+            wait_for_all_pipeline_stages_before_draw: false,
             remote_debugging: None,
             profile: browser::Profile::in_memory(),
             hang_timeouts: None,
@@ -243,6 +246,8 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
             num_raster_threads: options.num_raster_threads,
             num_style_threads: options.num_style_threads,
             process_per_tab: options.process_per_tab,
+            wait_for_all_pipeline_stages_before_draw: options
+                .wait_for_all_pipeline_stages_before_draw,
             // A web test's: no blinking, so each frame is the same.
             caret_blink_interval: None,
             profile: options.profile,

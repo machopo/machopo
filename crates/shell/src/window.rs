@@ -619,6 +619,7 @@ impl App {
                 num_raster_threads: self.num_raster_threads,
                 num_style_threads: self.num_style_threads,
                 process_per_tab: self.process_per_tab,
+                wait_for_all_pipeline_stages_before_draw: false,
                 caret_blink_interval,
                 profile: self.profile.clone(),
                 // Where it opens (Chromium's `initial_screen_size`): moved
