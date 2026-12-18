@@ -115,6 +115,7 @@ mod tests {
         assert_eq!(for_extension(Some("css")), "text/css");
         assert_eq!(for_extension(Some("wasm")), "application/wasm");
         assert_eq!(for_extension(Some("webp")), "image/webp");
+        assert_eq!(for_extension(Some("avif")), "image/avif");
         assert_eq!(for_extension(Some("bmp")), "image/bmp");
         assert_eq!(for_extension(Some("ico")), "image/x-icon");
         assert_eq!(for_extension(Some("apng")), "image/apng");

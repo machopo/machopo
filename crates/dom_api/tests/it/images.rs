@@ -171,7 +171,23 @@ fn a_pictures_first_matching_source() {
         Some("https://example.test/narrow.png")
     );
 
-    // Supported modern image MIME types (`image/webp`) are selected.
+    // Supported modern image MIME types (`image/avif`, `image/webp`) are selected.
+    let avif_picture = add(&mut dom, &body, "picture", &[]);
+    add(
+        &mut dom,
+        &avif_picture,
+        "source",
+        &[("srcset", "modern.avif"), ("type", "image/avif")],
+    );
+    add(
+        &mut dom,
+        &avif_picture,
+        "source",
+        &[("srcset", "modern.webp"), ("type", "image/webp")],
+    );
+    add(&mut dom, &avif_picture, "img", &[("src", "fallback.png")]);
+    assert_eq!(update(&mut dom), ["https://example.test/modern.avif"]);
+
     let webp_picture = add(&mut dom, &body, "picture", &[]);
     add(
         &mut dom,

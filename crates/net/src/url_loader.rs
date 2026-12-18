@@ -1008,10 +1008,12 @@ fn embedder_policy_allows_credentials(
 fn accept_for(destination: RequestDestination) -> &'static str {
     match destination {
         RequestDestination::Document | RequestDestination::Iframe => {
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
         }
         RequestDestination::Style => "text/css,*/*;q=0.1",
-        RequestDestination::Image => "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        RequestDestination::Image => {
+            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        }
         RequestDestination::Font
         | RequestDestination::Script
         | RequestDestination::Worker
@@ -1295,11 +1297,11 @@ mod tests {
     fn accept_headers_advertise_supported_image_formats() {
         assert_eq!(
             accept_for(RequestDestination::Image),
-            "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
         );
         assert_eq!(
             accept_for(RequestDestination::Document),
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
         );
         assert_eq!(
             accept_for(RequestDestination::Iframe),

@@ -205,6 +205,9 @@ png = "0.18"
 # its rayon. Its PNG decoder is `png`, its JPEG one zune-jpeg, its WebP one
 # `image-webp` (pure safe Rust).
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp"] }
+# AVIF container parsing and AV1 decoding (raster): pure safe Rust (`forbid(unsafe_code)`),
+# no C library or `nasm`; only the `avif` feature is enabled (no HEIC, no encoders).
+heifer = { version = "1.7.0", default-features = false, features = ["avif"] }
 # A canvas's `toDataURL` and `toBlob` as JPEG: `image` 0.25's own encoder
 # can't subsample chroma, which Blink does below quality 100.
 jpeg-encoder = "0.7.1"

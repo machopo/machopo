@@ -479,12 +479,17 @@ const BMP_2X1: &[u8] = &[
     0, 128, 0, 0, 128, 0, 0, 0,
 ];
 
-/// End-to-end WebP decoding, `<picture><source type>` negotiation (WebP, BMP,
-/// ICO), HTTP `Accept` headers, `OffscreenCanvas.convertToBlob("image/webp")`,
-/// and `createImageBitmap(webpBlob)` round-trip.
+/// 40x30 lossless green AVIF fixture.
+const AVIF_40X30: &[u8] =
+    include_bytes!("../../../../tests/reftests/images/resources/green-40x30.avif");
+
+/// End-to-end AVIF & WebP decoding, `<picture><source type>` negotiation (AVIF,
+/// WebP, BMP, ICO), HTTP `Accept` headers, `OffscreenCanvas.convertToBlob("image/webp")`,
+/// and `createImageBitmap` round-trips for both WebP and AVIF.
 #[test]
-fn webp_picture_accept_and_canvas_roundtrip() {
+fn webp_and_avif_picture_accept_and_canvas_roundtrip() {
     let page_html = r#"<!DOCTYPE html><body>
+<picture><source type="image/avif" srcset="/pic.avif"><source type="image/webp" srcset="/pic.webp"><img id="pic-avif" src="/fallback.png"></picture>
 <picture><source type="image/webp" srcset="/pic.webp"><img id="pic-webp" src="/fallback.png"></picture>
 <picture><source type="image/bmp" srcset="/icon.bmp"><img id="pic-bmp" src="/fallback.png"></picture>
 <picture><source type="image/x-icon" srcset="/pic.webp?ico"><img id="pic-ico" src="/fallback.png"></picture>
@@ -495,11 +500,21 @@ const waitImg = (img) => new Promise((resolve, reject) => {
   img.addEventListener("error", () => reject(new Error(img.id + " error")), { once: true });
 });
 (async () => {
-  const [w, b, ico] = await Promise.all([
+  const [a, w, b, ico] = await Promise.all([
+    waitImg(document.getElementById("pic-avif")),
     waitImg(document.getElementById("pic-webp")),
     waitImg(document.getElementById("pic-bmp")),
     waitImg(document.getElementById("pic-ico")),
   ]);
+  const ac = document.createElement("canvas");
+  ac.width = 40;
+  ac.height = 30;
+  const actx = ac.getContext("2d");
+  actx.drawImage(a, 0, 0);
+  const avifPx = Array.from(actx.getImageData(20, 15, 1, 1).data).join(",");
+  const avifBlob = await (await fetch("/pic.avif")).blob();
+  const avifBmp = await createImageBitmap(avifBlob);
+
   const off = new OffscreenCanvas(2, 1);
   const octx = off.getContext("2d");
   octx.fillStyle = "rgb(255, 0, 0)";
@@ -521,6 +536,7 @@ const waitImg = (img) => new Promise((resolve, reject) => {
   const p1 = Array.from(ctx.getImageData(1, 0, 1, 1).data).join(",");
   const dataUrlOk = c.toDataURL("image/webp").startsWith("data:image/webp;base64,");
   testRunner.reportHarnessResults([
+    `avif:${a.currentSrc.endsWith("/pic.avif")}:${a.naturalWidth}x${a.naturalHeight}:${avifPx}:${avifBmp.width}x${avifBmp.height}`,
     `webp:${w.currentSrc.endsWith("/pic.webp")}:${w.naturalWidth}x${w.naturalHeight}`,
     `bmp:${b.currentSrc.endsWith("/icon.bmp")}:${b.naturalWidth}x${b.naturalHeight}`,
     `ico:${ico.currentSrc.endsWith("/pic.webp?ico")}:${ico.naturalWidth}x${ico.naturalHeight}`,
@@ -532,11 +548,13 @@ const waitImg = (img) => new Promise((resolve, reject) => {
 
     let srv = server(&[
         ("/", Route::ok("text/html", page_html)),
+        ("/pic.avif", Route::ok("image/avif", AVIF_40X30)),
         ("/pic.webp", Route::ok("image/webp", WEBP_2X2_LOSSY)),
         ("/icon.bmp", Route::ok("image/bmp", BMP_2X1)),
         ("/fallback.png", png_route()),
     ]);
     let expected = [
+        "avif:true:40x30:0,128,0,255:40x30",
         "webp:true:2x2",
         "bmp:true:2x1",
         "ico:true:2x2",
@@ -550,12 +568,15 @@ const waitImg = (img) => new Promise((resolve, reject) => {
     assert_eq!(
         doc_req.header("accept"),
         Some(
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
         )
     );
-    let img_req = requests.iter().find(|r| r.target == "/pic.webp").unwrap();
+    let img_req = requests
+        .iter()
+        .find(|r| r.target == "/pic.avif" && r.header("sec-fetch-dest") == Some("image"))
+        .unwrap();
     assert_eq!(
         img_req.header("accept"),
-        Some("image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+        Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
     );
 }

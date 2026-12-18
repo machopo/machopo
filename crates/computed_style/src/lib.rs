@@ -4717,7 +4717,7 @@ mod tests {
         };
         // What shows at 1x, 2x and 3x: the URL and its resolution.
         type Shown = [Option<(&'static str, f32)>; 3];
-        let cases: [(BackgroundImage, Shown); 15] = [
+        let cases: [(BackgroundImage, Shown); 16] = [
             (
                 set(&[("a", 1.0, None), ("b", 2.0, None)]),
                 [Some(("a", 1.0)), Some(("b", 2.0)), Some(("b", 2.0))],
@@ -4737,6 +4737,10 @@ mod tests {
             // Supported modern and legacy raster MIME types are accepted.
             (
                 set(&[("a", 1.0, Some("image/webp")), ("b", 2.0, None)]),
+                [Some(("a", 1.0)), Some(("b", 2.0)), Some(("b", 2.0))],
+            ),
+            (
+                set(&[("a", 1.0, Some("image/avif")), ("b", 2.0, None)]),
                 [Some(("a", 1.0)), Some(("b", 2.0)), Some(("b", 2.0))],
             ),
             (

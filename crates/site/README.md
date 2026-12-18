@@ -68,7 +68,7 @@ W3C Referrer Policy 的 1-byte `#[repr(u8)]` 列舉（`Default`、`NoReferrer`�
 
 全專案單一來源的支援圖片 MIME 與副檔名對照表（對應 Chromium 的 `net::IsSupportedImageMimeType`、`blink::MIMETypeRegistry::IsSupportedImageResourceMIMEType` 與 `net::GetMimeTypeFromFile`），由 `net`、`computed_style`（CSS `image-set(type())`）與 `dom_api`（`<picture><source type>`）共用：
 
-- `SUPPORTED_RASTER_IMAGE_MIMES`、`is_supported_raster_image_mime`：ASCII 不分大小寫比對 machopo 可解碼之點陣圖片 MIME 與標準別名（PNG／APNG／`image/x-png`、JPEG／`image/jpg`／`image/pjpeg`、GIF、WebP、BMP／`image/x-ms-bmp`、ICO／`image/x-icon`／`image/vnd.microsoft.icon`）。
+- `SUPPORTED_RASTER_IMAGE_MIMES`、`is_supported_raster_image_mime`：ASCII 不分大小寫比對 machopo 可解碼之點陣圖片 MIME 與標準別名（PNG／APNG／`image/x-png`、JPEG／`image/jpg`／`image/pjpeg`、GIF、WebP、AVIF、BMP／`image/x-ms-bmp`、ICO／`image/x-icon`／`image/vnd.microsoft.icon`）。
 - `is_supported_image_resource_mime`：上述點陣圖片加上 `image/svg+xml`。
 - `image_mime_for_extension`：副檔名（不含前導點，ASCII 不分大小寫）對應標準圖片 MIME。
 

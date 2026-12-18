@@ -23,6 +23,7 @@ trace_event.workspace = true
 # A canvas's `toDataURL` and `toBlob` as PNG, as Blink encodes one.
 png.workspace = true
 image.workspace = true
+heifer.workspace = true
 jpeg-encoder.workspace = true
 vello_cpu.workspace = true
 glifo.workspace = true

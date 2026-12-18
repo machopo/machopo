@@ -13,6 +13,7 @@ pub const SUPPORTED_RASTER_IMAGE_MIMES: &[&str] = &[
     "image/pjpeg",
     "image/gif",
     "image/webp",
+    "image/avif",
     "image/bmp",
     "image/x-ms-bmp",
     "image/x-icon",
@@ -47,6 +48,8 @@ pub fn image_mime_for_extension(extension: &str) -> Option<&'static str> {
         Some("image/gif")
     } else if extension.eq_ignore_ascii_case("webp") {
         Some("image/webp")
+    } else if extension.eq_ignore_ascii_case("avif") {
+        Some("image/avif")
     } else if extension.eq_ignore_ascii_case("bmp") {
         Some("image/bmp")
     } else if extension.eq_ignore_ascii_case("ico") {
@@ -75,6 +78,8 @@ mod tests {
             "image/gif",
             "image/webp",
             "Image/WebP",
+            "image/avif",
+            "IMAGE/AVIF",
             "image/bmp",
             "image/x-ms-bmp",
             "image/x-icon",
@@ -110,6 +115,8 @@ mod tests {
             ("gif", Some("image/gif")),
             ("webp", Some("image/webp")),
             ("WEBP", Some("image/webp")),
+            ("avif", Some("image/avif")),
+            ("AVIF", Some("image/avif")),
             ("bmp", Some("image/bmp")),
             ("ico", Some("image/x-icon")),
             ("svg", Some("image/svg+xml")),

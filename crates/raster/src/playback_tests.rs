@@ -364,7 +364,7 @@ fn draws_an_image_scaled_into_its_rect() {
 /// above.
 #[test]
 fn draws_each_format() {
-    use crate::image_decode::tests::{JPEG, bmp};
+    use crate::image_decode::tests::{AVIF, JPEG, bmp};
     let rect = RectF::new(0.0, 0.0, 40.0, 30.0);
     let drawn = draw(
         ImageData::new(bmp(40, 30, [0, 128, 0])),
@@ -375,6 +375,12 @@ fn draws_each_format() {
     let drawn = draw(ImageData::new(JPEG), rect, Size::new(40, 30));
     let [r, g, b, a] = drawn.pixel(20, 15);
     assert!(r <= 3 && (125..=131).contains(&g) && b <= 3 && a == 255);
+    let webp = crate::encode_webp(&[0, 128, 0, 255].repeat(40 * 30), Size::new(40, 30), true)
+        .expect("webp encodes");
+    let drawn = draw(ImageData::new(webp), rect, Size::new(40, 30));
+    assert_eq!(drawn.pixel(20, 15), [0, 128, 0, 255]);
+    let drawn = draw(ImageData::new(AVIF), rect, Size::new(40, 30));
+    assert_eq!(drawn.pixel(20, 15), [0, 128, 0, 255]);
 }
 
 /// A JPEG whose EXIF orientation turns it a quarter is drawn turned,

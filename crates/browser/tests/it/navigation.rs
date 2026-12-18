@@ -2645,10 +2645,8 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
     /// What `<img srcset>` and `<picture>` select, and their natural and
     /// laid-out sizes (the density-corrected ones), as Chrome 152 does at
     /// 800×457 at 1x, then at 500×457 once resized (it selects again),
-    /// then once a `<source>`'s `media` stops matching. Each line is what
-    /// Chrome logged there, but for one: Chrome decodes AVIF, so its
-    /// `<picture>` takes the `type="image/avif"` source; machopo skips it for
-    /// the PNG one after.
+    /// then once a `<source>`'s `media` stops matching. Each line matches what
+    /// Chrome logged there, including `<picture>` selecting `type="image/avif"`.
     ///
     /// Once resized, `c4`, `c5` and `c8` keep the denser candidate already
     /// loaded (`w800.png`, `p300.png`) instead of fetching the one their
@@ -2669,7 +2667,7 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
             r#"c4=["w400.png",40,30,40,30,true]"#,
             r#"c5=["w200.png",30,22,30,23,true]"#,
             r#"c6=["wide.png",40,30,40,30,true]"#,
-            r#"c7=["png.png",40,30,40,30,true]"#,
+            r#"c7=["avif.png",40,30,40,30,true]"#,
             r#"c8=["p300.png",40,30,40,30,true]"#,
             r#"c9=["s.png",40,30,40,30,true]"#,
             r#"c10=["",0,0,0,0,true]"#,
@@ -2686,7 +2684,7 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
             r#"c4=["w800.png",5,3,5,4,true]"#,
             r#"c5=["w800.png",7,5,8,6,true]"#,
             r#"c6=["narrow.png",40,30,40,30,true]"#,
-            r#"c7=["png.png",40,30,40,30,true]"#,
+            r#"c7=["avif.png",40,30,40,30,true]"#,
             r#"c8=["p300.png",13,10,13,10,true]"#,
             r#"c9=["s.png",40,30,40,30,true]"#,
             r#"c10=["",0,0,0,0,true]"#,
@@ -2720,7 +2718,7 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
             r#"c4=["w800.png",20,15,20,15,true]"#,
             r#"c5=["w400.png",15,11,15,11,true]"#,
             r#"c6=["wide.png",40,30,40,30,true]"#,
-            r#"c7=["png.png",40,30,40,30,true]"#,
+            r#"c7=["avif.png",40,30,40,30,true]"#,
             r#"c8=["p600.png",20,15,20,15,true]"#,
             r#"c9=["s.png",40,30,40,30,true]"#,
             r#"c10=["",0,0,0,0,true]"#,

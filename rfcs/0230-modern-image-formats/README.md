@@ -187,12 +187,13 @@
 4. **全路徑格式協商統一對齊（`4A`）**：將 `<picture><source type>`、`image-set(type())`、HTTP `Accept`（`Image` 與 `Document`/`Iframe`）與 `file:` MIME 收斂並對齊所有實際可解碼格式（含既有漏列的 BMP、ICO、APNG）。
 5. **第 1 階段圖片 MIME 單一來源位置（`1-1A`）**：於 `crates/site` 新增輕量圖片 MIME 模組，對齊 Chromium `IsSupportedImageMimeType`／`IsSupportedImageResourceMIMEType`（第 1 段涵蓋 `image/png`、`image/apng`、`image/x-png`、`image/jpeg`、`image/jpg`、`image/pjpeg`、`image/gif`、`image/webp`、`image/bmp`、`image/x-ms-bmp`、`image/x-icon`、`image/vnd.microsoft.icon` 與資源表 `image/svg+xml`），供 `dom_api`、`computed_style` 與 `net` 共用，零新增依賴邊。
 6. **第 1 階段 HTTP `Accept` 標頭字串（`1-2A`）**：直接採用 Chromium 結構並先省略第 2 階段才加入的 `image/avif`：`Image` 送 `image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8`，`Document | Iframe` 送 `text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8`（不含 `signed-exchange`）。
+7. **第 2 階段純 Rust AVIF 解碼路線（`2-1A`）**：以寬鬆授權純 Rust crate 實作 AVIF 標頭量測與像素解碼，維持 `crates/raster` 純 safe Rust 零 `unsafe`、零系統 C 函式庫與無 `nasm` 依賴。實測結果：`avif-decode 3.0.0` 無條件啟用 `rav1d` 預設 `asm` feature（在 `x86_64` 強制要求外部 `nasm >= 2.14` 且無 safe Rust API），而 `avif-parse 2.1.0` 拒絕 `grid` 拼貼 AVIF；改選 `heifer 1.7.0`（`default-features = false, features = ["avif"]`），全堆疊（`heifer`、`heifer-av1-dec`、`heifer-isobmff`）採 `MIT OR Apache-2.0`、`#![forbid(unsafe_code)]`、零 build script、零外部 C/`nasm` 與零額外遞移依賴，且原生支援 8/10/12-bit、alpha、`grid`、`iovl`、`clap`、`irot`、`imir`、`lsel`、ICC/`nclx` sRGB 轉換與 DoS 上限。
+8. **第 2 階段 AVIF 格式協商對齊（`2-2A`）**：AVIF 解碼就緒後同步於 `crates/site` 加入 `"image/avif"` 與副檔名 `"avif"`、於 `net` 的 `Image` 與 `Document`/`Iframe` `Accept` 最前補上 `image/avif,`，更新 `crates/browser/tests/it/navigation.rs` 對齊 Chrome 選擇 `type="image/avif"`，並納管靜態 AVIF WPT。
 
 ## 待決定
 
 各階段開工前逐段確認以下細部實作選擇：
 
-- **第 2 階段**：純 Rust AVIF 解碼 crate 實測比較（`avif-parse`／`mp4parse`＋無 `asm` `rav1d` 自組管線 vs `avif-decode`）對 `grid` 拼磚、`irot`/`imir`、alpha、10/12-bit 色彩轉換與純標頭 `image_size()` 的完整度與防禦邊界。
 - **第 3 階段**：`VelloCache` 解碼快取記憶體上限值與多執行緒 raster worker 下的淘汰鎖設計；動圖順序解碼狀態與單圖影格快取策略；最小影格延遲夾限門檻；以及是否順帶支援 Animated AVIF（`avis`）。
 - **第 4 階段**：相同圖片 URL 跨多元素共享動圖時間軸的範圍、離屏與隱藏分頁恢復播放時是否重置或跳格同步，以及 `about:demo` 與 WPT 納管清單。
 
