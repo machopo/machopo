@@ -2213,6 +2213,50 @@
         measure();
       })();
     </script>
+    <div class="script" id="scroll-experience-demo">
+      <p>Scroll experience: compositor-driven smooth scrolling, <code>scrollend</code> events,
+         and high-contrast overlay scrollbars (hover the right edge of the viewport or the box
+         below to expand, click the track to page, or drag the thumb).</p>
+      <div id="se-box" class="scroller" style="width: 360px; height: 120px; margin: 8px 0">
+        <div class="a">Row 1 — hover the right edge for the overlay scrollbar</div>
+        <div class="b">Row 2</div>
+        <div class="a">Row 3</div>
+        <div class="b">Row 4</div>
+        <div class="a">Row 5</div>
+        <div class="b">Row 6</div>
+        <div class="a">Row 7</div>
+        <div class="b">Row 8</div>
+        <div class="a">Row 9</div>
+        <div class="b">Row 10</div>
+        <div class="a">Row 11</div>
+        <div class="b">Row 12</div>
+        <div class="a">Row 13</div>
+        <div class="b">Row 14</div>
+        <div class="a">Row 15</div>
+      </div>
+      <p>
+        <button id="se-smooth-btn" type="button">Smooth scroll box to 320px</button>
+        <button id="se-top-btn" type="button">Smooth back to top</button>
+        <span id="se-note">scrollTop=0, scrollend=0</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        const box = document.getElementById("se-box");
+        const note = document.getElementById("se-note");
+        let scrollends = 0;
+        box.addEventListener("scrollend", () => {
+          scrollends++;
+          note.textContent = `scrollTop=${Math.round(box.scrollTop)}, scrollend=${scrollends}`;
+        });
+        document.getElementById("se-smooth-btn").addEventListener("click", () => {
+          box.scrollTo({ top: 320, behavior: "smooth" });
+        });
+        document.getElementById("se-top-btn").addEventListener("click", () => {
+          box.scrollTo({ top: 0, behavior: "smooth" });
+        });
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

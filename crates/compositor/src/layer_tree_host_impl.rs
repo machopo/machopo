@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -6,6 +6,7 @@ use base::SequenceNumber;
 use base::numerics::{clamp_ceil, clamp_floor};
 use compositor_paint::{ImageFilter, MAX_BLUR_SIGMA};
 use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
+use protocol::input::{InputEvent, MouseButton};
 use protocol::viz::{
     BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
     FilterOperation, HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId,
@@ -15,6 +16,12 @@ use protocol::viz::{
 use raster::PlaybackParams;
 
 use crate::DocumentId;
+use crate::input_handler::{EventDisposition, InputOutcome};
+use crate::overlay_scrollbar::{
+    AxisGeometry, OverlayScrollbarController, SCROLLBAR_PAGE_RATIO,
+    SCROLLBAR_THUMB_CORE_ACTIVE_COLOR, SCROLLBAR_THUMB_CORE_IDLE_COLOR, SCROLLBAR_THUMB_HALO_COLOR,
+    SCROLLBAR_TRACK_COLOR, ScrollbarAxis, ScrollbarPart, ScrollerGeometry,
+};
 use crate::property_trees::{ClipSpace, DrawClips, ScrollHitTest};
 use crate::proxy_impl::CompositorScrollDelta;
 use crate::scroll_animator::{
@@ -24,7 +31,7 @@ use crate::synced_scroll_offset::SyncedScrollOffset;
 use crate::{
     ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerProperties, LayerTreeFrameSink,
     LayerTreeSettings, PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId,
-    ScrollOffsets, SurfaceLayer, SwapPromise,
+    ScrollOffsets, ScrollTreeNode, SurfaceLayer, SwapPromise, TransformNodeId,
 };
 
 /// Outcome of [`LayerTreeHostImpl::scroll_from`] or smooth scroll: whether any
@@ -35,6 +42,16 @@ pub(crate) struct ScrollResult {
     pub moved: bool,
     pub remaining: PointF,
     pub moved_targets: Vec<ElementId>,
+}
+
+/// Result of hit-testing a viewport CSS-px coordinate against overlay scrollbar
+/// hot zones.
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarHit {
+    element: ElementId,
+    geometry: AxisGeometry,
+    part: ScrollbarPart,
+    local_axis_pos: f32,
 }
 
 /// Everything the main thread hands over at commit
@@ -63,6 +80,9 @@ pub(crate) struct CommitState {
     /// The viewport as a scroller; `None` until the main thread has laid
     /// a document out, and for hosts that don't scroll.
     pub viewport_scroll_node: Option<ScrollNode>,
+    /// Whether the document root's inline direction is RTL (placing the
+    /// viewport vertical overlay scrollbar on the left edge).
+    pub viewport_is_rtl: bool,
     /// Low-priority 1-frame lookahead hints (`(image_id, next_frame_index)`)
     /// for visible active animated images.
     pub animated_next_frames: Vec<(u64, u32)>,
@@ -565,6 +585,7 @@ struct LayerTreeImpl {
     local_surface_id: LocalSurfaceId,
     document_id: DocumentId,
     viewport_scroll_node: Option<ScrollNode>,
+    viewport_is_rtl: bool,
     root_scroll_origin: PointF,
     source_frame_number: u64,
 }
@@ -649,6 +670,9 @@ pub struct LayerTreeHostImpl {
     /// Smooth scroll curves, wheel-gesture `scrollend` tracking, and completed
     /// `scrollend` targets for the active document.
     animator: ScrollAnimator,
+    /// Compositor-native overlay scrollbar visibility, fade-out, hover, and
+    /// active thumb drag state.
+    overlay_scrollbars: OverlayScrollbarController,
     /// The viewport's offset, in physical pixels, and the containers', the
     /// tiles were last prepared for: a scroll since may need others.
     tiles_prepared_for: Option<(PointF, ScrollOffsets)>,
@@ -744,6 +768,7 @@ impl LayerTreeHostImpl {
             scroll: SyncedScrollOffset::default(),
             container_scrolls: HashMap::new(),
             animator: ScrollAnimator::default(),
+            overlay_scrollbars: OverlayScrollbarController::default(),
             tiles_prepared_for: None,
             tiles_prepared: TilesPrepared::default(),
             needs_prepaint: false,
@@ -855,11 +880,20 @@ impl LayerTreeHostImpl {
             self.scroll.reset(state.root_scroll_offset);
             self.container_scrolls.clear();
             self.animator.reset();
+            self.overlay_scrollbars.reset();
         } else {
+            let prev_root = self.scroll.current();
             self.scroll.push_from_main(
                 state.root_scroll_offset,
                 state.viewport_scroll_node.as_ref(),
             );
+            if same_document
+                && self.settings.overlay_scrollbars
+                && self.scroll.current() != prev_root
+                && self.overlay_scrollbars.on_scroll(ElementId::VIEWPORT, now)
+            {
+                self.damage = Damage::Full;
+            }
         }
         // Each container in the scroll tree likewise. One that left it (no
         // longer a layer, or gone) takes along what was scrolled here and
@@ -871,14 +905,39 @@ impl LayerTreeHostImpl {
                 .get(&node.element)
                 .copied()
                 .unwrap_or_default();
+            let prev_offset = self
+                .container_scrolls
+                .get(&node.element)
+                .map(SyncedScrollOffset::current);
             let mut scroll = self
                 .container_scrolls
                 .remove(&node.element)
                 .unwrap_or_default();
             scroll.push_from_main(base, Some(&node.scroller));
+            if same_document
+                && self.settings.overlay_scrollbars
+                && prev_offset.unwrap_or_default() != scroll.current()
+                && self.overlay_scrollbars.on_scroll(node.element, now)
+            {
+                self.damage = Damage::Full;
+            }
             container_scrolls.insert(node.element, scroll);
         }
         self.container_scrolls = container_scrolls;
+        if self.settings.overlay_scrollbars {
+            let mut live: HashSet<ElementId> = state
+                .property_trees
+                .scroll
+                .iter()
+                .map(|node| node.element)
+                .collect();
+            if state.viewport_scroll_node.is_some() {
+                live.insert(ElementId::VIEWPORT);
+            }
+            if self.overlay_scrollbars.reconcile(&live) {
+                self.damage = Damage::Full;
+            }
+        }
         self.swap_promises.extend(state.swap_promises);
         let root_scroll_base = state.root_scroll_offset;
         let container_bases = state.scroll_offsets;
@@ -894,6 +953,7 @@ impl LayerTreeHostImpl {
             local_surface_id: state.local_surface_id,
             document_id: state.document_id,
             viewport_scroll_node: state.viewport_scroll_node,
+            viewport_is_rtl: state.viewport_is_rtl,
             root_scroll_origin: state.root_scroll_origin,
             source_frame_number: state.source_frame_number,
         });
@@ -938,6 +998,7 @@ impl LayerTreeHostImpl {
             && previous.background_color == state.background_color
             && previous.gutter_color == state.gutter_color
             && previous.embed_epoch == state.embed_epoch
+            && previous.viewport_is_rtl == state.viewport_is_rtl
             && previous.property_trees == state.property_trees
             && previous.layers.len() == layers.len()
             && previous.layers.iter().zip(layers).all(|(was, is)| {
@@ -1203,6 +1264,44 @@ impl LayerTreeHostImpl {
         self.settings.smooth_scroll_gestures
     }
 
+    /// Whether compositor-native overlay scrollbars are enabled for this host.
+    pub(crate) fn overlay_scrollbars_enabled(&self) -> bool {
+        self.settings.overlay_scrollbars
+    }
+
+    /// Whether any overlay scrollbar is currently fading out (needs vsync ticks).
+    pub(crate) fn has_active_scrollbar_fade(&self) -> bool {
+        self.settings.overlay_scrollbars && self.overlay_scrollbars.has_active_fade()
+    }
+
+    /// Earliest instant an idle visible overlay scrollbar will begin fading out.
+    pub(crate) fn scrollbar_deadline(&self) -> Option<Instant> {
+        self.settings
+            .overlay_scrollbars
+            .then(|| self.overlay_scrollbars.next_fade_deadline())
+            .flatten()
+    }
+
+    /// Whether the pointer is hovering or dragging an overlay scrollbar and
+    /// should show the default arrow cursor (`CursorType::Pointer`).
+    pub(crate) fn scrollbar_wants_default_cursor(&self) -> bool {
+        self.settings.overlay_scrollbars && self.overlay_scrollbars.is_pointer_over_or_dragging()
+    }
+
+    /// Advances overlay scrollbar fade-out delays and animations to `now`.
+    /// Returns `true` if visual state changed and requires a redraw.
+    pub(crate) fn tick_overlay_scrollbars(&mut self, now: Instant) -> bool {
+        if !self.settings.overlay_scrollbars {
+            return false;
+        }
+        if self.overlay_scrollbars.tick(now) {
+            self.damage = Damage::Full;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether any compositor smooth scroll animation is active.
     pub(crate) fn has_active_scroll_animations(&self) -> bool {
         self.animator.has_active_animations()
@@ -1236,18 +1335,31 @@ impl LayerTreeHostImpl {
         };
         let scroll = &mut self.scroll;
         let container_scrolls = &mut self.container_scrolls;
-        self.animator.tick(now, |target, pos| match target {
-            SmoothScrollTarget::Viewport => tree
-                .viewport_scroll_node
-                .is_some_and(|node| scroll.scroll_to_clamped(&node, pos)),
-            SmoothScrollTarget::Container(id) => tree
-                .property_trees
-                .scroll
-                .iter()
-                .find(|node| node.element == id)
-                .zip(container_scrolls.get_mut(&id))
-                .is_some_and(|(node, synced)| synced.scroll_to_clamped(&node.scroller, pos)),
-        })
+        let overlay_scrollbars = &mut self.overlay_scrollbars;
+        let show_scrollbars = self.settings.overlay_scrollbars;
+        let mut bar_revealed = false;
+        let moved = self.animator.tick(now, |target, pos| {
+            let changed = match target {
+                SmoothScrollTarget::Viewport => tree
+                    .viewport_scroll_node
+                    .is_some_and(|node| scroll.scroll_to_clamped(&node, pos)),
+                SmoothScrollTarget::Container(id) => tree
+                    .property_trees
+                    .scroll
+                    .iter()
+                    .find(|node| node.element == id)
+                    .zip(container_scrolls.get_mut(&id))
+                    .is_some_and(|(node, synced)| synced.scroll_to_clamped(&node.scroller, pos)),
+            };
+            if changed && show_scrollbars {
+                bar_revealed |= overlay_scrollbars.on_scroll(target.element_id(), now);
+            }
+            changed
+        });
+        if bar_revealed {
+            self.damage = Damage::Full;
+        }
+        moved
     }
 
     /// Reconciles active animations against the newly committed `pending_tree`
@@ -1306,12 +1418,26 @@ impl LayerTreeHostImpl {
                     if dest == current && self.animator.active_target(cmd.target).is_none() {
                         continue;
                     }
-                    if !self
+                    if self
                         .animator
                         .start_or_retarget(cmd.target, current, dest, now)
-                        && synced.scroll_to_clamped(&node, dest)
                     {
+                        if self.settings.overlay_scrollbars
+                            && self
+                                .overlay_scrollbars
+                                .on_scroll(cmd.target.element_id(), now)
+                        {
+                            self.damage = Damage::Full;
+                        }
+                    } else if synced.scroll_to_clamped(&node, dest) {
                         self.animator.push_scrollend(cmd.target.element_id());
+                        if self.settings.overlay_scrollbars
+                            && self
+                                .overlay_scrollbars
+                                .on_scroll(cmd.target.element_id(), now)
+                        {
+                            self.damage = Damage::Full;
+                        }
                     }
                 }
                 SmoothScrollOp::AnimateBy(delta) => {
@@ -1328,13 +1454,28 @@ impl LayerTreeHostImpl {
                     let current = synced.current();
                     let mut dest = self.animator.active_target(cmd.target).unwrap_or(current);
                     let mut rest = delta;
-                    if node.scroll_by(&mut dest, &mut rest)
-                        && !self
+                    if node.scroll_by(&mut dest, &mut rest) {
+                        if self
                             .animator
                             .start_or_retarget(cmd.target, current, dest, now)
-                        && synced.scroll_to_clamped(&node, dest)
-                    {
-                        self.animator.push_scrollend(cmd.target.element_id());
+                        {
+                            if self.settings.overlay_scrollbars
+                                && self
+                                    .overlay_scrollbars
+                                    .on_scroll(cmd.target.element_id(), now)
+                            {
+                                self.damage = Damage::Full;
+                            }
+                        } else if synced.scroll_to_clamped(&node, dest) {
+                            self.animator.push_scrollend(cmd.target.element_id());
+                            if self.settings.overlay_scrollbars
+                                && self
+                                    .overlay_scrollbars
+                                    .on_scroll(cmd.target.element_id(), now)
+                            {
+                                self.damage = Damage::Full;
+                            }
+                        }
                     }
                 }
             }
@@ -1408,6 +1549,13 @@ impl LayerTreeHostImpl {
             moved = true;
             moved_targets.push(ElementId::VIEWPORT);
         }
+        if self.settings.overlay_scrollbars {
+            for &target in &moved_targets {
+                if self.overlay_scrollbars.on_scroll(target, now) {
+                    self.damage = Damage::Full;
+                }
+            }
+        }
         self.animator.on_wheel_event(phase, &moved_targets, now);
         ScrollResult {
             moved,
@@ -1469,10 +1617,579 @@ impl LayerTreeHostImpl {
                 }
             }
         }
+        if self.settings.overlay_scrollbars {
+            for &target in &moved_targets {
+                if self.overlay_scrollbars.on_scroll(target, now) {
+                    self.damage = Damage::Full;
+                }
+            }
+        }
         ScrollResult {
             moved,
             remaining: rest,
             moved_targets,
+        }
+    }
+
+    /// Computes overlay scrollbar geometry for the root viewport in viewport
+    /// CSS pixels, if the viewport has any user-scrollable overflow.
+    fn viewport_scrollbar_geometry(&self, tree: &LayerTreeImpl) -> Option<ScrollerGeometry> {
+        let scroller = tree.viewport_scroll_node?;
+        let scale = if tree.device_scale_factor.is_finite() && tree.device_scale_factor > 0.0 {
+            tree.device_scale_factor
+        } else {
+            1.0
+        };
+        let vp_px = tree.viewport_size.to_f32();
+        let viewport_css = RectF::new(0.0, 0.0, vp_px.width / scale, vp_px.height / scale);
+        let container = RectF::from_size(scroller.container_bounds).intersect(&viewport_css);
+        let expanded = self.overlay_scrollbars.expanded_axis(ElementId::VIEWPORT);
+        let geom = ScrollerGeometry::compute(
+            container,
+            scroller,
+            self.scroll.current(),
+            tree.viewport_is_rtl,
+            expanded,
+        );
+        (geom.vertical.is_some() || geom.horizontal.is_some()).then_some(geom)
+    }
+
+    /// Computes overlay scrollbar geometry for one composited scroll container
+    /// in its `node.transform` CSS-pixel space.
+    fn container_scrollbar_geometry(&self, node: &ScrollTreeNode) -> Option<ScrollerGeometry> {
+        let offset = self
+            .container_scrolls
+            .get(&node.element)
+            .map_or(PointF::default(), SyncedScrollOffset::current);
+        let expanded = self.overlay_scrollbars.expanded_axis(node.element);
+        let geom =
+            ScrollerGeometry::compute(node.container, node.scroller, offset, node.is_rtl, expanded);
+        (geom.vertical.is_some() || geom.horizontal.is_some()).then_some(geom)
+    }
+
+    fn current_scroll_offset(&self, element: ElementId) -> PointF {
+        if element == ElementId::VIEWPORT {
+            self.scroll.current()
+        } else {
+            self.container_scrolls
+                .get(&element)
+                .map_or(PointF::default(), SyncedScrollOffset::current)
+        }
+    }
+
+    /// Maps `point` (viewport CSS px) into `transform`'s CSS-px space, handling
+    /// both document-scrolled and `position: fixed` transforms.
+    fn point_in_transform(
+        tree: &LayerTreeImpl,
+        transform: TransformNodeId,
+        point: PointF,
+        doc_at: PointF,
+        offsets: &ScrollOffsets,
+    ) -> Option<PointF> {
+        let sample = if tree.property_trees.is_fixed(transform) {
+            point
+        } else {
+            doc_at
+        };
+        tree.property_trees.point_in(transform, sample, offsets)
+    }
+
+    /// Checks whether `point` (viewport CSS px) lies inside `clip` and every
+    /// ancestor clip along its chain.
+    fn clips_contain_viewport(
+        tree: &LayerTreeImpl,
+        mut clip: ClipNodeId,
+        point: PointF,
+        doc_at: PointF,
+        offsets: &ScrollOffsets,
+    ) -> bool {
+        let trees = &tree.property_trees;
+        loop {
+            let Some(node) = trees.clip.get(clip.0) else {
+                return true;
+            };
+            if let Some(rect) = node.rect {
+                let inside = Self::point_in_transform(tree, node.transform, point, doc_at, offsets)
+                    .is_some_and(|local| {
+                        rect.contains(local)
+                            && node.paths.as_ref().is_none_or(|paths| {
+                                paths
+                                    .iter()
+                                    .any(|path| path.contains(local, path.fill_rule()))
+                            })
+                    });
+                if !inside {
+                    return false;
+                }
+            }
+            match node.parent {
+                Some(parent) => clip = parent,
+                None => return true,
+            }
+        }
+    }
+
+    /// Hit-tests `point` (viewport CSS px) against overlay scrollbar hot zones:
+    /// root viewport first (always topmost), then composited containers in
+    /// reverse scroll-tree order unless occluded by
+    /// `main_thread_scroll_hit_test_region`.
+    fn scrollbar_hit_test(&self, point: PointF) -> Option<ScrollbarHit> {
+        let tree = self.scrollable_tree()?;
+        if let Some(geom) = self.viewport_scrollbar_geometry(tree)
+            && let Some((axis_geom, part)) = geom.hit_test(point)
+        {
+            return Some(ScrollbarHit {
+                element: ElementId::VIEWPORT,
+                geometry: axis_geom,
+                part,
+                local_axis_pos: axis_geom.pointer_axis_pos(point),
+            });
+        }
+        let trees = &tree.property_trees;
+        if trees.scroll.is_empty() {
+            return None;
+        }
+        let offset = Self::viewport_offset(self.scroll.current(), tree);
+        let doc_at = PointF::new(point.x + offset.x, point.y + offset.y);
+        let drawn_offsets = self.drawn_offsets(tree);
+        // Any element painted over a composited scroll container (modal, fixed
+        // overlay, non-composited scroller) records itself in the main-thread
+        // scroll hit-test regions; yield container scrollbars there.
+        if trees
+            .main_thread_scroll_hit_test_region
+            .iter()
+            .any(|rect| rect.contains(doc_at))
+        {
+            return None;
+        }
+        for sticky in &trees.sticky_regions {
+            if trees.is_backface_culled(sticky.transform, &drawn_offsets)
+                || trees.is_singular(sticky.transform, &drawn_offsets)
+            {
+                continue;
+            }
+            if Self::point_in_transform(tree, sticky.transform, point, doc_at, &drawn_offsets)
+                .is_some_and(|local| {
+                    sticky
+                        .main_thread_scroll_hit_test_region
+                        .iter()
+                        .any(|rect| rect.contains(local))
+                })
+            {
+                return None;
+            }
+        }
+        for node in trees.scroll.iter().rev() {
+            if !trees.is_effect_drawn(node.effect)
+                || trees.is_backface_culled(node.transform, &drawn_offsets)
+                || trees.is_singular(node.transform, &drawn_offsets)
+            {
+                continue;
+            }
+            let Some(local) =
+                Self::point_in_transform(tree, node.transform, point, doc_at, &drawn_offsets)
+            else {
+                continue;
+            };
+            if !node.container.contains(local) {
+                continue;
+            }
+            let clip_to_check = if node.overflow_clip != ClipNodeId(0) {
+                node.overflow_clip
+            } else {
+                node.clip
+            };
+            if !Self::clips_contain_viewport(tree, clip_to_check, point, doc_at, &drawn_offsets) {
+                continue;
+            }
+            // Check ancestor scrollers' covering regions (e.g. a sibling painted
+            // later inside an outer composited scroller covering this inner one).
+            let mut occluded = false;
+            let mut anc = node.parent;
+            while let Some(anc_id) = anc {
+                let Some(anc_node) = trees.scroll.get(anc_id.0) else {
+                    break;
+                };
+                if Self::point_in_transform(
+                    tree,
+                    anc_node.scroll_translation,
+                    point,
+                    doc_at,
+                    &drawn_offsets,
+                )
+                .is_some_and(|anc_local| {
+                    anc_node
+                        .main_thread_scroll_hit_test_region
+                        .iter()
+                        .any(|rect| rect.contains(anc_local))
+                }) {
+                    occluded = true;
+                    break;
+                }
+                anc = anc_node.parent;
+            }
+            if occluded {
+                continue;
+            }
+            if let Some(geom) = self.container_scrollbar_geometry(node)
+                && let Some((axis_geom, part)) = geom.hit_test(local)
+            {
+                return Some(ScrollbarHit {
+                    element: node.element,
+                    geometry: axis_geom,
+                    part,
+                    local_axis_pos: axis_geom.pointer_axis_pos(local),
+                });
+            }
+        }
+        None
+    }
+
+    /// Maps `point` (viewport CSS px) to `element`'s local CSS-px coordinate
+    /// along `axis` during an active thumb drag.
+    fn drag_pointer_axis_pos(
+        &self,
+        element: ElementId,
+        axis: ScrollbarAxis,
+        point: PointF,
+    ) -> Option<f32> {
+        let local = if element == ElementId::VIEWPORT {
+            point
+        } else {
+            let tree = self.scrollable_tree()?;
+            let node = tree
+                .property_trees
+                .scroll
+                .iter()
+                .find(|n| n.element == element)?;
+            let offset = Self::viewport_offset(self.scroll.current(), tree);
+            let doc_at = PointF::new(point.x + offset.x, point.y + offset.y);
+            let drawn_offsets = self.drawn_offsets(tree);
+            Self::point_in_transform(tree, node.transform, point, doc_at, &drawn_offsets)?
+        };
+        Some(match axis {
+            ScrollbarAxis::Vertical => local.y,
+            ScrollbarAxis::Horizontal => local.x,
+        })
+    }
+
+    /// Applies an absolute scroll coordinate along `axis` to `element`,
+    /// preserving the orthogonal axis and canceling any active smooth curve on
+    /// `element`. Returns `true` if the scroll offset changed.
+    fn drag_scroll_to(&mut self, element: ElementId, axis: ScrollbarAxis, target_pos: f32) -> bool {
+        let Some(tree) = self.scrollable_tree() else {
+            return false;
+        };
+        let (scroller, anim_target) = if element == ElementId::VIEWPORT {
+            let Some(scroller) = tree.viewport_scroll_node else {
+                return false;
+            };
+            (scroller, SmoothScrollTarget::Viewport)
+        } else {
+            let Some(node) = tree
+                .property_trees
+                .scroll
+                .iter()
+                .find(|n| n.element == element)
+            else {
+                return false;
+            };
+            (node.scroller, SmoothScrollTarget::Container(element))
+        };
+        let synced = if element == ElementId::VIEWPORT {
+            Some(&mut self.scroll)
+        } else {
+            self.container_scrolls.get_mut(&element)
+        };
+        let Some(synced) = synced else {
+            return false;
+        };
+        let current = synced.current();
+        let next = match axis {
+            ScrollbarAxis::Vertical => PointF::new(current.x, target_pos),
+            ScrollbarAxis::Horizontal => PointF::new(target_pos, current.y),
+        };
+        self.animator.cancel_animation_only(anim_target);
+        synced.scroll_to_clamped(&scroller, next)
+    }
+
+    /// Scrolls `element` alone (no scroll chaining) by one page `delta` after a
+    /// scrollbar track click, smoothly when `smooth_scroll_gestures` is enabled
+    /// or instantaneously otherwise.
+    fn page_scroll_scroller(&mut self, element: ElementId, delta: PointF, now: Instant) -> bool {
+        let Some(tree) = self.scrollable_tree() else {
+            return false;
+        };
+        let (scroller, anim_target) = if element == ElementId::VIEWPORT {
+            let Some(scroller) = tree.viewport_scroll_node else {
+                return false;
+            };
+            (scroller, SmoothScrollTarget::Viewport)
+        } else {
+            let Some(node) = tree
+                .property_trees
+                .scroll
+                .iter()
+                .find(|n| n.element == element)
+            else {
+                return false;
+            };
+            (node.scroller, SmoothScrollTarget::Container(element))
+        };
+        let smooth = self.settings.smooth_scroll_gestures;
+        let synced = if element == ElementId::VIEWPORT {
+            Some(&mut self.scroll)
+        } else {
+            self.container_scrolls.get_mut(&element)
+        };
+        let Some(synced) = synced else {
+            return false;
+        };
+        if smooth {
+            let current = synced.current();
+            let mut dest = self.animator.active_target(anim_target).unwrap_or(current);
+            let mut rest = delta;
+            if !scroller.scroll_by(&mut dest, &mut rest) {
+                return false;
+            }
+            if !self
+                .animator
+                .start_or_retarget(anim_target, current, dest, now)
+            {
+                if synced.scroll_to_clamped(&scroller, dest) {
+                    self.animator.push_scrollend(element);
+                } else {
+                    return false;
+                }
+            }
+            true
+        } else {
+            let mut rest = delta;
+            if synced.scroll_by(&scroller, &mut rest) {
+                self.animator.cancel_animation_only(anim_target);
+                self.animator.push_scrollend(element);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Handles pointer events for compositor-native overlay scrollbars:
+    /// hover reveal/expansion, thumb dragging (surviving `MouseLeave` until
+    /// `MouseUp`), and track page jumps.
+    pub(crate) fn handle_scrollbar_mouse_event(
+        &mut self,
+        event: &InputEvent,
+        now: Instant,
+    ) -> InputOutcome {
+        if let Some(drag) = self.overlay_scrollbars.active_drag() {
+            return match *event {
+                InputEvent::MouseMove { x, y, .. } => {
+                    let point = PointF::new(x, y);
+                    let Some(local_pos) =
+                        self.drag_pointer_axis_pos(drag.element, drag.axis, point)
+                    else {
+                        if let Some((el, moved)) = self.overlay_scrollbars.end_drag(now)
+                            && moved
+                        {
+                            self.animator.push_scrollend(el);
+                        }
+                        self.damage = Damage::Full;
+                        return InputOutcome {
+                            disposition: EventDisposition::DropEvent {
+                                wheel_outcome: None,
+                            },
+                            visual_changed: true,
+                        };
+                    };
+                    let moved = if let Some((el, axis, target)) =
+                        self.overlay_scrollbars.drag_target_offset(local_pos)
+                    {
+                        self.drag_scroll_to(el, axis, target)
+                    } else {
+                        false
+                    };
+                    if moved {
+                        self.overlay_scrollbars.mark_drag_moved();
+                        if self.overlay_scrollbars.on_scroll(drag.element, now) {
+                            self.damage = Damage::Full;
+                        }
+                        InputOutcome {
+                            disposition: EventDisposition::DidHandle {
+                                wheel_outcome: None,
+                            },
+                            visual_changed: false,
+                        }
+                    } else {
+                        InputOutcome {
+                            disposition: EventDisposition::DropEvent {
+                                wheel_outcome: None,
+                            },
+                            visual_changed: false,
+                        }
+                    }
+                }
+                InputEvent::MouseUp {
+                    button: MouseButton::Left,
+                    x,
+                    y,
+                    ..
+                } => {
+                    let prev_expanded = self.overlay_scrollbars.expanded_axis(drag.element);
+                    if let Some((el, moved)) = self.overlay_scrollbars.end_drag(now)
+                        && moved
+                    {
+                        self.animator.push_scrollend(el);
+                    }
+                    let next_hover = self
+                        .scrollbar_hit_test(PointF::new(x, y))
+                        .map(|h| (h.element, h.geometry.axis));
+                    let mut visual_changed = self.overlay_scrollbars.on_hover(next_hover, now);
+                    if self.overlay_scrollbars.expanded_axis(drag.element) != prev_expanded {
+                        visual_changed = true;
+                    }
+                    if visual_changed {
+                        self.damage = Damage::Full;
+                    }
+                    InputOutcome {
+                        disposition: EventDisposition::DropEvent {
+                            wheel_outcome: None,
+                        },
+                        visual_changed,
+                    }
+                }
+                // Leaving the window during a thumb drag does not cancel the
+                // drag (`BrowserView` / `InputRouter` keep mouse capture until
+                // `MouseUp`), while forwarding lets the main thread clear page
+                // `:hover` cleanly.
+                InputEvent::MouseLeave => {
+                    let _ = self.overlay_scrollbars.on_hover(None, now);
+                    InputOutcome {
+                        disposition: EventDisposition::DidNotHandle { cancelable: true },
+                        visual_changed: false,
+                    }
+                }
+                _ => InputOutcome {
+                    disposition: EventDisposition::DropEvent {
+                        wheel_outcome: None,
+                    },
+                    visual_changed: false,
+                },
+            };
+        }
+
+        match *event {
+            InputEvent::MouseMove { x, y, .. } => {
+                let hit = self.scrollbar_hit_test(PointF::new(x, y));
+                let next_hover = hit.map(|h| (h.element, h.geometry.axis));
+                let visual_changed = self.overlay_scrollbars.on_hover(next_hover, now);
+                if visual_changed {
+                    self.damage = Damage::Full;
+                }
+                let disposition = if hit.is_some() {
+                    EventDisposition::DropEvent {
+                        wheel_outcome: None,
+                    }
+                } else {
+                    EventDisposition::DidNotHandle { cancelable: true }
+                };
+                InputOutcome {
+                    disposition,
+                    visual_changed,
+                }
+            }
+            InputEvent::MouseLeave => {
+                let visual_changed = self.overlay_scrollbars.on_hover(None, now);
+                if visual_changed {
+                    self.damage = Damage::Full;
+                }
+                InputOutcome {
+                    disposition: EventDisposition::DidNotHandle { cancelable: true },
+                    visual_changed,
+                }
+            }
+            InputEvent::MouseDown {
+                button: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => {
+                let Some(hit) = self.scrollbar_hit_test(PointF::new(x, y)) else {
+                    return EventDisposition::DidNotHandle { cancelable: true }.into();
+                };
+                // Only capture clicks when the overlay scrollbar is visible
+                // (revealed by prior hover or scrolling) so direct clicks near
+                // edges on hidden scrollbars are never hijacked.
+                if self.overlay_scrollbars.opacity(hit.element) <= 0.0 {
+                    return EventDisposition::DidNotHandle { cancelable: true }.into();
+                }
+                match hit.part {
+                    ScrollbarPart::Thumb => {
+                        let current = self.current_scroll_offset(hit.element);
+                        let scroll_start = match hit.geometry.axis {
+                            ScrollbarAxis::Vertical => current.y,
+                            ScrollbarAxis::Horizontal => current.x,
+                        };
+                        let anim_target = if hit.element == ElementId::VIEWPORT {
+                            SmoothScrollTarget::Viewport
+                        } else {
+                            SmoothScrollTarget::Container(hit.element)
+                        };
+                        self.animator.cancel_animation_only(anim_target);
+                        let mut visual_changed = self.overlay_scrollbars.begin_drag(
+                            hit.element,
+                            hit.geometry.axis,
+                            hit.local_axis_pos,
+                            scroll_start,
+                            hit.geometry.max_scroll,
+                            hit.geometry.movable_length,
+                        );
+                        visual_changed |= self
+                            .overlay_scrollbars
+                            .on_hover(Some((hit.element, hit.geometry.axis)), now);
+                        if visual_changed {
+                            self.damage = Damage::Full;
+                        }
+                        InputOutcome {
+                            disposition: EventDisposition::DropEvent {
+                                wheel_outcome: None,
+                            },
+                            visual_changed,
+                        }
+                    }
+                    ScrollbarPart::TrackBeforeThumb | ScrollbarPart::TrackAfterThumb => {
+                        let step = (hit.geometry.visible_length * SCROLLBAR_PAGE_RATIO).max(1.0);
+                        let signed = match hit.part {
+                            ScrollbarPart::TrackBeforeThumb => -step,
+                            ScrollbarPart::TrackAfterThumb => step,
+                            ScrollbarPart::Thumb => 0.0,
+                        };
+                        let delta = match hit.geometry.axis {
+                            ScrollbarAxis::Vertical => PointF::new(0.0, signed),
+                            ScrollbarAxis::Horizontal => PointF::new(signed, 0.0),
+                        };
+                        if self.page_scroll_scroller(hit.element, delta, now) {
+                            self.overlay_scrollbars.on_scroll(hit.element, now);
+                            self.damage = Damage::Full;
+                            InputOutcome {
+                                disposition: EventDisposition::DidHandle {
+                                    wheel_outcome: None,
+                                },
+                                visual_changed: false,
+                            }
+                        } else {
+                            InputOutcome {
+                                disposition: EventDisposition::DropEvent {
+                                    wheel_outcome: None,
+                                },
+                                visual_changed: false,
+                            }
+                        }
+                    }
+                }
+            }
+            _ => EventDisposition::DidNotHandle { cancelable: true }.into(),
         }
     }
 
@@ -2817,16 +3534,48 @@ impl LayerTreeHostImpl {
         let scroll = self.scroll_offset_in_pixels(tree);
         let offsets = self.drawn_offsets(tree);
         let scale = tree.device_scale_factor;
+        let groups = render_surfaces(tree);
+        let container_scrollbars = if self.settings.overlay_scrollbars {
+            self.schedule_container_scrollbars(tree, &groups)
+        } else {
+            Vec::new()
+        };
         let drawing = Drawing {
             tree,
             offsets: &offsets,
             scroll,
             viewport,
-            groups: render_surfaces(tree),
+            groups,
+            container_scrollbars,
         };
         let mut resources = Vec::new();
         let mut passes = Vec::new();
         let mut root = PassQuads::default();
+        // Viewport overlay scrollbars sit strictly topmost above all page
+        // content (including `position: fixed`). Viz draws `quad_list`
+        // back-to-front (`len - 1` down to `0`), so emitting them first puts
+        // them visually in front of every layer.
+        if self.settings.overlay_scrollbars {
+            let vp_opacity = self.overlay_scrollbars.opacity(ElementId::VIEWPORT);
+            if vp_opacity > 0.0
+                && let Some(geom) = self.viewport_scrollbar_geometry(tree)
+            {
+                let to_target = Transform::scale(f64::from(scale), f64::from(scale));
+                let expanded = self.overlay_scrollbars.expanded_axis(ElementId::VIEWPORT);
+                for axis in geom.axes() {
+                    emit_axis_scrollbar_quads(
+                        axis,
+                        vp_opacity,
+                        expanded == Some(axis.axis),
+                        to_target,
+                        Some(viewport),
+                        None,
+                        0,
+                        &mut root,
+                    );
+                }
+            }
+        }
         let mut budget = PassBudget {
             remaining: protocol::viz::MAX_RENDER_PASSES.saturating_sub(1),
             flattened: 0,
@@ -3045,6 +3794,293 @@ impl LayerTreeHostImpl {
             })
         })
     }
+    /// Schedules visible composited container overlay scrollbars into their
+    /// enclosing render-surface [`Group`] right before the frontmost item
+    /// scrolled by each container (front-to-back order, innermost first).
+    fn schedule_container_scrollbars(
+        &self,
+        tree: &LayerTreeImpl,
+        groups: &[Group],
+    ) -> Vec<ContainerScrollbarDraw> {
+        let trees = &tree.property_trees;
+        let mut scheduled = Vec::new();
+        for (scroll_index, node) in trees.scroll.iter().enumerate().rev() {
+            let opacity = self.overlay_scrollbars.opacity(node.element);
+            if opacity <= 0.0 || !opacity.is_finite() || !trees.is_effect_drawn(node.effect) {
+                continue;
+            }
+            let Some(geometry) = self.container_scrollbar_geometry(node) else {
+                continue;
+            };
+            // Resolve the container's deepest enclosing render-surface group.
+            // Checking the frontmost scrolled layer's effect chain (skipping
+            // descendant effects moved by `scroll_translation`) catches
+            // synthesized clip render surfaces (`ClipAxisAlignment`,
+            // `RoundedCorner`, `ClipPath`) created for `node.overflow_clip`,
+            // ensuring rotated rounded scrollbars draw inside the container's
+            // axis-aligned render surface without blurring under child filters.
+            let mut start_effect = node.effect;
+            if let Some(layer) = tree.layers.iter().rev().find(|l| {
+                let props = l.properties();
+                props.blend_mode == BlendMode::SrcOver
+                    && is_transform_descendant(trees, props.transform, node.scroll_translation)
+            }) {
+                let mut e = Some(layer.properties().effect);
+                while let Some(eff_id) = e {
+                    let Some(eff) = trees.effect.get(eff_id.0) else {
+                        break;
+                    };
+                    if !is_transform_descendant(trees, eff.transform, node.scroll_translation) {
+                        start_effect = eff_id;
+                        break;
+                    }
+                    e = eff.parent;
+                }
+            }
+            let mut group_index = 0;
+            let mut at = Some(start_effect);
+            while let Some(effect) = at {
+                if let Some(idx) = groups.iter().position(|g| g.effect == effect) {
+                    group_index = idx;
+                    break;
+                }
+                at = trees.effect.get(effect.0).and_then(|e| e.parent);
+            }
+            let item_index = groups
+                .get(group_index)
+                .and_then(|group| {
+                    group.items.iter().rposition(|item| {
+                        item_scrolled_by(
+                            groups,
+                            tree,
+                            *item,
+                            node.scroll_translation,
+                            node.overflow_clip,
+                        )
+                    })
+                })
+                .unwrap_or_else(|| groups.get(group_index).map_or(0, |g| g.items.len()));
+            scheduled.push(ContainerScrollbarDraw {
+                group_index,
+                item_index,
+                scroll_index,
+                geometry,
+                opacity,
+                expanded_axis: self.overlay_scrollbars.expanded_axis(node.element),
+            });
+        }
+        scheduled
+    }
+}
+
+/// One visible composited container's overlay scrollbar scheduled into a
+/// render-surface [`Group`] at a specific paint-order anchor.
+struct ContainerScrollbarDraw {
+    group_index: usize,
+    /// Anchor item index in `groups[group_index].items` (or `items.len()` to
+    /// emit at the very top of the group).
+    item_index: usize,
+    scroll_index: usize,
+    geometry: ScrollerGeometry,
+    opacity: f32,
+    expanded_axis: Option<ScrollbarAxis>,
+}
+
+fn is_transform_descendant(
+    trees: &PropertyTrees,
+    mut node: TransformNodeId,
+    ancestor: TransformNodeId,
+) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        match trees.transform.get(node.0).and_then(|n| n.parent) {
+            Some(parent) => node = parent,
+            None => return false,
+        }
+    }
+}
+
+fn is_clip_descendant(trees: &PropertyTrees, mut node: ClipNodeId, ancestor: ClipNodeId) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        match trees.clip.get(node.0).and_then(|n| n.parent) {
+            Some(parent) => node = parent,
+            None => return false,
+        }
+    }
+}
+
+fn item_scrolled_by(
+    groups: &[Group],
+    tree: &LayerTreeImpl,
+    item: Item,
+    scroll_tx: TransformNodeId,
+    overflow_clip: ClipNodeId,
+) -> bool {
+    match item {
+        Item::Layer(layer_idx) => {
+            let Some(layer) = tree.layers.get(layer_idx) else {
+                return false;
+            };
+            let props = layer.properties();
+            if props.blend_mode != BlendMode::SrcOver {
+                return false;
+            }
+            is_transform_descendant(&tree.property_trees, props.transform, scroll_tx)
+                || (overflow_clip != ClipNodeId(0)
+                    && is_clip_descendant(&tree.property_trees, props.clip, overflow_clip))
+        }
+        Item::Surface(child_group) => groups.get(child_group).is_some_and(|g| {
+            g.items
+                .iter()
+                .any(|sub| item_scrolled_by(groups, tree, *sub, scroll_tx, overflow_clip))
+        }),
+    }
+}
+
+/// Emits one rounded capsule `SolidColor` quad (using target-space
+/// `rounded_clip` when axis-aligned for crisp rounded ends, falling back to
+/// transformed rect quad for rotated/3D containers).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each parameter maps directly to one SharedQuadState/DrawQuad field"
+)]
+fn emit_capsule_quad(
+    rrect_css: RRectF,
+    color: Color,
+    opacity: f32,
+    to_target: Transform,
+    clip_rect: Option<RectF>,
+    outer_rounded_clip: Option<RRectF>,
+    sorting_context_id: u32,
+    out: &mut PassQuads,
+) -> Option<RectF> {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if !(opacity > 0.0 && opacity.is_finite()) || !to_target.is_finite() {
+        return None;
+    }
+    let rect_finite = |r: RectF| {
+        !r.is_empty()
+            && r.x.is_finite()
+            && r.y.is_finite()
+            && r.width.is_finite()
+            && r.height.is_finite()
+    };
+    if let Some(mapped) = rrect_css.map(&to_target)
+        && rect_finite(mapped.rect)
+        && mapped
+            .radii
+            .iter()
+            .all(|r| r.width.is_finite() && r.height.is_finite())
+    {
+        let mapped = RRectF::new(mapped.rect, mapped.radii);
+        let index = out.states.len();
+        out.states.push(SharedQuadState {
+            quad_to_target_transform: Transform::IDENTITY,
+            quad_layer_rect: Some(mapped.rect),
+            clip_rect,
+            rounded_clip: Some(mapped),
+            opacity,
+            blend_mode: BlendMode::SrcOver,
+            sorting_context_id,
+        });
+        out.quads.push(DrawQuad {
+            rect: mapped.rect,
+            shared_quad_state: index,
+            material: Material::SolidColor { color },
+        });
+        return Some(mapped.rect);
+    }
+    if !rect_finite(rrect_css.rect) {
+        return None;
+    }
+    let bounds = map_rect(&to_target, rrect_css.rect);
+    if !rect_finite(bounds) {
+        return None;
+    }
+    let index = out.states.len();
+    out.states.push(SharedQuadState {
+        quad_to_target_transform: to_target,
+        quad_layer_rect: Some(rrect_css.rect),
+        clip_rect,
+        rounded_clip: outer_rounded_clip,
+        opacity,
+        blend_mode: BlendMode::SrcOver,
+        sorting_context_id,
+    });
+    out.quads.push(DrawQuad {
+        rect: rrect_css.rect,
+        shared_quad_state: index,
+        material: Material::SolidColor { color },
+    });
+    Some(bounds)
+}
+
+/// Emits one axis's high-contrast overlay scrollbar quads in Viz's
+/// front-to-back order: thumb core → outer halo → optional hover track.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards geometry, visual state, transform, clips, and pass output"
+)]
+fn emit_axis_scrollbar_quads(
+    axis: AxisGeometry,
+    opacity: f32,
+    expanded: bool,
+    to_target: Transform,
+    clip_rect: Option<RectF>,
+    outer_rounded_clip: Option<RRectF>,
+    sorting_context_id: u32,
+    out: &mut PassQuads,
+) -> Option<RectF> {
+    let mut covered: Option<RectF> = None;
+    let mut merge = |r: Option<RectF>| {
+        if let Some(r) = r {
+            covered = Some(covered.map_or(r, |c| c.union(&r)));
+        }
+    };
+    let core_color = if expanded {
+        SCROLLBAR_THUMB_CORE_ACTIVE_COLOR
+    } else {
+        SCROLLBAR_THUMB_CORE_IDLE_COLOR
+    };
+    // Front-to-back: thumb core on top of outer contrast halo on top of hover track.
+    merge(emit_capsule_quad(
+        axis.thumb_rrect(),
+        core_color,
+        opacity,
+        to_target,
+        clip_rect,
+        outer_rounded_clip,
+        sorting_context_id,
+        out,
+    ));
+    merge(emit_capsule_quad(
+        axis.halo_rrect(),
+        SCROLLBAR_THUMB_HALO_COLOR,
+        opacity,
+        to_target,
+        clip_rect,
+        outer_rounded_clip,
+        sorting_context_id,
+        out,
+    ));
+    if expanded {
+        merge(emit_capsule_quad(
+            axis.track_rrect(),
+            SCROLLBAR_TRACK_COLOR,
+            opacity,
+            to_target,
+            clip_rect,
+            outer_rounded_clip,
+            sorting_context_id,
+            out,
+        ));
+    }
+    covered
 }
 
 /// A group of what a frame draws into one pass: the root's, or an effect's
@@ -3207,6 +4243,7 @@ struct Drawing<'a> {
     scroll: PointF,
     viewport: RectF,
     groups: Vec<Group>,
+    container_scrollbars: Vec<ContainerScrollbarDraw>,
 }
 
 /// Activation dependencies and deadline collected from drawn [`SurfaceLayer`]s.
@@ -3560,7 +4597,16 @@ impl Drawing<'_> {
                 };
             }
         };
-        for item in group.items.iter().rev() {
+        self.draw_container_scrollbars_at(
+            index,
+            group.items.len(),
+            group,
+            target,
+            out,
+            &mut content,
+        );
+        for (item_idx, item) in group.items.iter().enumerate().rev() {
+            self.draw_container_scrollbars_at(index, item_idx, group, target, out, &mut content);
             match *item {
                 Item::Layer(layer) => {
                     let Some(layer) = self.tree.layers.get(layer) else {
@@ -3610,7 +4656,16 @@ impl Drawing<'_> {
                 };
             }
         };
-        for item in group.items.iter().rev() {
+        self.draw_container_scrollbars_at(
+            index,
+            group.items.len(),
+            parent,
+            target,
+            out,
+            &mut content,
+        );
+        for (item_idx, item) in group.items.iter().enumerate().rev() {
+            self.draw_container_scrollbars_at(index, item_idx, parent, target, out, &mut content);
             match *item {
                 Item::Layer(layer) => {
                     let Some(layer) = self.tree.layers.get(layer) else {
@@ -3630,6 +4685,134 @@ impl Drawing<'_> {
             }
         }
         content
+    }
+
+    /// Emits any container overlay scrollbars anchored at
+    /// `(group_index, item_index)` into `pass_group`'s pass (`target`, `out`)
+    /// and unions their bounds into `content`.
+    fn draw_container_scrollbars_at(
+        &self,
+        group_index: usize,
+        item_index: usize,
+        pass_group: &Group,
+        target: &Target,
+        out: &mut PassQuads,
+        content: &mut RectF,
+    ) {
+        if self.container_scrollbars.is_empty() {
+            return;
+        }
+        let trees = &self.tree.property_trees;
+        let scale = self.tree.device_scale_factor;
+        let target_ctx = if pass_group.effect == EffectNodeId::default() {
+            0
+        } else {
+            trees
+                .effect
+                .get(pass_group.effect.0)
+                .and_then(|e| trees.transform.get(e.transform.0))
+                .map_or(0, |n| n.sorting_context_id)
+        };
+        for bar in &self.container_scrollbars {
+            if bar.group_index != group_index || bar.item_index != item_index {
+                continue;
+            }
+            let Some(node) = trees.scroll.get(bar.scroll_index) else {
+                continue;
+            };
+            if trees.is_backface_culled(node.transform, self.offsets)
+                || trees.is_singular(node.transform, self.offsets)
+            {
+                continue;
+            }
+            let opacity = (bar.opacity * self.opacity_between(node.effect, pass_group.effect))
+                .clamp(0.0, 1.0);
+            if opacity <= 0.0 || !opacity.is_finite() {
+                continue;
+            }
+            let node_to_doc = trees.to_document(node.transform, self.offsets);
+            let fixed = if trees.is_fixed(node.transform) {
+                self.scroll
+            } else {
+                PointF::new(0.0, 0.0)
+            };
+            let css_to_doc_px = match node_to_doc.as_translation() {
+                Some(at) => Transform::translate(
+                    f64::from((at.x * scale).round() + fixed.x),
+                    f64::from((at.y * scale).round() + fixed.y),
+                )
+                .then(&Transform::scale(f64::from(scale), f64::from(scale))),
+                None => Transform::translate(f64::from(fixed.x), f64::from(fixed.y))
+                    .then(&Transform::scale(f64::from(scale), f64::from(scale)))
+                    .then(&node_to_doc),
+            };
+            let to_target = match target.space {
+                ClipSpace::Node(surface_transform)
+                    if trees.is_fixed(node.transform) == trees.is_fixed(surface_transform) =>
+                {
+                    if let Some(rel) =
+                        trees.to_ancestor(node.transform, surface_transform, self.offsets)
+                    {
+                        Transform::scale(f64::from(target.scale.x), f64::from(target.scale.y))
+                            .then(&rel)
+                    } else {
+                        target.from_document.then(&css_to_doc_px)
+                    }
+                }
+                _ => target.from_document.then(&css_to_doc_px),
+            };
+            if !to_target.is_finite() {
+                continue;
+            }
+            let clip_id = if node.overflow_clip != ClipNodeId(0) {
+                node.overflow_clip
+            } else {
+                node.clip
+            };
+            let clips = trees.draw_clips_relaxed(
+                clip_id,
+                pass_group.clip,
+                node.transform,
+                PointF::new(0.0, 0.0),
+                target.space,
+                self.offsets,
+            );
+            let clip_rect = clips.rect.map(|clip| target.rect(clip));
+            if clip_rect.is_some_and(|c| c.is_empty()) {
+                continue;
+            }
+            let outer_rounded = clips.rounded.map(|r| target.rrect(r));
+            let node_ctx = trees
+                .transform
+                .get(node.transform.0)
+                .map_or(0, |n| n.sorting_context_id);
+            let sorting_context_id = if node_ctx != 0 && node_ctx != target_ctx {
+                node_ctx
+            } else {
+                0
+            };
+            for axis in bar.geometry.axes() {
+                if let Some(drawn) = emit_axis_scrollbar_quads(
+                    axis,
+                    opacity,
+                    bar.expanded_axis == Some(axis.axis),
+                    to_target,
+                    clip_rect,
+                    outer_rounded,
+                    sorting_context_id,
+                    out,
+                ) {
+                    let rect = clip_rect.map_or(drawn, |clip| drawn.intersect(&clip));
+                    if !rect.is_empty() {
+                        *content = if content.is_empty() {
+                            rect
+                        } else {
+                            content.union(&rect)
+                        };
+                    }
+                }
+            }
+        }
     }
 
     /// Appends `layer`'s quads, drawn from `target` into `group`'s pass, to
@@ -5533,7 +6716,11 @@ mod tests {
             },
             transform: TransformNodeId(0),
             border_box: RectF::new(0.0, 50.0, 100.0, 100.0),
+            container: RectF::new(0.0, 50.0, 100.0, 100.0),
             clip: ClipNodeId(0),
+            overflow_clip: ClipNodeId(1),
+            effect: crate::EffectNodeId(0),
+            is_rtl: false,
             scroll_translation: TransformNodeId(1),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -7270,7 +8457,11 @@ mod tests {
             },
             transform: TransformNodeId(1),
             border_box: RectF::new(0.0, 0.0, 80.0, 30.0),
+            container: RectF::new(0.0, 0.0, 80.0, 30.0),
             clip: ClipNodeId(0),
+            overflow_clip: ClipNodeId(1),
+            effect: crate::EffectNodeId(0),
+            is_rtl: false,
             scroll_translation: TransformNodeId(2),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -8687,7 +9878,11 @@ mod tests {
             },
             transform: TransformNodeId(0),
             border_box: RectF::new(10.0, 20.0, 100.0, 100.0),
+            container: RectF::new(10.0, 20.0, 100.0, 100.0),
             clip: ClipNodeId(0),
+            overflow_clip: clip_id,
+            effect: crate::EffectNodeId(0),
+            is_rtl: false,
             scroll_translation: scroll_tx,
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),

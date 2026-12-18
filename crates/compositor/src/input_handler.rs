@@ -31,26 +31,51 @@ pub(crate) enum EventDisposition {
     DidNotHandle { cancelable: bool },
 }
 
+/// Result of [`handle_input_event`]: its event disposition plus whether
+/// compositor-only visual state (such as overlay scrollbar hover/expansion)
+/// changed and requires a redraw.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InputOutcome {
+    pub(crate) disposition: EventDisposition,
+    pub(crate) visual_changed: bool,
+}
+
+impl From<EventDisposition> for InputOutcome {
+    fn from(disposition: EventDisposition) -> Self {
+        Self {
+            disposition,
+            visual_changed: false,
+        }
+    }
+}
+
 /// Handles `event` if the compositor can, scrolling (instantly for precision
 /// `Pixels` / automation, or smoothly via `ScrollAnimator` for windowed
-/// discrete `Lines` wheels) and updating wheel-gesture `scrollend` state.
+/// discrete `Lines` wheels), updating wheel-gesture `scrollend` state, and
+/// driving compositor-native overlay scrollbar hover, track paging, and thumb
+/// dragging.
 pub(crate) fn handle_input_event(
     host_impl: &mut LayerTreeHostImpl,
     event: &InputEvent,
     now: Instant,
-) -> EventDisposition {
+) -> InputOutcome {
     let (from, delta, smooth_lines, phase) = match *event {
-        // Hit testing, cursors and clicks are the main thread's; so are
-        // keys, which scroll only once their `keydown` wasn't canceled.
         InputEvent::MouseMove { .. }
         | InputEvent::MouseDown { .. }
         | InputEvent::MouseUp { .. }
-        | InputEvent::MouseLeave
-        | InputEvent::Key(_)
+        | InputEvent::MouseLeave => {
+            if host_impl.overlay_scrollbars_enabled() {
+                return host_impl.handle_scrollbar_mouse_event(event, now);
+            }
+            return EventDisposition::DidNotHandle { cancelable: true }.into();
+        }
+        // Keys scroll only once their `keydown` wasn't canceled on the main
+        // thread; IME events always belong to the main thread.
+        InputEvent::Key(_)
         | InputEvent::BubbledKeyScroll { .. }
         | InputEvent::ImePreedit { .. }
         | InputEvent::ImeCommit { .. } => {
-            return EventDisposition::DidNotHandle { cancelable: true };
+            return EventDisposition::DidNotHandle { cancelable: true }.into();
         }
         // The innermost container that is a layer under the pointer, and
         // those around it, then the viewport, which only the drawn document
@@ -67,13 +92,15 @@ pub(crate) fn handle_input_event(
                 host_impl.on_wheel_phase(phase, &[], now);
                 return EventDisposition::DropEvent {
                     wheel_outcome: Some(WheelScrollOutcome::from_remaining(delta)),
-                };
+                }
+                .into();
             }
             match host_impl.scroll_hit_test(PointF::new(x, y), false) {
                 ScrollHitTest::MainThread { blocking } => {
                     return EventDisposition::DidNotHandle {
                         cancelable: blocking,
-                    };
+                    }
+                    .into();
                 }
                 ScrollHitTest::Scroll(from) => (from, delta, smooth, phase),
             }
@@ -86,11 +113,12 @@ pub(crate) fn handle_input_event(
             if host_impl.scrollable_viewport().is_none() {
                 return EventDisposition::DropEvent {
                     wheel_outcome: Some(WheelScrollOutcome::from_remaining(delta)),
-                };
+                }
+                .into();
             }
             match host_impl.scroll_hit_test(PointF::new(x, y), true) {
                 ScrollHitTest::MainThread { .. } => {
-                    return EventDisposition::DidNotHandle { cancelable: false };
+                    return EventDisposition::DidNotHandle { cancelable: false }.into();
                 }
                 ScrollHitTest::Scroll(from) => (from, delta, false, WheelPhase::None),
             }
@@ -106,8 +134,8 @@ pub(crate) fn handle_input_event(
     }
     let wheel_outcome = Some(WheelScrollOutcome::from_remaining(result.remaining));
     if result.moved {
-        EventDisposition::DidHandle { wheel_outcome }
+        EventDisposition::DidHandle { wheel_outcome }.into()
     } else {
-        EventDisposition::DropEvent { wheel_outcome }
+        EventDisposition::DropEvent { wheel_outcome }.into()
     }
 }

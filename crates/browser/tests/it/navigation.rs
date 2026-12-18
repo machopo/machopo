@@ -3448,6 +3448,9 @@ document.querySelector('base').setAttribute('href', '/later/');
             <a href=/c style='cursor: auto'>link</a>";
         let server = server(&[("/", Route::ok("text/html", html))]);
         let (mut web_contents, host_rx) = tab();
+        // Size viewport to hold the 400x200 test stack without overflowing into
+        // the bottom horizontal overlay scrollbar hot zone at y=190.
+        web_contents.resize(gfx::Size::new(400, 220), 1.0);
         load(&mut web_contents, &host_rx, &server.url("/"));
         let cursor = |msg: &RendererHostMsg| match msg {
             RendererHostMsg::SetCursor(cursor) => Some(*cursor),

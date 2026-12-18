@@ -1826,6 +1826,10 @@ impl RenderThread {
                             log_agent::RasterFailed::Tile,
                             &raster::RasterFailure { message, count },
                         ),
+                        ToMainThread::CursorOverridden(cursor) => {
+                            active.root.cursor = cursor;
+                            active.root.under_mouse_pre_paints = None;
+                        }
                     }
                 }
                 true
@@ -2102,6 +2106,7 @@ impl RenderThread {
                             .tile_memory_limit
                             .unwrap_or(defaults.tile_memory_limit),
                         smooth_scroll_gestures: !self.thread.automation && !self.thread.web_tests,
+                        overlay_scrollbars: !self.thread.web_tests,
                         ..defaults
                     },
                     Box::new(frame_sink),

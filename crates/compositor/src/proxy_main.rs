@@ -282,6 +282,15 @@ fn fire_scrollend_deadlines(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>, n
     }
 }
 
+/// Fires any idle overlay-scrollbar fade-out delays due by `now`.
+fn fire_scrollbar_deadlines(proxies: &mut HashMap<LocalFrameToken, ProxyImpl>, now: Instant) {
+    for proxy in proxies.values_mut() {
+        if proxy.scrollbar_deadline().is_some_and(|d| d <= now) {
+            proxy.on_scrollbar_deadline(now);
+        }
+    }
+}
+
 impl CompositorRunner {
     /// The compositor thread's loop: runs tasks in FIFO order until
     /// [`CompositorTask::Exit`] (or all senders drop). Viz may still hold a
@@ -302,15 +311,18 @@ impl CompositorRunner {
             // What the last task left each local root's tiles holding: the
             // tile memory limit is the process's.
             share_tile_memory(&mut proxies);
-            // Fire any commit or wheel-scrollend deadline that already elapsed
-            // (e.g. while draining a burst of tasks for another local root).
-            if proxies
-                .values()
-                .any(|p| p.commit_deadline().is_some() || p.scrollend_deadline().is_some())
-            {
+            // Fire any commit, wheel-scrollend, or overlay-scrollbar fade
+            // deadline that already elapsed (e.g. while draining a burst of
+            // tasks for another local root).
+            if proxies.values().any(|p| {
+                p.commit_deadline().is_some()
+                    || p.scrollend_deadline().is_some()
+                    || p.scrollbar_deadline().is_some()
+            }) {
                 let now = Instant::now();
                 fire_commit_deadlines(&mut proxies, now);
                 fire_scrollend_deadlines(&mut proxies, now);
+                fire_scrollbar_deadlines(&mut proxies, now);
             }
             // Always prioritize queued tasks (BeginFrame, Commit, Input, etc.)
             // over idle background prepaint.
@@ -341,7 +353,11 @@ impl CompositorRunner {
                         .values()
                         .filter_map(ProxyImpl::scrollend_deadline)
                         .min();
-                    let wake_at = [next_commit, next_prepaint, next_scrollend]
+                    let next_scrollbar = proxies
+                        .values()
+                        .filter_map(ProxyImpl::scrollbar_deadline)
+                        .min();
+                    let wake_at = [next_commit, next_prepaint, next_scrollend, next_scrollbar]
                         .into_iter()
                         .flatten()
                         .min();
@@ -352,6 +368,7 @@ impl CompositorRunner {
                                 let now = Instant::now().max(deadline);
                                 fire_commit_deadlines(&mut proxies, now);
                                 fire_scrollend_deadlines(&mut proxies, now);
+                                fire_scrollbar_deadlines(&mut proxies, now);
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => break,

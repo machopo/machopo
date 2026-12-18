@@ -1,0 +1,44 @@
+# Scroll experience end-to-end:
+# 1) Overlay scrollbar hover reveal, arrow cursor override over text,
+#    track-click paging + scrollend, and idle fade-out.
+# 2) Smooth programmatic scroll animation + scrollend on a scroll container.
+# 3) Cross-document Back navigation scroll position restoration.
+# 4) about:demo's scroll experience interactive demo section.
+navigate-site a.test pages/scroll-experience-a.html
+wait-loaded
+capture initial
+hover-at 400 260
+wait-cursor text
+# Hover into the right-edge viewport overlay scrollbar hot zone.
+hover-at 795 160
+wait-cursor default
+expect-differs initial
+screenshot scrollbar-hovered
+# Click the visible track below the thumb to page down and receive scrollend.
+click-at 795 500
+wait-text #status "y=460, scrollend=1"
+# Move away and verify the overlay scrollbar fades out after its idle delay.
+hover-at 400 260
+wait-cursor text
+capture visible
+expect-differs visible
+screenshot scrollbar-fading
+# Smooth programmatic scroll on the embedded composited container.
+click #smooth-box
+wait-text #box-status "box=300, boxEnd=1"
+# Jump main page to y=600, navigate to B, go Back, and verify scroll restoration.
+click #jump-600
+wait-text #restored "restored=600"
+click #to-b
+wait-text #page "page-b"
+wait-loaded
+click-at 20 54
+wait-loaded
+wait-text #restored "restored=600"
+# Verify about:demo's scroll experience demo section.
+navigate about:demo
+wait-loaded
+scroll-to #scroll-experience-demo
+click #se-smooth-btn
+wait-text #se-note "scrollTop=320, scrollend=1"
+screenshot demo-scroll-experience

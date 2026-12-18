@@ -82,6 +82,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 - 網址列有 focus 時，Tab、Shift+Tab 把 focus 交給網頁的第一個、最後一個可以 focus 的元素。
 - 滾輪和觸控板先捲游標底下的捲動容器，捲不完的再交給外層，最後是整頁。
 - 滾輪的捲動由 renderer 的 compositor thread 處理，網頁的 script 忙碌時照樣能捲（`about:demo` 的「Busy for 3 seconds」）；按鍵要先經過網頁的 `keydown`，script 忙碌時要等（和 Chrome 一樣）。例外是被縮放、旋轉、半透明，或被畫在它之後的東西蓋到的捲動容器，以及在它們裡面的：滾輪要等 script 忙完（compositor 只認得成為 layer 的捲動容器，也只知道每個 layer 的範圍、不知道之後畫的 layer 哪裡真的有東西，所以這些交給 main thread 判斷）；網頁上有不是 passive 的 `wheel` / `mousewheel` listener 的元素上也是，listener 可以取消捲動（照 Chrome 的 wheel event handler region）。
+- 網頁與成為 layer 的捲動容器在捲動或滑鼠移入邊緣熱區時顯示浮動 overlay 捲軸（不佔排版寬度、閒置 1 秒後淡出）：移入熱區時展開並切換為箭頭游標，左鍵點擊軌道翻頁、按住 thumb 可 1:1 拖曳（拖出視窗邊界仍維持捕獲直到放開左鍵）。
 - 主按鍵在同一個連結上按下又放開，才算點連結；中鍵在新分頁開（上面）；右鍵只分派 `contextmenu`，沒有選單。
 
 ## 當成 renderer process（`--type=renderer`）

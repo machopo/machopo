@@ -207,6 +207,9 @@ pub struct ScrollNode {
     /// Whether the user can scroll each axis (`auto` / `scroll`).
     pub user_scrollable_x: bool,
     pub user_scrollable_y: bool,
+    /// Whether this scroll container's inline direction is right-to-left
+    /// (`direction: rtl`), placing vertical overlay scrollbars on the left edge.
+    pub is_rtl: bool,
 }
 
 impl ScrollNode {

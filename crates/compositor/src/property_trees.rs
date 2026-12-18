@@ -227,7 +227,18 @@ pub struct ScrollTreeNode {
     /// around it (`clip`).
     pub transform: TransformNodeId,
     pub border_box: RectF,
+    /// The padding box in `transform`'s space where overlay scrollbars are
+    /// positioned.
+    pub container: RectF,
     pub clip: ClipNodeId,
+    /// Its own overflow clip, clipping its content and overlay scrollbars.
+    pub overflow_clip: ClipNodeId,
+    /// The effect node owning this scroll container (for opacity / render
+    /// surface ordering of its overlay scrollbars).
+    pub effect: EffectNodeId,
+    /// Whether this scroll container's inline direction is RTL (placing
+    /// vertical overlay scrollbars on the left edge).
+    pub is_rtl: bool,
     /// The space its content is in, which its offset moves.
     pub scroll_translation: TransformNodeId,
     /// Where over its content a wheel needs the main thread, in
@@ -399,6 +410,21 @@ impl PropertyTrees {
                 None => return false,
             }
         }
+    }
+
+    /// Whether `effect` and every ancestor effect along its chain have
+    /// non-zero opacity (drawn on screen).
+    pub(crate) fn is_effect_drawn(&self, mut effect: EffectNodeId) -> bool {
+        while let Some(node) = self.effect.get(effect.0) {
+            if node.opacity <= 0.0 || !node.opacity.is_finite() {
+                return false;
+            }
+            match node.parent {
+                Some(parent) => effect = parent,
+                None => return true,
+            }
+        }
+        false
     }
 
     /// What maps `node`'s space into the document's, CSS px, each
@@ -824,12 +850,45 @@ impl PropertyTrees {
     /// is drawn as its bounds or not rounded.
     pub(crate) fn draw_clips(
         &self,
+        clip: ClipNodeId,
+        stop: ClipNodeId,
+        layer: TransformNodeId,
+        origin: PointF,
+        space: ClipSpace,
+        offsets: &ScrollOffsets,
+    ) -> DrawClips {
+        self.draw_clips_inner(clip, stop, layer, origin, space, offsets, true)
+    }
+
+    /// Like [`Self::draw_clips`], without asserting that every clip along the
+    /// chain keeps `space`'s axes (used for compositor-synthesized overlay
+    /// scrollbars whose scroll container may have no painted layers to trigger
+    /// a synthesized `AxisAlignment` render surface).
+    pub(crate) fn draw_clips_relaxed(
+        &self,
+        clip: ClipNodeId,
+        stop: ClipNodeId,
+        layer: TransformNodeId,
+        origin: PointF,
+        space: ClipSpace,
+        offsets: &ScrollOffsets,
+    ) -> DrawClips {
+        self.draw_clips_inner(clip, stop, layer, origin, space, offsets, false)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared clip chain walker for layer and overlay scrollbar draws"
+    )]
+    fn draw_clips_inner(
+        &self,
         mut clip: ClipNodeId,
         stop: ClipNodeId,
         layer: TransformNodeId,
         origin: PointF,
         space: ClipSpace,
         offsets: &ScrollOffsets,
+        strict: bool,
     ) -> DrawClips {
         let mut out = DrawClips::default();
         let add = |to: &mut Option<RectF>, rect: RectF| {
@@ -868,7 +927,7 @@ impl PropertyTrees {
                 {
                     add(&mut out.in_layer, in_layer.map_rect(rect));
                 } else {
-                    debug_assert!(false, "a layer under a clip that keeps no axes: {node:?}");
+                    debug_assert!(!strict, "a layer under a clip that keeps no axes: {node:?}");
                     add(&mut out.rect, in_space());
                 }
                 let rrect = RRectF {
@@ -880,7 +939,10 @@ impl PropertyTrees {
                         Some(at) => Some(rrect.offset(at.x, at.y)),
                         None => rrect.map(&to_space),
                     };
-                    debug_assert!(out.rounded.is_some(), "a rounded clip turned: {node:?}");
+                    debug_assert!(
+                        !strict || out.rounded.is_some(),
+                        "a rounded clip turned: {node:?}"
+                    );
                 }
             }
             match node.parent {
@@ -1062,7 +1124,11 @@ mod tests {
             },
             transform: TransformNodeId(1),
             border_box: RectF::new(0.0, 0.0, 104.0, 54.0),
+            container: RectF::new(2.0, 2.0, 100.0, 50.0),
             clip: ClipNodeId(2),
+            overflow_clip: ClipNodeId(2),
+            effect: EffectNodeId::default(),
+            is_rtl: false,
             scroll_translation: TransformNodeId(2),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -1772,7 +1838,11 @@ mod tests {
             },
             transform: TransformNodeId(1),
             border_box: RectF::new(0.0, 0.0, 100.0, 100.0),
+            container: RectF::new(0.0, 0.0, 100.0, 100.0),
             clip: ClipNodeId(1),
+            overflow_clip: ClipNodeId(1),
+            effect: EffectNodeId::default(),
+            is_rtl: false,
             scroll_translation: TransformNodeId(2),
             main_thread_scroll_hit_test_region: Arc::from([RectF::new(0.0, 0.0, 100.0, 10.0)]),
             wheel_event_handler_region: Arc::from([]),
@@ -1907,7 +1977,11 @@ mod tests {
             },
             transform: TransformNodeId(4),
             border_box: RectF::new(-100.0, 0.0, 100.0, 100.0),
+            container: RectF::new(-100.0, 0.0, 100.0, 100.0),
             clip: ClipNodeId(0),
+            overflow_clip: ClipNodeId(0),
+            effect: EffectNodeId::default(),
+            is_rtl: false,
             scroll_translation: TransformNodeId(4),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),

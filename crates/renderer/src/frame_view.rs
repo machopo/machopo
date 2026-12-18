@@ -4015,6 +4015,19 @@ impl FrameView {
         self.scroll.viewport_node.map(|viewport| viewport.node)
     }
 
+    /// Whether the document's root element (`<html>`) is right-to-left
+    /// (`direction: rtl`), placing vertical overlay scrollbars on the left edge.
+    pub(crate) fn viewport_is_rtl(&self) -> bool {
+        self.fragment
+            .as_ref()
+            .and_then(|view| view.children.first())
+            .is_some_and(|root| {
+                root.fragment.role == layout::BoxRole::RootElement
+                    && root.fragment.style.rare_inherited.direction
+                        == computed_style::Direction::Rtl
+            })
+    }
+
     /// The viewport's scroll origin (`layout::document_origin`), for the
     /// compositor: its position is the offset and this.
     pub(crate) fn viewport_scroll_origin(&self) -> gfx::PointF {

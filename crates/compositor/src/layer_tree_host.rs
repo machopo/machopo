@@ -77,6 +77,10 @@ pub struct LayerTreeSettings {
     /// automation / headless tests). Explicit CSS/JS `scroll-behavior: smooth`
     /// always animates regardless of this flag.
     pub smooth_scroll_gestures: bool,
+    /// Whether compositor-native overlay scrollbars are drawn and interactive
+    /// (`true` in windowed and automation/scenario modes, `false` in `web_tests`
+    /// so WPT reftests and pixel tests keep exact baseline screenshots).
+    pub overlay_scrollbars: bool,
 }
 
 impl std::fmt::Debug for LayerTreeSettings {
@@ -95,6 +99,7 @@ impl std::fmt::Debug for LayerTreeSettings {
             .field("tile_memory_limit", &self.tile_memory_limit)
             .field("tile_image_limit", &self.tile_image_limit)
             .field("smooth_scroll_gestures", &self.smooth_scroll_gestures)
+            .field("overlay_scrollbars", &self.overlay_scrollbars)
             .finish()
     }
 }
@@ -113,6 +118,7 @@ impl Default for LayerTreeSettings {
             tile_memory_limit: protocol::viz::DEFAULT_TILE_MEMORY_LIMIT,
             tile_image_limit: protocol::viz::TILE_IMAGES_PER_PROCESS,
             smooth_scroll_gestures: false,
+            overlay_scrollbars: false,
         }
     }
 }
@@ -164,6 +170,8 @@ pub struct LayerTreeHost<P> {
     root_scroll_origin: PointF,
     /// The viewport as a scroller, for the impl side to scroll it.
     viewport_scroll_node: Option<ScrollNode>,
+    /// Whether the main frame's root element is `direction: rtl`.
+    viewport_is_rtl: bool,
     /// Next-frame prefetch hints (`(image_id, next_frame_index)`) for visible,
     /// active animated images so the compositor can speculatively predecode one
     /// frame ahead at low priority after activation.
@@ -193,6 +201,7 @@ impl<P> LayerTreeHost<P> {
             root_scroll_offset: PointF::new(0.0, 0.0),
             root_scroll_origin: PointF::new(0.0, 0.0),
             viewport_scroll_node: None,
+            viewport_is_rtl: false,
             animated_next_frames: Vec::new(),
             pending_smooth_scrolls: Vec::new(),
             needs_commit: false,
@@ -279,6 +288,14 @@ impl<P> LayerTreeHost<P> {
         }
     }
 
+    /// Sets whether the main frame's root element is right-to-left (`direction: rtl`).
+    pub fn set_viewport_is_rtl(&mut self, is_rtl: bool) {
+        if is_rtl != self.viewport_is_rtl {
+            self.viewport_is_rtl = is_rtl;
+            self.set_needs_commit();
+        }
+    }
+
     /// Which document the layers show from now on.
     pub fn set_document_id(&mut self, document_id: DocumentId) {
         if document_id != self.document_id {
@@ -359,6 +376,7 @@ impl<P> LayerTreeHost<P> {
             root_scroll_offset: self.root_scroll_offset,
             root_scroll_origin: self.root_scroll_origin,
             viewport_scroll_node: self.viewport_scroll_node,
+            viewport_is_rtl: self.viewport_is_rtl,
             animated_next_frames: self.animated_next_frames.clone(),
             smooth_scrolls: std::mem::take(&mut self.pending_smooth_scrolls),
             source_frame_number: self.source_frame_number,

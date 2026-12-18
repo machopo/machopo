@@ -44,6 +44,7 @@ mod layer;
 mod layer_tree_host;
 mod layer_tree_host_impl;
 pub mod mojo_embedder;
+mod overlay_scrollbar;
 mod property_trees;
 mod proxy_impl;
 mod proxy_main;

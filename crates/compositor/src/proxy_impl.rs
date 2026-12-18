@@ -49,6 +49,11 @@ pub enum ToMainThread {
     /// client of a lost context, which Blink writes to the console). Sent
     /// the first time and when the count doubles.
     RasterFailed { message: String, count: u64 },
+    /// The compositor overrode the browser cursor (e.g. to the arrow cursor
+    /// when hovering an overlay scrollbar) so the main thread updates its
+    /// cached cursor and clears stale hover tracking until the next pointer
+    /// event returns to page content.
+    CursorOverridden(protocol::renderer::CursorType),
 }
 
 /// Which frame an input event the compositor hands on is for (Blink's
@@ -258,6 +263,9 @@ pub(crate) struct ProxyImpl {
     /// In-process non-main-thread `BeginFrame` observers (dedicated workers)
     /// sharing this local root's VSync cadence.
     begin_frame_observers: BeginFrameObservers,
+    /// Whether the compositor last overrode the cursor to `CursorType::Pointer`
+    /// while hovering or dragging an overlay scrollbar.
+    scrollbar_cursor_active: bool,
 }
 
 /// Brief idle pause before starting background prepaint after a viewport resize
@@ -318,6 +326,7 @@ impl ProxyImpl {
             visible: true,
             documents_drawn_from: None,
             begin_frame_observers: BeginFrameObservers::default(),
+            scrollbar_cursor_active: false,
         }
     }
 
@@ -493,6 +502,9 @@ impl ProxyImpl {
             self.prepaint_attempted.clear();
             self.needs_redraw = true;
         }
+        if self.host_impl.tick_overlay_scrollbars(now) {
+            self.needs_redraw = true;
+        }
         let wants_main_frame =
             self.needs_begin_main_frame || self.host_impl.scroll_needs_main_frame();
         let starts_main_frame =
@@ -542,6 +554,40 @@ impl ProxyImpl {
         }
     }
 
+    /// Earliest instant an idle visible overlay scrollbar will begin fading
+    /// out (`CompositorRunner` waits on the earliest deadline across all local
+    /// roots; suppressed while the tab is hidden).
+    pub(crate) fn scrollbar_deadline(&self) -> Option<Instant> {
+        self.visible
+            .then(|| self.host_impl.scrollbar_deadline())
+            .flatten()
+    }
+
+    /// Fires an elapsed overlay-scrollbar fade delay at `now`, kicking off the
+    /// fade-out animation and requesting `BeginFrame`s.
+    pub(crate) fn on_scrollbar_deadline(&mut self, now: Instant) {
+        if self.host_impl.tick_overlay_scrollbars(now) {
+            self.needs_redraw = true;
+            self.update_needs_begin_frame();
+        }
+    }
+
+    /// Synchronizes the default arrow cursor (`CursorType::Pointer`) when the
+    /// pointer enters or leaves an overlay scrollbar.
+    fn sync_scrollbar_cursor(&mut self) {
+        let wants = self.host_impl.scrollbar_wants_default_cursor();
+        if wants && !self.scrollbar_cursor_active {
+            self.scrollbar_cursor_active = true;
+            let cursor = protocol::renderer::CursorType::Pointer;
+            if let Err(err) = self.to_browser.send(RendererHostMsg::SetCursor(cursor)) {
+                tracing::debug!(?err, "compositor failed to send overlay scrollbar cursor");
+            }
+            (self.post_to_main_thread)(ToMainThread::CursorOverridden(cursor));
+        } else if !wants {
+            self.scrollbar_cursor_active = false;
+        }
+    }
+
     /// `Scheduler::OnBeginImplFrameDeadline`: the short commit deadline elapsed
     /// before the in-flight main frame committed or aborted. Answers Viz now
     /// while leaving `main_frame_in_flight == true` so subsequent `BeginFrame`s
@@ -586,14 +632,21 @@ impl ProxyImpl {
         // automation's is the new document's).
         if matches!(
             event,
-            InputEvent::MouseWheel { .. } | InputEvent::BubbledScroll { .. }
+            InputEvent::MouseWheel { .. }
+                | InputEvent::BubbledScroll { .. }
+                | InputEvent::MouseMove { .. }
+                | InputEvent::MouseDown { .. }
+                | InputEvent::MouseUp { .. }
+                | InputEvent::MouseLeave
         ) && self.document_not_drawn()
         {
-            let cancelable = matches!(event, InputEvent::MouseWheel { .. });
+            let cancelable = !matches!(event, InputEvent::BubbledScroll { .. });
             self.post_input(event, InputDispatch::Blocking { cancelable });
             return;
         }
-        let disposition = input_handler::handle_input_event(&mut self.host_impl, &event, now);
+        let outcome = input_handler::handle_input_event(&mut self.host_impl, &event, now);
+        self.sync_scrollbar_cursor();
+        let disposition = outcome.disposition;
         // A wheel the compositor scrolled or dropped still goes to the page's
         // listeners, if it may have some, which can't cancel it. Bubbled
         // scrolls never dispatch ancestor DOM `wheel` listeners.
@@ -633,12 +686,20 @@ impl ProxyImpl {
                     wheel_outcome,
                     key_scroll: None,
                 });
+                if outcome.visual_changed {
+                    self.needs_redraw = true;
+                }
                 // A zero-delta `WheelPhase::Ended`/`Cancelled` drops the event
-                // while still flushing `pending_scrollends` for a main frame.
+                // while still flushing `pending_scrollends` for a main frame,
+                // and scrollbar hover changes need a redraw frame.
                 self.update_needs_begin_frame();
             }
             EventDisposition::DidNotHandle { cancelable } => {
                 self.post_input(event, InputDispatch::Blocking { cancelable });
+                if outcome.visual_changed {
+                    self.needs_redraw = true;
+                    self.update_needs_begin_frame();
+                }
             }
         }
         if let Some(event) = forwarded {
@@ -781,6 +842,7 @@ impl ProxyImpl {
                 .flatten();
         }
         self.host_impl.activate();
+        self.sync_scrollbar_cursor();
         self.needs_redraw = true;
         self.finish_begin_frame();
         self.update_needs_begin_frame();
@@ -896,6 +958,7 @@ impl ProxyImpl {
             && self.pending_prepaint.is_none()
             && self.pending_checker.is_none()
             && !self.host_impl.has_active_scroll_animations()
+            && !self.host_impl.has_active_scrollbar_fade()
             && self.host_impl.needs_prepaint()
     }
 
@@ -1034,6 +1097,7 @@ impl ProxyImpl {
             && (self.needs_begin_main_frame
                 || self.host_impl.scroll_needs_main_frame()
                 || self.host_impl.has_active_scroll_animations()
+                || self.host_impl.has_active_scrollbar_fade()
                 || self.needs_redraw
                 || self
                     .begin_frame_observers
@@ -1094,7 +1158,11 @@ mod tests {
     /// What Viz was sent, and whether the channel refuses frames (as it
     /// does one too big to send).
     #[derive(Clone, Default)]
-    struct Viz(Arc<Mutex<Vec<ToViz>>>, Arc<AtomicBool>);
+    struct Viz(
+        Arc<Mutex<Vec<ToViz>>>,
+        Arc<AtomicBool>,
+        Arc<Mutex<Option<CompositorFrame>>>,
+    );
 
     impl Viz {
         fn take(&self) -> Vec<ToViz> {
@@ -1103,6 +1171,10 @@ mod tests {
 
         fn refuse_frames(&self, refuse: bool) {
             self.1.store(refuse, Ordering::Relaxed);
+        }
+
+        fn last_frame(&self) -> Option<CompositorFrame> {
+            self.2.lock().unwrap().clone()
         }
     }
 
@@ -1135,6 +1207,7 @@ mod tests {
                 top: top(false),
                 clipped_top: top(true),
             });
+            *self.2.lock().unwrap() = Some(frame);
             true
         }
 
@@ -2086,7 +2159,11 @@ mod tests {
             },
             transform: TransformNodeId(0),
             border_box: RectF::new(0.0, 20.0, 100.0, 50.0),
+            container: RectF::new(0.0, 20.0, 100.0, 50.0),
             clip: ClipNodeId(0),
+            overflow_clip: ClipNodeId(1),
+            effect: crate::EffectNodeId(0),
+            is_rtl: false,
             scroll_translation: TransformNodeId(1),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -2741,7 +2818,11 @@ mod tests {
             },
             transform: TransformNodeId(1),
             border_box: RectF::new(0.0, 100.0, 100.0, 40.0),
+            container: RectF::new(0.0, 100.0, 100.0, 40.0),
             clip: ClipNodeId(1),
+            overflow_clip: ClipNodeId(2),
+            effect: crate::EffectNodeId(0),
+            is_rtl: false,
             scroll_translation: TransformNodeId(2),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -4853,6 +4934,584 @@ mod tests {
         s.proxy.commit_at(commit(&mut s.host, Vec::new()), t2);
         assert!(!s.proxy.host_impl.has_active_scroll_animations());
         assert_eq!(offset(&s), 100.0);
+    }
+
+    #[test]
+    fn overlay_scrollbar_reveals_on_scroll_draws_dual_layer_quads_fades_and_sleeps() {
+        use crate::overlay_scrollbar::{
+            SCROLLBAR_FADE_DELAY, SCROLLBAR_FADE_DURATION, SCROLLBAR_HALO_INSET,
+            SCROLLBAR_IDLE_THICKNESS, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_CORE_IDLE_COLOR,
+            SCROLLBAR_THUMB_HALO_COLOR, SCROLLBAR_TRACK_COLOR,
+        };
+        use protocol::viz::Material;
+
+        let scrollbar_quads = |frame: &CompositorFrame| -> Vec<(Color, RectF, f32, bool)> {
+            let pass = frame.root_pass().expect("root pass");
+            pass.quad_list
+                .iter()
+                .filter_map(|q| match q.material {
+                    Material::SolidColor { color }
+                        if color == SCROLLBAR_THUMB_CORE_IDLE_COLOR
+                            || color == SCROLLBAR_THUMB_HALO_COLOR
+                            || color == SCROLLBAR_TRACK_COLOR =>
+                    {
+                        let state = pass.shared_quad_state_list[q.shared_quad_state];
+                        Some((color, q.rect, state.opacity, state.rounded_clip.is_some()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Disabled by default (`web_tests: true`): scrolling emits zero scrollbar quads.
+        let mut disabled = drawn_with_settings(
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                overlay_scrollbars: false,
+                ..LayerTreeSettings::default()
+            },
+            500.0,
+        );
+        let t0 = Instant::now();
+        disabled.proxy.handle_input_event_at(
+            InputEvent::wheel(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Pixels { x: 0.0, y: 50.0 },
+            ),
+            t0,
+        );
+        disabled
+            .proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(16));
+        assert!(
+            scrollbar_quads(&disabled.viz.last_frame().unwrap()).is_empty(),
+            "overlay_scrollbars=false must emit no scrollbar quads"
+        );
+        disabled.to_main.lock().unwrap().clear();
+        disabled.proxy.handle_input_event_at(
+            InputEvent::MouseMove {
+                x: 95.0,
+                y: 15.0,
+                buttons: 0,
+                modifiers: protocol::input::Modifiers::default(),
+            },
+            t0 + Duration::from_millis(20),
+        );
+        assert!(
+            matches!(last_to_main(&disabled), ToMainThread::Input { .. }),
+            "overlay_scrollbars=false must not intercept edge MouseMove"
+        );
+
+        // Enabled: starts hidden until scrolled, then draws front-to-back dual-layer
+        // capsule quads, waits 1 s with NeedsBeginFrame(false), fades linearly over
+        // 200 ms, and sleeps with zero quads and NeedsBeginFrame(false).
+        let mut s = drawn_with_settings(
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                overlay_scrollbars: true,
+                smooth_scroll_gestures: false,
+                ..LayerTreeSettings::default()
+            },
+            500.0,
+        );
+        assert!(
+            scrollbar_quads(&s.viz.last_frame().unwrap()).is_empty(),
+            "overlay scrollbars start hidden before scrolling or hovering"
+        );
+        assert!(s.proxy.scrollbar_deadline().is_none());
+
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Pixels { x: 0.0, y: 100.0 },
+            ),
+            t0,
+        );
+        s.viz.take();
+        s.proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(16));
+        let frame = s.viz.last_frame().unwrap();
+        let bars = scrollbar_quads(&frame);
+        assert_eq!(bars.len(), 2, "idle scrollbar draws core + halo (no track)");
+        // Front-to-back: quad 0 is thumb core, quad 1 is outer contrast halo.
+        assert_eq!(bars[0].0, SCROLLBAR_THUMB_CORE_IDLE_COLOR);
+        assert_eq!(bars[0].1.width, SCROLLBAR_IDLE_THICKNESS);
+        assert_eq!(
+            bars[0].1.x,
+            100.0 - SCROLLBAR_MARGIN - SCROLLBAR_IDLE_THICKNESS
+        );
+        assert_eq!(bars[0].2, 1.0);
+        assert!(bars[0].3, "thumb core has capsule rounded_clip");
+        assert_eq!(bars[1].0, SCROLLBAR_THUMB_HALO_COLOR);
+        assert_eq!(
+            bars[1].1.width,
+            SCROLLBAR_IDLE_THICKNESS + 2.0 * SCROLLBAR_HALO_INSET
+        );
+        assert!(bars[1].3, "thumb halo has capsule rounded_clip");
+        assert_eq!(
+            s.proxy.scrollbar_deadline(),
+            Some(t0 + SCROLLBAR_FADE_DELAY)
+        );
+        assert!(!s.proxy.host_impl.has_active_scrollbar_fade());
+
+        // Main thread confirms scroll; during the 1 s idle wait NeedsBeginFrame is false.
+        s.host.set_root_scroll_offset(down(100.0));
+        s.host.set_needs_commit();
+        s.proxy.commit_at(
+            commit(&mut s.host, Vec::new()),
+            t0 + Duration::from_millis(20),
+        );
+        s.proxy
+            .begin_frame_at(args(3), t0 + Duration::from_millis(32));
+        // Flush wheel scrollend timeout so nothing else keeps BeginFrame active.
+        let scrollend_due = s.proxy.scrollend_deadline().unwrap();
+        s.proxy.on_scrollend_deadline(scrollend_due);
+        s.proxy
+            .begin_frame_at(args(4), scrollend_due + Duration::from_millis(16));
+        s.proxy.begin_main_frame_aborted();
+        assert!(
+            !s.proxy.needs_begin_frame,
+            "idle wait before fade must not request BeginFrames"
+        );
+
+        // Fire 1 s fade deadline -> starts 200 ms fade and requests BeginFrames.
+        let fade_start = t0 + SCROLLBAR_FADE_DELAY;
+        s.proxy.on_scrollbar_deadline(fade_start);
+        assert!(s.proxy.host_impl.has_active_scrollbar_fade());
+        assert!(s.proxy.needs_begin_frame);
+        assert!(s.proxy.scrollbar_deadline().is_none());
+
+        // Halfway through fade: opacity ~0.5 and full damage.
+        s.proxy
+            .begin_frame_at(args(5), fade_start + Duration::from_millis(100));
+        let mid_frame = s.viz.last_frame().unwrap();
+        let mid_bars = scrollbar_quads(&mid_frame);
+        assert_eq!(mid_bars.len(), 2);
+        assert!(
+            (mid_bars[0].2 - 0.5).abs() < 0.05,
+            "mid opacity={}",
+            mid_bars[0].2
+        );
+        assert!(!mid_frame.root_pass().unwrap().damage_rect.is_empty());
+        assert!(s.proxy.needs_begin_frame);
+
+        // End of fade: zero quads, full damage, zero deadlines, NeedsBeginFrame(false).
+        s.proxy
+            .begin_frame_at(args(6), fade_start + SCROLLBAR_FADE_DURATION);
+        let end_frame = s.viz.last_frame().unwrap();
+        assert!(scrollbar_quads(&end_frame).is_empty());
+        assert!(!end_frame.root_pass().unwrap().damage_rect.is_empty());
+        assert!(!s.proxy.host_impl.has_active_scrollbar_fade());
+        assert!(s.proxy.scrollbar_deadline().is_none());
+        assert!(!s.proxy.needs_begin_frame);
+
+        // Main-thread programmatic scroll commit reveals the scrollbar again.
+        let t2 = fade_start + SCROLLBAR_FADE_DURATION + Duration::from_millis(50);
+        s.host.set_root_scroll_offset(down(200.0));
+        s.host.set_needs_commit();
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(7), t2);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t2);
+        assert_eq!(
+            s.proxy.scrollbar_deadline(),
+            Some(t2 + SCROLLBAR_FADE_DELAY),
+            "main-thread scroll movement reveals viewport scrollbar"
+        );
+    }
+
+    #[test]
+    fn overlay_scrollbar_hover_expands_sets_cursor_thumb_drag_survives_leave_and_track_pages() {
+        use crate::overlay_scrollbar::{
+            SCROLLBAR_EXPANDED_THICKNESS, SCROLLBAR_FADE_DELAY, SCROLLBAR_IDLE_THICKNESS,
+            SCROLLBAR_THUMB_CORE_ACTIVE_COLOR, SCROLLBAR_THUMB_CORE_IDLE_COLOR,
+            SCROLLBAR_THUMB_HALO_COLOR, SCROLLBAR_TRACK_COLOR,
+        };
+        use protocol::input::MouseButton;
+        use protocol::renderer::CursorType;
+        use protocol::viz::Material;
+
+        let mut s = drawn_with_settings(
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                overlay_scrollbars: true,
+                smooth_scroll_gestures: false,
+                ..LayerTreeSettings::default()
+            },
+            500.0,
+        );
+        let t0 = Instant::now();
+        s.to_main.lock().unwrap().clear();
+        while s.to_browser.try_recv().is_ok() {}
+
+        let mouse_move = |x: f32, y: f32, buttons: u16| InputEvent::MouseMove {
+            x,
+            y,
+            buttons,
+            modifiers: protocol::input::Modifiers::default(),
+        };
+        let mouse_down = |x: f32, y: f32| InputEvent::MouseDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            buttons: 1,
+            click_count: 1,
+            modifiers: protocol::input::Modifiers::default(),
+        };
+        let mouse_up = |x: f32, y: f32| InputEvent::MouseUp {
+            x,
+            y,
+            button: MouseButton::Left,
+            buttons: 0,
+            click_count: 1,
+            modifiers: protocol::input::Modifiers::default(),
+        };
+
+        // Clicking the edge while the scrollbar is hidden must forward to main thread.
+        s.proxy.handle_input_event_at(mouse_down(95.0, 15.0), t0);
+        assert!(
+            matches!(last_to_main(&s), ToMainThread::Input { .. }),
+            "hidden scrollbar must not hijack direct clicks"
+        );
+        s.to_main.lock().unwrap().clear();
+
+        // Hovering into the right-edge hot zone reveals & expands the bar,
+        // consumes MouseMove, notifies main thread of cursor override, and sends
+        // SetCursor(Pointer).
+        s.proxy.handle_input_event_at(mouse_move(95.0, 15.0, 0), t0);
+        assert_eq!(
+            *s.to_main.lock().unwrap(),
+            vec![ToMainThread::CursorOverridden(CursorType::Pointer)],
+            "hovering scrollbar consumes MouseMove and syncs cursor override to main thread"
+        );
+        s.to_main.lock().unwrap().clear();
+        let browser_msgs: Vec<RendererHostMsg> = s.to_browser.try_iter().map(|r| r.msg).collect();
+        assert!(
+            browser_msgs
+                .iter()
+                .any(|m| matches!(m, RendererHostMsg::SetCursor(CursorType::Pointer))),
+            "hovering scrollbar must set arrow cursor: {browser_msgs:?}"
+        );
+        assert!(
+            s.proxy.scrollbar_deadline().is_none(),
+            "hovered scrollbar stays pinned without fading"
+        );
+        s.proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(16));
+        let hover_frame = s.viz.last_frame().unwrap();
+        let pass = hover_frame.root_pass().unwrap();
+        assert_eq!(
+            pass.quad_list[0].material,
+            Material::SolidColor {
+                color: SCROLLBAR_THUMB_CORE_ACTIVE_COLOR
+            }
+        );
+        assert_eq!(pass.quad_list[0].rect.width, SCROLLBAR_EXPANDED_THICKNESS);
+        assert_eq!(
+            pass.quad_list[1].material,
+            Material::SolidColor {
+                color: SCROLLBAR_THUMB_HALO_COLOR
+            }
+        );
+        assert_eq!(
+            pass.quad_list[2].material,
+            Material::SolidColor {
+                color: SCROLLBAR_TRACK_COLOR
+            }
+        );
+        assert_eq!(pass.quad_list[2].rect.width, SCROLLBAR_EXPANDED_THICKNESS);
+        assert!(!pass.damage_rect.is_empty());
+
+        // Moving again inside the hot zone must not spam duplicate SetCursor.
+        s.proxy
+            .handle_input_event_at(mouse_move(95.0, 16.0, 0), t0 + Duration::from_millis(20));
+        let dup_cursors: Vec<_> = s
+            .to_browser
+            .try_iter()
+            .filter(|r| matches!(r.msg, RendererHostMsg::SetCursor(_)))
+            .collect();
+        assert!(dup_cursors.is_empty());
+
+        // Left MouseDown on the thumb captures drag; MouseLeave must NOT cancel drag.
+        let t1 = t0 + Duration::from_millis(30);
+        s.proxy.handle_input_event_at(mouse_down(95.0, 16.0), t1);
+        assert!(s.to_main.lock().unwrap().is_empty());
+        s.proxy.handle_input_event_at(InputEvent::MouseLeave, t1);
+
+        // Drag down 32 px from y=16 -> y=48 (even with x=-20 outside window!).
+        // track_len = 96, min_thumb = 32 -> movable = 64, max_scroll = 400 -> +32 px = +200 scroll.
+        s.proxy
+            .handle_input_event_at(mouse_move(-20.0, 48.0, 1), t1 + Duration::from_millis(16));
+        assert_eq!(
+            offset(&s),
+            200.0,
+            "thumb drag scrolls 1:1 even after MouseLeave"
+        );
+        s.proxy
+            .begin_frame_at(args(3), t1 + Duration::from_millis(32));
+        s.proxy.begin_main_frame_aborted();
+
+        // Release outside hot zone: collapses to idle width, arms 1 s fade, queues scrollend.
+        let t2 = t1 + Duration::from_millis(50);
+        s.proxy.handle_input_event_at(mouse_up(30.0, 48.0), t2);
+        assert_eq!(
+            s.proxy.scrollbar_deadline(),
+            Some(t2 + SCROLLBAR_FADE_DELAY)
+        );
+        s.proxy
+            .begin_frame_at(args(4), t2 + Duration::from_millis(16));
+        match last_to_main(&s) {
+            ToMainThread::BeginMainFrame {
+                scroll: Some(delta),
+                ..
+            } => assert_eq!(delta.scrollend_targets, vec![ElementId::VIEWPORT]),
+            other => panic!("expected scrollend after thumb drag MouseUp, got {other:?}"),
+        }
+        s.proxy.begin_main_frame_aborted();
+        let collapsed_frame = s.viz.last_frame().unwrap();
+        let cpass = collapsed_frame.root_pass().unwrap();
+        assert_eq!(
+            cpass.quad_list[0].material,
+            Material::SolidColor {
+                color: SCROLLBAR_THUMB_CORE_IDLE_COLOR
+            }
+        );
+        assert_eq!(cpass.quad_list[0].rect.width, SCROLLBAR_IDLE_THICKNESS);
+
+        // Track click below thumb pages down by 0.875 * 100 = 87.5 px and emits scrollend.
+        let t3 = t2 + Duration::from_millis(80);
+        s.proxy.handle_input_event_at(mouse_down(95.0, 90.0), t3);
+        assert_eq!(offset(&s), 287.5);
+        s.proxy
+            .begin_frame_at(args(5), t3 + Duration::from_millis(16));
+        match last_to_main(&s) {
+            ToMainThread::BeginMainFrame {
+                scroll: Some(delta),
+                ..
+            } => assert_eq!(delta.scrollend_targets, vec![ElementId::VIEWPORT]),
+            other => panic!("expected scrollend after track page-down, got {other:?}"),
+        }
+        s.proxy.begin_main_frame_aborted();
+
+        // Track click above thumb pages up by 87.5 px back to 200.0.
+        let t4 = t3 + Duration::from_millis(40);
+        s.proxy.handle_input_event_at(mouse_down(95.0, 10.0), t4);
+        assert_eq!(offset(&s), 200.0);
+    }
+
+    #[test]
+    fn overlay_scrollbar_container_draws_with_clip_rtl_and_occlusion_yield() {
+        use crate::overlay_scrollbar::{
+            SCROLLBAR_EXPANDED_THICKNESS, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_CORE_ACTIVE_COLOR,
+        };
+        use protocol::input::MouseButton;
+        use protocol::viz::Material;
+
+        let mut s = setup_with_settings(LayerTreeSettings {
+            default_tile_size: 64,
+            wait_for_all_pipeline_stages_before_draw: false,
+            overlay_scrollbars: true,
+            smooth_scroll_gestures: false,
+            ..LayerTreeSettings::default()
+        });
+        s.host.set_document_id(DocumentId(1));
+        s.host
+            .set_viewport_rect_and_scale(Size::new(200, 200), 1.0, LocalSurfaceId::default());
+        s.host.set_viewport_scroll_node(Some(ScrollNode {
+            container_bounds: SizeF::new(200.0, 200.0),
+            bounds: SizeF::new(200.0, 200.0),
+            user_scrollable_horizontal: false,
+            user_scrollable_vertical: false,
+        }));
+
+        let build_trees = |occluded: bool| {
+            let mut trees = PropertyTrees::default();
+            trees.transform.push(TransformNode {
+                parent: Some(TransformNodeId(0)),
+                matrix: gfx::Transform::IDENTITY,
+                scroll: Some(CONTAINER),
+                sticky: None,
+                fixed: false,
+                ..TransformNode::default()
+            });
+            trees.clip.push(ClipNode {
+                parent: Some(ClipNodeId(0)),
+                transform: TransformNodeId(0),
+                rect: Some(RectF::new(0.0, 20.0, 100.0, 100.0)),
+                radii: Default::default(),
+                paths: None,
+            });
+            trees.scroll.push(ScrollTreeNode {
+                parent: None,
+                element: CONTAINER,
+                scroller: ScrollNode {
+                    container_bounds: SizeF::new(100.0, 100.0),
+                    bounds: SizeF::new(100.0, 400.0),
+                    user_scrollable_horizontal: false,
+                    user_scrollable_vertical: true,
+                },
+                transform: TransformNodeId(0),
+                border_box: RectF::new(0.0, 20.0, 100.0, 100.0),
+                container: RectF::new(0.0, 20.0, 100.0, 100.0),
+                clip: ClipNodeId(0),
+                overflow_clip: ClipNodeId(1),
+                effect: crate::EffectNodeId(0),
+                is_rtl: true,
+                scroll_translation: TransformNodeId(1),
+                main_thread_scroll_hit_test_region: Arc::from([]),
+                wheel_event_handler_region: Arc::from([]),
+            });
+            if occluded {
+                trees.main_thread_scroll_hit_test_region =
+                    Arc::from([RectF::new(0.0, 20.0, 100.0, 100.0)]);
+            }
+            trees
+        };
+        let make_layers = || {
+            let bg = layer(display_list(Color::rgb(255, 0, 0)));
+            let container = PictureLayer {
+                id: LayerId(2),
+                contents_opaque: false,
+                properties: LayerProperties {
+                    transform: TransformNodeId(1),
+                    clip: ClipNodeId(1),
+                    origin: PointF::new(0.0, 20.0),
+                    fixed: false,
+                    ..Default::default()
+                },
+                ..layer(display_list(Color::rgb(0, 255, 0)))
+            };
+            // Modal painted on top of the container must stay visually above
+            // the container's overlay scrollbar in front-to-back quad order.
+            let modal = PictureLayer {
+                id: LayerId(3),
+                contents_opaque: true,
+                properties: LayerProperties {
+                    origin: PointF::new(50.0, 50.0),
+                    ..Default::default()
+                },
+                ..layer(display_list(Color::rgb(0, 0, 255)))
+            };
+            vec![bg, container, modal]
+        };
+
+        s.host.set_layers(make_layers(), build_trees(false));
+        s.proxy.set_needs_begin_main_frame(true);
+        let t0 = Instant::now();
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t0);
+        s.proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(16));
+        s.to_main.lock().unwrap().clear();
+
+        let mouse_move = |x: f32, y: f32, buttons: u16| InputEvent::MouseMove {
+            x,
+            y,
+            buttons,
+            modifiers: protocol::input::Modifiers::default(),
+        };
+        let mouse_down = |x: f32, y: f32| InputEvent::MouseDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            buttons: 1,
+            click_count: 1,
+            modifiers: protocol::input::Modifiers::default(),
+        };
+        let mouse_up = |x: f32, y: f32| InputEvent::MouseUp {
+            x,
+            y,
+            button: MouseButton::Left,
+            buttons: 0,
+            click_count: 1,
+            modifiers: protocol::input::Modifiers::default(),
+        };
+
+        // RTL container: right edge (95, 35) must NOT hit the scrollbar.
+        s.proxy
+            .handle_input_event_at(mouse_move(95.0, 35.0, 0), t0 + Duration::from_millis(20));
+        assert!(matches!(last_to_main(&s), ToMainThread::Input { .. }));
+        s.to_main.lock().unwrap().clear();
+
+        // RTL container: left edge (5, 35) hits & expands the container scrollbar.
+        s.proxy
+            .handle_input_event_at(mouse_move(5.0, 35.0, 0), t0 + Duration::from_millis(30));
+        assert_eq!(
+            *s.to_main.lock().unwrap(),
+            vec![ToMainThread::CursorOverridden(
+                protocol::renderer::CursorType::Pointer
+            )]
+        );
+        s.to_main.lock().unwrap().clear();
+        s.proxy
+            .begin_frame_at(args(3), t0 + Duration::from_millis(46));
+        let frame = s.viz.last_frame().unwrap();
+        let pass = frame.root_pass().unwrap();
+        let bar_idx = pass
+            .quad_list
+            .iter()
+            .position(|q| {
+                q.material
+                    == Material::SolidColor {
+                        color: SCROLLBAR_THUMB_CORE_ACTIVE_COLOR,
+                    }
+            })
+            .expect("container scrollbar thumb core quad");
+        let bar_quad = &pass.quad_list[bar_idx];
+        let bar_state = pass.shared_quad_state_list[bar_quad.shared_quad_state];
+        assert_eq!(bar_quad.rect.x, SCROLLBAR_MARGIN, "RTL bar is on left edge");
+        assert_eq!(bar_quad.rect.width, SCROLLBAR_EXPANDED_THICKNESS);
+        assert_eq!(
+            bar_state.clip_rect,
+            Some(RectF::new(0.0, 20.0, 100.0, 100.0)),
+            "container scrollbar is clipped to its overflow_clip"
+        );
+        assert!(
+            bar_idx > 0,
+            "layer painted after the container must sit in front of the container scrollbar"
+        );
+
+        // Dragging the container's thumb scrolls only the container and emits container scrollend.
+        s.proxy
+            .handle_input_event_at(mouse_down(5.0, 35.0), t0 + Duration::from_millis(50));
+        s.proxy
+            .handle_input_event_at(mouse_move(5.0, 67.0, 1), t0 + Duration::from_millis(60));
+        assert!(offset_of(&s, CONTAINER) > 0.0);
+        assert_eq!(offset(&s), 0.0);
+        s.proxy
+            .handle_input_event_at(mouse_up(5.0, 67.0), t0 + Duration::from_millis(70));
+        s.proxy
+            .begin_frame_at(args(4), t0 + Duration::from_millis(86));
+        match last_to_main(&s) {
+            ToMainThread::BeginMainFrame {
+                scroll: Some(delta),
+                ..
+            } => assert_eq!(delta.scrollend_targets, vec![CONTAINER]),
+            other => panic!("expected container scrollend after drag, got {other:?}"),
+        }
+        s.proxy.begin_main_frame_aborted();
+
+        // When main_thread_scroll_hit_test_region covers the container, hovering
+        // its scrollbar edge must yield to the main thread.
+        s.host.set_layers(make_layers(), build_trees(true));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy
+            .begin_frame_at(args(5), t0 + Duration::from_millis(100));
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(
+            commit(&mut s.host, Vec::new()),
+            t0 + Duration::from_millis(100),
+        );
+        s.to_main.lock().unwrap().clear();
+        s.proxy
+            .handle_input_event_at(mouse_move(5.0, 35.0, 0), t0 + Duration::from_millis(120));
+        assert!(
+            matches!(last_to_main(&s), ToMainThread::Input { .. }),
+            "occluded container scrollbar must yield to main thread"
+        );
     }
 
     #[test]

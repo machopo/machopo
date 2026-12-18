@@ -372,6 +372,7 @@ pub(super) fn update_lifecycle_and_layers(
     host.set_root_scroll_origin(origin);
     host.set_document_id(view.document_id());
     host.set_viewport_scroll_node(view.viewport_scroll_node());
+    host.set_viewport_is_rtl(view.viewport_is_rtl());
     host.set_animated_next_frames(view.animated_next_frames());
     for cmd in view.take_compositor_smooth_scrolls() {
         host.queue_smooth_scroll(cmd);
@@ -2940,6 +2941,7 @@ impl ActiveRoot<'_> {
         host.set_root_scroll_origin(gfx::PointF::new(0.0, 0.0));
         host.set_document_id(view.document_id());
         host.set_viewport_scroll_node(None);
+        host.set_viewport_is_rtl(false);
         host.set_animated_next_frames(Vec::new());
         host.set_embed_epoch(self.root.embed_epoch);
         let promises = std::mem::take(&mut widget.pending_input_acks);

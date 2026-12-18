@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scroll experience A</title>
+<style>
+  html, body { margin: 0; padding: 0; font-family: sans-serif; }
+  #hud {
+    position: fixed; top: 8px; left: 8px; padding: 8px 12px;
+    background: #ffffff; border: 1px solid #1a73e8; z-index: 2;
+  }
+  #canvas {
+    height: 2400px; cursor: text; padding-top: 120px;
+    background: linear-gradient(180deg, #f8fafc 0%, #dbeafe 50%, #dcfce7 100%);
+  }
+  #box {
+    width: 300px; height: 100px; margin: 16px; overflow: auto;
+    border: 1px solid #202124; background: #ffffff;
+  }
+  #box div { height: 50px; padding: 4px 8px; box-sizing: border-box; }
+  #box div:nth-child(odd) { background: #e8f0fe; }
+</style>
+</head>
+<body>
+  <div id="hud">
+    <div id="status">y=0, scrollend=0</div>
+    <div id="box-status">box=0, boxEnd=0</div>
+    <div id="restored">restored=0</div>
+    <button id="smooth-box" type="button">Smooth box</button>
+    <button id="jump-600" type="button">Jump 600</button>
+    <a id="to-b" href="scroll-experience-b.html">Go B</a>
+  </div>
+  <div id="canvas">
+    <p style="margin: 16px">Hover right edge to reveal overlay scrollbar over selectable text.</p>
+    <div id="box">
+      <div>Row 1</div><div>Row 2</div><div>Row 3</div><div>Row 4</div>
+      <div>Row 5</div><div>Row 6</div><div>Row 7</div><div>Row 8</div>
+      <div>Row 9</div><div>Row 10</div>
+    </div>
+  </div>
+  <script>
+    const status = document.getElementById("status");
+    const boxStatus = document.getElementById("box-status");
+    const restored = document.getElementById("restored");
+    const box = document.getElementById("box");
+    let endCount = 0;
+    let boxEndCount = 0;
+    const updateRestored = () => {
+      restored.textContent = `restored=${Math.round(window.scrollY)}`;
+    };
+    window.addEventListener("load", () => {
+      requestAnimationFrame(() => requestAnimationFrame(updateRestored));
+    });
+    window.addEventListener("scroll", updateRestored);
+    window.addEventListener("scrollend", () => {
+      endCount++;
+      status.textContent = `y=${Math.round(window.scrollY)}, scrollend=${endCount}`;
+    });
+    box.addEventListener("scrollend", () => {
+      boxEndCount++;
+      boxStatus.textContent = `box=${Math.round(box.scrollTop)}, boxEnd=${boxEndCount}`;
+    });
+    document.getElementById("smooth-box").addEventListener("click", () => {
+      box.scrollTo({ top: 300, behavior: "smooth" });
+    });
+    document.getElementById("jump-600").addEventListener("click", () => {
+      window.scrollTo(0, 600);
+    });
+  </script>
+</body>
+</html>

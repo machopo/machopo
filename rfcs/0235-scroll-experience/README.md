@@ -1,8 +1,9 @@
 # RFC 0235：捲動體驗全面升級（歷史捲動位置還原、平滑捲動與 `scrollend`、Overlay 捲軸）
 
 - 開始日期：2026-12-18
-- 狀態：🚧 已排程：2026-12-18
+- 狀態：✅ 已完成：2026-12-19
 - 細節：`details.md`
+- 進度與驗收：`progress.md`
 
 ## 摘要
 
@@ -68,71 +69,64 @@
 - **Protocol（`crates/protocol/src/renderer.rs`）**：
   - 所有新增欄位均採固定長度、全有界 `#[derive(MaxWireLen)]`，零 `legacy_unbounded`：
     - `HistoryEntryParams` 新增 `scroll_offset: Option<PointF>`（移除不必要的 `Eq` 保留 `PartialEq`，因 `PointF` 含 `f32`）。
-    - Renderer → Browser：擴充既有 `RendererHostMsg::UpdateState`（或新增固定長度 `UpdateScrollOffset`）攜帶 `scroll_offset: Option<Unverified<PointF>>`，並於 Browser `crates/browser/src/renderer_claim.rs` 透過 `verify_with` 驗證 `x.is_finite() && y.is_finite()` 且夾至 `[0.0, MAX_SCROLL_OFFSET]`（如 `1e7` CSS px），沿用 `BadMessageReason::StateOfUnknownFrame` 與 `local_root` 歸屬檢查（對 `Retired`/`Speculative` 靜默吸收）。
-- **Browser 儲存與隔離（`crates/browser/src/navigation_controller.rs`、`crates/browser/src/web_contents.rs`）**：
-  - `FrameNavigationEntry` 在同源隔離語意下儲存 `scroll_offset: Option<PointF>`（或置於 `OriginBound` 內但將 `enforce_state_budget_to` 改為只清除 `state`/`blobs` 而不清除 `scroll_offset`），確保跨源重用（`loaded_back`／`loaded_again`）必清零，同時不受 64 MiB 大型 `history.state` 淘汰波及。
+    - Renderer → Browser：擴充既有 `RendererHostMsg::UpdateState { frame, manual_scroll_restoration, scroll_offset: Option<Unverified<PointF>> }`，於 Browser `crates/browser/src/renderer_claim.rs` 透過 `verify_history_scroll_offset` 拒絕 NaN／±Inf 並夾至 `±10_000_000.0` CSS px（保留 RTL／vertical-rl 負位移並正規化 `-0.0`），沿用 `BadMessageReason::StateOfUnknownFrame` 與 `local_root` 歸屬檢查（對 `Retired`/`Speculative` 靜默吸收；`None` 時不覆寫既有偏移）。
+- **Browser 儲存與隔離（`crates/browser/src/navigation_controller.rs`、`crates/browser/src/web_contents.rs`、`crates/browser/src/origin_bound.rs`）**：
+  - `SavedHistoryState` 新增 `scroll_offset: Option<PointF>` 存於既有 `OriginBound` 內維持跨源隔離，並以 `AccountedBytes::evict_accounted_bytes` 讓 64 MiB `enforce_state_budget_to` 淘汰僅清除 `state`/`blobs` 而保留 `manual_scroll_restoration` 與 `scroll_offset`；跨源重用（`loaded_back`／`loaded_again`）必清零。
   - `entry_params_with_saved` 在 `HistoryIndex` 與 `Reload` 時將同源有效的 `scroll_offset` 填入 `HistoryEntryParams`（一般 `Standard` 導覽為 `None`）；歷史還原建立的新子 `<iframe>`（`item_for_new_child_frame`）自動共用同一管線。
-- **Renderer 採集與還原（`crates/renderer/src/frame_view.rs`、`crates/renderer/src/render_thread/documents.rs`、`crates/dom_api/src/history.rs`、`crates/dom_api/src/document_loader.rs`）**：
-  - **採集**：每個文件追蹤上次已上報的 `last_reported_scroll: Option<PointF>`；捲動變動後節流（~500 ms）或於捲動結束（第 2 段接入 `scrollend`）上報最新 viewport 偏移；在送出 `BeginNavigation`、`GoToEntryAtOffset`、`DidCommitSameDocumentNavigation` 與同行程 `CommitNavigation` 替換舊 `FrameView` 之前立即同步 flush（先合入尚未消費的 compositor 捲動位移）。
+- **Renderer 採集與還原（`crates/renderer/src/frame_view.rs`、`crates/renderer/src/render_thread/documents.rs`、`crates/renderer/src/task_queue.rs`、`crates/dom_api/src/history.rs`、`crates/dom_api/src/document_loader.rs`）**：
+  - **採集**：每個文件追蹤上次已上報的 `last_reported_scroll: Option<PointF>`；捲動變動後透過 `InternalTask::SyncScrollState` 節流 500 ms，並於 `scrollend` 及送出導覽／同行程 commit 替換舊 `FrameView` 之前立即同步 flush（先合入尚未消費的 compositor 捲動位移）；文件尚未完成首次 layout 或仍待還原期間不以 `(0, 0)` 覆寫。
   - **同文件遍歷（`dom_api::traverse_within_document`）**：
     1. 更新 URL、`history.state`、`manual_scroll_restoration`、`:target`，並於 fragment 改變時排隊 `hashchange` task；送出 `DidCommitSameDocumentNavigation`。
     2. 同步派發 `popstate`。
-    3. **讀取 `popstate` 之後的 `history.scrollRestoration`**：若為 `"auto"`，有 `scroll_offset` 則立即對最新 layout 執行 `instant` 捲動還原（中斷進行中平滑捲動），無紀錄且有 fragment 才立即捲向 fragment——確保在 `hashchange` task 之前到位。
+    3. **讀取 `popstate` 之後的最新 `window_manual_scroll_restoration`**：若為 `"auto"`，有 `scroll_offset` 則立即對最新 layout 執行 `instant` 捲動還原（中斷進行中平滑捲動），無紀錄且有 fragment 才立即捲向 fragment——確保在 `hashchange` task 之前到位。
   - **跨文件遍歷與重新整理（`CommitNavigation`）**：
     - 在 `FrameView` 記錄 `pending_history_scroll: Option<PointF>` 與 `suppress_fragment_scroll: bool`（當 `manual_scroll_restoration == true` 且屬 `BackForward`/`Reload` 時為 `true`）。
-    - `document_loader::content_loaded` 檢查 `suppress_fragment_scroll` 與是否有待還原偏移，避免 `"manual"` 仍誤捲 `#fragment`。
-    - 每次 `update_style_and_layout` 結尾（`finish_scrolls`），若 `pending_history_scroll` 仍在，將其對當下最大捲動範圍夾緊並捲動；若已完整到達目標（兩軸皆未被 clamp 截斷）、或已完成 `load` 後最終一輪 layout、或期間使用者／頁面 script 主動捲動了 viewport，則清除 `pending_history_scroll`。
+    - `document_loader::content_loaded` 透過 `should_scroll_to_fragment` 避免 `"manual"` 與已保存偏移被 `#fragment` 覆寫。
+    - 每次 `update_style_and_layout` 結尾，若 `pending_history_scroll` 仍在，將其對當下最大捲動範圍夾緊並捲動；若已完整到達目標（0.5 px 內）、或已完成 `load` 後最終一輪 layout、或期間使用者／頁面 script 主動捲動了 viewport／切換至 `"manual"`，則清除 `pending_history_scroll`。
 
 ### 2. 階段 2：平滑捲動動畫與 `scrollend` 事件（`compositor`、`renderer`、`dom_api`、`dom_js`、`shell`）
 
-- **純數學捲動曲線（`compositor` 內獨立模組，供 `compositor` 與 `renderer` 共用）**：
-  - 對齊 Blink `ScrollOffsetAnimationCurve`：以標準 cubic-bezier（近似 `(0.25, 0.1, 0.25, 1.0)`）計算進度，時長依歐氏距離自適應（下限 ~150 ms、上限 ~350 ms，對短距離滾輪格與長距離 `Home`/`End` 皆手感自然）。
-  - 支援 **retarget**：當進行中的動畫收到同容器的新目標（如連續滾輪或連按方向鍵），以當前插值位置與當下斜率作為新曲線起點，無縫接續至新目標。
-- **Compositor 動畫引擎（`crates/compositor/src/proxy_impl.rs`、`layer_tree_host_impl.rs`）**：
-  - `LayerTreeHostImpl` 維護 `ScrollAnimator`（按 `ElementId`——`ElementId::VIEWPORT` 與 composited 容器 ID——追蹤進行中的平滑捲動動畫）。
-  - `ProxyImpl::update_needs_begin_frame` 納入 `host_impl.has_active_scroll_animations()`，於每個 `begin_frame_at` 呼叫 `host_impl.tick_scroll_animations(args.frame_time)`，直接寫入 `SyncedScrollOffset`、標記 `needs_redraw` 並於適當時機通知主執行緒。
-  - **主執行緒平滑捲動交接**：`CommitState` 新增輕量 `pending_smooth_scrolls: Vec<SmoothScrollRequest>`（`target: ElementId`、`delta_or_offset`、`interrupt_instant`），若目標為 viewport 或已升層的 composited 容器，由 compositor 接手跑 60/120/144 Hz 動畫；若為未升層容器（如 `overflow: hidden`），由主執行緒 `FrameView` 共用同一曲線於 `BeginMainFrame` 推進。
+- **純數學捲動曲線（`crates/compositor/src/scroll_curve.rs`，供 `compositor` 與 `renderer` 共用）**：
+  - 對齊 Blink `ScrollOffsetAnimationCurve`：`ScrollCurve` 以標準 cubic-bezier `(0.25, 0.1, 0.25, 1.0)` 計算進度，時長依歐氏距離自適應 `clamp(sqrt(dist) * 14 ms, 150 ms, 350 ms)`，對短距離滾輪格與長距離 `Home`/`End` 皆手感自然。
+  - 支援無過衝 **retarget**：當進行中的動畫收到同容器的新目標（如連續滾輪或連按方向鍵），以當前插值位置與當下速度一階導數作為新曲線起點無縫接續至新目標，`clamp_to` 夾至零距離時立即完結。
+- **Compositor 動畫引擎（`crates/compositor/src/scroll_animator.rs`、`proxy_impl.rs`、`layer_tree_host_impl.rs`）**：
+  - `LayerTreeHostImpl` 維護 `ScrollAnimator`（按 `ElementId`——`ElementId::VIEWPORT` 與 composited 容器 ID——追蹤進行中的平滑捲動動畫、`WheelPhase` 手勢與 `pending_scrollends`）。
+  - `ProxyImpl::update_needs_begin_frame` 納入 `host_impl.has_active_scroll_animations()`，於每個 `begin_frame_at` 呼叫 `host_impl.tick_scroll_animations(args.frame_time)`，直接寫入 `SyncedScrollOffset`、標記 `needs_redraw` 並於適當時機通知主執行緒；動畫期間 `ProxyImpl::can_prepaint` 暫緩 prepaint。
+  - **主執行緒平滑捲動交接**：`CommitState` 新增輕量 `smooth_scrolls: Vec<SmoothScrollCommand>`（`Smooth`／`Cancel`，`Cancel` 同步呼叫 `SyncedScrollOffset::reset` 清掉未送出的動畫增量），若目標為 viewport 或已升層的 composited 容器，由 compositor 接手跑螢幕原生刷新率動畫；若為未升層容器（如 `overflow: hidden`）或子 frame，由主執行緒 `FrameView` 共用同一 `ScrollCurve` 於 `BeginMainFrame` 推進；若 composited 容器於動畫中途降層且已有位移，補發 `scrollend`。
   - **輸入分類與自動化隔離**：
-    - `ScrollDelta::Lines`（滑鼠離散滾輪）：視窗模式下驅動 compositor `ScrollAnimator`（`retarget` 累加目標，先於當前範圍算出 `remaining` 供跨行程冒泡）；`RendererFlags::automation` 下維持即時捲動。
+    - 僅於 `!automation && !web_tests` 啟用使用者手勢平滑（對齊 Chromium `content_shell` 與 WebDriver）。
+    - `ScrollDelta::Lines`（滑鼠離散滾輪）：視窗模式下驅動 compositor `ScrollAnimator`（`retarget` 累加目標，先於當前範圍算出 `remaining` 供跨行程冒泡）；自動化／`web_tests` 維持即時捲動。
     - `ScrollDelta::Pixels`（觸控板與自動化 wheel）：一律 1:1 即時，並中斷進行中的平滑動畫。
-    - 鍵盤捲動（`FrameView::keyboard_scroll`）：視窗模式下依 `scroll-behavior` 或預設啟用平滑捲動；`RendererFlags::automation` 下維持即時（除非 CSS `scroll-behavior: smooth` 顯式要求，或依規範鍵盤遵循視窗設定）。
-    - Programmatic `scrollTo`/`scrollBy`/`scrollIntoView`、`scrollTop`/`scrollLeft` setter、`#fragment`：依 `behavior` 參數與元素 `ComputedStyle::scroll_behavior` 決定平滑或即時（一律生效，含 WPT／自動化）；顯式 `instant`、使用者新輸入或 layout 移除容器時立刻中斷平滑動畫。
+    - 鍵盤捲動（`FrameView::keyboard_scroll`）：視窗模式下平滑捲動，並以 `held_scroll_key` 於長按連發期間抑制重複 `scrollend`，待 `keyup` 且動畫停穩（加 150 ms 備援逾時與失焦清理）才派發單一 `scrollend`；自動化／`web_tests` 維持即時。
+    - Programmatic `scrollTo`/`scrollBy`/`scrollIntoView`、`scrollTop`/`scrollLeft` setter、`#fragment`：透過 `gfx::ScrollBehaviorOption::{Auto, Instant, Smooth}` 與元素 `ComputedStyle::scroll_behavior`（根捲動僅看 `<html>` 不看 `<body>`）決定平滑或即時（一律生效，含 WPT／自動化）；no-op 不中斷進行中平滑動畫，顯式 `instant`、使用者新輸入或 layout 移除容器時立刻中斷。
 - **`scrollend` 事件與手勢結束追蹤（`protocol::input`、`compositor`、`renderer`、`dom_api`、`dom_js`）**：
-  - `crates/dom_api/src/interfaces.rs` 為 `VisualViewport` 補上 `onscrollend`（僅對 JS 暴露，與 `onscroll` 平行）。
+  - `crates/dom_api/src/interfaces.rs` 為 `VisualViewport` 補上 `onscrollend`（僅對 JS 暴露，與 `onscroll` 平行），新增 `ScriptEngine::fire_scrollend_event` 與 `FrameLayout::scroll_to_with_behavior`。
   - `CompositorScrollDelta` 新增 `scrollend_targets: Vec<ElementId>`（完成動畫、拖曳結束或手勢結束的容器清單）。
-  - `InputEvent::MouseWheel` 可選攜帶輕量 `WheelPhase`（由 `crates/shell/src/window.rs` 從 `winit::event::TouchPhase` 透傳：`None`／`Started`／`Moved`／`Ended`／`Cancelled`），搭配 `CompositorRunner` 100 ms 短閒置計時器作為無 phase 平台與離散滾輪的結束判據。
-  - `FrameView` 記錄 `pending_scrollend` 目標集合（含即時程式捲動、layout clamp 造成的位移變動、主執行緒平滑動畫結束與來自 compositor 的 `scrollend_targets`）；於 `run_scroll_steps` 派發 `scroll` 之後逐一檢查節點仍在文件樹中才派發 `scrollend`（`Document` 冒泡至 `Window`＋`VisualViewport` 不冒泡；`Element` 不冒泡），並同步觸發第 1 階段的歷史捲動位置 flush。
+  - `InputEvent::MouseWheel` 新增固定 1-byte `phase: WheelPhase::{None, Started, Moved, Ended, Cancelled}`（由 `crates/shell/src/window.rs` 從 `winit::event::TouchPhase` 透傳），搭配 `CompositorRunner` 100 ms 短閒置計時器（併入既有 `recv_deadline` 迴圈）作為無 phase 平台與離散滾輪的結束判據。
+  - `FrameView` 記錄 `pending_scrollend` 目標集合（含即時程式捲動、layout clamp 造成的位移變動、主執行緒平滑動畫結束與來自 compositor 的 `scrollend_targets`）；透過 `take_ready_scrollends` 確保 `scroll` 之後（且 re-entrant `scroll` 不被搶先）逐一檢查 `is_connected` 才派發 `scrollend`（`Document` 冒泡至 `Window`＋`VisualViewport` 非冒泡；`Element` 不冒泡；單行 `<input>` UA shadow `inner_editor` retarget 回 `<input>`），並同步觸發歷史捲動位置 flush。
 
 ### 3. 階段 3：Compositor 原生 Overlay 捲軸（`paint`、`compositor`、`renderer`、`shell`）
 
-- **補齊 `ScrollTreeNode` Metadata（`crates/paint/src/property_trees.rs`、`crates/renderer/src/compositing.rs`、`crates/compositor/src/property_trees.rs`）**：
-  - `compositor::ScrollTreeNode` 補充 `container_rect: RectF`（padding box，在 `transform` 空間）、`overflow_clip: ClipNodeId`、`effect: EffectNodeId`、`is_rtl: bool`（決定垂直捲軸靠右或靠左）。
-  - 僅對 `viewport_scroll_node`（主頁，當 `bounds > container_bounds`）與已升層的 `composited_scrollers` 繪製 Overlay 捲軸，不影響 `overflow: hidden` 或無法溢位的容器。
-- **幾何與視覺設計（高對比雙底色安全）**：
-  - 靜止隱藏（`opacity = 0.0`），捲動時立即淡入（`opacity = 1.0`），捲動停止且游標不在軌道上約 1,000 ms 後以 ~200 ms 平滑淡出至 `0.0`；游標移入觸發熱區（邊緣 ~14 CSS px）時立即顯現並加寬 thumb（如 6 px → 10 px）與淡顯軌道背景。
-  - Thumb 長度依 `visible / content` 比例計算並設最小長度（如 32 CSS px），保留邊緣 2 px 內縮 margin 與膠囊圓角（`RRectF` 圓角半徑 = 寬度的一半）；若同時有水平與垂直捲軸則於右下（或左下）角留出角落空隙避免重疊。
-  - 採高對比半透明深灰膠囊配淡色外框（或雙層 `SolidColor` quad：外框微亮＋內核半透明深色，無論白底或黑底網頁皆清晰可見）。
+- **補齊 `ScrollTreeNode` Metadata（`crates/paint/src/property_trees.rs`、`crates/renderer/src/compositing.rs`、`crates/compositor/src/property_trees.rs`、`crates/compositor/src/layer_tree_host.rs`）**：
+  - `paint::ScrollNode` 新增 `is_rtl`，`compositor::ScrollTreeNode` 補充 `container: RectF`（padding box，在 `transform` 空間）、`overflow_clip: ClipNodeId`、`effect: EffectNodeId`、`is_rtl: bool`（決定垂直捲軸靠右或靠左），由 `PaintArtifactCompositor::resolve_scroll_effects` 回填對應的 compositor `EffectNodeId`；頂層 `FrameView::viewport_is_rtl` 經 `LayerTreeHost::set_viewport_is_rtl` 與 `CommitState` 送達 compositor。
+  - 僅於 `!web_tests` 啟用 `LayerTreeSettings::overlay_scrollbars`（涵蓋真實視窗與 `automation`/`tests/scenarios/`，`web_tests` 停用繪製以保 WPT reftest 與 `headless.rs` 基線零影響），且僅對 `viewport_scroll_node` 與已升層的 `composited_scrollers` 繪製，`overflow: hidden` 或無法溢位者不繪製。
+- **幾何與視覺設計（`crates/compositor/src/overlay_scrollbar.rs`，高對比雙底色安全）**：
+  - 靜止隱藏（`opacity = 0.0`），捲動或游標進入熱區（邊緣 `14 CSS px`）立即顯現（`opacity = 1.0`），捲動停止且游標不在熱區時等待 `1,000 ms` 後以 `200 ms` 線性淡出至 `0.0` 後休眠；hover／拖曳時由常態寬 `6 CSS px` 展開至 `10 CSS px` 並浮現淡色軌道 `rgba(128, 128, 128, 0.14)`。
+  - Thumb 長度由 `ScrollerGeometry::compute` 依 `visible / content` 比例計算並夾緊最小 `32 CSS px`，保留邊緣 `2 px` 內縮 margin 與膠囊圓角（`RRectF::uniform` 半徑 = 寬度一半）；雙軸皆可捲時於底角留出 `14 CSS px` 角落空隙（RTL 垂直靠左、水平留白在左）。
+  - 採雙層 `Material::SolidColor` 圓角膠囊：`1 px` 半透明亮外框 `rgba(255, 255, 255, 0.35)` 配深灰內核（常態 `rgba(60, 60, 60, 0.55)`、hover／拖曳 `rgba(40, 40, 40, 0.78)`），兼顧深淺底色對比。
 - **Compositor 繪製與 Damage（`crates/compositor/src/layer_tree_host_impl.rs`、`proxy_impl.rs`、`proxy_main.rs`）**：
-  - `LayerTreeHostImpl` 維護 per-`ElementId` 的 `OverlayScrollbarState`（`opacity`、`fade_state`、`hovered_axis`、`active_drag`）。
-  - `generate_compositor_frame` 在 `draw_group` 完成容器內容繪製後（主頁 viewport 則於 root pass 頂層），針對 `opacity > 0.0` 的捲軸輸出 `Material::SolidColor` + `rounded_clip` + `opacity` 的 `DrawQuad`（零 tile raster、零共享記憶體）。
-  - 淡出延遲排程整合進 `CompositorRunner::run` 既有的 `recv_deadline(wake_at)` 迴圈，淡出動畫中持續請求 `BeginFrame` 並標記 damage；完全隱藏後 0% CPU 休眠。
-- **滑鼠互動與跨行程捕獲（`crates/compositor/src/input_handler.rs`、`proxy_impl.rs`、`crates/shell/src/browser_view.rs`）**：
-  - **Hit Test**：`ProxyImpl` 收到 `MouseMove`/`MouseDown`/`MouseUp` 時先檢查是否正處於 `active_drag`，否則依反序（從最前層可見捲軸到 viewport）檢查是否命中任何可捲容器的捲軸熱區，並排除該點被 `main_thread_scroll_hit_test_region` 遮擋之區域。
-  - **拖曳 Thumb**：`MouseDown` 命中 thumb 時記下起始座標與起始捲動偏移，回傳 `InputEventAck`（不送主執行緒），後續 `MouseMove` 依軌道可動距離對 `max_scroll` 的比例直接 1:1 更新 `SyncedScrollOffset`（中斷平滑動畫），`MouseUp` 結束拖曳並觸發 `scrollend`；期間若收到 `MouseLeave`（滑鼠短暫移出視窗邊緣）不中斷進行中的 `active_drag`（由 `BrowserView::captured`＋`InputRouter::mouse_capture` 持續保活至放開按鈕）。
-  - **點擊軌道**：`MouseDown` 命中軌道非 thumb 處時，向該側翻動一頁（`0.875 * viewport`，複用第 2 段的平滑捲動動畫；自動化模式維持即時）。
-  - **游標回饋**：懸停或拖曳捲軸時送 `RendererHostMsg::SetCursor(CursorType::Default)`（避免保留底下文字的 I-beam 或連結手指游標），移出捲軸交還主執行緒更新。
+  - `LayerTreeHostImpl` 維護 `OverlayScrollbarController`（每 `ElementId` 追蹤 `opacity`、淡出狀態、`hovered_axis` 與 `active_drag`）。
+  - `generate_compositor_frame` 以 Viz front-to-back 順序將頂層 viewport 捲軸最先輸出於 root pass（壓在 `position: fixed` 之上），將 composited 容器捲軸排進該容器最深非捲動 render-surface `Group`（正確參與 `opacity`、`filter`、`clip-path`、`border-radius` 與旋轉容器）。實作期間 `a_container_layer_in_a_render_surface_scrolls_while_script_keeps_the_main_thread_busy` 抓到空內容的旋轉 `border-radius` 容器未合成 `AxisAlignment` surface 時呼叫 `draw_clips` 會觸發 `debug_assert!`，因此補上從前排捲動層解析最深非捲動 `EffectNode`，並為無合成 surface 的空容器新增 `PropertyTrees::draw_clips_relaxed`。
+  - 淡出延遲排程整合進 `CompositorRunner::run` 既有的 `recv_deadline(wake_at)` 迴圈，淡出動畫中請求 `BeginFrame`、標記 `Damage::Full` 並暫緩 `ProxyImpl::can_prepaint`；完全隱藏後 0% CPU 休眠。
+- **滑鼠互動與跨行程捕獲（`crates/compositor/src/input_handler.rs`、`proxy_impl.rs`、`crates/renderer/src/{task_queue,render_thread}.rs`、`crates/shell/src/browser_view.rs`）**：
+  - **Hit Test**：`ProxyImpl` 收到 `MouseMove`/`MouseDown`/`MouseUp` 時先檢查是否正處於 `active_drag`，否則依反序（從最前層容器捲軸到 viewport）檢查熱區，並排除該點被 `main_thread_scroll_hit_test_region` 遮擋之區域；左鍵僅於捲軸可見時攔截（隱藏時不誤吃頁面點擊）。
+  - **拖曳 Thumb**：`MouseDown` 命中 thumb 時記下起始座標與起始捲動偏移，回傳 `InputEventAck`（不送主執行緒），後續 `MouseMove` 依軌道可動距離對 `max_scroll` 的比例直接 1:1 更新 `SyncedScrollOffset`（中斷平滑動畫），`MouseUp` 結束拖曳並派發 `scrollend`；期間若收到 `MouseLeave` 不中斷 `active_drag`（由 `BrowserView::captured`＋`InputRouter::mouse_capture` 持續保活至放開按鈕）。
+  - **點擊軌道**：`MouseDown` 命中軌道非 thumb 處時，向該側翻動一頁（`0.875 × viewport`，依 `smooth_scroll_gestures` 平滑或即時且不連鎖父層）。
+  - **跨執行緒游標回饋**：懸停或拖曳捲軸時由 `ProxyImpl::sync_scrollbar_cursor` 送出 `RendererHostMsg::SetCursor(CursorType::Pointer)`；實作期間 `scroll-experience` 情境抓到若不同步主執行緒快取，離開捲軸回到文字區會因主執行緒 `root.cursor` 仍快取 `IBeam` 而跳過還原，遂新增 `ToMainThread::CursorOverridden(CursorType)` 沿 `TaskQueue::Input` FIFO 更新主執行緒快取並清除過期 `under_mouse_pre_paints`，確保離開後即時還原頁面游標且 `recompute_under_mouse` 不會於捲軸操作期間誤覆寫游標。
 
 ### 測試
 
-- **單元與狀態機測試**：
-  - `crates/browser`：`NavigationController` 捲動偏移保存、同源過濾、跨源清零、64 MiB `history.state` 淘汰不波及 `scroll_offset`、`Unverified<PointF>` 驗權與夾緊。
-  - `crates/compositor`：純數學曲線單調性／邊界／retarget；`ScrollAnimator` 動畫推進、中斷、clamping 與 `scrollend_targets`；`OverlayScrollbar` 幾何比例、最小 thumb、RTL 位置、淡入／延遲／淡出狀態機、軌道點擊、thumb 拖曳與 `MouseLeave` 不中斷、被遮擋區域讓位；`ProxyImpl` 確定性單步測試。
-  - `crates/renderer`：`FrameView` 多輪 layout 歷史還原（載圖撐高、使用者捲動中止、`manual` 抑制 fragment）、非 composited 容器平滑退路、`scrollend` 去重與移除節點不派發。
-- **WPT 與情境測試**：
-  - 階段 1 跑 `tests/wpt` `html/browsers/browsing-the-web/history-traversal/` 與 `css/css-scroll-anchoring/`，預期清除 `scroll-restoration-order.html.ini`、`scroll-restoration-fragment-scrolling-cross-origin.html.ini` 與 `history-restore-anchors.html.ini`。
-  - 階段 2 跑 `css/cssom-view/` 與 `dom/events/scrolling/`，預期大舉清除 `scroll-behavior-*.ini`、`scroll-behavior-smooth-navigation.html.ini` 與 `scrollend-*.ini`。
-  - 階段 3 擴充 `resources/demo.html`（`about:demo` 捲動與捲軸示範區），新增 `tests/scenarios/` 情境測試（歷史還原、平滑捲動＋`scrollend`、捲軸浮現與拖曳）並跑 `test.py scenarios --window` 與真視窗實測。
-- **突變測試與靜態檢查**：每階段跑 `test.py mutate`、改動 crate 測試、`scripts/sanity.py`（`docs`、`boundary`、`deps`、`spans`、`numerics`、`tests`）與 `scripts/protocol_overview.py --check`。
+單元測試、端對端整合測試、三階段 mutation test、WPT 收斂、情境測試與真視窗實測結果均詳載於 `progress.md`，目前剩餘限制均記載於 `docs/limitations.md`。
 
 ### 分階段
 
@@ -178,11 +172,12 @@
 - **2026-12-18（2-1A）**：平滑捲動採對齊 Blink `ScrollOffsetAnimationCurve` 的三次貝茲 `cubic-bezier(0.25, 0.1, 0.25, 1.0)`＋依歐氏距離自適應時長（`150–350 ms`）＋保留當下位置與速度一階導數的無縫斜率接續 `retarget`，compositor 與主執行緒共用純安全 Rust 數學模組；不採固定時長重啟（2-1B）或無界收斂彈簧模型（2-1C）。
 - **2026-12-18（2-2A）**：`InputEvent::MouseWheel` 新增固定 1-byte `phase: WheelPhase`（`None`/`Started`/`Moved`/`Ended`/`Cancelled`，零 `legacy_unbounded`），由 `shell/src/window.rs` 透傳 `winit::event::TouchPhase`，並於 `CompositorRunner` 搭配 100 ms 閒置計時器作為無 phase 平台與離散滾輪的退路；不省略 `WheelPhase` 僅靠計時器（2-2B）。
 - **2026-12-18（2-3A）**：視窗模式按住捲動鍵連發期間延後 `scrollend`，待對應 `keyup` 且動畫停穩（加 ~150 ms 備援逾時與失焦清理）才派發單一 `scrollend`；自動化即時模式下單次按鍵於捲動結束即派發；不於每次 key repeat 重複噴發 `scrollend`（2-3B）。
+- **2026-12-18（3-1A）**：Overlay 捲軸採高對比雙層圓角膠囊設計（常態寬 `6 CSS px`、邊緣內縮 `2 px`、熱區 `14 px` 內 hover/拖曳展開至 `10 px` 並浮現淡色軌道 `rgba(128,128,128,0.14)`、最小 thumb 長度 `32 px`、圓角半徑為寬度一半；以 `1 px` 半透明亮外框 `rgba(255,255,255,0.35)` 配深灰內核常態 `rgba(60,60,60,0.55)`／hover 與拖曳 `rgba(40,40,40,0.78)` 確保深淺底色皆清晰；捲動或 hover 即顯現、停捲且離開熱區後延遲 `1,000 ms` 再以 `200 ms` 淡出至 `0.0` 後休眠）；不採單層中性灰膠囊（3-1B）。
+- **2026-12-18（3-2A）**：Overlay 捲軸預設靜止隱藏（`opacity = 0.0`），僅於 `!web_tests` 啟用（涵蓋真實視窗與 `automation`／`tests/scenarios/`，讓情境測試可直接透過滾輪、hover、點擊軌道與拖曳驗證），`web_tests: true`（WPT reftest 與 `headless.rs` 像素測試）預設停用繪製以保既有截圖基線零擾動；不在 `web_tests` 全面繪製重算基線（3-2B）。
 
 ## 待決定
 
-第 3 階段開工前確認細部實作決定：
-- **第 3 階段**：Overlay 捲軸視覺規格（寬度、圓角、高對比雙層配色、最小 thumb 長度、淡出延遲毫秒數）與自動化／情境測試顯式觸發捲軸顯示的規則。
+無（全三階段已完成並完成真視窗驗收，結果見 `progress.md`）。
 
 ## 之後的可能
 

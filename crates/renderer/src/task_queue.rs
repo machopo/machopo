@@ -533,7 +533,7 @@ impl MainThreadScheduler {
             ToMainThread::BeginMainFrame { .. } | ToMainThread::RasterFailed { .. } => {
                 TaskQueue::Rendering
             }
-            ToMainThread::Input { .. } => TaskQueue::Input,
+            ToMainThread::Input { .. } | ToMainThread::CursorOverridden(_) => TaskQueue::Input,
         };
         self.post_best_effort(queue, MainThreadTask::Compositor { local_root, task });
     }
@@ -2272,6 +2272,10 @@ mod tests {
                 task: ToMainThread::RasterFailed { .. },
                 ..
             } => "raster failed".to_owned(),
+            MainThreadTask::Compositor {
+                task: ToMainThread::CursorOverridden(_),
+                ..
+            } => "cursor overridden".to_owned(),
             MainThreadTask::CanvasEncoded { id, .. } => format!("canvas {id}"),
             MainThreadTask::ImageBitmapReady { id, .. } => format!("image bitmap {id}"),
             MainThreadTask::CryptoReady { id, .. } => format!("crypto {id}"),

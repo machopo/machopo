@@ -306,6 +306,7 @@ impl PaintArtifactCompositor {
         }
         #[cfg(debug_assertions)]
         manager.check_sticky_offsets();
+        manager.resolve_scroll_effects();
         (layers, manager.out)
     }
 
@@ -428,6 +429,9 @@ struct PropertyTreeManager<'a> {
     /// The scroll tree's node of each container that is a layer, by
     /// paint's.
     scroll_ids: HashMap<paint::ScrollNodeId, ScrollNodeId>,
+    /// Maps composited paint effect nodes to their first created compositor
+    /// `EffectNodeId` so each `ScrollTreeNode` resolves its enclosing effect.
+    effect_map: HashMap<paint::EffectNodeId, EffectNodeId>,
     /// The effects of the layer before, outermost first, and their nodes.
     effect_run: Vec<(paint::CompositedEffect, EffectNodeId)>,
 }
@@ -464,6 +468,7 @@ impl<'a> PropertyTreeManager<'a> {
             sticky,
             device_scale_factor,
             scroll_ids: HashMap::new(),
+            effect_map: HashMap::new(),
             effect_run: Vec::new(),
         }
     }
@@ -544,7 +549,11 @@ impl<'a> PropertyTreeManager<'a> {
                 scroller: scroll_node(node),
                 transform: self.transform(node.transform),
                 border_box: node.picked_box(self.paint),
+                container: node.container,
                 clip: self.clip(node.clip),
+                overflow_clip: self.clip(node.overflow_clip),
+                effect: EffectNodeId::default(),
+                is_rtl: node.is_rtl,
                 scroll_translation: self.transform(node.scroll_translation),
                 main_thread_scroll_hit_test_region: region.scrollers[index].as_slice().into(),
                 wheel_event_handler_region: Arc::from([]),
@@ -737,11 +746,35 @@ impl<'a> PropertyTreeManager<'a> {
             };
             let id = EffectNodeId(self.out.effect.len());
             self.out.effect.push(node);
+            if let paint::CompositedEffect::Effect(paint_id)
+            | paint::CompositedEffect::BackdropRoot(paint_id) = effect
+            {
+                self.effect_map.entry(paint_id).or_insert(id);
+            }
             self.effect_run.push((effect, id));
         }
         self.effect_run
             .last()
             .map_or(EffectNodeId::default(), |(_, id)| *id)
+    }
+
+    /// Resolves each `ScrollTreeNode::effect` from its paint `ScrollNode::effect`
+    /// chain once all layer effect nodes have been emitted.
+    fn resolve_scroll_effects(&mut self) {
+        for (&paint_scroll_id, &comp_scroll_id) in &self.scroll_ids {
+            let mut pe = Some(self.paint.scroll(paint_scroll_id).effect);
+            let mut resolved = EffectNodeId::default();
+            while let Some(curr) = pe {
+                if let Some(&mapped) = self.effect_map.get(&curr) {
+                    resolved = mapped;
+                    break;
+                }
+                pe = self.paint.effect.get(curr.0).and_then(|n| n.parent);
+            }
+            if let Some(node) = self.out.scroll.get_mut(comp_scroll_id.0) {
+                node.effect = resolved;
+            }
+        }
     }
 
     fn clip(&mut self, id: paint::ClipNodeId) -> ClipNodeId {
@@ -1705,5 +1738,44 @@ mod tests {
             .collect();
         assert_eq!(picture_ctxs.len(), 2);
         assert_eq!(picture_ctxs[0], picture_ctxs[1]);
+    }
+
+    #[test]
+    fn composited_scroll_node_carries_padding_container_clip_effect_and_rtl() {
+        let html = "<style>html, body { margin: 0 }</style>
+            <div style='opacity: 0.5'>
+              <div dir='rtl' style='width: 100px; height: 60px; border: 4px solid black; overflow: auto'>
+                <div style='width: 80px; height: 240px; background: blue'></div>
+              </div>
+            </div>";
+        let mut compositor = PaintArtifactCompositor::default();
+        let (_layers, trees) = compose(&mut compositor, html);
+        let node = trees
+            .scroll
+            .first()
+            .expect("expected composited scroll container");
+        assert!(
+            node.is_rtl,
+            "dir=rtl must propagate to ScrollTreeNode::is_rtl"
+        );
+        assert_eq!(
+            node.container,
+            gfx::RectF::new(4.0, 4.0, 100.0, 60.0),
+            "container must be the padding box inside the 4px border"
+        );
+        assert_ne!(
+            node.overflow_clip,
+            ClipNodeId(0),
+            "overflow_clip must reference the container's padding-box clip"
+        );
+        assert_ne!(
+            node.effect,
+            EffectNodeId(0),
+            "effect must resolve to the ancestor opacity effect node"
+        );
+        assert!(
+            (trees.effect[node.effect.0].opacity - 0.5).abs() < 1e-4,
+            "resolved effect node carries container opacity"
+        );
     }
 }

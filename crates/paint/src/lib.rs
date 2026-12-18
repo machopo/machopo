@@ -1807,6 +1807,7 @@ impl PrePaint {
                         origin: PointF::new(-overflow.x, -overflow.y),
                         user_scrollable_x: style.overflow_x.user_scrollable(),
                         user_scrollable_y: style.overflow_y.user_scrollable(),
+                        is_rtl: style.rare_inherited.direction == computed_style::Direction::Rtl,
                     },
                 ));
             }
@@ -2118,6 +2119,11 @@ impl PrePaint {
                 origin: layout::document_origin(&frame.layout_view),
                 user_scrollable_x: frame.user_scrollable_x,
                 user_scrollable_y: frame.user_scrollable_y,
+                is_rtl: frame.layout_view.children.first().is_some_and(|root| {
+                    root.fragment.role == layout::BoxRole::RootElement
+                        && root.fragment.style.rare_inherited.direction
+                            == computed_style::Direction::Rtl
+                }),
             },
         );
         self.child_frames.insert(
