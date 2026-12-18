@@ -1,8 +1,7 @@
 # RFC 0238：CSP 的底座
 
 - 開始日期：2026-12-18
-- 狀態：🚧 已排程：2026-12-18（已決定的事項第 1 到 8 條；三段都完成，收尾在下一個 commit）
-- 進度和驗收：`progress.md`
+- 狀態：✅ 已完成：2026-12-19（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 路線圖：RFC 0237 的 P1（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 
 ## 摘要
@@ -21,7 +20,7 @@ RFC 0237 的「動機」。這份解決的是它列的前兩點的底：renderer
 2. 一份文件或 worker 的 policy 在 Browser 的 policy 容器裡，renderer 有同一份。
 3. `about:blank`、`about:srcdoc`、`data:`、`blob:` 的文件、history 回去的 local scheme 文件、dedicated 和 shared worker 照 HTML 拿到該繼承的 policy。
 4. `<meta http-equiv="Content-Security-Policy">` 算；Report-Only 的 policy 只報不擋。
-5. 違規的三個出口：console、DevTools、`SecurityPolicyViolationEvent`。
+5. 違規的出口：console（DevTools 的 `Log` 跟著看得到）和 `SecurityPolicyViolationEvent`。
 6. `img-src` 和 `default-src` 對圖片有作用（請求之前和轉址的每一跳）。
 
 **不在範圍內**：
@@ -31,7 +30,7 @@ RFC 0237 的「動機」。這份解決的是它列的前兩點的底：renderer
 - `sandbox` 的 directive（P4）；`report-uri`、`report-to` 的送出（R），這份只解析它們的值。
 - Browser 查到的違規交給 renderer 發事件（P2 的 `frame-src` 才用得到）。
 
-要解決的 `docs/limitations.md` 裡的限制：「隔離」的「CSP 只有 `frame-ancestors`」那一條改寫（`<meta>`、Report-Only、`securitypolicyviolation` 有了，directive 多了 `img-src`、`default-src`）；整條要到 P2、P3、P4、R 做完才刪。
+解決的 `docs/limitations.md` 裡的限制：「隔離」的「CSP 只有 `frame-ancestors`」那一條改寫了（`<meta>`、Report-Only、`securitypolicyviolation` 有了，directive 多了 `img-src`、`default-src`）；整條要到 P2、P3、P4、R 做完才刪。這份留下的限制也在那一條底下。
 
 ## 設計概要
 
@@ -69,17 +68,17 @@ Content-Security-Policy: default-src 'self'
 - **其他 directive 的值**：`sandbox`、`report-uri`、`report-to` 留原文（`Policy::value`），`upgrade-insecure-requests` 和 `block-all-mixed-content` 看有無。`sandbox` 的旗標不在這裡解析：解析它的是 `protocol::sandbox`，`site` 在 `protocol` 底下，不能反過來依賴；用的人（P4）拿原文去解析。`report-uri` 的 URL 要對文件的 URL 解析，留給 R。
 - **`frame-ancestors`**：`net` 的 `frame_ancestors.rs` 改用新的型別，測試不變。祖先用它的 origin 寫成的 URL 去比（Chromium 的 `url::Origin::GetURL`），opaque 的什麼都不合；path 要算，所以帶 path 的來源不合任何祖先（規範的 redirect count 是 0；Chromium 傳的是這次導覽有沒有轉過址，轉過就不看 path，不照它）。
 - **一個回應的 policy 的順序**：先 enforce 的 header、再 report-only 的（Chromium 的 `AddContentSecurityPolicyFromHeaders` 的順序），不是 header 出現的順序；只影響訊息的先後。
-- **解析時的訊息照 Chromium 的文字**，留在 `Policy::errors`，第 3 段送到 console。
+- **解析時的訊息照 Chromium 的文字**，留在 `Policy::errors`，由 renderer 送到 console（下面「違規」的最後一條）。
 - 這一段是 Browser 解析網路來的輸入：開 panic 類的 lint，照 `site::permissions_policy` 的寫法。
 
 ### policy 帶著走（第 2 段）
 
-- **Browser**：commit 時從最後的回應解析 CSP（現在 `frame-ancestors` 已經在同一個地方解析，改成解析一次、兩處用），放進文件的 policy 容器。local scheme 的文件照現有的規則繼承：`about:blank` 和 `data:` 拿發起者的、`about:srcdoc` 拿 parent 的、`blob:` 拿做它的文件的、history 回去的用那一筆存的。這些現在 COEP 和 referrer policy 已經在走，CSP 跟著同一個容器。
+- **Browser**：commit 時從最後的回應解析 CSP（解析一次，`frame-ancestors` 的檢查和文件的 policy 容器兩處用），放進文件的 policy 容器。local scheme 的文件照現有的規則繼承：`about:blank` 和 `data:` 拿發起者的、`about:srcdoc` 拿 parent 的、`blob:` 拿做它的文件的、history 回去的用那一筆存的。這些現在 COEP 和 referrer policy 已經在走，CSP 跟著同一個容器。
 - **`CommitNavigation`** 帶這份文件的 policy；shared worker 的啟動訊息（`SharedWorkerInit`）帶 worker 的（network scheme 的 worker 用它自己的回應的，local scheme 的用 owner 的，照 Chromium）。
 - **dedicated worker 沒有啟動訊息可以帶**（做的時候改的）：它的腳本是 renderer 透過 Browser 的 loader 抓的，回應的 header 本來就到 renderer，Browser 沒有另外送一則「開始」。所以 renderer 照 `Referrer-Policy` 現在的做法自己算：network scheme 的腳本用同一個 parser 解析回應的 header、套同一個上限，local scheme 的拿 owner 的；Browser 在腳本的回應的 head 到的時候算同一份，記在 worker 的 loader 上（`WorkerScriptCheck::check_head`，和 COEP、`Referrer-Policy` 一起），超過上限時讓載入失敗。兩邊對同一份 header 跑同一段程式，結果一樣；不一樣的只有 `blob:` URL 的腳本（Browser 用做出 URL 的文件的，renderer 手上只有 owner 的），記在 `docs/limitations.md`。要兩邊完全一致得加一則訊息或讓腳本的回應帶著 Browser 算好的 policy，等 `worker-src` 那一份（P2）需要時一起看。
 - **renderer**：文件和 worker 的 global 各有一份；查的時候從這裡拿。renderer 自己做的文件（子 frame 和 `window.open` 的初始 `about:blank`、`javascript:` URL 的文件）拿做出它的文件的同一份清單。
 - **線上的型別**（`protocol::content_security_policy`）：每份 policy 是原文（`BoundedString`，上限是第 4 條的 64 KiB）、是不是 report-only、是不是 `<meta>` 來的、`'self'` 的 scheme、host、port；一份文件的是 `BoundedVec`（32 份）加一個旗標 `and_deny_all`。轉換不會失敗：Browser 已經把文件的 policy 收進上限裡，萬一有一份 enforce 的帶不過去（原文太長、份數太多、`'self'` 的 host 超過 255 bytes），不是漏掉它，而是立起旗標，收的那一側補一份什麼都不准的 policy。不選讓轉換回 `Result`：呼叫的地方（commit、worker 啟動）在上限檢查之後，那個錯誤分支走不到、也測不到；旗標讓「帶不過去」在型別裡有一個安全的結果。
-- **解析時的訊息誰說**：Browser 留著的 policy 不帶訊息（`Policy::without_errors`），renderer 再解析一次時有，第 3 段由它說到 console。理由：訊息的長度沒有上限的保證（一份 64 KiB 的 policy 可以有上千則），Browser 留著要算進每個 frame、loader、history 的記憶體，而它自己不說。
+- **解析時的訊息誰說**：Browser 留著的 policy 不帶訊息（`Policy::without_errors`），renderer 再解析一次時有，由它說到 console。理由：訊息的長度沒有上限的保證（一份 64 KiB 的 policy 可以有上千則），Browser 留著要算進每個 frame、loader、history 的記憶體，而它自己不說。
 - **`'self'` 是誰**：繼承來的 policy 的 `'self'` 是原本那份文件的 origin（Chromium 的 `self_origin` 存在每一份 policy 上），不是繼承它的文件的。
 
 線上傳每份 policy 的原文（已決定的事項第 2 條）；上限和超過時怎麼辦是第 4 條，誰擁有是第 5 條。
@@ -114,13 +113,14 @@ Content-Security-Policy: default-src 'self'
 
 1. **parser 和比對**：搬出 `net`、補完整；`frame-ancestors` 改用它。行為不變。
 2. **policy 帶著走**：policy 容器、`CommitNavigation` 和 worker、繼承、renderer 這一側存起來。還沒有人查，行為不變。
-3. **`<meta>`、Report-Only、`img-src`、違規的三個出口**；收 WPT。
+3. **`<meta>`、Report-Only、`img-src`、違規的出口**；收 WPT。
 
-每一段可以單獨 merge：前兩段不改行為，第 3 段做完 `main` 上才看得到 CSP 多了作用。
+前兩段不改行為，第 3 段做完才看得到 CSP 多了作用。三段都做完了（`progress.md`）。
 
 ## 缺點
 
-- 前兩段做完時 `main` 上多了一批沒有人用的型別和欄位（到第 3 段才有呼叫的人）。
+- 其他的 directive 解析了、帶著走，還沒有人查：到 P2、P3 之前，一份寫了 `script-src` 的 policy 只擋得住圖片。
+- 這份留下四處和三家不一樣的行為（`docs/limitations.md`）：header 的值有控制字元時整份 policy 不算（比三家鬆，原因在 HTTP 的 library）；opaque origin 的 `<meta>` 的 `'self'` 什麼都不合、`about:srcdoc` 回上一頁時拿 parent 現在的 policy（都比三家嚴）；URL 的違規沒有來源位置（和 Chrome、Safari 一樣）。
 - policy 容器帶了 CSP 之後不是 `Copy`：Browser 裡用到它的地方約 260 處（`web_contents.rs`、`render_process_host.rs`、`frame_tree.rs`、`net` 的 `blob.rs`……）都要看一次。
 - `<meta>` 的 policy 在 renderer 和 Browser 各有一份，中間隔一則訊息。
 
@@ -141,7 +141,7 @@ RFC 0237 的 `details.md` 的「三家的做法」。這份另外讀的（Chromi
 2026-12-18，使用者決定。
 
 1. **這份帶 `img-src` 和 `default-src` 的 fallback**：RFC 0237 的路線圖原本寫 P1 不加新的 directive。理由：歸 P1 的 WPT 目錄大多靠 `img-src` 驗（出現的次數：`parsing/` 54、`generic/` 31、`inheritance/` 24、`securitypolicyviolation/` 23、`meta/` 9），沒有 directive 的話這份的 WPT 跑不出結果，違規的三個出口也沒有人呼叫；圖片的出發點只有一個（`dom_api` 的 `image.rs`，含 CSS 的圖片），轉址 renderer 每一跳都看得到，沒有 nonce 和 inline 的問題。不選不帶：`<meta>`、繼承、事件接錯了要到 P2 才知道。不選再帶 `script-src` 的網址部分：那幾個目錄的 `script-src` 大多是 inline 和 nonce 的（P3），而且 script 有四個出發點。
-2. **線上傳原文，兩邊用同一份 parser 各解析一次**：每份 policy 是一個有上限的字串，加上它是 header 還是 `<meta>` 來的、是不是 Report-Only、`'self'` 的 origin。改了 RFC 0237 的第 3 條裡「傳解析過的結構」那一句，其餘不變（parser 只有一份，檢查在哪一邊）。理由：事件的 `originalPolicy` 和報告要整份的原文，原文不管怎樣都要傳（Chromium 的結構是原文和解析過的都帶）；解析過的結構有四層（policy、directive、來源、字串），每一層都要一個上限和「超過了怎麼辦」，原文只有一層；`<meta>` 是 renderer 送給 Browser 的，送結構的話 Browser 要驗它是不是 parser 產得出來的，送原文的話 Browser 自己 parse。Firefox 和 WebKit 也傳原文。代價：renderer 每次 commit 多解析一次，第 2 段量。不選傳解析過的結構加原文（Chromium）：多一組線上的型別、兩個方向的轉換和一套驗證；Chromium 這樣做的理由推測是它的 parser 在 network service、Blink 用另一套字串型別（推測，原始碼裡沒有讀到寫明的），machopo 都沒有。不選只傳解析過的：`originalPolicy` 做不出來。
+2. **線上傳原文，兩邊用同一份 parser 各解析一次**：每份 policy 是一個有上限的字串，加上它是 header 還是 `<meta>` 來的、是不是 Report-Only、`'self'` 的 origin。改了 RFC 0237 的第 3 條裡「傳解析過的結構」那一句，其餘不變（parser 只有一份，檢查在哪一邊）。理由：事件的 `originalPolicy` 和報告要整份的原文，原文不管怎樣都要傳（Chromium 的結構是原文和解析過的都帶）；解析過的結構有四層（policy、directive、來源、字串），每一層都要一個上限和「超過了怎麼辦」，原文只有一層；`<meta>` 是 renderer 送給 Browser 的，送結構的話 Browser 要驗它是不是 parser 產得出來的，送原文的話 Browser 自己 parse。Firefox 和 WebKit 也傳原文。代價：renderer 每次 commit 多解析一次；量到的是中位數大小的 policy 0.37 µs、第 90 百分位大小的 1.9 µs、64 KiB 的 0.34 ms（`progress.md` 的「量測」）。不選傳解析過的結構加原文（Chromium）：多一組線上的型別、兩個方向的轉換和一套驗證；Chromium 這樣做的理由推測是它的 parser 在 network service、Blink 用另一套字串型別（推測，原始碼裡沒有讀到寫明的），machopo 都沒有。不選只傳解析過的：`originalPolicy` 做不出來。
 3. **型別和 parser 放 `site` 的新模組 `csp`**：Permissions Policy 和 Referrer Policy 的 parser 已經在 `site`，`net`、`browser`、`protocol`、`dom`、`dom_api`、`renderer` 都已經依賴它；照它的 Permissions Policy 模組開 panic 類的 lint。hash 來源解 base64 用 workspace 已經有的 `base64`。不選新的 crate：多一個 crate 要加進依賴的圖和 lint 的清單，同類的 policy 分兩個地方放。不選放 `protocol`：它是線上的型別，不放 parser 和比對。
 4. **上限：每份 policy 的原文 64 KiB，一份文件最多 32 份（header 和 `<meta>` 合計）；超過時收緊，不放寬**（第 2 段開始時）：
    - header 來的 enforce 的 policy 超過（太長，或份數超過）：導覽失敗、顯示錯誤頁，和 `frame-ancestors` 擋回應是同一個地方；worker 的 script 的回應也一樣，當成載入失敗。
