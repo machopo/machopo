@@ -2,7 +2,7 @@
 
 這份放「CSP 和相關的安全功能要切成哪些 RFC、順序、相依和規模」。為什麼這樣切、路線圖層級的選項在 `README.md`；現況的盤點和三家的做法在 `details.md`，這裡不重複。
 
-**狀態**：2026-12-18 的草稿。切法和順序還沒確認（`README.md` 的「待決定」）。
+**狀態**：2026-12-18 確認（`README.md` 的已決定的事項第 4 條）。
 
 ## 要開的 RFC
 
@@ -10,8 +10,8 @@
 
 | 代號 | RFC | 範圍 | 規模 | 依賴 | 主要動到 | 里程碑 |
 | --- | --- | --- | --- | --- | --- | --- |
-| P1 | CSP 的底座 | parser 和型別搬到兩邊都能用的 crate，加上對 URL 的比對（path、轉址之後不看 path、`ws`／`wss`、IPv6）和所有的關鍵字、fallback 的鏈；Browser 解析 header，解析過、有大小上限的 policy 隨 commit 送給 renderer；policy 容器帶 CSP，繼承給 `about:blank`、`srcdoc`、`blob:`、`data:`、history 和 worker；`<meta>`；Report-Only；違規的通報（console、DevTools、`SecurityPolicyViolationEvent`）。不加新的 directive：`frame-ancestors` 搬到新的型別上，行為不變 | M–L | — | `site`、`protocol`、`net`、`browser`、`renderer`、`dom`、`dom_api` | M1 |
-| P2 | 抓資源的 directive | `default-src`、`script-src`（`-elem`）、`style-src`（`-elem`）、`img-src`、`font-src`、`connect-src`（`fetch()`、XHR、`sendBeacon`、`EventSource`、`WebSocket`）、`worker-src` 和 `importScripts`，請求之前和轉址的每一跳（renderer）；`frame-src`、`child-src`、`form-action`（Browser：開始、轉址、最後的回應）；`media-src`、`object-src`、`manifest-src` 只解析（沒有對應的元素） | M | P1 | `dom_api`、`renderer`、`browser`、`protocol` | M1 |
+| P1：[RFC 0238](../0238-csp-foundation/README.md) | CSP 的底座 | parser 和型別搬到兩邊都能用的 crate，加上對 URL 的比對（path、轉址之後不看 path、`ws`／`wss`、IPv6）和所有的關鍵字、fallback 的鏈；policy 有大小上限、隨 commit 送給 renderer（傳原文，兩邊各解析一次）；policy 容器帶 CSP，繼承給 `about:blank`、`srcdoc`、`blob:`、`data:`、history 和 worker；`<meta>`；Report-Only；違規的通報（console、DevTools、`SecurityPolicyViolationEvent`）；`frame-ancestors` 搬到新的型別上，行為不變；帶 `img-src` 和 `default-src` 當第一個 directive，讓 WPT 驗得到（RFC 0238 的第 1 條） | M–L | — | `site`、`protocol`、`net`、`browser`、`renderer`、`dom`、`dom_api` | M1 |
+| P2 | 抓資源的 directive | `script-src`（`-elem`）、`style-src`（`-elem`）、`font-src`、`connect-src`（`fetch()`、XHR、`sendBeacon`、`EventSource`、`WebSocket`）、`worker-src` 和 `importScripts`，請求之前和轉址的每一跳（renderer）；`frame-src`、`child-src`、`form-action`（Browser：開始、轉址、最後的回應）；`media-src`、`object-src`、`manifest-src` 只解析（沒有對應的元素） | M | P1 | `dom_api`、`renderer`、`browser`、`protocol` | M1 |
 | P3 | inline 和 `eval` | `nonce` 屬性和隱藏、hash（sha256／384／512）、`'unsafe-inline'`、`'strict-dynamic'`、`'unsafe-hashes'`；inline 的 `<script>`、事件屬性（`script-src-attr`）、`javascript:`、inline 的 `<style>`、`style` 屬性（`style-src-attr`）；`eval`、`new Function`、`setTimeout(字串)` 和 wasm 的 V8 hook（`'unsafe-eval'`、`'wasm-unsafe-eval'`）；`base-uri` | M–L | P1 | `dom`、`dom_api`、`dom_js`、`bindings`、`html` | M1 |
 | P4 | `sandbox` 的 directive | header 送來的 sandbox 旗標和 iframe 屬性的合在一起；最上層的文件被 sandbox（opaque origin）時 process 的鎖怎麼辦，要先定（RFC 0130 留下的） | S–M | P1 | `browser`、`protocol` | M2 |
 | R | Reporting API | `Reporting-Endpoints`、`report-to`、`ReportingObserver`、報告的排隊和送出；`report-uri`；COOP、COEP 的 report-only 和回報 | M | P1 | `net`、`browser`、`dom_api`、`protocol` | M2 |

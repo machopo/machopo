@@ -1,7 +1,7 @@
 # RFC 0237：CSP 和相關安全功能的路線圖
 
 - 開始日期：2026-12-18
-- 狀態：📝 草稿（路線圖層級的三條已確認；切成哪幾份、順序還沒確認）
+- 狀態：👍 已接受：2026-12-18（已決定的事項第 1 到 4 條）
 - 路線圖：`roadmap.md`
 - 細節：`details.md`
 
@@ -9,7 +9,7 @@
 
 Content Security Policy 現在只有 `frame-ancestors` 有作用：header 解析了，其他的 directive 都不執行，`<meta>` 不收，Report-Only 不算，沒有違規的報告。這份是路線圖，不直接實作：把「CSP Level 3 完整做完，加上它依賴的和共用機制的安全功能」拆成八份 RFC、排順序、估規模，每一份開始時再各自決定設計。分三個里程碑：(1) 一般網站的 CSP 有作用（底座、抓資源的 directive、inline 和 `eval`）；(2) `sandbox`、回報、`upgrade-insecure-requests` 和 Mixed Content 補完；(3) SRI 和 Fetch 的檢查補完（`nosniff`、bad port、ORB 的缺口）。規模以 renderer 拆 process 那份為 1，合計約 4（`roadmap.md`）。
 
-檢查照 Chromium 分在兩邊：子資源、inline、`eval` 在 renderer，導覽的（`frame-src`、`child-src`、`form-action`、`sandbox`、`frame-ancestors`）在 Browser。parser 只有一份，Browser 解析 header，把解析過、有大小上限的 policy 隨 commit 送給 renderer。
+檢查照 Chromium 分在兩邊：子資源、inline、`eval` 在 renderer，導覽的（`frame-src`、`child-src`、`form-action`、`sandbox`、`frame-ancestors`）在 Browser。parser 只有一份，兩邊都用；policy 有大小上限，隨 commit 送給 renderer。
 
 ## 動機
 
@@ -95,7 +95,7 @@ CSP Level 3 完整，加上依賴它的或共用機制的（已決定的事項�
 | `frame-src`、`child-src`、`form-action` | Browser：導覽開始、每一跳轉址、最後的回應 | 導覽的轉址只有 Browser 看得到 |
 | `frame-ancestors`、`sandbox` | Browser：最後的回應、commit 之前 | 回應是新文件的，還沒有 renderer 拿到它 |
 
-- **parser 只有一份**，搬出 `net`（renderer 不能依賴 `net`）。Browser 解析 header，把解析過的 policy 隨 commit 送給 renderer：線上的型別有大小的上限（process 邊界的規則，`sanity.py boundary`）。`<meta>` 的由 renderer 解析、告訴 Browser；那是 renderer 的宣稱，只能讓 policy 更嚴。
+- **parser 只有一份**，搬出 `net`（renderer 不能依賴 `net`）。Browser 解析 header，policy 隨 commit 送給 renderer（傳原文、renderer 用同一份 parser 再解析，RFC 0238 的第 2 條）：線上的型別有大小的上限（process 邊界的規則，`sanity.py boundary`）。`<meta>` 的由 renderer 解析、告訴 Browser；那是 renderer 的宣稱，只能讓 policy 更嚴。
 - **policy 容器帶 CSP**：繼承走現有的那條路（COEP、referrer policy 已經在走）。
 - **Browser 查到的違規**（`frame-src`、`form-action`）要回到 renderer 發事件和報告：URL 先清理，轉址之後的跨源 URL 不給。
 - **CSP 不是防被攻破的 renderer 的**：它保護頁面不被注入的內容利用。被攻破的 renderer 可以不理自己頁面的 policy，但拿不到別的網站的東西：那是 process 的鎖、ORB、CORP 擋的，不變。
@@ -121,7 +121,7 @@ CSP Level 3 完整，加上依賴它的或共用機制的（已決定的事項�
 
 0. 盤點和三家的對照（2026-12-18，`details.md`）。
 1. 定路線圖層級的事（已決定的事項第 1 到 3 條，2026-12-18）。
-2. 確認切法和順序（待決定）。
+2. 確認切法和順序（第 4 條，2026-12-18）。
 3. 照 `roadmap.md` 一份一份開 RFC，代號換成編號和連結、做完寫上日期，里程碑寫上達成的日期。
 
 ## 缺點
@@ -156,11 +156,13 @@ CSP Level 3 完整，加上依賴它的或共用機制的（已決定的事項�
 
 1. **一份路線圖加幾份子 RFC**：這份定範圍、切法和順序，每份子 RFC 開始時定自己的做法。理由：每一份審得完、可以一份一份 merge，不依賴 CSP 的可以交給別台機器。不選一份 RFC 分很多階段：範圍太大，中途不好調整。
 2. **範圍：CSP Level 3 完整，加上它依賴的或共用機制的**：SRI、Mixed Content 補完和 `upgrade-insecure-requests`、Reporting API（連 COOP、COEP 的回報）、`nosniff` 和 MIME 檢查、bad port、ORB 的缺口。不做、列進「之後的可能」：Trusted Types、HSTS、Private Network Access、Document Policy、CORS 的 preflight 快取。不選只做 CSP3：`upgrade-insecure-requests` 和 `report-to` 做不完整，SRI 之後要再接一次 hash。不選全部都做：約再多一半，那三樣彼此獨立。
-3. **檢查照 Chromium 分在兩邊**：子資源、inline、`eval` 在 renderer；`frame-src`、`child-src`、`form-action`、`sandbox`、`frame-ancestors` 在 Browser。parser 只有一份，在兩邊都能用的 crate；Browser 解析 header，把解析過、有大小上限的結構隨 commit 送給 renderer；`<meta>` 由 renderer 解析再告訴 Browser。理由：和三家一致（CSP 保護頁面不被注入的內容利用，不是防被攻破的 renderer）；每個請求只查一次；nonce、hash、「是不是 parser 插入的」只在 renderer。不選 Browser 對子資源再查一次：熱路徑上多一次比對，只防了一半，`<meta>` 的時序差會擋到守規矩的 renderer。不選全放 Browser：inline 和 `eval` 做不到。
+3. **檢查照 Chromium 分在兩邊**（線上傳什麼由 RFC 0238 的第 2 條改成傳原文、兩邊各解析一次）：子資源、inline、`eval` 在 renderer；`frame-src`、`child-src`、`form-action`、`sandbox`、`frame-ancestors` 在 Browser。parser 只有一份，在兩邊都能用的 crate；Browser 解析 header，把解析過、有大小上限的結構隨 commit 送給 renderer；`<meta>` 由 renderer 解析再告訴 Browser。理由：和三家一致（CSP 保護頁面不被注入的內容利用，不是防被攻破的 renderer）；每個請求只查一次；nonce、hash、「是不是 parser 插入的」只在 renderer。不選 Browser 對子資源再查一次：熱路徑上多一次比對，只防了一半，`<meta>` 的時序差會擋到守規矩的 renderer。不選全放 Browser：inline 和 `eval` 做不到。
+
+4. **切成八份，照 `roadmap.md` 的順序**：P1、P2、P3、P4、R、X、I、F；先 P1，再 P2、P3，之後 R、X、P4，I 和 F 最後。F 不依賴 CSP，可以提前或交給別台機器。不選併成六份（P4 併進 P2、I 併進 P3）：P4 有一個還沒解決的前提（最上層的文件被 sandbox 時 process 的鎖），I 動的是另一條路（收完 body 之後驗內容）。
 
 ## 待決定
 
-- **切成哪幾份、順序**：2026-12-18 的看法是 `roadmap.md` 的八份（P1、P2、P3、P4、R、X、I、F），先 P1，再 P2、P3，之後 R、X、P4，I 和 F 最後（F 不依賴 CSP，可以提前或交給別台機器）。可以併成六份（P4 併進 P2、I 併進 P3）；傾向不併：P4 有一個還沒解決的前提，I 動的是另一條路（收完 body 之後驗內容）。等使用者確認。
+無（已決定的事項第 1 到 4 條）。每一份開始時才定的，列在 `roadmap.md` 的「每一份開始時要定的（先記下來）」。
 
 ## 之後的可能
 
