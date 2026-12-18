@@ -1,11 +1,6 @@
 # A frame of another site sets its `window.name` 10,000 times in one task,
-# each name new and 60 KiB: the browser copies each to the page's renderer,
-# which has the frame's proxy (about 586 MiB).
+# each name new and 60 KiB: the browser copies the names to the page's
+# renderer, which has the frame's proxy (about 586 MiB of them). They come
+# faster than its UI thread copies them, and only the newest one of the
+# frame waits behind the one on its way there.
 page = "frame-renames-itself.html"
-
-# The names come faster than the browser handles them, and wait in it: it
-# grows by about 300 MiB, three times that for 30,000 names (Chrome's by
-# 36 MiB).
-[expected]
-result = ["browser-memory"]
-limitation = "隔離"

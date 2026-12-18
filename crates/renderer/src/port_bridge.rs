@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use dom::{PortEnd, RemoteBlob};
 use dom_api::{MessageCodec, PortId};
-use protocol::control_channel::BrowserSender;
-use protocol::renderer::{RendererHostMsg, RendererMsg, TransferableMessage};
+use protocol::control_channel::{BrowserSender, SendError};
+use protocol::renderer::{CloneableMessage, RendererHostMsg, RendererMsg, TransferableMessage};
 use protocol::request::{RequestOwner, Responder};
 
 use crate::blob::RendererBlobTransport;
@@ -174,20 +174,21 @@ fn degraded_internal_port_count(count: u32, port_len: usize) -> u32 {
 /// the wire message has been enqueued onto the browser channel.
 ///
 /// If a legitimate sender exceeds any cross-process transfer limit (contents
-/// together, resizable buffers, `ImageBitmap` pixels, `OffscreenCanvas`
-/// bounds, or serialized blob count/inline-byte limits), strips the payload
-/// and marks the message
+/// together, what it writes in the message together, its objects, resizable
+/// buffers, `ImageBitmap` pixels, `OffscreenCanvas` bounds, or serialized
+/// blob count/inline-byte limits), strips the payload and marks the message
 /// `locked_to_agent_cluster` so the receiver fires `messageerror` without
 /// terminating the sender as a bad message (exported ports stay attached so
-/// the browser router accounts for them cleanly).
+/// the browser router accounts for them cleanly; [`PortBridge::to_wire`]
+/// closes them when they are too many for a message).
 pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> GuardedWireMessage {
     let degraded = |ports: Vec<protocol::PortId>, count: u32| {
         let internal_port_count = degraded_internal_port_count(count, ports.len());
         (
             TransferableMessage {
+                message: CloneableMessage::message_error(),
                 ports,
                 internal_port_count,
-                locked_to_agent_cluster: true,
                 ..Default::default()
             },
             Vec::new(),
@@ -204,17 +205,9 @@ pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> GuardedWireM
     let Some((blobs, guards)) = crate::blob::to_serialized_blobs(&message.blobs) else {
         return degraded(message.ports, message.internal_port_count);
     };
-    (
-        TransferableMessage {
+    let wire = TransferableMessage {
+        message: CloneableMessage {
             data: message.data.into(),
-            array_buffers: message
-                .array_buffers
-                .into_iter()
-                .map(|buffer| protocol::renderer::TransferredArrayBuffer {
-                    data: buffer.bytes.into(),
-                    max_byte_length: buffer.max_byte_length,
-                })
-                .collect(),
             image_bitmaps: message
                 .image_bitmaps
                 .into_iter()
@@ -225,22 +218,88 @@ pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> GuardedWireM
                     data: bitmap.bytes.into(),
                 })
                 .collect(),
-            offscreen_canvases: message
-                .offscreen_canvases
-                .into_iter()
-                .map(|canvas| protocol::renderer::TransferredOffscreenCanvas {
-                    width: canvas.width,
-                    height: canvas.height,
-                })
-                .collect(),
             blobs,
-            resolved_blobs_token: None,
-            ports: message.ports,
-            internal_port_count: message.internal_port_count,
             locked_to_agent_cluster: message.locked_to_agent_cluster,
         },
-        guards,
-    )
+        array_buffers: message
+            .array_buffers
+            .into_iter()
+            .map(|buffer| protocol::renderer::TransferredArrayBuffer {
+                data: buffer.bytes.into(),
+                max_byte_length: buffer.max_byte_length,
+            })
+            .collect(),
+        offscreen_canvases: message
+            .offscreen_canvases
+            .into_iter()
+            .map(|canvas| protocol::renderer::TransferredOffscreenCanvas {
+                width: canvas.width,
+                height: canvas.height,
+            })
+            .collect(),
+        resolved_blobs_token: None,
+        ports: message.ports,
+        internal_port_count: message.internal_port_count,
+    };
+    if wire.inline_len() > protocol::renderer::MAX_MESSAGE_INLINE_BYTES
+        || wire.object_count() > protocol::renderer::MAX_MESSAGE_OBJECTS
+    {
+        drop(guards);
+        return degraded(wire.ports, wire.internal_port_count);
+    }
+    (wire, guards)
+}
+
+/// Sends `messages` by `send`, in order, till one isn't sent: the ports
+/// that one and those after it ship, which go nowhere.
+fn send_in_order(
+    messages: Vec<TransferableMessage>,
+    mut send: impl FnMut(TransferableMessage) -> bool,
+) -> Vec<PortId> {
+    let mut unsent = Vec::new();
+    let mut sending = true;
+    for message in messages {
+        if !sending {
+            unsent.extend(message.ports);
+            continue;
+        }
+        let ports = message.ports.clone();
+        sending = send(message);
+        if !sending {
+            unsent.extend(ports);
+        }
+    }
+    unsent
+}
+
+/// Sends `message` by `send`. One the channel refuses for what it carries
+/// (it had no getter left for its long bytes: [`to_protocol`] lets through
+/// none past the limits) goes again degraded, as one over a limit does.
+/// What the last send says.
+pub(crate) fn send_or_degrade(
+    message: TransferableMessage,
+    mut send: impl FnMut(TransferableMessage) -> Result<(), SendError>,
+) -> Result<(), SendError> {
+    let fallback = degraded(&message);
+    match send(message) {
+        Err(SendError::Refused) => send(fallback),
+        sent => sent,
+    }
+}
+
+/// `message` as it goes when the channel refuses it for what it carries:
+/// its ports, and nothing the receiver can deserialize (it fires
+/// `messageerror`), as [`to_protocol`] sends one over a limit.
+fn degraded(message: &TransferableMessage) -> TransferableMessage {
+    TransferableMessage {
+        message: CloneableMessage::message_error(),
+        ports: message.ports.clone(),
+        internal_port_count: degraded_internal_port_count(
+            message.internal_port_count,
+            message.ports.len(),
+        ),
+        ..Default::default()
+    }
 }
 
 /// A message from the channel, for the engine, immediately adopting any
@@ -249,17 +308,24 @@ pub(crate) fn from_protocol(
     message: TransferableMessage,
     transport: Option<&Arc<RendererBlobTransport>>,
 ) -> dom_api::TransferableMessage {
+    let TransferableMessage {
+        message: cloneable,
+        array_buffers,
+        offscreen_canvases,
+        ports,
+        internal_port_count,
+        ..
+    } = message;
     dom_api::TransferableMessage {
-        data: message.data.to_vec(),
-        array_buffers: message
-            .array_buffers
+        data: cloneable.data.to_vec(),
+        array_buffers: array_buffers
             .into_iter()
             .map(|buffer| dom_api::TransferredArrayBuffer {
                 bytes: buffer.data.to_vec(),
                 max_byte_length: buffer.max_byte_length,
             })
             .collect(),
-        image_bitmaps: message
+        image_bitmaps: cloneable
             .image_bitmaps
             .into_iter()
             .map(|bitmap| dom_api::TransferredImageBitmap {
@@ -269,24 +335,23 @@ pub(crate) fn from_protocol(
                 bytes: bitmap.data.to_vec(),
             })
             .collect(),
-        offscreen_canvases: message
-            .offscreen_canvases
+        offscreen_canvases: offscreen_canvases
             .into_iter()
             .map(|canvas| dom_api::TransferredOffscreenCanvas {
                 width: canvas.width,
                 height: canvas.height,
             })
             .collect(),
-        blobs: crate::blob::from_serialized_blobs(transport, message.blobs),
-        ports: message.ports,
-        internal_port_count: message.internal_port_count,
-        locked_to_agent_cluster: message.locked_to_agent_cluster,
+        blobs: crate::blob::from_serialized_blobs(transport, cloneable.blobs),
+        ports,
+        internal_port_count,
+        locked_to_agent_cluster: cloneable.locked_to_agent_cluster,
     }
 }
 
 fn wire_queue_size(message: &TransferableMessage) -> usize {
     let inline_blobs =
-        protocol::blob::serialized_blobs_inline_bytes_total(&message.blobs, usize::MAX)
+        protocol::blob::serialized_blobs_inline_bytes_total(&message.message.blobs, usize::MAX)
             .unwrap_or(usize::MAX);
     message.size().saturating_add(inline_blobs)
 }
@@ -355,7 +420,20 @@ impl PortBridge {
     }
 
     fn send(&self, msg: RendererHostMsg) {
-        self.send_in_lane(msg, None);
+        let to_browser = self
+            .to_browser
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // The browser gone, or this renderer over: so is every port's
+        // other end.
+        if let Some(to_browser) = to_browser {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "legacy unhandled send result"
+            )]
+            let _ = to_browser.send(msg);
+        }
     }
 
     /// What answers the router's request `id`, which waits on this
@@ -370,11 +448,11 @@ impl PortBridge {
         Some(Responder::new(to_browser, id, RequestOwner::Ports))
     }
 
-    fn send_in_lane(&self, msg: RendererHostMsg, lane: Option<u32>) {
+    /// `message`, posted through `from`, to the router in `lane`
+    /// ([`send_or_degrade`]).
+    fn post_in_lane(&self, from: PortId, message: TransferableMessage, lane: Option<u32>) {
         #[cfg(test)]
-        if matches!(msg, RendererHostMsg::PostPortMessage { .. }) {
-            self.sent_in.lock().unwrap().push(lane);
-        }
+        self.sent_in.lock().unwrap().push(lane);
         let to_browser = self
             .to_browser
             .lock()
@@ -382,13 +460,33 @@ impl PortBridge {
             .clone();
         // The browser gone, or this renderer over: so is every port's
         // other end.
-        if let Some(to_browser) = to_browser {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_browser.send_in_lane(msg, lane);
+        let Some(to_browser) = to_browser else {
+            return;
+        };
+        let sent = send_or_degrade(message, |message| {
+            to_browser.send_in_lane(RendererHostMsg::PostPortMessage { from, message }, lane)
+        });
+        if let Err(error) = sent {
+            tracing::debug!(?error, "a port's message was not sent");
         }
+    }
+
+    /// Closes `ports`, which a message that isn't sent was to ship.
+    pub(crate) fn close_ports(&self, ports: &[PortId]) {
+        self.close_aborted_exported_ports(ports);
+    }
+
+    /// [`to_protocol`], and the ports a message can't carry (more than
+    /// `MAX_MESSAGE_OBJECTS`) closed rather than sent: its receiver fires
+    /// `messageerror` and has none.
+    pub(crate) fn to_wire(&self, message: dom_api::TransferableMessage) -> GuardedWireMessage {
+        let (mut wire, guards) = to_protocol(message);
+        if wire.ports.len() > protocol::renderer::MAX_MESSAGE_OBJECTS {
+            let ports = std::mem::take(&mut wire.ports);
+            wire.internal_port_count = 0;
+            self.close_aborted_exported_ports(&ports);
+        }
+        (wire, guards)
     }
 
     /// Sends a batched `IdbHostRequest::AckResults` directly from the renderer
@@ -507,7 +605,7 @@ impl PortBridge {
                 drop(message);
                 continue;
             }
-            let (message, guards) = to_protocol(codec.encode(message, self));
+            let (message, guards) = self.to_wire(codec.encode(message, self));
             if let Some(limit) = max_bytes {
                 let next_total = queued_bytes.saturating_add(wire_queue_size(&message));
                 if next_total > limit {
@@ -520,10 +618,7 @@ impl PortBridge {
                 queued_bytes = next_total;
             }
             let lane = bridged.lane.lock().unwrap_or_else(PoisonError::into_inner);
-            self.send_in_lane(
-                RendererHostMsg::PostPortMessage { from: id, message },
-                *lane,
-            );
+            self.post_in_lane(id, message, *lane);
             drop(lane);
             // Drop blob keep-alive guards strictly after enqueueing on the
             // ordered browser channel so any `BlobHostRequest::Drop` follows.
@@ -722,16 +817,30 @@ impl PortBridge {
                     next
                 };
                 if let Some(pending) = pending {
+                    let port = *port;
+                    // One message each (one may be as long as a message
+                    // may), then the answer. Once one isn't sent, the
+                    // router hears the request failed, and closes the
+                    // port; the ports it and the rest ship are closed here.
                     let (messages, guards): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-                    if let Some(answer) = answer {
-                        let port = *port;
-                        answer.respond(|_| RendererHostMsg::PortReleaseDone {
-                            port,
-                            pending: messages,
+                    let mut answer = answer;
+                    let unsent = send_in_order(messages, |message| {
+                        answer = answer.take().and_then(|sending| {
+                            sending
+                                .send_part(|_| RendererHostMsg::PortReleaseMessage {
+                                    port,
+                                    message,
+                                })
+                                .ok()
                         });
+                        answer.is_some()
+                    });
+                    if let Some(answer) = answer {
+                        answer.respond(|_| RendererHostMsg::PortReleaseDone { port });
                     }
+                    self.close_aborted_exported_ports(&unsent);
                     // Drop adopted/outgoing blob guards only after the browser
-                    // release message is queued so host refs stay live until
+                    // release messages are queued so host refs stay live until
                     // the IO thread re-acquires them in FIFO order.
                     drop(guards);
                 }
@@ -756,7 +865,7 @@ impl PortBridge {
             let mut ports = self.lock();
             if let Some(pending) = ports.releasing.get_mut(&to).and_then(VecDeque::front_mut) {
                 let guards =
-                    crate::blob::adopt_wire_blob_guards(transport.as_ref(), &message.blobs);
+                    crate::blob::adopt_wire_blob_guards(transport.as_ref(), &message.message.blobs);
                 pending.push((message, guards));
                 return;
             }
@@ -765,7 +874,7 @@ impl PortBridge {
         let (Some(bridged), Some(codec)) = (bridged, self.codec.get()) else {
             // No such port here (closed as the message was on its way):
             // the ports and browser blob grants it ships are nobody's.
-            crate::blob::drop_unadopted_blobs(transport.as_ref(), &message.blobs);
+            crate::blob::drop_unadopted_blobs(transport.as_ref(), &message.message.blobs);
             for &port in &message.ports {
                 self.send(RendererHostMsg::ClosePort { port });
             }
@@ -801,7 +910,7 @@ impl dom_api::PortBridge for PortBridge {
                 Some(codec) => end
                     .drain()
                     .into_iter()
-                    .map(|message| to_protocol(codec.encode(message, self)))
+                    .map(|message| self.to_wire(codec.encode(message, self)))
                     .collect(),
                 None => Vec::new(),
             };
@@ -893,7 +1002,10 @@ mod tests {
 
     fn wire(text: &str, ports: &[PortId]) -> TransferableMessage {
         TransferableMessage {
-            data: protocol::RelayBuffer::copy_from_slice(text.as_bytes()),
+            message: CloneableMessage {
+                data: protocol::RelayBuffer::copy_from_slice(text.as_bytes()),
+                ..Default::default()
+            },
             ports: ports.to_vec(),
             ..Default::default()
         }
@@ -922,6 +1034,24 @@ mod tests {
             .map(|routed| {
                 assert_eq!(routed.local_root, None);
                 routed.msg
+            })
+            .collect()
+    }
+
+    /// What `sent` gives back of `port` (`PortReleaseMessage`s, then
+    /// `PortReleaseDone`), if that is all it is.
+    fn given_back(sent: &[RendererHostMsg], port: PortId) -> Option<Vec<TransferableMessage>> {
+        let (done, messages) = sent.split_last()?;
+        if !matches!(done, RendererHostMsg::PortReleaseDone { port: of } if *of == port) {
+            return None;
+        }
+        messages
+            .iter()
+            .map(|message| match message {
+                RendererHostMsg::PortReleaseMessage { port: of, message } if *of == port => {
+                    Some(message.clone())
+                }
+                _ => None,
             })
             .collect()
     }
@@ -1116,13 +1246,13 @@ mod tests {
             browser_request_id: 1,
         }));
         let after = sent(&to_browser);
-        let [RendererHostMsg::PortReleaseDone { port, pending }] = &after[..] else {
-            panic!("what it had: {after:?}");
-        };
-        assert_eq!(*port, id);
         assert_eq!(
-            *pending,
-            [wire("untaken", &[]), wire("crossed", &[PortId([8; 16])])]
+            given_back(&after, id),
+            Some(vec![
+                wire("untaken", &[]),
+                wire("crossed", &[PortId([8; 16])])
+            ]),
+            "what it had: {after:?}"
         );
         // Done once; and it is no port of this renderer's now: asked
         // again, it has nothing to give back, and the router hears the
@@ -1379,26 +1509,157 @@ mod tests {
             browser_request_id: 1,
         }));
         let first_done = sent(&to_browser);
-        match first_done.as_slice() {
-            [RendererHostMsg::PortReleaseDone { port, pending }] if *port == id => {
-                let texts: Vec<_> = pending
-                    .iter()
-                    .map(|m| String::from_utf8(m.data.to_vec()).unwrap())
-                    .collect();
-                assert_eq!(texts, ["m1", "m2", "m3"]);
-            }
-            other => panic!("expected first PortReleaseDone with [m1, m2, m3], got {other:?}"),
-        }
+        let texts: Vec<_> = given_back(&first_done, id)
+            .unwrap_or_else(|| panic!("expected m1, m2, m3 given back, got {first_done:?}"))
+            .iter()
+            .map(|m| String::from_utf8(m.message.data.to_vec()).unwrap())
+            .collect();
+        assert_eq!(texts, ["m1", "m2", "m3"]);
         assert!(bridge.on_message(&RendererMsg::PortReleased {
             port: id,
             browser_request_id: 1,
         }));
         let second_done = sent(&to_browser);
-        assert!(matches!(
-            second_done.as_slice(),
-            [RendererHostMsg::PortReleaseDone { port, pending }] if *port == id && pending.is_empty()
-        ));
+        assert_eq!(given_back(&second_done, id), Some(Vec::new()));
         assert!(bridge.lock().releasing.is_empty());
+    }
+
+    #[test]
+    fn a_message_the_channel_refuses_goes_again_with_only_its_ports() {
+        let port = PortId([4; 16]);
+        let message = TransferableMessage {
+            message: CloneableMessage {
+                data: protocol::RelayBuffer::copy_from_slice(b"long"),
+                ..Default::default()
+            },
+            ports: vec![port],
+            internal_port_count: 1,
+            ..Default::default()
+        };
+        let mut tried = Vec::new();
+        let sent = send_or_degrade(message.clone(), |message| {
+            let refused = tried.is_empty();
+            tried.push(message);
+            if refused {
+                Err(SendError::Refused)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(sent, Ok(()));
+        let degraded = TransferableMessage {
+            message: CloneableMessage::message_error(),
+            ports: vec![port],
+            internal_port_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(tried, [message.clone(), degraded]);
+        // Sent, or the browser gone: once.
+        for said in [Ok(()), Err(SendError::Gone)] {
+            let mut tries = 0;
+            let sent = send_or_degrade(message.clone(), |_| {
+                tries += 1;
+                said
+            });
+            assert_eq!((sent, tries), (said, 1));
+        }
+    }
+
+    #[test]
+    fn once_a_message_given_back_isnt_sent_the_ports_it_and_the_rest_ship_go_nowhere() {
+        let shipping = |port: u8| wire("m", &[PortId([port; 16])]);
+        let mut sent = Vec::new();
+        let unsent = send_in_order(
+            vec![shipping(1), shipping(2), wire("none", &[]), shipping(3)],
+            |message| {
+                sent.push(message);
+                sent.len() < 2
+            },
+        );
+        assert_eq!(sent, [shipping(1), shipping(2)]);
+        assert_eq!(unsent, [PortId([2; 16]), PortId([3; 16])]);
+        // One that ships none stops the rest as well.
+        let mut tries = 0;
+        let unsent = send_in_order(vec![wire("none", &[]), shipping(3)], |_| {
+            tries += 1;
+            false
+        });
+        assert_eq!((tries, unsent), (1, vec![PortId([3; 16])]));
+        assert!(send_in_order(vec![shipping(1), shipping(2)], |_| true).is_empty());
+    }
+
+    #[test]
+    fn what_a_message_writes_in_itself_and_its_objects_are_bounded_as_it_is_sent() {
+        use protocol::renderer::{MAX_MESSAGE_INLINE_BYTES, MAX_MESSAGE_OBJECTS};
+        let short = ipc::core::region::MIN_REGION_LEN - 1;
+        let port = PortId([1; 16]);
+        let buffers = |count: usize, len: usize, blob_type: usize| dom_api::TransferableMessage {
+            array_buffers: vec![
+                dom_api::TransferredArrayBuffer {
+                    bytes: vec![0; len],
+                    max_byte_length: None,
+                };
+                count
+            ],
+            blobs: vec![dom::BlobData::new(Vec::new(), "t".repeat(blob_type))],
+            ports: vec![port],
+            ..Default::default()
+        };
+        // Buffers shorter than a region, and a blob's type, together as
+        // much as a message holds: sent.
+        let fits = MAX_MESSAGE_INLINE_BYTES / short;
+        let rest = MAX_MESSAGE_INLINE_BYTES - fits * short;
+        let (wire, _) = to_protocol(buffers(fits, short, rest));
+        assert!(!wire.message.locked_to_agent_cluster);
+        assert_eq!(wire.inline_len(), MAX_MESSAGE_INLINE_BYTES);
+        // A byte more is past it: degraded, its port kept.
+        for over in [buffers(fits, short, rest + 1), buffers(fits + 1, short, 0)] {
+            let (wire, _) = to_protocol(over);
+            assert!(wire.message.locked_to_agent_cluster);
+            assert!(wire.array_buffers.is_empty() && wire.message.blobs.is_empty());
+            assert_eq!(wire.ports, [port]);
+        }
+        // As long as a region, they go in one or are pulled.
+        let (wire, _) = to_protocol(buffers(fits + 1, short + 1, 0));
+        assert!(!wire.message.locked_to_agent_cluster);
+        assert_eq!(wire.inline_len(), 0);
+
+        let objects = |ports: usize, canvases: usize| dom_api::TransferableMessage {
+            offscreen_canvases: vec![
+                dom_api::TransferredOffscreenCanvas {
+                    width: 1,
+                    height: 1,
+                };
+                canvases
+            ],
+            ports: vec![port; ports],
+            ..Default::default()
+        };
+        let (wire, _) = to_protocol(objects(MAX_MESSAGE_OBJECTS - 1, 1));
+        assert!(!wire.message.locked_to_agent_cluster);
+        let (wire, _) = to_protocol(objects(MAX_MESSAGE_OBJECTS - 1, 2));
+        assert!(wire.message.locked_to_agent_cluster);
+        assert!(wire.offscreen_canvases.is_empty());
+        assert_eq!(wire.ports.len(), MAX_MESSAGE_OBJECTS - 1);
+
+        // Ports more than a message carries: closed, and none sent.
+        let (bridge, to_browser) = bridge();
+        let (wire, _) = bridge.to_wire(objects(MAX_MESSAGE_OBJECTS + 1, 0));
+        assert!(wire.message.locked_to_agent_cluster);
+        assert!(wire.ports.is_empty());
+        assert_eq!(wire.internal_port_count, 0);
+        let closed = sent(&to_browser);
+        assert_eq!(closed.len(), MAX_MESSAGE_OBJECTS + 1);
+        assert!(
+            closed
+                .iter()
+                .all(|msg| matches!(msg, RendererHostMsg::ClosePort { port: of } if *of == port))
+        );
+        // As many as a message carries go with it.
+        let (wire, _) = bridge.to_wire(objects(MAX_MESSAGE_OBJECTS, 0));
+        assert!(!wire.message.locked_to_agent_cluster);
+        assert_eq!(wire.ports.len(), MAX_MESSAGE_OBJECTS);
+        assert!(sent(&to_browser).is_empty());
     }
 
     #[test]
@@ -1428,7 +1689,7 @@ mod tests {
         let (wire, guards) = to_protocol(ok.clone());
         assert!(guards.is_empty());
         assert!(wire.check());
-        assert!(!wire.locked_to_agent_cluster);
+        assert!(!wire.message.locked_to_agent_cluster);
         assert_eq!(from_protocol(wire, None), ok);
 
         let over = dom_api::TransferableMessage {
@@ -1442,10 +1703,10 @@ mod tests {
         };
         let (degraded, _) = to_protocol(over);
         assert!(degraded.check());
-        assert!(degraded.locked_to_agent_cluster);
-        assert!(degraded.data.is_empty());
+        assert!(degraded.message.locked_to_agent_cluster);
+        assert!(degraded.message.data.is_empty());
         assert!(degraded.array_buffers.is_empty());
-        assert!(degraded.image_bitmaps.is_empty());
+        assert!(degraded.message.image_bitmaps.is_empty());
         assert!(degraded.offscreen_canvases.is_empty());
         assert_eq!(degraded.ports, vec![port]);
 
@@ -1465,8 +1726,8 @@ mod tests {
         assert!(!contents_within_limit(&contents(1)));
         let (degraded, _) = to_protocol(contents(1));
         assert!(degraded.check());
-        assert!(degraded.locked_to_agent_cluster);
-        assert!(degraded.data.is_empty() && degraded.array_buffers.is_empty());
+        assert!(degraded.message.locked_to_agent_cluster);
+        assert!(degraded.message.data.is_empty() && degraded.array_buffers.is_empty());
         assert_eq!(degraded.ports, vec![port]);
 
         let bad_bitmap = dom_api::TransferableMessage {
@@ -1482,8 +1743,8 @@ mod tests {
         };
         let (degraded_bmp, _) = to_protocol(bad_bitmap);
         assert!(degraded_bmp.check());
-        assert!(degraded_bmp.locked_to_agent_cluster);
-        assert!(degraded_bmp.image_bitmaps.is_empty());
+        assert!(degraded_bmp.message.locked_to_agent_cluster);
+        assert!(degraded_bmp.message.image_bitmaps.is_empty());
         assert_eq!(degraded_bmp.ports, vec![port]);
     }
 
@@ -1497,16 +1758,19 @@ mod tests {
         let bridge = PortBridge::new(tx.into(), Arc::default());
         bridge.set_codec(Arc::new(Bytes));
         let host_msg = |raw_id: u64| TransferableMessage {
-            blobs: vec![SerializedBlob {
-                size: 4,
-                content_type: "text/plain".to_owned(),
-                file: None,
-                data: BlobDataWire::Blob {
-                    id: WireBlobId::Host(raw_id),
-                    offset: 0,
-                    len: 4,
-                },
-            }],
+            message: CloneableMessage {
+                blobs: vec![SerializedBlob {
+                    size: 4,
+                    content_type: "text/plain".to_owned(),
+                    file: None,
+                    data: BlobDataWire::Blob {
+                        id: WireBlobId::Host(raw_id),
+                        offset: 0,
+                        len: 4,
+                    },
+                }],
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -1540,25 +1804,20 @@ mod tests {
             browser_request_id: 1,
         }));
         let drained = sent(&rx);
-        assert_eq!(drained.len(), 2);
+        assert_eq!(drained.len(), 3);
         assert!(matches!(
-            &drained[0],
-            RendererHostMsg::PortReleaseDone { port, pending }
-                if *port == moving
-                    && matches!(
-                        pending.as_slice(),
-                        [TransferableMessage { blobs, .. }]
-                            if matches!(
-                                blobs.as_slice(),
-                                [SerializedBlob {
-                                    data: BlobDataWire::Blob { id: WireBlobId::Host(22), .. },
-                                    ..
-                                }]
-                            )
-                    )
+            given_back(&drained[..2], moving).as_deref(),
+            Some([TransferableMessage { message: CloneableMessage { blobs, .. }, .. }])
+                if matches!(
+                    blobs.as_slice(),
+                    [SerializedBlob {
+                        data: BlobDataWire::Blob { id: WireBlobId::Host(22), .. },
+                        ..
+                    }]
+                )
         ));
         assert!(matches!(
-            &drained[1],
+            &drained[2],
             RendererHostMsg::Blob(BlobHostRequest::Drop {
                 id: WireBlobId::Host(22)
             })
@@ -1573,8 +1832,8 @@ mod tests {
         };
         let (degraded, guards) = to_protocol(too_many);
         assert!(guards.is_empty());
-        assert!(degraded.locked_to_agent_cluster);
-        assert!(degraded.blobs.is_empty());
+        assert!(degraded.message.locked_to_agent_cluster);
+        assert!(degraded.message.blobs.is_empty());
         assert_eq!(degraded.ports, vec![port]);
 
         // Closing the bridge releases RendererBlobTransport so the channel disconnects.
@@ -1600,7 +1859,7 @@ mod tests {
         let (wire_msg, guards) = to_protocol(valid);
         assert!(guards.is_empty());
         assert!(wire_msg.check());
-        assert!(!wire_msg.locked_to_agent_cluster);
+        assert!(!wire_msg.message.locked_to_agent_cluster);
         assert_eq!(wire_msg.internal_port_count, 1);
         let roundtripped = from_protocol(wire_msg, None);
         assert_eq!(roundtripped.ports, vec![p1, p2]);
@@ -1619,7 +1878,7 @@ mod tests {
         };
         let (degraded, _) = to_protocol(over_blobs);
         assert!(degraded.check());
-        assert!(degraded.locked_to_agent_cluster);
+        assert!(degraded.message.locked_to_agent_cluster);
         assert_eq!(degraded.ports, vec![p1, p2]);
         assert_eq!(degraded.internal_port_count, 1);
 
@@ -1632,7 +1891,7 @@ mod tests {
         };
         let (degraded_bad, _) = to_protocol(bad_count);
         assert!(degraded_bad.check());
-        assert!(degraded_bad.locked_to_agent_cluster);
+        assert!(degraded_bad.message.locked_to_agent_cluster);
         assert_eq!(degraded_bad.ports, vec![p1]);
         assert_eq!(degraded_bad.internal_port_count, 0);
     }
@@ -1679,7 +1938,7 @@ mod tests {
             .iter()
             .filter_map(|m| match m {
                 RendererHostMsg::PostPortMessage { message, .. } => {
-                    Some(String::from_utf8(message.data.to_vec()).unwrap())
+                    Some(String::from_utf8(message.message.data.to_vec()).unwrap())
                 }
                 _ => None,
             })
@@ -1713,7 +1972,7 @@ mod tests {
             .into_iter()
             .filter_map(|m| match m {
                 RendererHostMsg::PostPortMessage { message, .. } => {
-                    Some(String::from_utf8(message.data.to_vec()).unwrap())
+                    Some(String::from_utf8(message.message.data.to_vec()).unwrap())
                 }
                 _ => None,
             })

@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ::blob_storage::{BlobStorageContext, RendererId as BlobRendererId};
 use base::budget::Budget;
-use protocol::WorkerToken;
 use protocol::broadcast_channel::{
-    BroadcastChannelEvent, BroadcastWireMessage, MAX_CHANNELS_PER_RENDERER,
+    BroadcastChannelEvent, BroadcastTarget, MAX_CHANNELS_PER_RENDERER,
 };
-use protocol::renderer::RendererMsg;
+use protocol::renderer::{CloneableMessage, RendererMsg};
+use protocol::{BoundedUrl, BoundedVec, WorkerToken};
 use renderer::RendererSender;
 use site::StorageKey;
 
@@ -30,19 +30,19 @@ use crate::storage_partition::{LiveRendererGate, resolve_serialized_blobs};
 enum DeliverySink {
     Renderer(RendererSender),
     #[cfg(test)]
-    Test(crossbeam_channel::Sender<(Option<WorkerToken>, BroadcastChannelEvent)>),
+    Test(crossbeam_channel::Sender<BroadcastChannelEvent>),
 }
 
 impl DeliverySink {
     /// Whether `event` was sent: not to a renderer that has gone, nor one
     /// whose channel refused it.
-    fn send(&self, worker: Option<WorkerToken>, event: BroadcastChannelEvent) -> bool {
+    fn send(&self, event: BroadcastChannelEvent) -> bool {
         match self {
             Self::Renderer(sender) => sender
-                .send(None, RendererMsg::BroadcastChannel { worker, event })
+                .send(None, RendererMsg::BroadcastChannel(event))
                 .is_ok(),
             #[cfg(test)]
-            Self::Test(tx) => tx.send((worker, event)).is_ok(),
+            Self::Test(tx) => tx.send(event).is_ok(),
         }
     }
 }
@@ -64,7 +64,7 @@ struct RegisteredChannelMeta {
     worker: Option<WorkerToken>,
     key: ChannelKey,
     /// Authoritative ASCII serialization of `key.storage_key.origin()`.
-    origin: String,
+    origin: BoundedUrl,
     opaque_scope: Option<u64>,
 }
 
@@ -164,7 +164,11 @@ impl BroadcastChannelService {
             storage_key
         };
 
-        let origin = effective_key.origin().ascii_serialization();
+        // Its origin goes in each message for it, bounded as a URL is: a
+        // channel of a longer one isn't registered, and gets none.
+        let Ok(origin) = BoundedUrl::try_new(effective_key.origin().ascii_serialization()) else {
+            return Ok(());
+        };
         let key = ChannelKey {
             storage_key: effective_key,
             name,
@@ -187,22 +191,25 @@ impl BroadcastChannelService {
     }
 
     /// Broadcasts `message` from `(sender_renderer_id, channel_id)` to every
-    /// other subscriber in the same `(StorageKey, name)` bucket in exact
-    /// registration order.
+    /// other subscriber in the same `(StorageKey, name)` bucket: one
+    /// message a renderer, naming its subscribers in registration order,
+    /// the renderers in the order their first subscribers registered
+    /// (WebKit's `postMessageLocally`; Chromium and Firefox send each
+    /// subscriber its own).
     ///
-    /// When `local_token` is `Some`, same-renderer recipients receive only
-    /// `local_token` (`message: None`) so they can clone the sender's shared
-    /// local attachment without redundant IPC copies or blob exports, followed
-    /// by [`BroadcastChannelEvent::ReleaseLocalAttachment`] on the same FIFO
-    /// control channel (even if `channel_id` is no longer registered, so the
-    /// sender's attachment table can never leak).
+    /// When `local_token` is `Some`, the sender's own renderer receives only
+    /// `local_token` (`message: None`) so its recipients can clone the
+    /// sender's shared local attachment without redundant IPC copies or blob
+    /// exports, followed by [`BroadcastChannelEvent::ReleaseLocalAttachment`]
+    /// on the same FIFO control channel (even if `channel_id` is no longer
+    /// registered, so the sender's attachment table can never leak).
     pub(crate) fn post_message(
         &self,
         sender_renderer_id: u64,
         charge_to: &Arc<Budget>,
         channel_id: u64,
         local_token: Option<u64>,
-        message: BroadcastWireMessage,
+        message: CloneableMessage,
     ) -> Result<(), BadMessageReason> {
         // Resolve and validate sender-supplied blobs BEFORE taking the service
         // lock so global lock order (`BroadcastChannelService -> LiveRendererGate
@@ -225,72 +232,55 @@ impl BroadcastChannelService {
             // `MAX_CHANNELS_PER_RENDERER`; still release any stashed local
             // attachment so the sender renderer never leaks it.
             if let Some(local_token) = local_token {
-                sender_sink.send(
-                    None,
-                    BroadcastChannelEvent::ReleaseLocalAttachment { local_token },
-                );
+                sender_sink.send(BroadcastChannelEvent::ReleaseLocalAttachment { local_token });
             }
             return Ok(());
         };
 
         let origin = meta.origin.clone();
-        if let Some(subscribers) = state.buckets.get(&meta.key) {
-            for &subscriber in subscribers {
-                if subscriber.renderer_id == sender_renderer_id
-                    && subscriber.channel_id == channel_id
-                {
-                    continue;
-                }
-                let Some(target_entry) = state.renderers.get(&subscriber.renderer_id) else {
-                    continue;
-                };
-                if subscriber.renderer_id == sender_renderer_id && local_token.is_some() {
-                    target_entry.sink.send(
-                        subscriber.worker,
-                        BroadcastChannelEvent::Deliver {
-                            target_channel_id: subscriber.channel_id,
-                            origin: origin.clone(),
-                            local_token,
-                            message: None,
-                        },
-                    );
-                } else {
-                    let data = message.data.clone();
-                    let image_bitmaps = message.image_bitmaps.clone();
-                    let locked_to_agent_cluster = message.locked_to_agent_cluster;
-                    let origin = origin.clone();
-                    let target_sink = &target_entry.sink;
-                    // Not sent, its grants are taken back.
-                    let _sent = self.live_renderers.send_with_blobs(
-                        subscriber.renderer_id,
-                        &self.blobs,
-                        resolved_blobs.as_ref(),
-                        |blobs| {
-                            target_sink.send(
-                                subscriber.worker,
-                                BroadcastChannelEvent::Deliver {
-                                    target_channel_id: subscriber.channel_id,
-                                    origin,
-                                    local_token: None,
-                                    message: Some(BroadcastWireMessage {
-                                        data,
-                                        blobs,
-                                        image_bitmaps,
-                                        locked_to_agent_cluster,
-                                    }),
-                                },
-                            )
-                        },
-                    );
-                }
+        for (renderer_id, targets) in recipients(&state, &meta.key, sender_renderer_id, channel_id)
+        {
+            let Some(target_entry) = state.renderers.get(&renderer_id) else {
+                continue;
+            };
+            // A renderer has no more channels than it may register.
+            let Ok(targets) = BoundedVec::try_new(targets) else {
+                continue;
+            };
+            if renderer_id == sender_renderer_id && local_token.is_some() {
+                target_entry.sink.send(BroadcastChannelEvent::Deliver {
+                    targets,
+                    origin: origin.clone(),
+                    local_token,
+                    message: None,
+                });
+                continue;
             }
+            let origin = origin.clone();
+            let target_sink = &target_entry.sink;
+            // Not sent, its grants are taken back.
+            let _sent = self.live_renderers.send_with_blobs(
+                renderer_id,
+                &self.blobs,
+                resolved_blobs.as_ref(),
+                |blobs| {
+                    target_sink.send(BroadcastChannelEvent::Deliver {
+                        targets,
+                        origin,
+                        local_token: None,
+                        message: Some(CloneableMessage {
+                            data: message.data.clone(),
+                            image_bitmaps: message.image_bitmaps.clone(),
+                            blobs,
+                            locked_to_agent_cluster: message.locked_to_agent_cluster,
+                        }),
+                    })
+                },
+            );
         }
 
         if let Some(local_token) = local_token {
-            sender_sink.send(
-                None,
-                BroadcastChannelEvent::ReleaseLocalAttachment { local_token },
-            );
+            sender_sink.send(BroadcastChannelEvent::ReleaseLocalAttachment { local_token });
         }
         Ok(())
     }
@@ -351,6 +341,36 @@ impl BroadcastChannelService {
     }
 }
 
+/// The subscribers of `key` but `(sender_renderer_id, channel_id)`, by
+/// renderer: each renderer's in registration order, the renderers in the
+/// order their first subscribers registered.
+fn recipients(
+    state: &State,
+    key: &ChannelKey,
+    sender_renderer_id: u64,
+    channel_id: u64,
+) -> Vec<(u64, Vec<BroadcastTarget>)> {
+    let mut recipients: Vec<(u64, Vec<BroadcastTarget>)> = Vec::new();
+    let mut at: HashMap<u64, usize> = HashMap::new();
+    for subscriber in state.buckets.get(key).into_iter().flatten() {
+        if subscriber.renderer_id == sender_renderer_id && subscriber.channel_id == channel_id {
+            continue;
+        }
+        let target = BroadcastTarget {
+            worker: subscriber.worker,
+            channel_id: subscriber.channel_id,
+        };
+        let index = *at.entry(subscriber.renderer_id).or_insert_with(|| {
+            recipients.push((subscriber.renderer_id, Vec::new()));
+            recipients.len().saturating_sub(1)
+        });
+        if let Some((_, targets)) = recipients.get_mut(index) {
+            targets.push(target);
+        }
+    }
+    recipients
+}
+
 fn remove_subscriber(
     buckets: &mut HashMap<ChannelKey, Vec<Subscriber>>,
     key: &ChannelKey,
@@ -376,8 +396,8 @@ mod tests {
 
     use bytes::Bytes;
     use crossbeam_channel::Receiver;
-    use protocol::BigBuffer;
     use protocol::blob::{BlobDataWire, SerializedBlob, WireBlobId};
+    use protocol::{BigBuffer, RelayBuffer};
     use url::Url;
 
     use super::*;
@@ -399,7 +419,7 @@ mod tests {
         service: &BroadcastChannelService,
         live: &LiveRendererGate,
         id: u64,
-    ) -> Receiver<(Option<WorkerToken>, BroadcastChannelEvent)> {
+    ) -> Receiver<BroadcastChannelEvent> {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (to_renderer, _to_compositor, _from_browser) = renderer::channel();
         live.register(id, to_renderer);
@@ -412,9 +432,7 @@ mod tests {
         StorageKey::first_party(&parsed.origin())
     }
 
-    fn drain_events(
-        rx: &Receiver<(Option<WorkerToken>, BroadcastChannelEvent)>,
-    ) -> Vec<(Option<WorkerToken>, BroadcastChannelEvent)> {
+    fn drain_events(rx: &Receiver<BroadcastChannelEvent>) -> Vec<BroadcastChannelEvent> {
         let mut out = Vec::new();
         while let Ok(item) = rx.try_recv() {
             out.push(item);
@@ -467,110 +485,74 @@ mod tests {
             .register(2, 23, None, partitioned_a, None, "chat".to_owned())
             .unwrap();
 
+        let payload = CloneableMessage {
+            data: RelayBuffer::copy_from_slice(b"payload"),
+            ..Default::default()
+        };
         service
-            .post_message(
-                1,
-                &budget(),
-                10,
-                Some(99),
-                BroadcastWireMessage {
-                    data: BigBuffer::from(Bytes::from_static(b"payload")),
-                    blobs: Vec::new(),
-                    image_bitmaps: Vec::new(),
-                    locked_to_agent_cluster: false,
-                },
-            )
+            .post_message(1, &budget(), 10, Some(99), payload.clone())
             .unwrap();
 
-        let r1_events = drain_events(&rx1);
-        assert_eq!(r1_events.len(), 3);
+        // One message a renderer, for its channels in creation order,
+        // whichever threads they are on.
+        let a_example = BoundedUrl::try_new("https://a.example").unwrap();
         assert_eq!(
-            r1_events[0],
-            (
-                Some(worker_a),
+            drain_events(&rx1),
+            [
                 BroadcastChannelEvent::Deliver {
-                    target_channel_id: 11,
-                    origin: "https://a.example".to_owned(),
+                    targets: targets(&[(Some(worker_a), 11), (None, 12)]),
+                    origin: a_example.clone(),
                     local_token: Some(99),
                     message: None,
-                }
-            )
+                },
+                BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 99 },
+            ]
         );
         assert_eq!(
-            r1_events[1],
-            (
-                None,
-                BroadcastChannelEvent::Deliver {
-                    target_channel_id: 12,
-                    origin: "https://a.example".to_owned(),
-                    local_token: Some(99),
-                    message: None,
-                }
-            )
-        );
-        assert_eq!(
-            r1_events[2],
-            (
-                None,
-                BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 99 }
-            )
-        );
-
-        let r2_events = drain_events(&rx2);
-        assert_eq!(r2_events.len(), 1);
-        assert_eq!(
-            r2_events[0],
-            (
-                None,
-                BroadcastChannelEvent::Deliver {
-                    target_channel_id: 20,
-                    origin: "https://a.example".to_owned(),
-                    local_token: None,
-                    message: Some(BroadcastWireMessage {
-                        data: BigBuffer::from(Bytes::from_static(b"payload")),
-                        blobs: Vec::new(),
-                        image_bitmaps: Vec::new(),
-                        locked_to_agent_cluster: false,
-                    }),
-                }
-            )
+            drain_events(&rx2),
+            [BroadcastChannelEvent::Deliver {
+                targets: targets(&[(None, 20)]),
+                origin: a_example.clone(),
+                local_token: None,
+                message: Some(payload),
+            }]
         );
 
         // Removing the worker drops only its channel; renderer 1's window
-        // channel 12 still receives broadcasts from renderer 2.
+        // channels still receive broadcasts from renderer 2: the two in one
+        // message, though renderer 2's channel came between them.
         service.forget_worker(1, worker_a);
         service
-            .post_message(2, &budget(), 20, None, BroadcastWireMessage::default())
+            .post_message(2, &budget(), 20, None, CloneableMessage::default())
             .unwrap();
-        let after_worker_gone = drain_events(&rx1);
-        assert_eq!(after_worker_gone.len(), 2);
-        assert!(matches!(
-            after_worker_gone[0],
-            (
-                None,
-                BroadcastChannelEvent::Deliver {
-                    target_channel_id: 10,
-                    ..
-                }
-            )
-        ));
-        assert!(matches!(
-            after_worker_gone[1],
-            (
-                None,
-                BroadcastChannelEvent::Deliver {
-                    target_channel_id: 12,
-                    ..
-                }
-            )
-        ));
+        assert_eq!(
+            drain_events(&rx1),
+            [BroadcastChannelEvent::Deliver {
+                targets: targets(&[(None, 10), (None, 12)]),
+                origin: a_example,
+                local_token: None,
+                message: Some(CloneableMessage::default()),
+            }]
+        );
 
         // Disconnecting renderer 1 clears all its buckets cleanly.
         service.forget_renderer(1);
         service
-            .post_message(2, &budget(), 20, None, BroadcastWireMessage::default())
+            .post_message(2, &budget(), 20, None, CloneableMessage::default())
             .unwrap();
         assert!(drain_events(&rx1).is_empty());
+    }
+
+    fn targets(
+        targets: &[(Option<WorkerToken>, u64)],
+    ) -> BoundedVec<BroadcastTarget, MAX_CHANNELS_PER_RENDERER> {
+        BoundedVec::try_new(
+            targets
+                .iter()
+                .map(|&(worker, channel_id)| BroadcastTarget { worker, channel_id })
+                .collect(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -602,42 +584,29 @@ mod tests {
         );
 
         service
-            .post_message(1, &budget(), 2, Some(5), BroadcastWireMessage::default())
+            .post_message(1, &budget(), 2, Some(5), CloneableMessage::default())
             .unwrap();
-        let events = drain_events(&rx1);
-        assert_eq!(events.len(), 2);
         assert_eq!(
-            events[0],
-            (
-                None,
+            drain_events(&rx1),
+            [
                 BroadcastChannelEvent::Deliver {
-                    target_channel_id: 3,
-                    origin: "null".to_owned(),
+                    targets: targets(&[(None, 3)]),
+                    origin: BoundedUrl::try_new("null").unwrap(),
                     local_token: Some(5),
                     message: None,
-                }
-            )
-        );
-        assert_eq!(
-            events[1],
-            (
-                None,
-                BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 5 }
-            )
+                },
+                BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 5 },
+            ]
         );
 
         // Unregistering and posting still releases `local_token`.
         service.unregister(1, 2);
         service
-            .post_message(1, &budget(), 2, Some(6), BroadcastWireMessage::default())
+            .post_message(1, &budget(), 2, Some(6), CloneableMessage::default())
             .unwrap();
-        let after_unreg = drain_events(&rx1);
         assert_eq!(
-            after_unreg,
-            vec![(
-                None,
-                BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 6 }
-            )]
+            drain_events(&rx1),
+            [BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 6 }]
         );
     }
 
@@ -674,11 +643,10 @@ mod tests {
                 &sender,
                 1,
                 Some(7),
-                BroadcastWireMessage {
-                    data: BigBuffer::from(Bytes::from_static(b"v8")),
+                CloneableMessage {
+                    data: RelayBuffer::copy_from_slice(b"v8"),
                     blobs: vec![blob_wire],
-                    image_bitmaps: Vec::new(),
-                    locked_to_agent_cluster: false,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -686,10 +654,7 @@ mod tests {
         // Sender only gets the attachment release (no local recipients).
         assert_eq!(
             drain_events(&rx1),
-            vec![(
-                None,
-                BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 7 }
-            )]
+            [BroadcastChannelEvent::ReleaseLocalAttachment { local_token: 7 }]
         );
 
         assert_eq!(sender.used(), 80 * 1024);
@@ -700,7 +665,7 @@ mod tests {
             assert_eq!(events.len(), 1);
             let BroadcastChannelEvent::Deliver {
                 message: Some(msg), ..
-            } = &events[0].1
+            } = &events[0]
             else {
                 panic!("expected cross-process Deliver");
             };
@@ -754,28 +719,24 @@ mod tests {
                 &sender,
                 1,
                 None,
-                BroadcastWireMessage {
-                    data: BigBuffer::from(Bytes::from_static(b"v8")),
+                CloneableMessage {
+                    data: RelayBuffer::copy_from_slice(b"v8"),
                     blobs: vec![SerializedBlob {
                         size: big.len() as u64,
                         content_type: String::new(),
                         file: None,
                         data: BlobDataWire::Data(BigBuffer::from(Bytes::from(big))),
                     }],
-                    image_bitmaps: Vec::new(),
-                    locked_to_agent_cluster: false,
+                    ..Default::default()
                 },
             )
             .unwrap();
 
         let events = drain_events(&rx2);
         let [
-            (
-                _,
-                BroadcastChannelEvent::Deliver {
-                    message: Some(msg), ..
-                },
-            ),
+            BroadcastChannelEvent::Deliver {
+                message: Some(msg), ..
+            },
         ] = &events[..]
         else {
             panic!("{events:?}");

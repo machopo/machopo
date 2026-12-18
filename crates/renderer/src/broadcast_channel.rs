@@ -12,6 +12,10 @@
 //!   appends `ReleaseLocalAttachment` on the same FIFO control channel so the
 //!   control-channel receiver thread resolves every `Deliver` before releasing
 //!   the entry.
+//!
+//! Another renderer's channels get one message for them all, whose contents
+//! cross as a `postMessage`'s do (in shared memory, or pulled from the
+//! sender when there is none free).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,16 +25,14 @@ use dom::{
     BroadcastChannelCloseHook, BroadcastChannelCommand, BroadcastChannelSubmitter,
     BroadcastMessageData, ImageBitmapData, RemoteBlob,
 };
-use protocol::BigBuffer;
-use protocol::WorkerToken;
-use protocol::broadcast_channel::{
-    BroadcastChannelHostRequest, BroadcastWireMessage, ClonedImageBitmap,
-    MAX_BROADCAST_MESSAGE_BYTES,
-};
-use protocol::control_channel::BrowserSender;
+use protocol::broadcast_channel::{BroadcastChannelHostRequest, ChannelName};
+use protocol::control_channel::{BrowserSender, SendError};
 use protocol::renderer::{
+    CloneableMessage, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_INLINE_BYTES, MAX_MESSAGE_OBJECTS,
     MAX_TRANSFERRED_IMAGE_BITMAP_BYTES, MAX_TRANSFERRED_IMAGE_BITMAP_SIDE, RendererHostMsg,
+    TransferredImageBitmap,
 };
+use protocol::{RelayBuffer, WorkerToken};
 
 use crate::blob::{RendererBlobTransport, from_serialized_blobs, to_serialized_blobs};
 
@@ -98,48 +100,71 @@ impl LocalBroadcastAttachments {
 /// plus keep-alive [`RemoteBlob`] guards that must outlive the channel send.
 ///
 /// Messages locked to the sender's agent cluster (`SharedArrayBuffer`,
-/// `WebAssembly.Module`) or exceeding cross-process byte/bitmap/blob caps
-/// encode as `locked_to_agent_cluster: true` with empty attachments so other
-/// processes fire `messageerror` cleanly without violating wire caps, while
+/// `WebAssembly.Module`) or past a message's limits (its contents together,
+/// what it writes in itself together, its `ImageBitmap`s, their pixels, its
+/// blobs) encode as [`CloneableMessage::message_error`] so other processes
+/// fire `messageerror` cleanly without violating wire caps, while
 /// same-renderer recipients still read the full payload via `local_token`.
 pub(crate) fn to_wire_message(
     payload: &BroadcastMessageData,
-) -> (BroadcastWireMessage, Vec<RemoteBlob>) {
-    let locked = || {
-        (
-            BroadcastWireMessage {
-                data: BigBuffer::new(),
-                blobs: Vec::new(),
-                image_bitmaps: Vec::new(),
-                locked_to_agent_cluster: true,
-            },
-            Vec::new(),
-        )
+) -> (CloneableMessage, Vec<RemoteBlob>) {
+    let locked = || (CloneableMessage::message_error(), Vec::new());
+    if payload.is_locked_to_agent_cluster() || payload.image_bitmaps.len() > MAX_MESSAGE_OBJECTS {
+        return locked();
+    }
+    let Some(bitmap_lens) = cloned_bitmap_lens(&payload.image_bitmaps) else {
+        return locked();
     };
-    if payload.is_locked_to_agent_cluster() || payload.bytes.len() > MAX_BROADCAST_MESSAGE_BYTES {
+    if !contents_within_limit(payload.bytes.len(), &bitmap_lens) {
         return locked();
     }
     let Some((blobs, guards)) = to_serialized_blobs(&payload.blobs) else {
         return locked();
     };
-    let Some(image_bitmaps) = encode_cloned_bitmaps(&payload.image_bitmaps) else {
+    let Some(image_bitmaps) = encode_cloned_bitmaps(&payload.image_bitmaps, bitmap_lens) else {
         return locked();
     };
-    (
-        BroadcastWireMessage {
-            data: BigBuffer::copy_from_slice(&payload.bytes),
-            blobs,
-            image_bitmaps,
-            locked_to_agent_cluster: false,
-        },
-        guards,
-    )
+    let message = CloneableMessage {
+        data: RelayBuffer::copy_from_slice(&payload.bytes),
+        image_bitmaps,
+        blobs,
+        locked_to_agent_cluster: false,
+    };
+    if message.inline_len() > MAX_MESSAGE_INLINE_BYTES {
+        return locked();
+    }
+    (message, guards)
 }
 
-fn encode_cloned_bitmaps(bitmaps: &[ImageBitmapData]) -> Option<Vec<ClonedImageBitmap>> {
-    if bitmaps.is_empty() {
-        return Some(Vec::new());
+/// Whether a serialization `data` long and bitmaps `bitmaps` long are, all
+/// together, as long as a message may carry to another process.
+fn contents_within_limit(data: usize, bitmaps: &[usize]) -> bool {
+    let total = bitmaps
+        .iter()
+        .chain(std::iter::once(&data))
+        .fold(0u64, |total, &len| {
+            total.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
+        });
+    total <= MAX_MESSAGE_CONTENT_BYTES
+}
+
+/// Sends `message` by `send`. One the channel refuses for what it carries
+/// (it had no getter left for its long bytes: [`to_wire_message`] lets
+/// through none past the limits) goes again as one past a limit does.
+/// What the last send says.
+fn send_or_degrade(
+    message: CloneableMessage,
+    mut send: impl FnMut(CloneableMessage) -> Result<(), SendError>,
+) -> Result<(), SendError> {
+    match send(message) {
+        Err(SendError::Refused) => send(CloneableMessage::message_error()),
+        sent => sent,
     }
+}
+
+/// How long each of `bitmaps` is as RGBA8 pixels: `None` for one of no
+/// pixels or past a side's limit, or for all of them past their limit.
+fn cloned_bitmap_lens(bitmaps: &[ImageBitmapData]) -> Option<Vec<usize>> {
     let mut total: u64 = 0;
     let mut expected_sizes = Vec::with_capacity(bitmaps.len());
     for bitmap in bitmaps {
@@ -161,26 +186,35 @@ fn encode_cloned_bitmaps(bitmaps: &[ImageBitmapData]) -> Option<Vec<ClonedImageB
         total = sum;
         expected_sizes.push(usize::try_from(expected).ok()?);
     }
-    let mut out = Vec::with_capacity(bitmaps.len());
-    for (bitmap, expected) in bitmaps.iter().zip(expected_sizes) {
-        let bytes = bitmap.copy_rgba8_bytes(expected)?;
-        out.push(ClonedImageBitmap {
-            width: bitmap.size.0,
-            height: bitmap.size.1,
-            premultiplied: bitmap.premultiplied,
-            pixels: BigBuffer::from(bytes),
-        });
-    }
-    Some(out)
+    Some(expected_sizes)
 }
 
-/// Decodes a cross-process [`BroadcastWireMessage`] into an engine-agnostic
+/// `bitmaps`' pixels, each as long as `lens` says ([`cloned_bitmap_lens`]).
+fn encode_cloned_bitmaps(
+    bitmaps: &[ImageBitmapData],
+    lens: Vec<usize>,
+) -> Option<Vec<TransferredImageBitmap>> {
+    bitmaps
+        .iter()
+        .zip(lens)
+        .map(|(bitmap, len)| {
+            Some(TransferredImageBitmap {
+                width: bitmap.size.0,
+                height: bitmap.size.1,
+                premultiplied: bitmap.premultiplied,
+                data: RelayBuffer::from(bitmap.copy_rgba8_bytes(len)?),
+            })
+        })
+        .collect()
+}
+
+/// Decodes a cross-process [`CloneableMessage`] into an engine-agnostic
 /// [`BroadcastMessageData`], immediately adopting every browser-exported
 /// `WireBlobId::Host` grant into an RAII [`RemoteBlob`] so early drops release
 /// the host reference automatically.
 pub(crate) fn from_wire_message(
     transport: Option<&Arc<RendererBlobTransport>>,
-    wire: BroadcastWireMessage,
+    wire: CloneableMessage,
 ) -> BroadcastMessageData {
     if wire.locked_to_agent_cluster {
         // Defensively adopt and drop any unexpected blobs so host refs can
@@ -195,14 +229,14 @@ pub(crate) fn from_wire_message(
         .map(|bitmap| {
             ImageBitmapData::from_rgba8(
                 (bitmap.width, bitmap.height),
-                Vec::from(bitmap.pixels),
+                bitmap.data.to_vec(),
                 bitmap.premultiplied,
                 true,
             )
         })
         .collect();
     BroadcastMessageData {
-        bytes: Arc::from(Vec::from(wire.data)),
+        bytes: Arc::from(wire.data.to_vec()),
         blobs: Arc::from(blobs),
         image_bitmaps: Arc::from(image_bitmaps),
         engine_shared: None,
@@ -233,6 +267,10 @@ pub(crate) fn submitter(
                     _ => return,
                 },
             };
+            // The engine registers none with a longer name.
+            let Ok(name) = ChannelName::try_new(name) else {
+                return;
+            };
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "legacy unhandled send result"
@@ -255,13 +293,16 @@ pub(crate) fn submitter(
                 .broadcast_attachments()
                 .insert(Arc::clone(&payload));
             let (message, keep_alive) = to_wire_message(&payload);
-            let sent = to_browser.send(RendererHostMsg::BroadcastChannel(
-                BroadcastChannelHostRequest::PostMessage {
-                    channel_id,
-                    local_token: Some(local_token),
-                    message,
-                },
-            ));
+            let post = |message| {
+                to_browser.send(RendererHostMsg::BroadcastChannel(
+                    BroadcastChannelHostRequest::PostMessage {
+                        channel_id,
+                        local_token: Some(local_token),
+                        message,
+                    },
+                ))
+            };
+            let sent = send_or_degrade(message, post);
             // Drop remote-blob keep-alive guards strictly AFTER sending on the
             // ordered browser channel so browser resolves them first.
             drop(keep_alive);
@@ -345,6 +386,102 @@ mod tests {
         assert!(locked_wire.check());
         let decoded_locked = from_wire_message(None, locked_wire);
         assert!(decoded_locked.message_error);
+    }
+
+    #[test]
+    fn what_a_broadcast_carries_to_another_renderer_is_bounded_as_a_post_is() {
+        let payload =
+            |bytes: Vec<u8>, blobs: Vec<BlobData>, image_bitmaps: Vec<ImageBitmapData>| {
+                BroadcastMessageData {
+                    bytes: Arc::from(bytes),
+                    blobs: Arc::from(blobs),
+                    image_bitmaps: Arc::from(image_bitmaps),
+                    engine_shared: None,
+                    agent_cluster: None,
+                    message_error: false,
+                }
+            };
+        let crosses = |payload: &BroadcastMessageData| {
+            let (wire, _) = to_wire_message(payload);
+            assert!(wire.locked_to_agent_cluster || wire.blobs.len() == payload.blobs.len());
+            !wire.locked_to_agent_cluster
+        };
+        // Longer than a message holds in itself: it crosses apart.
+        let (wire, _) = to_wire_message(&payload(vec![1; 65 << 20], vec![], vec![]));
+        assert!(!wire.locked_to_agent_cluster);
+        assert_eq!((wire.data.len(), wire.inline_len()), (65 << 20, 0));
+
+        // Its contents together, 1 GiB.
+        let content = usize::try_from(MAX_MESSAGE_CONTENT_BYTES).unwrap();
+        assert!(contents_within_limit(content - 8, &[4, 4]));
+        assert!(!contents_within_limit(content - 7, &[4, 4]));
+        assert!(!contents_within_limit(content + 1, &[]));
+        let pixel = || ImageBitmapData::from_rgba8((1, 1), vec![0; 4], true, true);
+        assert!(!crosses(&payload(
+            vec![0; content - 3],
+            vec![],
+            vec![pixel()]
+        )));
+
+        // What it holds in itself: here, a blob's bytes.
+        let in_itself = |data: usize| {
+            payload(
+                vec![0; data],
+                vec![BlobData::new(
+                    vec![0; MAX_MESSAGE_INLINE_BYTES - 1],
+                    String::new(),
+                )],
+                vec![],
+            )
+        };
+        assert!(crosses(&in_itself(1)));
+        assert!(!crosses(&in_itself(2)));
+
+        // Its objects.
+        assert!(crosses(&payload(
+            vec![],
+            vec![],
+            vec![pixel(); MAX_MESSAGE_OBJECTS]
+        )));
+        assert!(!crosses(&payload(
+            vec![],
+            vec![],
+            vec![pixel(); MAX_MESSAGE_OBJECTS + 1]
+        )));
+    }
+
+    #[test]
+    fn a_broadcast_the_channel_refuses_goes_again_as_messageerror() {
+        let message = CloneableMessage {
+            data: RelayBuffer::copy_from_slice(b"long"),
+            ..Default::default()
+        };
+        let mut tried = Vec::new();
+        let sent = send_or_degrade(message.clone(), |message| {
+            let refused = tried.is_empty();
+            tried.push(message);
+            if refused {
+                Err(SendError::Refused)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(sent, Ok(()));
+        assert_eq!(tried, [message.clone(), CloneableMessage::message_error()]);
+        // Once: what the second send says.
+        let mut tries = 0;
+        let sent = send_or_degrade(message.clone(), |_| {
+            tries += 1;
+            Err(SendError::Refused)
+        });
+        assert_eq!((sent, tries), (Err(SendError::Refused), 2));
+        // Gone, it isn't sent again.
+        let mut tries = 0;
+        let sent = send_or_degrade(message, |_| {
+            tries += 1;
+            Err(SendError::Gone)
+        });
+        assert_eq!((sent, tries), (Err(SendError::Gone), 1));
     }
 
     #[test]

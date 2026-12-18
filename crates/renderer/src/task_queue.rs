@@ -1511,7 +1511,7 @@ impl RendererSender {
                 }
                 return Ok(());
             }
-            (RendererMsg::BroadcastChannel { worker, event }, bridge_opt) => {
+            (RendererMsg::BroadcastChannel(event), bridge_opt) => {
                 let transport = bridge_opt.and_then(|b| b.blob_transport());
                 match event {
                     protocol::broadcast_channel::BroadcastChannelEvent::ReleaseLocalAttachment {
@@ -1522,7 +1522,7 @@ impl RendererSender {
                         }
                     }
                     protocol::broadcast_channel::BroadcastChannelEvent::Deliver {
-                        target_channel_id,
+                        targets,
                         origin,
                         local_token,
                         message,
@@ -1539,13 +1539,20 @@ impl RendererSender {
                                 ))
                             })
                         };
-                        if let Some(payload) = payload {
+                        let Some(payload) = payload else {
+                            return Ok(());
+                        };
+                        // Decoded once, for each of its channels here, in
+                        // the order they were created: each deserializes
+                        // its own.
+                        let origin = origin.into_inner();
+                        for target in targets.iter() {
                             let delivered = crate::broadcast_channel::DeliveredBroadcast {
-                                target_channel_id,
-                                origin,
-                                payload,
+                                target_channel_id: target.channel_id,
+                                origin: origin.clone(),
+                                payload: Arc::clone(&payload),
                             };
-                            if let Some(worker) = worker {
+                            if let Some(worker) = target.worker {
                                 scheduler.send_worker_task(
                                     worker,
                                     crate::worker_thread::WorkerTask::BroadcastChannel(delivered),
@@ -1866,10 +1873,13 @@ mod tests {
         let post = |data| RendererMsg::PostMessageEvent {
             target: LocalFrameToken([1; 16]),
             source: None,
-            source_origin: "https://a.test".into(),
+            source_origin: protocol::BoundedUrl::try_new("https://a.test").unwrap(),
             target_origin: None,
             message: protocol::renderer::TransferableMessage {
-                data,
+                message: protocol::renderer::CloneableMessage {
+                    data,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         };
@@ -1901,7 +1911,7 @@ mod tests {
             .drain_browser_messages_for_testing()
             .into_iter()
             .map(|(_, msg)| match msg {
-                RendererMsg::PostMessageEvent { message, .. } => message.data.to_vec(),
+                RendererMsg::PostMessageEvent { message, .. } => message.message.data.to_vec(),
                 msg => panic!("{msg:?}"),
             })
             .collect();

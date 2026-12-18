@@ -5956,6 +5956,37 @@ fn a_post_past_what_a_message_may_carry_is_messageerror_multi_process() {
     );
 }
 
+/// Buffers each a byte shorter than a region, which go in the message
+/// itself: as many as 64 MiB of them come; one more, and the message is
+/// `messageerror`, though it is far from what a message may carry.
+#[test]
+fn a_post_of_more_short_buffers_than_a_message_holds_is_messageerror_multi_process() {
+    assert_eq!(
+        post_to_a_frame_of_another_site(
+            "const mib = 65535 / 1048576; \
+             const many = (n, count) => Array.from({length: count}, () => buffer(n, mib)); \
+             for (const [n, count] of [[1, 1024], [2, 1025]]) { const bs = many(n, count); \
+               frame.postMessage({n, mib, buffer: bs[0]}, '*', bs); }"
+        ),
+        "1:true,error,end"
+    );
+}
+
+/// A post for an origin longer than a URL may be is for no window: it
+/// goes nowhere, the port it ships with it, and what comes after comes.
+#[test]
+fn a_post_for_an_origin_longer_than_a_url_goes_nowhere_multi_process() {
+    assert_eq!(
+        post_to_a_frame_of_another_site(
+            "const { port1, port2 } = new MessageChannel(); \
+             frame.postMessage({n: 1, mib: 0, buffer: new ArrayBuffer(0)}, \
+               'https://' + 'a'.repeat(3 << 20), [port2]); \
+             frame.postMessage({n: 2, mib: 0, buffer: new ArrayBuffer(0)}, '*');"
+        ),
+        "2:true,end"
+    );
+}
+
 /// Sends `signal` (`STOP`, `CONT`) to process `pid`, as the `kill` command
 /// does (the tests have no `unsafe` for `libc::kill`).
 #[cfg(unix)]
@@ -6926,6 +6957,60 @@ fn oopif_popup_at_another_site_is_found_by_its_name_in_process() {
 #[test]
 fn oopif_popup_at_another_site_is_found_by_its_name_multi_process() {
     run_oopif_popup_at_another_site_is_found_by_its_name(multi_process());
+}
+
+/// A frame of another site renames itself 4,000 times in one task, then
+/// tells the page, whose renderer has its last name by then (the names go
+/// the same way through the browser as the message, before it): the page
+/// finds it by that name (the browser keeps only a frame's newest name
+/// while the one before is on its way to its UI thread, and sets that).
+fn run_oopif_frame_that_renames_itself_is_found_by_its_last_name(launcher: RendererLauncher) {
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><body><script>{SAY} \
+                     addEventListener('message', () => {{ \
+                       const frame = document.querySelector('iframe').contentWindow; \
+                       say('found', open('', 'last') === frame); \
+                     }}); \
+                     const iframe = document.createElement('iframe'); \
+                     iframe.src = other('b.test') + '/renamer'; \
+                     document.body.append(iframe);</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/renamer",
+            Route::ok(
+                "text/html",
+                "<!doctype html><title>renamer</title><script>\
+                 const pad = 'x'.repeat(1024);\
+                 for (let i = 0; i < 4000; i++) window.name = 'n' + i + pad;\
+                 window.name = 'last';\
+                 parent.postMessage('renamed', '*');</script>",
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(launcher);
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "found").is_some());
+    assert_eq!(reported(&srv, "found").as_deref(), Some("true"));
+    assert_eq!(h.view.tab_count(), 1);
+    h.shutdown();
+}
+
+#[test]
+fn oopif_frame_that_renames_itself_is_found_by_its_last_name_in_process() {
+    run_oopif_frame_that_renames_itself_is_found_by_its_last_name(in_process());
+}
+
+#[test]
+fn oopif_frame_that_renames_itself_is_found_by_its_last_name_multi_process() {
+    run_oopif_frame_that_renames_itself_is_found_by_its_last_name(multi_process());
 }
 
 /// The same of a window that stays at the page's own site, in its process:

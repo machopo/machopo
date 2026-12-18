@@ -4,7 +4,9 @@
 use std::fmt;
 
 use bytes::Bytes;
+use ipc::core::region::MIN_REGION_LEN;
 use ipc::relay_bytes::RelayBytes;
+use ipc::shared_buffer::SharedBuffer;
 use serde::{Deserialize, Serialize};
 
 /// A message's bytes on their way from one renderer to another. Large
@@ -36,6 +38,25 @@ impl RelayBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// How many of its bytes are in this process's own memory: not in a
+    /// region, not to pull or to come. At the browser, those the message
+    /// that brought them had in it.
+    pub fn own_len(&self) -> usize {
+        self.0
+            .buffer()
+            .and_then(SharedBuffer::as_bytes)
+            .map_or(0, Bytes::len)
+    }
+
+    /// How many of its bytes the renderer that sends it writes in the
+    /// message: its own, when shorter than a region is. Longer ones go in
+    /// a region, or the receiver pulls them; the channel refuses a
+    /// message it can do neither for.
+    pub fn inline_len(&self) -> usize {
+        let own = self.own_len();
+        if own < MIN_REGION_LEN { own } else { 0 }
     }
 
     /// The number of the [`RendererMsg::RelayContent`](crate::renderer::RendererMsg::RelayContent)
@@ -96,3 +117,46 @@ impl PartialEq for RelayBuffer {
 }
 
 impl Eq for RelayBuffer {}
+
+/// Ends of a channel for the tests of what a message holds.
+#[cfg(test)]
+pub(crate) mod testing {
+    use bytes::Bytes;
+    use ipc::codec::{Place, Resolve};
+    use ipc::core::frame::BadMessage;
+    use ipc::getter::Getter;
+
+    /// A renderer's end whose regions are all taken: a getter for every
+    /// buffer as long as a region, numbered the longest a number is.
+    pub(crate) struct Pulled;
+
+    impl Place for Pulled {
+        fn place(&mut self, _: &[u8]) -> Option<u32> {
+            None
+        }
+
+        fn unplace(&mut self, _: u32) {}
+
+        fn getter(&mut self, _: Bytes) -> Option<u32> {
+            Some(u32::MAX)
+        }
+
+        fn sends_getters(&self) -> bool {
+            true
+        }
+    }
+
+    /// The browser's end of [`Pulled`]: each getter has bytes of its own.
+    pub(crate) struct Pulls;
+
+    impl Resolve for Pulls {
+        fn resolve(&mut self, number: u32, _: u32, _: &mut Vec<u8>) -> Result<(), BadMessage> {
+            Err(BadMessage::UnknownRegion { number })
+        }
+
+        fn relay_getter(&mut self, _: u32, len: u64) -> Result<Getter, BadMessage> {
+            let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
+            Ok(Getter::new(Bytes::from(vec![0; len])))
+        }
+    }
+}

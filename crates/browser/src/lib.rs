@@ -50,6 +50,7 @@ mod hang_monitor;
 mod indexed_db;
 mod input_router;
 pub mod loader;
+mod name_changes;
 mod navigation_controller;
 mod navigation_request;
 mod origin_bound;

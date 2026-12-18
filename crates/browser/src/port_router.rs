@@ -101,6 +101,10 @@ struct Port {
     /// The end it is entangled with is closed: told as it arrives.
     peer_gone: bool,
     queue: VecDeque<Queued>,
+    /// What its holder gave back so far (`PortReleaseMessage`), in order:
+    /// before `queue` once it has given back all (`PortReleaseDone`).
+    /// Counted in `queued`.
+    returned: VecDeque<Queued>,
     queued: usize,
     /// The renderer its holder was told to write for: what the holder
     /// posts through it is in memory that renderer reads.
@@ -123,6 +127,7 @@ impl Port {
             pending_releases: VecDeque::new(),
             peer_gone: false,
             queue: VecDeque::new(),
+            returned: VecDeque::new(),
             queued: 0,
             told: None,
             leaving: None,
@@ -667,8 +672,9 @@ impl PortRouter {
         vec![Action::Lane(writer, peer, None, request)]
     }
 
-    /// `PortReleaseDone`: what reached `renderer` for `port` and no script
-    /// took, in order: before whatever came since.
+    /// What reached `renderer` for `port` and no script took, given back
+    /// (`PortReleaseMessage` for each, then `PortReleaseDone`): a test's,
+    /// what the router does for each, in order.
     #[cfg(test)]
     pub(crate) fn release_done(
         &mut self,
@@ -676,35 +682,41 @@ impl PortRouter {
         port: PortId,
         pending: Vec<TransferableMessage>,
     ) -> Vec<Action> {
-        self.release_done_with_blobs(
-            renderer,
-            port,
-            pending.into_iter().map(|message| (message, None)).collect(),
-        )
+        let mut actions = Vec::new();
+        for message in pending {
+            let given = self.give_back(renderer, port, message, None);
+            if given.contains(&Action::Bad(renderer)) {
+                return given;
+            }
+            actions.extend(given);
+        }
+        actions.extend(self.given_back(renderer, port));
+        actions
     }
 
-    pub(crate) fn release_done_with_blobs(
+    /// `PortReleaseMessage`: one of the messages that reached `renderer`
+    /// for `port` and no script took, after those it gave back before. They
+    /// wait apart till it has given back all (`PortReleaseDone`), and then
+    /// before whatever came since.
+    pub(crate) fn give_back(
         &mut self,
         renderer: RendererId,
         port: PortId,
-        pending: Vec<(
-            TransferableMessage,
-            Option<crate::storage_partition::ResolvedBlobs>,
-        )>,
+        message: TransferableMessage,
+        blobs: Option<crate::storage_partition::ResolvedBlobs>,
     ) -> Vec<Action> {
-        if self.is_overflowed(renderer) || pending.iter().any(|(message, _)| !message.check()) {
+        if self.is_overflowed(renderer) || !message.check() {
             return vec![Action::Bad(renderer)];
         }
         let mut actions = Vec::new();
-        // The ports those shipped were this renderer's: either arrived at
+        // The ports it ships were this renderer's: either arrived at
         // `renderer` while `port` was releasing (`home == Some(renderer)`,
         // even if an earlier holder `Q` still holds them), already exported
         // or released by `PortBridge::export` while draining `port`'s local
         // queue (`carrier == Some(renderer)`), or closed/retired in flight.
-        let shipped: Vec<PortId> = pending
-            .iter()
-            .flat_map(|(message, _)| message.ports.iter().copied())
-            .collect();
+        // Once given back they are its no more: one that ships them again
+        // is refused, as a message that ships one twice is.
+        let shipped = &message.ports;
         let owned = shipped.iter().enumerate().all(|(at, id)| {
             if *id == port || shipped.iter().take(at).any(|before| before == id) {
                 return false;
@@ -718,43 +730,40 @@ impl PortRouter {
             if !self.is_retired(renderer, port) || !owned {
                 return vec![Action::Bad(renderer)];
             }
-            for id in &shipped {
+            for id in shipped {
                 if let Some(nested) = self.ports.get_mut(id) {
                     nested.carrier = None;
                 }
             }
-            self.close_all(&shipped, None, &mut actions);
+            self.close_all(shipped, None, &mut actions);
             if self.is_overflowed(renderer) {
                 actions.push(Action::Bad(renderer));
             }
             return actions;
         }
         // Not before it was told it gets no more (`PortReleased`).
-        let Some(found) = self.ports.get_mut(&port) else {
+        let Some(found) = self.ports.get(&port) else {
             return vec![Action::Bad(renderer)];
         };
         if found.held != Some(renderer) || found.leaving.is_some() || !owned {
             return vec![Action::Bad(renderer)];
         }
-        found.held = None;
-        found.release_request = None;
-        let peer = found.peer;
-        let mut size = 0usize;
-        for (message, blobs) in pending.into_iter().rev() {
-            size = size.saturating_add(queued_byte_size(&message, blobs.as_ref()));
-            found.queue.push_front(Queued {
-                message,
-                blobs,
-                sender: renderer,
-            });
+        // As a message posted to it: a renderer giving back more than a
+        // pipe in transit holds has it closed (or, one at a time, it would
+        // hold the browser's memory without end).
+        let size = queued_byte_size(&message, blobs.as_ref());
+        let by_sender = self.queued_by.get(&renderer).copied().unwrap_or(0);
+        if found.queued.saturating_add(size) > self.port_limit
+            || by_sender.saturating_add(size) > self.sender_limit
+        {
+            let peer = found.peer;
+            actions.push(Action::OverLimit(renderer));
+            self.close_all(shipped, None, &mut actions);
+            self.close_end(port, None, &mut actions);
+            self.close_end(peer, None, &mut actions);
+            return actions;
         }
-        found.queued = found.queued.saturating_add(size);
-        if size > 0 {
-            let by_sender = self.queued_by.get(&renderer).copied().unwrap_or(0);
-            self.queued_by
-                .insert(renderer, by_sender.saturating_add(size));
-        }
-        for &id in &shipped {
+        for &id in shipped {
             let peer_to_revoke = self.ports.get_mut(&id).and_then(|nested| {
                 let had_home = nested.home == Some(renderer);
                 nested.home = None;
@@ -776,6 +785,47 @@ impl PortRouter {
                 actions.push(Action::Lane(writer, nested_peer, None, request));
             }
         }
+        if let Some(found) = self.ports.get_mut(&port) {
+            found.queued = found.queued.saturating_add(size);
+            found.returned.push_back(Queued {
+                message,
+                blobs,
+                sender: renderer,
+            });
+        }
+        if size > 0 {
+            self.queued_by
+                .insert(renderer, by_sender.saturating_add(size));
+        }
+        actions
+    }
+
+    /// `PortReleaseDone`: `renderer` has given back all of `port`'s
+    /// messages that reached it, which go before whatever came since.
+    pub(crate) fn given_back(&mut self, renderer: RendererId, port: PortId) -> Vec<Action> {
+        if self.is_overflowed(renderer) {
+            return vec![Action::Bad(renderer)];
+        }
+        if !self.ports.contains_key(&port) {
+            if !self.is_retired(renderer, port) {
+                return vec![Action::Bad(renderer)];
+            }
+            return Vec::new();
+        }
+        // Not before it was told it gets no more (`PortReleased`).
+        let Some(found) = self.ports.get_mut(&port) else {
+            return vec![Action::Bad(renderer)];
+        };
+        if found.held != Some(renderer) || found.leaving.is_some() {
+            return vec![Action::Bad(renderer)];
+        }
+        found.held = None;
+        found.release_request = None;
+        let peer = found.peer;
+        let mut queue = std::mem::take(&mut found.returned);
+        queue.append(&mut found.queue);
+        found.queue = queue;
+        let mut actions = Vec::new();
         if let Some(next) = self
             .ports
             .get_mut(&port)
@@ -879,7 +929,7 @@ impl PortRouter {
             message,
             blobs,
             sender,
-        } in port.queue
+        } in port.returned.into_iter().chain(port.queue)
         {
             self.unqueue(sender, queued_byte_size(&message, blobs.as_ref()));
             self.close_all(&message.ports, None, actions);
@@ -1151,7 +1201,7 @@ impl Routing {
                         .is_ok();
                     };
                     return gate.send_with_blobs(to.0, context, blobs.as_ref(), |wire| {
-                        message.blobs = wire;
+                        message.message.blobs = wire;
                         send(
                             renderers,
                             to,
@@ -1215,6 +1265,7 @@ impl Routing {
 #[cfg(test)]
 mod tests {
     use protocol::RelayBuffer;
+    use protocol::renderer::CloneableMessage;
 
     use super::*;
 
@@ -1294,6 +1345,21 @@ mod tests {
             let actions = self.0.release_done(renderer, port, pending);
             self.sent(actions)
         }
+
+        fn give_back(
+            &mut self,
+            renderer: RendererId,
+            port: PortId,
+            message: TransferableMessage,
+        ) -> Vec<Action> {
+            let actions = self.0.give_back(renderer, port, message, None);
+            self.sent(actions)
+        }
+
+        fn given_back(&mut self, renderer: RendererId, port: PortId) -> Vec<Action> {
+            let actions = self.0.given_back(renderer, port);
+            self.sent(actions)
+        }
     }
 
     fn id(byte: u8) -> PortId {
@@ -1302,7 +1368,10 @@ mod tests {
 
     fn message(text: &str, ports: &[PortId]) -> TransferableMessage {
         TransferableMessage {
-            data: RelayBuffer::copy_from_slice(text.as_bytes()),
+            message: CloneableMessage {
+                data: RelayBuffer::copy_from_slice(text.as_bytes()),
+                ..Default::default()
+            },
             ports: ports.to_vec(),
             ..Default::default()
         }
@@ -1627,17 +1696,116 @@ mod tests {
         assert!(router.is_retired(A, id(5)));
     }
 
-    #[test]
-    fn a_pipe_filled_with_what_nobody_takes_is_closed() {
-        const PORT: usize = 64;
-        const SENDER: usize = 256;
-        let big = |size: usize| TransferableMessage {
-            data: RelayBuffer::copy_from_slice(&vec![0; size / 2]),
+    /// A message `size` bytes long, half in itself and half in a buffer.
+    fn big(size: usize) -> TransferableMessage {
+        TransferableMessage {
+            message: CloneableMessage {
+                data: RelayBuffer::copy_from_slice(&vec![0; size / 2]),
+                ..Default::default()
+            },
             array_buffers: vec![protocol::renderer::TransferredArrayBuffer::fixed(
                 RelayBuffer::copy_from_slice(&vec![0; size - size / 2]),
             )],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn messages_given_back_one_at_a_time_wait_for_the_last_then_go_first() {
+        let mut router = pipe();
+        let _ = release(&mut router, B, id(2));
+        assert!(plain(router.post(A, id(1), message("after", &[]))).is_empty());
+        assert!(plain(router.give_back(B, id(2), message("one", &[]))).is_empty());
+        // It reaches `C` before `B` is done: nothing to send yet.
+        assert!(plain(router.arrived_at(C, &[id(2)])).is_empty());
+        assert!(plain(router.give_back(B, id(2), message("two", &[]))).is_empty());
+        assert!(plain(router.post(A, id(1), message("later", &[]))).is_empty());
+        assert_eq!(
+            plain(router.given_back(B, id(2))),
+            [
+                sent(C, id(2), "one", &[]),
+                sent(C, id(2), "two", &[]),
+                sent(C, id(2), "after", &[]),
+                sent(C, id(2), "later", &[]),
+            ]
+        );
+        assert!(router.queued_by.is_empty());
+        // Done, it has no more to give back.
+        assert_eq!(
+            plain(router.give_back(B, id(2), message("late", &[]))),
+            [Action::Bad(B)]
+        );
+        assert_eq!(plain(router.given_back(B, id(2))), [Action::Bad(B)]);
+        // Nor anything before it is told it gets no more.
+        let mut router = pipe();
+        assert_eq!(
+            plain(router.give_back(B, id(2), message("early", &[]))),
+            [Action::Bad(B)]
+        );
+        assert_eq!(plain(router.given_back(B, id(2))), [Action::Bad(B)]);
+    }
+
+    #[test]
+    fn a_port_a_message_given_back_shipped_is_no_more_its_to_ship() {
+        let mut router = pipe();
+        assert!(plain(router.export(A, id(4), id(3))).is_empty());
+        let _ = plain(router.post(A, id(1), message("carrier", &[id(4)])));
+        let _ = release(&mut router, B, id(2));
+        assert!(plain(router.give_back(B, id(2), message("carrier", &[id(4)]))).is_empty());
+        assert_eq!(
+            plain(router.give_back(B, id(2), message("again", &[id(4)]))),
+            [Action::Bad(B)]
+        );
+    }
+
+    #[test]
+    fn a_renderer_giving_back_more_than_a_pipe_holds_has_it_closed() {
+        const PORT: usize = 64;
+        let releasing = |sender_limit: usize| {
+            let mut router = Router::with_limits(PORT, sender_limit);
+            for (stays, leaves) in [(1, 2), (5, 6)] {
+                assert!(plain(router.export(A, id(leaves), id(stays))).is_empty());
+                assert!(plain(router.arrived_at(B, &[id(leaves)])).is_empty());
+                let _ = release(&mut router, B, id(leaves));
+            }
+            router
         };
+        let mut router = releasing(4 * PORT);
+        assert!(plain(router.give_back(B, id(2), big(PORT))).is_empty());
+        assert_eq!(router.queued_by.get(&B), Some(&PORT));
+        assert_eq!(
+            plain(router.give_back(B, id(2), big(1))),
+            [Action::OverLimit(B), closed(B, id(2)), closed(A, id(1))]
+        );
+        assert!(router.queued_by.is_empty());
+        // What it gives back of the closed end after: the ports that ships
+        // are closed, and it is done.
+        assert!(plain(router.export(B, id(8), id(7))).is_empty());
+        assert_eq!(
+            plain(router.give_back(B, id(2), message("late", &[id(8)]))),
+            [closed(B, id(7))]
+        );
+        assert!(plain(router.given_back(B, id(2))).is_empty());
+        // What all of one renderer's ends hold together.
+        let mut router = releasing(PORT + 1);
+        assert!(plain(router.give_back(B, id(2), big(PORT))).is_empty());
+        assert!(plain(router.give_back(B, id(6), big(1))).is_empty());
+        assert_eq!(
+            plain(router.give_back(B, id(6), big(1))),
+            [Action::OverLimit(B), closed(B, id(6)), closed(A, id(5))]
+        );
+        assert_eq!(router.queued_by.get(&B), Some(&PORT));
+        // What is given back is counted till it is taken.
+        assert!(plain(router.given_back(B, id(2))).is_empty());
+        assert_eq!(router.queued_by.get(&B), Some(&PORT));
+        assert_eq!(plain(router.arrived_at(C, &[id(2)])).len(), 1);
+        assert!(router.queued_by.is_empty());
+    }
+
+    #[test]
+    fn a_pipe_filled_with_what_nobody_takes_is_closed() {
+        const PORT: usize = 64;
+        const SENDER: usize = 256;
         let mut router = Router::with_limits(PORT, SENDER);
         assert!(plain(router.export(A, id(2), id(1))).is_empty());
         assert!(plain(router.post(A, id(1), big(PORT))).is_empty());
@@ -1986,7 +2154,7 @@ mod tests {
             let sent = !matches!(
                 &action,
                 Action::Message(_, _, message, _)
-                    if refused(&String::from_utf8(message.data.to_vec()).unwrap())
+                    if refused(&String::from_utf8(message.message.data.to_vec()).unwrap())
             );
             done.push(action);
             sent
@@ -2229,7 +2397,7 @@ mod tests {
             .iter()
             .filter_map(|a| match a {
                 Action::Message(to, port, m, _) if *to == C && *port == id(2) => {
-                    Some(String::from_utf8(m.data.to_vec()).unwrap())
+                    Some(String::from_utf8(m.message.data.to_vec()).unwrap())
                 }
                 _ => None,
             })
@@ -2348,12 +2516,15 @@ mod tests {
 
         // Malformed ImageBitmap and out-of-range OffscreenCanvas are also Bad.
         let bad_bitmap = TransferableMessage {
-            image_bitmaps: vec![protocol::renderer::TransferredImageBitmap {
-                width: 4,
-                height: 4,
-                premultiplied: true,
-                data: RelayBuffer::copy_from_slice(&[0; 8]),
-            }],
+            message: CloneableMessage {
+                image_bitmaps: vec![protocol::renderer::TransferredImageBitmap {
+                    width: 4,
+                    height: 4,
+                    premultiplied: true,
+                    data: RelayBuffer::copy_from_slice(&[0; 8]),
+                }],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let bad_canvas = TransferableMessage {

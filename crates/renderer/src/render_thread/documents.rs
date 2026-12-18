@@ -6099,18 +6099,43 @@ impl dom_api::FrameClient for RendererFrameClient {
     }
 
     fn route_message_event(&mut self, message: dom_api::RoutedMessage) {
-        let (wire, guards) = crate::port_bridge::to_protocol(message.message);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.to_browser.send(RendererHostMsg::RouteMessageEvent {
-            source: message.source,
-            source_origin: protocol::Unverified::new(message.source_origin),
-            target: message.target,
-            target_origin: message.target_origin,
-            message: wire,
+        // The ports it ships were exported through the bridge, which is
+        // there before any engine is.
+        let bridge = self.scheduler.port_bridge();
+        let (wire, guards) = match bridge {
+            Some(bridge) => bridge.to_wire(message.message),
+            None => crate::port_bridge::to_protocol(message.message),
+        };
+        // No document is of an origin longer than a URL may be: a message
+        // for one is for no window, as one for any origin but the target's
+        // isn't (HTML drops it as it arrives); and a poster's own is
+        // never one.
+        let target_origin = message
+            .target_origin
+            .map(protocol::BoundedUrl::try_new)
+            .transpose();
+        let (Ok(source_origin), Ok(target_origin)) = (
+            protocol::BoundedUrl::try_new(message.source_origin),
+            target_origin,
+        ) else {
+            if let Some(bridge) = bridge {
+                bridge.close_ports(&wire.ports);
+            }
+            return;
+        };
+        let (source, target) = (message.source, message.target);
+        let sent = crate::port_bridge::send_or_degrade(wire, |message| {
+            self.to_browser.send(RendererHostMsg::RouteMessageEvent {
+                source,
+                source_origin: protocol::Unverified::new(source_origin.clone()),
+                target,
+                target_origin: target_origin.clone(),
+                message,
+            })
         });
+        if let Err(error) = sent {
+            tracing::debug!(?error, "a window's message was not sent");
+        }
         // Drop remote blob guards only after enqueueing the message in FIFO
         // order so any `BlobHostRequest::Drop` follows it to the browser.
         drop(guards);

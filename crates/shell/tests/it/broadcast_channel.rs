@@ -892,3 +892,126 @@ fn multi_tab_punycode_and_third_party_storage_partitioning() {
 
     harness.shutdown();
 }
+
+/// Another tab's channels of a name, on its main thread and in its worker,
+/// each have a broadcast once, its long contents too (they cross apart
+/// from the message: in shared memory, or pulled from the sender), though
+/// that tab's renderer is sent it once for them all.
+#[test]
+fn another_tabs_channels_each_have_a_broadcast_once_its_long_contents_too() {
+    let server = http_server(&[
+        (
+            "/many-recv",
+            Route::ok(
+                "text/html; charset=utf-8",
+                r#"<!DOCTYPE html><title>recv-init</title><script>
+                const results = {};
+                function report(name, seen) {
+                    results[name] = seen;
+                    if (Object.keys(results).length === 4) {
+                        document.title = 'MANY|' + Object.keys(results).sort()
+                            .map((k) => k + '=' + results[k]).join('|');
+                    }
+                }
+                for (const name of ['a', 'b', 'c']) {
+                    const seen = [];
+                    new BroadcastChannel('many').onmessage = (e) => {
+                        if (e.data === 'end') {
+                            report(name, seen.join(','));
+                        } else {
+                            const b = e.data;
+                            seen.push(b.length + ':' + b[0] + ':' + b[b.length - 1]);
+                        }
+                    };
+                }
+                const control = new BroadcastChannel('many-control');
+                let workerReady = false;
+                const worker = new Worker('/many-worker.js');
+                worker.onmessage = (e) => {
+                    if (e.data === 'ready') {
+                        workerReady = true;
+                        control.postMessage('recv-ready');
+                    } else {
+                        report('w', e.data);
+                    }
+                };
+                control.onmessage = (e) => {
+                    if (e.data === 'send-ready' && workerReady) control.postMessage('recv-ready');
+                };
+                </script>"#,
+            ),
+        ),
+        (
+            "/many-worker.js",
+            Route::ok(
+                "application/javascript",
+                r#"
+                const seen = [];
+                new BroadcastChannel('many').onmessage = (e) => {
+                    if (e.data === 'end') {
+                        postMessage(seen.join(','));
+                    } else {
+                        const b = e.data;
+                        seen.push(b.length + ':' + b[0] + ':' + b[b.length - 1]);
+                    }
+                };
+                // Its channel is registered once a message from after it
+                // came back through the browser.
+                const there = new BroadcastChannel('many-barrier');
+                new BroadcastChannel('many-barrier').onmessage = () => postMessage('ready');
+                there.postMessage('x');
+                "#,
+            ),
+        ),
+        (
+            "/many-send",
+            Route::ok(
+                "text/html; charset=utf-8",
+                r#"<!DOCTYPE html><title>send-init</title><script>
+                const control = new BroadcastChannel('many-control');
+                const bc = new BroadcastChannel('many');
+                let sent = false;
+                control.onmessage = (e) => {
+                    if (e.data !== 'recv-ready' || sent) return;
+                    sent = true;
+                    const raw = new Uint8Array(1 << 20);
+                    raw.fill(7);
+                    raw[0] = 1;
+                    raw[raw.length - 1] = 2;
+                    bc.postMessage(raw);
+                    bc.postMessage('end');
+                    document.title = 'MANY-SENT';
+                };
+                control.postMessage('send-ready');
+                </script>"#,
+            ),
+        ),
+    ]);
+    let port = url::Url::parse(&server.url("/"))
+        .unwrap()
+        .port()
+        .expect("server port");
+
+    let mut harness = MultiTabHarness::start("MAP *.test 127.0.0.1");
+    let recv_tab = TabId(0);
+    harness
+        .view
+        .navigate(&format!("http://many.test:{port}/many-recv"));
+    let send_tab = harness
+        .view
+        .open_tab(&format!("http://many.test:{port}/many-send"), true)
+        .expect("send tab");
+    harness.until(|view| {
+        let r = view.contents(recv_tab).map(WebContents::title);
+        let s = view.contents(send_tab).map(WebContents::title);
+        r.is_some_and(|t| t.starts_with("MANY|")) && s == Some("MANY-SENT")
+    });
+    let renderer = |tab| harness.view.contents(tab).map(WebContents::renderer_id);
+    assert_ne!(renderer(recv_tab), renderer(send_tab));
+    let once = "1048576:1:2";
+    assert_eq!(
+        harness.title_of(recv_tab),
+        format!("MANY|a={once}|b={once}|c={once}|w={once}")
+    );
+    harness.shutdown();
+}

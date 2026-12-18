@@ -38,8 +38,8 @@
 (* The Rust it describes, and its SHA-256 when the model was last read     *)
 (* against it (`python3 scripts/sanity.py tla` checks them):               *)
 (***************************************************************************)
-\* describes crates/browser/src/port_router.rs sha256:7744e8f449246b4e25c0fa2d70c170c5451cde09aacfe7cebcc9059a7eb6a9dc
-\* describes crates/renderer/src/port_bridge.rs sha256:97f075100b988ac90feda7df1f4f3b3a200a3dbaffd00479d7d295b4670103b3
+\* describes crates/browser/src/port_router.rs sha256:49e35ccc9b68533f0f354285f6aeadd6e211b2dddb3ad3d55234982f830743fa
+\* describes crates/renderer/src/port_bridge.rs sha256:60abf1e08821d96ec618bf1045d9baaf7a07176539856ce80fd54c82fc593130
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
@@ -210,7 +210,9 @@ RRelease(s, r, p) ==
              <<ReleasedAct(r, p)>>)
 
 \* `PortReleaseDone`: what reached `r` for it (`n` messages, shipping
-\* nothing here) goes first.
+\* nothing here) goes first. In Rust each comes in a `PortReleaseMessage`
+\* before it, kept apart (`returned`) till this: nothing sees them sooner,
+\* so here they come with it.
 RReleaseDone(s, r, p, n) ==
     IF ~s.port[p].live
     THEN IF s.retired[r][p] > 0 THEN Res(s, <<>>) ELSE Res(s, <<BadAct(r)>>)

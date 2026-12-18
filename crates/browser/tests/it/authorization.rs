@@ -696,15 +696,12 @@ fn default_scroll_params() -> ScrollIntoViewParams {
 
 fn simple_transferable_message(bytes: &[u8], ports: Vec<PortId>) -> TransferableMessage {
     TransferableMessage {
-        data: RelayBuffer::from(bytes.to_vec()),
-        array_buffers: Vec::new(),
-        image_bitmaps: Vec::new(),
-        offscreen_canvases: Vec::new(),
+        message: protocol::renderer::CloneableMessage {
+            data: RelayBuffer::from(bytes.to_vec()),
+            ..Default::default()
+        },
         ports,
-        blobs: Vec::new(),
-        resolved_blobs_token: None,
-        internal_port_count: 0,
-        locked_to_agent_cluster: false,
+        ..Default::default()
     }
 }
 
@@ -2033,9 +2030,11 @@ fn post_message_event_filters_mismatched_target_origin_before_sending() {
         Some(doc_a.local_root),
         RendererHostMsg::RouteMessageEvent {
             source: Some(doc_a.frame),
-            source_origin: Unverified::new(a_origin.clone()),
+            source_origin: Unverified::new(
+                protocol::BoundedUrl::try_new(a_origin.clone()).unwrap(),
+            ),
             target: child_b.proxy_in_parent,
-            target_origin: Some("http://wrong.test:9999".into()),
+            target_origin: Some(protocol::BoundedUrl::try_new("http://wrong.test:9999").unwrap()),
             message: payload.clone(),
         },
     );
@@ -2053,9 +2052,9 @@ fn post_message_event_filters_mismatched_target_origin_before_sending() {
         Some(doc_a.local_root),
         RendererHostMsg::RouteMessageEvent {
             source: Some(doc_a.frame),
-            source_origin: Unverified::new(a_origin),
+            source_origin: Unverified::new(protocol::BoundedUrl::try_new(a_origin).unwrap()),
             target: child_b.proxy_in_parent,
-            target_origin: Some(b_origin),
+            target_origin: Some(protocol::BoundedUrl::try_new(b_origin).unwrap()),
             message: payload,
         },
     );
@@ -2673,7 +2672,7 @@ fn port_lane_left_via_io_thread_host_ignores_non_owner() {
         Some(doc_a.local_root),
         RendererHostMsg::RouteMessageEvent {
             source: Some(doc_a.frame),
-            source_origin: Unverified::new(a_origin),
+            source_origin: Unverified::new(protocol::BoundedUrl::try_new(a_origin).unwrap()),
             target: child_b.proxy_in_parent,
             target_origin: None,
             message: simple_transferable_message(b"port", vec![p2]),

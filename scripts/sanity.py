@@ -547,11 +547,10 @@ PROTOCOL_ROOT_MESSAGE_LIMIT = {
 # migrating legacy fields requires lowering or removing the count here.
 PROTOCOL_LEGACY_UNBOUNDED = {
     "crates/protocol/src/blob.rs": 9,
-    "crates/protocol/src/broadcast_channel.rs": 8,
     "crates/protocol/src/font.rs": 4,
     "crates/protocol/src/input.rs": 4,
     "crates/protocol/src/network.rs": 29,
-    "crates/protocol/src/renderer.rs": 82,
+    "crates/protocol/src/renderer.rs": 63,
     "crates/protocol/src/webdriver.rs": 26,
 }
 
@@ -568,6 +567,20 @@ PROTOCOL_MANUAL_MAX_WIRE_LEN: dict[tuple[str, str], str] = {
         "`check`'s limit of activation dependencies; `a_frame_at_every_limit_is_as_long_as_its_bound`",
     ("crates/protocol/src/viz.rs", "HitTestRegionList"):
         "`check`'s limit of hit-test regions; `a_frame_at_every_limit_is_as_long_as_its_bound`",
+    ("crates/protocol/src/renderer.rs", "CloneableMessage"):
+        "`check`'s limits of `ImageBitmap`s and blobs, and its bytes in the message (each buffer's "
+        "when it has them there, its blobs' types, names and bytes) together; "
+        "`a_message_at_every_limit_is_as_long_as_its_bound`",
+    ("crates/protocol/src/renderer.rs", "TransferableMessage"):
+        "`check`'s limits of objects and blobs, the longest kind of each, and its bytes in the message "
+        "(each buffer's when it has them there, its blobs' types, names and bytes) together; "
+        "`a_message_at_every_limit_is_as_long_as_its_bound`",
+    ("crates/protocol/src/renderer.rs", "TransferredArrayBuffer"):
+        "one alone with all a message's bytes in the message (`check`'s limits are the message's); "
+        "`a_message_at_every_limit_is_as_long_as_its_bound`",
+    ("crates/protocol/src/renderer.rs", "TransferredImageBitmap"):
+        "one alone with all a message's bytes in the message (`check`'s limits are the message's); "
+        "`a_message_at_every_limit_is_as_long_as_its_bound`",
 }
 
 CFG_TEST_MOD = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
@@ -871,7 +884,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/renderer/src/render_thread.rs": 9,
     "crates/renderer/src/render_thread/css_agent.rs": 1,
     "crates/renderer/src/render_thread/devtools.rs": 4,
-    "crates/renderer/src/render_thread/documents.rs": 42,
+    "crates/renderer/src/render_thread/documents.rs": 41,
     "crates/renderer/src/render_thread/dom_agent.rs": 1,
     "crates/renderer/src/render_thread/log_agent.rs": 1,
     "crates/renderer/src/render_thread/network_agent.rs": 1,

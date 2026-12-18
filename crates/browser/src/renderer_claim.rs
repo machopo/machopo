@@ -100,14 +100,14 @@ pub(crate) fn verify_referrer(
 /// renderer's `SiteInfo` lock (Chromium's
 /// `RFPH_POST_MESSAGE_INVALID_SOURCE_ORIGIN`).
 pub(crate) fn verify_post_message_source_origin(
-    claim: &Unverified<String>,
+    claim: &Unverified<protocol::BoundedUrl>,
     lock: Option<&SiteInfo>,
-) -> Result<String, BadMessageReason> {
+) -> Result<protocol::BoundedUrl, BadMessageReason> {
     claim.verify_ref(|source_origin| {
         let origin = if source_origin == "null" {
             Some(url::Origin::new_opaque())
         } else {
-            url::Url::parse(source_origin)
+            url::Url::parse(source_origin.as_str())
                 .ok()
                 .map(|url| url.origin())
                 .filter(|origin| origin.ascii_serialization() == source_origin.as_str())

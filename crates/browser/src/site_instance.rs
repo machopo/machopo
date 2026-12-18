@@ -373,6 +373,11 @@ pub struct RenderProcessHosts {
     hang_timeouts: HangTimeouts,
     /// Every renderer's budgets, while anything holds them.
     budgets: RendererBudgets,
+    /// The newest name of the frame whose name change was routed last,
+    /// set since that change (`RenderProcessHost::newer_name`): its
+    /// renderer's, the frame, and the name. Each change routed replaces it,
+    /// so one not delivered leaves nothing for long.
+    newer_name: Option<(RendererId, LocalFrameToken, protocol::BoundedFrameName)>,
 }
 
 impl RenderProcessHosts {
@@ -1227,6 +1232,15 @@ impl RenderProcessHosts {
         local_root: Option<LocalFrameToken>,
         msg: &RendererHostMsg,
     ) -> Route {
+        if let RendererHostMsg::DidChangeName { frame, .. } = msg {
+            // Taken here, whatever the change is routed to: the IO thread
+            // forwards the frame's next change once this one is.
+            self.newer_name = self
+                .hosts
+                .get(&renderer)
+                .and_then(|hosted| hosted.host.newer_name(*frame))
+                .map(|name| (renderer, *frame, name));
+        }
         if let RendererHostMsg::AckFrameLifecycleEpoch(epoch) = msg {
             if let Some(hosted) = self.hosts.get(&renderer)
                 && (hosted.retired_roots_overflowed || *epoch > hosted.frame_lifecycle_epoch)
@@ -1279,6 +1293,19 @@ impl RenderProcessHosts {
             return Route::Retired;
         }
         Route::Bad(hosted.tabs(), BadMessageReason::UnknownLocalRoot)
+    }
+
+    /// The name `renderer`'s `frame` is to have as the name change just
+    /// routed is handled: the newest the renderer set since, which the IO
+    /// thread kept in place of the ones between, if it set one.
+    pub(crate) fn take_newer_name(
+        &mut self,
+        renderer: RendererId,
+        frame: LocalFrameToken,
+    ) -> Option<protocol::BoundedFrameName> {
+        self.newer_name
+            .take_if(|(of, at, _)| *of == renderer && *at == frame)
+            .map(|(_, _, name)| name)
     }
 
     /// Distinct tabs currently hosting `renderer`, in first-seen order.

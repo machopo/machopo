@@ -340,6 +340,23 @@ fn bytes_a_child_has_no_region_for_stay_with_it_and_the_next_go_in_the_region_it
 }
 
 #[test]
+fn bytes_of_its_own_the_host_has_no_region_free_for_go_in_the_message() {
+    // The host gives no getters: what it can't place it writes.
+    let mut world = World::new(0);
+    let own = Post {
+        name: 1,
+        data: pattern(100 * KIB, 1).into(),
+    };
+    world.to_receiver.link.send(0, &own).unwrap();
+    world.settle();
+    let got = world.receiver.post();
+    assert!(!got.data.is_pulled());
+    assert_eq!(read(got.data.buffer().unwrap()), pattern(100 * KIB, 1));
+    assert_eq!(world.to_receiver.link.getters(), 0);
+    assert_eq!(world.gone(), [None; 4]);
+}
+
+#[test]
 fn a_peers_bytes_the_host_has_no_region_free_for_are_pended_and_come_in_a_pipe_of_their_own() {
     let (mut world, keeper) = World::pending(0, false);
     // The sender's, to pull.

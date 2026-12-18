@@ -494,7 +494,8 @@ pub struct RemoteMainFrame {
 }
 
 /// Maximum combined length (1 GiB) of the contents of a single
-/// cross-process [`TransferableMessage`]: its serialization, the
+/// cross-process message ([`TransferableMessage`], or a
+/// `BroadcastChannel`'s [`CloneableMessage`]): its serialization, the
 /// `ArrayBuffer`s and `ImageBitmap`s it carries. Chromium has none: one
 /// message can have its receiver's renderer killed. This is a fixed number
 /// (as the renderer's collected body's), past V8's longest string, so a
@@ -502,6 +503,33 @@ pub struct RemoteMainFrame {
 /// receiver fire `messageerror`, and a renderer that sends one anyway
 /// isn't ours.
 pub const MAX_MESSAGE_CONTENT_BYTES: u64 = 1 << 30;
+
+/// The most bytes (64 MiB) of one cross-process message
+/// ([`TransferableMessage`], [`CloneableMessage`]) that are in the
+/// message itself, together: what its sender writes in it
+/// ([`CloneableMessage::inline_len`]) and, at the browser, what it holds
+/// of it as it arrives ([`CloneableMessage::held_len`]). Its buffers as
+/// long as a region cross in one or are pulled, named by a few bytes,
+/// whatever their length; what is left can't make the message too long
+/// for the channel (an ipc message's 128 MiB), which would refuse it. Chromium has none (a mojo message is as long as it is). A sender
+/// over it has its receiver fire `messageerror`, and a renderer that
+/// sends one anyway isn't ours.
+pub const MAX_MESSAGE_INLINE_BYTES: usize = 64 << 20;
+
+// A message the browser lets through fits in the queue of a port in
+// transit, however empty.
+const _: () = assert!(MAX_MESSAGE_INLINE_BYTES <= PORT_QUEUE_LIMIT);
+
+/// The most objects (65,536) one cross-process message
+/// ([`TransferableMessage`], [`CloneableMessage`]) carries, together:
+/// `ArrayBuffer`s, `ImageBitmap`s, `OffscreenCanvas`es and ports (its
+/// blobs have their own, [`crate::blob::MAX_BLOB_ITEMS`]).
+/// A few bytes in the message name each, whatever its length: this is
+/// what bounds them. Far past what a page transfers (Chromium's legacy
+/// mojo channel counted a message's handles in 16 bits). A sender over it
+/// has its receiver fire `messageerror` (the ports, too many to send,
+/// closed), and a renderer that sends one anyway isn't ours.
+pub const MAX_MESSAGE_OBJECTS: usize = 1 << 16;
 
 /// Maximum combined `max_byte_length` (1 GiB) across all resizable
 /// `ArrayBuffer`s in a single cross-process [`TransferableMessage`], as
@@ -526,13 +554,21 @@ pub const MAX_OFFSCREEN_CANVAS_DIMENSION: u64 = (1u64 << 53) - 1;
 
 /// One serialized or transferred `ImageBitmap` on the wire (always
 /// origin-clean: tainted bitmaps fail serialization with `DataCloneError`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferredImageBitmap {
     pub width: u32,
     pub height: u32,
     pub premultiplied: bool,
-    #[wire_len(legacy_unbounded)]
     pub data: crate::RelayBuffer,
+}
+
+/// One alone with all a message's bytes in the message in its pixels:
+/// [`TransferableMessage::check`]'s limits are the message's.
+impl MaxWireLen for TransferredImageBitmap {
+    const MAX_WIRE_LEN: usize = crate::bounded::checked_add(
+        IMAGE_BITMAP_MAX_WIRE_LEN_BUT_BYTES,
+        MAX_MESSAGE_INLINE_BYTES,
+    );
 }
 
 /// One transferred unattached (no placeholder) `OffscreenCanvas` on the wire.
@@ -546,14 +582,92 @@ pub struct TransferredOffscreenCanvas {
 
 /// One transferred `ArrayBuffer` on the wire (Blink's
 /// `SerializedArrayBufferContents`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferredArrayBuffer {
-    #[wire_len(legacy_unbounded)]
     pub data: crate::RelayBuffer,
     /// `Some(max)` for a user-resizable `ArrayBuffer` (`max >= data.len()`),
     /// `None` for a fixed-length `ArrayBuffer`.
     pub max_byte_length: Option<u64>,
 }
+
+/// One alone with all a message's bytes in the message in it:
+/// [`TransferableMessage::check`]'s limits are the message's.
+impl MaxWireLen for TransferredArrayBuffer {
+    const MAX_WIRE_LEN: usize = crate::bounded::checked_add(
+        ARRAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES,
+        MAX_MESSAGE_INLINE_BYTES,
+    );
+}
+
+/// The longest a buffer of a message's is on the wire but its bytes in
+/// the message: the bytes to come that name it (the browser's id, a
+/// `u64`, and its length, within [`MAX_MESSAGE_CONTENT_BYTES`]), longer
+/// than its region's or its getter's number (a `u32`) and length, and
+/// than the length that comes before its bytes when they are in the
+/// message (they are counted in [`MAX_MESSAGE_INLINE_BYTES`]).
+const RELAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES: usize = {
+    use crate::bounded::{checked_add, const_max, varint_max_len};
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "1 GiB fits a usize on every target the workspace builds for (64-bit)"
+    )]
+    let content = varint_max_len(MAX_MESSAGE_CONTENT_BYTES as usize);
+    let named = checked_add(1, checked_add(u64::MAX_WIRE_LEN, content));
+    const_max(
+        named,
+        checked_add(1, varint_max_len(MAX_MESSAGE_INLINE_BYTES)),
+    )
+};
+
+/// A transferred `ArrayBuffer` on the wire but its bytes in the message.
+const ARRAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES: usize = crate::bounded::checked_add(
+    RELAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES,
+    <Option<u64>>::MAX_WIRE_LEN,
+);
+
+/// An `ImageBitmap` on the wire but its pixels in the message.
+const IMAGE_BITMAP_MAX_WIRE_LEN_BUT_BYTES: usize = {
+    use crate::bounded::checked_add;
+    let size = checked_add(
+        u32::MAX_WIRE_LEN,
+        checked_add(u32::MAX_WIRE_LEN, bool::MAX_WIRE_LEN),
+    );
+    checked_add(size, RELAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES)
+};
+
+/// A blob on the wire but its type, its name and its bytes in the
+/// message (the lengths before them as long as the message's bytes can
+/// make them): its bytes in the message, or the browser's blob it is.
+const BLOB_MAX_WIRE_LEN_BUT_BYTES: usize = {
+    use crate::bounded::{checked_add, const_max, varint_max_len};
+    let length = varint_max_len(MAX_MESSAGE_INLINE_BYTES);
+    let file = checked_add(1, checked_add(length, i64::MAX_WIRE_LEN));
+    let elsewhere = checked_add(
+        crate::blob::WireBlobId::MAX_WIRE_LEN,
+        checked_add(u64::MAX_WIRE_LEN, u64::MAX_WIRE_LEN),
+    );
+    let data = checked_add(1, const_max(length, elsewhere));
+    checked_add(
+        u64::MAX_WIRE_LEN,
+        checked_add(length, checked_add(file, data)),
+    )
+};
+
+/// The longest of the objects a message carries on the wire but their
+/// bytes in the message, one as long as another kind's.
+const OBJECT_MAX_WIRE_LEN_BUT_BYTES: usize = {
+    use crate::bounded::const_max;
+    const_max(
+        const_max(
+            ARRAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES,
+            IMAGE_BITMAP_MAX_WIRE_LEN_BUT_BYTES,
+        ),
+        const_max(
+            TransferredOffscreenCanvas::MAX_WIRE_LEN,
+            crate::PortId::MAX_WIRE_LEN,
+        ),
+    )
+};
 
 impl TransferredArrayBuffer {
     /// A fixed-length transferred `ArrayBuffer`.
@@ -571,131 +685,206 @@ impl TransferredArrayBuffer {
 /// pre-queued bursts stop early instead of flooding the control channel.
 pub const PORT_QUEUE_LIMIT: usize = 64 << 20;
 
-/// A `postMessage`'s message as it crosses processes (Blink's
-/// `TransferableMessage`): its serialization, the contents of each
-/// `ArrayBuffer` it transfers, how many ports it ships (no pipe follows
-/// them yet: the receiver makes as many, entangled with nothing), and
-/// whether only its own agent cluster may deserialize it (it shares
-/// memory: `messageerror` elsewhere). The browser routes it without
-/// looking inside: what it checks is beside it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
-pub struct TransferableMessage {
-    #[wire_len(legacy_unbounded)]
+/// A message as it crosses processes but what it transfers (Blink's
+/// `CloneableMessage`): its serialization, its `ImageBitmap`s and blobs,
+/// and whether only its own agent cluster may deserialize it (it shares
+/// memory: `messageerror` elsewhere). What a `BroadcastChannel` posts,
+/// and what a `postMessage`'s message is with what it transfers besides
+/// ([`TransferableMessage`]). The browser routes it without looking
+/// inside: what it checks is beside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneableMessage {
     pub data: crate::RelayBuffer,
-    #[wire_len(legacy_unbounded)]
-    pub array_buffers: Vec<TransferredArrayBuffer>,
     /// Serialized and transferred `ImageBitmap`s (transferred first, then
-    /// cloned, matching the indices written after the bitmap host-object tag).
-    #[wire_len(legacy_unbounded)]
+    /// cloned, matching the indices written after the bitmap host-object
+    /// tag). One table, as the serialization numbers them, though only a
+    /// `postMessage` transfers (Blink writes the cloned ones in the
+    /// serialization, and has the transferred in `TransferableMessage`).
     pub image_bitmaps: Vec<TransferredImageBitmap>,
+    /// Serialized `Blob` / `File` side-table entries matching the indices
+    /// written after the blob host-object tag.
+    pub blobs: Vec<crate::blob::SerializedBlob>,
+    pub locked_to_agent_cluster: bool,
+}
+
+/// A `postMessage`'s message as it crosses processes (Blink's
+/// `TransferableMessage`): the message, the contents of each
+/// `ArrayBuffer` it transfers, and the ports it ships (no pipe follows
+/// them yet: the receiver makes as many, entangled with nothing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferableMessage {
+    pub message: CloneableMessage,
+    pub array_buffers: Vec<TransferredArrayBuffer>,
     /// Transferred unattached `OffscreenCanvas` dimensions, in transfer-list
     /// order. Placeholder-linked canvases stay in-process (`messageerror` if
     /// they cross a process boundary).
-    #[wire_len(legacy_unbounded)]
     pub offscreen_canvases: Vec<TransferredOffscreenCanvas>,
-    /// The ports it ships, by the ends the router knows: each one its
-    /// sender exported (`ExportPort`) or released (`ReleasePort`) just
-    /// before, the receiver's once the message reaches it.
-    /// Serialized `Blob` / `File` side-table entries matching the indices
-    /// written after the blob host-object tag.
-    #[wire_len(legacy_unbounded)]
-    pub blobs: Vec<crate::blob::SerializedBlob>,
     /// Browser-internal handoff token assigned by the IO thread after resolving
     /// `blobs` against the sender's capability table; renderers must always
     /// leave this `None`.
     pub resolved_blobs_token: Option<u64>,
-    #[wire_len(legacy_unbounded)]
+    /// The ports it ships, by the ends the router knows: each one its
+    /// sender exported (`ExportPort`) or released (`ReleasePort`) just
+    /// before, the receiver's once the message reaches it.
     pub ports: Vec<crate::PortId>,
     /// Number of trailing entries in `ports` carrying internal hidden stream
     /// transfer channels that must stay omitted from `MessageEvent.ports`.
     pub internal_port_count: u32,
-    pub locked_to_agent_cluster: bool,
 }
 
-impl TransferableMessage {
-    /// The combined length of its contents (the serialization, and each
-    /// `ArrayBuffer`'s and `ImageBitmap`'s bytes), here or to come:
-    /// what [`MAX_MESSAGE_CONTENT_BYTES`] bounds. Saturates.
-    pub fn content_len(&self) -> u64 {
-        self.contents()
-            .map(|content| u64::try_from(content.len()).unwrap_or(u64::MAX))
-            .fold(0, u64::saturating_add)
+/// A [`CloneableMessage`] on the wire but its `ImageBitmap`s: the list's
+/// length as long as [`MAX_MESSAGE_OBJECTS`] makes it, its blobs as many
+/// as [`crate::blob::MAX_BLOB_ITEMS`], and all its bytes in the message.
+const CLONEABLE_MAX_WIRE_LEN_BUT_BITMAPS: usize = {
+    use crate::bounded::{checked_add, checked_mul, varint_max_len};
+    let blobs = checked_add(
+        varint_max_len(crate::blob::MAX_BLOB_ITEMS),
+        checked_mul(crate::blob::MAX_BLOB_ITEMS, BLOB_MAX_WIRE_LEN_BUT_BYTES),
+    );
+    let len = checked_add(
+        RELAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES,
+        checked_add(varint_max_len(MAX_MESSAGE_OBJECTS), blobs),
+    );
+    checked_add(
+        checked_add(len, bool::MAX_WIRE_LEN),
+        MAX_MESSAGE_INLINE_BYTES,
+    )
+};
+
+/// Its `ImageBitmap`s and blobs as many as [`CloneableMessage::check`]
+/// lets through, and all its bytes in the message: each buffer named or
+/// with its bytes, and each blob's type, name and bytes, counted in
+/// [`MAX_MESSAGE_INLINE_BYTES`] together.
+impl MaxWireLen for CloneableMessage {
+    const MAX_WIRE_LEN: usize = crate::bounded::checked_add(
+        CLONEABLE_MAX_WIRE_LEN_BUT_BITMAPS,
+        crate::bounded::checked_mul(MAX_MESSAGE_OBJECTS, IMAGE_BITMAP_MAX_WIRE_LEN_BUT_BYTES),
+    );
+}
+
+/// Its objects as many as [`TransferableMessage::check`] lets through
+/// (`ImageBitmap`s among them), all of the longest kind, and its message
+/// but those as [`CloneableMessage`]'s bound has it.
+impl MaxWireLen for TransferableMessage {
+    const MAX_WIRE_LEN: usize = {
+        use crate::bounded::{checked_add, checked_mul, varint_max_len};
+        let objects = checked_add(
+            checked_mul(3, varint_max_len(MAX_MESSAGE_OBJECTS)),
+            checked_mul(MAX_MESSAGE_OBJECTS, OBJECT_MAX_WIRE_LEN_BUT_BYTES),
+        );
+        let rest = checked_add(<Option<u64>>::MAX_WIRE_LEN, u32::MAX_WIRE_LEN);
+        checked_add(
+            CLONEABLE_MAX_WIRE_LEN_BUT_BITMAPS,
+            checked_add(objects, rest),
+        )
+    };
+}
+
+/// Whether a message of contents `content_len` long, holding `held_len`
+/// in itself and carrying `objects`, is within the limits a message has.
+fn within_message_limits(content_len: u64, held_len: usize, objects: usize) -> bool {
+    content_len <= MAX_MESSAGE_CONTENT_BYTES
+        && held_len <= MAX_MESSAGE_INLINE_BYTES
+        && objects <= MAX_MESSAGE_OBJECTS
+}
+
+/// The combined length of `contents`. Saturates.
+fn content_len<'a>(contents: impl Iterator<Item = &'a crate::RelayBuffer>) -> u64 {
+    contents
+        .map(|content| u64::try_from(content.len()).unwrap_or(u64::MAX))
+        .fold(0, u64::saturating_add)
+}
+
+impl CloneableMessage {
+    /// One its receiver can't deserialize, which carries nothing (it
+    /// fires `messageerror`): what a sender sends in place of one it
+    /// can't send another process.
+    pub fn message_error() -> Self {
+        Self {
+            locked_to_agent_cluster: true,
+            ..Self::default()
+        }
     }
 
     /// Its contents, in a fixed order: the serialization, then each
-    /// `ArrayBuffer`'s, then each `ImageBitmap`'s.
+    /// `ImageBitmap`'s.
     pub fn contents(&self) -> impl Iterator<Item = &crate::RelayBuffer> {
-        std::iter::once(&self.data)
-            .chain(self.array_buffers.iter().map(|buffer| &buffer.data))
-            .chain(self.image_bitmaps.iter().map(|bitmap| &bitmap.data))
+        std::iter::once(&self.data).chain(self.image_bitmaps.iter().map(|bitmap| &bitmap.data))
     }
 
     /// As [`contents`](Self::contents), to fill those still to come.
     pub fn contents_mut(&mut self) -> impl Iterator<Item = &mut crate::RelayBuffer> {
         std::iter::once(&mut self.data)
-            .chain(self.array_buffers.iter_mut().map(|buffer| &mut buffer.data))
             .chain(self.image_bitmaps.iter_mut().map(|bitmap| &mut bitmap.data))
     }
 
-    /// How much of the browser's memory it holds while it waits in the
-    /// port router: its committed contents (not uncommitted `max_byte_length`
-    /// reservations or its few fixed fields).
-    pub fn size(&self) -> usize {
-        let with_buffers = self
-            .array_buffers
-            .iter()
-            .fold(self.data.len(), |size, buffer| {
-                size.saturating_add(buffer.data.len())
-            });
-        let with_bitmaps = self
-            .image_bitmaps
-            .iter()
-            .fold(with_buffers, |size, bitmap| {
-                size.saturating_add(bitmap.data.len())
-            });
-        self.blobs.iter().fold(with_bitmaps, |size, blob| {
-            let inline = match &blob.data {
+    /// The combined length of its contents, here or to come: what
+    /// [`MAX_MESSAGE_CONTENT_BYTES`] bounds. Saturates.
+    pub fn content_len(&self) -> u64 {
+        content_len(self.contents())
+    }
+
+    /// What of it the renderer that sends it writes in the message: each
+    /// buffer's [`RelayBuffer::inline_len`](crate::RelayBuffer::inline_len)
+    /// and its [`blob_bytes`](Self::blob_bytes). What
+    /// [`MAX_MESSAGE_INLINE_BYTES`] bounds as it is sent. Saturates.
+    pub fn inline_len(&self) -> usize {
+        self.contents()
+            .map(crate::RelayBuffer::inline_len)
+            .fold(self.blob_bytes(), usize::saturating_add)
+    }
+
+    /// What of it is in this process's own memory: each buffer's
+    /// [`RelayBuffer::own_len`](crate::RelayBuffer::own_len) and its
+    /// [`blob_bytes`](Self::blob_bytes). At the browser, what the message
+    /// had in it, and what it holds of it while it waits: what
+    /// [`MAX_MESSAGE_INLINE_BYTES`] bounds as it arrives. Saturates.
+    pub fn held_len(&self) -> usize {
+        self.contents()
+            .map(crate::RelayBuffer::own_len)
+            .fold(self.blob_bytes(), usize::saturating_add)
+    }
+
+    /// Its blobs' types and names, and the bytes of those whose bytes it
+    /// carries: in the message, or in a region the receiving end can't
+    /// tell from it (they are copied out of it as it arrives). Saturates.
+    pub fn blob_bytes(&self) -> usize {
+        self.blobs.iter().fold(0, |total, blob| {
+            let name = blob.file.as_ref().map_or(0, |file| file.name.len());
+            let data = match &blob.data {
                 crate::blob::BlobDataWire::Data(bytes) => bytes.len(),
                 crate::blob::BlobDataWire::Blob { .. } | crate::blob::BlobDataWire::Broken => 0,
             };
-            size.saturating_add(inline)
+            total
+                .saturating_add(blob.content_type.len())
+                .saturating_add(name)
+                .saturating_add(data)
         })
     }
 
-    /// Checks wire invariants for untrusted renderer messages:
-    /// - the contents together are within [`MAX_MESSAGE_CONTENT_BYTES`];
-    /// - every resizable buffer has `max_byte_length >= data.len()`, and the
-    ///   combined `max_byte_length` does not exceed
-    ///   [`MAX_RESIZABLE_ARRAY_BUFFER_BYTES`];
+    /// How many objects it carries (its `ImageBitmap`s): what
+    /// [`MAX_MESSAGE_OBJECTS`] bounds.
+    pub fn object_count(&self) -> usize {
+        self.image_bitmaps.len()
+    }
+
+    /// Checks wire invariants for untrusted renderer messages: its
+    /// contents, what it holds in the message and its objects within a
+    /// message's limits ([`MAX_MESSAGE_CONTENT_BYTES`],
+    /// [`MAX_MESSAGE_INLINE_BYTES`], [`MAX_MESSAGE_OBJECTS`]), and its
+    /// `ImageBitmap`s and blobs as [`attachments_valid`](Self::attachments_valid)
+    /// has them.
+    pub fn check(&self) -> bool {
+        within_message_limits(self.content_len(), self.held_len(), self.object_count())
+            && self.attachments_valid()
+    }
+
+    /// Whether its `ImageBitmap`s and blobs are as a renderer sends them:
     /// - every `ImageBitmap` has non-zero dimensions within
     ///   [`MAX_TRANSFERRED_IMAGE_BITMAP_SIDE`], `data.len() == width * height * 4`,
     ///   and combined pixel bytes within [`MAX_TRANSFERRED_IMAGE_BITMAP_BYTES`];
-    /// - every `OffscreenCanvas` dimension is within
-    ///   [`MAX_OFFSCREEN_CANVAS_DIMENSION`];
-    /// - `internal_port_count` does not exceed `ports.len()`.
-    pub fn check(&self) -> bool {
-        if self.content_len() > MAX_MESSAGE_CONTENT_BYTES {
-            return false;
-        }
-        let mut total_max: u64 = 0;
-        for buffer in &self.array_buffers {
-            let Some(max) = buffer.max_byte_length else {
-                continue;
-            };
-            let Ok(len) = u64::try_from(buffer.data.len()) else {
-                return false;
-            };
-            if max < len {
-                return false;
-            }
-            let Some(sum) = total_max.checked_add(max) else {
-                return false;
-            };
-            if sum > MAX_RESIZABLE_ARRAY_BUFFER_BYTES {
-                return false;
-            }
-            total_max = sum;
-        }
+    /// - its blobs are valid within [`crate::blob::MAX_INLINE_BLOB_UPLOAD_BYTES`].
+    fn attachments_valid(&self) -> bool {
         let mut total_bitmap_bytes: u64 = 0;
         for bitmap in &self.image_bitmaps {
             if bitmap.width == 0
@@ -725,6 +914,115 @@ impl TransferableMessage {
             }
             total_bitmap_bytes = sum;
         }
+        crate::blob::serialized_blobs_valid(&self.blobs, crate::blob::MAX_INLINE_BLOB_UPLOAD_BYTES)
+    }
+}
+
+impl TransferableMessage {
+    /// Its contents, in a fixed order: the serialization, then each
+    /// `ArrayBuffer`'s, then each `ImageBitmap`'s.
+    pub fn contents(&self) -> impl Iterator<Item = &crate::RelayBuffer> {
+        std::iter::once(&self.message.data)
+            .chain(self.array_buffers.iter().map(|buffer| &buffer.data))
+            .chain(self.message.image_bitmaps.iter().map(|bitmap| &bitmap.data))
+    }
+
+    /// As [`contents`](Self::contents), to fill those still to come.
+    pub fn contents_mut(&mut self) -> impl Iterator<Item = &mut crate::RelayBuffer> {
+        let CloneableMessage {
+            data,
+            image_bitmaps,
+            ..
+        } = &mut self.message;
+        std::iter::once(data)
+            .chain(self.array_buffers.iter_mut().map(|buffer| &mut buffer.data))
+            .chain(image_bitmaps.iter_mut().map(|bitmap| &mut bitmap.data))
+    }
+
+    /// The combined length of its contents (the serialization, and each
+    /// `ArrayBuffer`'s and `ImageBitmap`'s bytes), here or to come:
+    /// what [`MAX_MESSAGE_CONTENT_BYTES`] bounds. Saturates.
+    pub fn content_len(&self) -> u64 {
+        content_len(self.contents())
+    }
+
+    /// As [`CloneableMessage::inline_len`], its `ArrayBuffer`s too.
+    pub fn inline_len(&self) -> usize {
+        self.contents()
+            .map(crate::RelayBuffer::inline_len)
+            .fold(self.message.blob_bytes(), usize::saturating_add)
+    }
+
+    /// As [`CloneableMessage::held_len`], its `ArrayBuffer`s too.
+    pub fn held_len(&self) -> usize {
+        self.contents()
+            .map(crate::RelayBuffer::own_len)
+            .fold(self.message.blob_bytes(), usize::saturating_add)
+    }
+
+    /// How many objects it carries: what [`MAX_MESSAGE_OBJECTS`] bounds.
+    /// Saturates.
+    pub fn object_count(&self) -> usize {
+        self.message
+            .object_count()
+            .saturating_add(self.array_buffers.len())
+            .saturating_add(self.offscreen_canvases.len())
+            .saturating_add(self.ports.len())
+    }
+
+    /// How much of the browser's memory it holds while it waits in the
+    /// port router: its committed contents (not uncommitted `max_byte_length`
+    /// reservations or its few fixed fields).
+    pub fn size(&self) -> usize {
+        let contents = self
+            .contents()
+            .fold(0, |size: usize, content| size.saturating_add(content.len()));
+        self.message.blobs.iter().fold(contents, |size, blob| {
+            let inline = match &blob.data {
+                crate::blob::BlobDataWire::Data(bytes) => bytes.len(),
+                crate::blob::BlobDataWire::Blob { .. } | crate::blob::BlobDataWire::Broken => 0,
+            };
+            size.saturating_add(inline)
+        })
+    }
+
+    /// Checks wire invariants for untrusted renderer messages:
+    /// - its contents, what it holds in the message and its objects are
+    ///   within a message's limits, as [`CloneableMessage::check`] has
+    ///   them with its `ArrayBuffer`s, `OffscreenCanvas`es and ports;
+    /// - its message's `ImageBitmap`s and blobs are valid (as
+    ///   [`CloneableMessage::check`] has them);
+    /// - every resizable buffer has `max_byte_length >= data.len()`, and the
+    ///   combined `max_byte_length` does not exceed
+    ///   [`MAX_RESIZABLE_ARRAY_BUFFER_BYTES`];
+    /// - every `OffscreenCanvas` dimension is within
+    ///   [`MAX_OFFSCREEN_CANVAS_DIMENSION`];
+    /// - `internal_port_count` does not exceed `ports.len()`.
+    pub fn check(&self) -> bool {
+        if !within_message_limits(self.content_len(), self.held_len(), self.object_count())
+            || !self.message.attachments_valid()
+        {
+            return false;
+        }
+        let mut total_max: u64 = 0;
+        for buffer in &self.array_buffers {
+            let Some(max) = buffer.max_byte_length else {
+                continue;
+            };
+            let Ok(len) = u64::try_from(buffer.data.len()) else {
+                return false;
+            };
+            if max < len {
+                return false;
+            }
+            let Some(sum) = total_max.checked_add(max) else {
+                return false;
+            };
+            if sum > MAX_RESIZABLE_ARRAY_BUFFER_BYTES {
+                return false;
+            }
+            total_max = sum;
+        }
         for canvas in &self.offscreen_canvases {
             if canvas.width > MAX_OFFSCREEN_CANVAS_DIMENSION
                 || canvas.height > MAX_OFFSCREEN_CANVAS_DIMENSION
@@ -735,12 +1033,7 @@ impl TransferableMessage {
         let Ok(internal_ports) = usize::try_from(self.internal_port_count) else {
             return false;
         };
-        internal_ports <= self.ports.len()
-            && self.resolved_blobs_token.is_none()
-            && crate::blob::serialized_blobs_valid(
-                &self.blobs,
-                crate::blob::MAX_INLINE_BLOB_UPLOAD_BYTES,
-            )
+        internal_ports <= self.ports.len() && self.resolved_blobs_token.is_none()
     }
 }
 
@@ -940,10 +1233,9 @@ pub enum RendererMsg {
     /// entangled with in another process: the port router's. The ports it
     /// ships are this renderer's from now on. Process-level
     /// (`local_root: None`).
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// @boundary size=bounded(66MiB); auth=browser->renderer
     PortMessage {
         to: crate::PortId,
-        #[wire_len(legacy_unbounded)]
         message: TransferableMessage,
     },
     /// The port entangled with the one whose end here is `port` is closed
@@ -971,7 +1263,8 @@ pub enum RendererMsg {
     },
     /// The router sends this renderer no more of `port`'s messages
     /// (`ReleasePort`): those that came before this did, which it gives
-    /// back (`PortReleaseDone`). Process-level (`local_root: None`).
+    /// back (`PortReleaseMessage`, then `PortReleaseDone`). Process-level
+    /// (`local_root: None`).
     PortReleased {
         port: crate::PortId,
         /// The browser's number for the request (its one count for this
@@ -1054,15 +1347,12 @@ pub enum RendererMsg {
     /// `target_origin` the origin it is for (none: any), which the browser
     /// compared with the frame's as it routed and the renderer compares
     /// again. Routed to the target's `local_root`.
-    /// @boundary size=legacy-unbounded; auth=browser->renderer
+    /// @boundary size=bounded(70MiB); auth=browser->renderer
     PostMessageEvent {
         target: crate::LocalFrameToken,
         source: Option<crate::RemoteFrameToken>,
-        #[wire_len(legacy_unbounded)]
-        source_origin: String,
-        #[wire_len(legacy_unbounded)]
-        target_origin: Option<String>,
-        #[wire_len(legacy_unbounded)]
+        source_origin: crate::BoundedUrl,
+        target_origin: Option<crate::BoundedUrl>,
         message: TransferableMessage,
     },
     /// Tells the parent process that the out-of-process child frame `remote`
@@ -1372,15 +1662,10 @@ pub enum RendererMsg {
         worker: Option<crate::WorkerToken>,
         event: crate::websocket::WebSocketClientEvent,
     },
-    /// Asynchronous `BroadcastChannel` delivery or local-attachment release
-    /// routed directly to the worker thread when `worker` is `Some`, or to the
-    /// renderer main thread otherwise.
-    /// @boundary size=legacy-unbounded; auth=sub-protocol
-    BroadcastChannel {
-        worker: Option<crate::WorkerToken>,
-        #[wire_len(legacy_unbounded)]
-        event: crate::broadcast_channel::BroadcastChannelEvent,
-    },
+    /// Asynchronous `BroadcastChannel` delivery or local-attachment release,
+    /// which the renderer's IO thread gives the threads its channels are on.
+    /// @boundary size=bounded(69MiB); auth=sub-protocol
+    BroadcastChannel(crate::broadcast_channel::BroadcastChannelEvent),
     /// The answer to `RendererHostMsg::FetchResourceSync` (a renderer main
     /// thread synchronous `XMLHttpRequest`; Blink's `SyncLoadContext`).
     /// Redirects are followed on the browser side so the blocked main thread
@@ -2171,10 +2456,9 @@ pub enum RendererHostMsg {
     },
     /// `message`, posted through the port whose end here is `from`, for
     /// the port it is entangled with, wherever that is. The port router's.
-    /// @boundary size=legacy-unbounded; retain=port-router; auth=port-owner
+    /// @boundary size=bounded(66MiB); retain=port-router; auth=port-owner
     PostPortMessage {
         from: crate::PortId,
-        #[wire_len(legacy_unbounded)]
         message: TransferableMessage,
     },
     /// The port whose end here is `port` leaves this renderer again, in
@@ -2187,15 +2471,20 @@ pub enum RendererHostMsg {
         port: crate::PortId,
         browser_request_id: u64,
     },
-    /// What `PortReleased` asks for: `port`'s messages that reached this
-    /// renderer and no script took, in order. They wait in the router,
-    /// before any that came since, for the renderer the port goes to.
-    /// @boundary size=legacy-unbounded; reply=for RendererMsg::PortReleased; retain=port-router; auth=port-owner
-    PortReleaseDone {
+    /// What `PortReleased` asks for, one at a time: one of `port`'s
+    /// messages that reached this renderer and no script took, in order.
+    /// They wait in the router, before any that came since, for the
+    /// renderer the port goes to. As many as there are; one message
+    /// holds one, which may be as long as a message may.
+    /// @boundary size=bounded(66MiB); reply=part of RendererMsg::PortReleased's; retain=port-router; auth=port-owner
+    PortReleaseMessage {
         port: crate::PortId,
-        #[wire_len(legacy_unbounded)]
-        pending: Vec<TransferableMessage>,
+        message: TransferableMessage,
     },
+    /// The answer to `PortReleased`, after its `PortReleaseMessage`s:
+    /// `port`'s messages are all given back.
+    /// @boundary size=fixed; reply=for RendererMsg::PortReleased; auth=port-owner
+    PortReleaseDone { port: crate::PortId },
     /// The port whose end here is `port` is closed (`close()`, collected,
     /// its document gone): the port it is entangled with is told.
     ClosePort { port: crate::PortId },
@@ -2408,16 +2697,15 @@ pub enum RendererHostMsg {
     /// context any more), `source_origin` its origin as it posted, `target`
     /// this renderer's proxy of the frame it is for, `target_origin` the
     /// origin it is for (none: any). Sent in a task after the script that
-    /// posted (Blink's `RemoteDOMWindow::SchedulePostMessage`).
-    /// @boundary size=legacy-unbounded; auth=frame-owner
+    /// posted (Blink's `RemoteDOMWindow::SchedulePostMessage`). An origin
+    /// is as long as a URL may be at most: no document is of a longer
+    /// one, so a message for one is for no window.
+    /// @boundary size=bounded(70MiB); auth=frame-owner
     RouteMessageEvent {
         source: Option<crate::LocalFrameToken>,
-        #[wire_len(legacy_unbounded)]
-        source_origin: crate::Unverified<String>,
+        source_origin: crate::Unverified<crate::BoundedUrl>,
         target: crate::RemoteFrameToken,
-        #[wire_len(legacy_unbounded)]
-        target_origin: Option<String>,
-        #[wire_len(legacy_unbounded)]
+        target_origin: Option<crate::BoundedUrl>,
         message: TransferableMessage,
     },
     /// `FrameHost::Detach`: child frame `frame` has gone, and the frames in
@@ -2815,10 +3103,8 @@ pub enum RendererHostMsg {
     /// Renderer-to-browser `BroadcastChannel` command authorized on the IO
     /// thread against the renderer's trusted `(loader, worker)` binding
     /// without hopping through the UI thread.
-    /// @boundary size=legacy-unbounded; auth=sub-protocol
-    BroadcastChannel(
-        #[wire_len(legacy_unbounded)] crate::broadcast_channel::BroadcastChannelHostRequest,
-    ),
+    /// @boundary size=bounded(66MiB); auth=sub-protocol
+    BroadcastChannel(crate::broadcast_channel::BroadcastChannelHostRequest),
     /// `BlobURLStore::Revoke`: `url`, within the partition of `loader` (and
     /// `worker`, if a worker asked), no longer stands for its blob. Sent
     /// after the loads asked for before it. Handled on the IO thread and
@@ -3010,6 +3296,7 @@ impl RendererHostMsg {
                 | Self::ExportPort { .. }
                 | Self::PostPortMessage { .. }
                 | Self::ReleasePort { .. }
+                | Self::PortReleaseMessage { .. }
                 | Self::PortReleaseDone { .. }
                 | Self::PortLaneLeft { .. }
                 | Self::ClosePort { .. }
@@ -3059,6 +3346,7 @@ impl RendererHostMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay_buffer::testing::{Pulled, Pulls};
 
     fn resizable(len: usize, max: u64) -> TransferredArrayBuffer {
         TransferredArrayBuffer {
@@ -3102,23 +3390,28 @@ mod tests {
 
     #[test]
     fn transferable_message_check_bounds_its_contents_together() {
-        // Zeroed: the pages are never touched.
+        // At the browser, bytes this long aren't in the message: they come
+        // later (or are in a region, or pulled).
         let half = usize::try_from(MAX_MESSAGE_CONTENT_BYTES / 2).unwrap();
+        let later = |id: u64, len: usize| {
+            crate::RelayBuffer::pending_for_testing(id, u64::try_from(len).unwrap())
+        };
         let msg = |data: usize, buffer: usize, bitmap: bool| TransferableMessage {
-            data: crate::RelayBuffer::from(vec![0; data]),
-            array_buffers: vec![TransferredArrayBuffer::fixed(crate::RelayBuffer::from(
-                vec![0; buffer],
-            ))],
-            image_bitmaps: if bitmap {
-                vec![TransferredImageBitmap {
-                    width: 1,
-                    height: 1,
-                    premultiplied: true,
-                    data: crate::RelayBuffer::copy_from_slice(&[0; 4]),
-                }]
-            } else {
-                Vec::new()
+            message: CloneableMessage {
+                data: later(1, data),
+                image_bitmaps: if bitmap {
+                    vec![TransferredImageBitmap {
+                        width: 1,
+                        height: 1,
+                        premultiplied: true,
+                        data: crate::RelayBuffer::copy_from_slice(&[0; 4]),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
             },
+            array_buffers: vec![TransferredArrayBuffer::fixed(later(2, buffer))],
             ..Default::default()
         };
         let whole = msg(half, half, false);
@@ -3136,6 +3429,300 @@ mod tests {
         let mut small = msg(1, 2, true);
         let lens: Vec<usize> = small.contents_mut().map(|content| content.len()).collect();
         assert_eq!(lens, [1, 2, 4]);
+        // A message without what it transfers: the serialization, the
+        // bitmaps.
+        let mut cloneable = small.message.clone();
+        let lens: Vec<usize> = cloneable
+            .contents_mut()
+            .map(|content| content.len())
+            .collect();
+        assert_eq!(lens, [1, 4]);
+        assert_eq!(cloneable.content_len(), 5);
+        cloneable.data = later(1, usize::try_from(MAX_MESSAGE_CONTENT_BYTES).unwrap() - 4);
+        assert!(cloneable.check());
+        cloneable.data = later(1, usize::try_from(MAX_MESSAGE_CONTENT_BYTES).unwrap() - 3);
+        assert!(!cloneable.check());
+    }
+
+    /// A blob with `type_len` bytes of type and no bytes.
+    fn typed_blob(type_len: usize) -> crate::blob::SerializedBlob {
+        crate::blob::SerializedBlob {
+            size: 0,
+            content_type: "t".repeat(type_len),
+            file: None,
+            data: crate::blob::BlobDataWire::Data(BigBuffer::new()),
+        }
+    }
+
+    #[test]
+    fn what_a_message_holds_of_itself_and_its_objects_are_bounded_together() {
+        let held = |data: usize, blob_type: usize| CloneableMessage {
+            data: crate::RelayBuffer::from(vec![0; data]),
+            blobs: vec![typed_blob(blob_type)],
+            ..Default::default()
+        };
+        let whole = held(MAX_MESSAGE_INLINE_BYTES - 10, 10);
+        assert_eq!(whole.held_len(), MAX_MESSAGE_INLINE_BYTES);
+        assert!(whole.check());
+        // A byte more of its own, or of a blob's, is past it.
+        assert!(!held(MAX_MESSAGE_INLINE_BYTES - 9, 10).check());
+        assert!(!held(MAX_MESSAGE_INLINE_BYTES - 10, 11).check());
+        // A transferred buffer's own bytes count with them.
+        let transferring = |data: usize, buffer: usize| TransferableMessage {
+            message: held(data, 10),
+            array_buffers: vec![TransferredArrayBuffer::fixed(crate::RelayBuffer::from(
+                vec![0; buffer],
+            ))],
+            ..Default::default()
+        };
+        assert_eq!(
+            transferring(MAX_MESSAGE_INLINE_BYTES - 20, 10).held_len(),
+            MAX_MESSAGE_INLINE_BYTES
+        );
+        assert!(transferring(MAX_MESSAGE_INLINE_BYTES - 20, 10).check());
+        assert!(!transferring(MAX_MESSAGE_INLINE_BYTES - 20, 11).check());
+        // A blob's name and bytes count as its type does.
+        let named = CloneableMessage {
+            data: crate::RelayBuffer::from(vec![0; MAX_MESSAGE_INLINE_BYTES - 6]),
+            blobs: vec![crate::blob::SerializedBlob {
+                size: 3,
+                content_type: String::new(),
+                file: Some(crate::blob::WireFileInfo {
+                    name: "abc".to_owned(),
+                    last_modified: 0,
+                }),
+                data: crate::blob::BlobDataWire::Data(BigBuffer::copy_from_slice(&[1, 2, 3])),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(named.blob_bytes(), 6);
+        assert!(named.check());
+        let mut over = named.clone();
+        over.blobs[0].content_type = "t".to_owned();
+        assert!(!over.check());
+        // Bytes still to come aren't held, however long.
+        let later = CloneableMessage {
+            data: crate::RelayBuffer::pending_for_testing(1, 1 << 29),
+            ..Default::default()
+        };
+        assert_eq!(later.held_len(), 0);
+        assert!(later.check());
+
+        // Objects: buffers, bitmaps, canvases and ports together.
+        let bitmap = TransferredImageBitmap {
+            width: 1,
+            height: 1,
+            premultiplied: true,
+            data: crate::RelayBuffer::copy_from_slice(&[0; 4]),
+        };
+        let bitmaps = |count: usize| CloneableMessage {
+            image_bitmaps: vec![bitmap.clone(); count],
+            ..Default::default()
+        };
+        assert_eq!(bitmaps(2).object_count(), 2);
+        let objects = |ports: usize, buffers: usize, bitmap_count: usize, canvases: usize| {
+            TransferableMessage {
+                message: bitmaps(bitmap_count),
+                array_buffers: vec![TransferredArrayBuffer::default(); buffers],
+                offscreen_canvases: vec![TransferredOffscreenCanvas::default(); canvases],
+                ports: vec![crate::PortId([0; 16]); ports],
+                ..Default::default()
+            }
+        };
+        let all = objects(MAX_MESSAGE_OBJECTS - 3, 1, 1, 1);
+        assert_eq!(all.object_count(), MAX_MESSAGE_OBJECTS);
+        assert!(all.check());
+        assert!(objects(MAX_MESSAGE_OBJECTS, 0, 0, 0).check());
+        for one_more in [
+            objects(MAX_MESSAGE_OBJECTS + 1, 0, 0, 0),
+            objects(MAX_MESSAGE_OBJECTS - 3, 2, 1, 1),
+            objects(MAX_MESSAGE_OBJECTS - 3, 1, 2, 1),
+            objects(MAX_MESSAGE_OBJECTS - 3, 1, 1, 2),
+        ] {
+            assert_eq!(one_more.object_count(), MAX_MESSAGE_OBJECTS + 1);
+            assert!(!one_more.check());
+        }
+    }
+
+    /// How long `value` is on the wire, its large bytes where `place`
+    /// puts them.
+    fn wire_len<T: Serialize>(value: &T, place: &mut impl ipc::codec::Place) -> usize {
+        let mut wire = Vec::new();
+        ipc::codec::encode(value, place, &mut wire).unwrap();
+        wire.len()
+    }
+
+    #[test]
+    fn a_renderer_writes_bytes_shorter_than_a_region_in_the_message_and_the_browser_holds_those() {
+        use ipc::core::region::MIN_REGION_LEN;
+        let message = TransferableMessage {
+            message: CloneableMessage {
+                data: crate::RelayBuffer::from(vec![1; MIN_REGION_LEN - 1]),
+                image_bitmaps: vec![TransferredImageBitmap {
+                    width: 1,
+                    height: 1,
+                    premultiplied: true,
+                    data: crate::RelayBuffer::copy_from_slice(&[3; 4]),
+                }],
+                blobs: vec![typed_blob(5)],
+                ..Default::default()
+            },
+            array_buffers: vec![TransferredArrayBuffer::fixed(crate::RelayBuffer::from(
+                vec![2; MIN_REGION_LEN],
+            ))],
+            ..Default::default()
+        };
+        // The sender's own, all of them; it writes those shorter than a
+        // region in the message.
+        assert_eq!(message.held_len(), 2 * MIN_REGION_LEN + 4 - 1 + 5);
+        assert_eq!(message.inline_len(), MIN_REGION_LEN - 1 + 4 + 5);
+        // What arrives holds those it wrote, and the other is pulled.
+        let mut wire = Vec::new();
+        ipc::codec::encode(&message, &mut Pulled, &mut wire).unwrap();
+        let arrived: TransferableMessage = ipc::codec::decode(&wire, &mut Pulls).unwrap();
+        assert_eq!(arrived.held_len(), message.inline_len());
+        assert_eq!(arrived.array_buffers[0].data.own_len(), 0);
+        assert_eq!(arrived.array_buffers[0].data.len(), MIN_REGION_LEN);
+        assert_eq!(arrived.message.data.own_len(), MIN_REGION_LEN - 1);
+        assert_eq!(
+            (message.message.held_len(), message.message.inline_len()),
+            (MIN_REGION_LEN - 1 + 4 + 5, MIN_REGION_LEN - 1 + 4 + 5)
+        );
+        // Bytes to come are neither.
+        let later = crate::RelayBuffer::pending_for_testing(1, 10);
+        assert_eq!((later.own_len(), later.inline_len()), (0, 0));
+    }
+
+    #[test]
+    fn a_message_at_every_limit_is_as_long_as_its_bound() {
+        use crate::blob::{BlobDataWire, MAX_BLOB_ITEMS, SerializedBlob, WireBlobId, WireFileInfo};
+        use crate::bounded::varint_max_len;
+        // Bytes whose length takes as many bytes as a message's contents'
+        // can, shared by every buffer: a getter names each.
+        let long = crate::RelayBuffer::from(vec![0; 1 << 28]);
+        let content = varint_max_len(usize::try_from(MAX_MESSAGE_CONTENT_BYTES).unwrap());
+        assert_eq!(varint_max_len(1 << 28), content);
+        // A getter's number is shorter than the browser's id of bytes to
+        // come (written as the codec writes them: their variant, the id,
+        // the length), the longest a buffer is named by.
+        let getter = wire_len(&long, &mut Pulled);
+        #[derive(Serialize)]
+        enum Named {
+            _Inline,
+            _Region,
+            _Getter,
+            Pending(u64, u64),
+        }
+        let to_come = wire_len(
+            &Named::Pending(u64::MAX, 1 << 28),
+            &mut ipc::codec::NoRegions,
+        );
+        assert_eq!(to_come, RELAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES);
+        let named_shorter = to_come - getter;
+
+        let buffer = TransferredArrayBuffer {
+            data: long.clone(),
+            max_byte_length: Some(u64::MAX),
+        };
+        assert_eq!(
+            wire_len(&buffer, &mut Pulled) + named_shorter,
+            ARRAY_BUFFER_MAX_WIRE_LEN_BUT_BYTES
+        );
+        let bitmap = TransferredImageBitmap {
+            width: u32::MAX,
+            height: u32::MAX,
+            premultiplied: true,
+            data: long.clone(),
+        };
+        assert_eq!(
+            wire_len(&bitmap, &mut Pulled) + named_shorter,
+            IMAGE_BITMAP_MAX_WIRE_LEN_BUT_BYTES
+        );
+        // Alone, with all a message's bytes in it (the length before them
+        // shorter than a name).
+        let in_message = |bytes: usize| crate::RelayBuffer::from(vec![0; bytes]);
+        let inline_shorter = to_come - (1 + varint_max_len(MAX_MESSAGE_INLINE_BYTES));
+        let alone = TransferredArrayBuffer {
+            data: in_message(MAX_MESSAGE_INLINE_BYTES),
+            max_byte_length: Some(u64::MAX),
+        };
+        assert_eq!(
+            wire_len(&alone, &mut ipc::codec::NoRegions) + inline_shorter,
+            TransferredArrayBuffer::MAX_WIRE_LEN
+        );
+        let alone = TransferredImageBitmap {
+            data: in_message(MAX_MESSAGE_INLINE_BYTES),
+            ..bitmap
+        };
+        assert_eq!(
+            wire_len(&alone, &mut ipc::codec::NoRegions) + inline_shorter,
+            TransferredImageBitmap::MAX_WIRE_LEN
+        );
+        // A blob with a type and a name as long as the message's bytes can
+        // make their lengths, and the browser's blob it is.
+        let longest_length = 1 << 21;
+        assert_eq!(
+            varint_max_len(longest_length),
+            varint_max_len(MAX_MESSAGE_INLINE_BYTES)
+        );
+        let blob = |type_len: usize, name_len: usize| SerializedBlob {
+            size: u64::MAX,
+            content_type: "t".repeat(type_len),
+            file: Some(WireFileInfo {
+                name: "n".repeat(name_len),
+                last_modified: i64::MIN,
+            }),
+            data: BlobDataWire::Blob {
+                id: WireBlobId::Client(u64::MAX),
+                offset: u64::MAX,
+                len: u64::MAX,
+            },
+        };
+        assert_eq!(
+            wire_len(
+                &blob(longest_length, longest_length),
+                &mut ipc::codec::NoRegions
+            ),
+            BLOB_MAX_WIRE_LEN_BUT_BYTES + 2 * longest_length
+        );
+
+        // Every object of the longest kind, every blob, and all the bytes
+        // in the message in one blob's type.
+        let mut blobs = vec![blob(0, 0); MAX_BLOB_ITEMS];
+        blobs[0].content_type = "t".repeat(MAX_MESSAGE_INLINE_BYTES);
+        let short_lengths = (varint_max_len(MAX_MESSAGE_INLINE_BYTES) - 1)
+            * ((MAX_BLOB_ITEMS - 1) + MAX_BLOB_ITEMS);
+        let cloneable = CloneableMessage {
+            data: long.clone(),
+            image_bitmaps: vec![bitmap; MAX_MESSAGE_OBJECTS],
+            blobs,
+            locked_to_agent_cluster: true,
+        };
+        assert_eq!(
+            wire_len(&cloneable, &mut Pulled)
+                + named_shorter * (1 + MAX_MESSAGE_OBJECTS)
+                + short_lengths,
+            CloneableMessage::MAX_WIRE_LEN
+        );
+        let message = TransferableMessage {
+            message: CloneableMessage {
+                image_bitmaps: Vec::new(),
+                ..cloneable
+            },
+            array_buffers: vec![buffer; MAX_MESSAGE_OBJECTS],
+            offscreen_canvases: Vec::new(),
+            resolved_blobs_token: Some(u64::MAX),
+            ports: Vec::new(),
+            internal_port_count: u32::MAX,
+        };
+        let lists_empty = 3 * (varint_max_len(MAX_MESSAGE_OBJECTS) - 1);
+        assert_eq!(
+            wire_len(&message, &mut Pulled)
+                + named_shorter * (1 + MAX_MESSAGE_OBJECTS)
+                + lists_empty
+                + short_lengths,
+            TransferableMessage::MAX_WIRE_LEN
+        );
     }
 
     #[test]
@@ -3147,7 +3734,10 @@ mod tests {
             data: crate::RelayBuffer::copy_from_slice(&vec![0; len]),
         };
         let with_bmp = |image_bitmaps| TransferableMessage {
-            image_bitmaps,
+            message: CloneableMessage {
+                image_bitmaps,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let valid = with_bmp(vec![bmp(2, 3, 24)]);

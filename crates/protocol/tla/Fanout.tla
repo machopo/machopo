@@ -25,8 +25,10 @@
 (* Left out: contents in regions (which come though their sender went), a  *)
 (* receiver's channel refusing a pipe, the retries (a content waits as     *)
 (* long as it can't start here; the sender's ring is free again a little   *)
-(* before the receiver's pipe is read), messages of several contents,      *)
-(* other destinations than one window per receiver, and receivers ending.  *)
+(* before the receiver's pipe is read), messages of several contents, a    *)
+(* content several receivers pull (a `BroadcastChannel`'s: its getter is   *)
+(* counted, and let go of as the last pull is done), other destinations    *)
+(* than one window per receiver, and receivers ending.                     *)
 (* The sender's ending (in the renderer's child_process.rs and the         *)
 (* browser's render_process_host.rs, files that change for much else) is   *)
 (* not named below: their tests hold it to the model.                      *)
@@ -50,7 +52,7 @@
 (* the model again, `python3 scripts/sanity.py tla --update` writes them): *)
 (***************************************************************************)
 \* describes crates/browser/src/relay_contents.rs sha256:04ee6c065c538068313d877016b507460f515c010bdd80c0a97b08ef63db77ec
-\* describes crates/renderer/src/relay_collector.rs sha256:d3f6a80de0555bac601c8d02a8bf4fe80d248dafb3f1556391427e24596ec90f
+\* describes crates/renderer/src/relay_collector.rs sha256:87327d3288700c605067ad3b950644095915a0c67bc28e03cac4e4238c8e93d0
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS

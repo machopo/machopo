@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 81 | 49 | 23 |
+| `RendererMsg` | Browser -> Renderer | 81 | 49 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 96 | 59 | 22 |
+| `RendererHostMsg` | Renderer -> Browser | 97 | 60 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -18,8 +18,8 @@
 | `BlobClientEvent` | Browser -> Renderer (Blob) | 2 | 2 | 1 |
 | `WebSocketHostRequest` | Renderer -> Browser (WebSocket) | 6 | 3 | 0 |
 | `WebSocketClientEvent` | Browser -> Renderer (WebSocket) | 4 | 3 | 0 |
-| `BroadcastChannelHostRequest` | Renderer -> Browser (BroadcastChannel) | 3 | 2 | 2 |
-| `BroadcastChannelEvent` | Browser -> Renderer (BroadcastChannel) | 2 | 1 | 1 |
+| `BroadcastChannelHostRequest` | Renderer -> Browser (BroadcastChannel) | 3 | 2 | 0 |
+| `BroadcastChannelEvent` | Browser -> Renderer (BroadcastChannel) | 2 | 1 | 0 |
 | `WebDriverCommand` | Browser -> Renderer (WebDriver) | 15 | 14 | 14 |
 
 ## `RendererMsg`（Browser -> Renderer）
@@ -33,7 +33,7 @@
 | `CreateRemoteFrame` | `bounded(64KiB)` | — | renderer-proxy | browser->renderer |
 | `SwapLocalToRemote` | `bounded(64KiB)` | — | renderer-proxy | browser->renderer |
 | `SwapRemoteToLocal` | `fixed` | — | — | — |
-| `PortMessage` | `legacy-unbounded` | — | — | browser->renderer |
+| `PortMessage` | `bounded(66MiB)` | — | — | browser->renderer |
 | `PortClosed` | `fixed` | — | — | — |
 | `RelayContent` | `pipe` | — | — | browser->renderer |
 | `PortReleased` | `fixed` | — | — | — |
@@ -44,7 +44,7 @@
 | `RetireFrameEpoch` | `fixed` | — | — | — |
 | `DidUpdateReplicationState` | `bounded(64KiB)` | — | renderer-proxy | browser->renderer |
 | `ChildFrameCrashed` | `fixed` | — | — | — |
-| `PostMessageEvent` | `legacy-unbounded` | — | — | browser->renderer |
+| `PostMessageEvent` | `bounded(70MiB)` | — | — | browser->renderer |
 | `RemoteFrameLoading` | `fixed` | — | — | — |
 | `DispatchLoadEventForFrameOwner` | `fixed` | — | — | — |
 | `SetRemoteFrameSurface` | `fixed` | — | — | — |
@@ -62,7 +62,7 @@
 | `IndexedDb` | `bounded(68MiB)` | — | — | sub-protocol |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
 | `WebSocket` | `bounded(128KiB+pipe)` | — | — | sub-protocol |
-| `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
+| `BroadcastChannel` | `bounded(69MiB)` | — | — | sub-protocol |
 | `SyncResourceResponse` | `legacy-unbounded+pipe` | for RendererHostMsg::FetchResourceSync (sync) | — | browser->renderer |
 | `DedicatedWorkerScript` | `legacy-unbounded+pipe` | for RendererHostMsg::DedicatedWorkerCreated | — | browser->renderer |
 | `CreateSharedWorker` | `legacy-unbounded+pipe` | RendererHostMsg::SharedWorkerStarted/SharedWorkerScriptFailed | — | browser->renderer |
@@ -136,10 +136,11 @@
 | `AckFrameLifecycleEpoch` | `fixed` | — | — | — |
 | `NavigationCancellationWindowEnded` | `legacy-unbounded` | — | — | renderer-scope |
 | `ExportPort` | `fixed` | — | — | — |
-| `PostPortMessage` | `legacy-unbounded` | — | port-router | port-owner |
+| `PostPortMessage` | `bounded(66MiB)` | — | port-router | port-owner |
 | `ReleasePort` | `fixed` | — | — | — |
 | `PortLaneLeft` | `fixed` | — | — | — |
-| `PortReleaseDone` | `legacy-unbounded` | for RendererMsg::PortReleased | port-router | port-owner |
+| `PortReleaseMessage` | `bounded(66MiB)` | part of RendererMsg::PortReleased's | port-router | port-owner |
+| `PortReleaseDone` | `fixed` | for RendererMsg::PortReleased | — | port-owner |
 | `ClosePort` | `fixed` | — | — | — |
 | `AckPortEpoch` | `fixed` | — | — | — |
 | `DidChangeOpener` | `fixed` | — | — | — |
@@ -158,7 +159,7 @@
 | `DidChangeFramePolicy` | `bounded` | — | frame-tree | frame-owner |
 | `DidUpdateReferrerPolicy` | `fixed` | — | — | — |
 | `DidChangeSrcDoc` | `bounded(16MiB)` | — | frame-tree | frame-owner |
-| `RouteMessageEvent` | `legacy-unbounded` | — | — | frame-owner |
+| `RouteMessageEvent` | `bounded(70MiB)` | — | — | frame-owner |
 | `DidDetachFrame` | `fixed` | — | — | — |
 | `SetCursor` | `fixed` | — | — | — |
 | `ShowPopupMenu` | `legacy-unbounded` | RendererMsg::PopupMenuClosed | popup-menu | renderer-scope |
@@ -204,7 +205,7 @@
 | `IndexedDb` | `bounded(68MiB)` | — | — | sub-protocol |
 | `Blob` | `legacy-unbounded` | — | — | sub-protocol |
 | `WebSocket` | `bounded(2MiB+128KiB)` | — | — | sub-protocol |
-| `BroadcastChannel` | `legacy-unbounded` | — | — | sub-protocol |
+| `BroadcastChannel` | `bounded(66MiB)` | — | — | sub-protocol |
 | `RevokeBlobUrl` | `bounded(2MiB)` | — | — | loader-origin |
 | `DidFinishLoad` | `bounded(256KiB)` | — | — | renderer-scope |
 | `ReftestWaitEnded` | `fixed` | — | — | — |
@@ -323,8 +324,8 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `Register` | `legacy-unbounded` | — | bc-registry | loader-origin |
-| `PostMessage` | `legacy-unbounded` | — | none | renderer-scope |
+| `Register` | `bounded(65KiB)` | — | bc-registry | loader-origin |
+| `PostMessage` | `bounded(66MiB)` | — | none | renderer-scope |
 | `Unregister` | `fixed` | — | — | — |
 
 ## `BroadcastChannelEvent`（Browser -> Renderer (BroadcastChannel)）
@@ -333,7 +334,7 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `Deliver` | `legacy-unbounded` | — | none | browser->renderer |
+| `Deliver` | `bounded(69MiB)` | — | none | browser->renderer |
 | `ReleaseLocalAttachment` | `fixed` | — | — | — |
 
 ## `WebDriverCommand`（Browser -> Renderer (WebDriver)）

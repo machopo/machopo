@@ -3781,7 +3781,9 @@ fn a_message_routed_of_an_origin_its_renderer_doesnt_host_ends_the_renderer() {
         .expect("the frame's renderer has a proxy of the page");
     let route = |source_origin: &str, target| RendererHostMsg::RouteMessageEvent {
         source,
-        source_origin: protocol::Unverified::new(source_origin.to_owned()),
+        source_origin: protocol::Unverified::new(
+            protocol::BoundedUrl::try_new(source_origin).unwrap(),
+        ),
         target,
         target_origin: None,
         message: protocol::renderer::TransferableMessage::default(),
@@ -3842,7 +3844,9 @@ fn a_message_routed_of_no_origin_ends_the_renderer() {
         renderer,
         &RendererHostMsg::RouteMessageEvent {
             source: None,
-            source_origin: protocol::Unverified::new(b_url.clone()),
+            source_origin: protocol::Unverified::new(
+                protocol::BoundedUrl::try_new(b_url.clone()).unwrap(),
+            ),
             target: top,
             target_origin: None,
             message: protocol::renderer::TransferableMessage::default(),
@@ -3942,7 +3946,9 @@ fn a_message_routed_with_a_port_that_isnt_its_renderers_ends_the_renderer() {
         renderer,
         &RendererHostMsg::RouteMessageEvent {
             source: tab.contents.frame_tree().local_token(child),
-            source_origin: protocol::Unverified::new(b_origin),
+            source_origin: protocol::Unverified::new(
+                protocol::BoundedUrl::try_new(b_origin).unwrap(),
+            ),
             target: top,
             target_origin: None,
             message: protocol::renderer::TransferableMessage {
@@ -3992,7 +3998,9 @@ fn a_message_routed_with_invalid_resizable_buffer_ends_the_renderer() {
         renderer,
         &RendererHostMsg::RouteMessageEvent {
             source: tab.contents.frame_tree().local_token(child),
-            source_origin: protocol::Unverified::new(b_origin),
+            source_origin: protocol::Unverified::new(
+                protocol::BoundedUrl::try_new(b_origin).unwrap(),
+            ),
             target: top,
             target_origin: None,
             message: protocol::renderer::TransferableMessage {

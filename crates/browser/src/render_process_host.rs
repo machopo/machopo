@@ -887,6 +887,9 @@ pub struct RenderProcessHost {
     /// The loaders the browser gave the renderer's documents, which the IO
     /// thread checks their requests by (`register_loader`).
     loaders: Arc<Mutex<Loaders>>,
+    /// Its frames' names the IO thread keeps behind the change on its way
+    /// here, one for each frame ([`Self::newer_name`]).
+    names: crate::name_changes::NameChanges,
     /// The renderer's in-flight subresource loads, shared with `IoThreadHost`
     /// so UI-thread `SharedWorker` termination can cancel/detach them without
     /// waiting for an IPC round-trip.
@@ -1720,6 +1723,7 @@ impl RenderProcessHost {
         let renderer_id = RENDERER_IDS.get_next();
         let loaders = Arc::new(Mutex::new(Loaders::default()));
         let loads: Loads = Loads::default();
+        let names = crate::name_changes::NameChanges::default();
         let websockets = crate::websocket::WebSockets::default();
         // The system's fonts, which the renderer's text (including lazy worker
         // `OffscreenCanvas` text) asks the browser for via the singleton
@@ -1767,6 +1771,7 @@ impl RenderProcessHost {
                 queue_full: queue_full.clone(),
                 budget: budget.clone(),
                 loaders: loaders.clone(),
+                names: names.clone(),
                 forward: Box::new(move |msg| {
                     // What passes is read under the lock `let_go` takes, so
                     // nothing passed comes after the going it posts.
@@ -1941,6 +1946,7 @@ impl RenderProcessHost {
             forwarding,
             clear_forward,
             loaders,
+            names,
             loads,
             websockets,
             view_sinks,
@@ -2136,6 +2142,20 @@ impl RenderProcessHost {
     /// Clones the non-blocking [`RendererSender`] for this host.
     pub(crate) fn sender(&self) -> RendererSender {
         self.to_renderer.clone()
+    }
+
+    /// `frame`'s name change on its way from the IO thread is routed: the
+    /// newest name the renderer set since, if any, which is the one to set
+    /// (the IO thread forwards the next change).
+    pub(crate) fn newer_name(&self, frame: LocalFrameToken) -> Option<protocol::BoundedFrameName> {
+        self.names.taken(frame)
+    }
+
+    /// What the IO thread keeps of its frames' names: a test's, to put
+    /// what it would.
+    #[cfg(test)]
+    pub(crate) fn names_for_testing(&self) -> &crate::name_changes::NameChanges {
+        &self.names
     }
 
     /// Whether this host has died, been killed, or begun shutting down /
@@ -3732,6 +3752,8 @@ struct IoThreadHost {
     budget: RendererBudget,
     /// The loaders the browser gave the renderer's documents.
     loaders: Arc<Mutex<Loaders>>,
+    /// Its frames' names on their way to the UI thread ([`RenderProcessHost`]'s).
+    names: crate::name_changes::NameChanges,
     /// The router of the message pipes between renderers, which the
     /// renderer's port messages stop at (no hop to the UI thread).
     ports: crate::port_router::PortRouting,
@@ -3849,6 +3871,23 @@ impl IoThreadHost {
         Ok(resolved)
     }
 
+    /// The blobs `message` carries, taken out of it into the renderer's
+    /// blob storage, once it is checked: with them still in it, as it
+    /// came (their types, names and bytes count with its own).
+    fn take_message_blobs(
+        &self,
+        message: &mut protocol::renderer::TransferableMessage,
+    ) -> Result<Option<crate::storage_partition::ResolvedBlobs>, BadMessageReason> {
+        // A token only this thread gives is a forged blob request first.
+        if message.resolved_blobs_token.is_some() {
+            return Err(BadMessageReason::InvalidBlobRequest);
+        }
+        if !message.check() {
+            return Err(BadMessageReason::InvalidPortMessage);
+        }
+        self.resolve_wire_blobs(&mut message.message.blobs, None)
+    }
+
     fn resolve_navigation_post_data(
         &self,
         url: &str,
@@ -3887,9 +3926,7 @@ impl IoThreadHost {
                 return self.route_port(|router| router.export(renderer, port, peer));
             }
             RendererHostMsg::PostPortMessage { from, mut message } => {
-                let resolved = match self
-                    .resolve_wire_blobs(&mut message.blobs, message.resolved_blobs_token)
-                {
+                let resolved = match self.take_message_blobs(&mut message) {
                     Ok(resolved) => resolved,
                     Err(reason) => return (self.forward)(Err(reason)),
                 };
@@ -3900,20 +3937,16 @@ impl IoThreadHost {
             RendererHostMsg::ReleasePort { port } => {
                 return self.route_port(|router| router.release(renderer, port));
             }
-            RendererHostMsg::PortReleaseDone { port, pending } => {
-                let mut resolved_pending = Vec::with_capacity(pending.len());
-                for mut message in pending {
-                    let resolved = match self
-                        .resolve_wire_blobs(&mut message.blobs, message.resolved_blobs_token)
-                    {
-                        Ok(resolved) => resolved,
-                        Err(reason) => return (self.forward)(Err(reason)),
-                    };
-                    resolved_pending.push((message, resolved));
-                }
-                return self.route_port(|router| {
-                    router.release_done_with_blobs(renderer, port, resolved_pending)
-                });
+            RendererHostMsg::PortReleaseMessage { port, mut message } => {
+                let resolved = match self.take_message_blobs(&mut message) {
+                    Ok(resolved) => resolved,
+                    Err(reason) => return (self.forward)(Err(reason)),
+                };
+                return self
+                    .route_port(|router| router.give_back(renderer, port, message, resolved));
+            }
+            RendererHostMsg::PortReleaseDone { port } => {
+                return self.route_port(|router| router.given_back(renderer, port));
             }
             // Of whatever port: the request's number says what it answers.
             RendererHostMsg::PortLaneLeft {
@@ -4424,7 +4457,7 @@ impl IoThreadHost {
                 target,
                 target_origin,
                 mut message,
-            } => match self.resolve_wire_blobs(&mut message.blobs, message.resolved_blobs_token) {
+            } => match self.take_message_blobs(&mut message) {
                 Ok(Some(resolved)) => {
                     let token = self.resolved_blobs.insert(self.renderer_id, resolved);
                     message.resolved_blobs_token = Some(token);
@@ -4497,6 +4530,15 @@ impl IoThreadHost {
                         });
                     }
                     Err(reason) => (self.forward)(Err(reason)),
+                }
+            }
+            // Only the newest name of a frame waits for the UI thread.
+            RendererHostMsg::DidChangeName { frame, name } => {
+                if let Some(name) = self.names.arrived(frame, name) {
+                    self.forward_on(Routed {
+                        local_root,
+                        msg: RendererHostMsg::DidChangeName { frame, name },
+                    });
                 }
             }
             msg => self.forward_on(Routed { local_root, msg }),
@@ -4890,7 +4932,7 @@ impl IoThreadHost {
                         worker,
                         storage_key,
                         opaque_scope,
-                        name,
+                        name.into_inner(),
                     ),
                     Err(reason) => Err(reason),
                 }
@@ -7000,7 +7042,7 @@ pub(crate) mod tests {
 
     #[test]
     fn broadcast_channel_host_authorizes_loaders_workers_and_opaque_worker_inheritance() {
-        use protocol::broadcast_channel::{BroadcastChannelHostRequest, BroadcastWireMessage};
+        use protocol::broadcast_channel::{BroadcastChannelHostRequest, ChannelName};
 
         let (mut host, forwarded, _renderer) = io_thread_host();
         let opaque_origin = url::Origin::new_opaque();
@@ -7057,7 +7099,7 @@ pub(crate) mod tests {
                 loader: 1,
                 worker: None,
                 opaque_scope: None,
-                name: "x".to_owned(),
+                name: ChannelName::try_new("x").unwrap(),
             },
         )));
         assert_eq!(
@@ -7072,7 +7114,7 @@ pub(crate) mod tests {
                 loader: 999,
                 worker: None,
                 opaque_scope: None,
-                name: "x".to_owned(),
+                name: ChannelName::try_new("x").unwrap(),
             },
         )));
         assert_eq!(
@@ -7087,7 +7129,7 @@ pub(crate) mod tests {
                 loader: 1,
                 worker: Some(w_blob),
                 opaque_scope: None,
-                name: "x".to_owned(),
+                name: ChannelName::try_new("x").unwrap(),
             },
         )));
         assert_eq!(
@@ -7102,7 +7144,7 @@ pub(crate) mod tests {
                 loader: 50,
                 worker: None,
                 opaque_scope: None,
-                name: "opaque-room".to_owned(),
+                name: ChannelName::try_new("opaque-room").unwrap(),
             },
         )));
         host.on_message(routed(RendererHostMsg::BroadcastChannel(
@@ -7111,14 +7153,14 @@ pub(crate) mod tests {
                 loader: 50,
                 worker: Some(w_blob),
                 opaque_scope: None,
-                name: "opaque-room".to_owned(),
+                name: ChannelName::try_new("opaque-room").unwrap(),
             },
         )));
         host.on_message(routed(RendererHostMsg::BroadcastChannel(
             BroadcastChannelHostRequest::PostMessage {
                 channel_id: 10,
                 local_token: Some(1),
-                message: BroadcastWireMessage::default(),
+                message: protocol::renderer::CloneableMessage::default(),
             },
         )));
         host.on_message(routed(RendererHostMsg::BroadcastChannel(
@@ -7269,6 +7311,7 @@ pub(crate) mod tests {
             queue_full: Arc::new(AtomicBool::new(false)),
             budget: RendererBudget::new(),
             loaders: Arc::new(Mutex::new(loaders())),
+            names: crate::name_changes::NameChanges::default(),
             forward: Box::new(move |msg| {
                 let _ = forward.send(msg);
             }),
@@ -8262,10 +8305,11 @@ pub(crate) mod tests {
                 message: message(&[id(1)]),
             },
             RendererHostMsg::ReleasePort { port: id(1) },
-            RendererHostMsg::PortReleaseDone {
+            RendererHostMsg::PortReleaseMessage {
                 port: id(2),
-                pending: Vec::new(),
+                message: message(&[]),
             },
+            RendererHostMsg::PortReleaseDone { port: id(2) },
             RendererHostMsg::ClosePort { port: id(1) },
         ] {
             two.on_message(routed(bad));
@@ -8360,6 +8404,42 @@ pub(crate) mod tests {
                 },
             }))
         ));
+    }
+
+    /// A frame's name changes while one of its is on the way to the UI
+    /// thread wait as the newest alone, which is taken as that one is
+    /// routed; the next change goes on. Another frame's go on as they come.
+    #[test]
+    fn the_io_thread_host_passes_on_a_frames_name_change_with_its_newest_after() {
+        let (mut host, forwarded, _renderer) = io_thread_host();
+        let (frame, other) = (LocalFrameToken([4; 16]), LocalFrameToken([5; 16]));
+        let rename = |frame, name: &str| {
+            routed(RendererHostMsg::DidChangeName {
+                frame,
+                name: protocol::bounded_frame_name(name),
+            })
+        };
+        let forwarded_name = || match forwarded.try_recv() {
+            Ok(Ok(Routed {
+                msg: RendererHostMsg::DidChangeName { frame, name },
+                ..
+            })) => Some((frame, name.as_str().to_owned())),
+            _ => None,
+        };
+        host.on_message(rename(frame, "a"));
+        host.on_message(rename(frame, "b"));
+        host.on_message(rename(other, "x"));
+        host.on_message(rename(frame, "c"));
+        assert_eq!(forwarded_name(), Some((frame, "a".to_owned())));
+        assert_eq!(forwarded_name(), Some((other, "x".to_owned())));
+        assert_eq!(forwarded_name(), None);
+        assert_eq!(
+            host.names.taken(frame),
+            Some(protocol::bounded_frame_name("c"))
+        );
+        assert_eq!(host.names.taken(other), None);
+        host.on_message(rename(frame, "d"));
+        assert_eq!(forwarded_name(), Some((frame, "d".to_owned())));
     }
 
     /// The host takes each message by its one way in, with no thread or
@@ -10486,7 +10566,9 @@ pub(crate) mod tests {
         let route_msg = |message| {
             routed(RendererHostMsg::RouteMessageEvent {
                 source: Some(frame),
-                source_origin: protocol::Unverified::new("https://a.test".to_owned()),
+                source_origin: protocol::Unverified::new(
+                    protocol::BoundedUrl::try_new("https://a.test").unwrap(),
+                ),
                 target: protocol::RemoteFrameToken([4; 16]),
                 target_origin: None,
                 message,
@@ -10505,7 +10587,10 @@ pub(crate) mod tests {
 
         // Unknown WireBlobId on RouteMessageEvent is rejected.
         host.on_message(route_msg(protocol::renderer::TransferableMessage {
-            blobs: vec![unknown_blob.clone()],
+            message: protocol::renderer::CloneableMessage {
+                blobs: vec![unknown_blob.clone()],
+                ..Default::default()
+            },
             ..Default::default()
         }));
         assert_eq!(
@@ -10513,14 +10598,35 @@ pub(crate) mod tests {
             Some(BadMessageReason::InvalidBlobRequest)
         );
 
+        // One over a message's limits is refused before its blobs are
+        // taken: a renderer's blobs aren't read for a message refused.
+        host.on_message(route_msg(protocol::renderer::TransferableMessage {
+            offscreen_canvases: vec![
+                protocol::renderer::TransferredOffscreenCanvas::default();
+                protocol::renderer::MAX_MESSAGE_OBJECTS + 1
+            ],
+            message: protocol::renderer::CloneableMessage {
+                blobs: vec![unknown_blob.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        assert_eq!(
+            forwarded.try_recv().unwrap().err(),
+            Some(BadMessageReason::InvalidPortMessage)
+        );
+
         // Valid inline blob is resolved into the handoff store and stripped from the message.
         host.on_message(route_msg(protocol::renderer::TransferableMessage {
-            blobs: vec![inline_blob.clone()],
+            message: protocol::renderer::CloneableMessage {
+                blobs: vec![inline_blob.clone()],
+                ..Default::default()
+            },
             ..Default::default()
         }));
         match forwarded.try_recv().unwrap().unwrap().msg {
             RendererHostMsg::RouteMessageEvent { message, .. } => {
-                assert!(message.blobs.is_empty());
+                assert!(message.message.blobs.is_empty());
                 let token = message.resolved_blobs_token.expect("resolved token");
                 let resolved = host.resolved_blobs.take(token).expect("stored blobs");
                 assert_eq!(resolved.as_slice().len(), 1);
@@ -10561,7 +10667,10 @@ pub(crate) mod tests {
             RendererHostMsg::PostPortMessage {
                 from: protocol::PortId([9; 16]),
                 message: protocol::renderer::TransferableMessage {
-                    blobs: vec![unknown_blob],
+                    message: protocol::renderer::CloneableMessage {
+                        blobs: vec![unknown_blob],
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             },

@@ -128,6 +128,13 @@ pub trait Place {
         self.getter(bytes)
     }
 
+    /// Whether this end sends getters: when it does, one it has no
+    /// getter for (it ran out of numbers) is refused, not written in the
+    /// message.
+    fn sends_getters(&self) -> bool {
+        false
+    }
+
     /// The message the getter `number` was kept for isn't going: its
     /// bytes go.
     fn ungetter(&mut self, number: u32) {
@@ -583,6 +590,11 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
                 ser::SerializeTupleVariant::serialize_field(&mut getter, &number)?;
                 ser::SerializeTupleVariant::serialize_field(&mut getter, &len)?;
                 return ser::SerializeTupleVariant::end(getter);
+            }
+            // The layer above counts what an end that sends getters
+            // writes in a message as if bytes this long never were.
+            if placing.regions.sends_getters() {
+                return Err(ser::Error::custom("no getter left for bytes to pull"));
             }
             drop(placing);
             let _copy = crate::trace::copy_span!("ipc::CopyToMessage", bytes.len());

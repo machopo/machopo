@@ -823,6 +823,10 @@ impl<P: Platform> Place for Placing<'_, P> {
         Some(number)
     }
 
+    fn sends_getters(&self) -> bool {
+        !self.inner.config.may_attach
+    }
+
     fn ungetter(&mut self, number: u32) {
         self.getters_kept.retain(|kept| *kept != number);
         self.getters.retain(|(kept, _)| *kept != number);

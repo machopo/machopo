@@ -2804,8 +2804,8 @@ impl RenderThread {
                     engine.post_message_event(
                         target,
                         source,
-                        source_origin,
-                        target_origin,
+                        source_origin.into_inner(),
+                        target_origin.map(protocol::BoundedUrl::into_inner),
                         message,
                     );
                 }

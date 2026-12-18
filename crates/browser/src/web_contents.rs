@@ -9867,9 +9867,9 @@ impl WebContents {
         peers: &mut Peers<'_>,
         renderer: RendererId,
         source: Option<LocalFrameToken>,
-        source_origin: &protocol::Unverified<String>,
+        source_origin: &protocol::Unverified<protocol::BoundedUrl>,
         target: RemoteFrameToken,
-        target_origin: Option<&str>,
+        target_origin: Option<&protocol::BoundedUrl>,
         message: &protocol::renderer::TransferableMessage,
     ) {
         let resolved_blobs = match message.resolved_blobs_token {
@@ -9936,7 +9936,7 @@ impl WebContents {
             };
             if target_origin.is_some_and(|target_origin| {
                 tree.origin(node).is_none_or(|origin| {
-                    crate::frame_tree::serialize_origin(origin) != target_origin
+                    crate::frame_tree::serialize_origin(origin) != target_origin.as_str()
                 })
             }) {
                 break 'deliver None;
@@ -9980,12 +9980,12 @@ impl WebContents {
                         resolved_blobs.as_ref(),
                         |wire| {
                             let mut out = checked_message.clone();
-                            out.blobs = wire;
+                            out.message.blobs = wire;
                             let sent = host.handle.try_send(RendererMsg::PostMessageEvent {
                                 target: host.local_token,
                                 source,
                                 source_origin: source_origin.clone(),
-                                target_origin: target_origin.map(str::to_owned),
+                                target_origin: target_origin.cloned(),
                                 message: out,
                             });
                             if let Err(error) = sent {
@@ -10467,7 +10467,10 @@ impl WebContents {
                         );
                     }
                 };
-                if !self.frame_tree.set_name(node, name.clone()) {
+                let name = hosts
+                    .take_newer_name(renderer, *frame)
+                    .unwrap_or_else(|| name.clone());
+                if !self.frame_tree.set_name(node, name) {
                     self.received_bad_message_from(
                         hosts,
                         renderer,
@@ -10599,6 +10602,7 @@ impl WebContents {
             RendererHostMsg::ExportPort { .. }
             | RendererHostMsg::PostPortMessage { .. }
             | RendererHostMsg::ReleasePort { .. }
+            | RendererHostMsg::PortReleaseMessage { .. }
             | RendererHostMsg::PortReleaseDone { .. }
             | RendererHostMsg::PortLaneLeft { .. }
             | RendererHostMsg::ClosePort { .. } => {}
@@ -11307,7 +11311,7 @@ impl WebContents {
                 *source,
                 source_origin,
                 *target,
-                target_origin.as_deref(),
+                target_origin.as_ref(),
                 message,
             ),
             RendererHostMsg::DidDetachFrame { frame } => {
@@ -12870,6 +12874,75 @@ mod tests {
         contents.shutdown(&mut hosts);
     }
 
+    /// A frame's name change routed takes the newest name the IO thread
+    /// kept behind it, which the frame gets in its place; the frame's next
+    /// change goes on. A change routed nowhere takes it all the same, and
+    /// what it took is no other frame's, and is set by no later change.
+    #[test]
+    fn a_name_change_routed_sets_the_newest_name_kept_behind_it() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let root = contents.frame_tree.root();
+        let root_host = contents.frame_tree.root_host().clone();
+        let renderer = root_host.renderer_id();
+        let token = root_host.local_token;
+        let names = hosts
+            .host_by_id(renderer)
+            .unwrap()
+            .names_for_testing()
+            .clone();
+        let name = protocol::bounded_frame_name;
+        let rename = |text: &str| RendererHostMsg::DidChangeName {
+            frame: token,
+            name: name(text),
+        };
+
+        assert_eq!(names.arrived(token, name("a")), Some(name("a")));
+        assert_eq!(names.arrived(token, name("b")), None);
+        assert_eq!(names.arrived(token, name("c")), None);
+        let routed = hosts.route(renderer, Some(token), &rename("a"));
+        assert!(
+            matches!(routed, crate::site_instance::Route::LocalRoot { .. }),
+            "{routed:?}"
+        );
+        contents.on_renderer_message_for_root(&mut hosts, renderer, Some(token), &rename("a"));
+        assert_eq!(contents.frame_tree.name(root), Some("c"));
+        assert_eq!(names.arrived(token, name("d")), Some(name("d")));
+
+        // Routed nowhere (a local root the renderer doesn't have): taken
+        // all the same, for no other frame or renderer.
+        assert_eq!(names.arrived(token, name("e")), None);
+        let unknown = local_frame_token();
+        assert!(matches!(
+            hosts.route(renderer, Some(unknown), &rename("d")),
+            crate::site_instance::Route::Bad(..)
+        ));
+        assert_eq!(names.arrived(token, name("f")), Some(name("f")));
+        assert_eq!(hosts.take_newer_name(renderer, local_frame_token()), None);
+        assert_eq!(
+            hosts.take_newer_name(RendererId(renderer.0 + 1), token),
+            None
+        );
+        // The next change routed, with nothing newer behind it, is set as
+        // it came.
+        let _ = hosts.route(renderer, Some(token), &rename("f"));
+        contents.on_renderer_message_for_root(&mut hosts, renderer, Some(token), &rename("f"));
+        assert_eq!(contents.frame_tree.name(root), Some("f"));
+
+        contents.shutdown(&mut hosts);
+    }
+
     /// End-to-end Race B + Race C + AckFrameLifecycleEpoch verification on
     /// `WebContents`:
     /// - During a `SwapRemoteToLocal` speculative window, parent `DidChangeSrcDoc`,
@@ -13097,7 +13170,10 @@ mod tests {
             r_main,
             p_in,
             protocol::renderer::TransferableMessage {
-                data: protocol::RelayBuffer::copy_from_slice(&vec![0u8; 32 << 20]),
+                message: protocol::renderer::CloneableMessage {
+                    data: protocol::RelayBuffer::copy_from_slice(&vec![0u8; 32 << 20]),
+                    ..Default::default()
+                },
                 ..Default::default()
             }
         )));
@@ -13105,7 +13181,10 @@ mod tests {
             r_main,
             p_in,
             protocol::renderer::TransferableMessage {
-                data: protocol::RelayBuffer::copy_from_slice(&vec![0u8; 33 << 20]),
+                message: protocol::renderer::CloneableMessage {
+                    data: protocol::RelayBuffer::copy_from_slice(&vec![0u8; 33 << 20]),
+                    ..Default::default()
+                },
                 ..Default::default()
             }
         )));
@@ -13117,7 +13196,9 @@ mod tests {
             Some(root_token),
             &RendererHostMsg::RouteMessageEvent {
                 source: Some(root_token),
-                source_origin: protocol::Unverified::new("null".to_owned()),
+                source_origin: protocol::Unverified::new(
+                    protocol::BoundedUrl::try_new("null").unwrap(),
+                ),
                 target: protocol::RemoteFrameToken([0xAA; 16]),
                 target_origin: None,
                 message: protocol::renderer::TransferableMessage {
@@ -13141,7 +13222,9 @@ mod tests {
             None,
             &RendererHostMsg::RouteMessageEvent {
                 source: None,
-                source_origin: protocol::Unverified::new("null".to_owned()),
+                source_origin: protocol::Unverified::new(
+                    protocol::BoundedUrl::try_new("null").unwrap(),
+                ),
                 target: protocol::RemoteFrameToken([0xBB; 16]),
                 target_origin: None,
                 message: protocol::renderer::TransferableMessage {
@@ -14123,7 +14206,9 @@ mod tests {
                 Some(root_token),
                 &RendererHostMsg::RouteMessageEvent {
                     source: None,
-                    source_origin: protocol::Unverified::new("null".to_owned()),
+                    source_origin: protocol::Unverified::new(
+                        protocol::BoundedUrl::try_new("null").unwrap(),
+                    ),
                     target: remote,
                     target_origin: None,
                     message: protocol::renderer::TransferableMessage {

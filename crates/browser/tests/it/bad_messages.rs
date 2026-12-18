@@ -17,7 +17,10 @@
 use browser::{BadMessageReason, StoragePartition};
 use protocol::network::{RequestDestination, RequestMode, ResourceRequest};
 use protocol::permissions_policy::{WireContainerPolicy, WirePolicyDeclaration};
-use protocol::renderer::{RendererHostMsg, RendererMsg, StorageKind};
+use protocol::renderer::{
+    MAX_MESSAGE_INLINE_BYTES, MAX_MESSAGE_OBJECTS, RendererHostMsg, RendererMsg, StorageKind,
+    TransferableMessage,
+};
 use protocol::sandbox::SandboxFlags;
 use protocol::{BoundedString, BoundedVec, LocalFrameToken};
 use site::PermissionsPolicyFeature;
@@ -452,7 +455,29 @@ const CASES: &[Case] = &[
                     loader: cx.page().loader,
                     worker: None,
                     opaque_scope: None,
-                    name: "ch".to_owned(),
+                    name: protocol::broadcast_channel::ChannelName::try_new("ch").unwrap(),
+                },
+            )
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidBroadcastChannelRequest),
+        then: nothing_else,
+    },
+    Case {
+        name: "a BroadcastChannel message holding more of itself than a message may",
+        from: At::Committed,
+        sends: |_| {
+            RendererHostMsg::BroadcastChannel(
+                protocol::broadcast_channel::BroadcastChannelHostRequest::PostMessage {
+                    channel_id: 1,
+                    local_token: None,
+                    message: protocol::renderer::CloneableMessage {
+                        data: protocol::RelayBuffer::copy_from_slice(&vec![
+                            0;
+                            MAX_MESSAGE_INLINE_BYTES
+                                + 1
+                        ]),
+                        ..Default::default()
+                    },
                 },
             )
         },
@@ -517,7 +542,9 @@ const CASES: &[Case] = &[
         from: At::Committed,
         sends: |cx| RendererHostMsg::RouteMessageEvent {
             source: Some(cx.page().frame),
-            source_origin: protocol::Unverified::new("https://elsewhere.test".to_owned()),
+            source_origin: protocol::Unverified::new(
+                protocol::BoundedUrl::try_new("https://elsewhere.test").unwrap(),
+            ),
             target: protocol::RemoteFrameToken([0xCC; 16]),
             target_origin: None,
             message: protocol::renderer::TransferableMessage::default(),
@@ -525,7 +552,52 @@ const CASES: &[Case] = &[
         comes: Comes::Refused(BadMessageReason::PostMessageInvalidSourceOrigin),
         then: nothing_else,
     },
+    Case {
+        name: "a RouteMessageEvent holding more of itself than a message may",
+        from: At::Committed,
+        sends: |cx| RendererHostMsg::RouteMessageEvent {
+            source: Some(cx.page().frame),
+            source_origin: protocol::Unverified::new(page_origin(cx)),
+            target: protocol::RemoteFrameToken([0xCC; 16]),
+            target_origin: None,
+            message: TransferableMessage {
+                message: protocol::renderer::CloneableMessage {
+                    data: protocol::RelayBuffer::copy_from_slice(&vec![
+                        0;
+                        MAX_MESSAGE_INLINE_BYTES + 1
+                    ]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidPortMessage),
+        then: nothing_else,
+    },
+    Case {
+        name: "a PostPortMessage carrying more objects than a message may",
+        from: At::Committed,
+        sends: |_| RendererHostMsg::PostPortMessage {
+            from: protocol::PortId([0xFB; 16]),
+            message: TransferableMessage {
+                offscreen_canvases: vec![
+                    protocol::renderer::TransferredOffscreenCanvas::default();
+                    MAX_MESSAGE_OBJECTS + 1
+                ],
+                ..Default::default()
+            },
+        },
+        comes: Comes::Refused(BadMessageReason::InvalidPortMessage),
+        then: nothing_else,
+    },
 ];
+
+/// The origin of the page `cx` committed, as its renderer says it.
+fn page_origin(cx: &Context) -> protocol::BoundedUrl {
+    let url = url::Url::parse(&cx.page().url).expect("the page's URL parses");
+    protocol::BoundedUrl::try_new(url.origin().ascii_serialization())
+        .expect("an origin fits a URL's bound")
+}
 
 #[test]
 fn what_a_renderer_sends_comes_to_what_its_row_says() {

@@ -9,6 +9,7 @@ use bytes::Bytes;
 use ipc::codec::{self, EncodeError, MAX_DEPTH, NoRegions, Place};
 use ipc::core::frame::BadMessage;
 use ipc::core::region::{HeapMemory, MIN_REGION_LEN, Pool, Table};
+use ipc::relay_bytes::RelayBytes;
 use serde::{Deserialize, Serialize};
 
 const KIB: usize = 1 << 10;
@@ -314,6 +315,50 @@ fn a_value_that_doesnt_serialize_leaves_nothing_placed_or_written() {
         3,
         "the region its bytes went in is free again"
     );
+}
+
+/// An end with no region free and no getter to give: one that sends
+/// getters (it ran out of numbers), or one that sends none.
+struct NoGetterLeft {
+    sends_getters: bool,
+}
+
+impl Place for NoGetterLeft {
+    fn place(&mut self, _: &[u8]) -> Option<u32> {
+        None
+    }
+
+    fn unplace(&mut self, _: u32) {}
+
+    fn sends_getters(&self) -> bool {
+        self.sends_getters
+    }
+}
+
+#[test]
+fn bytes_to_pull_that_an_end_which_sends_getters_has_none_for_arent_written_in_the_message() {
+    let long = RelayBytes::from(pattern(MIN_REGION_LEN, 0));
+    let short = RelayBytes::from(pattern(MIN_REGION_LEN - 1, 0));
+    // The end that sends no getters writes them in the message.
+    let mut payload = Vec::new();
+    let mut host = NoGetterLeft {
+        sends_getters: false,
+    };
+    assert_eq!(codec::encode(&long, &mut host, &mut payload), Ok(()));
+    assert!(payload.len() > MIN_REGION_LEN);
+    // The one that does refuses the message, and writes nothing.
+    let mut child = NoGetterLeft {
+        sends_getters: true,
+    };
+    let mut payload = vec![1, 2, 3];
+    assert_eq!(
+        codec::encode(&long, &mut child, &mut payload),
+        Err(EncodeError)
+    );
+    assert_eq!(payload, [1, 2, 3]);
+    // Bytes shorter than a region are in the message either way.
+    assert_eq!(codec::encode(&short, &mut child, &mut payload), Ok(()));
+    assert!(payload.len() > MIN_REGION_LEN - 1);
 }
 
 /// What a hostile peer writes: the same variants, any numbers.

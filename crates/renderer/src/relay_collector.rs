@@ -1,5 +1,5 @@
-//! Messages from other renderers (a window's `postMessage`, a port's)
-//! whose contents come after them: the browser had no region free for
+//! Messages from other renderers (a window's `postMessage`, a port's, a
+//! `BroadcastChannel`'s) whose contents come after them: the browser had no region free for
 //! them as it handed them on, and names each by a number instead
 //! (`RelayBuffer::pending`), which a `RendererMsg::RelayContent` follows
 //! with a pipe of it, or none (it won't come: `messageerror`). This holds
@@ -7,15 +7,16 @@
 //! there as it fills, and hands the message on once all its contents
 //! came, as if they had come in it: the threads that take it see nothing
 //! new, and a busy main thread doesn't hold the pipes up. What comes
-//! after it for the same window or port (or for a port it ships) is held
-//! behind it, in order; for another, it isn't. Chromium has nothing like
-//! it: its messages come whole.
+//! after it for the same window, port or channel (or for a port it ships)
+//! is held behind it, in order; for another, it isn't. Chromium has
+//! nothing like it: its messages come whole.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::data_pipe::{Consumer, Read, ReadInto};
-use protocol::renderer::{RendererMsg, Routed, TransferableMessage};
+use protocol::broadcast_channel::BroadcastChannelEvent;
+use protocol::renderer::{CloneableMessage, RendererMsg, Routed, TransferableMessage};
 use protocol::{LocalFrameToken, PortId, RelayBuffer};
 
 /// The messages held for their contents, and those held behind them.
@@ -48,6 +49,12 @@ struct State {
 enum Destination {
     Window(LocalFrameToken),
     Port(PortId),
+    /// One of this renderer's `BroadcastChannel`s (its number, which is
+    /// the renderer's, whichever thread it is on).
+    Channel(u64),
+    /// What a `BroadcastChannel` message of this renderer's own leaves its
+    /// channels here (`local_token`): let go of after they have it.
+    Attachment(u64),
 }
 
 struct Held {
@@ -63,7 +70,8 @@ struct Held {
 struct ToCome {
     /// The message it is of.
     held: u64,
-    /// Which of its contents (`TransferableMessage::contents`).
+    /// Which of its contents (`TransferableMessage::contents`, or
+    /// `CloneableMessage::contents`).
     index: usize,
     len: usize,
     reading: Option<Reading>,
@@ -98,16 +106,8 @@ impl RelayCollector {
             return Some(Routed { local_root, msg });
         }
         let mut state = self.state();
-        let to_come: Vec<(usize, u64, usize)> = message_mut(&mut msg)
-            .map(|message| {
-                message
-                    .contents()
-                    .enumerate()
-                    .filter_map(|(index, content)| {
-                        content.pending().map(|id| (index, id, content.len()))
-                    })
-                    .collect()
-            })
+        let to_come = message_mut(&mut msg)
+            .map(|message| message.to_come())
             .unwrap_or_default();
         let behind = destinations
             .iter()
@@ -118,7 +118,7 @@ impl RelayCollector {
             if !to_come.is_empty()
                 && let Some(message) = message_mut(&mut msg)
             {
-                fail(message);
+                message.fail();
             }
             return Some(Routed { local_root, msg });
         }
@@ -132,7 +132,7 @@ impl RelayCollector {
         if failed && !behind {
             drop(state);
             if let Some(message) = message_mut(&mut msg) {
-                fail(message);
+                message.fail();
             }
             return Some(Routed { local_root, msg });
         }
@@ -244,8 +244,8 @@ impl RelayCollector {
             Drained::Whole(bytes) => {
                 let to_come = state.to_come.remove(&id);
                 if let Some(held) = state.held.get_mut(&held) {
-                    if let Some(content) = message_mut(&mut held.msg)
-                        .and_then(|message| message.contents_mut().nth(index))
+                    if let Some(content) =
+                        message_mut(&mut held.msg).and_then(|message| message.content_mut(index))
                     {
                         *content = RelayBuffer::from(bytes);
                     }
@@ -285,9 +285,12 @@ impl RelayCollector {
 }
 
 /// What `msg` is for, if it is a message a held one keeps the order of:
-/// a window's message, a port's message, close, release or lane. A
-/// message's ports are among them: what comes for one is held behind
-/// the message that ships it, as the bridge learns of the port from it.
+/// a window's message, a port's message, close, release or lane, a
+/// `BroadcastChannel`'s message or the release of what one of this
+/// renderer's own leaves. A message's ports are among them: what comes for
+/// one is held behind the message that ships it, as the bridge learns of
+/// the port from it. So is what a message of this renderer's own leaves:
+/// let go of before its channels here have it, they'd have nothing.
 fn destinations(msg: &RendererMsg) -> Vec<Destination> {
     let (first, message) = match msg {
         RendererMsg::PostMessageEvent {
@@ -297,6 +300,20 @@ fn destinations(msg: &RendererMsg) -> Vec<Destination> {
         RendererMsg::PortClosed { port, .. }
         | RendererMsg::PortReleased { port, .. }
         | RendererMsg::PortLane { port, .. } => (Destination::Port(*port), None),
+        RendererMsg::BroadcastChannel(BroadcastChannelEvent::Deliver {
+            targets,
+            local_token,
+            ..
+        }) => {
+            return targets
+                .iter()
+                .map(|target| Destination::Channel(target.channel_id))
+                .chain(local_token.map(Destination::Attachment))
+                .collect();
+        }
+        RendererMsg::BroadcastChannel(BroadcastChannelEvent::ReleaseLocalAttachment {
+            local_token,
+        }) => return vec![Destination::Attachment(*local_token)],
         _ => return Vec::new(),
     };
     std::iter::once(first)
@@ -308,10 +325,62 @@ fn destinations(msg: &RendererMsg) -> Vec<Destination> {
         .collect()
 }
 
-fn message_mut(msg: &mut RendererMsg) -> Option<&mut TransferableMessage> {
+/// A message whose contents may come after it.
+enum MessageMut<'a> {
+    Transferable(&'a mut TransferableMessage),
+    Cloneable(&'a mut CloneableMessage),
+}
+
+impl<'a> MessageMut<'a> {
+    /// Its contents to come: which, the browser's number, how long.
+    fn to_come(&self) -> Vec<(usize, u64, usize)> {
+        let to_come = |(index, content): (usize, &RelayBuffer)| {
+            content.pending().map(|id| (index, id, content.len()))
+        };
+        match self {
+            Self::Transferable(message) => {
+                message.contents().enumerate().filter_map(to_come).collect()
+            }
+            Self::Cloneable(message) => {
+                message.contents().enumerate().filter_map(to_come).collect()
+            }
+        }
+    }
+
+    fn content_mut(self, index: usize) -> Option<&'a mut RelayBuffer> {
+        match self {
+            Self::Transferable(message) => message.contents_mut().nth(index),
+            Self::Cloneable(message) => message.contents_mut().nth(index),
+        }
+    }
+
+    /// Its contents won't all come: as one that can't cross (as its
+    /// sender sends one past a limit), which fires `messageerror`. Its
+    /// ports and blobs stay: the bridge and the blob transport take them
+    /// as for any message, and let go of them.
+    fn fail(self) {
+        let message = match self {
+            Self::Transferable(message) => {
+                message.array_buffers.clear();
+                message.offscreen_canvases.clear();
+                &mut message.message
+            }
+            Self::Cloneable(message) => message,
+        };
+        message.data = RelayBuffer::default();
+        message.image_bitmaps.clear();
+        message.locked_to_agent_cluster = true;
+    }
+}
+
+fn message_mut(msg: &mut RendererMsg) -> Option<MessageMut<'_>> {
     match msg {
         RendererMsg::PostMessageEvent { message, .. }
-        | RendererMsg::PortMessage { message, .. } => Some(message),
+        | RendererMsg::PortMessage { message, .. } => Some(MessageMut::Transferable(message)),
+        RendererMsg::BroadcastChannel(BroadcastChannelEvent::Deliver {
+            message: Some(message),
+            ..
+        }) => Some(MessageMut::Cloneable(message)),
         _ => None,
     }
 }
@@ -384,7 +453,7 @@ fn release(state: &mut State) -> (Vec<Routed<RendererMsg>>, Vec<ToCome>) {
                     .map(|(_, to_come)| to_come),
             );
             if let Some(message) = message_mut(&mut held.msg) {
-                fail(message);
+                message.fail();
             }
         }
         released.push(Routed {
@@ -392,18 +461,6 @@ fn release(state: &mut State) -> (Vec<Routed<RendererMsg>>, Vec<ToCome>) {
             msg: held.msg,
         });
     }
-}
-
-/// `message`, whose contents won't all come: as one that can't cross
-/// (`port_bridge::to_protocol`'s), which fires `messageerror`. Its ports
-/// and blobs stay: the bridge and the blob transport take them as for any
-/// message, and let go of them.
-fn fail(message: &mut TransferableMessage) {
-    message.data = RelayBuffer::default();
-    message.array_buffers.clear();
-    message.image_bitmaps.clear();
-    message.offscreen_canvases.clear();
-    message.locked_to_agent_cluster = true;
 }
 
 #[cfg(test)]
@@ -424,17 +481,23 @@ mod tests {
         PortId(id)
     }
 
+    /// A content: here (`Ok`), or to come (`Err((id, len))`).
+    type Content<'a> = Result<&'a [u8], (u64, u64)>;
+
     /// A message whose contents are `contents` (the first its data, the
     /// rest its `ArrayBuffer`s): each `Ok` here, each `Err((id, len))` to
     /// come.
-    fn message(contents: &[Result<&[u8], (u64, u64)>], ports: &[u64]) -> TransferableMessage {
-        let content = |content: &Result<&[u8], (u64, u64)>| match content {
+    fn message(contents: &[Content<'_>], ports: &[u64]) -> TransferableMessage {
+        let content = |content: &Content<'_>| match content {
             Ok(bytes) => RelayBuffer::copy_from_slice(bytes),
             Err((id, len)) => RelayBuffer::pending_for_testing(*id, *len),
         };
         let (data, buffers) = contents.split_first().expect("a serialization");
         TransferableMessage {
-            data: content(data),
+            message: CloneableMessage {
+                data: content(data),
+                ..Default::default()
+            },
             array_buffers: buffers
                 .iter()
                 .map(|buffer| TransferredArrayBuffer {
@@ -451,7 +514,7 @@ mod tests {
         RendererMsg::PostMessageEvent {
             target: window(to),
             source: None,
-            source_origin: "https://a.test".into(),
+            source_origin: protocol::BoundedUrl::try_new("https://a.test").unwrap(),
             target_origin: None,
             message,
         }
@@ -462,6 +525,54 @@ mod tests {
             to: port(to),
             message,
         }
+    }
+
+    /// A `BroadcastChannel`'s message for `channels`: another renderer's,
+    /// whose contents are `contents` (its data, then each `ImageBitmap`'s,
+    /// as in [`message`]), or this one's own (`Err` its `local_token`).
+    fn broadcast(channels: &[u64], contents: Result<&[Content<'_>], u64>) -> RendererMsg {
+        let (local_token, message) = match contents {
+            Ok(contents) => {
+                let message = message(contents, &[]);
+                let bitmaps = message
+                    .array_buffers
+                    .into_iter()
+                    .map(|buffer| protocol::renderer::TransferredImageBitmap {
+                        width: 1,
+                        height: 1,
+                        premultiplied: true,
+                        data: buffer.data,
+                    })
+                    .collect();
+                (
+                    None,
+                    Some(CloneableMessage {
+                        image_bitmaps: bitmaps,
+                        ..message.message
+                    }),
+                )
+            }
+            Err(token) => (Some(token), None),
+        };
+        RendererMsg::BroadcastChannel(BroadcastChannelEvent::Deliver {
+            targets: protocol::BoundedVec::try_new(
+                channels
+                    .iter()
+                    .map(|&channel_id| protocol::broadcast_channel::BroadcastTarget {
+                        worker: None,
+                        channel_id,
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+            origin: protocol::BoundedUrl::try_new("https://a.test").unwrap(),
+            local_token,
+            message,
+        })
+    }
+
+    fn released_attachment(local_token: u64) -> RendererMsg {
+        RendererMsg::BroadcastChannel(BroadcastChannelEvent::ReleaseLocalAttachment { local_token })
     }
 
     /// A content's pipe, with `bytes` in it.
@@ -500,11 +611,24 @@ mod tests {
             .map(|routed| match &routed.msg {
                 RendererMsg::PostMessageEvent { message, .. }
                 | RendererMsg::PortMessage { message, .. } => Some((
-                    message.data.to_vec(),
+                    message.message.data.to_vec(),
                     message
                         .array_buffers
                         .iter()
                         .map(|buffer| buffer.data.to_vec())
+                        .collect(),
+                    message.message.locked_to_agent_cluster,
+                )),
+                // A broadcast's bitmaps, in place of buffers.
+                RendererMsg::BroadcastChannel(BroadcastChannelEvent::Deliver {
+                    message: Some(message),
+                    ..
+                }) => Some((
+                    message.data.to_vec(),
+                    message
+                        .image_bitmaps
+                        .iter()
+                        .map(|bitmap| bitmap.data.to_vec())
                         .collect(),
                     message.locked_to_agent_cluster,
                 )),
@@ -570,6 +694,81 @@ mod tests {
             ]
         );
         passes(&collector, post(1, message(&[Ok(b"later")], &[])));
+    }
+
+    #[test]
+    fn a_broadcast_waits_for_its_contents_and_what_comes_after_for_its_channels_waits_behind_it() {
+        let collector = RelayCollector::default();
+        held(
+            &collector,
+            broadcast(&[3, 5], Ok(&[Err((0, 2)), Ok(b"px"), Err((1, 1))])),
+        );
+        // For one of its channels: held, this renderer's own too, and the
+        // release of what that leaves behind it, which it needs.
+        held(&collector, broadcast(&[5], Ok(&[Ok(b"after")])));
+        held(&collector, broadcast(&[1, 3], Err(9)));
+        held(&collector, released_attachment(9));
+        // For another channel, or what another leaves: at once.
+        passes(&collector, broadcast(&[4], Ok(&[Ok(b"other")])));
+        passes(&collector, broadcast(&[4], Err(8)));
+        passes(&collector, released_attachment(8));
+        passes(&collector, post(1, message(&[Ok(b"a window's")], &[])));
+        assert!(comes(&collector, 1, b"z").is_empty());
+        let released = comes(&collector, 0, b"ab");
+        assert_eq!(
+            contents(&released),
+            [
+                Some((b"ab".to_vec(), vec![b"px".to_vec(), b"z".to_vec()], false)),
+                Some((b"after".to_vec(), vec![], false)),
+                None,
+                None,
+            ]
+        );
+        assert!(matches!(
+            released[2].msg,
+            RendererMsg::BroadcastChannel(BroadcastChannelEvent::Deliver {
+                local_token: Some(9),
+                ..
+            })
+        ));
+        assert!(matches!(
+            released[3].msg,
+            RendererMsg::BroadcastChannel(BroadcastChannelEvent::ReleaseLocalAttachment {
+                local_token: 9
+            })
+        ));
+        assert_eq!(collector.held_for_testing(), 0);
+
+        // One whose content won't come: `messageerror`, its blobs kept for
+        // the transport to let go of.
+        let blob = protocol::blob::SerializedBlob {
+            size: 1,
+            content_type: String::new(),
+            file: None,
+            data: protocol::blob::BlobDataWire::Blob {
+                id: protocol::blob::WireBlobId::Host(1),
+                offset: 0,
+                len: 1,
+            },
+        };
+        let mut with_blob = broadcast(&[3], Ok(&[Err((2, 1)), Err((3, 4))]));
+        if let RendererMsg::BroadcastChannel(BroadcastChannelEvent::Deliver {
+            message: Some(message),
+            ..
+        }) = &mut with_blob
+        {
+            message.blobs.push(blob.clone());
+        }
+        held(&collector, with_blob);
+        let released = collector.failed(3);
+        assert_eq!(contents(&released), [Some((Vec::new(), Vec::new(), true))]);
+        assert!(matches!(
+            &released[0].msg,
+            RendererMsg::BroadcastChannel(BroadcastChannelEvent::Deliver {
+                message: Some(message),
+                ..
+            }) if message.blobs == [blob]
+        ));
     }
 
     #[test]
