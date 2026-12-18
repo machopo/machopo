@@ -38,7 +38,9 @@ Linux 上的預期結果（`tests/boundary/` 的 `[expected]`）。
 | `port-message-through-the-browser` | `MessagePort` 一則 100 MiB | 送到，**Browser 的記憶體超過情境的上限** |
 | `port-messages-queued` | port 送到跨網站的 frame 之前排了 40 則 16 MiB | **pipe 被關掉**，之後的訊息不見 |
 | `port-messages-past-the-limit` | 同上，10 則 16 MiB | **pipe 被關掉** |
-| `broadcast-in-one-renderer`、`post-messages-to-a-busy-frame`、`port-messages-to-a-busy-frame`、`port-messages-unread`、`shared-worker-messages`、`stream-to-another-renderer`、`stream-to-another-renderer-unread`、`storage-events-to-another-tab`（64 KiB 的值 100 次）、`long-window-name` | | 通過 |
+| `frame-renames-itself` | 跨網站的 iframe 在一個 task 裡把 60 KiB 的名字改 10,000 次，每次不同 | **Browser 的記憶體超過情境的上限**：約 300 MiB，跟著次數長（30,000 次約 900 MiB）；Chrome 36 MiB |
+| `storage-events-near-the-quota` | 別的分頁開著同一個 area，忙 10 秒；5,000,000 個字元的值寫 100 次 | 另一個分頁少收到 `storage` 事件（67 到 86 個）：Browser 寫入的佇列滿時同一個 key 的寫入合併，已經寫在 limitations 的 Web Storage。Browser 長約 130 MiB，不跟著次數長（300 次一樣）；Chrome 100 個都收到，Browser 長約 430 MiB |
+| `broadcast-in-one-renderer`、`post-messages-to-a-busy-frame`、`port-messages-to-a-busy-frame`、`port-messages-unread`、`shared-worker-messages`、`stream-to-another-renderer`、`stream-to-another-renderer-unread`、`storage-events-to-another-tab`（64 KiB 的值 100 次）、`long-window-name`、`post-many-small-messages`、`broadcast-many-small-messages`（各 10,000 則 60 KiB） | | 通過 |
 
 ## 三家的做法
 

@@ -493,13 +493,23 @@ pub struct RemoteMainFrame {
     pub opener: Option<crate::FrameToken>,
 }
 
-/// Maximum combined `max_byte_length` (64 MiB) across all resizable
-/// `ArrayBuffer`s in a single cross-process [`TransferableMessage`], aligned
-/// with the per-port queue limit and shared-memory region limit.
+/// Maximum combined length (1 GiB) of the contents of a single
+/// cross-process [`TransferableMessage`]: its serialization, the
+/// `ArrayBuffer`s and `ImageBitmap`s it carries. Chromium has none: one
+/// message can have its receiver's renderer killed. This is a fixed number
+/// (as the renderer's collected body's), past V8's longest string, so a
+/// page under it sees what Chromium's does; a sender over it has its
+/// receiver fire `messageerror`, and a renderer that sends one anyway
+/// isn't ours.
+pub const MAX_MESSAGE_CONTENT_BYTES: u64 = 1 << 30;
+
+/// Maximum combined `max_byte_length` (1 GiB) across all resizable
+/// `ArrayBuffer`s in a single cross-process [`TransferableMessage`], as
+/// much as its contents may be ([`MAX_MESSAGE_CONTENT_BYTES`]).
 ///
 /// Guards receivers against virtual-address exhaustion because V8's public
 /// `ArrayBuffer::NewResizableBackingStore` has no fallible return path.
-pub const MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 64 << 20;
+pub const MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = MAX_MESSAGE_CONTENT_BYTES;
 
 /// Maximum combined RGBA8 pixel byte count (64 MiB) across all serialized or
 /// transferred `ImageBitmap`s in a single cross-process [`TransferableMessage`],
@@ -603,6 +613,30 @@ pub struct TransferableMessage {
 }
 
 impl TransferableMessage {
+    /// The combined length of its contents (the serialization, and each
+    /// `ArrayBuffer`'s and `ImageBitmap`'s bytes), here or to come:
+    /// what [`MAX_MESSAGE_CONTENT_BYTES`] bounds. Saturates.
+    pub fn content_len(&self) -> u64 {
+        self.contents()
+            .map(|content| u64::try_from(content.len()).unwrap_or(u64::MAX))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Its contents, in a fixed order: the serialization, then each
+    /// `ArrayBuffer`'s, then each `ImageBitmap`'s.
+    pub fn contents(&self) -> impl Iterator<Item = &crate::RelayBuffer> {
+        std::iter::once(&self.data)
+            .chain(self.array_buffers.iter().map(|buffer| &buffer.data))
+            .chain(self.image_bitmaps.iter().map(|bitmap| &bitmap.data))
+    }
+
+    /// As [`contents`](Self::contents), to fill those still to come.
+    pub fn contents_mut(&mut self) -> impl Iterator<Item = &mut crate::RelayBuffer> {
+        std::iter::once(&mut self.data)
+            .chain(self.array_buffers.iter_mut().map(|buffer| &mut buffer.data))
+            .chain(self.image_bitmaps.iter_mut().map(|bitmap| &mut bitmap.data))
+    }
+
     /// How much of the browser's memory it holds while it waits in the
     /// port router: its committed contents (not uncommitted `max_byte_length`
     /// reservations or its few fixed fields).
@@ -629,6 +663,7 @@ impl TransferableMessage {
     }
 
     /// Checks wire invariants for untrusted renderer messages:
+    /// - the contents together are within [`MAX_MESSAGE_CONTENT_BYTES`];
     /// - every resizable buffer has `max_byte_length >= data.len()`, and the
     ///   combined `max_byte_length` does not exceed
     ///   [`MAX_RESIZABLE_ARRAY_BUFFER_BYTES`];
@@ -639,6 +674,9 @@ impl TransferableMessage {
     ///   [`MAX_OFFSCREEN_CANVAS_DIMENSION`];
     /// - `internal_port_count` does not exceed `ports.len()`.
     pub fn check(&self) -> bool {
+        if self.content_len() > MAX_MESSAGE_CONTENT_BYTES {
+            return false;
+        }
         let mut total_max: u64 = 0;
         for buffer in &self.array_buffers {
             let Some(max) = buffer.max_byte_length else {
@@ -916,6 +954,20 @@ pub enum RendererMsg {
     PortClosed {
         port: crate::PortId,
         retire_epoch: u64,
+    },
+    /// The contents an earlier message said were to come in the message
+    /// numbered `id` (a [`TransferableMessage`]'s
+    /// [`RelayBuffer::pending`](crate::RelayBuffer::pending)), in a pipe
+    /// of their own; none if they won't come (their sender went): that
+    /// message fires `messageerror`. The browser sends one for each number
+    /// it gave, after the message that names it, and pulls them only
+    /// then, so its pipe holds no more than its ring. For the IO thread,
+    /// which holds the message, and what comes after it for the same
+    /// window or port, till they came. Process-level (`local_root: None`).
+    /// @boundary size=pipe; auth=browser->renderer
+    RelayContent {
+        id: u64,
+        pipe: Option<ipc::data_pipe::Consumer>,
     },
     /// The router sends this renderer no more of `port`'s messages
     /// (`ReleasePort`): those that came before this did, which it gives
@@ -3046,6 +3098,44 @@ mod tests {
         // `size()` tracks committed bytes only, not uncommitted `max_byte_length`.
         let m = msg(vec![resizable(8, 1 << 20)]);
         assert_eq!(m.size(), 8);
+    }
+
+    #[test]
+    fn transferable_message_check_bounds_its_contents_together() {
+        // Zeroed: the pages are never touched.
+        let half = usize::try_from(MAX_MESSAGE_CONTENT_BYTES / 2).unwrap();
+        let msg = |data: usize, buffer: usize, bitmap: bool| TransferableMessage {
+            data: crate::RelayBuffer::from(vec![0; data]),
+            array_buffers: vec![TransferredArrayBuffer::fixed(crate::RelayBuffer::from(
+                vec![0; buffer],
+            ))],
+            image_bitmaps: if bitmap {
+                vec![TransferredImageBitmap {
+                    width: 1,
+                    height: 1,
+                    premultiplied: true,
+                    data: crate::RelayBuffer::copy_from_slice(&[0; 4]),
+                }]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        let whole = msg(half, half, false);
+        assert_eq!(whole.content_len(), MAX_MESSAGE_CONTENT_BYTES);
+        assert!(whole.check());
+        assert_eq!(whole.contents().count(), 2);
+        // A byte more anywhere is past it.
+        assert!(!msg(half + 1, half, false).check());
+        assert!(!msg(half, half + 1, false).check());
+        let with_bitmap = msg(half, half - 4, true);
+        assert_eq!(with_bitmap.content_len(), MAX_MESSAGE_CONTENT_BYTES);
+        assert!(with_bitmap.check());
+        assert!(!msg(half, half - 3, true).check());
+        // Each, in order: the serialization, the buffers, the bitmaps.
+        let mut small = msg(1, 2, true);
+        let lens: Vec<usize> = small.contents_mut().map(|content| content.len()).collect();
+        assert_eq!(lens, [1, 2, 4]);
     }
 
     #[test]

@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<title>Rename</title>
+<script>
+// A frame of the other site that, told `go`, renames itself 10,000 times
+// in one task, each name new and 60 KiB (under the 64 KiB a name may be
+// to be copied to other processes), then says so.
+onmessage = event => {
+  if (event.data !== 'go') return;
+  const base = 'a'.repeat(60 * 1024);
+  for (let i = 0; i < 10000; i++) window.name = base + i;
+  parent.postMessage('renamed', '*');
+};
+parent.postMessage('ready', '*');
+</script>

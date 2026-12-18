@@ -2731,6 +2731,9 @@ impl RenderThread {
             | RendererMsg::PortClosed { .. }
             | RendererMsg::PortReleased { .. }
             | RendererMsg::PortLane { .. } => {}
+            // The IO thread's, which fills the message it was for with it:
+            // none reaches the main thread.
+            RendererMsg::RelayContent { .. } => {}
             RendererMsg::UpdateOpener { frame, opener } => {
                 if let Some(engine) = &mut self.engine {
                     engine.set_frame_opener(frame, opener);

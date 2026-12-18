@@ -139,6 +139,28 @@ const _: () = assert!(
     protocol::renderer::MAX_OFFSCREEN_CANVAS_DIMENSION == dom_api::MAX_OFFSCREEN_CANVAS_DIMENSION
 );
 
+/// Whether the message's contents together are within what one message
+/// may carry to another process (`MAX_MESSAGE_CONTENT_BYTES`).
+fn contents_within_limit(message: &dom_api::TransferableMessage) -> bool {
+    let lens = std::iter::once(message.data.len())
+        .chain(
+            message
+                .array_buffers
+                .iter()
+                .map(|buffer| buffer.bytes.len()),
+        )
+        .chain(
+            message
+                .image_bitmaps
+                .iter()
+                .map(|bitmap| bitmap.bytes.len()),
+        );
+    let total = lens.fold(0u64, |total, len| {
+        total.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
+    });
+    total <= protocol::renderer::MAX_MESSAGE_CONTENT_BYTES
+}
+
 fn degraded_internal_port_count(count: u32, port_len: usize) -> u32 {
     if usize::try_from(count).is_ok_and(|n| n <= port_len) {
         count
@@ -151,9 +173,10 @@ fn degraded_internal_port_count(count: u32, port_len: usize) -> u32 {
 /// together with keep-alive [`RemoteBlob`] handles that must stay alive until
 /// the wire message has been enqueued onto the browser channel.
 ///
-/// If a legitimate sender exceeds any cross-process transfer limit (resizable
-/// buffers, `ImageBitmap` pixels, `OffscreenCanvas` bounds, or serialized blob
-/// count/inline-byte limits), strips the payload and marks the message
+/// If a legitimate sender exceeds any cross-process transfer limit (contents
+/// together, resizable buffers, `ImageBitmap` pixels, `OffscreenCanvas`
+/// bounds, or serialized blob count/inline-byte limits), strips the payload
+/// and marks the message
 /// `locked_to_agent_cluster` so the receiver fires `messageerror` without
 /// terminating the sender as a bad message (exported ports stay attached so
 /// the browser router accounts for them cleanly).
@@ -171,6 +194,7 @@ pub(crate) fn to_protocol(message: dom_api::TransferableMessage) -> GuardedWireM
         )
     };
     if !usize::try_from(message.internal_port_count).is_ok_and(|n| n <= message.ports.len())
+        || !contents_within_limit(&message)
         || !dom_api::resizable_buffers_within_limit(&message.array_buffers)
         || !dom_api::image_bitmaps_within_limit(&message.image_bitmaps)
         || !dom_api::offscreen_canvases_within_limit(&message.offscreen_canvases)
@@ -1423,6 +1447,26 @@ mod tests {
         assert!(degraded.array_buffers.is_empty());
         assert!(degraded.image_bitmaps.is_empty());
         assert!(degraded.offscreen_canvases.is_empty());
+        assert_eq!(degraded.ports, vec![port]);
+
+        // Contents of 1 GiB together cross; a byte more, and the receiver
+        // has `messageerror`. (Zeroed: the pages are never touched.)
+        let half = usize::try_from(protocol::renderer::MAX_MESSAGE_CONTENT_BYTES / 2).unwrap();
+        let contents = |extra: usize| dom_api::TransferableMessage {
+            data: vec![0; half],
+            array_buffers: vec![dom_api::TransferredArrayBuffer::fixed(vec![
+                0;
+                half + extra
+            ])],
+            ports: vec![port],
+            ..Default::default()
+        };
+        assert!(contents_within_limit(&contents(0)));
+        assert!(!contents_within_limit(&contents(1)));
+        let (degraded, _) = to_protocol(contents(1));
+        assert!(degraded.check());
+        assert!(degraded.locked_to_agent_cluster);
+        assert!(degraded.data.is_empty() && degraded.array_buffers.is_empty());
         assert_eq!(degraded.ports, vec![port]);
 
         let bad_bitmap = dom_api::TransferableMessage {

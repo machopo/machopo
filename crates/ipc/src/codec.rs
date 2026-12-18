@@ -16,6 +16,11 @@
 //! And a getter ([`crate::getter::Getter`]) in a value leaves its bytes
 //! at the sending end, under a number the payload holds with their
 //! length, which reads back as a getter the other end pulls them from.
+//! And bytes one peer sends another through this end
+//! ([`crate::relay_bytes::RelayBytes`]) go in a region when there is one
+//! and are pulled when there isn't: a getter of them from the end that
+//! attaches no handles, a number the end's pender gives them from the
+//! other (the payload holds which, and the length).
 //!
 //! Both are wrappers around serde's serializer and deserializer that pass
 //! everything else through, so the regions are arguments, not state
@@ -38,6 +43,7 @@ use crate::core::region::{MIN_REGION_LEN, Memory, Pool, Table};
 use crate::data_pipe::{self, CONSUMER_NAME, Consumer};
 use crate::file::{self as open_file, FILE_NAME};
 use crate::getter::{self, GETTER_NAME, Getter};
+use crate::relay_bytes::{self, PEND_NAME, PULL_NAME, Pended, RELAY_NAME};
 use crate::shared_buffer::{self, BUFFER_NAME, HELD_NAME, LENT_NAME, Relayed};
 
 /// How deep a value read from a peer may nest: every sequence, map,
@@ -116,10 +122,30 @@ pub trait Place {
         None
     }
 
+    /// [`getter`](Self::getter), of bytes the peer is to hand on to
+    /// another peer (`RelayBytes`).
+    fn relay_getter(&mut self, bytes: Bytes) -> Option<u32> {
+        self.getter(bytes)
+    }
+
     /// The message the getter `number` was kept for isn't going: its
     /// bytes go.
     fn ungetter(&mut self, number: u32) {
         let _ = number;
+    }
+
+    /// Keeps `bytes` of another channel's peer for this one's to have
+    /// later ([`crate::relay_bytes::Pender`]): the number the message
+    /// names them by. `None` when this end pends nothing (the bytes go).
+    fn pend(&mut self, bytes: Pended) -> Option<u64> {
+        drop(bytes);
+        None
+    }
+
+    /// The message the number `id` was given for isn't going: what was
+    /// kept for it goes.
+    fn unpend(&mut self, id: u64) {
+        let _ = id;
     }
 }
 
@@ -154,6 +180,20 @@ pub trait Resolve {
     fn getter(&mut self, number: u32, len: u64) -> Result<Getter, BadMessage> {
         let _ = len;
         Err(BadMessage::UnknownGetter { getter: number })
+    }
+
+    /// [`getter`](Self::getter), of bytes the peer hands on to another
+    /// peer through this end (`RelayBytes`).
+    fn relay_getter(&mut self, number: u32, len: u64) -> Result<Getter, BadMessage> {
+        self.getter(number, len)
+    }
+
+    /// `len` bytes to come later, in a message that names `id`: only the
+    /// end that attaches no handles is sent these (the layer above waits
+    /// for them).
+    fn pending(&mut self, id: u64, len: u64) -> Result<(), BadMessage> {
+        let _ = (id, len);
+        Err(BadMessage::Rejected)
     }
 }
 
@@ -219,6 +259,7 @@ pub fn encode<T: Serialize + ?Sized>(
         piped: Vec::new(),
         relayed: Vec::new(),
         getters: Vec::new(),
+        pended: Vec::new(),
     });
     let wrapped = Wrapped {
         value,
@@ -231,8 +272,12 @@ pub fn encode<T: Serialize + ?Sized>(
         piped,
         relayed,
         getters,
+        pended,
     } = placing.into_inner();
     if written.is_err() {
+        for id in pended {
+            regions.unpend(id);
+        }
         for number in relayed {
             regions.unrelay(number);
         }
@@ -284,12 +329,15 @@ pub fn decode<T: DeserializeOwned>(
     }
 }
 
-// How a run of bytes is written: an enum of these two variants, in the
-// serializer's own encoding of one.
+// How a run of bytes is written: an enum of these variants, in the
+// serializer's own encoding of one. The last two only for bytes one peer
+// sends another (`RelayBytes`): anything else read as one is refused.
 const NAME: &str = "BigBuffer";
-const VARIANTS: &[&str] = &["Inline", "Region"];
+const VARIANTS: &[&str] = &["Inline", "Region", "Getter", "Pending"];
 const INLINE: u32 = 0;
 const REGION: u32 = 1;
+const GETTER: u32 = 2;
+const PENDING: u32 = 3;
 
 /// What one `encode` placed, to take back if the value fails after.
 struct Placing<'r> {
@@ -298,6 +346,7 @@ struct Placing<'r> {
     piped: Vec<u32>,
     relayed: Vec<u32>,
     getters: Vec<u32>,
+    pended: Vec<u64>,
 }
 
 // A `RefCell`, not `&mut`: serde hands a nested value to
@@ -333,6 +382,18 @@ impl Serialize for Raw<'_> {
 struct Ser<'a, 'r, S> {
     inner: S,
     placing: PlacingRef<'a, 'r>,
+}
+
+impl<S: Serializer> Ser<'_, '_, S> {
+    /// `len` bytes to come in a message that names `id`.
+    fn pending(self, id: u64, len: u64) -> Result<S::Ok, S::Error> {
+        let mut pending = self
+            .inner
+            .serialize_tuple_variant(NAME, PENDING, "Pending", 2)?;
+        ser::SerializeTupleVariant::serialize_field(&mut pending, &id)?;
+        ser::SerializeTupleVariant::serialize_field(&mut pending, &len)?;
+        ser::SerializeTupleVariant::end(pending)
+    }
 }
 
 macro_rules! pass_through {
@@ -441,8 +502,10 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
         // A region the peer of another channel wrote, which left itself
         // beside the value: named by its number here if its lane is to
         // this channel's peer, copied to a region of this end's if not,
-        // and into the message when there is none free.
-        if name == HELD_NAME {
+        // and, when there is none free, into the message, or, for bytes
+        // one peer sends another, pended: the peer has them later.
+        let relay = name == relay_bytes::HELD_NAME;
+        if name == HELD_NAME || relay {
             let relaying = shared_buffer::take_relaying()
                 .ok_or_else(|| ser::Error::custom("no region to send on"))?;
             let len = u32::try_from(relaying.len())
@@ -459,7 +522,15 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
                     placed
                 }
             };
+            let pended = match number {
+                None if relay => placing.regions.pend(Pended::region(relaying.clone())),
+                _ => None,
+            };
+            placing.pended.extend(pended);
             drop(placing);
+            if let Some(id) = pended {
+                return self.pending(id, u64::from(len));
+            }
             let Some(number) = number else {
                 let mut bytes = vec![0; relaying.len()];
                 let copied = {
@@ -480,6 +551,61 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
             ser::SerializeTupleVariant::serialize_field(&mut region, &number)?;
             ser::SerializeTupleVariant::serialize_field(&mut region, &len)?;
             return ser::SerializeTupleVariant::end(region);
+        }
+        // Bytes of this process's own one peer sends another, which left
+        // themselves beside the value: in a region (of the message's
+        // lane, or this end's), else kept for the peer to pull, else (at
+        // the end that sends no getters) in the message.
+        if name == PULL_NAME {
+            let bytes = relay_bytes::take_sending()
+                .ok_or_else(|| ser::Error::custom("no bytes to send"))?;
+            let mut placing = self.placing.borrow_mut();
+            if let Ok(len) = u32::try_from(bytes.len())
+                && let Some(number) = placing.regions.place(&bytes)
+            {
+                placing.placed.push(number);
+                drop(placing);
+                let mut region = self
+                    .inner
+                    .serialize_tuple_variant(NAME, REGION, "Region", 2)?;
+                ser::SerializeTupleVariant::serialize_field(&mut region, &number)?;
+                ser::SerializeTupleVariant::serialize_field(&mut region, &len)?;
+                return ser::SerializeTupleVariant::end(region);
+            }
+            let len = u64::try_from(bytes.len())
+                .map_err(|_| ser::Error::custom("bytes too long to say"))?;
+            if let Some(number) = placing.regions.relay_getter(bytes.clone()) {
+                placing.getters.push(number);
+                drop(placing);
+                let mut getter = self
+                    .inner
+                    .serialize_tuple_variant(NAME, GETTER, "Getter", 2)?;
+                ser::SerializeTupleVariant::serialize_field(&mut getter, &number)?;
+                ser::SerializeTupleVariant::serialize_field(&mut getter, &len)?;
+                return ser::SerializeTupleVariant::end(getter);
+            }
+            drop(placing);
+            let _copy = crate::trace::copy_span!("ipc::CopyToMessage", bytes.len());
+            return self
+                .inner
+                .serialize_newtype_variant(NAME, INLINE, "Inline", &Raw(&bytes));
+        }
+        // A getter of another channel's peer, which left itself beside
+        // the value: pended, for this channel's peer to have later.
+        if name == PEND_NAME {
+            let getter = relay_bytes::take_pending()
+                .ok_or_else(|| ser::Error::custom("no getter to pend"))?;
+            let len = getter.len();
+            let pended = Pended::getter(getter)
+                .ok_or_else(|| ser::Error::custom("a getter of this end's own isn't pended"))?;
+            let mut placing = self.placing.borrow_mut();
+            let id = placing
+                .regions
+                .pend(pended)
+                .ok_or_else(|| ser::Error::custom("this end pends nothing"))?;
+            placing.pended.push(id);
+            drop(placing);
+            return self.pending(id, len);
         }
         // A data pipe's consumer, which left its pipe beside the value:
         // the pipe is opened to the peer, and its number is what is
@@ -848,6 +974,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for De<'_, '_, D> {
                 visitor,
                 resolving: self.resolving,
                 hold: false,
+                relay: false,
             },
         )
     }
@@ -930,8 +1057,11 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for De<'_, '_, D> {
             return value;
         }
         // Bytes whose region isn't copied out of: the region goes beside
-        // its number to the visitor that asked by this name.
-        if name == BUFFER_NAME {
+        // its number to the visitor that asked by this name; and, for
+        // bytes one peer sends another, a getter or bytes to come beside
+        // theirs.
+        let relay = name == RELAY_NAME;
+        if name == BUFFER_NAME || relay {
             return self.inner.deserialize_enum(
                 NAME,
                 VARIANTS,
@@ -939,6 +1069,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for De<'_, '_, D> {
                     visitor,
                     resolving: self.resolving,
                     hold: true,
+                    relay,
                 },
             );
         }
@@ -1212,6 +1343,9 @@ struct Run<'a, 'r, V> {
     resolving: &'a mut Resolving<'r>,
     /// A region is handed over as it is, not copied out of.
     hold: bool,
+    /// Bytes one peer sends another: a getter, or bytes to come, may be
+    /// what is there.
+    relay: bool,
 }
 
 impl<'de, V: Visitor<'de>> Visitor<'de> for Run<'_, '_, V> {
@@ -1225,6 +1359,20 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Run<'_, '_, V> {
         match data.variant::<u32>()? {
             (INLINE, variant) => variant.newtype_variant_seed(Inline(self.visitor)),
             (REGION, variant) => variant.tuple_variant(2, self),
+            (GETTER, variant) if self.relay => variant.tuple_variant(
+                2,
+                Pulled {
+                    visitor: self.visitor,
+                    resolving: self.resolving,
+                },
+            ),
+            (PENDING, variant) if self.relay => variant.tuple_variant(
+                2,
+                ToCome {
+                    visitor: self.visitor,
+                    resolving: self.resolving,
+                },
+            ),
             _ => Err(de::Error::custom("neither in the message nor in a region")),
         }
     }
@@ -1260,6 +1408,75 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Run<'_, '_, V> {
         let mut bytes = Vec::new();
         match self.resolving.regions.resolve(number, len, &mut bytes) {
             Ok(()) => self.visitor.visit_byte_buf(bytes),
+            Err(bad) => {
+                self.resolving.bad.get_or_insert(bad);
+                Err(de::Error::custom(bad))
+            }
+        }
+    }
+}
+
+/// Bytes one peer sends another, kept by the peer: a getter of them goes
+/// beside its number to the visitor.
+struct Pulled<'a, 'r, V> {
+    visitor: V,
+    resolving: &'a mut Resolving<'r>,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for Pulled<'_, '_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a getter's number and a length")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<V::Value, A::Error> {
+        let (Some(number), Some(len)) = (seq.next_element::<u32>()?, seq.next_element::<u64>()?)
+        else {
+            return Err(de::Error::custom("a getter's number and a length"));
+        };
+        match self.resolving.regions.relay_getter(number, len) {
+            Ok(arrived) => {
+                relay_bytes::set_arriving_getter(arrived);
+                let value = self.visitor.visit_u64(u64::from(number));
+                // A visitor that isn't these bytes' took none: it goes,
+                // and the peer is told.
+                drop(relay_bytes::take_arriving());
+                value
+            }
+            Err(bad) => {
+                self.resolving.bad.get_or_insert(bad);
+                Err(de::Error::custom(bad))
+            }
+        }
+    }
+}
+
+/// Bytes one peer sends another, to come in a message of their own: the
+/// number that message names goes beside to the visitor.
+struct ToCome<'a, 'r, V> {
+    visitor: V,
+    resolving: &'a mut Resolving<'r>,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for ToCome<'_, '_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the number of the message bytes come in, and a length")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<V::Value, A::Error> {
+        let (Some(id), Some(len)) = (seq.next_element::<u64>()?, seq.next_element::<u64>()?) else {
+            return Err(de::Error::custom("a number and a length"));
+        };
+        match self.resolving.regions.pending(id, len) {
+            Ok(()) => {
+                relay_bytes::set_arriving_pending(id, len);
+                let value = self.visitor.visit_u64(id);
+                drop(relay_bytes::take_arriving());
+                value
+            }
             Err(bad) => {
                 self.resolving.bad.get_or_insert(bad);
                 Err(de::Error::custom(bad))

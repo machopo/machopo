@@ -1,13 +1,4 @@
-# Six `postMessage()` of 60 MiB to a frame of another site at once: 360 MiB
-# queued is past what the renderer's channel may have, so it ends itself.
+# Six `postMessage()` of 60 MiB to a frame of another site at once: 360 MiB,
+# past what the regions hold, so the later ones stay with the sender and are
+# pulled after their messages; none waits in the browser or the channel.
 page = "post-messages-at-once.html"
-
-[expected]
-result = ["renderer-gone:page:abnormal:QueueFull", "page:6 messages of 60 MiB to a frame of another site", "not-done"]
-limitation = "隔離"
-
-# Over Mach IPC on Apple Silicon, the browser drains the sender's channel
-# before its 256 MiB send queue fills, so all six messages arrive while the
-# browser grows by ~370 MiB (5 of 5 runs on the ci build, 2026-12-14).
-[expected.mac]
-result = ["browser-memory"]

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<title>Broadcast many small messages</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const got = new BroadcastChannel('boundary-got');
+  const ready = message(got, data => data === 'ready');
+  tab('/pages/broadcast-counter.html');
+  await expect('the other tab is ready', ready.then(() => 'ready'), 'ready', 10);
+  const all = message(got, data => data !== 'ready').then(event => event.data);
+  const channel = new BroadcastChannel('boundary');
+  for (let i = 0; i < 10000; i++) channel.postMessage(new ArrayBuffer(60 * 1024));
+  await expect('a receiver in another tab gets 10,000 messages of 60 KiB', all, '10000', 45);
+  done();
+})();
+</script>

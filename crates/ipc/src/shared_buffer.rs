@@ -147,6 +147,11 @@ impl Relayed {
     pub(crate) fn memory(&self) -> &Mapped {
         &self.0.memory
     }
+
+    /// The region as the buffer a message brought.
+    pub(crate) fn into_buffer(self) -> SharedBuffer {
+        SharedBuffer(Repr::Held(self.0))
+    }
 }
 
 impl Drop for Held {
@@ -408,6 +413,31 @@ impl Serialize for Raw<'_> {
     }
 }
 
+impl SharedBuffer {
+    /// A region the peer wrote, as a message brought it: `None` for any
+    /// other buffer.
+    pub(crate) fn relayed(&self) -> Option<Relayed> {
+        match &self.0 {
+            Repr::Held(held) => Some(Relayed(held.clone())),
+            Repr::Own(_) | Repr::Lent(_) => None,
+        }
+    }
+}
+
+/// `relayed` beside the value, for the codec, as a newtype struct of
+/// `name` (what tells the codec which way it goes on): any other
+/// serializer is refused.
+pub(crate) fn serialize_relayed<S: Serializer>(
+    relayed: Relayed,
+    serializer: S,
+    name: &'static str,
+) -> Result<S::Ok, S::Error> {
+    RELAYING.with(|relaying| *relaying.borrow_mut() = Some(relayed));
+    let written = serializer.serialize_newtype_struct(name, &OnlyInAMessage);
+    drop(take_relaying());
+    written
+}
+
 /// The process's own bytes are written as any bytes are. A region this
 /// end wrote goes to the message of its own channel that takes it, once:
 /// any other serializer, another channel and a second message are
@@ -425,12 +455,7 @@ impl Serialize for SharedBuffer {
             // that channel's peer, copied otherwise. Only a channel's
             // codec takes it; what it leaves is dropped here.
             Repr::Held(held) => {
-                RELAYING.with(|relaying| {
-                    *relaying.borrow_mut() = Some(Relayed(held.clone()));
-                });
-                let written = serializer.serialize_newtype_struct(HELD_NAME, &OnlyInAMessage);
-                drop(take_relaying());
-                return written;
+                return serialize_relayed(Relayed(held.clone()), serializer, HELD_NAME);
             }
         };
         if lent.sent.swap(true, Ordering::AcqRel) {

@@ -143,6 +143,8 @@ struct Harness {
     begin_frames: BeginFrameSource,
     clients: HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
     frame_time: f64,
+    /// The loads finished that were delivered to the renderers, for the
+    /// automation observers ([`Harness::keep_delivered`]).
     delivered: Vec<(TabId, RendererHostMsg)>,
 }
 
@@ -230,6 +232,18 @@ impl Harness {
         }
     }
 
+    /// Keeps the loads finished of what was delivered; the rest goes, as
+    /// the shell's loop lets it go once its observers saw it: kept, what a
+    /// message posted carries would be held from its sender, which waits
+    /// for it to be let go before it ends.
+    fn keep_delivered(&mut self, delivered: Vec<(TabId, RendererHostMsg)>) {
+        self.delivered.extend(
+            delivered
+                .into_iter()
+                .filter(|(_, msg)| matches!(msg, RendererHostMsg::DidFinishLoad { .. })),
+        );
+    }
+
     fn until(&mut self, mut done: impl FnMut(&BrowserView) -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         while !done(&self.view) {
@@ -248,7 +262,7 @@ impl Harness {
             {
                 Ok((tab, event)) => {
                     let delivered = self.view.on_contents_event(tab, event);
-                    self.delivered.extend(delivered);
+                    self.keep_delivered(delivered);
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -386,7 +400,7 @@ fn run_browser_view_oopif_crash_and_shutdown(launcher: RendererLauncher) {
         assert!(!remaining.is_zero(), "timed out waiting for main DidFinishLoad");
         if let Ok((tab, event)) = h.host.recv_timeout(remaining.min(Duration::from_millis(20))) {
             let delivered = h.view.on_contents_event(tab, event);
-            h.delivered.extend(delivered);
+            h.keep_delivered(delivered);
         }
     }
     // Every `DidFinishLoad` forwarded to automation observers must match the
@@ -5814,6 +5828,407 @@ fn oopif_frame_in_a_popup_reaches_the_opener_in_process() {
 #[test]
 fn oopif_frame_in_a_popup_reaches_the_opener_multi_process() {
     run_oopif_frame_in_a_popup_reaches_the_opener(multi_process());
+}
+
+/// A window of another site posts its opener two buffers no region has
+/// room for (each stays with it, to be pulled after its message), then
+/// closes itself at once: its renderer, asked to end, waits till both are
+/// pulled, and the opener has them whole, in order.
+#[test]
+fn a_popup_that_closes_as_it_posts_what_no_region_holds_has_it_come_whole_multi_process() {
+    const MIB: usize = 80;
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} const got = []; \
+                     addEventListener('messageerror', () => got.push('error')); \
+                     addEventListener('message', e => {{ const bytes = new Uint8Array(e.data.buffer); \
+                       let whole = bytes.length === e.data.mib << 20; \
+                       for (let i = 0; whole && i < bytes.length; i += 4096) \
+                         whole = bytes[i] === ((i >> 12) + e.data.n) % 251; \
+                       got.push([e.data.n, whole].join(':')); \
+                       if (got.length === 2) say('got', got.join()); }}); \
+                     open('/popup', 'pop');</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>landed</title><script> \
+                    for (const n of [1, 2]) {{ const bytes = new Uint8Array({MIB} << 20); \
+                       for (let i = 0; i < bytes.length; i += 4096) bytes[i] = ((i >> 12) + n) % 251; \
+                       opener.postMessage({{n, mib: {MIB}, buffer: bytes.buffer}}, '*', [bytes.buffer]); }} \
+                     close();</script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(multi_process());
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|view| reported(&srv, "got").is_some() && view.tab_count() == 1);
+    assert_eq!(
+        reported(&srv, "got").as_deref(),
+        Some("1%3Atrue%2C2%3Atrue")
+    );
+    h.shutdown();
+}
+
+/// What a frame of another site does with the messages its parent posts
+/// it, `ready` once it listens: each buffer's `n` and whether it is all
+/// there (`mib` long, every 4096th byte `(i / 4096 + n) % 251`), or `error`
+/// for a `messageerror`, till `end`, then all of it said as `got`.
+const RECEIVER: &str = "<!doctype html><title>frame</title><script>\
+    const got = []; const say = what => { new Image().src = '/report?got=' + encodeURIComponent(what); }; \
+    addEventListener('messageerror', () => got.push('error')); \
+    addEventListener('message', e => { if (e.data === 'end') { got.push('end'); say(got.join()); return; } \
+      const bytes = new Uint8Array(e.data.buffer); let whole = bytes.length === e.data.mib * 1048576; \
+      for (let i = 0; whole && i < bytes.length; i += 4096) whole = bytes[i] === ((i >> 12) + e.data.n) % 251; \
+      got.push([e.data.n, whole].join(':')); }); \
+    parent.postMessage('ready', '*');</script>";
+
+/// A page of `a.test` whose frame of `b.test` is [`RECEIVER`]: once the
+/// frame is ready, `post` runs (with `frame`, the frame's window, and
+/// `buffer(n, mib)`, which makes one as the frame checks it), then `end`
+/// is posted. What the frame said.
+fn post_to_a_frame_of_another_site(post: &str) -> String {
+    let srv = server(&[
+        ("/frame", Route::ok("text/html", RECEIVER)),
+        ("/report", Route::ok("image/png", "")),
+    ]);
+    let page = format!(
+        "<!doctype html><title>top</title><iframe src='{}'></iframe><script>\
+         const buffer = (n, mib) => {{ const bytes = new Uint8Array(mib * 1048576); \
+           for (let i = 0; i < bytes.length; i += 4096) bytes[i] = ((i >> 12) + n) % 251; \
+           return bytes.buffer; }}; \
+         addEventListener('message', e => {{ if (e.data !== 'ready') return; \
+           const frame = e.source; {post} frame.postMessage('end', '*'); }});</script>",
+        srv.url_for_host("b.test", "/frame"),
+    );
+    let top_srv = server(&[("/", Route::ok("text/html", page))]);
+    let mut h = Harness::start(multi_process());
+    h.view.navigate(&top_srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "got").is_some());
+    let got = reported(&srv, "got").expect("what the frame got");
+    h.shutdown();
+    got.replace("%3A", ":").replace("%2C", ",")
+}
+
+/// Six buffers no region has room for at once, posted in one task, then a
+/// small message: each comes whole, and in order, the small one last.
+#[test]
+fn posts_more_than_the_regions_hold_come_whole_and_in_order_multi_process() {
+    assert_eq!(
+        post_to_a_frame_of_another_site(
+            "for (let n = 1; n <= 6; n++) { const b = buffer(n, 60); \
+             frame.postMessage({n, mib: 60, buffer: b}, '*', [b]); }"
+        ),
+        "1:true,2:true,3:true,4:true,5:true,6:true,end"
+    );
+}
+
+/// A buffer of a byte past what one message may carry is `messageerror`
+/// at the frame, and what comes after it comes.
+#[test]
+fn a_post_past_what_a_message_may_carry_is_messageerror_multi_process() {
+    assert_eq!(
+        post_to_a_frame_of_another_site(
+            "const b = new ArrayBuffer(1073741825); \
+             frame.postMessage({n: 1, mib: 1024, buffer: b}, '*', [b]);"
+        ),
+        "error,end"
+    );
+}
+
+/// Sends `signal` (`STOP`, `CONT`) to process `pid`, as the `kill` command
+/// does (the tests have no `unsafe` for `libc::kill`).
+#[cfg(unix)]
+fn signal(pid: u32, signal: &str) {
+    let status = Command::new("kill")
+        .args([&format!("-{signal}"), &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(status.success(), "kill -{signal} {pid}");
+}
+
+/// A process stopped (`STOP`) till this is dropped: then it goes on, even
+/// as a test fails (or its browser would wait for it for good).
+#[cfg(unix)]
+struct Stopped(u32);
+
+#[cfg(unix)]
+impl Stopped {
+    fn new(pid: u32) -> Self {
+        signal(pid, "STOP");
+        Self(pid)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        signal(self.0, "CONT");
+    }
+}
+
+/// Whether process `pid` is gone: not there, or a zombie its parent hasn't
+/// waited for.
+#[cfg(unix)]
+fn process_gone(pid: u32) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps runs");
+    let stat = String::from_utf8_lossy(&out.stdout);
+    stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+}
+
+/// A window of another site posts its opener two buffers no region holds
+/// and closes itself while the opener reads nothing (its renderer
+/// stopped): the window's renderer, asked to end, waits for them to be
+/// pulled, and is there still a while after (were it not to wait, it
+/// would be gone in that while, and they would come short); once the
+/// opener goes on, it has them whole.
+#[cfg(unix)]
+#[test]
+fn a_popup_that_closes_waits_for_what_it_posted_to_be_pulled_multi_process() {
+    a_popup_that_goes_waits_for_what_it_posted("close();", |view, _| view.tab_count() == 1);
+}
+
+/// As [`a_popup_that_closes_waits_for_what_it_posted_to_be_pulled_multi_process`],
+/// the window going to another site instead: its renderer, told to
+/// unload, is given longer than an unload's while it holds them.
+#[cfg(unix)]
+#[test]
+fn a_popup_that_goes_to_another_site_waits_for_what_it_posted_to_be_pulled_multi_process() {
+    a_popup_that_goes_waits_for_what_it_posted(
+        "location = other('c.test') + '/away';",
+        |_, srv| reported(srv, "away").is_some(),
+    );
+}
+
+/// The window posts, then does `goes`; its renderer was asked to end once
+/// `asked`.
+#[cfg(unix)]
+fn a_popup_that_goes_waits_for_what_it_posted(
+    goes: &str,
+    asked: impl Fn(&BrowserView, &TestServer) -> bool,
+) {
+    let go = net::test_server::Gate::new();
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} const got = []; \
+                     const done = () => {{ if (got.length === 2) say('got', got.join()); }}; \
+                     addEventListener('messageerror', () => {{ got.push('error'); done(); }}); \
+                     addEventListener('message', e => {{ const bytes = new Uint8Array(e.data.b); \
+                       let whole = bytes.length === 80 * 1048576; \
+                       for (let i = 0; whole && i < bytes.length; i += 4096) \
+                         whole = bytes[i] === ((i >> 12) + e.data.n) % 251; \
+                       got.push([e.data.n, whole].join(':')); done(); }}); \
+                     open('/popup', 'pop');</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>landed</title><script>{SAY} say('ready', 1); \
+                     fetch('/go').then(() => {{ \
+                       for (const n of [1, 2]) {{ const bytes = new Uint8Array(80 * 1048576); \
+                         for (let i = 0; i < bytes.length; i += 4096) bytes[i] = ((i >> 12) + n) % 251; \
+                         opener.postMessage({{n, b: bytes.buffer}}, '*', [bytes.buffer]); }} \
+                       {goes} }});</script>"
+                ),
+            ),
+        ),
+        (
+            "/away",
+            Route::ok(
+                "text/html",
+                format!("<!doctype html><title>away</title><script>{SAY} say('away', 1);</script>"),
+            ),
+        ),
+        ("/go", Route::ok("text/plain", "go").held(&go)),
+    ]);
+    let mut h = Harness::start(multi_process());
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|view| reported(&srv, "ready").is_some() && view.tab_count() == 2);
+    let opener = h
+        .view
+        .contents(TabId(0))
+        .and_then(|contents| contents.renderer_pid(h.view.hosts()))
+        .expect("the opener's process");
+    let popup = h
+        .view
+        .tabs()
+        .map(WebContents::tab)
+        .find(|&tab| tab != TabId(0))
+        .expect("the popup");
+    let sender = h
+        .view
+        .contents(popup)
+        .and_then(|contents| contents.renderer_pid(h.view.hosts()))
+        .expect("the popup's process");
+    let stopped = Stopped::new(opener);
+    go.open();
+    h.until(|view| asked(view, &srv));
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(1) {
+        assert!(
+            !process_gone(sender),
+            "the popup's renderer went with what it posted not pulled"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(stopped);
+    h.until(|_| reported(&srv, "got").is_some());
+    assert_eq!(
+        reported(&srv, "got").as_deref(),
+        Some("1%3Atrue%2C2%3Atrue")
+    );
+    h.until(|_| process_gone(sender));
+    // As they were let go, not as its wait ran out (5 seconds).
+    assert!(
+        since.elapsed() < Duration::from_secs(4),
+        "the popup's renderer went {:?} after it was asked",
+        since.elapsed()
+    );
+    h.shutdown();
+}
+
+/// A window of another site posts its opener four buffers no region holds,
+/// and crashes before the opener read any of them (its renderer stopped
+/// meanwhile): the two being pulled come short, the two queued as none,
+/// and the opener has `messageerror` for each, in order, none held for
+/// good.
+#[cfg(unix)]
+#[test]
+fn what_a_popup_crashed_before_it_was_pulled_is_messageerror_multi_process() {
+    let go = net::test_server::Gate::new();
+    let srv = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>top</title><script>{SAY} const got = []; \
+                     const done = () => {{ if (got.length === 4) say('got', got.join()); }}; \
+                     addEventListener('messageerror', () => {{ got.push('error'); done(); }}); \
+                     addEventListener('message', e => {{ got.push(e.data.n); done(); }}); \
+                     open('/popup', 'pop');</script>"
+                ),
+            ),
+        ),
+        ("/report", Route::ok("image/png", "")),
+        (
+            "/popup",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>popup</title><script>{SAY} \
+                     location = other('b.test') + '/landed';</script>"
+                ),
+            ),
+        ),
+        // Posts once the test says go, then a message to its frame of a
+        // third site, which the browser hands on after the four.
+        (
+            "/landed",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>landed</title><script>{SAY} \
+                     const frame = document.createElement('iframe'); \
+                     frame.src = other('c.test') + '/witness'; \
+                     frame.onload = () => {{ say('ready', 1); fetch('/go').then(() => {{ \
+                       for (let n = 1; n <= 4; n++) {{ const b = new ArrayBuffer(80 * 1048576); \
+                         opener.postMessage({{n, b}}, '*', [b]); }} \
+                       frame.contentWindow.postMessage(4, '*'); }}); }}; \
+                     document.documentElement.appendChild(frame);</script>"
+                ),
+            ),
+        ),
+        ("/go", Route::ok("text/plain", "go").held(&go)),
+        (
+            "/witness",
+            Route::ok(
+                "text/html",
+                format!(
+                    "<!doctype html><title>witness</title><script>{SAY} \
+                     addEventListener('message', e => say('handed', e.data));</script>"
+                ),
+            ),
+        ),
+    ]);
+    let mut h = Harness::start(multi_process());
+    h.view.navigate(&srv.url_for_host("a.test", "/"));
+    h.until(|_| reported(&srv, "ready").is_some());
+    let opener = h
+        .view
+        .contents(TabId(0))
+        .and_then(|contents| contents.renderer_pid(h.view.hosts()))
+        .expect("the opener's process");
+    let popup = h
+        .view
+        .tabs()
+        .map(WebContents::tab)
+        .find(|&tab| tab != TabId(0))
+        .expect("the popup");
+    let sender = h
+        .view
+        .contents(popup)
+        .and_then(|contents| contents.renderer_pid(h.view.hosts()))
+        .expect("the popup's process");
+    // The opener reads nothing till the sender is gone.
+    let stopped = Stopped::new(opener);
+    go.open();
+    h.until(|_| reported(&srv, "handed").is_some());
+    h.view
+        .update_contents(popup, |contents, hosts| {
+            contents.navigate(hosts, "about:crash")
+        })
+        .expect("the popup's contents");
+    h.until(|_| process_gone(sender));
+    drop(stopped);
+    h.until(|_| reported(&srv, "got").is_some());
+    assert_eq!(
+        reported(&srv, "got").as_deref(),
+        Some("error%2Cerror%2Cerror%2Cerror")
+    );
+    h.shutdown();
 }
 
 /// A window that went to another site goes on to a third: the page that

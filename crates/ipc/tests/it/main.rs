@@ -31,6 +31,7 @@ mod pipe_in_message;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod process_channel;
 mod region_fuzz;
+mod relay_bytes;
 #[cfg(target_os = "macos")]
 mod rendezvous;
 mod shared_buffer;

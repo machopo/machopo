@@ -1,0 +1,4 @@
+# Ten thousand `BroadcastChannel` messages of 60 KiB (each in its message)
+# to one receiver in another tab, in one task: about 586 MiB through the
+# browser.
+page = "broadcast-many-small-messages.html"

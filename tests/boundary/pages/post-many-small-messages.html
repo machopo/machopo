@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>Post many small messages</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const ready = message(window, data => data === 'ready');
+  const counter = await frame(OTHER + '/pages/count.html?n=10000');
+  await ready;
+  const all = message(window, data => data !== 'ready').then(event => event.data);
+  for (let i = 0; i < 10000; i++) counter.contentWindow.postMessage(new ArrayBuffer(60 * 1024), '*');
+  await expect('10,000 messages of 60 KiB to a frame of another site', all, '10000', 45);
+  done();
+})();
+</script>

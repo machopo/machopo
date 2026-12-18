@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<title>Storage events near the quota</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  localStorage.clear();
+  const ready = new Promise(resolve => addEventListener('storage', event => { if (event.key === 'ready') resolve(); }));
+  tab('storage-tab.html');
+  await ready;
+  // Five million characters: 10,000,000 bytes as the quota counts them (two
+  // bytes each), just under its 10 MiB; each event carries the old value and
+  // the new one.
+  const value = 'a'.repeat(5000000);
+  for (let i = 0; i < 100; i++) localStorage.setItem('k', value + i);
+  // The other tab says it is done.
+})();
+</script>

@@ -462,13 +462,13 @@ fn resizable_array_buffer_and_length_tracking_views_survive_cross_process_transf
 #[test]
 fn over_limit_cross_process_resizable_buffer_degrades_to_messageerror_and_keeps_ports() {
     let (mut engine, root, token, router) = subframe();
-    // Single buffer exceeding 64 MiB maxByteLength (0 bytes committed).
+    // Single buffer exceeding 1 GiB maxByteLength (0 bytes committed).
     let single = posted(
         &mut engine,
         root,
         &router,
         "(() => {
-            const ab = new ArrayBuffer(0, { maxByteLength: (64 * 1024 * 1024) + 1 });
+            const ab = new ArrayBuffer(0, { maxByteLength: (1024 * 1024 * 1024) + 1 });
             const ch = new MessageChannel();
             parent.postMessage({ ab, port: ch.port1 }, '*', [ab, ch.port1]);
         })()",
@@ -478,14 +478,14 @@ fn over_limit_cross_process_resizable_buffer_degrades_to_messageerror_and_keeps_
     assert!(single.array_buffers.is_empty());
     assert_eq!(single.ports.len(), 1);
 
-    // Two 33 MiB buffers whose combined maxByteLength exceeds 64 MiB.
+    // Two 513 MiB buffers whose combined maxByteLength exceeds 1 GiB.
     let combined = posted(
         &mut engine,
         root,
         &router,
         "(() => {
-            const a = new ArrayBuffer(0, { maxByteLength: 33 * 1024 * 1024 });
-            const b = new ArrayBuffer(0, { maxByteLength: 33 * 1024 * 1024 });
+            const a = new ArrayBuffer(0, { maxByteLength: 513 * 1024 * 1024 });
+            const b = new ArrayBuffer(0, { maxByteLength: 513 * 1024 * 1024 });
             parent.postMessage([a, b], '*', [a, b]);
         })()",
     );

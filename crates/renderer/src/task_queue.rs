@@ -28,6 +28,7 @@ use protocol::request::{ReplyWay, RequestFailure, RequestIds, RequestRoute};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
 use crate::body_collector::{Answer, BodyCollector, LoadId};
+use crate::relay_collector::RelayCollector;
 
 /// One task for the renderer main thread.
 pub(crate) enum MainThreadTask {
@@ -389,6 +390,9 @@ pub struct MainThreadScheduler {
     /// The bodies collected where they arrive, for loads whose threads
     /// take them whole: what the browser sends of them stops here.
     bodies: BodyCollector,
+    /// Other renderers' messages whose contents come after them, held
+    /// where they arrive till they came, and what comes behind them.
+    relays: RelayCollector,
     /// Batched credit accumulator for variable-sized `IdbClientEvent` payloads
     /// read on the renderer IO thread (or in-process delivery thread), flushed
     /// back to the browser as `IdbHostRequest::AckResults`.
@@ -1188,6 +1192,7 @@ impl MainThreadScheduler {
     pub(crate) fn close(&self) {
         self.state.close();
         self.bodies.close();
+        self.relays.close();
     }
 }
 
@@ -1378,17 +1383,57 @@ impl RendererSender {
             Err(msg) => msg,
         };
         let msg = match msg {
-            // The renderer ends: no body is to be handed over.
+            // The renderer ends: no body or message is to be handed over.
             RendererMsg::Shutdown => {
                 scheduler.bodies.close();
+                scheduler.relays.close();
                 RendererMsg::Shutdown
+            }
+            RendererMsg::RelayContent { id, pipe } => {
+                let released = match pipe {
+                    Some(pipe) => Self::relay(scheduler, id, pipe),
+                    None => scheduler.relays.failed(id),
+                };
+                Self::route_released(scheduler, released);
+                return Ok(());
             }
             msg => match scheduler.bodies.on_message(msg) {
                 Some(msg) => msg,
                 None => return Ok(()),
             },
         };
-        Self::route_locally(scheduler, local_root, msg)
+        match scheduler.relays.on_message(local_root, msg) {
+            Some(Routed { local_root, msg }) => Self::route_locally(scheduler, local_root, msg),
+            None => Ok(()),
+        }
+    }
+
+    /// Hands content `id`, which comes by `pipe`, to the relay collector.
+    fn relay(
+        scheduler: &Arc<MainThreadScheduler>,
+        id: u64,
+        pipe: Consumer,
+    ) -> Vec<Routed<RendererMsg>> {
+        // Not the scheduler itself: the pipe, which the collector keeps,
+        // keeps what it calls.
+        let collector = Arc::downgrade(scheduler);
+        let on_readable = move || {
+            if let Some(scheduler) = collector.upgrade() {
+                let released = scheduler.relays.read(id);
+                Self::route_released(&scheduler, released);
+            }
+        };
+        scheduler.relays.start(id, pipe, on_readable)
+    }
+
+    /// Routes what the relay collector let go, in order.
+    fn route_released(scheduler: &MainThreadScheduler, released: Vec<Routed<RendererMsg>>) {
+        for Routed { local_root, msg } in released {
+            match Self::route_locally(scheduler, local_root, msg) {
+                // A thread that has gone takes nothing.
+                Ok(()) | Err(RendererGone) => {}
+            }
+        }
     }
 
     /// Hands load `load`'s body, for `answer`, to the collector: what to
@@ -1811,6 +1856,57 @@ impl RendererReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message whose contents come after it is held where it arrives,
+    /// with what comes after it for the same window, and handed on whole
+    /// as the last of its pipe is written.
+    #[test]
+    fn a_message_whose_contents_come_after_it_is_handed_on_whole_with_what_followed() {
+        let (to_main, _to_compositor, receiver) = crate::channel();
+        let post = |data| RendererMsg::PostMessageEvent {
+            target: LocalFrameToken([1; 16]),
+            source: None,
+            source_origin: "https://a.test".into(),
+            target_origin: None,
+            message: protocol::renderer::TransferableMessage {
+                data,
+                ..Default::default()
+            },
+        };
+        to_main
+            .send(None, post(protocol::RelayBuffer::pending_for_testing(0, 4)))
+            .unwrap();
+        to_main
+            .send(None, post(protocol::RelayBuffer::copy_from_slice(b"next")))
+            .unwrap();
+        let (mut producer, consumer) = ipc::data_pipe::create(64);
+        to_main
+            .send(
+                None,
+                RendererMsg::RelayContent {
+                    id: 0,
+                    pipe: Some(consumer),
+                },
+            )
+            .unwrap();
+        producer
+            .try_write(bytes::Bytes::from_static(b"ab"))
+            .unwrap();
+        assert!(receiver.drain_browser_messages_for_testing().is_empty());
+        producer
+            .try_write(bytes::Bytes::from_static(b"cd"))
+            .unwrap();
+        drop(producer);
+        let got: Vec<Vec<u8>> = receiver
+            .drain_browser_messages_for_testing()
+            .into_iter()
+            .map(|(_, msg)| match msg {
+                RendererMsg::PostMessageEvent { message, .. } => message.data.to_vec(),
+                msg => panic!("{msg:?}"),
+            })
+            .collect();
+        assert_eq!(got, [b"abcd".to_vec(), b"next".to_vec()]);
+    }
 
     /// A body that comes by its pipe is collected where it arrives: the
     /// main thread is handed it whole, once, whichever of the pipe's end

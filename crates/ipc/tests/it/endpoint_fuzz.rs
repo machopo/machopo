@@ -8,13 +8,15 @@
 //! makes for the child to write) and lets them go, and hands what the
 //! child sends in
 //! shared memory on to another child, one of ours, to which the child
-//! has a lane. Whatever comes, the host doesn't panic or read outside a
+//! has a lane, and what it sends as bytes for another child (pended to
+//! the other child when they are the child's to pull, then pulled).
+//! Whatever comes, the host doesn't panic or read outside a
 //! region (the fuzzer runs with ASan), once it says the channel is over
 //! it hands nothing more up and sends nothing, and the channel to the
 //! other child goes on: what it reads is what the host handed on. The tests here replay `fuzz/regressions/endpoint/`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use ipc::core::channel::{self, Gone, MAX_QUEUED_BYTES};
@@ -25,6 +27,7 @@ use ipc::data_pipe::{self, Consumer};
 use ipc::endpoint::{self, Config, Endpoint, Event, Handler, Link, Received, SendError};
 use ipc::getter::{Getter, ReadError};
 use ipc::local::{self, Local};
+use ipc::relay_bytes::{Pended, Pender, RelayBytes};
 use ipc::shared_buffer::SharedBuffer;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +47,32 @@ enum Msg {
     Shared(SharedBuffer),
     /// Bytes the child keeps for the host to pull.
     Pulled(Getter),
+    /// Bytes for the other child: the host hands them on, pended when
+    /// they are the child's to pull.
+    Relayed(RelayBytes),
+}
+
+/// What the host keeps of what it hands on to the other child with no
+/// region for it, till the loop opens it.
+#[derive(Default)]
+struct Keeper(Mutex<Vec<(u64, Pended)>>, Mutex<u64>);
+
+impl Pender for Keeper {
+    fn pend(&self, bytes: Pended) -> Result<u64, Pended> {
+        let mut next = self.1.lock().unwrap();
+        let id = *next;
+        *next += 1;
+        self.0.lock().unwrap().push((id, bytes));
+        Ok(id)
+    }
+
+    fn unpend(&self, id: u64) -> Option<Pended> {
+        let mut kept = self.0.lock().unwrap();
+        let i = kept.iter().position(|(kept, _)| *kept == id)?;
+        Some(kept.swap_remove(i).1)
+    }
+
+    fn sent(&self, _: &[u64]) {}
 }
 
 #[derive(Default)]
@@ -63,10 +92,26 @@ struct Reader(Vec<usize>);
 
 impl Handler<Local> for Reader {
     fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
-        if let Msg::Shared(buffer) = message.decode::<Msg>()? {
-            let mut bytes = vec![0; buffer.len()];
-            assert!(buffer.copy_to(0, &mut bytes));
-            self.0.push(bytes.len());
+        match message.decode::<Msg>()? {
+            Msg::Shared(buffer) => {
+                let mut bytes = vec![0; buffer.len()];
+                assert!(buffer.copy_to(0, &mut bytes));
+                self.0.push(bytes.len());
+            }
+            // In the message or a region, or to come.
+            Msg::Relayed(data) => {
+                if let Some(buffer) = data.buffer() {
+                    let mut bytes = vec![0; buffer.len()];
+                    assert!(buffer.copy_to(0, &mut bytes));
+                } else {
+                    assert!(
+                        data.pending().is_some(),
+                        "{data:?} isn't the host's to send"
+                    );
+                }
+                self.0.push(data.len() as usize);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -143,6 +188,15 @@ impl Handler<Local> for Counter {
         }
         if let (Msg::Shared(buffer), Some(forward)) = (&msg, &self.forward) {
             self.forwarded.push(buffer.len());
+            forward
+                .send(0, &msg)
+                .expect("the channel between two ends of ours");
+        }
+        // Each goes: in a region, or the message, or pended (the pender
+        // takes all it is given).
+        if let (Msg::Relayed(data), Some(forward)) = (&msg, &self.forward) {
+            assert!(data.pending().is_none());
+            self.forwarded.push(data.len() as usize);
             forward
                 .send(0, &msg)
                 .expect("the channel between two ends of ours");
@@ -231,6 +285,8 @@ fn run_counting(data: &[u8]) -> (usize, u64, u64) {
     let (to_reader, reader) = local::pair(None);
     let mut to_reader = Ours::new(to_reader, true, Counter::default());
     let mut reader = Ours::new(reader, false, Reader::default());
+    let keeper = Arc::new(Keeper::default());
+    assert!(to_reader.link.set_pender(keeper.clone()));
     host.open_lane(0, &to_reader.link);
     let mut counter = Counter {
         forward: Some(to_reader.link.clone()),
@@ -400,6 +456,24 @@ fn run_counting(data: &[u8]) -> (usize, u64, u64) {
             handles.clear();
             // And so do the other child and the host's end to it.
             while to_reader.turn() | reader.turn() {}
+        }
+        // What was pended is opened: read out of the region the child
+        // wrote, or pulled from it.
+        let pended = std::mem::take(&mut *keeper.0.lock().unwrap());
+        for (_, pended) in pended {
+            let len = pended.len();
+            match pended.open() {
+                Ok(reader) => pulls.push(Pulling {
+                    reader,
+                    asked: len,
+                    read: 0,
+                }),
+                Err(ReadError::Refused) if gone.is_none() => {
+                    assert_no_pulled_ring_for(&host, len);
+                }
+                Err(ReadError::Refused) => {}
+                Err(ReadError::OutOfRange) => panic!("all {len} bytes are the getter's"),
+            }
         }
         // The pulls are read as far as they go: never past what was asked.
         pulls.retain_mut(|pull| {
@@ -640,6 +714,33 @@ fn seeds_run() {
         step(7, 1, &[]),
     ];
     assert_eq!(run_counting(&pulled.concat()).2, 250);
+    // The child sends bytes for the other child as one of ours does: a
+    // getter of 200 (`Msg::Relayed`, the run's variant, its number and
+    // length), which the host hands on, pended, and pulls; then bytes of
+    // a region the host granted (the second it made: the pull's ring was
+    // the first). And bytes to come, which only the host sends.
+    let relayed = [
+        step(0, 0, &[7, 2, 0, 0xc8, 0x01]),
+        step(
+            0,
+            4,
+            &control(Control::PipeData {
+                pipe: 0,
+                count: 200,
+            }),
+        ),
+        step(0, 4, &control(Control::PipeEnded { pipe: 0 })),
+        step(6, 64, &[]),
+        step(0, 0, &[7, 1, 1, 0x80, 0x80, 0x04]),
+        step(0, 0, &[7, 3, 0, 10]),
+    ];
+    let (forwarded, _, read) = run_counting(&relayed.concat());
+    assert_eq!((forwarded, read), (2, 200));
+    for at in 3..relayed[0].len() {
+        let mut changed = relayed.concat();
+        changed[at] ^= 0x41;
+        run(&changed);
+    }
     let wrong = [
         step(0, 0, &[6, 0, 0xc8, 0x01]),
         step(
@@ -648,6 +749,15 @@ fn seeds_run() {
             &control(Control::PipeData {
                 pipe: 0,
                 count: 1 << 20,
+            }),
+        ),
+        // Within the ring, past what the pull asked.
+        step(
+            0,
+            4,
+            &control(Control::PipeData {
+                pipe: 0,
+                count: 101,
             }),
         ),
         step(0, 4, &control(Control::PipeData { pipe: 1, count: 1 })),

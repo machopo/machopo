@@ -600,11 +600,11 @@ pub struct ChildNavigationAsked<'a> {
     pub has_user_activation: bool,
 }
 
-/// Maximum combined `max_byte_length` (64 MiB) across all resizable
+/// Maximum combined `max_byte_length` (1 GiB) across all resizable
 /// `ArrayBuffer`s in a single cross-process [`TransferableMessage`]. Mirrored
 /// and checked at compile time against
 /// `protocol::renderer::MAX_RESIZABLE_ARRAY_BUFFER_BYTES`.
-pub const MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 64 << 20;
+pub const MAX_RESIZABLE_ARRAY_BUFFER_BYTES: u64 = 1 << 30;
 
 /// Maximum combined RGBA8 pixel byte count (64 MiB) across all serialized or
 /// transferred `ImageBitmap`s in a single cross-process [`TransferableMessage`].

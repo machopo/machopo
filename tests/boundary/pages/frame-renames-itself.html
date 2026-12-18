@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<title>A frame renames itself</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+(async () => {
+  const ready = message(window, data => data === 'ready');
+  const renamer = await frame(OTHER + '/pages/rename.html');
+  await ready;
+  const renamed = message(window, data => data === 'renamed').then(event => event.data);
+  renamer.contentWindow.postMessage('go', '*');
+  await expect('a frame of another site renames itself 10,000 times', renamed, 'renamed', 45);
+  // The names it copied to this renderer are still on their way.
+  await sleep(2000);
+  done();
+})();
+</script>

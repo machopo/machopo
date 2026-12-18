@@ -33,6 +33,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use tokio::sync::Notify;
 
 use crate::core::region::{Memory, copy_out_of_ring};
+use crate::shared_buffer::SharedBuffer;
 
 /// A pipe that holds at most `capacity` unread bytes (at least one).
 pub fn create(capacity: usize) -> (Producer, Consumer) {
@@ -56,6 +57,7 @@ pub fn create(capacity: usize) -> (Producer, Consumer) {
             pipe: Pipe::Local(shared),
             observer: None,
             expected_len: None,
+            kept: None,
         }),
     )
 }
@@ -85,6 +87,28 @@ pub(crate) fn whole(bytes: Bytes) -> Consumer {
         pipe: Pipe::Local(shared),
         observer: None,
         expected_len: None,
+        kept: None,
+    });
+    consumer.set_expected_len(u64::try_from(len).unwrap_or(u64::MAX));
+    consumer
+}
+
+/// A pipe that holds `buffer`, all there is, read a part at a time (each
+/// copied out as it is read, a region's as any region's is) and holding
+/// no more than `capacity` at once as a pipe across a channel: what
+/// bytes a peer wrote in a region are handed on from, to a peer that has
+/// no region free for them. Let go once read, or once the pipe is.
+pub(crate) fn of_buffer(buffer: SharedBuffer, capacity: usize) -> Consumer {
+    let len = buffer.len();
+    let mut consumer = Consumer::of(Ends {
+        pipe: Pipe::Buffer {
+            buffer: Some(buffer),
+            read: 0,
+            capacity: capacity.clamp(1, len.max(1)),
+        },
+        observer: None,
+        expected_len: None,
+        kept: None,
     });
     consumer.set_expected_len(u64::try_from(len).unwrap_or(u64::MAX));
     consumer
@@ -112,6 +136,7 @@ pub(crate) fn ring(memory: Arc<dyn Memory + Send + Sync>) -> (RingProducer, Cons
             pipe: Pipe::Ring(ring),
             observer: None,
             expected_len: None,
+            kept: None,
         }),
     )
 }
@@ -500,6 +525,9 @@ struct Ends {
     observer: Option<Box<dyn ReadObserver>>,
     /// How many bytes the producer will write in all, when it knows.
     expected_len: Option<u64>,
+    /// What goes when the pipe does ([`Consumer::keep`]): last, after the
+    /// observer has told the peer.
+    kept: Option<Box<dyn Send>>,
 }
 
 /// Where a consumer's bytes are.
@@ -508,6 +536,13 @@ enum Pipe {
     Local(Arc<Shared>),
     /// In a ring the peer writes.
     Ring(Arc<Ring>),
+    /// In a buffer, all of them: `read` of them were, and the rest are
+    /// copied out a part at a time. Let go of once read.
+    Buffer {
+        buffer: Option<SharedBuffer>,
+        read: usize,
+        capacity: usize,
+    },
 }
 
 impl Consumer {
@@ -539,6 +574,7 @@ impl Consumer {
         self.ends().map_or(0, |ends| match &ends.pipe {
             Pipe::Local(shared) => shared.lock().capacity,
             Pipe::Ring(ring) => ring.memory.len(),
+            Pipe::Buffer { capacity, .. } => *capacity,
         })
     }
 
@@ -569,7 +605,7 @@ impl Consumer {
         let Some(ends) = self.ends() else {
             return Read::Done;
         };
-        let part = match &ends.pipe {
+        let part = match &mut ends.pipe {
             Pipe::Local(shared) => {
                 let part = {
                     let mut state = shared.lock();
@@ -607,6 +643,13 @@ impl Consumer {
                 ring.read(count);
                 Bytes::from(part)
             }
+            Pipe::Buffer { buffer, read, .. } => {
+                let mut part = vec![0; buffer_part(buffer.as_ref(), *read, max)];
+                if !read_buffer(buffer, read, &mut part) {
+                    return Read::Done;
+                }
+                Bytes::from(part)
+            }
         };
         if let Some(observer) = &mut ends.observer {
             observer.read(part.len());
@@ -629,7 +672,7 @@ impl Consumer {
         let Some(ends) = self.ends() else {
             return Ok(ReadInto::Done);
         };
-        let count = match &ends.pipe {
+        let count = match &mut ends.pipe {
             Pipe::Local(shared) => {
                 // What the next read takes: no other reader takes it first.
                 let next = shared
@@ -663,6 +706,20 @@ impl Consumer {
                 ring.read(count);
                 count
             }
+            Pipe::Buffer { buffer, read, .. } => {
+                let count = buffer_part(buffer.as_ref(), *read, max);
+                into.try_reserve(count)?;
+                let start = into.len();
+                into.resize(start.saturating_add(count), 0);
+                let copied = into
+                    .get_mut(start..)
+                    .is_some_and(|part| read_buffer(buffer, read, part));
+                if !copied {
+                    into.truncate(start);
+                    return Ok(ReadInto::Done);
+                }
+                count
+            }
         };
         if let Some(observer) = &mut ends.observer {
             observer.read(count);
@@ -675,6 +732,19 @@ impl Consumer {
     pub fn observe(&mut self, observer: Box<dyn ReadObserver>) {
         if let Some(ends) = self.ends() {
             ends.observer = Some(observer);
+        }
+    }
+
+    /// Keeps `kept` for as long as the pipe is open, wherever it goes (a
+    /// pipe across a channel is fed from it), and lets it go with the
+    /// pipe: read to its end, or let go before. What tells whoever handed
+    /// the pipe on that it is done with, with no part in reading it.
+    /// Replaces what was kept before. It may go with a channel's lock
+    /// held (the pipe a channel feeds from is let go there): its drop
+    /// takes no lock of a channel's.
+    pub fn keep(&mut self, kept: Box<dyn Send>) {
+        if let Some(ends) = self.ends() {
+            ends.kept = Some(kept);
         }
     }
 
@@ -706,6 +776,8 @@ impl Consumer {
                 state.armed = !readable;
                 readable
             }
+            // Never empty: whatever is left is there to read, and its end.
+            Pipe::Buffer { .. } => true,
         };
         if readable {
             on_readable();
@@ -734,8 +806,36 @@ impl Drop for Ends {
                 state.consumer_closed = true;
                 state.on_readable = None;
             }
+            Pipe::Buffer { .. } => {}
         }
     }
+}
+
+/// How many bytes the next read of a buffer's pipe takes, at most `max`
+/// (at least one): none once it was read, or let go.
+fn buffer_part(buffer: Option<&SharedBuffer>, read: usize, max: usize) -> usize {
+    buffer.map_or(0, |buffer| buffer.len().saturating_sub(read).min(max))
+}
+
+/// The buffer's bytes from `read` on, copied into all of `part`, and
+/// counted read; the buffer is let go once all of it was. `false`, with
+/// nothing copied, when there is nothing more to read (or the buffer is
+/// a region this end gave a message, which nothing reads).
+fn read_buffer(buffer: &mut Option<SharedBuffer>, read: &mut usize, part: &mut [u8]) -> bool {
+    let copied = !part.is_empty()
+        && buffer
+            .as_ref()
+            .is_some_and(|whole| whole.copy_to(*read, part));
+    if copied {
+        // No more than the buffer's length: `copy_to` copied that much
+        // from `read` within it.
+        *read = read.saturating_add(part.len());
+    }
+    if !copied || buffer.as_ref().is_some_and(|whole| *read >= whole.len()) {
+        // What the peer wrote is its to write again.
+        *buffer = None;
+    }
+    copied
 }
 
 /// What a serializer is told a consumer is (a newtype struct of this
@@ -1055,5 +1155,73 @@ mod tests {
         assert_eq!(consumer.read(3), Read::Data(Bytes::from_static(b"cde")));
         assert_eq!(consumer.read(10), Read::Data(Bytes::from_static(b"f")));
         assert_eq!(consumer.read(10), Read::Done);
+    }
+
+    /// Something kept that says when it goes.
+    struct Flag(mpsc::Sender<()>);
+
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn kept(consumer: &mut Consumer) -> mpsc::Receiver<()> {
+        let (flag, gone) = mpsc::channel();
+        consumer.keep(Box::new(Flag(flag)));
+        gone
+    }
+
+    #[test]
+    fn a_buffers_pipe_is_all_of_it_read_in_parts_no_longer_than_its_capacity() {
+        let bytes = Bytes::from_static(b"abcdefghij");
+        let mut consumer = of_buffer(bytes.clone().into(), 4);
+        let reads = told(&mut consumer);
+        assert_eq!(consumer.capacity(), 4);
+        assert_eq!(consumer.expected_len(), Some(10));
+        // Readable at once: all of it is there.
+        let (woken, was_woken) = mpsc::channel();
+        consumer.watch(move || woken.send(()).unwrap());
+        assert_eq!(was_woken.try_iter().count(), 1);
+        assert_eq!(consumer.read(3), Read::Data(Bytes::from_static(b"abc")));
+        let mut into = b"had".to_vec();
+        assert_eq!(consumer.read_into(&mut into, 5), Ok(ReadInto::Data(5)));
+        assert_eq!(into, b"haddefgh");
+        assert_eq!(consumer.read(10), Read::Data(Bytes::from_static(b"ij")));
+        assert_eq!(consumer.read(10), Read::Done);
+        assert_eq!(consumer.read_into(&mut into, 10), Ok(ReadInto::Done));
+        assert_eq!(into, b"haddefgh");
+        assert_eq!(reads.try_iter().collect::<Vec<_>>(), [3, 5, 2]);
+        // Never longer than what there is, nor empty.
+        assert_eq!(of_buffer(bytes.clone().into(), 64).capacity(), 10);
+        assert_eq!(of_buffer(bytes.into(), 0).capacity(), 1);
+        let mut empty = of_buffer(SharedBuffer::default(), 4);
+        assert_eq!(empty.capacity(), 1);
+        assert_eq!(empty.expected_len(), Some(0));
+        assert_eq!(empty.read(10), Read::Done);
+    }
+
+    #[test]
+    fn what_a_pipe_keeps_goes_with_it_read_to_its_end_or_not() {
+        let mut consumer = of_buffer(Bytes::from_static(b"abc").into(), 4);
+        let gone = kept(&mut consumer);
+        assert_eq!(consumer.read(2), Read::Data(Bytes::from_static(b"ab")));
+        assert!(gone.try_recv().is_err());
+        drop(consumer);
+        assert!(gone.try_recv().is_ok());
+        // Kept anew, the first goes at once.
+        let (_producer, mut consumer) = create(4);
+        let first = kept(&mut consumer);
+        let second = kept(&mut consumer);
+        assert!(first.try_recv().is_ok());
+        assert!(second.try_recv().is_err());
+        // Taken out of the value (as a message does), it goes with the
+        // pipe, not the value.
+        let mut taken = consumer.take().unwrap();
+        drop(consumer);
+        assert!(second.try_recv().is_err());
+        assert_eq!(taken.read(4), Read::Empty);
+        drop(taken);
+        assert!(second.try_recv().is_ok());
     }
 }

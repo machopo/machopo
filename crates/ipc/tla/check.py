@@ -41,7 +41,7 @@ LANES = ["TypeOK", "ReadsWhatWasSent", "ToldBeforeNamed", "NoFalseBad", "OneRead
          "ToldWhileThere"]
 PIPE = ["TypeOK", "WindowBound", "HeldBound", "NoFalseBad", "NoStrayRead", "NoStrayWrite", "Accounted",
         "Conserved", "NotStuck", "CloseHeard", "RingReturned"]
-GETTER = ["TypeOK", "NoFalseBad", "OneHandle", "WholePulls", "Kept", "LetGo"]
+GETTER = ["TypeOK", "NoFalseBad", "OneHandle", "WholePulls", "Kept", "LetGo", "NoPastAsked"]
 # A pipe whose ring is its writer's (the end that makes regions opens it),
 # and one whose ring is its reader's (that end pulls a getter of its
 # peer's): ends of ours, until a check says which isn't.
@@ -166,8 +166,9 @@ MODELS = {
         ],
         "checks": [
             ("none", {"Hostile": "FALSE"}, GETTER, None, "a getter's protocol"),
-            ("none", {"Hostile": "TRUE"}, ["TypeOK", "OneHandle"], None,
-             "whatever the sender's end names, the puller takes each number once"),
+            ("none", {"Hostile": "TRUE"}, ["TypeOK", "OneHandle", "NoPastAsked"], None,
+             "whatever the sender's end names or writes, the puller takes each number once"
+             " and no more of a pull than it asked"),
             ("number_again", {"Hostile": "FALSE"}, ["NoFalseBad"], "NoFalseBad",
              "a sender that names a number twice: the puller takes it for a getter named again"),
             ("no_reuse_check", {"Hostile": "TRUE"}, ["OneHandle"], "OneHandle",
@@ -180,6 +181,8 @@ MODELS = {
              "a pull that looks for its bytes as it writes: a getter let go meanwhile cuts it short"),
             ("no_release", {"Hostile": "FALSE"}, ["LetGo"], "LetGo",
              "a getter let go without saying so: the sender keeps its bytes for good"),
+            ("no_len_check", {"Hostile": "TRUE"}, ["NoPastAsked"], "NoPastAsked",
+             "a pull that takes whatever is written: a sender that isn't ours writes past what was asked"),
         ],
     },
 }

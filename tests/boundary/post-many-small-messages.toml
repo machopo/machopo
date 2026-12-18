@@ -1,0 +1,4 @@
+# Ten thousand `postMessage()` of 60 KiB (under the 64 KiB from which the
+# content goes in shared memory, so each is in its message) to a frame of
+# another site, in one task: about 586 MiB through the browser.
+page = "post-many-small-messages.html"

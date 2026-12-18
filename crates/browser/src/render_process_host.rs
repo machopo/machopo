@@ -1706,6 +1706,7 @@ impl RenderProcessHost {
         let host_indexed_db = indexed_db.clone();
         let broadcast_channels = partition.broadcast_channels().clone();
         let host_broadcast_channels = broadcast_channels.clone();
+        let relays = partition.relays().clone();
         let file_access = Arc::new(AtomicBool::new(false));
         let devtools_commanded = Arc::new(AtomicBool::new(false));
         let devtools_sessions = Arc::new(DevToolsSessionCounter::default());
@@ -1749,6 +1750,7 @@ impl RenderProcessHost {
                 broadcast_channels: broadcast_channels.clone(),
                 renderer_id,
                 network,
+                relays: relays.clone(),
                 blobs,
                 live_renderers,
                 test_blobs,
@@ -1869,6 +1871,19 @@ impl RenderProcessHost {
                         link.grant_to_peer(TILE_REGION_LEN);
                     }
                     let to_renderer = RendererSender::over(link.clone());
+                    // What other renderers' messages bring it that no
+                    // region of this channel's is free for comes after
+                    // them, each in a pipe of its own.
+                    let to_relay = to_renderer.clone();
+                    let pender = relays.renderer_started(
+                        renderer_id,
+                        link.unique(),
+                        Arc::new(move |id, pipe| {
+                            to_relay.send(None, RendererMsg::RelayContent { id, pipe })
+                        }),
+                    );
+                    let pender_set = link.set_pender(pender);
+                    debug_assert!(pender_set, "a new channel has no pender");
                     let sinks: ViewSinks = Arc::new(Mutex::new(SinkAuth::default()));
                     io.serve(
                         endpoint,
@@ -2603,6 +2618,9 @@ impl RenderProcessHost {
             "UnloadTimer",
             EndAfter {
                 process: UNLOAD_TIMEOUT,
+                // What it posted last (from its `pagehide`, say) gets
+                // there, as a renderer asked to exit's does.
+                process_with_relay_getters: CHILD_EXIT_WAIT,
                 stop_script_after: UNLOAD_TIMEOUT,
                 leave_after: CHILD_EXIT_WAIT,
             },
@@ -2637,6 +2655,7 @@ impl RenderProcessHost {
             "RendererShutdown",
             EndAfter {
                 process: CHILD_EXIT_WAIT,
+                process_with_relay_getters: CHILD_EXIT_WAIT,
                 stop_script_after: std::time::Duration::ZERO,
                 leave_after: crate::shutdown::LIMIT,
             },
@@ -2822,16 +2841,32 @@ struct ChildEnd {
 /// asked to), then kills it; closes this end of its channel, and tells
 /// the platform it has gone (a child that never took its end).
 fn end_child(
+    child: ipc::platform::Child,
+    link: &ChannelLink,
+    wait: Option<std::time::Duration>,
+) -> ChildEnd {
+    end_child_relaying(child, link, wait, std::time::Duration::ZERO)
+}
+
+/// [`end_child`], waiting up to `with_relay_getters` (if longer than
+/// `wait`) while the browser holds getters of bytes the renderer posted
+/// to others: it waits for them to be pulled before it exits.
+fn end_child_relaying(
     mut child: ipc::platform::Child,
     link: &ChannelLink,
     wait: Option<std::time::Duration>,
+    with_relay_getters: std::time::Duration,
 ) -> ChildEnd {
     let asked = std::time::Instant::now();
     let exited = wait.is_some_and(|wait| {
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break true,
-                Ok(None) if asked.elapsed() < wait => {
+                Ok(None)
+                    if keeps_waiting(asked.elapsed(), wait, with_relay_getters, || {
+                        link.relay_getters_held()
+                    }) =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 _ => break false,
@@ -2879,14 +2914,29 @@ impl Drop for RenderProcessHost {
 /// How long a renderer the browser let go of is given.
 #[derive(Debug, Clone, Copy)]
 struct EndAfter {
-    /// Its process: then it is killed.
+    /// Its process: then it is killed…
     process: std::time::Duration,
+    /// …unless the browser holds getters of bytes it posted to others
+    /// still: then it is waited for, while it does, up to this.
+    process_with_relay_getters: std::time::Duration,
     /// Its threads in this process: from then on their script is stopped,
     /// again and again till they end…
     stop_script_after: std::time::Duration,
     /// …and they are left running after this much more (in native code,
     /// where script can't be stopped).
     leave_after: std::time::Duration,
+}
+
+/// Whether a renderer process asked to end `elapsed` ago is waited for
+/// still: for `wait`, and while the browser holds getters of bytes it
+/// posted to others (`relay_getters`), for `with_relay_getters`.
+fn keeps_waiting(
+    elapsed: std::time::Duration,
+    wait: std::time::Duration,
+    with_relay_getters: std::time::Duration,
+    relay_getters: impl FnOnce() -> usize,
+) -> bool {
+    elapsed < wait || (elapsed < with_relay_getters && relay_getters() > 0)
 }
 
 /// What is left to end of a renderer the browser let go of, on a thread of
@@ -2907,8 +2957,13 @@ impl Ending {
     /// threads ended (weren't left running), and without panicking.
     fn end(mut self, asked: std::time::Instant, after: EndAfter) -> bool {
         if let Some((child, link)) = self.child.take() {
-            let wait = after.process.saturating_sub(asked.elapsed());
-            end_child(child, &link, Some(wait));
+            let elapsed = asked.elapsed();
+            end_child_relaying(
+                child,
+                &link,
+                Some(after.process.saturating_sub(elapsed)),
+                after.process_with_relay_getters.saturating_sub(elapsed),
+            );
         }
         if let Some(thread) = &self.renderer_thread {
             while !thread.is_finished() && asked.elapsed() < after.stop_script_after {
@@ -3649,6 +3704,8 @@ enum IdbScopeKey {
 struct IoThreadHost {
     renderer_id: u64,
     network: NetworkContext,
+    /// The contents other renderers' messages bring this one after them.
+    relays: crate::relay_contents::RelayContents,
     blobs: ::blob_storage::BlobStorageContext,
     live_renderers: crate::storage_partition::LiveRendererGate,
     test_blobs: crate::storage_partition::TestBlobRegistry,
@@ -4954,6 +5011,7 @@ impl IoThreadHost {
 
     fn on_channel_closed(self) {
         self.ports.renderer_gone(RendererId(self.renderer_id));
+        self.relays.renderer_gone(self.renderer_id);
         self.broadcast_channels.forget_renderer(self.renderer_id);
         for (_, load) in self.loads.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             load.client_gone();
@@ -7192,6 +7250,7 @@ pub(crate) mod tests {
             ports,
             broadcast_channels,
             renderer_id,
+            relays: crate::relay_contents::RelayContents::new(network.runtime_handle()),
             network,
             blobs,
             live_renderers,
@@ -10346,6 +10405,27 @@ pub(crate) mod tests {
         host.kill();
         host.ended();
         assert_eq!(host.exit(), None);
+    }
+
+    #[test]
+    fn a_renderer_is_waited_for_longer_only_while_the_browser_holds_what_it_posted() {
+        let ms = std::time::Duration::from_millis;
+        let (wait, longer) = (ms(500), ms(5000));
+        // Within its wait, whatever it posted.
+        assert!(keeps_waiting(ms(100), wait, longer, || 0));
+        // Past it: while getters of what it posted are held, up to the
+        // longer wait.
+        assert!(!keeps_waiting(ms(500), wait, longer, || 0));
+        assert!(keeps_waiting(ms(500), wait, longer, || 1));
+        assert!(keeps_waiting(ms(4999), wait, longer, || 2));
+        assert!(!keeps_waiting(ms(5000), wait, longer, || 1));
+        // No longer wait: none.
+        assert!(!keeps_waiting(
+            ms(500),
+            wait,
+            std::time::Duration::ZERO,
+            || 1
+        ));
     }
 
     #[test]

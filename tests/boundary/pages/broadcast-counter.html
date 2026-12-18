@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<title>Broadcast counter</title>
+<script src="/harness.js"></script>
+<body>
+<script>
+// One receiver of the channel `boundary`, in this tab's renderer: says on
+// the channel `boundary-got` how many it got, once it has 10,000.
+const got = new BroadcastChannel('boundary-got');
+let n = 0;
+const channel = new BroadcastChannel('boundary');
+channel.onmessage = () => {
+  if (++n === 10000) got.postMessage(String(n));
+};
+channel.onmessageerror = () => got.postMessage('messageerror');
+got.postMessage('ready');
+</script>

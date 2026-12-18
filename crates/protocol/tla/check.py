@@ -5,7 +5,10 @@ that wait, and the responder of the side that answers, which answers once
 or says the request failed), Bodies.tla (the body of a load the renderer
 takes whole: through a data pipe the renderer's IO thread collects) and
 Ports.tla (a message port's ends moving between renderers through the
-browser's router, and closed when the message they go in goes nowhere).
+browser's router, and closed when the message they go in goes nowhere)
+and Fanout.tla (one renderer's messages to several, their contents pulled
+after them, a few at once for each, one receiver stuck, the sender
+ending).
 It is checked as it is, and with each part of it taken out (its
 `Mutation`): the first must hold, and each mutation must give the
 counterexample listed below.
@@ -49,6 +52,9 @@ FRAMES = ["TypeOK", "NoFalseBadMessage", "ConvergesWhenQuiescent"]
 
 PORTS = ["TypeOK", "PipesWholeOrClosed", "NothingToClosedPort", "NoFalseBadMessage",
          "ReclaimedWhenQuiescent"]
+
+FANOUT = ["TypeOK", "WithinBudget", "WithinPair", "ReleasedOnceAfterPull", "PostNeverWaits",
+          "InOrder", "ErrOnlyIfForced", "DeliveredWhenSettled"]
 
 # Each model's sizes (its constants but `Mutation`), and its checks:
 # (mutation, extra constants, invariants checked, the invariant TLC must
@@ -169,6 +175,31 @@ MODELS = {
              "a port whose message went nowhere forgotten, its other end not told"),
             ("close_unretired", {"Carrier": '"port"'}, ["NoFalseBadMessage"], "NoFalseBadMessage",
              "an end told closed unretired: what its renderer sent through it before it heard is taken for its fault"),
+        ],
+    },
+    "Fanout": {
+        "sizes": [{"Budget": "3", "PerPair": "2"}],
+        "checks": [
+            ("none", {"StuckR2": "FALSE"}, FANOUT, None,
+             "contents pulled after their messages, every receiver running, the sender ending"),
+            ("none", {"StuckR2": "TRUE"}, FANOUT, None,
+             "one receiver stuck with its pulls"),
+            ("no_pair_limit", {"StuckR2": "TRUE"}, ["DeliveredWhenSettled"], "DeliveredWhenSettled",
+             "no limit for a pair: a stuck receiver holds every pull the sender has room for, and the others wait"),
+            ("release_at_start", {"StuckR2": "FALSE"}, ["ReleasedOnceAfterPull"], "ReleasedOnceAfterPull",
+             "a getter let go of as its pipe is sent, not once it is read"),
+            ("release_at_start", {"StuckR2": "FALSE"}, ["ErrOnlyIfForced"], "ErrOnlyIfForced",
+             "a getter let go of as its pipe is sent: the sender, done waiting, goes before it wrote it, and it comes short"),
+            ("exit_at_once", {"StuckR2": "FALSE"}, ["ErrOnlyIfForced"], "ErrOnlyIfForced",
+             "a sender that ends without waiting for its getters: what it posted last never comes"),
+            ("no_fail_on_gone", {"StuckR2": "FALSE"}, ["DeliveredWhenSettled"], "DeliveredWhenSettled",
+             "what was queued of a sender that went kept: it can't be pulled, and its message waits"),
+            ("no_answer_on_fail", {"StuckR2": "FALSE"}, ["DeliveredWhenSettled"], "DeliveredWhenSettled",
+             "a content that won't come let go of unsaid: its message waits at the receiver"),
+            ("out_of_order", {"StuckR2": "FALSE"}, ["InOrder"], "InOrder",
+             "a message handed on as its content came, not after those before it"),
+            ("post_waits", {"StuckR2": "TRUE"}, ["PostNeverWaits"], "PostNeverWaits",
+             "a post that waits for room to pull in: a stuck receiver holds its sender up"),
         ],
     },
 }

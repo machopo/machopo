@@ -562,18 +562,22 @@ fn whatever_a_child_sends_of_getters_that_ours_wouldnt_closes_the_channel() {
 }
 
 #[test]
-fn a_child_that_writes_past_a_pulls_room_or_a_pull_never_made_closes_the_channel() {
-    let pulled = |write: &dyn Fn(&Rogue)| {
+fn a_child_that_writes_past_a_pulls_room_or_what_it_asked_or_a_pull_never_made_closes_the_channel()
+{
+    // A pull of `len` bytes of a getter of a MiB.
+    let pulled_part = |len: u64, write: &dyn Fn(&Rogue)| {
         let (mut host, rogue) = rogue_child();
         rogue.upload(0, 1 << 20);
         while host.turn() {}
         let getter = host.recorder.got.pop().unwrap().1;
-        // Its ring is a class as long as 512 KiB: pipe 0, ring 0.
-        let reader = getter.read(0, getter.len()).unwrap();
+        // Its ring is a class as long as 512 KiB, or shorter: pipe 0,
+        // ring 0.
+        let reader = getter.read(0, len).unwrap();
         write(&rogue);
         while host.turn() {}
         (host.gone, reader)
     };
+    let pulled = |write: &dyn Fn(&Rogue)| pulled_part(1 << 20, write);
     let data = |rogue: &Rogue, pipe, count| {
         rogue.control(&Control::PipeData { pipe, count }, vec![]);
     };
@@ -589,6 +593,30 @@ fn a_child_that_writes_past_a_pulls_room_or_a_pull_never_made_closes_the_channel
         .0,
         bad(BadMessage::PipeOverrun { pipe: 0 })
     );
+    // Within its ring, past what was asked: all at once, or in parts.
+    assert_eq!(
+        pulled_part(100, &|rogue| data(rogue, 0, 101)).0,
+        bad(BadMessage::PipeOverrun { pipe: 0 })
+    );
+    assert_eq!(
+        pulled_part(100, &|rogue| {
+            data(rogue, 0, 60);
+            data(rogue, 0, 41);
+        })
+        .0,
+        bad(BadMessage::PipeOverrun { pipe: 0 })
+    );
+    let (gone, mut reader) = pulled_part(100, &|rogue| {
+        data(rogue, 0, 60);
+        data(rogue, 0, 40);
+        rogue.control(&Control::PipeEnded { pipe: 0 }, vec![]);
+    });
+    assert_eq!(gone, None);
+    let mut read = 0;
+    while let Read::Data(bytes) = reader.read(usize::MAX) {
+        read += bytes.len();
+    }
+    assert_eq!(read, 100);
     assert_eq!(
         pulled(&|rogue| data(rogue, 1, 1)).0,
         bad(BadMessage::UnknownPipe { pipe: 1 })

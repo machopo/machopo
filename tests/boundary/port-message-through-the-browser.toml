@@ -1,8 +1,4 @@
 # A `MessagePort` message of 100 MiB to a frame of another site: it fits a
-# message, but one past 64 MiB stays in it and passes through the browser
-# (a smaller one goes through memory the two renderers share).
+# message, but not the memory the two renderers share (64 MiB), so it stays
+# with the sender and is pulled after the message, not kept in the browser.
 page = "port-message-through-the-browser.html"
-
-[expected]
-result = ["browser-memory"]
-limitation = "事件"

@@ -1,0 +1,17 @@
+# A hundred writes of a value near the quota (five million characters) to one
+# `localStorage` key, heard in another tab whose thread is busy for ten
+# seconds: each `storage` event carries the old value and the new one.
+page = "storage-events-near-the-quota.html"
+# The browser's write queue (32 MiB a renderer), the area and the events
+# on their way: about 120-150 MiB however many writes (300 grow it as much
+# as 100). Chrome's browser grows by 430 MiB here (its other tab gets all
+# 100 events) and fails: the scenario stays for machopo's bound on what
+# its browser keeps.
+memory_limit_mib = 256
+
+# The writes come faster than the browser's queue takes them: those to the
+# same key are merged there, and the other tab misses their events (how
+# many varies with how far the queue gets).
+[expected]
+result = ["page:another tab gets 100 storage events after 10 s busy"]
+limitation = "Bindings 和 DOM API"

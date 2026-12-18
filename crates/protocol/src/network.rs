@@ -270,8 +270,7 @@ pub fn sanitize_referrer_url(raw: &str) -> Option<BoundedReferrerUrl> {
     BoundedReferrerUrl::try_new(sanitized).ok()
 }
 
-/// Maximum byte length of an HTML form `POST` body accepted over IPC
-/// (aligned with `MAX_RESIZABLE_ARRAY_BUFFER_BYTES`).
+/// Maximum byte length of an HTML form `POST` body accepted over IPC.
 pub const MAX_FORM_POST_BODY_BYTES: usize = 64 << 20;
 
 /// Maximum byte length of an HTML form `POST` `Content-Type` header accepted

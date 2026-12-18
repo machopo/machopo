@@ -44,6 +44,9 @@ getrandom.workspace = true
 viz.workspace = true
 # Browser-side DevTools URL breakpoint tracking across renderer swaps.
 serde_json.workspace = true
+# The contents renderers send one another that come after their messages,
+# pulled on the network service's runtime (`RelayContents`).
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 # The tests pick the renderer's script engine.

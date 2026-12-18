@@ -8,7 +8,7 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 80 | 48 | 23 |
+| `RendererMsg` | Browser -> Renderer | 81 | 49 | 23 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 96 | 59 | 22 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
@@ -35,6 +35,7 @@
 | `SwapRemoteToLocal` | `fixed` | — | — | — |
 | `PortMessage` | `legacy-unbounded` | — | — | browser->renderer |
 | `PortClosed` | `fixed` | — | — | — |
+| `RelayContent` | `pipe` | — | — | browser->renderer |
 | `PortReleased` | `fixed` | — | — | — |
 | `PortLane` | `fixed` | — | — | — |
 | `UpdateOpener` | `fixed` | — | — | — |

@@ -22,7 +22,7 @@
 
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use base::AtomicSequenceNumber;
 use bytes::Bytes;
@@ -41,6 +41,7 @@ use crate::data_pipe::{
     self, Consumer, Read, ReadObserver, RingEnded, RingProducer, TryWriteError,
 };
 use crate::getter::{Getter, Pull, ReadError};
+use crate::relay_bytes::{Pended, Pender};
 use crate::shared_buffer::{self, Mapped, Owner, Relayed, Writer};
 
 /// What there is for an endpoint to do.
@@ -248,6 +249,9 @@ struct Out<P: Platform> {
     /// The bytes of the getters this end sent, by their numbers, kept for
     /// the peer to pull till it lets them go.
     getters: Vec<(u32, Bytes)>,
+    /// Which of them are of bytes the peer hands on to another peer:
+    /// what a renderer that ends waits to be let go of.
+    relay_getters: Vec<u32>,
     /// The next getter's number.
     next_getter: u32,
     /// Regions asked for the peer to write into, for the IO thread to make
@@ -314,6 +318,14 @@ struct Inner<P: Platform> {
     /// every end's, which whoever counts for one channel can't tell
     /// apart.
     relayed: AtomicU64,
+    /// What keeps bytes this end hands on to its peer with no region free
+    /// for them ([`Link::set_pender`]): shared with whoever sends them
+    /// later, set once.
+    pender: OnceLock<Arc<dyn Pender>>,
+    /// How many getters of bytes the peer hands on to another peer this
+    /// end holds. Not `out`'s: a getter is let go of anywhere, `out`'s
+    /// lock held or not.
+    relay_getters_held: Mutex<usize>,
 }
 
 /// How many times a message named a lane's region to its reader instead
@@ -472,9 +484,14 @@ struct Placing<'a, P: Platform> {
     /// message's sender is told, not that the message was refused.
     gone: Option<Gone>,
     getters: &'a mut Vec<(u32, Bytes)>,
+    relay_getters: &'a mut Vec<u32>,
     next_getter: &'a mut u32,
     /// The getters kept for this message, to let go if it isn't sent.
     getters_kept: Vec<u32>,
+    /// The numbers the pender gave this message's bytes, and the bytes it
+    /// handed back: let go once the lock is (they tell their peer).
+    pended: Vec<u64>,
+    let_go: Vec<Pended>,
 }
 
 /// Opens a pipe to the peer, fed from `source`, its bytes in a ring of
@@ -800,9 +817,40 @@ impl<P: Platform> Place for Placing<'_, P> {
         Some(number)
     }
 
+    fn relay_getter(&mut self, bytes: Bytes) -> Option<u32> {
+        let number = self.getter(bytes)?;
+        self.relay_getters.push(number);
+        Some(number)
+    }
+
     fn ungetter(&mut self, number: u32) {
         self.getters_kept.retain(|kept| *kept != number);
         self.getters.retain(|(kept, _)| *kept != number);
+        self.relay_getters.retain(|kept| *kept != number);
+    }
+
+    fn pend(&mut self, bytes: Pended) -> Option<u64> {
+        let Some(pender) = self.inner.pender.get() else {
+            self.let_go.push(bytes);
+            return None;
+        };
+        match pender.pend(bytes) {
+            Ok(id) => {
+                self.pended.push(id);
+                Some(id)
+            }
+            Err(bytes) => {
+                self.let_go.push(bytes);
+                None
+            }
+        }
+    }
+
+    fn unpend(&mut self, id: u64) {
+        self.pended.retain(|pended| *pended != id);
+        if let Some(bytes) = self.inner.pender.get().and_then(|pender| pender.unpend(id)) {
+            self.let_go.push(bytes);
+        }
     }
 }
 
@@ -867,6 +915,7 @@ impl<P: Platform> Link<P> {
             lanes,
             relays,
             getters,
+            relay_getters,
             next_getter,
             ..
         } = &mut *out;
@@ -887,16 +936,23 @@ impl<P: Platform> Link<P> {
             relayed: Vec::new(),
             gone: None,
             getters,
+            relay_getters,
             next_getter,
             getters_kept: Vec::new(),
+            pended: Vec::new(),
+            let_go: Vec::new(),
         };
         // A pipe that couldn't be opened fails the encoding as anything
         // else does; the channel being over is told as it is.
         let encoded = codec::encode(message, &mut placing, scratch)
             .map_err(|_| placing.gone.map_or(SendError::Refused, SendError::Gone));
         if let Err(error) = encoded {
-            // What was placed for it is free again.
+            // What was placed for it is free again; what was pended for
+            // it goes, after the lock.
+            let let_go = std::mem::take(&mut placing.let_go);
+            drop(out);
             self.0.freed();
+            drop(let_go);
             return Err(error);
         }
         let handles = std::mem::take(&mut placing.handles);
@@ -917,9 +973,41 @@ impl<P: Platform> Link<P> {
             for number in std::mem::take(&mut placing.getters_kept) {
                 placing.ungetter(number);
             }
+            for id in std::mem::take(&mut placing.pended) {
+                placing.unpend(id);
+            }
+        }
+        let pended = std::mem::take(&mut placing.pended);
+        let let_go = std::mem::take(&mut placing.let_go);
+        drop(out);
+        if sent.is_err() {
             self.0.freed();
         }
+        // Each of what was let go tells its peer; and the bytes the
+        // message names by number may be sent from now on, after it.
+        drop(let_go);
+        if !pended.is_empty()
+            && let Some(pender) = self.0.pender.get()
+        {
+            pender.sent(&pended);
+        }
         Ok(sent?)
+    }
+
+    /// Which end this is, of all the process made: what bytes pended to
+    /// a peer of another channel say they came over
+    /// ([`Pended::from`]).
+    pub fn unique(&self) -> u64 {
+        self.0.id
+    }
+
+    /// Has `pender` keep the bytes this end hands on to its peer that no
+    /// region of this end's is free for (bytes one peer sends another,
+    /// [`RelayBytes`](crate::relay_bytes::RelayBytes)): without one they
+    /// go in the message, or, a getter, aren't sent. Only for the end
+    /// that makes regions, once: `false` if it had one.
+    pub fn set_pender(&self, pender: Arc<dyn Pender>) -> bool {
+        self.0.pender.set(pender).is_ok()
     }
 
     /// Opens `lane`: the peer may ask for regions it writes and
@@ -1083,6 +1171,47 @@ impl<P: Platform> Link<P> {
         self.0.out().getters.len()
     }
 
+    /// How many of [`getters`](Self::getters) are of bytes the peer hands
+    /// on to another peer (`RelayBytes` it had no region for).
+    pub fn relay_getters(&self) -> usize {
+        self.0.out().relay_getters.len()
+    }
+
+    /// Waits till the peer let go of every getter of bytes it hands on
+    /// ([`relay_getters`](Self::relay_getters)), the channel is over, or
+    /// `deadline`: how many it holds still. A renderer that ends waits so,
+    /// with its IO thread serving the pulls, for what it posted last to
+    /// get there.
+    pub fn wait_relay_getters(&self, deadline: std::time::Instant) -> usize {
+        let mut out = self.0.out();
+        loop {
+            if out.over || out.relay_getters.is_empty() {
+                return 0;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return out.relay_getters.len();
+            }
+            out = self
+                .0
+                .freed
+                .wait_timeout(out, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// How many getters of bytes the peer hands on to another peer this
+    /// end holds: the peer's [`relay_getters`](Self::relay_getters), as
+    /// far as this end has heard of them.
+    pub fn relay_getters_held(&self) -> usize {
+        *self
+            .0
+            .relay_getters_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The bytes of the regions of `lane` this end writes into, and how
     /// many of them are free.
     pub fn lane_regions(&self, lane: u32) -> (usize, usize) {
@@ -1164,6 +1293,10 @@ impl<P: Platform> Drop for Reporter<P> {
 struct Piped {
     producer: RingProducer,
     ring: u32,
+    /// A pull's: how many more bytes the peer may write of what was
+    /// asked. A peer that writes past them isn't ours: whoever reads a
+    /// pull reads no more than it asked, however long the peer goes on.
+    left: Option<u64>,
 }
 
 /// A message for the layer above, on the IO thread.
@@ -1230,6 +1363,27 @@ struct Arriving<'a, P: Platform> {
     next_getter: &'a mut u32,
 }
 
+impl<P: Platform> Arriving<'_, P> {
+    /// The getter `number` the peer sent (`relayed`: of bytes it hands on
+    /// to another peer).
+    fn peer_getter(&mut self, number: u32, len: u64, relayed: bool) -> Result<Getter, BadMessage> {
+        // Only the end that makes regions pulls: the rings are its.
+        if !self.inner.config.may_attach {
+            return Err(BadMessage::Rejected);
+        }
+        // Each is new: one named again would be let go twice, the second
+        // time while another clone of it may still pull.
+        if number < *self.next_getter {
+            return Err(BadMessage::GetterReused { getter: number });
+        }
+        *self.next_getter = number
+            .checked_add(1)
+            .ok_or(BadMessage::GetterReused { getter: number })?;
+        let from: Arc<dyn Pull> = self.inner.clone();
+        Ok(Getter::of_peer(from, number, len, relayed))
+    }
+}
+
 impl<P: Platform> Resolve for Arriving<'_, P> {
     fn resolve(&mut self, number: u32, len: u32, into: &mut Vec<u8>) -> Result<(), BadMessage> {
         self.table.read(number, len, into)
@@ -1265,20 +1419,30 @@ impl<P: Platform> Resolve for Arriving<'_, P> {
     }
 
     fn getter(&mut self, number: u32, len: u64) -> Result<Getter, BadMessage> {
-        // Only the end that makes regions pulls: the rings are its.
-        if !self.inner.config.may_attach {
+        self.peer_getter(number, len, false)
+    }
+
+    fn relay_getter(&mut self, number: u32, len: u64) -> Result<Getter, BadMessage> {
+        let getter = self.peer_getter(number, len, true)?;
+        let mut held = self
+            .inner
+            .relay_getters_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Each a number of the peer's, never named twice: no more than
+        // `u32::MAX` of them.
+        *held = held.saturating_add(1);
+        Ok(getter)
+    }
+
+    fn pending(&mut self, id: u64, len: u64) -> Result<(), BadMessage> {
+        let _ = (id, len);
+        // Only the end that makes regions pends bytes: the other, which
+        // trusts it, waits for them; it doesn't take them from the other.
+        if self.inner.config.may_attach {
             return Err(BadMessage::Rejected);
         }
-        // Each is new: one named again would be let go twice, the second
-        // time while another clone of it may still pull.
-        if number < *self.next_getter {
-            return Err(BadMessage::GetterReused { getter: number });
-        }
-        *self.next_getter = number
-            .checked_add(1)
-            .ok_or(BadMessage::GetterReused { getter: number })?;
-        let from: Arc<dyn Pull> = self.inner.clone();
-        Ok(Getter::of_peer(from, number, len))
+        Ok(())
     }
 }
 
@@ -1462,6 +1626,7 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
             next_pull: 0,
             pulls: Vec::new(),
             getters: Vec::new(),
+            relay_getters: Vec::new(),
             next_getter: 0,
             to_grant: Vec::new(),
             scratch: Vec::new(),
@@ -1474,6 +1639,8 @@ pub fn endpoint<P: Platform>(platform: P, config: Config) -> (Link<P>, Endpoint<
         config,
         id: NEXT_ID.get_next(),
         relayed: AtomicU64::new(0),
+        pender: OnceLock::new(),
+        relay_getters_held: Mutex::new(0),
     });
     let endpoint = Endpoint {
         inner: inner.clone(),
@@ -1572,6 +1739,7 @@ impl<P: Platform> Endpoint<P> {
         // with this end's lock held).
         let relays = std::mem::take(&mut out.relays);
         let getters = std::mem::take(&mut out.getters);
+        out.relay_getters.clear();
         drop(out);
         drop(relays);
         drop(getters);
@@ -2303,7 +2471,14 @@ fn control<P: Platform>(
             }
             let capacity = u32::try_from(memory.len()).map_err(|_| BadMessage::Rejected)?;
             let (producer, mut consumer) = data_pipe::ring(memory);
-            incoming.opened(pipe, Piped { producer, ring })?;
+            incoming.opened(
+                pipe,
+                Piped {
+                    producer,
+                    ring,
+                    left: None,
+                },
+            )?;
             consumer.observe(Box::new(Reporter {
                 inner: inner.clone(),
                 pipe,
@@ -2319,6 +2494,11 @@ fn control<P: Platform>(
             let Some(piped) = incoming.get(pipe)? else {
                 return Ok(());
             };
+            if let Some(left) = &mut piped.left {
+                *left = left
+                    .checked_sub(u64::from(count))
+                    .ok_or(BadMessage::PipeOverrun { pipe })?;
+            }
             // Its reader is told; it copies them out of the ring itself.
             match piped.producer.wrote(count) {
                 Ok(()) => Ok(()),
@@ -2346,7 +2526,7 @@ fn control<P: Platform>(
             // peer writes no more there now. Given back at the end of the
             // turn if nothing does (`drain_pulls`).
             if inner.config.may_attach
-                && let Some(Piped { producer, ring }) = ended
+                && let Some(Piped { producer, ring, .. }) = ended
             {
                 reading.draining.push((ring, producer.end()));
             }
@@ -2444,8 +2624,11 @@ fn control<P: Platform>(
                 .ok_or(BadMessage::UnknownGetter { getter })?;
             // A pull of it still being written has its bytes.
             let gone = out.getters.swap_remove(i);
+            out.relay_getters.retain(|number| *number != getter);
             drop(out);
             drop(gone);
+            // For whoever waits for the relay getters to go.
+            inner.freed();
             Ok(())
         }
     }
@@ -2518,7 +2701,14 @@ impl<P: Platform> Pull for Inner<P> {
         }
         out.next_pull = after;
         let (producer, mut consumer) = data_pipe::ring(memory);
-        out.pulls.push((pipe, Piped { producer, ring }));
+        out.pulls.push((
+            pipe,
+            Piped {
+                producer,
+                ring,
+                left: Some(len),
+            },
+        ));
         drop(guard);
         consumer.observe(Box::new(Reporter {
             inner: self,
@@ -2530,8 +2720,20 @@ impl<P: Platform> Pull for Inner<P> {
         Ok(consumer)
     }
 
-    fn release(&self, getter: u32) {
+    fn release(&self, getter: u32, relayed: bool) {
+        if relayed {
+            let mut held = self
+                .relay_getters_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Counted as it came.
+            *held = held.saturating_sub(1);
+        }
         // To a channel that is over there is nobody to tell.
         let _ = self.control(&Control::GetterReleased { getter }, Vec::new());
+    }
+
+    fn unique(&self) -> u64 {
+        self.id
     }
 }

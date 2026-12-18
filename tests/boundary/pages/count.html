@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<title>Count</title>
+<script>
+// A frame of the other site that counts what it is sent and answers once,
+// with how many, when it has `n` (`?n=`): no answer for each message, so
+// that the answers don't add to what goes back.
+const n = Number(new URLSearchParams(location.search).get('n'));
+let got = 0;
+onmessage = () => {
+  if (++got === n) parent.postMessage(String(got), '*');
+};
+onmessageerror = () => parent.postMessage('messageerror', '*');
+parent.postMessage('ready', '*');
+</script>

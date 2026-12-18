@@ -55,6 +55,7 @@ mod navigation_request;
 mod origin_bound;
 mod port_router;
 mod profile;
+mod relay_contents;
 mod render_process_host;
 mod renderer_budget;
 mod renderer_claim;

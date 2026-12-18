@@ -779,6 +779,11 @@ pub mod linux {
             libc::SYS_rt_sigprocmask,
             libc::SYS_rt_sigreturn,
             libc::SYS_sigaltstack,
+            // A wait a stop interrupted (a debugger's, a terminal's
+            // Ctrl-Z) goes on as the process is continued, by the kernel's
+            // own call: it only resumes the call the kernel kept (Chromium's
+            // baseline policy and Firefox's allow it).
+            libc::SYS_restart_syscall,
             // Clocks.
             libc::SYS_clock_gettime,
             libc::SYS_clock_getres,

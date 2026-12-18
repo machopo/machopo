@@ -655,6 +655,9 @@ pub struct StoragePartition {
     ports: crate::port_router::PortRouting,
     /// The partition-scoped `BroadcastChannel` broker shared by its renderers.
     broadcast_channels: crate::broadcast_channel::BroadcastChannelService,
+    /// The contents its renderers send one another that come after their
+    /// messages.
+    relays: crate::relay_contents::RelayContents,
     content_settings: ContentSettings,
     /// Kept alive with the partition; `NetworkContext` holds only a weak view
     /// so the detached `NetworkService` thread never keeps `DomStorageContext`
@@ -695,6 +698,7 @@ impl StoragePartition {
         network.set_clear_site_data_delegate(Arc::new(WeakClearSiteDataDelegate(Arc::downgrade(
             &clear_site_data,
         ))));
+        let relays = crate::relay_contents::RelayContents::new(network.runtime_handle());
         Ok(Self {
             id: StoragePartitionId(STORAGE_PARTITION_IDS.get_next()),
             network,
@@ -707,6 +711,7 @@ impl StoragePartition {
             indexed_db,
             ports,
             broadcast_channels,
+            relays,
             content_settings,
             _clear_site_data: clear_site_data,
         })
@@ -820,6 +825,10 @@ impl StoragePartition {
 
     pub(crate) fn broadcast_channels(&self) -> &crate::broadcast_channel::BroadcastChannelService {
         &self.broadcast_channels
+    }
+
+    pub(crate) fn relays(&self) -> &crate::relay_contents::RelayContents {
+        &self.relays
     }
 
     pub fn content_settings(&self) -> &ContentSettings {

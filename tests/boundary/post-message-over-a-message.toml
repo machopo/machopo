@@ -1,7 +1,4 @@
 # `postMessage()` of 200 MiB to a frame of another site, in another
-# renderer: the browser passes it on in one message, which is refused.
+# renderer: past a message and the regions, it stays with the sender and
+# is pulled after the message.
 page = "post-message-over-a-message.html"
-
-[expected]
-result = ["page:200 MiB posted to a frame of another site"]
-limitation = "網路"

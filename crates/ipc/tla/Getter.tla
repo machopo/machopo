@@ -11,12 +11,13 @@
 (* of one getter would let it go twice). The puller numbers its pulls the  *)
 (* same way, each a new pipe, and asks only of a getter it holds. A pull   *)
 (* has the bytes it asked for from when it is asked, so a getter let go    *)
-(* while a pull of it is on its way still gives all of it. What happens    *)
-(* in a pipe is Pipe.tla's: here a pull is written in pieces, then ended.  *)
+(* while a pull of it is on its way still gives all of it, and no more: a  *)
+(* piece past what it asked is a bad message. What happens in a pipe is    *)
+(* Pipe.tla's: here a pull is written in pieces, then ended.               *)
 (*                                                                         *)
-(* `Hostile` lets the sender's end name any number and end any pull at any *)
-(* time, as a renderer that is not ours would. `Mutation` takes one part   *)
-(* out; check.py lists the counterexample each must give.                  *)
+(* `Hostile` lets the sender's end name any number, write to and end any   *)
+(* pull at any time, as a renderer that is not ours would. `Mutation`      *)
+(* takes one part out; check.py lists the counterexample each must give.   *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -28,7 +29,7 @@ CONSTANTS
     Mutation    \* "none", or the part of the protocol taken out
 
 Mutations == {"none", "number_again", "no_reuse_check", "pull_after_release",
-              "pipe_number_again", "bytes_at_write", "no_release"}
+              "pipe_number_again", "bytes_at_write", "no_release", "no_len_check"}
 
 ASSUME Getters \in Nat /\ Pulls \in Nat /\ Pieces \in Nat \ {0}
 ASSUME Hostile \in BOOLEAN /\ Mutation \in Mutations
@@ -113,10 +114,16 @@ PullerReceive ==
                /\ pullerBad' = TRUE
                /\ UNCHANGED <<nextSeen, held, taken, pulling, short>>
            ELSE IF m.type = "piece" THEN
-               \* One more piece of a pull; for one that is over, let go.
-               /\ pulling' = {IF p.pipe = m.pipe THEN [p EXCEPT !.come = @ + 1] ELSE p
-                              : p \in pulling}
-               /\ UNCHANGED <<nextSeen, held, taken, short, pullerBad>>
+               IF /\ \E p \in pulling : p.pipe = m.pipe /\ p.come >= Pieces
+                  /\ Mutation # "no_len_check" THEN
+                   \* Past what the pull asked.
+                   /\ pullerBad' = TRUE
+                   /\ UNCHANGED <<nextSeen, held, taken, pulling, short>>
+               ELSE
+                   \* One more piece of a pull; for one that is over, let go.
+                   /\ pulling' = {IF p.pipe = m.pipe THEN [p EXCEPT !.come = @ + 1] ELSE p
+                                  : p \in pulling}
+                   /\ UNCHANGED <<nextSeen, held, taken, short, pullerBad>>
            ELSE
                \* The end of a pull; a second is let go.
                /\ pulling' = {p \in pulling : p.pipe # m.pipe}
@@ -193,12 +200,14 @@ Write ==
     /\ UNCHANGED <<alive, named, nextGetter, kept, nextAsked, nextSeen, held, released,
                    taken, made, nextPipe, pulling, toSender, short, senderBad, pullerBad>>
 
-(* A sender's end that is not ours: names any number, ends any pull, at    *)
-(* any time (`Getters` messages, a few at once at most).                   *)
+(* A sender's end that is not ours: names any number, writes to and ends   *)
+(* any pull, at any time (`Getters + Pieces` messages, enough to name one  *)
+(* and write past it; a few at once at most).                              *)
 HostileSend ==
-    /\ alive /\ Hostile /\ named < Getters /\ Len(toPuller) < 2
+    /\ alive /\ Hostile /\ named < Getters + Pieces /\ Len(toPuller) < 2
     /\ named' = named + 1
     /\ \/ \E n \in Numbers : toPuller' = Append(toPuller, Msg("name", n, 0))
+       \/ \E p \in Pipes : toPuller' = Append(toPuller, Msg("piece", 0, p))
        \/ \E p \in Pipes : toPuller' = Append(toPuller, Msg("end", 0, p))
     /\ UNCHANGED <<alive, nextGetter, kept, writing, nextAsked, nextSeen, held, released,
                    taken, made, nextPipe, pulling, toSender, short, senderBad, pullerBad>>
@@ -222,7 +231,7 @@ Message == [type : {"name", "read", "released", "piece", "end"}, n : Numbers, pi
 
 TypeOK ==
     /\ alive \in BOOLEAN
-    /\ named \in 0..Getters
+    /\ named \in 0..(Getters + Pieces)
     /\ nextGetter \in 0..Getters
     /\ kept \subseteq Numbers
     /\ writing \subseteq [pipe : Pipes, getter : Numbers, left : 0..Pieces]
@@ -250,6 +259,10 @@ OneHandle == \A n \in Numbers : taken[n] <= 1
 (* A pull of ours gives all of its bytes, even of a getter let go while it *)
 (* was on its way.                                                         *)
 WholePulls == ~Hostile => ~short
+
+(* Whatever the sender's end writes, a pull is given no more than it       *)
+(* asked.                                                                  *)
+NoPastAsked == \A p \in pulling : p.come <= Pieces
 
 (* What the puller holds, the sender keeps.                                *)
 Kept == ~Hostile => held \subseteq kept

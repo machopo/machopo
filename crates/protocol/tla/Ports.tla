@@ -39,7 +39,7 @@
 (* against it (`python3 scripts/sanity.py tla` checks them):               *)
 (***************************************************************************)
 \* describes crates/browser/src/port_router.rs sha256:7744e8f449246b4e25c0fa2d70c170c5451cde09aacfe7cebcc9059a7eb6a9dc
-\* describes crates/renderer/src/port_bridge.rs sha256:48600b01a057c238013448b239e17ae28f15dfb18dec83d71171fcfb596a5303
+\* describes crates/renderer/src/port_bridge.rs sha256:97f075100b988ac90feda7df1f4f3b3a200a3dbaffd00479d7d295b4670103b3
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS

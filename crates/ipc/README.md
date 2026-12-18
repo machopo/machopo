@@ -1,6 +1,6 @@
 # ipc
 
-對應 Chromium 的 `ipc/` 和 `mojo/`：machopo 的各個 process 之間共用的東西，和它們之間的通道。Browser 和每個 renderer process 之間的控制通道就是它（`protocol` 的 `control_channel` 定兩端各有哪些目的地，`browser` 和 `renderer` 接上）。裡面有：每個 process 都讀同一個的時鐘 `TimeTicks`、data pipe（`data_pipe`，同一個 process 裡的和過通道的）、channel 的核心（`core`）、訊息的值怎麼變成位元組（`codec`）、把它們組起來的端點和 IO thread 的迴圈（`endpoint`）、過通道時不複製的位元組（`shared_buffer`）、跟著訊息過去的檔案（`file`）、留在送的一端、收的一端要時才拉的位元組（`getter`）、同一個 process 裡的平台（`local`，測試和 fuzz 用）、三個作業系統的平台層（`platform`）。
+對應 Chromium 的 `ipc/` 和 `mojo/`：machopo 的各個 process 之間共用的東西，和它們之間的通道。Browser 和每個 renderer process 之間的控制通道就是它（`protocol` 的 `control_channel` 定兩端各有哪些目的地，`browser` 和 `renderer` 接上）。裡面有：每個 process 都讀同一個的時鐘 `TimeTicks`、data pipe（`data_pipe`，同一個 process 裡的和過通道的）、channel 的核心（`core`）、訊息的值怎麼變成位元組（`codec`）、把它們組起來的端點和 IO thread 的迴圈（`endpoint`）、過通道時不複製的位元組（`shared_buffer`）、跟著訊息過去的檔案（`file`）、留在送的一端、收的一端要時才拉的位元組（`getter`）、一個對端經過這一端送給另一個對端的位元組（`relay_bytes`）、同一個 process 裡的平台（`local`，測試和 fuzz 用）、三個作業系統的平台層（`platform`）。
 
 `unsafe` 只放在這裡和 `bindings`（`python3 scripts/sanity.py unsafe` 檢查）：這裡的是作業系統的 API，和對共用記憶體的複製。
 
@@ -44,6 +44,8 @@ match consumer.read(64 * 1024) {
 - **讀進呼叫的人的 buffer**：`Consumer::read_into(&mut vec, max)` 把最多 `max` 個接在 `vec` 後面（Mojo 的 `ReadData`），回 `ReadInto::Data(n)`、`Empty`、`Done`；`vec` 長不了那麼多時回錯誤、什麼都不讀。背後是 ring 的管道直接從 ring 複製到那裡，`read` 則先複製成一段自己的 `Bytes`；單一 process 的管道兩種一樣（`read` 不複製，`read_into` 接上去那一次）。要整個 body 的讀者（renderer 收齊 body 的 `body_collector`）用它，少一次複製。
 - **`Consumer` 放在訊息裡就跟著訊息過通道**（Mojo 的訊息裡的 handle）：`Consumer` 能序列化，但只有這個 crate 的 `codec` 做得完。序列化時它把管道從值裡取走（留下的值讀起來是已經結束的管道，drop 不關任何東西）；同一個值序列化第二次是錯誤。別的格式（JSON、純 postcard）序列化它會被拒絕，管道還給那個值；反過來也只有從 `ipc` 的訊息裡讀得出來。做法是一個保留的名字（`$ipc::data_pipe::Consumer`）讓 codec 認出它，管道本身在那一次呼叫裡經過一個 thread-local 交到 codec 手上（serde 的資料模型裡放不了一條管道）；別的型別用了那個名字拿不到管道。`Consumer::capacity()` 是它的容量。
 - **讀了多少的掛勾**：`Consumer::observe` 給一個 `ReadObserver`，之後每次讀到資料、讀到結尾都告訴它，`Consumer` drop 時它跟著 drop。跨 process 的管道收的那一側用它回報和取消；單一 process 時不掛。
+- **跟著管道走的東西**：`Consumer::keep` 給一個值，管道到哪裡它就到哪裡（放進訊息、由 `endpoint` 餵給對方時也是），管道結束時（讀到結尾、或之前就被放掉）最後才放掉它，在 `ReadObserver` 之後。把管道交出去的一方用它知道「這條用完了」，不必參與讀；`ReadObserver` 已經是拉取用的那一種的回報，不能兼做這件事。它可能在某條通道的鎖底下被放掉（`endpoint` 在那裡放掉餵完的來源），所以它的 drop 不能拿通道的鎖。再給一次會換掉前一個。
+- **整段已經在的位元組的管道**（`relay_bytes::Pended::open` 用，只在這個 crate 裡建）：拿著一個 `SharedBuffer`，每次讀複製一段出來（region 的照樣只從裡面複製），一次最多容量那麼多；讀完就放掉那個 buffer（region 的話對方可以再寫），不等 `Consumer` 被丟掉。一直是可讀的（剩下的、或結尾）。
 - **單一 process 的實作**：一把 `Mutex` 裡的 `Bytes` 佇列，加 tokio 的 `Notify` 喚醒等空間的 producer（兩個 thread 真的共用，所以 `Arc`）；寫進來的片段原樣讀出、不複製。
 - **跨 process 的管道**：Browser 那一側是單一 process 的那一種，`endpoint` 讀出來寫進對方的 ring（共用記憶體）、用控制訊息說寫了多少。renderer 那一側的 `Consumer` 背後是那塊 ring（`data_pipe::ring`，只在這個 crate 裡建）：IO thread 收到 `PipeData` 只記「寫了多少」、叫醒讀的一方（`RingProducer::wrote`，不複製），讀的一方在自己的 thread 上從 ring 複製出來（`read` 或 `read_into`），讀了多少由它的 `ReadObserver` 回報。ring 的 mapping 由 `Consumer` 拿著，讀了多少只有它在改，所以複製時不拿鎖；Browser 只寫 renderer 讀完、回報過的那一段，不會寫到正在複製的。`Consumer` drop 時先標成關掉、才 drop 它的 `ReadObserver`（送 `PipeClosed`），所以 IO thread 看到同一塊 ring 被下一條管道要時，知道前一條已經不讀了。
 
@@ -244,7 +246,8 @@ let message: Msg = ipc::codec::decode(&payload, &mut table)?; // table：Resolve
 - **值裡的開著的檔案跟著過去**（`file::ReadOnlyFile`）：序列化時向 `Place` 附上它的另一個 handle（`Place::file`），訊息裡只寫它是這則訊息的第幾個 handle；解碼到那個號碼時向 `Resolve` 要那個 handle 的檔案（`Resolve::file`），交過的就沒有了。值自己的 handle 留著：送出去的是另一個。這一端不附 handle（`Place::file` 回 `None`，預設就是）時那個值送不出去；號碼不是這則訊息的、同一個提兩次是 `BadMessage::UnknownHandle`。值寫到一半失敗時，附上的 handle 跟著沒送的訊息關掉。
 - **值裡的管道跟著過去**：序列化到 `data_pipe::Consumer` 時，向 `Place` 開一條過通道的管道（`Place::pipe`），訊息裡只寫它的編號；解碼到編號時向 `Resolve` 要這一端替那條管道建好的 `Consumer`（`Resolve::pipe`）。它在值的哪一層都一樣。這一端不開管道（`Place::pipe` 回 `None`，預設就是）時那個值送不出去；對方寫的編號不是一條等著被拿的管道是 `BadMessage::UnknownPipe`，同一個編號提兩次也是。
 - **值裡的 getter 跟著過去**（`getter::Getter`）：序列化時把它的位元組交給 `Place`（`Place::getter`），訊息裡只寫編號和長度；解碼時向 `Resolve` 要那個編號的 getter（`Resolve::getter`）。位元組留在送的一端。這一端不送 getter（`Place::getter` 回 `None`，預設就是）時那個值送不出去；收的一端不收 getter 時提到它是 `BadMessage::UnknownGetter`。
-- **值寫到一半失敗**：已經放進 region 的還回去，為它開的管道結束掉（`Place::unpipe`；管道已經從值裡取走了，來源跟著放掉），交給 `Place` 的 getter 放掉（`Place::ungetter`），`out` 回到原來的樣子。
+- **一個對端送給另一個對端的位元組**（`relay_bytes::RelayBytes`）：寫出來的是同一個 enum 再多兩種 variant（getter 的編號和長度、「之後才到」的號碼和長度），只有讀成 `RelayBytes` 時認得，讀成別的（`SharedBuffer`、`serialize_bytes` 的位元組）時是壞訊息。自己的位元組到 64 KiB 時先要 region（`Place::place`，同上），沒有時交給 `Place::getter`，再不行才放在訊息裡；對方寫的 region 先照 `SharedBuffer` 的規則（通道、複製進這一端的 region），沒有時交給 `Place::pend`（給號碼），再不行才放在訊息裡；對方的 getter 只能交給 `Place::pend`，沒有號碼就送不出去。收的一端照 variant 向 `Resolve::getter` 要 getter、或問 `Resolve::pending` 收不收「之後才到」的（預設不收：`Rejected`）。
+- **值寫到一半失敗**：已經放進 region 的還回去，為它開的管道結束掉（`Place::unpipe`；管道已經從值裡取走了，來源跟著放掉），交給 `Place` 的 getter 放掉（`Place::ungetter`），給了號碼的收回（`Place::unpend`），`out` 回到原來的樣子。
 - **巢狀的深度有上限**（`MAX_DEPTH`，128）：sequence、map、struct、tuple、enum、option、newtype 各算一層。postcard 自己沒有上限，對方送一個包了幾萬層的值就能讓 stack overflow，那接不住。超過的是 `BadMessage::TooDeep`。
 - **不是剛好一個值的內容是壞訊息**：解不出來、後面還有多的位元組（`Rejected`）；提到的 region 不對時回報的是 region 的那個錯誤。
 - 沒有 region 的一端用 `NoRegions`：全部放在訊息裡，提到 region 的訊息是壞訊息。
@@ -298,7 +301,7 @@ impl Handler<P> for MyHandler {
 - **送不出去的訊息**（通道已經結束、太長）放進 region 的那幾塊當場還回池子。
 - **管道**：來源的 `Consumer` 放在訊息的值裡，`send` 就替它開管道（`PipeOpened` 走在那則訊息前面，同一把鎖底下）；收的一側 `decode` 出來的值裡就是那條管道的 `Consumer`。訊息送不出去時（通道結束了、佇列滿了），為它開的管道結束、來源放掉、告訴對方（對方把替它留的那一端丟掉）；開管道時才發現通道已經結束的，送的一方拿到的是 `SendError::Gone`（和沒帶管道的訊息一樣），不是 `Refused`。`open_pipe` 和 `take_pipe` 是同一件事分開做的版本（訊息裡自己帶編號）。來源有資料時叫醒 IO thread；收的一側收到 `PipeOpened` 時建一條和 ring 一樣長的 `data_pipe`、掛上回報的掛勾，讀的一端等訊息提到它時由 `take_pipe` 拿走；收到 `PipeData` 時從 ring 複製那幾個位元組寫進去。讀的一端 drop（不要了，或讀到結尾之後）就送 `PipeClosed`。只有建 region 的那一端開管道：ring 是它的 region；對方不被信任時也不讓它開（`peer_may_open_pipes`）。
 - **管道的 ring**：開管道時拿一塊空的、夠長的 ring，沒有就建一塊（`Granted`，給對方只讀），同一把鎖底下、在 `PipeOpened` 前面。ring 的長度是來源的容量；來源知道 body 有多長（`Consumer::set_expected_len`）而且比較短時，是放得下它的那個大小（最小 64 KiB）。收到 `PipeClosed` 時 ring 空出來，空著的合計超過 `ring_spare` 時從最長的放掉（送 `Withdrawn`，對方拿掉 mapping）；全部的 ring 合計不超過 `ring_limit`，超過時管道開不了、帶著它的訊息送不出去（`SendError::Refused`）。收的一側同一塊 ring 同時只給一條還開著的管道：已經開著的管道的 ring 又被 `PipeOpened` 提到是壞訊息（`RingTaken`），那條的讀的一端已經放掉（`PipeClosed` 還在路上）的不算。
-- **getter**：只有不能附 handle 的一端（renderer）送（另一端送是 `SendError::Refused`）：它的位元組留在它自己這裡，編號照送的順序往上（`Place::getter`）；收的一端（Browser）每個編號只收一次（比之前收過的都大，不然是 `GetterReused`），解出來的值裡是一個 `Getter`，不留任何狀態。`Getter::read(offset, len)` 是一次拉取：拿一塊空的拉取用的 ring，沒有就建一塊（`RingGranted`，給對方寫），再送 `GetterRead`；回來的 `Consumer` 從那塊 ring 讀。ring 的長度是要的量（最小 64 KiB、最大 512 KiB）；全部合計不超過 `pulled_ring_limit`，超過時拉不了（`ReadError::Refused`）；空著的合計超過 `pulled_ring_spare` 時從最長的放掉（`Withdrawn`）。被拉的一端照 `GetterRead` 切它的位元組（`core::getter::part`）、當成一條寫進那塊 ring 的管道送（`PipeData`、`PipeEnded`）：沒有那個 getter（`UnknownGetter`）、範圍不在裡面（`Rejected`）、ring 不是它的或正被另一次拉取用著（`UnknownRegion`、`RingTaken`）、管道的編號不比之前的大（`PipeReopened`）都是壞訊息。拉取用的 ring 在兩件事都發生之後才給下一次拉取：被拉的一端說寫完了（`PipeEnded`），而且讀的 `Consumer` 放掉了（它送 `PipeClosed`，被拉的一端還在寫就停下、說寫完了）。`Getter` 能 clone（同一個請求每一次嘗試都重讀），最後一份 drop 時告訴對方（`GetterReleased`），對方放掉那些位元組；拉取途中被放掉的，那次拉取還是讀得完（被拉的一端在開始時已經拿著那一段）。**讀的一方要比對讀到的量**：通道在拉取途中結束、或對方不照規則時，`Consumer` 讀到的是比要的短的結尾（`Done`），不是錯誤；`Consumer::expected_len` 是要的量。被拉的一端寫完它的 `Getter` 的值之後，如果收的一端從沒解出那個值（沒有處理那則訊息），那些位元組留到通道結束。
+- **getter**：只有不能附 handle 的一端（renderer）送（另一端送是 `SendError::Refused`）：它的位元組留在它自己這裡，編號照送的順序往上（`Place::getter`）；收的一端（Browser）每個編號只收一次（比之前收過的都大，不然是 `GetterReused`），解出來的值裡是一個 `Getter`，不留任何狀態。`Getter::read(offset, len)` 是一次拉取：拿一塊空的拉取用的 ring，沒有就建一塊（`RingGranted`，給對方寫），再送 `GetterRead`；回來的 `Consumer` 從那塊 ring 讀。ring 的長度是要的量（最小 64 KiB、最大 512 KiB）；全部合計不超過 `pulled_ring_limit`，超過時拉不了（`ReadError::Refused`）；空著的合計超過 `pulled_ring_spare` 時從最長的放掉（`Withdrawn`）。被拉的一端照 `GetterRead` 切它的位元組（`core::getter::part`）、當成一條寫進那塊 ring 的管道送（`PipeData`、`PipeEnded`）：沒有那個 getter（`UnknownGetter`）、範圍不在裡面（`Rejected`）、ring 不是它的或正被另一次拉取用著（`UnknownRegion`、`RingTaken`）、管道的編號不比之前的大（`PipeReopened`）都是壞訊息。拉取用的 ring 在兩件事都發生之後才給下一次拉取：被拉的一端說寫完了（`PipeEnded`），而且讀的 `Consumer` 放掉了（它送 `PipeClosed`，被拉的一端還在寫就停下、說寫完了）。`Getter` 能 clone（同一個請求每一次嘗試都重讀），最後一份 drop 時告訴對方（`GetterReleased`），對方放掉那些位元組；拉取途中被放掉的，那次拉取還是讀得完（被拉的一端在開始時已經拿著那一段）。**讀的一方要比對讀到的量**：通道在拉取途中結束、或對方不照規則時，`Consumer` 讀到的是比要的短的結尾（`Done`），不是錯誤；比要的長的讀不到：被拉的一端寫得比要的多是壞訊息（`PipeOverrun`）；`Consumer::expected_len` 是要的量。被拉的一端寫完它的 `Getter` 的值之後，如果收的一端從沒解出那個值（沒有處理那則訊息），那些位元組留到通道結束。
 - **通道結束**：`turn` 回 `Some(Gone)` 一次；管道的來源放掉（它們的寫的一端看到讀的不在了）、這一端留著用來送大資料的 region 和管道的 ring 都放掉（不等最後一個 `Link` 被丟掉：拿著 `Link` 的人可能留很久；之後開管道不再建 ring：先告訴對方、送出去了才留）、傳輸關掉，之後 `send` 回 `SendError::Gone`。迴圈告訴那個端點的 `handler`（`gone`）、不再等它；其他的通道照常。迴圈被停下來時，還在的每一條都在這一端關掉、`handler` 收到 `Gone::Closed`。
 
 ## `shared_buffer`
@@ -400,6 +403,28 @@ let mut consumer = body.read(0, body.len())?;   // 或任何一段：body.read(o
 - **對方的 `Getter` 不能再送出去**：序列化會被拒絕（它的位元組在對方那裡，這一端沒有）。
 - **只有 `codec` 序列化得了**：別的格式序列化或讀出它會被拒絕。做法同 `data_pipe::Consumer`：保留的名字（`$ipc::getter::Getter`）加上一個 thread-local。
 - 過通道的那一段在 `endpoint` 的「getter」。
+
+## `relay_bytes`
+
+一個對端經過這一端送給另一個對端的位元組（`postMessage` 的內容：renderer 送給 Browser、Browser 轉給另一個 renderer）。有 region 時走 region，沒有時不排在任何訊息的佇列裡：送的 renderer 留著（getter），Browser 轉的時候給它一個號碼，之後由上一層把內容用一條自己的管道、在另一則提到那個號碼的訊息裡送，收的 renderer 等那則訊息。Chromium 的 `BigBuffer` 每次在一塊新的共用記憶體裡過去，沒有上限；這裡只用通道已有的 region，沒有就不在佇列裡等。
+
+```rust
+// renderer：照樣送，有 region 就在 region，沒有就留在這裡（getter），同時要一塊
+link.send(destination, &Post { data: RelayBytes::from(bytes) })?;
+
+// Browser：每條到 renderer 的通道一個 pender（只能設一次）
+link.set_pender(pender.clone());
+link.send(destination, &post)?;   // 沒有空的 region 時交給 pender，訊息裡是號碼
+// pender.sent(&[id]) 之後：在另一則訊息裡送 pended.open()? 這條管道
+
+// 收的 renderer：post.data.pending() 是 Some(id) 時，等提到 id 的那則訊息
+```
+
+- **`RelayBytes` 是四種之一**：這個 process 的位元組、region 裡的（`buffer()` 是 `Some`）、對方的 getter（`is_pulled()`，只在 Browser）、之後才到的（`pending()` 是號碼，只在 renderer）。`len()` 四種都有。之後才到的不能再送出去，getter 只能轉給 pender；`postcard` 這種別的格式只寫得了這個 process 的位元組（寫成位元組）。
+- **`Pender`**（`Link::set_pender`）：Browser 為一條通道設。`pend` 收下一段位元組、回號碼，或把它還回來（那則訊息裡的 region 就放進訊息、getter 就送不出去）；`unpend` 是那則訊息沒送出去，還回那個號碼收下的；`sent` 是那則訊息送出去了，那些號碼的內容從現在起可以送。前兩個在通道的鎖底下被呼叫：只能記下來，不能送訊息、不能等、不能放掉位元組（放掉會告訴它的對端）；還回來的由 `endpoint` 在放開鎖之後放掉。`sent` 在放開鎖之後。
+- **`Pended`**：一段收下的位元組（對方寫的 region，或對方的 getter）。`len()`、`from()`（它從哪一條通道來：那條的 `Link::unique`，排程照它分）、`is_pulled()`（getter 的；region 的在那個對端不在之後也讀得到，這一端 map 著）、`open()`（一條讀它的管道：region 的照上面 `data_pipe` 說的，一次最多 512 KiB；getter 的是一次拉取，可能 `ReadError::Refused`）。可以打開很多次，每條都是全部；管道自己拿著它要的（region、拉取在對端的那一段），`Pended` 放掉之後照樣讀得完。`clone()` 很便宜（同一段位元組）：最後一份放掉時才告訴對端可以放掉，所以要對端在拉取讀完之前不放（例如它結束前等它的 getter）的，讓管道拿著一份。
+- **只有 Browser 給號碼**：renderer 收到 getter 是壞訊息（同 `getter`），Browser 收到「之後才到」的也是（`Resolve::pending` 回 `Rejected`）；號碼是誰的、有沒有重複由上一層管。
+- **轉交用的 getter 另外算**（`Place::relay_getter`、`Resolve::relay_getter`，預設和 `getter` 一樣）：送的一端 `Link::relay_getters()` 是其中對方還沒放掉的幾個，`Link::wait_relay_getters(deadline)` 等到它們都被放掉、通道結束或到期限（回還剩幾個）；收的一端 `Link::relay_getters_held()` 是它手上的幾個。renderer 結束前等它們（Browser 拉完它最後送出的內容），Browser 在它卸載時、手上還有時多等它；上傳的 body 這種別的 getter 不算，不讓關掉的分頁的上傳繼續。
 
 ## `local`
 
@@ -668,7 +693,11 @@ python3 scripts/test.py ipc verus    # core/fit.rs、credit.rs、ring.rs、gette
 
 `src/getter.rs` 的單元測試：自己做的 getter 拉任何一段都是那一段、拉很多次一樣、超出去的是 `OutOfRange`；只有 codec 序列化得了；和自己的 clone 相等、和同樣位元組的另一個不相等，自己的位元組拿得到。
 
-`tests/it/getter.rs`（兩個端點接在 `local` 上，加上一個亂送的 child）：child 的 getter 由 host 建的 ring 拉過來、內容一樣，host 手上沒有它的位元組；同一個 getter 再拉一次用同一塊 ring、拉一段和尾巴；host 放掉 getter 之後 child 那裡也放掉；讀的一端走了拉取就停，ring 給下一次拉取；同時拉的各有一塊 ring、到上限的拉不了、空著的留到 spare 那麼多；沒送出去的訊息的 getter 被放掉；解碼的值冒用 getter 的名字、沒拿走它時當場放掉，不留給下一個值；只有 child 送 getter、對方的 getter 不能再送出去；通道在拉取途中結束時（child 回了一部分、或還沒回）讀到短的結尾；child 送 host 不會送的（`RingGranted`、`GetterRead`、`GetterReleased`、重複的編號）、寫超過拉取的空間、寫一條沒拉過的管道都關掉通道；child 這一側也一樣，host 送它不會送的（getter、提到沒有的 getter 或 ring、範圍在外面、正被用著的 ring、重開的管道）是壞訊息。跨 process 的一個（`getter::process`）：真的 child process 的 getter 經過平台的「對方寫」的共用記憶體拉兩次、拉一段，每次讀完 ring 都回到池子，host 放掉之後 child 不再留著。
+`tests/it/getter.rs`（兩個端點接在 `local` 上，加上一個亂送的 child）：child 的 getter 由 host 建的 ring 拉過來、內容一樣，host 手上沒有它的位元組；同一個 getter 再拉一次用同一塊 ring、拉一段和尾巴；host 放掉 getter 之後 child 那裡也放掉；讀的一端走了拉取就停，ring 給下一次拉取；同時拉的各有一塊 ring、到上限的拉不了、空著的留到 spare 那麼多；沒送出去的訊息的 getter 被放掉；解碼的值冒用 getter 的名字、沒拿走它時當場放掉，不留給下一個值；只有 child 送 getter、對方的 getter 不能再送出去；通道在拉取途中結束時（child 回了一部分、或還沒回）讀到短的結尾；child 送 host 不會送的（`RingGranted`、`GetterRead`、`GetterReleased`、重複的編號）、寫超過拉取的空間或要的量（一次、或分幾次）、寫一條沒拉過的管道都關掉通道；child 這一側也一樣，host 送它不會送的（getter、提到沒有的 getter 或 ring、範圍在外面、正被用著的 ring、重開的管道）是壞訊息。跨 process 的一個（`getter::process`）：真的 child process 的 getter 經過平台的「對方寫」的共用記憶體拉兩次、拉一段，每次讀完 ring 都回到池子，host 放掉之後 child 不再留著。
+
+`src/data_pipe.rs` 的單元測試（整段已經在的位元組的管道和跟著管道走的東西）：一段一段讀得完、`read_into` 接在後面，回報的量對；容量不超過內容、也不是 0，空的直接是結尾；一開始就可讀。`keep` 的東西在管道被丟掉時放掉、再給一次時前一個當場放掉，管道從值裡取走之後跟著管道走、不跟著值。
+
+`tests/it/relay_bytes.rs`（host 的兩條通道接著兩個 child，加上亂送的一端）：child 沒有 region 時位元組留在它那裡、同時要一塊，下一則就放在要到的 region 裡，短的在訊息裡，host 放掉之後 child 都不再留著；host 轉的時候沒有空的 region，getter 和對方的 region 都交給 pender，收的 child 拿到號碼和長度、訊息送出去之後才告訴 pender，打開來讀到的一樣，region 讀完才還給寫的 child；交給 pender 的 region 和 getter 開成管道放在訊息裡過去，跨通道時 ring 不超過 512 KiB，讀完時 `keep` 的東西在 host 那裡放掉；host 有空的 region 時對方的 region 複製進去，getter 還是交給 pender；沒有 pender、或 pender 還回來時，region 放進訊息、getter 送不出去且被放掉；沒送出去的訊息（值寫到一半失敗、通道結束）收回號碼、不告訴 `sent`；轉交用的 getter 兩端各自另外算（上傳那種 getter 不算），放掉時等著的當場醒來，通道結束時不再等；之後才到的不能再送出去，別的格式寫不了 getter 和之後才到的；child 送「之後才到」、host 送 getter、讀成 `SharedBuffer` 的值收到這兩種，都關掉通道。
 
 `tests/it/shared_buffer.rs`（兩端經過同一個 process 裡的平台，手動推）：拿一塊 region 直接寫、送出去，對方讀到的就是寫的，訊息裡沒有那些位元組、也沒有為它新建 region；對方拿到的不是自己的記憶體（`as_bytes` 是 `None`），任何一段都複製得出來、以值一段一段拿也一樣，超過訊息說的長度的不行（region 比它長也不行）；對方（和它的 clone）還拿著時送的一端不能再寫那一塊，放掉之後才能；拿了沒送的、變成 `SharedBuffer` 沒送的都回到池子；一塊 region 只過去一次、只經過自己的通道（純 postcard、別的通道、送第二次、clone 都被拒絕，前兩種之後還送得出去），對方寫的可以再送出去、是複製一份到這條通道自己的 region；訊息沒送成時 region 當場還、之後 `SharedBuffer` 被丟掉不會再還一次（那時已經是別人拿著）；通道結束之後 region 都放掉、訊息被拒絕；自己的位元組夠長時複製進 region、對方拿到的是 region，短的留在訊息裡，Browser 那一端送的也一樣，對方放掉才再用；`Writer` 和 `SharedBuffer` 活得比通道久；child 沒有空的 region 時大的位元組放在訊息裡、同時要一塊，要到的照長度的種類算、加上 host 自己給的不超過上限，有空的或太短的不要，不是我們的 host 送 `Wanted` 是壞訊息；不是我們的 host 在 child 還拿著一塊 region 寫的時候說「讀完了」是壞訊息，訊息提過之後才可以、說兩次也是壞訊息；不是我們的 child 的訊息提到的 region 超過長度、不是給它的，都是壞訊息；沒有通道的 `local::shared_buffer`、`local::writer`。
 
@@ -719,7 +748,7 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的五個 TLA+ 模型（T
 
 `tests/it/endpoint.rs`（兩個端點接在 `local` 上，一端是能建 region 的 host、一端是 child）：訊息照順序到各自的目的地；host 的大位元組走它自己建的 region、對方讀完再用、同時送兩筆就多一塊；到了上限就放在訊息裡；child 不建 region、拿到 host 給的之後才用；管道的位元組照順序、讀的一端不讀就只送容量那麼多、讀了才繼續；讀的一端走了來源就停、通道照常；傳輸沒有空間時什麼都不會永遠卡住；關掉之後兩端都結束、送不出去、放進 region 的還回來。亂送的 child（一條裸的通道，送什麼由測試決定）：不認得的目的地、解不出來的值、還沒寫過或還兩次的 region、提到沒給過它的 region、超過長度、自己附 handle、沒有 handle 的 `Granted`、開管道、對沒開過的管道回報取消送資料、回報超過、提到沒有的管道、不是 `Control` 的內容，host 都關掉通道、說出理由，之後不再交出任何訊息。亂送的 host 對 child 也一樣（超過容量的資料、重開的編號、長度不對或重複的 region）。兩個迴圈各在一條 thread 上、各管一端（端點交給迴圈之前送的也到），三條 thread 同時送訊息和大位元組、加一條 900 KiB 的管道，全部到齊之後 host 關掉，兩邊的 `handler` 各被告知一次，理由是 `Closed` 和 `PeerClosed`。一個迴圈管五條通道（另一個迴圈管它們的另一端）：每條通道自己的訊息照順序到、互不相干，大資料各走各的 region；關掉其中一條只有那一條的兩端被告知，其他的照常；迴圈停下來時剩下的每一條都關掉、各被告知一次。端點交給迴圈之前做的事（開了管道、餵完、結束；關掉通道）那時叫醒不了誰，交給迴圈時才做：管道的位元組到對方、兩端各被告知結束。這三個測試自己設 30 秒的時限。一步一步推的那幾個測試自己接叫醒（`Link::on_wake`）。
 
-`tests/it/endpoint_fuzz.rs`：fuzzer 跑的第四段檢查（`fuzz/fuzz_targets/endpoint.rs`）。host 的端點對一個照輸入送任何 frame 的 child（任何目的地、有沒有 handle），host 自己同時送大位元組、開管道、給 region、拉 child 送的 getter（任何一段，或放掉它）。不能 panic、不能讀到 region 外面；說了通道結束之後不再交出訊息；region 和拉取用的 ring 的總量不超過上限、空著的不超過 spare；一次拉取讀到的不比要的多。重播 `fuzz/regressions/endpoint/`。
+`tests/it/endpoint_fuzz.rs`：fuzzer 跑的第四段檢查（`fuzz/fuzz_targets/endpoint.rs`）。host 的端點對一個照輸入送任何 frame 的 child（任何目的地、有沒有 handle），host 自己同時送大位元組、開管道、給 region、拉 child 送的 getter（任何一段，或放掉它），把 child 送給另一個 child 的位元組（`RelayBytes`）轉過去（沒有 region 的交給 pender，再打開來讀：從 region 讀、或拉）。不能 panic、不能讀到 region 外面；說了通道結束之後不再交出訊息；region 和拉取用的 ring 的總量不超過上限、空著的不超過 spare；一次拉取讀到的不比要的多。重播 `fuzz/regressions/endpoint/`。
 
 `tests/it/frame_fuzz.rs`：fuzzer 跑的那一段檢查（`fuzz/fuzz_targets/frame.rs` 直接引用這個檔案），輸入是對端可能送的任何位元組、怎麼切、每一段旁邊附幾個 handle。任何輸入都不能 panic；同樣的位元組不管怎麼切，交出來的訊息和結局一樣；序號從 0 連續；沒有權限的一端的 handle 一個也到不了上層；留著的不比到了的多；每個 handle 不是在 `Decoder` 手上就是已經關掉。測試跑一組種子，並重播 `fuzz/regressions/` 裡 fuzzer 找到過的輸入。
 

@@ -173,6 +173,11 @@ fn crash() -> ! {
     std::process::abort()
 }
 
+/// The longest a renderer process that ends waits for the browser to
+/// pull what it posted last: as long as the browser waits for one told to
+/// end (to exit, or to unload with such bytes) before it ends it.
+const RELAY_GETTERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Runs a renderer in this process until it ends: `channel` is the
 /// process's end of the channel to its browser
 /// (`ipc::platform::inherited`), and `script_engine` the engines whoever
@@ -248,6 +253,18 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
         // The browser went before it said what to start with.
         Err(mpsc::RecvError) => ChildExit::Ended,
     };
+    // What it posted last that the browser had no region free for, and
+    // is still to pull (its `pagehide`'s, say), gets there: its IO thread
+    // serves the pulls till the browser lets go of them, up to as long as
+    // the browser waits for a renderer told to end before it ends it.
+    if matches!(exit, ChildExit::Ended) {
+        // A clock seconds from its end can't wait: it doesn't.
+        let now = std::time::Instant::now();
+        let left = link.wait_relay_getters(now.checked_add(RELAY_GETTERS_WAIT).unwrap_or(now));
+        if left > 0 {
+            tracing::warn!(left, "the renderer ends with what it posted not all pulled");
+        }
+    }
     // Ensure the bridge drops its `BrowserSender` even if `ChildInit` never
     // arrived or the main thread failed to spawn.
     if let Some(bridge) = scheduler.port_bridge() {

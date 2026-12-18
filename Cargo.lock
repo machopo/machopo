@@ -571,6 +571,7 @@ dependencies = [
  "site",
  "sql",
  "text",
+ "tokio",
  "trace_event",
  "tracing",
  "url",

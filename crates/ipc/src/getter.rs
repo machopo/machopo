@@ -36,18 +36,26 @@ enum Source {
     /// This end's own: what crosses when the getter is sent, and what a
     /// read here reads.
     Own(Bytes),
-    /// The peer's, which it keeps till this end lets it go.
+    /// The peer's, which it keeps till this end lets it go. `relayed`:
+    /// bytes the peer hands on to another peer (`RelayBytes`).
     Peer {
         from: Arc<dyn Pull>,
         number: u32,
         len: u64,
+        relayed: bool,
     },
 }
 
 impl Drop for Source {
     fn drop(&mut self) {
-        if let Self::Peer { from, number, .. } = self {
-            from.release(*number);
+        if let Self::Peer {
+            from,
+            number,
+            relayed,
+            ..
+        } = self
+        {
+            from.release(*number, *relayed);
         }
     }
 }
@@ -59,8 +67,12 @@ pub(crate) trait Pull: Send + Sync {
     /// which keeps the end to tell the peer what it read.
     fn pull(self: Arc<Self>, getter: u32, offset: u64, len: u64) -> Result<Consumer, ReadError>;
 
-    /// The getter `getter` is let go: the peer is told.
-    fn release(&self, getter: u32);
+    /// The getter `getter` is let go (`relayed`: one of bytes the peer
+    /// hands on): the peer is told.
+    fn release(&self, getter: u32, relayed: bool);
+
+    /// Which end this is, of all the process made (`Link::unique`).
+    fn unique(&self) -> u64;
 }
 
 /// Why a read opened no pipe.
@@ -90,9 +102,15 @@ impl Getter {
         Self(Arc::new(Source::Own(bytes)))
     }
 
-    /// A getter the peer sent, its number `number`.
-    pub(crate) fn of_peer(from: Arc<dyn Pull>, number: u32, len: u64) -> Self {
-        Self(Arc::new(Source::Peer { from, number, len }))
+    /// A getter the peer sent, its number `number` (`relayed`: of bytes
+    /// it hands on to another peer).
+    pub(crate) fn of_peer(from: Arc<dyn Pull>, number: u32, len: u64, relayed: bool) -> Self {
+        Self(Arc::new(Source::Peer {
+            from,
+            number,
+            len,
+            relayed,
+        }))
     }
 
     /// How many bytes there are.
@@ -105,6 +123,15 @@ impl Getter {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The end of this process the peer sent it to (`Link::unique`):
+    /// `None` for a getter of this end's own.
+    pub(crate) fn peer_end(&self) -> Option<u64> {
+        match &*self.0 {
+            Source::Own(_) => None,
+            Source::Peer { from, .. } => Some(from.unique()),
+        }
     }
 
     /// The bytes, if they are this end's own: `None` for a getter of the

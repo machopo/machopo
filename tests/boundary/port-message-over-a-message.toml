@@ -1,8 +1,4 @@
-# A `MessagePort` message of 200 MiB to a frame of another site: one past
-# 64 MiB stays in the message to the browser's port router, which is
-# refused as the renderer sends it.
+# A `MessagePort` message of 200 MiB to a frame of another site: past a
+# message and the memory the two renderers share, it stays with the sender
+# and is pulled after the message, through the browser's port router.
 page = "port-message-over-a-message.html"
-
-[expected]
-result = ["page:200 MiB through a port to another site"]
-limitation = "網路"

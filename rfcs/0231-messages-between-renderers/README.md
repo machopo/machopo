@@ -44,7 +44,7 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 2. 大內容不放在訊息裡。Browser 為這三條路拿著的記憶體只有 region、lane 和 data pipe 的 ring，有上限，不隨內容的大小和則數長。
 3. 一則 1 GiB 以內的訊息送得到（第 4 條）；送不到的，收的一方有 `messageerror`，不再只有 log。
 4. 大內容不在收的一方的通道的佇列裡，一個收得慢的 renderer 不影響別的接收者和送的一方；很多則小訊息先量（第 8 條），撞到 RFC 0220 給 B4 的 96 MiB 的，在這份裡加額度。
-5. 放得進 region 和 lane 時的路不變慢（`bench.py ipc` 的 `postMessage` 對照第 0 步）。
+5. 放得進 region 和 lane 時的路不變慢（`bench.py ipc` 的 `post-message`，用 `--against` 和第 0 步的 commit 比）。
 6. `protocol` 裡這幾則訊息的 `legacy_unbounded` 清掉。
 7. `storage` 事件和 `window.name` 用大的值、連續改名量過（第 6 條）；會讓 renderer 被結束或 Browser 的記憶體跟著長的，在這份裡修。
 
@@ -87,11 +87,11 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 
 - **送的一方**：`RelayBuffer` 超過 64 KiB、lane 和給 Browser 的 region 都放不進（沒有空的一格，或比一池還長）時，編碼成 B2 的把手。位元組留在送的 renderer，訊息裡只有把手的編號和長度。
 - **Browser**：轉送時：
-  - 內容是把手：對把手呼叫 `read`，把得到的 `Consumer` 放進給收的一方的訊息。`ipc` 替它開一條給收的一方的 pipe，`endpoint` 從拉取用的 ring 讀出來、寫進給收的一方的 ring（Browser 這一側的 `Consumer` 放進訊息本來就是這樣送的）。
+  - 內容是把手：給收的一方的訊息照送，內容的位置只寫「之後才到，編號 n」；把手排進那一對（送的 renderer、收的 renderer）的拉取（第 10 條）。輪到時對把手呼叫 `read`，把得到的 `Consumer` 放進另一則帶編號 n 的訊息；`ipc` 替它開一條給收的一方的 pipe，`endpoint` 從拉取用的 ring 讀出來、寫進給收的一方的 ring（Browser 這一側的 `Consumer` 放進訊息本來就是這樣送的）。拉不了的（送的一方走了、目的地沒了），那則訊息帶「失敗」。每個編號一定回一則（第 9 條）。
   - 內容在送的一方的 region 裡、Browser 給收的一方的 region 放不進：從那塊 region 餵給收的一方的 ring。送的一方的那一格拿到讀完為止；這段期間它之後放不進的走把手，不用等。
   - Browser 只拿著 ring 和送的一方的 region，不收齊內容。
-- **收的一方**：IO thread 把 pipe 讀完、組成整個內容之後，才把訊息交給 main thread，main thread 看到的和現在一樣。同一個目的地（一個 port、一個 window、一個 renderer 的 `BroadcastChannel`）之後的訊息排在它後面，順序不變。
-- **一個收得慢的不拖住別人**：每個收件的 renderer 同時從同一個送的 renderer 拉的 ring 有上限，超過的把手在 Browser 裡排著（排著的只有把手）。這樣 Browser 從送的一方拉的額度（每條通道的拉取用的 ring 合計 64 MiB，一次拉取最多 512 KiB）不會被一個不讀的接收者用完。
+- **收的一方**：IO thread 等到每個編號的那則訊息、把 pipe 讀完、組成整個內容之後，才把訊息交給 main thread，main thread 看到的和現在一樣；帶「失敗」的是 `messageerror`。同一個目的地（一個 port、一個 window、一個 renderer 的 `BroadcastChannel`）之後的訊息排在它後面，順序不變。編號和等著的訊息在通道結束時一起丟掉。
+- **一個收得慢的不拖住別人**：每個收件的 renderer 同時從同一個送的 renderer 拉的最多 2 個，ring 512 KiB；超過的把手在 Browser 裡排著（排著的只有把手），前一個拉完才開始下一個（第 10 條）。這樣 Browser 從送的一方拉的額度（每條通道的拉取用的 ring 合計 64 MiB，一次拉取最多 512 KiB）一個不讀的接收者最多佔 1 MiB；額度被別的接收者用完時也是排著等。
 - 把手在收的一方讀完、訊息被丟掉、或通道結束時放掉，送的 renderer 跟著放掉位元組（B2 的 `GetterReleased`）。
 - **送的 renderer 被要求結束時**（`RendererMsg::Shutdown`、卸載），等它的把手都放掉再結束；期限照現在的 5 秒，卸載的 500 ms 在還有把手時延長到 5 秒（第 3 條）。
 
@@ -134,13 +134,13 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 - **`ipc`**：送的一方的 codec 放不進 region 和 lane 時改帶把手；照 `ipc` 的規則在本機跑它的 fuzz、Miri、模型和 Verus。
 - **模型**（第 7 條）：扇出的模型（一個接收端不讀時，別的接收端和送的一方照常）和延伸的 `Ports.tla`（port 在路上時的訊息不漏、不重複、照順序）。
 - **WPT**：`webmessaging/`、`html/webappapis/` 的 `postMessage`、`workers/`。
-- **效能**：`bench.py ipc` 的 `postMessage`，和第 0 步比。
+- **效能**：`bench.py ipc` 的 `post-message`，用 `--against` 和第 0 步的 commit 比。
 - 每一段的新行為跑 mutation test。
 
 ### 分階段
 
 0. **量**：
-   - `bench.py ipc` 的 `postMessage`（1、16、60 MiB）和 K2 的這幾個情境，在 Linux 上；
+   - K2 的這幾個情境，在 Linux 上；`bench.py ipc` 的 `post-message`（32 MiB，一次一則，一定走 region，第 1 步之後這條路不變）在第 1 步做完時用 `--against` 和第 0 步的 commit 一起 build、輪流跑，不另外量；
    - `storage` 事件和 `window.name` 的兩個情境（第 6 條）；
    - 很多則小訊息的兩個情境（第 8 條）。
 1. **把手的退路**：送的一方、Browser、收的一方，先做 window `postMessage` 和 port；每個接收端同時拉的上限；一則的上限（第 4 條）；送的 renderer 被要求結束時等把手（第 3 條）；扇出的模型（第 7 條）。做完時讓 `bench.py ipc` 的 `post-message` 強制走 ring 量一次（第 1 條）。
@@ -224,7 +224,7 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
    - **不改（C）**：內容的全長都算進去，K2 的兩個情境照舊沒過。
 
 6. **`storage` 事件和 `window.name` 先量（6A）**：第 0 步加兩個情境：
-   - 別的分頁開著同一個 area，在一個 task 裡用約 5 M 個字元的值連續寫 100 次（一則 `StorageAreaChanged` 約 20 MiB，Browser 給收的一方的 region 一池只放得下兩則）；
+   - 別的分頁開著同一個 area，在一個 task 裡用約 5 M 個字元的值連續寫 100 次（一則 `StorageAreaChanged` 帶舊的值和新的值，約 10 MB；字串照 UTF-8 放在訊息裡、不進 region。原本寫「約 20 MiB、region 一池只放得下兩則」，第 0 步讀程式時更正）；
    - 跨網站的 iframe 在一個 task 裡把 64 KiB 的名字改 10,000 次，每次不同。
 
    都通過就不改；沒過的，在這份 RFC 裡加一段，那時再列做法。
@@ -250,6 +250,27 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
    不選的：
    - **現在就加額度（B）**：Browser 算每個收的 renderer 排著的、超過時留在送的 renderer。要一整套額度的機制和一個模型；以送的一方為單位時一個收得慢的接收者拖住送的一方給別人的訊息，以目的地為單位時 `BroadcastChannel` 一個收得慢的分頁拖住別的分頁；三家都沒有；還沒量就先加。
    - **不在範圍內（C）**：和路線圖給 B4 的配額不一致。
+
+9. **收的一方同時拉的到了上限時，訊息照送、內容之後再到（9C）**（2026-12-18，第 1 步開始時確認）：
+   - 給收的一方的訊息照送，大內容的位置只寫「之後才到，編號 n」；Browser 開始拉的時候才另外送一則帶編號 n 和 pipe 的訊息，拉不了的帶「失敗」。
+   - 收的一方的 IO thread 等到那則訊息、讀完 pipe 才交出；它和同一個目的地之後的訊息留在收的一方。
+   - Browser 每個編號一定回一則；扇出的模型（第 7 條）檢查這一點：漏回的話那個目的地會一直卡住。
+   - 收的一方的 ring 只給正在拉的內容用；Browser 只拿著把手；輪到時把 `getter.read()` 的 `Consumer` 直接放進訊息，用 `ipc` 現有的餵法，`ipc` 的 pipe 協定不改。代價是每個走把手的內容多一則小訊息，收的一方多一張編號的表。
+   - 拉的時候才開 pipe，和上傳的 body 一樣。
+
+   不選的：
+   - **訊息照送、pipe 先開、晚一點才餵（A）**：送的時候還沒開始拉、手上沒有 `Consumer`，Browser 要自己建一條 data pipe、輪到時另起工作把拉來的搬進去；等著的訊息佔著收的一方的 ring（每條通道合計 256 MiB，和它的 fetch 的 body 共用），一個頁面送很多則大訊息給別的網站的 iframe，可以讓那個 iframe 的 fetch 失敗。
+   - **訊息和它之後給同一個目的地的都排在 Browser（B）**：小訊息排在 Browser，又是第 0 步 `window.name` 那種情況，要再加上限和超過時的處理。
+   - 三家都不拉，送的時候就把內容放進共用記憶體或訊息，也沒有接收端的上限（`details.md`）：沒有直接的先例。
+
+10. **每一對送的、收的 renderer 同時拉 2 個，ring 512 KiB，額度用完時排著等（10A）**（2026-12-18，第 1 步開始時確認）：
+    - 一個不讀的接收者最多佔送的一方拉取額度（每條通道 64 MiB）的 1 MiB。
+    - 送的一方的額度被別的接收者用完時（`ReadError::Refused`），把手照樣排著，等那個送的一方有一個拉完再試；不變成 `messageerror`，送不送得到不看時機。
+
+    不選的：
+    - **每對 1 個（B）**：最簡單，但給同一個 renderer 另一個 port 的訊息會被前面一則大的擋住。
+    - **每個收的 renderer 不分送的一方合計 4 個（C）**：一個送很多的頁面佔掉別的送的一方給同一個 renderer 的份。
+    - Chromium 對訊息沒有這種上限。
 
 ## 待決定
 

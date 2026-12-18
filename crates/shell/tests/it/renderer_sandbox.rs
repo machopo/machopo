@@ -421,6 +421,17 @@ fn a_renderer_signals_itself_alone() {
     assert_eq!(outcome, Outcome::Signal(libc::SIGABRT));
 }
 
+/// The kernel's call that resumes a wait a stop interrupted is allowed: a
+/// renderer stopped (by a debugger, a terminal's Ctrl-Z) and continued
+/// goes on. Made with nothing to resume, it says so.
+#[test]
+fn a_renderer_stopped_and_continued_goes_on() {
+    assert_eq!(
+        syscall(libc::SYS_restart_syscall, &[]),
+        Outcome::Errno(libc::EINTR)
+    );
+}
+
 #[test]
 fn a_renderers_calls_are_allowed_for_the_arguments_it_uses() {
     // `prctl`: a crash's core dump turned off, and nothing else of it.
