@@ -1134,6 +1134,12 @@ impl FrameView {
         (changed, res.next_due)
     }
 
+    /// Next-frame prefetch hints (`(image_id, next_frame_index)`) for visible,
+    /// active animated images in this local root.
+    pub(crate) fn animated_next_frames(&self) -> Vec<(u64, u32)> {
+        self.animated_images.next_active_frames()
+    }
+
     #[cfg(test)]
     pub(crate) fn animated_image_frame(&self, image_id: u64) -> u32 {
         self.animated_images.frame_index(image_id)

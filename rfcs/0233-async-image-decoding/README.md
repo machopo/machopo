@@ -1,7 +1,7 @@
 # RFC 0233：非同步背景圖片解碼與非阻塞合成（Off-Compositor Async Image Decoding）
 
 - 開始日期：2026-12-18
-- 狀態：🚧 已排程：2026-12-18
+- 狀態：✅ 已完成：2026-12-18
 - 細節：`details.md`
 
 ## 摘要
@@ -170,10 +170,12 @@
 8. **1-3A（2026-12-18）：`--num-image-decode-threads N` 接受 `0` 以上整數（`0`＝全同步退路；未指定時 renderer 預設 `(核心數 / 2).clamp(1, 2)`，Browser UI 固定 `0`），實際執行緒數上限夾為 `16`**。
 9. **2-1A（2026-12-18）：`PendingCommit` 進入等待時保留當下 `REGULAR` `commit_deadline`（8 ms）不提前結束**；快圖在 deadline 內解完可直接命中當拍 VSync，慢圖超時照常由 `on_begin_frame_deadline()` 回答 Viz 且滾輪輸入照舊立刻搶佔畫出 60 fps 捲動。
 10. **2-2A（2026-12-18）：每個 local root 最多維持 1 批在途 `Prepaint` 解碼（對應當輪最近的 `prepaint_chunk_size()` 塊離屏候選 tile），並以 `prepaint_attempted` 守衛有限終止**，解完後於下一個閒置 slice 光柵該批再推進下一波，隱藏／捲動／新 commit 時取消單一 token。
+11. **3-1A（2026-12-18）：`CheckerImaging` 逐 `Tile` 記錄 `incomplete_images: bool`，搭配 `ProxyImpl` 單一 `pending_checker` 批次與 `checker_attempted`（上限 4,096）**；快速甩捲跳過未命中大圖後以 `Visible` 優先權送解，解完時僅清除目前可見範圍內 `incomplete_images == true` 的 tile 並重畫，捲離區域留待捲回自然重畫，已嘗試過或超上限者退回同步確保單輪終止。
+12. **3-2A（2026-12-18）：動圖 1 格低優先權預解（`animated_next_frames`）每次 commit 最多預解前 8 張視口內活躍動圖的下一格，以獨立可取消槽位 `pending_animated_prefetch` 排入 `Prepaint` 優先權**（不與離屏 `pending_prepaint` 互卡）；下個 commit 抵達時先排新 `Visible` 再取消舊預解，直接複用 `ImageDecodePool` in-flight 去重與提權。
 
 ## 待決定
 
-第 3 階段開工前確認 `CheckerImaging` 未完成 tile 追蹤上限。
+無（所有階段的設計決定均已確認）。
 
 ## 之後的可能
 

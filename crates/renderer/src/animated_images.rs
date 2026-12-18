@@ -23,6 +23,11 @@ const MAX_KNOWN_STILL_IDS: usize = 4_096;
 /// Defensive cap on paused offscreen animation tracks retained per local root.
 const MAX_TRACKED_ANIMATIONS: usize = 1_024;
 
+/// Maximum number of active in-viewport animated images prefetched 1 frame
+/// ahead per commit so low-priority background work stays bounded on pages
+/// containing dozens of animated stickers.
+const MAX_PREFETCH_ANIMATED_FRAMES: usize = 8;
+
 /// Output of one [`AnimatedImageController::advance`] tick.
 #[derive(Debug, Default)]
 pub(crate) struct AdvanceResult {
@@ -117,6 +122,26 @@ impl AnimationTrack {
         }
     }
 
+    /// Frame index that [`Self::advance`] will transition to next, or `None` if
+    /// this track is already finished or has fewer than two frames.
+    fn next_frame(&self) -> Option<u32> {
+        if self.finished {
+            return None;
+        }
+        let frame_count = self.frame_count();
+        if frame_count < 2 {
+            return None;
+        }
+        let next = self.current_frame.saturating_add(1);
+        if next < frame_count {
+            Some(next)
+        } else if self.is_final_loop() {
+            None
+        } else {
+            Some(0)
+        }
+    }
+
     /// Advances this track by a single frame if `self.timer` is `Due(due)` with
     /// `now >= due`, then enters `AwaitingPaint` until `on_painted()` fires.
     ///
@@ -198,6 +223,9 @@ pub(crate) struct AnimatedImageController {
     visible: bool,
     known_still: HashSet<u64>,
     tracks: HashMap<u64, AnimationTrack>,
+    /// Paint-order list of animated `image_id`s currently intersecting the
+    /// visible viewport (refreshed on each `sync_painted_artifact` call).
+    viewport_order: Vec<u64>,
 }
 
 impl Default for AnimatedImageController {
@@ -212,6 +240,7 @@ impl AnimatedImageController {
             visible,
             known_still: HashSet::new(),
             tracks: HashMap::new(),
+            viewport_order: Vec::new(),
         }
     }
 
@@ -279,6 +308,7 @@ impl AnimatedImageController {
             track.has_anonymous_client = false;
             track.in_viewport = false;
         }
+        self.viewport_order.clear();
 
         for chunk in &artifact.chunks {
             let Some(items) = artifact.items.get(chunk.items.clone()) else {
@@ -334,6 +364,7 @@ impl AnimatedImageController {
                     )
                 {
                     track.in_viewport = true;
+                    self.viewport_order.push(image.id);
                 }
             }
         }
@@ -368,6 +399,30 @@ impl AnimatedImageController {
             }
         }
         out.next_due = self.next_due();
+        out
+    }
+
+    /// Returns up to [`MAX_PREFETCH_ANIMATED_FRAMES`] `(image_id, next_frame)`
+    /// hints in paint order for currently visible, in-viewport, unfinished
+    /// animated images so the compositor can speculatively predecode one frame
+    /// ahead at low priority.
+    pub(crate) fn next_active_frames(&self) -> Vec<(u64, u32)> {
+        if !self.visible {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &image_id in &self.viewport_order {
+            if out.len() >= MAX_PREFETCH_ANIMATED_FRAMES {
+                break;
+            }
+            if let Some(track) = self.tracks.get(&image_id)
+                && track.in_viewport
+                && !track.finished
+                && let Some(next) = track.next_frame()
+            {
+                out.push((image_id, next));
+            }
+        }
         out
     }
 
@@ -640,5 +695,58 @@ mod tests {
         assert_eq!(ctrl.frame_index(42), 1);
         let next_res = ctrl.advance(resume_at + Duration::from_millis(100));
         assert_eq!(next_res.frame_updates, vec![(42, 2)]);
+    }
+
+    #[test]
+    fn next_active_frames_tracks_viewport_order_loop_wrap_final_loop_visibility_and_cap() {
+        let t0 = Instant::now();
+        let mut ctrl = AnimatedImageController::new(true);
+
+        // 1. Infinite 2-frame track: frame 0 -> next 1, frame 1 -> wraps to 0.
+        let mut looping = track_with(&[50, 50], RepetitionCount::Infinite);
+        looping.in_viewport = true;
+        looping.timer = TrackTimer::Due(t0 + Duration::from_millis(50));
+        ctrl.tracks.insert(10, looping);
+
+        // 2. Finite 1-loop 2-frame track: frame 0 -> next 1, frame 1 -> finished (omitted).
+        let mut once = track_with(&[50, 50], RepetitionCount::Finite(1));
+        once.in_viewport = true;
+        once.timer = TrackTimer::Due(t0 + Duration::from_millis(50));
+        ctrl.tracks.insert(20, once);
+
+        // 3. Offscreen track: never included even if listed.
+        let mut offscreen = track_with(&[50, 50], RepetitionCount::Infinite);
+        offscreen.in_viewport = false;
+        ctrl.tracks.insert(30, offscreen);
+
+        ctrl.viewport_order = vec![10, 20, 30];
+        assert_eq!(ctrl.next_active_frames(), vec![(10, 1), (20, 1)]);
+
+        // Advance both to frame 1: looping wraps to 0; once finishes and drops out.
+        let _ = ctrl.advance(t0 + Duration::from_millis(50));
+        assert_eq!(ctrl.tracks[&20].next_frame(), None);
+        // Zero-repetition animation starts finished on frame 0 and never prefetches.
+        let zero_loops = track_with(&[50, 50], RepetitionCount::Finite(0));
+        assert_eq!(zero_loops.next_frame(), None);
+        assert_eq!(ctrl.next_active_frames(), vec![(10, 0)]);
+
+        // Hidden tab returns empty immediately.
+        let _ = ctrl.set_visible(false, t0 + Duration::from_millis(60));
+        assert!(ctrl.next_active_frames().is_empty());
+        let _ = ctrl.set_visible(true, t0 + Duration::from_millis(70));
+        assert_eq!(ctrl.next_active_frames(), vec![(10, 0)]);
+
+        // Cap at MAX_PREFETCH_ANIMATED_FRAMES (8) in deterministic paint order.
+        ctrl.tracks.clear();
+        ctrl.viewport_order.clear();
+        for id in 1..=12u64 {
+            let mut tr = track_with(&[50, 50], RepetitionCount::Infinite);
+            tr.in_viewport = true;
+            ctrl.tracks.insert(id, tr);
+            ctrl.viewport_order.push(id);
+        }
+        let capped = ctrl.next_active_frames();
+        assert_eq!(capped.len(), MAX_PREFETCH_ANIMATED_FRAMES);
+        assert_eq!(capped, (1..=8u64).map(|id| (id, 1)).collect::<Vec<_>>());
     }
 }

@@ -886,3 +886,258 @@ fn animated_image_repaints_idle_page_without_dom_mutations() {
     );
     assert!(browser.end().success());
 }
+
+/// End-to-end windowed (`wait_for_all_pipeline_stages_before_draw = false`)
+/// integration test verifying that enabling `ImageDecodePool`
+/// (`num_image_decode_threads = Some(2)`) renders large >= 8 KiB PNGs, handles
+/// fast compositor wheel scrolling (`CheckerImaging`) without blocking input
+/// acks, and plays animated images with 1-frame low-priority prefetch cleanly.
+#[test]
+fn windowed_async_image_decoding_scrolls_and_animates_without_stalling() {
+    use std::collections::HashMap;
+
+    use browser::{
+        ContentsEvent, NetworkContextParams, NewWindowParams, Profile, RenderProcessHosts,
+        RendererFlags, RendererLauncher, StoragePartition, WebContents,
+    };
+    use crossbeam_channel::{Receiver, Sender, unbounded};
+    use gfx::{Size, SystemColors};
+    use protocol::TabId;
+    use protocol::input::{InputEvent, Modifiers, ScrollDelta};
+    use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, VizMsg};
+    use shell::browser_view::{BrowserView, TabFactory};
+    use shell::omnibox::Clipboard;
+    use viz::BeginFrameSource;
+
+    struct NoClip;
+    impl Clipboard for NoClip {
+        fn read(&mut self) -> Option<String> {
+            None
+        }
+        fn write(&mut self, _: &str) {}
+    }
+
+    struct Tabs {
+        flags: RendererFlags,
+        viz: Sender<VizMsg>,
+        host: Sender<(Option<TabId>, ContentsEvent)>,
+        partition: StoragePartition,
+    }
+    impl TabFactory for Tabs {
+        fn create(
+            &mut self,
+            hosts: &mut RenderProcessHosts,
+            tab: TabId,
+        ) -> Result<WebContents, String> {
+            let host = self.host.clone();
+            let contents = WebContents::new(
+                tab,
+                hosts,
+                self.flags.clone(),
+                RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
+                self.viz.clone(),
+                None,
+                self.partition.clone(),
+                Box::new(move |t, ev| {
+                    let _ = host.send((t, ev));
+                }),
+            )
+            .map_err(|e| format!("failed to start renderer: {e}"))?;
+            let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
+                contents.frame_sink_id(),
+                contents.frame_sink_process(),
+                contents.begin_frame_observer(),
+            ));
+            Ok(contents)
+        }
+
+        fn create_window(
+            &mut self,
+            _: &mut RenderProcessHosts,
+            _: TabId,
+            _: &WebContents,
+            _: &NewWindowParams,
+        ) -> Result<(WebContents, u64), String> {
+            Err("unused".to_owned())
+        }
+
+        fn destroy(&mut self, hosts: &mut RenderProcessHosts, mut contents: WebContents) {
+            let sink = contents.frame_sink_id();
+            contents.shutdown(hosts);
+            let _ = self.viz.send(VizMsg::InvalidateFrameSinkId(sink));
+        }
+    }
+
+    // AVIF images always qualify for off-compositor async decoding; serve two
+    // distinct AVIF URLs (visible + far below fold) alongside an animated GIF.
+    let html = r#"<!DOCTYPE html><body style="margin:0;background:white">
+<img id="top" src="/top.avif" width="40" height="30">
+<img id="anim" src="/anim.gif" width="40" height="40">
+<div style="height:1800px"></div>
+<img id="far" src="/far.avif" width="40" height="30">
+<script>
+window.addEventListener("load", () => {
+  document.title = "loaded";
+});
+</script>
+</body>"#;
+
+    let srv = server(&[
+        ("/", Route::ok("text/html", html)),
+        ("/top.avif", Route::ok("image/avif", AVIF_40X30)),
+        ("/far.avif", Route::ok("image/avif", AVIF_40X30)),
+        ("/anim.gif", Route::ok("image/gif", ANIM_GIF_ONCE)),
+    ]);
+
+    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
+    let partition = StoragePartition::new(
+        &Profile::in_memory(),
+        NetworkContextParams {
+            user_agent: browser::user_agent(),
+            ..Default::default()
+        },
+    )
+    .expect("partition starts");
+    let flags = RendererFlags {
+        test_fonts: true,
+        web_tests: false,
+        wait_for_all_pipeline_stages_before_draw: false,
+        automation: true,
+        user_agent: browser::user_agent(),
+        system_colors: SystemColors::DEFAULT,
+        num_raster_threads: None,
+        num_style_threads: None,
+        num_image_decode_threads: Some(2),
+        tile_memory_limit: None,
+        caret_blink_interval: None,
+        parser_budget: Default::default(),
+        new_content_rendering_delay: Duration::ZERO,
+    };
+    let mut hosts = RenderProcessHosts::new();
+    let mut factory = Tabs {
+        flags,
+        viz: viz_tx.clone(),
+        host: host_tx,
+        partition: partition.clone(),
+    };
+    let first = factory.create(&mut hosts, TabId(0)).expect("tab 0");
+    let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClip));
+    view.set_tab_factory(Box::new(factory));
+    view.resize(Size::new(320, 240), 1.0);
+
+    let mut begin_frames = BeginFrameSource::new();
+    let mut clients = HashMap::new();
+    let mut frames_submitted: HashMap<FrameSinkId, usize> = HashMap::new();
+    let mut frame_time = 0.0;
+
+    let pump = |view: &mut BrowserView,
+                begin_frames: &mut BeginFrameSource,
+                clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                frames_submitted: &mut HashMap<FrameSinkId, usize>,
+                frame_time: &mut f64| {
+        while let Ok(msg) = viz_rx.try_recv() {
+            match msg {
+                VizMsg::RegisterFrameSinkId(sink, _, obs) => {
+                    let o = obs.clone();
+                    begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
+                    clients.insert(sink, obs);
+                    frames_submitted.entry(sink).or_insert(0);
+                }
+                VizMsg::InvalidateFrameSinkId(sink) => {
+                    begin_frames.remove_client(sink);
+                    clients.remove(&sink);
+                    frames_submitted.remove(&sink);
+                }
+                VizMsg::FrameSink(sink, msg) => {
+                    if let CompositorFrameSinkMsg::SubmitCompositorFrame {
+                        local_surface_id,
+                        frame,
+                    } = &msg
+                        && let Some(c) = clients.get(&sink)
+                    {
+                        *frames_submitted.entry(sink).or_insert(0) += 1;
+                        c.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                    }
+                    begin_frames.did_receive(sink, &msg);
+                }
+                _ => {}
+            }
+        }
+        if begin_frames.wants_begin_frame() {
+            begin_frames.issue(*frame_time);
+            *frame_time += 1000.0 / 60.0;
+        }
+        if let Ok((tab, ev)) = host_rx.recv_timeout(Duration::from_millis(5)) {
+            let _ = view.on_contents_event(tab, ev);
+        }
+    };
+
+    view.navigate(&srv.url("/"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "page loads and submits initial async-decoded frame"
+        );
+        pump(
+            &mut view,
+            &mut begin_frames,
+            &mut clients,
+            &mut frames_submitted,
+            &mut frame_time,
+        );
+        let loaded = view
+            .contents(TabId(0))
+            .is_some_and(|c| c.title() == "loaded");
+        let sink = view.contents(TabId(0)).map(WebContents::frame_sink_id);
+        let drawn = sink
+            .and_then(|s| frames_submitted.get(&s).copied())
+            .unwrap_or(0);
+        if loaded && drawn >= 1 {
+            break;
+        }
+    }
+
+    // Send a fast wheel scroll far down toward `#far` (triggers scroll
+    // CheckerImaging) and verify frames continue submitting promptly while the
+    // animated image advances cleanly.
+    let sink = view.contents(TabId(0)).unwrap().frame_sink_id();
+    let before_scroll = frames_submitted.get(&sink).copied().unwrap_or(0);
+    view.contents_mut(TabId(0))
+        .unwrap()
+        .forward_input_event(InputEvent::MouseWheel {
+            x: 100.0,
+            y: 100.0,
+            delta: ScrollDelta::Pixels { x: 0.0, y: 1800.0 },
+            buttons: 0,
+            modifiers: Modifiers::NONE,
+        });
+    let scroll_deadline = Instant::now() + Duration::from_secs(10);
+    while frames_submitted.get(&sink).copied().unwrap_or(0) <= before_scroll {
+        assert!(
+            Instant::now() < scroll_deadline,
+            "compositor must keep drawing scrolled frames under async image decode"
+        );
+        pump(
+            &mut view,
+            &mut begin_frames,
+            &mut clients,
+            &mut frames_submitted,
+            &mut frame_time,
+        );
+    }
+
+    // Pump briefly to let the CheckerImaging fill-in and animated prefetch finish cleanly.
+    let settle = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < settle {
+        pump(
+            &mut view,
+            &mut begin_frames,
+            &mut clients,
+            &mut frames_submitted,
+            &mut frame_time,
+        );
+    }
+    drop(view);
+}

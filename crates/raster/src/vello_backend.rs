@@ -746,6 +746,7 @@ const MAX_COLLECT_DEPTH: usize = 32;
 
 struct ImageCollector<'a> {
     cache: &'a VelloCache,
+    frame_overrides: Option<&'a [(u64, u32)]>,
     base: Affine,
     transform: Affine,
     saves: Vec<Affine>,
@@ -755,9 +756,10 @@ struct ImageCollector<'a> {
 }
 
 impl<'a> ImageCollector<'a> {
-    fn new(cache: &'a VelloCache, base: Affine) -> Self {
+    fn new(cache: &'a VelloCache, base: Affine, frame_overrides: Option<&'a [(u64, u32)]>) -> Self {
         Self {
             cache,
+            frame_overrides,
             base,
             transform: base,
             saves: vec![base],
@@ -768,6 +770,19 @@ impl<'a> ImageCollector<'a> {
     }
 
     fn record_if_uncached(&mut self, image: &ImageData, target: MipmapTarget) {
+        if let Some(overrides) = self.frame_overrides {
+            let Some(&(_, next_frame)) = overrides.iter().find(|(id, _)| *id == image.id) else {
+                return;
+            };
+            if image.decoded.is_some() {
+                return;
+            }
+            let next = image.with_frame_index(next_frame);
+            if should_decode_async(&next) && !self.cache.is_image_ready(&next, target) {
+                push_decode_request(&mut self.requests, &mut self.index_by_key, &next, target);
+            }
+            return;
+        }
         if should_decode_async(image) && !self.cache.is_image_ready(image, target) {
             push_decode_request(&mut self.requests, &mut self.index_by_key, image, target);
         }
@@ -908,6 +923,32 @@ pub(crate) fn collect_uncached_images(
     params: &PlaybackParams,
     cache: &VelloCache,
 ) -> Vec<ImageDecodeRequest> {
+    collect_uncached_images_impl(list, ops, params, cache, None)
+}
+
+/// Scans `ops` of `list` under `params` for images matching `frame_overrides`
+/// (`(image_id, next_frame_index)`), returning deduplicated uncached
+/// [`ImageDecodeRequest`]s targeting the exact mipmap scales used in `list`.
+pub(crate) fn collect_uncached_images_for_frames(
+    list: &DisplayItemList,
+    ops: &[usize],
+    params: &PlaybackParams,
+    cache: &VelloCache,
+    frame_overrides: &[(u64, u32)],
+) -> Vec<ImageDecodeRequest> {
+    if frame_overrides.is_empty() {
+        return Vec::new();
+    }
+    collect_uncached_images_impl(list, ops, params, cache, Some(frame_overrides))
+}
+
+fn collect_uncached_images_impl(
+    list: &DisplayItemList,
+    ops: &[usize],
+    params: &PlaybackParams,
+    cache: &VelloCache,
+    frame_overrides: Option<&[(u64, u32)]>,
+) -> Vec<ImageDecodeRequest> {
     if ops.is_empty() {
         return Vec::new();
     }
@@ -916,7 +957,7 @@ pub(crate) fn collect_uncached_images(
         -f64::from(params.content_rect.x),
         -f64::from(params.content_rect.y),
     )) * Affine::scale_non_uniform(f64::from(scale.x), f64::from(scale.y));
-    let mut collector = ImageCollector::new(cache, base);
+    let mut collector = ImageCollector::new(cache, base, frame_overrides);
     let all = list.ops();
     for &op_idx in ops {
         if collector.scanned_ops >= MAX_COLLECT_SCAN_OPS

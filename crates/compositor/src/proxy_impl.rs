@@ -124,6 +124,8 @@ pub(crate) type PostToMainThread = Box<dyn FnMut(ToMainThread) + Send>;
 pub(crate) enum DecodeKind {
     PendingCommit,
     Prepaint,
+    Checker,
+    AnimatedPrefetch,
 }
 
 /// Wakes the compositor thread when an asynchronous image decode batch finishes
@@ -135,6 +137,10 @@ pub(crate) type NotifyDecodeDone = Arc<dyn Fn(DecodeKind, u64) + Send + Sync>;
 /// termination under cache pressure.
 const MAX_PREPAINT_ATTEMPTED: usize = 4_096;
 
+/// Cap on per-active-tree attempted `CheckerImaging` image keys before falling
+/// back to synchronous visible tile raster on scroll.
+const MAX_CHECKER_ATTEMPTED: usize = 4_096;
+
 /// A main-frame commit held off `active_tree` while its visible async-eligible
 /// images decode on `ImageDecodePool` (so scrolling and input keep running at
 /// 60 fps against `active_tree`).
@@ -144,10 +150,21 @@ struct PendingCommit {
     cancel: DecodeCancelToken,
 }
 
-/// An in-flight offscreen `PrepaintChunk` image decode batch.
-struct PendingPrepaintDecode {
+/// An in-flight low-priority decode batch (`PrepaintChunk` or animated
+/// 1-frame lookahead prefetch).
+struct PendingDecode {
     generation: u64,
     cancel: DecodeCancelToken,
+}
+
+/// An in-flight scroll `CheckerImaging` image decode batch (`Visible` priority).
+struct PendingCheckerDecode {
+    generation: u64,
+    cancel: DecodeCancelToken,
+    /// `(image_id, frame_index)` keys recorded into `checker_attempted` when
+    /// this batch completes so cache eviction terminates in one round without
+    /// poisoning images cancelled while flinging past them.
+    keys: Vec<(u64, u32)>,
 }
 
 /// `cc::ProxyImpl`: owns the impl side of a threaded `LayerTreeHost` and
@@ -186,11 +203,21 @@ pub(crate) struct ProxyImpl {
     pending_commit: Option<PendingCommit>,
     /// In-flight offscreen prepaint image decode batch (at most one per local
     /// root).
-    pending_prepaint: Option<PendingPrepaintDecode>,
+    pending_prepaint: Option<PendingDecode>,
     /// `(image_id, frame_index)` keys already sent through async prepaint since
     /// the last commit/scroll/hide/context-loss, preventing infinite loops if
     /// `RasterCache` evicts an image under memory pressure.
     prepaint_attempted: HashSet<(u64, u32)>,
+    /// In-flight scroll `CheckerImaging` decode batch filling skipped images on
+    /// visible tiles.
+    pending_checker: Option<PendingCheckerDecode>,
+    /// `(image_id, frame_index)` keys whose `CheckerImaging` decode batch has
+    /// completed on the current active tree, bounding retries to one round if
+    /// `RasterCache` evicts an image under memory pressure.
+    checker_attempted: HashSet<(u64, u32)>,
+    /// In-flight low-priority 1-frame lookahead decode batch for visible active
+    /// animated images (scheduled independently of offscreen prepaint).
+    pending_animated_prefetch: Option<PendingDecode>,
     /// The main thread wants main frames (it has animation frame callbacks,
     /// or something changed). The main thread sets and clears it.
     needs_begin_main_frame: bool,
@@ -277,6 +304,9 @@ impl ProxyImpl {
             pending_commit: None,
             pending_prepaint: None,
             prepaint_attempted: HashSet::new(),
+            pending_checker: None,
+            checker_attempted: HashSet::new(),
+            pending_animated_prefetch: None,
             needs_begin_main_frame: false,
             main_frame_in_flight: false,
             begin_frame_pending: false,
@@ -304,6 +334,18 @@ impl ProxyImpl {
         }
     }
 
+    fn cancel_pending_checker(&mut self) {
+        if let Some(pending) = self.pending_checker.take() {
+            pending.cancel.cancel();
+        }
+    }
+
+    fn cancel_pending_animated_prefetch(&mut self) {
+        if let Some(pending) = self.pending_animated_prefetch.take() {
+            pending.cancel.cancel();
+        }
+    }
+
     /// `DidLoseLayerTreeFrameSink`: the GPU was lost and Viz has a new one,
     /// or Viz has no room for this process's images. The tiles on the old
     /// one are rastered again and drawn at the next `BeginFrame`, or, if a
@@ -314,6 +356,9 @@ impl ProxyImpl {
     pub(crate) fn did_lose_layer_tree_frame_sink(&mut self) {
         self.cancel_pending_prepaint();
         self.prepaint_attempted.clear();
+        self.cancel_pending_checker();
+        self.checker_attempted.clear();
+        self.cancel_pending_animated_prefetch();
         // Keep `pending_commit` alive: `RasterCache` is CPU memory unaffected
         // by GPU context loss, and activating after decode restores tiles cleanly.
         self.host_impl.did_lose_layer_tree_frame_sink();
@@ -364,6 +409,9 @@ impl ProxyImpl {
         } else {
             self.cancel_pending_prepaint();
             self.prepaint_attempted.clear();
+            self.cancel_pending_checker();
+            self.checker_attempted.clear();
+            self.cancel_pending_animated_prefetch();
             if let Some(pending) = self.pending_commit.take() {
                 pending.cancel.cancel();
                 // Commit and activate without rastering tiles (tile memory
@@ -655,10 +703,15 @@ impl ProxyImpl {
                     DecodePriority::Visible,
                     Box::new(move || notify(DecodeKind::PendingCommit, generation)),
                 );
-                // Cancel stale prepaint after scheduling the Visible batch so
-                // any shared in-flight image is promoted rather than dropped.
+                // Cancel stale prepaint/checker/prefetch after scheduling the
+                // Visible batch so any shared in-flight image (including a
+                // prefetched next animation frame) is promoted or retained
+                // rather than dropped.
                 self.cancel_pending_prepaint();
                 self.prepaint_attempted.clear();
+                self.cancel_pending_checker();
+                self.checker_attempted.clear();
+                self.cancel_pending_animated_prefetch();
                 self.pending_commit = Some(PendingCommit {
                     state: Box::new(state),
                     generation,
@@ -670,10 +723,14 @@ impl ProxyImpl {
         }
         self.cancel_pending_prepaint();
         self.prepaint_attempted.clear();
+        self.cancel_pending_checker();
+        self.checker_attempted.clear();
+        self.cancel_pending_animated_prefetch();
         self.finish_commit_at(state, now);
     }
 
-    fn finish_commit_at(&mut self, state: CommitState, now: Instant) {
+    fn finish_commit_at(&mut self, mut state: CommitState, now: Instant) {
+        let animated_next_frames = std::mem::take(&mut state.animated_next_frames);
         self.host_impl.commit(state);
         // A main frame that started before the tab was hidden.
         self.break_input_acks_if_hidden();
@@ -694,6 +751,27 @@ impl ProxyImpl {
         self.needs_redraw = true;
         self.finish_begin_frame();
         self.update_needs_begin_frame();
+        if !self.wait_for_all_pipeline_stages_before_draw
+            && self.visible
+            && self.decode_scheduler.is_async()
+            && !animated_next_frames.is_empty()
+        {
+            let prefetch = self
+                .host_impl
+                .collect_animated_prefetch_images(&animated_next_frames);
+            if !prefetch.is_empty() {
+                let generation = self.next_decode_generation.get_next();
+                let notify = Arc::clone(&self.notify_decode_done);
+                let cancel = self.decode_scheduler.schedule_batch(
+                    self.host_impl.raster_cache(),
+                    prefetch,
+                    DecodePriority::Prepaint,
+                    Box::new(move || notify(DecodeKind::AnimatedPrefetch, generation)),
+                );
+                self.cancel_pending_animated_prefetch();
+                self.pending_animated_prefetch = Some(PendingDecode { generation, cancel });
+            }
+        }
     }
 
     /// Handles completion of an off-compositor image decode batch.
@@ -740,6 +818,35 @@ impl ProxyImpl {
                 }
                 self.pending_prepaint = None;
             }
+            DecodeKind::Checker => {
+                if self
+                    .pending_checker
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+                {
+                    return;
+                }
+                let Some(pending) = self.pending_checker.take() else {
+                    return;
+                };
+                for key in pending.keys {
+                    self.checker_attempted.insert(key);
+                }
+                if self.visible && self.host_impl.invalidate_visible_incomplete_tiles() {
+                    self.needs_redraw = true;
+                    self.update_needs_begin_frame();
+                }
+            }
+            DecodeKind::AnimatedPrefetch => {
+                if self
+                    .pending_animated_prefetch
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+                {
+                    return;
+                }
+                self.pending_animated_prefetch = None;
+            }
         }
     }
 
@@ -754,6 +861,7 @@ impl ProxyImpl {
             && !self.main_frame_in_flight
             && self.pending_commit.is_none()
             && self.pending_prepaint.is_none()
+            && self.pending_checker.is_none()
             && self.host_impl.needs_prepaint()
     }
 
@@ -801,7 +909,7 @@ impl ProxyImpl {
                 DecodePriority::Prepaint,
                 Box::new(move || notify(DecodeKind::Prepaint, generation)),
             );
-            self.pending_prepaint = Some(PendingPrepaintDecode { generation, cancel });
+            self.pending_prepaint = Some(PendingDecode { generation, cancel });
             return;
         }
         self.tell_raster_failure();
@@ -839,10 +947,42 @@ impl ProxyImpl {
         if std::mem::take(&mut self.needs_redraw) {
             if self.wait_for_all_pipeline_stages_before_draw {
                 self.host_impl.prepare_tiles_if_scrolled();
-            } else if self.host_impl.prepare_tiles_visible_if_scrolled() {
-                // Scrolling benefits immediately from prepainting upcoming rows
-                // rather than waiting out a prior resize debounce.
-                self.prepaint_not_before = None;
+            } else {
+                let checker_attempted = (self.decode_scheduler.is_async()
+                    && self.checker_attempted.len() < MAX_CHECKER_ATTEMPTED)
+                    .then_some(&self.checker_attempted);
+                let retry_incomplete_visible = self.pending_checker.is_none();
+                let (scrolled, skipped) = self
+                    .host_impl
+                    .prepare_tiles_visible_if_scrolled_with_checker(
+                        checker_attempted,
+                        retry_incomplete_visible,
+                    );
+                if scrolled {
+                    // Scrolling benefits immediately from prepainting upcoming rows
+                    // rather than waiting out a prior resize debounce.
+                    self.prepaint_not_before = None;
+                }
+                if !skipped.is_empty() {
+                    let keys: Vec<(u64, u32)> = skipped
+                        .iter()
+                        .map(|req| (req.image.id, req.image.frame_index))
+                        .collect();
+                    let generation = self.next_decode_generation.get_next();
+                    let notify = Arc::clone(&self.notify_decode_done);
+                    let cancel = self.decode_scheduler.schedule_batch(
+                        self.host_impl.raster_cache(),
+                        skipped,
+                        DecodePriority::Visible,
+                        Box::new(move || notify(DecodeKind::Checker, generation)),
+                    );
+                    self.cancel_pending_checker();
+                    self.pending_checker = Some(PendingCheckerDecode {
+                        generation,
+                        cancel,
+                        keys,
+                    });
+                }
             }
             self.tell_raster_failure();
             if self.host_impl.draw_and_submit().is_some() {
@@ -876,6 +1016,8 @@ impl Drop for ProxyImpl {
             pending.cancel.cancel();
         }
         self.cancel_pending_prepaint();
+        self.cancel_pending_checker();
+        self.cancel_pending_animated_prefetch();
     }
 }
 
@@ -4051,6 +4193,381 @@ mod tests {
         );
         assert!(s.proxy.pending_prepaint.is_none());
         assert!(s.proxy.prepaint_attempted.is_empty());
+    }
+
+    #[test]
+    fn scroll_checker_imaging_draws_non_image_at_60fps_fills_in_and_bounds_eviction() {
+        let (mut s, scheduler, notified) =
+            setup_async_decode(false, Some(Duration::from_millis(8)));
+        let t0 = Instant::now();
+
+        // 1. Scrollable 100x500 layer with an uncached >= 8 KiB PNG at y = 200
+        //    (outside initial 100x100 viewport, with more unrastered tiles
+        //    below y = 300 so `needs_prepaint()` stays true after scrolling to 180).
+        let tall_layer = |color: Color, img: gfx::ImageData| -> PictureLayer {
+            let mut list = DisplayItemList::new();
+            list.push_op(PaintOp::DrawRect {
+                rect: RectF::new(0.0, 0.0, 100.0, 500.0),
+                flags: PaintFlags::fill(color),
+            });
+            for y in (0..15).map(|i| i as f32 * 32.0 + 1.0) {
+                for x in (0..4).map(|i| i as f32 * 32.0 + 1.0) {
+                    list.push_op(PaintOp::DrawRect {
+                        rect: RectF::new(x, y, 1.0, 1.0),
+                        flags: PaintFlags::fill(Color::BLACK),
+                    });
+                }
+            }
+            list.push_op(PaintOp::DrawImage {
+                image: img,
+                src: None,
+                dst: RectF::new(0.0, 200.0, 64.0, 64.0),
+                filter: compositor_paint::FilterQuality::Medium,
+                flags: None,
+            });
+            list.finalize();
+            PictureLayer {
+                id: LayerId(1),
+                bounds: SizeF::new(100.0, 500.0),
+                display_list: Arc::new(list),
+                contents_opaque: true,
+                background_color: Color::WHITE,
+                invalidation: None,
+                properties: Default::default(),
+            }
+        };
+        let img_a = large_test_png(21);
+        s.host.set_viewport_scroll_node(Some(ScrollNode {
+            container_bounds: SizeF::new(100.0, 100.0),
+            bounds: SizeF::new(100.0, 500.0),
+            user_scrollable_horizontal: false,
+            user_scrollable_vertical: true,
+        }));
+        s.host
+            .set_root_layer(tall_layer(Color::WHITE, img_a.clone()));
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t0);
+        s.viz.take();
+        assert_eq!(scheduler.pending_count(), 0);
+        assert_eq!(s.proxy.host_impl.incomplete_tile_count(), 0);
+
+        // 2. Fast scroll down 180 px exposes y = 200 before prepaint runs:
+        //    draws frame immediately (non-image content at 60 fps), marks
+        //    exposed tile incomplete, schedules Visible Checker decode, and
+        //    gates prepaint while Checker is in flight.
+        assert!(s.proxy.scroll_viewport(down(180.0)));
+        s.viz.take();
+        s.proxy
+            .begin_frame_at(args(2), t0 + Duration::from_millis(16));
+        if s.proxy.main_frame_in_flight {
+            s.proxy.begin_main_frame_aborted();
+        }
+        let scroll_out = s.viz.take();
+        assert!(
+            scroll_out
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { resources, .. } if !resources.is_empty())),
+            "fast scroll must draw immediately with skipped image: {scroll_out:?}"
+        );
+        let tiles_after_scroll = s.proxy.host_impl.resident_tiles();
+        assert!(s.proxy.host_impl.incomplete_tile_count() > 0);
+        assert_eq!(scheduler.pending_priorities(), [DecodePriority::Visible]);
+        assert!(
+            s.proxy.host_impl.needs_prepaint(),
+            "offscreen tiles below viewport must leave needs_prepaint true"
+        );
+        assert!(!s.proxy.can_prepaint());
+
+        // 3. Stale Checker generation is ignored; matching generation records
+        //    keys in `checker_attempted`, invalidates visible incomplete tiles,
+        //    and triggers a redraw that fills in the decoded image.
+        assert!(scheduler.complete_next(true));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        assert_eq!(kind, DecodeKind::Checker);
+
+        s.proxy
+            .on_image_decode_finished_at(DecodeKind::Checker, generation + 7, t0);
+        assert!(s.proxy.pending_checker.is_some());
+        assert!(s.proxy.host_impl.incomplete_tile_count() > 0);
+
+        s.proxy
+            .on_image_decode_finished_at(DecodeKind::Checker, generation, t0);
+        assert!(s.proxy.pending_checker.is_none());
+        assert_eq!(s.proxy.host_impl.incomplete_tile_count(), 0);
+        assert!(s.proxy.host_impl.resident_tiles() < tiles_after_scroll);
+        assert!(s.proxy.needs_redraw);
+        assert!(s.proxy.needs_begin_frame);
+        s.viz.take();
+
+        s.proxy
+            .begin_frame_at(args(3), t0 + Duration::from_millis(32));
+        if s.proxy.main_frame_in_flight {
+            s.proxy.begin_main_frame_aborted();
+        }
+        let filled = s.viz.take();
+        assert!(
+            filled.iter().any(|v| matches!(v, ToViz::Frame { .. })),
+            "Checker completion must redraw filled tiles: {filled:?}"
+        );
+        assert_eq!(
+            s.proxy.host_impl.resident_tiles(),
+            tiles_after_scroll,
+            "invalidated incomplete tiles must be re-rastered on the fill-in frame"
+        );
+        assert_eq!(s.proxy.host_impl.incomplete_tile_count(), 0);
+        assert_eq!(scheduler.pending_count(), 0);
+
+        // 4. Cache eviction termination guard: scroll back to 0 and commit a
+        //    new layer with a fresh offscreen image at y = 200; scroll down ->
+        //    Checker completes with `populate_cache = false` (evicted!) -> next
+        //    redraw sees key in `checker_attempted` and fills synchronously in 1 round.
+        assert!(s.proxy.scroll_viewport(down(-180.0)));
+        let img_b = large_test_png(22);
+        s.host.set_root_scroll_offset(down(0.0));
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::rgb(245, 245, 245),
+            img_b.clone(),
+            RectF::new(0.0, 200.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        let t1 = t0 + Duration::from_millis(48);
+        s.proxy.begin_frame_at(args(4), t1);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t1);
+        s.viz.take();
+        assert_eq!(scheduler.pending_count(), 0);
+
+        assert!(s.proxy.scroll_viewport(down(180.0)));
+        s.proxy
+            .begin_frame_at(args(6), t1 + Duration::from_millis(32));
+        if s.proxy.main_frame_in_flight {
+            s.proxy.begin_main_frame_aborted();
+        }
+        s.viz.take();
+        assert!(s.proxy.host_impl.incomplete_tile_count() > 0);
+        assert_eq!(scheduler.pending_count(), 1);
+
+        // Complete without populating RasterCache -> simulates LRU eviction.
+        assert!(scheduler.complete_next(false));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        assert_eq!(kind, DecodeKind::Checker);
+        s.proxy.on_image_decode_finished_at(kind, generation, t1);
+        assert!(s.proxy.needs_redraw);
+        s.viz.take();
+
+        s.proxy
+            .begin_frame_at(args(7), t1 + Duration::from_millis(48));
+        if s.proxy.main_frame_in_flight {
+            s.proxy.begin_main_frame_aborted();
+        }
+        assert_eq!(
+            scheduler.pending_count(),
+            0,
+            "evicted CheckerImaging image must fall back synchronously after 1 attempt"
+        );
+        assert_eq!(s.proxy.host_impl.incomplete_tile_count(), 0);
+
+        // 5. Scroll away before Checker completes -> no wasted redraw while
+        //    offscreen; scrolling back clears and re-rasters the stale
+        //    incomplete tile with the now-cached image.
+        let img_c = large_test_png(23);
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::rgb(235, 235, 235),
+            img_c.clone(),
+            RectF::new(0.0, 200.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        let t2 = t1 + Duration::from_millis(64);
+        s.proxy.begin_frame_at(args(8), t2);
+        s.proxy.set_needs_begin_main_frame(false);
+        // Move viewport back to 0 before committing so img_c starts offscreen.
+        assert!(s.proxy.scroll_viewport(down(-180.0)));
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t2);
+        s.viz.take();
+        assert_eq!(scheduler.pending_count(), 0);
+
+        // Scroll down to expose img_c -> marks tile incomplete & schedules Checker.
+        assert!(s.proxy.scroll_viewport(down(180.0)));
+        s.proxy
+            .begin_frame_at(args(9), t2 + Duration::from_millis(16));
+        if s.proxy.main_frame_in_flight {
+            s.proxy.begin_main_frame_aborted();
+        }
+        s.viz.take();
+        assert!(s.proxy.host_impl.incomplete_tile_count() > 0);
+        assert_eq!(scheduler.pending_count(), 1);
+
+        // Scroll back to y = 0 BEFORE Checker finishes.
+        assert!(s.proxy.scroll_viewport(down(-180.0)));
+        s.proxy
+            .begin_frame_at(args(10), t2 + Duration::from_millis(32));
+        if s.proxy.main_frame_in_flight {
+            s.proxy.begin_main_frame_aborted();
+        }
+        s.viz.take();
+        assert!(!s.proxy.needs_redraw);
+
+        // Checker finishes while incomplete tile is offscreen -> no wasted redraw.
+        assert!(scheduler.complete_next(true));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        s.proxy.on_image_decode_finished_at(kind, generation, t2);
+        assert!(
+            !s.proxy.needs_redraw,
+            "offscreen incomplete tile must not force a redraw while out of view"
+        );
+        assert!(s.proxy.host_impl.incomplete_tile_count() > 0);
+
+        // Scroll back down to y = 180 -> `retry_incomplete_visible` re-rasters
+        // the tile with the now-cached image and clears `incomplete_images`.
+        assert!(s.proxy.scroll_viewport(down(180.0)));
+        s.proxy
+            .begin_frame_at(args(11), t2 + Duration::from_millis(48));
+        if s.proxy.main_frame_in_flight {
+            s.proxy.begin_main_frame_aborted();
+        }
+        assert_eq!(s.proxy.host_impl.incomplete_tile_count(), 0);
+        assert_eq!(scheduler.pending_count(), 0);
+
+        // 6. SetVisible(false) cancels an in-flight Checker batch.
+        let img_d = large_test_png(24);
+        assert!(s.proxy.scroll_viewport(down(-180.0)));
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::rgb(225, 225, 225),
+            img_d,
+            RectF::new(0.0, 200.0, 64.0, 64.0),
+        )));
+        s.proxy.set_needs_begin_main_frame(true);
+        let t3 = t2 + Duration::from_millis(64);
+        s.proxy.begin_frame_at(args(12), t3);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t3);
+        s.viz.take();
+
+        assert!(s.proxy.scroll_viewport(down(180.0)));
+        s.proxy
+            .begin_frame_at(args(13), t3 + Duration::from_millis(16));
+        if s.proxy.main_frame_in_flight {
+            s.proxy.begin_main_frame_aborted();
+        }
+        let cancel_idx = scheduler.tokens.lock().unwrap().len() - 1;
+        assert!(!scheduler.token_cancelled(cancel_idx));
+        s.proxy.set_visible(false);
+        assert!(scheduler.token_cancelled(cancel_idx));
+        assert!(s.proxy.pending_checker.is_none());
+        assert!(s.proxy.checker_attempted.is_empty());
+    }
+
+    #[test]
+    fn animated_next_frame_prefetch_predecodes_at_prepaint_priority_and_dedups_with_next_commit() {
+        let (mut s, scheduler, notified) =
+            setup_async_decode(false, Some(Duration::from_millis(8)));
+        let t0 = Instant::now();
+
+        let anim_f0 = large_test_png(31);
+        let anim_f1 = anim_f0.with_frame_index(1);
+        let anim_f2 = anim_f0.with_frame_index(2);
+
+        // 1. Commit frame 0 carrying `animated_next_frames = [(id, 1)]`.
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            anim_f0.clone(),
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        s.host.set_animated_next_frames(vec![(anim_f0.id, 1)]);
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(1), t0);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t0);
+        assert_eq!(scheduler.pending_priorities(), [DecodePriority::Visible]);
+
+        // Frame 0 finishes -> activates and immediately queues 1-frame lookahead
+        // prefetch at `Prepaint` priority without blocking `can_prepaint()`.
+        assert!(scheduler.complete_next(true));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        assert_eq!(kind, DecodeKind::PendingCommit);
+        s.proxy.on_image_decode_finished_at(kind, generation, t0);
+        s.viz.take();
+
+        assert_eq!(scheduler.pending_priorities(), [DecodePriority::Prepaint]);
+        assert!(s.proxy.pending_animated_prefetch.is_some());
+        assert!(
+            s.proxy.can_prepaint(),
+            "animated prefetch must not block offscreen tile prepaint"
+        );
+        {
+            let jobs = scheduler.jobs.lock().unwrap();
+            assert_eq!(jobs[0].requests.len(), 1);
+            assert_eq!(jobs[0].requests[0].image.id, anim_f0.id);
+            assert_eq!(jobs[0].requests[0].image.frame_index, 1);
+        }
+
+        // 2. Prefetch completes before Commit 2 -> stale gen ignored, matching
+        //    gen clears slot, and Commit 2 (frame 1) activates SYNCHRONOUSLY!
+        assert!(scheduler.complete_next(true));
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        assert_eq!(kind, DecodeKind::AnimatedPrefetch);
+        s.proxy
+            .on_image_decode_finished_at(DecodeKind::AnimatedPrefetch, generation + 3, t0);
+        assert!(s.proxy.pending_animated_prefetch.is_some());
+        s.proxy
+            .on_image_decode_finished_at(DecodeKind::AnimatedPrefetch, generation, t0);
+        assert!(s.proxy.pending_animated_prefetch.is_none());
+
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            anim_f1,
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        s.host.set_animated_next_frames(vec![(anim_f0.id, 2)]);
+        s.proxy.set_needs_begin_main_frame(true);
+        let t1 = t0 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(2), t1);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.viz.take();
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t1);
+        // Frame 1 was already predecoded -> draws synchronously on the same
+        // BeginFrame and queues Prepaint prefetch for frame 2!
+        assert!(
+            s.viz
+                .take()
+                .iter()
+                .any(|v| matches!(v, ToViz::Frame { .. })),
+            "prefetched frame 1 must activate and draw synchronously"
+        );
+        assert_eq!(scheduler.pending_priorities(), [DecodePriority::Prepaint]);
+        let prefetch2_token_idx = scheduler.tokens.lock().unwrap().len() - 1;
+        assert!(!scheduler.token_cancelled(prefetch2_token_idx));
+
+        // 3. Commit 3 (frame 2) arrives BEFORE frame 2 prefetch finishes:
+        //    schedules Visible decode first, then cancels stale prefetch token.
+        s.host.set_root_layer(layer(display_list_with_image(
+            Color::WHITE,
+            anim_f2,
+            RectF::new(0.0, 0.0, 64.0, 64.0),
+        )));
+        s.host.set_animated_next_frames(vec![(anim_f0.id, 3)]);
+        s.proxy.set_needs_begin_main_frame(true);
+        let t2 = t1 + Duration::from_millis(16);
+        s.proxy.begin_frame_at(args(3), t2);
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), t2);
+        assert!(scheduler.token_cancelled(prefetch2_token_idx));
+        assert!(s.proxy.pending_animated_prefetch.is_none());
+        assert!(s.proxy.pending_commit.is_some());
+
+        // 4. SetVisible(false) cancels any in-flight animated prefetch.
+        assert!(scheduler.complete_next(true)); // cancelled prefetch2 skipped
+        assert!(scheduler.complete_next(true)); // PendingCommit frame 2
+        let (kind, generation) = notified.lock().unwrap().remove(0);
+        s.proxy.on_image_decode_finished_at(kind, generation, t2);
+        assert!(s.proxy.pending_animated_prefetch.is_some());
+        let prefetch3_token_idx = scheduler.tokens.lock().unwrap().len() - 1;
+        assert!(!scheduler.token_cancelled(prefetch3_token_idx));
+        s.proxy.set_visible(false);
+        assert!(scheduler.token_cancelled(prefetch3_token_idx));
+        assert!(s.proxy.pending_animated_prefetch.is_none());
     }
 
     #[test]

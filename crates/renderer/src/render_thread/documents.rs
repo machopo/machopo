@@ -369,6 +369,7 @@ pub(super) fn update_lifecycle_and_layers(
     host.set_root_scroll_origin(origin);
     host.set_document_id(view.document_id());
     host.set_viewport_scroll_node(view.viewport_scroll_node());
+    host.set_animated_next_frames(view.animated_next_frames());
     drop(update_layers);
 }
 
@@ -2880,6 +2881,7 @@ impl ActiveRoot<'_> {
         host.set_root_scroll_origin(gfx::PointF::new(0.0, 0.0));
         host.set_document_id(view.document_id());
         host.set_viewport_scroll_node(None);
+        host.set_animated_next_frames(Vec::new());
         host.set_embed_epoch(self.root.embed_epoch);
         let promises = std::mem::take(&mut widget.pending_input_acks);
         let _span = trace_event::trace_event!("RenderWidgetHostImpl::ClearDisplayedGraphics");

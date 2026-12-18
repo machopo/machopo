@@ -3777,3 +3777,72 @@ fn playback_skip_uncached_images_draws_non_image_ops_and_reports_skipped() {
     assert_eq!(bmp2.pixel(17, 1), [255, 0, 0, 255]);
     assert_eq!(cache.vello.decodes(), 2);
 }
+
+#[test]
+fn collect_uncached_images_for_frames_overrides_frame_and_preserves_mipmap_target() {
+    let cache = RasterCache::default();
+    let img_a = ImageData::new(big_valid_png(64, 64, 255, 0, 0));
+    let img_b = ImageData::new(big_valid_png(64, 64, 0, 255, 0));
+    let snap = ImageData::decoded(Size::new(64, 64), vec![255u8; 64 * 64 * 4]);
+
+    // Paint img_a downscaled to 16x16 with Medium quality (requiring mipmap),
+    // plus unmentioned img_b and a decoded canvas snapshot.
+    let list = list_of(vec![
+        PaintOp::DrawImage {
+            image: img_a.clone(),
+            src: None,
+            dst: RectF::new(0.0, 0.0, 16.0, 16.0),
+            filter: FilterQuality::Medium,
+            flags: None,
+        },
+        PaintOp::DrawImage {
+            image: img_b,
+            src: None,
+            dst: RectF::new(16.0, 0.0, 16.0, 16.0),
+            filter: FilterQuality::Medium,
+            flags: None,
+        },
+        PaintOp::DrawImage {
+            image: snap.clone(),
+            src: None,
+            dst: RectF::new(0.0, 16.0, 16.0, 16.0),
+            filter: FilterQuality::Medium,
+            flags: None,
+        },
+    ]);
+    let params = PlaybackParams {
+        content_rect: RectF::new(0.0, 0.0, 32.0, 32.0),
+        contents_scale: Vector2dF::new(1.0, 1.0),
+        clear_color: Color::WHITE,
+    };
+    let all: Vec<usize> = (0..list.ops().len()).collect();
+
+    // Predecode frame 0 of img_a at TargetPixels(16, 16).
+    let target = crate::MipmapTarget::TargetPixels(16, 16);
+    cache.predecode_image(&img_a, &[target]);
+
+    // Empty override list returns empty immediately.
+    assert!(
+        crate::collect_uncached_images_for_frames(&list, &all, &params, &cache, &[]).is_empty()
+    );
+
+    // Asking for img_a frame 1 (plus decoded snap) collects only img_a@1 with TargetPixels(16, 16).
+    let reqs = crate::collect_uncached_images_for_frames(
+        &list,
+        &all,
+        &params,
+        &cache,
+        &[(img_a.id, 1), (snap.id, 1)],
+    );
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].image.id, img_a.id);
+    assert_eq!(reqs[0].image.frame_index, 1);
+    assert_eq!(reqs[0].targets, vec![target]);
+
+    // Once frame 1 is predecoded at the required mipmap target, prefetch returns empty.
+    cache.predecode_image(&reqs[0].image, &reqs[0].targets);
+    assert!(
+        crate::collect_uncached_images_for_frames(&list, &all, &params, &cache, &[(img_a.id, 1)],)
+            .is_empty()
+    );
+}

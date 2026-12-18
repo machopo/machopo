@@ -441,6 +441,26 @@ pub fn collect_uncached_images(
     vello_backend::collect_uncached_images(list, ops, params, &cache.vello)
 }
 
+/// Scans `ops` of `list` under `params` for animated images named in
+/// `frame_overrides` (`(image_id, next_frame_index)`), returning deduplicated
+/// uncached [`ImageDecodeRequest`]s with the exact mipmap targets required for
+/// low-priority next-frame prefetching.
+pub fn collect_uncached_images_for_frames(
+    list: &DisplayItemList,
+    ops: &[usize],
+    params: &PlaybackParams,
+    cache: &RasterCache,
+    frame_overrides: &[(u64, u32)],
+) -> Vec<ImageDecodeRequest> {
+    vello_backend::collect_uncached_images_for_frames(
+        list,
+        ops,
+        params,
+        &cache.vello,
+        frame_overrides,
+    )
+}
+
 /// Rasters `list` according to `params`, with what earlier playbacks left
 /// in `cache`: [`playback_ops`] of [`ops_for`].
 pub fn playback(list: &DisplayItemList, params: &PlaybackParams, cache: &RasterCache) -> Bitmap {

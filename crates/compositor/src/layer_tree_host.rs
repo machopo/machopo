@@ -157,6 +157,10 @@ pub struct LayerTreeHost<P> {
     root_scroll_origin: PointF,
     /// The viewport as a scroller, for the impl side to scroll it.
     viewport_scroll_node: Option<ScrollNode>,
+    /// Next-frame prefetch hints (`(image_id, next_frame_index)`) for visible,
+    /// active animated images so the compositor can speculatively predecode one
+    /// frame ahead at low priority after activation.
+    animated_next_frames: Vec<(u64, u32)>,
     needs_commit: bool,
     source_frame_number: u64,
     pub(crate) proxy: P,
@@ -179,6 +183,7 @@ impl<P> LayerTreeHost<P> {
             root_scroll_offset: PointF::new(0.0, 0.0),
             root_scroll_origin: PointF::new(0.0, 0.0),
             viewport_scroll_node: None,
+            animated_next_frames: Vec::new(),
             needs_commit: false,
             source_frame_number: 0,
             proxy,
@@ -294,6 +299,13 @@ impl<P> LayerTreeHost<P> {
         }
     }
 
+    /// Updates the low-priority 1-frame lookahead hints (`(image_id, next_frame)`)
+    /// for visible active animated images carried on the next commit. Does not
+    /// trigger a commit on its own.
+    pub fn set_animated_next_frames(&mut self, frames: Vec<(u64, u32)>) {
+        self.animated_next_frames = frames;
+    }
+
     pub fn set_needs_commit(&mut self) {
         self.needs_commit = true;
     }
@@ -329,6 +341,7 @@ impl<P> LayerTreeHost<P> {
             root_scroll_offset: self.root_scroll_offset,
             root_scroll_origin: self.root_scroll_origin,
             viewport_scroll_node: self.viewport_scroll_node,
+            animated_next_frames: self.animated_next_frames.clone(),
             source_frame_number: self.source_frame_number,
             swap_promises: Vec::new(),
         };

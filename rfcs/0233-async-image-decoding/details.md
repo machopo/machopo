@@ -18,6 +18,19 @@
 - 只要解碼仍同步綁在 `Compositor` thread 上，每次 30–148.8 ms 的解碼都會同步凍結該 renderer 的滾輪捲動、輸入分派與合成動畫。
 - 相反地，把解碼移至背景執行緒後，9 塊 tile 剩餘的 `raster::render` + `UploadTile` 總計不到 1 ms，完全落在 16.67 ms（60 fps）預算之內。
 
+## 實作後實測對照（2026-12-18，Windows 11，release build）
+
+以相同條件（`tesaaenc.avif` 540×540 顯示、5 秒窗口、`target/release/machopo.exe` 預設非同步解碼 2 條 `ImageDecodeWorker`）透過 `MACHOPO_TRACE` 量測：
+
+| 指標（5 秒窗口） | 修改前（基線 `68dc9960`） | 修改後（RFC 0233 完成） | 變化 |
+| --- | ---: | ---: | ---: |
+| `Compositor` `TileManager::PrepareTiles` 總耗時 | 3,843.5 ms（佔 76.9%） | **88.0 ms**（佔 1.8%） | **−97.7%（↓ 43.7×）** |
+| `Compositor` `TileManager::PrepareTiles` 中位數 | 28.6 ms | **0.6 ms** | **↓ 47.7×** |
+| `Compositor` `TileManager::PrepareTiles` 最大值 | 148.8 ms | **1.7 ms** | **↓ 87.5×** |
+| `Compositor` `raster::scene` 總耗時 / 最大值 | 3,751.5 ms / 148.0 ms | **2.0 ms / 0.0 ms** | **↓ 1,875×** |
+| 5 秒實際送出動畫影格數（`SubmitCompositorFrame`） | 118 格 | **131 格** | **+11.0%** |
+| `ImageDecodeWorker1` + `ImageDecodeWorker2` | （無） | 66＋66＝132 格（總 3,958.7 ms） | 100% 移出 `Compositor`，零重複解碼 |
+
 ## 背景執行緒模型比較
 
 | 方案 | 優點 | 缺點 | 結論 |

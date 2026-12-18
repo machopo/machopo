@@ -57,6 +57,9 @@ pub(crate) struct CommitState {
     /// The viewport as a scroller; `None` until the main thread has laid
     /// a document out, and for hosts that don't scroll.
     pub viewport_scroll_node: Option<ScrollNode>,
+    /// Low-priority 1-frame lookahead hints (`(image_id, next_frame_index)`)
+    /// for visible active animated images.
+    pub animated_next_frames: Vec<(u64, u32)>,
     pub source_frame_number: u64,
     /// Kept until a frame shows this commit.
     pub swap_promises: Vec<SwapPromise>,
@@ -94,6 +97,10 @@ struct Tile {
     raster_rect: RectF,
     /// What it is drawn with, once rastered.
     draw_info: Option<TileDrawInfo>,
+    /// True when rastered with `skip_uncached_images` during a fast scroll so
+    /// non-image content appeared immediately; cleared and re-rastered once
+    /// the skipped images finish decoding (`cc::CheckerImageTracker`).
+    incomplete_images: bool,
 }
 
 /// What tiles hold (`cc::TileManager::MemoryUsage`): the bytes of their
@@ -441,13 +448,17 @@ impl PictureLayerTiling {
                 && !invalidated
                     .iter()
                     .any(|invalid| !invalid.intersect(&raster_rect).is_empty());
-            if kept && let Some(draw_info) = &tile.draw_info {
+            if kept
+                && !tile.incomplete_images
+                && let Some(draw_info) = &tile.draw_info
+            {
                 tiling.tiles.insert(
                     index,
                     Tile {
                         content_rect: rect,
                         raster_rect,
                         draw_info: Some(draw_info.clone()),
+                        incomplete_images: false,
                     },
                 );
             }
@@ -680,11 +691,16 @@ struct RasterJob {
 /// What a tile came out as: of one color, or its pixels, made a shared
 /// image (and not kept) by the thread that rastered it.
 enum Rastered {
-    Solid(Color, raster::CpuOnly),
+    Solid {
+        color: Color,
+        cpu_only: raster::CpuOnly,
+        skipped: Vec<raster::ImageDecodeRequest>,
+    },
     Pixels {
         size: Size,
         image: crate::ClientSharedImage,
         cpu_only: raster::CpuOnly,
+        skipped: Vec<raster::ImageDecodeRequest>,
     },
     /// Not rastered: the channel to Viz is over (the renderer is ending),
     /// and there is nowhere to draw the pixels or to send them.
@@ -755,6 +771,7 @@ impl LayerTreeHostImpl {
         let previous_document = previous.map(|tree| tree.document_id);
         let same_document = previous_document == Some(state.document_id);
         let tile_size = self.settings.default_tile_size;
+        let mut dropped_incomplete = false;
         let layers: Vec<LayerImpl> = std::mem::take(&mut state.layers)
             .into_iter()
             .map(|layer| {
@@ -779,11 +796,20 @@ impl LayerTreeHostImpl {
                         };
                         let tiling = match (last, &layer.invalidation) {
                             (Some(last), _) if last.rasters_like(&layer, contents_scale) => {
-                                last.tiling.clone()
+                                let mut tiling = last.tiling.clone();
+                                let before = tiling.tiles.len();
+                                tiling.tiles.retain(|_, tile| !tile.incomplete_images);
+                                if tiling.tiles.len() < before {
+                                    dropped_incomplete = true;
+                                }
+                                tiling
                             }
                             (Some(last), Some(invalidation))
                                 if last.clears_like(&layer, contents_scale) =>
                             {
+                                if last.tiling.tiles.values().any(|t| t.incomplete_images) {
+                                    dropped_incomplete = true;
+                                }
                                 last.tiling.keeping(size, tile_size, invalidation)
                             }
                             _ => PictureLayerTiling::new(size, contents_scale, tile_size),
@@ -794,9 +820,13 @@ impl LayerTreeHostImpl {
                 }
             })
             .collect();
-        let damage = match previous {
-            Some(previous) if same_document => self.damage_of_commit(previous, &layers, &state),
-            _ => Damage::Full,
+        let damage = if dropped_incomplete {
+            Damage::Full
+        } else {
+            match previous {
+                Some(previous) if same_document => self.damage_of_commit(previous, &layers, &state),
+                _ => Damage::Full,
+            }
         };
         self.damage = self.damage.add(damage);
         // What was scrolled here belongs to the document it was scrolled
@@ -1002,7 +1032,8 @@ impl LayerTreeHostImpl {
                 match layer {
                     LayerImpl::Picture(layer) => {
                         layer.tiling.tiles.retain(|_, tile| {
-                            !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..)))
+                            !tile.incomplete_images
+                                && !matches!(tile.draw_info, Some(TileDrawInfo::Resource(..)))
                         });
                     }
                     LayerImpl::Surface(_) => {}
@@ -1096,6 +1127,23 @@ impl LayerTreeHostImpl {
                 })
                 .flat_map(|layer| layer.tiling.tiles.values())
                 .filter(|t| t.draw_info.is_some())
+                .count()
+        })
+    }
+
+    /// How many of the active tree's tiles are currently marked incomplete
+    /// waiting on `CheckerImaging` image decoding.
+    #[cfg(test)]
+    pub(crate) fn incomplete_tile_count(&self) -> usize {
+        self.active_tree.as_ref().map_or(0, |tree| {
+            tree.layers
+                .iter()
+                .filter_map(|layer| match layer {
+                    LayerImpl::Picture(layer) => Some(layer),
+                    LayerImpl::Surface(_) => None,
+                })
+                .flat_map(|layer| layer.tiling.tiles.values())
+                .filter(|t| t.incomplete_images)
                 .count()
         })
     }
@@ -1553,7 +1601,7 @@ impl LayerTreeHostImpl {
                             .tiling
                             .tiles
                             .get(&(r, c))
-                            .is_some_and(|t| t.draw_info.is_some())
+                            .is_some_and(|t| t.draw_info.is_some() && !t.incomplete_images)
                     })
                 });
                 if all_visible_ready {
@@ -1584,6 +1632,103 @@ impl LayerTreeHostImpl {
         collected
     }
 
+    /// Scans the visible viewport of `active_tree` for animated images named in
+    /// `wanted` (`(image_id, next_frame_index)`) and returns deduplicated
+    /// uncached [`raster::ImageDecodeRequest`]s at the exact mipmap targets
+    /// drawn in the active tree, for low-priority 1-frame lookahead decoding.
+    pub(crate) fn collect_animated_prefetch_images(
+        &self,
+        wanted: &[(u64, u32)],
+    ) -> Vec<raster::ImageDecodeRequest> {
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let Some(tree) = self.active_tree.as_ref() else {
+            return Vec::new();
+        };
+        let scale = tree.device_scale_factor;
+        let offsets = self.drawn_offsets(tree);
+        let scroll = self.scroll_offset_in_pixels(tree);
+        let full_viewport = RectF::from_size(tree.viewport_size.to_f32());
+        let viewport = match tree.viewport_intersection {
+            Some(intersection) => intersection.intersect(&full_viewport),
+            None => full_viewport,
+        };
+        if viewport.is_empty() {
+            return Vec::new();
+        }
+        let drawn = drawn_effects(&tree.property_trees);
+        let to_screen = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
+            .then(&Transform::scale(f64::from(scale), f64::from(scale)));
+        let mut collected: Vec<raster::ImageDecodeRequest> = Vec::new();
+        let mut index_by_key: HashMap<(u64, u32), usize> = HashMap::new();
+        for layer in &tree.layers {
+            let LayerImpl::Picture(layer) = layer else {
+                continue;
+            };
+            if drawn.get(layer.layer.properties.effect.0) != Some(&true)
+                || tree
+                    .property_trees
+                    .is_backface_culled(layer.layer.properties.transform, &offsets)
+                || tree
+                    .property_trees
+                    .is_singular(layer.layer.properties.transform, &offsets)
+            {
+                continue;
+            }
+            let contents_scale = layer.tiling.contents_scale;
+            let Some(from_target) =
+                Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
+                    .then(&Self::content_to_document(
+                        tree,
+                        &offsets,
+                        &layer.layer.properties,
+                        scroll,
+                        contents_scale,
+                    ))
+                    .inverse_2d_projection()
+            else {
+                continue;
+            };
+            let grown_viewport = grown_by_filters(
+                &tree.property_trees,
+                &offsets,
+                layer.layer.properties.effect,
+                &to_screen,
+                viewport,
+            );
+            let vis_rect = map_rect(&from_target, grown_viewport);
+            let layer_bounds = RectF::new(
+                0.0,
+                0.0,
+                layer.layer.bounds.width * contents_scale.x,
+                layer.layer.bounds.height * contents_scale.y,
+            );
+            let vis_rect = vis_rect.intersect(&layer_bounds);
+            if vis_rect.is_empty() {
+                continue;
+            }
+            let params = PlaybackParams {
+                content_rect: vis_rect,
+                contents_scale,
+                clear_color: layer.clear_color(),
+            };
+            let ops = raster::ops_for(&layer.layer.display_list, &params);
+            let found = raster::collect_uncached_images_for_frames(
+                &layer.layer.display_list,
+                &ops,
+                &params,
+                &self.raster_cache,
+                wanted,
+            );
+            merge_decode_requests(&mut collected, &mut index_by_key, found);
+            if collected.len() >= wanted.len() {
+                break;
+            }
+        }
+        collected
+    }
+
     /// `TileManager::PrepareTiles`: raster each tile near the viewport that
     /// has no resource yet, and let go of the ones far from it. "Near" is
     /// the interest rect: the visible rect grown by a viewport on each
@@ -1591,7 +1736,7 @@ impl LayerTreeHostImpl {
     /// there is one, so it can be activated; else the active tree's. Runs
     /// inline, on whichever thread the impl side is on.
     pub(crate) fn prepare_tiles(&mut self) {
-        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::FullInterest, None);
+        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::FullInterest, None, None, false);
     }
 
     /// Visible-only (`cc::TilePriorityBin::NOW`) tile preparation: rasters
@@ -1600,7 +1745,7 @@ impl LayerTreeHostImpl {
     /// while retaining already-rastered tiles across the full interest rect
     /// and marking `needs_prepaint` if offscreen tiles remain to fill when idle.
     pub(crate) fn prepare_tiles_visible(&mut self) {
-        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::VisibleOnly, None);
+        let _ = self.prepare_tiles_with_mode(PrepareTilesMode::VisibleOnly, None, None, false);
     }
 
     /// Incremental background prepaint (`cc::TilePriorityBin::SOON`): rasters
@@ -1609,8 +1754,12 @@ impl LayerTreeHostImpl {
     /// and input without starving active resizes or scrolls.
     #[cfg(test)]
     pub(crate) fn prepare_prepaint_chunk(&mut self, max_jobs: usize) {
-        let _ =
-            self.prepare_tiles_with_mode(PrepareTilesMode::PrepaintChunk(max_jobs.max(1)), None);
+        let _ = self.prepare_tiles_with_mode(
+            PrepareTilesMode::PrepaintChunk(max_jobs.max(1)),
+            None,
+            None,
+            false,
+        );
     }
 
     /// Like [`Self::prepare_prepaint_chunk`], but when `async_skip_attempted`
@@ -1626,7 +1775,98 @@ impl LayerTreeHostImpl {
         self.prepare_tiles_with_mode(
             PrepareTilesMode::PrepaintChunk(max_jobs.max(1)),
             async_skip_attempted,
+            None,
+            false,
         )
+    }
+
+    /// Clears `draw_info` and `incomplete_images` on all currently visible
+    /// tiles of `active_tree` that skipped images during fast scrolling
+    /// (`cc::CheckerImageTracker` invalidation). Returns `true` if at least one
+    /// visible tile was invalidated and needs redrawing.
+    pub(crate) fn invalidate_visible_incomplete_tiles(&mut self) -> bool {
+        let Some(tree) = self.active_tree.as_ref() else {
+            return false;
+        };
+        let offsets = self.drawn_offsets(tree);
+        let scroll = self.scroll_offset_in_pixels(tree);
+        let full_viewport = RectF::from_size(tree.viewport_size.to_f32());
+        let viewport = match tree.viewport_intersection {
+            Some(intersection) => intersection.intersect(&full_viewport),
+            None => full_viewport,
+        };
+        let drawn = drawn_effects(&tree.property_trees);
+        let to_screen = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y)).then(
+            &Transform::scale(
+                f64::from(tree.device_scale_factor),
+                f64::from(tree.device_scale_factor),
+            ),
+        );
+        let visible: Vec<Option<RectF>> = tree
+            .layers
+            .iter()
+            .map(|layer| {
+                if drawn.get(layer.properties().effect.0) != Some(&true)
+                    || tree
+                        .property_trees
+                        .is_backface_culled(layer.properties().transform, &offsets)
+                    || tree
+                        .property_trees
+                        .is_singular(layer.properties().transform, &offsets)
+                {
+                    return None;
+                }
+                let contents_scale = layer.contents_scale(tree.device_scale_factor);
+                let from_target = Transform::translate(f64::from(-scroll.x), f64::from(-scroll.y))
+                    .then(&Self::content_to_document(
+                        tree,
+                        &offsets,
+                        &layer.properties(),
+                        scroll,
+                        contents_scale,
+                    ))
+                    .inverse_2d_projection()?;
+                let grown = grown_by_filters(
+                    &tree.property_trees,
+                    &offsets,
+                    layer.properties().effect,
+                    &to_screen,
+                    viewport,
+                );
+                Some(map_rect(&from_target, grown))
+            })
+            .collect();
+
+        let Some(tree) = self.active_tree.as_mut() else {
+            return false;
+        };
+        let mut invalidated = false;
+        for (layer, vis) in tree.layers.iter_mut().zip(&visible) {
+            let LayerImpl::Picture(layer) = layer else {
+                continue;
+            };
+            let Some(vis_rect) = *vis else {
+                continue;
+            };
+            let (vis_rows, vis_cols) = layer.tiling.tiles_in(vis_rect);
+            for row in vis_rows {
+                for col in vis_cols.clone() {
+                    if let Some(tile) = layer.tiling.tiles.get_mut(&(row, col))
+                        && tile.incomplete_images
+                    {
+                        tile.draw_info = None;
+                        tile.incomplete_images = false;
+                        invalidated = true;
+                    }
+                }
+            }
+        }
+        if invalidated {
+            self.tiles_prepared_for = None;
+            self.damage = Damage::Full;
+            self.tile_memory = actual_tile_memory(&tree.layers, &visible);
+        }
+        invalidated
     }
 
     /// Default tile batch per idle prepaint slice: one parallel wave across
@@ -1658,6 +1898,8 @@ impl LayerTreeHostImpl {
         &mut self,
         mode: PrepareTilesMode,
         prepaint_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
+        checker_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
+        retry_incomplete_visible: bool,
     ) -> Vec<raster::ImageDecodeRequest> {
         let Some(tree) = (match mode {
             PrepareTilesMode::PrepaintChunk(_) => {
@@ -1803,11 +2045,16 @@ impl LayerTreeHostImpl {
                         for column in vis_columns.clone() {
                             let (content_rect, raster_rect) =
                                 layer.tiling.tile_rects((row, column));
-                            layer.tiling.tiles.entry((row, column)).or_insert(Tile {
+                            let tile = layer.tiling.tiles.entry((row, column)).or_insert(Tile {
                                 content_rect,
                                 raster_rect,
                                 draw_info: None,
+                                incomplete_images: false,
                             });
+                            if retry_incomplete_visible && tile.incomplete_images {
+                                tile.draw_info = None;
+                                tile.incomplete_images = false;
+                            }
                         }
                     }
                     if !has_unprepared_prepaint {
@@ -1838,6 +2085,7 @@ impl LayerTreeHostImpl {
                                 content_rect,
                                 raster_rect,
                                 draw_info: None,
+                                incomplete_images: false,
                             });
                         }
                     }
@@ -1977,7 +2225,8 @@ impl LayerTreeHostImpl {
         // GPU, or into what is kept, right away, not all of a frame's at
         // once on this thread.
         let images = &self.settings.shared_images;
-        let raster = |job: &RasterJob| {
+        let skip_uncached_images = checker_skip_attempted.is_some();
+        let raster_one = |job: &RasterJob, skip_uncached: bool| {
             // Into a buffer of the pool, which goes to Viz as it is: the
             // pixels aren't copied here.
             let size = raster::playback_size(&job.params);
@@ -1993,19 +2242,30 @@ impl LayerTreeHostImpl {
             let Some(mut buffer) = images.take_buffer(len) else {
                 return Rastered::Gone;
             };
-            let raster::Played { cpu_only, .. } = raster::playback_into_slice(
+            let raster::Played {
+                cpu_only,
+                skipped_images,
+                ..
+            } = raster::playback_into_slice_with_options(
                 &job.list,
                 &job.ops,
                 &job.params,
                 cache,
                 buffer.pixels_mut(),
+                raster::PlaybackOptions {
+                    skip_uncached_images: skip_uncached,
+                },
             );
             let scan = trace_event::trace_event!("TileManager::ScanTile");
             let solid = TileDrawInfo::solid_color(buffer.pixels());
             drop(scan);
             if let Some(color) = solid {
                 images.recycle(buffer);
-                return Rastered::Solid(color, cpu_only);
+                return Rastered::Solid {
+                    color,
+                    cpu_only,
+                    skipped: skipped_images,
+                };
             }
             let _upload = trace_event::trace_event!("TileManager::UploadTile");
             let image = images.create(size, buffer);
@@ -2013,8 +2273,10 @@ impl LayerTreeHostImpl {
                 size,
                 image,
                 cpu_only,
+                skipped: skipped_images,
             }
         };
+        let raster = |job: &RasterJob| raster_one(job, skip_uncached_images);
         let rastered: Vec<Rastered> = match (jobs.len() > 1)
             .then(|| self.raster_pool.get_or_init())
             .flatten()
@@ -2026,6 +2288,44 @@ impl LayerTreeHostImpl {
             None => jobs.iter().map(raster).collect(),
         };
 
+        // If every skipped image in a tile was already attempted once on this
+        // active tree (e.g. evicted from the 128 MiB RasterCache under memory
+        // pressure), synchronously re-raster just that tile so CheckerImaging
+        // is guaranteed to terminate in one round.
+        let mut checker_requests: Vec<raster::ImageDecodeRequest> = Vec::new();
+        let mut checker_index: HashMap<(u64, u32), usize> = HashMap::new();
+        let mut resolved: Vec<(RasterJob, Rastered, bool)> = Vec::with_capacity(jobs.len());
+        for (job, result) in jobs.into_iter().zip(rastered) {
+            let skipped = match &result {
+                Rastered::Solid { skipped, .. } | Rastered::Pixels { skipped, .. } => {
+                    skipped.as_slice()
+                }
+                Rastered::Gone => &[],
+            };
+            if let Some(attempted) = checker_skip_attempted
+                && !skipped.is_empty()
+            {
+                let mut new_for_tile: Vec<raster::ImageDecodeRequest> = skipped
+                    .iter()
+                    .filter(|req| !attempted.contains(&(req.image.id, req.image.frame_index)))
+                    .cloned()
+                    .collect();
+                if new_for_tile.is_empty() {
+                    let sync_result = raster_one(&job, false);
+                    resolved.push((job, sync_result, false));
+                } else {
+                    merge_decode_requests(
+                        &mut checker_requests,
+                        &mut checker_index,
+                        new_for_tile.drain(..),
+                    );
+                    resolved.push((job, result, true));
+                }
+            } else {
+                resolved.push((job, result, false));
+            }
+        }
+
         let Some(tree) = (match mode {
             PrepareTilesMode::PrepaintChunk(_) => self.active_tree.as_mut(),
             PrepareTilesMode::FullInterest | PrepareTilesMode::VisibleOnly => {
@@ -2035,13 +2335,13 @@ impl LayerTreeHostImpl {
             self.needs_prepaint = false;
             return Vec::new();
         };
-        for (job, result) in jobs.into_iter().zip(rastered) {
+        for (job, result, incomplete_images) in resolved {
             if matches!(result, Rastered::Gone) {
                 continue;
             }
             if let Some(color) = job.expect {
                 let came = match &result {
-                    Rastered::Solid(color, _) => Some(*color),
+                    Rastered::Solid { color, .. } => Some(*color),
                     Rastered::Pixels { .. } | Rastered::Gone => None,
                 };
                 debug_assert_eq!(
@@ -2060,9 +2360,12 @@ impl LayerTreeHostImpl {
                 .tiles
                 .get_mut(&job.tile)
                 .expect("a tile rastered is there");
+            tile.incomplete_images = incomplete_images;
             prepared.rastered = prepared.rastered.saturating_add(1);
             let (size, image) = match result {
-                Rastered::Solid(color, cpu_only) => {
+                Rastered::Solid {
+                    color, cpu_only, ..
+                } => {
                     prepared.solid = prepared.solid.saturating_add(1);
                     prepared.count(cpu_only);
                     tile.draw_info = Some(TileDrawInfo::SolidColor(color));
@@ -2072,6 +2375,7 @@ impl LayerTreeHostImpl {
                     size,
                     image,
                     cpu_only,
+                    ..
                 } => {
                     prepared.count(cpu_only);
                     (size, image)
@@ -2114,7 +2418,7 @@ impl LayerTreeHostImpl {
             PrepareTilesMode::VisibleOnly => has_unprepared_prepaint,
             PrepareTilesMode::PrepaintChunk(_) => has_more_prepaint,
         };
-        Vec::new()
+        checker_requests
     }
 
     /// Prepares the active tree's tiles again if the impl side scrolled
@@ -2145,20 +2449,37 @@ impl LayerTreeHostImpl {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn prepare_tiles_visible_if_scrolled(&mut self) -> bool {
+        self.prepare_tiles_visible_if_scrolled_with_checker(None, false)
+            .0
+    }
+
     /// Like [`Self::prepare_tiles_if_scrolled`], rastering only newly exposed
     /// visible (`NOW`) tiles before drawing and leaving offscreen prepaint for
-    /// idle `PrepaintChunk` slices. Returns `true` if a scroll triggered tile
-    /// preparation.
-    pub(crate) fn prepare_tiles_visible_if_scrolled(&mut self) -> bool {
+    /// idle `PrepaintChunk` slices. When `checker_skip_attempted` is `Some`,
+    /// skips uncached async-eligible images (`CheckerImaging`) so non-image
+    /// content renders at 60 fps immediately and returns the deduplicated
+    /// images to decode off the compositor thread.
+    pub(crate) fn prepare_tiles_visible_if_scrolled_with_checker(
+        &mut self,
+        checker_skip_attempted: Option<&std::collections::HashSet<(u64, u32)>>,
+        retry_incomplete_visible: bool,
+    ) -> (bool, Vec<raster::ImageDecodeRequest>) {
         let Some(tree) = &self.active_tree else {
-            return false;
+            return (false, Vec::new());
         };
         let now = (self.scroll_offset_in_pixels(tree), self.scroll_offsets());
         if self.tiles_prepared_for.as_ref() != Some(&now) {
-            self.prepare_tiles_visible();
-            return true;
+            let skipped = self.prepare_tiles_with_mode(
+                PrepareTilesMode::VisibleOnly,
+                None,
+                checker_skip_attempted,
+                retry_incomplete_visible,
+            );
+            return (true, skipped);
         }
-        false
+        (false, Vec::new())
     }
 
     /// The document of the last frame submitted, if any was.
