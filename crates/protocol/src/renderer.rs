@@ -1271,14 +1271,14 @@ pub enum RendererMsg {
         retire_epoch: u64,
     },
     /// The contents an earlier message said were to come in the message
-    /// numbered `id` (a [`TransferableMessage`]'s
-    /// [`RelayBuffer::pending`](crate::RelayBuffer::pending)), in a pipe
+    /// numbered `id` (a [`TransferableMessage`]'s or a `BroadcastChannel`
+    /// message's [`RelayBuffer::pending`](crate::RelayBuffer::pending)), in a pipe
     /// of their own; none if they won't come (their sender went): that
     /// message fires `messageerror`. The browser sends one for each number
     /// it gave, after the message that names it, and pulls them only
     /// then, so its pipe holds no more than its ring. For the IO thread,
     /// which holds the message, and what comes after it for the same
-    /// window or port, till they came. Process-level (`local_root: None`).
+    /// window, port or channel, till they came. Process-level (`local_root: None`).
     /// @boundary size=pipe; auth=browser->renderer
     RelayContent {
         id: u64,

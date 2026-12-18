@@ -1,5 +1,5 @@
 //! The contents of messages one renderer sends another (`postMessage`'s,
-//! a port's) that the browser had no region free for as it handed them on
+//! a port's, a `BroadcastChannel`'s) that the browser had no region free for as it handed them on
 //! (`ipc::relay_bytes`): each is kept here under a number the message
 //! names instead, and sent after it in a pipe of its own
 //! (`RendererMsg::RelayContent`), which the receiver's IO thread waits

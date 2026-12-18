@@ -39,7 +39,7 @@ renderer 和 Browser、Viz、network service 之間常走的路：一個子資�
 
 | 路 | machopo | Chromium | 測試 |
 | --- | --- | --- | --- |
-| 對別的網站的 iframe `postMessage` 1 MiB 的 `ArrayBuffer`（它回一個數字） | 每個方向 2 則：`RouteMessageEvent`（送的 renderer 的 main → Browser 的 IO thread → UI thread），`PostMessageEvent`（UI thread → 收的 renderer 的 IO thread → main）。內容在共用記憶體裡複製 3 次：寫進送的一方的通道的 region、Browser 複製進收的一方的通道的 region、收的一方讀出來（序列化和反序列化不在數裡）。renderer 的第一則大訊息還沒有 region，放在訊息裡（它這時要一塊）。thread 模式：只有讀出來的那一次 | 每個方向 2 則，經過同樣的 thread：`RemoteFrameHost.RouteMessageEvent`，Browser 的 UI thread 上的 `RenderFrameProxyHost` 轉成 `LocalFrame.PostMessageEvent`。內容是 `BigBuffer`（超過 64 KiB 在共用記憶體裡）：序列化之後複製進共用記憶體、Browser 讀出來、轉送時再複製進新的共用記憶體、收的一方複製出來，4 次，加上序列化和反序列化。`MessagePort` 的訊息經過 Browser 一次，之後兩個 renderer 直接連（ipcz） | `a_large_message_to_another_sites_frame` |
+| 對別的網站的 iframe `postMessage` 1 MiB 的 `ArrayBuffer`（它回一個數字） | 每個方向 2 則：`RouteMessageEvent`（送的 renderer 的 main → Browser 的 IO thread → UI thread），`PostMessageEvent`（UI thread → 收的 renderer 的 IO thread → main）。內容在共用記憶體裡複製 3 次：寫進送的一方的通道的 region、Browser 複製進收的一方的通道的 region、收的一方讀出來（序列化和反序列化不在數裡）。renderer 的第一則大訊息還沒有 region：內容留在送的一方，Browser 經 data pipe 拉過去、交給收的一方（它這時要一塊）。thread 模式：只有讀出來的那一次 | 每個方向 2 則，經過同樣的 thread：`RemoteFrameHost.RouteMessageEvent`，Browser 的 UI thread 上的 `RenderFrameProxyHost` 轉成 `LocalFrame.PostMessageEvent`。內容是 `BigBuffer`（超過 64 KiB 在共用記憶體裡）：序列化之後複製進共用記憶體、Browser 讀出來、轉送時再複製進新的共用記憶體、收的一方複製出來，4 次，加上序列化和反序列化。`MessagePort` 的訊息經過 Browser 一次，之後兩個 renderer 直接連（ipcz） | `a_large_message_to_another_sites_frame` |
 
 ## 畫面
 

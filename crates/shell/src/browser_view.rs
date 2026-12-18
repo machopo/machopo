@@ -308,6 +308,9 @@ pub struct BrowserView {
     /// What the UI's last frame changed, as given its layer (`None`: all
     /// of it), for tests.
     chrome_invalidation: Option<Arc<[RectF]>>,
+    /// How many times the UI was brought up to date (`update`), for tests
+    /// of what is to leave it as it is.
+    ui_updates: u64,
     /// What a web view whose renderer has gone shows.
     sad_tab: SadTab,
     /// Where sad tabs were last drawn, physical px, and their corners.
@@ -489,6 +492,7 @@ impl BrowserView {
             chrome_layer_ids: HashMap::new(),
             next_chrome_layer_id: SequenceNumber::starting_at(1000),
             chrome_invalidation: None,
+            ui_updates: 0,
             sad_tab: SadTab::new(),
             sad_drawn: Vec::new(),
             surfaces_drawn: Vec::new(),
@@ -1488,6 +1492,11 @@ impl BrowserView {
     /// it): only that is rastered again.
     pub fn chrome_invalidation_for_testing(&self) -> Option<&[RectF]> {
         self.chrome_invalidation.as_deref()
+    }
+
+    /// How many times the UI has been brought up to date, all told.
+    pub fn ui_updates_for_testing(&self) -> u64 {
+        self.ui_updates
     }
 
     /// How many buffers the UI's tiles have been drawn in, all told: few,
@@ -3175,6 +3184,16 @@ impl BrowserView {
             }
             _ => {}
         }
+        // A window's message is only handed on: nothing the UI shows
+        // changes with it, unless the tab's renderer was ended for a bad
+        // one. A page may post thousands at once, and bringing the UI up to
+        // date after each would keep this thread behind them, as they wait
+        // in the browser (Chromium's `RenderFrameProxyHost::RouteMessageEvent`
+        // tells the tab's delegate nothing: the UI hears of state that
+        // changed, by `NavigationStateChanged`).
+        if matches!(msg, RendererHostMsg::RouteMessageEvent { .. }) && !self.crashed(tab) {
+            return;
+        }
         self.sync_ui();
         self.update();
     }
@@ -3481,6 +3500,8 @@ impl BrowserView {
     /// or the toolbar, the window's size, or a web view's surface. Returns
     /// `true` if a `CompositorFrame` was submitted to Viz.
     fn update(&mut self) -> bool {
+        // One a call: never near `u64::MAX`.
+        self.ui_updates = self.ui_updates.saturating_add(1);
         self.sync_ui();
         self.place_web_views(true);
         self.sync_focus();

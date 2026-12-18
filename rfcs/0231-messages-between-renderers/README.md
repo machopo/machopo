@@ -1,7 +1,7 @@
 # RFC 0231：renderer 之間的訊息
 
 - 開始日期：2026-12-17
-- 狀態：👍 已接受：2026-12-18
+- 狀態：✅ 已完成：2026-12-18（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 路線圖：[RFC 0203](../0203-process-boundary-roadmap/README.md) 的 B4（規則 1「一則訊息有上限」、規則 6「每個接收端有預算」）。
 - 細節：[`details.md`](details.md)（現況逐條、K2 的結果、三家的做法和讀了哪些檔案）
 
@@ -48,6 +48,8 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 6. `protocol` 裡這幾則訊息的 `legacy_unbounded` 清掉。
 7. `storage` 事件和 `window.name` 用大的值、連續改名量過（第 6 條）；會讓 renderer 被結束或 Browser 的記憶體跟著長的，在這份裡修。
 
+做完時（`progress.md`）：目標 1 的 Linux 那一半和目標 3 到 7 做到，macOS 沒有量（`[expected.mac]` 跟著拿掉了）。目標 2 做到大內容的部分：64 KiB 以下的照舊在訊息裡，則數沒有上限，量過沒有撞到給 B4 的 96 MiB，所以照第 8 條不加額度（第 15 條；`docs/limitations.md` 寫明收的一方沒有上限）。
+
 ### 不在範圍內
 
 - **renderer 自己的記憶體**：還沒被拉的內容留在送的 renderer，收到的內容在收的 renderer 裡；路線圖寫明 renderer 自己的記憶體用量不在這一系列裡。
@@ -79,8 +81,6 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 
 ## 詳細設計
 
-各段開始時再列那一段的細節；這裡只寫架構。
-
 ### 1. 放不進 region 和 lane 的大內容走 data pipe 的 ring（第 1 條）
 
 現在的 `RelayBuffer`（這三條路的內容）放進送的一方的 region、兩個 renderer 之間的 lane，或由 Browser 複製進它給收的一方的 region，都是一則一格。放不進時，退路從「整則放進訊息」改成：
@@ -110,21 +110,27 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 
 ### 3. port 在路上時排著的訊息
 
-大內容是把手之後，Browser 排著的只有訊息本身。每個 port 和每個 renderer 的上限改成只算 Browser 自己拿著的位元組，在 region 裡的和帶把手的不算（第 5 條），正常的頁面不再碰到；送的 renderer 本地預排的上限跟著改。
+大內容是把手之後，Browser 排著的只有訊息本身。每個 port 64 MiB 和每個 renderer 256 MiB 的上限改成只算 Browser 自己拿著的位元組（放在訊息裡的、解出來的 blob），加上訊息本身在記憶體裡的大小；在 region 裡的和帶把手的不算（第 5、14 條），正常的頁面不再碰到。port 排著的是空的時單獨一則照收。送的 renderer 本地預排的用同一個函式（`protocol` 的 `queued_len`、`port_queue_takes`）。
 
 ### 4. 上限
 
 一則訊息的大內容合計上限（第 4 條）由送的一方檢查：超過的照現在 `BroadcastChannel` 的做法，送到收的一方變成 `messageerror`。Browser 也檢查，超過的是壞訊息（被攻破的 renderer 才送得出來）。
 
-放在訊息裡的部分另有上限（第 12 條）：位元組合計 64 MiB、物件合計 65,536 個，檢查和超過時的做法同上。有了它們，這幾則訊息的最壞長度算得出來，`legacy_unbounded` 清掉。
+放在訊息裡的部分另有上限（第 12 條）：位元組合計 64 MiB、物件合計 65,536 個，檢查和超過時的做法同上。有了它們，這幾則訊息的最壞長度算得出來，`legacy_unbounded` 清掉。port 交回 Browser 時排著的訊息一則一個（`PortReleaseMessage`），照貼來的算上限。
+
+`BroadcastChannel` 的訊息是 `CloneableMessage`，嵌在 port 和 window 的 `TransferableMessage` 裡（第 13 條）：上限寫在它上面，三條路共用。
 
 ### 5. `window.name`
 
 第 0 步量到改名會讓 Browser 的記憶體跟著長：名字排在 IO thread 交給 UI thread 的佇列裡。Browser 的 IO thread 每個 frame 只留最新的名字給 UI thread（第 11 條）。
 
+### 6. 轉送 window 的 `postMessage` 之後不更新 Browser 的介面
+
+第 3 步重量時，很多則小的 `postMessage` 會讓 Browser 的記憶體超過情境的上限：訊息排在 IO thread 交給 UI thread 的佇列裡，UI thread 每轉送一則就把介面更新一次，跟不上。shell 轉送之後不更新介面，除非轉送時因為壞訊息結束了分頁的 renderer（第 15 條）。
+
 ### 測試
 
-- **K2**：上面 7 個情境改預期、在 Linux 上通過；在 macOS 上量 Browser 的記憶體。
+- **K2**：上面 7 個情境改預期、在 Linux 上通過（macOS 沒有量）。
 - **`browser` 的單元測試**：
   - 把手轉成 pipe；
   - region 不夠時改走 pipe；
@@ -136,7 +142,8 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
   - 6 則 60 MiB 照順序到；
   - 超過 1 GiB 是 `messageerror`；
   - 送完就關掉分頁照樣收到，送的 renderer 被結束時是 `messageerror`；
-  - 別的分頁 6 個 channel 各收到一份。
+  - 別的分頁 6 個 channel 各收到一份；
+  - 轉送 window 的 `postMessage` 不更新介面。
 - **`ipc`**：送的一方的 codec 放不進 region 和 lane 時改帶把手；照 `ipc` 的規則在本機跑它的 fuzz、Miri、模型和 Verus。
 - **模型**（第 7 條）：扇出的模型（一個接收端不讀時，別的接收端和送的一方照常）和延伸的 `Ports.tla`（port 在路上時的訊息不漏、不重複、照順序）。
 - **WPT**：`webmessaging/`、`html/webappapis/` 的 `postMessage`、`workers/`。
@@ -146,12 +153,12 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 ### 分階段
 
 0. **量**：
-   - K2 的這幾個情境，在 Linux 上；`bench.py ipc` 的 `post-message`（32 MiB，一次一則；原本以為一定走 region，第 1 步量的時候發現加上開頭要 64 MiB 的級距、從來放不進，走的是退路，見 `progress.md` 的「1g 量」）在第 1 步做完時用 `--against` 和第 0 步的 commit 一起 build、輪流跑，不另外量；
+   - K2 的這幾個情境，在 Linux 上；`bench.py ipc` 的 `post-message`（32 MiB，一次一則；原本以為一定走 region，第 1 步量的時候發現加上開頭要 64 MiB 的級距、從來放不進，走的是退路，見 `progress.md` 的「做過的檢查」）在第 1 步做完時用 `--against` 和第 0 步的 commit 一起 build、輪流跑，不另外量；
    - `storage` 事件和 `window.name` 的兩個情境（第 6 條）；
    - 很多則小訊息的兩個情境（第 8 條）。
 1. **把手的退路**：送的一方、Browser、收的一方，先做 window `postMessage` 和 port；每個接收端同時拉的上限；一則的上限（第 4 條）；送的 renderer 被要求結束時等把手（第 3 條）；扇出的模型（第 7 條）。做完時讓 `bench.py ipc` 的 `post-message` 強制走 ring 量一次（第 1 條）。
 2. **`BroadcastChannel` 和 port 在路上**：`BroadcastChannel` 改 `RelayBuffer`、每個 renderer 一份（第 2 條）；port 在路上的上限（第 5 條）；延伸 `Ports.tla`（第 7 條）；放在訊息裡的部分的上限、清掉 `legacy_unbounded`（第 12 條）；第 0 步只有 `window.name` 沒過，在這一步修（第 6、11 條）。
-3. **量和收尾**。
+3. **量和收尾**：重量時 `post-many-small-messages` 會失敗，改成轉送之後不更新介面（第 15 條）。
 
 ## 缺點
 
@@ -292,7 +299,7 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 
 12. **放在訊息裡的部分：位元組合計 64 MiB、物件合計 65,536 個（12A）**（2026-12-18，第 2 步開始時確認）：
     - 位元組：序列化的值、64 KiB 以下的 buffer（第 1 步之後只有它們留在訊息裡）、blob 的型別、檔名和帶著的內容，合計 64 MiB。物件：ArrayBuffer、ImageBitmap、OffscreenCanvas、port 合計 65,536 個，blob 照舊 4,096 個。`BroadcastChannel` 的內容同一套；window 訊息的 origin 用現有的 URL 上限（2 MiB），比它長的 origin 沒有 document 是，renderer 直接丟掉那則、關掉它帶的 port，和送到 origin 不合的 window 一樣。
-    - blob 的內容也算（2026-12-18 做 2b 時改，原本只算型別和檔名）：Browser 收到的 blob 內容分不出原本放在訊息裡還是 region 裡，不算的話一則的上界超過 128 MiB。
+    - blob 的內容也算（2026-12-18 第 2 步做這個上限時改，原本只算型別和檔名）：Browser 收到的 blob 內容分不出原本放在訊息裡還是 region 裡，不算的話一則的上界超過 128 MiB。
     - 兩邊量的是同一件事：renderer 送之前算它會放在訊息裡的（64 KiB 以下的 buffer 和 blob），Browser 收到時算它自己拿著的（隨訊息來的，`held_len`）。要兩邊一致，ipc 改了一處：會給 getter 的一端（renderer）getter 的號碼用完時，64 KiB 以上的 bytes 不再改寫進訊息，整則拒絕送；renderer 被拒絕時改送降級的那則（port 照帶、收的一方 `messageerror`）。號碼是 `u32`，實際上用不完。
     - 超過的照第 4 條：送的一方檢查，收的一方 `messageerror`（port 太多的，port 不送、關掉）；Browser 當壞訊息，檢查在處理 blob 之前。
     - `MaxWireLen` 手寫、經審查（合計加上個數乘每個的固定大小），登記在 `sanity.py` 的清單、寫最壞情況的測試；`PortReleaseDone` 拆成每則一個 `PortReleaseMessage`、最後一個 `PortReleaseDone`。Browser 把交回的先放在旁邊，到 `PortReleaseDone` 才排在之後來的前面；交回的照貼來的算 port 和送的 renderer 在路上的上限，超過時關掉兩端（原本整批一起交回，沒有算）。
@@ -306,7 +313,7 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
     - **每個欄位各自設個數上限（C，`BoundedVec`）**：每個 buffer 照 64 KiB 算，128 MiB 裡只放得下約 2,000 個，分給各欄位後正常的頁面比較容易碰到。
     - **只清 `BroadcastChannel`（D）**：違反目標 6，送不出去的照舊安靜地不見。
 
-13. **`BroadcastChannel` 的訊息是 `CloneableMessage`，嵌在 `TransferableMessage` 裡（13C）**（2026-12-18，做 2c 時確認）：
+13. **`BroadcastChannel` 的訊息是 `CloneableMessage`，嵌在 `TransferableMessage` 裡（13C）**（2026-12-18，第 2 步改 `BroadcastChannel` 時確認）：
     - `CloneableMessage`：序列化的值、blob、`ImageBitmap` 的整張表（轉移的和複製的，順序和序列化裡的索引不變）、鎖在 agent cluster。`TransferableMessage` 是它加上轉移的 `ArrayBuffer`、`OffscreenCanvas`、port。`BroadcastChannel` 只帶 `CloneableMessage`。
     - 型別本身就放不下 `BroadcastChannel` 沒有的東西，Browser 的 `BroadcastChannelService` 不用知道 port；第 12 條的上限、手寫的 `MaxWireLen` 寫在 `CloneableMessage` 上，`TransferableMessage` 只加上它多的那些，renderer 扣住內容晚到的訊息時兩種都收。
     - 照 Chromium 的分層（`CloneableMessage` 嵌在 `TransferableMessage` 裡，`BroadcastChannel` 的 `OnMessage` 只帶前者）。不同的是 `ImageBitmap`：Chromium 轉移的在 `TransferableMessage`、複製的寫在序列化裡；這裡兩種都在一張表，所以整張放在 `CloneableMessage`，`dom_js` 的序列化不改。
@@ -316,7 +323,7 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
     - **直接用 `TransferableMessage`（A，照 Firefox）**：改得最少，但型別容許 `BroadcastChannel` 沒有的欄位，要靠 Browser 檢查是空的。
     - **獨立的型別改 `RelayBuffer`（B，照 WebKit）**：型別精確，但上限的計算、`MaxWireLen`、最壞情況的測試各寫兩份，renderer 扣住訊息的地方也要認兩種。
 
-14. **port 在路上時，第 5 條的「訊息本身」算它在記憶體裡的大小；port 的佇列空著時單獨一則照收（14A）**（2026-12-18，2d 開始時確認）：
+14. **port 在路上時，第 5 條的「訊息本身」算它在記憶體裡的大小；port 的佇列空著時單獨一則照收（14A）**（2026-12-18，第 2 步做 port 在路上的上限之前確認）：
     - 一則算的是 Browser 拿著的位元組（放在訊息裡的、解出來的 blob），加上訊息本身（`TransferableMessage` 的 192 bytes，每個 `ArrayBuffer` 和 `ImageBitmap` 56、`OffscreenCanvas` 和 port 16、blob 104；x86-64 上量的，照型別的大小算）。Browser 和送的 renderer 本地預排的用 `protocol` 的同一個函式（送的一方算它會放進訊息裡的）。
     - 現在算的 `size()` 只有內容的長度，空的訊息算 0：往在路上的 port 送很多則空的訊息，Browser 和送的 renderer 的記憶體沒有上限地長。
     - 加上訊息本身之後，第 12 條放行的一則可能超過 64 MiB（例如 1,024 個將近 64 KiB 的 buffer）：port 的佇列空著時照收，第 12 條「Browser 放行的一則放得進空的佇列」照舊成立；每個送的 renderer 合計 256 MiB 照舊不例外。
@@ -325,6 +332,19 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
     不選的：
     - **併進第 12 條的 64 MiB（B）**：只有一種量法，合法的一則一定放得進；但改了已定的第 12 條，送的一方物件多時提早降級。
     - **照算、超過就關（C）**：最簡單，但極端的合法一則送往在路上的 port 時整條 pipe 被關，送的一方不知道。
+
+15. **轉送 window 的 `postMessage` 之後不更新 Browser 的介面（15A）**（2026-12-18，第 3 步量的時候確認）：
+    - 第 3 步重量 `post-many-small-messages`（第 8 條的情境），`ci` build 上 21 次裡 8 次超過 128 MiB（37–203 MiB）。實作前的 commit 16 次都通過，但最高已經 125 MiB；第 1 步的 commit 起就會失敗。兩個版本加上同樣的計數之後，每則的時間一樣、都會失敗（10 次裡 4 次和 1 次）：找不到第 1 步讓哪一段變慢，差別是落在臨界點的兩邊。
+    - 長的是 Browser 的 IO thread 交給 UI thread、還沒轉送的 window 訊息（落後的則數乘 60 KiB）。UI thread 每則約 30 µs：轉送 9 µs，其餘是 shell 在每則 renderer 訊息之後把介面更新一次（`BrowserView::update`）；`ci` build 開著 debug assertions，`ui` 的交叉檢查（`ViewTree` 的 `check_recordings`）每次把整個介面重錄、比對，約 16 µs，10,019 次裡介面變了 5 次。訊息到得快時每則約 27 µs 到，UI thread 跟不上。
+    - 暫時改了量：轉送之後不更新，13 次 7–24 MiB；關掉交叉檢查（release 的情況），13 次 7–48 MiB。Chrome 是 26 MiB（第 0 步）。
+    - 三家轉送跨 process 的 `postMessage` 都不碰瀏覽器的介面（Chromium 的 `RenderFrameProxyHost::RouteMessageEvent`、Firefox 的 `ContentParent::RecvWindowPostMessage`、WebKit 的 `WebPageProxy::postMessageToRemote`）；介面只在狀態變了時更新（Chromium 的 `NavigationStateChanged`，再合併 200 ms 才做；Firefox 的 web progress；WebKit 的 `PageLoadState` 有欄位變了才通知），重畫排到下一個 frame。三家都沒有限制排著的位元組（WebKit 只在 Cocoa 上數則數，50,000 則時結束對方）。
+    - 轉送時發現壞訊息、結束了分頁的 renderer 時照樣更新（sad tab 當場畫）。
+    - 照第 8 條：情境通過、留了很大的空間，不加額度的機制；`docs/limitations.md` 的小訊息那條照現在的行為改寫（Browser 的 IO thread 交給 UI thread 的佇列也沒有上限）。
+
+    不選的：
+    - **介面的更新改成每個 frame 合併一次（B）**：Chromium、Firefox 的做法，對所有訊息都有效；但要改 shell 整個更新的方式（`update()` 有約 20 處呼叫），介面可能漏更新，超出這份。記在「之後的可能」。
+    - **交叉檢查少做（C）**：只影響 debug build（release 本來就沒問題），但削弱「view 變了卻沒要求重畫」的檢查。
+    - **照第 8 條加額度（D）**：一整套機制和模型，三家都沒有；release 量到的用不到。
 
 ## 待決定
 
@@ -335,3 +355,4 @@ macOS 上前兩個常常剛好不會發生（Mach IPC 讀得快），但 Browser
 - 退路上的 ring 換成 lane 那種（第 1 條的 (D)）：送的 renderer 可寫、收的 renderer 唯讀，Browser 只轉計數、不碰內容。看第 1 步量到的退路上 Browser 的複製再決定。
 - port 的兩端在不同的 renderer 時直接連（Chromium 的做法），Browser 只管轉手。
 - 用過的 region 和 lane 在一陣子沒用之後放掉。
+- Browser 的介面的更新改成每個 frame 合併一次（第 15 條的 (B)）：renderer 的其他訊息一次來很多則時，UI thread 也不必每則都更新一次。

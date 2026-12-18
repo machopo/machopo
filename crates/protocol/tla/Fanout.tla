@@ -51,7 +51,7 @@
 (* against it (`python3 scripts/sanity.py tla` checks them; after reading  *)
 (* the model again, `python3 scripts/sanity.py tla --update` writes them): *)
 (***************************************************************************)
-\* describes crates/browser/src/relay_contents.rs sha256:04ee6c065c538068313d877016b507460f515c010bdd80c0a97b08ef63db77ec
+\* describes crates/browser/src/relay_contents.rs sha256:ca149b3ebd130a9a8cc157cba133fc06b6fbca15e59a7590cfab127103e0439d
 \* describes crates/renderer/src/relay_collector.rs sha256:9c66d94ded27188a62ee7e67f2693203a091aa4042fd32515cecf46b684d0cbd
 EXTENDS Naturals, Sequences, FiniteSets
 

@@ -1761,6 +1761,60 @@ fn a_tab_whose_renderer_has_gone_shows_its_sad_tab() {
     window.close();
 }
 
+/// A window's message is only handed on: the UI isn't brought up to date
+/// for it (a page may post thousands at once), unless the tab's renderer
+/// was ended for it, a bad one: then the sad tab shows at once.
+#[test]
+fn a_window_message_leaves_the_ui_as_it_is_unless_it_ends_the_tab() {
+    let server = server(&[(
+        "/green",
+        "<!DOCTYPE html><title>green</title><style>html, body { margin: 0 }
+         div { height: 200px; background-color: green }</style><div></div>",
+    )]);
+    let mut window = Window::open(Size::new(400, 300), 1.0);
+    window.load(&server.url("/green"));
+    let contents = window.view.web_contents();
+    let (tab, renderer, root) = (
+        contents.tab(),
+        contents.renderer_id(),
+        contents.frame_tree().root_local_token(),
+    );
+    let origin = server.url("");
+    let post = |resolved_blobs_token| ContentsEvent::Renderer {
+        renderer,
+        local_root: Some(root),
+        msg: RendererHostMsg::RouteMessageEvent {
+            source: Some(root),
+            source_origin: protocol::Unverified::new(
+                protocol::BoundedUrl::try_new(&origin).unwrap(),
+            ),
+            target: protocol::RemoteFrameToken([0xAA; 16]),
+            target_origin: None,
+            message: protocol::renderer::TransferableMessage {
+                resolved_blobs_token,
+                ..Default::default()
+            },
+        },
+    };
+    let updates = window.view.ui_updates_for_testing();
+    // To a frame of no renderer's: dropped, as one to a frame gone is.
+    for _ in 0..100 {
+        window.view.on_contents_event(Some(tab), post(None));
+    }
+    assert!(!window.view.web_contents().is_crashed());
+    assert_eq!(window.view.ui_updates_for_testing(), updates);
+    // With a token only the browser gives: the renderer is ended, and the
+    // UI brought up to date with it, before anything else comes.
+    window
+        .view
+        .on_contents_event(Some(tab), post(Some(u64::MAX)));
+    assert!(window.view.web_contents().is_crashed());
+    assert!(window.view.ui_updates_for_testing() > updates);
+    let page = (5, TOP as u32 + 5);
+    window.until_pixel(page.0, page.1, Color::rgb(248, 249, 250).premultiplied());
+    window.close();
+}
+
 #[test]
 fn keys_and_the_pointer_go_to_the_shown_tab() {
     let server = server(&[("/stripes", STRIPES)]);

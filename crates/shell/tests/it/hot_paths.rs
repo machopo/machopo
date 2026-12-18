@@ -1145,8 +1145,8 @@ fn a_large_message_to_another_sites_frame() {
     ];
     // The frame on the server's other name: another site, so another
     // renderer. Once it has loaded and been laid out, one message goes
-    // first: the first large one of a renderer's goes in the message, as
-    // it hasn't a region yet (it asks for one then).
+    // first: the first large one of a renderer's is pulled from it, as it
+    // hasn't a region yet (it asks for one then).
     let setup = "const frame = document.createElement('iframe');
         const url = new URL('/child', location.href);
         url.hostname = 'localhost';
