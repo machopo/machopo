@@ -64,6 +64,14 @@ W3C Referrer Policy 的 1-byte `#[repr(u8)]` 列舉（`Default`、`NoReferrer`�
 - `BrandVersion`、`UserAgentMetadata`、`generate_brand_version_list`：Chromium 正式 GREASE 演算法三品牌（`"Chromium"`、`"Machopo"`、GREASE）、`{major}.0.0.0` 與固定平台常數 `platform_version`。
 - `ClientHint`、`ClientHintMask`、`parse_accept_ch_value`、`parse_accept_ch_response`：11 個 UA Client Hints 標頭與對應 `PermissionsPolicyFeature` 的對應、RFC 8941 序列化與 `Accept-CH` 標頭解析。
 
+## `image_mime`
+
+全專案單一來源的支援圖片 MIME 與副檔名對照表（對應 Chromium 的 `net::IsSupportedImageMimeType`、`blink::MIMETypeRegistry::IsSupportedImageResourceMIMEType` 與 `net::GetMimeTypeFromFile`），由 `net`、`computed_style`（CSS `image-set(type())`）與 `dom_api`（`<picture><source type>`）共用：
+
+- `SUPPORTED_RASTER_IMAGE_MIMES`、`is_supported_raster_image_mime`：ASCII 不分大小寫比對 machopo 可解碼之點陣圖片 MIME 與標準別名（PNG／APNG／`image/x-png`、JPEG／`image/jpg`／`image/pjpeg`、GIF、WebP、BMP／`image/x-ms-bmp`、ICO／`image/x-icon`／`image/vnd.microsoft.icon`）。
+- `is_supported_image_resource_mime`：上述點陣圖片加上 `image/svg+xml`。
+- `image_mime_for_extension`：副檔名（不含前導點，ASCII 不分大小寫）對應標準圖片 MIME。
+
 ## 測試
 
-`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，以及 `user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化。
+`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，`user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化，以及 `image_mime` 的 MIME 比對與副檔名查表。

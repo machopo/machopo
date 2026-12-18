@@ -16,6 +16,8 @@ pub enum ImageEncoding {
     Jpeg {
         quality: u8,
     },
+    /// Lossless VP8L WebP (`quality` is currently ignored).
+    Webp,
 }
 
 impl ImageEncoding {
@@ -24,19 +26,22 @@ impl ImageEncoding {
         match self {
             Self::Png => "image/png",
             Self::Jpeg { .. } => "image/jpeg",
+            Self::Webp => "image/webp",
         }
     }
 }
 
-/// The encoding `mime_type` names (ASCII case-insensitively: `image/png`
-/// or `image/jpeg`; anything else, `image/webp` too, is PNG), a JPEG's
-/// quality from `quality`, the argument if it is a number (`jpeg_quality`):
-/// Blink's `ToEncodingMimeType`.
+/// The encoding `mime_type` names (ASCII case-insensitively: `image/png`,
+/// `image/jpeg`, or `image/webp`; anything else is PNG), a JPEG's quality
+/// from `quality`, the argument if it is a number (`jpeg_quality`): Blink's
+/// `ToEncodingMimeType`.
 pub fn image_encoding(mime_type: &str, quality: Option<f64>) -> ImageEncoding {
     if mime_type.eq_ignore_ascii_case("image/jpeg") {
         ImageEncoding::Jpeg {
             quality: jpeg_quality(quality),
         }
+    } else if mime_type.eq_ignore_ascii_case("image/webp") {
+        ImageEncoding::Webp
     } else {
         ImageEncoding::Png
     }
@@ -114,7 +119,10 @@ mod tests {
             image_encoding("IMAGE/JPEG", Some(1.0)),
             ImageEncoding::Jpeg { quality: 100 }
         );
-        assert_eq!(image_encoding("image/webp", Some(1.0)), ImageEncoding::Png);
+        assert_eq!(image_encoding("image/webp", Some(0.5)), ImageEncoding::Webp);
+        assert_eq!(image_encoding("IMAGE/WEBP", None), ImageEncoding::Webp);
+        assert_eq!(ImageEncoding::Webp.mime_type(), "image/webp");
+        assert_eq!(image_encoding("image/gif", Some(1.0)), ImageEncoding::Png);
     }
 
     /// No context: transparent black, not opaque.

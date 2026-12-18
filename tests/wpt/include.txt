@@ -7655,3 +7655,6 @@ input-events/table-selection-crash.html
 input-events/textarea-insertfrompaste-type-inputevent-data-withnewline-atend.html
 input-events/textarea-insertfrompaste-type-inputevent-data-withnewline-atstart.html
 input-events/textarea-insertfrompaste-type-inputevent-data.html
+
+# APNG `<source type="image/apng">` recognition.
+apng/supported-in-source-type.html

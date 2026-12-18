@@ -329,5 +329,6 @@ pub(crate) fn encode_bitmap(bitmap: &ExportBitmap, encoding: ImageEncoding) -> O
         ImageEncoding::Jpeg { quality } => {
             raster::encode_jpeg(pixels, size, bitmap.opaque, quality)
         }
+        ImageEncoding::Webp => raster::encode_webp(pixels, size, bitmap.opaque),
     }
 }

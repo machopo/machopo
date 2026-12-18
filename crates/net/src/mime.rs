@@ -60,16 +60,16 @@ pub(crate) fn sniff(body: &[u8]) -> &'static str {
 
 /// By file extension, as `net::GetMimeTypeFromFile` does.
 pub(crate) fn for_extension(extension: Option<&str>) -> &'static str {
+    if let Some(ext) = extension
+        && let Some(image_mime) = site::image_mime::image_mime_for_extension(ext)
+    {
+        return image_mime;
+    }
     match extension.map(str::to_ascii_lowercase).as_deref() {
         Some("html" | "htm") => "text/html",
         Some("xht" | "xhtml") => "application/xhtml+xml",
         Some("css") => "text/css",
         Some("js" | "mjs") => "text/javascript",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
         Some("wasm") => "application/wasm",
         _ => "text/plain",
     }
@@ -114,6 +114,10 @@ mod tests {
         assert_eq!(for_extension(Some("HTM")), "text/html");
         assert_eq!(for_extension(Some("css")), "text/css");
         assert_eq!(for_extension(Some("wasm")), "application/wasm");
+        assert_eq!(for_extension(Some("webp")), "image/webp");
+        assert_eq!(for_extension(Some("bmp")), "image/bmp");
+        assert_eq!(for_extension(Some("ico")), "image/x-icon");
+        assert_eq!(for_extension(Some("apng")), "image/apng");
         assert_eq!(for_extension(None), "text/plain");
     }
 }

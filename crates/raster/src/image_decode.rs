@@ -1,5 +1,5 @@
 //! Image files into pixels (Blink's `ImageDecoder`s): PNG, JPEG, GIF (its
-//! first frame), BMP and ICO, told by their content.
+//! first frame), WebP (its first frame), BMP and ICO, told by their content.
 //!
 //! The decoders are the `image` crate's, which says of itself that many of
 //! them panic on malicious input: every call into it is under
@@ -432,11 +432,22 @@ pub(crate) mod tests {
         assert_eq!(image_size(b""), None);
         assert_eq!(image_size(b"not an image"), None);
         assert!(decode(b"not an image").is_none());
-        // A format `image` knows the signature of but that isn't read here.
-        let webp = b"RIFF\x1a\0\0\0WEBPVP8 \x0e\0\0\0";
-        assert_eq!(image_size(webp), None);
-        assert!(decode(webp).is_none());
-        for (name, bytes) in [("png", PNG), ("jpeg", JPEG), ("gif", GIF)] {
+        // A format `image` knows the signature of but that isn't read here (TIFF).
+        let tiff = b"II*\0\x08\0\0\0";
+        assert_eq!(image_size(tiff), None);
+        assert!(decode(tiff).is_none());
+        // Truncated WebP header: no size, no panic.
+        let truncated_webp = b"RIFF\x1a\0\0\0WEBPVP8 \x0e\0\0\0";
+        assert_eq!(image_size(truncated_webp), None);
+        assert!(decode(truncated_webp).is_none());
+        let webp =
+            crate::encode_webp(&[0, 128, 0, 255].repeat(40 * 30), Size::new(40, 30), true).unwrap();
+        for (name, bytes) in [
+            ("png", PNG),
+            ("jpeg", JPEG),
+            ("gif", GIF),
+            ("webp", webp.as_slice()),
+        ] {
             // Cut in its header: no size.
             assert_eq!(image_size(&bytes[..10]), None, "{name}");
             assert!(decode(&bytes[..10]).is_none(), "{name}");
@@ -482,6 +493,86 @@ pub(crate) mod tests {
         // An image of no pixels isn't one either: the decoders say so.
         assert_eq!(image_size(&claiming(JPEG, 0, 30)), None);
         assert_eq!(image_size(&bmp(0, 30, [0, 0, 0])), None);
+
+        // Extended WebP (VP8X) claiming 60,000 x 60,000 (> MAX_PIXELS): rejected
+        // from its header without allocating pixels.
+        let mut huge_vp8x = Vec::new();
+        huge_vp8x.extend_from_slice(b"RIFF");
+        huge_vp8x.extend_from_slice(&22u32.to_le_bytes());
+        huge_vp8x.extend_from_slice(b"WEBPVP8X");
+        huge_vp8x.extend_from_slice(&10u32.to_le_bytes());
+        huge_vp8x.extend_from_slice(&[0u8; 4]);
+        let side = 59_999u32.to_le_bytes();
+        huge_vp8x.extend_from_slice(&side[..3]);
+        huge_vp8x.extend_from_slice(&side[..3]);
+        assert_eq!(image_size(&huge_vp8x), None);
+        assert!(decode(&huge_vp8x).is_none());
+    }
+
+    /// WebP lossless (VP8L, opaque and with alpha), lossy (VP8), and EXIF
+    /// orientation (swapping `image_size` and rotating pixels when applied).
+    #[test]
+    fn webp_lossless_lossy_alpha_and_exif_are_decoded() {
+        // Lossless VP8L with premultiplied alpha round-trip: `encode_webp`
+        // expects premultiplied RGBA8, unpremultiplies on encode, and `decode`
+        // premultiplies back.
+        let vp8l =
+            crate::encode_webp(&[128, 50, 0, 128, 0, 128, 0, 255], Size::new(2, 1), false).unwrap();
+        assert_eq!(image_size(&vp8l), Some(Size::new(2, 1)));
+        let decoded = decode(&vp8l).unwrap();
+        assert_eq!(decoded.size, Size::new(2, 1));
+        assert_eq!(pixel(&decoded, 0, 0), [128, 50, 0, 128]);
+        assert_eq!(pixel(&decoded, 1, 0), [0, 128, 0, 255]);
+
+        // Lossy VP8 2x2 minimal keyframe (solid mid-gray).
+        #[rustfmt::skip]
+        let vp8_lossy: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00,
+            0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+            0x18, 0x00, 0x00, 0x00, 0x30, 0x01, 0x00, 0x9d,
+            0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00,
+            0x34, 0x25, 0xa4, 0x00, 0x03, 0x70, 0x00, 0xfe,
+            0xfb, 0xfd, 0x50, 0x00,
+        ];
+        assert_eq!(image_size(vp8_lossy), Some(Size::new(2, 2)));
+        let lossy = decode(vp8_lossy).unwrap();
+        assert_eq!(lossy.size, Size::new(2, 2));
+        assert_eq!(lossy.pixels.len(), 16);
+        assert_eq!(pixel(&lossy, 0, 0)[3], 255);
+
+        // WebP with EXIF orientation 6 (Rotate90): 4x2 left-red/right-blue
+        // becomes 2x4 top-red/bottom-blue when EXIF is applied.
+        use image::ImageEncoder;
+        let mut rgba = Vec::new();
+        for _ in 0..2 {
+            for x in 0..4 {
+                rgba.extend(if x < 2 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                });
+            }
+        }
+        let mut exif = Vec::new();
+        exif.extend_from_slice(&[0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0]);
+        exif.extend_from_slice(&[1, 0]);
+        exif.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        exif.extend_from_slice(&[0, 0, 0, 0]);
+        let mut webp_exif = Vec::new();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp_exif);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(&rgba, 4, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+
+        assert_eq!(image_size(&webp_exif), Some(Size::new(2, 4)));
+        let rotated = decode(&webp_exif).unwrap();
+        assert_eq!(rotated.size, Size::new(2, 4));
+        assert_eq!(pixel(&rotated, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel(&rotated, 0, 3), [0, 0, 255, 255]);
+        let (ignored_size, ignored_raw) = decode_rgba8(&webp_exif, false).unwrap();
+        assert_eq!(ignored_size, Size::new(4, 2));
+        assert_eq!(&ignored_raw[..4], &[255, 0, 0, 255]);
     }
 
     #[test]

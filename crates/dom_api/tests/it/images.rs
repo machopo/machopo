@@ -150,7 +150,7 @@ fn a_pictures_first_matching_source() {
         &mut dom,
         &picture,
         "source",
-        &[("srcset", "webp.png"), ("type", "image/webp")],
+        &[("srcset", "unsupported.tif"), ("type", "image/tiff")],
     );
     add(
         &mut dom,
@@ -170,6 +170,17 @@ fn a_pictures_first_matching_source() {
         requested(&dom, &img).as_deref(),
         Some("https://example.test/narrow.png")
     );
+
+    // Supported modern image MIME types (`image/webp`) are selected.
+    let webp_picture = add(&mut dom, &body, "picture", &[]);
+    add(
+        &mut dom,
+        &webp_picture,
+        "source",
+        &[("srcset", "modern.webp"), ("type", "image/webp")],
+    );
+    add(&mut dom, &webp_picture, "img", &[("src", "fallback.png")]);
+    assert_eq!(update(&mut dom), ["https://example.test/modern.webp"]);
 }
 
 /// The same image at another density: its natural size alone changes, no

@@ -1003,15 +1003,15 @@ fn embedder_policy_allows_credentials(
     origin == url.origin() && !is_redirect_tainted_origin(initiator, chain, url)
 }
 
-/// Chromium's `Accept` header for each destination, minus the image
-/// formats we can't decode.
+/// Chromium's `Accept` header for each destination, advertising only the
+/// image formats machopo currently decodes.
 fn accept_for(destination: RequestDestination) -> &'static str {
     match destination {
         RequestDestination::Document | RequestDestination::Iframe => {
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
         }
         RequestDestination::Style => "text/css,*/*;q=0.1",
-        RequestDestination::Image => "image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5",
+        RequestDestination::Image => "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         RequestDestination::Font
         | RequestDestination::Script
         | RequestDestination::Worker
@@ -1289,5 +1289,23 @@ mod tests {
         let mut discarded = Body::blob("blob:a", StreamingBlobBody::Pipe(consumer), 700);
         discarded.discard();
         assert_eq!(discarded.expected_len(), Some(0));
+    }
+
+    #[test]
+    fn accept_headers_advertise_supported_image_formats() {
+        assert_eq!(
+            accept_for(RequestDestination::Image),
+            "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        );
+        assert_eq!(
+            accept_for(RequestDestination::Document),
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
+        );
+        assert_eq!(
+            accept_for(RequestDestination::Iframe),
+            accept_for(RequestDestination::Document)
+        );
+        assert_eq!(accept_for(RequestDestination::Style), "text/css,*/*;q=0.1");
+        assert_eq!(accept_for(RequestDestination::Script), "*/*");
     }
 }

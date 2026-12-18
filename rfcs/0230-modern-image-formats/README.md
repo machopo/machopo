@@ -1,7 +1,7 @@
 # RFC 0230：現代圖片格式與動圖播放（WebP、AVIF、Canvas WebP 匯出與 GIF／WebP／APNG 動畫）
 
 - 開始日期：2026-12-18
-- 狀態：👍 已接受：2026-12-18
+- 狀態：🚧 已排程：2026-12-18（進度見 [`progress.md`](progress.md)）
 - 細節：無
 
 ## 摘要

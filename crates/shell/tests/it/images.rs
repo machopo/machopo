@@ -457,3 +457,105 @@ if (i.complete && i.naturalWidth) send(); else i.onload = send;
     assert_eq!(creds.header("origin"), Some(page_origin));
     assert_eq!(creds.header("cookie"), Some("sid=1"));
 }
+
+/// Minimal 2x2 lossy VP8 WebP keyframe.
+#[rustfmt::skip]
+const WEBP_2X2_LOSSY: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00,
+    0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+    0x18, 0x00, 0x00, 0x00, 0x30, 0x01, 0x00, 0x9d,
+    0x01, 0x2a, 0x02, 0x00, 0x02, 0x00, 0x02, 0x00,
+    0x34, 0x25, 0xa4, 0x00, 0x03, 0x70, 0x00, 0xfe,
+    0xfb, 0xfd, 0x50, 0x00,
+];
+
+/// Minimal 2x1 24-bit green BMP (54-byte header + 8-byte padded row).
+#[rustfmt::skip]
+const BMP_2X1: &[u8] = &[
+    b'B', b'M', 62, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+    40, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 128, 0, 0, 128, 0, 0, 0,
+];
+
+/// End-to-end WebP decoding, `<picture><source type>` negotiation (WebP, BMP,
+/// ICO), HTTP `Accept` headers, `OffscreenCanvas.convertToBlob("image/webp")`,
+/// and `createImageBitmap(webpBlob)` round-trip.
+#[test]
+fn webp_picture_accept_and_canvas_roundtrip() {
+    let page_html = r#"<!DOCTYPE html><body>
+<picture><source type="image/webp" srcset="/pic.webp"><img id="pic-webp" src="/fallback.png"></picture>
+<picture><source type="image/bmp" srcset="/icon.bmp"><img id="pic-bmp" src="/fallback.png"></picture>
+<picture><source type="image/x-icon" srcset="/pic.webp?ico"><img id="pic-ico" src="/fallback.png"></picture>
+<script>
+const waitImg = (img) => new Promise((resolve, reject) => {
+  if (img.complete && img.naturalWidth > 0) return resolve(img);
+  img.addEventListener("load", () => resolve(img), { once: true });
+  img.addEventListener("error", () => reject(new Error(img.id + " error")), { once: true });
+});
+(async () => {
+  const [w, b, ico] = await Promise.all([
+    waitImg(document.getElementById("pic-webp")),
+    waitImg(document.getElementById("pic-bmp")),
+    waitImg(document.getElementById("pic-ico")),
+  ]);
+  const off = new OffscreenCanvas(2, 1);
+  const octx = off.getContext("2d");
+  octx.fillStyle = "rgb(255, 0, 0)";
+  octx.fillRect(0, 0, 1, 1);
+  octx.fillStyle = "rgba(0, 0, 255, 0.5)";
+  octx.fillRect(1, 0, 1, 1);
+  const blob = await off.convertToBlob({ type: "image/webp" });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const isWebp =
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  const bmp = await createImageBitmap(blob);
+  const c = document.createElement("canvas");
+  c.width = 2;
+  c.height = 1;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(bmp, 0, 0);
+  const p0 = Array.from(ctx.getImageData(0, 0, 1, 1).data).join(",");
+  const p1 = Array.from(ctx.getImageData(1, 0, 1, 1).data).join(",");
+  const dataUrlOk = c.toDataURL("image/webp").startsWith("data:image/webp;base64,");
+  testRunner.reportHarnessResults([
+    `webp:${w.currentSrc.endsWith("/pic.webp")}:${w.naturalWidth}x${w.naturalHeight}`,
+    `bmp:${b.currentSrc.endsWith("/icon.bmp")}:${b.naturalWidth}x${b.naturalHeight}`,
+    `ico:${ico.currentSrc.endsWith("/pic.webp?ico")}:${ico.naturalWidth}x${ico.naturalHeight}`,
+    `offscreen:${blob.type}:${isWebp}:${bmp.width}x${bmp.height}:${p0}:${p1}`,
+    `dataurl:${dataUrlOk}`,
+  ].join("\n"));
+})().catch((e) => testRunner.reportHarnessResults("ERR:" + e));
+</script>"#;
+
+    let srv = server(&[
+        ("/", Route::ok("text/html", page_html)),
+        ("/pic.webp", Route::ok("image/webp", WEBP_2X2_LOSSY)),
+        ("/icon.bmp", Route::ok("image/bmp", BMP_2X1)),
+        ("/fallback.png", png_route()),
+    ]);
+    let expected = [
+        "webp:true:2x2",
+        "bmp:true:2x1",
+        "ico:true:2x2",
+        "offscreen:image/webp:true:2x1:255,0,0,255:0,0,255,128",
+        "dataurl:true",
+    ];
+    assert_eq!(report(&srv.url("/")), expected.join("\n"));
+
+    let requests = srv.requests();
+    let doc_req = requests.iter().find(|r| r.target == "/").unwrap();
+    assert_eq!(
+        doc_req.header("accept"),
+        Some(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
+        )
+    );
+    let img_req = requests.iter().find(|r| r.target == "/pic.webp").unwrap();
+    assert_eq!(
+        img_req.header("accept"),
+        Some("image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+    );
+}

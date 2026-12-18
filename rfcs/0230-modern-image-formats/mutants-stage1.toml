@@ -1,0 +1,165 @@
+timeout = 300
+
+[[mutant]]
+name = "raster: encode_webp omits MAX_SIDE 16_383 guard"
+file = "crates/raster/src/encode.rs"
+from = '''    if size.width > MAX_SIDE || size.height > MAX_SIDE {
+        return None;
+    }'''
+to = '''    if false && (size.width > MAX_SIDE || size.height > MAX_SIDE) {
+        return None;
+    }'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "encode::tests::nothing_for_no_pixels"]
+
+[[mutant]]
+name = "raster: encode_webp drops alpha when opaque is false"
+file = "crates/raster/src/encode.rs"
+from = '''    let (color, data) = if opaque {
+        let rgb: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        (image::ExtendedColorType::Rgb8, rgb)
+    } else {
+        (image::ExtendedColorType::Rgba8, rgba)
+    };'''
+to = '''    let (color, data) = if !opaque {
+        let rgb: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        (image::ExtendedColorType::Rgb8, rgb)
+    } else {
+        (image::ExtendedColorType::Rgba8, rgba)
+    };'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "encode::tests::a_webp_roundtrips_unpremultiplied_alpha_and_opaque"]
+
+[[mutant]]
+name = "raster: encode_webp skips unpremultiplying"
+file = "crates/raster/src/encode.rs"
+from = '''    if size.width > MAX_SIDE || size.height > MAX_SIDE {
+        return None;
+    }
+    let rgba = unpremultiplied(pixels, size, opaque)?;'''
+to = '''    if size.width > MAX_SIDE || size.height > MAX_SIDE {
+        return None;
+    }
+    let rgba = unpremultiplied(pixels, size, true)?;'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "encode::tests::a_webp_roundtrips_unpremultiplied_alpha_and_opaque"]
+
+[[mutant]]
+name = "canvas: image_encoding falls back to PNG for image/webp"
+file = "crates/canvas/src/export.rs"
+from = '''    } else if mime_type.eq_ignore_ascii_case("image/webp") {
+        ImageEncoding::Webp'''
+to = '''    } else if mime_type.eq_ignore_ascii_case("image/webp") {
+        ImageEncoding::Png'''
+test = ["cargo", "test", "-q", "-p", "canvas", "--lib", "export::tests::qualities"]
+
+[[mutant]]
+name = "canvas: ImageEncoding::Webp mime_type returns image/png"
+file = "crates/canvas/src/export.rs"
+from = '''            Self::Webp => "image/webp",'''
+to = '''            Self::Webp => "image/png",'''
+test = ["cargo", "test", "-q", "-p", "canvas", "--lib", "export::tests::qualities"]
+
+[[mutant]]
+name = "dom: encoding_kind collapses Webp to PNG"
+file = "crates/dom/src/canvas.rs"
+from = '''        ImageEncoding::Webp => 2,'''
+to = '''        ImageEncoding::Webp => 0,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "canvas_export"]
+
+[[mutant]]
+name = "dom: encoding_mime maps WebP kind to image/png"
+file = "crates/dom/src/canvas.rs"
+from = '''        2 => "image/webp",'''
+to = '''        2 => "image/png",'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "canvas_export"]
+
+[[mutant]]
+name = "renderer: encode_bitmap encodes Webp as PNG"
+file = "crates/renderer/src/canvas_encoder.rs"
+from = '''        ImageEncoding::Webp => raster::encode_webp(pixels, size, bitmap.opaque),'''
+to = '''        ImageEncoding::Webp => raster::encode_png(pixels, size, bitmap.opaque),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "images::webp_picture_accept_and_canvas_roundtrip"]
+
+[[mutant]]
+name = "site: remove image/webp from SUPPORTED_RASTER_IMAGE_MIMES"
+file = "crates/site/src/image_mime.rs"
+from = '''    "image/gif",
+    "image/webp",
+    "image/bmp",'''
+to = '''    "image/gif",
+    "image/x-disabled-webp",
+    "image/bmp",'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "image_mime::tests"]
+
+[[mutant]]
+name = "site: remove image/bmp from SUPPORTED_RASTER_IMAGE_MIMES"
+file = "crates/site/src/image_mime.rs"
+from = '''    "image/webp",
+    "image/bmp",
+    "image/x-ms-bmp",'''
+to = '''    "image/webp",
+    "image/x-disabled-bmp",
+    "image/x-ms-bmp",'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "image_mime::tests"]
+
+[[mutant]]
+name = "site: is_supported_image_resource_mime drops image/svg+xml"
+file = "crates/site/src/image_mime.rs"
+from = '''    is_supported_raster_image_mime(mime) || mime.eq_ignore_ascii_case("image/svg+xml")'''
+to = '''    is_supported_raster_image_mime(mime)'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "image_mime::tests"]
+
+[[mutant]]
+name = "dom_api: picture source type skips supported check"
+file = "crates/dom_api/src/image.rs"
+from = '''                if !site::image_mime::is_supported_image_resource_mime(essence) {
+                    continue;
+                }'''
+to = '''                if site::image_mime::is_supported_image_resource_mime(essence) {
+                    continue;
+                }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "images::webp_picture_accept_and_canvas_roundtrip"]
+
+[[mutant]]
+name = "computed_style: image-set type() rejects typed options"
+file = "crates/computed_style/src/lib.rs"
+from = '''                .is_none_or(site::image_mime::is_supported_image_resource_mime)'''
+to = '''                .is_none()'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "an_image_set_shows_the_image_chrome_picks"]
+
+[[mutant]]
+name = "net: Image Accept drops image/webp"
+file = "crates/net/src/url_loader.rs"
+from = '''        RequestDestination::Image => "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",'''
+to = '''        RequestDestination::Image => "image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5",'''
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "accept_headers_advertise_supported_image_formats"]
+
+[[mutant]]
+name = "net: Document Accept drops image/webp"
+file = "crates/net/src/url_loader.rs"
+from = '''        RequestDestination::Document | RequestDestination::Iframe => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
+        }'''
+to = '''        RequestDestination::Document | RequestDestination::Iframe => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }'''
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "accept_headers_advertise_supported_image_formats"]
+
+[[mutant]]
+name = "net: for_extension skips shared image MIME lookup"
+file = "crates/net/src/mime.rs"
+from = '''    if let Some(ext) = extension
+        && let Some(image_mime) = site::image_mime::image_mime_for_extension(ext)
+    {
+        return image_mime;
+    }'''
+to = '''    let _ = extension;'''
+test = ["cargo", "test", "-q", "-p", "net", "--lib", "sniffing_and_extensions"]

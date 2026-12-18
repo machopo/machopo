@@ -63,7 +63,8 @@
     const byDefault = big.toDataURL("image/jpeg");
     out.push("jpeg " + low.slice(0, 23) + " " + (low.length < high.length) + " " +
       (string === byDefault) + " " + (string !== low));
-    out.push("webp " + big.toDataURL("image/webp").slice(0, 22));
+    const webp = big.toDataURL("image/webp");
+    out.push("webp " + webp.slice(0, 23));
 
     const [empty] = canvas(0, 1);
     out.push("empty " + empty.toDataURL());
@@ -82,12 +83,19 @@
       ((await blobBytes(blob)) === urlBytes(png)));
     blob = await jpegBlob;
     out.push(blob.type + " " + ((await blobBytes(blob)) === urlBytes(low)));
-    out.push((await webpBlob).type + " " + (await emptyBlob));
+    blob = await webpBlob;
+    out.push(blob.type + " " + ((await blobBytes(blob)) === urlBytes(webp)) + " " + (await emptyBlob));
 
     const img = await loaded(png);
     const [, back] = canvas(2, 1);
     back.drawImage(img, 0, 0);
     out.push("back " + px(back, 0, 0) + " " + px(back, 1, 0));
+
+    const webpSmall = c.toDataURL("image/webp");
+    const webpImg = await loaded(webpSmall);
+    const [, webpBack] = canvas(2, 1);
+    webpBack.drawImage(webpImg, 0, 0);
+    out.push("webp-back " + px(webpBack, 0, 0) + " " + px(webpBack, 1, 0));
     document.title = out.join(" | ");
   })().catch((e) => {
     document.title = "error " + e;

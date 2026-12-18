@@ -183,7 +183,7 @@ impl std::fmt::Debug for RasterCache {
             .finish()
     }
 }
-pub use encode::{encode_jpeg, encode_png};
+pub use encode::{encode_jpeg, encode_png, encode_webp};
 pub use image_decode::{ResizeFilter, decode_rgba8, image_size, resize_rgba8};
 
 /// A CPU bitmap, RGBA8 premultiplied, `stride == width * 4`.

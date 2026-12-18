@@ -77,6 +77,35 @@ pub fn encode_jpeg(pixels: &[u8], size: Size, opaque: bool, quality: u8) -> Opti
     Some(out)
 }
 
+/// `pixels` (as `encode_png`'s) as a lossless VP8L WebP: the pixels not
+/// premultiplied, without alpha when opaque. `None` if the size is empty,
+/// past WebP's 14-bit side limit (16,383, matching libwebp's
+/// `WEBP_MAX_DIMENSION`), or the pixels don't fit it.
+pub fn encode_webp(pixels: &[u8], size: Size, opaque: bool) -> Option<Vec<u8>> {
+    /// libwebp's `WEBP_MAX_DIMENSION` (14-bit width/height limit).
+    const MAX_SIDE: u32 = 16_383;
+    if size.width > MAX_SIDE || size.height > MAX_SIDE {
+        return None;
+    }
+    let rgba = unpremultiplied(pixels, size, opaque)?;
+    let (color, data) = if opaque {
+        let rgb: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        (image::ExtendedColorType::Rgb8, rgb)
+    } else {
+        (image::ExtendedColorType::Rgba8, rgba)
+    };
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+        .encode(&data, size.width, size.height, color)
+        .ok()?;
+    Some(out)
+}
+
 /// `pixels` made not premultiplied as Skia does (`readPixels`, as Blink
 /// reads a canvas's for its encoder): each color divided by its alpha in
 /// `f32`, the way Skia's pipeline does it (the byte as a fraction of 255,
@@ -265,6 +294,23 @@ mod tests {
     }
 
     #[test]
+    fn a_webp_roundtrips_unpremultiplied_alpha_and_opaque() {
+        let webp = encode_webp(&pixels(), Size::new(2, 1), false).unwrap();
+        assert_eq!(&webp[..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
+        let (size, raw) = crate::image_decode::decode_rgba8(&webp, true).unwrap();
+        assert_eq!(size, Size::new(2, 1));
+        assert_eq!(raw, [255, 0, 0, 255, 0, 0, 255, 128]);
+
+        let opaque = encode_webp(&[1, 2, 3, 255, 4, 5, 6, 255], Size::new(2, 1), true).unwrap();
+        assert_eq!(&opaque[..4], b"RIFF");
+        assert_eq!(&opaque[8..12], b"WEBP");
+        let (size, raw) = crate::image_decode::decode_rgba8(&opaque, true).unwrap();
+        assert_eq!(size, Size::new(2, 1));
+        assert_eq!(raw, [1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
     fn nothing_for_no_pixels() {
         assert!(encode_png(&[], Size::new(0, 1), false).is_none());
         assert!(encode_png(&[0; 4], Size::new(2, 1), false).is_none());
@@ -272,5 +318,10 @@ mod tests {
         // Past what a JPEG's side may be.
         assert!(encode_jpeg(&vec![0; 65_501 * 4], Size::new(65_501, 1), true, 92).is_none());
         assert!(encode_jpeg(&vec![0; 65_500 * 4], Size::new(65_500, 1), true, 92).is_some());
+        assert!(encode_webp(&[], Size::new(0, 1), false).is_none());
+        assert!(encode_webp(&[0; 4], Size::new(2, 1), false).is_none());
+        // Past WebP's 14-bit side limit (`WEBP_MAX_DIMENSION = 16_383`).
+        assert!(encode_webp(&vec![0; 16_384 * 4], Size::new(16_384, 1), true).is_none());
+        assert!(encode_webp(&vec![0; 16_383 * 4], Size::new(16_383, 1), true).is_some());
     }
 }

@@ -1063,7 +1063,7 @@ fn to_data_url() {
          var file = (canvas, ...args) => canvas.toDataURL(...args);
          ctx.fillRect(0, 0, 1, 1);
          log.push(file(c), file(c, 'image/jpeg', 0.5), file(c, 'IMAGE/JPEG', '0.5'),
-                  file(c, 'image/jpeg', 1.5), file(c, 'image/webp', 0.5));
+                  file(c, 'image/jpeg', 1.5), file(c, 'image/webp', 0.5), file(c, 'image/gif', 0.5));
          var opaque = document.createElement('canvas');
          opaque.width = 2; opaque.height = 1;
          opaque.getContext('2d', {alpha: false});
@@ -1098,6 +1098,7 @@ fn to_data_url() {
          data:image/jpeg Jpeg { quality: 50 } 300x150 false 180000 / \
          data:image/jpeg Jpeg { quality: 92 } 300x150 false 180000 / \
          data:image/jpeg Jpeg { quality: 92 } 300x150 false 180000 / \
+         data:image/webp Webp 300x150 false 180000 / \
          data:image/png Png 300x150 false 180000 / \
          data:image/png Png 2x1 true 8 / data:image/png Png 1x1 false 4 / data:, / data:, / 0"
     );
@@ -1113,7 +1114,7 @@ fn to_data_url() {
             .all(|(_, flush)| *flush == canvas::CanvasFlush::Read),
         "drawn before it is read"
     );
-    assert_eq!(flushes.len(), 6, "`c` five times, `opaque` once");
+    assert_eq!(flushes.len(), 7, "`c` six times, `opaque` once");
 }
 
 /// A bitmap's size and whether it is opaque.

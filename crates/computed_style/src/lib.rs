@@ -2041,11 +2041,6 @@ pub struct ImageSetOption {
     pub mime_type: Option<Arc<str>>,
 }
 
-/// The MIME types of the images machopo decodes (`raster`'s formats), which
-/// an `image-set()` option's `type()` may name (ASCII case-insensitive);
-/// Chrome takes the types it decodes too (`IsSupportedImageMimeType`).
-const SUPPORTED_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/svg+xml"];
-
 impl BackgroundImage {
     /// The image shown at `device_scale_factor`, and its resolution in
     /// dppx: itself at 1 but for an `image-set()`, whose option is (as
@@ -2061,11 +2056,10 @@ impl BackgroundImage {
             image => return Some((image, 1.0)),
         };
         let supported = options.iter().filter(|option| {
-            option.mime_type.as_deref().is_none_or(|mime| {
-                SUPPORTED_IMAGE_TYPES
-                    .iter()
-                    .any(|supported| mime.eq_ignore_ascii_case(supported))
-            })
+            option
+                .mime_type
+                .as_deref()
+                .is_none_or(site::image_mime::is_supported_image_resource_mime)
         });
         let mut best: Option<&ImageSetOption> = None;
         for option in supported {
@@ -4723,7 +4717,7 @@ mod tests {
         };
         // What shows at 1x, 2x and 3x: the URL and its resolution.
         type Shown = [Option<(&'static str, f32)>; 3];
-        let cases: [(BackgroundImage, Shown); 11] = [
+        let cases: [(BackgroundImage, Shown); 15] = [
             (
                 set(&[("a", 1.0, None), ("b", 2.0, None)]),
                 [Some(("a", 1.0)), Some(("b", 2.0)), Some(("b", 2.0))],
@@ -4740,9 +4734,26 @@ mod tests {
             ),
             (set(&[("a", 1.0, Some("image/x-nope"))]), [None; 3]),
             (set(&[("a", 1.0, Some("IMAGE/PNG"))]), [Some(("a", 1.0)); 3]),
-            // A type machopo doesn't decode, though Chrome does.
+            // Supported modern and legacy raster MIME types are accepted.
             (
                 set(&[("a", 1.0, Some("image/webp")), ("b", 2.0, None)]),
+                [Some(("a", 1.0)), Some(("b", 2.0)), Some(("b", 2.0))],
+            ),
+            (
+                set(&[("a", 1.0, Some("image/bmp")), ("b", 2.0, None)]),
+                [Some(("a", 1.0)), Some(("b", 2.0)), Some(("b", 2.0))],
+            ),
+            (
+                set(&[("a", 1.0, Some("image/x-icon")), ("b", 2.0, None)]),
+                [Some(("a", 1.0)), Some(("b", 2.0)), Some(("b", 2.0))],
+            ),
+            (
+                set(&[("a", 1.0, Some("image/apng")), ("b", 2.0, None)]),
+                [Some(("a", 1.0)), Some(("b", 2.0)), Some(("b", 2.0))],
+            ),
+            // An unsupported image type is skipped.
+            (
+                set(&[("a", 1.0, Some("image/tiff")), ("b", 2.0, None)]),
                 [Some(("b", 2.0)); 3],
             ),
             (set(&[("a", 0.0, None)]), [None; 3]),

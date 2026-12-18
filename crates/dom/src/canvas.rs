@@ -385,8 +385,8 @@ pub struct ImageData {
 /// A `toBlob` callback or `OffscreenCanvas.convertToBlob` promise call
 /// waiting for its encoded file (HTML's "serialize as a file"): its number,
 /// either its `<canvas>` (`toBlob`) or execution context + promise id
-/// (`convertToBlob`), the file's type (`JPEG` or PNG), and the resulting
-/// `Blob` once encoded (none if encoding failed).
+/// (`convertToBlob`), the file's encoding kind (`PNG`, `JPEG`, or `WebP`),
+/// and the resulting `Blob` once encoded (none if encoding failed).
 #[derive(GcObject)]
 pub struct CanvasBlobCallback {
     id: u64,
@@ -394,9 +394,25 @@ pub struct CanvasBlobCallback {
     context: Member<ExecutionContext>,
     has_promise: bool,
     promise: u64,
-    jpeg: bool,
+    encoding_kind: u8,
     blob: Member<Blob>,
     callback: JsEdge,
+}
+
+fn encoding_kind(encoding: ImageEncoding) -> u8 {
+    match encoding {
+        ImageEncoding::Png => 0,
+        ImageEncoding::Jpeg { .. } => 1,
+        ImageEncoding::Webp => 2,
+    }
+}
+
+fn encoding_mime(kind: u8) -> &'static str {
+    match kind {
+        1 => "image/jpeg",
+        2 => "image/webp",
+        _ => "image/png",
+    }
 }
 
 /// What a `toBlob` call is to encode (`Dom::take_canvas_encodes`): the
@@ -1519,7 +1535,7 @@ impl<'gc> Cx<'_, 'gc> {
                 context: None,
                 has_promise: false,
                 promise: 0,
-                jpeg: matches!(encoding, ImageEncoding::Jpeg { .. }),
+                encoding_kind: encoding_kind(encoding),
                 blob: None,
                 callback: (),
             },
@@ -1549,7 +1565,7 @@ impl<'gc> Cx<'_, 'gc> {
                 context: Some(context),
                 has_promise: true,
                 promise,
-                jpeg: matches!(encoding, ImageEncoding::Jpeg { .. }),
+                encoding_kind: encoding_kind(encoding),
                 blob: None,
                 callback: (),
             },
@@ -1608,12 +1624,8 @@ impl<'gc> Cx<'_, 'gc> {
         };
         let callback = callback.into_ref();
         if let Some(bytes) = file {
-            let encoding = if callback.jpeg {
-                "image/jpeg"
-            } else {
-                "image/png"
-            };
-            let blob = self.create_blob(BlobData::new(bytes, encoding.to_owned()));
+            let mime = encoding_mime(callback.encoding_kind);
+            let blob = self.create_blob(BlobData::new(bytes, mime.to_owned()));
             callback.blob.set(self.gc, Some(blob));
         }
         if callback.has_promise {

@@ -2808,11 +2808,10 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
     }
 
     /// A canvas's bitmap as an image file (`resources/canvas-export.html`):
-    /// `toDataURL`'s PNG back through an `<img>` as the pixels it was, a
-    /// JPEG's quality only as a number (a lower one smaller), WebP as PNG,
-    /// and no pixels as `data:,`; `toBlob`'s the same files in a later
-    /// task, of the bitmap when it was called, typed as encoded, and null
-    /// for no pixels.
+    /// `toDataURL`'s PNG and WebP back through an `<img>` as the pixels they
+    /// were, a JPEG's quality only as a number (a lower one smaller), and no
+    /// pixels as `data:,`; `toBlob`'s the same files in a later task, of the
+    /// bitmap when it was called, typed as encoded, and null for no pixels.
     #[test]
     fn canvas_export() {
         let server = TestServer::start(
@@ -2833,8 +2832,9 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
         assert_eq!(
             title,
             "data:image/png;base64, | jpeg data:image/jpeg;base64, true true true | \
-             webp data:image/png;base64, | empty data:, | blob false image/png true | \
-             image/jpeg true | image/png null | back 255,0,0,255 0,0,255,128"
+             webp data:image/webp;base64, | empty data:, | blob false image/png true | \
+             image/jpeg true | image/webp true null | back 255,0,0,255 0,0,255,128 | \
+             webp-back 0,255,0,255 0,255,0,255"
         );
         web_contents.shutdown();
     }

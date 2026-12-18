@@ -153,18 +153,6 @@ pub(crate) fn select_again<'gc>(cx: &ApiCx<'_, 'gc>, element: NodeRef<'gc>) {
     }
 }
 
-/// The image types machopo decodes (`raster`'s) or draws (SVG's), as
-/// `<source type>` names them.
-const SUPPORTED_TYPES: &[&str] = &[
-    "image/png",
-    "image/apng",
-    "image/jpeg",
-    "image/jpg",
-    "image/pjpeg",
-    "image/gif",
-    "image/svg+xml",
-];
-
 /// What media queries and `sizes` are evaluated against: `element`'s
 /// document's frame's viewport and device pixel ratio (a document no frame
 /// shows: none, at 1). A child frame never laid out is laid out first, at
@@ -268,13 +256,8 @@ fn select_among<'gc>(
             if let Some(mime) =
                 attribute(source, names::local::TYPE).filter(|t| !t.trim().is_empty())
             {
-                let essence = mime
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if !SUPPORTED_TYPES.contains(&essence.as_str()) {
+                let essence = mime.split(';').next().unwrap_or("").trim();
+                if !site::image_mime::is_supported_image_resource_mime(essence) {
                     continue;
                 }
             }
