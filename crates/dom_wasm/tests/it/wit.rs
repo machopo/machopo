@@ -243,6 +243,7 @@ fn a_guest_gets_the_plain_members() {
             "CSSNestedDeclarations",
             "CSSConditionRule",
             "CSSMediaRule",
+            "CSSContainerRule",
             "CSSLayerBlockRule",
             "CSSLayerStatementRule",
             "CSSKeyframesRule",

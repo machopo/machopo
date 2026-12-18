@@ -1743,6 +1743,13 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.finish_ua_brands(brands));
     }
 
+    fn finish_container_conditions(
+        &mut self,
+        conditions: Vec<dom_api::typed::ContainerConditionItem>,
+    ) {
+        self.with_scoped(|scoped| scoped.finish_container_conditions(conditions));
+    }
+
     fn finish_ua_data_values(&mut self, values: dom_api::typed::UaDataValues, as_promise: bool) {
         self.with_scoped(|scoped| scoped.finish_ua_data_values(values, as_promise));
     }

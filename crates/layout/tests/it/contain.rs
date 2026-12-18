@@ -382,3 +382,70 @@ fn transform_style_preserve_3d_contains_out_of_flow_even_when_grouped() {
     assert_eq!(laid.rect("gf").y, 110.0);
     assert_eq!(laid.rect("flat_f").y, 0.0);
 }
+
+/// `container-type: inline-size` and `size` imply inline-size/size containment,
+/// style containment (counter scoping), and an independent formatting context
+/// (float containment), while NOT implying layout containment (abspos/fixedpos
+/// containing blocks, baseline suppression, or scrollable overflow containment).
+#[test]
+fn container_type_implicit_containment() {
+    let laid = lay_out(&format!(
+        "{AHEM}\
+         <div><span id=is_ib style='display: inline-block; container-type: inline-size; padding: 5px'>XX XX</span></div>\
+         <div><span id=sz_ib style='display: inline-block; container-type: size; padding: 5px'>XX XX</span></div>\
+         <div id=bfc style='container-type: inline-size'><div style='float: left; width: 10px; height: 50px'></div></div>\
+         <div style='margin-top: 50px; height: 10px; container-type: size'>\
+           <div id=abs style='position: absolute; top: 0'>X</div>\
+           <div id=fix style='position: fixed; top: 0'>X</div>\
+         </div>\
+         <div id=bline>X<span id=ib_base style='display: inline-block; container-type: inline-size; height: 40px'>X</span></div>\
+         <div id=scroll style='overflow: auto; width: 100px; height: 100px'>\
+           <div style='container-type: inline-size; height: 10px'><div style='height: 300px'></div></div>\
+         </div>"
+    ));
+    // Inline-size containment ignores child inline width (5+5 padding) while keeping block height (2 lines = 40 + 10 padding).
+    assert_eq!(laid.rect("is_ib").size(), SizeF::new(10.0, 50.0));
+    // Size containment ignores both axes (5+5 padding only).
+    assert_eq!(laid.rect("sz_ib").size(), SizeF::new(10.0, 10.0));
+    // Independent formatting context encloses floats.
+    assert_eq!(laid.rect("bfc").height, 50.0);
+    // No layout containment: abspos & fixedpos escape to outer containing block / viewport.
+    assert_eq!(laid.rect("abs").y, 0.0);
+    assert_eq!(laid.rect("fix").y, 0.0);
+    assert!(laid.fragment("fix").fixed_to_viewport);
+    // No layout containment: inline-block baseline is preserved (first line's baseline, not bottom edge).
+    assert_eq!(laid.rect("bline").height, 40.0);
+    // No layout containment: descendant overflow propagates to ancestor scroll container.
+    assert_eq!(
+        layout::scrollable_overflow(laid.fragment("scroll")).height,
+        300.0
+    );
+
+    // Style containment scopes CSS counters inside `container-type: inline-size` without altering `contain`.
+    let mut counter_page = Page::build(
+        "<style>\
+           body { counter-reset: c 0; }\
+           .inc::before { counter-increment: c 1; content: counter(c); }\
+         </style>\
+         <div id=c1 class=inc></div>\
+         <div id=cq style='container-type: inline-size'><div class=inc></div></div>\
+         <div id=c2 class=inc></div>",
+    );
+    let counters = counter_page.lay_out();
+    let text_of = |id: &str| {
+        counter_page
+            .tree
+            .counter_text_for_testing(counters.node(id), computed_style::PseudoId::Before)
+            .expect("before text")
+    };
+    assert_eq!(text_of("c1"), "1");
+    assert_eq!(
+        text_of("c2"),
+        "2",
+        "counter-increment inside size container must not leak"
+    );
+    assert_eq!(
+        counters.fragment("cq").style.rare.contain,
+        computed_style::Contain::NONE
+    );
+}

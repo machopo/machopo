@@ -44,6 +44,7 @@ pub mod calc;
 pub mod canvas;
 pub mod color;
 pub mod computed;
+pub mod container;
 pub mod css_namespace;
 pub mod css_url_data;
 pub mod cursor;
@@ -79,6 +80,10 @@ pub use crate::computed::{
     physical_property, resolved_perspective_origin, resolved_transform, resolved_transform_origin,
     shorthand_from_style, shorthand_longhands, shorthand_value, write_css_number,
 };
+pub use crate::container::{
+    ContainerCondition, ContainerQuery, ContainerQueryAxes, ContainerQueryList, ContainerQuerySize,
+    SizeFeature,
+};
 pub use crate::css_namespace::{escape_identifier, supports_condition, supports_declaration};
 pub use crate::css_url_data::UrlContext;
 pub use crate::font_face::{
@@ -90,11 +95,12 @@ pub use crate::property_set::{
     CssPropertyValueSet, InspectorDeclaration, css_property_attributes, css_property_for_attribute,
 };
 pub use crate::stylesheet::{
-    CssRule, InsertRuleError, KeyframeRule, KeyframesRule, LayerBlockRule, LayerName,
-    LayerStatementRule, MediaRule, NestedDeclarationsRule, StyleRule, StyleSheetContents,
-    SupportsRule, parse_key_text,
+    ContainerRule, CssRule, InsertRuleError, KeyframeRule, KeyframesRule, LayerBlockRule,
+    LayerName, LayerStatementRule, MediaRule, NestedDeclarationsRule, StyleRule,
+    StyleSheetContents, SupportsRule, parse_key_text,
 };
 pub use crate::svg::{parse_d_attribute, path_from_string};
 pub use crate::values::{
-    FontMetricsCell, FontMetricsLookup, FontMetricsProvider, FontRelativeMetrics, RootFontMetrics,
+    ContainerUnitAxes, ContainerUnitSizes, FontMetricsCell, FontMetricsLookup, FontMetricsProvider,
+    FontRelativeMetrics, RootFontMetrics,
 };

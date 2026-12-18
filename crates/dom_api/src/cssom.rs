@@ -93,7 +93,10 @@ pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Res
         RuleKind::Keyframes => 7,
         RuleKind::Keyframe => 8,
         RuleKind::Supports => 12,
-        RuleKind::LayerBlock | RuleKind::LayerStatement | RuleKind::NestedDeclarations => 0,
+        RuleKind::Container
+        | RuleKind::LayerBlock
+        | RuleKind::LayerStatement
+        | RuleKind::NestedDeclarations => 0,
     })
 }
 
@@ -140,6 +143,53 @@ pub(crate) fn layer_statement_name_list<'gc>(
         .expect("a layer statement rule's member on a layer statement rule")
         .name_list();
     Ok(names.iter().map(|name| DomString::new(name)).collect())
+}
+
+/// `CSSContainerRule.containerName`: serialized name for a single-condition
+/// rule, else `""`.
+pub(crate) fn container_name<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let name = cx
+        .css_rule(this)
+        .as_container()
+        .expect("a container rule's member on a container rule")
+        .query
+        .container_name();
+    Ok(DomStr::fresh(name))
+}
+
+/// `CSSContainerRule.containerQuery`: serialized condition for a
+/// single-condition rule, else `""`.
+pub(crate) fn container_query<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<DomStr<'gc>, ApiError> {
+    let query = cx
+        .css_rule(this)
+        .as_container()
+        .expect("a container rule's member on a container rule")
+        .query
+        .container_query();
+    Ok(DomStr::fresh(query))
+}
+
+/// `CSSContainerRule.conditions`: frozen array of `{ name, query }` entries.
+pub(crate) fn container_conditions<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<Vec<crate::typed::ContainerConditionItem>, ApiError> {
+    let conditions = cx
+        .css_rule(this)
+        .as_container()
+        .expect("a container rule's member on a container rule")
+        .query
+        .conditions();
+    Ok(conditions
+        .into_iter()
+        .map(|(name, query)| crate::typed::ContainerConditionItem { name, query })
+        .collect())
 }
 
 /// The style rule `this` is: the front end calls a style rule's members

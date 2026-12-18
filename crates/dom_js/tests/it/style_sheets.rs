@@ -849,3 +849,83 @@ fn font_face_rule_and_descriptors() {
         )],
     );
 }
+
+#[test]
+fn container_rule_cssom() {
+    let mut env = Page::new();
+    env.check(&[
+        (
+            "[CSS.supports('container-type: size'), CSS.supports('container-type: inline-size'), \
+              CSS.supports('container-type: normal'), CSS.supports('container-type: scroll-state'), \
+              CSS.supports('container: foo / size'), CSS.supports('width: 10cqw')].join('|')",
+            "true|true|true|false|true|true",
+        ),
+        (
+            "var sheet = new CSSStyleSheet(); \
+             sheet.replaceSync(\
+               '@container Name (width > 300px) { @container \\\\!-inner (inline-size >= 100px) { .a { color: lime; } } } \
+                @container (width > 300px), Name (height < 200px) { .b { color: red; } } \
+                @container Solo {} \
+                @container STYLE(--x: 1) {}'\
+             ); \
+             var r0 = sheet.cssRules[0]; \
+             var r1 = sheet.cssRules[1]; \
+             var r2 = sheet.cssRules[2]; \
+             var r3 = sheet.cssRules[3]; \
+             [String(r0), r0 instanceof CSSContainerRule, r0 instanceof CSSConditionRule, \
+              r0 instanceof CSSGroupingRule, r0 instanceof CSSRule, r0.type, \
+              Object.getPrototypeOf(CSSContainerRule.prototype) === CSSConditionRule.prototype].join('|')",
+            "[object CSSContainerRule]|true|true|true|true|0|true",
+        ),
+        (
+            "[r0.conditionText, r0.containerName, r0.containerQuery, \
+              r0.conditions === r0.conditions, Object.isFrozen(r0.conditions), \
+              r0.conditions.length, r0.conditions[0].name, r0.conditions[0].query].join('|')",
+            "Name (width > 300px)|Name|(width > 300px)|true|true|1|Name|(width > 300px)",
+        ),
+        (
+            "[r1.conditionText, r1.containerName, r1.containerQuery, r1.conditions.length, \
+              r1.conditions[0].name, r1.conditions[0].query, \
+              r1.conditions[1].name, r1.conditions[1].query].join('|')",
+            "(width > 300px), Name (height < 200px)|||2||(width > 300px)|Name|(height < 200px)",
+        ),
+        (
+            "[r2.conditionText, r2.containerName, r2.containerQuery, \
+              r2.conditions[0].name, r2.conditions[0].query].join('|')",
+            "Solo|Solo||Solo|",
+        ),
+        (
+            "[r3.containerName, r3.containerQuery, r3.conditions[0].query].join('|')",
+            "|STYLE(--x: 1)|STYLE(--x: 1)",
+        ),
+        (
+            "var inner = r0.cssRules[0]; \
+             r0.insertRule('.added { width: 10cqw; }', 1); \
+             var inserted = r0.cssRules[1].cssText; \
+             r0.deleteRule(1); \
+             [inner instanceof CSSContainerRule, inner.parentRule === r0, \
+              inner.conditionText, inserted, r0.cssRules.length].join('|')",
+            "true|true|\\!-inner (inline-size >= 100px)|.added { width: 10cqw; }|1",
+        ),
+    ]);
+
+    // `CSSContainerRule` and its cached `conditions` FrozenArray survive GC.
+    let mut gc_env = Env::window("about:blank");
+    gc_env.eval(
+        "var sheet = new CSSStyleSheet(); \
+         sheet.replaceSync('@container Card (width > 100px) {}'); \
+         var rule = sheet.cssRules[0]; \
+         rule.mark = 'kept'; \
+         var conds = rule.conditions; 0",
+    );
+    gc_env.full_gc();
+    gc_env.full_gc();
+    check(
+        &mut gc_env,
+        &[(
+            "[sheet.cssRules[0].mark, sheet.cssRules[0].conditions === conds, \
+              conds[0].name, conds[0].query].join('|')",
+            "kept|true|Card|(width > 100px)",
+        )],
+    );
+}

@@ -772,6 +772,8 @@ fn rare_layout_equal(
         box_ordinal_group,
         line_clamp,
         contain,
+        container_type,
+        container_name,
         specified_display_webkit_box,
         // Paint-only, parsed-only, scroll-anchoring, or highlight variables.
         highlight_variables: _,
@@ -823,6 +825,8 @@ fn rare_layout_equal(
         && *box_ordinal_group == new.box_ordinal_group
         && *line_clamp == new.line_clamp
         && *contain == new.contain
+        && *container_type == new.container_type
+        && *container_name == new.container_name
         && *specified_display_webkit_box == new.specified_display_webkit_box
 }
 
@@ -3605,7 +3609,7 @@ fn content_box_inset(style: &taffy::Style, parent_width: Option<f32>) -> taffy::
 /// box, which none applies to either, has no box of its own.)
 pub(crate) fn applied_containment(style: &ComputedStyle) -> computed_style::Contain {
     use computed_style::Contain;
-    let contain = style.rare.contain;
+    let contain = style.effective_contain();
     match style.display {
         Display::Table(
             TableDisplay::Row
@@ -3634,7 +3638,9 @@ pub(crate) fn applied_containment(style: &ComputedStyle) -> computed_style::Cont
 /// It keeps `<body>`'s background and `overflow` from the canvas and the
 /// viewport.
 pub fn applies_any_containment(style: &ComputedStyle) -> bool {
-    style.rare.contain.contains(computed_style::Contain::STYLE)
+    style
+        .effective_contain()
+        .contains(computed_style::Contain::STYLE)
         || (style.display != Display::Inline
             && applied_containment(style) != computed_style::Contain::NONE)
 }
@@ -4672,15 +4678,21 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             BoxAlign::Baseline => taffy::AlignItems::BASELINE,
         };
     }
-    // A `flow-root` establishes a block formatting context: paint
-    // containment is how taffy says so, as for the root element's box.
-    if style.display == Display::FlowRoot {
+    // A `flow-root` or eligible size query container establishes an
+    // independent formatting context: paint containment is how taffy says so,
+    // as for the root element's box (without implying `Contain::LAYOUT` so
+    // abspos/fixedpos, baselines, and scrollable overflow propagate per
+    // CSSWG #10544).
+    let contain = applied_containment(style);
+    if style.display == Display::FlowRoot
+        || (style.rare.container_type.is_size_container()
+            && contain.contains(computed_style::Contain::INLINE_SIZE))
+    {
         taffy_style.contain = taffy::Contain::PAINT;
     }
     // Layout and paint containment: an independent formatting context,
     // and with layout containment no baseline (size containment is
     // `BoxTree::lay_out_box`'s; taffy hasn't it).
-    let contain = applied_containment(style);
     if contain.contains(computed_style::Contain::LAYOUT) {
         taffy_style.contain = taffy_style.contain.union(taffy::Contain::LAYOUT);
     }

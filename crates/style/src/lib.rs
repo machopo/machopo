@@ -366,6 +366,7 @@ fn is_large_rule_list(rules: &[css::CssRule], limit: usize) -> bool {
                 css::CssRule::Style(r) => &r.rules[..],
                 css::CssRule::Media(r) => &r.rules[..],
                 css::CssRule::Supports(r) => &r.rules[..],
+                css::CssRule::Container(r) => &r.rules[..],
                 css::CssRule::LayerBlock(r) => &r.rules[..],
                 _ => continue,
             };
@@ -1637,6 +1638,7 @@ impl StyleEngine {
                     .root_style
                     .as_deref()
                     .map(|s| (&*s.font, s.line_height)),
+                ..CascadeFonts::default()
             },
         };
         let style = backdrop_cascade.cascade(None, None, Some(&mut walk.cache));
@@ -5291,6 +5293,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let own_fonts = CascadeFonts {
             provider: self.font_metrics,
             root_source: own_root_source.as_ref().map(|(f, lh)| (&**f, *lh)),
+            ..CascadeFonts::default()
         };
         let own_cascade = Recascade {
             blocks: own_blocks,
@@ -5391,6 +5394,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             .map(|s| (&*s.font, s.line_height))
                     })
                     .flatten(),
+                ..CascadeFonts::default()
             };
             let (highlight, variables) = cascade_highlight(
                 selection,
@@ -5454,6 +5458,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             let pseudo_fonts = CascadeFonts {
                 provider: self.font_metrics,
                 root_source: pseudo_root_source.as_ref().map(|(f, lh)| (&**f, *lh)),
+                ..CascadeFonts::default()
             };
             let pseudo_cascade = Recascade {
                 blocks,
@@ -5785,6 +5790,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 context.featureless = false;
             }
             for (rule_index, active) in rules.iter().enumerate() {
+                if active.container_query != 0 {
+                    continue;
+                }
                 let mut specificity: [Option<u32>; 6] = [None; 6];
                 for (at, selector) in index
                     .set
@@ -6030,7 +6038,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     ctx.featureless = which == Which::Host;
                     matches_selector(selector, 0, None, &matched_as, &mut ctx)
                 };
-                if did_match {
+                if did_match && rules[cold.rule as usize].container_query == 0 {
                     if let Some(found_sels) = &mut matched_selectors {
                         found_sels.push((
                             index,

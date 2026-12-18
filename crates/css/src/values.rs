@@ -335,6 +335,14 @@ pub struct ComputeContext<'a> {
     /// `ComputedStyle::HasViewportUnits`). `None` outside an element
     /// (canvas), where they are 0.
     pub viewport: Option<(gfx::SizeF, &'a Cell<bool>)>,
+    /// Content-box dimensions of the nearest eligible ancestor size query
+    /// containers on each axis (`cqw`/`cqi` -> `inline`, `cqh`/`cqb` -> `block`).
+    /// `None` on an axis falls back to the small viewport size (marking
+    /// `viewport` as used).
+    pub container_sizes: ContainerUnitSizes,
+    /// Records which container axes were referenced by container-relative
+    /// length units (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`).
+    pub container_units_used: Option<&'a Cell<ContainerUnitAxes>>,
     /// What the system colors (`ButtonFace`...) are: the platform's, from
     /// the browser; outside a document, [`gfx::SystemColors::DEFAULT`].
     pub system_colors: &'a gfx::SystemColors,
@@ -371,6 +379,8 @@ impl ComputeContext<'_> {
             root_font_metric_used: None,
             needs_font_provider: None,
             viewport: None,
+            container_sizes: ContainerUnitSizes::NONE,
+            container_units_used: None,
             system_colors: &gfx::SystemColors::DEFAULT,
             link_colors: TextLinkColors::DEFAULT,
             color_scheme: computed_style::UsedColorScheme::Light,
@@ -540,6 +550,15 @@ pub enum LengthUnit {
     /// `vw`, `vh`, `vmin`, `vmax` and their `s`, `l` and `d` forms (small,
     /// large and dynamic viewports, which are the same on a desktop).
     Viewport(ViewportUnit),
+    /// Query container relative length units (`cqw`, `cqh`, `cqi`, `cqb`,
+    /// `cqmin`, `cqmax`), kept as flat variants so `LengthUnit` stays 1 byte
+    /// via Rust's single-payload-variant niche packing.
+    Cqw,
+    Cqh,
+    Cqi,
+    Cqb,
+    Cqmin,
+    Cqmax,
     Px,
     Em,
     Rem,
@@ -653,6 +672,52 @@ impl ViewportUnit {
     }
 }
 
+/// Bitmask of query container axes referenced by `cq*` length units.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContainerUnitAxes(u8);
+
+impl ContainerUnitAxes {
+    pub const NONE: Self = Self(0);
+    pub const INLINE: Self = Self(1 << 0);
+    pub const BLOCK: Self = Self(1 << 1);
+    pub const BOTH: Self = Self(Self::INLINE.0 | Self::BLOCK.0);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn has_inline(self) -> bool {
+        self.0 & Self::INLINE.0 != 0
+    }
+
+    #[inline]
+    pub const fn has_block(self) -> bool {
+        self.0 & Self::BLOCK.0 != 0
+    }
+}
+
+/// Resolved content-box dimensions of the nearest eligible ancestor size query
+/// containers for each axis (`horizontal-tb`: `inline` = width, `block` = height).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ContainerUnitSizes {
+    pub inline: Option<f32>,
+    pub block: Option<f32>,
+}
+
+impl ContainerUnitSizes {
+    pub const NONE: Self = Self {
+        inline: None,
+        block: None,
+    };
+}
+
 impl LengthUnit {
     pub fn from_name(unit: &str) -> Option<Self> {
         if let Some(viewport) = ViewportUnit::from_name(unit) {
@@ -672,6 +737,12 @@ impl LengthUnit {
             "rch" => Self::Rch,
             "ric" => Self::Ric,
             "rlh" => Self::Rlh,
+            "cqw" => Self::Cqw,
+            "cqh" => Self::Cqh,
+            "cqi" => Self::Cqi,
+            "cqb" => Self::Cqb,
+            "cqmin" => Self::Cqmin,
+            "cqmax" => Self::Cqmax,
             "in" => Self::In,
             "cm" => Self::Cm,
             "mm" => Self::Mm,
@@ -680,6 +751,27 @@ impl LengthUnit {
             "pc" => Self::Pc,
             _ => return None,
         })
+    }
+
+    /// Whether this unit is one of the 6 CSS Conditional 5 container-relative
+    /// length units (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`).
+    #[inline]
+    pub const fn is_container_unit(self) -> bool {
+        matches!(
+            self,
+            Self::Cqw | Self::Cqh | Self::Cqi | Self::Cqb | Self::Cqmin | Self::Cqmax
+        )
+    }
+
+    /// Which query container axes this unit references (`NONE` for non-`cq*`).
+    #[inline]
+    pub const fn container_axes(self) -> ContainerUnitAxes {
+        match self {
+            Self::Cqw | Self::Cqi => ContainerUnitAxes::INLINE,
+            Self::Cqh | Self::Cqb => ContainerUnitAxes::BLOCK,
+            Self::Cqmin | Self::Cqmax => ContainerUnitAxes::BOTH,
+            _ => ContainerUnitAxes::NONE,
+        }
     }
 
     /// How many px one of it is, if it is absolute (not relative to a
@@ -705,6 +797,12 @@ impl LengthUnit {
             | Self::Rch
             | Self::Ric
             | Self::Rlh
+            | Self::Cqw
+            | Self::Cqh
+            | Self::Cqi
+            | Self::Cqb
+            | Self::Cqmin
+            | Self::Cqmax
             | Self::Viewport(..) => return None,
         })
     }
@@ -740,6 +838,12 @@ impl LengthUnit {
             Self::Pc => "pc",
             Self::Number => "",
             Self::Viewport(unit) => unit.name(),
+            Self::Cqw => "cqw",
+            Self::Cqh => "cqh",
+            Self::Cqi => "cqi",
+            Self::Cqb => "cqb",
+            Self::Cqmin => "cqmin",
+            Self::Cqmax => "cqmax",
         }
     }
 }
@@ -822,6 +926,51 @@ impl Length {
                         ViewportAxis::Height => size.height,
                         ViewportAxis::Min => size.width.min(size.height),
                         ViewportAxis::Max => size.width.max(size.height),
+                    };
+                    v * side / 100.0
+                }
+                LengthUnit::Cqw
+                | LengthUnit::Cqh
+                | LengthUnit::Cqi
+                | LengthUnit::Cqb
+                | LengthUnit::Cqmin
+                | LengthUnit::Cqmax => {
+                    if let Some(used) = cx.container_units_used {
+                        used.set(used.get().union(unit.container_axes()));
+                    }
+                    let fallback_width = || match cx.viewport {
+                        Some((size, used)) => {
+                            used.set(true);
+                            size.width
+                        }
+                        None => 0.0,
+                    };
+                    let fallback_height = || match cx.viewport {
+                        Some((size, used)) => {
+                            used.set(true);
+                            size.height
+                        }
+                        None => 0.0,
+                    };
+                    // `horizontal-tb`: inline axis is width, block axis is height.
+                    let side = match unit {
+                        LengthUnit::Cqw | LengthUnit::Cqi => {
+                            cx.container_sizes.inline.unwrap_or_else(fallback_width)
+                        }
+                        LengthUnit::Cqh | LengthUnit::Cqb => {
+                            cx.container_sizes.block.unwrap_or_else(fallback_height)
+                        }
+                        LengthUnit::Cqmin => {
+                            let inline = cx.container_sizes.inline.unwrap_or_else(fallback_width);
+                            let block = cx.container_sizes.block.unwrap_or_else(fallback_height);
+                            inline.min(block)
+                        }
+                        LengthUnit::Cqmax => {
+                            let inline = cx.container_sizes.inline.unwrap_or_else(fallback_width);
+                            let block = cx.container_sizes.block.unwrap_or_else(fallback_height);
+                            inline.max(block)
+                        }
+                        _ => unreachable!("matched container unit"),
                     };
                     v * side / 100.0
                 }

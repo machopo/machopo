@@ -246,8 +246,10 @@ pub fn parse_canvas_spacing(text: &str) -> Option<CanvasSpacing> {
         Token::Dimension {
             value, ref unit, ..
         } => match LengthUnit::from_name(unit)? {
-            // No viewport here.
-            LengthUnit::Viewport(..) => return None,
+            // No viewport or container query units here.
+            unit if matches!(unit, LengthUnit::Viewport(..)) || unit.is_container_unit() => {
+                return None;
+            }
             unit => Length::Dimension { value, unit },
         },
         _ => return None,

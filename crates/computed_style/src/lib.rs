@@ -1364,13 +1364,90 @@ impl Contain {
     pub const STRICT: Self = Self(Self::SIZE.0 | Self::CONTENT.0);
 
     /// Whether it has all of `other`.
-    pub fn contains(self, other: Self) -> bool {
+    pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
     /// It and `other`.
-    pub fn union(self, other: Self) -> Self {
+    pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+}
+
+/// `container-type` (css-conditional 5; Blink's `EContainerType`): whether an
+/// element establishes a size query container and along which axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ContainerType {
+    /// Initial value: not a size query container.
+    #[default]
+    Normal = 0,
+    /// Inline-axis size query container (`inline-size`, `layout`, `style` containment).
+    InlineSize = 1,
+    /// Two-axis size query container (`size`, `layout`, `style` containment).
+    Size = 2,
+}
+
+impl ContainerType {
+    /// Whether this establishes a size query container (`inline-size` or `size`).
+    #[inline]
+    pub const fn is_size_container(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    /// Whether inline-axis size queries (`width`/`inline-size`, `cqi`/`cqw`) can
+    /// query this container.
+    #[inline]
+    pub const fn queries_inline(self) -> bool {
+        matches!(self, Self::InlineSize | Self::Size)
+    }
+
+    /// Whether block-axis size queries (`height`/`block-size`, `cqb`/`cqh`) can
+    /// query this container.
+    #[inline]
+    pub const fn queries_block(self) -> bool {
+        matches!(self, Self::Size)
+    }
+
+    /// Implicit containment applied by `container-type` without mutating
+    /// `ComputedStyle`'s `contain` property (CSS Conditional 5 / CSSWG #10544;
+    /// Blink's `ShouldApply*Containment`): size/inline-size and style
+    /// containment, without full layout containment (an independent formatting
+    /// context is established separately in `layout` like `display: flow-root`
+    /// so abspos/fixedpos, baselines, and scrollable overflow propagate out).
+    #[inline]
+    pub const fn implied_contain(self) -> Contain {
+        match self {
+            Self::Normal => Contain::NONE,
+            Self::InlineSize => Contain::INLINE_SIZE.union(Contain::STYLE),
+            Self::Size => Contain::SIZE.union(Contain::STYLE),
+        }
+    }
+}
+
+/// `container-name` (css-conditional 5; Blink's `ScopedCSSNameList`): `None`
+/// for `none`, or an ordered list of author `<custom-ident>` names (preserving
+/// case and duplicates as specified).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ContainerName {
+    #[default]
+    None,
+    Names(Arc<[Arc<str>]>),
+}
+
+impl ContainerName {
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Whether `name` appears in this container's name list (case-sensitive).
+    #[inline]
+    pub fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Names(names) => names.iter().any(|candidate| candidate.as_ref() == name),
+        }
     }
 }
 
@@ -3328,6 +3405,10 @@ pub struct RareNonInherited {
     /// `-webkit-line-clamp`: `None` is `none`, else at least 1.
     pub line_clamp: Option<u32>,
     pub contain: Contain,
+    /// `container-type` (css-conditional 5).
+    pub container_type: ContainerType,
+    /// `container-name` (css-conditional 5).
+    pub container_name: ContainerName,
     /// `clip`: `None` is `auto`.
     pub clip: Option<ClipRect>,
     pub clip_path: ClipPath,
@@ -3586,6 +3667,9 @@ impl UnitFlags {
     pub const FONT_METRIC: Self = Self(1 << 1);
     /// Root font-metric units (`rex`, `rcap`, `rch`, `ric`, `rlh`).
     pub const ROOT_FONT_METRIC: Self = Self(1 << 2);
+    /// Query container relative length units (`cqw`, `cqh`, `cqi`, `cqb`,
+    /// `cqmin`, `cqmax`).
+    pub const CONTAINER_UNITS: Self = Self(1 << 3);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -3610,6 +3694,11 @@ impl UnitFlags {
     #[inline]
     pub const fn has_root_font_metric(self) -> bool {
         self.0 & Self::ROOT_FONT_METRIC.0 != 0
+    }
+
+    #[inline]
+    pub const fn has_container_units(self) -> bool {
+        self.0 & Self::CONTAINER_UNITS.0 != 0
     }
 }
 
@@ -3971,6 +4060,8 @@ impl ComputedStyle {
                 box_ordinal_group: 1,
                 line_clamp: None,
                 contain: Contain::NONE,
+                container_type: ContainerType::Normal,
+                container_name: ContainerName::None,
                 clip: None,
                 clip_path: ClipPath::None,
                 text_decoration_style: TextDecorationStyle::Solid,
@@ -4341,17 +4432,27 @@ impl ComputedStyle {
             || self.contains_layout_or_paint()
     }
 
+    /// Effective containment combining the `contain` property with any
+    /// implicit containment required by `container-type` (Blink's
+    /// `EffectiveContainment`). Does not alter the computed `contain` value.
+    #[inline]
+    pub fn effective_contain(&self) -> Contain {
+        self.rare
+            .contain
+            .union(self.rare.container_type.implied_contain())
+    }
+
     /// Whether layout or paint containment applies to its box, if it has
     /// one of those it applies to.
     fn contains_layout_or_paint(&self) -> bool {
-        let contain = self.rare.contain;
+        let contain = self.effective_contain();
         (contain.contains(Contain::LAYOUT) || contain.contains(Contain::PAINT))
             && self.containment_applies_to_box()
     }
 
     /// Whether paint containment applies to this box.
     fn contains_paint(&self) -> bool {
-        self.rare.contain.contains(Contain::PAINT) && self.containment_applies_to_box()
+        self.effective_contain().contains(Contain::PAINT) && self.containment_applies_to_box()
     }
 
     fn containment_applies_to_box(&self) -> bool {

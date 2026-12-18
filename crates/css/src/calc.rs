@@ -317,7 +317,33 @@ impl Calc {
     /// Whether this math function contains an element-local font-metric unit
     /// (`ex`, `cap`, `ch`, `ic`, `lh`).
     pub(crate) fn uses_local_font_metric(&self) -> bool {
-        contains_local_font_metric(&self.node)
+        contains_unit(&self.node, LengthUnit::is_local_font_metric)
+    }
+
+    /// Whether this math function contains any element- or root-relative
+    /// font-metric unit (`ex`, `cap`, `ch`, `ic`, `lh` or `r*` variants).
+    pub(crate) fn uses_any_font_metric(&self) -> bool {
+        contains_unit(&self.node, |u| {
+            matches!(
+                u,
+                LengthUnit::Ex
+                    | LengthUnit::Cap
+                    | LengthUnit::Ch
+                    | LengthUnit::Ic
+                    | LengthUnit::Lh
+                    | LengthUnit::Rex
+                    | LengthUnit::Rcap
+                    | LengthUnit::Rch
+                    | LengthUnit::Ric
+                    | LengthUnit::Rlh
+            )
+        })
+    }
+
+    /// Whether this math function contains any container-relative length unit
+    /// (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`).
+    pub(crate) fn uses_container_units(&self) -> bool {
+        contains_unit(&self.node, LengthUnit::is_container_unit)
     }
 
     /// Lowers this math function into a [`computed_style::RelativeChannel`] by
@@ -1441,23 +1467,23 @@ const fn no_element() -> ComputeContext<'static> {
     ComputeContext::plain(0.0)
 }
 
-fn contains_local_font_metric(node: &Node) -> bool {
+fn contains_unit(node: &Node, predicate: fn(LengthUnit) -> bool) -> bool {
     match node {
-        Node::Length(_, unit) => unit.is_local_font_metric(),
+        Node::Length(_, unit) => predicate(*unit),
         Node::Number(_)
         | Node::Percent(_)
         | Node::Angle(_)
         | Node::Time(_)
         | Node::Resolution(_)
         | Node::Channel(..) => false,
-        Node::Product(_, inner) | Node::Negate(inner) => contains_local_font_metric(inner),
+        Node::Product(_, inner) | Node::Negate(inner) => contains_unit(inner, predicate),
         Node::Sum(nodes)
         | Node::Min(nodes)
         | Node::Max(nodes)
         | Node::Multiply(nodes)
-        | Node::Function(_, _, nodes) => nodes.iter().any(contains_local_font_metric),
-        Node::Clamp(nodes) => nodes.iter().any(contains_local_font_metric),
-        Node::Divide(parts) => parts.iter().any(contains_local_font_metric),
+        | Node::Function(_, _, nodes) => nodes.iter().any(|n| contains_unit(n, predicate)),
+        Node::Clamp(nodes) => nodes.iter().any(|n| contains_unit(n, predicate)),
+        Node::Divide(parts) => parts.iter().any(|n| contains_unit(n, predicate)),
     }
 }
 

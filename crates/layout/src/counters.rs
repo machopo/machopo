@@ -123,7 +123,7 @@ pub(crate) fn directives_of(
     };
     Some(Directives {
         own: changes(style),
-        contained: style.rare.contain.contains(Contain::STYLE),
+        contained: style.effective_contain().contains(Contain::STYLE),
         // A `normal` one shows the lists' own number.
         marker: pseudo_style(PseudoId::Marker)
             .filter(|marker| !lists || matches!(marker.rare.content, Content::Items(_)))
@@ -158,7 +158,7 @@ pub(crate) fn relevant_of(
     lists: bool,
 ) -> bool {
     (!lists && style.display == Display::ListItem)
-        || style.rare.contain.contains(Contain::STYLE)
+        || style.effective_contain().contains(Contain::STYLE)
         || changes_counters(style, lists)
         || (lists && pseudo_style(PseudoId::Marker).is_some_and(|marker| shows_counters(&marker)))
         || [PseudoId::Before, PseudoId::After]
@@ -769,7 +769,7 @@ impl<'gc> Pass<'gc> {
         let mut set = self.inherit(parent_set, sibling_set);
         self.change(&mut set, &style, parent, list_item);
         // Style containment: what its subtree changes is its own.
-        let contained = style.rare.contain.contains(Contain::STYLE);
+        let contained = style.effective_contain().contains(Contain::STYLE);
         let outer_scope = self.contained_from;
         if contained {
             self.contained_from = self.instances.len();

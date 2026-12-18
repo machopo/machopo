@@ -148,6 +148,8 @@ pub enum LonghandId {
     Contain,
     ContainIntrinsicWidth,
     ContainIntrinsicHeight,
+    ContainerType,
+    ContainerName,
     Clip,
     ClipPath,
     FlexDirection,
@@ -550,7 +552,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 265] = [
+    pub const ALL: [Self; 267] = [
         Display,
         BoxSizing,
         Position,
@@ -645,6 +647,8 @@ impl LonghandId {
         Contain,
         ContainIntrinsicWidth,
         ContainIntrinsicHeight,
+        ContainerType,
+        ContainerName,
         Clip,
         ClipPath,
         FlexDirection,
@@ -935,6 +939,8 @@ impl LonghandId {
             "contain" => Contain,
             "contain-intrinsic-width" => ContainIntrinsicWidth,
             "contain-intrinsic-height" => ContainIntrinsicHeight,
+            "container-type" => ContainerType,
+            "container-name" => ContainerName,
             "clip" => Clip,
             "clip-path" => ClipPath,
             "flex-direction" => FlexDirection,
@@ -1209,6 +1215,8 @@ impl LonghandId {
             Contain => "contain",
             ContainIntrinsicWidth => "contain-intrinsic-width",
             ContainIntrinsicHeight => "contain-intrinsic-height",
+            ContainerType => "container-type",
+            ContainerName => "container-name",
             Clip => "clip",
             ClipPath => "clip-path",
             FlexDirection => "flex-direction",
@@ -2079,6 +2087,8 @@ impl LonghandId {
             WebkitBoxOrdinalGroup => Value::Integer(parse_positive_integer(input)?),
             Contain => Value::Contain(parse_contain(input)?),
             ContainIntrinsicWidth | ContainIntrinsicHeight => parse_contain_intrinsic_size(input)?,
+            ContainerType => Value::ContainerType(parse_container_type(input)?),
+            ContainerName => Value::ContainerName(parse_container_name(input)?),
             Clip => Value::Clip(crate::masking::parse_clip(input)?),
             ClipPath => Value::ClipPath(crate::masking::parse_clip_path(input)?),
             // `none | <integer [1,∞]>`.
@@ -3035,6 +3045,82 @@ pub(crate) fn contain_to_css(contain: computed_style::Contain, computed: bool, d
     dest.push_str(&words.join(" "));
 }
 
+/// Whether `ident` is a valid `<container-name>` `<custom-ident>` (CSS
+/// Conditional 5 § 2.1): rejects CSS-wide keywords, `default`, `none`, `and`,
+/// `or`, and `not` (ASCII case-insensitive).
+pub(crate) fn is_valid_container_name(ident: &str) -> bool {
+    !ident.eq_ignore_ascii_case("initial")
+        && !ident.eq_ignore_ascii_case("inherit")
+        && !ident.eq_ignore_ascii_case("unset")
+        && !ident.eq_ignore_ascii_case("revert")
+        && !ident.eq_ignore_ascii_case("revert-layer")
+        && !ident.eq_ignore_ascii_case("default")
+        && !ident.eq_ignore_ascii_case("none")
+        && !ident.eq_ignore_ascii_case("and")
+        && !ident.eq_ignore_ascii_case("or")
+        && !ident.eq_ignore_ascii_case("not")
+}
+
+/// Parses `container-type`: `normal | size | inline-size`.
+fn parse_container_type<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, computed_style::ContainerType> {
+    parse_keyword(input, |k| {
+        Some(match_ignore_ascii_case! { k,
+            "normal" => computed_style::ContainerType::Normal,
+            "inline-size" => computed_style::ContainerType::InlineSize,
+            "size" => computed_style::ContainerType::Size,
+            _ => return None,
+        })
+    })
+}
+
+/// Parses `container-name`: `none | <custom-ident>+`.
+fn parse_container_name<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, computed_style::ContainerName> {
+    if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+        return Ok(computed_style::ContainerName::None);
+    }
+    let first = input.expect_ident()?.clone();
+    if !is_valid_container_name(&first) {
+        return Err(input.new_custom_error(()));
+    }
+    let mut names: Vec<Arc<str>> = vec![Arc::from(first.as_ref())];
+    while let Ok(next) = input.try_parse(|i| -> ParseResult<'i, Arc<str>> {
+        let ident = i.expect_ident()?.clone();
+        if !is_valid_container_name(&ident) {
+            return Err(i.new_custom_error(()));
+        }
+        Ok(Arc::from(ident.as_ref()))
+    }) {
+        names.push(next);
+    }
+    Ok(computed_style::ContainerName::Names(names.into()))
+}
+
+pub(crate) fn container_type_name(kind: computed_style::ContainerType) -> &'static str {
+    match kind {
+        computed_style::ContainerType::Normal => "normal",
+        computed_style::ContainerType::InlineSize => "inline-size",
+        computed_style::ContainerType::Size => "size",
+    }
+}
+
+pub(crate) fn container_name_to_css(name: &computed_style::ContainerName, dest: &mut String) {
+    match name {
+        computed_style::ContainerName::None => dest.push_str("none"),
+        computed_style::ContainerName::Names(names) => {
+            for (i, ident) in names.iter().enumerate() {
+                if i > 0 {
+                    dest.push(' ');
+                }
+                let _ = cssparser::serialize_identifier(ident, dest);
+            }
+        }
+    }
+}
+
 /// `<integer [1,∞]>`: below 1 is invalid, a math function's result is
 /// clamped to 1 (css-values-4).
 fn parse_positive_integer<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, i32> {
@@ -3377,6 +3463,8 @@ pub enum Value {
     /// `-webkit-line-clamp`: `None` is `none`.
     LineClamp(Option<i32>),
     Contain(SpecifiedContain),
+    ContainerType(computed_style::ContainerType),
+    ContainerName(computed_style::ContainerName),
     /// `contain-intrinsic-*`: `false` is `none`, `true` is `auto none`.
     ContainIntrinsicNone(bool),
     /// `contain-intrinsic-*`: `<length>` (flat on `Value` to preserve niche layout).
@@ -3627,6 +3715,8 @@ impl Value {
             | Self::BoxAlign(_)
             | Self::LineClamp(_)
             | Self::Contain(_)
+            | Self::ContainerType(_)
+            | Self::ContainerName(_)
             | Self::ContainIntrinsicNone(_)
             | Self::FlexDirection(_)
             | Self::FlexWrap(_)
@@ -3886,6 +3976,8 @@ pub enum Shorthand {
     ListStyle,
     /// `contain-intrinsic-size`: width, then height (the same if omitted).
     ContainIntrinsicSize,
+    /// `container`: `<'container-name'> [ / <'container-type'> ]?`.
+    Container,
     /// `gap` (and its legacy name `grid-gap`): the row gap, then the
     /// column gap (the same if omitted).
     Gap,
@@ -3987,6 +4079,7 @@ impl Shorthand {
             "flex-flow" => Self::FlexFlow,
             "list-style" => Self::ListStyle,
             "contain-intrinsic-size" => Self::ContainIntrinsicSize,
+            "container" => Self::Container,
             "gap" | "grid-gap" => Self::Gap,
             "grid-row" => Self::GridLines(0),
             "grid-column" => Self::GridLines(1),
@@ -4034,6 +4127,7 @@ impl Shorthand {
             Self::FlexFlow => "flex-flow",
             Self::ListStyle => "list-style",
             Self::ContainIntrinsicSize => "contain-intrinsic-size",
+            Self::Container => "container",
             Self::Gap => "gap",
             Self::GridLines(i) => GRID_LINES_SHORTHANDS[usize::from(i)].0,
             Self::GridArea => "grid-area",
@@ -4055,7 +4149,7 @@ impl Shorthand {
     }
 
     /// Every shorthand, each once.
-    pub(crate) const ALL: [Self; 58] = [
+    pub(crate) const ALL: [Self; 59] = [
         Self::All,
         Self::Sides(0),
         Self::Sides(1),
@@ -4085,6 +4179,7 @@ impl Shorthand {
         Self::FlexFlow,
         Self::ListStyle,
         Self::ContainIntrinsicSize,
+        Self::Container,
         Self::Gap,
         Self::GridLines(0),
         Self::GridLines(1),
@@ -4226,6 +4321,10 @@ impl Shorthand {
             Self::ContainIntrinsicSize => {
                 f(ContainIntrinsicWidth);
                 f(ContainIntrinsicHeight);
+            }
+            Self::Container => {
+                f(ContainerName);
+                f(ContainerType);
             }
             Self::Gap => {
                 f(RowGap);
@@ -4539,6 +4638,15 @@ impl Shorthand {
                     .try_parse(|i| ContainIntrinsicHeight.parse_value(i))
                     .unwrap_or_else(|_| width.clone());
                 Ok(vec![width, height])
+            }
+            Self::Container => {
+                let name = parse_container_name(input)?;
+                let kind = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+                    parse_container_type(input)?
+                } else {
+                    computed_style::ContainerType::Normal
+                };
+                Ok(vec![Value::ContainerName(name), Value::ContainerType(kind)])
             }
             Self::Gap => {
                 let row = RowGap.parse_value(input)?;
@@ -5578,6 +5686,16 @@ pub fn apply(
             style.rare_mut().line_clamp = v.map(i32::unsigned_abs)
         }
         (Contain, Value::Contain(v)) => style.rare_mut().contain = v.compute(),
+        (ContainerType, Value::ContainerType(v)) => {
+            if style.rare.container_type != v {
+                style.rare_mut().container_type = v;
+            }
+        }
+        (ContainerName, Value::ContainerName(v)) => {
+            if style.rare.container_name != v {
+                style.rare_mut().container_name = v;
+            }
+        }
         (ContainIntrinsicWidth, Value::ContainIntrinsicNone(has_auto)) => {
             let computed = if has_auto {
                 computed_style::ContainIntrinsicSize::AutoNone
@@ -6209,6 +6327,16 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         WebkitBoxOrdinalGroup => to.rare_mut().box_ordinal_group = from.rare.box_ordinal_group,
         WebkitLineClamp => to.rare_mut().line_clamp = from.rare.line_clamp,
         Contain => to.rare_mut().contain = from.rare.contain,
+        ContainerType => {
+            if to.rare.container_type != from.rare.container_type {
+                to.rare_mut().container_type = from.rare.container_type;
+            }
+        }
+        ContainerName => {
+            if to.rare.container_name != from.rare.container_name {
+                to.rare_mut().container_name = from.rare.container_name.clone();
+            }
+        }
         ContainIntrinsicWidth => {
             if to.rare.contain_intrinsic_width != from.rare.contain_intrinsic_width {
                 to.rare_mut().contain_intrinsic_width = from.rare.contain_intrinsic_width;

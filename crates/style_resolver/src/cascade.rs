@@ -15,7 +15,10 @@ use css::CssPropertyValueSet;
 use css::StyleRule;
 use css::properties::{self, CssWideKeyword, Declaration, LonghandId, Value};
 use css::stylesheet::Origin;
-use css::values::{ComputeContext, FontMetricsLookup, RootFontMetrics, SpecifiedColor};
+use css::values::{
+    ComputeContext, ContainerUnitAxes, ContainerUnitSizes, FontMetricsLookup, RootFontMetrics,
+    SpecifiedColor,
+};
 use css::variables::{CustomDeclared, UnparsedValue, compute_custom_properties_with_rollback};
 use gfx::SizeF;
 
@@ -321,8 +324,8 @@ impl RevertCutoffs {
     }
 }
 
-/// Optional lazy font-metrics inputs for a cascade pass (`Default` on lock-free
-/// parallel workers and provider-less tests).
+/// Optional lazy font-metrics and size-container inputs for a cascade pass
+/// (`Default` on lock-free parallel workers and provider-less tests).
 #[derive(Clone, Copy, Default)]
 pub struct CascadeFonts<'a> {
     pub provider: Option<&'a dyn FontMetricsLookup>,
@@ -333,6 +336,13 @@ pub struct CascadeFonts<'a> {
         &'a computed_style::FontDescription,
         computed_style::LineHeight,
     )>,
+    /// Nearest eligible ancestor container sizes per axis for `cq*` length
+    /// units (`ContainerUnitSizes::NONE` when outside every size container,
+    /// falling back to the small viewport size).
+    pub container_sizes: ContainerUnitSizes,
+    /// Optional accumulator recording which `cq*` axes were evaluated during
+    /// this cascade for per-container invalidation tracking.
+    pub container_units_used: Option<&'a std::cell::Cell<ContainerUnitAxes>>,
 }
 
 impl<'a> CascadeFonts<'a> {
@@ -340,6 +350,8 @@ impl<'a> CascadeFonts<'a> {
         Self {
             provider: Some(provider),
             root_source: None,
+            container_sizes: ContainerUnitSizes::NONE,
+            container_units_used: None,
         }
     }
 }
@@ -1324,6 +1336,7 @@ fn cascade_as(
     let non_inherited_lh_used = std::cell::Cell::new(false);
     let inherited_root_font_metric_used = std::cell::Cell::new(false);
     let non_inherited_root_font_metric_used = std::cell::Cell::new(false);
+    let container_units_used = std::cell::Cell::new(ContainerUnitAxes::NONE);
     let needs_font_provider = std::cell::Cell::new(false);
     let needs_provider_cell = font_metrics.is_none().then_some(&needs_font_provider);
     let stage_a_root_source = if is_root {
@@ -1350,6 +1363,8 @@ fn cascade_as(
         root_font_metric_used: Some(&inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
         viewport: Some((env.viewport, &inherited_viewport_used)),
+        container_sizes: fonts.container_sizes,
+        container_units_used: Some(&container_units_used),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
         color_scheme: parent.used_color_scheme(),
@@ -1459,6 +1474,8 @@ fn cascade_as(
             root_font_metric_used: Some(&inherited_root_font_metric_used),
             needs_font_provider: needs_provider_cell,
             viewport: Some((env.viewport, &inherited_viewport_used)),
+            container_sizes: fonts.container_sizes,
+            container_units_used: Some(&container_units_used),
             system_colors: &env.system_colors,
             link_colors: env.link_colors,
             color_scheme: parent.used_color_scheme(),
@@ -1547,6 +1564,8 @@ fn cascade_as(
         root_font_metric_used: Some(&inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
         viewport: Some((env.viewport, &inherited_viewport_used)),
+        container_sizes: fonts.container_sizes,
+        container_units_used: Some(&container_units_used),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
         color_scheme: used_color_scheme,
@@ -1570,6 +1589,8 @@ fn cascade_as(
         root_font_metric_used: Some(&non_inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
         viewport: Some((env.viewport, &non_inherited_viewport_used)),
+        container_sizes: fonts.container_sizes,
+        container_units_used: Some(&container_units_used),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
         color_scheme: used_color_scheme,
@@ -1639,6 +1660,13 @@ fn cascade_as(
     if inherited_root_font_metric_used.get() || non_inherited_root_font_metric {
         unit_flags = unit_flags.union(UnitFlags::ROOT_FONT_METRIC);
     }
+    let used_container_axes = container_units_used.get();
+    if !used_container_axes.is_empty() {
+        unit_flags = unit_flags.union(UnitFlags::CONTAINER_UNITS);
+        if let Some(sink) = fonts.container_units_used {
+            sink.set(sink.get().union(used_container_axes));
+        }
+    }
     style.unit_flags = unit_flags;
     let mut deps: u16 = 0;
     if non_inherited_em_used.get() {
@@ -1693,6 +1721,7 @@ fn cascade_inherited_only(
     let inherited_viewport_used = std::cell::Cell::new(false);
     let inherited_font_metric_used = std::cell::Cell::new(false);
     let inherited_root_font_metric_used = std::cell::Cell::new(false);
+    let container_units_used = std::cell::Cell::new(ContainerUnitAxes::NONE);
     let needs_font_provider = std::cell::Cell::new(false);
     let needs_provider_cell = font_metrics.is_none().then_some(&needs_font_provider);
 
@@ -1714,6 +1743,8 @@ fn cascade_inherited_only(
         root_font_metric_used: Some(&inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
         viewport: Some((env.viewport, &inherited_viewport_used)),
+        container_sizes: fonts.container_sizes,
+        container_units_used: Some(&container_units_used),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
         color_scheme: parent.used_color_scheme(),
@@ -1761,6 +1792,8 @@ fn cascade_inherited_only(
             root_font_metric_used: Some(&inherited_root_font_metric_used),
             needs_font_provider: needs_provider_cell,
             viewport: Some((env.viewport, &inherited_viewport_used)),
+            container_sizes: fonts.container_sizes,
+            container_units_used: Some(&container_units_used),
             system_colors: &env.system_colors,
             link_colors: env.link_colors,
             color_scheme: parent.used_color_scheme(),
@@ -1794,6 +1827,8 @@ fn cascade_inherited_only(
         root_font_metric_used: Some(&inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
         viewport: Some((env.viewport, &inherited_viewport_used)),
+        container_sizes: fonts.container_sizes,
+        container_units_used: Some(&container_units_used),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
         color_scheme: style.used_color_scheme(),
@@ -1847,6 +1882,13 @@ fn cascade_inherited_only(
     }
     if inherited_root_font_metric_used.get() {
         inherited_flags = inherited_flags.union(UnitFlags::ROOT_FONT_METRIC);
+    }
+    let used_container_axes = container_units_used.get();
+    if !used_container_axes.is_empty() {
+        inherited_flags = inherited_flags.union(UnitFlags::CONTAINER_UNITS);
+        if let Some(sink) = fonts.container_units_used {
+            sink.set(sink.get().union(used_container_axes));
+        }
     }
     style.unit_flags = style.unit_flags.union(inherited_flags);
     needs_font_provider.get()
@@ -2598,7 +2640,7 @@ impl MatchedPropertiesCache {
     /// Backfills a [`PartialHit`] (for example from a shared L2 read-only
     /// lookup) into `self`'s main full-hit table.
     pub fn backfill_partial(&mut self, key: &CacheKey<'_, '_>, full_hash: u64, hit: &PartialHit) {
-        if hit.style.explicit_inheritance {
+        if hit.style.explicit_inheritance || hit.style.unit_flags.has_container_units() {
             return;
         }
         let main_entry = Arc::new(CacheEntry {
@@ -2795,7 +2837,7 @@ impl MatchedPropertiesCache {
         // same parent hit the main table in O(1) without touching the partial
         // table. Leave `partial_buckets` untouched: `template` already sits at
         // way 0 for this `(base_hash, dependency signature)`.
-        if !style.explicit_inheritance {
+        if !style.explicit_inheritance && !style.unit_flags.has_container_units() {
             let main_entry = Arc::new(CacheEntry {
                 blocks: template.blocks.clone(),
                 parent: key
@@ -2882,7 +2924,7 @@ impl MatchedPropertiesCache {
     }
 
     pub fn add_hashed(&mut self, key: &CacheKey<'_, '_>, hash: u64, style: &Arc<ComputedStyle>) {
-        if style.explicit_inheritance {
+        if style.explicit_inheritance || style.unit_flags.has_container_units() {
             return;
         }
         let entry = self.build_entry(key, style, 0);
@@ -2897,7 +2939,7 @@ impl MatchedPropertiesCache {
         style: &Arc<ComputedStyle>,
         cascade_flags: u16,
     ) {
-        if style.explicit_inheritance {
+        if style.explicit_inheritance || style.unit_flags.has_container_units() {
             return;
         }
         let mut flags = cascade_flags;
@@ -5740,5 +5782,205 @@ mod tests {
         )
         .expect("L2 full hit with main-thread metrics succeeds lock-free");
         assert!(Arc::ptr_eq(&s_worker, &s_main));
+    }
+
+    #[test]
+    fn container_units_bypass_mpc_and_record_axes() {
+        let parse_rule = |css: &str| {
+            let sheet = css::stylesheet::Stylesheet::parse(
+                css,
+                Origin::Author,
+                &mut css::stylesheet::ParseLog::default(),
+            );
+            match &sheet.rules[0] {
+                css::CssRule::Style(rule) => rule.clone(),
+                _ => panic!("expected style rule"),
+            }
+        };
+        fn rule_block(rule: &Arc<StyleRule>, layer: u16, order: usize) -> Block<'_> {
+            (
+                CascadePriority {
+                    level: CascadePriority::LEVEL_AUTHOR_NORMAL,
+                    tree: CascadePriority::tree(0, false),
+                    style_attribute: false,
+                    layer: CascadePriority::layer(layer, false),
+                    specificity: 10,
+                    order,
+                },
+                &rule.block,
+                false,
+                BlockSource::Rule(&rule.block),
+            )
+        }
+        fn all_apply(_: LonghandId) -> bool {
+            true
+        }
+
+        let parent = Arc::new(ComputedStyle::initial());
+        let env = Environment {
+            viewport: SizeF::new(800.0, 600.0),
+            system_colors: gfx::SystemColors::DEFAULT,
+            link_colors: css::values::TextLinkColors::DEFAULT,
+            root_font: RootFontMetrics::fallback(16.0),
+            font_generation: (0, 0),
+        };
+        let mut cache = MatchedPropertiesCache::default();
+        cache.sync_environment(env);
+
+        // Rule using `cqw` resolves against `container_sizes`, sets
+        // `UnitFlags::CONTAINER_UNITS`, records axes, and stays out of MPC.
+        let rule = parse_rule(".cq { width: 10cqw; height: 20cqh; }");
+        let blocks = [rule_block(&rule, CascadePriority::UNLAYERED_LAYER, 0)];
+        let axes = std::cell::Cell::new(ContainerUnitAxes::NONE);
+        let s1 = cascade_blocks(
+            &blocks,
+            &parent,
+            &parent,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&parent),
+            Some(&mut cache),
+            CascadeFonts {
+                container_sizes: ContainerUnitSizes {
+                    inline: Some(200.0),
+                    block: Some(100.0),
+                },
+                container_units_used: Some(&axes),
+                ..CascadeFonts::default()
+            },
+        );
+        assert_eq!(
+            s1.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(20.0))
+        );
+        assert_eq!(
+            s1.box_data.height,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(20.0))
+        );
+        assert!(s1.unit_flags.has_container_units());
+        assert_eq!(axes.get(), ContainerUnitAxes::BOTH);
+        assert!(cache.is_empty(), "cq* styles must never enter MPC");
+
+        // Same rule under different container sizes must resolve fresh (no stale MPC hit).
+        let s2 = cascade_blocks(
+            &blocks,
+            &parent,
+            &parent,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&parent),
+            Some(&mut cache),
+            CascadeFonts {
+                container_sizes: ContainerUnitSizes {
+                    inline: Some(500.0),
+                    block: None,
+                },
+                ..CascadeFonts::default()
+            },
+        );
+        assert_eq!(
+            s2.box_data.width,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(50.0))
+        );
+        // `cqh` falls back to small viewport height (600px) when block is None.
+        assert_eq!(
+            s2.box_data.height,
+            computed_style::Size::LengthPercentage(LengthPercentage::Px(120.0))
+        );
+        assert!(s2.unit_flags.has_container_units());
+        assert!(s2.unit_flags.has_viewport());
+        assert!(cache.is_empty());
+
+        // Inherited `var()` expanding to `10cqw` via partial-hit path must not backfill MPC.
+        let r_inh = parse_rule(".inh { font-size: var(--fs); padding-left: 4px; }");
+        let b_inh = [rule_block(&r_inh, CascadePriority::UNLAYERED_LAYER, 0)];
+        let r_p_px = parse_rule(".p1 { --fs: 20px; }");
+        let p_px = cascade_blocks(
+            &[rule_block(&r_p_px, CascadePriority::UNLAYERED_LAYER, 0)],
+            &parent,
+            &parent,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&parent),
+            None,
+            CascadeFonts::default(),
+        );
+        let _seed = cascade_blocks(
+            &b_inh,
+            &p_px,
+            &p_px,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&p_px),
+            Some(&mut cache),
+            CascadeFonts::default(),
+        );
+        assert!(!cache.is_empty());
+
+        let r_p_cq = parse_rule(".p2 { --fs: 10cqw; }");
+        let p_cq = cascade_blocks(
+            &[rule_block(&r_p_cq, CascadePriority::UNLAYERED_LAYER, 0)],
+            &parent,
+            &parent,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&parent),
+            None,
+            CascadeFonts::default(),
+        );
+        let inh_axes = std::cell::Cell::new(ContainerUnitAxes::NONE);
+        let s_inh_1 = cascade_blocks(
+            &b_inh,
+            &p_cq,
+            &p_cq,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&p_cq),
+            Some(&mut cache),
+            CascadeFonts {
+                container_sizes: ContainerUnitSizes {
+                    inline: Some(300.0),
+                    block: None,
+                },
+                container_units_used: Some(&inh_axes),
+                ..CascadeFonts::default()
+            },
+        );
+        assert_eq!(s_inh_1.font.size, 30.0);
+        assert!(s_inh_1.unit_flags.has_container_units());
+        assert_eq!(inh_axes.get(), ContainerUnitAxes::INLINE);
+
+        // Next lookup with same `p_cq` but different container width must NOT full-hit `s_inh_1`!
+        let s_inh_2 = cascade_blocks(
+            &b_inh,
+            &p_cq,
+            &p_cq,
+            test_position(),
+            env,
+            all_apply,
+            None,
+            Some(&p_cq),
+            Some(&mut cache),
+            CascadeFonts {
+                container_sizes: ContainerUnitSizes {
+                    inline: Some(450.0),
+                    block: None,
+                },
+                ..CascadeFonts::default()
+            },
+        );
+        assert_eq!(s_inh_2.font.size, 45.0);
     }
 }

@@ -213,6 +213,10 @@ impl RuleSetInvalidation {
                         .iter()
                         .all(|rule| self.add_rule_in_context(rule, environment, parent))
             }
+            CssRule::Container(rule) => rule
+                .rules
+                .iter()
+                .all(|rule| self.add_rule_in_context(rule, environment, parent)),
             // Anonymous `@layer { ... }` blocks and `@layer a, b;` statements
             // may shift the cascade order of unchanged rules in other sheets:
             // conservatively style everything again. Named `@layer foo { ... }`
@@ -444,6 +448,7 @@ fn address(rule: &CssRule) -> *const () {
         CssRule::NestedDeclarations(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Media(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Supports(rule) => Arc::as_ptr(rule).cast(),
+        CssRule::Container(rule) => Arc::as_ptr(rule).cast(),
         CssRule::LayerBlock(rule) => Arc::as_ptr(rule).cast(),
         CssRule::LayerStatement(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Keyframes(rule) => Arc::as_ptr(rule).cast(),

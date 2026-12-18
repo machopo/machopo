@@ -186,6 +186,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "CSSConditionRule",
             "CSSMediaRule",
             "CSSSupportsRule",
+            "CSSContainerRule",
             "CSSLayerBlockRule",
             "CSSLayerStatementRule",
             "CSSKeyframesRule",
@@ -500,6 +501,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSConditionRule"
                 | "CSSMediaRule"
                 | "CSSSupportsRule"
+                | "CSSContainerRule"
                 | "CSSLayerBlockRule"
                 | "CSSLayerStatementRule"
                 | "CSSKeyframesRule"

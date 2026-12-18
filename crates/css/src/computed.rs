@@ -755,6 +755,10 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         WebkitBoxFlex => write_number(dest, style.rare.box_flex.into()),
         WebkitBoxOrdinalGroup => dest.push_str(&style.rare.box_ordinal_group.to_string()),
         Contain => crate::properties::contain_to_css(style.rare.contain, true, dest),
+        ContainerType => dest.push_str(crate::properties::container_type_name(
+            style.rare.container_type,
+        )),
+        ContainerName => crate::properties::container_name_to_css(&style.rare.container_name, dest),
         ContainIntrinsicWidth => {
             contain_intrinsic_size_to_css(style.rare.contain_intrinsic_width, dest)
         }

@@ -1606,6 +1606,13 @@ pub trait Front: DictFront {
         let _ = brands;
         unreachable!("a front end binding NavigatorUAData builds its brands")
     }
+    /// Returns the cached `FrozenArray<CSSContainerCondition>` for
+    /// `CSSContainerRule.conditions`.
+    fn finish_container_conditions(&mut self, conditions: Vec<ContainerConditionItem>) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = conditions;
+        unreachable!("a front end binding CSSContainerRule builds its conditions")
+    }
     /// Returns a `UADataValues` / `UALowEntropyJSON` dictionary object, or an
     /// immediately resolved `Promise<UADataValues>` when `as_promise` is true.
     fn finish_ua_data_values(&mut self, values: UaDataValues, as_promise: bool) {
@@ -10818,6 +10825,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             }
             dom::RuleKind::Media => const { crate::declare::interface_index("CSSMediaRule") },
             dom::RuleKind::Supports => const { crate::declare::interface_index("CSSSupportsRule") },
+            dom::RuleKind::Container => {
+                const { crate::declare::interface_index("CSSContainerRule") }
+            }
             dom::RuleKind::LayerBlock => {
                 const { crate::declare::interface_index("CSSLayerBlockRule") }
             }
@@ -12794,6 +12804,20 @@ pub struct UaBrands;
 impl RetType for UaBrands {
     const DESC: TypeDesc = TypeDesc::Any;
     finished_after!(Vec<BrandVersion>, finish_ua_brands);
+}
+
+/// One `CSSContainerCondition` dictionary item (`{ name, query }`).
+pub struct ContainerConditionItem {
+    pub name: String,
+    pub query: String,
+}
+
+/// `FrozenArray<CSSContainerCondition>` result (`CSSContainerRule.conditions`).
+pub struct ContainerConditions;
+
+impl RetType for ContainerConditions {
+    const DESC: TypeDesc = TypeDesc::FrozenArray("CSSContainerCondition");
+    finished_after!(Vec<ContainerConditionItem>, finish_container_conditions);
 }
 
 /// `UALowEntropyJSON` dictionary result (`NavigatorUAData.toJSON()`).

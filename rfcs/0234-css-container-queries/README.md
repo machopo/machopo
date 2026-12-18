@@ -1,7 +1,7 @@
 # RFC 0234：CSS Container Queries（尺寸容器查詢、`cq*` 單位與交錯式 Style／Layout）
 
 - 開始日期：2026-12-18
-- 狀態：👍 已接受：2026-12-18
+- 狀態：🚧 已排程：2026-12-18
 - 細節：無（主要設計比較與架構皆收錄於本檔）
 
 ## 摘要
@@ -72,7 +72,7 @@
 
 從行為面看：
 
-1. **隱含 Containment**：設了 `container-type: inline-size` 的元素自動套用 `inline-size`、`layout` 與 `style` containment；設了 `container-type: size` 的元素自動套用 `size`、`layout` 與 `style` containment。`getComputedStyle(el).contain` 仍回傳作者所設的值（預設 `"none"`）。
+1. **隱含 Containment**：依 CSS Conditional 5（CSSWG #10544）與釘選 WPT，設了 `container-type: inline-size` 的元素自動套用 `inline-size` 與 `style` containment 並建立獨立 formatting context（BFC）；設了 `container-type: size` 的元素自動套用 `size` 與 `style` containment 並建立獨立 formatting context。不套用完整 `layout` containment（因此 `position: absolute`/`fixed`、baseline 與可捲動溢出可正常穿透容器）。`getComputedStyle(el).contain` 仍回傳作者所設的值（預設 `"none"`）。
 2. **容器挑選規則**：
    - `@container` 沿 flat tree 往上找最近的容器（符合可選名稱與查詢所需軸向）；若該容器沒有合格的 size-contained principal box（如 `display: none`、`display: contents`、`display: inline`、table row/cell），查詢條件求值為 `unknown`（不跳過往外找）。
    - `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax` 則各軸獨立沿 flat tree 往上找最近的**合格**尺寸容器（跳過無 principal box 或未封閉該軸的容器），若均無則回退為視口尺寸。
@@ -85,7 +85,7 @@
 ### 1. 資料結構與記憶體預算（`computed_style`、`css`）
 
 - **`computed_style`**（`crates/computed_style/src/lib.rs`）：
-  - 新增 `ContainerType`（`#[repr(u8)]`: `Normal = 0`, `InlineSize = 1`, `Size = 2`，`size_of == 1`），提供 `implied_contain(self) -> Contain`（`Normal => NONE`、`InlineSize => INLINE_SIZE | LAYOUT | STYLE`、`Size => SIZE | LAYOUT | STYLE`）與 `is_size_container(self) -> bool`。
+  - 新增 `ContainerType`（`#[repr(u8)]`: `Normal = 0`, `InlineSize = 1`, `Size = 2`，`size_of == 1`），提供 `implied_contain(self) -> Contain`（依 CSSWG #10544：`Normal => NONE`、`InlineSize => INLINE_SIZE | STYLE`、`Size => SIZE | STYLE`；獨立 formatting context 於 `layout::box_style` 比照 `Display::FlowRoot` 設 `taffy::Contain::PAINT`，不套用完整 `Contain::LAYOUT`，使 `no-layout-containment-{abspos,fixedpos,baseline,scroll}` 與 `container-type-containment` 皆成立）與 `is_size_container(self) -> bool`。
   - 新增 `ContainerName`（`None` 或 `Names(Arc<[Arc<str>]>)`），置於 `RareNonInherited` 內，與 `container_type: ContainerType` 並列。因 `RareNonInherited` 置於 `Arc` 後方，`ComputedStyle` 本體維持 `<= 176 B` 不變，未設容器屬性的元素零額外配置。
   - 新增 `ComputedStyle::effective_contain(&self) -> Contain` 回傳 `self.rare.contain.union(self.rare.container_type.implied_contain())`。全 workspace 讀取實際套用 containment 的位置（`ComputedStyle::creates_stacking_context`、`layout::applied_containment`、`layout::applies_any_containment`、`layout::counters`、`layout::list_items`、`layout::replaced`）改讀 `effective_contain()`；序列化 `contain` 屬性則維持讀取 `style.rare.contain`。
   - 於既有 `UnitFlags(u8)`（目前使用 bit 0–2）新增 bit 3：`pub const CONTAINER_UNITS: Self = Self(1 << 3)`，零位元組膨脹。
@@ -250,7 +250,7 @@
 2. **Style 與 Layout 交錯執行架構（2A）**：採單趟真交錯回呼（`layout` 定義極窄 `ContainerLayoutCallback` trait，預排版跳過待排版合格容器子樹，`BoxTree::lay_out_box` 解出容器 content-box 尺寸後同步回呼 `StyleEngine::recalc_container_subtree` ＋ `BoxTree::update_container_subtree` 再一次排完子樹；對照 Blink）；不選 2B（`FrameView` 多趟收斂迴圈會讓 `inline-size` 容器自動高度重排、深度 $k$ 嵌套需 $k+1$ 趟並易違反單一 style change event）。
 3. **`@container` 在 `RuleSet`／`RuleIndex` 的表示與失效策略（3A）**：利用 `ActiveRule` 既有 2 bytes 對齊空位存放 `container_query: u16`（維持 `ActiveRule == 16 B`）、`RuleSet::container_queries` 鏈結共享前綴、`RuleSet` 跨容器縮放保持不可變並於比對時即時求值，搭配每容器 `ContainerQueryEvaluator` 快取（未跨斷點且無 `cq*` 依賴時 O(1) 零子樹重算）；不選 3B（不重建容器專屬 `RuleSet`，亦不省略每容器查詢快取）。
 4. **`getComputedStyle`、MPC 與平行 Style 策略（4A）**：`getComputedStyle` 僅在文件含 size container 且目標／祖先涉及容器或待決狀態時條件升級排版（無容器頁面維持純 style-only）；`UnitFlags::CONTAINER_UNITS`（0 B 增肥）排除 `cq*` 樣式寫入 MPC（非 `cq*` 之 `@container` 樣式仍命中 MPC）；`StylePool` `FlatTree` 遇容器標記 `DelegateSubtree` 委派主執行緒（無容器頁面維持 100% 平行）；不選 4B。
-5. **`container-type` 隱含 Containment 與不合格容器行為（5A）**：對齊釘選 WPT，`container-type: inline-size` 隱含 `inline-size | layout | style`、`size` 隱含 `size | layout | style`（經 `ComputedStyle::effective_contain()`，不改動 `getComputedStyle(el).contain`）；`@container` 選中不合格容器得 `unknown`（不外溢跳過），`cq*` 單位跳過不合格容器續找外層並最終回退視口；不選 5B（不省略 `Contain::STYLE`）。
+5. **`container-type` 隱含 Containment 與不合格容器行為（5A）**：對齊釘選 WPT（含 CSSWG #10544 之 `no-layout-containment-*` 與 `container-type-containment`），`container-type: inline-size` 隱含 `inline-size | style`、`size` 隱含 `size | style`（經 `ComputedStyle::effective_contain()`，不改動 `getComputedStyle(el).contain`）並於 `layout` 建立獨立 formatting context（不套用完整 `layout` containment，保留 abspos/fixedpos、baseline 與 scrollable overflow 傳播）；`@container` 選中不合格容器得 `unknown`（不外溢跳過），`cq*` 單位跳過不合格容器續找外層並最終回退視口；不選 5B（不省略 `Contain::STYLE`）。（2026-12-18 實作第 1 階段盤點釘選 WPT `no-layout-containment-{abspos,fixedpos,baseline,scroll}.html` 後，將原先初擬之隱含 `layout` containment 精確化為「獨立 formatting context ＋ `size`/`inline-size` ＋ `style` containment」。）
 
 ## 待決定
 

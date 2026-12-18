@@ -491,6 +491,9 @@ impl CssAgent {
                     types.push("SupportsRule");
                     rules = &group.rules;
                 }
+                CssRule::Container(group) => {
+                    rules = &group.rules;
+                }
                 CssRule::LayerBlock(group) => {
                     rules = &group.rules;
                 }
@@ -1484,6 +1487,7 @@ fn rule_path(rules: &[CssRule], target: &style::ExplainedRule) -> Option<Vec<usi
             CssRule::Style(group) => &group.rules,
             CssRule::Media(group) => &group.rules,
             CssRule::Supports(group) => &group.rules,
+            CssRule::Container(group) => &group.rules,
             CssRule::LayerBlock(group) => &group.rules,
             _ => continue,
         };
@@ -1504,6 +1508,7 @@ fn keyframes_path(rules: &[CssRule], target: &Arc<css::KeyframesRule>) -> Option
             }
             CssRule::Media(group) => &group.rules,
             CssRule::Supports(group) => &group.rules,
+            CssRule::Container(group) => &group.rules,
             CssRule::LayerBlock(group) => &group.rules,
             _ => continue,
         };

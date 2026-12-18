@@ -19,6 +19,7 @@ use selectors::parser::{ParseRelative, SelectorParseErrorKind};
 use computed_style::AnimationName;
 
 use crate::animation::{animation_name_to_css, is_reserved};
+use crate::container::ContainerQueryList;
 use crate::css_url_data::UrlContext;
 use crate::font_face::FontFaceRule;
 use crate::inspector::{Recorder, SourceRule, SourceRuleKind};
@@ -56,6 +57,7 @@ pub enum CssRule {
     NestedDeclarations(Arc<NestedDeclarationsRule>),
     Media(Arc<MediaRule>),
     Supports(Arc<SupportsRule>),
+    Container(Arc<ContainerRule>),
     LayerBlock(Arc<LayerBlockRule>),
     LayerStatement(Arc<LayerStatementRule>),
     Keyframes(Arc<KeyframesRule>),
@@ -72,6 +74,7 @@ pub fn rules_use_font_metric_media(rules: &[CssRule]) -> bool {
             media.media.uses_font_metrics() || rules_use_font_metric_media(&media.rules)
         }
         CssRule::Supports(supports) => rules_use_font_metric_media(&supports.rules),
+        CssRule::Container(container) => rules_use_font_metric_media(&container.rules),
         CssRule::LayerBlock(layer) => rules_use_font_metric_media(&layer.rules),
         CssRule::Style(style) => rules_use_font_metric_media(&style.rules),
         CssRule::NestedDeclarations(_)
@@ -182,6 +185,13 @@ pub struct SupportsRule {
     pub rules: Vec<CssRule>,
 }
 
+/// `@container` (Blink's `StyleRuleContainer`): its rules apply dynamically
+/// against each element's selected ancestor query container(s).
+pub struct ContainerRule {
+    pub query: Arc<ContainerQueryList>,
+    pub rules: Vec<CssRule>,
+}
+
 /// `@keyframes` (Blink's `StyleRuleKeyframes`): a name, and its keyframes
 /// in the order written.
 pub struct KeyframesRule {
@@ -244,6 +254,7 @@ impl CssRule {
             (Self::NestedDeclarations(a), Self::NestedDeclarations(b)) => Arc::ptr_eq(a, b),
             (Self::Media(a), Self::Media(b)) => Arc::ptr_eq(a, b),
             (Self::Supports(a), Self::Supports(b)) => Arc::ptr_eq(a, b),
+            (Self::Container(a), Self::Container(b)) => Arc::ptr_eq(a, b),
             (Self::LayerBlock(a), Self::LayerBlock(b)) => Arc::ptr_eq(a, b),
             (Self::LayerStatement(a), Self::LayerStatement(b)) => Arc::ptr_eq(a, b),
             (Self::Keyframes(a), Self::Keyframes(b)) => Arc::ptr_eq(a, b),
@@ -285,6 +296,14 @@ impl CssRule {
         }
     }
 
+    /// The `@container` rule it is; `None` for any other rule.
+    pub fn as_container(&self) -> Option<&Arc<ContainerRule>> {
+        match self {
+            Self::Container(rule) => Some(rule),
+            _ => None,
+        }
+    }
+
     /// `cssText` (CSSOM's "serialize a CSS rule", as Blink writes it).
     pub fn css_text(&self) -> String {
         match self {
@@ -297,6 +316,11 @@ impl CssRule {
             }
             Self::Supports(rule) => {
                 let mut out = format!("@supports {}", rule.condition);
+                write_child_rules(&rule.rules, &mut out);
+                out
+            }
+            Self::Container(rule) => {
+                let mut out = format!("@container {}", rule.query.to_css());
                 write_child_rules(&rule.rules, &mut out);
                 out
             }
@@ -351,6 +375,7 @@ impl CssRule {
             | Self::FontFace(_) => None,
             Self::Media(rule) => Some(rule.media.to_css()),
             Self::Supports(rule) => Some(rule.condition.clone()),
+            Self::Container(rule) => Some(rule.query.to_css()),
         }
     }
 
@@ -366,6 +391,7 @@ impl CssRule {
             Self::Style(rule) => Some(&rule.rules),
             Self::Media(rule) => Some(&rule.rules),
             Self::Supports(rule) => Some(&rule.rules),
+            Self::Container(rule) => Some(&rule.rules),
             Self::LayerBlock(rule) => Some(&rule.rules),
             Self::Keyframes(rule) => Some(&rule.rules),
         }
@@ -400,6 +426,10 @@ impl CssRule {
             Self::Supports(rule) => Self::Supports(Arc::new(SupportsRule {
                 condition: rule.condition.clone(),
                 supported: rule.supported,
+                rules,
+            })),
+            Self::Container(rule) => Self::Container(Arc::new(ContainerRule {
+                query: rule.query.clone(),
                 rules,
             })),
             Self::LayerBlock(rule) => Self::LayerBlock(Arc::new(LayerBlockRule {
@@ -905,6 +935,11 @@ fn resolve_rule_urls(rules: &mut [CssRule], base: &UrlContext) {
                 resolve_rule_urls(&mut rules, base);
                 *rule = rule.with_child_rules(rules);
             }
+            CssRule::Container(container) if has_unresolved_urls(&container.rules) => {
+                let mut rules = container.rules.clone();
+                resolve_rule_urls(&mut rules, base);
+                *rule = rule.with_child_rules(rules);
+            }
             CssRule::LayerBlock(layer) if has_unresolved_urls(&layer.rules) => {
                 let mut rules = layer.rules.clone();
                 resolve_rule_urls(&mut rules, base);
@@ -935,6 +970,7 @@ fn has_unresolved_urls(rules: &[CssRule]) -> bool {
         CssRule::Keyframe(keyframe) => keyframe.block.has_unresolved_urls(),
         CssRule::Media(media) => has_unresolved_urls(&media.rules),
         CssRule::Supports(supports) => has_unresolved_urls(&supports.rules),
+        CssRule::Container(container) => has_unresolved_urls(&container.rules),
         CssRule::LayerBlock(layer) => has_unresolved_urls(&layer.rules),
         CssRule::LayerStatement(_) => false,
         CssRule::Keyframes(keyframes) => has_unresolved_urls(&keyframes.rules),
@@ -1126,6 +1162,7 @@ impl Stylesheet {
                     }
                     CssRule::Media(media) => stack.push(media.rules.iter()),
                     CssRule::Supports(supports) => stack.push(supports.rules.iter()),
+                    CssRule::Container(container) => stack.push(container.rules.iter()),
                     CssRule::LayerBlock(layer) => stack.push(layer.rules.iter()),
                     CssRule::NestedDeclarations(_)
                     | CssRule::LayerStatement(_)
@@ -1524,6 +1561,13 @@ impl<'i> AtRuleParser<'i> for NestedBodyParser<'_> {
                 )),
                 Err(_) => Err(input.new_error(BasicParseErrorKind::AtRuleBodyInvalid)),
             },
+            "container" => ContainerQueryList::parse_from(input)
+                .and_then(|query| {
+                    input.expect_exhausted()?;
+                    Ok(query)
+                })
+                .map(AtRulePrelude::Container)
+                .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid)),
             "layer" => {
                 let names = if input.is_exhausted() {
                     Vec::new()
@@ -1562,6 +1606,7 @@ impl<'i> AtRuleParser<'i> for NestedBodyParser<'_> {
                     match prelude {
                         AtRulePrelude::Media(_) => SourceRuleKind::Media,
                         AtRulePrelude::Supports(..) => SourceRuleKind::Supports,
+                        AtRulePrelude::Container(_) => SourceRuleKind::Container,
                         AtRulePrelude::Layer(_) => SourceRuleKind::LayerBlock,
                         AtRulePrelude::Keyframes(_) | AtRulePrelude::FontFace => {
                             unreachable!("rejected in parse_prelude")
@@ -1603,6 +1648,10 @@ impl<'i> AtRuleParser<'i> for NestedBodyParser<'_> {
                     rules,
                 }))
             }
+            AtRulePrelude::Container(query) => CssRule::Container(Arc::new(ContainerRule {
+                query: Arc::new(query),
+                rules,
+            })),
             AtRulePrelude::Layer(mut names) => CssRule::LayerBlock(Arc::new(LayerBlockRule {
                 name: names.pop(),
                 rules,
@@ -1629,6 +1678,7 @@ enum AtRulePrelude {
     Media(MediaQueryList),
     /// The condition as written, and whether it holds.
     Supports(String, bool),
+    Container(ContainerQueryList),
     /// Zero names (`@layer { ... }`), one name (block or statement), or
     /// multiple names (statement only; rejected in `parse_block`).
     Layer(Vec<LayerName>),
@@ -1637,8 +1687,8 @@ enum AtRulePrelude {
     FontFace,
 }
 
-/// `@media`, `@supports`, `@layer`, `@keyframes` and `@font-face`; every other
-/// at-rule is rejected.
+/// `@media`, `@supports`, `@container`, `@layer`, `@keyframes` and `@font-face`;
+/// every other at-rule is rejected.
 impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
     type Prelude = AtRulePrelude;
     type AtRule = CssRule;
@@ -1664,6 +1714,13 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                 )),
                 Err(_) => Err(input.new_error(BasicParseErrorKind::AtRuleBodyInvalid)),
             },
+            "container" => ContainerQueryList::parse_from(input)
+                .and_then(|query| {
+                    input.expect_exhausted()?;
+                    Ok(query)
+                })
+                .map(AtRulePrelude::Container)
+                .map_err(|_| input.new_error(BasicParseErrorKind::AtRuleBodyInvalid)),
             "layer" => {
                 let names = if input.is_exhausted() {
                     Vec::new()
@@ -1763,6 +1820,7 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                     match prelude {
                         AtRulePrelude::Media(_) => SourceRuleKind::Media,
                         AtRulePrelude::Supports(..) => SourceRuleKind::Supports,
+                        AtRulePrelude::Container(_) => SourceRuleKind::Container,
                         AtRulePrelude::Layer(_) => SourceRuleKind::LayerBlock,
                         AtRulePrelude::Keyframes(_) | AtRulePrelude::FontFace => {
                             unreachable!("parsed above")
@@ -1797,6 +1855,10 @@ impl<'i> AtRuleParser<'i> for TopLevelParser<'_> {
                     rules,
                 }))
             }
+            AtRulePrelude::Container(query) => CssRule::Container(Arc::new(ContainerRule {
+                query: Arc::new(query),
+                rules,
+            })),
             AtRulePrelude::Layer(mut names) => CssRule::LayerBlock(Arc::new(LayerBlockRule {
                 name: names.pop(),
                 rules,

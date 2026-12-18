@@ -140,7 +140,9 @@ pub(crate) fn regular_of(
     pseudo_style: impl Fn(PseudoId) -> Option<std::sync::Arc<ComputedStyle>>,
 ) -> bool {
     let item = style.display == Display::ListItem;
-    !style.rare.contain.contains(computed_style::Contain::STYLE)
+    !style
+        .effective_contain()
+        .contains(computed_style::Contain::STYLE)
         && (item || !changes_list_item(style))
         && !shows_list_item(style)
         && [PseudoId::Before, PseudoId::After, PseudoId::Marker]

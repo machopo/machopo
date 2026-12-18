@@ -617,10 +617,10 @@ fn length(value: f32, unit: &str) -> Option<(f32, LengthKind)> {
         "q" => (value * 96.0 / 101.6, LengthKind::Px),
         "pt" => (value * 96.0 / 72.0, LengthKind::Px),
         "pc" => (value * 16.0, LengthKind::Px),
-        "vw" | "svw" | "lvw" | "dvw" => (value, LengthKind::Vw),
-        "vh" | "svh" | "lvh" | "dvh" => (value, LengthKind::Vh),
-        "vmin" | "svmin" | "lvmin" | "dvmin" => (value, LengthKind::Vmin),
-        "vmax" | "svmax" | "lvmax" | "dvmax" => (value, LengthKind::Vmax),
+        "vw" | "svw" | "lvw" | "dvw" | "cqw" | "cqi" => (value, LengthKind::Vw),
+        "vh" | "svh" | "lvh" | "dvh" | "cqh" | "cqb" => (value, LengthKind::Vh),
+        "vmin" | "svmin" | "lvmin" | "dvmin" | "cqmin" => (value, LengthKind::Vmin),
+        "vmax" | "svmax" | "lvmax" | "dvmax" | "cqmax" => (value, LengthKind::Vmax),
         _ => return None,
     })
 }

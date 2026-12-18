@@ -34,6 +34,7 @@ pub enum SourceRuleKind {
     NestedDeclarations,
     Media,
     Supports,
+    Container,
     LayerBlock,
     LayerStatement,
     Keyframes,

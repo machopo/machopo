@@ -59,8 +59,10 @@ impl LonghandId {
             | AnimationTimeline
             | AnimationRangeStart
             | AnimationRangeEnd
-            // css-contain 2: not animatable, so keyframes leave it out.
+            // css-contain 2 / css-conditional 5: not animatable, so keyframes leave them out.
             | Contain
+            | ContainerType
+            | ContainerName
             // css-writing-modes 4: not animatable.
             | Direction
             | UnicodeBidi => AnimationType::NotAnimatable,
@@ -296,6 +298,8 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | Direction
         | UnicodeBidi
         | Contain
+        | ContainerType
+        | ContainerName
         | ListStyleImage
         | TransitionProperty
         | TransitionDuration
@@ -646,6 +650,8 @@ discrete!(
     u32,
     Option<u32>,
     computed_style::Contain,
+    computed_style::ContainerType,
+    computed_style::ContainerName,
 );
 
 fn lerp(a: f64, b: f64, progress: f64) -> f64 {
@@ -2455,6 +2461,8 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         WebkitBoxOrdinalGroup => field!(rare.box_ordinal_group),
         WebkitLineClamp => field!(rare.line_clamp),
         Contain => field!(rare.contain),
+        ContainerType => field!(rare.container_type),
+        ContainerName => field!(rare.container_name),
         ContainIntrinsicWidth => field!(rare.contain_intrinsic_width),
         ContainIntrinsicHeight => field!(rare.contain_intrinsic_height),
         FlexDirection => field!(flex.flex_direction),

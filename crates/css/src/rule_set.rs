@@ -271,19 +271,36 @@ fn assign_post_order(tree: &CascadeLayerTree, id: u16, out: &mut [u16], next: &m
 
 /// An active declaration block in a set, with the index of the sheet it came
 /// from (of those the set was made of), for what its `url()`s resolve against,
-/// and its local cascade layer index (`0` = unlayered implicit root).
+/// its local cascade layer index (`0` = unlayered implicit root), and its
+/// enclosing `@container` query chain handle (`0` = none, `1..=u16::MAX-1` =
+/// 1-based index into `RuleSet::container_queries`, `u16::MAX` = lookup in
+/// `RuleSet::container_query_overflow`).
 ///
 /// Holds [`CssPropertyValueSet`] directly rather than [`StyleRule`] so both
 /// style rules and `CSSNestedDeclarations` share one 16-byte hot-path entry;
-/// rule provenance (`origins`) and nested expanded selectors live in cold side
-/// tables on [`RuleSet`].
+/// `container_query` occupies the existing 2-byte struct tail padding.
 pub struct ActiveRule {
     pub block: Arc<CssPropertyValueSet>,
     pub sheet: u32,
     pub local_layer: u16,
+    pub container_query: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<ActiveRule>() == 16);
+
+/// Sentinel in [`ActiveRule::container_query`] indicating that the 1-based
+/// index into [`RuleSet::container_queries`] is stored in
+/// `RuleSet::container_query_overflow` keyed by `rule_index`.
+const CONTAINER_QUERY_OVERFLOW: u16 = u16::MAX;
+
+/// One node in a linked `@container` ancestor chain stored on [`RuleSet`].
+/// Nested `@container` blocks share outer prefixes via `parent` (`0` = root).
+#[derive(Clone)]
+pub struct ContainerQueryNode {
+    /// 1-based index of the enclosing `@container` node, or `0` if outermost.
+    pub parent: u32,
+    pub query: Arc<crate::container::ContainerQueryList>,
+}
 
 /// Which stylesheet rule produced an [`ActiveRule`], for `explain()` and
 /// DevTools (`CSS.getMatchedStylesForNode`). Kept parallel to `RuleSet::rules`
@@ -431,6 +448,12 @@ pub struct RuleSet {
     font_faces: Vec<ActiveFontFace>,
     /// Local cascade layer tree for `@layer` rules active in this set.
     layers: CascadeLayerTree,
+    /// Linked `@container` query chains referenced by [`ActiveRule::container_query`].
+    /// Empty (zero allocation) for stylesheets without `@container` rules.
+    container_queries: Vec<ContainerQueryNode>,
+    /// Overflow map when a sheet has `>= u16::MAX` distinct `@container` blocks,
+    /// mapping `rule_index` to its 1-based index into `container_queries`.
+    container_query_overflow: FxHashMap<u32, u32>,
 }
 
 impl RuleSet {
@@ -438,7 +461,7 @@ impl RuleSet {
     pub fn new<'a>(rules: impl IntoIterator<Item = &'a Arc<StyleRule>>) -> Self {
         let mut set = Self::default();
         for rule in rules {
-            set.add_style_rule(rule, 0, 0, None);
+            set.add_style_rule(rule, 0, 0, 0, None);
         }
         set
     }
@@ -447,7 +470,7 @@ impl RuleSet {
     /// declaration runs, and those of the group rules whose conditions hold in
     /// `environment` (Blink's `RuleSet::AddChildRules`).
     pub fn add_rules(&mut self, rules: &[CssRule], environment: &MediaEnvironment, sheet: u32) {
-        self.add_rules_in_layer(rules, environment, sheet, 0, None);
+        self.add_rules_in_layer(rules, environment, sheet, 0, 0, None);
     }
 
     fn add_rules_in_layer(
@@ -456,12 +479,14 @@ impl RuleSet {
         environment: &MediaEnvironment,
         sheet: u32,
         current_layer: u16,
+        current_container: u32,
         parent: Option<&NestingParent<'_>>,
     ) {
         for rule in rules {
             match rule {
                 CssRule::Style(rule) => {
-                    let expanded = self.add_style_rule(rule, sheet, current_layer, parent);
+                    let expanded =
+                        self.add_style_rule(rule, sheet, current_layer, current_container, parent);
                     if !rule.rules.is_empty() {
                         let child_parent = NestingParent {
                             owner: rule,
@@ -472,13 +497,20 @@ impl RuleSet {
                             environment,
                             sheet,
                             current_layer,
+                            current_container,
                             Some(&child_parent),
                         );
                     }
                 }
                 CssRule::NestedDeclarations(decl) => {
                     if let Some(parent) = parent {
-                        self.add_nested_declarations(decl, sheet, current_layer, parent);
+                        self.add_nested_declarations(
+                            decl,
+                            sheet,
+                            current_layer,
+                            current_container,
+                            parent,
+                        );
                     }
                 }
                 CssRule::Media(media) => {
@@ -488,6 +520,7 @@ impl RuleSet {
                             environment,
                             sheet,
                             current_layer,
+                            current_container,
                             parent,
                         );
                     }
@@ -499,9 +532,26 @@ impl RuleSet {
                             environment,
                             sheet,
                             current_layer,
+                            current_container,
                             parent,
                         );
                     }
+                }
+                CssRule::Container(container) => {
+                    self.container_queries.push(ContainerQueryNode {
+                        parent: current_container,
+                        query: container.query.clone(),
+                    });
+                    let sub_container =
+                        u32::try_from(self.container_queries.len()).unwrap_or(u32::MAX);
+                    self.add_rules_in_layer(
+                        &container.rules,
+                        environment,
+                        sheet,
+                        current_layer,
+                        sub_container,
+                        parent,
+                    );
                 }
                 CssRule::LayerStatement(statement) => {
                     for name in statement.names.iter() {
@@ -513,7 +563,14 @@ impl RuleSet {
                         Some(name) => self.layers.get_or_add_named(current_layer, name.segments()),
                         None => self.layers.add_anonymous(current_layer),
                     };
-                    self.add_rules_in_layer(&layer.rules, environment, sheet, sub_layer, parent);
+                    self.add_rules_in_layer(
+                        &layer.rules,
+                        environment,
+                        sheet,
+                        sub_layer,
+                        current_container,
+                        parent,
+                    );
                 }
                 CssRule::Keyframes(keyframes) => {
                     let entries = self.keyframes.entry(keyframes.name.clone()).or_default();
@@ -624,6 +681,54 @@ impl RuleSet {
         !self.font_faces.is_empty()
     }
 
+    /// Whether any rule in this set is enclosed in an `@container` block.
+    #[inline]
+    pub fn has_container_queries(&self) -> bool {
+        !self.container_queries.is_empty()
+    }
+
+    /// Returns the 1-based [`ContainerQueryNode`] index for `rule_index`, or
+    /// `None` if that rule has no enclosing `@container` block.
+    #[inline]
+    pub fn container_query_id(&self, rule_index: usize) -> Option<u32> {
+        let raw = self.rules[rule_index].container_query;
+        if raw == 0 {
+            None
+        } else if raw == CONTAINER_QUERY_OVERFLOW {
+            u32::try_from(rule_index)
+                .ok()
+                .and_then(|key| self.container_query_overflow.get(&key).copied())
+        } else {
+            Some(u32::from(raw))
+        }
+    }
+
+    /// Returns the [`ContainerQueryNode`] for 1-based `id`.
+    #[inline]
+    pub fn container_query_node(&self, id: u32) -> &ContainerQueryNode {
+        &self.container_queries[id.saturating_sub(1) as usize]
+    }
+
+    /// Encodes a 1-based `container_id` (`0` = none) into `ActiveRule::container_query`,
+    /// spilling into `container_query_overflow` if `container_id >= u16::MAX`.
+    fn encode_container_query(&mut self, rule_index: u32, container_id: u32) -> u16 {
+        if container_id == 0 {
+            0
+        } else if container_id < u32::from(CONTAINER_QUERY_OVERFLOW) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "checked strictly less than u16::MAX"
+            )]
+            {
+                container_id as u16
+            }
+        } else {
+            self.container_query_overflow
+                .insert(rule_index, container_id);
+            CONTAINER_QUERY_OVERFLOW
+        }
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "rules and a rule's selectors are parsed from text in memory: fewer than \
@@ -634,6 +739,7 @@ impl RuleSet {
         rule: &Arc<StyleRule>,
         sheet: u32,
         local_layer: u16,
+        current_container: u32,
         parent: Option<&NestingParent<'_>>,
     ) -> Option<Arc<SelectorList<Impl>>> {
         if cfg!(debug_assertions) {
@@ -652,10 +758,12 @@ impl RuleSet {
         if let Some(expanded) = &expanded {
             self.expanded_selectors.insert(rule_index, expanded.clone());
         }
+        let container_query = self.encode_container_query(rule_index, current_container);
         self.rules.push(ActiveRule {
             block: rule.block.clone(),
             sheet,
             local_layer,
+            container_query,
         });
         self.origins.push(ActiveRuleOrigin::Style(rule.clone()));
         expanded
@@ -671,6 +779,7 @@ impl RuleSet {
         decl: &Arc<NestedDeclarationsRule>,
         sheet: u32,
         local_layer: u16,
+        current_container: u32,
         parent: &NestingParent<'_>,
     ) {
         if cfg!(debug_assertions) {
@@ -685,10 +794,12 @@ impl RuleSet {
         if let Some(expanded) = &parent.expanded {
             self.expanded_selectors.insert(rule_index, expanded.clone());
         }
+        let container_query = self.encode_container_query(rule_index, current_container);
         self.rules.push(ActiveRule {
             block: decl.block.clone(),
             sheet,
             local_layer,
+            container_query,
         });
         self.origins.push(ActiveRuleOrigin::NestedDeclarations {
             rule: decl.clone(),

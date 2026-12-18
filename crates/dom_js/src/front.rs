@@ -1992,6 +1992,40 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         self.rv().set(array.into());
     }
 
+    pub(crate) fn finish_container_conditions(
+        &mut self,
+        conditions: Vec<dom_api::typed::ContainerConditionItem>,
+    ) {
+        let this = self.args.this();
+        let scope = self.scope.scope();
+        let key_name = templates::string(scope, "machopo:container-conditions");
+        let key = v8::Private::for_api(scope, Some(key_name));
+        if let Some(cached) = this
+            .get_private(scope, key)
+            .and_then(|val| v8::Local::<v8::Array>::try_from(val).ok())
+        {
+            self.rv().set(cached.into());
+            return;
+        }
+        let len = i32::try_from(conditions.len()).unwrap_or(i32::MAX);
+        let array = v8::Array::new(scope, len);
+        let name_key = templates::string(scope, "name");
+        let query_key = templates::string(scope, "query");
+        for (i, item) in conditions.iter().enumerate() {
+            let entry = v8::Object::new(scope);
+            let name_val = templates::string(scope, &item.name);
+            let query_val = templates::string(scope, &item.query);
+            entry.create_data_property(scope, name_key.into(), name_val.into());
+            entry.create_data_property(scope, query_key.into(), query_val.into());
+            if let Ok(index) = u32::try_from(i) {
+                array.set_index(scope, index, entry.into());
+            }
+        }
+        array.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+        this.set_private(scope, key, array.into());
+        self.rv().set(array.into());
+    }
+
     pub(crate) fn finish_ua_data_values(
         &mut self,
         values: dom_api::typed::UaDataValues,

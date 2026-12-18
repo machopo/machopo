@@ -3320,7 +3320,7 @@ fn match_flat_index<'t, 's>(
                     sink,
                 )
             };
-            if did_match {
+            if did_match && rules[cold.rule as usize].container_query == 0 {
                 if !cold.is_multi_selector() {
                     let active = &rules[cold.rule as usize];
                     let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
@@ -3495,7 +3495,7 @@ fn match_flat_marker_index<'t, 's>(
                 sink,
             )
         };
-        if did_match {
+        if did_match && rules[cold.rule as usize].container_query == 0 {
             if !cold.is_multi_selector() {
                 let active = &rules[cold.rule as usize];
                 let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);

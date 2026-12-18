@@ -125,6 +125,8 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Contain(crate::properties::SpecifiedContain::Each(v)) => {
             crate::properties::contain_to_css(*v, false, dest)
         }
+        Value::ContainerType(v) => keyword(dest, crate::properties::container_type_name(*v)),
+        Value::ContainerName(v) => crate::properties::container_name_to_css(v, dest),
         Value::ContainIntrinsicNone(false) => keyword(dest, "none"),
         Value::ContainIntrinsicNone(true) => dest.push_str("auto none"),
         Value::ContainIntrinsicLength(len) => len.to_css(dest),
@@ -379,6 +381,10 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
                 format!("{} {}", text(0), text(1))
             }
         }
+        Shorthand::Container => match values[1].0 {
+            Value::ContainerType(computed_style::ContainerType::Normal) => text(0),
+            _ => format!("{} / {}", text(0), text(1)),
+        },
         Shorthand::Flex => format!("{} {} {}", text(0), text(1), text(2)),
         Shorthand::FlexFlow => {
             let row = matches!(values[0].0, Value::FlexDirection(FlexDirection::Row));
