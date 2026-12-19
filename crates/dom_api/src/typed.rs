@@ -731,7 +731,7 @@ pub trait ScriptFront: Front {
         &mut self,
         request: &dom::FetchRequest,
         timeout: Option<std::time::Duration>,
-    ) -> crate::SyncXhrOutcome {
+    ) -> crate::SyncXhrAnswer {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = (request, timeout);
         unreachable!("a front end binding `XMLHttpRequest.send` performs sync fetches")
@@ -3075,9 +3075,9 @@ pub trait ScriptHost {
         &mut self,
         request: &dom::FetchRequest,
         timeout: Option<std::time::Duration>,
-    ) -> crate::SyncXhrOutcome {
+    ) -> crate::SyncXhrAnswer {
         let _ = (request, timeout);
-        crate::SyncXhrOutcome::NetworkError
+        crate::SyncXhrOutcome::NetworkError.into()
     }
 
     /// Throws `error` as the pending exception of the enclosing binding call
@@ -3894,7 +3894,7 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         &mut self,
         request: &dom::FetchRequest,
         timeout: Option<std::time::Duration>,
-    ) -> crate::SyncXhrOutcome {
+    ) -> crate::SyncXhrAnswer {
         self.0.fetch_xhr_sync(request, timeout)
     }
 

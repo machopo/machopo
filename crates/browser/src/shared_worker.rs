@@ -387,6 +387,7 @@ impl SharedWorkerService {
                     upload_body: None,
                     client_hints,
                     top_frame: None,
+                    redirect_check: None,
                 },
                 AtRedirects::Follow,
                 script_client,

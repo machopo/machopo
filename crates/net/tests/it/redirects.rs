@@ -2,14 +2,16 @@
 //! handle follows it, against a local test server.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
 use net::test_server::{Route, TestServer};
-use net::{LoadHandle, NetworkContext, NetworkContextParams};
+use net::{AtRedirects, LoadHandle, LoadOptions, NetworkContext, NetworkContextParams};
 use protocol::BigBuffer;
 use protocol::network::{
-    LoadResult, RedirectInfo, RequestBody, RequestDestination, ResourceRequest, Upload,
+    LoadResult, NetError, NetErrorCode, RedirectInfo, RequestBody, RequestDestination,
+    ResourceRequest, Upload,
 };
 
 /// How long to watch for something that mustn't happen.
@@ -227,7 +229,7 @@ fn a_detached_load_follows_its_redirects_itself() {
     std::thread::sleep(QUIET);
     assert_eq!(paths(&server), ["/a"], "waiting at the first");
     let Load { handle, done, .. } = load;
-    handle.detach();
+    handle.detach(None);
     let result = done
         .recv_timeout(Duration::from_secs(30))
         .expect("the load ends");
@@ -237,11 +239,140 @@ fn a_detached_load_follows_its_redirects_itself() {
     // Detached before it reaches any.
     let server = server_of_two();
     let Load { handle, done, .. } = start(&network, get(&server.url("/a")));
-    handle.detach();
+    handle.detach(None);
     done.recv_timeout(Duration::from_secs(30))
         .expect("the load ends")
         .unwrap();
     assert_eq!(paths(&server), ["/a", "/b"]);
+}
+
+/// What a check was asked of, in order, kept by the test.
+type Asked = Arc<Mutex<Vec<String>>>;
+
+/// A redirect check that keeps the path of each URL it is asked of, and
+/// refuses one whose path is `refused`, as the browser's check refuses a
+/// URL a policy doesn't allow.
+fn refusing(refused: &'static str) -> (net::RedirectCheck, Asked) {
+    let asked = Asked::default();
+    let kept = asked.clone();
+    let check: net::RedirectCheck = Box::new(move |next: &url::Url| {
+        kept.lock().unwrap().push(next.path().to_owned());
+        if next.path() == refused {
+            return Err(NetError::new(NetErrorCode::BlockedByCsp, next.as_str()));
+        }
+        Ok(())
+    });
+    (check, asked)
+}
+
+fn with_check(check: net::RedirectCheck) -> LoadOptions {
+    LoadOptions {
+        redirect_check: Some(check),
+        ..LoadOptions::default()
+    }
+}
+
+fn blocked(result: LoadResult) -> bool {
+    matches!(result, Err(error) if error.code == NetErrorCode::BlockedByCsp)
+}
+
+/// A load's check is asked of each redirect before it goes on: one that
+/// follows them itself asks it of each it follows, and one that waits
+/// before it tells of one; a refusal ends the load there, its target never
+/// asked for and the redirect never told of.
+#[test]
+fn a_loads_check_is_asked_of_each_redirect_and_ends_it_at_one_it_refuses() {
+    let network = network();
+    let three = || {
+        server(&[
+            ("/a", Route::redirect(302, "/b")),
+            ("/b", Route::redirect(302, "/c")),
+            ("/c", Route::ok("text/plain", "c")),
+        ])
+    };
+    for at in [AtRedirects::Follow, AtRedirects::Wait] {
+        let server = three();
+        let (check, asked) = refusing("/c");
+        let (told_tx, told) = unbounded();
+        let (done_tx, done) = unbounded();
+        let handle = crate::whole::fetch_with_options_at(
+            &network,
+            get(&server.url("/a")),
+            with_check(check),
+            at,
+            move |redirect: RedirectInfo| {
+                let _ = told_tx.send(redirect.new_url);
+            },
+            move |result| {
+                let _ = done_tx.send(result);
+            },
+        );
+        if matches!(at, AtRedirects::Wait) {
+            let first = told.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(first.ends_with("/b"), "{first}");
+            assert_eq!(*asked.lock().unwrap(), ["/b"], "asked before it told");
+            handle.follow_redirect();
+        }
+        let result = done.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(blocked(result), "{at:?}");
+        assert_eq!(*asked.lock().unwrap(), ["/b", "/c"], "{at:?}");
+        assert_eq!(paths(&server), ["/a", "/b"], "{at:?}: /c never asked for");
+        assert!(
+            told.recv_timeout(QUIET).is_err(),
+            "{at:?}: the refused one isn't told of"
+        );
+    }
+
+    // One it allows goes on as with none.
+    let server = three();
+    let (check, asked) = refusing("/elsewhere");
+    let (done_tx, done) = unbounded();
+    crate::whole::fetch_with_options_at(
+        &network,
+        get(&server.url("/a")),
+        with_check(check),
+        AtRedirects::Follow,
+        |_| {},
+        move |result| {
+            let _ = done_tx.send(result);
+        },
+    );
+    let result = done.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(result.unwrap().body.as_ref(), b"c");
+    assert_eq!(*asked.lock().unwrap(), ["/b", "/c"]);
+}
+
+/// A load detached with a check asks it of the redirects it then follows
+/// itself: the one it waited at, and those after; one detached before
+/// any, of each. A load that had none asks this one.
+#[test]
+fn a_detached_load_asks_its_detachs_check_of_the_redirects_it_follows() {
+    let network = network();
+    // Waiting at the first.
+    let two = server_of_two();
+    let load = start(&network, get(&two.url("/a")));
+    load.next_redirect();
+    let (check, asked) = refusing("/b");
+    let Load { handle, done, .. } = load;
+    handle.detach(Some(check));
+    let result = done.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(blocked(result));
+    assert_eq!(*asked.lock().unwrap(), ["/b"]);
+    assert_eq!(paths(&two), ["/a"]);
+
+    // Before any (or at the first, which it then asks of as it goes on).
+    let three = server(&[
+        ("/a", Route::redirect(302, "/b")),
+        ("/b", Route::redirect(302, "/c")),
+        ("/c", Route::ok("text/plain", "c")),
+    ]);
+    let Load { handle, done, .. } = start(&network, get(&three.url("/a")));
+    let (check, asked) = refusing("/c");
+    handle.detach(Some(check));
+    let result = done.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(blocked(result));
+    assert_eq!(*asked.lock().unwrap(), ["/b", "/c"]);
+    assert_eq!(paths(&three), ["/a", "/b"]);
 }
 
 fn server_of_two() -> TestServer {

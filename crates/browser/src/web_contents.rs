@@ -4569,6 +4569,7 @@ impl WebContents {
                     upload_body,
                     client_hints,
                     top_frame: None,
+                    redirect_check: None,
                 },
                 net::AtRedirects::Wait,
                 client,

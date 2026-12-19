@@ -13,6 +13,7 @@ use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
 use ipc::platform::Channel;
 use net::{AtRedirects, BlobPartition, LoadHandle, NetworkContext, UrlLoaderClient};
+use protocol::content_security_policy::{WireCspViolation, WireCspViolations};
 use protocol::control_channel::{self, ChannelLink, SendError, send_over, to_browser, to_renderer};
 use protocol::input::InputEvent;
 use protocol::message_name::Named;
@@ -38,6 +39,7 @@ use renderer::{
     ChildInit, CompositorSender, RendererEndpoints, RendererFlags, RendererSender,
     ScriptEngineFactory,
 };
+use site::csp::{Policy, Violation};
 
 use crate::StoragePartition;
 use crate::bad_message::BadMessageReason;
@@ -1439,6 +1441,10 @@ struct CheckedRequest {
     /// Top-level document's embedded credentials when eligible for subresource
     /// matching (`None` for opaque/cross-origin contexts).
     top_level_credentials: Option<EmbeddedCredentials>,
+    /// A document's request's: its document's policies (its loader's),
+    /// which the redirects the browser follows itself are asked of. None
+    /// for a worker's.
+    content_security_policies: Option<Arc<[Policy]>>,
 }
 
 /// Validated metadata for creating a dedicated worker from either a document
@@ -1545,6 +1551,7 @@ fn check_request(
             client_hints,
             top_frame: params.top_frame,
             top_level_credentials: (!opaque).then_some(params.top_level_credentials).flatten(),
+            content_security_policies: None,
         }));
     }
     let params = loaders
@@ -1586,6 +1593,9 @@ fn check_request(
         top_level_credentials: (!opaque)
             .then(|| params.top_level_credentials.clone())
             .flatten(),
+        content_security_policies: Some(Arc::clone(
+            &params.policy_container.content_security_policies,
+        )),
     }))
 }
 
@@ -3651,19 +3661,20 @@ impl LoadKey {
     /// What tells the renderer of its response, `head`, and the pipe its
     /// body comes by, `body` (`collect`: for the renderer's IO thread to
     /// collect, the thread that asked taking the body whole; a sync load's
-    /// and a worker's script's always are), with the redirects a sync load
-    /// followed.
+    /// and a worker's script's always are), with what a sync load
+    /// `followed`.
     fn start(
         self,
         head: ResponseHead,
         body: ipc::data_pipe::Consumer,
         collect: bool,
-        redirects: Vec<RedirectInfo>,
+        followed: Followed,
     ) -> RendererMsg {
         match self {
             Self::SyncResource(request_id) => RendererMsg::SyncResourceResponse {
                 request_id,
-                redirects,
+                redirects: followed.redirects,
+                violations: followed.violations,
                 result: Ok(protocol::network::ResourceResponse {
                     head,
                     encoded_body_length: 0,
@@ -3692,8 +3703,8 @@ impl LoadKey {
     }
 
     /// What tells the renderer it is over, all at once: with `result` and,
-    /// for a sync load, the redirects it followed.
-    fn answer(self, redirects: Vec<RedirectInfo>, result: LoadResult) -> RendererMsg {
+    /// for a sync load, what it `followed`.
+    fn answer(self, followed: Followed, result: LoadResult) -> RendererMsg {
         match self {
             Self::Resource { worker, request_id } => RendererMsg::ResourceResponse {
                 request_id,
@@ -3702,7 +3713,8 @@ impl LoadKey {
             },
             Self::SyncResource(request_id) => RendererMsg::SyncResourceResponse {
                 request_id,
-                redirects,
+                redirects: followed.redirects,
+                violations: followed.violations,
                 result,
                 body_pipe: None,
             },
@@ -3714,6 +3726,14 @@ impl LoadKey {
             },
         }
     }
+}
+
+/// What a sync load's answer tells beside how it went: the redirects it
+/// followed, and what their check found of its document's policies.
+#[derive(Default)]
+struct Followed {
+    redirects: Vec<RedirectInfo>,
+    violations: WireCspViolations,
 }
 
 /// A renderer's loads in flight, which the IO thread and the
@@ -3728,6 +3748,66 @@ const MAX_LOADS_PER_RENDERER: usize = 2_700;
 
 fn lock_loads(loads: &Loads) -> std::sync::MutexGuard<'_, HashMap<LoadKey, HeldLoad>> {
     loads.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A document's Content Security Policy as one of its requests was made,
+/// which the browser asks of the redirects it follows itself: a sync XHR's,
+/// an `EventSource`'s, and a keepalive request's once its client has gone.
+/// Chromium's renderer asks its document's as it follows a load's
+/// (`ResourceLoader::WillFollowRedirect`), its browser a keepalive
+/// request's whose renderer has gone (`KeepAliveURLLoader::
+/// IsRedirectAllowedByCSP`). Each is script's connection: `connect-src`.
+struct RedirectCsp {
+    policies: Arc<[Policy]>,
+    /// The URL first asked for, which a violation names.
+    asked: url::Url,
+}
+
+impl RedirectCsp {
+    /// For a request for `url` of a document whose policies are
+    /// `policies`; none for one with none, or a URL that doesn't parse
+    /// (`net` fails its load).
+    fn new(policies: Arc<[Policy]>, url: &str) -> Option<Self> {
+        if policies.is_empty() {
+            return None;
+        }
+        Some(Self {
+            policies,
+            asked: url::Url::parse(url).ok()?,
+        })
+    }
+
+    /// What `net` asks of each redirect: its violations given to `tell`,
+    /// and the load ended as one the network refused if one of them
+    /// refuses it (Chromium's `ERR_BLOCKED_BY_CSP`).
+    fn check(self, mut tell: impl FnMut(Vec<Violation>) + Send + 'static) -> net::RedirectCheck {
+        Box::new(move |next| {
+            let violations = site::csp::violations_of_request(
+                &self.policies,
+                site::csp::RequestDestination::Empty,
+                &site::csp::FetchMetadata::default(),
+                next,
+                &self.asked,
+                true,
+            );
+            let refused = violations.iter().any(Violation::blocks);
+            if !violations.is_empty() {
+                tell(violations);
+            }
+            if refused {
+                return Err(NetError::new(NetErrorCode::BlockedByCsp, next.as_str()));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// `violations` for the wire, the latest ones past the bound (a sync
+/// load's last redirect's are why it ended).
+fn wire_violations(violations: Vec<WireCspViolation>) -> WireCspViolations {
+    let past = violations.len().saturating_sub(site::csp::MAX_POLICIES);
+    let kept: Vec<WireCspViolation> = violations.into_iter().skip(past).collect();
+    WireCspViolations::try_new(kept).unwrap_or_default()
 }
 
 /// A load in flight, what tells the renderer of it, and what becomes of it
@@ -3751,16 +3831,27 @@ struct HeldLoad {
     /// how the load ended, so a load stopped from here on tells it that it
     /// failed.
     body_started: bool,
+    /// A sync load's: what its redirects' check found, which its answer
+    /// tells.
+    violations: Vec<WireCspViolation>,
+    /// One that outlives its client: its document's policies, which its
+    /// redirects are asked of once it has gone.
+    redirect_csp: Option<RedirectCsp>,
 }
 
 impl HeldLoad {
-    /// Its client has gone: stopped, or left to go on; either way no one
-    /// is told.
-    fn client_gone(self) {
+    /// Its client has gone: stopped, or left to go on (its redirects asked
+    /// of its document's policies, what they refuse told to no one, as in
+    /// Chromium); either way no one is told.
+    fn client_gone(mut self) {
         let outlives_client = self.outlives_client;
+        let check = self
+            .redirect_csp
+            .take()
+            .map(|csp| csp.check(|_: Vec<Violation>| {}));
         if let Some(handle) = self.forget() {
             if outlives_client {
-                handle.detach();
+                handle.detach(check);
             } else {
                 handle.cancel();
             }
@@ -3887,10 +3978,19 @@ struct LoadCallbacks {
 }
 
 impl LoadCallbacks {
-    fn answer(&self, redirects: Vec<RedirectInfo>, result: LoadResult) {
+    fn answer(&self, followed: Followed, result: LoadResult) {
         answer_load(&self.loads, self.load, |_| {
-            self.load.answer(redirects, result)
+            self.load.answer(followed, result)
         });
+    }
+
+    /// What the load's redirects' check found, taken for its answer.
+    fn take_violations(&self) -> WireCspViolations {
+        let found = lock_loads(&self.loads)
+            .get_mut(&self.load)
+            .map(|held| std::mem::take(&mut held.violations))
+            .unwrap_or_default();
+        wire_violations(found)
     }
 }
 
@@ -4022,6 +4122,7 @@ impl IoThreadHost {
         blob_partition: &BlobPartition,
         request: ResourceRequest,
         options: net::LoadOptions,
+        content_security_policies: Option<Arc<[Policy]>>,
     ) {
         fetch_for_renderer(
             &self.network,
@@ -4033,6 +4134,7 @@ impl IoThreadHost {
             request,
             options,
             None,
+            content_security_policies,
         );
     }
 
@@ -4235,7 +4337,7 @@ impl IoThreadHost {
                     Ok(None) => {
                         let denied = Err(NetError::new(NetErrorCode::AccessDenied, request.url));
                         load.responder(&self.to_renderer)
-                            .respond(|_| load.answer(Vec::new(), denied));
+                            .respond(|_| load.answer(Followed::default(), denied));
                     }
                     Ok(Some(created)) => {
                         if blocks_embedded_credentials(
@@ -4250,7 +4352,7 @@ impl IoThreadHost {
                                 "embedded credentials in subresource URL",
                             ));
                             load.responder(&self.to_renderer)
-                                .respond(|_| load.answer(Vec::new(), blocked));
+                                .respond(|_| load.answer(Followed::default(), blocked));
                             return;
                         }
                         let is_data_url = request
@@ -4312,8 +4414,10 @@ impl IoThreadHost {
                                 upload_body: None,
                                 client_hints: created.client_hints,
                                 top_frame: Some(created.owner_params.top_frame),
+                                redirect_check: None,
                             },
                             Some(check),
+                            None,
                         );
                     }
                     Err(reason) => (self.forward)(Err(reason)),
@@ -4904,7 +5008,9 @@ impl IoThreadHost {
                 upload_body,
                 client_hints: checked.client_hints,
                 top_frame: Some(checked.top_frame),
+                redirect_check: None,
             },
+            checked.content_security_policies,
         );
     }
 
@@ -5344,6 +5450,14 @@ impl ResourceClient {
             ..Self::new(callbacks, true)
         }
     }
+
+    /// What a sync load followed, for its answer.
+    fn followed(&mut self) -> Followed {
+        Followed {
+            redirects: std::mem::take(&mut self.followed),
+            violations: self.callbacks.take_violations(),
+        }
+    }
 }
 
 impl UrlLoaderClient for ResourceClient {
@@ -5371,11 +5485,11 @@ impl UrlLoaderClient for ResourceClient {
             && let Err(error) = check.check_head(&head)
         {
             // Refused as its head comes: its body, unread, stops the load.
-            self.callbacks.answer(Vec::new(), Err(error));
+            self.callbacks.answer(Followed::default(), Err(error));
             return;
         }
         let load = self.callbacks.load;
-        let followed = std::mem::take(&mut self.followed);
+        let followed = self.followed();
         send_load_part(
             &self.callbacks.loads,
             load,
@@ -5390,8 +5504,8 @@ impl UrlLoaderClient for ResourceClient {
             let error = status
                 .error
                 .unwrap_or_else(|| NetError::new(NetErrorCode::Failed, "the load had no response"));
-            self.callbacks
-                .answer(std::mem::take(&mut self.followed), Err(error));
+            let followed = self.followed();
+            self.callbacks.answer(followed, Err(error));
             return;
         }
         let worker = self.callbacks.load.worker();
@@ -5416,7 +5530,7 @@ fn answer_at_once(
     let worker = match load {
         LoadKey::Resource { worker, .. } if streaming => worker,
         _ => {
-            responder.respond(|_| load.answer(Vec::new(), Err(error)));
+            responder.respond(|_| load.answer(Followed::default(), Err(error)));
             return;
         }
     };
@@ -5433,7 +5547,8 @@ fn answer_at_once(
 
 #[allow(clippy::too_many_arguments)]
 /// Starts `load`, `request` of the renderer's, answered through
-/// `to_renderer`.
+/// `to_renderer`; the redirects it follows itself asked of
+/// `content_security_policies`, its document's.
 fn fetch_for_renderer(
     network: &NetworkContext,
     blob_partition: &BlobPartition,
@@ -5442,8 +5557,9 @@ fn fetch_for_renderer(
     loads: &Loads,
     load: LoadKey,
     request: ResourceRequest,
-    options: net::LoadOptions,
+    mut options: net::LoadOptions,
     script_check: Option<WorkerScriptCheck>,
+    content_security_policies: Option<Arc<[Policy]>>,
 ) {
     let streaming = matches!(load, LoadKey::Resource { .. })
         && request.stream_response
@@ -5460,6 +5576,51 @@ fn fetch_for_renderer(
     // as one `net` lets go of at once takes it out on this thread.
     let outlives_client =
         request.keepalive && request.redirect == protocol::network::RedirectMode::Follow;
+    // Its redirects that no renderer sees are asked of its document's
+    // policies here: a sync load's and an `EventSource`'s as they come,
+    // what they find told with its answer or as a part of the load; one
+    // that outlives its client's once it has gone. The renderer asks of
+    // the others' as it follows them.
+    let event_source = streaming && request.event_source.is_some();
+    let asks = matches!(load, LoadKey::SyncResource(_)) || event_source || outlives_client;
+    let redirect_csp = content_security_policies
+        .filter(|_| asks)
+        .and_then(|policies| RedirectCsp::new(policies, &request.url));
+    let (redirect_check, kept_csp) = match (redirect_csp, load) {
+        (None, _) => (None, None),
+        (Some(csp), LoadKey::SyncResource(_)) => {
+            let loads = loads.clone();
+            let check = csp.check(move |violations| {
+                if let Some(held) = lock_loads(&loads).get_mut(&load) {
+                    held.violations
+                        .extend(violations.iter().filter_map(WireCspViolation::from_site));
+                }
+            });
+            (Some(check), None)
+        }
+        (Some(csp), LoadKey::Resource { worker, request_id }) if event_source => {
+            let loads = loads.clone();
+            let check = csp.check(move |violations| {
+                let violations = violations
+                    .iter()
+                    .filter_map(WireCspViolation::from_site)
+                    .collect();
+                send_load_part(
+                    &loads,
+                    load,
+                    RendererMsg::ContentSecurityPolicyViolations {
+                        request_id,
+                        worker,
+                        violations: wire_violations(violations),
+                    },
+                );
+            });
+            (Some(check), None)
+        }
+        (Some(csp), _) if outlives_client => (None, Some(csp)),
+        (Some(_), _) => (None, None),
+    };
+    options.redirect_check = redirect_check;
     let mut held = lock_loads(loads);
     if held.len() >= MAX_LOADS_PER_RENDERER {
         drop(held);
@@ -5478,6 +5639,8 @@ fn fetch_for_renderer(
             responder: Some(responder),
             follow_when_started: false,
             body_started: false,
+            violations: Vec::new(),
+            redirect_csp: kept_csp,
         },
     );
     drop(held);
@@ -7791,6 +7954,7 @@ pub(crate) mod tests {
                 request,
                 net::LoadOptions::default(),
                 None,
+                None,
             );
         };
         let cancel = |n: u8, client_gone| {
@@ -7821,6 +7985,296 @@ pub(crate) mod tests {
         host.on_channel_closed();
         until("/b4");
         assert!(!asked("/b1") && !asked("/b2"));
+    }
+
+    /// A sync load's violations past the bound keep the latest: its last
+    /// redirect's, which say why it ended.
+    #[test]
+    fn a_sync_loads_violations_past_the_bound_keep_the_latest() {
+        let violation = |n: usize| WireCspViolation {
+            effective_directive: protocol::BoundedString::try_new("connect-src").unwrap(),
+            original_policy: protocol::BoundedString::try_new(n.to_string()).unwrap(),
+            report_only: false,
+            blocked_url: protocol::BoundedString::try_new("https://a.example/").unwrap(),
+            message: protocol::BoundedString::default(),
+        };
+        let most = site::csp::MAX_POLICIES;
+        for count in [0, 1, most, most + 1, most * 2] {
+            let kept = wire_violations((0..count).map(violation).collect());
+            let texts: Vec<&str> = kept
+                .iter()
+                .map(|violation| violation.original_policy.as_str())
+                .collect();
+            let expected: Vec<String> = (count.saturating_sub(most)..count)
+                .map(|n| n.to_string())
+                .collect();
+            assert_eq!(texts, expected, "{count}");
+        }
+    }
+
+    /// The messages the renderer is sent, until one `done` says is the
+    /// last to wait for.
+    fn sent_until(
+        renderer: &renderer::RendererReceiver,
+        done: impl Fn(&RendererMsg) -> bool,
+    ) -> Vec<RendererMsg> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut sent = Vec::new();
+        loop {
+            sent.extend(
+                renderer
+                    .drain_browser_messages_for_testing()
+                    .into_iter()
+                    .map(|(_, msg)| msg),
+            );
+            if sent.iter().any(&done) {
+                return sent;
+            }
+            assert!(std::time::Instant::now() < deadline, "{sent:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The redirects the browser follows itself are asked of the document's
+    /// policies, as the renderer asks of the others': a sync load's, whose
+    /// answer tells what they found (one refused ends it as a network
+    /// error; one only reported goes on; a source's path doesn't count
+    /// once redirected); an `EventSource`'s, told as a
+    /// part of its load before how it ended; a keepalive request's once its
+    /// client has gone, told to no one. One whose redirects the renderer
+    /// follows is asked nothing here.
+    #[test]
+    fn the_redirects_the_browser_follows_are_asked_of_the_documents_policies() {
+        use net::test_server::{Route, TestServer};
+        use protocol::network::{EventSourceRequest, RequestMode};
+
+        // A script, which ORB lets the no-cors loads below have: what they
+        // find past the redirect is CSP's to say, not ORB's.
+        let other = TestServer::start(HashMap::from([(
+            "/x".to_owned(),
+            Route::ok("text/javascript", "x;"),
+        )]))
+        .expect("test server starts");
+        let away = other.url("/x");
+        let server = TestServer::start(HashMap::from([
+            ("/away".to_owned(), Route::redirect(302, &away)),
+            ("/home".to_owned(), Route::redirect(302, "/here")),
+            ("/here".to_owned(), Route::ok("text/plain", "here")),
+        ]))
+        .expect("test server starts");
+        let others_asked = || other.requests().len();
+        let document = url::Url::parse(&server.url("/")).unwrap();
+        let origin = document.origin();
+        let origin_str = origin.ascii_serialization();
+        let (mut host, forwarded, renderer) = io_thread_host();
+        // Loader 10's document enforces `connect-src 'self'`; 11's only
+        // reports it; 12's also allows a path of the other origin's, which
+        // a redirect's URL matches whatever its path (CSP3's "does url
+        // match expression in origin with redirect count").
+        let elsewhere = format!("connect-src 'self' {}", other.url("/elsewhere"));
+        for (loader, header, policy) in [
+            (10, "content-security-policy", "connect-src 'self'"),
+            (
+                11,
+                "content-security-policy-report-only",
+                "connect-src 'self'",
+            ),
+            (12, "content-security-policy", elsewhere.as_str()),
+        ] {
+            host.loaders.lock().unwrap().params.insert(
+                loader,
+                LoaderParams {
+                    top_frame: net::TopFrameId::unique(),
+                    isolation: None,
+                    permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
+                        None,
+                        &[],
+                        Vec::new(),
+                        origin.clone(),
+                    )),
+                    top_level_origin: Some(origin.clone()),
+                    top_level_credentials: None,
+                    storage_key: site::StorageKey::first_party(&origin),
+                    origin: origin.clone(),
+                    trusted: TrustedParams {
+                        site_for_cookies: Some(origin_str.clone()),
+                        top_frame_site: Some(origin_str.clone()),
+                        frame_site: Some(origin_str.clone()),
+                        initiator: Some(origin_str.clone()),
+                        ..TrustedParams::default()
+                    },
+                    policy_container: net::policy_container::PolicyContainer {
+                        content_security_policies: site::csp::of_headers(
+                            &site::csp::SelfSource::of_url(&document),
+                            &[(header.to_owned(), policy.to_owned())],
+                        )
+                        .into(),
+                        ..net::policy_container::PolicyContainer::default()
+                    },
+                },
+            );
+        }
+        let request = |path: &str| {
+            let mut request =
+                ResourceRequest::try_new(server.url(path), RequestDestination::Empty).unwrap();
+            request.initiator = Some(origin_str.clone());
+            request
+        };
+        let blocked = |status: &Option<NetError>| matches!(status, Some(error) if error.code == NetErrorCode::BlockedByCsp);
+        let the_one = |violations: &WireCspViolations, report_only: bool| {
+            let [violation] = violations.as_slice() else {
+                panic!("{violations:?}");
+            };
+            assert_eq!(violation.effective_directive.as_str(), "connect-src");
+            assert_eq!(violation.report_only, report_only);
+            assert_eq!(violation.blocked_url.as_str(), server.url("/away"));
+            assert!(violation.message.contains(&away), "{}", violation.message);
+        };
+
+        // Sync loads.
+        let mut sync = |request_id, loader, path: &str| {
+            renderer.expect_reply_for_testing(request_id);
+            host.on_message(routed(RendererHostMsg::FetchResourceSync {
+                request_id,
+                loader,
+                request: request(path),
+            }));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let replies = renderer.take_replies_for_testing();
+                if let [
+                    RendererMsg::SyncResourceResponse {
+                        redirects,
+                        violations,
+                        result,
+                        ..
+                    },
+                ] = replies.as_slice()
+                {
+                    let result = result
+                        .as_ref()
+                        .map(|response| response.body.to_vec())
+                        .map_err(|error| Some(error.clone()));
+                    return (redirects.len(), violations.clone(), result);
+                }
+                assert!(replies.is_empty(), "{replies:?}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{path} wasn't answered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let (hops, violations, result) = sync(1, 10, "/away");
+        assert_eq!(hops, 0);
+        the_one(&violations, false);
+        assert!(blocked(&result.err().unwrap()));
+        assert_eq!(others_asked(), 0, "refused, not asked for");
+        let (hops, violations, result) = sync(2, 11, "/away");
+        assert_eq!(hops, 1);
+        the_one(&violations, true);
+        assert!(result.is_ok(), "went on: {result:?}");
+        assert_eq!(others_asked(), 1);
+        let (hops, violations, result) = sync(3, 10, "/home");
+        assert_eq!((hops, violations.len()), (1, 0));
+        assert_eq!(result.unwrap(), b"here");
+        let (hops, violations, result) = sync(8, 12, "/away");
+        assert_eq!((hops, violations.len()), (1, 0));
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(others_asked(), 2);
+
+        // An `EventSource`'s: what it found, then how it ended.
+        let mut events = request("/away");
+        events.mode = RequestMode::Cors;
+        events.stream_response = true;
+        events.headers = vec![("Accept".to_owned(), "text/event-stream".to_owned())];
+        events.event_source = Some(EventSourceRequest {
+            last_event_id: None,
+        });
+        host.on_message(routed(RendererHostMsg::FetchResource {
+            request_id: 4,
+            worker: None,
+            loader: 10,
+            request: events,
+        }));
+        let sent = sent_until(&renderer, |msg| {
+            matches!(msg, RendererMsg::ResourceComplete { request_id: 4, .. })
+        });
+        let [
+            RendererMsg::ContentSecurityPolicyViolations {
+                request_id: 4,
+                worker: None,
+                violations,
+            },
+            RendererMsg::ResourceComplete {
+                request_id: 4,
+                status,
+                ..
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("{sent:?}");
+        };
+        the_one(violations, false);
+        assert!(blocked(&status.error));
+        assert_eq!(others_asked(), 2);
+
+        // A fetch's the renderer follows: told of, asked nothing here.
+        let mut streamed = request("/away");
+        streamed.stream_response = true;
+        host.on_message(routed(RendererHostMsg::FetchResource {
+            request_id: 5,
+            worker: None,
+            loader: 10,
+            request: streamed,
+        }));
+        let sent = sent_until(&renderer, |msg| {
+            matches!(msg, RendererMsg::ReceivedRedirect { request_id: 5, .. })
+        });
+        assert!(
+            matches!(sent.as_slice(), [RendererMsg::ReceivedRedirect { .. }]),
+            "{sent:?}"
+        );
+        host.on_message(routed(RendererHostMsg::CancelResource {
+            request_id: 5,
+            worker: None,
+            client_gone: false,
+        }));
+
+        // Keepalive ones, whose client goes as they wait at the redirect:
+        // the one refused isn't asked for, the one only reported is, and
+        // neither is told of.
+        for (request_id, loader, asked) in [(6, 10, 2), (7, 11, 3)] {
+            let mut keepalive = request("/away");
+            keepalive.keepalive = true;
+            host.on_message(routed(RendererHostMsg::FetchResource {
+                request_id,
+                worker: None,
+                loader,
+                request: keepalive,
+            }));
+            sent_until(
+                &renderer,
+                |msg| matches!(msg, RendererMsg::ReceivedRedirect { request_id: id, .. } if *id == request_id),
+            );
+            host.on_message(routed(RendererHostMsg::CancelResource {
+                request_id,
+                worker: None,
+                client_gone: true,
+            }));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while host.network.keepalive_loads_for_test() != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{request_id} didn't end"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(others_asked(), asked, "{request_id}");
+        }
+        let sent = renderer.drain_browser_messages_for_testing();
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(forwarded.try_recv().is_err());
     }
 
     /// A renderer with as many loads in flight as it may: one more fails at
@@ -7855,6 +8309,7 @@ pub(crate) mod tests {
                 resource(request_id),
                 ResourceRequest::try_new(server.url("/held"), RequestDestination::Empty).unwrap(),
                 net::LoadOptions::default(),
+                None,
                 None,
             );
         };
@@ -7899,6 +8354,8 @@ pub(crate) mod tests {
                 responder: Some(load.responder(to_renderer)),
                 follow_when_started: false,
                 body_started: false,
+                violations: Vec::new(),
+                redirect_csp: None,
             },
         );
     }
@@ -7949,9 +8406,15 @@ pub(crate) mod tests {
             loads: loads.clone(),
             load,
         };
-        callbacks.answer(Vec::new(), Err(NetError::new(NetErrorCode::Failed, "x")));
+        callbacks.answer(
+            Followed::default(),
+            Err(NetError::new(NetErrorCode::Failed, "x")),
+        );
         send_load_part(&loads, load, redirect_of(5));
-        callbacks.answer(Vec::new(), Err(NetError::new(NetErrorCode::Failed, "y")));
+        callbacks.answer(
+            Followed::default(),
+            Err(NetError::new(NetErrorCode::Failed, "y")),
+        );
         drop(callbacks);
         let got = renderer.drain_browser_messages_for_testing();
         assert!(
@@ -8115,7 +8578,7 @@ pub(crate) mod tests {
         send_load_part(
             &loads,
             LoadKey::SyncResource(4),
-            LoadKey::SyncResource(4).start(redirect.response, consumer, true, Vec::new()),
+            LoadKey::SyncResource(4).start(redirect.response, consumer, true, Followed::default()),
         );
         lock_loads(&loads)
             .remove(&LoadKey::SyncResource(4))
@@ -8148,7 +8611,7 @@ pub(crate) mod tests {
         send_load_part(
             &loads,
             script,
-            script.start(redirect.response, consumer, true, Vec::new()),
+            script.start(redirect.response, consumer, true, Followed::default()),
         );
         lock_loads(&loads).remove(&script).unwrap().cancel();
         let got = renderer.drain_worker_messages_for_testing(WorkerToken::Dedicated(worker));
@@ -8220,6 +8683,7 @@ pub(crate) mod tests {
                 &a_example_partition(),
                 ResourceRequest::try_new(url.clone(), RequestDestination::Script).unwrap(),
                 net::LoadOptions::default(),
+                None,
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let got = loop {
@@ -8297,6 +8761,7 @@ pub(crate) mod tests {
                 &a_example_partition(),
                 ResourceRequest::try_new(url.clone(), RequestDestination::Empty).unwrap(),
                 net::LoadOptions::default(),
+                None,
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let replies = loop {
@@ -8316,6 +8781,7 @@ pub(crate) mod tests {
                     redirects,
                     result,
                     body_pipe: None,
+                    ..
                 },
             ] = replies.as_slice()
             else {
@@ -8401,6 +8867,7 @@ pub(crate) mod tests {
                 ResourceRequest::try_new(url.clone(), RequestDestination::Worker).unwrap(),
                 net::LoadOptions::default(),
                 Some(check),
+                None,
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let got = loop {
@@ -8552,6 +9019,7 @@ pub(crate) mod tests {
                 &a_example_partition(),
                 request,
                 net::LoadOptions::default(),
+                None,
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut got = Vec::new();

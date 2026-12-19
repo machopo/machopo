@@ -22,6 +22,7 @@ use dom_api::{
     MouseAction, MouseInput, ScriptEngine, WheelInput,
 };
 use gfx::PointF;
+use protocol::content_security_policy::WireCspViolation;
 use protocol::control_channel::BrowserSender;
 use protocol::input::{InputEvent, Modifiers, MouseButton};
 use protocol::network::{
@@ -7526,22 +7527,22 @@ impl dom_api::LoadSink for RendererLoadSink {
         _: FrameId,
         request: &dom::FetchRequest,
         origin: &dom_api::FetchOrigin,
-    ) -> dom_api::SyncXhrOutcome {
+    ) -> dom_api::SyncXhrAnswer {
         let Some(document) = request.document else {
-            return dom_api::SyncXhrOutcome::NetworkError;
+            return dom_api::SyncXhrOutcome::NetworkError.into();
         };
         let Some(loader) = origin
             .loader
             .map(|loader| loader.loader)
             .filter(|&loader| loader != 0)
         else {
-            return dom_api::SyncXhrOutcome::NetworkError;
+            return dom_api::SyncXhrOutcome::NetworkError.into();
         };
         if fetch_of_revoked_blob(&self.blob_urls, loader, request) {
-            return dom_api::SyncXhrOutcome::NetworkError;
+            return dom_api::SyncXhrOutcome::NetworkError.into();
         }
         let Some(mut resource) = crate::loader::fetch_resource_request(request) else {
-            return dom_api::SyncXhrOutcome::NetworkError;
+            return dom_api::SyncXhrOutcome::NetworkError.into();
         };
         resource.load_flags = crate::loader::subresource_load_flags(&resource, origin.cache_mode);
         if self.network_agent.cache_disabled() {
@@ -7587,7 +7588,10 @@ impl dom_api::LoadSink for RendererLoadSink {
         });
         match reply {
             Ok(protocol::renderer::RendererMsg::SyncResourceResponse {
-                redirects, result, ..
+                redirects,
+                violations,
+                result,
+                ..
             }) => {
                 if devtools_reported {
                     for hop in &redirects {
@@ -7595,7 +7599,13 @@ impl dom_api::LoadSink for RendererLoadSink {
                     }
                     self.network_agent.did_finish(devtools_id, &result);
                 }
-                crate::loader::sync_xhr_outcome(result)
+                dom_api::SyncXhrAnswer {
+                    outcome: crate::loader::sync_xhr_outcome(result),
+                    csp_violations: violations
+                        .iter()
+                        .filter_map(WireCspViolation::to_site)
+                        .collect(),
+                }
             }
             // Failed (or answered otherwise): a network error, XHR's
             // `NetworkError`. A load the browser may still have goes.
@@ -7612,7 +7622,7 @@ impl dom_api::LoadSink for RendererLoadSink {
                 if devtools_reported {
                     self.network_agent.did_cancel(devtools_id);
                 }
-                dom_api::SyncXhrOutcome::NetworkError
+                dom_api::SyncXhrOutcome::NetworkError.into()
             }
         }
     }
@@ -8431,8 +8441,11 @@ mod tests {
             }),
             ..dom_api::FetchOrigin::default()
         };
-        let outcome = sink.fetch_sync(FrameId(0), &request, &origin);
-        assert!(matches!(outcome, dom_api::SyncXhrOutcome::NetworkError));
+        let answer = sink.fetch_sync(FrameId(0), &request, &origin);
+        assert!(matches!(
+            answer.outcome,
+            dom_api::SyncXhrOutcome::NetworkError
+        ));
         assert!(
             cancels
                 .recv_timeout(std::time::Duration::from_secs(10))

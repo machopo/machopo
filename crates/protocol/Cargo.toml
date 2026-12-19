@@ -21,6 +21,8 @@ gfx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 site.workspace = true
+# A violation the browser found names the URL it was of.
+url.workspace = true
 # A message its channel refused is said so where it is dropped.
 tracing.workspace = true
 # Each message sent is a span of the trace, named by it.

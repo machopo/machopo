@@ -538,20 +538,20 @@ pub(crate) fn fetch_xhr_sync(
     scope: &mut Scope<'_, '_, '_>,
     request: &dom::FetchRequest,
     timeout: Option<std::time::Duration>,
-) -> dom_api::SyncXhrOutcome {
+) -> dom_api::SyncXhrAnswer {
     send_fetches(scope);
     let (state, _) = scope.state_mut();
     if let Some(host) = state.caches.worker_global_host.as_deref() {
-        return host.fetch_xhr_sync(request, timeout);
+        return host.fetch_xhr_sync(request, timeout).into();
     }
     let Some((frame, local_root, origin)) = resolve_fetch_target(state, request) else {
-        return dom_api::SyncXhrOutcome::NetworkError;
+        return dom_api::SyncXhrOutcome::NetworkError.into();
     };
     state
         .frames
         .local_root_data_mut(local_root)
         .and_then(|data| data.load_sink.as_mut())
-        .map_or(dom_api::SyncXhrOutcome::NetworkError, |sink| {
+        .map_or(dom_api::SyncXhrOutcome::NetworkError.into(), |sink| {
             sink.fetch_sync(frame, request, &origin)
         })
 }

@@ -57,6 +57,25 @@ pub enum SyncXhrOutcome {
     Aborted,
 }
 
+/// What a synchronous `XMLHttpRequest`'s load gives back (Chromium's
+/// `SyncLoadResponse`): how it went, and what the browser found of its
+/// document's Content Security Policy at the redirects it followed (no
+/// renderer sees them), for the caller to tell before the call returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncXhrAnswer {
+    pub outcome: SyncXhrOutcome,
+    pub csp_violations: Vec<site::csp::Violation>,
+}
+
+impl From<SyncXhrOutcome> for SyncXhrAnswer {
+    fn from(outcome: SyncXhrOutcome) -> Self {
+        Self {
+            outcome,
+            csp_violations: Vec::new(),
+        }
+    }
+}
+
 /// Materialized value returned by `XMLHttpRequest.response` (`typed::XhrResponse`).
 pub enum XhrResponseValue<'gc> {
     Null,
@@ -131,12 +150,27 @@ impl ThenScript for SendScriptRoot {
                 .then(|| std::time::Duration::from_millis(u64::from(self.timeout_ms)));
             // Its document's Content Security Policy refuses it before it
             // blocks: a network error, never sent.
-            let outcome = if host.mutate(|cx| cx.csp_allows_fetch(&self.request)) {
+            let answer = if host.mutate(|cx| cx.csp_allows_fetch(&self.request)) {
                 host.fetch_xhr_sync(&self.request, timeout)
             } else {
-                SyncXhrOutcome::NetworkError
+                SyncXhrOutcome::NetworkError.into()
             };
-            finish_sync_send(host, &self.xhr, self.generation, &self.request.url, outcome);
+            // What the browser found at its redirects, told before the
+            // call returns or throws, as its document's own checks are.
+            if !answer.csp_violations.is_empty() {
+                host.mutate(|cx| {
+                    if let Some(document) = self.request.document.and_then(|id| cx.node_by_id(id)) {
+                        cx.report_csp_violations(document, answer.csp_violations);
+                    }
+                });
+            }
+            finish_sync_send(
+                host,
+                &self.xhr,
+                self.generation,
+                &self.request.url,
+                answer.outcome,
+            );
             return;
         }
         fire_xhr_progress(host, &self.xhr, names::event::LOADSTART, 0, 0);

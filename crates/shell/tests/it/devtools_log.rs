@@ -637,6 +637,71 @@ fn what_each_fetch_directive_refuses_is_logged_as_chrome_logs_it() {
     );
 }
 
+/// A redirect the browser follows itself, of a synchronous XHR's and an
+/// `EventSource`'s request, is asked of the document's policy as the
+/// renderer asks of a `fetch()`'s: refused, it is logged as Chrome logs it,
+/// naming where it led, and a `securitypolicyviolation` names the URL
+/// first asked for; where it led is never asked for.
+#[test]
+fn a_redirect_the_browser_follows_is_refused_and_logged_as_chrome_logs_it() {
+    let other = server(&[]);
+    let away = other.url("/x");
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html>page")
+                .with_header("Content-Security-Policy", "connect-src 'self'"),
+        ),
+        ("/sync", Route::redirect(302, &away)),
+        ("/events", Route::redirect(302, &away)),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Log.enable", json!({}));
+    load(&mut page, &server.url("/"));
+    let answer = page.call(
+        None,
+        "Runtime.evaluate",
+        json!({
+            "expression": "(async () => {
+                 const seen = [];
+                 addEventListener('securitypolicyviolation', e =>
+                   seen.push([e.blockedURI, e.effectiveDirective, e.disposition].join(' ')));
+                 const x = new XMLHttpRequest();
+                 x.open('GET', '/sync', false);
+                 let thrown = 'nothing';
+                 try { x.send(); } catch (e) { thrown = e.name; }
+                 await new Promise(resolve => {
+                   const events = new EventSource('/events');
+                   events.onerror = () => { events.close(); resolve(); };
+                 });
+                 await new Promise(resolve => setTimeout(resolve));
+                 return [thrown, ...seen].join('|');
+               })()",
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    );
+    let page_url = server.url("/");
+    assert_eq!(
+        answer["result"]["result"]["value"],
+        format!(
+            "NetworkError|{page_url}sync connect-src enforce|{page_url}events connect-src enforce"
+        )
+    );
+    let refused = format!(
+        "Connecting to '{away}' violates the following Content Security Policy directive: \
+         \"connect-src 'self'\". The action has been blocked."
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            timeless(next_entry(&mut page)),
+            json!({ "source": "security", "level": "error", "text": refused, "url": page_url })
+        );
+    }
+    assert!(other.requests().is_empty(), "{:?}", other.requests());
+}
+
 /// What ORB blocks isn't logged, as Blink leaves it to the network
 /// service's DevTools issues; what CORP blocks is, with its reason. The
 /// image CORP blocks is asked for once the one ORB blocks has failed, so

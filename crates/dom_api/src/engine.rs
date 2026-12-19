@@ -113,16 +113,17 @@ pub trait LoadSink {
 
     /// Performs a synchronous `XMLHttpRequest` fetch on behalf of `frame`,
     /// blocking until the browser answers (or the local root is destroyed /
-    /// renderer shuts down). Returns [`crate::SyncXhrOutcome::NetworkError`] by
-    /// default.
+    /// renderer shuts down), with what the browser found of its document's
+    /// Content Security Policy at the redirects it followed. Returns
+    /// [`crate::SyncXhrOutcome::NetworkError`] by default.
     fn fetch_sync(
         &mut self,
         frame: crate::FrameId,
         request: &dom::FetchRequest,
         origin: &FetchOrigin,
-    ) -> crate::SyncXhrOutcome {
+    ) -> crate::SyncXhrAnswer {
         let _ = (frame, request, origin);
-        crate::SyncXhrOutcome::NetworkError
+        crate::SyncXhrOutcome::NetworkError.into()
     }
 
     /// The image at `url`, which `document` (`frame`'s, or one no frame

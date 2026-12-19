@@ -152,6 +152,14 @@ pub trait UrlLoaderClient: Send {
     fn on_complete(&mut self, status: CompletionStatus);
 }
 
+/// What a load asks of each redirect before it goes on to it, or tells of
+/// it: the browser's check of a redirect it follows itself, which the
+/// renderer doesn't see (Chromium's `KeepAliveURLLoader::
+/// IsRedirectAllowedByCSP` for one: the request's Content Security
+/// Policy). One it refuses ends the load with the error it gives, as a
+/// load that failed there; called on the `NetworkService` thread.
+pub type RedirectCheck = Box<dyn FnMut(&url::Url) -> Result<(), NetError> + Send>;
+
 /// What a load does at a redirect it would follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtRedirects {
@@ -190,6 +198,8 @@ pub struct LoadOptions {
     /// loader's: Chromium's factory's `top_frame_id`); none, in the total
     /// alone.
     pub top_frame: Option<TopFrameId>,
+    /// Asked of each of its redirects.
+    pub redirect_check: Option<RedirectCheck>,
 }
 
 struct Load {
@@ -197,6 +207,7 @@ struct Load {
     upload_body: Option<UploadBody>,
     client_hints: ClientHintContext,
     top_frame: Option<TopFrameId>,
+    redirect_check: Option<RedirectCheck>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 }
@@ -211,31 +222,75 @@ struct LoadState {
     follow: Option<oneshot::Sender<()>>,
     /// Its handle was detached: it waits at no redirect.
     detached: bool,
+    /// What it asks of its redirects from its detach on, till the load
+    /// takes it.
+    detached_check: Option<RedirectCheck>,
 }
 
-/// Where a load that waits at redirects tells of one.
+/// What a load does at the redirects it would follow: asks its check, and
+/// (one that waits at them) tells of each and waits.
 struct Redirects<'a> {
-    tell: &'a mut (dyn FnMut(RedirectInfo) + Send),
+    /// None: it follows them itself.
+    tell: Option<&'a mut (dyn FnMut(RedirectInfo) + Send)>,
+    check: Option<RedirectCheck>,
     state: Arc<Mutex<LoadState>>,
 }
 
 impl Redirects<'_> {
-    /// Tells of `redirect` and waits until the load's handle follows it.
-    async fn wait_at(&mut self, redirect: RedirectInfo) {
+    /// Whether it tells of a redirect and waits.
+    fn waits(&self) -> bool {
+        self.tell.is_some()
+    }
+
+    /// Its check's answer for a redirect to `next`, as it is about to be
+    /// told of or followed. A load detached since asks the check its
+    /// detach brought.
+    fn check(&mut self, next: &url::Url) -> Result<(), NetError> {
+        if let Some(check) = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detached_check
+            .take()
+        {
+            self.check = Some(check);
+        }
+        match &mut self.check {
+            Some(check) => check(next),
+            None => Ok(()),
+        }
+    }
+
+    /// Tells of `redirect`, to `next`, and waits until the load's handle
+    /// follows it; one detached as it waits is followed by no one, and its
+    /// detach's check is asked of it.
+    async fn wait_at(&mut self, redirect: RedirectInfo, next: &url::Url) -> Result<(), NetError> {
+        let Some(tell) = self.tell.as_mut() else {
+            return Ok(());
+        };
         let (follow, followed) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             // No one is there to follow it: it goes on.
             if state.detached {
-                return;
+                return Ok(());
             }
             // Before telling, so a follow that comes at once finds it.
             state.follow = Some(follow);
         }
-        (self.tell)(redirect);
+        tell(redirect);
         // The state keeps the sender until the handle follows: this only
         // ends when it does (or the task is aborted).
         let _ = followed.await;
+        let detached = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detached;
+        if detached {
+            return self.check(next);
+        }
+        Ok(())
     }
 }
 
@@ -272,15 +327,17 @@ impl LoadHandle {
 
     /// Leaves the load to go on with no one to hear of it or to follow its
     /// redirects, which it follows itself from here (the one it waits at
-    /// too), and stops it as [`cancel`](Self::cancel) does once its time
-    /// is up ([`DETACHED_LOAD_TIMEOUT`]): a keepalive request whose client
-    /// has gone (Chromium's `KeepAliveURLLoader` taking over as its
-    /// renderer disconnects, and deleting itself when its
+    /// too), asking `redirect_check` of each, and stops it as
+    /// [`cancel`](Self::cancel) does once its time is up
+    /// ([`DETACHED_LOAD_TIMEOUT`]): a keepalive request whose client has
+    /// gone (Chromium's `KeepAliveURLLoader` taking over as its renderer
+    /// disconnects, checking its redirects, and deleting itself when its
     /// `disconnected_loader_timer_` fires).
-    pub fn detach(self) {
+    pub fn detach(self, redirect_check: Option<RedirectCheck>) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.detached = true;
+            state.detached_check = redirect_check;
             if let Some(follow) = state.follow.take() {
                 let _ = follow.send(());
             }
@@ -618,6 +675,7 @@ impl NetworkContext {
                             job.request,
                             job.upload_body,
                             job.client_hints,
+                            job.redirect_check,
                             job.listener,
                             job.state.clone(),
                         );
@@ -750,6 +808,7 @@ impl NetworkContext {
                 upload_body,
                 client_hints: ClientHintContext::default(),
                 top_frame: None,
+                redirect_check: None,
             },
             at_redirects,
             client,
@@ -787,6 +846,7 @@ impl NetworkContext {
             upload_body: options.upload_body,
             client_hints: options.client_hints,
             top_frame: options.top_frame,
+            redirect_check: options.redirect_check,
             listener,
             state: state.clone(),
         });
@@ -1249,6 +1309,7 @@ async fn run(
     request: ResourceRequest,
     upload_body: Option<UploadBody>,
     client_hints: ClientHintContext,
+    redirect_check: Option<RedirectCheck>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 ) {
@@ -1258,10 +1319,12 @@ async fn run(
     } = listener;
     let result = {
         let mut tell = |redirect| client.on_receive_redirect(redirect);
-        let redirects = (at_redirects == AtRedirects::Wait).then(|| Redirects {
-            tell: &mut tell,
+        let redirects = Redirects {
+            tell: (at_redirects == AtRedirects::Wait)
+                .then_some(&mut tell as &mut (dyn FnMut(RedirectInfo) + Send)),
+            check: redirect_check,
             state,
-        });
+        };
         url_loader::load(
             &transport,
             &cookies,

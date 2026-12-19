@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 文件裡的子資源：表、`script-src-elem`（含 nonce 和 `'strict-dynamic'`）、`style-src-elem`、`font-src`、`connect-src`，請求之前和 renderer 跟的轉址 | ✅ | 2026-12-19 |
-| 2. Browser 跟的轉址，和違規送回 renderer | | |
+| 2. Browser 跟的轉址，和違規送回 renderer | ✅ | 2026-12-19 |
 | 3. worker | | |
 | 4. 導覽；收 WPT；收尾 | | |
 
@@ -27,6 +27,10 @@ mutation test 的結果在下面「做過的檢查」。
 | 字型在共用的快取之前查 `font-src`，report-only 的只回報 | `renderer` 的 `web_fonts.rs`；`shell` 的 `devtools_log.rs`（WPT 的 `font-src/` 還失敗：沒有文字用的 face 不載入，見 `docs/limitations.md`） |
 | renderer 跟的轉址照請求的種類和 metadata 查 | `dom` 的 `csp.rs`；`shell` 的 `devtools_network.rs`（`Network.loadingFailed` 的 `blockedReason` 是 `csp`） |
 | console 的訊息照 Chrome 的字 | `shell` 的 `devtools_log.rs` |
+| `net` 在告訴對方或自己跟之前問轉址的檢查，不准的以它的錯誤結束；放手時裝上的檢查問之後自己跟的（含正在等的那個） | `net` 的 `redirects.rs` |
+| Browser 自己跟的轉址照文件的 policy 查：同步 XHR 的違規跟著回答、`EventSource` 的在載入結束之前送、keepalive 的在 client 走了之後查且不說；被擋的不跟；source 的 path 在轉址後不算；renderer 跟的不在這裡查 | `browser` 的 `render_process_host.rs` 的測試 |
+| 違規過界：欄位、截斷、URL 太長時丟掉、上限 | `protocol` 的 `content_security_policy.rs` |
+| renderer 把違規說給發出請求的文件，連線已經不在的不說；同步 XHR 的答案經過 body 的收集也帶著 | `dom_js` 的 `csp.rs`；`renderer` 的 `task_queue.rs`；`shell` 的 `devtools_log.rs`、`devtools_network.rs`；WPT 的 `connect-src/` 的兩個 `redirect-to-blocked` |
 
 ## 做過的檢查
 
@@ -66,3 +70,29 @@ mutation test 的結果在下面「做過的檢查」。
   - 最後 100 個：99 個抓到，1 個等價的（上面）。
 - **不穩定的測試**：`browser` 的 `navigation::oversized_window_name_and_iframe_name_cap_at_64kib_and_preserve_local_read` 單獨跑也大約四次錯一次（`main` 上一樣，這一段沒動 `browser`）。原因：它要 Browser 轉出 `"init"` 和 `""` 兩次改名，但 Browser 的 IO thread 在一個 frame 的改名還在往 UI thread 的路上時，只留最新的那個，等那個被處理時直接套上（RFC 0231 加的）；`""` 在 `"init"` 被處理之前到，就只看得到一則。測試早於那個改動。改成兩種都接受，最後 frame 的名字是 `""` 照樣檢查；重複的超長名字只送一次 `""` 本來就由 renderer 的測試守著。改了之後連跑 30 次都過。
 - **跑過的檢查**：`cargo test --workspace`（71 個 binary）8404 個通過、2 個 ignored、1 個失敗（上面那個不穩定的，改了之後過）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 `unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`、`tla`。
+
+### 第 2 段：Browser 跟的轉址，和違規送回 renderer（2026-12-19，Linux x86_64，Fedora 45）
+
+- **做了什麼**：`net` 的載入可以帶一個轉址的檢查（`LoadOptions::redirect_check`），每個 redirect 在告訴對方或自己跟之前先問，不准的以它給的錯誤結束；`LoadHandle::detach` 放手時可以裝上一個，正在等的那個和之後的都問。Browser 的 `check_request` 把文件的 loader 的 policy（`Arc` 一份）交給 `fetch_for_renderer`，只有同步 XHR、`EventSource` 和 keepalive 的請求才做出 `RedirectCsp`（解析第一個請求的 URL），用 `site::csp::violations_of_request` 照 `connect-src` 查：同步的違規記在 `HeldLoad` 裡、跟著 `SyncResourceResponse` 回去（超過 32 個留最後的）；`EventSource` 的當下送一則 `ContentSecurityPolicyViolations`（照 `request_id`、`worker`），排在載入結束之前；keepalive 的 policy 留到 client 走了才交給 `detach`，查到的不說。被擋的載入以 `ERR_BLOCKED_BY_CSP` 結束。renderer：同步 XHR 的違規經過 `SyncXhrAnswer` 交給 `dom_api` 的 XHR，在拋出 `NetworkError` 之前報給文件；`EventSource` 的照連線編號找到它的文件（`Dom::report_event_source_csp_violations`），連線已經不在的丟掉。worker 的那一則在 IO thread 照 `worker` 轉給它的 thread，第 3 段才處理。
+- **新的測試**（12 個，另外擴充 1 個）：
+  - `net` 2 個：自己跟的和等著的載入每個 redirect 都問、問在告訴之前、不准的不跟也不告訴、准的照常；放手時裝上的檢查問正在等的那個和之後的。
+  - `protocol` 4 個：違規原樣過界；policy 的文字和訊息在上限處截斷、URL 太長的丟掉；不認得的 directive 和解析不了的 URL 是 none；最長的編碼剛好是上限。
+  - `browser` 2 個：Browser 跟的轉址照文件的 policy 查（同步的被擋、只回報、同源、source 的 path 在轉址後不算；`EventSource` 的違規在 `ResourceComplete` 之前；renderer 跟的不查；keepalive 的被擋的沒去要、只回報的去了，都沒有訊息）；同步的違規超過上限時留最後的。
+  - `dom_js` 2 個：同步 XHR 的答案帶的違規報給它的文件（enforce 和 report-only）；`EventSource` 的報給它的文件，關掉的不報。
+  - `shell` 2 個（端到端）：同步 XHR 和 `EventSource` 的轉址被擋，console 寫轉址到的 URL、事件的 `blockedURI` 是第一個請求的、另一個 origin 沒被要；同步 XHR 在 DevTools 的 `Network.loadingFailed` 的 `blockedReason` 是 `csp`。
+  - `renderer` 的 `task_queue.rs` 擴充：經過 body 收集的同步答案帶著違規。
+- **WPT**：`connect-src/` 的 `connect-src-syncxmlhttprequest-redirect-to-blocked.sub.html` 和 `connect-src-eventsource-redirect-to-blocked.sub.html` 過了，`.ini` 刪了；`connect-src/` 現在 20/30（subtest 23/38），68 個結果沒有不在預期裡的。動到的路徑相關的 `eventsource/`、`xhr/`、`fetch/api/redirect/`、`fetch/api/basic/`、`content-security-policy/` 的 `securitypolicyviolation/`、`connect-src/`、`default-src/`：5318 個結果沒有不在預期裡的。
+- **`python3 scripts/test.py browser fuzz`**：`renderer_message` 5 分鐘 152770 次、`compromised_renderer` 5 分鐘 49768 次，沒有失敗。
+- **找到的問題**：
+  - 同時說 keepalive 的同步 XHR 或 `EventSource`，原本的寫法把它當成 keepalive、client 走之前都不查；改成先看同步和 `EventSource`。
+  - 原本在 `check_request` 就做出 `RedirectCsp`，有 policy 的文件的每個子資源都要多解析一次 URL；改成只帶 policy 的 `Arc`，用得到的載入才做。
+  - `<meta>` 剛加的 policy 由 UI thread 更新 Browser 那一份，請求在 IO thread 上開始，兩者沒有先後；記進 RFC 第 4 條的「還在的差異」和 `docs/limitations.md`。
+  - `docs/limitations.md` 的 `WebSocket` 和 `EventSource` 兩條還說不支援 CSP 的 `connect-src`，第 1 段之後已經過時；拿掉（CSP 的那一條寫了 worker 裡的還沒有）。
+- **mutation test**：`mutants-2.toml`。
+  - 第一次 32 個：30 個抓到、1 個沒抓到、1 個編不過。
+  - 沒抓到的：轉址後 source 的 path 也算。測試的 policy 沒有帶 path 的 source；`browser` 的測試加了一份 `connect-src 'self' <另一個 origin>/elsewhere`，轉址到那個 origin 的別的 path 放行。
+  - 編不過的：renderer 丟掉 `EventSource` 的違規，mutant 寫錯（`collect` 推不出型別），改成讓連線找不到。
+  - 兩個重跑都抓到；最後 32 個全抓到。
+- **不穩定的測試**：新的 `browser` 測試（加了 path 的案例之後）連跑 30 次、`shell` 的 `devtools_log` 那個連跑 10 次都過。keepalive 的那一段等 `net` 的 keepalive 計數回到 0（載入結束）才看另一個 origin 有沒有被要，不靠時間差。
+- **TLA+**：`Bodies.tla` 描述的 `body_collector.rs` 改了（同步的答案多帶違規）；模型只分訊息的種類和成功與否，不描述內容，種類、先後和狀態都沒變，模型不改，`sanity.py tla --update`。
+- **跑過的檢查**：`cargo test --workspace`（71 個 binary）8417 個通過、2 個 ignored；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 `unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`。

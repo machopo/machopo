@@ -15,11 +15,11 @@
 
 use serde::{Deserialize, Serialize};
 use site::csp::{
-    Delivery, Disposition, MAX_POLICIES, MAX_POLICY_TEXT_BYTES, MAX_SELF_HOST_BYTES,
-    MAX_SELF_SCHEME_BYTES, Policy, SelfSource,
+    Delivery, Directive, Disposition, MAX_POLICIES, MAX_POLICY_TEXT_BYTES, MAX_SELF_HOST_BYTES,
+    MAX_SELF_SCHEME_BYTES, Policy, SelfSource, Violation,
 };
 
-use crate::{BoundedString, BoundedVec, MaxWireLen};
+use crate::{BoundedString, BoundedUrl, BoundedVec, MaxWireLen, truncate_utf8_bytes};
 
 /// One policy: its text as it was delivered, and the three things its
 /// parser is told beside it.
@@ -185,6 +185,83 @@ const _: () =
 const _: () = assert!(WireContentSecurityPolicies::IS_FULLY_BOUNDED);
 const _: () =
     assert!(WireContentSecurityPolicies::MAX_WIRE_LEN < crate::bounded::MAX_MESSAGE_WIRE_LEN);
+
+/// The most bytes of the name of the directive a violation names: longer
+/// than any directive's.
+const MAX_DIRECTIVE_NAME_BYTES: usize = 64;
+
+/// The most bytes of a violation's console message: the directive's value
+/// (at most a policy's text), the URL elided, and the notes after them.
+pub const MAX_VIOLATION_MESSAGE_BYTES: usize = MAX_POLICY_TEXT_BYTES + 4 * 1024;
+
+/// A violation the browser found of a policy it asked a request's
+/// redirect of, as it followed it (Chromium's `network::mojom::
+/// CSPViolation`): what the renderer tells of it, as it tells of one it
+/// finds itself. The browser makes it with the renderer's function
+/// (`site::csp::violations_of_request`), so the two say the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct WireCspViolation {
+    /// `effectiveDirective`, by its name.
+    pub effective_directive: BoundedString<MAX_DIRECTIVE_NAME_BYTES>,
+    /// `originalPolicy`: the policy's text, cut at the bound (a header's
+    /// may be longer than what a document carries).
+    pub original_policy: BoundedString<MAX_POLICY_TEXT_BYTES>,
+    /// Its policy only tells of what it would refuse.
+    pub report_only: bool,
+    /// The URL first asked for, which `blockedURI` is made of.
+    pub blocked_url: BoundedUrl,
+    /// What the console is told, cut at the bound.
+    pub message: BoundedString<MAX_VIOLATION_MESSAGE_BYTES>,
+}
+
+impl WireCspViolation {
+    /// `violation` for the wire; none for one whose URL is past the bound,
+    /// which no request the renderer made has.
+    #[must_use]
+    pub fn from_site(violation: &Violation) -> Option<Self> {
+        Some(Self {
+            effective_directive: BoundedString::try_new(violation.effective_directive.name())
+                .ok()?,
+            original_policy: BoundedString::try_new(truncate_utf8_bytes(
+                &violation.original_policy,
+                MAX_POLICY_TEXT_BYTES,
+            ))
+            .ok()?,
+            report_only: violation.disposition == Disposition::Report,
+            blocked_url: BoundedString::try_new(violation.blocked_url.as_str()).ok()?,
+            message: BoundedString::try_new(truncate_utf8_bytes(
+                &violation.message,
+                MAX_VIOLATION_MESSAGE_BYTES,
+            ))
+            .ok()?,
+        })
+    }
+
+    /// The violation; none for one that names no directive or no URL,
+    /// which the browser's never does.
+    #[must_use]
+    pub fn to_site(&self) -> Option<Violation> {
+        Some(Violation {
+            effective_directive: Directive::from_name(self.effective_directive.as_str())?,
+            original_policy: self.original_policy.as_str().to_owned(),
+            disposition: if self.report_only {
+                Disposition::Report
+            } else {
+                Disposition::Enforce
+            },
+            blocked_url: url::Url::parse(self.blocked_url.as_str()).ok()?,
+            message: self.message.as_str().to_owned(),
+        })
+    }
+}
+
+/// The violations a request's redirect, or a sync load's redirects, are
+/// told by: as many as a document's policies (each finds one at a
+/// redirect).
+pub type WireCspViolations = BoundedVec<WireCspViolation, MAX_POLICIES>;
+
+const _: () = assert!(WireCspViolations::IS_FULLY_BOUNDED);
+const _: () = assert!(WireCspViolations::MAX_WIRE_LEN < crate::bounded::MAX_MESSAGE_WIRE_LEN);
 
 #[cfg(test)]
 mod tests {
@@ -466,6 +543,87 @@ mod tests {
         let wire = WireMetaContentSecurityPolicies::new(&more, false);
         assert!(wire.and_deny_all);
         assert_eq!(wire.texts.len(), MAX_POLICIES);
+    }
+
+    fn violation(policy: &str, url: &str, message: &str) -> Violation {
+        Violation {
+            effective_directive: Directive::ConnectSrc,
+            original_policy: policy.to_owned(),
+            disposition: Disposition::Report,
+            blocked_url: url::Url::parse(url).unwrap(),
+            message: message.to_owned(),
+        }
+    }
+
+    /// A violation the browser found reaches the renderer as it was: its
+    /// directive by name, its policy's text, whether it refused, its URL
+    /// and its message.
+    #[test]
+    fn a_violation_crosses_as_it_is() {
+        for disposition in [Disposition::Report, Disposition::Enforce] {
+            let found = Violation {
+                disposition,
+                ..violation("connect-src 'self'", "https://a.example/x?y", "Refused.")
+            };
+            let wire = WireCspViolation::from_site(&found).unwrap();
+            assert_eq!(wire.effective_directive.as_str(), "connect-src");
+            assert_eq!(wire.report_only, disposition == Disposition::Report);
+            assert_eq!(wire.to_site(), Some(found));
+        }
+    }
+
+    /// A policy's text and a message past their bounds are cut there, at a
+    /// character; a URL past its bound takes the violation with it, as no
+    /// request the renderer made has one.
+    #[test]
+    fn a_violations_texts_are_cut_at_their_bounds_and_a_long_url_drops_it() {
+        // 'é' is two bytes: one more puts the bound in the middle of one.
+        let policy = format!("a{}", "é".repeat(MAX_POLICY_TEXT_BYTES / 2));
+        let message = format!("a{}", "é".repeat(MAX_VIOLATION_MESSAGE_BYTES / 2));
+        let wire = WireCspViolation::from_site(&violation(&policy, "https://a.example/", &message))
+            .unwrap();
+        assert_eq!(wire.original_policy.len(), MAX_POLICY_TEXT_BYTES - 1);
+        assert!(policy.starts_with(wire.original_policy.as_str()));
+        assert_eq!(wire.message.len(), MAX_VIOLATION_MESSAGE_BYTES - 1);
+        assert!(message.starts_with(wire.message.as_str()));
+
+        let at = format!("https://a.example/{}", "a".repeat(crate::MAX_URL_BYTES));
+        let fits = &at[..crate::MAX_URL_BYTES];
+        assert!(WireCspViolation::from_site(&violation("", fits, "")).is_some());
+        assert_eq!(WireCspViolation::from_site(&violation("", &at, "")), None);
+    }
+
+    /// One whose directive no policy has, or whose URL doesn't parse, is
+    /// none: a browser sends neither.
+    #[test]
+    fn a_violation_of_no_directive_or_url_is_none() {
+        let wire = WireCspViolation::from_site(&violation("", "https://a.example/", "")).unwrap();
+        let unknown = WireCspViolation {
+            effective_directive: BoundedString::try_new("connect-srcs").unwrap(),
+            ..wire.clone()
+        };
+        assert_eq!(unknown.to_site(), None);
+        let unparsed = WireCspViolation {
+            blocked_url: BoundedString::try_new("not a url").unwrap(),
+            ..wire
+        };
+        assert_eq!(unparsed.to_site(), None);
+    }
+
+    /// The longest of each of its parts encodes to the bound.
+    #[test]
+    fn the_longest_violation_encodes_to_the_bound() {
+        let wire = WireCspViolation {
+            effective_directive: BoundedString::try_new("a".repeat(MAX_DIRECTIVE_NAME_BYTES))
+                .unwrap(),
+            original_policy: BoundedString::try_new("a".repeat(MAX_POLICY_TEXT_BYTES)).unwrap(),
+            report_only: true,
+            blocked_url: BoundedString::try_new("a".repeat(crate::MAX_URL_BYTES)).unwrap(),
+            message: BoundedString::try_new("a".repeat(MAX_VIOLATION_MESSAGE_BYTES)).unwrap(),
+        };
+        let mut bytes = Vec::new();
+        ipc::codec::encode(&wire, &mut ipc::codec::NoRegions, &mut bytes).unwrap();
+        assert_eq!(bytes.len(), WireCspViolation::MAX_WIRE_LEN);
     }
 
     /// The longest texts, as many as there can be, encode to the bound.

@@ -80,6 +80,24 @@ pub(crate) fn fetch_with_redirects(
     )
 }
 
+/// Like [`fetch_with_redirects`], with `options`, the load waiting at its
+/// redirects as `at` says (`on_redirect` hearing of none that it doesn't).
+pub(crate) fn fetch_with_options_at(
+    network: &NetworkContext,
+    request: ResourceRequest,
+    options: LoadOptions,
+    at: AtRedirects,
+    on_redirect: impl FnMut(RedirectInfo) + Send + 'static,
+    done: impl FnOnce(LoadResult) + Send + 'static,
+) -> LoadHandle {
+    network.load_with_options(
+        request,
+        options,
+        at,
+        Whole::new(Some(Box::new(on_redirect)), Box::new(done)),
+    )
+}
+
 /// Loads the `blob:` URL `request` is for, for `requester`, and gives
 /// `done` the response with all of its body, or why there is none.
 pub(crate) fn fetch_blob(

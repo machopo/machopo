@@ -296,7 +296,7 @@ impl LoadSink for CountingSyncXhrSink {
         _: dom_api::FrameId,
         request: &dom::FetchRequest,
         _: &dom_api::FetchOrigin,
-    ) -> SyncXhrOutcome {
+    ) -> dom_api::SyncXhrAnswer {
         self.sync_calls.set(self.sync_calls.get() + 1);
         SyncXhrOutcome::Response {
             head: XhrResponseHead {
@@ -308,6 +308,7 @@ impl LoadSink for CountingSyncXhrSink {
             },
             body: b"ok".to_vec(),
         }
+        .into()
     }
 }
 

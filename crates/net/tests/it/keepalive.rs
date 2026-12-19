@@ -133,7 +133,7 @@ fn a_detached_keepalive_load_stops_once_its_time_is_up() {
     wait_until("the server has it", || {
         server.requests().iter().any(|r| r.target == "/detached")
     });
-    detached.detach();
+    detached.detach(None);
     assert!(
         server.wait_for_abandoned("/detached", Duration::from_secs(30)),
         "the server sees it given up"

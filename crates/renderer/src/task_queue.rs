@@ -1356,12 +1356,13 @@ impl RendererSender {
             RendererMsg::SyncResourceResponse {
                 request_id,
                 redirects,
+                violations,
                 result: Ok(response),
                 body_pipe: Some(body_pipe),
             } => Ok(Self::collect(
                 scheduler,
                 (None, request_id),
-                Answer::Sync(redirects),
+                Answer::Sync(redirects, violations),
                 Box::new(response.head),
                 body_pipe,
             )),
@@ -1614,6 +1615,10 @@ impl RendererSender {
         // A worker's: to its thread.
         let worker_target = match &msg {
             RendererMsg::ReceivedRedirect {
+                worker: Some(worker),
+                ..
+            }
+            | RendererMsg::ContentSecurityPolicyViolations {
                 worker: Some(worker),
                 ..
             }
@@ -2008,19 +2013,29 @@ mod tests {
 
     /// A sync load's body that comes by its pipe is collected before the
     /// main thread's wait is answered: no answer until the body is whole,
-    /// then one, whole; nothing is queued as a task.
+    /// then one, whole, with the violations its head's message carried;
+    /// nothing is queued as a task.
     #[test]
     fn a_sync_loads_wait_is_answered_once_its_body_is_whole() {
         let (to_main, _to_compositor, receiver) = crate::channel();
         receiver.expect_reply_for_testing(1);
         let (mut producer, consumer) = ipc::data_pipe::create(64);
         let head = crate::body_collector::tests::head(&[]);
+        // What the browser found at its redirects comes with the answer.
+        let found = protocol::content_security_policy::WireCspViolation {
+            effective_directive: protocol::BoundedString::try_new("connect-src").unwrap(),
+            original_policy: protocol::BoundedString::try_new("connect-src 'self'").unwrap(),
+            report_only: true,
+            blocked_url: protocol::BoundedString::try_new("https://a.example/").unwrap(),
+            message: protocol::BoundedString::try_new("Connecting to …").unwrap(),
+        };
         to_main
             .send(
                 None,
                 RendererMsg::SyncResourceResponse {
                     request_id: 1,
                     redirects: Vec::new(),
+                    violations: protocol::BoundedVec::try_new(vec![found.clone()]).unwrap(),
                     result: Ok(protocol::network::ResourceResponse {
                         head: *head,
                         encoded_body_length: 0,
@@ -2056,9 +2071,10 @@ mod tests {
                 [RendererMsg::SyncResourceResponse {
                     request_id: 1,
                     result: Ok(response),
+                    violations,
                     body_pipe: None,
                     ..
-                }] if &*response.body == b"ab"
+                }] if &*response.body == b"ab" && violations.as_slice() == [found]
             ),
             "{replies:?}"
         );

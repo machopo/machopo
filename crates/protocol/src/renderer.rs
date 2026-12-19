@@ -1626,6 +1626,21 @@ pub enum RendererMsg {
         #[wire_len(legacy_unbounded)]
         redirect: Box<RedirectInfo>,
     },
+    /// What the browser found of the Content Security Policy of the one
+    /// that made the `FetchResource`, at a redirect it follows itself (an
+    /// `EventSource`'s), before it went on or ended the load: the
+    /// renderer finds them as it follows its other loads' (Blink's
+    /// `ResourceLoader::WillFollowRedirect`). A part of the load, before
+    /// how it ended; the renderer tells them as of whoever made the
+    /// request, and drops them for one it no longer has.
+    /// @boundary size=bounded(69MiB); reply=part of RendererHostMsg::FetchResource's; auth=browser->renderer
+    ContentSecurityPolicyViolations {
+        request_id: u64,
+        /// The worker whose request it is (`FetchResource`'s);
+        /// none: the main thread's.
+        worker: Option<crate::WorkerToken>,
+        violations: crate::content_security_policy::WireCspViolations,
+    },
     /// The answer to a `FetchResource` (`URLLoaderClient::OnComplete`).
     /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource; auth=browser->renderer
     ResourceResponse {
@@ -1721,6 +1736,11 @@ pub enum RendererMsg {
         request_id: u64,
         #[wire_len(legacy_unbounded)]
         redirects: Vec<RedirectInfo>,
+        /// What the browser found of the document's Content Security
+        /// Policy at the redirects it followed (a report-only policy's at
+        /// each, and the one that ended the load), told before the call
+        /// returns; the latest ones, past the bound.
+        violations: crate::content_security_policy::WireCspViolations,
         #[wire_len(legacy_unbounded)]
         result: LoadResult,
         body_pipe: Option<ipc::data_pipe::Consumer>,

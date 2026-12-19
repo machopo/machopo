@@ -1,7 +1,7 @@
 # RFC 0239：CSP 抓資源的 directive
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 3 條；第 1 段完成）
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 5 條；第 1、2 段完成）
 - 進度：[`progress.md`](progress.md)
 - 路線圖：RFC 0237 的 P2（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：[`details.md`](details.md)（每一種請求從哪裡送出、轉址誰跟、三家的做法和讀了哪些檔案、WPT）
@@ -98,7 +98,7 @@ classic script 的 `import()` 帶的 nonce 和 parser 的標記放在它的 host
 
 ### Browser 查到的違規
 
-送回 renderer，由它寫 console、發事件（Chromium 的 `RenderFrameHostCSPContext`）。訊息帶什麼、URL 怎麼清理（`frame-src` 的被擋的 URL 跨源時只留 origin）在用到的那一段開始時定。
+送回 renderer，由它寫 console、發事件（Chromium 的 `RenderFrameHostCSPContext`）。已決定第 4、5 條：Browser 用同一個函式做出整個違規，跟著那個請求自己的訊息送回發出它的那一方：同步 XHR 的在它的回答裡，renderer 在呼叫回傳之前說；非同步的是一則照 `request_id` 送的載入的訊息，排在載入失敗之前，請求已經不在就丟。report-only 的：同步的跟著回答，非同步的在轉址的當下，載入照樣繼續。console 寫轉址到的 URL，事件的 `blockedURI` 是第一個請求的 URL。`frame-src` 的違規送給誰、被擋的 URL 跨源時只留 origin（Chromium 的 `SanitizeDataForUseInCspViolation`）在第 4 段定。
 
 ### 測試
 
@@ -151,16 +151,27 @@ classic script 的 `import()` 帶的 nonce 和 parser 的標記放在它的 host
    - 和 Chromium 不一樣的地方：worker 的主腳本的轉址會查（照規範；Chromium 在 Browser 抓的那條路上不查；WPT 的 `worker-src/` 沒有測這個）。
    - WPT 的 `connect-src/` 裡同步 XHR 和 `EventSource` 的 `redirect-to-blocked` 會等 `securitypolicyviolation`：違規要回得到文件。
 
-3. **分四段，順序是文件的子資源、Browser 跟的轉址、worker、導覽**（2026-12-19；「分階段」）。每一段做完 `main` 上的行為都是完整的一塊；違規送回 renderer 的訊息在第 2 段先給文件用，第 3 段加上 worker 這個對象，第 4 段的 `frame-src` 直接用。
+3. **分四段，順序是文件的子資源、Browser 跟的轉址、worker、導覽**（2026-12-19；「分階段」）。每一段做完 `main` 上的行為都是完整的一塊；違規送回 renderer 的訊息在第 2 段先給文件用，第 3 段加上 worker 這個對象，第 4 段的 `frame-src` 照它的對象再定（第 4 條）。
    - 不選「導覽提到第 2 段」：違規的訊息的形狀要先照 `frame-src` 定（它有跨源時把 URL 砍到只剩 origin 的規則），再回頭給轉址用。
    - 不選「三段，Browser 跟的轉址併進第 1 段」：第 1 段會同時動 renderer 的每個請求的出發點和 Browser 的載入，還加一則跨 process 的訊息，審核和 mutation test 的範圍大。
+
+4. **Browser 查到的違規整個做好，跟著那個請求自己的訊息送回發出它的那一方**（2026-12-19；第 2 段開始時，同一天改了送法）。Browser 用 `site::csp::violations_of_request` 做出每一個 `Violation`（effective directive、policy 的文字、disposition、第一個請求的 URL、console 的字）。同步 XHR 的放在它唯一的回答（`SyncResourceResponse`）裡，renderer 在呼叫回傳之前說；非同步的（`EventSource`，第 3 段 worker 的載入）是一則載入的訊息，照 `request_id`（和 `worker`）和 `ReceivedRedirect` 走同一條路，排在載入失敗之前，renderer 交給發出請求的那一方，它再交給 `Dom::report_csp_violations`（第 1 段給字型做的），寫 console、發 `securitypolicyviolation`；請求已經不在就丟。report-only 的：同步的跟著回答，非同步的在轉址的當下，載入照樣繼續。
+   - 為什麼：兩邊用同一個函式，字和欄位不會不一樣；違規只落在發出請求的那一方（規範把違規報在請求的 client 上；Chromium 綁在那份文件的 context 上：`OutsideContextCSPViolationReporter::ReportCSPViolation` 的 `CSPViolation` 裡有 Browser 做好的 console 訊息、被擋的 URL、policy 的文字和 disposition）。同步 XHR 的違規在拋出 `NetworkError` 之前說，console 的順序和 Chrome 一樣。WebKit 的 Network process 對 frame 送 `AddConsoleMessage`（字在 Network process 做好）和 `EnqueueSecurityPolicyViolationEvent`（整個事件的 init）。Firefox 的轉址都在 content process 查，沒有這則訊息。
+   - 原本定的是「一則訊息帶著請求的文件的 loader 編號，renderer 照 loader 找文件」：實作前發現 loader 編號不是一份文件一個。Browser 沒有 commit 的文件借用別人的（renderer 的 `loader_of`）：子 frame 一開始的 `about:blank` 用 parent 的（兩份同時都在，違規會發到 parent），`javascript:` URL 的文件用同一個 frame 前一份的。照請求送，renderer 一定找得到發出它的人，也不用另外判斷文件換了沒有；同步 XHR 原本要記成限制的 console 順序也沒有了。
+   - 第 4 段的 `frame-src` 是導覽，不是 parent 發出的載入：送給誰在那一段定（parent 的 loader 一樣是共用的）。
+   - 不選「只送第幾個 policy、哪個 directive、轉址到哪，renderer 用自己的 policy 重算」：訊息小、policy 的文字不過界，但 renderer 要找得到請求的 metadata（同步 XHR 沒有記在 `sent_request`），renderer 的 policy 可能比 Browser 的新（`<meta>` 剛加的），兩邊算出來的可能不一樣；第 3、4 段的對象也要再想一次。
+   - 還在的差異：Browser 用 loader 的 policy 查（第 2 條），借用 loader 的文件查的是借出的那份的；子 frame 的 `about:blank` 繼承了一份一樣的，之後任何一邊用 `<meta>` 再加才會不同。`<meta>` 剛加的 policy 由 UI thread 更新 Browser 那一份，請求在 IO thread 上開始，第 2 段實作時發現兩者沒有先後：在那之前就到了轉址的請求查不到它。要完全一樣得讓 renderer 把文件的 policy 跟著請求送上來（改第 2 條、每個請求多帶一份；WebKit 的 Network process 是這樣拿到的），不做；兩者都記成限制。
+
+5. **console 寫轉址到的 URL，事件的 `blockedURI` 是第一個請求的 URL**（2026-12-19；第 2 段開始時）。`blockedURI` 照 CSP3 的「create a violation object for request」用 request 的 url，不用 current url（第 1 段也是）。console 的字和第 1 段 renderer 跟的轉址一樣，寫轉址到的那個。
+   - 為什麼：同一種請求不因為是誰跟的就說得不一樣，也和 Chrome 的字一樣（Chrome 的 renderer 自己跟這些轉址，每一跳都看得到）。renderer 本來看不到的只有 `EventSource` 的中間的那幾跳；同步 XHR 的每一跳本來就跟著回答回來。
+   - 不選「console 也寫第一個請求的 URL」：比較保守，但和 renderer 跟的轉址、和 Chrome 都不一樣，擋的又是同一個 process 本來就看得到（Chromium 的 renderer 也看得到）的東西。
+   - `frame-src` 跨源時只留 origin（Chromium 的 `SanitizeDataForUseInCspViolation`）是對另一個文件的 URL，在第 4 段定。
 
 ## 待決定
 
 開始之前要定的都定了。每一段開始前只列那一段要定的事；現在知道的：
 
-- 第 2 段：違規送回 renderer 的訊息帶什麼、URL 怎麼清理。
-- 第 4 段：`BeginNavigation` 的「是表單送出的」標記。
+- 第 4 段：`BeginNavigation` 的「是表單送出的」標記；`frame-src` 的違規送給誰、URL 怎麼清理。
 
 ## 之後的可能
 

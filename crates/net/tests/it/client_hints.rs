@@ -53,6 +53,7 @@ fn fetch_with(
             upload_body: None,
             client_hints,
             top_frame: None,
+            redirect_check: None,
         },
         move |result| {
             let _ = tx.send(result);

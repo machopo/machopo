@@ -4264,6 +4264,7 @@ dependencies = [
  "site",
  "trace_event",
  "tracing",
+ "url",
 ]
 
 [[package]]

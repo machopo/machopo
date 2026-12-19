@@ -11,6 +11,7 @@ use compositor::{
 };
 use dom::NavigationType;
 use gfx::{PointF, RectF, SizeF};
+use protocol::content_security_policy::WireCspViolation;
 use protocol::control_channel::BrowserSender;
 use protocol::input::{InputEvent, Modifiers};
 use protocol::message_name::Named;
@@ -3143,8 +3144,37 @@ impl RenderThread {
                     }
                 }
             }
+            // What the browser found of the policies of an `EventSource`'s
+            // document at a redirect of its request it followed: told as
+            // of its document, before the load's end comes. One for a
+            // request no longer here goes.
+            RendererMsg::ContentSecurityPolicyViolations {
+                request_id,
+                worker: None,
+                violations,
+            } => {
+                let connection = self
+                    .thread
+                    .event_sources
+                    .borrow()
+                    .connection_for_request(request_id);
+                if let Some(connection_id) = connection
+                    && let Some(engine) = self.engine.as_mut()
+                {
+                    let violations = violations
+                        .iter()
+                        .filter_map(WireCspViolation::to_site)
+                        .collect();
+                    engine.dom_mut().mutate(|cx| {
+                        cx.report_event_source_csp_violations(connection_id, violations);
+                    });
+                }
+            }
             // A worker's go to its thread (`RendererSender::send`).
             RendererMsg::ReceivedRedirect {
+                worker: Some(_), ..
+            }
+            | RendererMsg::ContentSecurityPolicyViolations {
                 worker: Some(_), ..
             }
             | RendererMsg::ResourceResponse {

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::data_pipe::{Consumer, Read, ReadInto};
+use protocol::content_security_policy::WireCspViolations;
 use protocol::network::{
     CompletionStatus, NetError, NetErrorCode, RedirectInfo, ResourceResponse, ResponseHead,
 };
@@ -40,9 +41,10 @@ pub(crate) type LoadId = (Option<WorkerToken>, u64);
 pub(crate) enum Answer {
     /// A `ResourceResponse`.
     Resource,
-    /// A `SyncResourceResponse`, with the redirects the browser followed:
-    /// the main thread's sync XHR, which waits for nothing else.
-    Sync(Vec<RedirectInfo>),
+    /// A `SyncResourceResponse`, with the redirects the browser followed
+    /// and what it found of the document's policies at them: the main
+    /// thread's sync XHR, which waits for nothing else.
+    Sync(Vec<RedirectInfo>, WireCspViolations),
     /// A `DedicatedWorkerScript`, worker `.0`'s main script, which its
     /// thread waits for before it runs anything.
     DedicatedWorkerScript(DedicatedWorkerToken),
@@ -391,9 +393,10 @@ fn answered(
             worker,
             result,
         },
-        Answer::Sync(redirects) => RendererMsg::SyncResourceResponse {
+        Answer::Sync(redirects, violations) => RendererMsg::SyncResourceResponse {
             request_id,
             redirects,
+            violations,
             result,
             body_pipe: None,
         },
@@ -592,7 +595,7 @@ pub(crate) mod tests {
             write(&mut producer, b"ab");
             let at_once = collector.start(
                 LOAD,
-                Answer::Sync(vec![redirect.clone()]),
+                Answer::Sync(vec![redirect.clone()], WireCspViolations::default()),
                 head(&[]),
                 consumer,
                 || {},
@@ -606,6 +609,7 @@ pub(crate) mod tests {
                 redirects,
                 result,
                 body_pipe: None,
+                ..
             }) => {
                 assert_eq!(redirects, std::slice::from_ref(&redirect));
                 result

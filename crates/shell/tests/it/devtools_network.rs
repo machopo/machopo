@@ -830,6 +830,43 @@ fn each_fetch_directive_refuses_its_requests_and_their_redirects() {
     }
 }
 
+/// A synchronous XHR's redirect, which the browser follows and asks of
+/// the document's policy, fails as one the renderer refuses does: at the
+/// redirect, `csp` its reason; where it led isn't asked for.
+#[test]
+fn a_sync_xhrs_redirect_the_browser_refuses_fails_with_csp_its_reason() {
+    let other = server(&[]);
+    let server = server(&[
+        (
+            "/",
+            Route::ok("text/html", "<!DOCTYPE html>page")
+                .with_header("Content-Security-Policy", "connect-src 'self'"),
+        ),
+        ("/hop", Route::redirect(302, &other.url("/data"))),
+    ]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    load(&mut page, &server.url("/"));
+    page.call(None, "Network.enable", json!({}));
+    assert_eq!(
+        evaluate(
+            &mut page,
+            "const x = new XMLHttpRequest(); x.open('GET', '/hop', false); \
+             try { x.send(); 'sent' } catch (e) { e.name }",
+            None
+        ),
+        json!("NetworkError")
+    );
+    let events = network_events(&mut page, 1);
+    let failed = of(&events, "Network.loadingFailed", &id_of(&events, "/hop"));
+    assert_eq!(
+        (&failed["errorText"], &failed["blockedReason"]),
+        (&json!("net::ERR_BLOCKED_BY_CSP"), &json!("csp")),
+        "{failed}"
+    );
+    assert!(other.requests().is_empty());
+}
+
 /// Each session keeps its own: what it turned on, its limits, the bodies
 /// it holds and the requests' bodies; one without `Network` on hears of
 /// nothing.

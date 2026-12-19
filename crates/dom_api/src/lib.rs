@@ -338,7 +338,8 @@ pub use worker::{
     WorkerStart, dispatch_connect, worker_error,
 };
 pub use xhr::{
-    SyncXhrOutcome, XhrResponseHead, xhr_did_complete, xhr_did_receive_chunk, xhr_did_receive_head,
+    SyncXhrAnswer, SyncXhrOutcome, XhrResponseHead, xhr_did_complete, xhr_did_receive_chunk,
+    xhr_did_receive_head,
 };
 
 /// A member's call: the DOM's operation (`dom::Cx`, which it derefs

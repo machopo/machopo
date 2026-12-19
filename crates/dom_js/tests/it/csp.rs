@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dom_api::{DevToolsFrameToken, ScriptEngine};
-use site::csp::{Delivery, Disposition, Policy, SelfSource};
+use site::csp::{Delivery, Directive, Disposition, Policy, SelfSource, Violation};
 
 use crate::history::Page;
 
@@ -561,6 +561,169 @@ fn connect_src_refuses_fetches_and_connections_before_they_leave() {
             .zip(blocked)
             .all(|((_, text), url)| text.starts_with(&format!("Connecting to '{url}'"))),
         "{told:?}"
+    );
+}
+
+/// A violation of the page's `connect-src 'self'` at a redirect to
+/// `https://other.test/x` of a request for `asked`, as the browser finds
+/// one.
+fn found_at_a_redirect(asked: &str, disposition: Disposition) -> Violation {
+    Violation {
+        effective_directive: Directive::ConnectSrc,
+        original_policy: "connect-src 'self'".to_owned(),
+        disposition,
+        blocked_url: url::Url::parse(asked).unwrap(),
+        message: "Connecting to 'https://other.test/x' violates the browser's.".to_owned(),
+    }
+}
+
+/// A sync load whose answer is `answers`', one at a time, as the browser
+/// would give it after following its redirects.
+#[derive(Clone, Default)]
+struct Answering(Rc<RefCell<Vec<dom_api::SyncXhrAnswer>>>);
+
+impl dom_api::LoadSink for Answering {
+    fn start_fetch(
+        &mut self,
+        _: dom_api::FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> Option<u64> {
+        None
+    }
+
+    fn cancel_fetch(&mut self, _: u64) {}
+
+    fn register_blob_url(&self, _: dom_api::FrameId, _: u64, _: &str, _: &dom::BlobData) {}
+
+    fn revoke_blob_url(&self, _: u64, _: &str) {}
+
+    fn frame_gone(&self, _: dom_api::FrameId) {}
+
+    fn fetch_sync(
+        &mut self,
+        _: dom_api::FrameId,
+        _: &dom::FetchRequest,
+        _: &dom_api::FetchOrigin,
+    ) -> dom_api::SyncXhrAnswer {
+        self.0.borrow_mut().remove(0)
+    }
+}
+
+/// What the browser found at the redirects of a synchronous XHR it
+/// followed is told as of its document, as the page's own checks are: the
+/// console has the browser's words, and a `securitypolicyviolation` fires
+/// naming the URL first asked for, after the call returns or throws. One
+/// only reported, with the load gone on, too.
+#[test]
+fn what_the_browser_found_at_a_sync_xhrs_redirects_is_told_of_its_document() {
+    let (mut page, _) = page("https://example.test/page");
+    let answers = Answering::default();
+    page.engine.set_load_sink(Box::new(answers.clone()));
+    answers.0.borrow_mut().extend([
+        dom_api::SyncXhrAnswer {
+            outcome: dom_api::SyncXhrOutcome::NetworkError,
+            csp_violations: vec![found_at_a_redirect(
+                "https://example.test/refused",
+                Disposition::Enforce,
+            )],
+        },
+        dom_api::SyncXhrAnswer {
+            outcome: dom_api::SyncXhrOutcome::Response {
+                head: dom_api::XhrResponseHead {
+                    tainting: protocol::network::ResponseTainting::Basic,
+                    url: "https://other.test/x".to_owned(),
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    headers: Vec::new(),
+                },
+                body: b"ok".to_vec(),
+            },
+            csp_violations: vec![found_at_a_redirect(
+                "https://example.test/reported",
+                Disposition::Report,
+            )],
+        },
+    ]);
+    page.eval(
+        "meta(\"connect-src 'self'\"); \
+         var y = new XMLHttpRequest(); y.open('GET', '/refused', false); \
+         try { y.send(); } catch (e) { log.push(e.name); } \
+         var z = new XMLHttpRequest(); z.open('GET', '/reported', false); \
+         z.send(); log.push(z.status); 0",
+    );
+    assert!(answers.0.borrow().is_empty());
+    let told = console(&mut page);
+    assert_eq!(
+        told,
+        [
+            (
+                dom::ConsoleLevel::Error,
+                "Connecting to 'https://other.test/x' violates the browser's.".to_owned()
+            ),
+            (
+                dom::ConsoleLevel::Info,
+                "Connecting to 'https://other.test/x' violates the browser's.".to_owned()
+            ),
+        ]
+    );
+    turn(&mut page);
+    assert_eq!(
+        log(&mut page),
+        "NetworkError|200|true https://example.test/refused connect-src enforce|\
+         true https://example.test/reported connect-src report"
+    );
+}
+
+/// What the browser found at the redirect of an `EventSource`'s request
+/// it followed is told as of the `EventSource`'s document; for one closed
+/// since, nothing is.
+#[test]
+fn what_the_browser_found_at_an_event_sources_redirect_is_told_of_its_document() {
+    let (mut page, _) = page("https://example.test/page");
+    let sources = Rc::new(RefCell::new(Vec::new()));
+    {
+        let sources = sources.clone();
+        page.engine
+            .dom_mut()
+            .set_event_source_submitter(Box::new(move |command| {
+                sources.borrow_mut().push(command);
+            }));
+    }
+    page.eval(
+        "meta(\"connect-src 'self'\"); var a = new EventSource('/a'); new EventSource('/b'); 0",
+    );
+    let connections: Vec<u64> = sources
+        .take()
+        .into_iter()
+        .filter_map(|command| match command {
+            dom::EventSourceCommand::Connect { connection_id, .. } => Some(connection_id),
+            _ => None,
+        })
+        .collect();
+    let [a, b] = connections[..] else {
+        panic!("{connections:?}");
+    };
+    page.eval("a.close(); 0");
+    page.engine.dom_mut().mutate(|cx| {
+        for (connection, asked) in [(a, "https://example.test/a"), (b, "https://example.test/b")] {
+            cx.report_event_source_csp_violations(
+                connection,
+                vec![found_at_a_redirect(asked, Disposition::Enforce)],
+            );
+        }
+    });
+    assert_eq!(
+        console(&mut page),
+        [(
+            dom::ConsoleLevel::Error,
+            "Connecting to 'https://other.test/x' violates the browser's.".to_owned()
+        )]
+    );
+    turn(&mut page);
+    assert_eq!(
+        log(&mut page),
+        "true https://example.test/b connect-src enforce"
     );
 }
 

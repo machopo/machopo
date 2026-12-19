@@ -1,0 +1,304 @@
+# Step 2: the redirects the browser follows: net's check, asked as each
+# redirect is told or followed and taken up by a detach; the browser's
+# check of a document's policies for a sync load, an EventSource and a
+# keepalive request whose client has gone; the violations on the wire and
+# where the renderer tells them.
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "redirects::", "keepalive::"]
+timeout = 1800
+
+[[mutant]]
+name = "a check is never asked"
+file = "crates/net/src/lib.rs"
+from = '''            Some(check) => check(next),'''
+to = '''            Some(_) => Ok(()),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "redirects::", "keepalive::"]
+
+[[mutant]]
+name = "a detach's check is never taken up"
+file = "crates/net/src/lib.rs"
+from = '''            self.check = Some(check);'''
+to = '''            drop(check);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "redirects::", "keepalive::"]
+
+[[mutant]]
+name = "a load waiting as it is detached asks nothing"
+file = "crates/net/src/lib.rs"
+from = '''        if detached {
+            return self.check(next);
+        }'''
+to = '''        if detached {
+            return Ok(());
+        }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "redirects::", "keepalive::"]
+
+[[mutant]]
+name = "a detach drops its check"
+file = "crates/net/src/lib.rs"
+from = '''            state.detached_check = redirect_check;'''
+to = '''            state.detached_check = None;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "redirects::", "keepalive::"]
+
+[[mutant]]
+name = "a refusal doesn't end the load"
+file = "crates/net/src/url_loader.rs"
+from = '''                redirects.check(&next)?;'''
+to = '''                let _ = redirects.check(&next);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "redirects::", "keepalive::"]
+
+[[mutant]]
+name = "a waiting load is asked only once detached"
+file = "crates/net/src/url_loader.rs"
+from = '''                redirects.check(&next)?;'''
+to = '''                if !redirects.waits() {
+                    redirects.check(&next)?;
+                }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "net", "--test", "it", "--", "redirects::", "keepalive::"]
+
+[[mutant]]
+name = "report-only is said the other way"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            report_only: violation.disposition == Disposition::Report,'''
+to = '''            report_only: violation.disposition == Disposition::Enforce,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "--lib", "content_security_policy::"]
+
+[[mutant]]
+name = "a long policy isn't cut"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            original_policy: BoundedString::try_new(truncate_utf8_bytes(
+                &violation.original_policy,
+                MAX_POLICY_TEXT_BYTES,
+            ))'''
+to = '''            original_policy: BoundedString::try_new(violation.original_policy.as_str())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "--lib", "content_security_policy::"]
+
+[[mutant]]
+name = "a long message isn't cut"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            message: BoundedString::try_new(truncate_utf8_bytes(
+                &violation.message,
+                MAX_VIOLATION_MESSAGE_BYTES,
+            ))'''
+to = '''            message: BoundedString::try_new(violation.message.as_str())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "--lib", "content_security_policy::"]
+
+[[mutant]]
+name = "report-only comes back enforced"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            disposition: if self.report_only {
+                Disposition::Report
+            } else {
+                Disposition::Enforce
+            },'''
+to = '''            disposition: Disposition::Enforce,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "--lib", "content_security_policy::"]
+
+[[mutant]]
+name = "an unknown directive is a connection's"
+file = "crates/protocol/src/content_security_policy.rs"
+from = '''            effective_directive: Directive::from_name(self.effective_directive.as_str())?,'''
+to = '''            effective_directive: Directive::from_name(self.effective_directive.as_str())
+                .unwrap_or(Directive::ConnectSrc),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "protocol", "--lib", "content_security_policy::"]
+
+[[mutant]]
+name = "a document's request carries no policies"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        content_security_policies: Some(Arc::clone(
+            &params.policy_container.content_security_policies,
+        )),'''
+to = '''        content_security_policies: None,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a connection is asked of img-src"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                site::csp::RequestDestination::Empty,
+                &site::csp::FetchMetadata::default(),'''
+to = '''                site::csp::RequestDestination::Image,
+                &site::csp::FetchMetadata::default(),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "the URL first asked for is asked"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                next,
+                &self.asked,
+                true,'''
+to = '''                &self.asked,
+                &self.asked,
+                true,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a redirect's path counts"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                next,
+                &self.asked,
+                true,'''
+to = '''                next,
+                &self.asked,
+                false,'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "what the check finds is told to no one"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            if !violations.is_empty() {
+                tell(violations);
+            }'''
+to = '''            drop(tell(Vec::new()));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a refusal goes on"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            if refused {
+                return Err(NetError::new(NetErrorCode::BlockedByCsp, next.as_str()));
+            }'''
+to = '''            if refused && false {
+                return Err(NetError::new(NetErrorCode::BlockedByCsp, next.as_str()));
+            }'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "the first violations are kept past the bound"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    let kept: Vec<WireCspViolation> = violations.into_iter().skip(past).collect();'''
+to = '''    let kept: Vec<WireCspViolation> = violations.into_iter().take(site::csp::MAX_POLICIES).collect();'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a keepalive request asks nothing"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    let asks = matches!(load, LoadKey::SyncResource(_)) || event_source || outlives_client;'''
+to = '''    let asks = matches!(load, LoadKey::SyncResource(_)) || event_source;'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a sync load isn't asked"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        (Some(csp), LoadKey::SyncResource(_)) => {'''
+to = '''        (Some(csp), LoadKey::SyncResource(_)) if false => {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a sync load's violations aren't kept"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                if let Some(held) = lock_loads(&loads).get_mut(&load) {
+                    held.violations
+                        .extend(violations.iter().filter_map(WireCspViolation::from_site));
+                }'''
+to = '''                drop((violations, &loads));'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "an EventSource isn't asked"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        (Some(csp), LoadKey::Resource { worker, request_id }) if event_source => {'''
+to = '''        (Some(csp), LoadKey::Resource { worker, request_id }) if event_source && false => {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "an EventSource's violations aren't sent"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                send_load_part(
+                    &loads,
+                    load,
+                    RendererMsg::ContentSecurityPolicyViolations {'''
+to = '''                let _ = (&loads, load);
+                drop(
+                    RendererMsg::ContentSecurityPolicyViolations {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a keepalive request keeps no policies"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        (Some(csp), _) if outlives_client => (None, Some(csp)),'''
+to = '''        (Some(_), _) if outlives_client => (None, None),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a client gone detaches with no check"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                handle.detach(check);'''
+to = '''                handle.detach(None);'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a sync answer carries no violations"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            .map(|held| std::mem::take(&mut held.violations))'''
+to = '''            .map(|_| Vec::new())'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "an EventSource's violations are told to no one"
+file = "crates/dom/src/eventsource.rs"
+from = '''        self.report_csp_violations(document, violations);
+    }
+
+    /// Enqueues'''
+to = '''        let _ = (document, violations);
+    }
+
+    /// Enqueues'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "a sync XHR's violations are told to no one"
+file = "crates/dom_api/src/xhr.rs"
+from = '''            if !answer.csp_violations.is_empty() {'''
+to = '''            if false && !answer.csp_violations.is_empty() {'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+
+[[mutant]]
+name = "the renderer drops an EventSource's violations"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                if let Some(connection_id) = connection
+                    && let Some(engine) = self.engine.as_mut()
+                {
+                    let violations'''
+to = '''                if let Some(connection_id) = connection.filter(|_| false)
+                    && let Some(engine) = self.engine.as_mut()
+                {
+                    let violations'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "devtools_log::a_redirect_the_browser"]
+
+[[mutant]]
+name = "the renderer drops a sync answer's violations"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''                    csp_violations: violations
+                        .iter()
+                        .filter_map(WireCspViolation::to_site)
+                        .collect(),'''
+to = '''                    csp_violations: {
+                        let _ = violations;
+                        Vec::new()
+                    },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "shell", "--test", "it", "devtools_log::a_redirect_the_browser"]
+
+[[mutant]]
+name = "a collected sync answer drops its violations"
+file = "crates/renderer/src/body_collector.rs"
+from = '''        Answer::Sync(redirects, violations) => RendererMsg::SyncResourceResponse {
+            request_id,
+            redirects,
+            violations,'''
+to = '''        Answer::Sync(redirects, violations) => RendererMsg::SyncResourceResponse {
+            request_id,
+            redirects,
+            violations: {
+                let _ = violations;
+                WireCspViolations::default()
+            },'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "task_queue::", "body_collector::"]
+
+[[mutant]]
+name = "a sync answer collected leaves its violations"
+file = "crates/renderer/src/task_queue.rs"
+from = '''                Answer::Sync(redirects, violations),'''
+to = '''                Answer::Sync(redirects, {
+                    let _ = violations;
+                    Default::default()
+                }),'''
+test = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0", "cargo", "test", "-q", "-p", "renderer", "--lib", "--", "task_queue::", "body_collector::"]

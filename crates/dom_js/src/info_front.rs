@@ -2849,7 +2849,7 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         &mut self,
         request: &dom::FetchRequest,
         timeout: Option<std::time::Duration>,
-    ) -> dom_api::SyncXhrOutcome {
+    ) -> dom_api::SyncXhrAnswer {
         self.info
             .with_scope(|mut scope, _| crate::frames::fetch_xhr_sync(&mut scope, request, timeout))
     }

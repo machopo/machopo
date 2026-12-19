@@ -75,9 +75,9 @@ impl LoadSink for Sink {
         _: FrameId,
         request: &dom::FetchRequest,
         _: &FetchOrigin,
-    ) -> dom_api::SyncXhrOutcome {
+    ) -> dom_api::SyncXhrAnswer {
         self.0.borrow_mut().push(Sent::Sync(request.url.clone()));
-        dom_api::SyncXhrOutcome::NetworkError
+        dom_api::SyncXhrOutcome::NetworkError.into()
     }
 
     fn refuse_fetch(&mut self, _: FrameId, request: &dom::FetchRequest) {

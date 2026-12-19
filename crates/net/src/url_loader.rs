@@ -188,8 +188,9 @@ pub fn concat(mut pieces: Vec<Bytes>) -> Bytes {
     }
 }
 
-/// Loads `request` up to its response's head; with `redirects`, telling
-/// of each redirect it would follow and waiting there until it may.
+/// Loads `request` up to its response's head; at each redirect it would
+/// follow, asking `redirects`' check, and (one that waits at them)
+/// telling of it and waiting there until it may.
 #[expect(
     clippy::too_many_arguments,
     reason = "single-entry URL loader receiving network service state and per-load options"
@@ -205,7 +206,7 @@ pub(crate) async fn load(
     client_hints: &crate::client_hints::ClientHintContext,
     request: &ResourceRequest,
     mut upload_body: Option<crate::blob_source::UploadBody>,
-    mut redirects: Option<Redirects<'_>>,
+    mut redirects: Redirects<'_>,
 ) -> Result<Response, NetError> {
     let mut url = Url::parse(&request.url)
         .map_err(|e| NetError::new(NetErrorCode::InvalidUrl, format!("{}: {e}", request.url)))?;
@@ -770,21 +771,28 @@ pub(crate) async fn load(
                         .accept_ch
                         .update_from_response(&url, &raw.headers);
                 }
+                // Asked as the client would be told of it, where a client
+                // that follows it asks the same (Blink's
+                // `ResourceLoader::WillFollowRedirect`).
+                redirects.check(&next)?;
                 // Its body isn't read: dropping it closes the connection,
                 // and gives its group's turn back, before waiting for the
                 // client.
-                if let Some(redirects) = &mut redirects {
+                if redirects.waits() {
                     let mime = content_type(&raw.headers).unwrap_or_else(|| (String::new(), None));
                     let (response, body) =
                         split(url.clone(), raw, hops > 0, mime, hop_referer, false);
                     drop(body);
                     redirects
-                        .wait_at(RedirectInfo {
-                            new_url: next.to_string(),
-                            new_method: method.clone(),
-                            response,
-                        })
-                        .await;
+                        .wait_at(
+                            RedirectInfo {
+                                new_url: next.to_string(),
+                                new_method: method.clone(),
+                                response,
+                            },
+                            &next,
+                        )
+                        .await?;
                 }
                 url_chain.push(url);
                 url = next;
