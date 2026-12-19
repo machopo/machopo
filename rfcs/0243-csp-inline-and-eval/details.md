@@ -1,0 +1,121 @@
+# RFC 0243 的細節：CSP 的 inline 和 `eval`
+
+這份是 `README.md` 的補充，放支撐它的細節。`README.md` 裡的結論和決定以那邊為準，這裡不重複。
+
+每一節開頭寫它憑的是什麼：「讀過」是這份讀了那一段程式或測試；「agent 讀的」是 2026-12-19 由另一個 agent 從網路上的原始碼或規範讀回來的，它標了哪些是逐字讀到、哪些只有摘要或沒有讀到，這裡照樣標；沒有讀到的寫「沒讀」。各段開始實作時，用到的那幾條要自己再讀一次。
+
+## 現有的接點
+
+讀過，2026-12-19 在 `main` 上：表是在 `fc53e2c9` 讀的，RFC 0242 進去之後（`97dd0ec6`）重看了它改到的「違規」和「規則」兩列，其他列它沒有動。
+
+| 要查的 | 現在經過的地方 | 現況 |
+| --- | --- | --- |
+| inline 的 classic `<script>` | `crates/dom_api/src/script.rs` 的 `prepare_with`，沒有 `src` 時回 `Prepared::Inline`（文字和 base URL） | 不查 |
+| inline 的 module `<script>` | 同一個函式，`queue_module` 帶 `ModuleSource::Inline` | 不查（它 import 的照 `script-src-elem` 查了） |
+| 外部 script、stylesheet、module 的 nonce | `dom_api` 的 `script.rs` 的 `fetch_metadata`、`link_style.rs`，`dom_js` 的 `modules.rs`：都讀 content attribute `nonce` | 沒有內部的 slot、沒有 `nonce` 的 IDL 屬性、沒有隱藏 |
+| 是不是 parser 插入的 | `ScriptFlags::parser_inserted`，`document.write` 插入的也算 parser 的 | 已有 |
+| 事件屬性 | `crates/dom/src/event.rs` 的 `handler_attribute_changed`：屬性設定時記一個還沒編譯的 handler（原文、行號、元素）；`crates/dom_js/src/handlers.rs` 的 `compile_event_handler` 在第一次需要時編譯，那裡已經有「scripting 關掉時當成 null」的分支 | 不查 |
+| `javascript:` URL | `dom` 的 `queue_javascript_url` 排進文件的 task；`crates/dom_api/src/history.rs` 的 `run_javascript_urls` 執行（`javascript:` 之後的部分 percent-decode 之後當 classic script 跑）。不經過 Browser。表單的 action 是 `javascript:` 時 `form-action` 已經在送出前查了 | `script-src` 不查 |
+| `<style>` | `crates/dom/src/cssom.rs` 的 `owner_sheet`：樣式或 script 第一次要時才從子節點的文字做 sheet；同一份文件裡文字相同的 `<style>` 共用內容（`SheetTextCache`） | 不查 |
+| `style` 屬性 | `crates/dom/src/style.rs` 的 `inline_style`：第一次要時才從屬性解析，之後留著；CSSOM 的改動走 `set_inline_style`，屬性之後才序列化回去 | 不查 |
+| `eval`、`new Function` | V8 自己做；isolate 的設定在 `crates/dom_js/src/state.rs`（`set_shared_array_buffer_check` 那一段），context 建在 `dom_js` 的 `window.rs`、`worker.rs` | 沒有裝 callback |
+| 字串的 `setTimeout`／`setInterval` | `crates/dom_api/src/timer.rs` 的 `add`；handler 是 `TimerHandler`（函式照舊，其他轉成字串，timer 到時當 classic script 跑） | 不查 |
+| `WebAssembly` 的編譯 | V8 自己做 | 沒有裝 callback |
+| wasm component script | `prepare_wasm_script` 回 `Prepared::Wasm`，抓的時候照 `script-src-elem` 查了，wasmtime 跑 | — |
+| `<base href>` | `crates/dom/src/base.rs` 的 `frozen_base_url`：第一個有 `href` 的 `<base>`，解析不出來或是 `data:`、`javascript:` 的用 fallback | `base-uri` 不查 |
+| 違規 | `crates/dom/src/csp.rs` 的 `report_csp_violation`：目標是 document 或 worker 的 global，`blocked_url` 一定是 URL，`sample`、來源位置是空的；事件之外還做報告（下面「回報的路」） | 沒有元素、沒有 `inline`／`eval` |
+| 規則 | `crates/site/src/csp.rs`：`SourceList` 已經解析了 nonce、hash（三種演算法、base64 和 base64url）、`'unsafe-inline'`、`'unsafe-eval'`、`'wasm-unsafe-eval'`、`'strict-dynamic'`、`'unsafe-hashes'`、`'report-sample'`，各有讀的函式；只有 nonce 和 `'strict-dynamic'` 有人問（請求的檢查）。`Policy` 另有解析好的 `report_to`、`report_uris` | inline 的規則沒有 |
+| 重複的屬性 | html5ever 0.40 的 token 有 `had_duplicate_attributes`，tree builder 傳給建立元素的地方；`crates/html/src/parser.rs` 收得到 `ElementFlags` | 沒有記到元素上 |
+
+workspace 已經有 `sha2`（`net`、`indexed_db` 在用）和 `base64`（`site` 在用）；`webcrypto` 用 aws-lc-rs。
+
+## 回報的路
+
+讀過，2026-12-19 在 `main`（`97dd0ec6`）上：RFC 0242 做的，這份接在它上面。
+
+- **`site::csp::Violation`** 多了 `report_to`（policy 的 `report-to` 的端點名字）和 `report_uris`（有 `report-to` 時是空的）。做違規的三個函式（`violations_of_request`、`violations_of_navigation`、`violations_of_form_action`）各從 policy 填這兩個欄位；這份新的做違規的函式要一樣填。
+- **`site::csp::CspViolationReportFields`**：報告的欄位（`document_url`、`referrer`、`blocked_url`、`effective_directive`、`original_policy`、`source_file`、`sample`、`disposition`、`status_code`、`line_number`、`column_number`），`blocked_url` 是字串。兩個序列化：Reporting API 的 body（`blockedURL`、`sample`、`sourceFile`……）和 `report-uri` 的 `application/csp-report`（`blocked-uri`、`script-sample`、`source-file`……）。
+- **`crates/dom/src/csp.rs` 的 `report_csp_violation`**：照舊寫 console、排事件，再從事件的值（`SecurityPolicyViolationEventValues`）做出 `CspViolationReportFields`：`source_file` 是空字串時是 `None`，行和列是 0 時是 `None`，`sample` 照抄。然後交給 `ReportingObserver`（`queue_report`，種類是 `csp-violation`，不去重），違規有 `report_to` 或 `report_uris` 時排一份 `PendingCspReport`，renderer 在 `crates/renderer/src/render_thread.rs` 拿走送出。
+- **網路報告的去重**（`crates/dom/src/reporting.rs` 的 `CspDedupKey`，一個 execution context 最多記 512 個）：鍵是 `document_url`、`blocked_url`、`effective_directive`、`original_policy`、`report_only`、`source_file`、`line_number`、`column_number`。沒有 `sample`。事件和 `ReportingObserver` 不去重。
+- **`protocol` 的 `WireCspViolation`**（Browser 查到的違規）多了 `allow_report_uri`，收的那一側把 policy 的原文再解析一次拿 `report-to` 和 `report-uri`；`blocked_url` 還是 URL。
+- **所以這份要做的**：事件的值填對（`blocked_uri` 是 `inline`／`eval`／`wasm-eval`，`sample`、來源位置），報告的三個出口就跟著對；不用另外接。inline 的違規的 `blocked_url` 都是 `inline`，沒有來源位置時同一份文件、同一個 directive 的違規在網路報告上會被當成同一筆。
+- **等這份的 WPT**（`tests/wpt/metadata/content-security-policy/reporting/` 的 `.ini`，註解寫了原因）：`report-clips-sample.https.html`（`eval` 的 sample 截到 40 個字元；Trusted Types 的那幾項不會過）、`report-only-unsafe-eval.html`、`report-multiple-violations-02.html`（字串的 `setTimeout`）、`report-uri-effective-directive.html`、`report-uri-scheme-relative.html`（inline 的 script 要被擋；註解另外提到 `window.alert`）、`report-uri-from-child-frame.html`（inline 的 nonce）、`link-preload-report-only-nonce.sub.html`（`nonce` 的 IDL setter）。同一個資料夾裡 `post-redirect-stacktrace.https.html` 和 `report-original-url-on-mixed-content-frame.https.sub.html` 的註解寫的原因（`script-src`、`connect-src`、`frame-src` 還沒有執行）在 RFC 0239 之後已經不成立，開始時重跑、照結果改。
+
+## 規範
+
+agent 讀的：CSP3 的 Editor's Draft（<https://w3c.github.io/webappsec-csp/>），整份分段讀過，步驟是照編號轉述的，不是逐字。
+
+- **「Should element's inline type behavior be blocked by Content Security Policy?」**（4.2.3）：對元素的文件的每一份 policy 的每一個 directive 跑它的 inline check；不准的做一個違規，effective directive 照種類（下一條），resource 是 `inline`，element 是那個元素，directive 的值有 `'report-sample'` 時 sample 是內容的前 40 個字元；enforce 的才擋。
+- **種類對 directive**（6.8.2）：`script` 和 `navigation` 是 `script-src-elem`，`script attribute` 是 `script-src-attr`，`style` 是 `style-src-elem`，`style attribute` 是 `style-src-attr`。fallback（6.8.3）：`-elem`、`-attr` 到 `script-src`／`style-src` 到 `default-src`。
+- **「Does element match source list for type and source?」**（6.7.3.3）和「Does a source list allow all inline behavior for type?」（6.7.3.2）：
+  - `'unsafe-inline'` 只在清單沒有任何 nonce、hash 時算；`script`、`script attribute`、`navigation` 還要沒有 `'strict-dynamic'`（style 的兩種不受它影響）。
+  - nonce 只對 `script` 和 `style`，而且元素要是 nonceable。
+  - hash：`script` 和 `style` 一律算，其他三種要 `'unsafe-hashes'`。內容轉成 UTF-8 再算 SHA-2、base64；清單裡 base64url 的 `-`、`_` 換成 `+`、`/` 再比。
+  - `'strict-dynamic'`：種類是 `script`、元素不是 parser 插入的，准。
+- **「Is element nonceable?」**（6.7.3.1，規範標成 at-risk）：沒有 `nonce` 屬性的不是；`script` 元素的任何屬性的名字或值含 `<script`、`<style`、`<link`（不分大小寫）的不是；token 化時有重複屬性的不是。
+- **`javascript:` 的導覽**（4.2.4）：對導覽的 policy container 的每一份 policy，用 `navigation` 這個種類、元素是 null、內容是導覽的 URL 跑 inline check；違規的 resource 是 `inline`，沒有元素。hash 的是整個 URL（規範沒有明寫含不含 `javascript:`；WPT 的 `unsafe-hashes/support/helper.js` 的註解寫的是含的）。
+- **`EnsureCSPDoesNotBlockStringCompilation`**（4.4.1）：每一份 policy 拿 `script-src` 的值，沒有就 `default-src` 的；有 `'unsafe-eval'` 就過；否則違規，effective directive 是 `script-src`，resource 是 `eval`，有 `'report-sample'` 時 sample 是字串的前 40 個字元；enforce 的讓它丟 `EvalError`。Trusted Types 的部分在前面，這份不做。
+- **`EnsureCSPDoesNotBlockWasmByteCompilation`**（4.5.1）：同樣的來源清單，有 `'unsafe-eval'` 或 `'wasm-unsafe-eval'` 就過；違規的 resource 是 `wasm-eval`；enforce 的丟 `WebAssembly.CompileError`。
+- **`base-uri`**（6.3.1.1「Is base allowed for document?」）：每一份有 `base-uri` 的 policy，URL 不合它的來源清單（redirect count 0）就違規，resource 是 `inline`；沒有 `base-uri` 的 policy 跳過，不 fallback 到 `default-src`。由 HTML 的「set the frozen base URL」呼叫。
+- **CSSOM**（6.1.13）：寫「insert a CSS rule」、「parse a CSS rule」、「parse a CSS declaration block」、「parse a group of selectors」這幾個演算法「gated on `'unsafe-eval'`」，舉例是 `cssText` 的 setter 和 `insertRule`；同一節有 issue 註明「This needs to be better explained」（w3c/webappsec-csp 的 212 號），`style-src` 的初始化那一段寫 CSSOM 沒有 hook。constructable stylesheet 的 `replace`、`replaceSync` 沒有提到。
+- **違規的欄位**：`blockedURI` 對字串的 resource 原樣回傳（`inline`、`eval`、`wasm-eval`）。來源位置：2.4.1 寫「可以從正在跑的 script 拿」，沒有演算法設定 inline 的。
+- **「Report a violation」**（5.5）：global 是 Window、目標的 shadow-including root 不是它的 Document 時目標改成 null；目標是 null 時用 global（Window 的話用它的 Document）；事件冒泡、composed。
+- **nonce 的隱藏**：CSP3 只描述攻擊（CSS 的屬性選擇器把 nonce 偷出去），機制在 HTML 的 `nonce` 屬性那一節。
+
+## Chromium 的做法
+
+agent 讀的：`main` 的原始碼（raw.githubusercontent.com 的 mirror）。每個檔案只逐字讀到一部分，下面照它的標記寫。
+
+### inline
+
+- **`ContentSecurityPolicy::AllowInline(inline_type, element, content, nonce, context_url, context_position, reporting_disposition)`**（`core/frame/csp/content_security_policy.cc`，逐字）：種類是 `kNavigation`、`kScriptSpeculationRules`、`kScriptAttribute`、`kScript`、`kStyleAttribute`、`kStyle`。先對內容算 hash（`FillInCSPHashValues(content, hash_algorithms_used_, …)`，演算法是所有 policy 的 script 和 style 的 directive 列到的那幾種），再對每一份 policy：`CheckHashAgainstPolicy(…) || CSPDirectiveListAllowInline(…)`，hash 先比。
+- **`CSPDirectiveListAllowInline`**（`csp_directive_list.cc`，逐字）：directive 照 `EffectiveDirectiveForInlineCheck`（和規範的表一樣，speculation rules 算 `script-src-elem`）；nonce 合就准；是 `HTMLScriptElement`、種類是 script、不是 parser 插入的（`IsParserInsertedForCSP`）、而且 `'strict-dynamic'` 在，准；最後看 `CSPSourceListAllowAllInline`（它的內容沒讀；訊息裡寫「'unsafe-inline' is ignored if either a hash or nonce value is present in the source list」）。
+- **`'unsafe-hashes'`**（逐字）：`kNavigation`、`kScriptAttribute`、`kStyleAttribute` 要 `allow_unsafe_hashes`，`kScript`、`kStyle` 不用。
+- **`IsNonceableElement`**（逐字）：`nonce()` 是 null 的不是；`HasDuplicateAttribute()` 的不是；任何屬性的名字或值有 `<SCRIPT`、`<STYLE`、`<LINK`（不分大小寫）的不是。誰呼叫它沒有讀到。
+- **console 的字**（`CheckInlineAndReportViolation`，逐字）：開頭是 `Running the JavaScript URL`、`Executing inline event handler`、`Executing inline script`、`Applying inline style`，接 ` violates the following Content Security Policy directive '<directive 的原文>'.`，再接 ` Either the 'unsafe-inline' keyword, a hash ('<hash>'), or a nonce ('nonce-...') is required to enable inline execution.`；種類要 `'unsafe-hashes'` 而沒有時多一句 ` Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present.`；fallback 到 `default-src` 時有附註；最後是 ` The action has been blocked.` 或 report-only 的那一句。訊息裡的 hash：`<script>` 和 `<style>` 是內容的 sha256，`kNavigation` 和 `kScriptAttribute` 是字面的 `sha256-...`。舊的「Refused to execute inline script…」在讀到的檔案裡已經沒有。
+- **違規**（逐字）：`kInlineViolation`，被擋的 URL 是 null（`blockedURI` 在做事件時才定，沒讀）；sample 只在 `report_sample` 時給；來源位置用呼叫的人給的 `context_url` 和 `context_position`；元素傳給回報的函式（事件發在哪裡沒讀）。sample 的上限是 `kMaxSampleLength`（值沒有逐字讀到，摘要說 40）。
+- **`<script>`**（`core/script/script_loader.cc` 的 `PrepareScript`，逐字）：沒有 `src` 時 `AllowInlineScriptForCSP(GetNonceForElement(), position, source_text)`，不准就 `return nullptr`，這一支不發 `error`；`already_started_ = true` 在它之前；檢查不分 classic 和 module。
+- **事件屬性**（`bindings/core/v8/js_event_handler_for_content_attribute.cc`，整個檔逐字）：`GetCompiledHandler` 裡 `if (!document->AllowInlineEventHandler(element, this, source_url_, position_)) return v8::Null(...)`，在標成已編譯之後：第一次要 handler 時才查，被擋的之後一直是 null、不重試。`element.cc` 另有 `ShouldBlockInlineScriptAttributeSet`，它 CSP 的部分沒有讀到。
+- **`<style>`**（`core/css/style_element.cc` 的 `CreateSheetOrModule`，整個檔逐字）：`csp->AllowInline(kStyle, &element, text, element.nonce(), document.Url(), start_position_, reporting_disposition)`；user agent 的 shadow tree 裡的不查；`DOMParser` 的文件不回報。不准時不做 sheet，舊的 sheet 在那之前已經清掉。`StyleEngine::CreateSheet`（文字的快取在那裡）只在准的時候呼叫，所以檢查在快取之前。
+- **`style` 屬性**：`Element::StyleAttributeChanged` 的內容沒有逐字讀到（哪些情況不查、被擋時怎麼辦都沒讀）。依據是 WPT（下面）。
+- **`Element::HideNonce`**：只有摘要、沒有逐字：nonce 是空的不做；不在 active 的文件裡不做；文件的 policy 有 header 送來的（`HasHeaderDeliveredPolicy`）才把 content attribute 設成空字串。
+
+### `eval`、wasm
+
+- **callback**（`bindings/core/v8/v8_initializer.cc`，整個檔讀過）：`InitializeMainThread` 和 `InitializeWorker` 都裝 `SetModifyCodeGenerationFromStringsCallback(CodeGenerationCheckCallbackInMainThread)` 和 `SetAllowWasmCodeGenerationCallback(WasmCodeGenerationCheckCallback)`，worker 沒有另一組。callback 用 `ToExecutionContext(context)` 找到 execution context，拿它的 `ContentSecurityPolicy`，呼叫 `AllowEval(kReport, kWillThrowException, 整個字串)`；wasm 的呼叫 `AllowWasmCodeGeneration`，字串截到 `kMaxSampleLength`。Trusted Types 的檢查在 CSP 之前。
+- **關掉 `eval`**（`content_security_policy.cc` 的 `ApplyPolicySideEffectsToDelegate`，逐字的註解）：「We disable 'eval()' even in the case of report-only policies, and rely on the check in the V8Initializer::codeGenerationCheckCallbackInMainThread callback」。視窗的路是 `ScriptController::SetEvalForWorld`：`v8_context->AllowCodeGenerationFromStrings(false)`，再 `SetErrorMessageForCodeGenerationFromStrings(訊息)`；wasm 的只設訊息（`SetErrorMessageForWasmCodeGeneration`）。worker 走 `WorkerOrWorkletGlobalScope::DisableEval`，它底下到 V8 的那一段沒讀。
+- **判斷**（`csp_directive_list.cc`，逐字）：`CheckAllowEval` 是沒有 directive，或 `allow_eval`（而且沒有 `eval` 的 hash）；`CheckWasmEval` 是沒有 directive、`allow_eval` 或 `allow_wasm_unsafe_eval`。違規是 `kEvalViolation`、`kWasmEvalViolation`，sample 是內容的前 `kMaxSampleLength` 個字元、只在 `report_sample` 時。
+- **訊息**（逐字）：console 的是 `Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: …`；wasm 的是 `Compiling or instantiating a WebAssembly module violates the following Content Security policy directive because …`。給 V8 當例外訊息的那一份由 `CSPDirectiveListShouldDisableEval` 做（console 的字加 directive 的原文）。
+- **字串的 timer**：`scheduled_action.cc` 沒讀到（網址 404）。依據是 WPT 的 `unsafe-eval/eval-scripts-setTimeout-blocked.sub.html`：被擋的 `setTimeout("…")` 回傳 0。
+
+### `javascript:`、`<base>`
+
+- **`javascript:`**（`core/dom/document.cc`、`bindings/core/v8/script_controller.cc`，逐字）：`Document::ProcessJavaScriptUrl` 排一個 task，`ExecuteJavaScriptUrls` 呼叫 `ScriptController::ExecuteJavaScriptURL(url, CSPDisposition::CHECK, …)`，CSP 的檢查在 `LocalDOMWindow::CheckAndGetJavascriptUrl` 裡（沒讀）。
+- **`<base>`**（`Document::ProcessBaseElement`，逐字）：取第一個有 `href` 的 `<base>`；URL 不是 `data:`、`javascript:` 而且 `AllowBaseURI(url)` 才用，否則用 `FallbackBaseURL()`。`AllowBaseURI` 的內容只有摘要。
+
+## V8 的 API
+
+讀過：釘住的 rusty_v8（`44a64b1`）的 `src/isolate.rs`、`src/context.rs`、`src/binding.cc`。
+
+- `Isolate::set_modify_code_generation_from_strings_callback`：callback 是安全的 Rust 函式（`fn(&mut PinScope, Local<Value>, bool) -> ModifyCodeGenerationFromStringsResult`），rusty_v8 自己包了 `extern "C"` 的那一層，放在 isolate 的 slot。V8 只在 context 准許從字串產生程式、而且來源已經是字串時跳過它。
+- `Isolate::set_allow_wasm_code_generation_callback`：callback 是 `unsafe extern "C" fn(Local<Context>, Local<String>) -> bool`，要在 `bindings` 包一層（和 `shared_array_buffer_enabled` 同一種寫法，一處新的 `unsafe`）。
+- `Context::set_allow_generation_from_strings`、`is_code_generation_from_strings_allowed`：有。
+- `Context::SetErrorMessageForCodeGenerationFromStrings`、`SetErrorMessageForWasmCodeGeneration`：沒有包。沒有它們時例外的字是 V8 預設的。
+
+## WPT
+
+讀過：`../third_party/wpt/content-security-policy/` 的目錄和下面點名的幾個測試。
+
+- 已經收的（`tests/wpt/include.txt`）：`script-src/`、`script-src-attr-elem/`、`style-src/`，裡面靠 inline、hash、`eval` 的現在是預期失敗；`reporting/`、`reporting-api/` 裡等這份的列在「回報的路」。
+- 這份新收的：`style-src-attr-elem/`、`unsafe-eval/`、`unsafe-hashes/`、`wasm-unsafe-eval/`、`nonce-hiding/`、`base-uri/`。
+- `style-src/style-src-inline-style-with-csstext.html`：`style-src 'self'` 之下設 `el.style.cssText` 要生效，而且不能有 `securitypolicyviolation`。
+- `style-src/inline-style-allowed-while-cloning-objects.sub.html`：複製帶 `style` 屬性的節點不算違規。
+- `unsafe-eval/eval-scripts-setTimeout-blocked.sub.html`：被擋的 `setTimeout("…")` 回傳 0，`violatedDirective` 是 `script-src`。
+- `unsafe-hashes/`：`javascript:` 的 hash 是整個 URL 的（`support/helper.js` 的註解：`javascript:navigated();` 對 `sha256-l0Wxf12cHMZT6UQ2zsQ7AcFSb6Y198d37Ki8zWITecM=`）；事件屬性被擋時 `violatedDirective` 是 `script-src-attr`、`blockedURI` 是 `inline`。
+- `script-src/non-nonceable-elements.html`、`nonce-hiding/dangling-html-or-body.html`：nonceable。
+- 用到 Trusted Types、audio worklet、service worker 的幾個不會過（machopo 沒有）。
+
+## 參考資料
+
+- CSP3：<https://w3c.github.io/webappsec-csp/>（4.2.3、4.2.4、4.4.1、4.5.1、5.5、6.3.1.1、6.7.3、6.8.2）。
+- HTML：<https://html.spec.whatwg.org/>（「prepare the script element」、「update a style block」、event handler content attributes、`nonce` 屬性、「set the frozen base URL」、timer 的初始化）。
