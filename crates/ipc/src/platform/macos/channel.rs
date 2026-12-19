@@ -217,6 +217,9 @@ impl Platform for Channel {
     // The reader's entry, made with the region: what an entry may do is
     // its own from its making, so it waits for nothing but its turn.
     type Lane = SendRight;
+    // No channel's ends cross on this platform yet: there is none to
+    // be.
+    type End = std::convert::Infallible;
 
     fn map(&self, handle: SendRight, len: usize, writable: bool) -> Option<Mapping> {
         memory::map(&handle, len, writable)
@@ -244,6 +247,22 @@ impl Platform for Channel {
     // isn't a fileport makes no file.
     fn file(&self, handle: SendRight) -> Option<File> {
         fileport::make_file(&handle)
+    }
+
+    fn ends(&self, _other: &Self) -> Option<(Self::End, Self::End)> {
+        None
+    }
+
+    fn send_end(&self, end: Self::End) -> Option<Vec<SendRight>> {
+        match end {}
+    }
+
+    fn end(&self, _handles: Vec<SendRight>) -> Option<Self::End> {
+        None
+    }
+
+    fn channel(end: Self::End) -> Self {
+        match end {}
     }
 
     fn shut(&self) {

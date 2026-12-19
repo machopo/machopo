@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::{self, Gone, MAX_QUEUED_BYTES};
 use ipc::core::control::CONTROL_DESTINATION;
 use ipc::core::frame::BadMessage;
@@ -50,6 +51,9 @@ enum Msg {
     /// Bytes for the other child: the host hands them on, pended when
     /// they are the child's to pull.
     Relayed(RelayBytes),
+    /// A channel's end: what a child writes for one names handles it may
+    /// not attach.
+    Connect(ChannelEnd<Local>),
 }
 
 /// What the host keeps of what it hands on to the other child with no
@@ -309,8 +313,12 @@ fn run_counting(data: &[u8]) -> (usize, u64, u64) {
                     4 => CONTROL_DESTINATION,
                     n => u32::from(n),
                 };
+                // Regions and channels' ends, by turns.
                 let handles = (0..arg >> 6)
-                    .map(|_| Arc::new(HeapMemory::new(MIN_REGION_LEN)).into())
+                    .map(|i| match i % 2 {
+                        0 => Arc::new(HeapMemory::new(MIN_REGION_LEN)).into(),
+                        _ => local::Handle::End(local::pair(None).0),
+                    })
                     .collect();
                 // To a channel the host shut, nothing goes.
                 let _ = child.send(destination, bytes, handles);

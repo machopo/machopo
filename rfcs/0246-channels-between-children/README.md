@@ -9,7 +9,7 @@
 
 [RFC 0245](../0245-gpu-process-roadmap/README.md) 路線圖的 C。`ipc` 的通道現在只在 host（Browser）和它的每個 child 之間，child 之間的訊息都經過 host。這份讓 host 建一條通道、把兩端各放進一則訊息交給它的兩個 child，兩個 child 從此直接講話；其中一端是能附 handle 的一端（建共用記憶體的那一端），另一端不是，和 host 對 child 的通道一樣。GPU process 之後就用它接每個 renderer（RFC 0245 的已決定的事項第 3 條），這份只做 `ipc` 這一層，不動 `browser` 和 `renderer`。
 
-通道的一端是訊息裡的一個值（照「檔案跟著訊息走」的做法），不是核心的 control 訊息（已決定的事項第 1 條）：核心的協定不變，改的是 codec 認得一種新的值、平台層多兩個函式、`soundness.md` 多一種信任。分三個階段，一個平台一個，都在 Linux 的機器上寫，macOS 和 Windows 的測試到那個平台的機器上跑過才算做完（第 3 條）。
+通道的一端是訊息裡的一個值（照「檔案跟著訊息走」的做法），不是核心的 control 訊息（已決定的事項第 1 條）：核心的協定不變，改的是 codec 認得一種新的值、平台層多幾個函式、`soundness.md` 多一種信任。分三個階段，一個平台一個，都在 Linux 的機器上寫，macOS 和 Windows 的測試到那個平台的機器上跑過才算做完（第 3 條）。
 
 ## 動機
 
@@ -83,7 +83,7 @@ io.join(endpoint, handler);
 
 ### 平台層
 
-`Platform` 多兩個函式（照 `send_file`、`file` 的樣子）：一端變成要附的 handle，和收到的 handle 變回一端。host 另有一個建一對的函式，要兩條通道當參數（平台要的東西在它們身上：macOS 是對方是誰，Windows 是 child 的 process handle）。
+`Platform` 多一個型別 `End`（平台的一端）和四個函式（一端和 handle 之間的兩個照 `send_file`、`file` 的樣子）：建一對（`ends`，要兩條通道當參數：平台要的東西在它們身上，macOS 是對方是誰，Windows 是 child 的 process handle；host 經過 `Link::channel_ends` 叫，只在兩條通道在這一端都能附 handle 時）、一端變成要附的 handle（`send_end`）、收到的 handle 變回一端（`end`）、一端變成通道（`channel`）。原本寫的是兩個函式加上 host 一個建一對的函式；2026-12-19 實作時建一對也放進 `Platform`（它要的就是兩條通道的平台），一端變成通道另成一個函式：macOS 的一端是兩個 right，和通道不是同一個型別。
 
 | 平台 | 一端是什麼 | 怎麼交 | 收的一端怎麼確認 |
 | --- | --- | --- | --- |
@@ -102,7 +102,7 @@ Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows
 
 ### 測試
 
-- **跨 process**（`crates/ipc/tests/it/process_channel.rs`，三個平台共用）：host 加兩個 child，一個拿能附的一端。兩個 child 互送訊息（小的、放進 region 的、data pipe）；拿能附的一端的建 region、另一個只能讀或只能寫它給的；不能附的一端附 handle 是壞訊息、只關那一條；一個 child 結束或被 kill，另一個聽到、host 的通道照常；一端沒送出去、或收的 child 沒拿就結束，另一端聽到；host 結束時兩個 child 都聽到（各自和 host 的通道）；不是通道的 handle（檔案）變不成一端。
+- **跨 process**（`crates/ipc/tests/it/ends_between_children.rs`，三個平台共用，host 和 child 用 `process_channel.rs` 的；2026-12-19 改成另一個檔案：`process_channel.rs` 是一個 host 對一個 child 的，這裡的每個測試是一個 host 加兩個 child，角色也不同）：host 加兩個 child，一個拿能附的一端。兩個 child 互送訊息（小的、放進 region 的、data pipe）；拿能附的一端的建 region、另一個只能讀或只能寫它給的；不能附的一端附 handle 是壞訊息、只關那一條；一個 child 結束或被 kill，另一個聽到、host 的通道照常；一端沒送出去、或收的 child 沒拿就結束，另一端聽到；host 結束時兩個 child 都聽到（各自和 host 的通道）；不是通道的 handle（檔案）變不成一端。
 - **每個平台自己的**（`linux_channel.rs`、`mach_channel.rs`、`windows_channel.rs`）：一端跟著訊息過去之後送的一方手上沒有；收到的一端的檢查。
 - **codec 和端點**：`ChannelEnd` 只被這條通道的 codec 序列化、只送一次、不能附的一端送不出去（照 `file_in_message.rs` 的樣子）；`endpoint` fuzzer 的輸入加上這種 handle（沒有權限的一端留不下 handle 的性質照舊）。
 - **Miri**：核心和 codec 的單元測試照舊在 Miri 底下。
@@ -112,7 +112,7 @@ Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows
 
 ### 分階段
 
-1. **核心和 Linux**：`ChannelEnd`、codec、`Platform` 的兩個函式、Linux 的實作、共用的跨 process 測試、fuzzer、`soundness.md`、量測。macOS 和 Windows 先回「這個平台沒有」（送不出去），測試在那兩個平台上略過。
+1. **核心和 Linux**：`ChannelEnd`、codec、`Platform` 的新函式、Linux 的實作、共用的跨 process 測試、fuzzer、`soundness.md`、量測。macOS 和 Windows 先回「這個平台沒有」（送不出去），測試在那兩個平台上略過。
 2. **macOS**：通道層的 handle 改成收得下 receive right；建一對、交接、認對方。
 3. **Windows**：pipe 的一端當 handle；能附的那一端怎麼附 handle（待決定）。
 

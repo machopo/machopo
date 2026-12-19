@@ -1647,6 +1647,7 @@ IPC_MIRI_ENDPOINT_TESTS = [
     "getter::only_",
     "getter::whatever_",
     "relay_bytes::",
+    "end_in_message::",
 ]
 # The Verus release `ipc`'s proofs are checked with (the one elise's are).
 IPC_VERUS_VERSION = "0.2026.10.18.7d82994"

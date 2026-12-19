@@ -17,8 +17,8 @@
 //!
 //! Only one end of a channel makes regions (the one that may attach
 //! handles, a Browser): the numbers of both directions' regions are its
-//! own. It is the one that sends open files too, and the one that opens
-//! pipes: their rings are regions of its own.
+//! own. It is the one that sends open files and channels' ends too, and
+//! the one that opens pipes: their rings are regions of its own.
 
 use std::fs::File;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +29,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::channel_end::{self, ChannelEnd};
 use crate::codec::{self, Place, Resolve};
 pub use crate::core::channel::Wake;
 use crate::core::channel::{self, Gone, Receiver, SendError as ChannelError, Sender, Transport};
@@ -84,6 +85,10 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     /// it: what the reader's handle is made of.
     type Lane: Send + 'static;
 
+    /// One end of a channel between two of this end's kind, on its way
+    /// to be one ([`ChannelEnd`]).
+    type End: Send + 'static;
+
     /// Maps `len` bytes of the region a handle from the peer is, to write
     /// when `writable`. `None` when the handle isn't such a region.
     fn map(&self, handle: Self::Handle, len: usize, writable: bool) -> Option<Self::Memory>;
@@ -120,6 +125,22 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     /// The file a handle from the peer is. `None` when files don't cross
     /// on this platform, or it isn't one.
     fn file(&self, handle: Self::Handle) -> Option<File>;
+
+    /// A new channel's two ends, for this channel's peer and for
+    /// `other`'s: what the platform needs to know of the two (who they
+    /// are) is on their channels. `None` when this platform makes none.
+    fn ends(&self, other: &Self) -> Option<(Self::End, Self::End)>;
+
+    /// The handles that take `end` to the peer, which no longer has it
+    /// here. `None` when ends don't cross on this platform.
+    fn send_end(&self, end: Self::End) -> Option<Vec<Self::Handle>>;
+
+    /// The end handles from the peer are. `None` when ends don't cross on
+    /// this platform, or they aren't one.
+    fn end(&self, handles: Vec<Self::Handle>) -> Option<Self::End>;
+
+    /// The end of a channel `end` is, for [`endpoint`].
+    fn channel(end: Self::End) -> Self;
 }
 
 /// Which of an IO thread's channels: the loop's name for one.
@@ -802,6 +823,20 @@ impl<P: Platform> Place for Placing<'_, P> {
         Some(index)
     }
 
+    fn end(&mut self, end: channel_end::Crossing) -> Option<(u32, u32)> {
+        if !self.inner.config.may_attach {
+            return None;
+        }
+        // Another platform's: not one of this end's to send.
+        let end = end.downcast::<P::End>().ok()?;
+        let handles = self.inner.platform().send_end(*end)?;
+        // Past the most a message has, the core refuses the message.
+        let first = u32::try_from(self.handles.len()).ok()?;
+        let count = u32::try_from(handles.len()).ok()?;
+        self.handles.extend(handles);
+        Some((first, count))
+    }
+
     fn getter(&mut self, bytes: Bytes) -> Option<u32> {
         // The end that makes regions pulls: nobody pulls from it, as
         // only it makes the rings to pull through.
@@ -1012,6 +1047,22 @@ impl<P: Platform> Link<P> {
     /// that makes regions, once: `false` if it had one.
     pub fn set_pender(&self, pender: Arc<dyn Pender>) -> bool {
         self.0.pender.set(pender).is_ok()
+    }
+
+    /// A new channel between this end's peer and `other`'s, which this
+    /// end has the two talk over without it: its two ends, the first for
+    /// this end's peer and the second for `other`'s, each to be sent to
+    /// its peer in a message ([`ChannelEnd`]). The first is the end that
+    /// attaches handles on the new channel (its peer's endpoint over it
+    /// has [`Config::may_attach`]), and the second the one that doesn't.
+    /// Only for the end that makes regions, which is the one that sends
+    /// them, as `other` is too. `None` when this platform makes none.
+    pub fn channel_ends(&self, other: &Self) -> Option<(ChannelEnd<P>, ChannelEnd<P>)> {
+        if !self.0.config.may_attach || !other.0.config.may_attach {
+            return None;
+        }
+        let (attaching, plain) = self.0.platform().ends(other.0.platform())?;
+        Some((ChannelEnd::new(attaching), ChannelEnd::new(plain)))
     }
 
     /// Opens `lane`: the peer may ask for regions it writes and
@@ -1420,6 +1471,28 @@ impl<P: Platform> Resolve for Arriving<'_, P> {
             .platform()
             .file(handle)
             .ok_or(BadMessage::Rejected)
+    }
+
+    fn end(&mut self, first: u32, count: u32) -> Result<channel_end::Crossing, BadMessage> {
+        let unknown = BadMessage::UnknownHandle { index: first };
+        let run = usize::try_from(first)
+            .ok()
+            .zip(usize::try_from(count).ok())
+            .and_then(|(first, count)| Some(first..first.checked_add(count)?))
+            .and_then(|run| self.handles.get_mut(run))
+            .ok_or(unknown)?;
+        // Each handle is a value's once: one a part of the value took
+        // already is no end's.
+        if run.iter().any(Option::is_none) {
+            return Err(unknown);
+        }
+        let handles = run.iter_mut().filter_map(Option::take).collect();
+        let end = self
+            .inner
+            .platform()
+            .end(handles)
+            .ok_or(BadMessage::Rejected)?;
+        Ok(Box::new(end))
     }
 
     fn getter(&mut self, number: u32, len: u64) -> Result<Getter, BadMessage> {

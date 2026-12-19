@@ -13,6 +13,9 @@
 //! which reads back as the consumer of the pipe the other end made.
 //! And an open file ([`crate::file::ReadOnlyFile`]) in a value goes with
 //! it: its handle is one of the message's, and the payload holds which.
+//! So does a channel's end ([`crate::channel_end::ChannelEnd`]): its
+//! handles are a run of the message's, and the payload holds the first
+//! and how many.
 //! And a getter ([`crate::getter::Getter`]) in a value leaves its bytes
 //! at the sending end, under a number the payload holds with their
 //! length, which reads back as a getter the other end pulls them from.
@@ -38,6 +41,7 @@ use serde::de::{
 };
 use serde::ser::{self, Serialize, Serializer};
 
+use crate::channel_end::{self, END_NAME};
 use crate::core::frame::BadMessage;
 use crate::core::region::{MIN_REGION_LEN, Memory, Pool, Table};
 use crate::data_pipe::{self, CONSUMER_NAME, Consumer};
@@ -115,6 +119,18 @@ pub trait Place {
         None
     }
 
+    /// Attaches the handles of a channel's `end`
+    /// ([`ChannelEnd`](crate::channel_end::ChannelEnd), of the platform
+    /// this end is over) to the message: the first of them, and how many.
+    /// `None` when this end attaches none, or it isn't an end of this
+    /// end's platform (the value doesn't serialize, and the end goes).
+    /// Nothing is taken back if the value fails after: the handles go
+    /// with the message that isn't sent.
+    fn end(&mut self, end: channel_end::Crossing) -> Option<(u32, u32)> {
+        drop(end);
+        None
+    }
+
     /// Keeps `bytes` for the peer to pull, as a getter: its number.
     /// `None` when this end sends none (the value doesn't serialize).
     fn getter(&mut self, bytes: Bytes) -> Option<u32> {
@@ -180,6 +196,13 @@ pub trait Resolve {
     /// the value has taken yet.
     fn file(&mut self, index: u32) -> Result<File, BadMessage> {
         Err(BadMessage::UnknownHandle { index })
+    }
+
+    /// The channel's end that is the message's `count` handles from
+    /// `first`, none of which a part of the value has taken yet.
+    fn end(&mut self, first: u32, count: u32) -> Result<channel_end::Crossing, BadMessage> {
+        let _ = count;
+        Err(BadMessage::UnknownHandle { index: first })
     }
 
     /// The getter `number` the peer sent, of `len` bytes, which no part
@@ -648,6 +671,20 @@ impl<'a, 'r, S: Serializer> Serializer for Ser<'a, 'r, S> {
                 .ok_or_else(|| ser::Error::custom("this end attaches no files"))?;
             return self.inner.serialize_newtype_struct(name, &index);
         }
+        // A channel's end, which left itself beside the value: its
+        // handles go with the message, and which of them they are is what
+        // is written.
+        if name == END_NAME {
+            let end = channel_end::take_crossing()
+                .ok_or_else(|| ser::Error::custom("no channel's end to send"))?;
+            let run = self
+                .placing
+                .borrow_mut()
+                .regions
+                .end(end)
+                .ok_or_else(|| ser::Error::custom("this end attaches no channel's ends"))?;
+            return self.inner.serialize_newtype_struct(name, &run);
+        }
         // A getter, which left its bytes beside the value: they are kept
         // at this end, and their number and length are what is written.
         if name == GETTER_NAME {
@@ -1047,6 +1084,24 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for De<'_, '_, D> {
             let value = visitor.visit_u32(index);
             // A visitor that isn't a file's took none: it goes.
             drop(open_file::take_crossing());
+            return value;
+        }
+        // A channel's end: the first index the peer wrote and how many
+        // are the message's handles it is, which goes beside the first
+        // to the visitor that asked by this name.
+        if name == END_NAME {
+            let (first, count) = <(u32, u32) as de::Deserialize>::deserialize(self.inner)?;
+            let end = match self.resolving.regions.end(first, count) {
+                Ok(end) => end,
+                Err(bad) => {
+                    self.resolving.bad.get_or_insert(bad);
+                    return Err(de::Error::custom("no such channel's end"));
+                }
+            };
+            channel_end::set_crossing(end);
+            let value = visitor.visit_u32(first);
+            // A visitor that isn't an end's took none: it goes.
+            drop(channel_end::take_crossing());
             return value;
         }
         // A getter: the number the peer wrote is the bytes it kept, and

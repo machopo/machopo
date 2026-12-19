@@ -609,6 +609,9 @@ impl Platform for Channel {
     // goes to the reader as any handle does, by `write` on the reader's
     // channel, with the rights it has here.
     type Lane = OwnedHandle;
+    // No channel's ends cross on this platform yet: there is none to
+    // be.
+    type End = std::convert::Infallible;
 
     fn map(&self, handle: OwnedHandle, len: usize, writable: bool) -> Option<Mapping> {
         memory::map(&handle, len, writable)
@@ -635,6 +638,22 @@ impl Platform for Channel {
         // The host's word for what it is (as for a region's); a handle
         // that isn't a file doesn't map.
         Some(handle.into())
+    }
+
+    fn ends(&self, _other: &Self) -> Option<(Self::End, Self::End)> {
+        None
+    }
+
+    fn send_end(&self, end: Self::End) -> Option<Vec<OwnedHandle>> {
+        match end {}
+    }
+
+    fn end(&self, _handles: Vec<OwnedHandle>) -> Option<Self::End> {
+        None
+    }
+
+    fn channel(end: Self::End) -> Self {
+        match end {}
     }
 
     fn shut(&self) {

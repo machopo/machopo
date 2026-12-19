@@ -16,10 +16,12 @@ use crate::shared_buffer::{Mapped, Owner, SharedBuffer, Writer};
 /// A region, as a handle and as a mapping: the memory itself, shared.
 pub type Region = Arc<HeapMemory>;
 
-/// What crosses beside the bytes: a region, or an open file, as they are.
+/// What crosses beside the bytes: a region, an open file, or a channel's
+/// end, as they are.
 pub enum Handle {
     Region(Region),
     File(File),
+    End(Local),
 }
 
 impl From<Region> for Handle {
@@ -202,11 +204,12 @@ impl Platform for Local {
     type Memory = Region;
     type Waiter = LocalWaiter;
     type Lane = Region;
+    type End = Local;
 
     fn map(&self, handle: Handle, len: usize, _writable: bool) -> Option<Region> {
         match handle {
             Handle::Region(region) => (region.len() == len).then_some(region),
-            Handle::File(_) => None,
+            Handle::File(_) | Handle::End(_) => None,
         }
     }
 
@@ -235,8 +238,29 @@ impl Platform for Local {
     fn file(&self, handle: Handle) -> Option<File> {
         match handle {
             Handle::File(file) => Some(file),
-            Handle::Region(_) => None,
+            Handle::Region(_) | Handle::End(_) => None,
         }
+    }
+
+    // The new channel holds as much unread as this one does.
+    fn ends(&self, _other: &Self) -> Option<(Local, Local)> {
+        Some(pair(self.0.shared.room))
+    }
+
+    fn send_end(&self, end: Local) -> Option<Vec<Handle>> {
+        Some(vec![Handle::End(end)])
+    }
+
+    fn end(&self, handles: Vec<Handle>) -> Option<Local> {
+        let mut handles = handles.into_iter();
+        match (handles.next(), handles.next()) {
+            (Some(Handle::End(end)), None) => Some(end),
+            _ => None,
+        }
+    }
+
+    fn channel(end: Local) -> Self {
+        end
     }
 
     fn shut(&self) {

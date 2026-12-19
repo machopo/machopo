@@ -120,12 +120,11 @@ pub fn inherited() -> Option<Channel> {
     if number < FIRST_FREE_FD {
         return None;
     }
-    // SAFETY: borrowed for the two calls below, which only ask what the
-    // descriptor is; a number that isn't open is an error from each.
+    // SAFETY: borrowed for the two calls `is_stream_socket` makes, which
+    // only ask what the descriptor is; a number that isn't open is an
+    // error from each.
     let named = unsafe { BorrowedFd::borrow_raw(number) };
-    if socket_domain(named).ok()? != AddressFamily::UNIX
-        || socket_type(named).ok()? != SocketType::STREAM
-    {
+    if !is_stream_socket(named) {
         return None;
     }
     if TAKEN.swap(true, Ordering::SeqCst) {
@@ -139,6 +138,12 @@ pub fn inherited() -> Option<Channel> {
     // Whatever this process starts doesn't have it.
     fcntl_setfd(&fd, FdFlags::CLOEXEC).ok()?;
     Some(Channel::new(fd))
+}
+
+/// Whether `fd` is a Unix stream socket: what an end of a channel is.
+fn is_stream_socket(fd: BorrowedFd<'_>) -> bool {
+    socket_domain(fd).is_ok_and(|domain| domain == AddressFamily::UNIX)
+        && socket_type(fd).is_ok_and(|kind| kind == SocketType::STREAM)
 }
 
 /// Nothing: a child's end is the child's alone (the host's copy is closed
@@ -276,6 +281,8 @@ impl Platform for Channel {
     // The region's descriptor, kept till the peer that writes it mapped
     // it.
     type Lane = OwnedFd;
+    // A Unix stream socket, as an inherited end is.
+    type End = OwnedFd;
 
     fn map(&self, handle: OwnedFd, len: usize, writable: bool) -> Option<Mapping> {
         // The mapping keeps the memory; the descriptor is closed here.
@@ -304,6 +311,31 @@ impl Platform for Channel {
     // that isn't a file doesn't map.
     fn file(&self, handle: OwnedFd) -> Option<File> {
         Some(handle.into())
+    }
+
+    // A socket has no name: nothing of the two peers' goes in it. Both
+    // close-on-exec, as `pair` makes them.
+    fn ends(&self, _other: &Self) -> Option<(OwnedFd, OwnedFd)> {
+        let (attaching, plain) = UnixStream::pair().ok()?;
+        Some((attaching.into(), plain.into()))
+    }
+
+    // The descriptor crosses as it is, and is closed here once written.
+    fn send_end(&self, end: OwnedFd) -> Option<Vec<OwnedFd>> {
+        Some(vec![end])
+    }
+
+    // One descriptor, a Unix stream socket, as `inherited` asks of one.
+    fn end(&self, handles: Vec<OwnedFd>) -> Option<OwnedFd> {
+        let mut handles = handles.into_iter();
+        let (Some(end), None) = (handles.next(), handles.next()) else {
+            return None;
+        };
+        is_stream_socket(end.as_fd()).then_some(end)
+    }
+
+    fn channel(end: OwnedFd) -> Self {
+        Self::new(end)
     }
 
     fn shut(&self) {

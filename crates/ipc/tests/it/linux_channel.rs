@@ -167,3 +167,39 @@ fn a_process_told_of_no_end_or_of_what_isnt_one_has_none() {
     let (stream, _other) = UnixStream::pair().unwrap();
     assert_eq!(child_told_of(Some(&stream.into()), None), Some(HAS_ONE));
 }
+
+#[test]
+fn an_end_that_crosses_is_one_unix_stream_socket() {
+    use ipc::endpoint::Platform;
+
+    let (channel, _peer) = Channel::pair().unwrap();
+    let (attaching, plain) = channel.ends(&channel).unwrap();
+    for end in [&attaching, &plain] {
+        assert!(close_on_exec(end.as_raw_fd()), "kept from what it starts");
+    }
+    // What isn't one end, or isn't a stream socket, is none.
+    let (_mapping, region) = memory::create(64 << 10, true).unwrap();
+    let (datagram, _other) = UnixDatagram::pair().unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (stream, _other) = UnixStream::pair().unwrap();
+    let (another, _other) = UnixStream::pair().unwrap();
+    let file = std::fs::File::open("/dev/null").unwrap();
+    for handles in [
+        vec![],
+        vec![file.into()],
+        vec![region],
+        vec![datagram.into()],
+        vec![tcp.into()],
+        vec![stream.into(), another.into()],
+    ] {
+        assert!(channel.end(handles).is_none());
+    }
+    // What is, is the end it was: what one writes, the other reads.
+    let attaching = channel.end(vec![attaching]).unwrap();
+    let plain = channel.end(vec![plain]).unwrap();
+    let (mut attaching, mut plain) = (UnixStream::from(attaching), UnixStream::from(plain));
+    std::io::Write::write_all(&mut attaching, b"hi").unwrap();
+    let mut got = [0; 2];
+    std::io::Read::read_exact(&mut plain, &mut got).unwrap();
+    assert_eq!(&got, b"hi");
+}

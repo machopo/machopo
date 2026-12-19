@@ -6,9 +6,10 @@
 //! handles a platform reads and writes, and with the memory two processes
 //! share); a message's value to and from its bytes ([`codec`]); one end of
 //! a channel whole, and a process's IO thread ([`endpoint`]); bytes that
-//! cross in shared memory uncopied ([`shared_buffer`]); and each operating
-//! system's part ([`platform`]), with one for two ends within a process
-//! ([`local`]).
+//! cross in shared memory uncopied ([`shared_buffer`]); a channel's end
+//! that crosses in a message, for two peers of a host to talk without it
+//! ([`channel_end`]); and each operating system's part ([`platform`]),
+//! with one for two ends within a process ([`local`]).
 //!
 //! `unsafe` is allowed here (and in `dom` and `bindings`): the Windows API
 //! the clock reads is FFI, and shared memory is read and written through
@@ -41,6 +42,7 @@
     reason = "the Windows API the clock reads; copies in and out of shared memory"
 )]
 
+pub mod channel_end;
 pub mod codec;
 pub mod core;
 pub mod data_pipe;

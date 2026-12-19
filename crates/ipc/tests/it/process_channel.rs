@@ -69,7 +69,7 @@ pub(crate) const PEER_CLOSED: i32 = 21;
 const BAD_MESSAGE: i32 = 22;
 pub(crate) const OTHER: i32 = 23;
 pub(crate) const SETUP: i32 = 24;
-const WRITABLE: i32 = 31;
+pub(crate) const WRITABLE: i32 = 31;
 const MISMATCH: i32 = 32;
 
 /// A lane's region between two children: as long as what the child that
@@ -157,13 +157,13 @@ fn serve_as_child(channel: Channel) -> Gone {
 }
 
 /// What a platform's waiter says next of the one channel it waits on.
-struct Alone<'a> {
+pub(crate) struct Alone<'a> {
     channel: &'a Channel,
     waiter: <Channel as Platform>::Waiter,
 }
 
 impl<'a> Alone<'a> {
-    fn new(channel: &'a Channel) -> Self {
+    pub(crate) fn new(channel: &'a Channel) -> Self {
         let mut waiter = <Channel as Platform>::Waiter::new().unwrap();
         assert!(waiter.add(0, channel));
         Self { channel, waiter }
@@ -171,7 +171,7 @@ impl<'a> Alone<'a> {
 
     /// The next event, with the handle a read came with mapped to write
     /// if `map` says to: whether it could be.
-    fn next(&mut self, map: Option<usize>) -> (Event, Option<bool>) {
+    pub(crate) fn next(&mut self, map: Option<usize>) -> (Event, Option<bool>) {
         let (event, handle) = self.next_with_handle();
         let mapped = handle
             .zip(map)
@@ -204,7 +204,7 @@ impl<'a> Alone<'a> {
 impl Alone<'_> {
     /// Waits for the host's end to go, letting go of what the host says
     /// meanwhile.
-    fn until_the_host_goes(mut self) -> i32 {
+    pub(crate) fn until_the_host_goes(mut self) -> i32 {
         for _ in 0..10_000 {
             if self.next(None).0 == Event::PeerGone {
                 return PEER_CLOSED;
