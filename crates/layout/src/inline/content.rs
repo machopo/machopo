@@ -14,7 +14,7 @@ use super::items::{
     LineHeightSpec, PreparedItem, SoftHyphens, SpanStyle, TabStops, TextStyles, VerticalAlign,
 };
 use super::source::TextSource;
-use crate::fragment::TextFragment;
+use crate::fragment::{SharedTextRun, TextFragment};
 use crate::text::{SpanFonts, TextContext, normal_line_height, shape_single};
 use computed_style::{
     ComputedStyle, Display, Hyphens, LengthPercentage, LineHeight, OverflowWrap, PseudoId,
@@ -1081,6 +1081,20 @@ impl InlineContent {
             if e.node == element {
                 e.style = style.clone();
             }
+        }
+    }
+
+    /// Gives the ellipsis `style`, that of the block whose lines it ends,
+    /// which differs from the one it was shaped in only in what is
+    /// painted (Blink paints it in the block's style): unlike a hyphen,
+    /// which takes its run's style as the lines are made into fragments,
+    /// it keeps the style it was shaped in.
+    pub(crate) fn set_container_style(&mut self, style: &Arc<ComputedStyle>) {
+        if let Some(ellipsis) = &mut self.ellipsis {
+            ellipsis.run = Arc::new(SharedTextRun {
+                style: style.clone(),
+                ..SharedTextRun::clone(&ellipsis.run)
+            });
         }
     }
 

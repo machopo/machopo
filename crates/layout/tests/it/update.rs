@@ -251,6 +251,37 @@ fn a_new_color_reaches_the_hyphen() {
     assert_eq!(hyphen.source, None);
 }
 
+/// A style changed in place reaches the ellipsis `text-overflow` ends a
+/// line with, which is in the block's style, or in an anonymous block's,
+/// its parent's: it keeps the style it was shaped in, unlike a hyphen.
+#[test]
+fn a_new_color_reaches_the_ellipsis() {
+    const STYLE: &str = "width: 80px; font: 20px/1 Ahem; white-space: pre; overflow: hidden; text-overflow: ellipsis";
+    for html in [
+        "XXXXXXXX",
+        // An anonymous block around the text, beside the paragraph.
+        "XXXXXXXX<p>P</p>",
+    ] {
+        let mut page = Page::new(&format!(
+            "<div id=d style='{STYLE}; color: red'>{html}</div>"
+        ));
+        set_style(&mut page, "d", &format!("{STYLE}; color: blue"));
+        let view = page.view();
+        let d = &fragments(&view, &page)["d"];
+        let lines = if d.lines.is_empty() {
+            &d.children[0].fragment.lines
+        } else {
+            &d.lines
+        };
+        let runs = &lines[0].runs;
+        let [text, ellipsis] = &runs[..] else {
+            panic!("{html}: {runs:?}")
+        };
+        assert_eq!(text.style().color, d.style.color, "{html}");
+        assert_eq!(ellipsis.style().color, d.style.color, "{html}");
+    }
+}
+
 #[test]
 fn an_anonymous_block_takes_the_color_of_its_parent() {
     let mut page = Page::new("<div id=d style='color: red'>Text<p>Paragraph</p></div>");

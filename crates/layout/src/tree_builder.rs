@@ -1584,11 +1584,15 @@ impl BoxTree {
                 for i in self.contents(index).collect::<Vec<_>>() {
                     self.mark_needs_fragment(i);
                     let b = &mut self.boxes[i];
-                    if b.role == BoxRole::AnonymousBlock {
+                    let container = if b.role == BoxRole::AnonymousBlock {
                         b.style = anonymous.clone();
-                    }
+                        &anonymous
+                    } else {
+                        &style
+                    };
                     if let Some(inline) = &mut b.inline {
                         inline.set_style(id, &style);
+                        inline.set_container_style(container);
                     }
                 }
                 // A transform, `perspective`, `filter`, or `backdrop-filter`
