@@ -468,7 +468,14 @@ fn a_handler_keeps_its_place_among_the_listeners() {
         let flags = dom::ListenerFlags::default();
         let first = cx.add_listener(target, event::CLICK, flags);
         let element = cx.create_element(cx.create_document(true), dom::QualName::html("div"));
-        cx.set_uncompiled_handler(target, event::CLICK, dom::DomString::new("x"), 1, element);
+        cx.set_uncompiled_handler(
+            target,
+            event::CLICK,
+            dom::DomString::new("x"),
+            1,
+            element,
+            true,
+        );
         let handler = cx.event_handler(target, event::CLICK).unwrap();
         let last = cx.add_listener(target, event::CLICK, flags);
         let event_ = cx.create_event(event::CLICK, EventFlags::default(), None);

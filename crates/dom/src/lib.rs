@@ -1314,6 +1314,11 @@ struct Changes {
     /// (Blink's parser's `TextPosition`), and that the loads its elements
     /// ask for are the parser's, not script's (`initiator`).
     parser_line: Cell<u32>,
+    /// Whether a clone's attributes are being appended: their change steps
+    /// don't ask its document's policies of `style` and event handler
+    /// attributes (Blink's `kByCloning`), the clone taking the original's
+    /// lot (`csp`).
+    cloning: Cell<bool>,
     /// How many `wheel` and `mousewheel` listeners there are (those of
     /// targets collected since too: they are counted as they are removed,
     /// a target that dies has them still), and a count of their changes
@@ -3932,6 +3937,8 @@ impl<'gc> Cx<'_, 'gc> {
                     let list = self.new_attribute_list(copy, count, std::iter::empty());
                     copy.attributes.set(self.gc, Some(list));
                 }
+                // Nothing the steps do clones: no clone nests in another's.
+                self.changes.cloning.set(true);
                 for index in 0..count {
                     let attribute = self
                         .attribute_at(node, index)
@@ -3942,10 +3949,11 @@ impl<'gc> Cx<'_, 'gc> {
                         attribute.value,
                     );
                 }
+                self.changes.cloning.set(false);
                 self.input_cloned(node, copy);
                 self.textarea_cloned(node, copy);
                 self.script_cloned(node, copy);
-                self.nonce_cloned(node, copy);
+                self.csp_cloned(node, copy);
                 self.option_cloned(node, copy);
                 if deep
                     && let (Some(from), Some(to)) =

@@ -1158,11 +1158,12 @@ content-security-policy/frame-ancestors/
 # `worker-src` for a worker's script and a module worker's static imports
 # (its creator's policies), and `default-src` for them; inline `<script>`
 # and `<style>` (a nonce, unless markup may have swallowed it, a hash of
-# the text, `'unsafe-inline'`), the nonce hidden from its attribute; the
-# console message and the `securitypolicyviolation` event, at a document,
-# an element or a worker's global. What fails is what machopo doesn't
-# check yet: event handler and `style` attributes, `javascript:` URLs and
-# `eval` (a worker's string `setTimeout` too), reports sent to a
+# the text, `'unsafe-inline'`), the nonce hidden from its attribute; event
+# handler and `style` attributes and `javascript:` URLs (a hash with
+# `'unsafe-hashes'`); the console message and the
+# `securitypolicyviolation` event, at a document, an element or a
+# worker's global. What fails is what machopo doesn't check yet: `eval`
+# (a worker's string `setTimeout` too), reports sent to a
 # server, SRI, Trusted Types, service workers, `filesystem:` URLs,
 # favicons, SVG `<use>` and CSS filters' images,
 # `upgrade-insecure-requests`, and the tentative hashes of a script's URL. Besides those, what machopo doesn't
@@ -1172,7 +1173,7 @@ content-security-policy/frame-ancestors/
 # `WebSocket`'s violation names its `ws:` URL, as Chrome's does, not the
 # `http:` one its request has (`blockeduri-ws-wss-scheme.html`, the
 # `WebSocket` cases of `inside-worker/`); a
-# `javascript:` URL in an iframe's `src` isn't run; a header whose value
+# `javascript:` URL in an iframe's `src` or a new window isn't run; a header whose value
 # has a control character is dropped by the HTTP library before the parser
 # sees it (`parsing/invalid-bytes.html`, the form feed cases of
 # `generic/only-valid-whitespaces-are-allowed.html`); an `about:srcdoc`
@@ -1181,10 +1182,15 @@ content-security-policy/frame-ancestors/
 # sandboxed `srcdoc` document's `<meta>` matches nothing
 # (`meta/sandbox-iframe.html`); a URL violation has no source file or line
 # (the four `securitypolicyviolation-block-*image*`, which Chrome and Safari
-# fail too), nor has an inline one by an element script made
-# (`targeting-for-inline-style-in-shadow-dom.html`), and one by an element
+# fail too), nor has an inline one by an element or an attribute script
+# made (`targeting-for-inline-style-in-shadow-dom.html`, the
+# `targeting-for-inline-handler-*` a script sets the handler of), nor a
+# `javascript:` URL's, and one by an element
 # the parser made is at column 1, html5ever telling no column
-# (`blockeduri-inline.html`); an SVG `<script>` isn't run
+# (`blockeduri-inline.html`); a refused `style` attribute stays, its
+# element without declarations, as Chrome's (three of
+# `inline-style-allowed-while-cloning-objects.sub.html`); an SVG
+# `<script>` isn't run
 # (`nonce-enforce-blocked.html`, `svgscript-nonces-hidden*`); a MathML
 # element has no `nonce` IDL attribute, there being no `MathMLElement`
 # (`nonce-hiding/nonces.html`).
@@ -1203,6 +1209,7 @@ content-security-policy/script-src-attr-elem/
 content-security-policy/style-src/
 content-security-policy/style-src-attr-elem/
 content-security-policy/nonce-hiding/
+content-security-policy/unsafe-hashes/
 content-security-policy/worker-src/
 content-security-policy/inside-worker/
 content-security-policy/frame-src/

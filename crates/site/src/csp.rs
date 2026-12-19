@@ -1487,11 +1487,16 @@ pub fn violations_of_form_action(policies: &[Policy], url: &Url) -> Vec<Violatio
 
 /// What inline content is (CSP3's type for "should element's inline type
 /// behavior be blocked"; Blink's `ContentSecurityPolicy::InlineType`): a
-/// `<script>`'s text, classic or module, or a `<style>`'s.
+/// `<script>`'s text, classic or module, an event handler attribute's
+/// value, a `javascript:` URL navigated to, a `<style>`'s text or a
+/// `style` attribute's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineType {
     Script,
+    ScriptAttribute,
+    Navigation,
     Style,
+    StyleAttribute,
 }
 
 impl InlineType {
@@ -1500,8 +1505,10 @@ impl InlineType {
     #[must_use]
     pub const fn directive(self) -> Directive {
         match self {
-            Self::Script => Directive::ScriptSrcElem,
+            Self::Script | Self::Navigation => Directive::ScriptSrcElem,
+            Self::ScriptAttribute => Directive::ScriptSrcAttr,
             Self::Style => Directive::StyleSrcElem,
+            Self::StyleAttribute => Directive::StyleSrcAttr,
         }
     }
 
@@ -1509,7 +1516,26 @@ impl InlineType {
     /// for it (CSP3's "does a source list allow all inline behavior for
     /// type", which looks at the type, not at the directive that governs).
     const fn is_script(self) -> bool {
-        matches!(self, Self::Script)
+        matches!(
+            self,
+            Self::Script | Self::ScriptAttribute | Self::Navigation
+        )
+    }
+
+    /// Whether an element's nonce can let it be: a `<script>`'s or a
+    /// `<style>`'s, not an attribute's or a URL's (CSP3's "does element
+    /// match source list for type and source?").
+    const fn takes_nonce(self) -> bool {
+        matches!(self, Self::Script | Self::Style)
+    }
+
+    /// Whether a hash lets it be only with `'unsafe-hashes'` (CSP3's
+    /// "unsafe-hashes flag"; Blink's `CheckUnsafeHashesAllowed`).
+    const fn needs_unsafe_hashes(self) -> bool {
+        matches!(
+            self,
+            Self::ScriptAttribute | Self::Navigation | Self::StyleAttribute
+        )
     }
 
     /// How Chromium's console message of its violation starts
@@ -1517,8 +1543,18 @@ impl InlineType {
     const fn console_what(self) -> &'static str {
         match self {
             Self::Script => "Executing inline script",
-            Self::Style => "Applying inline style",
+            Self::ScriptAttribute => "Executing inline event handler",
+            Self::Navigation => "Running the JavaScript URL",
+            Self::Style | Self::StyleAttribute => "Applying inline style",
         }
+    }
+
+    /// Whether the message tells its content's SHA-256 as the hash to add,
+    /// not a placeholder: not for an event handler or a URL, whose hash
+    /// would also need `'unsafe-hashes'` (Blink's
+    /// `CSPDirectiveListAllowInline`).
+    const fn tells_its_hash(self) -> bool {
+        !matches!(self, Self::ScriptAttribute | Self::Navigation)
     }
 }
 
@@ -1528,7 +1564,8 @@ impl InlineType {
 pub struct InlineCheck<'a> {
     pub kind: InlineType,
     /// The element's nonce as the check counts it (CSP3's "is element
-    /// nonceable?" said yes): empty for none.
+    /// nonceable?" said yes): empty for none. Only a `<script>`'s and a
+    /// `<style>`'s count.
     pub nonce: &'a str,
     /// Whether the HTML parser inserted the element (`'strict-dynamic'`
     /// lets a `<script>` it didn't run, as Blink has it).
@@ -1547,12 +1584,14 @@ pub const MAX_SAMPLE_CHARS: usize = 40;
 /// The algorithms of the hash sources the directives that govern `kind`
 /// in `policies` have, in order and once each (Blink's
 /// `hash_algorithms_used_`): those of the content's digests the check
-/// needs, none if no policy has a hash.
+/// needs, none if no policy has a hash (that counts: for an attribute or
+/// a URL, one with `'unsafe-hashes'`).
 #[must_use]
 pub fn inline_hash_algorithms(policies: &[Policy], kind: InlineType) -> Vec<HashAlgorithm> {
     let mut algorithms: Vec<HashAlgorithm> = policies
         .iter()
         .filter_map(|policy| policy.governing(kind.directive()))
+        .filter(|governing| !kind.needs_unsafe_hashes() || governing.list.allow_unsafe_hashes)
         .flat_map(|governing| governing.list.hashes.iter().map(|hash| hash.algorithm))
         .collect();
     algorithms.sort_unstable();
@@ -1566,7 +1605,8 @@ pub fn inline_hash_algorithms(policies: &[Policy], kind: InlineType) -> Vec<Hash
 /// Blink's `ContentSecurityPolicy::AllowInline`). The content is refused
 /// if one of them [`Violation::blocks`]. `sha256` gives its SHA-256
 /// digest, for a message to tell, called at most once and only for a
-/// violation whose policy has no `sha256` hash among `check.digests`.
+/// violation of a kind whose message tells it when `check.digests` has
+/// none.
 #[must_use]
 pub fn violations_of_inline(
     policies: &[Policy],
@@ -1585,6 +1625,9 @@ pub fn violations_of_inline(
             continue;
         }
         let hash = hash_text.get_or_insert_with(|| {
+            if !check.kind.tells_its_hash() {
+                return "sha256-...".to_owned();
+            }
             let digest = check
                 .digests
                 .iter()
@@ -1618,19 +1661,21 @@ pub fn violations_of_inline(
 /// Whether `list` lets the inline content be (CSP3's "does element match
 /// source list for type and source?"; Blink's `CheckHashAgainstPolicy`,
 /// then `CSPDirectiveListAllowInline`): a digest of the content its
-/// hashes have; the element's nonce; for a `<script>` the parser didn't
-/// insert, `'strict-dynamic'` (Blink's, not CSP3's); `'unsafe-inline'`,
-/// unless the list has a nonce or a hash (or, for a script,
-/// `'strict-dynamic'`), which it is the fallback of.
+/// hashes have (for an attribute or a URL, with `'unsafe-hashes'`); a
+/// `<script>`'s or a `<style>`'s nonce; for a `<script>` the parser
+/// didn't insert, `'strict-dynamic'` (Blink's, not CSP3's);
+/// `'unsafe-inline'`, unless the list has a nonce or a hash (or, for a
+/// script, `'strict-dynamic'`), which it is the fallback of.
 fn inline_allowed(list: &SourceList, check: &InlineCheck<'_>) -> bool {
-    if check
-        .digests
-        .iter()
-        .any(|digest| list.hashes.contains(digest))
+    if (!check.kind.needs_unsafe_hashes() || list.allow_unsafe_hashes)
+        && check
+            .digests
+            .iter()
+            .any(|digest| list.hashes.contains(digest))
     {
         return true;
     }
-    if list.allows_nonce(check.nonce) {
+    if check.kind.takes_nonce() && list.allows_nonce(check.nonce) {
         return true;
     }
     if check.kind == InlineType::Script && list.allow_dynamic && !check.parser_inserted {
@@ -1678,6 +1723,11 @@ fn inline_violation_message(
         message.push_str(&format!(
             " Either the 'unsafe-inline' keyword, a hash ('{hash}'), or a nonce ('nonce-...') is required to enable inline execution."
         ));
+        if kind.needs_unsafe_hashes() && !list.allow_unsafe_hashes {
+            message.push_str(
+                " Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present.",
+            );
+        }
         if refusal.directive == Directive::DefaultSrc {
             message.push_str(&format!(
                 " Note also that '{}-src' was not explicitly set, so 'default-src' is used as a fallback.",

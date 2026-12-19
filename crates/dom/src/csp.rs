@@ -72,14 +72,19 @@ pub struct ElementCspData {
     /// None for the empty string. Taken and put back (a move, no borrow).
     nonce: External<Cell<Option<Box<str>>>>,
     duplicate_attributes: Cell<bool>,
+    /// Its `style` attribute's value was refused by its document's
+    /// policies as it was set: it has no declarations till the attribute
+    /// is set again or CSSOM writes them.
+    style_attribute_blocked: Cell<bool>,
 }
 
-/// The element whose inline content a violation is of, and where its
-/// content is (CSP3's violation's element, source file, line and column):
-/// its document's URL and the line its start tag ends on, for one the
-/// parser made; none for one script made.
+/// The element whose inline content a violation is of (none for a
+/// `javascript:` URL's, not the frame's owner's), and where its content
+/// is (CSP3's violation's element, source file, line and column): its
+/// document's URL and the line the parser was at, for content the parser
+/// made; none for content script made.
 struct InlineSite<'gc> {
-    element: NodeRef<'gc>,
+    element: Option<NodeRef<'gc>>,
     place: Option<(Url, u32)>,
 }
 
@@ -343,7 +348,10 @@ impl<'gc> Cx<'_, 'gc> {
     /// is told to the console and by a `securitypolicyviolation` event at
     /// the element; an enforced one's refusal is the content's. The
     /// digests are made only of the algorithms the policies' hashes name,
-    /// none for a document whose policies have no hash.
+    /// none for a document whose policies have no hash. A `<script>`'s or
+    /// a `<style>`'s is told where the parser found it; an attribute's
+    /// where the parser was as it set a `style` attribute, nowhere for an
+    /// event handler's (Blink's is `BelowRangePosition` then).
     pub fn csp_allows_inline(
         &self,
         element: NodeRef<'gc>,
@@ -352,12 +360,73 @@ impl<'gc> Cx<'_, 'gc> {
         parser_inserted: bool,
     ) -> bool {
         let document = self.document_of(element);
+        let line = match kind {
+            InlineType::Script | InlineType::Style => self.text_parser_line(element),
+            InlineType::StyleAttribute => {
+                Some(self.changes.parser_line.get()).filter(|&line| line != 0)
+            }
+            InlineType::ScriptAttribute | InlineType::Navigation => None,
+        };
+        let site = || InlineSite {
+            element: Some(element),
+            place: line.and_then(|line| {
+                self.with_parsed_document_url(document, |url| url.cloned())
+                    .map(|url| (url, line))
+            }),
+        };
+        let nonce = || match kind {
+            InlineType::Script | InlineType::Style => self.csp_nonce(element),
+            _ => String::new(),
+        };
+        self.csp_allows_inline_in(document, kind, source, parser_inserted, nonce, site)
+    }
+
+    /// Whether `document`'s policies let it run `url`, a `javascript:`
+    /// URL, percent-decoded, as a navigation (CSP3's
+    /// "should navigation request of type be blocked by Content Security
+    /// Policy?" of `script-src-elem`'s inline check; Blink's
+    /// `AllowInlineJavascriptUrl` and `CheckAndGetJavascriptUrl`): asked
+    /// of the document that navigates as it starts, and of the one
+    /// navigated as it runs it. A violation is told at `owner`, the frame
+    /// navigated's owner (its document if `owner` isn't in it), or the
+    /// document.
+    pub fn csp_allows_javascript_url(
+        &self,
+        document: NodeRef<'gc>,
+        url: &str,
+        owner: Option<NodeRef<'gc>>,
+    ) -> bool {
+        self.csp_allows_inline_in(
+            document,
+            InlineType::Navigation,
+            url,
+            false,
+            String::new,
+            || InlineSite {
+                element: owner,
+                place: None,
+            },
+        )
+    }
+
+    /// [`Self::csp_allows_inline`] of content of `document`'s, the
+    /// element's nonce and where it is made only if a policy is there to
+    /// ask.
+    fn csp_allows_inline_in(
+        &self,
+        document: NodeRef<'gc>,
+        kind: InlineType,
+        source: &str,
+        parser_inserted: bool,
+        nonce: impl FnOnce() -> String,
+        site: impl Fn() -> InlineSite<'gc>,
+    ) -> bool {
         let policies = self.document_content_security_policies(document);
         // Most documents have none: nothing to hash or look at.
         if policies.is_empty() {
             return true;
         }
-        let nonce = self.csp_nonce(element);
+        let nonce = nonce();
         let digests: Vec<Hash> = site::csp::inline_hash_algorithms(&policies, kind)
             .into_iter()
             .map(|algorithm| Hash {
@@ -376,20 +445,55 @@ impl<'gc> Cx<'_, 'gc> {
             webcrypto::digest(webcrypto::HashAlgorithm::Sha256, source.as_bytes())
         });
         let allowed = !violations.iter().any(Violation::blocks);
-        if !violations.is_empty() {
-            let place = self.text_parser_line(element).and_then(|line| {
-                self.with_parsed_document_url(document, |url| url.cloned())
-                    .map(|url| (url, line))
-            });
-            for violation in violations {
-                let site = InlineSite {
-                    element,
-                    place: place.clone(),
-                };
-                self.report_csp_violation_of(CspContext::document(document), violation, Some(site));
-            }
+        for violation in violations {
+            self.report_csp_violation_of(CspContext::document(document), violation, Some(site()));
         }
         allowed
+    }
+
+    /// `element`'s `style` attribute is `value` now: unless cloning made
+    /// it (the clone has the original's lot, `csp_cloned`) or it is in a
+    /// user agent's shadow tree, asked of its document's policies (HTML's
+    /// `style` attribute; Blink's `IsStyleAttributeChangeAllowed`), refused
+    /// it has no declarations. One removed is refused no more.
+    pub(crate) fn style_attribute_changed(&self, element: NodeRef<'gc>, value: Option<&str>) {
+        if self.changes.cloning.get() {
+            return;
+        }
+        let document = self.document_of(element);
+        let blocked = value.is_some_and(|value| {
+            self.has_content_security_policies(document)
+                && !self.in_user_agent_shadow_tree(element)
+                && !self.csp_allows_inline(element, InlineType::StyleAttribute, value, false)
+        });
+        self.set_style_attribute_blocked(element, blocked);
+    }
+
+    fn in_user_agent_shadow_tree(&self, element: NodeRef<'gc>) -> bool {
+        self.containing_shadow_root(element)
+            .and_then(|root| self.shadow_root_init(root))
+            .is_some_and(|init| init.mode == crate::ShadowRootMode::UserAgent)
+    }
+
+    /// `element`'s `style` attribute's declarations are refused or not.
+    pub(crate) fn set_style_attribute_blocked(&self, element: NodeRef<'gc>, blocked: bool) {
+        if blocked {
+            self.see(crate::form::STYLE_ATTRIBUTES_BLOCKED_SEEN);
+        } else if !self.has_seen(crate::form::STYLE_ATTRIBUTES_BLOCKED_SEEN) {
+            return;
+        }
+        if let Some(data) = self.element_csp_data(element, blocked) {
+            data.style_attribute_blocked.set(blocked);
+        }
+    }
+
+    /// Whether `element`'s `style` attribute was refused as it was set:
+    /// its declarations aren't parsed from it.
+    pub(crate) fn style_attribute_blocked(&self, element: NodeRef<'gc>) -> bool {
+        self.has_seen(crate::form::STYLE_ATTRIBUTES_BLOCKED_SEEN)
+            && self
+                .element_csp_data(element, false)
+                .is_some_and(|data| data.style_attribute_blocked.get())
     }
 
     #[expect(
@@ -477,10 +581,7 @@ impl<'gc> Cx<'_, 'gc> {
                     values.line_number = line;
                     values.column_number = 1;
                 }
-                (
-                    Some(element),
-                    Some(values.line_number).filter(|&line| line != 0),
-                )
+                (element, Some(values.line_number).filter(|&line| line != 0))
             }
             None => (None, None),
         };
@@ -834,6 +935,7 @@ impl<'gc> Cx<'_, 'gc> {
             ElementCspDataInit {
                 nonce: External::new(Cell::new(None)),
                 duplicate_attributes: Cell::new(false),
+                style_attribute_blocked: Cell::new(false),
             },
         );
         edge.set(self.gc, Some(data));
@@ -890,10 +992,15 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `copy`, a clone of `element`, has its nonce (HTML's cloning steps of
     /// an `HTMLOrSVGElement`): not the attribute it was given, which may
-    /// have been emptied.
-    pub(crate) fn nonce_cloned(&self, element: NodeRef<'gc>, copy: NodeRef<'gc>) {
+    /// have been emptied. Its `style` attribute, not asked of the policies
+    /// as cloning set it (Blink's `kByCloning`), is refused as `element`'s
+    /// was: a clone is no way around them.
+    pub(crate) fn csp_cloned(&self, element: NodeRef<'gc>, copy: NodeRef<'gc>) {
         if self.has_seen(crate::form::NONCES_SEEN) {
             self.set_nonce(copy, &self.nonce(element));
+        }
+        if self.style_attribute_blocked(element) {
+            self.set_style_attribute_blocked(copy, true);
         }
     }
 
