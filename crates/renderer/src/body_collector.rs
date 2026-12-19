@@ -488,6 +488,7 @@ pub(crate) mod tests {
             owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
             response_referrer_policy: None,
             content_security_policies: Default::default(),
+            owner_content_security_policies: Default::default(),
         }
     }
 

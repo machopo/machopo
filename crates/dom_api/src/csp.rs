@@ -1,29 +1,40 @@
 //! Content Security Policy's part script sees
 //! (https://w3c.github.io/webappsec-csp/#violation-events): a
 //! `securitypolicyviolation` event, a `SecurityPolicyViolationEvent`, at
-//! the document whose policy refused something, in a task of its own
-//! (the DOM's `csp` queues it); and the host told of the policies a
-//! document's `<meta>`s gave it.
+//! the document or the worker's global whose policy refused something, in
+//! a task of its own (the DOM's `csp` queues it); and the host told of the
+//! policies a document's `<meta>`s gave it.
 
 use dom::names;
-use dom::{DomString, Event, EventFlags, NodeRoot, SecurityPolicyViolationEventValues, TargetRoot};
+use dom::{
+    DomString, Event, EventFlags, GlobalRoot, NodeRoot, SecurityPolicyViolationEventValues,
+    TargetRoot,
+};
 use elise::{Gc, Persistent};
 
 use crate::interfaces::SecurityPolicyViolationEventInit;
 use crate::typed::{OpFront, ScriptHost};
 use crate::{ApiCx, ApiError, dispatch};
 
-/// A queued violation's task: a `securitypolicyviolation` of `values`
-/// fired at `document` (trusted, bubbling to its window, composed, not
-/// cancelable; Blink's `ExecutionContextCSPDelegate::
-/// DispatchViolationEventInternal`, with no element).
+/// A queued violation's task, run by `global`: a
+/// `securitypolicyviolation` of `values` fired at `document`, the task's
+/// element (bubbling to its window), or at a worker's global, whose task
+/// has none (trusted, composed, not cancelable; Blink's
+/// `ExecutionContextCSPDelegate::DispatchViolationEventInternal`, with no
+/// element).
 pub(crate) fn run_security_policy_violation<H: ScriptHost>(
     host: &mut H,
-    document: &NodeRoot,
+    global: &GlobalRoot,
+    document: Option<&NodeRoot>,
     values: SecurityPolicyViolationEventValues,
 ) {
-    let Some(event) = host.mutate(|cx| {
-        let window = cx.window_of(document.get(cx.gc))?;
+    let target = match (document, global) {
+        (Some(document), _) => TargetRoot::Node(document.clone()),
+        (None, GlobalRoot::WorkerGlobal(global)) => TargetRoot::WorkerGlobal(global.clone()),
+        // A window's is its document's: never queued without it.
+        (None, GlobalRoot::Window(_)) => return,
+    };
+    let event = host.mutate(|cx| {
         let event = cx.create_event(
             names::event::SECURITYPOLICYVIOLATION,
             EventFlags {
@@ -32,14 +43,12 @@ pub(crate) fn run_security_policy_violation<H: ScriptHost>(
                 composed: true,
                 trusted: true,
             },
-            Some(cx.window_context(window)),
+            Some(cx.global_context(global.get(cx.gc))),
         );
         cx.set_security_policy_violation_event_data(event, values);
-        Some(Persistent::new(cx.gc, event))
-    }) else {
-        return;
-    };
-    dispatch(host, &TargetRoot::Node(document.clone()), &event);
+        Persistent::new(cx.gc, event)
+    });
+    dispatch(host, &target, &event);
 }
 
 /// `new SecurityPolicyViolationEvent(type, eventInitDict)`. A

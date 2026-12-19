@@ -346,6 +346,10 @@ impl DetachedWorld {
             ContentsEvent::SharedWorkerScriptEnded { worker, status } => {
                 self.hosts.on_shared_worker_script_ended(worker, status);
             }
+            ContentsEvent::SharedWorkerScriptViolations { worker, violations } => {
+                self.hosts
+                    .on_shared_worker_script_violations(worker, &violations);
+            }
             ContentsEvent::VisualStateReady { request_id, .. } => {
                 self.visual_state_ready.push(request_id);
             }

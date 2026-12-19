@@ -466,8 +466,8 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
         fn post_to_owner(&self, _: dom::SerializedMessage) {}
         fn close(&self) {}
         fn report_error(&self, _: dom_api::WorkerError) {}
-        fn fetch_script(&self, _: &url::Url) -> Option<dom_api::ImportedScript> {
-            None
+        fn fetch_script(&self, _: &url::Url) -> dom_api::FetchedScript {
+            dom_api::FetchedScript::default()
         }
         fn start_fetch(&self, _: &dom::FetchRequest) {}
         fn cancel_fetch(&self, _: u64) {}

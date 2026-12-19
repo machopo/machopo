@@ -1,7 +1,7 @@
 # RFC 0239：CSP 抓資源的 directive
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 5 條；第 1、2 段完成）
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 6 條；第 1、2 段完成，第 3 段進行中）
 - 進度：[`progress.md`](progress.md)
 - 路線圖：RFC 0237 的 P2（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：[`details.md`](details.md)（每一種請求從哪裡送出、轉址誰跟、三家的做法和讀了哪些檔案、WPT）
@@ -19,7 +19,7 @@ RFC 0237 的「動機」。RFC 0238 留下的狀態：policy 解析了、帶著�
 目標：
 
 1. 文件送出的每一種子資源請求在送出之前照它的 directive 查：script（classic、module 和它 import 的、`modulepreload`）、stylesheet、字型、`fetch()`、XHR、`sendBeacon`、`EventSource`、`WebSocket`。
-2. worker 裡的請求照 worker 自己的 policy 查：`importScripts`、module 的 import、`fetch()`、XHR、`EventSource`、`WebSocket`、巢狀的 worker；違規的事件發在 worker 的 global。
+2. worker 裡的請求照 worker 自己的 policy 查：`importScripts`、`import()`、`fetch()`、XHR、`EventSource`、`WebSocket`、巢狀的 worker；違規的事件發在 worker 的 global。module worker 的靜態 import 照建立者的 `worker-src` 查，違規回建立者（已決定第 6 條；原本寫成「module 的 import 照 worker 自己的」，第 3 段開始時照規範和 WPT 改）。
 3. `new Worker`、`new SharedWorker` 照建立者的 `worker-src` 查。
 4. 轉址的每一跳都查，不准的不跟：不管那一跳是 renderer 跟的還是 Browser 跟的。
 5. 子 frame 的導覽照 parent 的 `frame-src`（fallback 到 `child-src`、`default-src`）查，表單的送出照發起者的 `form-action` 查：開始、轉址的每一跳（`frame-src` 另外加最後的回應）。
@@ -63,7 +63,7 @@ Content-Security-Policy: default-src 'self'; connect-src https://api.example
 | `<link rel=stylesheet>` | `style-src-elem` |
 | `@font-face` 的字型 | `font-src` |
 | `fetch()`、XHR、`sendBeacon`、`EventSource`、`WebSocket` | `connect-src` |
-| `new Worker`、`new SharedWorker` 的腳本 | `worker-src` |
+| `new Worker`、`new SharedWorker` 的腳本、module worker 的靜態 import | `worker-src` |
 | 子 frame 的導覽 | `frame-src` |
 | 表單的送出 | `form-action`（沒有 fallback） |
 | 圖片（已有） | `img-src` |
@@ -166,6 +166,11 @@ classic script 的 `import()` 帶的 nonce 和 parser 的標記放在它的 host
    - 為什麼：同一種請求不因為是誰跟的就說得不一樣，也和 Chrome 的字一樣（Chrome 的 renderer 自己跟這些轉址，每一跳都看得到）。renderer 本來看不到的只有 `EventSource` 的中間的那幾跳；同步 XHR 的每一跳本來就跟著回答回來。
    - 不選「console 也寫第一個請求的 URL」：比較保守，但和 renderer 跟的轉址、和 Chrome 都不一樣，擋的又是同一個 process 本來就看得到（Chromium 的 renderer 也看得到）的東西。
    - `frame-src` 跨源時只留 origin（Chromium 的 `SanitizeDataForUseInCspViolation`）是對另一個文件的 URL，在第 4 段定。
+
+6. **module worker 的靜態 import 照建立者的 policy 的 `worker-src` 查，違規都回建立者**（2026-12-19；第 3 段做到一半時）。dedicated worker：worker thread 帶著建立者的 policy，請求之前和它跟的每一跳都用它查，違規和主腳本的轉址的走同一條路回建立者（建立者是 worker 的話，回它的 thread）。shared worker：`SharedWorkerInit` 多帶建立者的 policy（Browser 有，建立者的 loader 的），worker 的 renderer 照樣查，違規送一則新的訊息給 Browser，Browser 確認送的是 host 那個 worker 的 renderer 之後，轉給還在等連線的建立者（和主腳本的轉址同一則 `SharedWorkerContentSecurityPolicyViolations`）。`import()` 和它的 graph 照 worker 自己的 policy 的 `script-src-elem`。
+   - 為什麼：規範的「fetch a module worker script graph」用 outside settings（建立者的）抓 graph 裡的每一個 module，destination 是 `worker`／`sharedworker`。WPT 的 `workers/modules/dedicated-worker-import-csp.html` 和 `shared-worker-import-csp.html` 把 static 的 policy 設在 window 上（dynamic 的設在 worker 的腳本上）。Chromium 的 dedicated worker 從原始碼確認是這樣：`DedicatedWorker::CreateGlobalScopeCreationParams` 把建立者的 policy 當成 outside 的，`CreateOutsideSettingsFetcher` 用它查，`OutsideSettingsCSPDelegate` 的 console 寫在 worker、違規交給綁在建立者上的 `OutsideSettingsCSPViolationReporter`。shared worker 的 `WebSharedWorkerImpl` 也傳一份 outside 的 policy（呼叫端給的是誰的沒有讀到）。WebKit（`WorkerModuleScriptLoader::load` 照 destination 選 `worker-src` 或 `script-src`，用的是哪個 context 的 policy 沒有讀到）和 Firefox（`TYPE_INTERNAL_WORKER_STATIC_MODULE`，查誰的 CSP 在讀到的檔案之外）沒有確認。
+   - 不選「shared worker 的違規只印在 worker 的 console」：少一則跨 process 的訊息，但建立者收不到 `securitypolicyviolation`；WPT 只看擋了沒有，兩者通過的一樣。
+   - 不選「照 worker 自己的 policy」：不用帶建立者的，但 WPT 的 static 測試照規範會失敗，和規範、Chromium 都不同。
 
 ## 待決定
 

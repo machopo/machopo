@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crossbeam_channel::Sender;
 use net::{AtRedirects, BlobPartition, LoadHandle, UrlLoaderClient};
+use protocol::content_security_policy::WireCspViolations;
 use protocol::network::{
     CompletionStatus, CredentialsMode, LoadResult, NetError, NetErrorCode, RedirectInfo,
     RequestDestination, RequestMode, ResourceRequest, ResourceResponse, ResponseHead,
@@ -29,9 +30,9 @@ use renderer::{RendererFlags, RendererSender};
 use crate::bad_message::BadMessageReason;
 use crate::port_router::PortRouting;
 use crate::render_process_host::{
-    LoaderParams, RenderProcessHost, RendererId, RendererLauncher, is_blob_url, opaque_context,
-    origin_lock, resolve_worker_content_security_policies, resolve_worker_embedder_policy,
-    resolve_worker_referrer_policy,
+    LoaderParams, RedirectCsp, RenderProcessHost, RendererId, RendererLauncher, is_blob_url,
+    opaque_context, origin_lock, resolve_worker_content_security_policies,
+    resolve_worker_embedder_policy, resolve_worker_referrer_policy, wire_violations,
 };
 use crate::site_info::SiteInfo;
 use crate::site_instance::WorkerHostPool;
@@ -149,6 +150,10 @@ enum HostState {
     FetchingScript {
         _load: LoadHandle,
         request_url: String,
+        /// The client whose connection made the worker: the one its
+        /// script is fetched for, which hears what the creator's policies
+        /// find at its redirects.
+        creator: ClientEntry,
         pending: Vec<PendingClient>,
         owner_params: Box<LoaderParams>,
         blob_maker: Option<net::policy_container::PolicyContainer>,
@@ -161,6 +166,9 @@ enum HostState {
     Starting {
         renderer: RendererId,
         request: u64,
+        /// As `FetchingScript`'s: it hears what its policies find at the
+        /// worker's static imports.
+        creator: ClientEntry,
         pending: Vec<PendingClient>,
     },
     /// The worker compiled and evaluated its classic or module script and
@@ -380,14 +388,34 @@ impl SharedWorkerService {
                 top_level_origin: owner_params.top_level_origin.clone(),
                 policy: net::ClientHintPolicy::Document(owner_params.permissions_policy.clone()),
             };
-            // Its redirects `net` follows, as a dedicated worker's.
+            // Its redirects `net` follows, as a dedicated worker's, asked
+            // of its creator's policies (`worker-src`): what they find told
+            // to its creator.
+            let redirect_check = RedirectCsp::new(
+                Arc::clone(&owner_params.policy_container.content_security_policies),
+                site::csp::RequestDestination::Worker,
+                resource_request.url.as_str(),
+            )
+            .map(|csp| {
+                let on_event = launch.on_event.clone();
+                csp.check(move |violations| {
+                    let cb = on_event.lock().unwrap_or_else(PoisonError::into_inner);
+                    cb(
+                        None,
+                        ContentsEvent::SharedWorkerScriptViolations {
+                            worker: token,
+                            violations,
+                        },
+                    );
+                })
+            });
             network.load_with_options(
                 resource_request,
                 net::LoadOptions {
                     upload_body: None,
                     client_hints,
                     top_frame: None,
-                    redirect_check: None,
+                    redirect_check,
                 },
                 AtRedirects::Follow,
                 script_client,
@@ -407,6 +435,7 @@ impl SharedWorkerService {
                 state: HostState::FetchingScript {
                     _load: load_handle,
                     request_url: parsed_url.into(),
+                    creator: waiting.client,
                     pending: vec![waiting],
                     owner_params: Box::new(owner_params),
                     blob_maker,
@@ -437,6 +466,7 @@ impl SharedWorkerService {
         let HostState::FetchingScript {
             _load,
             request_url,
+            creator,
             pending,
             owner_params,
             blob_maker,
@@ -616,6 +646,10 @@ impl SharedWorkerService {
                 owner_referrer_policy: owner_params.policy_container.referrer_policy,
                 response_referrer_policy,
                 content_security_policies: wire_policies,
+                owner_content_security_policies:
+                    protocol::content_security_policy::WireContentSecurityPolicies::from_site(
+                        &owner_params.policy_container.content_security_policies,
+                    ),
             }))
         });
         // Not sent (the renderer gone, or the channel refused the script):
@@ -641,6 +675,7 @@ impl SharedWorkerService {
                 state: HostState::Starting {
                     renderer,
                     request,
+                    creator,
                     pending,
                 },
             },
@@ -654,6 +689,62 @@ impl SharedWorkerService {
     /// start went to with the body's pipe, if it did and is there: the
     /// renderer's IO thread collects the body until then, whether or not
     /// the worker is still wanted.
+    /// What the policies of the creator of `token` found at a redirect of
+    /// its script (`net` follows them), told to the creator as a part of its
+    /// connection, if it still waits for it.
+    pub(crate) fn on_script_violations(
+        &mut self,
+        token: SharedWorkerToken,
+        violations: &[site::csp::Violation],
+    ) {
+        let Some(host) = self.workers.get_mut(&token) else {
+            return;
+        };
+        let HostState::FetchingScript {
+            creator, pending, ..
+        } = &mut host.state
+        else {
+            return;
+        };
+        let violations = wire_violations(
+            violations
+                .iter()
+                .filter_map(protocol::content_security_policy::WireCspViolation::from_site)
+                .collect(),
+        );
+        tell_creator(&host.ports, *creator, pending, violations);
+    }
+
+    /// What the policies of the creator of `token` found at its module
+    /// worker's static imports (`RendererHostMsg::
+    /// SharedWorkerContentSecurityPolicyViolations` from `renderer`), told to
+    /// the creator as a part of its connection, if it still waits for it.
+    /// Dropped from a renderer that doesn't run it (the worker went, and
+    /// another may run under its token no more than any other).
+    pub(crate) fn on_import_violations(
+        &mut self,
+        renderer: RendererId,
+        token: SharedWorkerToken,
+        violations: &WireCspViolations,
+    ) {
+        let Some(host) = self.workers.get_mut(&token) else {
+            return;
+        };
+        let HostState::Starting {
+            renderer: hosted,
+            creator,
+            pending,
+            ..
+        } = &mut host.state
+        else {
+            return;
+        };
+        if *hosted != renderer {
+            return;
+        }
+        tell_creator(&host.ports, *creator, pending, violations.clone());
+    }
+
     pub(crate) fn on_script_ended(
         &mut self,
         pool: &WorkerHostPool<'_>,
@@ -1002,6 +1093,46 @@ enum Tell {
     Failed,
     /// Nothing: it forgets them itself.
     Nothing,
+}
+
+/// `violations` of the policies of the client `creator` that made a
+/// worker, told to it as a part of its connection (one of `pending`), if
+/// it still waits: the document that made the worker hears them (CSP3's
+/// request's client; the outside settings'), not the others that connected
+/// since. One that no longer waits for it is let go, its port as a
+/// rejected client's.
+fn tell_creator(
+    ports: &PortRouting,
+    creator: ClientEntry,
+    pending: &mut Vec<PendingClient>,
+    violations: WireCspViolations,
+) {
+    let Some(index) = pending.iter().position(|waiting| waiting.client == creator) else {
+        return;
+    };
+    let PendingClient {
+        client,
+        port,
+        answer,
+    } = pending.remove(index);
+    match answer.send_part(
+        |client_id| RendererMsg::SharedWorkerContentSecurityPolicyViolations {
+            client_id,
+            violations,
+        },
+    ) {
+        Ok(answer) => pending.insert(
+            index,
+            PendingClient {
+                client,
+                port,
+                answer,
+            },
+        ),
+        Err(_) => {
+            let _ = ports.route(|router| router.dropped(&[port]));
+        }
+    }
 }
 
 fn reject_client(ports: &PortRouting, waiting: PendingClient) {
@@ -2548,6 +2679,226 @@ mod tests {
             msgs.iter()
                 .any(|m| matches!(m, RendererMsg::PortClosed { port, .. } if *port == closed))
         );
+        p.close();
+    }
+
+    /// What the creator's policies (`worker-src`) find of a shared worker's
+    /// script's redirects, which `net` follows, and of its module graph's
+    /// static imports, which its renderer asks: told to the document that
+    /// made it as a part of its connection while it waits, not to the
+    /// others that connected since; from a renderer that doesn't run it, or
+    /// once it runs, nothing. Its start carries the creator's policies.
+    #[test]
+    fn a_shared_workers_creator_is_told_what_its_policies_find() {
+        use net::test_server::{Route, TestServer};
+        use protocol::content_security_policy::WireCspViolation;
+
+        let other = TestServer::start(HashMap::from([(
+            "/sw.js".to_owned(),
+            Route::ok("text/javascript", ""),
+        )]))
+        .unwrap();
+        let server = TestServer::start(HashMap::from([
+            (
+                "/away.js".to_owned(),
+                Route::redirect(302, &other.url("/sw.js")),
+            ),
+            ("/sw.js".to_owned(), Route::ok("text/javascript", "")),
+        ]))
+        .unwrap();
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+        let page = url::Url::parse(&server.url("/")).unwrap();
+        let (r1, root1, l1) = f.add_client(&p, page.as_str());
+        let policies: Arc<[site::csp::Policy]> = site::csp::of_headers(
+            &site::csp::SelfSource::of_url(&page),
+            &[(
+                "content-security-policy".to_owned(),
+                "worker-src 'self'".to_owned(),
+            )],
+        )
+        .into();
+        f.hosts
+            .host_by_id(r1)
+            .unwrap()
+            .set_loader_content_security_policies(l1, Arc::clone(&policies));
+        let told = |msgs: &[RendererMsg]| -> Vec<(u64, Vec<String>)> {
+            msgs.iter()
+                .filter_map(|msg| match msg {
+                    RendererMsg::SharedWorkerContentSecurityPolicyViolations {
+                        client_id,
+                        violations,
+                    } => Some((
+                        *client_id,
+                        violations
+                            .as_slice()
+                            .iter()
+                            .map(|violation| {
+                                format!(
+                                    "{} {}",
+                                    violation.effective_directive.as_str(),
+                                    violation.blocked_url.as_str()
+                                )
+                            })
+                            .collect(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        let connect = |f: &mut Fixture, client_id: u64, path: &str, name: &str| {
+            let (port, _) = f.export_port(&p, r1, u8::try_from(client_id).unwrap());
+            f.connect(
+                &p,
+                r1,
+                root1,
+                l1,
+                client_id,
+                &server.url(path),
+                name,
+                false,
+                CredentialsMode::SameOrigin,
+                port,
+            )
+            .unwrap();
+        };
+
+        // Its script's redirect: refused, told to its creator (1), not to
+        // the one that connected as it was fetched (2); both then fail.
+        connect(&mut f, 1, "/away.js", "away");
+        connect(&mut f, 2, "/away.js", "away");
+        let _ = f.drain_messages(r1);
+        let event = f
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let ContentsEvent::SharedWorkerScriptViolations { worker, violations } = event else {
+            panic!("expected what the creator's policies found, got {event:?}");
+        };
+        f.hosts
+            .on_shared_worker_script_violations(worker, &violations);
+        assert_eq!(
+            told(&f.drain_messages(r1)),
+            [(1, vec![format!("worker-src {}", server.url("/away.js"))])]
+        );
+        let event = f
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let ContentsEvent::SharedWorkerScriptFetched {
+            worker,
+            result,
+            body_pipe,
+        } = event
+        else {
+            panic!("expected the script's failure, got {event:?}");
+        };
+        assert!(
+            matches!(&*result, Err(error) if error.code == NetErrorCode::BlockedByCsp),
+            "{result:?}"
+        );
+        f.hosts
+            .on_shared_worker_script_fetched(worker, *result, body_pipe);
+        let failed = f.drain_messages(r1);
+        for client_id in [1, 2] {
+            assert!(
+                failed.iter().any(
+                    |msg| matches!(msg, RendererMsg::SharedWorkerError { client_id: id } if *id == client_id)
+                ),
+                "{failed:?}"
+            );
+        }
+        assert_eq!(other.requests().len(), 0, "refused, not asked for");
+
+        // Its static imports': its start carries the creator's policies; what
+        // its renderer finds goes to its creator (3) while it starts.
+        connect(&mut f, 3, "/sw.js", "here");
+        connect(&mut f, 4, "/sw.js", "here");
+        let init = f.started_worker();
+        assert_eq!(
+            init.owner_content_security_policies.to_site(),
+            policies.as_ref()
+        );
+        let worker = init.worker;
+        let worker_renderer = f.hosts.shared_worker_renderer_for_testing(worker).unwrap();
+        let _ = f.drain_messages(r1);
+        let import = other.url("/import.js");
+        let import_violations_of = |policies: &[site::csp::Policy], import: &str| {
+            let found = site::csp::violations_of_request(
+                policies,
+                site::csp::RequestDestination::Worker,
+                &site::csp::FetchMetadata::default(),
+                &url::Url::parse(import).unwrap(),
+                &url::Url::parse(import).unwrap(),
+                false,
+            );
+            protocol::content_security_policy::WireCspViolations::try_new(
+                found
+                    .iter()
+                    .filter_map(WireCspViolation::from_site)
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let import_violations = RendererHostMsg::SharedWorkerContentSecurityPolicyViolations {
+            worker,
+            violations: import_violations_of(&policies, &import),
+        };
+        f.hosts.handle_process_message(r1, &import_violations);
+        assert_eq!(told(&f.drain_messages(r1)), [], "not from its renderer");
+        f.hosts
+            .handle_process_message(worker_renderer, &import_violations);
+        assert_eq!(
+            told(&f.drain_messages(r1)),
+            [(3, vec![format!("worker-src {import}")])]
+        );
+        f.hosts.handle_process_message(
+            worker_renderer,
+            &RendererHostMsg::SharedWorkerStarted { worker },
+        );
+        f.hosts
+            .handle_process_message(worker_renderer, &import_violations);
+        let msgs = f.drain_messages(r1);
+        assert_eq!(told(&msgs), [], "once it runs");
+        for client_id in [3, 4] {
+            assert!(
+                msgs.iter().any(
+                    |msg| matches!(msg, RendererMsg::SharedWorkerConnected { client_id: id } if *id == client_id)
+                ),
+                "{msgs:?}"
+            );
+        }
+
+        // Its creator's document gone: no one is told, not the others
+        // that wait.
+        let (r2, root2, l2) = f.add_client(&p, page.as_str());
+        connect(&mut f, 5, "/sw.js", "gone");
+        let (port, _) = f.export_port(&p, r2, 6);
+        f.connect(
+            &p,
+            r2,
+            root2,
+            l2,
+            6,
+            &server.url("/sw.js"),
+            "gone",
+            false,
+            CredentialsMode::SameOrigin,
+            port,
+        )
+        .unwrap();
+        let worker = f.started_worker().worker;
+        let worker_renderer = f.hosts.shared_worker_renderer_for_testing(worker).unwrap();
+        f.hosts.shared_worker_document_gone(r1, l1);
+        let _ = (f.drain_messages(r1), f.drain_messages(r2));
+        let import_violations = RendererHostMsg::SharedWorkerContentSecurityPolicyViolations {
+            worker,
+            violations: import_violations_of(&policies, &import),
+        };
+        f.hosts
+            .handle_process_message(worker_renderer, &import_violations);
+        assert_eq!(told(&f.drain_messages(r1)), []);
+        assert_eq!(told(&f.drain_messages(r2)), []);
         p.close();
     }
 

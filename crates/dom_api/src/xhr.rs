@@ -11,9 +11,9 @@
 use std::sync::Arc;
 
 use dom::{
-    Blob, BlobData, EventFlags, EventTargetImpl, FetchHostRequest, FetchRequest, GlobalRoot,
-    NativeAction, NodeRef, RequestCache, RequestCredentials, RequestMode, RequestRedirect,
-    TargetRoot, XhrReadyState, XhrResponseType, XhrState, names,
+    Blob, BlobData, EventFlags, EventTargetImpl, FetchRequest, GlobalRoot, NativeAction, NodeRef,
+    RequestCache, RequestCredentials, RequestMode, RequestRedirect, TargetRoot, XhrReadyState,
+    XhrResponseType, XhrState, names,
 };
 use elise::{Gc, Persistent};
 use encoding_rs::{CoderResult, Encoding};
@@ -148,19 +148,28 @@ impl ThenScript for SendScriptRoot {
         if self.synchronous {
             let timeout = (self.timeout_ms > 0)
                 .then(|| std::time::Duration::from_millis(u64::from(self.timeout_ms)));
-            // Its document's Content Security Policy refuses it before it
-            // blocks: a network error, never sent.
-            let answer = if host.mutate(|cx| cx.csp_allows_fetch(&self.request)) {
+            // Its document's or its worker's Content Security Policy
+            // refuses it before it blocks: a network error, never sent.
+            let allowed = host.mutate(|cx| {
+                cx.xhr_context(self.xhr.get(cx.gc))
+                    .is_none_or(|context| cx.csp_allows_fetch(context, &self.request))
+            });
+            let answer = if allowed {
                 host.fetch_xhr_sync(&self.request, timeout)
             } else {
                 SyncXhrOutcome::NetworkError.into()
             };
-            // What the browser found at its redirects, told before the
-            // call returns or throws, as its document's own checks are.
+            // What was found at its redirects (by the browser, which
+            // follows a document's; by a worker's thread, which follows
+            // its own), told before the call returns or throws, as the
+            // checks before it are.
             if !answer.csp_violations.is_empty() {
                 host.mutate(|cx| {
-                    if let Some(document) = self.request.document.and_then(|id| cx.node_by_id(id)) {
-                        cx.report_csp_violations(document, answer.csp_violations);
+                    if let Some(at) = cx
+                        .xhr_context(self.xhr.get(cx.gc))
+                        .and_then(|context| cx.csp_context(context))
+                    {
+                        cx.report_csp_violations(at, answer.csp_violations);
                     }
                 });
             }
@@ -213,7 +222,7 @@ impl ThenScript for SendScriptRoot {
             if due.is_finite() {
                 cx.add_target_timer_at(context, xhr, NativeAction::XhrTimeout, token, due);
             }
-            cx.request_fetch(FetchHostRequest::Start(request));
+            cx.request_fetch(context, request);
         });
     }
 }
@@ -250,7 +259,7 @@ fn cancel_active_load<'gc>(cx: &ApiCx<'_, 'gc>, xhr: Gc<'gc, EventTargetImpl>) {
     }
     cx.xhr_unregister_active(xhr);
     if let Some(id) = fetch_id {
-        cx.request_fetch(FetchHostRequest::Cancel(id));
+        cx.cancel_fetch_request(id);
     }
 }
 

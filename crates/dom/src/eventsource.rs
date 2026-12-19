@@ -555,24 +555,24 @@ impl<'gc> Cx<'_, 'gc> {
         Some(persistent.get(self.gc))
     }
 
-    /// `violations` of the policies of the document of the `EventSource`
-    /// on `connection_id`, which the browser found at a redirect of its
-    /// request it followed itself: told as
+    /// `violations` of the policies of the document or the worker's
+    /// global of the `EventSource` on `connection_id`, which the browser
+    /// found at a redirect of its request it followed itself: told as
     /// [`Self::csp_allows_request`] tells. None for a connection no longer
-    /// here, or a worker's.
+    /// here.
     pub fn report_event_source_csp_violations(
         &self,
         connection_id: u64,
         violations: Vec<site::csp::Violation>,
     ) {
-        let Some(document) = self
+        let Some(at) = self
             .event_source_for_connection(connection_id)
             .and_then(|es| self.event_source_context(es))
-            .and_then(|context| self.context_document(context))
+            .and_then(|context| self.csp_context(context))
         else {
             return;
         };
-        self.report_csp_violations(document, violations);
+        self.report_csp_violations(at, violations);
     }
 
     /// Enqueues an [`EventSourceTaskEvent`] for `es` and schedules an

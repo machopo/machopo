@@ -303,8 +303,8 @@ pub(crate) fn run_element_task<H: ScriptHost>(
             (ElementTaskKind::Storage(info), Some(element)) => {
                 crate::storage::run_storage_event(host, &element, info);
             }
-            (ElementTaskKind::SecurityPolicyViolation(values), Some(element)) => {
-                crate::csp::run_security_policy_violation(host, &element, *values);
+            (ElementTaskKind::SecurityPolicyViolation(values), element) => {
+                crate::csp::run_security_policy_violation(host, global, element.as_ref(), *values);
             }
             (ElementTaskKind::PerformanceTimeline, _) => {
                 if let Some(performance) = &target {
@@ -433,7 +433,6 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 | ElementTaskKind::Script
                 | ElementTaskKind::HashChange(..)
                 | ElementTaskKind::Storage(_)
-                | ElementTaskKind::SecurityPolicyViolation(_)
                 | ElementTaskKind::WindowLoad
                 | ElementTaskKind::DocumentEnd
                 | ElementTaskKind::JavaScriptUrls

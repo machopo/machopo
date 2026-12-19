@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use dom::{
-    ConsoleLevel, ConsoleSource, Cx, Dom, ElementTaskKind, FetchHostRequest, FetchRequest,
-    ImageState, ImageTaskAction, NodeRef, QualName, RefusedByPolicy, SentRequest,
+    ConsoleLevel, ConsoleSource, CspContext, Cx, Dom, ElementTaskKind, FetchHostRequest,
+    FetchRequest, ImageState, ImageTaskAction, NodeRef, QualName, RefusedByPolicy, SentRequest,
 };
 use site::csp::{Delivery, Disposition, FetchMetadata, Policy, RequestDestination, SelfSource};
 
@@ -277,12 +277,23 @@ fn a_redirect_is_asked_of_the_policy_and_told_by_the_url_first_asked_for() {
         let asked = "https://a.test/hop?to=1#f";
         // Its path doesn't count once redirected; the report-only policy
         // tells of it.
-        assert!(cx.csp_allows_redirect(strict, image, none, asked, "https://b.test/elsewhere.png"));
+        assert!(cx.csp_allows_redirect(
+            CspContext::document(strict),
+            image,
+            none,
+            asked,
+            "https://b.test/elsewhere.png"
+        ));
         assert_eq!(
             tasks(cx, strict),
             ["violation https://a.test/hop?to=1 report"]
         );
-        assert!(!cx.csp_allows_request(strict, image, none, "https://b.test/elsewhere.png"));
+        assert!(!cx.csp_allows_request(
+            CspContext::document(strict),
+            image,
+            none,
+            "https://b.test/elsewhere.png"
+        ));
         assert_eq!(
             tasks(cx, strict),
             [
@@ -290,7 +301,13 @@ fn a_redirect_is_asked_of_the_policy_and_told_by_the_url_first_asked_for() {
                 "violation https://b.test/elsewhere.png report"
             ]
         );
-        assert!(!cx.csp_allows_redirect(strict, image, none, asked, "https://c.test/images/c.png"));
+        assert!(!cx.csp_allows_redirect(
+            CspContext::document(strict),
+            image,
+            none,
+            asked,
+            "https://c.test/images/c.png"
+        ));
         assert_eq!(
             tasks(cx, strict),
             [
@@ -298,12 +315,30 @@ fn a_redirect_is_asked_of_the_policy_and_told_by_the_url_first_asked_for() {
                 "violation https://a.test/hop?to=1 report"
             ]
         );
-        assert!(cx.csp_allows_redirect(strict, image, none, asked, "https://a.test/there.png"));
-        assert!(cx.csp_allows_redirect(strict, image, none, asked, "not a url"));
-        assert!(cx.csp_allows_request(strict, image, none, "not a url"));
+        assert!(cx.csp_allows_redirect(
+            CspContext::document(strict),
+            image,
+            none,
+            asked,
+            "https://a.test/there.png"
+        ));
+        assert!(cx.csp_allows_redirect(
+            CspContext::document(strict),
+            image,
+            none,
+            asked,
+            "not a url"
+        ));
+        assert!(cx.csp_allows_request(CspContext::document(strict), image, none, "not a url"));
         // What it asked for told as the redirect's own, were it not to
         // parse.
-        assert!(!cx.csp_allows_redirect(strict, image, none, "not a url", "https://c.test/c.png"));
+        assert!(!cx.csp_allows_redirect(
+            CspContext::document(strict),
+            image,
+            none,
+            "not a url",
+            "https://c.test/c.png"
+        ));
         assert_eq!(
             tasks(cx, strict),
             [
@@ -374,7 +409,12 @@ fn asking_whether_a_request_would_be_allowed_tells_nothing() {
         assert!(cx.csp_would_allow_request(reported, image, "https://a.test/a.png"));
         assert!(cx.csp_would_allow_request(free, image, "https://a.test/a.png"));
         assert!(cx.csp_would_allow_request(strict, image, "not a url"));
-        assert!(cx.csp_allows_request(free, image, none, "https://a.test/a.png"));
+        assert!(cx.csp_allows_request(
+            CspContext::document(free),
+            image,
+            none,
+            "https://a.test/a.png"
+        ));
         for document in [strict, reported, free] {
             assert!(tasks(cx, document).is_empty());
         }
@@ -395,7 +435,12 @@ fn a_violation_is_queued_with_what_the_event_tells() {
         cx.set_document_referrer(strict, "https://from.test/x");
         let image = RequestDestination::Image;
         let none = &FetchMetadata::default();
-        assert!(!cx.csp_allows_request(strict, image, none, "https://u:p@a.test/a.png?x#y"));
+        assert!(!cx.csp_allows_request(
+            CspContext::document(strict),
+            image,
+            none,
+            "https://u:p@a.test/a.png?x#y"
+        ));
         let window = cx.window_of(strict).unwrap();
         let taken = crate::run::take_element_tasks(cx, &[cx.window_context(window)]);
         let [(_, ElementTaskKind::SecurityPolicyViolation(values), _)] = taken.as_slice() else {
@@ -426,7 +471,12 @@ fn a_violation_is_queued_with_what_the_event_tells() {
             detached,
             cx.document_content_security_policies(strict),
         );
-        assert!(!cx.csp_allows_request(detached, image, none, "https://a.test/a.png"));
+        assert!(!cx.csp_allows_request(
+            CspContext::document(detached),
+            image,
+            none,
+            "https://a.test/a.png"
+        ));
     });
     let told = dom.take_console_notes();
     assert_eq!(told.len(), 2);
@@ -487,10 +537,90 @@ fn fetch_request(id: u64, document: Option<dom::NodeId>, url: &str) -> FetchRequ
     }
 }
 
+/// A worker's global is asked of its own policies as a document is of its
+/// document's: a violation is queued at its context as a task of no
+/// element's, telling the global's URL, stripped, as the document's, with
+/// no referrer nor status; its console note is of no document, at the
+/// global's URL. A window's context is asked of its document's.
+#[test]
+fn a_workers_violation_is_queued_at_its_global() {
+    let mut dom = crate::run::dom();
+    let url = "https://u:p@example.test/w.js?q#frag";
+    dom.mutate(|cx| {
+        let global = cx.create_worker_global(
+            url::Url::parse(url).unwrap(),
+            url::Url::parse(url).unwrap().origin(),
+            dom::DomString::new(""),
+        );
+        let own = SelfSource::new("https", "example.test", Some(443));
+        cx.set_worker_global_content_security_policies(
+            global,
+            [Policy::parse(
+                "connect-src 'self'",
+                Disposition::Enforce,
+                Delivery::Header,
+                &own,
+            )]
+            .into(),
+        );
+        let context = cx.worker_global_context(global);
+        let at = cx.csp_context(context).unwrap();
+        let connect = RequestDestination::Empty;
+        let none = &FetchMetadata::default();
+        assert!(cx.csp_allows_request(at, connect, none, "https://example.test/data"));
+        assert!(!cx.csp_allows_request(at, connect, none, "https://other.test/data"));
+        let taken = crate::run::take_element_tasks(cx, &[context]);
+        let [(None, ElementTaskKind::SecurityPolicyViolation(values), None)] = taken.as_slice()
+        else {
+            panic!("one violation of no element's: {}", taken.len());
+        };
+        assert_eq!(
+            **values,
+            dom::SecurityPolicyViolationEventValues {
+                document_uri: "https://example.test/w.js?q".to_owned(),
+                referrer: String::new(),
+                blocked_uri: "https://other.test/data".to_owned(),
+                effective_directive: "connect-src".to_owned(),
+                violated_directive: "connect-src".to_owned(),
+                original_policy: "connect-src 'self'".to_owned(),
+                source_file: String::new(),
+                sample: String::new(),
+                report_only: false,
+                status_code: 0,
+                line_number: 0,
+                column_number: 0,
+            }
+        );
+
+        // A window's: its document's policies, its violation at it.
+        let strict = document(cx, &[("connect-src 'none'", Disposition::Enforce)]);
+        let window = cx.window_context(cx.window_of(strict).unwrap());
+        let at = cx.csp_context(window).unwrap();
+        assert!(!cx.csp_allows_request(at, connect, none, "https://example.test/data"));
+        assert_eq!(
+            tasks(cx, strict),
+            ["violation https://example.test/data enforce"]
+        );
+    });
+    let notes: Vec<_> = dom
+        .take_console_notes()
+        .into_iter()
+        .map(|note| (note.document.is_some(), note.url))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            (false, url.to_owned()),
+            (true, "https://example.test/page".to_owned())
+        ]
+    );
+}
+
 /// A `fetch()`'s request its document's policy refuses (`connect-src`,
 /// falling back to `default-src`) is queued as refused, never to be
-/// sent, and told; one it allows, a report-only one's, a worker's (no
-/// document here) and an abort are queued as they were asked for.
+/// sent, and told; one it allows, a report-only one's, one of a worker
+/// whose own policies allow it (its creator's aren't asked) and an abort
+/// are queued as they were asked for.
 #[test]
 fn a_fetch_a_policy_refuses_is_queued_as_refused_and_told() {
     let mut dom = crate::run::dom();
@@ -503,22 +633,20 @@ fn a_fetch_a_policy_refuses_is_queued_as_refused_and_told() {
             ],
         );
         let id = Some(cx.node_id(strict));
-        cx.request_fetch(FetchHostRequest::Start(fetch_request(
-            1,
-            id,
-            "https://other.test/data",
-        )));
-        cx.request_fetch(FetchHostRequest::Start(fetch_request(
-            2,
-            id,
-            "https://example.test/data",
-        )));
-        cx.request_fetch(FetchHostRequest::Start(fetch_request(
-            3,
-            None,
-            "https://other.test/data",
-        )));
-        cx.request_fetch(FetchHostRequest::Cancel(2));
+        let context = cx.window_context(cx.window_of(strict).unwrap());
+        let worker = cx.create_worker_global(
+            url::Url::parse("https://example.test/w.js").unwrap(),
+            url::Url::parse("https://example.test/").unwrap().origin(),
+            dom::DomString::new(""),
+        );
+        let worker_context = cx.worker_global_context(worker);
+        cx.request_fetch(context, fetch_request(1, id, "https://other.test/data"));
+        cx.request_fetch(context, fetch_request(2, id, "https://example.test/data"));
+        cx.request_fetch(
+            worker_context,
+            fetch_request(3, None, "https://other.test/data"),
+        );
+        cx.cancel_fetch_request(2);
         let queued: Vec<String> = cx
             .take_fetch_requests()
             .into_iter()
@@ -537,8 +665,11 @@ fn a_fetch_a_policy_refuses_is_queued_as_refused_and_told() {
                 "violation https://example.test/data report",
             ]
         );
-        assert!(!cx.csp_allows_fetch(&fetch_request(4, id, "https://other.test/")));
-        assert!(cx.csp_allows_fetch(&fetch_request(5, None, "https://other.test/")));
+        assert!(!cx.csp_allows_fetch(context, &fetch_request(4, id, "https://other.test/")));
+        assert!(cx.csp_allows_fetch(
+            worker_context,
+            &fetch_request(5, None, "https://other.test/")
+        ));
     });
     let told = console(&dom);
     assert_eq!(told.len(), 5, "{told:?}");
@@ -579,15 +710,39 @@ fn a_requests_nonce_and_parser_metadata_are_asked_at_each_hop() {
         };
         let (asked, elsewhere) = ("https://example.test/a.js", "https://other.test/b.js");
 
-        assert!(cx.csp_allows_request(nonced, script, with_nonce, elsewhere));
-        assert!(!cx.csp_allows_request(nonced, script, none, elsewhere));
-        assert!(cx.csp_allows_redirect(nonced, script, with_nonce, asked, elsewhere));
-        assert!(!cx.csp_allows_redirect(nonced, script, none, asked, elsewhere));
+        assert!(cx.csp_allows_request(CspContext::document(nonced), script, with_nonce, elsewhere));
+        assert!(!cx.csp_allows_request(CspContext::document(nonced), script, none, elsewhere));
+        assert!(cx.csp_allows_redirect(
+            CspContext::document(nonced),
+            script,
+            with_nonce,
+            asked,
+            elsewhere
+        ));
+        assert!(!cx.csp_allows_redirect(
+            CspContext::document(nonced),
+            script,
+            none,
+            asked,
+            elsewhere
+        ));
 
-        assert!(cx.csp_allows_request(dynamic, script, none, asked));
-        assert!(!cx.csp_allows_request(dynamic, script, parsers, elsewhere));
-        assert!(cx.csp_allows_redirect(dynamic, script, none, elsewhere, asked));
-        assert!(!cx.csp_allows_redirect(dynamic, script, parsers, elsewhere, elsewhere));
+        assert!(cx.csp_allows_request(CspContext::document(dynamic), script, none, asked));
+        assert!(!cx.csp_allows_request(CspContext::document(dynamic), script, parsers, elsewhere));
+        assert!(cx.csp_allows_redirect(
+            CspContext::document(dynamic),
+            script,
+            none,
+            elsewhere,
+            asked
+        ));
+        assert!(!cx.csp_allows_redirect(
+            CspContext::document(dynamic),
+            script,
+            parsers,
+            elsewhere,
+            elsewhere
+        ));
     });
 }
 

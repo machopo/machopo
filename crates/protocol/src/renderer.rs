@@ -1127,6 +1127,12 @@ pub struct SharedWorkerInit {
     /// script's response's, or for a local scheme's script the ones it
     /// inherits.
     pub content_security_policies: crate::content_security_policy::WireContentSecurityPolicies,
+    /// The Content Security Policies of the document that made it (HTML's
+    /// outside settings), which its module worker's static imports are
+    /// asked of (`worker-src`); what they find goes back by
+    /// [`RendererHostMsg::SharedWorkerContentSecurityPolicyViolations`].
+    pub owner_content_security_policies:
+        crate::content_security_policy::WireContentSecurityPolicies,
 }
 
 /// A message routed to or from a single local root instance inside a
@@ -1627,17 +1633,21 @@ pub enum RendererMsg {
         redirect: Box<RedirectInfo>,
     },
     /// What the browser found of the Content Security Policy of the one
-    /// that made the `FetchResource`, at a redirect it follows itself (an
-    /// `EventSource`'s), before it went on or ended the load: the
-    /// renderer finds them as it follows its other loads' (Blink's
-    /// `ResourceLoader::WillFollowRedirect`). A part of the load, before
-    /// how it ended; the renderer tells them as of whoever made the
-    /// request, and drops them for one it no longer has.
-    /// @boundary size=bounded(69MiB); reply=part of RendererHostMsg::FetchResource's; auth=browser->renderer
+    /// that made the `FetchResource` (a document or a worker), at a
+    /// redirect it follows itself (an `EventSource`'s), before it went on
+    /// or ended the load: the renderer finds them as it follows its other
+    /// loads' (Blink's `ResourceLoader::WillFollowRedirect`). Or of the one
+    /// that made a dedicated worker, at a redirect of its script
+    /// (`DedicatedWorkerCreated`'s), which goes to the worker's thread,
+    /// which waits for its script, for it to tell its creator. A part of
+    /// the load, before how it ended; the renderer tells them as of
+    /// whoever made the request, and drops them for one it no longer has.
+    /// @boundary size=bounded(69MiB); reply=part of RendererHostMsg::FetchResource/DedicatedWorkerCreated's; auth=browser->renderer
     ContentSecurityPolicyViolations {
         request_id: u64,
-        /// The worker whose request it is (`FetchResource`'s);
-        /// none: the main thread's.
+        /// The worker whose request it is (`FetchResource`'s), or which
+        /// waits for its script (`DedicatedWorkerCreated`'s); none: the
+        /// main thread's.
         worker: Option<crate::WorkerToken>,
         violations: crate::content_security_policy::WireCspViolations,
     },
@@ -1786,6 +1796,17 @@ pub enum RendererMsg {
     /// itself before, its port closed with it, as no `error` says).
     /// Chromium's `SharedWorkerClient::OnConnected`.
     SharedWorkerConnected { client_id: u64 },
+    /// What the browser found of the Content Security Policy of the
+    /// document whose `SharedWorker` client handle `client_id` made the
+    /// worker, at a redirect of the worker's script it follows: a part of
+    /// the connection, before how it ended; the renderer tells them as of
+    /// the handle's document, and drops them for a handle it no longer
+    /// has.
+    /// @boundary size=bounded(69MiB); reply=part of RendererHostMsg::ConnectSharedWorker's; auth=browser->renderer
+    SharedWorkerContentSecurityPolicyViolations {
+        client_id: u64,
+        violations: crate::content_security_policy::WireCspViolations,
+    },
     /// The answer to `RendererHostMsg::OpenStorageArea` (`StorageArea`'s
     /// binding and its `GetAll`): the frame's area, or none if its
     /// document may have none (an opaque origin's) or the frame has gone.
@@ -3033,6 +3054,19 @@ pub enum RendererHostMsg {
     /// Reports that `SharedWorker` `worker` closed itself (`self.close()`) and
     /// exited. Process-level (`local_root: None`).
     SharedWorkerGone { worker: crate::SharedWorkerToken },
+    /// What the policies of the document that made `SharedWorker` `worker`
+    /// (`SharedWorkerInit::owner_content_security_policies`) found at its
+    /// module worker's static imports, before it started or failed: the
+    /// browser tells that document, as a part of its connection, if it
+    /// still waits for it (Blink's `OutsideSettingsCSPDelegate` reports to
+    /// the creator's `OutsideSettingsCSPViolationReporter`). From the
+    /// renderer that runs the worker; another's is dropped. Process-level
+    /// (`local_root: None`).
+    /// @boundary size=bounded(69MiB); reply=none; auth=renderer-scope
+    SharedWorkerContentSecurityPolicyViolations {
+        worker: crate::SharedWorkerToken,
+        violations: crate::content_security_policy::WireCspViolations,
+    },
     /// The renderer's script paused at a DevTools breakpoint (`true`), or
     /// ran again (`false`): what the renderer leaves unanswered meanwhile
     /// is the debugger's doing, and doesn't count it as not responding.
@@ -3364,6 +3398,7 @@ impl RendererHostMsg {
                 | Self::SharedWorkerStarted { .. }
                 | Self::SharedWorkerScriptFailed { .. }
                 | Self::SharedWorkerGone { .. }
+                | Self::SharedWorkerContentSecurityPolicyViolations { .. }
                 | Self::ScriptPaused { .. }
                 | Self::ExportPort { .. }
                 | Self::PostPortMessage { .. }

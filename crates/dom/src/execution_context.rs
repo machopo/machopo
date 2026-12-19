@@ -92,6 +92,10 @@ pub struct ExecutionContext {
     /// their promises' numbers, what each resolves with (`blob`); taken
     /// and put back.
     pub(crate) blob_reads: LocalExternal<Cell<BlobReads>>,
+    /// The `securitypolicyviolation` events queued at its window's
+    /// document or its worker's global, in order (`csp`); taken and put
+    /// back.
+    pub(crate) csp_violations: LocalExternal<Cell<Vec<crate::SecurityPolicyViolationEventValues>>>,
     /// Its `crypto`, once asked for.
     pub(crate) crypto: Member<crate::Crypto>,
     /// Its `crypto.subtle`, once asked for.
@@ -148,6 +152,7 @@ impl<'gc> Cx<'_, 'gc> {
                 kept_broadcast_channels: None,
                 indexed_db: None,
                 blob_reads: LocalExternal::new(Cell::new(Vec::new())),
+                csp_violations: LocalExternal::new(Cell::new(Vec::new())),
                 crypto: None,
                 subtle_crypto: None,
                 performance: None,

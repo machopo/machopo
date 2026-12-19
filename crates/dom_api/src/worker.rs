@@ -9,7 +9,9 @@
 //! posts a task to the worker's thread and calls `WorkerThread::Terminate`
 //! there and then; what comes back is the host's to deliver.
 
-use dom::{EventTargetImpl, GlobalRef, SerializedMessage, TargetRef, WorkerGlobalScope};
+use dom::{
+    EventTargetImpl, ExecutionContext, GlobalRef, SerializedMessage, TargetRef, WorkerGlobalScope,
+};
 use elise::Persistent;
 
 use elise::Gc;
@@ -97,10 +99,23 @@ pub trait WorkerHost {
     /// now on. Messages posted to it before it runs wait for it.
     fn start_worker(&self, start: WorkerStart) -> u64;
 
+    /// A dedicated worker its creator's policies refused (`worker-src`),
+    /// never started: the number its `Worker` is known by, whose `error`
+    /// comes in a task, as a script that couldn't be had.
+    fn refuse_worker(&self) -> u64;
+
     /// Connects to (or creates) a `SharedWorker` of `start`, returning the
     /// client handle id known to the host, or `None` if shared workers aren't
     /// supported by this host.
     fn start_shared_worker(&self, _start: SharedWorkerStart) -> Option<u64> {
+        None
+    }
+
+    /// A `SharedWorker` of `start` its creator's policies refused
+    /// (`worker-src`), never connected: the client handle id, whose
+    /// `error` comes in a task, as a connection that failed; `None` as
+    /// [`Self::start_shared_worker`].
+    fn refuse_shared_worker(&self, _start: SharedWorkerStart) -> Option<u64> {
         None
     }
 
@@ -138,28 +153,37 @@ pub trait WorkerGlobalHost {
     /// `importScripts()`'s script at `url`, fetched now (HTML's "fetch a
     /// classic worker-imported script": `no-cors`, credentials
     /// same-origin), the worker waiting for it (its other tasks after);
-    /// none if it couldn't be had (a network error, a status that isn't
-    /// ok, a MIME type no script is).
-    fn fetch_script(&self, url: &Url) -> Option<ImportedScript>;
+    /// its script none if it couldn't be had (a network error, a status
+    /// that isn't ok, a MIME type no script is, a redirect the worker's
+    /// policies refuse).
+    fn fetch_script(&self, url: &Url) -> FetchedScript;
 
     /// A `fetch()`'s request, sent now (its document none: the worker's);
     /// its response comes back as a task of the worker's
     /// (`WorkerEngine::fetch_response`).
     fn start_fetch(&self, request: &dom::FetchRequest);
 
+    /// A `fetch()`'s request the worker's policies refused, never sent: it
+    /// fails as one the browser refused would, in a task of the worker's.
+    /// Nothing by default (a host that sends none).
+    fn refuse_fetch(&self, request: &dom::FetchRequest) {
+        let _ = request;
+    }
+
     /// The `fetch()` numbered `id` aborted: its request cancelled, if it is
     /// still on its way. No response comes.
     fn cancel_fetch(&self, id: u64);
 
     /// Performs a synchronous `XMLHttpRequest` fetch on behalf of this worker,
-    /// blocking up to `timeout` (when set) until complete or stopped.
+    /// blocking up to `timeout` (when set) until complete or stopped, with
+    /// what the worker's policies found at the redirects it followed.
     fn fetch_xhr_sync(
         &self,
         request: &dom::FetchRequest,
         timeout: Option<std::time::Duration>,
-    ) -> crate::SyncXhrOutcome {
+    ) -> crate::SyncXhrAnswer {
         let _ = (request, timeout);
-        crate::SyncXhrOutcome::NetworkError
+        crate::SyncXhrOutcome::NetworkError.into()
     }
 
     /// A module the worker's realm asks for: fetched by CORS with
@@ -175,6 +199,16 @@ pub trait WorkerGlobalHost {
         importer: Option<&Url>,
         referrer_policy: dom::ReferrerPolicy,
     ) -> u64;
+
+    /// A module the worker's realm asked for (an `import()`'s) that its
+    /// policies refused, never sent: its request's number given, it fails
+    /// as one the browser refused would, in a task of the worker's
+    /// (`WorkerEngine::module_fetched`). 0 by default (a host that fetches
+    /// none, whose number never comes).
+    fn refuse_module_fetch(&self, url: &Url) -> u64 {
+        let _ = url;
+        0
+    }
 
     /// `url` stands for `data` (`URL.createObjectURL` in the worker), for
     /// its loads and its page's, until revoked or the worker ends.
@@ -200,6 +234,25 @@ pub trait WorkerGlobalHost {
     /// browser IO thread.
     fn send_indexed_db(&self, request: crate::OutboundIdbRequest) {
         let _ = request;
+    }
+}
+
+/// What a worker's host's fetch of a script for `importScripts()` gave
+/// (`WorkerGlobalHost::fetch_script`): the script, none if it couldn't be
+/// had; and the violations of the worker's policies its thread found at
+/// the redirects it followed, for its global to be told of.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchedScript {
+    pub script: Option<ImportedScript>,
+    pub csp_violations: Vec<site::csp::Violation>,
+}
+
+impl From<Option<ImportedScript>> for FetchedScript {
+    fn from(script: Option<ImportedScript>) -> Self {
+        Self {
+            script,
+            csp_violations: Vec::new(),
+        }
     }
 }
 
@@ -337,6 +390,7 @@ pub(crate) fn construct<'gc, O: OpFront>(
             format!("Failed to construct 'Worker': The URL '{script_url}' is invalid."),
         )
     })?;
+    let allowed = csp_allows_worker(cx, context, &url);
     let owner_origin = cx.context_origin(context);
     let owner_document = cx.context_document_id(context);
     let owner_referrer = if owner_origin.as_ref().is_some_and(url::Origin::is_tuple) {
@@ -369,8 +423,34 @@ pub(crate) fn construct<'gc, O: OpFront>(
     let host = op
         .worker_host()
         .ok_or_else(|| dom_error(ExceptionName::NotSupported, "Workers can't be made here."))?;
-    let id = host.start_worker(start);
+    let id = if allowed {
+        host.start_worker(start)
+    } else {
+        host.refuse_worker()
+    };
     Ok(cx.create_worker_object(context, id))
+}
+
+/// Whether the Content Security Policy of `context`, a worker's creator,
+/// lets it ask for the worker's script at `url` (`worker-src`), before
+/// it is asked for: one refused fails as a script that couldn't be had,
+/// by an `error` at its object in a task (HTML's "run a worker" given a
+/// network error; Blink's `DedicatedWorker::Start`, which asks
+/// `CheckAllowedByCSPForNoThrow`). Its redirects the browser follows, and
+/// asks of the same policies.
+fn csp_allows_worker<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    context: Gc<'gc, ExecutionContext>,
+    url: &Url,
+) -> bool {
+    cx.csp_context(context).is_none_or(|at| {
+        cx.csp_allows_request(
+            at,
+            site::csp::RequestDestination::Worker,
+            &site::csp::FetchMetadata::default(),
+            url.as_str(),
+        )
+    })
 }
 
 /// `new SharedWorker(scriptURL, options)`: converts `options` (a string worker
@@ -423,6 +503,7 @@ pub(crate) fn construct_shared<'gc, O: OpFront>(
             format!("Failed to construct 'SharedWorker': The URL '{script_url}' is invalid."),
         )
     })?;
+    let allowed = csp_allows_worker(cx, context, &url);
     let owner_document = cx.context_document_id(context);
     let owner_loader = owner_document
         .and_then(|document| cx.node_by_id(document))
@@ -448,7 +529,12 @@ pub(crate) fn construct_shared<'gc, O: OpFront>(
         owner_loader,
         port: worker_end,
     };
-    let id = host.start_shared_worker(start).ok_or_else(|| {
+    let id = if allowed {
+        host.start_shared_worker(start)
+    } else {
+        host.refuse_shared_worker(start)
+    };
+    let id = id.ok_or_else(|| {
         dom_error(
             ExceptionName::NotSupported,
             "SharedWorkers can't be made here.",
@@ -590,7 +676,24 @@ pub(crate) fn import_scripts<H: ScriptHost>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     for url in &parsed {
-        host.import_script(url).map_err(|error| match error {
+        // The worker's Content Security Policy (`script-src-elem`) before
+        // it is asked for: one refused fails as one that couldn't be had
+        // (Blink's `WorkerClassicScriptLoader` asks its fetch context's,
+        // the worker's).
+        let allowed = host.mutate(|cx| {
+            cx.csp_allows_request(
+                dom::CspContext::worker(this.get(cx.gc)),
+                site::csp::RequestDestination::Script,
+                &site::csp::FetchMetadata::default(),
+                url.as_str(),
+            )
+        });
+        let imported = if allowed {
+            host.import_script(url)
+        } else {
+            Err(ImportError::Failed)
+        };
+        imported.map_err(|error| match error {
             ImportError::Thrown => ApiError::Thrown,
             // Blink's message.
             ImportError::Failed => dom_error(

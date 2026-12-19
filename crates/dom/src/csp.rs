@@ -1,16 +1,17 @@
-//! Content Security Policy as a document meets it (Blink's
-//! `ContentSecurityPolicy`, an execution context's): the policies its
-//! `<meta>`s give it, whether its policies let it ask for a URL
-//! (`ContentSecurityPolicy::AllowRequest`, which `BaseFetchContext::
-//! CanRequest` asks for every request), and what a refusal tells the page:
-//! its console, and a `securitypolicyviolation` event at the document.
+//! Content Security Policy as a document or a worker meets it (Blink's
+//! `ContentSecurityPolicy`, an execution context's): the policies a
+//! document's `<meta>`s give it, whether its policies let a document or a
+//! worker's global ask for a URL (`ContentSecurityPolicy::AllowRequest`,
+//! which `BaseFetchContext::CanRequest` asks for every request), and what
+//! a refusal tells the page: its console, and a `securitypolicyviolation`
+//! event at the document or the worker's global.
 //!
 //! A request is checked as it is made, in the document that makes it,
 //! before anything the documents of this DOM share is looked at (the list
 //! of available images is one for all of them): an image another document
 //! was allowed isn't one this one is. Its redirects the host follows are
-//! checked as each comes, by what the DOM kept of the request
-//! (`Dom::sent_request`).
+//! checked as each comes, by what the DOM kept of a document's request
+//! (`Dom::sent_request`), by what a worker's thread kept of a worker's.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -22,8 +23,38 @@ use site::csp::{
 use url::Url;
 
 use crate::{
-    ConsoleLevel, ConsoleNote, ConsoleSource, Cx, Event, Microtasks, NodeId, NodeRef, names, sites,
+    ConsoleLevel, ConsoleNote, ConsoleSource, Cx, Event, ExecutionContext, Microtasks, NodeId,
+    NodeRef, WorkerGlobalScope, names, sites,
 };
+
+/// Whose policies a request is asked of, and where what they refuse is
+/// told (CSP3's violation's global object; Blink's `ExecutionContext`,
+/// whose `ExecutionContextCSPDelegate` dispatches the event): a document,
+/// or a worker's global. Made of an execution context
+/// ([`Cx::csp_context`]), it doesn't give its document out, as the
+/// execution context doesn't.
+#[derive(Clone, Copy)]
+pub struct CspContext<'gc>(CspHolder<'gc>);
+
+#[derive(Clone, Copy)]
+enum CspHolder<'gc> {
+    Document(NodeRef<'gc>),
+    Worker(Gc<'gc, WorkerGlobalScope>),
+}
+
+impl<'gc> CspContext<'gc> {
+    /// `document`'s.
+    #[must_use]
+    pub fn document(document: NodeRef<'gc>) -> Self {
+        Self(CspHolder::Document(document))
+    }
+
+    /// The worker's global `global`'s.
+    #[must_use]
+    pub fn worker(global: Gc<'gc, WorkerGlobalScope>) -> Self {
+        Self(CspHolder::Worker(global))
+    }
+}
 
 /// The policies a document's `<meta>` gave it, for the host to tell the
 /// browser, whose policy container for the document has them too
@@ -122,18 +153,37 @@ impl crate::Dom {
 }
 
 impl<'gc> Cx<'_, 'gc> {
-    /// Whether `document`'s policies let it ask for `url`, a
-    /// `destination`'s carrying `metadata`. Each policy that refuses it is
-    /// told to the console, an enforced one's refusal the request's. A URL
-    /// that doesn't parse is let through: its load fails by itself.
+    /// `context`'s: its window's document's, or its worker's global's;
+    /// none for one of neither.
+    pub fn csp_context(&self, context: Gc<'gc, ExecutionContext>) -> Option<CspContext<'gc>> {
+        if let Some(global) = self.context_worker_global(context) {
+            return Some(CspContext::worker(global));
+        }
+        self.context_document(context).map(CspContext::document)
+    }
+
+    /// `at`'s policies (CSP3's CSP list of the global object): a
+    /// document's, which its `<meta>`s add to, or a worker's, which its
+    /// script's response gave it.
+    fn csp_policies(&self, at: CspContext<'gc>) -> Arc<[Policy]> {
+        match at.0 {
+            CspHolder::Document(document) => self.document_content_security_policies(document),
+            CspHolder::Worker(global) => self.worker_global_content_security_policies(global),
+        }
+    }
+
+    /// Whether `at`'s policies let it ask for `url`, a `destination`'s
+    /// carrying `metadata`. Each policy that refuses it is told to the
+    /// console, an enforced one's refusal the request's. A URL that
+    /// doesn't parse is let through: its load fails by itself.
     pub fn csp_allows_request(
         &self,
-        document: NodeRef<'gc>,
+        at: CspContext<'gc>,
         destination: RequestDestination,
         metadata: &FetchMetadata,
         url: &str,
     ) -> bool {
-        let policies = self.document_content_security_policies(document);
+        let policies = self.csp_policies(at);
         // Most documents have none: nothing to parse the URL for.
         if policies.is_empty() {
             return true;
@@ -141,18 +191,10 @@ impl<'gc> Cx<'_, 'gc> {
         let Ok(url) = Url::parse(url) else {
             return true;
         };
-        self.csp_check(
-            document,
-            &policies,
-            destination,
-            metadata,
-            &url,
-            &url,
-            false,
-        )
+        self.csp_check(at, &policies, destination, metadata, &url, &url, false)
     }
 
-    /// Whether `document`'s policies let its request for `asked`, a
+    /// Whether `at`'s policies let its request for `asked`, a
     /// `destination`'s carrying `metadata`, follow a redirect to `url`
     /// (CSP3's "should response to request be blocked", which Blink asks
     /// as the redirect comes: `ResourceLoader::WillFollowRedirect`). Told
@@ -160,13 +202,13 @@ impl<'gc> Cx<'_, 'gc> {
     /// redirect led isn't the page's to know.
     pub fn csp_allows_redirect(
         &self,
-        document: NodeRef<'gc>,
+        at: CspContext<'gc>,
         destination: RequestDestination,
         metadata: &FetchMetadata,
         asked: &str,
         url: &str,
     ) -> bool {
-        let policies = self.document_content_security_policies(document);
+        let policies = self.csp_policies(at);
         if policies.is_empty() {
             return true;
         }
@@ -176,23 +218,16 @@ impl<'gc> Cx<'_, 'gc> {
         // What was asked for parsed as it was sent; were it not to, the
         // redirect's own URL stands for it.
         let asked = Url::parse(asked).unwrap_or_else(|_| url.clone());
-        self.csp_check(
-            document,
-            &policies,
-            destination,
-            metadata,
-            &url,
-            &asked,
-            true,
-        )
+        self.csp_check(at, &policies, destination, metadata, &url, &asked, true)
     }
 
-    /// `violations` of `document`'s policies, found where no `Cx` was at
-    /// hand (as a font's face is matched in layout), told as
+    /// `violations` of `at`'s policies, found where no `Cx` was at hand
+    /// (as a font's face is matched in layout, or by the browser, which
+    /// follows some loads' redirects itself), told as
     /// [`Self::csp_allows_request`] would have told them.
-    pub fn report_csp_violations(&self, document: NodeRef<'gc>, violations: Vec<Violation>) {
+    pub fn report_csp_violations(&self, at: CspContext<'gc>, violations: Vec<Violation>) {
         for violation in violations {
-            self.report_csp_violation(document, violation);
+            self.report_csp_violation(at, violation);
         }
     }
 
@@ -226,11 +261,11 @@ impl<'gc> Cx<'_, 'gc> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "CSP3's request check: each is the request's or its document's"
+        reason = "CSP3's request check: each is the request's or its context's"
     )]
     fn csp_check(
         &self,
-        document: NodeRef<'gc>,
+        at: CspContext<'gc>,
         policies: &[Policy],
         destination: RequestDestination,
         metadata: &FetchMetadata,
@@ -248,23 +283,21 @@ impl<'gc> Cx<'_, 'gc> {
         );
         let allowed = !violations.iter().any(Violation::blocks);
         for violation in violations {
-            self.report_csp_violation(document, violation);
+            self.report_csp_violation(at, violation);
         }
         allowed
     }
 
-    /// `violation`, of `document`, told to the page (CSP3's "report a
-    /// violation"): to its console, as Chromium words it, an error if it
+    /// `violation`, of `at`'s policies, told to the page (CSP3's "report
+    /// a violation"): to its console, as Chromium words it, an error if it
     /// blocked and a note if its policy only reports; and by a
-    /// `securitypolicyviolation` event at the document, in a task of its
-    /// own.
-    fn report_csp_violation(&self, document: NodeRef<'gc>, violation: Violation) {
+    /// `securitypolicyviolation` event at the document or the worker's
+    /// global, in a task of its own.
+    fn report_csp_violation(&self, at: CspContext<'gc>, violation: Violation) {
         let directive = violation.effective_directive.name();
-        let values = SecurityPolicyViolationEventValues {
-            document_uri: self.with_parsed_document_url(document, |url| {
-                url.map(site::csp::strip_url_for_report).unwrap_or_default()
-            }),
-            referrer: self.document_referrer(document).to_string(),
+        let mut values = SecurityPolicyViolationEventValues {
+            document_uri: String::new(),
+            referrer: String::new(),
             blocked_uri: site::csp::strip_url_for_report(&violation.blocked_url),
             effective_directive: directive.to_owned(),
             violated_directive: directive.to_owned(),
@@ -275,54 +308,92 @@ impl<'gc> Cx<'_, 'gc> {
             source_file: String::new(),
             sample: String::new(),
             report_only: violation.disposition == Disposition::Report,
-            // Its response's, as its navigation's timing has it (Blink's
-            // document loader's response's); 0 for one with none.
-            status_code: self
-                .window_of(document)
-                .and_then(|window| self.navigation_timing(window))
-                .and_then(|timing| u16::try_from(timing.response_status).ok())
-                .unwrap_or(0),
+            status_code: 0,
             line_number: 0,
             column_number: 0,
         };
-        self.add_console_note(ConsoleNote {
-            document: Some(self.node_id(document)),
-            source: ConsoleSource::Security,
-            level: if values.report_only {
-                ConsoleLevel::Info
-            } else {
-                ConsoleLevel::Error
-            },
-            text: violation.message,
-            url: self
-                .document_url(document)
-                .map(|url| url.to_string())
-                .unwrap_or_default(),
-            line: None,
-        });
-        // A document no window shows has no one to hear of it.
-        let Some(window) = self.window_of(document) else {
-            return;
+        let level = if values.report_only {
+            ConsoleLevel::Info
+        } else {
+            ConsoleLevel::Error
         };
-        let cell = window.into_ref().csp_violations.get();
+        match at.0 {
+            CspHolder::Document(document) => {
+                values.document_uri = self.with_parsed_document_url(document, |url| {
+                    url.map(site::csp::strip_url_for_report).unwrap_or_default()
+                });
+                values.referrer = self.document_referrer(document).to_string();
+                // Its response's, as its navigation's timing has it
+                // (Blink's document loader's response's); 0 for one with
+                // none.
+                values.status_code = self
+                    .window_of(document)
+                    .and_then(|window| self.navigation_timing(window))
+                    .and_then(|timing| u16::try_from(timing.response_status).ok())
+                    .unwrap_or(0);
+                self.add_console_note(ConsoleNote {
+                    document: Some(self.node_id(document)),
+                    source: ConsoleSource::Security,
+                    level,
+                    text: violation.message,
+                    url: self
+                        .document_url(document)
+                        .map(|url| url.to_string())
+                        .unwrap_or_default(),
+                    line: None,
+                });
+                // A document no window shows has no one to hear of it.
+                let Some(window) = self.window_of(document) else {
+                    return;
+                };
+                self.queue_csp_violation(self.window_context(window), values);
+                self.push_element_task(
+                    window,
+                    document,
+                    names::event::SECURITYPOLICYVIOLATION,
+                    crate::window::SECURITY_POLICY_VIOLATION,
+                    0,
+                );
+            }
+            // Its URL, as a document's is; no referrer, and no status
+            // (Blink's `ExecutionContextCSPDelegate` has a document's
+            // only).
+            CspHolder::Worker(global) => {
+                let url = self.worker_global_url(global);
+                values.document_uri = site::csp::strip_url_for_report(url);
+                self.add_console_note(ConsoleNote {
+                    document: None,
+                    source: ConsoleSource::Security,
+                    level,
+                    text: violation.message,
+                    url: url.to_string(),
+                    line: None,
+                });
+                let context = self.worker_global_context(global);
+                self.queue_csp_violation(context, values);
+                self.push_context_task(context, crate::window::SECURITY_POLICY_VIOLATION, 0);
+            }
+        }
+    }
+
+    /// `values` queued in `context`, for its task to take.
+    fn queue_csp_violation(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        values: SecurityPolicyViolationEventValues,
+    ) {
+        let cell = context.into_ref().csp_violations.get();
         let mut queued = cell.take();
         queued.push(values);
         cell.set(queued);
-        self.push_element_task(
-            window,
-            document,
-            names::event::SECURITYPOLICYVIOLATION,
-            crate::window::SECURITY_POLICY_VIOLATION,
-            0,
-        );
     }
 
-    /// The first queued violation of `window`'s document (its task runs).
+    /// The first violation queued in `context` (its task runs).
     pub(crate) fn take_csp_violation(
         &self,
-        window: Gc<'gc, crate::Window>,
+        context: Gc<'gc, ExecutionContext>,
     ) -> Option<SecurityPolicyViolationEventValues> {
-        let cell = window.into_ref().csp_violations.get();
+        let cell = context.into_ref().csp_violations.get();
         let mut queued = cell.take();
         let first = (!queued.is_empty()).then(|| queued.remove(0));
         cell.set(queued);

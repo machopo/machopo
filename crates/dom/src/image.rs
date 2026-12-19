@@ -1492,7 +1492,7 @@ impl<'gc> Cx<'_, 'gc> {
         // may not be. A refused request is a broken image, as one whose
         // load failed.
         if !self.csp_allows_request(
-            self.document_of(element),
+            crate::CspContext::document(self.document_of(element)),
             site::csp::RequestDestination::Image,
             &site::csp::FetchMetadata::default(),
             &key.url,
@@ -1578,7 +1578,7 @@ impl<'gc> Cx<'_, 'gc> {
         // DOM.
         if let Some(doc) = doc
             && !self.csp_allows_request(
-                doc,
+                crate::CspContext::document(doc),
                 site::csp::RequestDestination::Image,
                 &site::csp::FetchMetadata::default(),
                 url,

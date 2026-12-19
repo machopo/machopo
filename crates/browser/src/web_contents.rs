@@ -149,6 +149,13 @@ pub enum ContentsEvent {
         worker: protocol::SharedWorkerToken,
         status: protocol::network::CompletionStatus,
     },
+    /// What the policies of the creator of browser-owned `SharedWorker`
+    /// `worker` found at a redirect of its main script, before the load
+    /// went on or ended: for the creator.
+    SharedWorkerScriptViolations {
+        worker: protocol::SharedWorkerToken,
+        violations: Vec<site::csp::Violation>,
+    },
     /// The browser refused navigation `navigation_id` of child frame
     /// `frame` the response it had (its `frame-ancestors` or
     /// `X-Frame-Options` doesn't allow the frames it would be in, Chromium's
@@ -6491,6 +6498,9 @@ impl WebContents {
             ContentsEvent::SharedWorkerScriptEnded { worker, status } => {
                 hosts.on_shared_worker_script_ended(worker, status);
             }
+            ContentsEvent::SharedWorkerScriptViolations { worker, violations } => {
+                hosts.on_shared_worker_script_violations(worker, &violations);
+            }
             ContentsEvent::FirstFrame(sink) => self.first_frame(sink),
             ContentsEvent::FrameTokenChanged(sink, token, local_surface_id) => {
                 self.on_frame_token_changed(sink, token, local_surface_id);
@@ -11040,6 +11050,7 @@ impl WebContents {
             // Handled at process level by `RenderProcessHosts::handle_process_message`.
             RendererHostMsg::SharedWorkerStarted { .. }
             | RendererHostMsg::SharedWorkerScriptFailed { .. }
+            | RendererHostMsg::SharedWorkerContentSecurityPolicyViolations { .. }
             | RendererHostMsg::SharedWorkerGone { .. }
             | RendererHostMsg::DedicatedWorkerGone { .. }
             | RendererHostMsg::ScriptPaused { .. } => {}

@@ -697,7 +697,7 @@ pub fn send_script_fetches_for(
         let allowed = dom.read(|cx| {
             cx.node_by_id(fetch.document).is_none_or(|document| {
                 cx.csp_allows_request(
-                    document,
+                    dom::CspContext::document(document),
                     site::csp::RequestDestination::Script,
                     &fetch.request.metadata,
                     &fetch.request.url,

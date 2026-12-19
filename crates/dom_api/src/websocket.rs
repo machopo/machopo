@@ -103,20 +103,17 @@ pub(crate) fn construct<'gc, O: OpFront>(
         ));
     }
     let loader = cx.websocket_loader(context);
-    // Its document's Content Security Policy (`connect-src`), before the
-    // handshake: one refused fails as the network failing it would
-    // (Blink's `WebSocketCommon::Connect`); a worker's, its host's.
-    let refused = cx
-        .context_window(context)
-        .map(|window| cx.window_document(window))
-        .is_some_and(|document| {
-            !cx.csp_allows_request(
-                document,
-                site::csp::RequestDestination::Empty,
-                &site::csp::FetchMetadata::default(),
-                &url,
-            )
-        });
+    // Its document's or its worker's Content Security Policy
+    // (`connect-src`), before the handshake: one refused fails as the
+    // network failing it would (Blink's `WebSocketCommon::Connect`).
+    let refused = cx.csp_context(context).is_some_and(|at| {
+        !cx.csp_allows_request(
+            at,
+            site::csp::RequestDestination::Empty,
+            &site::csp::FetchMetadata::default(),
+            &url,
+        )
+    });
     let (ws, socket_id) = cx.create_websocket(context, url.clone(), origin);
     cx.submit_websocket_command(if refused {
         WebSocketCommand::Refused { socket_id }

@@ -222,6 +222,10 @@ impl dom_api::WorkerHost for EndedWorkers {
         id
     }
 
+    fn refuse_worker(&self) -> u64 {
+        unreachable!("no policy refuses a worker here")
+    }
+
     fn post_to_worker(&self, _: u64, _: dom::SerializedMessage) {}
 
     fn terminate_worker(&self, id: u64) {

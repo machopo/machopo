@@ -16,9 +16,9 @@
 use std::sync::Arc;
 
 use dom::{
-    EventTargetImpl, ExecutionContext, FetchHostRequest, FetchRecord, FetchRequest, GlobalRoot,
-    HeadersGuard, Navigator, NodeId, ObjectRef, RequestCache, RequestCredentials, RequestMode,
-    RequestRedirect, ResponseData, ResponseType, Window, WorkerGlobalScope,
+    EventTargetImpl, ExecutionContext, FetchRecord, FetchRequest, GlobalRoot, HeadersGuard,
+    Navigator, NodeId, ObjectRef, RequestCache, RequestCredentials, RequestMode, RequestRedirect,
+    ResponseData, ResponseType, Window, WorkerGlobalScope,
 };
 use elise::{Gc, Persistent};
 use protocol::header_list;
@@ -253,25 +253,28 @@ fn start<'gc, O: OpFront>(
     } else {
         data.referrer_policy
     };
-    cx.request_fetch(FetchHostRequest::Start(FetchRequest {
-        id: fetch_id,
-        document,
-        url: data.url,
-        method: data.method,
-        headers,
-        body: data.body,
-        mode: data.mode,
-        credentials: data.credentials,
-        redirect: data.redirect,
-        cache: data.cache,
-        initiator,
-        referrer,
-        referrer_policy,
-        keepalive: data.keepalive,
-        use_cors_preflight: false,
-        is_xhr: false,
-        is_beacon: false,
-    }));
+    cx.request_fetch(
+        context,
+        FetchRequest {
+            id: fetch_id,
+            document,
+            url: data.url,
+            method: data.method,
+            headers,
+            body: data.body,
+            mode: data.mode,
+            credentials: data.credentials,
+            redirect: data.redirect,
+            cache: data.cache,
+            initiator,
+            referrer,
+            referrer_policy,
+            keepalive: data.keepalive,
+            use_cors_preflight: false,
+            is_xhr: false,
+            is_beacon: false,
+        },
+    );
     Ok(FetchStartOutcome {
         result: Ok(promise),
         moved_input,
@@ -363,25 +366,28 @@ pub(crate) fn send_beacon<'gc, O: OpFront>(
     };
     let referrer_policy = cx.context_referrer_policy(context).effective();
 
-    cx.request_fetch(FetchHostRequest::Start(FetchRequest {
-        id: fetch_id,
-        document: Some(cx.node_id(document)),
-        url: parsed.into(),
-        method: "POST".to_owned(),
-        headers,
-        body,
-        mode,
-        credentials: RequestCredentials::Include,
-        redirect: RequestRedirect::Follow,
-        cache: RequestCache::Default,
-        initiator,
-        referrer,
-        referrer_policy,
-        keepalive: true,
-        use_cors_preflight: false,
-        is_xhr: false,
-        is_beacon: true,
-    }));
+    cx.request_fetch(
+        context,
+        FetchRequest {
+            id: fetch_id,
+            document: Some(cx.node_id(document)),
+            url: parsed.into(),
+            method: "POST".to_owned(),
+            headers,
+            body,
+            mode,
+            credentials: RequestCredentials::Include,
+            redirect: RequestRedirect::Follow,
+            cache: RequestCache::Default,
+            initiator,
+            referrer,
+            referrer_policy,
+            keepalive: true,
+            use_cors_preflight: false,
+            is_xhr: false,
+            is_beacon: true,
+        },
+    );
     Ok(true)
 }
 
@@ -445,7 +451,7 @@ pub(crate) fn abort_fetch<H: ScriptHost>(
         }
         let state = cx.fetch_state(record);
         cx.release_keepalive_bytes(cx.fetch_context(record), state.id);
-        cx.request_fetch(FetchHostRequest::Cancel(state.id));
+        cx.cancel_fetch_request(state.id);
         Some(state.promise)
     });
     if let Some(promise) = promise {

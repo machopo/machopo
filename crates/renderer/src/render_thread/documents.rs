@@ -4951,7 +4951,7 @@ impl ActiveRoot<'_> {
             engine.dom_mut().mutate(|cx| {
                 for (document, violations) in violations {
                     if let Some(document) = cx.node_by_id(document) {
-                        cx.report_csp_violations(document, violations);
+                        cx.report_csp_violations(dom::CspContext::document(document), violations);
                     }
                 }
             });

@@ -806,41 +806,46 @@ impl<'gc> Cx<'_, 'gc> {
         total
     }
 
-    /// Whether `request`'s document's Content Security Policy lets it go
+    /// Whether the Content Security Policy of `context` (its window's
+    /// document's or its worker's global's) lets `request` go
     /// (`connect-src`), each policy that refuses it told to its console: a
-    /// `fetch()`'s, an XHR's (a synchronous one's too) or a beacon's. A
-    /// worker's has no document here: its host asks its own policies.
-    pub fn csp_allows_fetch(&self, request: &FetchRequest) -> bool {
-        request
-            .document
-            .and_then(|document| self.node_by_id(document))
-            .is_none_or(|document| {
-                self.csp_allows_request(
-                    document,
-                    site::csp::RequestDestination::Empty,
-                    &site::csp::FetchMetadata::default(),
-                    &request.url,
-                )
-            })
+    /// `fetch()`'s, an XHR's (a synchronous one's too) or a beacon's.
+    pub fn csp_allows_fetch(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        request: &FetchRequest,
+    ) -> bool {
+        self.csp_context(context).is_none_or(|at| {
+            self.csp_allows_request(
+                at,
+                site::csp::RequestDestination::Empty,
+                &site::csp::FetchMetadata::default(),
+                &request.url,
+            )
+        })
     }
 
-    /// A request for the host (`FetchHostRequest`), queued; one its
-    /// document's Content Security Policy refuses (`connect-src`) as
-    /// refused, never sent (Blink's `FetchManager::Loader::Start` asks as
-    /// `fetch()` is called). A worker's has no document: its own policies
-    /// are its host's.
-    pub fn request_fetch(&self, request: FetchHostRequest) {
-        let request = match request {
-            FetchHostRequest::Start(start) => {
-                if !self.csp_allows_fetch(&start) {
-                    FetchHostRequest::Refused(start)
-                } else {
-                    self.asked_for_load(crate::StackAsker::Fetch(start.id));
-                    FetchHostRequest::Start(start)
-                }
-            }
-            other => other,
+    /// A request of `context`'s for the host, queued; one its Content
+    /// Security Policy refuses (`connect-src`) as refused, never sent
+    /// (Blink's `FetchManager::Loader::Start` asks as `fetch()` is
+    /// called).
+    pub fn request_fetch(&self, context: Gc<'gc, crate::ExecutionContext>, request: FetchRequest) {
+        let request = if self.csp_allows_fetch(context, &request) {
+            self.asked_for_load(crate::StackAsker::Fetch(request.id));
+            FetchHostRequest::Start(request)
+        } else {
+            FetchHostRequest::Refused(request)
         };
+        self.queue_fetch_request(request);
+    }
+
+    /// The request of the fetch numbered `fetch`, which is no longer
+    /// waited for, cancelled by the host.
+    pub fn cancel_fetch_request(&self, fetch: u64) {
+        self.queue_fetch_request(FetchHostRequest::Cancel(fetch));
+    }
+
+    fn queue_fetch_request(&self, request: FetchHostRequest) {
         let state = &self.changes.frames.fetches;
         let mut requests = state.take();
         requests.push(request);

@@ -99,19 +99,40 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
         let document = match self.realm {
             Realm::Document(document) => document,
             Realm::Worker => {
-                let (state, _) = self.scope.state();
+                let (state, _) = self.scope.state_mut();
+                // An `import()`'s graph's, its realm's own (`script-src-elem`),
+                // asked before it is sent, as a document's are as they are
+                // queued: one refused fails as one that couldn't be had. Its
+                // module worker's graph's static imports its host asks of its
+                // creator's (`worker-src`; HTML's outside settings).
+                let allowed = delays_load
+                    || state.worker_realm.as_ref().is_none_or(|realm| {
+                        let global = realm.global.clone();
+                        state.dom.mutate(|cx| {
+                            cx.csp_allows_request(
+                                dom::CspContext::worker(global.get(cx.gc)),
+                                site::csp::RequestDestination::Script,
+                                metadata,
+                                url.as_str(),
+                            )
+                        })
+                    });
                 return state
                     .caches
                     .worker_global_host
                     .as_deref()
                     .map_or(0, |host| {
-                        host.start_module_fetch(
-                            url,
-                            credentials,
-                            delays_load,
-                            importer,
-                            referrer_policy,
-                        )
+                        if allowed {
+                            host.start_module_fetch(
+                                url,
+                                credentials,
+                                delays_load,
+                                importer,
+                                referrer_policy,
+                            )
+                        } else {
+                            host.refuse_module_fetch(url)
+                        }
                     });
             }
         };

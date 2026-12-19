@@ -530,6 +530,17 @@ impl RenderProcessHosts {
     /// Tells how a browser-initiated `SharedWorker`'s main script's load
     /// ended to the renderer collecting its body, on the UI thread
     /// (`ContentsEvent::SharedWorkerScriptEnded`).
+    /// What the policies of the creator of `SharedWorker` `worker` found
+    /// at a redirect of its main script (`ContentsEvent::
+    /// SharedWorkerScriptViolations`), told to the creator.
+    pub fn on_shared_worker_script_violations(
+        &mut self,
+        worker: SharedWorkerToken,
+        violations: &[site::csp::Violation],
+    ) {
+        self.shared_workers.on_script_violations(worker, violations);
+    }
+
     pub fn on_shared_worker_script_ended(
         &mut self,
         worker: SharedWorkerToken,
@@ -631,6 +642,10 @@ impl RenderProcessHosts {
                 self.shared_workers
                     .on_script_failed(&mut pool, renderer, *worker);
                 self.prune_origin_agent_clusters();
+            }
+            RendererHostMsg::SharedWorkerContentSecurityPolicyViolations { worker, violations } => {
+                self.shared_workers
+                    .on_import_violations(renderer, *worker, violations);
             }
             RendererHostMsg::SharedWorkerGone { worker } => {
                 let mut pool = WorkerHostPool {

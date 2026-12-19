@@ -148,6 +148,23 @@ pub(crate) fn worker_error_in(
     }
 }
 
+/// `violations` of the policies of the realm of `worker` (a `Worker`),
+/// found at a redirect of its worker's script: told as of its realm's
+/// document or worker's global. A page's and a worker's engine's alike.
+pub(crate) fn report_worker_csp_violations<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    worker: &Persistent<dom::EventTargetImpl>,
+    violations: Vec<site::csp::Violation>,
+) {
+    let target = dom::TargetRef::EventTarget(worker.get(cx.gc));
+    if let Some(at) = cx
+        .target_context(target)
+        .and_then(|context| cx.csp_context(context))
+    {
+        cx.report_csp_violations(at, violations);
+    }
+}
+
 /// The script of the worker of `worker` (a `Worker` of the realm `scope`
 /// is in) couldn't be had: a plain `error` event at it, which gets nothing
 /// more of it.
@@ -264,9 +281,24 @@ pub(crate) fn import_script(
             .caches
             .worker_global_host
             .as_deref()
-            .and_then(|host| host.fetch_script(url))
+            .map(|host| host.fetch_script(url))
+            .unwrap_or_default()
     };
-    let Some(script) = fetched else {
+    // What the worker's policies found at its redirects, told before it
+    // runs or fails, as the check before it is.
+    if !fetched.csp_violations.is_empty() {
+        let (state, _) = scope.state_mut();
+        if let Some(realm) = &state.worker_realm {
+            let global = realm.global.clone();
+            state.dom.mutate(|cx| {
+                cx.report_csp_violations(
+                    dom::CspContext::worker(global.get(cx.gc)),
+                    fetched.csp_violations,
+                );
+            });
+        }
+    }
+    let Some(script) = fetched.script else {
         return Err(ImportError::Failed);
     };
     crate::listeners::run_script(scope, |scope| {
@@ -886,6 +918,49 @@ impl WorkerEngine for V8WorkerEngine {
             return;
         };
         self.in_realm(|scope| worker_script_failed_in(scope, &worker));
+    }
+
+    fn worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
+        let Some(worker) = self.worker_object(id) else {
+            return;
+        };
+        self.state()
+            .dom
+            .mutate(|cx| crate::worker::report_worker_csp_violations(cx, &worker, violations));
+    }
+
+    fn csp_allows_redirect(
+        &mut self,
+        destination: site::csp::RequestDestination,
+        asked: &str,
+        url: &str,
+    ) -> bool {
+        let Some(global) = self.global.clone() else {
+            return true;
+        };
+        self.state().dom.mutate(|cx| {
+            cx.csp_allows_redirect(
+                dom::CspContext::worker(global.get(cx.gc)),
+                destination,
+                &site::csp::FetchMetadata::default(),
+                asked,
+                url,
+            )
+        })
+    }
+
+    fn event_source_csp_violations(
+        &mut self,
+        connection_id: u64,
+        violations: Vec<site::csp::Violation>,
+    ) {
+        self.state()
+            .dom
+            .mutate(|cx| cx.report_event_source_csp_violations(connection_id, violations));
+    }
+
+    fn take_console_notes(&mut self) -> Vec<dom::ConsoleNote> {
+        self.state().dom.take_console_notes()
     }
 
     fn worker_closed(&mut self, id: u64) {

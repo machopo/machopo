@@ -141,7 +141,7 @@ pub fn send_sheet_fetches(
         };
         let allowed = dom.read(|cx| {
             cx.csp_allows_request(
-                document.get(cx.gc),
+                dom::CspContext::document(document.get(cx.gc)),
                 site::csp::RequestDestination::Style,
                 &metadata,
                 url.as_str(),

@@ -334,8 +334,8 @@ pub use window::{
     NamedProperty, named_property, named_property_collection, window_document_gets_for_testing,
 };
 pub use worker::{
-    ImportError, ImportedScript, SharedWorkerStart, WorkerError, WorkerGlobalHost, WorkerHost,
-    WorkerStart, dispatch_connect, worker_error,
+    FetchedScript, ImportError, ImportedScript, SharedWorkerStart, WorkerError, WorkerGlobalHost,
+    WorkerHost, WorkerStart, dispatch_connect, worker_error,
 };
 pub use xhr::{
     SyncXhrAnswer, SyncXhrOutcome, XhrResponseHead, xhr_did_complete, xhr_did_receive_chunk,

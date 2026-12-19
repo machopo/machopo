@@ -2425,6 +2425,24 @@ impl ScriptEngine for V8Engine {
         });
     }
 
+    fn worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
+        let Some((_, worker)) = self.worker_object(id) else {
+            return;
+        };
+        self.state()
+            .dom
+            .mutate(|cx| crate::worker::report_worker_csp_violations(cx, &worker, violations));
+    }
+
+    fn shared_worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
+        let Some((_, worker)) = self.shared_worker_object(id) else {
+            return;
+        };
+        self.state()
+            .dom
+            .mutate(|cx| crate::worker::report_worker_csp_violations(cx, &worker, violations));
+    }
+
     fn worker_closed(&mut self, id: u64) {
         if let Some((_, worker)) = self.worker_object(id) {
             self.state()

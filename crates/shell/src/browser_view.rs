@@ -2838,6 +2838,11 @@ impl BrowserView {
                 self.hosts.on_shared_worker_script_ended(worker, status);
                 Vec::new()
             }
+            ContentsEvent::SharedWorkerScriptViolations { worker, violations } => {
+                self.hosts
+                    .on_shared_worker_script_violations(worker, &violations);
+                Vec::new()
+            }
             // For DevTools.
             ContentsEvent::NavigationStarted(_) => Vec::new(),
             // Aggregated visual state confirmed by Viz across all live

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1. 文件裡的子資源：表、`script-src-elem`（含 nonce 和 `'strict-dynamic'`）、`style-src-elem`、`font-src`、`connect-src`，請求之前和 renderer 跟的轉址 | ✅ | 2026-12-19 |
 | 2. Browser 跟的轉址，和違規送回 renderer | ✅ | 2026-12-19 |
-| 3. worker | | |
+| 3. worker | ✅ | 2026-12-19 |
 | 4. 導覽；收 WPT；收尾 | | |
 
 ## 驗收
@@ -31,6 +31,10 @@ mutation test 的結果在下面「做過的檢查」。
 | Browser 自己跟的轉址照文件的 policy 查：同步 XHR 的違規跟著回答、`EventSource` 的在載入結束之前送、keepalive 的在 client 走了之後查且不說；被擋的不跟；source 的 path 在轉址後不算；renderer 跟的不在這裡查 | `browser` 的 `render_process_host.rs` 的測試 |
 | 違規過界：欄位、截斷、URL 太長時丟掉、上限 | `protocol` 的 `content_security_policy.rs` |
 | renderer 把違規說給發出請求的文件，連線已經不在的不說；同步 XHR 的答案經過 body 的收集也帶著 | `dom_js` 的 `csp.rs`；`renderer` 的 `task_queue.rs`；`shell` 的 `devtools_log.rs`、`devtools_network.rs`；WPT 的 `connect-src/` 的兩個 `redirect-to-blocked` |
+| `new Worker`、`new SharedWorker` 的腳本照建立者的 `worker-src` 查（fallback、`'strict-dynamic'`）；被擋的不送 Browser、照腳本拿不到失敗，違規在建立者那裡 | `site` 的 `csp::tests`；`dom_js` 的 `worker.rs`；`renderer` 的 `render_thread.rs`；WPT 的 `worker-src/` |
+| worker 自己的請求（`fetch()`、XHR、`importScripts()`、`import()`、`EventSource`、`WebSocket`）照它自己的 policy 查，請求前和 worker thread 跟的轉址；違規在 worker 的 global 上，console 由它的 thread 印 | `dom` 的 `csp.rs`；`dom_js` 的 `worker.rs`；`renderer` 的 `worker_thread.rs`；WPT 的 `inside-worker/`、`securitypolicyviolation/inside-*-worker.html`、`connect-src/` 的 worker 的 |
+| module worker 的靜態 import 照建立者的 policy（`worker-src`）在送出前和轉址時查，違規交給建立者（dedicated 的經它的 thread，shared 的經 Browser 給建立它的那個連線）；`import()` 照 worker 自己的 | `renderer` 的 `worker_thread.rs`；`browser` 的 `shared_worker.rs`；`dom_js` 的 `worker.rs`；WPT 的 `workers/modules/*-import-csp.html` |
+| Browser 跟的 worker 主腳本的轉址照建立者的 policy 查（`worker-src`），違規交給建立者；worker 的 `EventSource` 照 worker 自己的 | `browser` 的 `render_process_host.rs`、`shared_worker.rs` 的測試 |
 
 ## 做過的檢查
 
@@ -96,3 +100,36 @@ mutation test 的結果在下面「做過的檢查」。
 - **不穩定的測試**：新的 `browser` 測試（加了 path 的案例之後）連跑 30 次、`shell` 的 `devtools_log` 那個連跑 10 次都過。keepalive 的那一段等 `net` 的 keepalive 計數回到 0（載入結束）才看另一個 origin 有沒有被要，不靠時間差。
 - **TLA+**：`Bodies.tla` 描述的 `body_collector.rs` 改了（同步的答案多帶違規）；模型只分訊息的種類和成功與否，不描述內容，種類、先後和狀態都沒變，模型不改，`sanity.py tla --update`。
 - **跑過的檢查**：`cargo test --workspace`（71 個 binary）8417 個通過、2 個 ignored；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 `unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`。
+
+### 第 3 段：worker（2026-12-19，Linux x86_64，Fedora 45）
+
+- **做了什麼**：
+  - 對象：`dom` 的檢查和違規的佇列從 `Window` 移到 `ExecutionContext`（`CspContext`：文件或 worker 的 global）。worker 的請求照 worker 自己的 policy 查，違規在它的 global 上排 `securitypolicyviolation`；console 的訊息由 worker 的 thread 每一輪取走印出（沒有文件）。
+  - `new Worker`、`new SharedWorker`：建立者在 renderer 照 `worker-src` 查（fallback 到 `child-src`、`script-src`、`default-src`；`'strict-dynamic'` 放行，Chromium 的 `AllowDynamicWorker`），被擋的不送 Browser。dedicated 的照腳本拿不到失敗（非同步的 `error`，Chromium 的 `DedicatedWorker::Start`）；shared 的連線照 Browser 回 `SharedWorkerError` 的路失敗。
+  - worker 裡的請求：`fetch()`、XHR、`EventSource`、`WebSocket` 照 `connect-src`，`importScripts()`、`import()` 照 `script-src-elem`。worker thread 跟的轉址（同步的 `load_with_timeout`，非同步的 fetch 和 module）照請求的種類查，被擋的以 `BlockedByCsp` 取消；同步載入的違規跟著回答回到 DOM，`importScripts()` 和同步 XHR 拋 `NetworkError`。
+  - module worker 的靜態 import 照建立者的 policy 的 `worker-src` 查（已決定第 6 條，worker thread 的 `OutsideCsp`）。dedicated 的違規經建立者的 thread 回去；shared 的 `SharedWorkerInit` 帶建立者的 policy，違規以新的 `SharedWorkerContentSecurityPolicyViolations` 送 Browser，Browser 確認是 host 那個 worker 的 renderer 送的之後，轉給建立它、還在等連線的 client（`send_part`）。
+  - Browser 跟的轉址：dedicated worker 的主腳本照建立者的 policy 查 `worker-src`，違規交給等著腳本的 worker thread、轉給建立者；shared worker 的主腳本在抓的時候查，違規給建立者；worker 的 `EventSource` 照 worker 自己的，違規由 IO thread 轉給 worker 的 thread、發在它的 global。
+- **新的測試**（15 個）：
+  - `site` 1 個：`'strict-dynamic'` 放行 worker。
+  - `dom` 1 個：worker 的違規排在它的 global（欄位、沒有元素的 task），console 的訊息沒有文件。
+  - `dom_js` 5 個：建立者的 policy 擋下的 worker 不啟動、違規的事件在 `error` 之前、`'strict-dynamic'` 放行；`Worker` 和 `SharedWorker` 的腳本的違規在建立者那裡；worker 的請求照它自己的 policy（`fetch()`、`importScripts()`、report-only 的轉址、`import()`、console）；Browser 查到的違規（`EventSource`、巢狀的 worker）發在 worker 的 global；module worker 的靜態 import 不照它自己的 policy。
+  - `renderer` 6 個：worker 的同步載入（`importScripts()`、同步 XHR）的轉址照它的 policy 查、違規跟著回答；靜態 import 照建立者的 policy，違規回建立者的 thread 或經 Browser；非同步請求的轉址照它是誰的查；dedicated worker 等腳本時只轉主腳本那一則的違規給建立者；被擋的 `fetch()` 照它的種類失敗；被擋的 `SharedWorker` 的連線照 Browser 的失敗走、建立者收得到 shared worker 轉來的違規。
+  - `browser` 2 個：Browser 跟的 worker 的轉址照它是誰的 policy 查（主腳本照建立者的 `worker-src`，`EventSource` 照 worker 的）；shared worker 的建立者收到它的 policy 查到的（主腳本的轉址；靜態 import 只收 host 的 renderer 送的；啟動之後和建立者走了之後不送）。
+- **WPT**：收了 `content-security-policy/` 的 `worker-src/`、`inside-worker/`（`include.txt` 的註解寫了失敗的原因）。
+  - `worker-src/` 20/31（subtest 28/40）：dedicated 和 shared 的都過，沒過的 11 個都是 service worker（machopo 沒有）。`inside-worker/` 1/10（subtest 57/88）：service worker 的 3 個；其餘的失敗是 `eval` 和字串的 `setTimeout`（P3）、報告的送出（R）、`WebSocket` 的 `blockedURI` 是 `wss:`（和 Chrome 一樣，見 `docs/limitations.md`）。
+  - 過了、`.ini` 刪了的：`connect-src/` 的 `worker-connect-src-blocked`、`shared-worker-connect-src-blocked`、`worker-from-guid`（`connect-src/` 現在 23/30，subtest 26/38），`script-src/worker-importscripts`，`securitypolicyviolation/` 的 `inside-dedicated-worker`、`inside-shared-worker`，`blob/` 的 `self-doesnt-match-blob`、`star-doesnt-match-blob`，`workers/modules/` 的 `dedicated-worker-import-csp`、`shared-worker-import-csp`（`workers/modules/` 現在 25/25）。`script-src/tentative/` 的兩個 `script-url-blocked-report-contains-hash-*-worker` 從 TIMEOUT 變成 subtest 失敗（擋了，報告裡的 hash 還沒有）。
+  - 結果：`content-security-policy/` 和 `workers/` 3106 個結果（2395 個 subtest、711 個測試）沒有不在預期裡的；`content-security-policy/` 收的目錄 375 個檔案裡 205 個整個過，862 個 subtest 過 551 個。動到的載入的路相關的 `xhr/`、`eventsource/`、`fetch/`：10828 個結果裡不在預期裡的只有 `fetch/metadata/` 的 5 個過了的（下面「找到的問題」），更新之後重跑沒有。
+- **效能**：`python3 scripts/bench.py ipc --against 739b9974`（RFC 0238 開始之前，程式和它一樣；比的是工作目錄，含這一段）。3 輪輪流跑，`fetch-body` 1.07 而且區間沒有重疊，單獨重跑 8 輪是 1.03（3555.6 對 3459.6 MiB/s，區間重疊）；其他 13 項在 0.98–1.04 之間，區間都重疊（`websocket-small-messages` 的 1.04 是 2.40 對 2.50 µs，量的單位是 0.1 µs）。沒有 CSP 的頁面量不出差別；有 CSP 的頁面沒有量。
+- **找到的問題**：
+  - module worker 的靜態 import：RFC 原本寫「照 worker 自己的」，實作時照規範和 Chromium（`OutsideSettingsCSPDelegate`）改成建立者的 `worker-src`，經確認（已決定第 6 條）。
+  - `docs/architecture.md` 的 CSP 段落還寫「現在只有圖片對 `img-src`」，第 1 段之後已經過時；改成現在誰查什麼。
+  - `fetch/metadata/generated/` 的五份 `.ini`（`element-iframe`、`element-img`、`element-picture`、`element-script`、`fetch`）在 RFC 0228 的 Storage Access 之後就過了、一直沒更新（比 RFC 0238 早，和這一份無關）；跑 `fetch/` 時看到，刪了。
+- **mutation test**：`mutants-3.toml`，`site` 2 個、`dom` 3 個、`dom_api`（由 `dom_js` 的測試）4 個、`dom_js` 10 個、`renderer` 25 個、`browser` 10 個。
+  - 第一次 53 個：51 個抓到、2 個編不過（mutant 的 `drop` 推不出型別，寫明型別之後都抓到）。
+  - `cargo fmt` 改了 `render_process_host.rs` 的排版之後一個片段對不上，對回格式化之後的程式重跑，抓到。最後 53 個全抓到。
+  - `refuse_shared` 的「建立者不在 main thread」沒有 mutant：`SharedWorker` 只在 `Window` 上。
+- **沒有單元測試的**：worker 的 thread 的 loop 把 Browser 查到的 `EventSource` 的違規、子 worker 送來的違規交給 engine，每一輪印出 console 的訊息；兩種 worker 拿建立者的 policy 查靜態 import 的那兩行（由 WPT 的 `workers/modules/*-import-csp.html` 守著）。記進 `docs/test-gaps.md`。
+- **不穩定的測試**：`content-security-policy/inheritance/history-iframe.sub.html` 在 `content-security-policy/` 和 `workers/` 整批跑時一次不在預期裡，單獨連跑 6 次都在預期裡。原因：測試裡的 case 依序跑，blob 的那個不會結束，整個測試照預期逾時，逾時時剛好在跑哪一個看前面的跑得多快，忙的時候是跨 origin 的 `about:blank` 那個。和這一段的改動無關。`.ini` 把那兩個 subtest 標成 known intermittent、寫了原因；之後重跑整批沒有不在預期裡的。
+- **`python3 scripts/test.py browser fuzz`**（Browser 多收一則 renderer 的訊息）：`renderer_message` 5 分鐘 165650 次、`compromised_renderer` 5 分鐘 59056 次，沒有失敗。
+- **TLA+**：`Bodies.tla` 描述的 `body_collector.rs` 只改了測試裡的一個 initializer，模型不改，`sanity.py tla --update`。
+- **跑過的檢查**：`cargo test --workspace`（71 個 binary）8432 個通過、2 個 ignored；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 `unsafe`、`deps`、`spans`、`boundary`、`tests`、`numerics`、`docs`、`tla`；`protocol_overview.py --check`。

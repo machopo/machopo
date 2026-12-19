@@ -12,8 +12,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dom::{
-    Cx, Dom, FetchHostRequest, FetchRequest, ImageFetch, LoadInitiator, NodeRef, QualName,
-    RequestCredentials, RequestMode, RequestRedirect, ScriptRequest, StackAsker,
+    Cx, Dom, FetchRequest, ImageFetch, LoadInitiator, NodeRef, QualName, RequestCredentials,
+    RequestMode, RequestRedirect, ScriptRequest, StackAsker,
 };
 
 /// A document with a window and a `<body>`, at `https://example.test/`:
@@ -29,8 +29,14 @@ fn page<'gc>(cx: &Cx<'_, 'gc>) -> NodeRef<'gc> {
     body
 }
 
-fn fetch(id: u64) -> FetchHostRequest {
-    FetchHostRequest::Start(FetchRequest {
+/// `fetch()` request `id` of the window of `body`'s document, asked.
+fn fetch<'gc>(cx: &Cx<'_, 'gc>, body: NodeRef<'gc>, id: u64) {
+    let context = cx.window_context(cx.window_of(cx.document_of(body)).unwrap());
+    cx.request_fetch(context, fetch_request(id));
+}
+
+fn fetch_request(id: u64) -> FetchRequest {
+    FetchRequest {
         id,
         document: Some(dom::NodeId::from_raw(1)),
         url: "https://example.test/data".into(),
@@ -48,7 +54,7 @@ fn fetch(id: u64) -> FetchHostRequest {
         use_cors_preflight: false,
         is_xhr: false,
         is_beacon: false,
-    })
+    }
 }
 
 /// What script asks for is noted while the host wants stacks, each asker
@@ -82,7 +88,7 @@ fn script_asks_with_the_stack_noted_after_the_operation() {
         cx.append_child(body, script).unwrap();
         let iframe = cx.create_element(document, QualName::html("iframe"));
         cx.append_child(body, iframe).unwrap();
-        cx.request_fetch(fetch(9));
+        fetch(cx, body, 9);
         (
             cx.node_id(img),
             cx.node_id(link),
@@ -114,19 +120,19 @@ fn script_asks_with_the_stack_noted_after_the_operation() {
     // No script ran (none known): nothing kept.
     dom.mutate(|cx| cx.set_attribute(img.get(cx.gc), "src", "d.png"));
     dom.note_request_stacks(None);
-    dom.mutate(|cx| cx.request_fetch(fetch(10)));
+    dom.mutate(|cx| fetch(cx, body.get(cx.gc), 10));
     dom.note_request_stacks(Some(Rc::from("third")));
     assert_eq!(dom.take_request_stack(StackAsker::Element(img_id)), None);
     // What no load took goes.
     dom.clear_request_stacks();
     assert_eq!(dom.take_request_stack(StackAsker::Fetch(10)), None);
     // No more once not wanted.
-    dom.mutate(|cx| cx.request_fetch(fetch(11)));
+    dom.mutate(|cx| fetch(cx, body.get(cx.gc), 11));
     assert!(dom.take_microtasks().stacks());
     dom.set_stacks_wanted(false, false);
     dom.note_request_stacks(Some(Rc::from("late")));
     assert_eq!(dom.take_request_stack(StackAsker::Fetch(11)), None);
-    dom.mutate(|cx| cx.request_fetch(fetch(12)));
+    dom.mutate(|cx| fetch(cx, body.get(cx.gc), 12));
     assert!(!dom.take_microtasks().stacks());
 }
 
@@ -144,7 +150,7 @@ fn frames_alone_and_the_parser() {
         let img = cx.create_element(document, QualName::html("img"));
         cx.set_attribute(img, "src", "a.png");
         cx.append_child(body, img).unwrap();
-        cx.request_fetch(fetch(1));
+        fetch(cx, body, 1);
         let iframe = cx.create_element(document, QualName::html("iframe"));
         cx.append_child(body, iframe).unwrap();
         (cx.node_id(img), cx.node_id(iframe))

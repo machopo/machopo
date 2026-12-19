@@ -1535,6 +1535,9 @@ impl RenderThread {
                 self.thread.workers.forget(id);
                 self.send_harness_results();
             }
+            WorkerEvent::CspViolations(violations) => {
+                engine.worker_csp_violations(id, violations);
+            }
         }
     }
 
@@ -3218,6 +3221,19 @@ impl RenderThread {
             RendererMsg::SharedWorkerConnected { client_id } => {
                 self.thread.workers.connected(client_id);
             }
+            // A part of its connection: it still waits.
+            RendererMsg::SharedWorkerContentSecurityPolicyViolations {
+                client_id,
+                violations,
+            } => {
+                if let Some(engine) = self.engine.as_mut() {
+                    let violations = violations
+                        .iter()
+                        .filter_map(WireCspViolation::to_site)
+                        .collect();
+                    engine.shared_worker_csp_violations(client_id, violations);
+                }
+            }
             RendererMsg::IndexedDb {
                 worker: None,
                 scope_id,
@@ -4465,7 +4481,7 @@ impl ActiveRoot<'_> {
         dom.mutate(|cx| {
             cx.node_by_id(sent.document).is_none_or(|document| {
                 cx.csp_allows_redirect(
-                    document,
+                    dom::CspContext::document(document),
                     sent.destination,
                     &sent.metadata,
                     &sent.url,
@@ -5383,6 +5399,24 @@ mod tests {
             let drained = std::mem::take(&mut self.events);
             (!drained.is_empty()).then(|| drained.join("\n"))
         }
+        fn worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
+            for violation in violations {
+                self.record(format!(
+                    "worker {id} violation {} {}",
+                    violation.effective_directive.name(),
+                    violation.blocked_url
+                ));
+            }
+        }
+        fn shared_worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
+            for violation in violations {
+                self.record(format!(
+                    "shared worker {id} violation {} {}",
+                    violation.effective_directive.name(),
+                    violation.blocked_url
+                ));
+            }
+        }
         fn set_indexed_db_ids(&mut self, ids: dom_api::IndexedDbIds) {
             self.record(format!("indexed_db id {}", ids()));
         }
@@ -5615,6 +5649,105 @@ mod tests {
             thread.request_failure(Some(root), unsent),
             Some(RendererMsg::SharedWorkerError { client_id }) if client_id == unsent
         ));
+        shutdown_test_thread(thread);
+    }
+
+    /// A `SharedWorker` its creator's policies refused is never asked of
+    /// the browser: its connection fails in a task of its own, as one the
+    /// browser failed would, to its local root, waited for. What the
+    /// browser tells of a connection's script's violations goes to the
+    /// engine for its `SharedWorker` (still waiting); a `Worker`'s refused
+    /// fails as its script not had, after what its thread found.
+    #[test]
+    fn a_refused_workers_connection_fails_as_the_browsers_would() {
+        use crate::worker_thread::WorkerEvent;
+        use protocol::content_security_policy::{WireCspViolation, WireCspViolations};
+
+        let (mut thread, from_renderer, _viz_rx) = make_test_thread();
+        let root = LocalFrameToken([0x45; 16]);
+        thread.thread.workers.record_loader_root(7, root);
+        let start = |loader| dom_api::SharedWorkerStart {
+            url: Url::parse("https://a.test/sw.js").unwrap(),
+            name: String::new(),
+            module: false,
+            credentials: dom::ScriptCors::Anonymous,
+            owner_origin: None,
+            owner_document: None,
+            owner_loader: loader,
+            port: dom::PortEnd::pair().0,
+        };
+        let host = thread.thread.workers.host();
+        assert!(host.refuse_shared_worker(start(None)).is_none());
+        assert!(host.refuse_shared_worker(start(Some(8))).is_none());
+        let refused = host.refuse_shared_worker(start(Some(7))).unwrap();
+        assert!(from_renderer.try_iter().next().is_none(), "nothing asked");
+        assert!(thread.thread.workers.connecting(refused));
+        let posted = std::iter::from_fn(|| thread.thread.scheduler.try_next(TaskQueues::ALL))
+            .find_map(|task| match task {
+                MainThreadTask::Browser { local_root, msg } => Some((local_root, *msg)),
+                _ => None,
+            });
+        assert!(
+            matches!(
+                posted,
+                Some((Some(to), RendererMsg::RequestFailed { id, worker: None, .. }))
+                    if to == root && id == refused
+            ),
+            "{posted:?}"
+        );
+        assert!(matches!(
+            thread.request_failure(Some(root), refused),
+            Some(RendererMsg::SharedWorkerError { client_id }) if client_id == refused
+        ));
+
+        let violation = site::csp::Violation {
+            effective_directive: site::csp::Directive::WorkerSrc,
+            original_policy: "worker-src 'self'".to_owned(),
+            disposition: site::csp::Disposition::Enforce,
+            blocked_url: Url::parse("https://b.test/sw.js").unwrap(),
+            message: String::new(),
+        };
+        let wire = WireCspViolations::try_new(
+            std::iter::once(&violation)
+                .filter_map(WireCspViolation::from_site)
+                .collect(),
+        )
+        .unwrap();
+        thread.ensure_engine(false);
+        let _ = take_stub_events(&mut thread);
+        thread.handle_message(
+            Some(root),
+            RendererMsg::SharedWorkerContentSecurityPolicyViolations {
+                client_id: refused,
+                violations: wire,
+            },
+        );
+        assert_eq!(
+            take_stub_events(&mut thread),
+            [format!(
+                "shared worker {refused} violation worker-src https://b.test/sw.js"
+            )]
+        );
+        // A dedicated worker's thread's, for its `Worker`.
+        thread.worker_event(3, WorkerEvent::CspViolations(vec![violation]));
+        assert_eq!(
+            take_stub_events(&mut thread),
+            ["worker 3 violation worker-src https://b.test/sw.js"]
+        );
+
+        let id = host.refuse_worker();
+        let events: Vec<_> =
+            std::iter::from_fn(|| thread.thread.scheduler.try_next(TaskQueues::ALL))
+                .filter_map(|task| match task {
+                    MainThreadTask::Worker { id: to, event } => Some((to, event)),
+                    _ => None,
+                })
+                .collect();
+        assert!(
+            matches!(events.as_slice(), [(to, WorkerEvent::ScriptFailed)] if *to == id),
+            "{}",
+            events.len()
+        );
         shutdown_test_thread(thread);
     }
 

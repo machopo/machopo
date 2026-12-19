@@ -88,12 +88,12 @@ fn build_connect_command<'gc>(
     } else {
         dom::ReferrerPolicy::Default
     };
-    // Its document's Content Security Policy (`connect-src`), as it is
-    // made and as it reconnects (Blink's `EventSource::Connect`); a
-    // worker's, its host's.
-    if owner_doc.is_some_and(|doc| {
+    // Its document's or its worker's Content Security Policy
+    // (`connect-src`), as it is made and as it reconnects (Blink's
+    // `EventSource::Connect`).
+    if cx.csp_context(context).is_some_and(|at| {
         !cx.csp_allows_request(
-            doc,
+            at,
             site::csp::RequestDestination::Empty,
             &site::csp::FetchMetadata::default(),
             &url,

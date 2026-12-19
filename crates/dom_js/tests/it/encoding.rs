@@ -60,6 +60,9 @@ impl WorkerHost for WorkersHost {
         list.push(start.url.to_string());
         u64::try_from(list.len()).unwrap()
     }
+    fn refuse_worker(&self) -> u64 {
+        unreachable!("no policy refuses a worker here")
+    }
     fn start_shared_worker(&self, start: SharedWorkerStart) -> Option<u64> {
         let mut list = self.0.shared.borrow_mut();
         list.push(start.url.to_string());

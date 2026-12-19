@@ -176,8 +176,8 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
         fn cancel_fetch(&self, _: u64) {}
         fn register_blob_url(&self, _: &str, _: &dom::BlobData) {}
         fn revoke_blob_url(&self, _: &str) {}
-        fn fetch_script(&self, _: &url::Url) -> Option<dom_api::ImportedScript> {
-            None
+        fn fetch_script(&self, _: &url::Url) -> dom_api::FetchedScript {
+            dom_api::FetchedScript::default()
         }
         fn start_module_fetch(
             &self,

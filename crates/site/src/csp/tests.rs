@@ -1432,6 +1432,11 @@ fn each_destination_is_asked_of_its_directive() {
             Directive::StyleSrcElem,
             "Loading the stylesheet '",
         ),
+        (
+            RequestDestination::Worker,
+            Directive::WorkerSrc,
+            "Creating a worker from '",
+        ),
     ] {
         assert_eq!(destination.directive(), directive);
         let own = policy(&format!("{} 'self'", directive.name()));
@@ -1613,6 +1618,40 @@ fn strict_dynamic_counts_whether_the_parser_inserted_a_script() {
             "https://a.example/x"
         )
         .is_empty()
+    );
+}
+
+/// A worker's script is never the parser's: `'strict-dynamic'` in the list
+/// that governs `worker-src` allows it whatever its URL, in `worker-src`
+/// itself or a list it falls back to.
+#[test]
+fn strict_dynamic_allows_a_worker() {
+    let worker = RequestDestination::Worker;
+    let other = "https://b.example/w.js";
+    for text in [
+        "worker-src 'strict-dynamic' https://a.example",
+        "script-src 'strict-dynamic' 'nonce-abc'",
+        "default-src 'strict-dynamic'",
+    ] {
+        assert!(
+            violations_of(&[policy(text)], worker, "", false, other).is_empty(),
+            "{text}"
+        );
+    }
+    // Not where the governing list is another without it.
+    let got = violations_of(
+        &[policy(
+            "worker-src https://a.example; script-src 'strict-dynamic'",
+        )],
+        worker,
+        "",
+        false,
+        other,
+    );
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].message,
+        "Creating a worker from 'https://b.example/w.js' violates the following Content Security Policy directive: \"worker-src https://a.example\". The action has been blocked."
     );
 }
 

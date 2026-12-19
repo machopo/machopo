@@ -40,6 +40,9 @@ struct Sent {
     /// The modules it asked for, in order (their request ids from 1), their
     /// credentials modes, and whether for its owner.
     modules: Vec<(String, dom::ScriptCors, bool)>,
+    /// What its policies found at the redirects of the scripts its host
+    /// fetches, by URL.
+    script_violations: HashMap<String, Vec<site::csp::Violation>>,
 }
 
 struct Host(Rc<RefCell<Sent>>);
@@ -57,14 +60,34 @@ impl WorkerGlobalHost for Host {
         self.0.borrow_mut().errors.push(error);
     }
 
-    fn fetch_script(&self, url: &url::Url) -> Option<dom_api::ImportedScript> {
+    fn fetch_script(&self, url: &url::Url) -> dom_api::FetchedScript {
         let mut sent = self.0.borrow_mut();
         sent.fetched.push(url.to_string());
-        sent.scripts.get(url.as_str()).cloned()
+        dom_api::FetchedScript {
+            script: sent.scripts.get(url.as_str()).cloned(),
+            csp_violations: sent
+                .script_violations
+                .remove(url.as_str())
+                .unwrap_or_default(),
+        }
     }
 
     fn start_fetch(&self, request: &dom::FetchRequest) {
         self.0.borrow_mut().fetches.push(request.clone());
+    }
+
+    fn refuse_fetch(&self, request: &dom::FetchRequest) {
+        self.0
+            .borrow_mut()
+            .asked
+            .push(format!("refuse {}", request.url));
+    }
+
+    fn refuse_module_fetch(&self, url: &url::Url) -> u64 {
+        let mut sent = self.0.borrow_mut();
+        sent.asked.push(format!("refuse module {url}"));
+        // Past the numbers of those it asked for.
+        u64::try_from(sent.asked.len()).unwrap() + 1000
     }
 
     fn cancel_fetch(&self, id: u64) {
@@ -136,6 +159,37 @@ fn worker_with_global_kind(
     time_origin: Instant,
     module: bool,
 ) -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
+    worker_with(kind, url, time_origin, module, std::sync::Arc::default())
+}
+
+/// A dedicated worker's engine, its global of `https://example.test/w.js`
+/// with the policy `policy` (enforced), and what it sends.
+fn worker_with_policy(policy: &str) -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
+    use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+    let own = SelfSource::new("https", "example.test", Some(443));
+    worker_with(
+        dom::WorkerKind::Dedicated,
+        "https://example.test/w.js",
+        Instant::now(),
+        false,
+        [Policy::parse(
+            policy,
+            Disposition::Enforce,
+            Delivery::Header,
+            &own,
+        )]
+        .into(),
+    )
+}
+
+fn worker_with(
+    kind: dom::WorkerKind,
+    url: &str,
+    time_origin: Instant,
+    module: bool,
+    content_security_policies: std::sync::Arc<[site::csp::Policy]>,
+) -> (V8WorkerEngine, Rc<RefCell<Sent>>) {
     let mut engine = V8WorkerEngine::new(EngineSettings { web_tests: true }, kind);
     TOKENS.with(|tokens| engine.set_task_waker(tokens.waker()));
     let sent = Rc::new(RefCell::new(Sent::default()));
@@ -153,7 +207,7 @@ fn worker_with_global_kind(
             is_secure_context: dom_api::is_url_potentially_trustworthy(url.as_str()),
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
             referrer_policy: dom::ReferrerPolicy::Default,
-            content_security_policies: std::sync::Arc::default(),
+            content_security_policies,
         },
         Box::new(Host(sent.clone())),
     );
@@ -820,6 +874,8 @@ fn an_imported_script_s_errors_are_its_own() {
 enum Asked {
     // Boxed: it is many times the others' size.
     Start(Box<WorkerStart>),
+    /// A worker its creator's policies refused, never started.
+    Refused,
     Post(u64, Vec<u8>),
     Terminate(u64),
 }
@@ -831,6 +887,8 @@ struct Workers {
     asked: RefCell<Vec<Asked>>,
     posted: RefCell<Vec<dom::SerializedMessage>>,
     shared: RefCell<Vec<SharedWorkerStart>>,
+    /// The shared workers the window's policies refused.
+    refused_shared: RefCell<Vec<SharedWorkerStart>>,
 }
 
 struct OwnerHost(Rc<Workers>);
@@ -842,7 +900,19 @@ impl WorkerHost for OwnerHost {
         u64::try_from(
             asked
                 .iter()
-                .filter(|asked| matches!(asked, Asked::Start(_)))
+                .filter(|asked| matches!(asked, Asked::Start(_) | Asked::Refused))
+                .count(),
+        )
+        .unwrap()
+    }
+
+    fn refuse_worker(&self) -> u64 {
+        let mut asked = self.0.asked.borrow_mut();
+        asked.push(Asked::Refused);
+        u64::try_from(
+            asked
+                .iter()
+                .filter(|asked| matches!(asked, Asked::Start(_) | Asked::Refused))
                 .count(),
         )
         .unwrap()
@@ -852,6 +922,13 @@ impl WorkerHost for OwnerHost {
         let mut shared = self.0.shared.borrow_mut();
         shared.push(start);
         Some(u64::try_from(shared.len()).unwrap())
+    }
+
+    /// Numbered from 100: never one it started.
+    fn refuse_shared_worker(&self, start: SharedWorkerStart) -> Option<u64> {
+        let mut refused = self.0.refused_shared.borrow_mut();
+        refused.push(start);
+        Some(u64::try_from(refused.len()).unwrap() + 100)
     }
 
     fn post_to_worker(&self, id: u64, message: dom::SerializedMessage) {
@@ -1019,7 +1096,7 @@ fn a_terminated_worker_is_heard_no_more() {
             .map(|asked| match asked {
                 Asked::Post(id, _) => format!("post {id}"),
                 Asked::Terminate(id) => format!("terminate {id}"),
-                Asked::Start(_) => unreachable!(),
+                Asked::Start(_) | Asked::Refused => unreachable!(),
             })
             .collect::<Vec<_>>(),
         ["post 1", "post 2", "terminate 1"]
@@ -1686,4 +1763,338 @@ fn report_error_in_dedicated_and_shared_workers() {
         "shared-boom"
     );
     assert!(s_sent.borrow().errors.is_empty());
+}
+
+/// The window's document with `policy` (enforced).
+fn with_policy(engine: &mut crate::TestEngine, policy: &str) {
+    use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+    let own = SelfSource::new("https", "example.test", Some(443));
+    let policies: std::sync::Arc<[Policy]> = [Policy::parse(
+        policy,
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    )]
+    .into();
+    let top = engine.top_frame();
+    let document = engine.local_root_document(top).expect("its document");
+    engine.dom_mut().mutate(|cx| {
+        cx.set_document_content_security_policies(document.get(cx.gc), policies);
+    });
+}
+
+/// A `Worker` or a `SharedWorker` whose script the window's policies
+/// refuse (`worker-src`, here falling back to `script-src`) is never
+/// started: its host is told so, which fails it as a script that couldn't
+/// be had (an `error` at it), and a violation is told at the document
+/// first. One they allow starts; `'strict-dynamic'` allows any.
+#[test]
+fn a_worker_its_creators_policies_refuse_is_never_started() {
+    let (mut engine, workers) = page();
+    with_policy(&mut engine, "script-src 'self'");
+    assert_eq!(
+        page_result(
+            &mut engine,
+            "(() => { globalThis.got = []; \
+               addEventListener('securitypolicyviolation', e => \
+                 got.push([e.target === document, e.effectiveDirective, e.violatedDirective, e.blockedURI].join(' '))); \
+               globalThis.refused = new Worker('https://other.test/w.js'); \
+               refused.onerror = () => got.push('error'); \
+               globalThis.started = new Worker('w.js'); \
+               globalThis.shared = new SharedWorker('https://other.test/s.js'); \
+               return typeof refused + ' ' + typeof shared; })()"
+        ),
+        "object object"
+    );
+    let asked: Vec<_> = workers
+        .asked
+        .borrow()
+        .iter()
+        .map(|asked| match asked {
+            Asked::Start(start) => format!("start {}", start.url),
+            Asked::Refused => "refused".to_owned(),
+            Asked::Post(id, _) => format!("post {id}"),
+            Asked::Terminate(id) => format!("terminate {id}"),
+        })
+        .collect();
+    assert_eq!(asked, ["refused", "start https://example.test/w.js"]);
+    assert!(workers.shared.borrow().is_empty());
+    assert_eq!(workers.refused_shared.borrow().len(), 1);
+    engine.run_due_tasks();
+    assert_eq!(
+        page_result(&mut engine, "got.join('|')"),
+        "true worker-src worker-src https://other.test/w.js|\
+         true worker-src worker-src https://other.test/s.js"
+    );
+    // What its host posts for the refused one: as a script that couldn't
+    // be had.
+    engine.worker_script_failed(1);
+    engine.run_due_tasks();
+    assert!(page_result(&mut engine, "got.join('|')").ends_with("|error"));
+
+    let (mut engine, workers) = page();
+    with_policy(&mut engine, "worker-src 'strict-dynamic'");
+    page_result(&mut engine, "new Worker('https://other.test/w.js')");
+    assert!(matches!(&workers.asked.borrow()[..], [Asked::Start(_)]));
+}
+
+/// What a worker's creator's policies found at a redirect of its script
+/// (the browser follows them) is told at the creator's document, as one
+/// found there; nothing for a worker that isn't its.
+#[test]
+fn a_workers_scripts_violations_are_told_at_its_creator() {
+    use site::csp::{Delivery, Disposition, FetchMetadata, Policy, RequestDestination, SelfSource};
+
+    let (mut engine, _) = page();
+    page_result(
+        &mut engine,
+        "(() => { globalThis.got = []; \
+           addEventListener('securitypolicyviolation', e => \
+             got.push([e.target === document, e.effectiveDirective, e.blockedURI].join(' '))); \
+           globalThis.worker = new Worker('w.js'); \
+           globalThis.shared = new SharedWorker('s.js'); })()",
+    );
+    let own = SelfSource::new("https", "example.test", Some(443));
+    let policies = [Policy::parse(
+        "worker-src 'self'",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    )];
+    let asked = url::Url::parse("https://example.test/w.js").unwrap();
+    let violations = site::csp::violations_of_request(
+        &policies,
+        RequestDestination::Worker,
+        &FetchMetadata::default(),
+        &url::Url::parse("https://other.test/w.js").unwrap(),
+        &asked,
+        true,
+    );
+    assert_eq!(violations.len(), 1);
+    engine.worker_csp_violations(2, violations.clone());
+    engine.worker_csp_violations(1, violations.clone());
+    engine.run_due_tasks();
+    assert_eq!(
+        page_result(&mut engine, "got.join('|')"),
+        "true worker-src https://example.test/w.js"
+    );
+    // A `SharedWorker`'s, by its connection's number.
+    engine.shared_worker_csp_violations(2, violations.clone());
+    engine.shared_worker_csp_violations(1, violations);
+    engine.run_due_tasks();
+    assert_eq!(
+        page_result(&mut engine, "got.join('|')"),
+        "true worker-src https://example.test/w.js|true worker-src https://example.test/w.js"
+    );
+}
+
+/// A worker's requests are asked of its own policies before they are
+/// sent: a `fetch()` they refuse is handed to its host refused, an
+/// `importScripts()` never fetched (a `NetworkError`), an `import()`
+/// handed refused; what its host found at a script's redirects is told
+/// too. Each violation is a `securitypolicyviolation` at its global.
+#[test]
+fn a_workers_requests_are_asked_of_its_own_policies() {
+    use site::csp::{Delivery, Disposition, FetchMetadata, Policy, RequestDestination, SelfSource};
+
+    let (mut engine, sent) = worker_with_policy("connect-src 'self'; script-src 'self'");
+    script(&sent, "https://example.test/moved.js", "1", false);
+    let own = SelfSource::new("https", "example.test", Some(443));
+    let policies = [Policy::parse(
+        "script-src 'self'",
+        Disposition::Report,
+        Delivery::Header,
+        &own,
+    )];
+    let moved = url::Url::parse("https://example.test/moved.js").unwrap();
+    sent.borrow_mut().script_violations.insert(
+        moved.to_string(),
+        site::csp::violations_of_request(
+            &policies,
+            RequestDestination::Script,
+            &FetchMetadata::default(),
+            &url::Url::parse("https://other.test/moved.js").unwrap(),
+            &moved,
+            true,
+        ),
+    );
+    assert_eq!(
+        result(
+            &mut engine,
+            "(() => { globalThis.got = []; \
+               addEventListener('securitypolicyviolation', e => \
+                 got.push([e.target === self, e.effectiveDirective, e.blockedURI, e.disposition].join(' '))); \
+               fetch('https://other.test/data').catch(e => got.push('fetch ' + e.name)); \
+               fetch('https://example.test/data'); \
+               try { importScripts('https://other.test/s.js'); } catch (e) { got.push('importScripts ' + e.name); } \
+               importScripts('https://example.test/moved.js'); \
+               import('https://other.test/m.js').catch(() => {}); \
+               return 'ran'; })()"
+        ),
+        "ran"
+    );
+    {
+        let sent = sent.borrow();
+        let fetched: Vec<_> = sent
+            .fetches
+            .iter()
+            .map(|fetch| fetch.url.as_str())
+            .collect();
+        assert_eq!(fetched, ["https://example.test/data"]);
+        assert_eq!(sent.fetched, ["https://example.test/moved.js"]);
+        assert!(sent.modules.is_empty());
+        assert_eq!(
+            sent.asked,
+            [
+                "refuse https://other.test/data",
+                "refuse module https://other.test/m.js"
+            ]
+        );
+    }
+    // Its thread's loads' redirects, asked as they come: told by the URL
+    // first asked for.
+    let connect = RequestDestination::Empty;
+    assert!(engine.csp_allows_redirect(
+        connect,
+        "https://example.test/a",
+        "https://example.test/b"
+    ));
+    assert!(!engine.csp_allows_redirect(connect, "https://example.test/a", "https://other.test/b"));
+    run_tasks_till_idle(&mut engine);
+    assert_eq!(
+        result(&mut engine, "got.join('|')"),
+        "importScripts NetworkError|\
+         true connect-src https://other.test/data enforce|\
+         true script-src-elem https://other.test/s.js enforce|\
+         true script-src-elem https://example.test/moved.js report|\
+         true script-src-elem https://other.test/m.js enforce|\
+         true connect-src https://example.test/a enforce"
+    );
+    // Its console's: what its thread prints.
+    let notes: Vec<_> = engine
+        .take_console_notes()
+        .into_iter()
+        .filter(|note| note.source == dom::ConsoleSource::Security)
+        .map(|note| (note.document, note.url))
+        .collect();
+    assert_eq!(notes.len(), 5, "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .all(|note| *note == (None, "https://example.test/w.js".to_owned())),
+        "{notes:?}"
+    );
+}
+
+/// What the browser found at the redirects of a worker's `EventSource`
+/// (it follows them) is told at the worker's global; what its creator's
+/// policies found of a worker it made is told at its own global, the
+/// creator's, for that `Worker`. Nothing for a connection or a worker that
+/// isn't its.
+#[test]
+fn a_workers_browser_found_violations_are_told_at_its_global() {
+    use site::csp::{FetchMetadata, RequestDestination};
+
+    let (mut engine, _) = worker_with_policy("connect-src 'self'; worker-src 'self'");
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&commands);
+    engine.set_event_source_submitter(Box::new(move |command| sink.borrow_mut().push(command)));
+    let nested = Rc::new(Workers::default());
+    engine.set_worker_host(Box::new(OwnerHost(nested.clone())));
+    assert_eq!(
+        result(
+            &mut engine,
+            "(() => { globalThis.got = []; \
+               addEventListener('securitypolicyviolation', e => \
+                 got.push([e.target === self, e.effectiveDirective, e.blockedURI].join(' '))); \
+               globalThis.source = new EventSource('https://example.test/sse'); \
+               globalThis.child = new Worker('child.js'); return 'made'; })()"
+        ),
+        "made"
+    );
+    let connection = commands
+        .borrow()
+        .iter()
+        .find_map(|command| match command {
+            dom::EventSourceCommand::Connect { connection_id, .. } => Some(*connection_id),
+            _ => None,
+        })
+        .expect("its connection");
+    let found = |destination, asked: &str| {
+        let own = site::csp::SelfSource::new("https", "example.test", Some(443));
+        let policies = [site::csp::Policy::parse(
+            "connect-src 'self'; worker-src 'self'",
+            site::csp::Disposition::Enforce,
+            site::csp::Delivery::Header,
+            &own,
+        )];
+        let asked = url::Url::parse(asked).unwrap();
+        site::csp::violations_of_request(
+            &policies,
+            destination,
+            &FetchMetadata::default(),
+            &url::Url::parse("https://other.test/moved").unwrap(),
+            &asked,
+            true,
+        )
+    };
+    let sse = "https://example.test/sse";
+    let child = "https://example.test/child.js";
+    engine.event_source_csp_violations(connection + 1, found(RequestDestination::Empty, sse));
+    engine.event_source_csp_violations(connection, found(RequestDestination::Empty, sse));
+    engine.worker_csp_violations(2, found(RequestDestination::Worker, child));
+    engine.worker_csp_violations(1, found(RequestDestination::Worker, child));
+    run_tasks_till_idle(&mut engine);
+    assert_eq!(
+        result(&mut engine, "got.join('|')"),
+        "true connect-src https://example.test/sse|true worker-src https://example.test/child.js"
+    );
+}
+
+/// A module worker's graph's static imports aren't its own policies' to
+/// ask (its creator's are, by its host): asked of its host as they are;
+/// its `import()`'s are its own.
+#[test]
+fn a_module_workers_static_imports_are_not_asked_of_its_own_policies() {
+    use site::csp::{Delivery, Disposition, Policy, SelfSource};
+
+    let own = SelfSource::new("https", "example.test", Some(443));
+    let (mut engine, sent) = worker_with(
+        dom::WorkerKind::Dedicated,
+        "https://example.test/w.mjs",
+        Instant::now(),
+        true,
+        [Policy::parse(
+            "script-src 'none'",
+            Disposition::Enforce,
+            Delivery::Header,
+            &own,
+        )]
+        .into(),
+    );
+    let root = module(
+        "https://example.test/w.mjs",
+        "import { x } from './a.mjs'; import('./b.mjs').catch(() => {});",
+    );
+    let url = url::Url::parse("https://example.test/w.mjs").unwrap();
+    assert_eq!(
+        engine.run_module_graph(&url, root, dom::ScriptCors::Anonymous),
+        None
+    );
+    assert_eq!(
+        sent.borrow().modules,
+        [(
+            "https://example.test/a.mjs".to_owned(),
+            dom::ScriptCors::Anonymous,
+            true
+        )]
+    );
+    assert!(sent.borrow().asked.is_empty());
+    let a = module("https://example.test/a.mjs", "export const x = 1;");
+    assert_eq!(engine.module_fetched(1, Some(a)), Some(true));
+    assert_eq!(
+        sent.borrow().asked,
+        ["refuse module https://example.test/b.mjs"]
+    );
 }

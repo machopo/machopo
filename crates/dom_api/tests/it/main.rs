@@ -173,6 +173,8 @@ pub struct WorkerLog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCall {
     Start(dom_api::WorkerStart),
+    /// A worker its creator's policies refused, never started.
+    Refused,
     /// The worker, the message's bytes and how many ports it ships.
     Post(u64, Vec<u8>, usize),
     Terminate(u64),
@@ -1073,6 +1075,18 @@ impl dom_api::WorkerHost for TestFront<'_> {
         u64::try_from(started).unwrap()
     }
 
+    /// Its number: one more than the starts and the refusals before.
+    fn refuse_worker(&self) -> u64 {
+        let mut log = self.listeners.workers.borrow_mut();
+        log.calls.push(WorkerCall::Refused);
+        let made = log
+            .calls
+            .iter()
+            .filter(|call| matches!(call, WorkerCall::Start(_) | WorkerCall::Refused))
+            .count();
+        u64::try_from(made).unwrap()
+    }
+
     fn post_to_worker(&self, id: u64, message: dom::SerializedMessage) {
         self.listeners
             .workers
@@ -1115,8 +1129,8 @@ impl dom_api::WorkerGlobalHost for TestFront<'_> {
             .push(WorkerCall::Error(error));
     }
 
-    fn fetch_script(&self, _: &url::Url) -> Option<dom_api::ImportedScript> {
-        None
+    fn fetch_script(&self, _: &url::Url) -> dom_api::FetchedScript {
+        dom_api::FetchedScript::default()
     }
 
     fn start_fetch(&self, _: &dom::FetchRequest) {}

@@ -56,7 +56,7 @@ mod console;
 mod csp;
 pub use console::{ConsoleLevel, ConsoleNote, ConsoleSource};
 pub use csp::{
-    AddedContentSecurityPolicies, SecurityPolicyViolationEventData,
+    AddedContentSecurityPolicies, CspContext, SecurityPolicyViolationEventData,
     SecurityPolicyViolationEventValues, SentRequest,
 };
 mod crypto;

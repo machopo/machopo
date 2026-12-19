@@ -221,6 +221,10 @@ pub(crate) enum WorkerEvent {
     /// Its script couldn't be had, or didn't parse (HTML's: an `error`
     /// event at its `Worker`): it ran nothing.
     ScriptFailed,
+    /// What its creator's policies found at a redirect of its script (by
+    /// the browser, which follows them), before it ran or failed: told as
+    /// of its `Worker`'s realm.
+    CspViolations(Vec<site::csp::Violation>),
 }
 
 /// A task of a worker's thread.
@@ -825,15 +829,7 @@ impl Workers {
             blob_urls.flush_revoked_url(&start.url);
         }
         let Ok(url) = protocol::BoundedUrl::try_new(start.url.as_str()) else {
-            let client_id = self.scheduler.next_request_id();
-            let earlier = self.connecting.borrow_mut().insert(client_id, local_root);
-            debug_assert!(earlier.is_none(), "request {client_id} sent twice");
-            self.scheduler.post_not_sent(
-                Some(local_root),
-                client_id,
-                protocol::control_channel::SendError::Refused,
-            );
-            return Some(client_id);
+            return Some(self.connection_refused(local_root));
         };
         let bridge = self.scheduler.port_bridge()?;
         // Export writes `ExportPort` on the same control channel strictly
@@ -861,6 +857,35 @@ impl Workers {
                 .post_not_sent(Some(local_root), client_id, error);
         }
         Some(client_id)
+    }
+}
+
+impl Workers {
+    /// A `SharedWorker` its creator's policies refused, never asked of the
+    /// browser: its connection fails as one the browser failed would.
+    /// None where `start_shared` makes none.
+    fn refuse_shared(&self, start: &SharedWorkerStart) -> Option<u64> {
+        if self.home != Owner::Main {
+            return None;
+        }
+        let loader = start.owner_loader.filter(|&loader| loader != 0)?;
+        let local_root = self.loader_roots.borrow().get(&loader).copied()?;
+        Some(self.connection_refused(local_root))
+    }
+
+    /// A connection of `local_root`'s that fails in a task of its own, as
+    /// the browser's `SharedWorkerError` would come (the object isn't made
+    /// yet): its client handle id.
+    fn connection_refused(&self, local_root: protocol::LocalFrameToken) -> u64 {
+        let client_id = self.scheduler.next_request_id();
+        let earlier = self.connecting.borrow_mut().insert(client_id, local_root);
+        debug_assert!(earlier.is_none(), "request {client_id} sent twice");
+        self.scheduler.post_not_sent(
+            Some(local_root),
+            client_id,
+            protocol::control_channel::SendError::Refused,
+        );
+        client_id
     }
 }
 
@@ -1073,8 +1098,22 @@ impl dom_api::WorkerHost for WorkersHost {
         self.0.start(start)
     }
 
+    /// As a script that couldn't be had: its `error` after what its home
+    /// has queued.
+    fn refuse_worker(&self) -> u64 {
+        let id = self.0.scheduler.next_worker_id();
+        self.0
+            .home
+            .post(&self.0.scheduler, id, WorkerEvent::ScriptFailed);
+        id
+    }
+
     fn start_shared_worker(&self, start: SharedWorkerStart) -> Option<u64> {
         self.0.start_shared(start)
+    }
+
+    fn refuse_shared_worker(&self, start: SharedWorkerStart) -> Option<u64> {
+        self.0.refuse_shared(&start)
     }
 
     fn post_to_worker(&self, id: u64, message: dom::SerializedMessage) {
@@ -1125,7 +1164,15 @@ struct GlobalHost {
     xhr_streams: Rc<RefCell<HashMap<u64, WorkerXhrStream>>>,
     /// Its modules on their way, by request id (the module map's numbers
     /// for them), shared with its loop as `fetches`.
-    module_fetches: Rc<RefCell<HashSet<u64>>>,
+    module_fetches: Rc<RefCell<HashMap<u64, ModuleFetch>>>,
+    /// Its global's Content Security Policies, which the redirects of the
+    /// loads it waits for are asked of (its DOM's, which it can't reach
+    /// from inside a call of its engine's). Shared with its global, which
+    /// has them for its life.
+    content_security_policies: Arc<[site::csp::Policy]>,
+    /// Its creator's, which its module worker's static imports are asked
+    /// of; shared with its loop, which asks them of their redirects.
+    outside_csp: Rc<OutsideCsp>,
     /// The blob URLs it registered and hasn't revoked.
     blob_urls: RefCell<HashSet<String>>,
     /// Per-worker outbound IndexedDB `SubmitOp` throttle.
@@ -1133,6 +1180,102 @@ struct GlobalHost {
     /// Set by `close()`: its loop ends after the task that closed it.
     closing: Rc<Cell<bool>>,
     shared: Arc<Shared>,
+}
+
+/// What a module worker's graph's static imports are asked of (HTML's
+/// outside settings, its creator's; Blink's `OutsideSettingsCSPDelegate`):
+/// its creator's Content Security Policies (`worker-src`), and the way
+/// their violations go back to its creator, whose console and
+/// `securitypolicyviolation` they are. Shared by its host and its loop,
+/// which ask it before a static import is sent and at its redirects.
+struct OutsideCsp {
+    policies: Arc<[site::csp::Policy]>,
+    tell: OutsideCspTell,
+}
+
+/// Where an [`OutsideCsp`]'s violations go.
+enum OutsideCspTell {
+    /// A dedicated worker's: to its owner's thread, as its `Worker`'s
+    /// (`WorkerEvent::CspViolations`).
+    Owner {
+        owner: Owner,
+        scheduler: Arc<MainThreadScheduler>,
+        id: u64,
+    },
+    /// A shared worker's: to the browser, which tells the document that
+    /// made it, if it still waits for it.
+    Browser {
+        to_browser: BrowserSender,
+        worker: protocol::SharedWorkerToken,
+    },
+}
+
+impl OutsideCsp {
+    /// Whether its creator's policies let a static import go to `url`
+    /// (first asked for as `asked`; `redirected` there), each violation
+    /// told to its creator. A URL that doesn't parse is let through: its
+    /// load fails by itself.
+    fn allows(&self, asked: &str, url: &str, redirected: bool) -> bool {
+        // Most creators have none: nothing to parse the URLs for.
+        if self.policies.is_empty() {
+            return true;
+        }
+        let (Ok(asked), Ok(url)) = (url::Url::parse(asked), url::Url::parse(url)) else {
+            return true;
+        };
+        let violations = site::csp::violations_of_request(
+            &self.policies,
+            site::csp::RequestDestination::Worker,
+            &site::csp::FetchMetadata::default(),
+            &url,
+            &asked,
+            redirected,
+        );
+        let allowed = !violations.iter().any(site::csp::Violation::blocks);
+        if !violations.is_empty() {
+            self.tell(violations);
+        }
+        allowed
+    }
+
+    fn tell(&self, violations: Vec<site::csp::Violation>) {
+        match &self.tell {
+            OutsideCspTell::Owner {
+                owner,
+                scheduler,
+                id,
+            } => owner.post(scheduler, *id, WorkerEvent::CspViolations(violations)),
+            OutsideCspTell::Browser { to_browser, worker } => {
+                let violations = violations
+                    .iter()
+                    .filter_map(protocol::content_security_policy::WireCspViolation::from_site)
+                    .collect::<Vec<_>>();
+                // The latest past the bound: the one that refused it is last.
+                let skip = violations.len().saturating_sub(site::csp::MAX_POLICIES);
+                let violations = protocol::content_security_policy::WireCspViolations::try_new(
+                    violations.into_iter().skip(skip).collect(),
+                )
+                .unwrap_or_default();
+                // A browser that is gone has no creator to tell.
+                match to_browser.send(
+                    RendererHostMsg::SharedWorkerContentSecurityPolicyViolations {
+                        worker: *worker,
+                        violations,
+                    },
+                ) {
+                    Ok(()) | Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// What a worker's subresource fetch it blocked on gave
+/// (`GlobalHost::load_with_timeout`): how it ended, and what its policies
+/// found at the redirects it followed, for its global to be told of.
+struct SyncLoaded {
+    load: SyncLoad,
+    csp_violations: Vec<site::csp::Violation>,
 }
 
 /// Outcome of blocking on a worker subresource fetch (`GlobalHost::load_with_timeout`).
@@ -1146,24 +1289,18 @@ enum SyncLoad {
 }
 
 impl GlobalHost {
-    /// Loads `request` and waits for it, following its redirects; what
-    /// else comes meanwhile put off. None if the worker is stopped first
-    /// (its load closed), or the request wasn't sent.
-    fn load(&self, request: ResourceRequest) -> Option<LoadResult> {
-        match self.load_with_timeout(request, None) {
-            SyncLoad::Done(result) => Some(*result),
-            SyncLoad::NotSent | SyncLoad::TimedOut | SyncLoad::Stopped => None,
-        }
-    }
-
     /// Loads `request` synchronously up to `timeout` (if set), following its
     /// redirects while preserving unrelated queued `WorkerQueue::Browser`
     /// tasks (including streaming `WorkerTask::XhrBody` notifications).
+    /// Each redirect is asked of its policies as a `destination`'s, as its
+    /// DOM asked the request: one they refuse ends it as the browser
+    /// refusing it would (Blink's `ResourceLoader::WillFollowRedirect`).
     fn load_with_timeout(
         &self,
         request: ResourceRequest,
+        destination: site::csp::RequestDestination,
         timeout: Option<std::time::Duration>,
-    ) -> SyncLoad {
+    ) -> SyncLoaded {
         // The worker's thread waits for the browser, as the main thread's
         // calls do.
         let _span = trace_event::trace_event!("SyncCall");
@@ -1177,8 +1314,14 @@ impl GlobalHost {
             loader: self.loader,
             request,
         });
+        let mut csp_violations = Vec::new();
+        // Refused at a redirect here: the browser's load is still going.
+        let mut refused = false;
         if sent.is_err() {
-            return SyncLoad::NotSent;
+            return SyncLoaded {
+                load: SyncLoad::NotSent,
+                csp_violations,
+            };
         }
         // Only the browser's answers and the order to stop are looked at:
         // its other tasks stay queued, in order. Other loads' answers (a
@@ -1209,8 +1352,17 @@ impl GlobalHost {
                     }
                     RendererMsg::ReceivedRedirect {
                         request_id: redirected,
+                        redirect,
                         ..
                     } if redirected == request_id => {
+                        let found =
+                            self.csp_violations_of_redirect(destination, &url, &redirect.new_url);
+                        refused = found.iter().any(site::csp::Violation::blocks);
+                        csp_violations.extend(found);
+                        if refused {
+                            let error = NetError::new(NetErrorCode::BlockedByCsp, url);
+                            break SyncLoad::Done(Box::new(Err(error)));
+                        }
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "legacy unhandled send result"
@@ -1234,7 +1386,8 @@ impl GlobalHost {
             }
         };
         self.tasks.put_back(WorkerQueue::Browser, others);
-        if !matches!(outcome, SyncLoad::Done(_)) {
+        // Not answered, or refused at a redirect: its load stopped.
+        if refused || !matches!(outcome, SyncLoad::Done(_)) {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "legacy unhandled send result"
@@ -1245,11 +1398,58 @@ impl GlobalHost {
                 client_gone: false,
             });
         }
-        outcome
+        SyncLoaded {
+            load: outcome,
+            csp_violations,
+        }
+    }
+
+    /// The violations of its policies by its request for `asked`, a
+    /// `destination`'s, redirected to `url`; none for a URL that doesn't
+    /// parse (its load fails in the browser).
+    fn csp_violations_of_redirect(
+        &self,
+        destination: site::csp::RequestDestination,
+        asked: &str,
+        url: &str,
+    ) -> Vec<site::csp::Violation> {
+        let (Ok(asked), Ok(url)) = (url::Url::parse(asked), url::Url::parse(url)) else {
+            return Vec::new();
+        };
+        site::csp::violations_of_request(
+            &self.content_security_policies,
+            destination,
+            &site::csp::FetchMetadata::default(),
+            &url,
+            &asked,
+            true,
+        )
     }
 
     fn next_request_id(&self) -> u64 {
         self.scheduler.next_request_id()
+    }
+
+    /// Module request `request_id` for `url`, which a policy refused
+    /// before it was sent: after the tasks posted before, it fails as the
+    /// browser refusing it would have answered (`ERR_BLOCKED_BY_CSP`).
+    fn refuse_module(&self, request_id: u64, url: &url::Url, outside: bool) {
+        let fetch = ModuleFetch {
+            url: url.as_str().to_owned(),
+            outside,
+        };
+        let earlier = self.module_fetches.borrow_mut().insert(request_id, fetch);
+        debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+        let error = NetError::new(NetErrorCode::BlockedByCsp, url.as_str());
+        post_task(
+            &self.tasks,
+            WorkerTask::Browser(Box::new(crate::loader::load_failure(
+                request_id,
+                Some(self.token),
+                false,
+                error,
+            ))),
+        );
     }
 
     /// Request `request_id`, of this worker's, if it wasn't sent: after
@@ -1286,12 +1486,14 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
 
     /// `no-cors`, credentials same-origin, for a `script` (HTML's "fetch a
     /// classic worker-imported script"); taken as the main script is.
-    fn fetch_script(&self, url: &url::Url) -> Option<dom_api::ImportedScript> {
+    fn fetch_script(&self, url: &url::Url) -> dom_api::FetchedScript {
         if self.shared.stopping() {
-            return None;
+            return dom_api::FetchedScript::default();
         }
-        let mut request =
-            ResourceRequest::try_new(url.as_str(), RequestDestination::Script).ok()?;
+        let Ok(mut request) = ResourceRequest::try_new(url.as_str(), RequestDestination::Script)
+        else {
+            return dom_api::FetchedScript::default();
+        };
         request.mode = RequestMode::NoCors;
         request.credentials = CredentialsMode::SameOrigin;
         request.initiator = Some(self.origin.clone());
@@ -1300,13 +1502,19 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             RequestDestination::Script,
             request.initiator.as_deref(),
         );
-        let result = self.load(request)?;
-        let script = imported_worker_script(&result)?;
-        Some(dom_api::ImportedScript {
-            source: script.source,
-            url: script.url.into(),
-            muted: script.tainting == ResponseTainting::Opaque,
-        })
+        let loaded = self.load_with_timeout(request, site::csp::RequestDestination::Script, None);
+        let script = match loaded.load {
+            SyncLoad::Done(result) => imported_worker_script(&result),
+            SyncLoad::NotSent | SyncLoad::TimedOut | SyncLoad::Stopped => None,
+        };
+        dom_api::FetchedScript {
+            script: script.map(|script| dom_api::ImportedScript {
+                source: script.source,
+                url: script.url.into(),
+                muted: script.tainting == ResponseTainting::Opaque,
+            }),
+            csp_violations: loaded.csp_violations,
+        }
     }
 
     fn start_fetch(&self, request: &dom::FetchRequest) {
@@ -1320,6 +1528,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
                 id: request.id,
                 keepalive: request.keepalive,
                 is_xhr: request.is_xhr,
+                url: request.url.clone(),
             },
         );
         debug_assert!(earlier.is_none(), "request {request_id} sent twice");
@@ -1339,24 +1548,60 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         self.not_sent(request_id, sent);
     }
 
+    /// After the tasks posted before, it fails as the browser refusing it
+    /// would have answered (`ERR_BLOCKED_BY_CSP`): a beacon's whole, the
+    /// others' as their stream's end.
+    fn refuse_fetch(&self, request: &dom::FetchRequest) {
+        if self.shared.stopping() {
+            return;
+        }
+        let request_id = self.next_request_id();
+        let earlier = self.fetches.borrow_mut().insert(
+            request_id,
+            WorkerFetch {
+                id: request.id,
+                keepalive: request.keepalive,
+                is_xhr: request.is_xhr,
+                url: request.url.clone(),
+            },
+        );
+        debug_assert!(earlier.is_none(), "request {request_id} sent twice");
+        let error = NetError::new(NetErrorCode::BlockedByCsp, request.url.clone());
+        post_task(
+            &self.tasks,
+            WorkerTask::Browser(Box::new(crate::loader::load_failure(
+                request_id,
+                Some(self.token),
+                !request.is_beacon,
+                error,
+            ))),
+        );
+    }
+
     fn fetch_xhr_sync(
         &self,
         request: &dom::FetchRequest,
         timeout: Option<std::time::Duration>,
-    ) -> dom_api::SyncXhrOutcome {
+    ) -> dom_api::SyncXhrAnswer {
         if self.shared.stopping() {
-            return dom_api::SyncXhrOutcome::Aborted;
+            return dom_api::SyncXhrOutcome::Aborted.into();
         }
         let Some(mut resource) = crate::loader::fetch_resource_request(request) else {
-            return dom_api::SyncXhrOutcome::NetworkError;
+            return dom_api::SyncXhrOutcome::NetworkError.into();
         };
         // Synchronous worker loads wait for a single whole-body `ResourceResponse`.
         resource.stream_response = false;
-        match self.load_with_timeout(resource, timeout) {
-            SyncLoad::Done(result) => crate::loader::sync_xhr_outcome(*result),
-            SyncLoad::NotSent => dom_api::SyncXhrOutcome::NetworkError,
-            SyncLoad::TimedOut => dom_api::SyncXhrOutcome::Timeout,
-            SyncLoad::Stopped => dom_api::SyncXhrOutcome::Aborted,
+        // Script's connection, as its DOM asked it.
+        let loaded =
+            self.load_with_timeout(resource, site::csp::RequestDestination::Empty, timeout);
+        dom_api::SyncXhrAnswer {
+            outcome: match loaded.load {
+                SyncLoad::Done(result) => crate::loader::sync_xhr_outcome(*result),
+                SyncLoad::NotSent => dom_api::SyncXhrOutcome::NetworkError,
+                SyncLoad::TimedOut => dom_api::SyncXhrOutcome::Timeout,
+                SyncLoad::Stopped => dom_api::SyncXhrOutcome::Aborted,
+            },
+            csp_violations: loaded.csp_violations,
         }
     }
 
@@ -1384,9 +1629,19 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         } else {
             RequestDestination::Script
         };
+        // A static import of its graph, its creator's policies' before it
+        // is sent (its `import()`'s were its realm's, in its DOM).
+        if outside && !self.outside_csp.allows(url.as_str(), url.as_str(), false) {
+            self.refuse_module(request_id, url, outside);
+            return request_id;
+        }
+        let fetch = ModuleFetch {
+            url: url.as_str().to_owned(),
+            outside,
+        };
         let Ok(mut request) = ResourceRequest::try_new(url.as_str(), destination) else {
-            let first = self.module_fetches.borrow_mut().insert(request_id);
-            debug_assert!(first, "request {request_id} sent twice");
+            let earlier = self.module_fetches.borrow_mut().insert(request_id, fetch);
+            debug_assert!(earlier.is_none(), "request {request_id} sent twice");
             self.not_sent(
                 request_id,
                 Err(protocol::control_channel::SendError::Refused),
@@ -1415,8 +1670,8 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         } else {
             referrer_policy
         };
-        let first = self.module_fetches.borrow_mut().insert(request_id);
-        debug_assert!(first, "request {request_id} sent twice");
+        let earlier = self.module_fetches.borrow_mut().insert(request_id, fetch);
+        debug_assert!(earlier.is_none(), "request {request_id} sent twice");
         let sent = self.to_browser.send(RendererHostMsg::FetchResource {
             request_id,
             worker: Some(self.token),
@@ -1427,12 +1682,21 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         request_id
     }
 
+    fn refuse_module_fetch(&self, url: &url::Url) -> u64 {
+        let request_id = self.next_request_id();
+        if self.shared.stopping() {
+            return request_id;
+        }
+        self.refuse_module(request_id, url, false);
+        request_id
+    }
+
     fn cancel_fetch(&self, id: u64) {
         let request_id = {
             let mut fetches = self.fetches.borrow_mut();
             let Some(request_id) = fetches
                 .iter()
-                .find(|&(_, &fetch)| fetch.id == id)
+                .find(|&(_, fetch)| fetch.id == id)
                 .map(|(&request_id, _)| request_id)
             else {
                 return;
@@ -1635,6 +1899,22 @@ fn run(thread: WorkerThread) {
                         owner.post(&scheduler, id, WorkerEvent::ScriptFailed);
                         return;
                     }
+                    // What its creator's policies found at a redirect of
+                    // it, which the browser follows: for its creator, before
+                    // its script comes.
+                    RendererMsg::ContentSecurityPolicyViolations {
+                        request_id,
+                        violations,
+                        ..
+                    } if request_id == script_load => {
+                        let violations = violations
+                            .iter()
+                            .filter_map(
+                                protocol::content_security_policy::WireCspViolation::to_site,
+                            )
+                            .collect();
+                        owner.post(&scheduler, id, WorkerEvent::CspViolations(violations));
+                    }
                     _ => {}
                 }
             }
@@ -1670,7 +1950,7 @@ fn run(thread: WorkerThread) {
     };
     let closing = Rc::new(Cell::new(false));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
-    let module_fetches = Rc::new(RefCell::new(HashSet::new()));
+    let module_fetches = Rc::new(RefCell::new(HashMap::new()));
     let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
     let script_url = (origin.is_tuple() && matches!(url.scheme(), "http" | "https"))
         .then(|| url.as_str().to_owned());
@@ -1692,6 +1972,15 @@ fn run(thread: WorkerThread) {
             .map_or(&[], |response| response.head.headers.as_slice()),
         &start.owner_content_security_policies,
     );
+    let content_security_policies = Arc::clone(&worker_content_security_policies);
+    let outside_csp = Rc::new(OutsideCsp {
+        policies: Arc::clone(&start.owner_content_security_policies),
+        tell: OutsideCspTell::Owner {
+            owner,
+            scheduler: scheduler.clone(),
+            id,
+        },
+    });
     let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
         to_browser.clone(),
         not_sent_in(&tasks, worker_token),
@@ -1714,6 +2003,8 @@ fn run(thread: WorkerThread) {
         fetches: fetches.clone(),
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
+        content_security_policies,
+        outside_csp: Rc::clone(&outside_csp),
         blob_urls: RefCell::new(HashSet::new()),
         idb_throttle: Rc::clone(&idb_throttle),
         closing: closing.clone(),
@@ -1877,6 +2168,7 @@ fn run(thread: WorkerThread) {
         &fetches,
         &xhr_streams,
         &module_fetches,
+        &outside_csp,
         &to_browser,
         worker_token,
         ran == Some(true),
@@ -2012,9 +2304,20 @@ fn run_shared(thread: SharedWorkerThread) {
     let closing = Rc::new(Cell::new(false));
     let fetches = Rc::new(RefCell::new(HashMap::new()));
     let xhr_streams = Rc::new(RefCell::new(HashMap::new()));
-    let module_fetches = Rc::new(RefCell::new(HashSet::new()));
+    let module_fetches = Rc::new(RefCell::new(HashMap::new()));
     let script_url =
         (!init.opaque && matches!(url.scheme(), "http" | "https")).then(|| url.as_str().to_owned());
+    // Parsed again here, by the parser the browser read them with.
+    let worker_content_security_policies: Arc<[site::csp::Policy]> =
+        init.content_security_policies.to_site().into();
+    let content_security_policies = Arc::clone(&worker_content_security_policies);
+    let outside_csp = Rc::new(OutsideCsp {
+        policies: init.owner_content_security_policies.to_site().into(),
+        tell: OutsideCspTell::Browser {
+            to_browser: to_browser.clone(),
+            worker: token,
+        },
+    });
     let idb_throttle = Rc::new(RefCell::new(crate::blob::IdbSubmitThrottle::new(
         to_browser.clone(),
         not_sent_in(&tasks, worker_token),
@@ -2034,6 +2337,8 @@ fn run_shared(thread: SharedWorkerThread) {
         fetches: fetches.clone(),
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
+        content_security_policies,
+        outside_csp: Rc::clone(&outside_csp),
         blob_urls: RefCell::new(HashSet::new()),
         idb_throttle: Rc::clone(&idb_throttle),
         closing: closing.clone(),
@@ -2119,8 +2424,7 @@ fn run_shared(thread: SharedWorkerThread) {
             // only with its own nested dedicated workers.
             agent_cluster: dom::AgentCluster::unique(),
             referrer_policy: init.referrer_policy,
-            // Parsed again here, by the parser the browser read them with.
-            content_security_policies: init.content_security_policies.to_site().into(),
+            content_security_policies: worker_content_security_policies,
         },
         Box::new(host),
     );
@@ -2218,6 +2522,7 @@ fn run_shared(thread: SharedWorkerThread) {
         &fetches,
         &xhr_streams,
         &module_fetches,
+        &outside_csp,
         &to_browser,
         worker_token,
         ran == Some(true),
@@ -2324,11 +2629,40 @@ fn worker_xhr_waker(
     }
 }
 
-#[derive(Clone, Copy)]
 struct WorkerFetch {
     id: u64,
     keepalive: bool,
     is_xhr: bool,
+    /// What it asked for, which its redirects' violations name.
+    url: String,
+}
+
+/// What a worker's fetch is, for its response to be taken: a
+/// [`WorkerFetch`] but what it asked for.
+#[derive(Clone, Copy)]
+struct WorkerFetchKind {
+    id: u64,
+    keepalive: bool,
+    is_xhr: bool,
+}
+
+impl WorkerFetch {
+    fn kind(&self) -> WorkerFetchKind {
+        WorkerFetchKind {
+            id: self.id,
+            keepalive: self.keepalive,
+            is_xhr: self.is_xhr,
+        }
+    }
+}
+
+/// A module of a worker's on its way (`WorkerGlobalHost::start_module_fetch`).
+struct ModuleFetch {
+    /// What it asked for, which its redirects' violations name.
+    url: String,
+    /// Of its module worker's graph (HTML's outside settings), not an
+    /// `import()`'s.
+    outside: bool,
 }
 
 fn new_worker_fetch_streams(
@@ -2469,7 +2803,7 @@ fn worker_request_failure(
     worker: WorkerToken,
     websockets: &RefCell<crate::websocket::WebSocketManager>,
     blob_readers: &RefCell<crate::blob::BlobReaderManager>,
-    module_fetches: &HashSet<u64>,
+    module_fetches: &HashMap<u64, ModuleFetch>,
 ) -> Option<RendererMsg> {
     if websockets.borrow_mut().request_failed(id) {
         return None;
@@ -2483,9 +2817,13 @@ fn worker_request_failure(
     Some(worker_load_failure(id, module_fetches, worker))
 }
 
-fn worker_load_failure(id: u64, module_fetches: &HashSet<u64>, worker: WorkerToken) -> RendererMsg {
+fn worker_load_failure(
+    id: u64,
+    module_fetches: &HashMap<u64, ModuleFetch>,
+    worker: WorkerToken,
+) -> RendererMsg {
     let error = NetError::new(NetErrorCode::Failed, String::new());
-    let streaming = !module_fetches.contains(&id);
+    let streaming = !module_fetches.contains_key(&id);
     crate::loader::load_failure(id, Some(worker), streaming, error)
 }
 
@@ -2509,7 +2847,8 @@ fn run_worker_loop(
     keepalive_fetches: &Rc<RefCell<HashMap<u64, u64>>>,
     fetches: &RefCell<HashMap<u64, WorkerFetch>>,
     xhr_streams: &RefCell<HashMap<u64, WorkerXhrStream>>,
-    module_fetches: &RefCell<HashSet<u64>>,
+    module_fetches: &RefCell<HashMap<u64, ModuleFetch>>,
+    outside_csp: &OutsideCsp,
     to_browser: &BrowserSender,
     worker_token: WorkerToken,
     mut ran: bool,
@@ -2518,6 +2857,13 @@ fn run_worker_loop(
 ) -> bool {
     let mut failed = false;
     loop {
+        // What its DOM has for its console (a Content Security Policy's
+        // violations), since the task before: printed, as its script's
+        // console is (it has no log of its own).
+        for note in engine.take_console_notes() {
+            let text = note.text.trim_end_matches('\n');
+            crate::render_thread::print_console("console", text, &note.url, 0);
+        }
         if shared.stopping() {
             break;
         }
@@ -2611,6 +2957,9 @@ fn run_worker_loop(
             WorkerTask::Child { id: child, event } => match *event {
                 WorkerEvent::Message(message) => engine.worker_message(child, message),
                 WorkerEvent::Error(error) => engine.worker_error(child, &error),
+                WorkerEvent::CspViolations(violations) => {
+                    engine.worker_csp_violations(child, violations);
+                }
                 WorkerEvent::Closed => {
                     engine.worker_closed(child);
                     workers.forget(child);
@@ -2698,7 +3047,7 @@ fn run_worker_loop(
                         }
                         continue;
                     }
-                    let entry = fetches.borrow().get(&request_id).copied();
+                    let entry = fetches.borrow().get(&request_id).map(WorkerFetch::kind);
                     let Some(entry) = entry else {
                         continue;
                     };
@@ -2802,7 +3151,7 @@ fn run_worker_loop(
                     let fetch = fetches.borrow_mut().remove(&request_id);
                     if let Some(fetch) = fetch {
                         engine.fetch_response(fetch.id, crate::loader::fetched_response(&result));
-                    } else if module_fetches.borrow_mut().remove(&request_id) {
+                    } else if module_fetches.borrow_mut().remove(&request_id).is_some() {
                         let module = crate::loader::module_loaded(&result);
                         // Its graph, if it was the last of it: its
                         // `Worker`'s messages may come now.
@@ -2828,18 +3177,38 @@ fn run_worker_loop(
                         }
                     }
                 }
-                RendererMsg::ReceivedRedirect { request_id, .. }
-                    if fetches.borrow().contains_key(&request_id)
-                        || module_fetches.borrow().contains(&request_id) =>
-                {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "legacy unhandled send result"
-                    )]
-                    let _ = to_browser.send(RendererHostMsg::FollowRedirect {
-                        request_id,
-                        worker: Some(worker_token),
-                    });
+                RendererMsg::ReceivedRedirect {
+                    request_id,
+                    redirect,
+                    ..
+                } => worker_redirect_received(
+                    engine,
+                    tasks,
+                    fetches,
+                    module_fetches,
+                    outside_csp,
+                    to_browser,
+                    worker_token,
+                    request_id,
+                    &redirect.new_url,
+                ),
+                // What its policies found at a redirect the browser followed
+                // of an `EventSource`'s connection.
+                RendererMsg::ContentSecurityPolicyViolations {
+                    request_id,
+                    violations,
+                    ..
+                } => {
+                    let connection = event_sources.borrow().connection_for_request(request_id);
+                    if let Some(connection_id) = connection {
+                        let violations = violations
+                            .iter()
+                            .filter_map(
+                                protocol::content_security_policy::WireCspViolation::to_site,
+                            )
+                            .collect();
+                        engine.event_source_csp_violations(connection_id, violations);
+                    }
                 }
                 RendererMsg::IndexedDb { event, .. } => {
                     idb_throttle.borrow_mut().on_client_event(0, &event);
@@ -2902,6 +3271,85 @@ fn run_worker_loop(
         }
     }
     failed
+}
+
+/// A redirect of a worker's load `request_id` to `url`, which its thread
+/// follows if its policies let it, as its DOM asked the request (a
+/// `fetch()`'s and an XHR's script's connection, an `import()`'s graph's a
+/// script), or its creator's, a static import of its graph
+/// (`outside_csp`); else the browser's load is stopped, and it ends as the
+/// browser refusing it would have answered, after what is queued (Blink's
+/// `ResourceLoader::WillFollowRedirect`). Nothing for a load it no longer
+/// waits for.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the worker loop's engine, queue and fetch tables, as its loop has them"
+)]
+fn worker_redirect_received(
+    engine: &mut dyn WorkerEngine,
+    tasks: &Arc<WorkerScheduler>,
+    fetches: &RefCell<HashMap<u64, WorkerFetch>>,
+    module_fetches: &RefCell<HashMap<u64, ModuleFetch>>,
+    outside_csp: &OutsideCsp,
+    to_browser: &BrowserSender,
+    worker_token: WorkerToken,
+    request_id: u64,
+    url: &str,
+) {
+    // What it asked for, whether its graph's static import (its creator's
+    // policies'), and whether it streams.
+    let fetch = fetches
+        .borrow()
+        .get(&request_id)
+        .map(|fetch| (fetch.url.clone(), false, true));
+    let asked = fetch.or_else(|| {
+        module_fetches
+            .borrow()
+            .get(&request_id)
+            .map(|module| (module.url.clone(), module.outside, false))
+    });
+    let Some((asked, outside, streaming)) = asked else {
+        return;
+    };
+    let allowed = if outside {
+        outside_csp.allows(&asked, url, true)
+    } else {
+        let destination = if streaming {
+            site::csp::RequestDestination::Empty
+        } else {
+            site::csp::RequestDestination::Script
+        };
+        engine.csp_allows_redirect(destination, &asked, url)
+    };
+    let msg = if allowed {
+        RendererHostMsg::FollowRedirect {
+            request_id,
+            worker: Some(worker_token),
+        }
+    } else {
+        RendererHostMsg::CancelResource {
+            request_id,
+            worker: Some(worker_token),
+            client_gone: false,
+        }
+    };
+    // Refused whether or not the browser hears: one that is gone has no
+    // load left to stop.
+    match to_browser.send(msg) {
+        Ok(()) | Err(_) => {}
+    }
+    if !allowed {
+        let error = NetError::new(NetErrorCode::BlockedByCsp, asked);
+        post_task(
+            tasks,
+            WorkerTask::Browser(Box::new(crate::loader::load_failure(
+                request_id,
+                Some(worker_token),
+                streaming,
+                error,
+            ))),
+        );
+    }
 }
 
 /// A worker's main script, as it came: a classic script, or a module
@@ -3113,96 +3561,104 @@ mod tests {
     /// An engine that takes its time to go, and does nothing else.
     struct Slow;
 
+    /// The methods of an engine that does nothing: each test engine's,
+    /// beside what it does.
+    macro_rules! idle_engine {
+        () => {
+            fn create_global(
+                &mut self,
+                _: dom_api::WorkerGlobalParams,
+                _: Box<dyn dom_api::WorkerGlobalHost>,
+            ) {
+            }
+
+            fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> ScriptRunOutcome {
+                ScriptRunOutcome::Ran
+            }
+
+            fn post_message(&mut self, _: dom::SerializedMessage) {}
+
+            fn fetch_response(&mut self, _: u64, _: Result<dom_api::FetchedResponse, ()>) {}
+
+            fn set_task_waker(&mut self, _: dom::TaskWaker) {}
+
+            fn set_crypto_submitter(&mut self, _: dom::CryptoSubmitter) {}
+
+            fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
+
+            fn set_websocket_ids(&mut self, _: dom::WebSocketIds) {}
+
+            fn set_websocket_submitter(&mut self, _: dom::WebSocketSubmitter) {}
+
+            fn queue_websocket_event(&mut self, _: u64, _: dom::WebSocketEvent) -> bool {
+                false
+            }
+
+            fn abort_all_websockets(&mut self) {}
+
+            fn set_event_source_submitter(&mut self, _: dom::EventSourceSubmitter) {}
+
+            fn event_source_response_head(
+                &mut self,
+                _: u64,
+                _: protocol::network::ResponseHead,
+            ) -> bool {
+                false
+            }
+
+            fn event_source_chunk(&mut self, _: u64, _: &[u8]) -> bool {
+                false
+            }
+
+            fn event_source_complete(&mut self, _: u64, _: Option<protocol::network::NetError>) {}
+
+            fn abort_all_event_sources(&mut self) {}
+
+            fn set_broadcast_channel_id_counter(
+                &mut self,
+                _: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
+            ) {
+            }
+
+            fn set_broadcast_channel_submitter(&mut self, _: dom::BroadcastChannelSubmitter) {}
+
+            fn set_broadcast_channel_close_hook(&mut self, _: dom::BroadcastChannelCloseHook) {}
+
+            fn queue_broadcast_channel_delivery(
+                &mut self,
+                _: u64,
+                _: String,
+                _: std::sync::Arc<dom::BroadcastMessageData>,
+            ) -> bool {
+                false
+            }
+
+            fn abort_all_broadcast_channels(&mut self) {}
+
+            fn run_dom_task(&mut self, _: u64) -> bool {
+                false
+            }
+
+            fn port_messages_arrived(&mut self) {}
+
+            fn has_dom_task_due_for(&mut self, _: f64) -> bool {
+                false
+            }
+
+            fn terminator(&mut self) -> Box<dyn Fn() + Send> {
+                Box::new(|| {})
+            }
+
+            fn set_console_sink(&mut self, _: dom_api::ConsoleSink) {}
+
+            fn take_harness_results(&mut self) -> Option<String> {
+                None
+            }
+        };
+    }
+
     impl WorkerEngine for Slow {
-        fn create_global(
-            &mut self,
-            _: dom_api::WorkerGlobalParams,
-            _: Box<dyn dom_api::WorkerGlobalHost>,
-        ) {
-        }
-
-        fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> ScriptRunOutcome {
-            ScriptRunOutcome::Ran
-        }
-
-        fn post_message(&mut self, _: dom::SerializedMessage) {}
-
-        fn fetch_response(&mut self, _: u64, _: Result<dom_api::FetchedResponse, ()>) {}
-
-        fn set_task_waker(&mut self, _: dom::TaskWaker) {}
-
-        fn set_crypto_submitter(&mut self, _: dom::CryptoSubmitter) {}
-
-        fn crypto_ready(&mut self, _: u64, _: dom::CryptoOutcome) {}
-
-        fn set_websocket_ids(&mut self, _: dom::WebSocketIds) {}
-
-        fn set_websocket_submitter(&mut self, _: dom::WebSocketSubmitter) {}
-
-        fn queue_websocket_event(&mut self, _: u64, _: dom::WebSocketEvent) -> bool {
-            false
-        }
-
-        fn abort_all_websockets(&mut self) {}
-
-        fn set_event_source_submitter(&mut self, _: dom::EventSourceSubmitter) {}
-
-        fn event_source_response_head(
-            &mut self,
-            _: u64,
-            _: protocol::network::ResponseHead,
-        ) -> bool {
-            false
-        }
-
-        fn event_source_chunk(&mut self, _: u64, _: &[u8]) -> bool {
-            false
-        }
-
-        fn event_source_complete(&mut self, _: u64, _: Option<protocol::network::NetError>) {}
-
-        fn abort_all_event_sources(&mut self) {}
-
-        fn set_broadcast_channel_id_counter(
-            &mut self,
-            _: std::sync::Arc<base::AtomicSequenceNumber<u64>>,
-        ) {
-        }
-
-        fn set_broadcast_channel_submitter(&mut self, _: dom::BroadcastChannelSubmitter) {}
-
-        fn set_broadcast_channel_close_hook(&mut self, _: dom::BroadcastChannelCloseHook) {}
-
-        fn queue_broadcast_channel_delivery(
-            &mut self,
-            _: u64,
-            _: String,
-            _: std::sync::Arc<dom::BroadcastMessageData>,
-        ) -> bool {
-            false
-        }
-
-        fn abort_all_broadcast_channels(&mut self) {}
-
-        fn run_dom_task(&mut self, _: u64) -> bool {
-            false
-        }
-
-        fn port_messages_arrived(&mut self) {}
-
-        fn has_dom_task_due_for(&mut self, _: f64) -> bool {
-            false
-        }
-
-        fn terminator(&mut self) -> Box<dyn Fn() + Send> {
-            Box::new(|| {})
-        }
-
-        fn set_console_sink(&mut self, _: dom_api::ConsoleSink) {}
-
-        fn take_harness_results(&mut self) -> Option<String> {
-            None
-        }
+        idle_engine!();
     }
 
     impl Drop for Slow {
@@ -3347,6 +3803,7 @@ mod tests {
             owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
             response_referrer_policy: None,
             content_security_policies: Default::default(),
+            owner_content_security_policies: Default::default(),
         };
         let shared_workers = |engine| {
             let scheduler = Arc::new(MainThreadScheduler::default());
@@ -3520,6 +3977,15 @@ mod tests {
             fetches: Rc::default(),
             xhr_streams: Rc::default(),
             module_fetches: Rc::default(),
+            content_security_policies: Arc::default(),
+            outside_csp: Rc::new(OutsideCsp {
+                policies: Arc::default(),
+                tell: OutsideCspTell::Owner {
+                    owner: Owner::Main,
+                    scheduler: scheduler.clone(),
+                    id: 1,
+                },
+            }),
             blob_urls: RefCell::default(),
             idb_throttle,
             closing: Rc::default(),
@@ -3562,7 +4028,7 @@ mod tests {
         drop(browser);
         let host = worker_host(&renderer.scheduler, to_browser);
         assert!(matches!(
-            host.fetch_xhr_sync(&fetch_request(true), None),
+            host.fetch_xhr_sync(&fetch_request(true), None).outcome,
             dom_api::SyncXhrOutcome::NetworkError
         ));
     }
@@ -3617,7 +4083,9 @@ mod tests {
         // What it waits for is queued: the bound is only for a load that
         // doesn't take it.
         let bound = Some(std::time::Duration::from_secs(5));
-        let SyncLoad::Done(result) = host.load_with_timeout(request, bound) else {
+        let destination = site::csp::RequestDestination::Script;
+        let SyncLoad::Done(result) = host.load_with_timeout(request, destination, bound).load
+        else {
             panic!("the load waited on");
         };
         assert!(matches!(*result, Err(error) if error.code == NetErrorCode::Failed));
@@ -3633,12 +4101,565 @@ mod tests {
         );
     }
 
+    /// `policy` (enforced, or only reported) of `https://a.example`'s.
+    fn policies(policy: &str, disposition: site::csp::Disposition) -> Arc<[site::csp::Policy]> {
+        let own = site::csp::SelfSource::new("https", "a.example", Some(443));
+        [site::csp::Policy::parse(
+            policy,
+            disposition,
+            site::csp::Delivery::Header,
+            &own,
+        )]
+        .into()
+    }
+
+    /// A redirect of `request_id` to `to`, as the browser tells it.
+    fn redirect(token: WorkerToken, request_id: u64, to: &str) -> WorkerTask {
+        WorkerTask::Browser(Box::new(RendererMsg::ReceivedRedirect {
+            request_id,
+            worker: Some(token),
+            redirect: Box::new(protocol::network::RedirectInfo {
+                new_url: to.to_owned(),
+                new_method: "GET".to_owned(),
+                response: *crate::body_collector::tests::head(&[]),
+            }),
+        }))
+    }
+
+    /// A worker's sync load's redirects are asked of its policies as they
+    /// come: one they refuse ends it as the browser refusing it would (its
+    /// load stopped, not followed), one only reported is followed; what
+    /// they found is given back with how it ended.
+    #[test]
+    fn a_workers_sync_loads_redirects_are_asked_of_its_policies() {
+        use site::csp::Disposition;
+
+        for (disposition, refused) in [(Disposition::Enforce, true), (Disposition::Report, false)] {
+            let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+            let (to_browser, browser) =
+                crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+            let mut host = worker_host(&renderer.scheduler, to_browser);
+            host.content_security_policies = policies("connect-src 'self'", disposition);
+            let token = host.token;
+            // The load's number is the one after.
+            let request_id = renderer.scheduler.next_request_id() + 1;
+            post_task(
+                &host.tasks,
+                redirect(token, request_id, "https://a.example/b"),
+            );
+            post_task(
+                &host.tasks,
+                redirect(token, request_id, "https://other.example/c"),
+            );
+            post_task(
+                &host.tasks,
+                WorkerTask::Browser(Box::new(RendererMsg::RequestFailed {
+                    id: request_id,
+                    worker: Some(token),
+                    reason: protocol::request::RequestFailure::Dropped,
+                })),
+            );
+            let request =
+                ResourceRequest::try_new("https://a.example/a", RequestDestination::Empty).unwrap();
+            let bound = Some(std::time::Duration::from_secs(5));
+            let loaded =
+                host.load_with_timeout(request, site::csp::RequestDestination::Empty, bound);
+            let SyncLoad::Done(result) = loaded.load else {
+                panic!("the load waited on");
+            };
+            let [violation] = loaded.csp_violations.as_slice() else {
+                panic!("{:?}", loaded.csp_violations);
+            };
+            assert_eq!(violation.blocked_url.as_str(), "https://a.example/a");
+            assert_eq!(violation.disposition, disposition);
+            let code = result.err().map(|error| error.code);
+            let sent: Vec<_> = browser
+                .try_iter()
+                .map(|routed| match routed.msg {
+                    RendererHostMsg::FetchResource { .. } => "fetch",
+                    RendererHostMsg::FollowRedirect { .. } => "follow",
+                    RendererHostMsg::CancelResource { .. } => "cancel",
+                    _ => "other",
+                })
+                .collect();
+            if refused {
+                assert_eq!(code, Some(NetErrorCode::BlockedByCsp));
+                assert_eq!(sent, ["fetch", "follow", "cancel"]);
+                // What came after isn't lost.
+                assert!(host.tasks.try_next(|_| true).is_some());
+            } else {
+                assert_eq!(code, Some(NetErrorCode::Failed));
+                assert_eq!(sent, ["fetch", "follow", "follow"]);
+            }
+        }
+
+        // `importScripts()`'s (a script's, `script-src`) and a sync XHR's
+        // (script's connection, `connect-src`): what they found given back
+        // with the load's end.
+        use dom_api::WorkerGlobalHost;
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, _browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let mut host = worker_host(&renderer.scheduler, to_browser);
+        host.content_security_policies = policies(
+            "script-src 'self'; connect-src 'self'",
+            Disposition::Enforce,
+        );
+        let token = host.token;
+        let redirected_away = |host: &GlobalHost| {
+            let request_id = renderer.scheduler.next_request_id() + 1;
+            post_task(
+                &host.tasks,
+                redirect(token, request_id, "https://other.example/c"),
+            );
+        };
+        redirected_away(&host);
+        let fetched = host.fetch_script(&url::Url::parse("https://a.example/s.js").unwrap());
+        assert!(fetched.script.is_none());
+        let directives: Vec<_> = fetched
+            .csp_violations
+            .iter()
+            .map(|violation| violation.effective_directive)
+            .collect();
+        assert_eq!(directives, [site::csp::Directive::ScriptSrcElem]);
+        redirected_away(&host);
+        let answer = host.fetch_xhr_sync(
+            &fetch_request(true),
+            Some(std::time::Duration::from_secs(5)),
+        );
+        assert!(matches!(
+            answer.outcome,
+            dom_api::SyncXhrOutcome::NetworkError
+        ));
+        let directives: Vec<_> = answer
+            .csp_violations
+            .iter()
+            .map(|violation| violation.effective_directive)
+            .collect();
+        assert_eq!(directives, [site::csp::Directive::ConnectSrc]);
+    }
+
+    /// A module worker's static imports are asked of its creator's
+    /// policies (`worker-src`), what they find told to its creator: one
+    /// refused is never sent and fails as the browser refusing it would;
+    /// its `import()`'s and its other requests aren't asked of them.
+    #[test]
+    fn a_workers_static_imports_are_asked_of_its_creators_policies() {
+        use dom_api::WorkerGlobalHost;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let mut host = worker_host(&renderer.scheduler, to_browser);
+        host.outside_csp = Rc::new(OutsideCsp {
+            policies: policies("worker-src 'self'", site::csp::Disposition::Enforce),
+            tell: OutsideCspTell::Owner {
+                owner: Owner::Main,
+                scheduler: renderer.scheduler.clone(),
+                id: 9,
+            },
+        });
+        let other = url::Url::parse("https://other.example/m.js").unwrap();
+        let own = url::Url::parse("https://a.example/m.js").unwrap();
+        let credentials = dom::ScriptCors::Anonymous;
+        let policy = dom::ReferrerPolicy::Default;
+        let refused = host.start_module_fetch(&other, credentials, true, None, policy);
+        let sent = host.start_module_fetch(&own, credentials, true, None, policy);
+        let dynamic = host.start_module_fetch(&other, credentials, false, None, policy);
+        let asked: Vec<_> = browser
+            .try_iter()
+            .filter_map(|routed| match routed.msg {
+                RendererHostMsg::FetchResource {
+                    request_id,
+                    request,
+                    ..
+                } => Some((request_id, request.url.as_str().to_owned())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [(sent, own.to_string()), (dynamic, other.to_string())]
+        );
+        assert!(matches!(
+            host.tasks.try_next(|_| true),
+            Some(WorkerTask::Browser(msg)) if matches!(
+                &*msg,
+                RendererMsg::ResourceResponse { request_id, result: Err(error), .. }
+                    if *request_id == refused && error.code == NetErrorCode::BlockedByCsp
+            )
+        ));
+        assert!(host.module_fetches.borrow()[&refused].outside);
+        // Told its creator: a task of the main thread's for its `Worker`.
+        let told = || {
+            std::iter::from_fn(|| {
+                renderer
+                    .scheduler
+                    .try_next(crate::task_queue::TaskQueues::ALL)
+            })
+            .collect::<Vec<_>>()
+        };
+        let reports = told();
+        let [
+            crate::task_queue::MainThreadTask::Worker {
+                id: 9,
+                event: WorkerEvent::CspViolations(violations),
+            },
+        ] = reports.as_slice()
+        else {
+            panic!("one report");
+        };
+        let [violation] = violations.as_slice() else {
+            panic!("{violations:?}");
+        };
+        assert_eq!(
+            violation.effective_directive,
+            site::csp::Directive::WorkerSrc
+        );
+        assert_eq!(violation.blocked_url, other);
+        // A redirect of one sent is asked the same.
+        assert!(!host.outside_csp.allows(own.as_str(), other.as_str(), true));
+        assert!(host.outside_csp.allows(own.as_str(), own.as_str(), true));
+        assert_eq!(told().len(), 1);
+
+        // A shared worker's creator is the browser's to find: told to it,
+        // by the worker's token.
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let worker = SharedWorkerToken([7; 16]);
+        let shared = OutsideCsp {
+            policies: policies("worker-src 'self'", site::csp::Disposition::Report),
+            tell: OutsideCspTell::Browser {
+                to_browser: to_browser.into(),
+                worker,
+            },
+        };
+        assert!(shared.allows(other.as_str(), other.as_str(), false));
+        let sent: Vec<_> = browser.try_iter().map(|routed| routed.msg).collect();
+        let [
+            RendererHostMsg::SharedWorkerContentSecurityPolicyViolations {
+                worker: to,
+                violations,
+            },
+        ] = sent.as_slice()
+        else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(*to, worker);
+        let violations: Vec<_> = violations
+            .iter()
+            .filter_map(protocol::content_security_policy::WireCspViolation::to_site)
+            .collect();
+        let [violation] = violations.as_slice() else {
+            panic!("{violations:?}");
+        };
+        assert_eq!(violation.blocked_url, other);
+        assert_eq!(violation.disposition, site::csp::Disposition::Report);
+    }
+
+    /// An engine whose policies refuse any redirect off `https://a.example`,
+    /// recording what it was asked.
+    #[derive(Default)]
+    struct Redirects(Vec<(site::csp::RequestDestination, String, String)>);
+
+    impl WorkerEngine for Redirects {
+        idle_engine!();
+
+        fn csp_allows_redirect(
+            &mut self,
+            destination: site::csp::RequestDestination,
+            asked: &str,
+            url: &str,
+        ) -> bool {
+            self.0.push((destination, asked.to_owned(), url.to_owned()));
+            url.starts_with("https://a.example/")
+        }
+    }
+
+    /// A redirect of a worker's load the thread follows itself is asked
+    /// as it comes: a `fetch()`'s or a dynamic import's of its own
+    /// policies (by what it first asked for), a static import's of its
+    /// creator's. One allowed is followed; one refused is stopped and
+    /// fails as the browser refusing it would (a stream's end, a module's
+    /// response). A load it doesn't know of is let be.
+    #[test]
+    fn a_workers_redirects_are_asked_of_whose_they_are() {
+        use site::csp::RequestDestination as Csp;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let host = worker_host(&renderer.scheduler, to_browser);
+        let outside = OutsideCsp {
+            policies: policies("worker-src 'self'", site::csp::Disposition::Enforce),
+            tell: OutsideCspTell::Owner {
+                owner: Owner::Main,
+                scheduler: renderer.scheduler.clone(),
+                id: 9,
+            },
+        };
+        let fetches = RefCell::new(HashMap::from([(
+            1,
+            WorkerFetch {
+                id: 1,
+                keepalive: false,
+                is_xhr: false,
+                url: "https://a.example/f".to_owned(),
+            },
+        )]));
+        let module = |url: &str, outside| ModuleFetch {
+            url: url.to_owned(),
+            outside,
+        };
+        let modules = RefCell::new(HashMap::from([
+            (2, module("https://a.example/d.js", false)),
+            (3, module("https://a.example/s.js", true)),
+        ]));
+        let mut engine = Redirects::default();
+        let token = host.token;
+        let mut redirect = |id, url| {
+            worker_redirect_received(
+                &mut engine,
+                &host.tasks,
+                &fetches,
+                &modules,
+                &outside,
+                &host.to_browser,
+                token,
+                id,
+                url,
+            );
+        };
+        redirect(1, "https://a.example/g");
+        redirect(1, "https://other.example/g");
+        redirect(2, "https://other.example/d.js");
+        redirect(3, "https://a.example/t.js");
+        redirect(3, "https://other.example/t.js");
+        redirect(4, "https://other.example/x");
+        assert_eq!(
+            engine.0,
+            [
+                (
+                    Csp::Empty,
+                    "https://a.example/f".to_owned(),
+                    "https://a.example/g".to_owned()
+                ),
+                (
+                    Csp::Empty,
+                    "https://a.example/f".to_owned(),
+                    "https://other.example/g".to_owned()
+                ),
+                (
+                    Csp::Script,
+                    "https://a.example/d.js".to_owned(),
+                    "https://other.example/d.js".to_owned()
+                ),
+            ]
+        );
+        let sent: Vec<_> = browser
+            .try_iter()
+            .map(|routed| match routed.msg {
+                RendererHostMsg::FollowRedirect { request_id, .. } => {
+                    format!("follow {request_id}")
+                }
+                RendererHostMsg::CancelResource { request_id, .. } => {
+                    format!("cancel {request_id}")
+                }
+                msg => format!("{msg:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            ["follow 1", "cancel 1", "cancel 2", "follow 3", "cancel 3"]
+        );
+        let failed: Vec<_> = std::iter::from_fn(|| host.tasks.try_next(|_| true))
+            .map(|task| match task {
+                WorkerTask::Browser(msg) => match *msg {
+                    RendererMsg::ResourceComplete {
+                        request_id, status, ..
+                    } if status.error.as_ref().map(|error| error.code)
+                        == Some(NetErrorCode::BlockedByCsp) =>
+                    {
+                        format!("end {request_id}")
+                    }
+                    RendererMsg::ResourceResponse {
+                        request_id,
+                        result: Err(error),
+                        ..
+                    } if error.code == NetErrorCode::BlockedByCsp => {
+                        format!("response {request_id}")
+                    }
+                    msg => format!("{msg:?}"),
+                },
+                _ => "other".to_owned(),
+            })
+            .collect();
+        assert_eq!(failed, ["end 1", "response 2", "response 3"]);
+        // The static import's told its creator.
+        let told = std::iter::from_fn(|| {
+            renderer
+                .scheduler
+                .try_next(crate::task_queue::TaskQueues::ALL)
+        })
+        .count();
+        assert_eq!(told, 1);
+    }
+
+    fn redirects(_: EngineSettings, _: dom::WorkerKind) -> Box<dyn WorkerEngine> {
+        Box::new(Redirects::default())
+    }
+
+    /// What its creator's policies found at a redirect of a dedicated
+    /// worker's script, which the browser follows, goes to its `Worker`
+    /// as its thread waits for the script, before the script's failure;
+    /// what another load found isn't the creator's.
+    #[test]
+    fn a_dedicated_workers_scripts_violations_go_to_its_creator() {
+        use protocol::content_security_policy::{WireCspViolation, WireCspViolations};
+
+        let scheduler = Arc::new(MainThreadScheduler::default());
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let to_browser: BrowserSender = to_browser.into();
+        let workers = Rc::new(Workers::new(
+            Some(redirects),
+            EngineSettings { web_tests: false },
+            Agent::default(),
+            WorkerFonts::new(true, Arc::new(SystemFontSource::None)),
+            Arc::new(CanvasEncoder::new(scheduler.clone())),
+            Arc::new(CryptoWorker::new(scheduler.clone())),
+            Arc::new(crate::blob::RendererBlobTransport::new(
+                to_browser.clone(),
+                scheduler.request_ids(),
+            )),
+            scheduler.clone(),
+            to_browser,
+            Owner::Main,
+            WorkerLoaders::Worker(1),
+        ));
+        let id = workers.host().start_worker(WorkerStart {
+            url: url::Url::parse("https://a.example/w.js").unwrap(),
+            name: String::new(),
+            owner_origin: None,
+            owner_document: None,
+            owner_loader: None,
+            module: None,
+            owner_cross_origin_isolated: false,
+            owner_is_secure_context: true,
+            owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
+            owner_referrer: None,
+            owner_referrer_policy: dom::ReferrerPolicy::Default,
+            owner_content_security_policies: Arc::default(),
+        });
+        let (script_load, token) = browser
+            .try_iter()
+            .find_map(|routed| match routed.msg {
+                RendererHostMsg::DedicatedWorkerCreated {
+                    request_id, worker, ..
+                } => Some((request_id, WorkerToken::Dedicated(worker))),
+                _ => None,
+            })
+            .unwrap();
+        let violation = site::csp::Violation {
+            effective_directive: site::csp::Directive::WorkerSrc,
+            original_policy: "worker-src 'self'".to_owned(),
+            disposition: site::csp::Disposition::Enforce,
+            blocked_url: url::Url::parse("https://a.example/w.js").unwrap(),
+            message: String::new(),
+        };
+        let found = |request_id, count| {
+            WorkerTask::Browser(Box::new(RendererMsg::ContentSecurityPolicyViolations {
+                request_id,
+                worker: Some(token),
+                violations: WireCspViolations::try_new(
+                    std::iter::repeat_n(&violation, count)
+                        .filter_map(WireCspViolation::from_site)
+                        .collect(),
+                )
+                .unwrap(),
+            }))
+        };
+        let tasks = workers.running.borrow()[&id].tasks.clone();
+        post_task(&tasks, found(script_load + 1, 2));
+        post_task(&tasks, found(script_load, 1));
+        post_task(
+            &tasks,
+            WorkerTask::Browser(Box::new(RendererMsg::RequestFailed {
+                id: script_load,
+                worker: Some(token),
+                reason: protocol::request::RequestFailure::Dropped,
+            })),
+        );
+        let mut told = Vec::new();
+        while told.len() < 2 {
+            let Some(task) = scheduler.next(
+                crate::task_queue::TaskQueues::ALL,
+                Some(std::time::Duration::from_secs(10)),
+            ) else {
+                panic!("its thread told {told:?} in time");
+            };
+            if let crate::task_queue::MainThreadTask::Worker { id: to, event } = task {
+                assert_eq!(to, id);
+                told.push(match event {
+                    WorkerEvent::CspViolations(violations) => {
+                        format!("violations {}", violations.len())
+                    }
+                    WorkerEvent::ScriptFailed => "failed".to_owned(),
+                    _ => "other".to_owned(),
+                });
+            }
+        }
+        assert_eq!(told, ["violations 1", "failed"]);
+        workers.terminate_all();
+    }
+
+    /// A `fetch()` its policies refused fails, never sent, as the browser
+    /// refusing it would have answered: a beacon's whole, another's as its
+    /// stream's end.
+    #[test]
+    fn a_workers_refused_fetch_fails_as_its_kind_does() {
+        use dom_api::WorkerGlobalHost;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let host = worker_host(&renderer.scheduler, to_browser);
+        let mut request = fetch_request(false);
+        host.refuse_fetch(&request);
+        request.is_beacon = true;
+        host.refuse_fetch(&request);
+        assert_eq!(browser.try_iter().count(), 0);
+        let blocked = |error: &NetError| error.code == NetErrorCode::BlockedByCsp;
+        assert!(matches!(
+            host.tasks.try_next(|_| true),
+            Some(WorkerTask::Browser(msg)) if matches!(
+                &*msg,
+                RendererMsg::ResourceComplete { status, .. }
+                    if status.error.as_ref().is_some_and(blocked)
+            )
+        ));
+        assert!(matches!(
+            host.tasks.try_next(|_| true),
+            Some(WorkerTask::Browser(msg)) if matches!(
+                &*msg,
+                RendererMsg::ResourceResponse { result: Err(error), .. } if blocked(error)
+            )
+        ));
+        assert_eq!(host.fetches.borrow().len(), 2);
+    }
+
     /// A worker's module load that failed ends as its response; another
     /// load, as its stream's end.
     #[test]
     fn a_workers_failed_load_ends_as_its_kind_does() {
         let worker = WorkerToken::Dedicated(DedicatedWorkerToken([1; 16]));
-        let modules = HashSet::from([3]);
+        let modules = HashMap::from([(
+            3,
+            ModuleFetch {
+                url: "https://a.example/m.js".to_owned(),
+                outside: true,
+            },
+        )]);
         assert!(matches!(
             worker_load_failure(3, &modules, worker),
             RendererMsg::ResourceResponse { request_id: 3, worker: Some(w), result: Err(error) }
@@ -3707,7 +4728,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let modules = HashSet::new();
+        let modules = HashMap::new();
         let failure = |id| worker_request_failure(id, worker, &websockets, &blob_readers, &modules);
 
         assert!(failure(5).is_none());

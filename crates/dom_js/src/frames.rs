@@ -542,7 +542,7 @@ pub(crate) fn fetch_xhr_sync(
     send_fetches(scope);
     let (state, _) = scope.state_mut();
     if let Some(host) = state.caches.worker_global_host.as_deref() {
-        return host.fetch_xhr_sync(request, timeout).into();
+        return host.fetch_xhr_sync(request, timeout);
     }
     let Some((frame, local_root, origin)) = resolve_fetch_target(state, request) else {
         return dom_api::SyncXhrOutcome::NetworkError.into();
@@ -566,9 +566,7 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
             match fetch {
                 dom::FetchHostRequest::Start(request) => host.start_fetch(&request),
                 dom::FetchHostRequest::Cancel(id) => host.cancel_fetch(id),
-                // Never: a worker's requests have no document whose
-                // policies would refuse them in the DOM.
-                dom::FetchHostRequest::Refused(_) => {}
+                dom::FetchHostRequest::Refused(request) => host.refuse_fetch(&request),
             }
         }
         return;

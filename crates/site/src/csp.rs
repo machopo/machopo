@@ -968,8 +968,10 @@ pub fn strip_url_for_report(url: &Url) -> String {
 
 /// What a request is for, of the kinds a fetch directive governs (Fetch's
 /// request destination): `Empty` is the empty string, a `fetch()`'s, an
-/// XHR's, a beacon's, an `EventSource`'s and a `WebSocket`'s. A new kind
-/// is a row here and where its requests are made.
+/// XHR's, a beacon's, an `EventSource`'s and a `WebSocket`'s; `Worker` a
+/// dedicated or a shared worker's script (`worker` and `sharedworker`,
+/// which one directive governs). A new kind is a row here and where its
+/// requests are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestDestination {
     Empty,
@@ -977,6 +979,7 @@ pub enum RequestDestination {
     Image,
     Script,
     Style,
+    Worker,
 }
 
 impl RequestDestination {
@@ -990,6 +993,7 @@ impl RequestDestination {
             Self::Image => Directive::ImgSrc,
             Self::Script => Directive::ScriptSrcElem,
             Self::Style => Directive::StyleSrcElem,
+            Self::Worker => Directive::WorkerSrc,
         }
     }
 }
@@ -1076,7 +1080,9 @@ const STRICT_DYNAMIC_NOTE: &str =
 /// element's nonce the list has allows it whatever its URL; for a script,
 /// `'strict-dynamic'` allows one the parser didn't insert and refuses one
 /// it did, its URL not counting (the list's places are for browsers
-/// without it).
+/// without it); a worker's, never the parser's, is allowed by it too
+/// (CSP3: a worker's script is script-like; Chromium's
+/// `AllowDynamicWorker`).
 fn refusal_of_request<'p>(
     policy: &'p Policy,
     effective: Directive,
@@ -1091,6 +1097,9 @@ fn refusal_of_request<'p>(
         Directive::ScriptSrcElem | Directive::StyleSrcElem
     ) && list.allows_nonce(&metadata.nonce)
     {
+        return None;
+    }
+    if effective == Directive::WorkerSrc && list.allows_dynamic() {
         return None;
     }
     let url_allowed = list.allows_url(url, &policy.self_source, redirected);

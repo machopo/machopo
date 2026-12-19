@@ -2574,11 +2574,27 @@ pub trait ScriptEngine: ParserHost {
         let _ = id;
     }
 
+    /// `violations` of the Content Security Policy of the realm that made
+    /// the worker numbered `id`, found at a redirect of its script (by the
+    /// browser, which follows them): told as of its `Worker`'s realm's
+    /// document. Nothing if the `Worker` is gone.
+    fn worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
+        let _ = (id, violations);
+    }
+
     /// A `SharedWorker` connection numbered `id` failed (fetch, MIME, COEP,
     /// options mismatch, or top-level script parse error): dispatches a plain
     /// trusted `error` `Event` at the `SharedWorker` client object.
     fn shared_worker_error(&mut self, id: u64) {
         let _ = id;
+    }
+
+    /// `violations` of the Content Security Policy of the document whose
+    /// `SharedWorker` client object numbered `id` made the worker, found at
+    /// a redirect of its script (by the browser): told as of that
+    /// document. Nothing if the object is gone.
+    fn shared_worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
+        let _ = (id, violations);
     }
 
     /// Whether the host is waiting for its next task (`idle`) or in one,
@@ -2948,6 +2964,43 @@ pub trait WorkerEngine {
     /// (`ScriptEngine::worker_script_failed`'s).
     fn worker_script_failed(&mut self, id: u64) {
         let _ = id;
+    }
+
+    /// What its policies found at a redirect of the script of the worker it
+    /// made numbered `id` (`ScriptEngine::worker_csp_violations`'s).
+    fn worker_csp_violations(&mut self, id: u64, violations: Vec<site::csp::Violation>) {
+        let _ = (id, violations);
+    }
+
+    /// Whether the policies of its global let its request for `asked`, a
+    /// `destination`'s, follow a redirect to `url`, each that refuses it
+    /// told as of its global (`dom::Cx::csp_allows_redirect`): its
+    /// thread's loads' redirects, which its thread follows.
+    fn csp_allows_redirect(
+        &mut self,
+        destination: site::csp::RequestDestination,
+        asked: &str,
+        url: &str,
+    ) -> bool {
+        let _ = (destination, asked, url);
+        true
+    }
+
+    /// `violations` of the policies of its global that the browser found
+    /// at a redirect it followed of the `EventSource` on `connection_id`
+    /// (`dom::Dom::report_event_source_csp_violations`).
+    fn event_source_csp_violations(
+        &mut self,
+        connection_id: u64,
+        violations: Vec<site::csp::Violation>,
+    ) {
+        let _ = (connection_id, violations);
+    }
+
+    /// The messages for its console its DOM has since the last ask, in
+    /// order (`dom::Dom::take_console_notes`): what its thread prints.
+    fn take_console_notes(&mut self) -> Vec<dom::ConsoleNote> {
+        Vec::new()
     }
 
     /// A module worker's script graph (HTML's "fetch a module worker

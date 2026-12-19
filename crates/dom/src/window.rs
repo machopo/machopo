@@ -47,9 +47,6 @@ pub struct Window {
     pub(crate) local_storage: Member<crate::Storage>,
     pub(crate) session_storage: Member<crate::Storage>,
     pub(crate) storage_events: LocalExternal<Cell<Vec<crate::StorageEventInfo>>>,
-    /// The `securitypolicyviolation` events queued at its document, in
-    /// order (`csp`); taken and put back.
-    pub(crate) csp_violations: LocalExternal<Cell<Vec<crate::SecurityPolicyViolationEventValues>>>,
     pub(crate) navigation_timing: LocalExternal<Cell<Option<Box<crate::NavigationTiming>>>>,
     /// The `hashchange`s queued, their URLs before and after, in order
     /// (`history`'s `queue_hash_change`); taken and put back.
@@ -197,7 +194,7 @@ pub enum ElementTaskKind {
     /// element).
     Storage(crate::StorageEventInfo),
     /// A `securitypolicyviolation` event fired at the document (the
-    /// task's element).
+    /// task's element), or at a worker's global (a task of no element's).
     SecurityPolicyViolation(Box<crate::SecurityPolicyViolationEventValues>),
     /// A step of a `FileReader`'s read (the task's target), of the read the
     /// number names (`Cx::file_reader_reading`).
@@ -399,7 +396,6 @@ impl<'gc> Cx<'_, 'gc> {
                 local_storage: None,
                 session_storage: None,
                 storage_events: LocalExternal::new(Cell::new(Vec::new())),
-                csp_violations: LocalExternal::new(Cell::new(Vec::new())),
                 navigation_timing: LocalExternal::new(Cell::new(None)),
                 hash_changes: LocalExternal::new(Cell::new(Vec::new())),
                 listeners: None,
@@ -1008,9 +1004,8 @@ impl<'gc> Cx<'_, 'gc> {
                     .expect("a storage event queued with its task: a window's"),
             ),
             SECURITY_POLICY_VIOLATION => ElementTaskKind::SecurityPolicyViolation(Box::new(
-                self.context_window(context)
-                    .and_then(|window| self.take_csp_violation(window))
-                    .expect("a violation queued with its task: a window's"),
+                self.take_csp_violation(context)
+                    .expect("a violation queued with its task"),
             )),
             BLOB_READ => ElementTaskKind::BlobRead(data),
             WORKER_ERROR => ElementTaskKind::WorkerError(
