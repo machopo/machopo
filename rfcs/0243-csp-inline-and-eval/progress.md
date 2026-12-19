@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. inline 的 `<script>` 和 `<style>`：`site::csp` 的 inline 檢查和 hash、`dom` 的入口、違規的新欄位；`nonce` 的 slot、nonceable、隱藏 | 做完，等審核 | 2026-12-19 |
-| 2. 屬性和 `javascript:`：事件屬性、`style` 屬性、`javascript:` URL、`'unsafe-hashes'` | 還沒開始 | |
+| 2. 屬性和 `javascript:`：事件屬性、`style` 屬性、`javascript:` URL、`'unsafe-hashes'` | 做完，等審核 | 2026-12-19 |
 | 3. `eval` 和 wasm：V8 的兩個 callback、字串的 timer，文件和 worker | 還沒開始 | |
 | 4. `base-uri`；收 WPT；收尾 | 還沒開始 | |
 
@@ -20,8 +20,9 @@
 | 項目 | 怎麼驗證 |
 | --- | --- |
 | 1. inline 的 `<script>`（classic、module）和 `<style>` 照 `script-src-elem`、`style-src-elem` 查：`'unsafe-inline'`、nonce、hash、`'strict-dynamic'`（第 1 步） | `cargo test -p site --lib csp::`（inline 的五條規則、三種演算法、要算哪幾種 digest、console 的字）；`cargo test -p dom_js --test it csp::`（`an_inline_script_runs_only_as_its_documents_policy_lets_it`、`strict_dynamic_and_report_only_let_an_inline_script_run`、`an_inline_style_its_policy_refuses_has_no_sheet_and_an_error`、`inline_content_the_parser_made_is_told_where_it_is`）；`cargo test -p html --test it sink::`（parser 的 `<style>` 等文字收完才查）；WPT 的 `script-src/`、`style-src/`、`default-src/`、`script-src-attr-elem/` |
+| 2. 事件屬性照 `script-src-attr`、`style` 屬性照 `style-src-attr`、`javascript:` URL 照 `script-src-elem` 查；hash 要有 `'unsafe-hashes'` 才算（第 2 步） | `cargo test -p site --lib csp::`（三種新的 inline 的指令、nonce 不算、`'strict-dynamic'`、`a_hash_lets_an_attribute_or_a_url_be_with_unsafe_hashes`、console 的字和 `'unsafe-hashes'` 的提醒）；`cargo test -p dom_js --test it csp::`（`an_event_handler_attribute_is_asked_as_it_is_set`、`an_event_handler_is_asked_of_script_src_attr_once`、`an_event_handler_set_without_asking_is_asked_as_it_is_compiled`、`the_parsers_event_handler_is_refused_as_it_is_set`、`a_style_attribute_its_policy_refuses_has_no_declarations`、`the_parsers_style_attribute_is_told_where_it_is`、`a_javascript_url_is_asked_as_it_starts_and_as_it_runs`、`an_iframes_javascript_src_is_asked_of_its_documents_policy`）；`window_open::window_open_to_a_javascript_url_its_openers_policy_refuses_goes_nowhere`；WPT 的 `script-src-attr-elem/`、`style-src-attr-elem/`、`unsafe-hashes/`（新視窗的 `javascript:` 的六份除外）、`navigation/`、`style-src/` 的 `style` 屬性的、`script-src/` 的事件屬性和 `javascript:` 的 |
 | 4. `nonce` 是元素的內部 slot，header 的 policy 在時清掉屬性；有 dangling markup 跡象的不算（第 1 步） | `dom_js` 的 `csp::a_nonce_is_hidden_from_the_attribute_and_kept`、`a_nonce_of_a_script_an_attribute_may_have_swallowed_counts_for_nothing`、`a_nonce_the_parser_merges_into_the_body_is_hidden`、`scripts::a_scripts_requests_carry_its_nonce_and_parser_metadata`；`html` 的 `sink::a_nonce_of_an_element_markup_may_have_swallowed_counts_for_nothing`；`dom_api` 的 `link_style::a_sheet_its_documents_policy_refuses_is_handed_over_refused`；WPT 的 `nonce-hiding/`（MathML 和 SVG `<script>` 的除外）、`script-src/non-nonceable-elements.html` |
-| 6. inline 的違規發在元素上，`blockedURI` 是 `inline`，`sample`；送出去的報告帶同樣的值（第 1 步的 inline 部分） | `dom_js` 的 `csp::a_violation_by_an_element_gone_is_told_at_its_document`、`inline_violations_are_reported_once_each`；`site` 的 `an_inline_violation_has_a_sample_with_report_sample`；`protocol` 的 `an_inline_violation_doesnt_cross`；WPT 的 `securitypolicyviolation/` 的 `*-sample*`、`targeting-for-inline-*`，`reporting/` 的 `report-uri-*` |
+| 6. inline 的違規發在元素上，`blockedURI` 是 `inline`，`sample`；送出去的報告帶同樣的值（第 1 步的 inline 部分，第 2 步的屬性和 `javascript:`） | `dom_js` 的 `csp::a_violation_by_an_element_gone_is_told_at_its_document`、`inline_violations_are_reported_once_each`；第 2 步的 `dom_js` 的 `csp::` 的測試的違規的目標（元素、不在文件裡的在 document、iframe 的 `src` 的在 iframe）和位置（parser 的事件屬性沒有、parser 的 `style` 屬性是 parser 的行）；`site` 的 `an_inline_violation_has_a_sample_with_report_sample`；`protocol` 的 `an_inline_violation_doesnt_cross`；WPT 的 `securitypolicyviolation/` 的 `*-sample*`、`targeting-for-inline-*`（script 設的事件屬性的位置除外，第 3 步），`reporting/` 的 `report-uri-*` |
 
 ## 做過的檢查
 
@@ -42,3 +43,21 @@
   - `html/semantics/scripting-1/the-script-element/module/dynamic-import/` 的 3 個新的失敗不是這次的改動造成的（沒有在 `main` 上重跑確認，依據是程式）：字串的 `setTimeout` 編譯時不帶 nonce（`dom_js` 的 `listeners.rs` 從來沒帶），裡面的 `import()` 被只准 nonce 的 `script-src` 擋（`string-compilation-nonce-classic`、`-module`）；`code-cache-nonce.html` 第二、三個 frame 的 `new Function` 的 `import()` 不帶自己 frame 的 nonce，原因還沒查。`import()` 的 CSP 檢查是 RFC 0239 加的，那時沒跑這個目錄，`.ini` 一直是舊的。標成預期失敗、附註解，記進 `docs/limitations.md`，第 3 步做字串的 timer 時一起看（README 的「待決定」）。同一個目錄的事件屬性的兩項跟著變成通過（`import()` 被擋，是規範要的）。
 - **做到一半改的設計**（都改在 README 原本的段落）：被擋的 `<style>` 發 `error`（Chromium 和 WPT）；nonceable 的屬性檢查只對 script（規範；`<link` 也在規範裡，草稿寫成 Blink 才有，不對）；IDL 的 `nonce` 不要求有屬性（Chromium）；`type` 不是 CSS 的 `<style>` 不查；parser 做的 `<style>` 只在文件有 policy 時等文字收完；測試計畫拿掉每段量 `blink-perf`（和專案量測的規則不合）。
 - **跑過的檢查**：`sanity.py` 的 `deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs`；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace`：8546 個通過、0 個失敗、2 個略過。`test.py boundary` 沒跑：`protocol` 只改了型別的轉換（inline 的違規不轉成要過邊界的值），訊息的格式和 Browser 收訊息的程式沒變。
+
+### 第 2 步（2026-12-19，macOS、Apple Silicon）
+
+- **新的測試**：`site` 的 `a_hash_lets_an_attribute_or_a_url_be_with_unsafe_hashes`，另外 7 個 inline 的測試加上三種新的（指令、nonce 不算、`'strict-dynamic'`、要算的 digest、console 的字和 `'unsafe-hashes'` 的提醒、事件屬性和 URL 的訊息不算 digest）；`dom_js` 的 `csp::` 8 個（事件屬性設定時查、`script-src-attr` 和 report-only 只說一次、設定時沒問的編譯時查、parser 的事件屬性；被擋的 `style` 屬性沒有宣告、CSSOM 和複製、parser 的 `style` 屬性的位置和 user agent 的 shadow tree；`javascript:` 的兩次檢查和 decode、iframe 的 `src`、父頁的 policy 擋子 frame 的導覽）和 `window_open::window_open_to_a_javascript_url_its_openers_policy_refuses_goes_nowhere`。`dom` 的 `events::` 跟著 `set_uncompiled_handler` 多一個參數。
+- **Mutation test**（`mutate-2.toml`，32 條）：第一輪（`--keep-going`）沒抓到三條：
+  - 複製的、沒有視窗的文件裡的事件屬性設定時就查：測試裡 `<template>` 的 `innerHTML` 寫的屬性在 machopo 是用有視窗的文件設的，設定時本來就查了；複製的那個的違規事件在 task 裡發，那時元素已經連上了，看目標分不出是設定時還是編譯時查的。改成 `createHTMLDocument` 的文件和複製，設定之後、編譯之前才加 policy：沒問過的在編譯時被擋，mutant 讓它們照跑。
+  - user agent 的 shadow tree 裡的 `style` 屬性也查：測試頁不做樣式更新，文字欄的 shadow tree 沒建，placeholder 的 `style` 沒設過；測試裡呼叫 `create_scheduled_shadow_trees`。
+  - 之後重跑這三條和相關的三條：都抓到。`cargo fmt` 之後一條的 `from` 對不上，改了重跑，抓到。32 條都抓到。
+- **WPT**（`content-security-policy/` 的 `script-src-attr-elem/`、`style-src-attr-elem/`、新收的 `unsafe-hashes/`、`navigation/`、`securitypolicyviolation/`、`style-src/`、`script-src/`、`reporting/`、`default-src/`、`generic/`、`meta/`、`nonce-hiding/`、`reporting-api/`、`frame-src/`、`inheritance/`）：
+  - 24 份 `.ini` 整份刪掉、4 份改小，新收的 `unsafe-hashes/` 24 份裡 18 份通過。
+  - 新的預期失敗：
+    - `unsafe-hashes/` 的 6 份逾時：新視窗（`window.open`、`target=_blank`）的 `javascript:` 不跑，machopo 交給 Browser 載入。之前就是這樣，`docs/limitations.md` 沒寫，補上。
+    - `style-src/inline-style-allowed-while-cloning-objects.sub.html` 的 19、20 和「non-HTML namespace」：Chromium 的 `-expected.txt`（2026-12-19 讀）一樣失敗，訊息逐字相同。被擋的 `style` 屬性留著、沒有宣告，和測試要的互相矛盾（第 12 項要 `ops.style.background` 是空的，第 19 項要它算出來的背景是紫色）。
+    - `securitypolicyviolation/targeting-for-inline-handler-on-subframe-element.html` 從整份一項的 FAIL 變成行和列的四項 FAIL：script 設的事件屬性的違規沒有位置（第 3 步）。其他的 `targeting-for-inline-handler-*` 一樣停在行號。
+  - `inheritance/` 的 6 份（blob、data 的 iframe 裡被擋的 inline `<script>` 的報告）通過：第 1 步做的，那時沒跑這個目錄。
+  - 不更新預期再跑一次，加上 `html/webappapis/scripting/events/`、`html/browsers/browsing-the-web/navigating-across-documents/`、`dom/nodes/`：CSP 的目錄沒有非預期的結果。另外 6 項非預期的通過不是這次的改動：`dom/nodes/` 的 5 份和 `failure-check-sequence.https.html` 的 `.ini` 是之前沒更新的，例如 `remove-unscopable.html` 的是 11 月的初始 commit 留下的，unscopables 在 12 月 15 日做了。一起更新。
+- **做到一半改的設計**：RFC 的 `javascript:` 寫明違規發在被導覽的 iframe 上（Chromium 的 `DeprecatedLocalOwner()`），新視窗的只查 opener 的。
+- **跑過的檢查**：`sanity.py` 的 `deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs`；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --no-fail-fast`：8556 個通過、0 個失敗、2 個略過。第一次跑（沒有 `--no-fail-fast`）停在 `shell` 的 `webdriver::frames_of_another_site_are_worked_in`，單獨重跑三次都通過，是之前幾份 RFC 記過的負載下的不穩定。`test.py boundary` 沒跑：沒有改跨 process 的訊息。

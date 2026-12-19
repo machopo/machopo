@@ -131,6 +131,10 @@ pub(crate) const TOP_LAYER_SEEN: u32 = 1 << 20;
 /// a document with a policy from its response is looked at for one to hide,
 /// and what is cloned for a nonce to copy (`csp`).
 pub(crate) const NONCES_SEEN: u32 = 1 << 21;
+/// A `style` attribute was refused by its document's policies: what is
+/// cloned, and parsed for its declarations, is looked at for the refusal
+/// (`csp`).
+pub(crate) const STYLE_ATTRIBUTES_BLOCKED_SEEN: u32 = 1 << 22;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio

@@ -997,8 +997,13 @@ pub(crate) fn open_new_window<H: ScriptHost>(
         }
         // HTML's: a new one to a URL that matches `about:blank` stays at
         // its initial `about:blank`, no `load` fired (Blink commits it in
-        // place).
-        if let Some(url) = url.filter(|url| !url_matches_about_blank(url)) {
+        // place); one to a `javascript:` URL its opener's policies refuse
+        // too.
+        if let Some(url) = url.filter(|url| {
+            !url_matches_about_blank(url)
+                && (url.scheme() != "javascript"
+                    || crate::history::initiator_allows_javascript_url(cx, opener_doc, None, url))
+        }) {
             let navigation = match post_data {
                 Some(post) => dom::FrameNavigation::Post {
                     url: url.into(),

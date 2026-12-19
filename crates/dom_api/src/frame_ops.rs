@@ -112,6 +112,20 @@ pub fn navigate_child<H: ScriptHost>(
             return match here? {
                 crate::NavigationHere::Fragment(url) => Some(url),
                 crate::NavigationHere::JavaScript(url) => {
+                    // Its iframe's document's policies refuse it: it goes
+                    // nowhere.
+                    let allowed = dom.mutate(|cx| {
+                        let owner_document = cx.document_of(owner.get(cx.gc));
+                        crate::history::initiator_allows_javascript_url(
+                            cx,
+                            owner_document,
+                            Some(frame_document.get(cx.gc)),
+                            &url,
+                        )
+                    });
+                    if !allowed {
+                        return None;
+                    }
                     dom.mutate(|cx| cx.set_frame_navigating(frame_document.get(cx.gc), true));
                     if let Some(found) = frames.get_mut(id) {
                         found.navigation = Some(Pending::Here(url));

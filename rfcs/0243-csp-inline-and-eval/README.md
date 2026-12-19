@@ -83,9 +83,9 @@ Content-Security-Policy: script-src 'nonce-abc' 'strict-dynamic'; style-src 'sel
 
 - **`<script>`**：`dom_api` 的 `prepare_script`，在決定是 inline 之後、交出 `Prepared::Inline` 或排 inline module 之前（HTML 的「prepare the script element」；Blink 的 `ScriptLoader::PrepareScript`）。被擋的什麼都不發生（不發 `error`），元素照樣記成 already started。
 - **`<style>`**：sheet 是用到時才做的（`dom` 的 `owner_sheet`），而且同一份文件裡文字一樣的 `<style>` 共用內容。查在規範的「update a style block」的時候（已決定第 5 條）：連進文件、連著時子節點或 `type` 變了、parser 做完它的 children；parser 還沒做完的不查。結果記在元素上，`owner_sheet` 只看結果，所以檢查在共用的快取之前（RFC 0238 第 6 條的規則：先於幾份東西共用的）。被擋的沒有 sheet（`sheet` 是 `null`），每被擋一次就在元素上排一個 `error`（2026-12-19 做第 1 段時改：原本寫不發，因為規範在這條路上沒有；但 Chromium 發，WPT 的 `style-src-error-event-fires`、`style-src-inline-style-nonce-blocked-error-event` 等的就是它）。准的照舊不發 `load`（machopo 的 `<style>` 本來就不發，不在這份）。`type` 不是 CSS 的不查（規範先看 `type`；Chromium 不論 `type` 都查）。parser 做的 `<style>` 只在文件已經有 policy 時等它的文字收完，等的時候沒有 sheet（Chromium 一律等；沒有 policy 的頁面照舊，行為不變）。`textContent` 換掉文字是「先拿掉、再放進」兩次子節點的變動，各查一次（DOM 的 replace all；Chromium 對只有一個文字子節點的改成直接改 data，只查一次）。
-- **事件屬性**：照 HTML 在屬性設定時查（`dom` 的 `handler_attribute_changed`），被擋的不留 handler；Blink 是第一次要編譯時才查（`JSEventHandlerForContentAttribute::GetCompiledHandler`）。第 2 段開始時定。
-- **`style` 屬性**：屬性被設定時查（parser、`setAttribute`），複製節點時不查（WPT 的 `inline-style-allowed-while-cloning-objects`）；被擋的屬性照樣在，只是不產生宣告。`el.style` 的 CSSOM 寫回屬性不查。
-- **`javascript:` URL**：`dom_api` 的 `run_javascript_urls`，執行之前（它不經過 Browser）。
+- **事件屬性**：屬性被設定時查（parser、`setAttribute`；`dom` 的 `handler_attribute_changed`），被擋的不設 handler、舊的留著（HTML 的 attribute change steps；Chromium 的 `ShouldBlockInlineScriptAttributeSet`）。設定時沒查到的（複製來的、在沒有視窗的文件裡設的）第一次編譯時查（`dom_js` 的 `compile_event_handler`；Chromium 的 `GetCompiledHandler`），被擋的當成 null（已決定第 8 條）。違規不帶來源位置（Chromium 傳 `BelowRangePosition`，WPT 的 `targeting-for-inline-handler-in-markup.html` 要行號 0）；script 設的帶正在跑的 script 的位置，第 3 段做。
+- **`style` 屬性**：屬性被設定時查（parser、`setAttribute`），複製節點時不查（WPT 的 `inline-style-allowed-while-cloning-objects`；Chromium 的 `kByCloning`）；被擋的屬性照樣在，元素沒有任何 inline 的宣告，之前的也不留（已決定第 9 條），記在元素上，`inline_style` 看到就不解析。`el.style` 的 CSSOM 寫回屬性不查，寫回之後被擋的記號清掉。parser 設的帶文件的 URL 和 parser 的行（Chromium 用 parser 當時的位置）。
+- **`javascript:` URL**：查兩次（已決定第 10 條）。導覽開始時，在排進被導覽的文件的 task 之前，查發起導覽的文件的 policy，違規發在發起的文件，被導覽的是它裡面的 iframe 時發在那個 iframe 上（Chromium 的 `FrameLoader::AllowRequestForThisFrame` 呼叫 origin window 的 `AllowInlineJavascriptUrl`，元素是 `DeprecatedLocalOwner()`）；`dom_api` 的 `run_javascript_urls` 執行每一個之前，再查被導覽的文件自己的 policy，違規發在它那裡（Chromium 的 `CheckAndGetJavascriptUrl`）。兩次都對 percent-decode 過、含 `javascript:` 的整個 URL（Chromium 的 `DecodeUrlEscapeSequences`）。iframe 的 `src` 是 `javascript:` 時發起的是 iframe 的文件。`window.open` 和 `target=_blank` 的新視窗的只查 opener 的：machopo 把新視窗的 `javascript:` 交給 Browser 載入，本來就不跑（2026-12-19 做第 2 段時發現，記在 `docs/limitations.md`，不在這份）。
 - **`eval` 和 wasm**：下面。
 - **`<base>`**：`dom` 的 base URL 重算時（`crates/dom/src/base.rs`），第一個有 `href` 的 `<base>` 解析出來的 URL 不合 `base-uri` 就用 fallback 的 base URL（Blink 的 `Document::ProcessBaseElement`）。`base-uri` 沒有 fallback。
 
@@ -155,7 +155,7 @@ Content-Security-Policy: script-src 'nonce-abc' 'strict-dynamic'; style-src 'sel
 
 - **一個函式吃種類、元素、內容、nonce**：Blink 的 `ContentSecurityPolicy::AllowInline`；每份 policy 先比 hash，再走 nonce、`'strict-dynamic'`、`'unsafe-inline'`。**照做**。
 - **`eval`**：context 關掉、由 callback 放行，report-only 也一樣；文件和 worker 同一組 callback。**照做**。
-- **事件屬性第一次編譯時才查**（Blink）：規範是設定時。第 2 段開始時定。
+- **事件屬性設定時查，沒查到的編譯時查**（Chromium）：設定時的檢查以前只在編譯時（`GetCompiledHandler`），後來加在設定屬性時（`CheckCSPOnInlineScriptAttributeSet`，2026-12-19 讀的時候是 `stable`），編譯時的那一個留著。**照做**（已決定第 8 條）。草稿原本寫「Blink 只在編譯時查」，是照舊的讀法。
 - **字串的 timer 在呼叫時查**：`scheduled_action.cc` 沒有讀到（404），依據是 WPT。
 
 ## 已決定的事項
@@ -199,13 +199,28 @@ Content-Security-Policy: script-src 'nonce-abc' 'strict-dynamic'; style-src 'sel
    - 為什麼：Chromium 的鍵是整份報告的字串（`ShouldSendViolationReport`），`script-sample` 在裡面；它有、這裡沒有的其他欄位（`referrer`、`status-code`）在一份文件裡不變。
    - 不選「不加」：沒有位置的 inline 違規（script 做的元素）不管內容是什麼都只送第一份。
 
+第 2 段開始時，2026-12-19，使用者決定（依據在 `details.md` 的「第 2 段開始時讀的」）。
+
+8. **事件屬性在設定時查，設定時沒查到的第一次編譯時查**：parser 和 `setAttribute` 設的當場查，被擋的不設 handler；複製來的和在沒有視窗的文件裡設的（`DOMParser`、`<template>` 的內容），第一次要編譯時照它當時的文件的 policy 查。
+   - 為什麼：規範（HTML 的 attribute change steps）和 Chromium 現在都在設定時查；WPT 的 `securitypolicyviolation/targeting-for-inline-handler-*` 要它（parser 做的 `onclick` 沒有被點也要有違規、違規在搬到別的文件之前就排了）。Chromium 編譯時的檢查還在，擋的是設定時沒有 policy 可問的那些：`<template>` 或 `DOMParser` 裡寫的 `onerror` 被搬進頁面之後，只靠設定時查會照跑。
+   - 不選「只在設定時查」（規範）：上面那條路繞得過 CSP。
+   - 不選「只在編譯時查」（Chromium 以前、WebKit）：WPT 的 `targeting-for-inline-handler-*` 失敗，違規的時間跟著事件什麼時候發。
+
+9. **被擋的 `style` 屬性一條宣告都不套用**，之前的（`el.style` 設的、hash 對得上的舊值）也不留（Firefox 的 `nsStyledElement::ParseStyleAttribute`）。
+   - 為什麼：machopo 的 `style` 屬性是用到時才解析的，被擋只要在元素上記一下；規範寫的是這個值裡的規則不套用，元素的宣告就是屬性的值解析出來的。
+   - 不選「留著之前的」（Chromium 的 `StyleAttributeChanged`：被擋就不呼叫 `SetInlineStyleFromString`）：換掉屬性之前要先把舊的值解析好存著，多一個要跟著失效的狀態。兩者只在先有准的宣告、再設一個被擋的值時不同，WPT 沒有測。
+
+10. **`javascript:` URL 查發起導覽的文件和被導覽的文件的 policy，發起的先查**。
+   - 為什麼：Chromium（導覽開始時查 origin window 的，執行時再查自己的）和 Firefox 都這樣（WPT 的 `navigation/to-javascript-parent-initiated-check-csp-order.html` 的註解）；WPT 的 `navigation/to-javascript-parent-initiated-*` 三份兩邊都測，也要發起的先查。
+   - 不選「只查發起的」（CSP3 的 4.2.4 用導覽的 policy container）：`to-javascript-parent-initiated-child-csp.html` 的子頁 `script-src 'none'` 的幾項失敗。
+   - 不選「只查被導覽的」：父頁的 policy 擋不住它導覽子頁到 `javascript:`，`to-javascript-parent-initiated-parent-csp.html` 失敗。
+
 ## 待決定
 
-開始之前要定的都定了（已決定的事項第 1 到 3 條），第 1 段的也定了（第 5 到 7 條）。
+開始之前要定的都定了（已決定的事項第 1 到 3 條），第 1 段的也定了（第 5 到 7 條），第 2 段的也定了（第 8 到 10 條）。
 
 各段開始時才定的：
 
-- 第 2 段：事件屬性在設定時查（規範）還是第一次編譯時查（Blink）。
 - 第 3 段：`EvalError` 和 `CompileError` 的字要不要和 Chrome 一樣（要的話 rusty_v8 的 fork 加兩個函式、發新的 release）；wasm component script 要不要 `'wasm-unsafe-eval'`；`eval` 的違規的來源位置；字串的 timer 編譯時要不要帶呼叫它的 script 的 fetch options（nonce），讓裡面的 `import()` 照規範帶 nonce（2026-12-19 第 1 段跑 WPT 時看到現在不帶：`string-compilation-nonce-*.html`；同一個外部 script 在幾個 frame 裡載入時 `new Function` 的 `import()` 也不帶自己 frame 的 nonce，`code-cache-nonce.html`，一起查）。
 
 ## 之後的可能

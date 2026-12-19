@@ -1254,3 +1254,253 @@ fn a_nonce_the_parser_merges_into_the_body_is_hidden() {
         ",secret,,secret"
     );
 }
+
+/// An event handler attribute is asked of its document's policy as it is
+/// set (`script-src-attr`): one refused isn't the handler, which stays as
+/// it was (an IDL attribute's function here), and is told whether or not
+/// its event ever fires, nowhere (a script set it); a hash of it counts
+/// with `'unsafe-hashes'`, of an element not in the document too.
+#[test]
+fn an_event_handler_attribute_is_asked_as_it_is_set() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval(
+        "meta(\"script-src 'nonce-abc' 'unsafe-hashes' \
+           'sha256-QiN+QjvRibImKZfRLE+3QYCGUQS4drSk6oCRYwSoMTY='\"); \
+         var d = document.body.appendChild(document.createElement('div')); \
+         d.setAttribute('onclick', 'ran.push(1)'); var none = d.onclick === null; \
+         d.onclick = () => ran.push('idl'); d.setAttribute('onclick', 'ran.push(2)'); d.click(); \
+         var e = document.createElement('div'); e.setAttribute('onclick', 'ran.push(3)'); e.click(); \
+         ran.push(none); 0",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "idl,3,true");
+    assert_eq!(
+        told(&mut page),
+        ["DIV inline script-src-attr enforce \"\"  0 0"; 2].join("|")
+    );
+    let console = console(&mut page);
+    assert_eq!(console.len(), 2);
+    assert!(
+        console[0]
+            .1
+            .starts_with("Executing inline event handler violates"),
+        "{console:?}"
+    );
+}
+
+/// What lets an event handler be is `script-src-attr`'s, not
+/// `script-src-elem`'s; a report-only policy's refusal is told once, as
+/// it is set, not again as it is compiled.
+#[test]
+fn an_event_handler_is_asked_of_script_src_attr_once() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval(
+        "meta(\"script-src 'none'; script-src-attr 'unsafe-inline'\"); \
+         var d = document.body.appendChild(document.createElement('div')); \
+         d.setAttribute('onclick', 'ran.push(1)'); d.click(); 0",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "1");
+    assert_eq!(told(&mut page), "");
+
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(&mut page, "script-src 'none'", Disposition::Report);
+    page.eval(
+        "var d = document.body.appendChild(document.createElement('div')); \
+         d.setAttribute('onclick', 'ran.push(1)'); d.click(); d.click(); 0",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "1,1");
+    assert_eq!(
+        told(&mut page),
+        "DIV inline script-src-attr report \"\"  0 0"
+    );
+}
+
+/// An event handler not asked of its document's policy as it was set, a
+/// clone's or one set where no window shows the document (one
+/// `createHTMLDocument` made), is asked as it is first compiled, of the
+/// document it is in then: here one a `<meta>` gave a policy after they
+/// were set. Refused, it is null from then on.
+#[test]
+fn an_event_handler_set_without_asking_is_asked_as_it_is_compiled() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval(
+        "var w = document.implementation.createHTMLDocument('').createElement('div'); \
+         w.setAttribute('onclick', 'ran.push(1)'); \
+         var c = document.createElement('div'); c.setAttribute('onclick', 'ran.push(2)'); \
+         var k = c.cloneNode(); \
+         meta(\"script-src 'nonce-abc'\"); \
+         document.body.append(w, k); w.click(); w.click(); k.click(); k.click(); \
+         ran.push(w.onclick === null, k.onclick === null); 0",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "true,true");
+    assert_eq!(
+        told(&mut page),
+        ["DIV inline script-src-attr enforce \"\"  0 0"; 2].join("|")
+    );
+}
+
+/// The parser's event handler attribute is refused whether or not its
+/// event fires, and told nowhere, as Chromium tells it (WPT's
+/// `targeting-for-inline-handler-in-markup.html` wants line 0).
+#[test]
+fn the_parsers_event_handler_is_refused_as_it_is_set() {
+    let mut page = crate::document_write::Page::load(
+        "<!DOCTYPE html><meta http-equiv=content-security-policy \
+         content=\"script-src 'nonce-abc'\">\n\
+         <script nonce=abc>var told = []; addEventListener('securitypolicyviolation', \
+           e => told.push([e.target.nodeName, e.effectiveDirective, e.sourceFile, \
+             e.lineNumber, e.columnNumber].join(' ')));\
+         </script>\n\n<a onclick=\"void 0\"></a>",
+    );
+    page.tasks();
+    assert_eq!(
+        page.eval("told.join('|') + ' ' + (document.querySelector('a').onclick === null)"),
+        "A script-src-attr  0 0 true"
+    );
+}
+
+/// A `style` attribute its document's policy refuses (`style-src-attr`)
+/// gives its element no declarations, not even those it had (CSSOM's,
+/// one let be before); the attribute stays. CSSOM's are let be, and
+/// written to the attribute; a hash counts with `'unsafe-hashes'`. A
+/// clone has the original's lot, unasked.
+#[test]
+fn a_style_attribute_its_policy_refuses_has_no_declarations() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval(
+        "meta(\"style-src 'self' 'unsafe-hashes' \
+           'sha256-HLYQotPQVFHlyWBffjUNhxiEp+gC3dhxk60JPorML7M='\"); \
+         var d = document.body.appendChild(document.createElement('div')); \
+         function at(e) { ran.push(e.style.color + '/' + e.getAttribute('style')); } \
+         d.setAttribute('style', 'color: red'); at(d); \
+         d.style.color = 'blue'; at(d); \
+         d.setAttribute('style', 'color: green'); at(d); \
+         d.setAttribute('style', 'color: red'); at(d); \
+         var k = d.cloneNode(); at(k); \
+         d.style.color = 'blue'; at(d.cloneNode()); \
+         d.removeAttribute('style'); d.setAttribute('style', 'color: green'); at(d); 0",
+    );
+    turn(&mut page);
+    assert_eq!(
+        ran(&mut page),
+        "/color: red,blue/color: blue;,green/color: green,/color: red,/color: red,\
+         blue/color: blue;,green/color: green"
+    );
+    assert_eq!(
+        told(&mut page),
+        ["DIV inline style-src-attr enforce \"\"  0 0"; 2].join("|")
+    );
+    let console = console(&mut page);
+    assert!(
+        console[0].1.starts_with(
+            "Applying inline style violates the following Content Security Policy directive 'style-src 'self'"
+        ),
+        "{console:?}"
+    );
+}
+
+/// The parser's `style` attribute is told where the parser was; one in a
+/// user agent's shadow tree (a text field's placeholder's) isn't asked.
+#[test]
+fn the_parsers_style_attribute_is_told_where_it_is() {
+    let mut page = crate::document_write::Page::load(
+        "<!DOCTYPE html><meta http-equiv=content-security-policy \
+         content=\"script-src 'nonce-abc'; style-src 'none'\">\n\
+         <script nonce=abc>var told = []; addEventListener('securitypolicyviolation', \
+           e => told.push([e.target.nodeName, e.effectiveDirective, e.sourceFile, \
+             e.lineNumber, e.columnNumber].join(' ')));\
+         </script>\n\n<p style=\"color: red\"></p><input placeholder=x>",
+    );
+    // What a style update makes first: the field's shadow tree, its
+    // placeholder's `style` set, then set again as its value is.
+    page.with_document(|cx, _| cx.create_scheduled_shadow_trees());
+    page.tasks();
+    page.eval("(document.querySelector('input').value = 'y', 0)");
+    page.with_document(|cx, _| cx.create_scheduled_shadow_trees());
+    page.tasks();
+    assert_eq!(
+        page.eval("told.join('|') + ' ' + document.querySelector('p').style.color"),
+        "P style-src-attr https://example.test/a/ 4 1 "
+    );
+}
+
+/// A `javascript:` URL is asked of the policy of the document that
+/// navigates as the navigation starts, and of the one navigated's as it
+/// runs (here the same document, which a `<meta>` gave a policy between
+/// the two): the URL percent-decoded, `javascript:` and all, its hash with
+/// `'unsafe-hashes'`. One refused doesn't run.
+#[test]
+fn a_javascript_url_is_asked_as_it_starts_and_as_it_runs() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval(
+        "meta(\"script-src 'nonce-abc' 'unsafe-hashes' \
+           'sha256-2nNNz5hGQsxM5i9ojLEEwOjmmO/MNANm4LEfjwKgnug='\"); \
+         location.href = 'javascript:ran.push(1)'; \
+         var a = document.body.appendChild(document.createElement('a')); \
+         a.href = 'javascript:ran.push(2)'; a.click(); \
+         location.href = 'javascript:ran.push(%33)'; 0",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "3");
+    assert_eq!(
+        told(&mut page),
+        ["#document inline script-src-elem enforce \"\"  0 0"; 2].join("|")
+    );
+    let console = console(&mut page);
+    assert!(
+        console[0]
+            .1
+            .starts_with("Running the JavaScript URL violates"),
+        "{console:?}"
+    );
+
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval("location.href = 'javascript:ran.push(4)'; meta(\"script-src 'none'\"); 0");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "");
+    assert_eq!(
+        told(&mut page),
+        "#document inline script-src-elem enforce \"\"  0 0"
+    );
+}
+
+/// An iframe's `javascript:` `src` its document's policy refuses goes
+/// nowhere, told at the iframe; one it lets be commits. A parent's policy
+/// refuses its child's navigation to one whatever the child's own (none
+/// here), told at the iframe too.
+#[test]
+fn an_iframes_javascript_src_is_asked_of_its_documents_policy() {
+    let mut engine = crate::frames::engine();
+    crate::frames::run(
+        &mut engine,
+        "document.documentElement.insertBefore(document.createElement('head'), document.body); \
+         var m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy'; \
+         m.content = \"script-src 'unsafe-hashes' \
+           'sha256-2nNNz5hGQsxM5i9ojLEEwOjmmO/MNANm4LEfjwKgnug='\"; document.head.appendChild(m); \
+         addEventListener('securitypolicyviolation', e => log.push(e.target.nodeName)); \
+         for (var src of ['javascript:ran.push(3)', 'javascript:ran.push(4)']) { \
+           var f = document.createElement('iframe'); f.src = src; document.body.appendChild(f); }",
+    );
+    let made = crate::frames::created(&mut engine, &[]);
+    let [(allowed, _), (refused, _)] = made[..] else {
+        panic!("{made:?}");
+    };
+    assert!(engine.take_commit_here(allowed).is_some());
+    assert_eq!(engine.take_commit_here(refused), None);
+    engine.run_all_due_tasks();
+    assert_eq!(crate::frames::log(&mut engine), "IFRAME");
+
+    engine.dom_mut().mutate(|cx| {
+        let document = dom_api::frame_tree::document(cx, refused).expect("its document");
+        cx.set_document_content_security_policies(document, Arc::from([]));
+    });
+    crate::frames::run(
+        &mut engine,
+        "f.contentWindow.location.href = 'javascript:parent.log.push(1)'",
+    );
+    engine.run_all_due_tasks();
+    assert_eq!(crate::frames::log(&mut engine), "IFRAME");
+}

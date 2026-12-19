@@ -28,6 +28,33 @@ pub(crate) fn compile_event_handler(
     if crate::listeners::stopped(scope.scope()) {
         return;
     }
+    // One its document's policies weren't asked of as it was set (cloning
+    // set it, or no window showed its document then) is asked of its
+    // document's now, refused as null (Blink's `GetCompiledHandler`'s
+    // `AllowInlineEventHandler`).
+    let refused = {
+        let (state, _) = scope.state_mut();
+        state.dom.mutate(|cx| {
+            let listener = cx.event_handler(target.get(cx.gc), event_type)?;
+            if cx.uncompiled_handler_asked(listener) {
+                return Some(false);
+            }
+            let (source, _, element) = cx.uncompiled_handler(listener)?;
+            Some(!cx.csp_allows_inline(
+                element,
+                site::csp::InlineType::ScriptAttribute,
+                &source.to_str(),
+                false,
+            ))
+        })
+    };
+    if refused == Some(true) {
+        let (state, _) = scope.state_mut();
+        state
+            .dom
+            .mutate(|cx| cx.remove_event_handler(target.get(cx.gc), event_type));
+        return;
+    }
     let found = {
         let (state, mut no_gc) = scope.state();
         // Allocates nothing: a read.

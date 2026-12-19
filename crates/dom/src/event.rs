@@ -192,13 +192,15 @@ pub struct Listener {
 
 /// An event handler of a content attribute not compiled yet (Blink's
 /// `JSEventHandlerForContentAttribute`): its source (the attribute's
-/// value, a reference counted), its line, and its element (whose scope,
-/// with its document's, it is compiled in; a `<body>`'s for its window).
+/// value, a reference counted), its line, its element (whose scope, with
+/// its document's, it is compiled in; a `<body>`'s for its window), and
+/// whether its document's policies were asked of it as it was set.
 #[derive(GcObject)]
 pub struct UncompiledHandler {
     source: LocalExternal<DomString>,
     line: Cell<u32>,
     element: Member<Node>,
+    asked: Cell<bool>,
 }
 
 /// `Event::flags`.
@@ -2109,6 +2111,7 @@ impl<'gc> Cx<'_, 'gc> {
         source: DomString,
         line: u32,
         element: NodeRef<'gc>,
+        asked: bool,
     ) {
         let listener = self.activate_handler(target, event_type);
         let uncompiled = self.gc.alloc_in(
@@ -2117,6 +2120,7 @@ impl<'gc> Cx<'_, 'gc> {
                 source: LocalExternal::new(source),
                 line: Cell::new(line),
                 element: Some(element),
+                asked: Cell::new(asked),
             },
         );
         listener.uncompiled.set(self.gc, Some(uncompiled));
@@ -2154,6 +2158,16 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// An event handler's listener's source, line and element, if it isn't
     /// compiled yet.
+    /// Whether `listener`'s uncompiled handler's document's policies were
+    /// asked of it as it was set (`handler_attribute_changed`): if not,
+    /// they are as it is compiled.
+    pub fn uncompiled_handler_asked(&self, listener: Gc<'gc, Listener>) -> bool {
+        listener
+            .uncompiled
+            .get(self.gc)
+            .is_some_and(|uncompiled| uncompiled.into_ref().asked.get())
+    }
+
     pub fn uncompiled_handler(
         &self,
         listener: Gc<'gc, Listener>,
@@ -2172,7 +2186,13 @@ impl<'gc> Cx<'_, 'gc> {
     /// HTML's attribute change steps of `element`'s event handler content
     /// attribute (`handler`'s, named for its type): set, the handler made
     /// an uncompiled one of the attribute's value, at the parser's line
-    /// (1 for script's); removed, deactivated. An HTML or SVG element's global
+    /// (1 for script's), unless its document's policies refuse it (it is
+    /// left as it was: HTML's steps return); removed, deactivated. Those
+    /// cloning set, or set in a document no window shows (whose policies
+    /// would be none: `DOMParser`'s, a `<template>`'s contents'), are asked
+    /// as they are first compiled instead (Blink's
+    /// `ShouldBlockInlineScriptAttributeSet`, then `GetCompiledHandler`'s
+    /// `AllowInlineEventHandler`). An HTML or SVG element's global
     /// handler is its own; a `<body>`'s or `<frameset>`'s window and
     /// window-reflecting ones are its document's window's, if it has one.
     /// Out of line and cold: an attribute's change pays the table's read
@@ -2205,13 +2225,27 @@ impl<'gc> Cx<'_, 'gc> {
         };
         match self.attribute_value_by_id(element, attribute) {
             Some(value) => {
+                let value = value.to_owned();
+                let asked = !self.changes.cloning.get()
+                    && self.window_of(self.document_of(element)).is_some();
+                if asked
+                    && !self.csp_allows_inline(
+                        element,
+                        site::csp::InlineType::ScriptAttribute,
+                        &value.to_str(),
+                        false,
+                    )
+                {
+                    return;
+                }
                 let line = self.changes.parser_line.get().max(1);
                 self.set_uncompiled_handler(
                     target,
                     handler.event_type,
-                    value.to_owned(),
+                    value,
                     line,
                     element,
+                    asked,
                 );
             }
             None => self.remove_event_handler(target, handler.event_type),

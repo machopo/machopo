@@ -1870,8 +1870,11 @@ impl<'gc> Cx<'_, 'gc> {
         if name == CLASS_ATTRIBUTE {
             self.class_changed(element);
         }
-        if element.flags.get() & HAS_INLINE_STYLE != 0 && name == STYLE_ATTRIBUTE {
-            self.inline_style_attribute_changed(element);
+        if name == STYLE_ATTRIBUTE {
+            self.style_attribute_changed(element, new);
+            if element.flags.get() & HAS_INLINE_STYLE != 0 {
+                self.inline_style_attribute_changed(element);
+            }
         }
         if element.more.get() & PRESENTATION_VALID != 0
             && name != CLASS_ATTRIBUTE
@@ -2003,6 +2006,11 @@ impl<'gc> Cx<'_, 'gc> {
             return None;
         }
         let value = self.attribute_value_by_id(element, names::local::STYLE)?;
+        // Its document's policies refused it: none. Not kept, so a refused
+        // one is looked at each time (they are few).
+        if self.style_attribute_blocked(element) {
+            return None;
+        }
         let mut block = CssPropertyValueSet::parse(&value.borrow().to_str());
         // Its `url()`s against its document's base URL, its document's URL
         // the referrer.
@@ -2080,6 +2088,9 @@ impl<'gc> Cx<'_, 'gc> {
             .inline_style
             .get()
             .set(Some(block));
+        // What CSSOM writes isn't asked of the policies: the attribute
+        // written from it isn't refused.
+        self.set_style_attribute_blocked(element, false);
         element
             .flags
             .set(element.flags.get() | HAS_INLINE_STYLE | STYLE_ATTRIBUTE_DIRTY);

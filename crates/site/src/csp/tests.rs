@@ -2287,15 +2287,41 @@ fn inline_refused(text: &str, kind: InlineType) -> bool {
 #[test]
 fn inline_content_is_asked_of_its_kinds_directive() {
     assert_eq!(InlineType::Script.directive(), Directive::ScriptSrcElem);
+    assert_eq!(InlineType::Navigation.directive(), Directive::ScriptSrcElem);
+    assert_eq!(
+        InlineType::ScriptAttribute.directive(),
+        Directive::ScriptSrcAttr
+    );
     assert_eq!(InlineType::Style.directive(), Directive::StyleSrcElem);
-    for (kind, directives) in [
+    assert_eq!(
+        InlineType::StyleAttribute.directive(),
+        Directive::StyleSrcAttr
+    );
+    for (kind, directives, not_of) in [
         (
             InlineType::Script,
             ["script-src-elem", "script-src", "default-src"],
+            "img-src 'none'; script-src-attr 'none'; style-src-attr 'none'",
+        ),
+        (
+            InlineType::Navigation,
+            ["script-src-elem", "script-src", "default-src"],
+            "img-src 'none'; script-src-attr 'none'; style-src-attr 'none'",
+        ),
+        (
+            InlineType::ScriptAttribute,
+            ["script-src-attr", "script-src", "default-src"],
+            "img-src 'none'; script-src-elem 'none'; style-src-attr 'none'",
         ),
         (
             InlineType::Style,
             ["style-src-elem", "style-src", "default-src"],
+            "img-src 'none'; script-src-attr 'none'; style-src-attr 'none'",
+        ),
+        (
+            InlineType::StyleAttribute,
+            ["style-src-attr", "style-src", "default-src"],
+            "img-src 'none'; script-src-attr 'none'; style-src-elem 'none'",
         ),
     ] {
         for (at, name) in directives.iter().enumerate() {
@@ -2320,13 +2346,7 @@ fn inline_content_is_asked_of_its_kinds_directive() {
             assert_eq!(violation.effective_directive, kind.directive());
             assert_eq!(violation.blocked, Blocked::Inline);
         }
-        assert!(
-            !inline_refused(
-                "img-src 'none'; script-src-attr 'none'; style-src-attr 'none'",
-                kind
-            ),
-            "{kind:?} isn't of these"
-        );
+        assert!(!inline_refused(not_of, kind), "{kind:?} isn't of these");
     }
     assert!(!inline_refused("script-src 'none'", InlineType::Style));
     assert!(!inline_refused("style-src 'none'", InlineType::Script));
@@ -2337,7 +2357,13 @@ fn inline_content_is_asked_of_its_kinds_directive() {
 /// `'strict-dynamic'`.
 #[test]
 fn unsafe_inline_counts_unless_a_nonce_or_a_hash_is_there() {
-    for kind in [InlineType::Script, InlineType::Style] {
+    for kind in [
+        InlineType::Script,
+        InlineType::ScriptAttribute,
+        InlineType::Navigation,
+        InlineType::Style,
+        InlineType::StyleAttribute,
+    ] {
         assert!(!inline_refused("default-src 'unsafe-inline'", kind));
         assert!(!inline_refused("default-src 'UNSAFE-INLINE'", kind));
         assert!(inline_refused(
@@ -2350,14 +2376,19 @@ fn unsafe_inline_counts_unless_a_nonce_or_a_hash_is_there() {
             kind
         ));
     }
-    assert!(inline_refused(
-        "default-src 'unsafe-inline' 'strict-dynamic'",
-        InlineType::Script
-    ));
-    assert!(!inline_refused(
-        "default-src 'unsafe-inline' 'strict-dynamic'",
-        InlineType::Style
-    ));
+    for (kind, refused) in [
+        (InlineType::Script, true),
+        (InlineType::ScriptAttribute, true),
+        (InlineType::Navigation, true),
+        (InlineType::Style, false),
+        (InlineType::StyleAttribute, false),
+    ] {
+        assert_eq!(
+            inline_refused("default-src 'unsafe-inline' 'strict-dynamic'", kind),
+            refused,
+            "{kind:?}"
+        );
+    }
 }
 
 /// The element's nonce, one the list has, lets its content be; an element
@@ -2373,6 +2404,11 @@ fn a_nonce_lets_inline_content_be() {
         (InlineType::Script, "", true),
         (InlineType::Style, "def", false),
         (InlineType::Style, "abc", true),
+        // An attribute's or a URL's content has no element's nonce to
+        // count, whatever it is given.
+        (InlineType::ScriptAttribute, "abc", true),
+        (InlineType::Navigation, "abc", true),
+        (InlineType::StyleAttribute, "def", true),
     ] {
         assert_eq!(
             !inline_violations(&policies, kind, nonce, true, &[]).is_empty(),
@@ -2440,13 +2476,65 @@ fn a_hash_of_the_content_lets_it_be() {
     );
 }
 
+/// An attribute's or a URL's content is let be by a hash of it only with
+/// `'unsafe-hashes'` in the same list (CSP3's unsafe-hashes flag): a
+/// `<script>`'s and a `<style>`'s need none.
+#[test]
+fn a_hash_lets_an_attribute_or_a_url_be_with_unsafe_hashes() {
+    let own = [digest_of(
+        "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='",
+    )];
+    let refused =
+        |text: &str, kind| !inline_violations(&[policy(text)], kind, "", true, &own).is_empty();
+    let hash = "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='";
+    for kind in [
+        InlineType::ScriptAttribute,
+        InlineType::Navigation,
+        InlineType::StyleAttribute,
+    ] {
+        assert!(refused(&format!("default-src {hash}"), kind), "{kind:?}");
+        assert!(
+            !refused(&format!("default-src 'unsafe-hashes' {hash}"), kind),
+            "{kind:?}"
+        );
+        assert!(
+            !refused(&format!("default-src 'UNSAFE-HASHES' {hash}"), kind),
+            "{kind:?}"
+        );
+        // `'unsafe-hashes'` of a list that doesn't govern counts for nothing.
+        assert!(
+            refused(
+                &format!("default-src {hash}; img-src 'unsafe-hashes'"),
+                kind
+            ),
+            "{kind:?}"
+        );
+        // Nor does it let what isn't hashed be.
+        assert!(refused("default-src 'unsafe-hashes'", kind), "{kind:?}");
+    }
+    for kind in [InlineType::Script, InlineType::Style] {
+        assert!(!refused(&format!("default-src {hash}"), kind), "{kind:?}");
+    }
+}
+
 /// `'strict-dynamic'` lets a `<script>` the parser didn't insert be, as
 /// Blink has it (WPT's `script-src-strict_dynamic_non_parser_inserted`),
-/// not one it did, nor a `<style>`.
+/// not one it did, nor a `<style>`, an attribute or a URL.
 #[test]
 fn strict_dynamic_lets_a_script_the_parser_didnt_insert_be() {
     let policies = [policy("default-src 'strict-dynamic' 'nonce-abc'")];
     assert!(inline_violations(&policies, InlineType::Script, "", false, &[]).is_empty());
+    for kind in [
+        InlineType::ScriptAttribute,
+        InlineType::Navigation,
+        InlineType::StyleAttribute,
+    ] {
+        assert_eq!(
+            inline_violations(&policies, kind, "", false, &[]).len(),
+            1,
+            "{kind:?}"
+        );
+    }
     assert_eq!(
         inline_violations(&policies, InlineType::Script, "", true, &[]).len(),
         1
@@ -2489,6 +2577,26 @@ fn the_digests_needed_are_of_the_governing_lists_algorithms() {
         [HashAlgorithm::Sha256]
     );
     assert_eq!(of(&["script-src 'sha256-AAAA'"], InlineType::Style), []);
+    // An attribute's or a URL's need `'unsafe-hashes'` for the hash to
+    // count: the lists without it ask for none.
+    for kind in [
+        InlineType::ScriptAttribute,
+        InlineType::Navigation,
+        InlineType::StyleAttribute,
+    ] {
+        assert_eq!(of(&["default-src 'sha256-AAAA'"], kind), [], "{kind:?}");
+        assert_eq!(
+            of(
+                &[
+                    "default-src 'sha256-AAAA'",
+                    "default-src 'unsafe-hashes' 'sha384-AAAA'"
+                ],
+                kind
+            ),
+            [HashAlgorithm::Sha384],
+            "{kind:?}"
+        );
+    }
 }
 
 /// An inline violation's message is Blink's `CheckInlineAndReportViolation`'s:
@@ -2531,6 +2639,26 @@ fn an_inline_violation_is_told_as_chromium_tells_it() {
             InlineType::Style
         ),
         "Applying inline style violates the following Content Security Policy directive 'style-src 'unsafe-inline'  'nonce-abc''. Note that 'unsafe-inline' is ignored if either a hash or nonce value is present in the source list. The action has been blocked."
+    );
+    // An event handler's and a URL's: no hash of theirs, and the note of
+    // `'unsafe-hashes'` while the list hasn't it; a `style` attribute's
+    // hash is its own.
+    assert_eq!(
+        message(policy("script-src 'self'"), InlineType::ScriptAttribute),
+        "Executing inline event handler violates the following Content Security Policy directive 'script-src 'self''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked."
+    );
+    assert_eq!(
+        message(
+            policy("default-src 'unsafe-hashes'"),
+            InlineType::Navigation
+        ),
+        "Running the JavaScript URL violates the following Content Security Policy directive 'default-src 'unsafe-hashes''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note also that 'script-src' was not explicitly set, so 'default-src' is used as a fallback. The action has been blocked."
+    );
+    assert_eq!(
+        message(policy("style-src-attr 'none'"), InlineType::StyleAttribute),
+        format!(
+            "Applying inline style violates the following Content Security Policy directive 'style-src-attr 'none''. Either the 'unsafe-inline' keyword, a hash ({hash}), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked."
+        )
     );
     // `'strict-dynamic'` makes `'unsafe-inline'` count for nothing too, but
     // the note is of a nonce or a hash only (Blink's
@@ -2590,6 +2718,22 @@ fn the_messages_digest_is_asked_for_at_most_once() {
         "the one asked for: {}",
         got[0].message
     );
+    // An event handler's or a URL's message tells no hash: none asked.
+    for kind in [InlineType::ScriptAttribute, InlineType::Navigation] {
+        let check = InlineCheck {
+            kind,
+            nonce: "",
+            parser_inserted: true,
+            digests: &[],
+            source: "x",
+        };
+        let got = violations_of_inline(&[policy("script-src 'none'")], &check, || {
+            asked.set(asked.get() + 1);
+            vec![0; 32]
+        });
+        assert_eq!(got.len(), 1);
+        assert_eq!(asked.get(), 2, "{kind:?}");
+    }
 }
 
 /// An inline violation names `inline`, and with `'report-sample'` in the

@@ -488,6 +488,25 @@ fn window_open_with_url_sends_navigation_initiated_by_opener() {
     );
 }
 
+/// A new window to a `javascript:` URL its opener's policy refuses stays
+/// at its initial `about:blank`: no navigation is asked for.
+#[test]
+fn window_open_to_a_javascript_url_its_openers_policy_refuses_goes_nowhere() {
+    let (mut engine, root, _, client) = setup("https://example.test/dir/page", OpenMode::Allow);
+    run(
+        &mut engine,
+        root,
+        "https://example.test/dir/page",
+        "var h = document.appendChild(document.createElement('html'))            .appendChild(document.createElement('head'));          var m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy';          m.content = \"script-src 'none'\"; h.appendChild(m);          window.open('javascript:1'); window.open('next.html');",
+    );
+    let navs = client.take_navigations();
+    assert_eq!(navs.len(), 1, "{navs:?}");
+    assert!(matches!(
+        &navs[0].navigation,
+        FrameNavigation::To { url, .. } if url == "https://example.test/dir/next.html"
+    ));
+}
+
 /// `document.open()` called with three arguments is `window.open()` of
 /// the document's window (the argument count picks it, an `undefined`
 /// one too); with fewer it opens the document. A document that isn't

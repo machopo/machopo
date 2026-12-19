@@ -52,13 +52,7 @@ pub(crate) fn may_navigate<'gc>(
     url: &Url,
     initiator: dom::NavigationInitiator<'gc>,
 ) -> bool {
-    let initiator = match initiator {
-        dom::NavigationInitiator::Document(initiator) => Some(initiator),
-        // The DOM gives a realm's document by its number.
-        dom::NavigationInitiator::Context(context) => cx
-            .context_document_id(context)
-            .and_then(|id| cx.node_by_id(id)),
-    };
+    let initiator = initiator_document(cx, initiator);
     if url.scheme() == "javascript"
         && !initiator
             .is_some_and(|initiator| crate::frame::same_origin_domain(cx, initiator, document))
@@ -69,6 +63,40 @@ pub(crate) fn may_navigate<'gc>(
     // and the top-level one as its flags say.
     initiator
         .is_none_or(|initiator| crate::frame::sandbox_allows_navigation(cx, initiator, document))
+}
+
+/// The document `initiator` is or whose realm it is, if any (a worker's
+/// has none).
+fn initiator_document<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    initiator: dom::NavigationInitiator<'gc>,
+) -> Option<NodeRef<'gc>> {
+    match initiator {
+        dom::NavigationInitiator::Document(initiator) => Some(initiator),
+        // The DOM gives a realm's document by its number.
+        dom::NavigationInitiator::Context(context) => cx
+            .context_document_id(context)
+            .and_then(|id| cx.node_by_id(id)),
+    }
+}
+
+/// Whether `initiator`'s policies let it navigate `document`'s frame (or
+/// a new one, for no `document`) to `url`, a `javascript:` URL, as the
+/// navigation starts (Blink's `FrameLoader::AllowRequestForThisFrame`'s
+/// `AllowInlineJavascriptUrl`): the URL percent-decoded, its violation
+/// at the frame's owner if it is in `initiator`. The document navigated
+/// asks its own as it runs it (`run_javascript_urls`).
+pub(crate) fn initiator_allows_javascript_url<'gc>(
+    cx: &dom::Cx<'_, 'gc>,
+    initiator: NodeRef<'gc>,
+    document: Option<NodeRef<'gc>>,
+    url: &Url,
+) -> bool {
+    if !cx.has_content_security_policies(initiator) {
+        return true;
+    }
+    let owner = document.and_then(|document| cx.frame_owner(document));
+    cx.csp_allows_javascript_url(initiator, &percent_decode(url.as_str()), owner)
 }
 
 /// HTML's navigate of `document`'s frame to `url` (absolute already), its
@@ -157,10 +185,15 @@ pub(crate) fn navigate_with_referrer<'gc>(
         return;
     }
     // A `javascript:` URL runs in a task of the document's (Blink's
-    // `Document::ProcessJavaScriptUrl`), not the host's navigation; any
-    // other cancels those not run yet (Blink's `Document::Abort`).
+    // `Document::ProcessJavaScriptUrl`), not the host's navigation, if
+    // the initiator's policies let it; any other cancels those not run yet
+    // (Blink's `Document::Abort`).
     if url.scheme() == "javascript" {
-        cx.queue_javascript_url(document, url.as_str());
+        if initiator_document(cx, initiator).is_none_or(|initiator| {
+            initiator_allows_javascript_url(cx, initiator, Some(document), &url)
+        }) {
+            cx.queue_javascript_url(document, url.as_str());
+        }
         return;
     }
     cx.cancel_javascript_urls(document);
@@ -181,7 +214,8 @@ pub(crate) fn navigate_with_referrer<'gc>(
 /// percent-decoded run as a classic script of the document, its base URL
 /// the document's (HTML's "evaluate a javascript: URL"; Blink's
 /// `Document::ExecuteJavaScriptUrls`), till one takes its frame away, or
-/// none where scripting is disabled. Its
+/// none where scripting is disabled; one the document's own policies
+/// refuse doesn't run (Blink's `CheckAndGetJavascriptUrl`). Its
 /// load waited for none of them (what would unblock it checks it itself),
 /// so none is checked here. A result that is a string doesn't replace it.
 pub(crate) fn run_javascript_urls<H: ScriptHost>(host: &mut H, document: &NodeRoot) {
@@ -205,6 +239,13 @@ pub(crate) fn run_javascript_urls<H: ScriptHost>(host: &mut H, document: &NodeRo
         }) else {
             break;
         };
+        if !host.mutate(|cx| {
+            let document = document.get(cx.gc);
+            !cx.has_content_security_policies(document)
+                || cx.csp_allows_javascript_url(document, &percent_decode(&url), None)
+        }) {
+            continue;
+        }
         let source = percent_decode(url.strip_prefix("javascript:").unwrap_or_default());
         host.run_classic_script(
             document,

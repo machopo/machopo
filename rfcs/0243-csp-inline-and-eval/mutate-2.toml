@@ -1,0 +1,249 @@
+# Stage 2's mutants: event handler and style attributes, javascript: URLs,
+# 'unsafe-hashes'.
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "csp::"]
+timeout = 900
+
+# site::csp
+
+[[mutant]]
+name = "site: an attribute's hash counts without unsafe-hashes"
+file = "crates/site/src/csp.rs"
+from = '''    if (!check.kind.needs_unsafe_hashes() || list.allow_unsafe_hashes)
+        && check'''
+to = '''    if true
+        && check'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: a script's hash needs unsafe-hashes"
+file = "crates/site/src/csp.rs"
+from = '''    if (!check.kind.needs_unsafe_hashes() || list.allow_unsafe_hashes)
+        && check'''
+to = '''    if list.allow_unsafe_hashes
+        && check'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: an attribute's nonce counts"
+file = "crates/site/src/csp.rs"
+from = '''    if check.kind.takes_nonce() && list.allows_nonce(check.nonce) {'''
+to = '''    if list.allows_nonce(check.nonce) {'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: an event handler asked of script-src-elem"
+file = "crates/site/src/csp.rs"
+from = '''            Self::ScriptAttribute => Directive::ScriptSrcAttr,'''
+to = '''            Self::ScriptAttribute => Directive::ScriptSrcElem,'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: a style attribute asked of style-src-elem"
+file = "crates/site/src/csp.rs"
+from = '''            Self::StyleAttribute => Directive::StyleSrcAttr,'''
+to = '''            Self::StyleAttribute => Directive::StyleSrcElem,'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: a URL asked of script-src-attr"
+file = "crates/site/src/csp.rs"
+from = '''            Self::Script | Self::Navigation => Directive::ScriptSrcElem,'''
+to = '''            Self::Script => Directive::ScriptSrcElem,
+            Self::Navigation => Directive::ScriptSrcAttr,'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: strict-dynamic leaves an attribute's unsafe-inline"
+file = "crates/site/src/csp.rs"
+from = '''            Self::Script | Self::ScriptAttribute | Self::Navigation'''
+to = '''            Self::Script'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: the algorithms of lists without unsafe-hashes"
+file = "crates/site/src/csp.rs"
+from = '''        .filter(|governing| !kind.needs_unsafe_hashes() || governing.list.allow_unsafe_hashes)'''
+to = '''        .filter(|_| true)'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: an event handler's message tells its hash"
+file = "crates/site/src/csp.rs"
+from = '''            if !check.kind.tells_its_hash() {'''
+to = '''            if false {'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: no unsafe-hashes note"
+file = "crates/site/src/csp.rs"
+from = '''        if kind.needs_unsafe_hashes() && !list.allow_unsafe_hashes {'''
+to = '''        if false {'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+[[mutant]]
+name = "site: the unsafe-hashes note with it"
+file = "crates/site/src/csp.rs"
+from = '''        if kind.needs_unsafe_hashes() && !list.allow_unsafe_hashes {'''
+to = '''        if kind.needs_unsafe_hashes() {'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "csp::"]
+
+# dom
+
+[[mutant]]
+name = "dom: an event handler not asked as it is set"
+file = "crates/dom/src/event.rs"
+from = '''                if asked
+                    && !self.csp_allows_inline('''
+to = '''                if false
+                    && !self.csp_allows_inline('''
+
+[[mutant]]
+name = "dom: a clone's event handler asked as it is set"
+file = "crates/dom/src/event.rs"
+from = '''                let asked = !self.changes.cloning.get()
+                    && self.window_of'''
+to = '''                let asked = self.window_of'''
+
+[[mutant]]
+name = "dom: a windowless document's event handler asked as it is set"
+file = "crates/dom/src/event.rs"
+from = '''                let asked = !self.changes.cloning.get()
+                    && self.window_of(self.document_of(element)).is_some();'''
+to = '''                let asked = !self.changes.cloning.get();'''
+
+[[mutant]]
+name = "dom: the cloning flag never set"
+file = "crates/dom/src/lib.rs"
+from = '''                self.changes.cloning.set(true);'''
+to = ''''''
+
+[[mutant]]
+name = "dom: an event handler told where the parser is"
+file = "crates/dom/src/csp.rs"
+from = '''            InlineType::ScriptAttribute | InlineType::Navigation => None,'''
+to = '''            InlineType::ScriptAttribute | InlineType::Navigation => {
+                Some(self.changes.parser_line.get()).filter(|&line| line != 0)
+            }'''
+
+[[mutant]]
+name = "dom: a style attribute told nowhere"
+file = "crates/dom/src/csp.rs"
+from = '''            InlineType::StyleAttribute => {
+                Some(self.changes.parser_line.get()).filter(|&line| line != 0)
+            }'''
+to = '''            InlineType::StyleAttribute => None,'''
+
+[[mutant]]
+name = "dom: a javascript: URL's violation not at the owner"
+file = "crates/dom/src/csp.rs"
+from = '''                element: owner,'''
+to = '''                element: None,'''
+
+[[mutant]]
+name = "dom: a style attribute not asked"
+file = "crates/dom/src/csp.rs"
+from = '''                && !self.csp_allows_inline(element, InlineType::StyleAttribute, value, false)'''
+to = '''                && false'''
+
+[[mutant]]
+name = "dom: a cloned style attribute asked"
+file = "crates/dom/src/csp.rs"
+from = '''        if self.changes.cloning.get() {
+            return;
+        }
+        let document = self.document_of(element);'''
+to = '''        let document = self.document_of(element);'''
+
+[[mutant]]
+name = "dom: a style attribute in a user agent's shadow tree asked"
+file = "crates/dom/src/csp.rs"
+from = '''                && !self.in_user_agent_shadow_tree(element)'''
+to = ''''''
+
+[[mutant]]
+name = "dom: a refusal never cleared"
+file = "crates/dom/src/csp.rs"
+from = '''        } else if !self.has_seen(crate::form::STYLE_ATTRIBUTES_BLOCKED_SEEN) {
+            return;
+        }'''
+to = '''        } else {
+            return;
+        }'''
+
+[[mutant]]
+name = "dom: a clone's style attribute not refused"
+file = "crates/dom/src/csp.rs"
+from = '''        if self.style_attribute_blocked(element) {
+            self.set_style_attribute_blocked(copy, true);
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "dom: a refused style attribute parsed"
+file = "crates/dom/src/style.rs"
+from = '''        if self.style_attribute_blocked(element) {
+            return None;
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "dom: CSSOM's declarations refused"
+file = "crates/dom/src/style.rs"
+from = '''        self.set_style_attribute_blocked(element, false);
+        element
+            .flags'''
+to = '''        element
+            .flags'''
+
+# dom_js
+
+[[mutant]]
+name = "dom_js: an event handler not asked as it is compiled"
+file = "crates/dom_js/src/handlers.rs"
+from = '''    if refused == Some(true) {'''
+to = '''    if false {'''
+
+[[mutant]]
+name = "dom_js: every event handler asked as it is compiled"
+file = "crates/dom_js/src/handlers.rs"
+from = '''            if cx.uncompiled_handler_asked(listener) {
+                return Some(false);
+            }'''
+to = ''''''
+
+# dom_api
+
+[[mutant]]
+name = "dom_api: the initiator not asked"
+file = "crates/dom_api/src/history.rs"
+from = '''            initiator_allows_javascript_url(cx, initiator, Some(document), &url)
+        }) {'''
+to = '''            true
+        }) {'''
+
+[[mutant]]
+name = "dom_api: the URL asked not decoded"
+file = "crates/dom_api/src/history.rs"
+from = '''    cx.csp_allows_javascript_url(initiator, &percent_decode(url.as_str()), owner)'''
+to = '''    cx.csp_allows_javascript_url(initiator, url.as_str(), owner)'''
+
+[[mutant]]
+name = "dom_api: the document navigated not asked"
+file = "crates/dom_api/src/history.rs"
+from = '''                || cx.csp_allows_javascript_url(document, &percent_decode(&url), None)'''
+to = '''                || true'''
+
+[[mutant]]
+name = "dom_api: an iframe's javascript: src not asked"
+file = "crates/dom_api/src/frame_ops.rs"
+from = '''                    if !allowed {
+                        return None;
+                    }'''
+to = ''''''
+
+[[mutant]]
+name = "dom_api: a new window's javascript: URL not asked"
+file = "crates/dom_api/src/frame.rs"
+from = '''                    || crate::history::initiator_allows_javascript_url(cx, opener_doc, None, url))'''
+to = '''                    || true)'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "window_open::window_open_to_a_javascript"]
