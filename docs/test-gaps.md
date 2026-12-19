@@ -423,9 +423,9 @@
 
 - 拿掉 `data:` 的那一半時看不出：sandbox 的發起者能導覽的 frame，不是它自己和它底下的（已經帶著它的旗標），就是最上層，而頁面不能把最上層導覽到 `data:`（`page_may_navigate_to`），開新分頁也不行。留著是照 Chromium 的 local scheme 繼承發起者的 policy；有了 `window.open` 的 opener 導覽它開的視窗、或 CSP 的 `sandbox` 時不再等價，那時補測試。`about:blank` 的那一半有測試（`browser` 的 `navigation::links::an_about_blank_is_sandboxed_by_its_initiators_flags`）。
 
-**ORB 把 `image/svg+xml`、`application/dash+xml` 先分到「其他」，不讓 `+xml` 的字尾把它們當成 XML（`net` 的 `orb.rs` 的 `kind`）**
+**ORB 把 `image/svg+xml` 先分到「其他」，不讓 `+xml` 的字尾把它當成 XML（`net` 的 `orb.rs` 的 `kind`）**
 
-- 拿掉時它們成了 XML，但走不到：兩者都在放行清單裡（`safelisted`），判斷種類之前就放行了。留著是照 Chromium 的 `GetCanonicalMimeType`，放行清單改了時才不等價。
+- 拿掉時它成了 XML，但走不到：`image/svg+xml` 在放行清單裡（`safelisted`），判斷種類之前就放行了。留著是照 Chromium 的 `GetCanonicalMimeType`，放行清單改了時才不等價。
 
 **換到別的網站的 renderer 時，commit 拿掉發起的 renderer 自己的導覽編號（`browser` 的 `web_contents.rs` 的 `commit` 的 `forget_begin_id`）**
 

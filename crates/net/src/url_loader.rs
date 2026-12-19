@@ -234,9 +234,10 @@ pub(crate) async fn load(
         cors.start(&url)?;
     }
     // Fetch's "main fetch": a `HEAD`'s response has no body, whatever the
-    // scheme; and it is filtered for its tainting.
-    let filter = |cors: &Option<Cors<'_>>, response: Response| match cors {
-        Some(cors) => cors.filter(response),
+    // scheme; tainting is applied before ORB so `orb::check` can inspect an
+    // opaque `fetch()` body before it is discarded.
+    let apply_tainting = |cors: &Option<Cors<'_>>, response: Response| match cors {
+        Some(cors) => cors.apply_tainting(response),
         None => response,
     };
     let head = |response: Result<Response, NetError>| {
@@ -244,7 +245,11 @@ pub(crate) async fn load(
             if request.method == "HEAD" {
                 response.body.discard();
             }
-            filter(&cors, response)
+            let mut response = apply_tainting(&cors, response);
+            if let Some(cors) = &cors {
+                cors.discard_opaque_fetch_body(&mut response);
+            }
+            response
         })
     };
     // A local scheme's response: no connection, its head as it starts.
@@ -711,10 +716,14 @@ pub(crate) async fn load(
                 }
                 // The redirect itself, which the renderer filters.
                 RedirectMode::Manual => {
-                    return Ok(filter(
+                    let mut response = apply_tainting(
                         &cors,
                         respond(url, raw, false, hop_referer, None, false, false).await?,
-                    ));
+                    );
+                    if let Some(cors) = &cors {
+                        cors.discard_opaque_fetch_body(&mut response);
+                    }
+                    return Ok(response);
                 }
             }
         }
@@ -814,7 +823,7 @@ pub(crate) async fn load(
                     request.destination,
                     RequestDestination::Document | RequestDestination::Iframe
                 );
-                let response = filter(
+                let response = apply_tainting(
                     &cors,
                     respond(
                         url,
@@ -827,7 +836,11 @@ pub(crate) async fn load(
                     )
                     .await?,
                 );
-                return crate::orb::check(request, response).await;
+                let mut response = crate::orb::check(request, response).await?;
+                if let Some(cors) = &cors {
+                    cors.discard_opaque_fetch_body(&mut response);
+                }
+                return Ok(response);
             }
         }
     }

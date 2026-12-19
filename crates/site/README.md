@@ -92,6 +92,7 @@ Content Security Policy 的型別、parser 和「URL 合不合來源清單」（
 - `split_header_values`、`get_decode_and_split`：實作 Fetch §2.2.2「get, decode, and split」（以 `", "` 合併同名標頭、引號感知逗號切分、僅移除 HTTP tab/space `0x09`/`0x20`）。
 - `is_nosniff`：實作 Fetch §4.9「determine nosniff」，檢查首個切分值是否為 `"nosniff"`（不區分大小寫，拒絕引號、參數與 `\x0B`/`\x0C`/Unicode 空白）。
 - `ParsedMimeType`、`parse_mime_type`、`extract_mime_type`、`extract_mime_type_from_headers`：實作 MIME Sniffing §4.4 / §4.6 與 Fetch §2.2.5「extract a MIME type」（驗證 HTTP token 與 quoted-string token、正確處理引號內 `;` 與 `\` 轉義、略過 `*/*`、最後一個有效值勝出並跨相同本質型別保留 `charset`）。
+- `is_javascript_mime_type`：實作 MIME Sniffing §4.3 全部 16 種 JavaScript MIME essence 不分大小寫比對（`dom_api::script` 直接 re-export，`net::orb` 與 `renderer` 共用）。
 
 ## 測試
 

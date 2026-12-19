@@ -1631,3 +1631,101 @@ fn missing_content_type_sniffs_navigations_only_without_nosniff() {
     .unwrap();
     assert_eq!(second.head.mime_type, "text/html");
 }
+
+#[test]
+fn orb_blocks_fetch_and_subresource_gaps_and_preserves_unlabeled_images() {
+    let png = b"\x89PNG\x0D\x0A\x1A\x0A\x00\x00\x00\x0DIHDR";
+    let page = server(&[("/page", Route::ok("text/html", ""))]);
+    let origin = origin_of(&page);
+    let other = server(&[
+        ("/empty-json", Route::ok("application/json", "{}")),
+        ("/array-json", Route::ok("application/json", "[\"你好\"]")),
+        (
+            "/js-as-json",
+            Route::ok("application/json", "function f() { return 1; }"),
+        ),
+        (
+            "/font",
+            Route::ok("font/ttf", b"\x00\x01\x00\x00font".to_vec()),
+        ),
+        (
+            "/no-ct-nosniff-text",
+            Route::new(200, "secret").with_header("X-Content-Type-Options", "nosniff"),
+        ),
+        (
+            "/no-ct-html",
+            Route::new(200, "<!doctype html><p>secret</p>"),
+        ),
+        (
+            "/no-ct-nosniff-png",
+            Route::new(200, png.to_vec()).with_header("X-Content-Type-Options", "nosniff"),
+        ),
+        (
+            "/html-nosniff-png",
+            Route::ok("text/html", png.to_vec()).with_header("X-Content-Type-Options", "nosniff"),
+        ),
+        (
+            "/vtt-png",
+            Route::ok("text/vtt", png.to_vec()).with_header("X-Content-Type-Options", "nosniff"),
+        ),
+        (
+            "/partial-json",
+            Route::new(206, "var ok = 1;")
+                .with_header("Content-Type", "application/json")
+                .with_header("Content-Range", "bytes 0-10/11"),
+        ),
+        (
+            "/not-found-png",
+            Route::new(404, png.to_vec()).with_header("Content-Type", "image/png"),
+        ),
+        (
+            "/js-nosniff",
+            Route::ok("text/javascript", "var ok = 1;")
+                .with_header("X-Content-Type-Options", "nosniff"),
+        ),
+    ]);
+    let network = NetworkContext::start(params()).unwrap();
+
+    let no_cors = |path: &str, dest: RequestDestination| {
+        let mut req = script(other.url(path), &origin, RequestMode::NoCors);
+        req.destination = dest;
+        load(&network, req)
+    };
+
+    // Cross-origin `no-cors` `fetch()` goes through ORB and fails with
+    // `ERR_BLOCKED_BY_ORB` for all newly covered gaps.
+    for path in [
+        "/empty-json",
+        "/array-json",
+        "/font",
+        "/no-ct-nosniff-text",
+        "/no-ct-html",
+        "/html-nosniff-png",
+        "/vtt-png",
+        "/partial-json",
+        "/not-found-png",
+    ] {
+        let Err(err) = no_cors(path, RequestDestination::Empty) else {
+            panic!("fetch(no-cors) to {path} must be blocked by ORB");
+        };
+        assert_eq!(err.code, NetErrorCode::BlockedByOrb, "{path}");
+    }
+
+    // Allowed cross-origin `no-cors` `fetch()` responses stay opaque with an
+    // empty body (discarded after ORB) so no cross-origin bytes reach the renderer.
+    for path in ["/no-ct-nosniff-png", "/js-as-json", "/js-nosniff"] {
+        let resp = no_cors(path, RequestDestination::Empty)
+            .unwrap_or_else(|e| panic!("fetch(no-cors) to {path} must be allowed: {e:?}"));
+        assert_eq!(resp.head.tainting, ResponseTainting::Opaque, "{path}");
+        assert!(resp.body.is_empty(), "{path} body must be discarded");
+    }
+
+    // Cross-origin `<img>` receives the complete PNG body when unlabeled + nosniff,
+    // and is blocked when mislabeled as `text/html` + `nosniff`.
+    let img = no_cors("/no-ct-nosniff-png", RequestDestination::Image).unwrap();
+    assert_eq!(img.head.tainting, ResponseTainting::Opaque);
+    assert_eq!(&img.body[..], png);
+    let blocked_img = no_cors("/html-nosniff-png", RequestDestination::Image)
+        .expect_err("PNG mislabeled as text/html + nosniff must be blocked");
+    assert_eq!(blocked_img.code, NetErrorCode::BlockedByOrb);
+}

@@ -297,22 +297,28 @@ impl<'r> Cors<'r> {
         Ok(())
     }
 
-    /// The response, its tainting set. Fetch's filtering of what script
-    /// sees (a CORS-filtered response's headers, an opaque one's status
-    /// and headers) is the renderer's, as Blink's `FetchResponseData` does
-    /// it, so DevTools there sees the response as it came; but an opaque
-    /// `fetch()`'s body stays here: no script may read it (Chromium's
-    /// opaque response blocking gives a blocked one's `fetch()` an empty
-    /// response too). The other destinations' opaque responses go on to
-    /// opaque response blocking (`orb`).
-    pub(crate) fn filter(&self, mut response: Response) -> Response {
+    /// Sets the response's tainting without discarding its body yet.
+    ///
+    /// Fetch's filtering of what script sees (a CORS-filtered response's
+    /// headers, an opaque one's status and headers) lives in the renderer so
+    /// DevTools sees the raw response. For HTTP(S) loads, opaque response
+    /// blocking (`orb::check`) inspects the body first and returns a network
+    /// error when blocked; [`discard_opaque_fetch_body`](Self::discard_opaque_fetch_body)
+    /// then drops an allowed opaque `fetch()` body so no cross-origin bytes
+    /// ever enter the renderer.
+    pub(crate) fn apply_tainting(&self, mut response: Response) -> Response {
         response.head.tainting = self.tainting;
+        response
+    }
+
+    /// Drops the body of an allowed opaque `fetch()` (`RequestDestination::Empty`)
+    /// response so cross-origin bytes never leave the network service.
+    pub(crate) fn discard_opaque_fetch_body(&self, response: &mut Response) {
         if self.tainting == ResponseTainting::Opaque
             && self.request.destination == RequestDestination::Empty
         {
             response.body.discard();
         }
-        response
     }
 }
 

@@ -376,6 +376,31 @@ pub fn extract_mime_type_from_headers(headers: &[(String, String)]) -> Option<Pa
     extract_mime_type_from_split(&split)
 }
 
+/// MIME Sniffing §4.3 JavaScript MIME type essences, ASCII case-insensitively.
+pub fn is_javascript_mime_type(essence: &str) -> bool {
+    const ESSENCES: &[&str] = &[
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    ];
+    ESSENCES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(essence))
+}
+
 fn extract_mime_type_from_split(items: &[String]) -> Option<ParsedMimeType> {
     let mut mime_type: Option<ParsedMimeType> = None;
     let mut charset: Option<String> = None;

@@ -337,29 +337,7 @@ fn is_classic(type_attr: Option<&str>, language: Option<&str>) -> bool {
 }
 
 /// MIME Sniffing's JavaScript MIME type essences, ASCII case-insensitively.
-pub fn is_javascript_mime_type(essence: &str) -> bool {
-    const ESSENCES: &[&str] = &[
-        "application/ecmascript",
-        "application/javascript",
-        "application/x-ecmascript",
-        "application/x-javascript",
-        "text/ecmascript",
-        "text/javascript",
-        "text/javascript1.0",
-        "text/javascript1.1",
-        "text/javascript1.2",
-        "text/javascript1.3",
-        "text/javascript1.4",
-        "text/javascript1.5",
-        "text/jscript",
-        "text/livescript",
-        "text/x-ecmascript",
-        "text/x-javascript",
-    ];
-    ESSENCES
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(essence))
-}
+pub use site::mime::is_javascript_mime_type;
 
 /// A script element script inserted, or changed, prepared (the DOM
 /// recorded it: `ElementChange::Script`); an inline classic one runs now

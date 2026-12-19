@@ -1,7 +1,7 @@
 # RFC 0240：Fetch 安全檢查補完（Bad Port、`nosniff` 與 MIME、Embedded Credentials、ORB 缺口）
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 7 條）
+- 狀態：✅ 已完成：2026-12-19（兩階段全數完成於 Windows 11，已決定的事項第 1 到 9 條；驗收與檢查結果見 `progress.md`，剩餘限制見 `docs/limitations.md`）
 - 路線圖：RFC 0237 的 F（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：`details.md`
 - 進度：`progress.md`
@@ -73,42 +73,42 @@
 - **共用 `nosniff` 與 `Content-Type` 解析（`crates/site/src/` 新增 `mime` 模組）**：
   - 全模組開 panic 類 lint（`unwrap_used`、`expect_used`、`indexing_slicing`、`panic`、`unreachable`），因用於解析不可信網路輸入。
   - **`is_nosniff(headers)`**：依 Fetch「get, decode, and split」＋「determine nosniff」實作：大小寫無關匹配 `x-content-type-options`、串接多條標頭（引號感知逗號切分）、僅裁切 HTTP tab／space（`0x09`/`0x20`，不把 `\x0B`/`\x0C`/Unicode 空白視為空白），檢查首個 token 是否 ASCII 不分大小寫等於 `"nosniff"`。淘汰 `crates/net/src/orb.rs` 與 `crates/renderer/src/loader.rs` 的重複實作。
-  - **`parse_mime_type` / `extract_mime_type`**：依 MIME Sniffing §4.4 與 Fetch §2.2.5 實作：先對所有 `content-type` 標頭做引號外逗號切分，嚴格驗證 `type`/`subtype` 為合法 HTTP token、正確處理參數 quoted-string 內的 `;` 與 `\` 轉義、重複參數取第一個、跨多個有效值時最後一個勝出（若本質型別相同且新值無參數則保留前一個 `charset`，略過 `*/*`）。收斂 `crates/net/src/mime.rs` 與 `crates/dom_api/src/form_data.rs`；保留 `orb.rs` 既有寬鬆解析或對齊 WPT `fetch/corb/`（於第 2 階段核對）。
+  - **`parse_mime_type` / `extract_mime_type`**：依 MIME Sniffing §4.4 與 Fetch §2.2.5 實作：先對所有 `content-type` 標頭做引號外逗號切分，嚴格驗證 `type`/`subtype` 為合法 HTTP token、正確處理參數 quoted-string 內的 `;` 與 `\` 轉義、重複參數取第一個、跨多個有效值時最後一個勝出（若本質型別相同且新值無參數則保留前一個 `charset`，略過 `*/*`）。收斂 `crates/net/src/mime.rs`、`crates/dom_api/src/form_data.rs` 與 `crates/net/src/orb.rs`（第 2 階段依 `2-1B` 改為共用嚴格 `extract_mime_type_from_headers`）。
 - **缺 `Content-Type` 的嗅探收緊（`crates/net/src/url_loader.rs`）**：
   - 當回應無有效 `Content-Type` 時：
     - 若為導覽（`RequestDestination::Document | RequestDestination::Iframe`）且 **無 `nosniff`**：維持 `read_ahead(1024)` 並以 `mime::sniff` 判為 `"text/html"` 或 `"text/plain"`；
     - 若為導覽且 **有 `nosniff`**：不嗅探、不讀 body，直接視為 `"text/plain"`（防止缺 CT＋`nosniff` 回應被當成 HTML 執行）；
     - 若為非導覽（子資源、`fetch()`、XHR、workers、EventSource）：**不嗅探、不預讀 body**，`ResponseHead.mime_type` 留空字串 `""`，同步解除 `fetch/api/basic/stream-response.any.js` 阻塞。
-- **子資源與 Worker MIME／`nosniff`（`crates/dom_api/src/subresource.rs`、`crates/dom_api/src/document_loader.rs`、`crates/renderer/src/loader.rs`、`crates/renderer/src/worker_thread.rs`、`crates/renderer/src/render_thread/documents.rs`、`crates/dom/src/cssom.rs`）**：
-  - `SubresourceResponse` 補齊 `nosniff: bool` 與 `same_origin: bool`（由請求文件的 origin 與轉址後最終回應 URL origin 計算，不可簡化為 `!opaque`）。
+- **子資源與 Worker MIME／`nosniff`（`crates/dom_api/src/subresource.rs`、`crates/dom_api/src/body.rs`、`crates/dom_api/src/form_data.rs`、`crates/dom_api/src/script.rs`、`crates/renderer/src/loader.rs`、`crates/renderer/src/worker_thread.rs`、`crates/dom/src/cssom.rs`）**：
+  - `SubresourceResponse` 補齊 `nosniff: bool`（由 `site::mime::is_nosniff` 計算；原本規劃額外帶最終 URL 同源旗標 `same_origin: bool`，實作時對照 HTML §4.6.6.13 與 `css/cssom/stylesheet-cross-origin-redirect-quirks.sub.html` 確認規範要求的是 **CORS-same-origin**——即 `!response.opaque`，跨源再轉回同源的 `no-cors` 鏈仍為 opaque 應拒絕，因此直接沿用既有 `response.opaque` 而不新增欄位）。
   - `script_loaded`（classic `<script>`）：除原有 `is_blocked_as_script` 外，若 `response.nosniff && !is_javascript_mime_type(response.mime_type)` 則拒絕。
-  - `stylesheet_text`（`<link rel=stylesheet>` 與 DevTools 重抓）：要求 2xx；若 `response.mime_type != "text/css"`，僅在 `quirks && response.same_origin && !response.nosniff` 時允許，否則拒絕。
+  - `stylesheet_text`（`<link rel=stylesheet>` 與 DevTools 重抓）：要求 2xx；若 `response.mime_type != "text/css"`，僅在 `quirks && !response.opaque && !response.nosniff` 時允許，否則拒絕。
+  - `site::mime::is_javascript_mime_type` 收斂為全專案唯一來源，`dom_api::script` 直接 re-export；`body::blob` 改走 Fetch §5.2 `extract_mime_type`＋`serialize()`；`form_data.rs` 移除重複 MIME parser。
   - DedicatedWorker classic 主腳本與 `importScripts()`（`worker_thread.rs`）：完全對齊 HTML 規範——`new Worker()`／`new SharedWorker()` classic 主腳本僅對 `http:`／`https:` 強制 `is_javascript_mime_type(mime_type)`（`data:`／`blob:` 照規範與既有 `new Blob([code])` worker 放行）；`importScripts()` 則對**所有 scheme（含 `http:`／`https:`／`data:`／`blob:`）**強制 `is_javascript_mime_type(mime_type)`（收斂 `importscripts_mime.any.js` 與 `importscripts_mime_local.any.js`）。
   - 修正 `crates/dom/src/cssom.rs` 的 `is_css_type` 移除多餘 `.trim()`（修復 `style_type_html.html`）。
-- **Embedded Credentials（`crates/net/src/cors.rs`、`crates/net/src/url_loader.rs`、`crates/renderer/`）**：
-  - 依 Fetch §4.5 與 WPT `fetch/security/embedded-credentials.tentative.sub.html`：子資源初始請求 URL 含 `username` 或 `password` 時拒絕為網路錯誤（若與頂層文件同源且憑證相符則放行）；
-  - 依 Fetch §4.4 與 `redirect-to-url-with-credentials.https.html`：`RequestMode::Cors` 跨源轉址目標含憑證時拒絕為網路錯誤（同源或 `no-cors`／導覽轉址允許）。
+- **Embedded Credentials（`crates/browser/src/{render_process_host,web_contents,frame_tree,navigation_request,shared_worker}.rs`、`crates/net/src/cors.rs`）**：
+  - 依 Fetch §4.5 與 WPT `fetch/security/embedded-credentials.tentative.sub.html`：Browser 端透過 `EmbeddedCredentials` 追蹤頂層文件（含轉址）憑證並傳遞給同源子 frame 的 `LoaderParams`（零新增跨行程 IPC 欄位），於 `handle_fetch_resource` 與 `DedicatedWorkerCreated` 拒絕含憑證且與頂層文件不同源或憑證不符的子資源請求（`NetErrorCode::BlockedByClient`，豁免導覽與 `RequestDestination::Empty` 讓 `XHR.open(user, pass)` 照常運作而 `fetch()` 已於 `Request::new` 拒絕）；
+  - 依 Fetch §4.4 與 `redirect-to-url-with-credentials.https.html`：`RequestMode::Cors` 跨源轉址目標含憑證時由 `net::cors` 拒絕為網路錯誤（同源或 `no-cors`／導覽轉址允許）。
 
 ### 2. 階段 2：ORB 缺口補齊（`crates/net/src/orb.rs`、`crates/net/src/url_loader.rs`、`crates/net/src/cors.rs`）
 
 - **檢查管線順序調整（配合 `4B`）**：
-  - 目前 `crates/net/src/cors.rs` 的 `Cors::filter` 會在 ORB 之前就把 `Opaque && RequestDestination::Empty` 的 `response.body` 丟棄（`discard()`），導致 ORB 無法預讀 body 做 sniffing。
-  - 改為：`Cors::filter` 先設妥 `tainting`（暫不丟棄 body）→ `orb::check(request, response)` 涵蓋**包含 `RequestDestination::Empty` 在內的所有 `no-cors` opaque 回應**（被阻擋時一律回傳 `Err(NetErrorCode::BlockedByOrb)`，使 `fetch(no-cors)` reject `TypeError`）→ 通過 ORB 後再對 `Opaque && RequestDestination::Empty` 執行 `response.body.discard()`，確保跨源內容絕不進入 renderer。
+  - 將 `crates/net/src/cors.rs` 的 `Cors::filter` 拆為 `Cors::apply_tainting`（僅設 `tainting`，保留 body）與 `Cors::discard_opaque_fetch_body`（丟棄 `Opaque && RequestDestination::Empty` 的 body）。
+  - HTTP(S) 最終回應依序執行 `apply_tainting` → `orb::check(request, response)`（涵蓋包含 `RequestDestination::Empty` 在內的所有 `no-cors` opaque 回應，被阻擋時一律回傳 `Err(NetErrorCode::BlockedByOrb)`，使 `fetch(no-cors)` reject `TypeError`）→ 放行後執行 `discard_opaque_fetch_body`，確保跨源內容絕不進入 renderer。
 - **圖片與影音 Magic-Byte Sniffer（MIME Sniffing §6.1 / §6.2）**：
-  - 在 `crates/net/src/orb.rs`（或獨立子模組）新增純安全位元組特徵比對：
-    - 圖片：PNG、JPEG、GIF87a/89a、WebP（`RIFF....WEBP`）、BMP（`BM`）、ICO/CUR、AVIF（`ftypavif`/`ftypavis`）；
-    - 影音：MP4（ISO BMFF `ftyp`）、WebM（EBML `1A 45 DF A3`）、MP3（`ID3` 與 MPEG sync frame）、OGG（`OggS`）、WAVE（`RIFF....WAVE`）、AIFF（`FORM....AIFF`）、FLAC（`fLaC`）。
-  - 預讀緩衝上限維持 `1,445` bytes（MIME Sniffing §6 標準上限）以正確識別長開頭 MP4／HTML。
+  - 在 `crates/net/src/orb.rs` 實作純安全、零 panic 位元組特徵比對：
+    - 圖片：PNG、JPEG、GIF87a/89a、WebP（`RIFF....WEBPVP`）、BMP（`BM`）、ICO/CUR、AVIF（ISO BMFF `ftyp` 含 `avif`/`avis`）；
+    - 影音：MP4（§6.2.1 ISO BMFF `ftyp` 含 `mp4*`）、WebM（§6.2.2 EBML `1A 45 DF A3`＋`DocType` `"webm"`）、MP3（`ID3` 與 §6.2.3 雙幀 MPEG Layer III sync frame）、OGG（`OggS\0`）、MIDI、AVI、WAVE、AIFF、FLAC（`fLaC`）。
+  - 預讀至多 `1,446` bytes（`SNIFF_LENGTH = 1,445`＋1），藉 `ahead.len() <= 1,445` 精確判定 body 是否於嗅探視窗內達 EOF。
 - **補齊後的 ORB 決策鏈（對齊 Fetch ORB，排除 Step 15 JS parser）**：
-  1. **Safelist 修正**：保留 `text/css`、`image/svg+xml`、`audio/*`（排除 `audio/mpegurl` 與 `audio/x-mpegurl`）、`video/*`、`application/ogg`，移除 4 項非規範型別（`application/dash+xml`、`application/vnd.apple.mpegurl`、`audio/mpegurl`、`text/vtt`）。
-  2. **Never-sniffed 與 `font/*`**：沿用既有無須 sniff 清單，並加入 `font/*`（字型須走 CORS，跨源 `no-cors` 直接阻擋）。
-  3. **206 Partial Content**：`status == 206` 時，除保留原本 `Content-Range` 起始位元 > 0 阻擋外，若屬 blocklisted MIME（HTML／JSON／XML／`text/plain` 以外的 NeverSniffed 與 Html/Json/Xml）即使從 byte 0 開始亦直接阻擋（Fetch ORB Step 3(iii)）。
-  4. **Non-ok 狀態碼**：`!(200..300).contains(&status)` 且非圖片／影音（或依 Fetch ORB Step 11 一律阻擋所有 non-ok opaque 回應，包含 4xx/5xx）直接阻擋。
-  5. **嗅探與 `nosniff` 擴大（Step 8–10）**：
-     - 先跑圖片／影音 magic-byte sniffer → 命中即**放行**（確保缺 `Content-Type` 甚至帶 `nosniff` 的跨源 PNG 等合法圖片不被誤殺，通過 `img-png-unlabeled.sub.html` 與 `nosniff.sub.any.js`）。
-     - 若有 **`nosniff`**：凡非 safelist 且非 JavaScript MIME type（涵蓋 `Html`/`Json`/`Plain`/`Xml`、未知 MIME 與 **missing / empty `Content-Type`**）一律**阻擋**（Fetch ORB Step 10）。
-     - 若無 **`nosniff`**：對 `Html`/`Json`/`Plain`/`Xml`、其他非 JS MIME 與 **missing / empty `Content-Type`** 皆執行既有 HTML／XML／JSON／script-breaking 前綴嗅探，命中即**阻擋**（不再對 `mime_type.is_none()` 直接放行）。
-     - 對明確標示為 `application/json`（或 `+json`）但 body 為空或非物件 JSON（如陣列／非 ASCII JSON）：依 Fetch ORB `known-mime-type` 阻擋（保留 JSONP `callback(...)` 辨識或依 WPT 驗證）。
+  1. **嚴格 `Content-Type` 提取（`2-1B`）**：`orb::mime_type` 改直接呼叫 `site::mime::extract_mime_type_from_headers`，全站統一單一解析實作。
+  2. **Non-ok 狀態碼與 Safelist／Never-sniffed**：`!(200..300).contains(&status)`（包含未轉址 3xx、4xx、5xx）優先阻擋（`Blocked::NonOkStatus`）；`safelisted()` 保留 `text/css`、`image/svg+xml`、`audio/*`（排除 `audio/mpegurl` 與 `audio/x-mpegurl`）、`video/*`、`application/ogg`，將 4 項非規範型別（`application/dash+xml`、`application/vnd.apple.mpegurl`、`audio/mpegurl`／`audio/x-mpegurl`、`text/vtt`）與 `font/*` 皆歸入 `Kind::NeverSniffed` 直接阻擋。
+  3. **`206` Partial Content 與前置 `nosniff`（Step 3(iii)–(iv)）**：`status == 206` 搭 `Html`/`Json`/`Xml` 即使從 byte 0 開始亦阻擋（連同原有起始位元 > 0 阻擋）；`nosniff` 搭 `Html`/`Json`/`Plain`/`Xml` 於圖片／影音嗅探前直接阻擋（確保偽裝為 `text/html`＋`nosniff` 的 PNG 被阻擋）。
+  4. **嗅探與後置 `nosniff`（Step 8–14）**：
+     - 先跑圖片／影音 magic-byte sniffer → 命中即**放行**（確保缺 `Content-Type` 或 JS MIME 搭 PNG 等合法圖片通過）。
+     - 若有 **`nosniff`** 且非 JavaScript MIME type（涵蓋未知 MIME 與 **missing / empty `Content-Type`**）一律**阻擋**（Fetch ORB Step 10）。
+     - 若無 **`nosniff`**：對所有未決回應（包含 `Html`/`Json`/`Xml`/`Plain`、未知 MIME 與 **missing / empty `Content-Type`**）皆執行既有 HTML／XML／JSON／script-breaking 前綴嗅探，命中即**阻擋**。
+     - 對 `Kind::Json`（`application/json`、`text/json`、`*+json`）且完整 body 落在 `1,445` bytes 內達 EOF：以純安全迭代掃描器執行 RFC 8259 JSON 值驗證（`2-2A`），整份為單一合法 JSON 值（如 `{}`、`["你好"]`、`[1, 2]`）時阻擋，JSONP 與合法 JS 腳本則安全放行。
      - 其餘無法判定的無 `nosniff` 回應仍採 fail-open（因不做 Step 15 JS parser）。
 
 ### 測試
@@ -164,10 +164,12 @@
 5. **5A（一併納管 `fetch/security/` 補齊 embedded credentials，分 2 階段推進）**：納管 `fetch/security/` 並實作子資源 embedded credentials 與 CORS 跨源帶憑證轉址阻擋（實驗性 `dangling-markup/` 記為 `.ini` 留後），依序分 2 階段完成（階段 1：bad port＋`nosniff`/MIME/`Content-Type`/Worker/embedded credentials；階段 2：ORB 缺口補齊與收尾）。不選 5B（漏掉 `fetch/security/`）。
 6. **1-1A（非導覽缺／無效 `Content-Type` 以空字串 `""` 表達，零 IPC 新欄位）**：`ResponseHead.mime_type` 僅在導覽（`Document`/`Iframe`）且 `!nosniff` 時預讀 1,024 bytes 嗅成 `"text/html"`／`"text/plain"`；導覽且有 `nosniff` 時直接填 `"text/plain"` 不預讀；所有非導覽回應不預讀直接保留 `""`，自然對齊 `is_javascript_mime_type("") == false`、`!= "text/css"` 與 `is_blocked_as_script("") == false`，並解開 `stream-response.any.js` 阻塞。不選 1-1B（多增跨行程布林欄位）。
 7. **1-2B（Worker 與 `importScripts()` 嚴格依 HTML 規範區分 scheme）**：`new Worker()` 與 `new SharedWorker()` classic 主腳本依 HTML *fetch a classic worker script* 僅對 `http:`／`https:` 強制 JavaScript MIME（`data:`／`blob:` 放行，保留無 `type` 的 `new Blob([code])` worker 與對應 WPT）；`importScripts()` 依 HTML *fetch a classic worker-imported script* 對所有 scheme（含 `http:`／`https:`／`data:`／`blob:`）強制 JavaScript MIME（收斂 `importscripts_mime_local.any.js`）。不選 1-2A（`importScripts()` local URL 照 Chrome 略過）。
+8. **2-1B（`orb::mime_type` 改共用嚴格 `site::mime::extract_mime_type_from_headers`）**：全站所有 `Content-Type` 解析統一走 `site::mime`，對齊 Fetch ORB 規範呼叫 *extract a MIME type*；含非法字元的標頭（如 `image/svg xml`、`text/html(foo)`）視為缺 `Content-Type` 並交由後續圖片／影音與 HTML/XML/JSON 嗅探處理。不選 2-1A（保留一份 ORB 專屬寬鬆切分）。
+9. **2-2A（`Kind::Json` 完整落在 1,445 bytes 緩衝內時額外做 RFC 8259 JSON 值檢查）**：保留原本 `sniff_json`（`{"key":`）與 script-breaking 前綴檢查，並對 `Kind::Json`（`application/json`、`text/json`、`*+json`）且完整 body 已收完於 `1,445` bytes 內者以純安全迭代掃描器驗證是否為單一合法 JSON 值（阻擋 `{}`、`["你好"]`、`[1, 2]` 等純 JSON 回應，同時放行 JSONP 與合法 JS 腳本，收斂 `known-mime-type.sub.any.worker.html`）。不選 2-2B（放過空物件與 JSON 陣列）。
 
 ## 待決定
 
-- **第 2 階段細部確認**（進入第 2 階段前再定）：`application/json` 無 `nosniff` 時（空 body／JSON array／JSONP）與 `orb.rs` 既有寬鬆 `Content-Type` 解析的邊界取捨。
+無（第 1 與第 2 階段所有設計選擇皆已確認）。
 
 ## 之後的可能
 
