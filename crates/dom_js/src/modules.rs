@@ -793,7 +793,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
             let referrer_policy = dom_api::element_referrer_policy(cx, element);
             // HTML's "modulepreload": the link's nonce, not the parser's.
             let metadata = site::csp::FetchMetadata {
-                nonce: attr(names::local::NONCE).unwrap_or_default(),
+                nonce: cx.nonce(element),
                 parser_inserted: false,
             };
             Some((

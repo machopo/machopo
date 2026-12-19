@@ -165,6 +165,10 @@ pub struct Sink<H: ?Sized + ParserHost = dyn ParserHost> {
     /// stopping at a `</script>` stops at the last one's.
     current_line: Cell<u64>,
     script_line: Cell<u64>,
+    /// How many `<style>`s it made wait for their text
+    /// (`Cx::style_parsing_started`): while any does, each element it is
+    /// done with is looked at for one.
+    parsing_styles: Cell<u32>,
     /// The line the tokenizer last told, which counts what script wrote
     /// too (`Parser::write`), and whether it is reading that now: a line
     /// of written text moves `current_line` nowhere, so the document's
@@ -193,6 +197,7 @@ impl<H: ?Sized + ParserHost> Sink<H> {
             scripts_never_run: false,
             current_line: Cell::new(1),
             script_line: Cell::new(1),
+            parsing_styles: Cell::new(0),
             tokenizer_line: Cell::new(1),
             written: Cell::new(false),
         }
@@ -376,6 +381,11 @@ fn create_element_in<'gc>(
     if flags.mathml_annotation_xml_integration_point {
         cx.set_integration_point(element);
     }
+    // Markup injected before it may have left an attribute open: its
+    // nonce isn't to be trusted.
+    if flags.had_duplicate_attributes {
+        cx.set_duplicate_attributes(element);
+    }
     element
 }
 
@@ -431,6 +441,7 @@ fn add_attrs_if_missing_in<'gc>(cx: &Cx<'_, 'gc>, target: NodeRef<'gc>, attrs: &
             cx.set_attribute_ns(target, name, &attr.value);
         }
     }
+    cx.attributes_merged(target);
 }
 
 fn reparent_children_in<'gc>(cx: &Cx<'_, 'gc>, node: NodeRef<'gc>, new_parent: NodeRef<'gc>) {
@@ -572,10 +583,17 @@ impl<H: ?Sized + ParserHost> TreeSink for Sink<H> {
             if loads {
                 cx.set_parser_load_line(element, line);
             }
-            // Where its sheet's text is, for DevTools (one a `<style>`): the
-            // line its start tag ends on, html5ever's as it makes it.
-            if &*name.ns == HTML && &*name.local == "style" {
-                cx.set_style_parser_line(element, line);
+            // Where its text is, for DevTools (a `<style>`'s sheet's) and
+            // for a violation of the document's policies by it: the line
+            // its start tag ends on, html5ever's as it makes it.
+            if &*name.ns == HTML && matches!(&*name.local, "style" | "script") {
+                cx.set_text_parser_line(element, line);
+            }
+            // A `<style>` asked of the document's policies once all its
+            // text is in.
+            if &*name.local == "style" && cx.style_parsing_started(element) {
+                self.parsing_styles
+                    .set(self.parsing_styles.get().saturating_add(1));
             }
             SinkHandle::new(cx, element)
         });
@@ -712,6 +730,13 @@ impl<H: ?Sized + ParserHost> TreeSink for Sink<H> {
 
     fn reparent_children(&self, node: &SinkHandle, new_parent: &SinkHandle) {
         self.inserting(|cx| reparent_children_in(cx, node.get(cx), new_parent.get(cx)));
+    }
+
+    fn pop(&self, node: &SinkHandle) {
+        if self.parsing_styles.get() != 0 && self.with(|cx| cx.style_parsed(node.get(cx))) {
+            self.parsing_styles
+                .set(self.parsing_styles.get().saturating_sub(1));
+        }
     }
 
     fn is_mathml_annotation_xml_integration_point(&self, handle: &SinkHandle) -> bool {

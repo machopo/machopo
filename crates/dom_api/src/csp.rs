@@ -7,8 +7,8 @@
 
 use dom::names;
 use dom::{
-    DomString, Event, EventFlags, GlobalRoot, NodeRoot, SecurityPolicyViolationEventValues,
-    TargetRoot,
+    DomString, Event, EventFlags, GlobalRoot, NodeRef, NodeRoot,
+    SecurityPolicyViolationEventValues, TargetRoot,
 };
 use elise::{Gc, Persistent};
 
@@ -17,21 +17,36 @@ use crate::typed::{OpFront, ScriptHost};
 use crate::{ApiCx, ApiError, dispatch};
 
 /// A queued violation's task, run by `global`: a
-/// `securitypolicyviolation` of `values` fired at `document`, the task's
-/// element (bubbling to its window), or at a worker's global, whose task
-/// has none (trusted, composed, not cancelable; Blink's
-/// `ExecutionContextCSPDelegate::DispatchViolationEventInternal`, with no
-/// element).
+/// `securitypolicyviolation` of `values` fired at `element`, the task's
+/// (bubbling to its window), or at a worker's global, whose task has none
+/// (trusted, composed, not cancelable; Blink's
+/// `ExecutionContextCSPDelegate::DispatchViolationEventInternal`). The
+/// element is the document, or the one whose inline content was refused,
+/// which by now may have left it: then the document, as CSP3's "report a
+/// violation" has it, so that a page doesn't hear of what it took out of
+/// its tree as if it were still there (Blink: `isConnected()` and in the
+/// document).
 pub(crate) fn run_security_policy_violation<H: ScriptHost>(
     host: &mut H,
     global: &GlobalRoot,
-    document: Option<&NodeRoot>,
+    element: Option<&NodeRoot>,
     values: SecurityPolicyViolationEventValues,
 ) {
-    let target = match (document, global) {
-        (Some(document), _) => TargetRoot::Node(document.clone()),
+    let target = match (element, global) {
+        (Some(element), GlobalRoot::Window(window)) => host.mutate(|cx| {
+            let at = element.get(cx.gc);
+            let document = cx.window_document(window.get(cx.gc));
+            if Gc::ptr_eq(at, document)
+                || (cx.is_connected(at) && Gc::ptr_eq(cx.document_of(at), document))
+            {
+                TargetRoot::Node(element.clone())
+            } else {
+                TargetRoot::Node(cx.root(document))
+            }
+        }),
+        (Some(element), GlobalRoot::WorkerGlobal(_)) => TargetRoot::Node(element.clone()),
         (None, GlobalRoot::WorkerGlobal(global)) => TargetRoot::WorkerGlobal(global.clone()),
-        // A window's is its document's: never queued without it.
+        // A window's is its document's at least: never queued without it.
         (None, GlobalRoot::Window(_)) => return,
     };
     let event = host.mutate(|cx| {
@@ -49,6 +64,23 @@ pub(crate) fn run_security_policy_violation<H: ScriptHost>(
         Persistent::new(cx.gc, event)
     });
     dispatch(host, &target, &event);
+}
+
+/// `HTMLOrSVGElement`'s `nonce`: the element's nonce (HTML's
+/// `[[CryptographicNonce]]`), which its `nonce` attribute sets and hiding
+/// it leaves as it was.
+pub(crate) fn nonce<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<DomString, ApiError> {
+    Ok(DomString::from(cx.nonce(this)))
+}
+
+/// `nonce`'s setter: the nonce alone, not the attribute.
+pub(crate) fn set_nonce<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    value: &str,
+) -> Result<(), ApiError> {
+    cx.set_nonce(this, value);
+    Ok(())
 }
 
 /// `new SecurityPolicyViolationEvent(type, eventInitDict)`. A

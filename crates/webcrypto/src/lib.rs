@@ -918,13 +918,24 @@ pub fn normalize_digest_algorithm(name: &str) -> Result<HashAlgorithm, CryptoErr
     })
 }
 
+/// `data`'s digest by `algorithm`, on the calling thread: for what needs
+/// one at once and is short (an inline script's or style's, which a
+/// Content Security Policy hash source is compared with: Blink's
+/// `ComputeDigest`), not `crypto.subtle`'s, which [`execute`] runs off the
+/// main thread.
+#[must_use]
+pub fn digest(algorithm: HashAlgorithm, data: &[u8]) -> Vec<u8> {
+    digest::digest(algorithm.aws_lc_algorithm(), data)
+        .as_ref()
+        .to_vec()
+}
+
 /// Executes a normalized [`CryptoOp`] synchronously (intended to run on the
 /// renderer's dedicated lazy `CryptoWorker` thread).
 pub fn execute(op: CryptoOp) -> Result<CryptoResult, CryptoError> {
     match op {
         CryptoOp::Digest { algorithm, data } => {
-            let out = digest::digest(algorithm.aws_lc_algorithm(), &data);
-            Ok(CryptoResult::Bytes(out.as_ref().to_vec()))
+            Ok(CryptoResult::Bytes(self::digest(algorithm, &data)))
         }
         CryptoOp::Encrypt {
             algorithm,
@@ -1118,6 +1129,12 @@ mod tests {
                 panic!("expected digest bytes");
             };
             assert_eq!(hex(&got), expected, "mismatch for {}", algorithm.as_str());
+            assert_eq!(
+                hex(&digest(algorithm, input)),
+                expected,
+                "the synchronous digest, for {}",
+                algorithm.as_str()
+            );
         }
     }
 

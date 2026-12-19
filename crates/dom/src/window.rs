@@ -1746,6 +1746,19 @@ impl<'gc> Cx<'_, 'gc> {
             })
     }
 
+    /// Whether `document` has a Content Security Policy: what most don't,
+    /// asked before anything is made to ask them.
+    pub fn has_content_security_policies(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document).is_some_and(|data| {
+            !data
+                .into_ref()
+                .content_security_policies
+                .get()
+                .borrow()
+                .is_empty()
+        })
+    }
+
     /// Sets `document`'s Content Security Policies.
     pub fn set_document_content_security_policies(
         &self,

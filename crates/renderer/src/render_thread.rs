@@ -5627,7 +5627,7 @@ mod tests {
                 self.record(format!(
                     "worker {id} violation {} {}",
                     violation.effective_directive.name(),
-                    violation.blocked_url
+                    violation.blocked.url().map_or("inline", Url::as_str)
                 ));
             }
         }
@@ -5636,7 +5636,7 @@ mod tests {
                 self.record(format!(
                     "shared worker {id} violation {} {}",
                     violation.effective_directive.name(),
-                    violation.blocked_url
+                    violation.blocked.url().map_or("inline", Url::as_str)
                 ));
             }
         }
@@ -5928,7 +5928,8 @@ mod tests {
             effective_directive: site::csp::Directive::WorkerSrc,
             original_policy: "worker-src 'self'".to_owned(),
             disposition: site::csp::Disposition::Enforce,
-            blocked_url: Url::parse("https://b.test/sw.js").unwrap(),
+            blocked: site::csp::Blocked::Url(Url::parse("https://b.test/sw.js").unwrap()),
+            sample: String::new(),
             message: String::new(),
             report_to: None,
             report_uris: Vec::new(),

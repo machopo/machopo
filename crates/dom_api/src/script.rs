@@ -194,6 +194,18 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     if !module && attr(names::local::NOMODULE).is_some() {
         return Prepared::Nothing;
     }
+    // Inline content its document's policies refuse runs nothing more (no
+    // `error` event), already started all the same.
+    if src.is_none()
+        && !cx.csp_allows_inline(
+            script,
+            site::csp::InlineType::Script,
+            &source.to_str(),
+            flags.parser_inserted,
+        )
+    {
+        return Prepared::Nothing;
+    }
     // The old way of running a classic script only for `window`'s `load`.
     if !module
         && let (Some(event), Some(target)) = (attr(names::local::EVENT), attr(names::local::FOR))
@@ -283,7 +295,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
 }
 
 /// What `script`'s fetch options carry for its document's Content
-/// Security Policy: its nonce (its `nonce` attribute's) and parser
+/// Security Policy: its nonce (none if it isn't nonceable) and parser
 /// metadata (the parser inserted it). An `import()` in its script carries
 /// them too.
 pub fn script_fetch_metadata<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> FetchMetadata {
@@ -298,10 +310,7 @@ fn fetch_metadata<'gc>(
     parser_inserted: bool,
 ) -> FetchMetadata {
     FetchMetadata {
-        nonce: cx
-            .attribute_value_by_id(script, names::local::NONCE)
-            .map(|value| value.borrow().to_str().into_owned())
-            .unwrap_or_default(),
+        nonce: cx.csp_nonce(script),
         parser_inserted,
     }
 }

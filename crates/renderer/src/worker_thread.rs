@@ -4182,7 +4182,10 @@ mod tests {
             let [violation] = loaded.csp_violations.as_slice() else {
                 panic!("{:?}", loaded.csp_violations);
             };
-            assert_eq!(violation.blocked_url.as_str(), "https://a.example/a");
+            assert_eq!(
+                violation.blocked.url().map(url::Url::as_str),
+                Some("https://a.example/a")
+            );
             assert_eq!(violation.disposition, disposition);
             let code = result.err().map(|error| error.code);
             let sent: Vec<_> = browser
@@ -4328,7 +4331,7 @@ mod tests {
             violation.effective_directive,
             site::csp::Directive::WorkerSrc
         );
-        assert_eq!(violation.blocked_url, other);
+        assert_eq!(violation.blocked, site::csp::Blocked::Url(other.clone()));
         // A redirect of one sent is asked the same.
         assert!(!host.outside_csp.allows(own.as_str(), other.as_str(), true));
         assert!(host.outside_csp.allows(own.as_str(), own.as_str(), true));
@@ -4365,7 +4368,7 @@ mod tests {
         let [violation] = violations.as_slice() else {
             panic!("{violations:?}");
         };
-        assert_eq!(violation.blocked_url, other);
+        assert_eq!(violation.blocked, site::csp::Blocked::Url(other));
         assert_eq!(violation.disposition, site::csp::Disposition::Report);
     }
 
@@ -4576,7 +4579,8 @@ mod tests {
             effective_directive: site::csp::Directive::WorkerSrc,
             original_policy: "worker-src 'self'".to_owned(),
             disposition: site::csp::Disposition::Enforce,
-            blocked_url: url::Url::parse("https://a.example/w.js").unwrap(),
+            blocked: site::csp::Blocked::Url(url::Url::parse("https://a.example/w.js").unwrap()),
+            sample: String::new(),
             message: String::new(),
             report_to: None,
             report_uris: Vec::new(),

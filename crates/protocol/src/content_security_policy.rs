@@ -15,8 +15,8 @@
 
 use serde::{Deserialize, Serialize};
 use site::csp::{
-    Delivery, Directive, Disposition, MAX_POLICIES, MAX_POLICY_TEXT_BYTES, MAX_SELF_HOST_BYTES,
-    MAX_SELF_SCHEME_BYTES, Policy, SelfSource, Violation,
+    Blocked, Delivery, Directive, Disposition, MAX_POLICIES, MAX_POLICY_TEXT_BYTES,
+    MAX_SELF_HOST_BYTES, MAX_SELF_SCHEME_BYTES, Policy, SelfSource, Violation,
 };
 
 use crate::{BoundedString, BoundedUrl, BoundedVec, MaxWireLen, truncate_utf8_bytes};
@@ -219,7 +219,8 @@ pub struct WireCspViolation {
 
 impl WireCspViolation {
     /// `violation` for the wire; none for one whose URL is past the bound,
-    /// which no request the renderer made has.
+    /// which no request the renderer made has, or that names no URL (inline
+    /// content's, which only a renderer finds and tells).
     #[must_use]
     pub fn from_site(violation: &Violation) -> Option<Self> {
         Some(Self {
@@ -231,7 +232,7 @@ impl WireCspViolation {
             ))
             .ok()?,
             report_only: violation.disposition == Disposition::Report,
-            blocked_url: BoundedString::try_new(violation.blocked_url.as_str()).ok()?,
+            blocked_url: BoundedString::try_new(violation.blocked.url()?.as_str()).ok()?,
             message: BoundedString::try_new(truncate_utf8_bytes(
                 &violation.message,
                 MAX_VIOLATION_MESSAGE_BYTES,
@@ -266,7 +267,8 @@ impl WireCspViolation {
             effective_directive: Directive::from_name(self.effective_directive.as_str())?,
             original_policy: self.original_policy.as_str().to_owned(),
             disposition,
-            blocked_url: url::Url::parse(self.blocked_url.as_str()).ok()?,
+            blocked: Blocked::Url(url::Url::parse(self.blocked_url.as_str()).ok()?),
+            sample: String::new(),
             message: self.message.as_str().to_owned(),
             report_to,
             report_uris,
@@ -569,7 +571,8 @@ mod tests {
             effective_directive: Directive::ConnectSrc,
             original_policy: policy.to_owned(),
             disposition: Disposition::Report,
-            blocked_url: url::Url::parse(url).unwrap(),
+            blocked: Blocked::Url(url::Url::parse(url).unwrap()),
+            sample: String::new(),
             message: message.to_owned(),
             report_to: None,
             report_uris: Vec::new(),
@@ -612,6 +615,17 @@ mod tests {
         let fits = &at[..crate::MAX_URL_BYTES];
         assert!(WireCspViolation::from_site(&violation("", fits, "")).is_some());
         assert_eq!(WireCspViolation::from_site(&violation("", &at, "")), None);
+    }
+
+    /// One that names inline content, not a URL, doesn't go: only a
+    /// renderer finds those.
+    #[test]
+    fn an_inline_violation_doesnt_cross() {
+        let inline = Violation {
+            blocked: Blocked::Inline,
+            ..violation("script-src 'none'", "https://a.example/", "")
+        };
+        assert_eq!(WireCspViolation::from_site(&inline), None);
     }
 
     /// One whose directive no policy has, or whose URL doesn't parse, is

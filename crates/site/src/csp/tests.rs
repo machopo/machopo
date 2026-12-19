@@ -1306,7 +1306,8 @@ fn a_request_violates_each_policy_that_refuses_it() {
     assert_eq!(own.original_policy, "img-src 'self'");
     assert_eq!(own.disposition, Disposition::Enforce);
     assert!(own.blocks());
-    assert_eq!(own.blocked_url.as_str(), "https://b.example/i.png");
+    assert_eq!(own.blocked, Blocked::Url(url("https://b.example/i.png")));
+    assert_eq!(own.sample, "");
     assert_eq!(other.original_policy, "img-src https://c.example");
 
     let got = image_violations(&policies, "https://c.example/i.png");
@@ -1343,7 +1344,7 @@ fn a_redirected_requests_violation_names_the_url_first_asked_for() {
     let [violation] = got.as_slice() else {
         panic!("one violation: {got:?}");
     };
-    assert_eq!(violation.blocked_url, asked);
+    assert_eq!(violation.blocked, Blocked::Url(asked));
     assert!(
         violation
             .message
@@ -1430,7 +1431,7 @@ fn a_frames_violation_names_its_origin_alone_to_another_origin() {
         let [violation] = got.as_slice() else {
             panic!("one violation: {got:?}");
         };
-        violation.blocked_url.to_string()
+        violation.blocked.url().expect("a URL").to_string()
     };
     let frame = NavigationCheck::Frame;
     let form = NavigationCheck::FormSubmission;
@@ -1547,7 +1548,7 @@ fn a_javascript_action_is_asked_of_form_action_in_blinks_words() {
         panic!("one violation: {got:?}");
     };
     assert_eq!(violation.effective_directive, Directive::FormAction);
-    assert_eq!(violation.blocked_url, target);
+    assert_eq!(violation.blocked, Blocked::Url(target));
     assert_eq!(
         violation.message,
         "Sending form data to 'javascript:void(0)' violates the following Content Security Policy directive: \"form-action 'self'\". The action has been blocked."
@@ -2336,4 +2337,391 @@ fn sandbox_directive_parses_tokens_reports_invalid_and_unions_policies() {
     assert_eq!(report_only.sandbox_flags(), F::NONE);
     assert_eq!(meta.sandbox_flags(), F::NONE);
     assert_eq!(sandbox_flags_of(&[report_only, meta]), F::NONE);
+}
+
+/// A hash source's digest, as the content's would be.
+fn digest_of(source: &str) -> Hash {
+    parse_hash(source).unwrap()
+}
+
+/// `content` of `kind` asked of `policies`, with `nonce`, `parser_inserted`
+/// and `digests`; its SHA-256 for a message `bhHH…` (`alert(1)`'s).
+fn inline_violations(
+    policies: &[Policy],
+    kind: InlineType,
+    nonce: &str,
+    parser_inserted: bool,
+    digests: &[Hash],
+) -> Vec<Violation> {
+    let check = InlineCheck {
+        kind,
+        nonce,
+        parser_inserted,
+        digests,
+        source: "alert(1)",
+    };
+    violations_of_inline(policies, &check, || {
+        digest_of("'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='").digest
+    })
+}
+
+fn inline_refused(text: &str, kind: InlineType) -> bool {
+    !inline_violations(&[policy(text)], kind, "", true, &[]).is_empty()
+}
+
+/// Inline content is asked of its kind's directive, which falls back along
+/// its chain; a policy that says nothing of it lets it be.
+#[test]
+fn inline_content_is_asked_of_its_kinds_directive() {
+    assert_eq!(InlineType::Script.directive(), Directive::ScriptSrcElem);
+    assert_eq!(InlineType::Style.directive(), Directive::StyleSrcElem);
+    for (kind, directives) in [
+        (
+            InlineType::Script,
+            ["script-src-elem", "script-src", "default-src"],
+        ),
+        (
+            InlineType::Style,
+            ["style-src-elem", "style-src", "default-src"],
+        ),
+    ] {
+        for (at, name) in directives.iter().enumerate() {
+            // Each one governs, though another the chain has after it
+            // would allow.
+            let allowing = directives
+                .get(at + 1..)
+                .unwrap_or_default()
+                .iter()
+                .map(|after| format!("; {after} 'unsafe-inline'"))
+                .collect::<String>();
+            let got = inline_violations(
+                &[policy(&format!("{name} 'self'{allowing}"))],
+                kind,
+                "",
+                true,
+                &[],
+            );
+            let [violation] = got.as_slice() else {
+                panic!("{name} governs {kind:?}: {got:?}");
+            };
+            assert_eq!(violation.effective_directive, kind.directive());
+            assert_eq!(violation.blocked, Blocked::Inline);
+        }
+        assert!(
+            !inline_refused(
+                "img-src 'none'; script-src-attr 'none'; style-src-attr 'none'",
+                kind
+            ),
+            "{kind:?} isn't of these"
+        );
+    }
+    assert!(!inline_refused("script-src 'none'", InlineType::Style));
+    assert!(!inline_refused("style-src 'none'", InlineType::Script));
+}
+
+/// `'unsafe-inline'` lets inline content be, unless the list has a nonce
+/// or a hash, or (for a script, whatever directive governs it)
+/// `'strict-dynamic'`.
+#[test]
+fn unsafe_inline_counts_unless_a_nonce_or_a_hash_is_there() {
+    for kind in [InlineType::Script, InlineType::Style] {
+        assert!(!inline_refused("default-src 'unsafe-inline'", kind));
+        assert!(!inline_refused("default-src 'UNSAFE-INLINE'", kind));
+        assert!(inline_refused(
+            "default-src 'unsafe-inline' 'nonce-abc'",
+            kind
+        ));
+        // A hash, though not of this content.
+        assert!(inline_refused(
+            "default-src 'unsafe-inline' 'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='",
+            kind
+        ));
+    }
+    assert!(inline_refused(
+        "default-src 'unsafe-inline' 'strict-dynamic'",
+        InlineType::Script
+    ));
+    assert!(!inline_refused(
+        "default-src 'unsafe-inline' 'strict-dynamic'",
+        InlineType::Style
+    ));
+}
+
+/// The element's nonce, one the list has, lets its content be; an element
+/// with none (or one not nonceable, which the caller gives as none)
+/// matches no nonce.
+#[test]
+fn a_nonce_lets_inline_content_be() {
+    let policies = [policy("script-src 'nonce-abc'; style-src 'nonce-def'")];
+    for (kind, nonce, refused) in [
+        (InlineType::Script, "abc", false),
+        (InlineType::Script, " abc ", false),
+        (InlineType::Script, "def", true),
+        (InlineType::Script, "", true),
+        (InlineType::Style, "def", false),
+        (InlineType::Style, "abc", true),
+    ] {
+        assert_eq!(
+            !inline_violations(&policies, kind, nonce, true, &[]).is_empty(),
+            refused,
+            "{kind:?} with {nonce:?}"
+        );
+    }
+}
+
+/// A digest of the content one of the list's hashes is lets it be, any
+/// of the three algorithms, the hash written in base64 or base64url; one
+/// of another algorithm or content doesn't.
+#[test]
+fn a_hash_of_the_content_lets_it_be() {
+    let sha256 = digest_of("'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='");
+    let sha384 =
+        digest_of("'sha384-HT2E9NfWiuQ/w1PRai+hTyqW16NIoCGA/m8VQDUopfAtcz6YQjtsMmQd5uRbVDpW'");
+    let sha512 = digest_of(
+        "'sha512-+uuYUxxe7oWIShQrWEmMn/fixz/rxDP4qcAZddXLDM3nN8/tpk1ZC2jXQk6N+mXE65jwfzNVUJL/qjA3y9KbuQ=='",
+    );
+    let all = [sha256.clone(), sha384, sha512];
+    for (text, refused) in [
+        (
+            "script-src 'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='",
+            false,
+        ),
+        // base64url, without its padding.
+        (
+            "script-src 'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF-pI'",
+            false,
+        ),
+        (
+            "script-src 'sha384-HT2E9NfWiuQ/w1PRai+hTyqW16NIoCGA/m8VQDUopfAtcz6YQjtsMmQd5uRbVDpW'",
+            false,
+        ),
+        (
+            "script-src 'sha512-+uuYUxxe7oWIShQrWEmMn/fixz/rxDP4qcAZddXLDM3nN8/tpk1ZC2jXQk6N+mXE65jwfzNVUJL/qjA3y9KbuQ=='",
+            false,
+        ),
+        // `p {}`'s.
+        (
+            "script-src 'sha256-SNJDlN1Iy2mnt7DOjQIyDb2LQE6O5PQiSZomcdzawQ4='",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            !inline_violations(&[policy(text)], InlineType::Script, "", true, &all).is_empty(),
+            refused,
+            "{text}"
+        );
+    }
+    // The digest of an algorithm the list's hash isn't: no match.
+    let sha256_only = [sha256];
+    assert!(
+        !inline_violations(
+            &[policy(
+                "style-src 'sha384-HT2E9NfWiuQ/w1PRai+hTyqW16NIoCGA/m8VQDUopfAtcz6YQjtsMmQd5uRbVDpW'"
+            )],
+            InlineType::Style,
+            "",
+            true,
+            &sha256_only,
+        )
+        .is_empty()
+    );
+}
+
+/// `'strict-dynamic'` lets a `<script>` the parser didn't insert be, as
+/// Blink has it (WPT's `script-src-strict_dynamic_non_parser_inserted`),
+/// not one it did, nor a `<style>`.
+#[test]
+fn strict_dynamic_lets_a_script_the_parser_didnt_insert_be() {
+    let policies = [policy("default-src 'strict-dynamic' 'nonce-abc'")];
+    assert!(inline_violations(&policies, InlineType::Script, "", false, &[]).is_empty());
+    assert_eq!(
+        inline_violations(&policies, InlineType::Script, "", true, &[]).len(),
+        1
+    );
+    assert_eq!(
+        inline_violations(&policies, InlineType::Style, "", false, &[]).len(),
+        1
+    );
+}
+
+/// The digests a check needs are of the algorithms the lists that govern
+/// the kind name, each once, in order: none without a hash.
+#[test]
+fn the_digests_needed_are_of_the_governing_lists_algorithms() {
+    let of = |texts: &[&str], kind| {
+        let policies: Vec<Policy> = texts.iter().map(|text| policy(text)).collect();
+        inline_hash_algorithms(&policies, kind)
+    };
+    assert_eq!(of(&["script-src 'self'"], InlineType::Script), []);
+    assert_eq!(
+        of(
+            &[
+                "script-src 'sha512-AAAA' 'sha256-AAAA'",
+                "default-src 'sha256-BBBB' 'sha384-AAAA'"
+            ],
+            InlineType::Script
+        ),
+        [
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Sha384,
+            HashAlgorithm::Sha512
+        ]
+    );
+    // `script-src-elem` governs: `script-src`'s hash isn't asked.
+    assert_eq!(
+        of(
+            &["script-src 'sha384-AAAA'; script-src-elem 'sha256-AAAA'"],
+            InlineType::Script
+        ),
+        [HashAlgorithm::Sha256]
+    );
+    assert_eq!(of(&["script-src 'sha256-AAAA'"], InlineType::Style), []);
+}
+
+/// An inline violation's message is Blink's `CheckInlineAndReportViolation`'s:
+/// the directive that governed as written, what would allow the content
+/// (its SHA-256 among it), the fallback to `default-src`, and whether it
+/// blocked; `'unsafe-inline'` beside a nonce or a hash said to count for
+/// nothing instead.
+#[test]
+fn an_inline_violation_is_told_as_chromium_tells_it() {
+    let message = |policy: Policy, kind| {
+        let got = inline_violations(&[policy], kind, "", true, &[]);
+        let [violation] = got.as_slice() else {
+            panic!("one violation: {got:?}");
+        };
+        violation.message.clone()
+    };
+    let hash = "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='";
+    assert_eq!(
+        message(policy("script-src 'self'"), InlineType::Script),
+        format!(
+            "Executing inline script violates the following Content Security Policy directive 'script-src 'self''. Either the 'unsafe-inline' keyword, a hash ({hash}), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+        )
+    );
+    assert_eq!(
+        message(policy("default-src 'self'"), InlineType::Script),
+        format!(
+            "Executing inline script violates the following Content Security Policy directive 'default-src 'self''. Either the 'unsafe-inline' keyword, a hash ({hash}), or a nonce ('nonce-...') is required to enable inline execution. Note also that 'script-src' was not explicitly set, so 'default-src' is used as a fallback. The action has been blocked."
+        )
+    );
+    assert_eq!(
+        message(report_only("default-src 'none'"), InlineType::Style),
+        format!(
+            "Applying inline style violates the following Content Security Policy directive 'default-src 'none''. Either the 'unsafe-inline' keyword, a hash ({hash}), or a nonce ('nonce-...') is required to enable inline execution. Note also that 'style-src' was not explicitly set, so 'default-src' is used as a fallback. The policy is report-only, so the violation has been logged but no further action has been taken."
+        )
+    );
+    // `script-src` governing `script-src-elem` is no fallback to note.
+    assert_eq!(
+        message(
+            policy("style-src  'unsafe-inline'  'nonce-abc'"),
+            InlineType::Style
+        ),
+        "Applying inline style violates the following Content Security Policy directive 'style-src 'unsafe-inline'  'nonce-abc''. Note that 'unsafe-inline' is ignored if either a hash or nonce value is present in the source list. The action has been blocked."
+    );
+    // `'strict-dynamic'` makes `'unsafe-inline'` count for nothing too, but
+    // the note is of a nonce or a hash only (Blink's
+    // `CSPSourceListIsHashOrNoncePresent`).
+    assert_eq!(
+        message(
+            policy("script-src 'unsafe-inline' 'strict-dynamic'"),
+            InlineType::Script
+        ),
+        format!(
+            "Executing inline script violates the following Content Security Policy directive 'script-src 'unsafe-inline' 'strict-dynamic''. Either the 'unsafe-inline' keyword, a hash ({hash}), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+        )
+    );
+}
+
+/// A message's SHA-256 is the check's own digest of it if it has one, else
+/// the one asked for, at most once however many policies are violated,
+/// and not at all for none.
+#[test]
+fn the_messages_digest_is_asked_for_at_most_once() {
+    let asked = std::cell::Cell::new(0);
+    let check = |policies: &[Policy], digests: &[Hash]| {
+        let check = InlineCheck {
+            kind: InlineType::Script,
+            nonce: "",
+            parser_inserted: true,
+            digests,
+            source: "x",
+        };
+        violations_of_inline(policies, &check, || {
+            asked.set(asked.get() + 1);
+            vec![0; 32]
+        })
+    };
+    let two = [
+        policy("script-src 'none'"),
+        report_only("default-src 'none'"),
+    ];
+    assert_eq!(check(&two, &[]).len(), 2);
+    assert_eq!(asked.get(), 1);
+    assert!(check(&[policy("script-src 'unsafe-inline'")], &[]).is_empty());
+    assert_eq!(asked.get(), 1);
+    let own = digest_of("'sha256-SNJDlN1Iy2mnt7DOjQIyDb2LQE6O5PQiSZomcdzawQ4='");
+    let got = check(&[policy("script-src 'sha256-AAAA'")], &[own]);
+    assert_eq!(asked.get(), 1, "its own digest told");
+    assert!(
+        got[0]
+            .message
+            .contains("'sha256-SNJDlN1Iy2mnt7DOjQIyDb2LQE6O5PQiSZomcdzawQ4='")
+    );
+    let got = check(&[policy("script-src 'none'")], &[]);
+    assert_eq!(asked.get(), 2);
+    assert!(
+        got[0]
+            .message
+            .contains("'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='"),
+        "the one asked for: {}",
+        got[0].message
+    );
+}
+
+/// An inline violation names `inline`, and with `'report-sample'` in the
+/// list that governed, the content's start: without its whitespace, 40
+/// characters at most; a policy's reporting targets ride along.
+#[test]
+fn an_inline_violation_has_a_sample_with_report_sample() {
+    let sample = |text: &str, source: &str| {
+        let check = InlineCheck {
+            kind: InlineType::Style,
+            nonce: "",
+            parser_inserted: true,
+            digests: &[],
+            source,
+        };
+        let got = violations_of_inline(&[policy(text)], &check, || vec![0; 32]);
+        let [violation] = got.as_slice() else {
+            panic!("one violation: {got:?}");
+        };
+        assert_eq!(violation.blocked, Blocked::Inline);
+        violation.sample.clone()
+    };
+    assert_eq!(sample("style-src 'none'", "p {}"), "");
+    assert_eq!(sample("style-src 'report-sample'", "\n  p {}\n"), "p {}");
+    assert_eq!(
+        sample("default-src 'self' 'REPORT-SAMPLE'", &"é".repeat(50)),
+        "é".repeat(40)
+    );
+    // `script-src`'s doesn't count for a style.
+    assert_eq!(
+        sample("script-src 'report-sample'; style-src 'none'", "p {}"),
+        ""
+    );
+    let check = InlineCheck {
+        kind: InlineType::Script,
+        nonce: "",
+        parser_inserted: true,
+        digests: &[],
+        source: "x",
+    };
+    let got = violations_of_inline(
+        &[policy("script-src 'none'; report-uri /r; report-to g")],
+        &check,
+        || vec![0; 32],
+    );
+    assert_eq!(got[0].report_to.as_deref(), Some("g"));
+    assert!(got[0].report_uris.is_empty(), "report-to overrides it");
 }
