@@ -77,6 +77,14 @@ fn the_tables_members_are_webidl_shaped() {
     // Those a window's realm has (not a worker's globals' own).
     for interface in INTERFACES.iter().filter(|desc| desc.exposed.window) {
         let name = interface.name;
+        if interface.no_interface_object {
+            assert_eq!(
+                env.eval(&format!("'{name}' in globalThis")),
+                "false",
+                "{name} has no interface object"
+            );
+            continue;
+        }
         // An observable array attribute has a setter of its own (WebIDL's),
         // and so do `[Replaceable]` and `[LegacyLenientSetter]` ones.
         let has_setter = |member: &str| {

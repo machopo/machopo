@@ -1,0 +1,167 @@
+# Stage 1 mutation tests for RFC 0242 (W3C Reporting API foundation & ReportingObserver).
+# Temporary RFC working spec; remove during final RFC wrap-up.
+
+timeout = 300
+
+[[mutant]]
+name = "site: accept untrustworthy response origin"
+file = "crates/site/src/reporting.rs"
+from = '''    if !is_trustworthy_http_url(response_url) {'''
+to = '''    if false && !is_trustworthy_http_url(response_url) {'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "reporting"]
+
+[[mutant]]
+name = "site: accept untrustworthy endpoint url"
+file = "crates/site/src/reporting.rs"
+from = '''        if !is_trustworthy_http_url(&url) || url.as_str().len() > MAX_ENDPOINT_URL_BYTES {'''
+to = '''        if url.as_str().len() > MAX_ENDPOINT_URL_BYTES {'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "reporting"]
+
+[[mutant]]
+name = "site: keep url fragment in strip_url_for_reporting"
+file = "crates/site/src/reporting.rs"
+from = '''    stripped.set_fragment(None);'''
+to = '''    let _ = &mut stripped;'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "reporting"]
+
+[[mutant]]
+name = "site: allow protocol-relative endpoint url"
+file = "crates/site/src/reporting.rs"
+from = '''    if raw.starts_with('/') && !raw.starts_with("//") && !raw.starts_with("/\\") {'''
+to = '''    if raw.starts_with('/') {'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "reporting"]
+
+[[mutant]]
+name = "site: drop endpoint count cap"
+file = "crates/site/src/reporting.rs"
+from = '''        if endpoints.len() >= MAX_REPORTING_ENDPOINTS {'''
+to = '''        if endpoints.len() >= usize::MAX {'''
+test = ["cargo", "test", "-q", "-p", "site", "--lib", "reporting"]
+
+[[mutant]]
+name = "net: ignore 410 Gone endpoint removal"
+file = "crates/net/src/reporting.rs"
+from = '''        410 => UploadOutcome::EndpointGone,'''
+to = '''        410 => UploadOutcome::PermanentFailure,'''
+test = ["cargo", "test", "-q", "-p", "net", "reporting"]
+
+[[mutant]]
+name = "net: stop retrying 5xx responses"
+file = "crates/net/src/reporting.rs"
+from = '''        500..=599 => UploadOutcome::TransientFailure,'''
+to = '''        500..=599 => UploadOutcome::PermanentFailure,'''
+test = ["cargo", "test", "-q", "-p", "net", "reporting"]
+
+[[mutant]]
+name = "net: send cross-origin credentials on report upload"
+file = "crates/net/src/reporting.rs"
+from = '''    request.credentials = CredentialsMode::SameOrigin;'''
+to = '''    request.credentials = CredentialsMode::Include;'''
+test = ["cargo", "test", "-q", "-p", "net", "reporting"]
+
+[[mutant]]
+name = "net: skip Clear-Site-Data queue drop"
+file = "crates/net/src/reporting.rs"
+from = '''            source.queues.clear();'''
+to = '''            let _ = &mut source.queues;'''
+test = ["cargo", "test", "-q", "-p", "net", "reporting"]
+
+[[mutant]]
+name = "net: skip immediate flush on destroy_source"
+file = "crates/net/src/reporting.rs"
+from = '''        self.flush_source(source_id, deps);
+        self.gc_source(source_id);'''
+to = '''        let _ = deps;
+        self.gc_source(source_id);'''
+test = ["cargo", "test", "-q", "-p", "net", "reporting"]
+
+[[mutant]]
+name = "browser: accept cross-origin report url in verify_queued_report"
+file = "crates/browser/src/renderer_claim.rs"
+from = '''                if matches!(parsed.scheme(), "http" | "https")
+                    && !author_opaque
+                    && parsed.origin() != *author_origin
+                {'''
+to = '''                if false && matches!(parsed.scheme(), "http" | "https")
+                    && !author_opaque
+                    && parsed.origin() != *author_origin
+                {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "verify_queued_report"]
+
+[[mutant]]
+name = "browser: accept non-object JSON body in verify_queued_report"
+file = "crates/browser/src/renderer_claim.rs"
+from = '''        if !parsed_body.is_object() {'''
+to = '''        if false && !parsed_body.is_object() {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "verify_queued_report"]
+
+[[mutant]]
+name = "browser: leak creator reporting_source to dedicated worker"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        params.reporting_source = None;'''
+to = '''        let _ = &mut params.reporting_source;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "queue_report"]
+
+[[mutant]]
+name = "browser: skip WorkerLoaderMismatch check on QueueReport"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                                if known.creator_loader != loader {
+                                    Err(BadMessageReason::WorkerLoaderMismatch)
+                                } else {
+                                    Ok(Some((
+                                        known.reporting_source(),'''
+to = '''                                if false && known.creator_loader != loader {
+                                    Err(BadMessageReason::WorkerLoaderMismatch)
+                                } else {
+                                    Ok(Some((
+                                        known.reporting_source(),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "queue_report"]
+
+[[mutant]]
+name = "driver: allow empty message on generate_test_report"
+file = "crates/driver/src/http.rs"
+from = '''                    .filter(|s| !s.is_empty())'''
+to = '''                    .filter(|_| true)'''
+test = ["cargo", "test", "-q", "-p", "driver", "--lib", "generate_test_report"]
+
+[[mutant]]
+name = "driver: allow empty group on generate_test_report"
+file = "crates/driver/src/http.rs"
+from = '''                    Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),'''
+to = '''                    Some(Value::String(s)) => Some(s.clone()),'''
+test = ["cargo", "test", "-q", "-p", "driver", "--lib", "generate_test_report"]
+
+[[mutant]]
+name = "dom: replay buffered reports on repeated observe"
+file = "crates/dom/src/reporting.rs"
+from = '''        if observer.buffered.replace(false)'''
+to = '''        if observer.buffered.get()'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "reporting"]
+
+[[mutant]]
+name = "dom: drop per-type 100 buffer cap eviction"
+file = "crates/dom/src/reporting.rs"
+from = '''        if count_of_type >= MAX_BUFFERED_REPORTS_PER_TYPE'''
+to = '''        if count_of_type >= usize::MAX'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "reporting"]
+
+[[mutant]]
+name = "dom: disconnect no-op leaks future reports"
+file = "crates/dom/src/reporting.rs"
+from = '''            observers.remove(self.gc, at);'''
+to = '''            let _ = (observers, at);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "reporting"]
+
+[[mutant]]
+name = "dom: keep task_queued true preventing nested report delivery"
+file = "crates/dom/src/reporting.rs"
+from = '''        data.task_queued.set(false);'''
+to = '''        let _ = data;'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "reporting"]
+
+[[mutant]]
+name = "dom_js: expose no_interface_object Report globally"
+file = "crates/dom_js/src/templates.rs"
+from = '''                    && !interface.no_interface_object'''
+to = '''                    && (true || !interface.no_interface_object)'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "reporting"]

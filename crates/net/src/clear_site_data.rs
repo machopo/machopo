@@ -154,6 +154,7 @@ pub(crate) async fn apply(
     cache: &HttpCache,
     client_hints_config: &ClientHintConfig,
     delegate: &OnceLock<Arc<dyn ClearSiteDataDelegate>>,
+    reporting_internal: &tokio::sync::mpsc::Sender<crate::reporting::ReportingInternalEvent>,
 ) {
     if !credentials {
         return;
@@ -182,6 +183,13 @@ pub(crate) async fn apply(
         cookies
             .clear_site_data(url, trusted, url_chain, retry_activated, hop_kind)
             .await;
+        if let Some(key) = storage_key.clone() {
+            let _ = reporting_internal
+                .send(crate::reporting::ReportingInternalEvent::ClearStorageKey(
+                    key,
+                ))
+                .await;
+        }
     }
     // Client Hints opt-ins are stored unpartitioned per top-level origin, so
     // only first-party contexts may clear them (matching Chromium's

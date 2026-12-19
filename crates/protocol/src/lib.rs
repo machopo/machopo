@@ -69,6 +69,7 @@ pub mod permissions_policy;
 pub mod prescan;
 mod relay_buffer;
 pub mod renderer;
+pub mod reporting;
 pub mod request;
 pub mod retirement;
 pub mod sandbox;

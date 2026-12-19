@@ -132,6 +132,7 @@ mod permissions_policy;
 mod query;
 mod range;
 mod reflect;
+pub mod reporting;
 mod request;
 mod screen;
 pub use image::element_referrer_policy;

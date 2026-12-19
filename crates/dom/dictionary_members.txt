@@ -200,6 +200,7 @@ top
 total
 twist
 type
+types
 unicodeRange
 unique
 url

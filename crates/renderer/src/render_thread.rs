@@ -2972,6 +2972,23 @@ impl RenderThread {
                     active.add_message_to_console(frame, level, text);
                 }
             }
+            RendererMsg::DeliverReport {
+                request_id,
+                target: protocol::reporting::ReportTarget::Frame(frame),
+                report,
+            } => {
+                // Dropped without responding when the local root or frame is
+                // gone, so the browser's pending WebDriver request fails rather
+                // than hanging.
+                let answer = request_id
+                    .map(|id| browser_request(&self.thread.process_to_browser, local_root, id));
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r))
+                    && active.deliver_report(frame, &report)
+                    && let Some(answer) = answer
+                {
+                    answer.respond(|request_id| RendererHostMsg::ReportDelivered { request_id });
+                }
+            }
             RendererMsg::CommitSameDocumentNavigation {
                 frame,
                 navigation_id,
@@ -3202,7 +3219,11 @@ impl RenderThread {
             }
             | RendererMsg::BroadcastChannel { .. }
             | RendererMsg::DedicatedWorkerScript { .. }
-            | RendererMsg::SharedWorkerConnect { .. } => {}
+            | RendererMsg::SharedWorkerConnect { .. }
+            | RendererMsg::DeliverReport {
+                target: protocol::reporting::ReportTarget::Worker(_),
+                ..
+            } => {}
             RendererMsg::IndexedDb {
                 worker: Some(_),
                 event,

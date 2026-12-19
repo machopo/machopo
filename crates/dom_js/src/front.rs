@@ -2616,6 +2616,15 @@ fn dict_value<'s>(
         dom_api::typed::DictValue::String(value) => templates::string(scope, &value).into(),
         dom_api::typed::DictValue::Number(value) => v8::Number::new(scope, value).into(),
         dom_api::typed::DictValue::Null => v8::null(scope).into(),
+        dom_api::typed::DictValue::Object(members) => {
+            let obj = v8::Object::new(scope);
+            for (name, member_value) in members {
+                let key = templates::string(scope, name);
+                let val = dict_value(scope, member_value);
+                obj.create_data_property(scope, key.into(), val);
+            }
+            obj.into()
+        }
     }
 }
 
@@ -4079,6 +4088,9 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::PerformanceEntry(entry) => no_gc.wrap(cx.gc, wrapper, entry),
         ObjectRef::PerformanceObserver(observer) => no_gc.wrap(cx.gc, wrapper, observer),
         ObjectRef::PerformanceObserverEntryList(list) => no_gc.wrap(cx.gc, wrapper, list),
+        ObjectRef::ReportingObserver(observer) => no_gc.wrap(cx.gc, wrapper, observer),
+        ObjectRef::Report(report) => no_gc.wrap(cx.gc, wrapper, report),
+        ObjectRef::ReportBody(body) => no_gc.wrap(cx.gc, wrapper, body),
         ObjectRef::PerformanceTiming(timing) => no_gc.wrap(cx.gc, wrapper, timing),
         ObjectRef::HtmlCollection(collection) => no_gc.wrap(cx.gc, wrapper, collection),
         ObjectRef::NodeList(list) => no_gc.wrap(cx.gc, wrapper, list),

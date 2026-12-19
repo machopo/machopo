@@ -172,6 +172,7 @@ pub(crate) const FULLSCREEN_STEPS: u8 = 28;
 pub(crate) const FULLSCREEN_REQUEST: u8 = 29;
 pub(crate) const FULLSCREEN_EXIT: u8 = 30;
 pub(crate) const SECURITY_POLICY_VIOLATION: u8 = 31;
+pub(crate) const REPORTING_OBSERVER: u8 = 32;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +203,9 @@ pub enum ElementTaskKind {
     /// The task delivering a window's `performance`'s observers' entries
     /// (the task's target): Performance Timeline's.
     PerformanceTimeline,
+    /// The coalesced task delivering queued reports to an execution context's
+    /// active `ReportingObserver`s.
+    ReportingObserver,
     /// The coalesced task firing `loading`, `loadingdone`, and `loadingerror`
     /// events and resolving `document.fonts.ready` on a `FontFaceSet`.
     FontLoading,
@@ -966,6 +970,7 @@ impl<'gc> Cx<'_, 'gc> {
                 },
             ),
             PERFORMANCE_TIMELINE => ElementTaskKind::PerformanceTimeline,
+            REPORTING_OBSERVER => ElementTaskKind::ReportingObserver,
             FONT_LOADING => ElementTaskKind::FontLoading,
             CRYPTO => ElementTaskKind::Crypto(data),
             WEBSOCKET => ElementTaskKind::WebSocket,

@@ -25,6 +25,7 @@ mod keepalive;
 mod load;
 mod redirects;
 mod referrer;
+mod reporting;
 mod request_groups;
 mod resend;
 mod sec_fetch;

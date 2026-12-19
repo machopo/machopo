@@ -507,6 +507,7 @@ fn drive_with_partition(
                 ContentsEvent::ReadClipboard { token } => Event::ReadClipboard(token),
                 ContentsEvent::WriteClipboard { text } => Event::WriteClipboard(text),
                 ContentsEvent::NavigationStarted(_)
+                | ContentsEvent::TestReportDelivered { .. }
                 | ContentsEvent::HitTestRegions(_)
                 | ContentsEvent::TakeFocus { .. }
                 | ContentsEvent::TextInputStateChanged(_)

@@ -21,6 +21,7 @@ pub mod image_mime;
 pub mod mime;
 pub mod permissions_policy;
 mod referrer_policy;
+pub mod reporting;
 pub mod structured_headers;
 pub mod user_agent;
 

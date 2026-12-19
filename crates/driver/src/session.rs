@@ -45,9 +45,10 @@ use crossbeam_channel::Receiver;
 use protocol::automation::{
     self, AttachToTarget, Bounds, CaptureScreenshot, CreateTarget, DispatchKeyEvent,
     DispatchMouseEvent, ElementClickPointParams, ElementParams, EventKind, ExecuteScript,
-    FindElements, FrameParams, GetTargetInfo, Method, NamedElementParams, Navigate,
-    NavigateToHistoryEntry, Reload, SendKeysParams, SetDiscoverTargets, SetLifecycleEventsEnabled,
-    SetStorageAccessPermission, SetWindowBounds, SwitchToFrame, TargetParams, WindowState,
+    FindElements, FrameParams, GenerateTestReportParams, GetTargetInfo, Method, NamedElementParams,
+    Navigate, NavigateToHistoryEntry, Reload, SendKeysParams, SetDiscoverTargets,
+    SetLifecycleEventsEnabled, SetStorageAccessPermission, SetWindowBounds, SwitchToFrame,
+    TargetParams, WindowState,
 };
 use serde_json::{Map, Value, json};
 use webdriver::capabilities::{BrowserCapabilities, Capabilities, CapabilitiesMatching};
@@ -354,6 +355,17 @@ impl Dispatcher {
             }
             WebDriverCommand::Extension(MachopoCommand::ResetPermissions) => {
                 session.reset_storage_access_permissions()?;
+                Ok(WebDriverResponse::Void)
+            }
+            WebDriverCommand::Extension(MachopoCommand::GenerateTestReport { message, group }) => {
+                let frame = session.frame();
+                let _ = session.webdriver(Method::MachopoGenerateTestReport(
+                    GenerateTestReportParams {
+                        frame,
+                        message,
+                        group,
+                    },
+                ))?;
                 Ok(WebDriverResponse::Void)
             }
             WebDriverCommand::SetPermission(params) => {

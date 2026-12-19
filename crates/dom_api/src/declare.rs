@@ -93,6 +93,9 @@ pub struct InterfaceDesc {
     /// falsy; V8's undetectable objects, as Blink makes them), and calling
     /// one calls its `item` (its `legacycaller`).
     pub is_html_dda: bool,
+    /// WebIDL's `[LegacyNoInterfaceObject]` (`#[no_interface_object]`):
+    /// instances use this prototype, without exposing a global interface object.
+    pub no_interface_object: bool,
     /// WebIDL's `[SecureContext]` (`#[secure_context]`): exposed only in
     /// realms whose `isSecureContext` is true.
     pub secure_context: bool,

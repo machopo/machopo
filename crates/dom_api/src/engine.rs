@@ -2843,6 +2843,12 @@ pub trait WorkerEngine {
     /// Delivers the off-thread result of the worker's `SubtleCrypto` job `id`.
     fn crypto_ready(&mut self, id: u64, outcome: dom::CryptoOutcome);
 
+    /// Delivers a browser-originated Reporting API report to this worker's
+    /// `ReportingObserver`s.
+    fn deliver_report(&mut self, report: &protocol::reporting::WireDeliveredReport) {
+        let _ = report;
+    }
+
     /// Installs where the worker's `WebSocket` ids come from: the renderer's
     /// count of requests, shared with the main thread and sibling worker
     /// threads on the same control channel.

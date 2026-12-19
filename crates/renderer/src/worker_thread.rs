@@ -3221,6 +3221,18 @@ fn run_worker_loop(
                         engine.queue_websocket_event(socket_id, ev);
                     }
                 }
+                RendererMsg::DeliverReport {
+                    request_id, report, ..
+                } => {
+                    engine.deliver_report(&report);
+                    if let Some(request_id) = request_id
+                        && to_browser
+                            .send(RendererHostMsg::ReportDelivered { request_id })
+                            .is_err()
+                    {
+                        // Browser channel closed during worker teardown.
+                    }
+                }
                 RendererMsg::Blob { event, .. } => {
                     match crate::blob::BlobReaderManager::on_client_event(blob_readers, event) {
                         crate::blob::BlobDispatch::None => {}

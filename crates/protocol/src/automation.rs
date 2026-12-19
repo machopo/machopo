@@ -252,6 +252,11 @@ pub enum Method {
     /// itself, if it is still there. `{value: id}`: the frame's id, `null`
     /// for the top-level one.
     MachopoSwitchToFrame(SwitchToFrame),
+    /// `Machopo.generateTestReport`: WebDriver Reporting API §6
+    /// `POST /session/{sessionId}/reporting/generate_test_report` in `frame`
+    /// (the top-level one if none), delivering a `"test"` report to observers
+    /// and queuing it to `group` (default `"default"`).
+    MachopoGenerateTestReport(GenerateTestReportParams),
     /// A method the browser doesn't have (`Runtime.evaluate`, a page's
     /// methods V8's inspector answers): passed on as it is to the tab of
     /// the command's session, whose renderer answers it, as Chromium's
@@ -313,6 +318,7 @@ impl Method {
             Method::MachopoGetFrameViewport(_) => "Machopo.getFrameViewport",
             Method::MachopoPrepareSendKeys(_) => "Machopo.prepareSendKeys",
             Method::MachopoClearElement(_) => "Machopo.clearElement",
+            Method::MachopoGenerateTestReport(_) => "Machopo.generateTestReport",
         }
     }
 
@@ -359,6 +365,7 @@ impl Method {
                 serde_json::to_value(p)
             }
             Method::MachopoSwitchToFrame(p) => serde_json::to_value(p),
+            Method::MachopoGenerateTestReport(p) => serde_json::to_value(p),
             Method::Other { params, .. } => return params.clone(),
             Method::BrowserGetVersion
             | Method::SystemInfoGetInfo
@@ -444,6 +451,7 @@ impl Method {
             "Machopo.getFrameViewport" => Method::MachopoGetFrameViewport(typed(params)?),
             "Machopo.prepareSendKeys" => Method::MachopoPrepareSendKeys(typed(params)?),
             "Machopo.clearElement" => Method::MachopoClearElement(typed(params)?),
+            "Machopo.generateTestReport" => Method::MachopoGenerateTestReport(typed(params)?),
             // machopo's own: no one else has one.
             _ if name.starts_with("Machopo.") => {
                 return Err(Error::new(
@@ -849,6 +857,20 @@ pub struct SwitchToFrame {
     pub index: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element: Option<String>,
+}
+
+/// `Machopo.generateTestReport`'s: WebDriver Reporting API §6
+/// `generate_test_report` in `frame` (the top-level one if none), delivering
+/// a `"test"` report with `message` to observers and to `group` (default
+/// `"default"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerateTestReportParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// A rectangle, CSS px of the window.

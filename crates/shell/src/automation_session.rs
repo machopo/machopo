@@ -555,6 +555,9 @@ pub struct AutomationSession {
     webdriver_ids: SequenceNumber<u64>,
     /// The `Machopo` domain's WebDriver methods, by request.
     webdriver: HashMap<u64, (TabId, Reply)>,
+    /// In-flight `Machopo.generateTestReport` commands waiting for renderer
+    /// buffering confirmation (`ContentsEvent::TestReportDelivered`).
+    test_reports: HashMap<u64, (TabId, Reply)>,
     /// Commands for a tab's renderer, by session and id, until it answers
     /// (Chromium's `DevToolsSession`'s pending messages).
     forwarded: HashMap<(String, i32), Forwarded>,
@@ -882,6 +885,7 @@ impl AutomationSession {
             direct_key_tabs: HashSet::new(),
             webdriver_ids: SequenceNumber::starting_at(1),
             webdriver: HashMap::new(),
+            test_reports: HashMap::new(),
             sent: Vec::new(),
             forwarded: HashMap::new(),
             browser_logs: HashMap::new(),
@@ -1847,6 +1851,10 @@ impl AutomationSession {
             .into_iter()
             .partition(|(_, (of, _))| *of == tab);
         self.webdriver = kept;
+        let (test_reports, kept) = std::mem::take(&mut self.test_reports)
+            .into_iter()
+            .partition(|(_, (of, _))| *of == tab);
+        self.test_reports = kept;
         self.element_captures
             .retain(|id| self.webdriver.contains_key(id));
         let (forwarded, kept): (HashMap<_, _>, _) = std::mem::take(&mut self.forwarded)
@@ -1858,7 +1866,7 @@ impl AutomationSession {
                 .reply
                 .answer(Err(Error::new(SERVER_ERROR, forwarded_error)));
         }
-        let gone_by_id: Vec<Reply> = [copies, captures, scrolls, webdriver]
+        let gone_by_id: Vec<Reply> = [copies, captures, scrolls, webdriver, test_reports]
             .into_iter()
             .flat_map(|map: HashMap<u64, (TabId, Reply)>| map.into_values())
             .map(|(_, reply)| reply)
@@ -2052,6 +2060,15 @@ impl AutomationSession {
                     reply.answer(failed());
                 } else if let Some((_, reply)) = self.scrolls.remove(request_id) {
                     reply.answer(failed());
+                }
+            }
+            ContentsEvent::TestReportDelivered { request_id, ok } => {
+                if let Some((_, reply)) = self.test_reports.remove(request_id) {
+                    if *ok {
+                        reply.answer(Ok(json!({ "value": Value::Null })));
+                    } else {
+                        reply.answer(Err(Error::new(SERVER_ERROR, TARGET_CLOSED)));
+                    }
                 }
             }
             ContentsEvent::TakeFocus { .. } => {
@@ -3771,6 +3788,35 @@ impl AutomationSession {
                     }
                 }
                 Dispatched::Now(Ok(json!({})))
+            }
+            Method::MachopoGenerateTestReport(params) => {
+                let target_tab = match &command.session_id {
+                    Some(session) => {
+                        let Some(attached) = self.session_of(client, session) else {
+                            return Dispatched::Now(Err(no_session()));
+                        };
+                        attached.tab
+                    }
+                    None => {
+                        return Dispatched::Now(Err(Error::new(
+                            METHOD_NOT_FOUND,
+                            format!("'{}' wasn't found", command.method.name()),
+                        )));
+                    }
+                };
+                let request_id = self.webdriver_ids.get_next();
+                if let Err(err) = browser.view_mut().generate_test_report(
+                    target_tab,
+                    request_id,
+                    params.frame.as_deref(),
+                    params.message.clone(),
+                    params.group.clone(),
+                ) {
+                    return Dispatched::Now(Err(err.into()));
+                }
+                self.test_reports
+                    .insert(request_id, (target_tab, self.reply(client, command)));
+                Dispatched::Later
             }
             other => Dispatched::Now(Err(Error::new(
                 METHOD_NOT_FOUND,

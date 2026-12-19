@@ -707,6 +707,16 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         });
     }
 
+    fn call_reporting_callback(
+        &mut self,
+        observer: &Persistent<dom::ReportingObserver>,
+        reports: &[Persistent<dom::Report>],
+    ) {
+        run_callback(self.scope, |scope| {
+            call_reporting_callback(scope, observer, reports)
+        });
+    }
+
     fn settle_font_face_set_ready(&mut self, set: &Persistent<dom::EventTargetImpl>) {
         crate::front::settle_font_face_set_ready(self.scope, set);
     }
@@ -1209,6 +1219,50 @@ fn call_performance_callback(
                     &[list.into(), this.into(), options.into()],
                 )
             });
+        if called.is_none() {
+            report_caught(scope, ReportAt::RealmOf(callback));
+        }
+    });
+}
+
+/// W3C Reporting API's delivery to one observer: its callback called with
+/// `reports` (a new array of `Report` objects) and it, `this` it; what it
+/// throws reported.
+fn call_reporting_callback(
+    scope: &mut Scope<'_, '_, '_>,
+    observer: &Persistent<dom::ReportingObserver>,
+    reports: &[Persistent<dom::Report>],
+) {
+    let (callback, this, reports) = {
+        let (state, mut no_gc) = scope.state();
+        // Allocates nothing: a read.
+        state.dom.read(|cx| {
+            let observer = observer.get(cx.gc);
+            let reports: Vec<Have<'_>> = reports
+                .iter()
+                .map(|report| have(&mut no_gc, cx, ObjectRef::Report(report.get(cx.gc))))
+                .collect();
+            (
+                no_gc.wrapper(cx.reporting_observer_callback_edge(observer)),
+                have(&mut no_gc, cx, ObjectRef::ReportingObserver(observer)),
+                reports,
+            )
+        })
+    };
+    let Some(callback) = callback else {
+        return;
+    };
+    let this = wrap(scope, this);
+    let reports: Vec<v8::Local<'_, v8::Value>> = reports
+        .into_iter()
+        .map(|report| wrap(scope, report).into())
+        .collect();
+    let reports = v8::Array::new_with_elements(scope.scope(), &reports);
+    in_realm_of(scope, callback, |scope| {
+        v8::tc_scope!(let scope, scope.scope());
+        let called = v8::Local::<v8::Function>::try_from(callback)
+            .ok()
+            .and_then(|function| function.call(scope, this.into(), &[reports.into(), this.into()]));
         if called.is_none() {
             report_caught(scope, ReportAt::RealmOf(callback));
         }

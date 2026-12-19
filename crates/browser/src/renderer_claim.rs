@@ -9,6 +9,7 @@
 use gfx::{PointF, RectF, SizeF};
 use protocol::network::{BoundedReferrerUrl, RequestDestination};
 use protocol::renderer::{PopupMenu, TextInputState};
+use protocol::reporting::WireQueuedReport;
 use protocol::{BoundedUrl, Unverified};
 
 use crate::bad_message::BadMessageReason;
@@ -123,6 +124,63 @@ pub(crate) fn verify_post_message_source_origin(
         } else {
             Err(BadMessageReason::PostMessageInvalidSourceOrigin)
         }
+    })
+}
+
+/// Validates and sanitizes a renderer-supplied [`WireQueuedReport`] against
+/// the loader's authoritative origin before forwarding it to
+/// `net::ReportingService`:
+/// - rejects empty endpoint names or report types,
+/// - validates `body_json` parses as a JSON object (`{...}`),
+/// - strips fragment and credentials from `url` via
+///   [`site::reporting::strip_url_for_reporting`] and drops any HTTP(S) report
+///   URL claiming a different origin than `author_origin` (when non-opaque).
+pub(crate) fn verify_queued_report(
+    claim: Unverified<WireQueuedReport>,
+    author_origin: &url::Origin,
+    author_opaque: bool,
+) -> Option<net::QueuedReport> {
+    claim.verify_with(|raw| {
+        let endpoint = raw.endpoint.into_inner();
+        let report_type = raw.report_type.into_inner();
+        let raw_url = raw.url.into_inner();
+        let body_json = raw.body_json.into_inner();
+        if endpoint.is_empty() || report_type.is_empty() {
+            return None;
+        }
+        let parsed_body: serde_json::Value = serde_json::from_str(&body_json).ok()?;
+        if !parsed_body.is_object() {
+            return None;
+        }
+        let url = match url::Url::parse(&raw_url) {
+            Ok(parsed) => {
+                if matches!(parsed.scheme(), "http" | "https")
+                    && !author_opaque
+                    && parsed.origin() != *author_origin
+                {
+                    return None;
+                }
+                site::reporting::strip_url_for_reporting(&parsed)
+            }
+            Err(_) => {
+                // Non-HTTP(S) stripped scheme tokens such as "about" / "data".
+                if raw_url
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                    && !raw_url.is_empty()
+                {
+                    raw_url
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(net::QueuedReport {
+            endpoint,
+            report_type,
+            url,
+            body_json,
+        })
     })
 }
 
@@ -453,5 +511,68 @@ mod tests {
         ] {
             assert_eq!(verify_history_scroll_offset(Unverified::new(bad)), None);
         }
+    }
+
+    #[test]
+    fn verify_queued_report_checks_origin_strips_url_and_validates_json_object() {
+        use protocol::reporting::{
+            BoundedEndpointName, BoundedReportBodyJson, BoundedReportType, BoundedReportUrl,
+        };
+        let origin = url::Url::parse("https://a.example/").unwrap().origin();
+        let make = |endpoint: &str, report_type: &str, url: &str, body_json: &str| {
+            Unverified::new(WireQueuedReport {
+                endpoint: BoundedEndpointName::try_new(endpoint).unwrap(),
+                report_type: BoundedReportType::try_new(report_type).unwrap(),
+                url: BoundedReportUrl::try_new(url).unwrap(),
+                body_json: BoundedReportBodyJson::try_new(body_json).unwrap(),
+            })
+        };
+
+        let ok = verify_queued_report(
+            make(
+                "default",
+                "csp-violation",
+                "https://user:pass@a.example/page.html?q=1#frag",
+                r#"{"blockedURL":"https://evil.example/"}"#,
+            ),
+            &origin,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok.endpoint, "default");
+        assert_eq!(ok.url, "https://a.example/page.html?q=1");
+
+        // Cross-origin report URL is rejected.
+        assert_eq!(
+            verify_queued_report(
+                make(
+                    "default",
+                    "test",
+                    "https://evil.example/page",
+                    r#"{"message":"x"}"#
+                ),
+                &origin,
+                false,
+            ),
+            None
+        );
+        // Non-object JSON body is rejected.
+        assert_eq!(
+            verify_queued_report(
+                make("default", "test", "https://a.example/page", r#"[1,2,3]"#),
+                &origin,
+                false,
+            ),
+            None
+        );
+        // Empty endpoint or report type is rejected.
+        assert_eq!(
+            verify_queued_report(
+                make("", "test", "https://a.example/page", r#"{"message":"x"}"#),
+                &origin,
+                false,
+            ),
+            None
+        );
     }
 }

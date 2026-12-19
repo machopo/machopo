@@ -1703,7 +1703,9 @@ pub fn install(
         .map(|interface| {
             (
                 interface.name,
-                kind.has(interface.exposed) && (!interface.secure_context || is_secure_context),
+                kind.has(interface.exposed)
+                    && !interface.no_interface_object
+                    && (!interface.secure_context || is_secure_context),
             )
         })
         .chain([("DOMException", true), ("QuotaExceededError", true)])

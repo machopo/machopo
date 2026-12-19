@@ -2521,6 +2521,7 @@ pub enum DictValue {
     String(String),
     Number(f64),
     Null,
+    Object(Vec<(&'static str, DictValue)>),
 }
 
 /// An `any` argument (or dictionary member) as the front end took it
@@ -3418,6 +3419,18 @@ pub trait ScriptHost {
     ) {
         let _ = (observer, list, dropped);
         unreachable!("a host running the performance timeline's task calls them")
+    }
+
+    /// Calls `observer`'s callback with `reports` (a new `Array` of `Report`
+    /// objects) and `observer`, `this` the observer (W3C Reporting API §4.3),
+    /// reporting what it throws.
+    fn call_reporting_callback(
+        &mut self,
+        observer: &Persistent<dom::ReportingObserver>,
+        reports: &[Persistent<dom::Report>],
+    ) {
+        let _ = (observer, reports);
+        unreachable!("a host running the reporting observer task calls them")
     }
 
     /// Resolves `set`'s currently cached `ready` promise (if one exists for
@@ -10750,6 +10763,15 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::PerformanceObserverEntryList(_) => {
             const { crate::declare::interface_index("PerformanceObserverEntryList") }
         }
+        ObjectRef::ReportingObserver(_) => {
+            const { crate::declare::interface_index("ReportingObserver") }
+        }
+        ObjectRef::Report(_) => const { crate::declare::interface_index("Report") },
+        ObjectRef::ReportBody(body) => match cx.report_body_kind(body) {
+            dom::ReportBodyKind::Test { .. } => {
+                const { crate::declare::interface_index("TestReportBody") }
+            }
+        },
         ObjectRef::UserActivation(_) => const { crate::declare::interface_index("UserActivation") },
         ObjectRef::HtmlCollection(collection) => {
             if cx.is_all_collection(collection) {
@@ -12475,6 +12497,29 @@ impl ArgType for PerformanceObserverCallback {
     }
 }
 
+/// W3C Reporting API's `ReportingObserverCallback`, as
+/// `PerformanceObserverCallback`.
+pub struct ReportingObserverCallback;
+
+impl ArgType for ReportingObserverCallback {
+    const DESC: TypeDesc = TypeDesc::Function("ReportingObserverCallback");
+    type Taken<T: FrontTypes> = Callback<T::Callback>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = Callback<T::Callback>;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Callback<F::Callback>> {
+        front.function_arg(index, "ReportingObserverCallback")
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Callback<O::Callback>,
+        _: usize,
+    ) -> Result<Callback<O::Callback>, ApiError> {
+        Ok(*taken)
+    }
+}
+
 /// A mark's or measure's `detail` (`any`): `OpFront::ret_entry_detail`.
 pub struct EntryDetail;
 
@@ -13022,6 +13067,72 @@ impl ObjectType for dom::PerformanceObserverEntryList {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::PerformanceObserverEntryList(object)
+    }
+}
+
+impl ObjectType for dom::ReportingObserver {
+    type Ref<'gc> = Gc<'gc, dom::ReportingObserver>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::ReportingObserver>(cx)
+            .expect("the front end's checks: `this` is a reporting observer")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::ReportingObserver(object)
+    }
+}
+
+impl ObjectType for dom::Report {
+    type Ref<'gc> = Gc<'gc, dom::Report>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::Report>(cx)
+            .expect("the front end's checks: `this` is a report")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::Report(object)
+    }
+}
+
+impl ObjectType for dom::ReportBody {
+    type Ref<'gc> = Gc<'gc, dom::ReportBody>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::ReportBody>(cx)
+            .expect("the front end's checks: `this` is a report body")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::ReportBody(object)
+    }
+}
+
+/// `TestReportBody`'s objects: [`dom::ReportBody`] instances whose payload is
+/// [`dom::ReportBodyKind::Test`].
+pub struct TestReportBodyObject;
+
+impl ObjectType for TestReportBodyObject {
+    type Ref<'gc> = Gc<'gc, dom::ReportBody>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let body = op
+            .this_as::<dom::ReportBody>(cx)
+            .expect("the front end's checks: `this` is a report body");
+        debug_assert!(
+            matches!(cx.report_body_kind(body), dom::ReportBodyKind::Test { .. }),
+            "the front end's checks: `this` is a TestReportBody"
+        );
+        body
+    }
+
+    fn object<'gc>(body: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::ReportBody(body)
     }
 }
 

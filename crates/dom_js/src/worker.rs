@@ -1083,4 +1083,14 @@ impl WorkerEngine for V8WorkerEngine {
             state::report(&mut scope);
         });
     }
+
+    fn deliver_report(&mut self, report: &protocol::reporting::WireDeliveredReport) {
+        let Some(global) = self.global.clone() else {
+            return;
+        };
+        self.state().dom.mutate(|cx| {
+            let context = cx.worker_global_context(global.get(cx.gc));
+            dom_api::reporting::deliver_report_to_context(cx, context, report);
+        });
+    }
 }

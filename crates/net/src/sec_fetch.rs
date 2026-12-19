@@ -97,6 +97,7 @@ fn dest_value(destination: RequestDestination) -> &'static str {
         RequestDestination::Script => "script",
         RequestDestination::Worker => "worker",
         RequestDestination::SharedWorker => "sharedworker",
+        RequestDestination::Report => "report",
         RequestDestination::Empty => "empty",
     }
 }

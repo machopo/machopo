@@ -475,7 +475,13 @@ fn a_worker_s_realm_has_the_interfaces_exposed_there() {
     let names: Vec<String> = dom_api::INTERFACES
         .iter()
         .filter(|desc| !desc.namespace)
-        .map(|desc| format!("[{:?}, {}]", desc.name, desc.exposed.in_dedicated_worker()))
+        .map(|desc| {
+            format!(
+                "[{:?}, {}]",
+                desc.name,
+                desc.exposed.in_dedicated_worker() && !desc.no_interface_object
+            )
+        })
         .collect();
     let wrong = result(
         &mut engine,
@@ -1356,10 +1362,17 @@ fn shared_worker_global_scope_and_connect_event() {
         ),
         "true,true,false,false,true,false,false,true,fib"
     );
-    // All exposed interfaces match `Exposed::in_shared_worker()`.
+    // All exposed interfaces (excluding `[no_interface_object]`) match
+    // `Exposed::in_shared_worker()`.
     let pairs: Vec<_> = dom_api::INTERFACES
         .iter()
-        .map(|desc| format!("[{:?}, {}]", desc.name, desc.exposed.in_shared_worker()))
+        .map(|desc| {
+            format!(
+                "[{:?}, {}]",
+                desc.name,
+                desc.exposed.in_shared_worker() && !desc.no_interface_object
+            )
+        })
         .collect();
     assert_eq!(
         result(

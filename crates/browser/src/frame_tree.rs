@@ -1743,6 +1743,7 @@ impl FrameTree {
             // A top-level document of its own: a child frame's commit
             // counts it under its top-level document's instead.
             top_frame: net::TopFrameId::unique(),
+            reporting_source: None,
             origin: origin.clone(),
             storage_key,
             trusted: protocol::network::TrustedParams {

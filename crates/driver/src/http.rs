@@ -39,6 +39,8 @@ pub enum MachopoRoute {
     ClearCookies,
     /// `POST /session/{sessionId}/machopo/permissions/reset`.
     ResetPermissions,
+    /// W3C Reporting API §6 `POST /session/{sessionId}/reporting/generate_test_report`.
+    GenerateTestReport,
 }
 
 /// The command of a [`MachopoRoute`].
@@ -53,6 +55,11 @@ pub enum MachopoCommand {
     /// Resets all stored Storage Access permissions and active per-document
     /// grants across the session's browser between WPT tests.
     ResetPermissions,
+    /// W3C Reporting API §6 `generate_test_report`.
+    GenerateTestReport {
+        message: String,
+        group: Option<String>,
+    },
 }
 
 impl WebDriverExtensionRoute for MachopoRoute {
@@ -61,11 +68,41 @@ impl WebDriverExtensionRoute for MachopoRoute {
     fn command(
         &self,
         _: &Parameters,
-        _: &Value,
+        body: &Value,
     ) -> WebDriverResult<WebDriverCommand<MachopoCommand>> {
         Ok(WebDriverCommand::Extension(match self {
             Self::ClearCookies => MachopoCommand::ClearCookies,
             Self::ResetPermissions => MachopoCommand::ResetPermissions,
+            Self::GenerateTestReport => {
+                let obj = body.as_object().ok_or_else(|| {
+                    webdriver::error::WebDriverError::new(
+                        ErrorStatus::InvalidArgument,
+                        "generate_test_report body must be a JSON object",
+                    )
+                })?;
+                let message = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        webdriver::error::WebDriverError::new(
+                            ErrorStatus::InvalidArgument,
+                            "generate_test_report requires a non-empty string 'message'",
+                        )
+                    })?
+                    .to_owned();
+                let group = match obj.get("group") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                    Some(_) => {
+                        return Err(webdriver::error::WebDriverError::new(
+                            ErrorStatus::InvalidArgument,
+                            "generate_test_report 'group' must be a non-empty string",
+                        ));
+                    }
+                };
+                MachopoCommand::GenerateTestReport { message, group }
+            }
         }))
     }
 }
@@ -107,6 +144,11 @@ impl Routes {
                         Method::POST,
                         "/session/{sessionId}/machopo/permissions/reset",
                         Route::Extension(MachopoRoute::ResetPermissions),
+                    ),
+                    (
+                        Method::POST,
+                        "/session/{sessionId}/reporting/generate_test_report",
+                        Route::Extension(MachopoRoute::GenerateTestReport),
                     ),
                 ])
                 .map(|(method, path, route)| {
@@ -510,6 +552,61 @@ mod tests {
         ] {
             let err = WebDriverMessage::from_http(route.clone(), &params, bad, false)
                 .expect_err("invalid body must fail");
+            assert_eq!(
+                err.error,
+                ErrorStatus::InvalidArgument,
+                "bad body {bad} must return invalid argument"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_test_report_route_parses_and_validates_params() {
+        let (route, params) = Routes::new()
+            .find(&Method::POST, "/session/s1/reporting/generate_test_report")
+            .expect("generate_test_report route exists");
+        assert!(matches!(
+            route,
+            Route::Extension(MachopoRoute::GenerateTestReport)
+        ));
+        assert_eq!(params["sessionId"], "s1");
+
+        let ok_default =
+            WebDriverMessage::from_http(route.clone(), &params, r#"{"message":"hello"}"#, true)
+                .expect("message-only payload");
+        assert!(matches!(
+            ok_default.command,
+            WebDriverCommand::Extension(MachopoCommand::GenerateTestReport {
+                ref message,
+                group: None,
+            }) if message == "hello"
+        ));
+
+        let ok_named = WebDriverMessage::from_http(
+            route.clone(),
+            &params,
+            r#"{"message":"hello","group":"ep-1"}"#,
+            true,
+        )
+        .expect("named group payload");
+        assert!(matches!(
+            ok_named.command,
+            WebDriverCommand::Extension(MachopoCommand::GenerateTestReport {
+                ref message,
+                ref group,
+            }) if message == "hello" && group.as_deref() == Some("ep-1")
+        ));
+
+        for bad in [
+            r#"{}"#,
+            r#"{"message":""}"#,
+            r#"{"message":42}"#,
+            r#"{"message":"ok","group":""}"#,
+            r#"{"message":"ok","group":7}"#,
+            r#"[]"#,
+        ] {
+            let err = WebDriverMessage::from_http(route.clone(), &params, bad, true)
+                .expect_err("invalid generate_test_report body must fail");
             assert_eq!(
                 err.error,
                 ErrorStatus::InvalidArgument,

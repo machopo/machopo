@@ -95,6 +95,14 @@ Content Security Policy 的型別、parser 和「URL 合不合來源清單」（
 - `ParsedMimeType`、`parse_mime_type`、`extract_mime_type`、`extract_mime_type_from_headers`：實作 MIME Sniffing §4.4 / §4.6 與 Fetch §2.2.5「extract a MIME type」（驗證 HTTP token 與 quoted-string token、正確處理引號內 `;` 與 `\` 轉義、略過 `*/*`、最後一個有效值勝出並跨相同本質型別保留 `charset`）。
 - `is_javascript_mime_type`：實作 MIME Sniffing §4.3 全部 16 種 JavaScript MIME essence 不分大小寫比對（`dom_api::script` 直接 re-export，`net::orb` 與 `renderer` 共用）。
 
+## `reporting`
+
+W3C Reporting API v1 `Reporting-Endpoints` 標頭解析與報告 URL 去敏（對應 Chromium 的 `//net/reporting/reporting_header_parser.cc` 與 `//services/network/public/cpp/reporting_api_endpoint_reporter.cc`；非測試碼開啟不可信輸入 panic lint），由 `browser`、`net` 與 `protocol` 共用：
+
+- `parse_reporting_endpoints`：以 `structured_headers::parse_dictionary` 解析 HTTP(S) potentially trustworthy origin 回應的 `Reporting-Endpoints` 字典（重複名稱依 RFC 8941 後者覆寫前者），支援絕對網址與單斜線 path-absolute URL（拒絕 `//`、`/\` 與其他相對路徑），並套用每源端點數量、名稱與網址長度上限。
+- `strip_url_for_reporting`：依 W3C Reporting API §3.2 去除 HTTP(S) 網址的 fragment、username 與 password；非 HTTP(S) 網址僅保留 scheme。
+- 上限常數（`MAX_REPORTING_ENDPOINTS`、`MAX_ENDPOINT_NAME_BYTES`、`MAX_ENDPOINT_URL_BYTES`、`MAX_REPORT_TYPE_BYTES`、`MAX_REPORT_URL_BYTES`、`MAX_REPORT_BODY_JSON_BYTES`）供 `protocol::reporting` 的 wire bound 共用單一來源。
+
 ## 測試
 
-`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，`user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化，`image_mime` 的 MIME 比對與副檔名查表，`mime` 的 `is_nosniff`、`parse_mime_type` 與 `extract_mime_type` 邊界案例，以及 `csp` 的解析（policy、directive、來源、nonce、hash、關鍵字和每一條訊息）、fallback 的鏈和 URL 的比對（Chromium 的 `csp_source_unittest.cc` 的 scheme、host、port、path、轉址的案例），每種請求和導覽的違規（被擋的 URL、console 的字、報告的 URL）。
+`cargo test -p site`：registrable domain（萬用字元和例外、punycode、private 的後綴、不認得的頂層網域、不是名稱的），網站（同一個 registrable domain 的 host、scheme、port、沒有 registrable domain 的 host、opaque 的 origin），storage key（最上層的、同一個網站的、別的網站的、中間隔著別的網站的、opaque 的），RFC 8941 Structured Headers 解析，Permissions Policy 標頭／`allow` 屬性解析、wildcard 邊界、§7 繼承矩陣與 `ch-ua*`／`ch-ua-high-entropy-values` 預設 allowlist，`user_agent` 的 V8 里程碑一致、GREASE 品牌表、11 個 Client Hints 序列化、`Accept-CH` 解析與 `Accept-Language` 格式化，`image_mime` 的 MIME 比對與副檔名查表，`mime` 的 `is_nosniff`、`parse_mime_type` 與 `extract_mime_type` 邊界案例，`reporting` 的 `Reporting-Endpoints` 解析、重複覆寫、trustworthy 檢查、URL 去敏與上限測試，以及 `csp` 的解析（policy、directive、來源、nonce、hash、關鍵字和每一條訊息）、fallback 的鏈和 URL 的比對（Chromium 的 `csp_source_unittest.cc` 的 scheme、host、port、path、轉址的案例），每種請求和導覽的違規（被擋的 URL、console 的字、報告的 URL）。

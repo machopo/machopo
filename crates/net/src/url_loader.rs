@@ -203,6 +203,7 @@ pub(crate) async fn load(
     clear_site_data_delegate: &std::sync::OnceLock<
         std::sync::Arc<dyn crate::clear_site_data::ClearSiteDataDelegate>,
     >,
+    reporting_internal: &tokio::sync::mpsc::Sender<crate::reporting::ReportingInternalEvent>,
     client_hints: &crate::client_hints::ClientHintContext,
     request: &ResourceRequest,
     mut upload_body: Option<crate::blob_source::UploadBody>,
@@ -535,6 +536,7 @@ pub(crate) async fn load(
             cache,
             client_hints_config,
             clear_site_data_delegate,
+            reporting_internal,
         )
         .await;
         // W3C Storage Access Headers: when a third-party request with an
@@ -614,6 +616,7 @@ pub(crate) async fn load(
                 cache,
                 client_hints_config,
                 clear_site_data_delegate,
+                reporting_internal,
             )
             .await;
         }
@@ -687,6 +690,7 @@ pub(crate) async fn load(
                 cache,
                 client_hints_config,
                 clear_site_data_delegate,
+                reporting_internal,
             )
             .await;
         }
@@ -1054,6 +1058,7 @@ fn accept_for(destination: RequestDestination) -> &'static str {
         | RequestDestination::Script
         | RequestDestination::Worker
         | RequestDestination::SharedWorker
+        | RequestDestination::Report
         | RequestDestination::Empty => "*/*",
     }
 }

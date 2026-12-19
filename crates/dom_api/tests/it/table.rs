@@ -350,6 +350,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "BroadcastChannel",
             "DataTransfer",
             "ClipboardEvent",
+            "ReportBody",
+            "TestReportBody",
+            "Report",
+            "ReportingObserver",
         ]
     );
     for (index, desc) in INTERFACES.iter().enumerate() {
@@ -461,6 +465,10 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "PerformanceMeasure"
                 | "PerformanceObserver"
                 | "PerformanceObserverEntryList"
+                | "ReportBody"
+                | "TestReportBody"
+                | "Report"
+                | "ReportingObserver"
                 | "PerformanceResourceTiming"
                 | "PerformanceNavigationTiming"
                 | "PerformanceServerTiming"
@@ -632,10 +640,14 @@ fn interfaces_are_exposed_in_their_globals() {
             "PerformanceServerTiming",
             "ProgressEvent",
             "PromiseRejectionEvent",
+            "Report",
+            "ReportBody",
+            "ReportingObserver",
             "Request",
             "Response",
             "SecurityPolicyViolationEvent",
             "SubtleCrypto",
+            "TestReportBody",
             "TextDecoder",
             "TextEncoder",
             "TextMetrics",

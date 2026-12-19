@@ -105,6 +105,7 @@ mod probe;
 mod range;
 mod reactions;
 mod remote_window;
+mod reporting;
 mod resize;
 mod screen;
 mod script;
@@ -285,6 +286,10 @@ pub use permissions_policy::PermissionsPolicy;
 pub use range::{BoundaryPoint, Range};
 pub use reactions::{Callback, CallbackArgs, CeReactionsScope, Reaction, ReactionRef};
 pub use remote_window::{DomWindow, RemoteWindow, RemoteWindowParent};
+pub use reporting::{
+    MAX_BUFFERED_REPORTS_PER_TYPE, Report, ReportBody, ReportBodyKind, ReportingContext,
+    ReportingObserver,
+};
 pub use resize::{
     BoxSize, ResizeObservationState, ResizeObserver, ResizeObserverBox, ResizeObserverEntry,
     ResizeObserverEntryValues, ResizeObserverSize,

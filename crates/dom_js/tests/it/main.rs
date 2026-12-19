@@ -83,6 +83,7 @@ mod remote_message;
 mod remote_navigation;
 mod remote_opener;
 mod remote_window;
+mod reporting;
 mod resize_observers;
 mod screen;
 mod script_members;

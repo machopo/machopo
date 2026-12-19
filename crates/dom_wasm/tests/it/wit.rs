@@ -337,6 +337,10 @@ fn a_guest_gets_the_plain_members() {
             "BroadcastChannel",
             "DataTransfer",
             "ClipboardEvent",
+            "ReportBody",
+            "TestReportBody",
+            "Report",
+            "ReportingObserver",
         ]
     );
     for interface in interfaces {

@@ -108,6 +108,10 @@ struct InterfaceDef {
     /// `#[secure_context]`: WebIDL's `[SecureContext]`, exposed only in secure
     /// contexts.
     secure_context: bool,
+    /// `#[no_interface_object]`: WebIDL's `[LegacyNoInterfaceObject]` or a
+    /// dictionary-like built-in object with a prototype/toJSON but no global
+    /// interface object (`Report`, `ReportBody`, `TestReportBody`).
+    no_interface_object: bool,
     /// `#[exposed(Window, Worker)]`: WebIDL's `[Exposed]`, the globals
     /// whose realms have it (`GLOBALS`); `Window` alone if not given.
     exposed: Vec<Ident>,
@@ -403,6 +407,19 @@ impl Parse for InterfaceDef {
             }
             secure_context = true;
         }
+        let mut no_interface_object = false;
+        for attr in attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("no_interface_object"))
+        {
+            if !matches!(attr.meta, syn::Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "`#[no_interface_object]` takes no arguments",
+                ));
+            }
+            no_interface_object = true;
+        }
         let mut exposed = None;
         for attr in attrs.iter().filter(|attr| attr.path().is_ident("exposed")) {
             exposed = Some(globals(attr)?);
@@ -414,6 +431,7 @@ impl Parse for InterfaceDef {
                 && !attr.path().is_ident("global")
                 && !attr.path().is_ident("is_html_dda")
                 && !attr.path().is_ident("secure_context")
+                && !attr.path().is_ident("no_interface_object")
                 && !attr.path().is_ident("exposed")
         });
         input.parse::<kw::interface>()?;
@@ -500,6 +518,7 @@ impl Parse for InterfaceDef {
             global,
             is_html_dda,
             secure_context,
+            no_interface_object,
             exposed,
             name,
             parent,
@@ -1150,6 +1169,7 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
             global,
             is_html_dda,
             secure_context,
+            no_interface_object,
             name,
             parent,
             objects,
@@ -1199,6 +1219,7 @@ fn expand(table: &Table) -> syn::Result<Tokens> {
                     global: #global,
                     is_html_dda: #is_html_dda,
                     secure_context: #secure_context,
+                    no_interface_object: #no_interface_object,
                     exposed: #exposed,
                     members: &[#(#descs),*],
                 };

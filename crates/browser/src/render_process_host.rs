@@ -1032,6 +1032,9 @@ pub(crate) struct LoaderParams {
     /// frame's top-level document as it commits, a dedicated worker's
     /// document's, a shared worker's own: Chromium's `top_frame_id`).
     pub(crate) top_frame: net::TopFrameId,
+    /// Authoritative Reporting API v1 source registered in `NetworkContext`
+    /// when this document or worker committed with `Reporting-Endpoints`.
+    pub(crate) reporting_source: Option<net::ReportingSourceId>,
 }
 
 /// A renderer's loaders, by number, from 1. Kept while the renderer is:
@@ -1116,6 +1119,9 @@ struct Worker {
     referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
     /// Its Content Security Policies, set alongside `embedder_policy`.
     content_security_policies: Arc<OnceLock<Arc<[site::csp::Policy]>>>,
+    /// Its own Reporting API v1 source parsed from the worker main script's
+    /// `Reporting-Endpoints` header (never inherited from its creator).
+    reporting_source: Arc<OnceLock<Option<net::ReportingSourceId>>>,
 }
 
 impl Worker {
@@ -1131,7 +1137,7 @@ impl Worker {
         // tuple loader) gets a fresh unique opaque origin; a non-`data:`
         // worker (e.g. `blob:`) created by an already-opaque owner inherits
         // that exact opaque origin and `StorageKey`.
-        let params = if opaque && (fresh_opaque || owner.origin.is_tuple()) {
+        let mut params = if opaque && (fresh_opaque || owner.origin.is_tuple()) {
             let origin = url::Origin::new_opaque();
             let trusted = if owner.origin.is_tuple() {
                 opaque_context(&owner.trusted)
@@ -1149,6 +1155,7 @@ impl Worker {
                 top_level_origin: owner.top_level_origin.clone(),
                 top_level_credentials: None,
                 top_frame: owner.top_frame,
+                reporting_source: None,
                 origin,
                 trusted,
                 policy_container: owner.policy_container.clone(),
@@ -1157,6 +1164,8 @@ impl Worker {
         } else {
             owner.clone()
         };
+        // Workers never inherit their creator document's `Reporting-Endpoints`.
+        params.reporting_source = None;
         Self {
             creator_loader,
             params,
@@ -1166,6 +1175,7 @@ impl Worker {
             embedder_policy: Arc::new(OnceLock::new()),
             referrer_policy: Arc::new(OnceLock::new()),
             content_security_policies: Arc::new(OnceLock::new()),
+            reporting_source: Arc::new(OnceLock::new()),
         }
     }
 
@@ -1180,6 +1190,7 @@ impl Worker {
         let content_security_policies = Arc::new(OnceLock::from(
             params.policy_container.content_security_policies.clone(),
         ));
+        let reporting_source = Arc::new(OnceLock::from(params.reporting_source));
         Self {
             creator_loader: 0,
             params,
@@ -1189,7 +1200,12 @@ impl Worker {
             embedder_policy,
             referrer_policy,
             content_security_policies,
+            reporting_source,
         }
+    }
+
+    fn reporting_source(&self) -> Option<net::ReportingSourceId> {
+        self.reporting_source.get().copied().flatten()
     }
 
     fn effective_policy_container(&self) -> net::policy_container::PolicyContainer {
@@ -1244,6 +1260,17 @@ impl Worker {
     }
 }
 
+/// Reporting API source registration context attached to a dedicated worker
+/// main-script check.
+struct WorkerReportingRegistration {
+    network: NetworkContext,
+    storage_key: site::StorageKey,
+    origin: url::Origin,
+    trusted: TrustedParams,
+    opaque: bool,
+    reporting_source: Arc<OnceLock<Option<net::ReportingSourceId>>>,
+}
+
 /// What a dedicated worker's main script is checked by as its response
 /// comes: its owner's policy container (the loader's it was made with),
 /// the policy container of what made its `blob:` URL (none for another),
@@ -1254,6 +1281,7 @@ struct WorkerScriptCheck {
     embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
     referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
     content_security_policies: Arc<OnceLock<Arc<[site::csp::Policy]>>>,
+    reporting: Option<WorkerReportingRegistration>,
 }
 
 /// Resolves a worker global scope's Content Security Policies from its main
@@ -1389,6 +1417,36 @@ impl WorkerScriptCheck {
         self.embedder_policy.get_or_init(|| policy);
         self.referrer_policy.get_or_init(|| referrer_policy);
         self.content_security_policies.get_or_init(|| policies);
+        if let Some(reg) = &self.reporting {
+            let source = if !reg.opaque
+                && !is_blob_url(&head.url)
+                && let Ok(parsed_url) = url::Url::parse(&head.url)
+            {
+                let values = head.headers.iter().filter_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("reporting-endpoints")
+                        .then_some(value.as_str())
+                });
+                let endpoints = site::reporting::parse_reporting_endpoints(&parsed_url, values);
+                if endpoints.is_empty() {
+                    None
+                } else {
+                    let source_id = reg.network.allocate_reporting_source();
+                    reg.network
+                        .register_reporting_source(net::ReportingSourceRegistration {
+                            source_id,
+                            storage_key: reg.storage_key.clone(),
+                            origin: reg.origin.clone(),
+                            url: parsed_url,
+                            trusted: reg.trusted.clone(),
+                            endpoints,
+                        });
+                    Some(source_id)
+                }
+            } else {
+                None
+            };
+            reg.reporting_source.get_or_init(|| source);
+        }
         Ok(())
     }
 }
@@ -2521,6 +2579,21 @@ impl RenderProcessHost {
         }
     }
 
+    /// Flushes and releases the Reporting API v1 source attached to document
+    /// `loader`, if any (idempotent: takes the stored source ID once).
+    pub(crate) fn destroy_loader_reporting_source(&self, loader: u64) {
+        let source_id = self
+            .loaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .params
+            .get_mut(&loader)
+            .and_then(|params| params.reporting_source.take());
+        if let Some(source_id) = source_id {
+            self.network.destroy_reporting_source(source_id);
+        }
+    }
+
     /// Registers a standalone loader for browser-owned `SharedWorker` `token`
     /// before `RendererMsg::CreateSharedWorker` is sent. `outside_origin` is
     /// the creator's origin so opaque `data:` module shared workers can issue
@@ -2548,11 +2621,15 @@ impl RenderProcessHost {
     /// cancels/detaches its in-flight loads.
     pub(crate) fn unregister_shared_worker(&self, token: SharedWorkerToken) {
         let worker_token = WorkerToken::Shared(token);
-        self.loaders
+        let removed = self
+            .loaders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .shared_workers
             .remove(&token);
+        if let Some(source_id) = removed.and_then(|worker| worker.reporting_source()) {
+            self.network.destroy_reporting_source(source_id);
+        }
         for url in self
             .network
             .revoke_blob_urls_of_worker(self.renderer_id, worker_token)
@@ -3322,6 +3399,8 @@ pub(crate) struct CommittedDocument {
     /// Embedded HTTP(S) credentials on the committed navigation URL (`None`
     /// for built-ins, error pages, or URLs without credentials).
     pub(crate) embedded_credentials: Option<EmbeddedCredentials>,
+    /// Parsed `Reporting-Endpoints` from the final HTTP(S) response headers.
+    pub(crate) reporting_endpoints: Vec<site::reporting::ReportingEndpoint>,
 }
 
 impl CommittedDocument {
@@ -3348,6 +3427,7 @@ impl CommittedDocument {
             activate_storage_access_load: false,
             storage_access_inherit_origin: None,
             embedded_credentials: None,
+            reporting_endpoints: Vec::new(),
         }
     }
 
@@ -4436,6 +4516,14 @@ impl IoThreadHost {
                             embedder_policy: known.embedder_policy.clone(),
                             referrer_policy: known.referrer_policy.clone(),
                             content_security_policies: known.content_security_policies.clone(),
+                            reporting: Some(WorkerReportingRegistration {
+                                network: self.network.clone(),
+                                storage_key: known.params.storage_key.clone(),
+                                origin: known.params.origin.clone(),
+                                trusted: known.params.trusted.clone(),
+                                opaque: known.opaque,
+                                reporting_source: known.reporting_source.clone(),
+                            }),
                         };
                         self.workers.insert(token, known);
                         fetch_for_renderer(
@@ -4467,10 +4555,11 @@ impl IoThreadHost {
             // Its loads close with it.
             RendererHostMsg::DedicatedWorkerGone { worker } => {
                 let token = WorkerToken::Dedicated(worker);
-                let removed_loader = self
-                    .workers
-                    .remove(&token)
-                    .map_or(0, |known| known.creator_loader);
+                let removed = self.workers.remove(&token);
+                if let Some(source_id) = removed.as_ref().and_then(Worker::reporting_source) {
+                    self.network.destroy_reporting_source(source_id);
+                }
+                let removed_loader = removed.map_or(0, |known| known.creator_loader);
                 // Revoked, as a revoke of each: for loads here, for
                 // navigations on the UI thread (which looks up `token` in
                 // `Loaders::worker_partitions`).
@@ -4506,11 +4595,15 @@ impl IoThreadHost {
             RendererHostMsg::SharedWorkerScriptFailed { worker }
             | RendererHostMsg::SharedWorkerGone { worker } => {
                 let token = WorkerToken::Shared(worker);
-                self.loaders
+                let removed = self
+                    .loaders
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .shared_workers
                     .remove(&worker);
+                if let Some(source_id) = removed.and_then(|known| known.reporting_source()) {
+                    self.network.destroy_reporting_source(source_id);
+                }
                 for url in self
                     .network
                     .revoke_blob_urls_of_worker(self.renderer_id, token)
@@ -4534,6 +4627,56 @@ impl IoThreadHost {
                 self.broadcast_channels
                     .forget_worker(self.renderer_id, token);
                 self.forward_on(Routed { local_root, msg });
+            }
+            RendererHostMsg::QueueReport {
+                worker,
+                loader,
+                report,
+            } => {
+                let authorized = {
+                    let loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(worker_token) = worker {
+                        match lookup_worker(&loaders, &self.workers, worker_token) {
+                            None => {
+                                if loader != 0 && !loaders.params.contains_key(&loader) {
+                                    Err(BadMessageReason::UnknownLoader)
+                                } else {
+                                    Ok(None)
+                                }
+                            }
+                            Some(known) => {
+                                if known.creator_loader != loader {
+                                    Err(BadMessageReason::WorkerLoaderMismatch)
+                                } else {
+                                    Ok(Some((
+                                        known.reporting_source(),
+                                        known.params.origin.clone(),
+                                        known.opaque || !known.params.origin.is_tuple(),
+                                    )))
+                                }
+                            }
+                        }
+                    } else if let Some(params) = loaders.params.get(&loader) {
+                        Ok(Some((
+                            params.reporting_source,
+                            params.origin.clone(),
+                            !params.origin.is_tuple(),
+                        )))
+                    } else {
+                        Err(BadMessageReason::UnknownLoader)
+                    }
+                };
+                match authorized {
+                    Ok(Some((Some(source_id), origin, opaque))) => {
+                        if let Some(queued) =
+                            crate::renderer_claim::verify_queued_report(report, &origin, opaque)
+                        {
+                            self.network.queue_report(source_id, queued);
+                        }
+                    }
+                    Ok(Some((None, _, _)) | None) => {}
+                    Err(reason) => (self.forward)(Err(reason)),
+                }
             }
             // Here, before any load that comes after it on
             // the channel (Chromium's `BlobURLStore` is a
@@ -5421,10 +5564,28 @@ impl IoThreadHost {
         }
     }
 
-    fn on_channel_closed(self) {
+    fn on_channel_closed(mut self) {
         self.ports.renderer_gone(RendererId(self.renderer_id));
         self.relays.renderer_gone(self.renderer_id);
         self.broadcast_channels.forget_renderer(self.renderer_id);
+        for (_, worker) in self.workers.drain() {
+            if let Some(source_id) = worker.reporting_source() {
+                self.network.destroy_reporting_source(source_id);
+            }
+        }
+        {
+            let mut loaders = self.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+            for params in loaders.params.values_mut() {
+                if let Some(source_id) = params.reporting_source.take() {
+                    self.network.destroy_reporting_source(source_id);
+                }
+            }
+            for (_, worker) in loaders.shared_workers.drain() {
+                if let Some(source_id) = worker.reporting_source() {
+                    self.network.destroy_reporting_source(source_id);
+                }
+            }
+        }
         for (_, load) in self.loads.lock().unwrap_or_else(|e| e.into_inner()).drain() {
             load.client_gone();
         }
@@ -5776,6 +5937,7 @@ pub(crate) mod tests {
             1,
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
+                reporting_source: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -5813,6 +5975,7 @@ pub(crate) mod tests {
             2,
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
+                reporting_source: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -6081,6 +6244,7 @@ pub(crate) mod tests {
                 embedder_policy: Arc::new(OnceLock::new()),
                 referrer_policy: Arc::new(OnceLock::new()),
                 content_security_policies: Arc::new(OnceLock::new()),
+                reporting: None,
             };
             let head = response(url, coep).expect("a response").head;
             check
@@ -6516,6 +6680,7 @@ pub(crate) mod tests {
             embedder_policy: Arc::new(OnceLock::new()),
             referrer_policy: Arc::new(OnceLock::new()),
             content_security_policies: Arc::new(OnceLock::new()),
+            reporting: None,
         };
         let kept = check();
         assert_eq!(kept.check_head(&head("script-src 'self'")), Ok(()));
@@ -7651,6 +7816,7 @@ pub(crate) mod tests {
         let opaque_origin = url::Origin::new_opaque();
         let opaque_loader = LoaderParams {
             top_frame: net::TopFrameId::unique(),
+            reporting_source: None,
             permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                 None,
                 &[],
@@ -9100,6 +9266,7 @@ pub(crate) mod tests {
                 embedder_policy: embedder_policy.clone(),
                 referrer_policy: referrer_policy.clone(),
                 content_security_policies: Arc::new(OnceLock::new()),
+                reporting: None,
             };
             fetch_for_renderer(
                 &host.network,
@@ -9823,6 +9990,7 @@ pub(crate) mod tests {
             10,
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
+                reporting_source: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -9903,6 +10071,7 @@ pub(crate) mod tests {
             10,
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
+                reporting_source: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -10205,6 +10374,7 @@ pub(crate) mod tests {
         let origin = url::Origin::new_opaque();
         LoaderParams {
             top_frame: net::TopFrameId::unique(),
+            reporting_source: None,
             isolation: None,
             permissions_policy: Arc::new(site::PermissionsPolicy::default_for_opaque()),
             top_level_origin: None,
@@ -10321,6 +10491,7 @@ pub(crate) mod tests {
             });
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
+                reporting_source: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -12015,6 +12186,111 @@ pub(crate) mod tests {
             }
             other => panic!("expected BlockedByClient ResourceResponse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn queue_report_validates_loader_worker_and_worker_isolation() {
+        let (mut host, forwarded, _renderer_rx) = io_thread_host();
+        let source_id = host.network.allocate_reporting_source();
+        {
+            let mut loaders = host.loaders.lock().unwrap_or_else(PoisonError::into_inner);
+            loaders
+                .params
+                .get_mut(&1)
+                .expect("loader 1")
+                .reporting_source = Some(source_id);
+        }
+
+        let make_report = || {
+            protocol::Unverified::new(protocol::reporting::WireQueuedReport {
+                endpoint: protocol::BoundedString::try_new("default").expect("bounded"),
+                report_type: protocol::BoundedString::try_new("csp-violation").expect("bounded"),
+                url: protocol::BoundedString::try_new("https://a.example/page").expect("bounded"),
+                body_json: protocol::BoundedString::try_new(r#"{"blockedURL":"inline"}"#)
+                    .expect("bounded"),
+            })
+        };
+        let refused = |host: &mut IoThreadHost, msg: RendererHostMsg| {
+            host.on_message(routed(msg));
+            forwarded.try_recv().ok().and_then(Result::err)
+        };
+
+        // Valid loader forwards without BadMessage.
+        assert_eq!(
+            refused(
+                &mut host,
+                RendererHostMsg::QueueReport {
+                    worker: None,
+                    loader: 1,
+                    report: make_report(),
+                },
+            ),
+            None,
+            "valid loader QueueReport must not trigger BadMessage"
+        );
+
+        // Unknown loader triggers BadMessageReason::UnknownLoader.
+        assert_eq!(
+            refused(
+                &mut host,
+                RendererHostMsg::QueueReport {
+                    worker: None,
+                    loader: 99,
+                    report: make_report(),
+                },
+            ),
+            Some(BadMessageReason::UnknownLoader)
+        );
+
+        // Same-origin dedicated worker does not inherit its creator's
+        // reporting_source and cannot spoof another loader.
+        let w1 = dedicated(5);
+        let mut script =
+            ResourceRequest::try_new("https://a.example/worker.js", RequestDestination::Worker)
+                .unwrap();
+        script.initiator = Some("https://a.example".to_owned());
+        host.on_message(routed(RendererHostMsg::DedicatedWorkerCreated {
+            request_id: 71,
+            worker: w1,
+            parent_worker: None,
+            loader: 1,
+            request: script,
+        }));
+        let worker_entry = host
+            .workers
+            .get(&WorkerToken::Dedicated(w1))
+            .expect("worker registered");
+        assert_eq!(
+            worker_entry.params.reporting_source, None,
+            "dedicated worker must not inherit creator document's reporting_source"
+        );
+
+        // Wrong loader for worker triggers WorkerLoaderMismatch.
+        assert_eq!(
+            refused(
+                &mut host,
+                RendererHostMsg::QueueReport {
+                    worker: Some(WorkerToken::Dedicated(w1)),
+                    loader: 2,
+                    report: make_report(),
+                },
+            ),
+            Some(BadMessageReason::WorkerLoaderMismatch)
+        );
+
+        // Valid worker + matching loader without its own reporting source is a clean no-op.
+        assert_eq!(
+            refused(
+                &mut host,
+                RendererHostMsg::QueueReport {
+                    worker: Some(WorkerToken::Dedicated(w1)),
+                    loader: 1,
+                    report: make_report(),
+                },
+            ),
+            None,
+            "worker without Reporting-Endpoints must be a clean no-op"
+        );
     }
 }
 

@@ -24,6 +24,8 @@ pub enum RequestDestination {
     Worker,
     /// A shared worker's script (Fetch's `sharedworker`).
     SharedWorker,
+    /// A Reporting API or CSP violation report upload (Fetch's `report`).
+    Report,
     /// `fetch()`'s (Fetch's empty destination).
     Empty,
 }

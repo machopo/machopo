@@ -1653,6 +1653,10 @@ impl RendererSender {
                 worker: Some(worker),
                 ..
             } => Some(*worker),
+            RendererMsg::DeliverReport {
+                target: protocol::reporting::ReportTarget::Worker(worker),
+                ..
+            } => Some(*worker),
             _ => None,
         };
         if let Some(worker) = worker_target {

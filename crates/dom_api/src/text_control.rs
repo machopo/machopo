@@ -311,6 +311,9 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                     crate::performance::notify(host, performance);
                 }
             }
+            (ElementTaskKind::ReportingObserver, _) => {
+                crate::reporting::notify(host, global);
+            }
             (ElementTaskKind::FontLoading, _) => {
                 if let Some(set) = &target {
                     crate::font_loading::run_font_face_set_task(host, set);

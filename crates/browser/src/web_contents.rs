@@ -209,6 +209,10 @@ pub enum ContentsEvent {
     /// compositor ended), or it wasn't sent. Nothing says what is on the
     /// screen (Chromium's visual state callback run with `false`).
     VisualStateFailed { request_id: u64 },
+    /// A [`WebContents::generate_test_report`] delivery has been buffered by
+    /// the target frame's renderer (`ok == true`), or failed because the
+    /// renderer or frame went away (`ok == false`).
+    TestReportDelivered { request_id: u64, ok: bool },
     /// An input event routed by [`WebContents::forward_input_event`] (or a
     /// browser-synthesized `InputEvent::MouseLeave` when `synthetic` is true)
     /// has been acknowledged by its target local root, coalesced, or drained
@@ -529,6 +533,9 @@ pub struct WebContents {
     /// Their answers, as the driver takes them, by the driver's id of the
     /// command: for the embedder (`take_webdriver_replies`).
     webdriver_replies: Vec<(u64, Result<WebDriverValue, WebDriverError>)>,
+    /// In-flight `RendererMsg::DeliverReport` acknowledgments keyed by
+    /// `(renderer, renderer_request_id)` mapping to the caller's request id.
+    report_deliveries: HashMap<(RendererId, u64), u64>,
     /// Those a frame's renderer will never answer, the frame's documents
     /// having left it (`take_webdriver_dropped`).
     webdriver_dropped: Vec<u64>,
@@ -1662,6 +1669,7 @@ impl WebContents {
             popup_menu_hidden: false,
             webdriver_asked: HashMap::new(),
             webdriver_replies: Vec::new(),
+            report_deliveries: HashMap::new(),
             webdriver_dropped: Vec::new(),
             webdriver_failed: Vec::new(),
             devtools_ended: Vec::new(),
@@ -1761,6 +1769,7 @@ impl WebContents {
         let loader_params = crate::render_process_host::LoaderParams {
             // A top-level document, the new tab's.
             top_frame: net::TopFrameId::unique(),
+            reporting_source: None,
             origin: initial_committed.origin.clone(),
             permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                 None,
@@ -1871,6 +1880,7 @@ impl WebContents {
             popup_menu_hidden: false,
             webdriver_asked: HashMap::new(),
             webdriver_replies: Vec::new(),
+            report_deliveries: HashMap::new(),
             webdriver_dropped: Vec::new(),
             webdriver_failed: Vec::new(),
             devtools_ended: Vec::new(),
@@ -6307,6 +6317,24 @@ impl WebContents {
                                 .is_storage_access_allowed(&frame_site, &top_site))
                 });
         loader_params.trusted.has_storage_access = commit_has_storage_access;
+        let reporting_source = if !document.reporting_endpoints.is_empty()
+            && let Ok(parsed_url) = url::Url::parse(&document.url)
+        {
+            let network = self.partition.network();
+            let source_id = network.allocate_reporting_source();
+            network.register_reporting_source(net::ReportingSourceRegistration {
+                source_id,
+                storage_key: loader_params.storage_key.clone(),
+                origin: loader_params.origin.clone(),
+                url: parsed_url,
+                trusted: loader_params.trusted.clone(),
+                endpoints: document.reporting_endpoints.clone(),
+            });
+            Some(source_id)
+        } else {
+            None
+        };
+        loader_params.reporting_source = reporting_source;
         let requested_label = crate::frame_tree::serialize_origin(&loader_params.origin);
         let loader = match hosts
             .host(&target_site)
@@ -6314,6 +6342,9 @@ impl WebContents {
         {
             Some(Ok(loader)) => loader,
             _ => {
+                if let Some(source_id) = reporting_source {
+                    self.partition.network().destroy_reporting_source(source_id);
+                }
                 let lock = hosts
                     .host(&target_site)
                     .and_then(RenderProcessHost::site_info)
@@ -6611,6 +6642,7 @@ impl WebContents {
             ContentsEvent::HitTestRegions(regions) => self.set_hit_test_regions(regions),
             ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::VisualStateFailed { .. }
+            | ContentsEvent::TestReportDelivered { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }
             | ContentsEvent::IdleFrameFailed
@@ -7472,6 +7504,20 @@ impl WebContents {
             let combined = site::structured_headers::join_header_values(values);
             (!combined.is_empty()).then_some(combined)
         };
+        let reporting_endpoints = if blob || is_local_scheme(&head.url) {
+            Vec::new()
+        } else {
+            url::Url::parse(&head.url).map_or_else(
+                |_| Vec::new(),
+                |parsed_url| {
+                    let values = head.headers.iter().filter_map(|(name, value)| {
+                        name.eq_ignore_ascii_case("reporting-endpoints")
+                            .then_some(value.as_str())
+                    });
+                    site::reporting::parse_reporting_endpoints(&parsed_url, values)
+                },
+            )
+        };
         let document = CommittedDocument {
             url: head.url,
             mime_type: head.mime_type,
@@ -7493,6 +7539,7 @@ impl WebContents {
             activate_storage_access_load: head.activate_storage_access_load,
             storage_access_inherit_origin,
             embedded_credentials: current_url_credentials,
+            reporting_endpoints,
         };
         commit_params.set_opener_policy_swap(
             opener_policy
@@ -8526,6 +8573,114 @@ impl WebContents {
             Err(error) => self.webdriver_failed.push((request_id, error.into())),
         }
         Ok(())
+    }
+
+    /// Generates a W3C Reporting API §6 WebDriver test report in `frame` (the
+    /// top-level frame if `None`): queues the report to the frame's
+    /// `Reporting-Endpoints` group (default `"default"`), delivers it to the
+    /// frame's renderer for `ReportingObserver`s, and posts
+    /// [`ContentsEvent::TestReportDelivered`] once buffered.
+    pub fn generate_test_report(
+        &mut self,
+        hosts: &RenderProcessHosts,
+        caller_request_id: u64,
+        frame: Option<&str>,
+        message: String,
+        group: Option<String>,
+    ) -> Result<(), WebDriverError> {
+        let node = webdriver_router::target_node(&self.frame_tree, frame)?;
+        let (renderer, local_token, local_root) = {
+            let host = self.frame_tree.host(node).ok_or_else(|| {
+                WebDriverError::new(ErrorKind::NoSuchWindow, "the frame has gone")
+            })?;
+            (host.renderer_id(), host.local_token, host.local_root)
+        };
+        let raw_url = self.frame_tree.url(node).unwrap_or("about:blank");
+        let stripped_url = url::Url::parse(raw_url)
+            .map(|parsed| site::reporting::strip_url_for_reporting(&parsed))
+            .unwrap_or_default();
+
+        if let Some((loader_renderer, loader_id)) = self.frame_tree.current_loader(node)
+            && let Some(source_id) = hosts
+                .host_by_id(loader_renderer)
+                .and_then(|host| host.loader_params(loader_id))
+                .and_then(|params| params.reporting_source)
+        {
+            let endpoint = group.unwrap_or_else(|| "default".to_owned());
+            self.partition.network().queue_report(
+                source_id,
+                net::QueuedReport {
+                    endpoint,
+                    report_type: "test".to_owned(),
+                    url: stripped_url.clone(),
+                    body_json: net::encode_test_report_body(&message),
+                },
+            );
+        }
+
+        let report_type = protocol::reporting::BoundedReportType::try_new("test")
+            .map_err(|_| WebDriverError::new(ErrorKind::InvalidArgument, "report type too long"))?;
+        let url = protocol::reporting::BoundedReportUrl::try_new(stripped_url)
+            .map_err(|_| WebDriverError::new(ErrorKind::InvalidArgument, "report URL too long"))?;
+        let bounded_message = protocol::reporting::BoundedReportBodyJson::try_new(message)
+            .map_err(|_| {
+                WebDriverError::new(ErrorKind::InvalidArgument, "test report message too long")
+            })?;
+        let report = protocol::reporting::WireDeliveredReport {
+            report_type,
+            url,
+            body: protocol::reporting::WireReportBody::Test {
+                message: bounded_message,
+            },
+        };
+
+        let handle = if local_root == self.frame_tree.root_local_token() {
+            if self.is_crashed() {
+                return Err(WebDriverError::new(
+                    ErrorKind::NoSuchWindow,
+                    "the tab has crashed",
+                ));
+            }
+            self.main_handle()
+        } else {
+            &self
+                .frame_tree
+                .live_local_root_host(local_root)
+                .ok_or_else(|| WebDriverError::new(ErrorKind::NoSuchWindow, "the frame has gone"))?
+                .handle
+        };
+        let id = handle.next_request_id();
+        handle
+            .try_send(RendererMsg::DeliverReport {
+                request_id: Some(id),
+                target: protocol::reporting::ReportTarget::Frame(local_token),
+                report,
+            })
+            .map_err(|_| {
+                WebDriverError::new(ErrorKind::NoSuchWindow, "the frame's renderer has gone")
+            })?;
+        self.report_deliveries
+            .insert((renderer, id), caller_request_id);
+        Ok(())
+    }
+
+    fn report_delivery_failed(&mut self, renderer: RendererId, id: u64) {
+        if let Some(caller_id) = self.report_deliveries.remove(&(renderer, id)) {
+            self.post(ContentsEvent::TestReportDelivered {
+                request_id: caller_id,
+                ok: false,
+            });
+        }
+    }
+
+    fn destroy_loader_reporting_source(
+        hosts: &RenderProcessHosts,
+        renderer: RendererId,
+        loader: u64,
+    ) {
+        if let Some(host) = hosts.host_by_id(renderer) {
+            host.destroy_loader_reporting_source(loader);
+        }
     }
 
     /// The answers to [`Self::webdriver`]'s commands since last asked,
@@ -10590,6 +10745,7 @@ impl WebContents {
                 if let Some((old_renderer, old_loader)) = previous_loader
                     && self.frame_tree.current_loader(node) != Some((old_renderer, old_loader))
                 {
+                    Self::destroy_loader_reporting_source(hosts, old_renderer, old_loader);
                     hosts.shared_worker_document_gone(old_renderer, old_loader);
                 }
                 if let Some(old_host) = replaced {
@@ -11470,11 +11626,32 @@ impl WebContents {
                     self.on_webdriver_reply(renderer, sender_root, *request_id, result);
                 }
             }
+            RendererHostMsg::ReportDelivered { request_id } => {
+                if let Some(caller_id) = self.report_deliveries.remove(&(renderer, *request_id)) {
+                    self.post(ContentsEvent::TestReportDelivered {
+                        request_id: caller_id,
+                        ok: true,
+                    });
+                }
+            }
+            RendererHostMsg::QueueReport { .. } => {}
             // What was in flight will never be acknowledged; the next
             // renderer starts with nothing in flight. Every tab hears it,
             // whether that renderer hosts its frames or not, and the
             // browser lets go of one no tab uses with it.
             RendererHostMsg::RendererGone => {
+                let gone_reports: Vec<u64> = self
+                    .report_deliveries
+                    .iter()
+                    .filter_map(|(&(r, _), &caller_id)| (r == renderer).then_some(caller_id))
+                    .collect();
+                self.report_deliveries.retain(|&(r, _), _| r != renderer);
+                for caller_id in gone_reports {
+                    self.post(ContentsEvent::TestReportDelivered {
+                        request_id: caller_id,
+                        ok: false,
+                    });
+                }
                 self.partition.ports().forget_gone_renderer(renderer);
                 if self.has_renderer(renderer) {
                     self.partition
@@ -11517,6 +11694,7 @@ impl WebContents {
                 self.visual_state_failed(renderer, *id);
                 self.idle_frame_failed(renderer, *id);
                 self.webdriver_request_failed(renderer, *id, *reason);
+                self.report_delivery_failed(renderer, *id);
                 self.input_request_failed(renderer, *id);
                 self.focus_advance_failed(renderer, *id);
             }
@@ -11986,6 +12164,7 @@ impl WebContents {
         let mut epoch_delivered: Vec<RendererId> = Vec::new();
         for node in removed {
             if let Some((old_renderer, old_loader)) = node.current_loader {
+                Self::destroy_loader_reporting_source(hosts, old_renderer, old_loader);
                 hosts.shared_worker_document_gone(old_renderer, old_loader);
             }
             for nav_id in node.pending_navigations {
@@ -12358,6 +12537,11 @@ impl WebContents {
     pub fn shutdown(&mut self, hosts: &mut RenderProcessHosts) -> RenderersEnding {
         // What it waited for of a renderer another tab keeps is no one's.
         hosts.set_overdue_of(self.tab, &[]);
+        for frame in self.frame_tree.frames() {
+            if let Some((old_renderer, old_loader)) = self.frame_tree.current_loader(frame) {
+                Self::destroy_loader_reporting_source(hosts, old_renderer, old_loader);
+            }
+        }
         let local_roots = self.frame_tree.distinct_local_roots();
         let proxies = self.frame_tree.all_proxies();
         self.stop_navigations();
@@ -12430,6 +12614,11 @@ impl WebContents {
         deadline: std::time::Instant,
     ) -> Option<crate::GaveUp> {
         let mut first_gave_up = None;
+        for frame in self.frame_tree.frames() {
+            if let Some((old_renderer, old_loader)) = self.frame_tree.current_loader(frame) {
+                Self::destroy_loader_reporting_source(hosts, old_renderer, old_loader);
+            }
+        }
         let local_roots = self.frame_tree.distinct_local_roots();
         let proxies = self.frame_tree.all_proxies();
         for host_ref in local_roots {
@@ -12475,6 +12664,13 @@ impl WebContents {
 
     /// What goes once the tab has.
     fn shut_down(&mut self) {
+        let pending_reports: Vec<u64> = self.report_deliveries.drain().map(|(_, id)| id).collect();
+        for caller_id in pending_reports {
+            self.post(ContentsEvent::TestReportDelivered {
+                request_id: caller_id,
+                ok: false,
+            });
+        }
         // The tab's `sessionStorage` goes with it.
         self.partition.dom_storage().forget_namespace(self.tab);
         // Replace this tab's callback slot without mutating the shared `Arc`,

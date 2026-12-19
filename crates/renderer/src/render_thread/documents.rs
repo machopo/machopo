@@ -1333,6 +1333,34 @@ impl ActiveRoot<'_> {
         });
     }
 
+    /// Delivers a browser-originated W3C report to `token`'s current document's
+    /// `ExecutionContext` (buffering it and queuing matching
+    /// `ReportingObserver`s). Returns `false` if the frame or its document
+    /// window is no longer present.
+    pub(super) fn deliver_report(
+        &mut self,
+        token: LocalFrameToken,
+        report: &protocol::reporting::WireDeliveredReport,
+    ) -> bool {
+        let Some(frame) = self.frame_of_token(token) else {
+            return false;
+        };
+        let Some(document) = self.engine_document(frame) else {
+            return false;
+        };
+        let Some(engine) = self.engine.as_mut() else {
+            return false;
+        };
+        engine.dom_mut().mutate(|cx| {
+            let Some(window) = cx.window_of(document.get(cx.gc)) else {
+                return false;
+            };
+            let context = cx.window_context(window);
+            dom_api::reporting::deliver_report_to_context(cx, context, report);
+            true
+        })
+    }
+
     /// The child frame whose token is `token`, if the engine has it.
     pub(super) fn child_of_token(&mut self, token: LocalFrameToken) -> Option<FrameId> {
         let frame = self.engine.as_mut()?.frame_of_token(token)?;

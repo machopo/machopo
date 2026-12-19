@@ -85,20 +85,33 @@ fn gone(what: impl std::fmt::Display) -> WebDriverError {
     WebDriverError::new(ErrorKind::NoSuchWindow, format!("no frame {what}"))
 }
 
-/// The renderer and local root of the frame the driver calls `frame` (the
-/// main frame for none): "no such window" for a frame that has gone, as
-/// the renderer says of one of its own, or a child whose renderer crashed
-/// (a crashed tab's commands wait for its next renderer, as before).
-pub(crate) fn target(tree: &FrameTree, frame: Option<&str>) -> Result<Target, WebDriverError> {
+/// The [`FrameTreeNodeId`] for the frame the driver calls `frame` (the main
+/// frame for none): "no such window" for a frame that has gone or a child
+/// whose renderer crashed.
+pub(crate) fn target_node(
+    tree: &FrameTree,
+    frame: Option<&str>,
+) -> Result<crate::frame_tree::FrameTreeNodeId, WebDriverError> {
     let node = match frame {
         None => tree.root(),
         Some(id) => DevToolsFrameToken::parse(id)
             .and_then(|token| tree.node_of_devtools(token))
             .ok_or_else(|| gone(format_args!("{id:?}")))?,
     };
+    tree.host(node)
+        .filter(|host| node == tree.root() || !host.crashed)
+        .ok_or_else(|| gone(format_args!("{frame:?}")))?;
+    Ok(node)
+}
+
+/// The renderer and local root of the frame the driver calls `frame` (the
+/// main frame for none): "no such window" for a frame that has gone, as
+/// the renderer says of one of its own, or a child whose renderer crashed
+/// (a crashed tab's commands wait for its next renderer, as before).
+pub(crate) fn target(tree: &FrameTree, frame: Option<&str>) -> Result<Target, WebDriverError> {
+    let node = target_node(tree, frame)?;
     let host = tree
         .host(node)
-        .filter(|host| node == tree.root() || !host.crashed)
         .ok_or_else(|| gone(format_args!("{frame:?}")))?;
     Ok(Target {
         renderer: host.renderer_id(),

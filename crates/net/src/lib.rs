@@ -83,6 +83,7 @@ mod orb;
 pub mod origin_agent_cluster;
 pub mod policy_container;
 pub mod referrer;
+pub mod reporting;
 mod request_groups;
 mod sec_fetch;
 mod security;
@@ -93,6 +94,8 @@ mod websocket;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
+
+use base::AtomicSequenceNumber;
 
 use ipc::TimeTicks;
 use ipc::data_pipe;
@@ -117,6 +120,9 @@ pub use corp::blocks_navigation;
 pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
 pub use keepalive::{MAX_KEEPALIVE_LOADS, MAX_KEEPALIVE_LOADS_PER_TOP_FRAME, TopFrameId};
+pub use reporting::{
+    QueuedReport, ReportingSourceId, ReportingSourceRegistration, encode_test_report_body,
+};
 #[doc(hidden)]
 pub use request_groups::GroupState;
 pub use url_loader::concat;
@@ -186,6 +192,8 @@ enum Job {
     ClearHttpCache(Box<dyn FnOnce() + Send>),
     /// Open a client WebSocket connection (`NetworkContext::CreateWebSocket`).
     WebSocket(websocket::WebSocketJob),
+    /// Reporting API v1 source lifecycle and report queuing.
+    Reporting(reporting::ReportingCommand),
 }
 
 /// Browser-internal per-request options supplied alongside a
@@ -522,6 +530,8 @@ pub struct NetworkContext {
     /// The keepalive loads going: the `NetworkService` thread's, kept here
     /// only for tests to look at.
     keepalive_loads: keepalive::KeepaliveCounts,
+    /// Monotonic allocator for per-document / per-worker reporting sources.
+    next_reporting_source_id: Arc<AtomicSequenceNumber<u64>>,
 }
 
 impl NetworkContext {
@@ -595,9 +605,66 @@ impl NetworkContext {
                     // The context's cookies and HTTP cache, which its
                     // loads share.
                     let cookies = cookies::CookieJar::new(store, params.storage_access_policy);
-                    while let Some(job) = rx.recv().await {
+                    let mut reporting = reporting::ReportingService::new(params.user_agent.clone());
+                    let (reporting_internal_tx, mut reporting_internal_rx) =
+                        mpsc::channel::<reporting::ReportingInternalEvent>(1024);
+                    let reporting_deps = reporting::UploadDeps {
+                        transport: transport.clone(),
+                        cookies: cookies.clone(),
+                        cache: cache.clone(),
+                        client_hints_config: client_hints_config.clone(),
+                        clear_site_data_delegate: Arc::clone(&service_delegate),
+                        internal_tx: reporting_internal_tx.clone(),
+                    };
+                    enum LoopEvent {
+                        Job(Option<Box<Job>>),
+                        ReportingInternal(reporting::ReportingInternalEvent),
+                        ReportingTimer,
+                    }
+                    loop {
+                        let next_deadline = reporting.next_deadline();
+                        let event = {
+                            let timer = next_deadline.map(tokio::time::sleep_until);
+                            let mut timer = std::pin::pin!(timer);
+                            std::future::poll_fn(|cx| {
+                                if let Poll::Ready(Some(internal)) =
+                                    reporting_internal_rx.poll_recv(cx)
+                                {
+                                    return Poll::Ready(LoopEvent::ReportingInternal(internal));
+                                }
+                                if let Poll::Ready(job) = rx.poll_recv(cx) {
+                                    return Poll::Ready(LoopEvent::Job(job.map(Box::new)));
+                                }
+                                if let Some(sleep) = timer.as_mut().as_pin_mut()
+                                    && sleep.poll(cx).is_ready()
+                                {
+                                    return Poll::Ready(LoopEvent::ReportingTimer);
+                                }
+                                Poll::Pending
+                            })
+                            .await
+                        };
+                        let job = match event {
+                            LoopEvent::Job(Some(job)) => *job,
+                            LoopEvent::Job(None) => {
+                                reporting.flush_all(&reporting_deps);
+                                break;
+                            }
+                            LoopEvent::ReportingInternal(internal) => {
+                                reporting.handle_internal(internal);
+                                continue;
+                            }
+                            LoopEvent::ReportingTimer => {
+                                reporting.flush_due(tokio::time::Instant::now(), &reporting_deps);
+                                continue;
+                            }
+                        };
                         let job = match job {
                             Job::Load(load) => load,
+                            Job::Reporting(command) => {
+                                reporting.handle_command(command, &reporting_deps);
+                                continue;
+                            }
                             Job::WebSocket(ws_job) => {
                                 let websockets = websockets.clone();
                                 let cookies = cookies.clone();
@@ -634,6 +701,7 @@ impl NetworkContext {
                         let cache = cache.clone();
                         let client_hints_config = client_hints_config.clone();
                         let clear_site_data_delegate = Arc::clone(&service_delegate);
+                        let reporting_internal = reporting_internal_tx.clone();
                         let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
                         if state.cancelled {
                             continue;
@@ -672,6 +740,7 @@ impl NetworkContext {
                             cache,
                             client_hints_config,
                             clear_site_data_delegate,
+                            reporting_internal,
                             job.request,
                             job.upload_body,
                             job.client_hints,
@@ -701,6 +770,7 @@ impl NetworkContext {
             request_groups,
             detached_load_timeout,
             keepalive_loads,
+            next_reporting_source_id: Arc::new(AtomicSequenceNumber::<u64>::starting_at(1)),
         })
     }
 
@@ -962,6 +1032,58 @@ impl NetworkContext {
     pub fn clear_http_cache(&self, done: impl FnOnce() + Send + 'static) {
         if self.jobs.send(Job::ClearHttpCache(Box::new(done))).is_err() {
             tracing::warn!("network service is gone; dropping the browser's clearing its cache");
+        }
+    }
+
+    /// Allocates a fresh [`ReportingSourceId`] unique within this
+    /// [`NetworkContext`].
+    pub fn allocate_reporting_source(&self) -> ReportingSourceId {
+        ReportingSourceId(self.next_reporting_source_id.get_next())
+    }
+
+    /// Registers a document's or worker's parsed `Reporting-Endpoints` under
+    /// `registration.source_id`.
+    pub fn register_reporting_source(&self, registration: ReportingSourceRegistration) {
+        if registration.endpoints.is_empty() {
+            return;
+        }
+        if self
+            .jobs
+            .send(Job::Reporting(reporting::ReportingCommand::RegisterSource(
+                Box::new(registration),
+            )))
+            .is_err()
+        {
+            tracing::warn!("network service is gone; dropping reporting source registration");
+        }
+    }
+
+    /// Queues `report` for batched delivery to its named endpoint on
+    /// `source_id`.
+    pub fn queue_report(&self, source_id: ReportingSourceId, report: QueuedReport) {
+        if self
+            .jobs
+            .send(Job::Reporting(reporting::ReportingCommand::QueueReport {
+                source_id,
+                report,
+            }))
+            .is_err()
+        {
+            tracing::warn!("network service is gone; dropping queued report");
+        }
+    }
+
+    /// Flushes any remaining queued reports for `source_id` immediately and
+    /// releases its reporting endpoints once uploads settle.
+    pub fn destroy_reporting_source(&self, source_id: ReportingSourceId) {
+        if self
+            .jobs
+            .send(Job::Reporting(reporting::ReportingCommand::DestroySource(
+                source_id,
+            )))
+            .is_err()
+        {
+            tracing::warn!("network service is gone; dropping reporting source teardown");
         }
     }
 
@@ -1306,6 +1428,7 @@ async fn run(
     cache: http_cache::HttpCache,
     client_hints_config: client_hints::ClientHintConfig,
     clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>>,
+    reporting_internal: mpsc::Sender<reporting::ReportingInternalEvent>,
     request: ResourceRequest,
     upload_body: Option<UploadBody>,
     client_hints: ClientHintContext,
@@ -1331,6 +1454,7 @@ async fn run(
             &cache,
             &client_hints_config,
             &clear_site_data_delegate,
+            &reporting_internal,
             &client_hints,
             &request,
             upload_body,

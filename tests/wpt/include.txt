@@ -1199,6 +1199,13 @@ content-security-policy/child-src/
 content-security-policy/form-action/
 content-security-policy/navigation/
 
+# W3C Reporting API v1 (`Reporting-Endpoints`, `ReportingObserver`, and
+# WebDriver `generate_test_report`). Tests waiting on deprecation reports,
+# `Document-Policy`, or CSP reporting are disabled or expected to fail until
+# those report producers are wired; `crashReport-test.html` expects
+# `window.crashReport`.
+reporting/
+
 # An iframe's `sandbox`: the flags its renderer parses and the browser
 # keeps and commits, the document's origin opaque without
 # `allow-same-origin`, scripting disabled without `allow-scripts`, what a

@@ -59,15 +59,16 @@ use crate::typed::{
     PresentString, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
     PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
     PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderError,
-    ReaderResult, Records, RelatedTarget, RenderingContext, RequestInfo, ResizeObserverCallback,
-    Rest, RoundRectRadii, ScreenOrientationObject, SecurityPolicyViolationEventObject, Sequence,
-    Serialized, ShadowRootListArg, SharedWorkerObject, SharedWorkerOptionsArg,
-    ShowPopoverOptionsArg, SignalMember, SignalObject, Slottables, StaticRangeInitArg,
-    StaticRangeListArg, StorageAreaObject, StorageEventObject, StringOrNumber, StringPairs,
-    StringSequence, Strings, SubmitEventObject, SubmitterObject, TargetObject, TextEventObject,
-    TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
-    TransitionEventObject, U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson,
-    UiEventObject, Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
+    ReaderResult, Records, RelatedTarget, RenderingContext, ReportingObserverCallback, RequestInfo,
+    ResizeObserverCallback, Rest, RoundRectRadii, ScreenOrientationObject,
+    SecurityPolicyViolationEventObject, Sequence, Serialized, ShadowRootListArg,
+    SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject,
+    Slottables, StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject,
+    StringOrNumber, StringPairs, StringSequence, Strings, SubmitEventObject, SubmitterObject,
+    TargetObject, TestReportBodyObject, TextEventObject, TimelineArg, TimerHandler,
+    ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject, TransitionEventObject,
+    U16Default302, UaBrands, UaDataValuesPromise, UaLowEntropyJson, UiEventObject,
+    Uint8ClampedArray, UnrestrictedDouble, ViewObject, VisualViewportObject,
     WakeLockSentinelObject, WebIdlFloat, WebSocketObject, WebSocketProtocolsArg, WebSocketSendData,
     WhatToShow, WheelEventObject, WindowProxy, WorkerObject, XhrEventTargetObject, XhrObject,
     XhrResponse, XhrUploadObject,
@@ -82,10 +83,10 @@ use crate::{
     fullscreen, geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image,
     indexed_db, inner_text, intersection_observer, location, markup, media_query_list, menu_list,
     message, mutation_observer, navigator, node, parent_node, performance, permissions_policy,
-    popover, query, range, reflect, request, resize_observer, response, screen, script, scroll,
-    select, selection, shadow_root, slot, storage, storage_access, svg, svg_geometry, table,
-    text_control, text_encoding, timer, token_list, traversal, ui_event, url, validity, wake_lock,
-    websocket, window, window_or_worker_global_scope, worker, xhr,
+    popover, query, range, reflect, reporting, request, resize_observer, response, screen, script,
+    scroll, select, selection, shadow_root, slot, storage, storage_access, svg, svg_geometry,
+    table, text_control, text_encoding, timer, token_list, traversal, ui_event, url, validity,
+    wake_lock, websocket, window, window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -6859,5 +6860,43 @@ crate::declare! {
         constructor(r#type: DomString, eventInitDict?: ClipboardEventInit) =
             clipboard::construct_event;
         attribute clipboardData: Option<DataTransfer>, get = clipboard::event_clipboard_data;
+    }
+
+    dictionary ReportingObserverOptions {
+        types: Option<Vec<String>> = None,
+        buffered: bool = false,
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface ReportBody [type = dom::ReportBody] {
+        method toJSON() -> DictionaryOut = reporting::report_body_to_json;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface TestReportBody : ReportBody [type = TestReportBodyObject] {
+        attribute message: DomString, get = reporting::test_report_body_message;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface Report [type = dom::Report] {
+        attribute r#type: DomString, get = reporting::report_type;
+        attribute url: DomString, get = reporting::report_url;
+        attribute body: Option<ReportBody>, get = reporting::report_body;
+        method toJSON() -> DictionaryOut = reporting::report_to_json;
+    }
+
+    #[exposed(Window, Worker)]
+    interface ReportingObserver [type = dom::ReportingObserver] {
+        #[front]
+        constructor(
+            callback: ReportingObserverCallback,
+            options?: ReportingObserverOptions,
+        ) = reporting::construct_observer;
+        method observe() = reporting::observe;
+        method disconnect() = reporting::disconnect;
+        method takeRecords() -> Sequence<Report> = reporting::take_records;
     }
 }

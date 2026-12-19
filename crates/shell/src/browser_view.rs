@@ -934,6 +934,26 @@ impl BrowserView {
             .find(|contents| contents.tab() == tab)
     }
 
+    /// Generates a WebDriver Reporting API test report in `tab`'s `frame`
+    /// (the top-level frame if `None`), queuing it to `group` (default
+    /// `"default"`) and delivering it to the frame's `ReportingObserver`s.
+    pub fn generate_test_report(
+        &mut self,
+        tab: TabId,
+        request_id: u64,
+        frame: Option<&str>,
+        message: String,
+        group: Option<String>,
+    ) -> Result<(), protocol::webdriver::WebDriverError> {
+        let Some((contents, hosts)) = self.contents_and_hosts_mut(tab) else {
+            return Err(protocol::webdriver::WebDriverError::new(
+                protocol::webdriver::ErrorKind::NoSuchWindow,
+                "no such tab",
+            ));
+        };
+        contents.generate_test_report(hosts, request_id, frame, message, group)
+    }
+
     pub fn tab_count(&self) -> usize {
         self.tabs.count()
     }
@@ -2878,6 +2898,7 @@ impl BrowserView {
             // The automation's, which takes them as they come: only the
             // test harness asks for an idle frame.
             ContentsEvent::VisualStateFailed { .. }
+            | ContentsEvent::TestReportDelivered { .. }
             | ContentsEvent::IdleFrameReady { .. }
             | ContentsEvent::IdleFrameFailed => Vec::new(),
             // Latest Viz aggregated hit-test snapshot for cross-process routing.

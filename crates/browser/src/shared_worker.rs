@@ -592,6 +592,33 @@ impl SharedWorkerService {
         };
         worker_trusted.embedder_policy = embedder_policy;
         worker_trusted.referrer_policy = referrer_policy;
+        let reporting_source = if !is_blob && !is_data_url {
+            url::Url::parse(&response.head.url)
+                .ok()
+                .and_then(|parsed_url| {
+                    let values = response.head.headers.iter().filter_map(|(name, value)| {
+                        name.eq_ignore_ascii_case("reporting-endpoints")
+                            .then_some(value.as_str())
+                    });
+                    let endpoints = site::reporting::parse_reporting_endpoints(&parsed_url, values);
+                    if endpoints.is_empty() {
+                        return None;
+                    }
+                    let network = launch.partition.network();
+                    let source_id = network.allocate_reporting_source();
+                    network.register_reporting_source(net::ReportingSourceRegistration {
+                        source_id,
+                        storage_key: worker_storage_key.clone(),
+                        origin: worker_origin.clone(),
+                        url: parsed_url,
+                        trusted: worker_trusted.clone(),
+                        endpoints,
+                    });
+                    Some(source_id)
+                })
+        } else {
+            None
+        };
         let worker_params = LoaderParams {
             permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                 None,
@@ -604,6 +631,7 @@ impl SharedWorkerService {
             // It has no top-level document: its keepalive requests are
             // counted under its own (Chromium's worker factories make one).
             top_frame: net::TopFrameId::unique(),
+            reporting_source,
             origin: worker_origin.clone(),
             storage_key: worker_storage_key,
             trusted: worker_trusted,
@@ -1402,6 +1430,7 @@ mod tests {
             let loader = rph
                 .register_loader(LoaderParams {
                     top_frame: net::TopFrameId::unique(),
+                    reporting_source: None,
                     permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                         None,
                         &[],

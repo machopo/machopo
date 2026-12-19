@@ -2126,6 +2126,18 @@ pub enum RendererMsg {
         granted: bool,
         consume_activation: bool,
     },
+    /// Delivers a browser-originated report (such as WebDriver's
+    /// `generate_test_report`, or browser-side security reports) to a frame's
+    /// or worker's `ReportingObserver`s (Chromium's
+    /// `blink.mojom.ReportingObserver::Notify`). When `request_id` is `Some`,
+    /// the renderer acknowledges buffering and observer queuing via
+    /// `RendererHostMsg::ReportDelivered`.
+    /// @boundary size=bounded(24KiB); reply=RendererHostMsg::ReportDelivered; auth=browser->renderer
+    DeliverReport {
+        request_id: Option<u64>,
+        target: crate::reporting::ReportTarget,
+        report: crate::reporting::WireDeliveredReport,
+    },
     /// Orderly shutdown of the renderer main thread.
     Shutdown,
     /// The tab's next document commits in another renderer (a navigation
@@ -3379,6 +3391,21 @@ pub enum RendererHostMsg {
         /// when only visibility/scroll intersection changed or the parent does
         /// not yet hold a live surface for `remote`.
         local_surface_id: Option<LocalSurfaceId>,
+    },
+    /// Acknowledges that `RendererMsg::DeliverReport` with `request_id` has
+    /// buffered the report and queued notifications for matching
+    /// `ReportingObserver`s.
+    /// @boundary size=fixed; reply=for RendererMsg::DeliverReport; auth=renderer-scope
+    ReportDelivered { request_id: u64 },
+    /// Enqueues a report on the document's or worker's reporting source
+    /// (Chromium's `network.mojom.NetworkContext::QueueReport` routed through
+    /// the loader's trusted reporting source on the browser IO thread).
+    /// Handled on the IO thread; it never reaches the UI thread.
+    /// @boundary size=bounded(24KiB); auth=loader-origin
+    QueueReport {
+        worker: Option<crate::WorkerToken>,
+        loader: u64,
+        report: crate::Unverified<crate::reporting::WireQueuedReport>,
     },
     /// The renderer has gone, exited or crashed. The renderer never sends
     /// it: the browser's IO thread reports it once the renderer's channel

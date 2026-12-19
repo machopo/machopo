@@ -102,6 +102,8 @@ pub struct ExecutionContext {
     pub(crate) subtle_crypto: Member<crate::SubtleCrypto>,
     /// Its `performance`, once asked for (`performance`).
     pub(crate) performance: Member<crate::EventTargetImpl>,
+    /// Its Reporting API buffer and registered observers (`reporting`).
+    pub(crate) reporting_context: Member<crate::ReportingContext>,
     /// Whether it reports an exception now (HTML's "in error reporting
     /// mode"): one thrown meanwhile isn't reported again.
     pub(crate) reporting: Cell<bool>,
@@ -156,6 +158,7 @@ impl<'gc> Cx<'_, 'gc> {
                 crypto: None,
                 subtle_crypto: None,
                 performance: None,
+                reporting_context: None,
                 reporting: Cell::new(false),
                 cross_origin_isolated: Cell::new(false),
                 is_secure_context: Cell::new(false),

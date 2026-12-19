@@ -8,9 +8,9 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 84 | 52 | 20 |
+| `RendererMsg` | Browser -> Renderer | 85 | 53 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
-| `RendererHostMsg` | Renderer -> Browser | 99 | 63 | 18 |
+| `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -109,6 +109,7 @@
 | `FullscreenRejected` | `fixed` | none | — | browser->renderer |
 | `ExitFullscreen` | `fixed` | none | — | browser->renderer |
 | `StorageAccessResult` | `fixed` | for RendererHostMsg::HasStorageAccess/RequestStorageAccess | — | browser->renderer |
+| `DeliverReport` | `bounded(24KiB)` | RendererHostMsg::ReportDelivered | — | browser->renderer |
 | `Shutdown` | `fixed` | — | — | — |
 | `Unload` | `fixed` | — | — | — |
 | `Crash` | `fixed` | — | — | — |
@@ -227,6 +228,8 @@
 | `DevToolsMessage` | `legacy-unbounded` | — | — | devtools-session |
 | `DevToolsSessionState` | `legacy-unbounded` | — | devtools-session | devtools-session |
 | `SynchronizeChildVisualProperties` | `fixed` | — | — | — |
+| `ReportDelivered` | `fixed` | for RendererMsg::DeliverReport | — | renderer-scope |
+| `QueueReport` | `bounded(24KiB)` | — | — | loader-origin |
 | `RendererGone` | `fixed` | — | — | — |
 | `RequestFailed` | `fixed` | for any RendererMsg request, in its answer's place | — | renderer-scope |
 

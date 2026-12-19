@@ -366,6 +366,9 @@ pub enum ObjectRef<'gc> {
     PerformanceObserverEntryList(Gc<'gc, crate::PerformanceObserverEntryList>),
     PerformanceObserver(Gc<'gc, crate::PerformanceObserver>),
     PerformanceEntry(Gc<'gc, crate::PerformanceEntry>),
+    ReportingObserver(Gc<'gc, crate::ReportingObserver>),
+    Report(Gc<'gc, crate::Report>),
+    ReportBody(Gc<'gc, crate::ReportBody>),
     UrlSearchParams(Gc<'gc, crate::UrlSearchParams>),
     HtmlCollection(Gc<'gc, HtmlCollection>),
     NodeList(Gc<'gc, NodeList>),
@@ -465,6 +468,9 @@ impl<'gc> ObjectRef<'gc> {
             Self::PerformanceObserverEntryList(object) => object.erase(),
             Self::PerformanceObserver(object) => object.erase(),
             Self::PerformanceEntry(object) => object.erase(),
+            Self::ReportingObserver(object) => object.erase(),
+            Self::Report(object) => object.erase(),
+            Self::ReportBody(object) => object.erase(),
             Self::UrlSearchParams(object) => object.erase(),
             Self::HtmlCollection(object) => object.erase(),
             Self::NodeList(object) => object.erase(),
@@ -646,6 +652,24 @@ impl<'gc> From<Gc<'gc, crate::PerformanceObserver>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, crate::PerformanceObserverEntryList>> for ObjectRef<'gc> {
     fn from(object: Gc<'gc, crate::PerformanceObserverEntryList>) -> Self {
         Self::PerformanceObserverEntryList(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::ReportingObserver>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::ReportingObserver>) -> Self {
+        Self::ReportingObserver(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::Report>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::Report>) -> Self {
+        Self::Report(object)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::ReportBody>> for ObjectRef<'gc> {
+    fn from(object: Gc<'gc, crate::ReportBody>) -> Self {
+        Self::ReportBody(object)
     }
 }
 
@@ -1125,6 +1149,9 @@ pub enum ObjectRoot {
     PerformanceObserverEntryList(Persistent<crate::PerformanceObserverEntryList>),
     PerformanceObserver(Persistent<crate::PerformanceObserver>),
     PerformanceEntry(Persistent<crate::PerformanceEntry>),
+    ReportingObserver(Persistent<crate::ReportingObserver>),
+    Report(Persistent<crate::Report>),
+    ReportBody(Persistent<crate::ReportBody>),
     UrlSearchParams(Persistent<crate::UrlSearchParams>),
     HtmlCollection(Persistent<HtmlCollection>),
     NodeList(Persistent<NodeList>),
@@ -1227,6 +1254,9 @@ impl ObjectRoot {
             }
             Self::PerformanceObserver(root) => ObjectRef::PerformanceObserver(root.get(cx)),
             Self::PerformanceEntry(root) => ObjectRef::PerformanceEntry(root.get(cx)),
+            Self::ReportingObserver(root) => ObjectRef::ReportingObserver(root.get(cx)),
+            Self::Report(root) => ObjectRef::Report(root.get(cx)),
+            Self::ReportBody(root) => ObjectRef::ReportBody(root.get(cx)),
             Self::UrlSearchParams(root) => ObjectRef::UrlSearchParams(root.get(cx)),
             Self::HtmlCollection(root) => ObjectRef::HtmlCollection(root.get(cx)),
             Self::NodeList(root) => ObjectRef::NodeList(root.get(cx)),
@@ -2542,6 +2572,9 @@ impl<'gc> Cx<'_, 'gc> {
                 self.performance_observer_wrapper_edge(object)
             }
             ObjectRef::PerformanceEntry(object) => self.performance_entry_wrapper_edge(object),
+            ObjectRef::ReportingObserver(object) => self.reporting_observer_wrapper_edge(object),
+            ObjectRef::Report(object) => self.report_wrapper_edge(object),
+            ObjectRef::ReportBody(object) => self.report_body_wrapper_edge(object),
             ObjectRef::UrlSearchParams(params) => self.search_params_wrapper_edge(params),
             ObjectRef::HtmlCollection(collection) => self.collection_wrapper_edge(collection),
             ObjectRef::NodeList(list) => self.node_list_wrapper_edge(list),
@@ -2702,6 +2735,13 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::PerformanceEntry(object) => {
                 ObjectRoot::PerformanceEntry(Persistent::new(self.gc, object))
+            }
+            ObjectRef::ReportingObserver(object) => {
+                ObjectRoot::ReportingObserver(Persistent::new(self.gc, object))
+            }
+            ObjectRef::Report(object) => ObjectRoot::Report(Persistent::new(self.gc, object)),
+            ObjectRef::ReportBody(object) => {
+                ObjectRoot::ReportBody(Persistent::new(self.gc, object))
             }
             ObjectRef::UrlSearchParams(params) => {
                 ObjectRoot::UrlSearchParams(Persistent::new(self.gc, params))
