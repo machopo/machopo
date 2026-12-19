@@ -2146,13 +2146,20 @@
       <p>CSS Container Queries: a named <code>container: card / inline-size</code> wrapper switches
          its card between horizontal and stacked layouts via <code>@container card (width &gt;= 360px)</code>,
          scales its bar with <code>50cqw</code> and title with <code>clamp(14px, 4cqi, 22px)</code>,
-         and nests a <code>size</code> container queried by <code>aspect-ratio</code> and
-         <code>50cqh</code>.</p>
+         nests a <code>size</code> container queried by <code>aspect-ratio</code> and
+         <code>50cqh</code>, and responds to custom-property <code>@container style(--cq-theme: dark)</code>
+         and typed range <code>@container card style(--cq-level &gt;= 2)</code> queries.</p>
       <style id="cq-demo-style">
+        @property --cq-level {
+          syntax: "<integer>";
+          inherits: false;
+          initial-value: 1;
+        }
         #cq-host { container: card / inline-size; width: 460px; box-sizing: content-box;
                    padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px;
-                   background: #f8fafc; }
+                   background: #f8fafc; --cq-theme: light; --cq-level: 1; }
         #cq-host.compact { width: 260px; }
+        #cq-host.night { --cq-theme: dark; --cq-level: 3; background: #0f172a; border-color: #334155; }
         #cq-card { display: flex; flex-direction: column; gap: 8px; padding: 10px;
                    border: 2px solid #e8710a; border-radius: 6px; background: #fef7e0; }
         #cq-title { font-weight: 700; font-size: clamp(14px, 4cqi, 22px); color: #b06000; }
@@ -2172,6 +2179,14 @@
         @container badge (aspect-ratio >= 2/1) {
           #cq-badge { background: #188038; }
         }
+        @container style(--cq-theme: dark) {
+          #cq-card { border-color: #38bdf8; background: #1e293b; }
+        }
+        @container card style(--cq-level >= 2) {
+          #cq-title { color: #e0f2fe; }
+          #cq-bar { background: #0284c7; }
+          #cq-badge { background: #7c3aed; }
+        }
       </style>
       <div id="cq-host">
         <div id="cq-card">
@@ -2184,6 +2199,7 @@
       </div>
       <p>
         <button id="cq-toggle" type="button">Toggle container width</button>
+        <button id="cq-style-toggle" type="button">Toggle style query</button>
         <span id="cq-note">Measuring...</span>
       </p>
     </div>
@@ -2197,17 +2213,26 @@
         const styleEl = document.getElementById("cq-demo-style");
         const cssomOk = (() => {
           const rules = styleEl && styleEl.sheet ? Array.from(styleEl.sheet.cssRules) : [];
-          const cq = rules.find((r) => typeof CSSContainerRule === "function" && r instanceof CSSContainerRule);
-          return Boolean(cq && cq.containerName === "card" && cq.containerQuery === "(width >= 360px)");
+          const cqs = rules.filter((r) => typeof CSSContainerRule === "function" && r instanceof CSSContainerRule);
+          const sizeRule = cqs.find((r) => r.containerName === "card" && r.containerQuery === "(width >= 360px)");
+          const styleRule = cqs.find((r) => r.containerName === "" && r.containerQuery === "style(--cq-theme: dark)");
+          const rangeRule = cqs.find((r) => r.containerName === "card" && r.containerQuery === "style(--cq-level >= 2)");
+          return Boolean(sizeRule && styleRule && rangeRule);
         })();
         const measure = () => {
           const mode = getComputedStyle(card).flexDirection;
           const barW = Math.round(bar.getBoundingClientRect().width);
           const badgeH = Math.round(badge.getBoundingClientRect().height);
-          note.textContent = `mode=${mode}, bar=${barW}px, badge=${badgeH}px, cssom=${cssomOk ? "ok" : "bad"}.`;
+          const theme = getComputedStyle(card).backgroundColor === "rgb(30, 41, 59)" ? "dark" : "light";
+          const level = getComputedStyle(badge).backgroundColor === "rgb(124, 58, 237)" ? "high" : "low";
+          note.textContent = `mode=${mode}, bar=${barW}px, badge=${badgeH}px, theme=${theme}, level=${level}, cssom=${cssomOk ? "ok" : "bad"}.`;
         };
         document.getElementById("cq-toggle").addEventListener("click", () => {
           host.classList.toggle("compact");
+          measure();
+        });
+        document.getElementById("cq-style-toggle").addEventListener("click", () => {
+          host.classList.toggle("night");
           measure();
         });
         measure();

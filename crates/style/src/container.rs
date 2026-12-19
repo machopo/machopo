@@ -5,20 +5,26 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use computed_style::{
-    ComputedStyle, ContainerName, ContainerType, Display, FontDescription, LineHeight, TableDisplay,
-};
+use computed_style::{ComputedStyle, ContainerName, ContainerType, Display, TableDisplay};
 use css::FontMetricsLookup;
-use css::container::{ContainerQuery, ContainerQueryList, ContainerQuerySize};
+use css::container::{
+    ContainerQuery, ContainerQueryList, ContainerQuerySize, ParentStyleLookup, StyleEvalContext,
+};
 use css::rule_set::RuleSet;
 use css::values::{ComputeContext, ContainerUnitAxes, ContainerUnitSizes};
-use dom::{Cx, NodeRef, names};
+use dom::{Cx, LocalToken, NodeKind, NodeRef, names};
 use gfx::NodeId;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use style_resolver::cascade::Environment;
 
 use crate::Mode;
+
+/// Single-slot per-parent cache for unnamed pure `style()` container
+/// evaluations within one `Walk`, keyed by `(Arc::as_ptr(&list) as usize, query_idx)`
+/// and storing `(result, uses_viewport, uses_font_metrics, uses_root_font_metrics)`.
+pub(crate) type AnonStyleCache =
+    Option<(NodeId, FxHashMap<(usize, usize), (bool, bool, bool, bool)>)>;
 
 /// One ancestor (or self, for pseudo-elements) container currently on the
 /// style walk's flat-tree stack.
@@ -32,8 +38,9 @@ pub(crate) struct ActiveContainer {
     /// eligible principal box; `Some(ContainerQuerySize::Sized { .. })` when
     /// laid out.
     pub(crate) size: Option<ContainerQuerySize>,
-    pub(crate) font: Arc<FontDescription>,
-    pub(crate) line_height: LineHeight,
+    /// Full computed style of this container (carries `font`, `line_height`,
+    /// `used_color_scheme()`, `variables`, and `rare.non_inherited_variables`).
+    pub(crate) style: Arc<ComputedStyle>,
 }
 
 /// Cached evaluation of one `<container-query>` item against a container
@@ -48,6 +55,9 @@ pub(crate) struct CachedQueryEntry {
     pub(crate) uses_font_metrics: bool,
     pub(crate) uses_viewport: bool,
     pub(crate) uses_root_font_metrics: bool,
+    pub(crate) uses_color_scheme: bool,
+    pub(crate) uses_style: bool,
+    pub(crate) uses_inherit_keyword: bool,
 }
 
 /// Deferred work recorded when pre-layout `recalc_style` (or an outer
@@ -71,6 +81,9 @@ pub(crate) struct PendingContainerWalk {
     pub(crate) viewport_changed: bool,
     /// True if font metrics changed while this container was deferred.
     pub(crate) font_metrics_changed: bool,
+    /// True if this container's flat-tree parent changed style while deferred,
+    /// so cached `style(--x: inherit)` / `unset` queries must be re-evaluated.
+    pub(crate) inherit_parent_changed: bool,
 }
 
 /// Per-container state stored in `StyleEngine::containers` (Blink's
@@ -78,11 +91,12 @@ pub(crate) struct PendingContainerWalk {
 pub(crate) struct ContainerState {
     pub(crate) kind: ContainerType,
     pub(crate) name: ContainerName,
-    /// Last resolved query size (`None` while awaiting initial layout;
-    /// `Some(Ineligible)` when ineligible; `Some(Sized { .. })` when laid out).
+    /// Last resolved query size (`None` while awaiting initial layout or for
+    /// name-only `container-type: normal` containers; `Some(Ineligible)` when
+    /// ineligible; `Some(Sized { .. })` when laid out).
     pub(crate) query_size: Option<ContainerQuerySize>,
-    pub(crate) font: Arc<FontDescription>,
-    pub(crate) line_height: LineHeight,
+    /// Last evaluated computed style of this container.
+    pub(crate) style: Arc<ComputedStyle>,
     /// Cached `@container` evaluations keyed by `(Arc::as_ptr(&list) as usize, query_idx)`.
     pub(crate) evaluator_cache: FxHashMap<(usize, usize), CachedQueryEntry>,
     /// Axes of this container referenced by descendant `cq*` units (or inner
@@ -98,15 +112,13 @@ impl ContainerState {
         kind: ContainerType,
         name: ContainerName,
         query_size: Option<ContainerQuerySize>,
-        font: Arc<FontDescription>,
-        line_height: LineHeight,
+        style: Arc<ComputedStyle>,
     ) -> Self {
         Self {
             kind,
             name,
             query_size,
-            font,
-            line_height,
+            style,
             evaluator_cache: FxHashMap::default(),
             referenced_units: ContainerUnitAxes::NONE,
             pending: None,
@@ -138,8 +150,7 @@ impl ContainerState {
             } else {
                 None
             },
-            font: Arc::clone(&self.font),
-            line_height: self.line_height,
+            style: Arc::clone(&self.style),
         }
     }
 }
@@ -244,18 +255,65 @@ pub(crate) fn query_size_bits_eq(a: ContainerQuerySize, b: ContainerQuerySize) -
     }
 }
 
-/// Selects the innermost matching container index in `stack` (plus optional
-/// `self_container` for pseudo-elements) per CSS Conditional 5 § 2.2.
-///
-/// Returns `Some((index, is_self))` where `is_self` is `true` if
-/// `self_container` was selected, else `index` into `stack`.
-pub(crate) fn select_container(
-    stack: &[ActiveContainer],
-    self_container: Option<&ActiveContainer>,
+/// Whether any container style field observable by `@container` size/style
+/// queries (`font`, `line_height`, `variables`, `non_inherited_variables`, or
+/// `used_color_scheme`) changed between `old` and `new`.
+#[inline]
+pub(crate) fn style_query_inputs_differ(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    if std::ptr::eq(old, new) {
+        return false;
+    }
+    old.font != new.font
+        || old.line_height != new.line_height
+        || old.variables != new.variables
+        || old.rare.non_inherited_variables != new.rare.non_inherited_variables
+        || old.used_color_scheme() != new.used_color_scheme()
+}
+
+/// Target container chosen by [`select_container`] for one `<container-query>`.
+enum SelectedContainer<'a> {
+    /// Entry in `stack` or `self_container`, tracked in `StyleEngine::containers`.
+    Tracked {
+        entry: &'a ActiveContainer,
+        ancestors_above: &'a [ActiveContainer],
+    },
+    /// Direct flat-tree parent (or originating element for pseudo-elements)
+    /// selected by an unnamed pure `style()` query.
+    DirectStyle {
+        id: NodeId,
+        style: &'a ComputedStyle,
+        ancestors_above: &'a [ActiveContainer],
+    },
+}
+
+/// Selects the innermost matching container per CSS Conditional 5 § 2.2:
+/// - Queries containing `<general-enclosed>` / unknown features fail selection.
+/// - Unnamed pure `style()` queries target `direct_style_target` (direct
+///   flat-tree parent for elements, originating element for pseudo-elements).
+/// - Named and size queries search `self_container` then `stack` inner-to-outer.
+fn select_container<'a>(
+    stack: &'a [ActiveContainer],
+    self_container: Option<&'a ActiveContainer>,
+    direct_style_target: Option<(NodeId, &'a ComputedStyle)>,
     query: &ContainerQuery,
-) -> Option<(usize, bool)> {
+) -> Option<SelectedContainer<'a>> {
     if query.has_unknown_feature() {
         return None;
+    }
+    if query.is_unnamed_pure_style() {
+        let (id, style) = direct_style_target?;
+        // Ancestor size containers for `cq*` units inside `style(...)` must
+        // exclude the queried container itself if it sits on top of `stack`.
+        let ancestors_above = if stack.last().is_some_and(|e| e.id == id) {
+            &stack[..stack.len().saturating_sub(1)]
+        } else {
+            stack
+        };
+        return Some(SelectedContainer::DirectStyle {
+            id,
+            style,
+            ancestors_above,
+        });
     }
     let matches_entry = |entry: &ActiveContainer| -> bool {
         if let Some(req_name) = query.name()
@@ -273,11 +331,17 @@ pub(crate) fn select_container(
     if let Some(sc) = self_container
         && matches_entry(sc)
     {
-        return Some((stack.len(), true));
+        return Some(SelectedContainer::Tracked {
+            entry: sc,
+            ancestors_above: stack,
+        });
     }
     for (idx, entry) in stack.iter().enumerate().rev() {
         if matches_entry(entry) {
-            return Some((idx, false));
+            return Some(SelectedContainer::Tracked {
+                entry,
+                ancestors_above: &stack[..idx],
+            });
         }
     }
     None
@@ -318,35 +382,58 @@ pub(crate) fn resolve_container_unit_sizes(
     )
 }
 
-/// Inputs required to evaluate `@container` size feature lengths.
-pub(crate) struct EvalContext<'a> {
+/// Inputs required to evaluate `@container` size and style features.
+pub(crate) struct EvalContext<'a, 'b, 'gc> {
+    pub(crate) cx: &'a Cx<'b, 'gc>,
+    pub(crate) token: Option<&'a LocalToken>,
     pub(crate) env: Environment,
     pub(crate) font_metrics: Option<&'a dyn FontMetricsLookup>,
     pub(crate) root_style: Option<&'a ComputedStyle>,
+    pub(crate) property_registry: &'a css::PropertyRegistry,
     pub(crate) viewport_used: &'a mut bool,
     pub(crate) font_metrics_used: &'a mut bool,
     pub(crate) root_font_metrics_used: &'a mut bool,
 }
 
+struct QueryEvalResult {
+    result: bool,
+    uses_viewport: bool,
+    uses_font_metrics: bool,
+    uses_root_font_metrics: bool,
+    uses_color_scheme: bool,
+    cq_axes: ContainerUnitAxes,
+    inline_owner: Option<NodeId>,
+    block_owner: Option<NodeId>,
+}
+
+/// Lazily looks up the flat-tree parent element's computed style for a
+/// container (`style(--x: inherit)` / `unset`).
+fn lookup_container_parent_style<'gc>(
+    cx: &Cx<'_, 'gc>,
+    token: Option<&LocalToken>,
+    container_id: NodeId,
+) -> Option<Arc<ComputedStyle>> {
+    let token = token?;
+    let node = cx.node_by_id(container_id)?;
+    let parent = cx.flat_tree_parent(node)?;
+    if cx.kind(parent) != NodeKind::Element {
+        return None;
+    }
+    cx.computed_style(parent, token).cloned()
+}
+
 fn evaluate_query_against(
     query: &ContainerQuery,
+    entry_id: NodeId,
     entry_size: ContainerQuerySize,
-    entry_font: &FontDescription,
-    entry_line_height: LineHeight,
+    entry_style: &ComputedStyle,
     ancestors_above: &[ActiveContainer],
-    eval_cx: &mut EvalContext<'_>,
-) -> (
-    bool,
-    bool,
-    bool,
-    bool,
-    ContainerUnitAxes,
-    Option<NodeId>,
-    Option<NodeId>,
-) {
+    eval_cx: &mut EvalContext<'_, '_, '_>,
+) -> QueryEvalResult {
     let vp_cell = Cell::new(false);
     let fm_cell = Cell::new(false);
     let rfm_cell = Cell::new(false);
+    let cs_cell = Cell::new(false);
     let cq_cell = Cell::new(ContainerUnitAxes::NONE);
     let (ancestor_cq_sizes, inline_owner, block_owner) = if query.uses_container_units() {
         resolve_container_unit_sizes(ancestors_above, None)
@@ -356,18 +443,19 @@ fn evaluate_query_against(
     let root_font_source = (!eval_cx.env.root_font.resolved)
         .then(|| eval_cx.root_style.map(|rs| (&*rs.font, rs.line_height)))
         .flatten();
+    let root_lh_source = eval_cx.root_style.map(|rs| (&*rs.font, rs.line_height));
     let compute_cx = ComputeContext {
-        font_size: entry_font.size,
-        parent_font_size: entry_font.size,
+        font_size: entry_style.font.size,
+        parent_font_size: entry_style.font.size,
         root_font: eval_cx.env.root_font,
         root_font_source,
-        root_lh_source: None,
+        root_lh_source,
         resolved_root_font: Cell::new(None),
         font_metrics: eval_cx.font_metrics,
-        font_for_metrics: Some(entry_font),
+        font_for_metrics: Some(&entry_style.font),
         cached_font_metrics: Cell::new(None),
-        lh_line_height: entry_line_height,
-        lh_font_for_metrics: Some(entry_font),
+        lh_line_height: entry_style.line_height,
+        lh_font_for_metrics: Some(&entry_style.font),
         em_used: None,
         font_metric_used: Some(&fm_cell),
         lh_used: None,
@@ -378,33 +466,85 @@ fn evaluate_query_against(
         container_units_used: Some(&cq_cell),
         system_colors: &eval_cx.env.system_colors,
         link_colors: eval_cx.env.link_colors,
-        color_scheme: computed_style::UsedColorScheme::Light,
-        color_scheme_used: None,
+        color_scheme: entry_style.used_color_scheme(),
+        color_scheme_used: Some(&cs_cell),
     };
-    let result = query.evaluate(entry_size, &compute_cx);
+    let result = if query.has_style_feature() {
+        let cx = eval_cx.cx;
+        let token = eval_cx.token;
+        let mut parent_lookup = || lookup_container_parent_style(cx, token, entry_id);
+        let mut style_cx = StyleEvalContext {
+            style: entry_style,
+            parent_style: ParentStyleLookup::Lazy(&mut parent_lookup),
+            registry: eval_cx.property_registry,
+        };
+        query.evaluate_with_style(entry_size, &compute_cx, Some(&mut style_cx))
+    } else {
+        query.evaluate(entry_size, &compute_cx)
+    };
     let vp = vp_cell.get();
     let fm = fm_cell.get();
     let rfm = rfm_cell.get();
+    let cs = cs_cell.get();
     let cq_axes = cq_cell.get();
     *eval_cx.viewport_used |= vp;
     *eval_cx.font_metrics_used |= fm;
     *eval_cx.root_font_metrics_used |= rfm;
-    (result, vp, fm, rfm, cq_axes, inline_owner, block_owner)
+    QueryEvalResult {
+        result,
+        uses_viewport: vp,
+        uses_font_metrics: fm,
+        uses_root_font_metrics: rfm,
+        uses_color_scheme: cs,
+        cq_axes,
+        inline_owner,
+        block_owner,
+    }
+}
+
+fn record_cq_axes(
+    containers: &mut FxHashMap<NodeId, ContainerState>,
+    cq_axes: ContainerUnitAxes,
+    inline_owner: Option<NodeId>,
+    block_owner: Option<NodeId>,
+) {
+    if cq_axes.has_inline()
+        && let Some(owner) = inline_owner
+        && let Some(owner_state) = containers.get_mut(&owner)
+    {
+        owner_state.referenced_units = owner_state
+            .referenced_units
+            .union(ContainerUnitAxes::INLINE);
+    }
+    if cq_axes.has_block()
+        && let Some(owner) = block_owner
+        && let Some(owner_state) = containers.get_mut(&owner)
+    {
+        owner_state.referenced_units = owner_state.referenced_units.union(ContainerUnitAxes::BLOCK);
+    }
 }
 
 /// Evaluates the full nested `@container` prefix chain for `query_id` in
-/// `rule_set` against `stack` (plus optional `self_container`), reading from
-/// and populating `containers`'s `evaluator_cache` when `record_cache` is true.
+/// `rule_set` against `stack`, optional `self_container`, and optional
+/// `direct_style_target`, reading from and populating `containers`'s
+/// `evaluator_cache` (and per-walk `anon_cache` for unnamed pure `style()`
+/// queries) when `record_cache` is true.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates nested @container chain with tracked container and anonymous style caches"
+)]
 pub(crate) fn evaluate_container_chain(
     rule_set: &RuleSet,
     query_id: u32,
     stack: &[ActiveContainer],
     self_container: Option<&ActiveContainer>,
+    direct_style_target: Option<(NodeId, &ComputedStyle)>,
     containers: &mut FxHashMap<NodeId, ContainerState>,
+    anon_cache: &mut AnonStyleCache,
     record_cache: bool,
-    eval_cx: &mut EvalContext<'_>,
+    eval_cx: &mut EvalContext<'_, '_, '_>,
 ) -> bool {
-    if stack.is_empty() && self_container.is_none() {
+    if stack.is_empty() && self_container.is_none() && direct_style_target.is_none() {
         return false;
     }
     // Collect outer-to-inner chain so outer mismatches short-circuit cleanly.
@@ -419,72 +559,133 @@ pub(crate) fn evaluate_container_chain(
         let mut any_matched = false;
         let list_ptr = Arc::as_ptr(list) as usize;
         for (query_idx, query) in list.queries().iter().enumerate() {
-            let Some((sel_idx, is_self)) = select_container(stack, self_container, query) else {
+            let Some(selected) =
+                select_container(stack, self_container, direct_style_target, query)
+            else {
                 continue;
             };
-            let entry = if is_self {
-                self_container.expect("is_self implies Some")
-            } else {
-                &stack[sel_idx]
-            };
-            let entry_id = entry.id;
             let key = (list_ptr, query_idx);
-            if record_cache
-                && let Some(state) = containers.get(&entry_id)
-                && let Some(cached) = state.evaluator_cache.get(&key)
-            {
-                *eval_cx.viewport_used |= cached.uses_viewport;
-                *eval_cx.font_metrics_used |= cached.uses_font_metrics;
-                *eval_cx.root_font_metrics_used |= cached.uses_root_font_metrics;
-                if cached.result {
-                    any_matched = true;
-                    break;
-                }
-                continue;
-            }
-            let ancestors_above = if is_self { stack } else { &stack[..sel_idx] };
-            let entry_size = entry.size.unwrap_or(ContainerQuerySize::Ineligible);
-            let (result, vp, fm, rfm, cq_axes, inline_owner, block_owner) = evaluate_query_against(
-                query,
-                entry_size,
-                &entry.font,
-                entry.line_height,
-                ancestors_above,
-                eval_cx,
-            );
-            if record_cache {
-                if cq_axes.has_inline()
-                    && let Some(owner) = inline_owner
-                    && let Some(owner_state) = containers.get_mut(&owner)
-                {
-                    owner_state.referenced_units = owner_state
-                        .referenced_units
-                        .union(ContainerUnitAxes::INLINE);
-                }
-                if cq_axes.has_block()
-                    && let Some(owner) = block_owner
-                    && let Some(owner_state) = containers.get_mut(&owner)
-                {
-                    owner_state.referenced_units =
-                        owner_state.referenced_units.union(ContainerUnitAxes::BLOCK);
-                }
-                if let Some(state) = containers.get_mut(&entry_id) {
-                    state.evaluator_cache.insert(
-                        key,
-                        CachedQueryEntry {
-                            list: Arc::clone(list),
-                            query_idx,
-                            result,
-                            uses_font_metrics: fm,
-                            uses_viewport: vp,
-                            uses_root_font_metrics: rfm,
-                        },
+            match selected {
+                SelectedContainer::DirectStyle {
+                    id,
+                    style,
+                    ancestors_above,
+                } => {
+                    let can_use_anon_cache = record_cache && !query.uses_container_units();
+                    if can_use_anon_cache
+                        && let Some((cached_id, map)) = anon_cache.as_ref()
+                        && *cached_id == id
+                        && let Some(&(res, vp, fm, rfm)) = map.get(&key)
+                    {
+                        *eval_cx.viewport_used |= vp;
+                        *eval_cx.font_metrics_used |= fm;
+                        *eval_cx.root_font_metrics_used |= rfm;
+                        if res {
+                            any_matched = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let eval = evaluate_query_against(
+                        query,
+                        id,
+                        ContainerQuerySize::Ineligible,
+                        style,
+                        ancestors_above,
+                        eval_cx,
                     );
+                    if record_cache {
+                        record_cq_axes(
+                            containers,
+                            eval.cq_axes,
+                            eval.inline_owner,
+                            eval.block_owner,
+                        );
+                        if can_use_anon_cache {
+                            let val = (
+                                eval.result,
+                                eval.uses_viewport,
+                                eval.uses_font_metrics,
+                                eval.uses_root_font_metrics,
+                            );
+                            match anon_cache {
+                                Some((cached_id, map)) if *cached_id == id => {
+                                    map.insert(key, val);
+                                }
+                                Some((cached_id, map)) => {
+                                    map.clear();
+                                    *cached_id = id;
+                                    map.insert(key, val);
+                                }
+                                None => {
+                                    let mut map = FxHashMap::default();
+                                    map.insert(key, val);
+                                    *anon_cache = Some((id, map));
+                                }
+                            }
+                        }
+                    }
+                    if eval.result {
+                        any_matched = true;
+                        break;
+                    }
                 }
-            }
-            if result {
-                any_matched = true;
-                break;
+                SelectedContainer::Tracked {
+                    entry,
+                    ancestors_above,
+                } => {
+                    let entry_id = entry.id;
+                    if record_cache
+                        && let Some(state) = containers.get(&entry_id)
+                        && let Some(cached) = state.evaluator_cache.get(&key)
+                    {
+                        *eval_cx.viewport_used |= cached.uses_viewport;
+                        *eval_cx.font_metrics_used |= cached.uses_font_metrics;
+                        *eval_cx.root_font_metrics_used |= cached.uses_root_font_metrics;
+                        if cached.result {
+                            any_matched = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let entry_size = entry.size.unwrap_or(ContainerQuerySize::Ineligible);
+                    let eval = evaluate_query_against(
+                        query,
+                        entry_id,
+                        entry_size,
+                        &entry.style,
+                        ancestors_above,
+                        eval_cx,
+                    );
+                    if record_cache {
+                        record_cq_axes(
+                            containers,
+                            eval.cq_axes,
+                            eval.inline_owner,
+                            eval.block_owner,
+                        );
+                        if let Some(state) = containers.get_mut(&entry_id) {
+                            state.evaluator_cache.insert(
+                                key,
+                                CachedQueryEntry {
+                                    list: Arc::clone(list),
+                                    query_idx,
+                                    result: eval.result,
+                                    uses_font_metrics: eval.uses_font_metrics,
+                                    uses_viewport: eval.uses_viewport,
+                                    uses_root_font_metrics: eval.uses_root_font_metrics,
+                                    uses_color_scheme: eval.uses_color_scheme,
+                                    uses_style: query.has_style_feature(),
+                                    uses_inherit_keyword: query.uses_inherit_keyword(),
+                                },
+                            );
+                        }
+                    }
+                    if eval.result {
+                        any_matched = true;
+                        break;
+                    }
+                }
             }
         }
         if !any_matched {
@@ -494,36 +695,51 @@ pub(crate) fn evaluate_container_chain(
     true
 }
 
-/// Checks whether changing a container's size or font invalidates any cached
-/// `@container` query result or referenced `cq*` unit axis (Blink's
+/// Checks whether changing a container's size, font, style custom properties,
+/// color scheme, or parent style invalidates any cached `@container` query
+/// result or referenced `cq*` unit axis (Blink's
 /// `ContainerQueryEvaluator::ContainerChanged`).
 ///
-/// Returns `false` when no breakpoint crossed and no referenced `cq*` axis
-/// changed, allowing O(1) zero-restyle skip.
+/// Returns `false` when no breakpoint or style query flipped and no referenced
+/// `cq*` axis changed, allowing O(1) zero-restyle skip.
 pub(crate) fn container_evaluator_changed(
     state: &ContainerState,
-    new_size: ContainerQuerySize,
-    new_font: &FontDescription,
-    new_line_height: LineHeight,
+    container_id: NodeId,
+    new_size: Option<ContainerQuerySize>,
+    new_style: &ComputedStyle,
+    inherit_parent_changed: bool,
     ancestors_above: &[ActiveContainer],
-    eval_cx: &mut EvalContext<'_>,
+    eval_cx: &mut EvalContext<'_, '_, '_>,
 ) -> bool {
-    let Some(old_size) = state.query_size else {
+    if state.is_size_container() && state.query_size.is_none() {
         return true;
+    }
+    let size_changed = match (state.query_size, new_size) {
+        (None, None) => false,
+        (Some(old), Some(new)) => !query_size_bits_eq(old, new),
+        _ => true,
     };
-    let size_changed = !query_size_bits_eq(old_size, new_size);
-    let font_changed = *state.font != *new_font || state.line_height != new_line_height;
-    if !size_changed && !font_changed {
+    let font_changed =
+        state.style.font != new_style.font || state.style.line_height != new_style.line_height;
+    let vars_changed = state.style.variables != new_style.variables
+        || state.style.rare.non_inherited_variables != new_style.rare.non_inherited_variables;
+    let color_scheme_changed = state.style.used_color_scheme() != new_style.used_color_scheme();
+    let inherit_dirty = inherit_parent_changed
+        && state
+            .evaluator_cache
+            .values()
+            .any(|c| c.uses_inherit_keyword);
+    if !size_changed && !font_changed && !vars_changed && !color_scheme_changed && !inherit_dirty {
         return false;
     }
     if size_changed {
-        let (old_w, old_h) = match old_size {
-            ContainerQuerySize::Ineligible => (None, None),
-            ContainerQuerySize::Sized { width, height } => (Some(width), height),
+        let (old_w, old_h) = match state.query_size {
+            Some(ContainerQuerySize::Sized { width, height }) => (Some(width), height),
+            _ => (None, None),
         };
         let (new_w, new_h) = match new_size {
-            ContainerQuerySize::Ineligible => (None, None),
-            ContainerQuerySize::Sized { width, height } => (Some(width), height),
+            Some(ContainerQuerySize::Sized { width, height }) => (Some(width), height),
+            _ => (None, None),
         };
         if state.referenced_units.has_inline() && old_w.map(f32::to_bits) != new_w.map(f32::to_bits)
         {
@@ -534,19 +750,28 @@ pub(crate) fn container_evaluator_changed(
             return true;
         }
     }
+    let effective_size = new_size.unwrap_or(ContainerQuerySize::Ineligible);
     for cached in state.evaluator_cache.values() {
+        let relevant = size_changed
+            || font_changed
+            || (vars_changed && cached.uses_style)
+            || (color_scheme_changed && cached.uses_color_scheme)
+            || (inherit_parent_changed && cached.uses_inherit_keyword);
+        if !relevant {
+            continue;
+        }
         let Some(query) = cached.list.queries().get(cached.query_idx) else {
             return true;
         };
-        let (next, ..) = evaluate_query_against(
+        let eval = evaluate_query_against(
             query,
-            new_size,
-            new_font,
-            new_line_height,
+            container_id,
+            effective_size,
+            new_style,
             ancestors_above,
             eval_cx,
         );
-        if next != cached.result {
+        if eval.result != cached.result {
             return true;
         }
     }

@@ -1,15 +1,24 @@
 # about:demo's CSS Container Queries section: named `@container card (width >= 360px)`
 # switching a card between row and column layouts, `50cqw` / `50cqh` container-relative
-# length units, nested `size` container aspect-ratio query, and `CSSContainerRule` CSSOM.
+# length units, nested `size` container aspect-ratio query, anonymous custom-property
+# `@container style(--cq-theme: dark)`, typed range `@container card style(--cq-level >= 2)`,
+# and `CSSContainerRule` CSSOM.
 navigate about:demo
 wait-loaded
 scroll-to #container-queries-demo
-wait-text #cq-note "mode=row, bar=230px, badge=24px, cssom=ok."
+wait-text #cq-note "mode=row, bar=230px, badge=24px, theme=light, level=low, cssom=ok."
 screenshot container-queries-wide
 capture wide
-click #cq-toggle
-wait-text #cq-note "mode=column, bar=130px, badge=24px, cssom=ok."
+click #cq-style-toggle
+wait-text #cq-note "mode=row, bar=230px, badge=24px, theme=dark, level=high, cssom=ok."
 expect-differs wide #container-queries-demo
-screenshot container-queries-compact
+screenshot container-queries-dark
+capture dark
 click #cq-toggle
-wait-text #cq-note "mode=row, bar=230px, badge=24px, cssom=ok."
+wait-text #cq-note "mode=column, bar=130px, badge=24px, theme=dark, level=high, cssom=ok."
+expect-differs dark #container-queries-demo
+screenshot container-queries-compact-dark
+click #cq-style-toggle
+wait-text #cq-note "mode=column, bar=130px, badge=24px, theme=light, level=low, cssom=ok."
+click #cq-toggle
+wait-text #cq-note "mode=row, bar=230px, badge=24px, theme=light, level=low, cssom=ok."

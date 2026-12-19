@@ -1,8 +1,9 @@
 # RFC 0241：CSS Style Container Queries（`@container style(...)` 與 Style Range Queries）
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19
-- 細節：無（主要選項比較與架構皆收錄於本檔）
+- 完成日期：2026-12-19
+- 狀態：✅ 已完成：2026-12-19
+- 細節：無（主要選項比較與架構皆收錄於本檔；驗收與測試結果見 [progress.md](progress.md)）
 
 ## 摘要
 
@@ -37,14 +38,14 @@
 - **標準非自訂屬性的 style queries**（如 `style(color: green)`、`style(display: flex)`）：CSS Conditional 5 尚未定案且 Chrome 152、Firefox、Safari 皆未實作，維持視為未知特性（`<general-enclosed>`）。
 - **CSS Values 5 `attr()` 值代換與 `env()` 環境變數**：machopo 尚未實作這兩個函式（見 `docs/limitations.md`），留待各自 RFC 補齊；本 RFC 在解析期接受結構合法語法並在求值期誠實退回 `false`（見「已決定的事項」第 5 條）。
 - **`scroll-state()` 容器查詢**：獨立的捲動狀態追蹤功能，延後至後續 RFC。
-- **尚未實作之正交特性**：垂直 `writing-mode`（`vi`/`vb` 切換）、`@font-face` metric override（`ascent-override`/`descent-override`/`line-gap-override`）、`::part()`、declarative `<template shadowrootmode>`、`zoom` 與 `revert-rule`。
+- **尚未實作之正交特性**：垂直 `writing-mode`（`vi`/`vb` 切換）、`@font-face` metric override（`ascent-override`/`descent-override`/`line-gap-override`）、`::part()`、`zoom`（數值縮放）與 `revert-rule`。剩餘限制見 `docs/limitations.md`。
 - **`dom_wasm` WIT 擴張與新 CSSOM 介面**：`CSSContainerRule` 已由 RFC 0234 完成，無需新增 DOM 介面。
 
 ### 本 RFC 解決的 `docs/limitations.md` 限制
 
-完成時同步更新 `docs/limitations.md`：
+已同步更新 `docs/limitations.md`：
 
-- 「Parser 和載入」：`@container` 段落從「尚未支援 `style()` 與 `scroll-state()` 容器查詢」改為記錄已支援自訂屬性 `style()` 與 Style Range Queries（含型別化比對、CSS Color 4 色彩相等與 `var()` 代換），並明確列出剩餘限制（標準非自訂屬性 `style()`、`style()` 內 `attr()`/`env()` 求值、`scroll-state()`、垂直 `writing-mode` 與 `@container` 尺寸 prelude 內 `var()`）。
+- 「Parser 和載入」：`@container` 段落已更新為支援自訂屬性 `style()` 與 Style Range Queries（含型別化比對、CSS Color 4 § 12 色彩相等與 `var()` 代換），並保留剩餘限制（標準非自訂屬性 `style()`、`style()` 內 `attr()`/`env()` 求值、`scroll-state()`、垂直 `writing-mode` 與 `@container` 尺寸 prelude 內 `var()`）。
 
 ## 設計概要
 
@@ -135,31 +136,27 @@
 ### 3. 容器選取、失效傳播與快取整合（`style`）
 
 - **容器堆疊與選擇（`crates/style/src/container.rs`、`crates/style/src/lib.rs`）**：
-  - `ActiveContainer` 將 `font: Arc<FontDescription>` 與 `line_height: LineHeight` 整合為 `style: Arc<ComputedStyle>`（欄位更少且直接取得自訂屬性與 `used_color_scheme`）。
-  - `Parents` 新增 `element: Option<NodeRef<'gc>>`（紀錄直屬 flat-tree parent 節點；根元素為 `None`）。
+  - `ActiveContainer` 將 `font: Arc<FontDescription>` 與 `line_height: LineHeight` 整合為 `style: Arc<ComputedStyle>`（欄位更少且直接取得自訂屬性與 `used_color_scheme()`）。
+  - `Parents` 新增 `element: Option<NodeId>`（紀錄直屬 flat-tree parent 的 `NodeId`；`:root` 與未分配至 `<slot>` 的 light-DOM 節點為 `None`）。
   - `select_container` 規則：
     1. `query.has_unknown_feature()` → `None`（容器選取失敗，回 `false`）。
-    2. `query.name().is_some() || !query.required_axes().is_empty()` → 沿既有 `self_container`＋`active_containers` 由內往外選取（與 RFC 0234 一致）。
-    3. 否則為**匿名純 `style()` 查詢** → 若為偽元素（`self_element` 存在）則選取 originating element 自身；否則選取 `parents.element`（直屬 flat-tree parent，`<html>` 無父元素回 `None`）。其 `ancestors_above`（供查詢內 `cqi`/`cqw` 求解）為排除自身後的 `active_containers` 前綴。
+    2. `query.is_unnamed_pure_style()` → 若為偽元素（`Target::Pseudo(_)`／`Target::Selection`）則選取 originating element 自身；否則選取 `parents.element`（直屬 flat-tree parent，`<html>` 無父元素回 `None`）。其 `ancestors_above`（供查詢內 `cqi`/`cqw` 求解）若 `stack.last()` 正好是自身則排除之，否則取完整 `stack`。
+    3. 其餘具名或含尺寸軸向查詢 → 沿既有 `self_container`＋`active_containers` 由內往外選取（與 RFC 0234 一致）。
+  - `evaluate_query_against` 傳入 `entry_style.used_color_scheme()`、`color_scheme_used` 與即時 `root_lh_source`（確保初次計算尚未解析 `env.root_font` 時 `rlh` 仍精準對齊 `:root` 行高並記錄 `root_font_metrics_used`），並以 `ParentStyleLookup::Lazy` 透過 `Cx`＋`LocalToken` 惰性查詢容器父元素樣式供 `inherit`/`unset` 使用。
 - **快取與精準失效（`crates/style/src/container.rs`、`crates/style/src/lib.rs`）**：
-  - `ContainerState` 保存 `style: Arc<ComputedStyle>`（僅多一個共享指標），`evaluator_cache` 統一快取尺寸與樣式查詢結果（含 `uses_style: bool`、`uses_color_scheme: bool` 與 `uses_inherit_keyword: bool` 標記）。
-  - 具名／尺寸容器在 `variables`、`rare.non_inherited_variables`、`font`、`line_height`、`used_color_scheme` 或 `property_registry_generation` 變更時，經 `container_evaluator_changed` 僅重驗已快取查詢，有任一結果翻轉（或首次／有未快取 style 查詢）才升級 `Mode::Subtree`。
+  - `ContainerState` 保存 `style: Arc<ComputedStyle>`，`evaluator_cache` 統一快取尺寸與樣式查詢結果（含 `uses_style`、`uses_color_scheme`、`uses_inherit_keyword` 旗標），`PendingContainerWalk` 另帶 `inherit_parent_changed` 旗標。
+  - 具名／尺寸容器（含非延後之合格尺寸容器、不合格尺寸容器與純名稱容器）在 `variables`、`rare.non_inherited_variables`、`font`、`line_height`、`used_color_scheme()` 或 `inherit` 父層變更時，經 `container_evaluator_changed` 僅重驗相關已快取查詢，有任一結果翻轉才升級 `Mode::Subtree`（無關自訂屬性變更零後代重算）；匿名 `style()` 內使用 `cq*` 單位時同樣向對應外層尺寸容器登記 `referenced_units`。
   - 匿名普通元素僅在 `walk.has_style_container_queries` 為 `true` 時啟用額外守衛：
-    - `old.rare.non_inherited_variables != style.rare.non_inherited_variables` 時設 `differs = true`（`Mode::Element` 重算直屬子元素）；
-    - `Walk` 持有輕量單槽 per-parent 求值快取 `Option<(NodeId, FxHashMap<(usize, usize), bool>)>`，同一父元素下的大量兄弟共用求值結果，離開父元素即覆寫回收；
-    - 偽元素 `restyle_pseudos` 在自身 `style` 變更時已連同 `self_element` 一起重算，覆蓋 `pseudo-elements-005.html` 與 `query-style-color.html`。
-  - **平行 Style 守衛**：`Walk::has_style_container_queries` 為 `true` 時，`try_parallel` 退回單執行緒 `Walk`；為 `false` 時維持 100% 既有平行 `StylePool` 零開銷路徑。
-  - **DevTools `StyleEngine::explain()`**：同步傳入 `parent_element` 與 `property_registry`，確保 `CSS.getMatchedStylesForNode` 正確呈現命中的 `@container style(...)` 規則。
+    - `old.rare.non_inherited_variables != style.rare.non_inherited_variables` 時設 `differs = true`（`Mode::Element` 重算直屬子元素）；當頁面另含 `has_style_inherit_queries` 且 `parents.changed` 時亦向下推進一層 `Mode::Element`；
+    - 視口縮放或字型度量異動時（`viewport_changed`／`font_metrics_changed`），讓元素重新評估匿名 `style()` 查詢中的視口與字型相對單位；
+    - `Walk` 持有輕量單槽 per-parent 求值快取 `anon_style_cache: Option<(NodeId, FxHashMap<(usize, usize), (bool, bool, bool, bool)>)>`，同一父元素下的兄弟共用求值結果，離開父元素即覆寫回收；
+    - `restyle` 於 `has_style_container_queries` 時將普通元素偽元素延後至自身樣式定案後呼叫 `restyle_container_pseudos` 以 `pseudo_self_style = Some((id, &style))` 重算，涵蓋 `::before`/`::after`/`::marker`/`::backdrop`/`::selection`（並支援 `backdrop_style_for`）。
+  - **平行 Style 守衛**：`Walk::can_parallelize_under` 於 `self.has_style_container_queries` 為 `true` 時退回單執行緒 `Walk`；為 `false` 時維持 100% 既有平行 `StylePool` 零開銷路徑。
+  - **DevTools `StyleEngine::explain()`／`explain_with_token()`**：維持既有 `explain(cx, element)` 簽章零侵入 `crates/renderer/`（且透過 `ContainerState::style` 直接支援具名／尺寸容器 `style()` 規則），並新增 `explain_with_token(cx, element, token)` 同步支援匿名 `style()`、偽元素與 `inherit` 規則查詢。
 
-### 測試
+### 測試與驗收
 
-- **單元測試**：
-  - `computed_style`：CSS Color 4 § 12 色彩相等（跨色空間、sRGB 群組、`lch`/`oklch`/`hsl`/`hwb` powerless 邊界含精確 epsilon `0.0015` / `0.000004`、`none` 不等於 `0`）。
-  - `css`：`style()` 解析與序列化（大小寫規範化、保留括號、identifier 跳脫、空值、空白保留、`!important`、`not`/`and`/`or`、range 單／雙邊、非法語法退回 `<general-enclosed>`）、宣告與範圍求值（`var()`、CSS-wide keywords、已註冊型別、`BareZero`、不相容維度、`attr()`/`env()` 退路）。
-  - `style`：匿名／具名／複合 size+style／巢狀／偽元素／Shadow DOM 選取、繼承與非繼承自訂屬性動態失效、`em`/`rem`/`lh`/`rlh`/`cqi` 動態更新、`container-name` 增刪改、`@property` 刪除、per-walk 快取與 `ContainerQueryEvaluator` 未翻轉零重算、4 執行緒 `StylePool` 一致性、`explain()`。
-- **突變測試（`test.py mutate`）**：每個階段對新增核心邏輯撰寫 mutation spec 並確認 100% 抓到，完成後移除 spec 並將紀錄留存於 `progress.md`。
-- **WPT**：本機全量跑 `css/css-conditional/container-queries/`，納管所有新通過測試至 `tests/wpt/include.txt` 並收斂既有 `.ini`。
-- **端對端情境與視覺驗證**：擴充 `resources/demo.html` `#container-queries-demo` 與 `tests/scenarios/container-queries.txt`，並檢視截圖確認視覺正確。
+完整驗收清單、單元測試、突變測試、WPT 與情境測試結果見 [progress.md](progress.md)。
 
 ### 分階段
 

@@ -510,3 +510,485 @@ fn deferred_container_consumes_direct_child_animations_moved_on_and_propagates_v
         "viewport resize must propagate through unchanged outer container into inner @container"
     );
 }
+
+#[test]
+fn style_query_unnamed_named_combined_root_and_display_contents() {
+    let mut page = Page::new(
+        "<style>\
+           html { --root-flag: yes; color: rgb(1, 0, 0); }\
+           body { color: rgb(2, 0, 0); }\
+           #outer { container-name: outer; --theme: light; }\
+           #mid { --theme: dark; }\
+           #child { color: rgb(1, 0, 0); }\
+           #grandchild { color: rgb(1, 0, 0); opacity: 1; }\
+           #inelig { container-type: inline-size; display: contents; --ok: 1; }\
+           #inelig_child { color: rgb(1, 0, 0); }\
+           #dc { --dc-flag: on; }\
+           #dc.as-contents { display: contents; --dc-flag: active; }\
+           #dc_child { color: rgb(1, 0, 0); }\
+           #dc_child.toggled { opacity: 0.5; }\
+           @container style(--root-flag: yes) { html { color: rgb(255, 0, 0); } body { color: rgb(0, 128, 0); } }\
+           @container style(--theme: dark) { #grandchild { color: rgb(0, 128, 0); } }\
+           @container style(--theme: light) { #child { color: rgb(0, 128, 0); } #grandchild { opacity: 0.25; } }\
+           @container outer style(--theme: light) { #grandchild { z-index: 9; position: relative; } }\
+           @container outer not style(--theme: dark) { #grandchild { margin-top: 7px; } }\
+           @container missing not style(--theme: dark) { #grandchild { margin-top: 99px; } }\
+           @container (width >= 0px) or style(--ok: 1) { #inelig_child { color: rgb(0, 128, 0); } }\
+           @container style(--dc-flag: active) { #dc_child { color: rgb(0, 128, 0); } }\
+         </style>\
+         <div id=outer>\
+           <div id=child></div>\
+           <div id=mid><div id=grandchild></div></div>\
+         </div>\
+         <div id=inelig><div id=inelig_child></div></div>\
+         <div id=dc><div id=dc_child></div></div>",
+    );
+
+    // `:root` (`<html>`) has no style container (stays rgb(1,0,0)); `<body>` queries `<html>`.
+    let html_style = page.dom.read(|cx| {
+        let doc = page.document.get(cx.gc);
+        let html = cx.first_child(doc).unwrap();
+        cx.computed_style(html, &page.token).unwrap().clone()
+    });
+    assert_eq!(color_rgb(&html_style), (1, 0, 0));
+    let body_style = page.dom.read(|cx| {
+        let doc = page.document.get(cx.gc);
+        let html = cx.first_child(doc).unwrap();
+        let body = cx.last_child(html).unwrap();
+        cx.computed_style(body, &page.token).unwrap().clone()
+    });
+    assert_eq!(color_rgb(&body_style), (0, 128, 0));
+
+    // Unnamed `style()` targets direct parent only (`#child` sees `#outer`, `#grandchild` sees `#mid`).
+    assert_eq!(color_rgb(&page.style("child")), (0, 128, 0));
+    let gc = page.style("grandchild");
+    assert_eq!(color_rgb(&gc), (0, 128, 0));
+    assert_eq!(
+        gc.opacity, 1.0,
+        "unnamed style(--theme: light) must not skip #mid"
+    );
+    assert_eq!(
+        gc.box_data.z_index,
+        Some(9),
+        "named outer style() matches across #mid"
+    );
+    assert_eq!(
+        gc.surround.margin.top,
+        computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(7.0)),
+        "named negated style() matches outer, missing name fails container selection"
+    );
+
+    // Combined `(width >= 0px) or style(--ok: 1)` on ineligible `display: contents` container:
+    // unknown OR true => true!
+    assert_eq!(color_rgb(&page.style("inelig_child")), (0, 128, 0));
+
+    // Dynamic `display: contents` + custom property toggle, then clean-ancestor descendant restyle.
+    assert_eq!(color_rgb(&page.style("dc_child")), (1, 0, 0));
+    page.with("dc", |cx, el| cx.set_attribute(el, "class", "as-contents"));
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("dc_child")), (0, 128, 0));
+    page.with("dc_child", |cx, el| {
+        cx.set_attribute(el, "class", "toggled")
+    });
+    page.recalc();
+    let dc_child = page.style("dc_child");
+    assert_eq!(color_rgb(&dc_child), (0, 128, 0));
+    assert_eq!(dc_child.opacity, 0.5);
+}
+
+#[test]
+fn style_query_non_inherited_dynamic_and_named_evaluator_precision() {
+    let mut page = Page::new(
+        "<style>\
+           @property --local { syntax: '<length>'; inherits: false; initial-value: 0px; }\
+           @property --noise { syntax: '<number>'; inherits: false; initial-value: 0; }\
+           #anon { --local: 10px; }\
+           #named { container-name: box; --local: 10px; }\
+           #sized { container: sz / inline-size; --flag: off; }\
+           #anon_child, #named_child, #named_deep, #sized_deep { color: rgb(1, 0, 0); }\
+           @container style(--local: 20px) { #anon_child { color: rgb(0, 128, 0); } #named_child { color: rgb(0, 128, 0); } }\
+           @container box style(--local: 30px) { #named_deep { color: rgb(0, 128, 0); } }\
+           @container sz (width >= 200px) and style(--flag: on) { #sized_deep { color: rgb(0, 128, 0); } }\
+         </style>\
+         <div id=anon><div id=anon_child></div></div>\
+         <div id=named><div id=named_child></div><div id=wrap><div id=named_deep></div></div></div>\
+         <div id=sized><div id=sized_wrap><div id=sized_deep></div></div></div>",
+    );
+    let _ = resolve_container(&mut page, "sized", 300.0, None);
+    assert_eq!(color_rgb(&page.style("anon_child")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("named_child")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("named_deep")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("sized_deep")), (1, 0, 0));
+
+    // Non-inherited `@property` update on anonymous parent restyles direct child.
+    page.with("anon", |cx, el| {
+        cx.set_attribute(el, "style", "--local: 20px")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("anon_child")), (0, 128, 0));
+
+    // Unrelated non-inherited custom property on named container must NOT restyle grandchild!
+    let deep_before = page.style("named_deep");
+    page.with("named", |cx, el| {
+        cx.set_attribute(el, "style", "--noise: 42")
+    });
+    page.recalc();
+    let deep_after_noise = page.style("named_deep");
+    assert!(
+        Arc::ptr_eq(&deep_before, &deep_after_noise),
+        "unrelated non-inherited custom property must not invalidate grandchild via named evaluator"
+    );
+
+    // Setting `--local: 20px` on `#named` flips direct child's unnamed query (`Mode::Element`)
+    // without flipping `#named`'s cached `box style(--local: 30px)` query on `#named_deep`!
+    page.with("named", |cx, el| {
+        cx.set_attribute(el, "style", "--local: 20px")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("named_child")), (0, 128, 0));
+    assert!(
+        Arc::ptr_eq(&deep_before, &page.style("named_deep")),
+        "unnamed direct-child style() must not force Mode::Subtree on grandchildren"
+    );
+
+    // Setting `--local: 30px` flips `box style(--local: 30px)` -> updates `#named_deep`!
+    page.with("named", |cx, el| {
+        cx.set_attribute(el, "style", "--local: 30px")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("named_child")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("named_deep")), (0, 128, 0));
+
+    // Changing `container-name` away from `box` stops matching `#named_deep`.
+    page.with("named", |cx, el| {
+        cx.set_attribute(el, "style", "--local: 30px; container-name: other")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("named_deep")), (1, 0, 0));
+
+    // Toggling `--flag: on` on an already-sized eligible size container (`defer == false`)
+    // flips combined `sz (width >= 200px) and style(--flag: on)` immediately!
+    page.with("sized", |cx, el| {
+        cx.set_attribute(el, "style", "--flag: on")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("sized_deep")), (0, 128, 0));
+
+    // Also verify `linear_matching` mode agrees on style container queries.
+    page.engine.set_linear_matching_for_testing(true);
+    page.with("anon", |cx, el| {
+        cx.set_attribute(el, "style", "--local: 20px")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("anon_child")), (0, 128, 0));
+    page.with("anon", |cx, el| {
+        cx.set_attribute(el, "style", "--local: 10px")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("anon_child")), (1, 0, 0));
+}
+
+#[test]
+fn style_query_pseudos_shadow_dom_backdrop_and_explain() {
+    let mut page = Page::with_shadows(
+        "<style>\
+           #plain { --theme: red; }\
+           #plain.green { --theme: green; }\
+           #plain::before { content: 'p'; color: rgb(1, 0, 0); }\
+           @container style(--theme: green) {\
+             #plain::before { color: rgb(0, 128, 0); }\
+             #plain::selection { color: rgb(10, 20, 30); }\
+             #plain::backdrop { background-color: rgb(0, 128, 0); }\
+           }\
+           #named { container-name: card; --accent: blue; }\
+           #named_child { color: rgb(1, 0, 0); }\
+           @container card style(--accent: blue) { #named_child { color: rgb(0, 0, 255); } }\
+           #host { container-name: host-c; --host-var: yes; }\
+           #slotted { color: rgb(1, 0, 0); }\
+           #unassigned { color: rgb(1, 0, 0); }\
+           @container style(--slot-var: hit) { #slotted { color: rgb(0, 128, 0); } }\
+           @container style(--host-var: yes) { #unassigned { color: rgb(255, 0, 0); } }\
+         </style>\
+         <div id=plain><div id=plain_child></div></div>\
+         <div id=named><div id=named_child></div></div>\
+         <div id=host><div id=slotted slot=s></div><div id=unassigned></div></div>",
+        &[(
+            "host",
+            "<style>\
+               slot { --slot-var: hit; }\
+               #shadow_target { color: rgb(1, 0, 0); }\
+               @container host-c style(--host-var: yes) { #shadow_target { color: rgb(0, 0, 255); } }\
+               :host::before { content: 'h'; color: rgb(1, 0, 0); }\
+               @container style(--host-var: yes) { :host::before { color: rgb(0, 128, 0); } }\
+             </style>\
+             <slot name=s></slot><div id=shadow_target></div>",
+        )],
+    );
+
+    // Plain element's `::before` queries `#plain` itself and updates dynamically on class toggle.
+    let before = page
+        .pseudo("plain")
+        .and_then(|p| p.get(PseudoId::Before).cloned())
+        .expect("::before");
+    assert_eq!(color_rgb(&before), (1, 0, 0));
+    assert!(page.style("plain").rare_inherited.highlight.is_none());
+
+    page.with("plain", |cx, el| cx.set_attribute(el, "class", "green"));
+    page.recalc();
+    let before = page
+        .pseudo("plain")
+        .and_then(|p| p.get(PseudoId::Before).cloned())
+        .expect("::before");
+    assert_eq!(color_rgb(&before), (0, 128, 0));
+    let plain_own = page.style("plain");
+    assert_eq!(
+        plain_own
+            .rare_inherited
+            .highlight
+            .as_ref()
+            .expect("selection highlight")
+            .color
+            .resolve_css(&plain_own.color)
+            .to_srgb_u8(),
+        Color::rgb(10, 20, 30)
+    );
+
+    // On-demand `backdrop_style_for` evaluates unnamed `style()` against originating element.
+    let doc_root = page.document.clone();
+    let backdrop = page.dom.read(|cx| {
+        let el = find(cx, doc_root.get(cx.gc), "plain").expect("#plain");
+        page.engine
+            .backdrop_style_for(cx, el, &page.token, None)
+            .expect("backdrop")
+    });
+    assert_eq!(
+        backdrop
+            .background_color
+            .resolve_css(&backdrop.color)
+            .to_srgb_u8(),
+        Color::rgb(0, 128, 0)
+    );
+
+    // Shadow DOM: slotted sees `<slot>`'s style, shadow child sees named host, `:host::before`
+    // sees `:host`, unassigned light-DOM child has no flat-tree parent so stays red.
+    assert_eq!(color_rgb(&page.style("slotted")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("shadow_target")), (0, 0, 255));
+    assert_eq!(color_rgb(&page.style("unassigned")), (1, 0, 0));
+    let host_before = page
+        .pseudo("host")
+        .and_then(|p| p.get(PseudoId::Before).cloned())
+        .expect(":host::before");
+    assert_eq!(color_rgb(&host_before), (0, 128, 0));
+
+    // `explain()` (without token) reports named container `style()` rules;
+    // `explain_with_token()` additionally reports anonymous `style()` rules on pseudos.
+    let explained_named = page.dom.read(|cx| {
+        let el = find(cx, doc_root.get(cx.gc), "named_child").expect("#named_child");
+        page.engine.explain(cx, el).expect("explained")
+    });
+    assert_eq!(
+        explained_named
+            .rules
+            .iter()
+            .filter(|r| r.origin == css::stylesheet::Origin::Author)
+            .count(),
+        2,
+        "base rule + named @container style() rule"
+    );
+    let explained_plain = page.dom.read(|cx| {
+        let el = find(cx, doc_root.get(cx.gc), "plain").expect("#plain");
+        page.engine
+            .explain_with_token(cx, el, &page.token)
+            .expect("explained")
+    });
+    assert_eq!(
+        explained_plain.pseudo[0].len(),
+        2,
+        "`#plain::before` matches base + anonymous `@container style(--theme: green)`"
+    );
+}
+
+#[test]
+fn style_query_units_color_scheme_inherit_and_property_removal() {
+    let mut page = Page::parsed(
+        "<style id=props>\
+           @property --len { syntax: '<length>'; inherits: false; initial-value: 0px; }\
+           @property --clr { syntax: '<color>'; inherits: false; initial-value: red; }\
+           @property --ni { syntax: '<number>'; inherits: false; initial-value: 0; }\
+         </style>\
+         <style>\
+           :root { font-size: 16px; line-height: 20px; container-name: root-c; }\
+           #sz { container-type: inline-size; }\
+           #c { font-size: 16px; line-height: 1.5; color-scheme: light; --len: 100px; --clr: light-dark(white, black); }\
+           #gp { --ni: 5; }\
+           #p { --ni: 5; }\
+           #named_inh_parent { --ni: 7; }\
+           #named_inh { container-name: inh-box; --ni: 7; }\
+           #named_cs { container-name: cs-box; color-scheme: light; --clr: light-dark(white, black); }\
+           #named_cs_q { container-name: cs-q; color-scheme: light; --clr: black; }\
+           #outer_cq { container-type: inline-size; }\
+           #inner_cq { container-type: inline-size; --len: 100px; }\
+           #t_em, #t_rem, #t_rlh, #t_rlh_init, #t_lh, #t_vw, #t_cqi, #t_cs, #t_inh, #t_root_unset, #t_named_inh, #t_named_cs, #t_named_cs_q, #t_self_excl { color: rgb(1, 0, 0); }\
+           @container style(--len: calc(10em)) { #t_em { color: rgb(0, 128, 0); } }\
+           @container style(--len: 10rem) { #t_rem { color: rgb(0, 128, 0); } }\
+           @container style(--len: 10rlh) { #t_rlh { color: rgb(0, 128, 0); } }\
+           @container style(--len: 5rlh) { #t_rlh_init { color: rgb(0, 128, 0); } }\
+           @container style(1lh > 40px) { #t_lh { color: rgb(0, 128, 0); } }\
+           @container style(--len: 10vw) { #t_vw { color: rgb(0, 128, 0); } }\
+           @container style(--len: 20cqi) { #t_cqi { color: rgb(0, 128, 0); } }\
+           @container style(--clr: black) { #t_cs { color: rgb(0, 128, 0); } }\
+           @container style(--ni: inherit) { #t_inh { color: rgb(0, 128, 0); } }\
+           @container inh-box style(--ni: inherit) { #t_named_inh { color: rgb(0, 128, 0); } }\
+           @container cs-box style(--clr: black) { #t_named_cs { color: rgb(0, 128, 0); } }\
+           @container cs-q style(--clr: light-dark(white, black)) { #t_named_cs_q { color: rgb(0, 128, 0); } }\
+           @container style(--len: 20cqi) { #t_self_excl { color: rgb(0, 128, 0); } }\
+           @container root-c style(--unset-prop: unset) { #t_root_unset { color: rgb(0, 128, 0); } }\
+         </style>\
+         <div id=sz><div id=c>\
+           <div id=t_em></div><div id=t_rem></div><div id=t_rlh></div><div id=t_rlh_init></div><div id=t_lh></div>\
+           <div id=t_vw></div><div id=t_cqi></div><div id=t_cs></div><div id=t_root_unset></div>\
+         </div></div>\
+         <div id=gp><div id=p><div id=t_inh></div></div></div>\
+         <div id=named_inh_parent><div id=named_inh><div><div id=t_named_inh></div></div></div></div>\
+         <div id=named_cs><div><div id=t_named_cs></div></div></div>\
+         <div id=named_cs_q><div><div id=t_named_cs_q></div></div></div>\
+         <div id=outer_cq><div id=inner_cq><div id=t_self_excl></div></div></div>",
+    );
+    page.set_viewport(SizeF::new(800.0, 600.0), 1.0);
+    page.recalc();
+    let _ = resolve_container(&mut page, "sz", 400.0, None);
+    let _ = resolve_container(&mut page, "outer_cq", 500.0, None);
+    let _ = resolve_container(&mut page, "inner_cq", 200.0, None);
+
+    // Initial state: `5rlh` resolves live `:root { line-height: 20px }` => 100px == `--len`;
+    // `--ni: inherit`, `:root` `unset`, named `inh-box` `inherit`, and `#t_self_excl`
+    // (20cqi excludes `#inner_cq` 200px and resolves against `#outer_cq` 500px => 100px!).
+    assert_eq!(color_rgb(&page.style("t_em")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_rem")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_rlh")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_rlh_init")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("t_lh")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_vw")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_cqi")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_cs")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_inh")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("t_named_inh")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("t_named_cs")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_named_cs_q")), (1, 0, 0));
+    assert_eq!(color_rgb(&page.style("t_self_excl")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("t_root_unset")), (0, 128, 0));
+
+    // Named container `color-scheme` change flips cached `style(--clr: black)` and
+    // `style(--clr: light-dark(white, black))` (query-side `light-dark()` with unchanged `--clr`)!
+    page.with("named_cs", |cx, el| {
+        cx.set_attribute(el, "style", "color-scheme: dark")
+    });
+    page.with("named_cs_q", |cx, el| {
+        cx.set_attribute(el, "style", "color-scheme: dark")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("t_named_cs")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("t_named_cs_q")), (0, 128, 0));
+
+    // Named container parent `--ni` change flips cached `style(--ni: inherit)` for grandchild.
+    page.with("named_inh_parent", |cx, el| {
+        cx.set_attribute(el, "style", "--ni: 99")
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("t_named_inh")), (1, 0, 0));
+
+    // 1. Container `em`, `lh`, and `color-scheme` changes.
+    page.with("c", |cx, el| {
+        cx.set_attribute(
+            el,
+            "style",
+            "font-size: 10px; line-height: 5; color-scheme: dark",
+        )
+    });
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("t_em")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("t_lh")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("t_cs")), (0, 128, 0));
+
+    // 2. Root `font-size` (`rem`) and `line-height` (`rlh`) changes.
+    let doc_root = page.document.clone();
+    page.dom.mutate(|cx| {
+        let html = cx.first_child(doc_root.get(cx.gc)).unwrap();
+        cx.set_attribute(html, "style", "font-size: 10px; line-height: 10px");
+    });
+    page.recalc();
+    let _ = resolve_container(&mut page, "sz", 400.0, None);
+    assert_eq!(color_rgb(&page.style("t_rem")), (0, 128, 0));
+    assert_eq!(color_rgb(&page.style("t_rlh")), (0, 128, 0));
+
+    // 3. Viewport resize updates anonymous `style(--len: 10vw)` (1000px -> 10vw = 100px).
+    page.set_viewport(SizeF::new(1000.0, 600.0), 1.0);
+    page.recalc();
+    let _ = resolve_container(&mut page, "sz", 400.0, None);
+    assert_eq!(color_rgb(&page.style("t_vw")), (0, 128, 0));
+
+    // 4. Outer size container resize updates anonymous `style(--len: 20cqi)` (500px -> 100px).
+    let (changed, _) = resolve_container(&mut page, "sz", 500.0, None);
+    assert!(changed);
+    assert_eq!(color_rgb(&page.style("t_cqi")), (0, 128, 0));
+
+    // 5. Changing non-inherited `--ni` on grandparent invalidates grandchild's `style(--ni: inherit)`.
+    page.with("gp", |cx, el| cx.set_attribute(el, "style", "--ni: 9"));
+    page.recalc();
+    assert_eq!(color_rgb(&page.style("t_inh")), (1, 0, 0));
+
+    // 6. Removing `<style id=props>` removes `@property --len` registration, so `100px` no longer
+    //    matches `calc(10em)` (unregistered string comparison!).
+    page.with("props", |cx, el| {
+        cx.remove(el);
+    });
+    page.recalc();
+    let _ = resolve_container(&mut page, "sz", 500.0, None);
+    assert_eq!(color_rgb(&page.style("t_em")), (1, 0, 0));
+}
+
+#[test]
+fn style_query_parallel_pool_falls_back_cleanly_while_non_style_stays_parallel() {
+    let mut style_page = Page::parsed(
+        "<style>\
+           #wrap { --accent: on; }\
+           .item { color: rgb(1, 0, 0); }\
+           @container style(--accent: on) { .item { color: rgb(0, 128, 0); } }\
+         </style>\
+         <div id=wrap>\
+           <div id=a class=item></div><div id=b class=item></div>\
+           <div id=c class=item></div><div id=d class=item></div>\
+         </div>",
+    );
+    style_page
+        .engine
+        .set_pool(Some(Arc::new(StylePool::new(4))));
+    style_page.engine.set_parallel_threshold_for_testing(2);
+    style_page.recalc();
+    assert_eq!(
+        style_page.engine.parallel_walks_for_testing(),
+        0,
+        "pages with @container style() must fall back to single-threaded Walk"
+    );
+    for id in ["a", "b", "c", "d"] {
+        assert_eq!(color_rgb(&style_page.style(id)), (0, 128, 0));
+    }
+    drop(style_page);
+
+    let mut plain_page = Page::parsed(
+        "<style>.item { color: rgb(0, 0, 255); }</style>\
+         <div id=wrap>\
+           <div id=a class=item></div><div id=b class=item></div>\
+           <div id=c class=item></div><div id=d class=item></div>\
+         </div>",
+    );
+    plain_page
+        .engine
+        .set_pool(Some(Arc::new(StylePool::new(4))));
+    plain_page.engine.set_parallel_threshold_for_testing(2);
+    plain_page.recalc();
+    assert!(
+        plain_page.engine.parallel_walks_for_testing() > 0,
+        "pages without @container style() must keep parallel StylePool path"
+    );
+}

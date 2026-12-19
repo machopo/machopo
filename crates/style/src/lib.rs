@@ -770,6 +770,40 @@ impl StyleEngine {
                 .any(container::ContainerState::is_size_container)
     }
 
+    /// Whether any active stylesheet (UA, document, or shadow tree) contains
+    /// an `@container` rule with a `style(...)` query.
+    #[inline]
+    fn has_style_container_queries(&self) -> bool {
+        self.ua.set.has_style_container_queries()
+            || self.author.as_ref().is_some_and(|author| {
+                author
+                    .indexes
+                    .iter()
+                    .any(|entry| entry.index.set.has_style_container_queries())
+            })
+            || self
+                .shadow
+                .all_indexes()
+                .any(|index| index.set.has_style_container_queries())
+    }
+
+    /// Whether any active stylesheet contains an `@container style(...)` rule
+    /// using `inherit` or `unset`.
+    #[inline]
+    fn has_style_inherit_queries(&self) -> bool {
+        self.ua.set.has_style_inherit_queries()
+            || self.author.as_ref().is_some_and(|author| {
+                author
+                    .indexes
+                    .iter()
+                    .any(|entry| entry.index.set.has_style_inherit_queries())
+            })
+            || self
+                .shadow
+                .all_indexes()
+                .any(|index| index.set.has_style_inherit_queries())
+    }
+
     /// Whether any size query container has deferred style work awaiting
     /// interleaved layout.
     #[inline]
@@ -1117,6 +1151,8 @@ impl StyleEngine {
                     .iter()
                     .any(|entry| entry.index.has_fallback_selectors)
             });
+        let has_style_container_queries = self.has_style_container_queries();
+        let has_style_inherit_queries = self.has_style_inherit_queries();
         // The document's rules changed: what each element of its tree has
         // of their features styles it again, or its subtree.
         let rules = match &change {
@@ -1236,6 +1272,9 @@ impl StyleEngine {
             containers: &mut self.containers,
             active_containers: smallvec::SmallVec::new(),
             pseudo_self_container: None,
+            has_style_container_queries,
+            has_style_inherit_queries,
+            anon_style_cache: None,
             record_container_cache: true,
             allow_defer_containers: true,
             outside_dirty: true,
@@ -1245,6 +1284,7 @@ impl StyleEngine {
             property_registry: &self.property_registry,
         };
         let parents = Parents {
+            element: None,
             style: initial,
             layout: initial,
             rendered: true,
@@ -1598,21 +1638,25 @@ impl StyleEngine {
         let mut vp_used = self.viewport_used;
         let mut fm_used = self.font_metrics_used;
         let mut rfm_used = self.root_font_metrics_used;
+        let has_style_container_queries = self.has_style_container_queries();
+        let has_style_inherit_queries = self.has_style_inherit_queries();
         let (pending, eval_changed) = {
             let state = self.containers.entry(element_id).or_insert_with(|| {
                 container::ContainerState::new(
                     elem_style.rare.container_type,
                     elem_style.rare.container_name.clone(),
                     None,
-                    Arc::clone(&elem_style.font),
-                    elem_style.line_height,
+                    Arc::clone(&elem_style),
                 )
             });
             let pending = state.pending.take();
             let mut eval_cx = container::EvalContext {
+                cx,
+                token: Some(&*token),
                 env,
                 font_metrics: font_lookup,
                 root_style: existing_root.as_deref(),
+                property_registry: &self.property_registry,
                 viewport_used: &mut vp_used,
                 font_metrics_used: &mut fm_used,
                 root_font_metrics_used: &mut rfm_used,
@@ -1620,15 +1664,15 @@ impl StyleEngine {
             let changed = pending.is_some_and(|p| p.force_subtree)
                 || container::container_evaluator_changed(
                     state,
-                    new_size,
-                    &elem_style.font,
-                    elem_style.line_height,
+                    element_id,
+                    Some(new_size),
+                    &elem_style,
+                    pending.is_some_and(|p| p.inherit_parent_changed),
                     &ancestors_above,
                     &mut eval_cx,
                 );
             state.query_size = Some(new_size);
-            state.font = Arc::clone(&elem_style.font);
-            state.line_height = elem_style.line_height;
+            state.style = Arc::clone(&elem_style);
             if changed {
                 state.clear_cache();
             }
@@ -1770,6 +1814,9 @@ impl StyleEngine {
             containers: &mut self.containers,
             active_containers: ancestors_above,
             pseudo_self_container: None,
+            has_style_container_queries,
+            has_style_inherit_queries,
+            anon_style_cache: None,
             record_container_cache: true,
             allow_defer_containers,
             outside_dirty: true,
@@ -1817,6 +1864,7 @@ impl StyleEngine {
 
         if visit_children {
             let child_parents = Parents {
+                element: Some(element_id),
                 style: &elem_style,
                 layout: &elem_style,
                 rendered: parent_rendered && elem_style.display != Display::None,
@@ -1885,6 +1933,27 @@ impl StyleEngine {
     /// selector flags set, caches of its own). None for a node that isn't
     /// an element of this engine's document's.
     pub fn explain<'gc>(&mut self, cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Option<Explained> {
+        self.explain_inner(cx, element, None)
+    }
+
+    /// Like [`Self::explain`], additionally using `token` to read non-container
+    /// ancestor and element computed styles for unnamed `@container style(...)`
+    /// and `inherit`/`unset` queries.
+    pub fn explain_with_token<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        token: &LocalToken,
+    ) -> Option<Explained> {
+        self.explain_inner(cx, element, Some(token))
+    }
+
+    fn explain_inner<'gc>(
+        &mut self,
+        cx: &Cx<'_, 'gc>,
+        element: NodeRef<'gc>,
+        token: Option<&LocalToken>,
+    ) -> Option<Explained> {
         let document = cx.document_of(element);
         if cx.kind(element) != NodeKind::Element
             || self.document != Some(cx.node_id(document))
@@ -1896,11 +1965,19 @@ impl StyleEngine {
         let initial_root_font = self
             .initial_root_font
             .unwrap_or(RootFontMetrics::INITIAL_FALLBACK);
+        let existing_root = token.and_then(|token| {
+            std::iter::successors(cx.first_child(document), |node| cx.next_sibling(*node))
+                .find_map(|node| cx.computed_style(node, token).cloned())
+        });
+        let root_font = match &existing_root {
+            Some(rs) => compute_root_font(rs, None),
+            None => initial_root_font,
+        };
         let env = Environment {
             viewport: self.viewport,
             system_colors: self.system_colors,
             link_colors: self.link_colors,
-            root_font: initial_root_font,
+            root_font,
             font_generation: self.last_font_generation,
             property_registry_generation: self.property_registry.generation(),
         };
@@ -1928,7 +2005,7 @@ impl StyleEngine {
             rules: None,
             env,
             font_metrics: None,
-            root_style: None,
+            root_style: existing_root,
             quirks: cx.quirks_mode(document) == QuirksMode::Quirks,
             is_html_document: cx.is_html_document(document),
             has_forced_pseudo_classes: cx.has_forced_pseudo_classes(),
@@ -1989,6 +2066,9 @@ impl StyleEngine {
             containers: &mut containers,
             active_containers: smallvec::SmallVec::new(),
             pseudo_self_container: None,
+            has_style_container_queries: false,
+            has_style_inherit_queries: false,
+            anon_style_cache: None,
             record_container_cache: false,
             allow_defer_containers: false,
             outside_dirty: false,
@@ -2017,6 +2097,17 @@ impl StyleEngine {
             .containers
             .get(&elem_id)
             .map(|state| state.to_active(elem_id));
+        let direct_parent_style = ancestors.first().and_then(|&parent| {
+            let pid = cx.node_id(parent);
+            token
+                .and_then(|t| cx.computed_style(parent, t).cloned())
+                .or_else(|| walk.containers.get(&pid).map(|s| Arc::clone(&s.style)))
+                .map(|style| (pid, style))
+        });
+        let pseudo_self_style = token
+            .and_then(|t| cx.computed_style(element, t).cloned())
+            .or_else(|| walk.containers.get(&elem_id).map(|s| Arc::clone(&s.style)))
+            .map(|style| (elem_id, style));
         let inline = cx.inline_style(element);
         let presentation = hints::declarations(
             cx,
@@ -2026,7 +2117,15 @@ impl StyleEngine {
             &mut walk.whole_presentation,
         );
         let mut provenance = Vec::new();
-        walk.collect_rule_blocks(element, Some(&mut provenance), true, true);
+        walk.collect_rule_blocks(
+            element,
+            Some(&mut provenance),
+            true,
+            true,
+            direct_parent_style.as_ref().map(|(id, s)| (*id, &**s)),
+            pseudo_self_style.as_ref().map(|(id, s)| (*id, &**s)),
+            token,
+        );
         let matched = walk.matched_selectors.take().unwrap_or_default();
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
         self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
@@ -2238,6 +2337,9 @@ impl StyleEngine {
             containers: &mut self.containers,
             active_containers: smallvec::SmallVec::new(),
             pseudo_self_container: None,
+            has_style_container_queries: false,
+            has_style_inherit_queries: false,
+            anon_style_cache: None,
             record_container_cache: false,
             allow_defer_containers: false,
             outside_dirty: false,
@@ -2268,7 +2370,18 @@ impl StyleEngine {
             &walk.active_containers,
             walk.pseudo_self_container.as_ref(),
         );
-        walk.collect_rule_blocks(element, None, false, true);
+        let direct_parent_style = ancestors
+            .first()
+            .and_then(|&p| cx.computed_style(p, token).map(|s| (cx.node_id(p), &**s)));
+        walk.collect_rule_blocks(
+            element,
+            None,
+            false,
+            true,
+            direct_parent_style,
+            Some((elem_id, &**parent)),
+            Some(token),
+        );
         let backdrop_cascade = Recascade {
             blocks: &walk.matched_rules[4],
             parent,
@@ -2930,6 +3043,7 @@ fn check_passed_over<'gc>(
         walk.verify(
             element,
             Parents {
+                element: ancestors.first().map(|&p| cx.node_id(p)),
                 style: &parent,
                 layout: &layout,
                 rendered: true,
@@ -2937,6 +3051,7 @@ fn check_passed_over<'gc>(
                 changed: false,
             },
             &style,
+            token,
         );
         walk.active_containers.truncate(saved_containers);
         for _ in &ancestors {
@@ -3024,6 +3139,9 @@ enum Pass1Scope<'gc> {
 /// of its flat-tree ancestors.
 #[derive(Clone, Copy)]
 struct Parents<'p> {
+    /// Flat-tree parent element's `NodeId` (`None` for `:root` or unassigned
+    /// light-DOM children), targeted by unnamed pure `style()` queries.
+    element: Option<NodeId>,
     style: &'p Arc<ComputedStyle>,
     layout: &'p Arc<ComputedStyle>,
     /// None is `display: none`: else its animations are canceled.
@@ -3434,6 +3552,14 @@ struct Walk<'s, 'a, 'gc> {
     /// Optional container entry for the element itself when evaluating its own
     /// pseudo-elements (`explain`, `backdrop_style_for`, `verify`).
     pseudo_self_container: Option<container::ActiveContainer>,
+    /// Whether any active stylesheet in this walk contains `@container style(...)`.
+    has_style_container_queries: bool,
+    /// Whether any active stylesheet in this walk contains `@container style(...)`
+    /// with `inherit` or `unset`.
+    has_style_inherit_queries: bool,
+    /// Single-slot per-parent cache for unnamed pure `style()` queries during
+    /// this walk.
+    anon_style_cache: container::AnonStyleCache,
     /// Whether `@container` evaluations and `cq*` reads populate container
     /// caches (`false` during read-only `explain`/`backdrop_style_for`/`verify`).
     record_container_cache: bool,
@@ -4046,6 +4172,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             None => initial.clone(),
         };
         let parents = Parents {
+            element: ancestors.first().map(|&p| cx.node_id(p)),
             style: &parent_style,
             layout: &layout_style,
             rendered,
@@ -4139,6 +4266,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     fn can_parallelize_under(&self, parent: NodeRef<'gc>, moved: bool) -> bool {
         self.pool.is_some_and(|p| p.num_threads() > 1)
             && self.active_containers.is_empty()
+            && !self.has_style_container_queries
             && !moved
             && !self.linear
             && !self.has_has_selector
@@ -4359,9 +4487,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 } => {
                     let pushed =
                         self.push_flat_ancestors(&arena.tree, &nodes, scope_parent_idx, idx);
+                    let parent_elem_id = arena
+                        .tree
+                        .parent_of(idx)
+                        .map(|p| cx.node_id(nodes[p as usize]))
+                        .or(parents.element);
                     self.restyle_element(
                         node,
                         Parents {
+                            element: parent_elem_id,
                             style: &parent_style,
                             layout: &layout_parent,
                             rendered,
@@ -4492,6 +4626,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         self.restyle_children(
                             node,
                             Parents {
+                                element: Some(cx.node_id(node)),
                                 style: &style,
                                 layout: &child_layout,
                                 rendered: out_flags & parallel::OUT_RENDERED != 0,
@@ -4658,9 +4793,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             &mut self.presentation,
             &mut self.whole_presentation,
         );
+        let parent_elem_id = tree
+            .parent_of(idx)
+            .map(|p| self.cx.node_id(nodes[p as usize]))
+            .or(scope_parents.element);
         let (expected_style, expected_pseudo) = self.cascade(
             node,
             Parents {
+                element: parent_elem_id,
                 style: &parent_style,
                 layout: &layout_parent,
                 rendered: scope_parents.rendered,
@@ -4672,6 +4812,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             presentation.as_ref(),
             None,
             false,
+            None,
+            Some(token),
         );
 
         std::mem::swap(&mut self.cache, verify_cache);
@@ -4727,6 +4869,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             .chain(unassigned)
         {
             let parents = Parents {
+                element: if assigned_to_none {
+                    None
+                } else {
+                    parents.element
+                },
                 rendered: parents.rendered && !assigned_to_none,
                 ..parents
             };
@@ -4854,7 +5001,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             && !self.viewport_changed
             && !self.font_metrics_changed
             && !parents.moved
-            && (!parents.changed || !self.cx.element_has_animations(element))
+            && (!parents.changed
+                || (!self.cx.element_has_animations(element) && !self.has_style_inherit_queries))
             && !self.has_debug_verify(element)
             && !self.has_debug_verify_ancestor(element)
             && let Some(_existing) = self.cx.computed_style(element, token)
@@ -4921,9 +5069,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             || flags.contains(StyleFlags::LOCAL_STYLE_RECALC)
             || existing.is_none()
             || animations_restyle
-            || (self.viewport_changed && self.uses_viewport(element, existing.as_ref(), token))
+            || (self.viewport_changed
+                && (self.has_style_container_queries
+                    || self.uses_viewport(element, existing.as_ref(), token)))
             || (self.font_metrics_changed
-                && self.uses_font_metrics(element, existing.as_ref(), token));
+                && (self.has_style_container_queries
+                    || self.uses_font_metrics(element, existing.as_ref(), token)));
         // A control styled again: its UA shadow tree's parts too, whose
         // rules match it as their originating element.
         if own && self.cx.user_agent_shadow_root(element).is_some() {
@@ -4942,7 +5093,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     && !moved_on
                     && !self.cx.element_has_animations(element)
                 {
-                    self.verify(element, parents, &style);
+                    self.verify(element, parents, &style, token);
                 }
                 (style, false)
             }
@@ -4959,6 +5110,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     !Arc::ptr_eq(old, &style)
                         && (!old.same_inherited(&style)
                             || old.display != style.display
+                            // Non-inherited `@property` changes on an element
+                            // can flip unnamed `style()` queries on its direct
+                            // children.
+                            || (self.has_style_container_queries
+                                && old.rare.non_inherited_variables
+                                    != style.rare.non_inherited_variables)
                             // A child's `inherit` of a value that doesn't
                             // inherit takes the rest too (Blink's
                             // `HasExplicitInheritance`).
@@ -5010,11 +5167,34 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }
         let mut below_mode = if subtree {
             Mode::Subtree
-        } else if inherited {
+        } else if inherited || (self.has_style_inherit_queries && parents.changed) {
             Mode::Element
         } else {
             Mode::Clean
         };
+        if !is_container && self.has_style_container_queries && own {
+            let before_highlight = old_for_container
+                .as_ref()
+                .map(|o| o.rare_inherited.highlight.clone());
+            self.restyle_container_pseudos(
+                element,
+                &style,
+                parents.style,
+                parents.layout,
+                parents.rendered,
+                moved,
+                token,
+            );
+            if let Some(updated) = self.cx.computed_style(element, token).cloned() {
+                style = updated;
+            }
+            if before_highlight
+                .as_ref()
+                .is_some_and(|h| *h != style.rare_inherited.highlight)
+            {
+                below_mode = below_mode.max(Mode::Element);
+            }
+        }
         // Its style changed, while the document has active animations: its
         // children with animations look (their keyframes may take its values).
         let changed = before != Some(Arc::as_ptr(&style));
@@ -5036,6 +5216,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 was_eligible_sized,
                 was_pending,
                 env_invalidated,
+                inherit_parent_changed,
             ) = match self.containers.get(&id) {
                 Some(prev) => (
                     Some(prev.kind),
@@ -5047,8 +5228,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             || (self.font_metrics_changed
                                 && (c.uses_font_metrics || c.uses_root_font_metrics))
                     }),
+                    parents.changed
+                        && prev
+                            .evaluator_cache
+                            .values()
+                            .any(|c| c.uses_inherit_keyword),
                 ),
-                None => (None, true, false, false, false),
+                None => (None, true, false, false, false, false),
             };
             let own_layout_changed = own
                 && old_for_container
@@ -5058,15 +5244,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 && old_for_container
                     .as_ref()
                     .is_some_and(|o| o.font != style.font || o.line_height != style.line_height);
+            let style_changed = own
+                && old_for_container
+                    .as_ref()
+                    .is_some_and(|o| container::style_query_inputs_differ(o, &style));
             if eligible {
                 let state = self.containers.entry(id).or_insert_with(|| {
-                    container::ContainerState::new(
-                        kind,
-                        name.clone(),
-                        None,
-                        Arc::clone(&style.font),
-                        style.line_height,
-                    )
+                    container::ContainerState::new(kind, name.clone(), None, style.clone())
                 });
                 if container_props_changed {
                     state.kind = kind;
@@ -5109,6 +5293,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         force_subtree,
                         viewport_changed: self.viewport_changed,
                         font_metrics_changed: self.font_metrics_changed,
+                        inherit_parent_changed,
                     };
                     state.pending = Some(match state.pending {
                         Some(prev) => container::PendingContainerWalk {
@@ -5120,19 +5305,55 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             viewport_changed: prev.viewport_changed || next.viewport_changed,
                             font_metrics_changed: prev.font_metrics_changed
                                 || next.font_metrics_changed,
+                            inherit_parent_changed: prev.inherit_parent_changed
+                                || next.inherit_parent_changed,
                         },
                         None => next,
                     });
                     self.newly_pending_containers.push(id);
                     return;
                 }
-                if font_changed {
-                    state.font = Arc::clone(&style.font);
-                    state.line_height = style.line_height;
+                if !subtree && (style_changed || inherit_parent_changed) {
+                    let eval_changed = self.containers.get(&id).is_some_and(|prev| {
+                        if prev.evaluator_cache.is_empty() {
+                            return false;
+                        }
+                        let mut eval_cx = container::EvalContext {
+                            cx: self.cx,
+                            token: Some(&*token),
+                            env: self.env,
+                            font_metrics: self.font_metrics,
+                            root_style: self.root_style.as_deref(),
+                            property_registry: self.property_registry,
+                            viewport_used: &mut self.viewport_used,
+                            font_metrics_used: &mut self.font_metrics_used,
+                            root_font_metrics_used: &mut self.root_font_metrics_used,
+                        };
+                        container::container_evaluator_changed(
+                            prev,
+                            id,
+                            prev.query_size,
+                            &style,
+                            inherit_parent_changed,
+                            &self.active_containers,
+                            &mut eval_cx,
+                        )
+                    });
+                    if eval_changed {
+                        subtree = true;
+                        below_mode = Mode::Subtree;
+                    }
+                }
+                let state = self.containers.get_mut(&id).expect("inserted above");
+                if subtree {
+                    state.clear_cache();
+                }
+                if own {
+                    state.style = style.clone();
                 }
                 let active = state.to_active(id);
                 self.active_containers.push(active);
-                if own {
+                if own || subtree {
                     self.restyle_container_pseudos(
                         element,
                         &style,
@@ -5150,6 +5371,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     let layout_parent = style.clone();
                     self.bloom.push(self.cx, element);
                     let child_parents = Parents {
+                        element: Some(id),
                         style: &style,
                         layout: &layout_parent,
                         rendered: parents.rendered && style.display != Display::None,
@@ -5182,20 +5404,44 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 subtree = true;
                 below_mode = Mode::Subtree;
             }
+            if !subtree && (style_changed || inherit_parent_changed) {
+                let eval_changed = self.containers.get(&id).is_some_and(|prev| {
+                    if prev.evaluator_cache.is_empty() {
+                        return false;
+                    }
+                    let mut eval_cx = container::EvalContext {
+                        cx: self.cx,
+                        token: Some(&*token),
+                        env: self.env,
+                        font_metrics: self.font_metrics,
+                        root_style: self.root_style.as_deref(),
+                        property_registry: self.property_registry,
+                        viewport_used: &mut self.viewport_used,
+                        font_metrics_used: &mut self.font_metrics_used,
+                        root_font_metrics_used: &mut self.root_font_metrics_used,
+                    };
+                    container::container_evaluator_changed(
+                        prev,
+                        id,
+                        new_query_size,
+                        &style,
+                        inherit_parent_changed,
+                        &self.active_containers,
+                        &mut eval_cx,
+                    )
+                });
+                if eval_changed {
+                    subtree = true;
+                    below_mode = Mode::Subtree;
+                }
+            }
             let state = self.containers.entry(id).or_insert_with(|| {
-                container::ContainerState::new(
-                    kind,
-                    name.clone(),
-                    new_query_size,
-                    Arc::clone(&style.font),
-                    style.line_height,
-                )
+                container::ContainerState::new(kind, name.clone(), new_query_size, style.clone())
             });
             state.kind = kind;
             state.name = name;
             state.query_size = new_query_size;
-            state.font = Arc::clone(&style.font);
-            state.line_height = style.line_height;
+            state.style = style.clone();
             state.pending = None;
             if subtree {
                 state.clear_cache();
@@ -5224,6 +5470,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 };
                 self.bloom.push(self.cx, element);
                 let child_parents = Parents {
+                    element: Some(id),
                     style: &style,
                     layout: &layout_parent,
                     rendered: parents.rendered && style.display != Display::None,
@@ -5265,6 +5512,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         self.restyle_children_direct(
                             element,
                             Parents {
+                                element: Some(id),
                                 style: &style,
                                 layout: &layout_parent,
                                 rendered: parents.rendered && style.display != Display::None,
@@ -5288,6 +5536,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 self.restyle_children_flat(
                     element,
                     Parents {
+                        element: Some(id),
                         style: &style,
                         layout: &layout_parent,
                         rendered: parents.rendered && style.display != Display::None,
@@ -5699,7 +5948,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
     /// The debug build's check of an element the sets passed over: it
     /// cascades as its style is.
-    fn verify(&mut self, element: NodeRef<'gc>, parents: Parents<'_>, style: &Arc<ComputedStyle>) {
+    fn verify(
+        &mut self,
+        element: NodeRef<'gc>,
+        parents: Parents<'_>,
+        style: &Arc<ComputedStyle>,
+        token: &LocalToken,
+    ) {
         let id = self.cx.node_id(element);
         if self
             .containers
@@ -5735,6 +5990,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             presentation.as_ref(),
             None,
             false,
+            Some((id, &**style)),
+            Some(token),
         );
         self.record_container_cache = saved_record;
         self.pseudo_self_container = saved_self_c;
@@ -5827,8 +6084,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 moved,
             }),
             true,
+            None,
+            Some(&*token),
         );
-        let defer_pseudos = container::is_container_style(&style);
+        let defer_pseudos =
+            container::is_container_style(&style) || self.has_style_container_queries;
         let style = match old {
             Some(old) if Arc::ptr_eq(&old, &style) || *old == *style => old,
             _ => {
@@ -5890,10 +6150,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         moved: bool,
         token: &mut LocalToken,
     ) -> bool {
+        let id = self.cx.node_id(element);
         let in_top_layer = self.cx.is_in_top_layer(element);
         let blocking_wheel = self.cx.has_own_blocking_wheel_listener(element);
         let element_rendered = parent_rendered && style.display != Display::None;
-        let (keys, sources) = self.collect_rule_blocks(element, None, false, in_top_layer);
+        let (keys, sources) = self.collect_rule_blocks(
+            element,
+            None,
+            false,
+            in_top_layer,
+            None,
+            Some((id, &**style)),
+            Some(&*token),
+        );
         let mut matched = std::mem::take(&mut self.matched_rules);
         let (cq_sizes, cq_inline_owner, cq_block_owner) =
             container::resolve_container_unit_sizes(&self.active_containers, None);
@@ -5939,7 +6208,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let mut pseudo_styles = PseudoStyles::default();
         let list_item = style.display == Display::ListItem;
         if list_item && !self.linear {
-            self.collect_marker_blocks(element, &keys, &sources, &mut matched[3]);
+            self.collect_marker_blocks(
+                element,
+                &keys,
+                &sources,
+                &mut matched[3],
+                Some((id, &**style)),
+                Some(&*token),
+            );
         }
         let old_pseudo = self
             .cx
@@ -6268,12 +6544,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// When `include_marker` is `false` (normal cascade), tree `::marker`
     /// buckets are deferred until `display == Display::ListItem` is known;
     /// `StyleEngine::explain` passes `include_marker = true`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal collector threads provenance, pseudo flags, and style container targets"
+    )]
     fn collect_rule_blocks(
         &mut self,
         element: NodeRef<'gc>,
         mut provenance: Option<&mut Vec<Provenance<'s>>>,
         include_marker: bool,
         include_backdrop: bool,
+        direct_parent: Option<(NodeId, &ComputedStyle)>,
+        pseudo_self_style: Option<(NodeId, &ComputedStyle)>,
+        token: Option<&LocalToken>,
     ) -> (ElementKeys<'gc>, smallvec::SmallVec<[Source<'s, 'gc>; 4]>) {
         let mut matched_rules = std::mem::take(&mut self.matched_rules);
         for target in &mut matched_rules {
@@ -6359,6 +6642,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     host,
                     include_marker,
                     include_backdrop,
+                    direct_parent,
+                    pseudo_self_style,
+                    token,
                     &mut sink,
                     |target, order, specificity, active| {
                         let target_blocks = &mut matched_rules[target_index(target)];
@@ -6417,6 +6703,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     host,
                     include_marker,
                     include_backdrop,
+                    direct_parent,
+                    pseudo_self_style,
+                    token,
                     &mut sink,
                     |target, order, specificity, active| {
                         let target_blocks = &mut matched_rules[target_index(target)];
@@ -6462,6 +6751,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         keys: &ElementKeys<'gc>,
         sources: &[Source<'s, 'gc>],
         marker_blocks: &mut Vec<Block<'s>>,
+        pseudo_self_style: Option<(NodeId, &ComputedStyle)>,
+        token: Option<&LocalToken>,
     ) {
         let ua_rules = self.ua.set.rules().len();
         let needs_flags = self.selector_flags == NeedsSelectorFlags::Yes;
@@ -6489,6 +6780,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     source.host,
                     true,
                     false,
+                    None,
+                    pseudo_self_style,
+                    token,
                     &mut sink,
                     |_target, order, specificity, active| {
                         let layer_order =
@@ -6532,6 +6826,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     source.host,
                     true,
                     false,
+                    None,
+                    pseudo_self_style,
+                    token,
                     &mut sink,
                     |_target, order, specificity, active| {
                         let layer_order =
@@ -6561,7 +6858,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// counting for what it is for.
     #[expect(
         clippy::too_many_arguments,
-        reason = "adds defer_container_pseudos without restructuring existing cascade callers"
+        reason = "adds defer_container_pseudos and style container context without restructuring existing cascade callers"
     )]
     fn cascade(
         &mut self,
@@ -6572,6 +6869,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         presentation: Option<&(Arc<CssPropertyValueSet>, Option<std::num::NonZeroU64>)>,
         change: Option<StyleChangeOf<'_>>,
         defer_container_pseudos: bool,
+        pseudo_self_style: Option<(NodeId, &ComputedStyle)>,
+        token: Option<&LocalToken>,
     ) -> (Arc<ComputedStyle>, PseudoStyles) {
         let (parent, layout_parent) = (parents.style, &**parents.layout);
         let in_top_layer = self.cx.is_in_top_layer(element);
@@ -6581,7 +6880,16 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             is_root,
             self.cx.topmost_modal_dialog(self.document),
         );
-        let (keys, sources) = self.collect_rule_blocks(element, None, false, in_top_layer);
+        let direct_parent = parents.element.map(|pid| (pid, &**parent));
+        let (keys, sources) = self.collect_rule_blocks(
+            element,
+            None,
+            false,
+            in_top_layer,
+            direct_parent,
+            pseudo_self_style,
+            token,
+        );
         let mut matched = std::mem::take(&mut self.matched_rules);
         let mut merged_own: Blocks<'_>;
         let own_blocks: &[Block<'_>] = if inline.is_some() || presentation.is_some() {
@@ -6743,11 +7051,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             }
             self.env
         };
-        // If this element establishes a query container, its pseudo-elements
-        // (including `::selection`) must query the container itself; `restyle_element`
-        // handles them either immediately with `self` pushed or inside
-        // `recalc_container_subtree` after layout resolves its size.
-        if defer_container_pseudos && container::is_container_style(&style) {
+        // If this element establishes a query container, or stylesheets contain
+        // `@container style(...)` queries, its pseudo-elements (including
+        // `::selection`) must query the element itself after its own computed
+        // style is finalized; `restyle_element` handles them either immediately
+        // or inside `recalc_container_subtree` after layout resolves its size.
+        if defer_container_pseudos
+            && (container::is_container_style(&style) || self.has_style_container_queries)
+        {
             self.matched_rules = matched;
             return (style, PseudoStyles::default());
         }
@@ -6793,7 +7104,16 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let mut pseudo_styles = PseudoStyles::default();
         let list_item = style.display == Display::ListItem;
         if list_item && !self.linear {
-            self.collect_marker_blocks(element, &keys, &sources, &mut matched[3]);
+            let marker_self =
+                pseudo_self_style.or_else(|| Some((self.cx.node_id(element), &*style)));
+            self.collect_marker_blocks(
+                element,
+                &keys,
+                &sources,
+                &mut matched[3],
+                marker_self,
+                token,
+            );
         }
         for (pseudo, blocks) in [
             (PseudoId::Before, matched[1].as_slice()),
@@ -7133,6 +7453,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         host: Option<NodeRef<'gc>>,
         include_marker: bool,
         include_backdrop: bool,
+        direct_parent: Option<(NodeId, &ComputedStyle)>,
+        pseudo_self_style: Option<(NodeId, &ComputedStyle)>,
+        token: Option<&LocalToken>,
         sink: &mut S,
         mut found: impl FnMut(Target, usize, u32, &'s ActiveRule),
     ) {
@@ -7225,15 +7548,18 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         let container_ok = match query_id {
                             None => true,
                             Some(qid) => {
-                                let self_c = if target == Target::Element {
-                                    None
+                                let (self_c, direct_style) = if target == Target::Element {
+                                    (None, direct_parent)
                                 } else {
-                                    self.pseudo_self_container.as_ref()
+                                    (self.pseudo_self_container.as_ref(), pseudo_self_style)
                                 };
                                 let mut eval_cx = container::EvalContext {
+                                    cx: self.cx,
+                                    token,
                                     env: self.env,
                                     font_metrics: self.font_metrics,
                                     root_style: self.root_style.as_deref(),
+                                    property_registry: self.property_registry,
                                     viewport_used: &mut self.viewport_used,
                                     font_metrics_used: &mut self.font_metrics_used,
                                     root_font_metrics_used: &mut self.root_font_metrics_used,
@@ -7243,7 +7569,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                     qid,
                                     &self.active_containers,
                                     self_c,
+                                    direct_style,
                                     self.containers,
+                                    &mut self.anon_style_cache,
                                     self.record_container_cache,
                                     &mut eval_cx,
                                 )
@@ -7285,10 +7613,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let eval_env = self.env;
         let eval_font_metrics = self.font_metrics;
         let eval_root_style = self.root_style.as_deref();
+        let eval_property_registry = self.property_registry;
         let mut viewport_used = self.viewport_used;
         let mut font_metrics_used = self.font_metrics_used;
         let mut root_font_metrics_used = self.root_font_metrics_used;
         let containers = &mut *self.containers;
+        let anon_style_cache = &mut self.anon_style_cache;
 
         let dom_elem = DomMatchElement::new(cx, element);
         let host_id = host.map(DomMatchElement::node_id_addr);
@@ -7478,15 +7808,18 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 let container_ok = if !did_match {
                     false
                 } else if let Some(qid) = index.set.container_query_id(cold.rule as usize) {
-                    let self_c = if target == Target::Element {
-                        None
+                    let (self_c, direct_style) = if target == Target::Element {
+                        (None, direct_parent)
                     } else {
-                        pseudo_self_container
+                        (pseudo_self_container, pseudo_self_style)
                     };
                     let mut eval_cx = container::EvalContext {
+                        cx,
+                        token,
                         env: eval_env,
                         font_metrics: eval_font_metrics,
                         root_style: eval_root_style,
+                        property_registry: eval_property_registry,
                         viewport_used: &mut viewport_used,
                         font_metrics_used: &mut font_metrics_used,
                         root_font_metrics_used: &mut root_font_metrics_used,
@@ -7496,7 +7829,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         qid,
                         active_containers,
                         self_c,
+                        direct_style,
                         containers,
+                        anon_style_cache,
                         record_container_cache,
                         &mut eval_cx,
                     )
