@@ -2124,8 +2124,8 @@ mod tests {
             site::csp::Directive::FontSrc
         );
         assert_eq!(
-            told[0].1[0].blocked_url.as_str(),
-            "https://cdn.example/f.ttf"
+            told[0].1[0].blocked.url().map(url::Url::as_str),
+            Some("https://cdn.example/f.ttf")
         );
 
         // Report-only: told, and the cache's font taken.

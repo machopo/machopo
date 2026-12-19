@@ -1156,12 +1156,13 @@ content-security-policy/frame-ancestors/
 # follow: `img-src`, `script-src` and `style-src` for an external script
 # or sheet (its nonce, and `'strict-dynamic'`), `font-src`, `connect-src`,
 # `worker-src` for a worker's script and a module worker's static imports
-# (its creator's policies), and `default-src` for them; the console
-# message and the `securitypolicyviolation` event, at a document or a
-# worker's global. What fails is what machopo doesn't check yet: inline
-# script and style, event handler attributes, `javascript:` URLs, nonce
-# hiding, hashes and `eval` (a worker's string `setTimeout` too; so the
-# tests of samples, inline targets and source files), reports sent to a
+# (its creator's policies), and `default-src` for them; inline `<script>`
+# and `<style>` (a nonce, unless markup may have swallowed it, a hash of
+# the text, `'unsafe-inline'`), the nonce hidden from its attribute; the
+# console message and the `securitypolicyviolation` event, at a document,
+# an element or a worker's global. What fails is what machopo doesn't
+# check yet: event handler and `style` attributes, `javascript:` URLs and
+# `eval` (a worker's string `setTimeout` too), reports sent to a
 # server, SRI, Trusted Types, service workers, `filesystem:` URLs,
 # favicons, SVG `<use>` and CSS filters' images,
 # `upgrade-insecure-requests`, and the tentative hashes of a script's URL. Besides those, what machopo doesn't
@@ -1180,7 +1181,13 @@ content-security-policy/frame-ancestors/
 # sandboxed `srcdoc` document's `<meta>` matches nothing
 # (`meta/sandbox-iframe.html`); a URL violation has no source file or line
 # (the four `securitypolicyviolation-block-*image*`, which Chrome and Safari
-# fail too).
+# fail too), nor has an inline one by an element script made
+# (`targeting-for-inline-style-in-shadow-dom.html`), and one by an element
+# the parser made is at column 1, html5ever telling no column
+# (`blockeduri-inline.html`); an SVG `<script>` isn't run
+# (`nonce-enforce-blocked.html`, `svgscript-nonces-hidden*`); a MathML
+# element has no `nonce` IDL attribute, there being no `MathMLElement`
+# (`nonce-hiding/nonces.html`).
 content-security-policy/parsing/
 content-security-policy/meta/
 content-security-policy/inheritance/
@@ -1194,6 +1201,8 @@ content-security-policy/font-src/
 content-security-policy/script-src/
 content-security-policy/script-src-attr-elem/
 content-security-policy/style-src/
+content-security-policy/style-src-attr-elem/
+content-security-policy/nonce-hiding/
 content-security-policy/worker-src/
 content-security-policy/inside-worker/
 content-security-policy/frame-src/

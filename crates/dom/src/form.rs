@@ -127,6 +127,10 @@ pub(crate) const INERT_SEEN: u32 = 1 << 19;
 /// An element has entered a document's top layer (modal `<dialog>` or popover):
 /// until then no element is in the top layer, modal, or popover-open.
 pub(crate) const TOP_LAYER_SEEN: u32 = 1 << 20;
+/// An element was given a non-empty `nonce` attribute: what is connected to
+/// a document with a policy from its response is looked at for one to hide,
+/// and what is cloned for a nonce to copy (`csp`).
+pub(crate) const NONCES_SEEN: u32 = 1 << 21;
 
 /// Bits in `FormState::seen` that require walking inserted/removed subtrees
 /// for form ownership, fieldset disabled state, datalist ancestry, radio

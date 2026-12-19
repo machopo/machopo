@@ -41,6 +41,15 @@ workspace 已經有 `sha2`（`net`、`indexed_db` 在用）和 `base64`（`site`
 - **所以這份要做的**：事件的值填對（`blocked_uri` 是 `inline`／`eval`／`wasm-eval`，`sample`、來源位置），報告的三個出口就跟著對；不用另外接。inline 的違規的 `blocked_url` 都是 `inline`，沒有來源位置時同一份文件、同一個 directive 的違規在網路報告上會被當成同一筆。
 - **等這份的 WPT**（`tests/wpt/metadata/content-security-policy/reporting/` 的 `.ini`，註解寫了原因）：`report-clips-sample.https.html`（`eval` 的 sample 截到 40 個字元；Trusted Types 的那幾項不會過）、`report-only-unsafe-eval.html`、`report-multiple-violations-02.html`（字串的 `setTimeout`）、`report-uri-effective-directive.html`、`report-uri-scheme-relative.html`（inline 的 script 要被擋；註解另外提到 `window.alert`）、`report-uri-from-child-frame.html`（inline 的 nonce）、`link-preload-report-only-nonce.sub.html`（`nonce` 的 IDL setter）。同一個資料夾裡 `post-redirect-stacktrace.https.html` 和 `report-original-url-on-mixed-content-frame.https.sub.html` 的註解寫的原因（`script-src`、`connect-src`、`frame-src` 還沒有執行）在 RFC 0239 之後已經不成立，開始時重跑、照結果改。
 
+## 第 1 段的接點
+
+讀過，2026-12-19 在 `0243`（`a3328bdc`）上。
+
+- **`<style>` 的 sheet**：`crates/dom/src/cssom.rs` 的 `owner_sheet` 是要用時才做（`style` 的 `collect_sheets`、`el.sheet`、`document.styleSheets`、DevTools）；文字變了走 `style_children_changed`，只把舊的 sheet 的 owner 清掉。沒有「parser 做完這個元素」的通知：`crates/html/src/parser.rs` 的 sink 沒有實作 `TreeSink::pop`（markup5ever 0.40 有，預設什麼都不做；html5ever 每次把元素從 open elements 拿掉時呼叫）。所以現在 parser 還在餵 `<style>` 的文字時 style 一算，sheet 是半截文字做的，文字再來時重做。
+- **行號**：parser 做的 `<style>` 記了開始標籤結束的那一行（`set_style_parser_line`，給 DevTools）；`<script>` 的行在 `script_line`，執行時當 V8 的 `line_offset`；會載入東西的元素另有 `set_parser_load_line`。html5ever 只給行，沒有列。
+- **正在跑的 script 的位置**：`crates/dom_js/src/state.rs` 的 `script_location`（V8 的 stack 最上面一格的 URL 和行），現在只給 console 的訊息用，在回到 script 之前補上（`place_console_notes`）；`dom` 自己問不到。
+- **`<style>` 的 `load`、`error`**：沒有發。
+
 ## 規範
 
 agent 讀的：CSP3 的 Editor's Draft（<https://w3c.github.io/webappsec-csp/>），整份分段讀過，步驟是照編號轉述的，不是逐字。
@@ -79,6 +88,21 @@ agent 讀的：`main` 的原始碼（raw.githubusercontent.com 的 mirror）。�
 - **`<style>`**（`core/css/style_element.cc` 的 `CreateSheetOrModule`，整個檔逐字）：`csp->AllowInline(kStyle, &element, text, element.nonce(), document.Url(), start_position_, reporting_disposition)`；user agent 的 shadow tree 裡的不查；`DOMParser` 的文件不回報。不准時不做 sheet，舊的 sheet 在那之前已經清掉。`StyleEngine::CreateSheet`（文字的快取在那裡）只在准的時候呼叫，所以檢查在快取之前。
 - **`style` 屬性**：`Element::StyleAttributeChanged` 的內容沒有逐字讀到（哪些情況不查、被擋時怎麼辦都沒讀）。依據是 WPT（下面）。
 - **`Element::HideNonce`**：只有摘要、沒有逐字：nonce 是空的不做；不在 active 的文件裡不做；文件的 policy 有 header 送來的（`HasHeaderDeliveredPolicy`）才把 content attribute 設成空字串。
+
+### 第 1 段開始時讀的
+
+2026-12-19，agent 從 `main` 讀的。`style_element.cc`、`html_style_element.cc`、`content_security_policy.cc`、`csp_directive_list.cc`、`source_list_directive.cc` 整個檔逐字；`capture_source_location.cc`、`execution_context_csp_delegate.cc`、`html_script_element.cc` 只有片段逐字、其餘是 agent 的摘要；`element.cc` 只讀到一部分。
+
+- **`<style>` 什麼時候查**（逐字）：當場查，不等 style 要用。`HTMLStyleElement::InsertedInto` 連著時呼叫 `ProcessStyleSheet`，`ChildrenChanged` 和 `type` 屬性改變呼叫 `StyleElement::ChildrenChanged`，parser 做完 children 呼叫 `FinishParsingChildren`；它們都到 `Process`（不連著就不做）再到 `CreateSheetOrModule`，CSP 在那裡查。parser 做的 `<style>` 在 `has_finished_parsing_children_` 之前前兩條路都直接回去，所以只在結束標籤那裡查一次、對的是完整的文字。`media`、`title` 改變不重查，`nonce` 屬性不在這個檔的觸發裡。不准時 `new_sheet` 是 null、回 `kProcessingFatalError`，`HTMLStyleElement` 之後在元素上發 `error`。
+- **位置**（逐字）：`<style>` 的 `start_position_` 是 parser 做它時的 `GetTextPosition()`（`document.write` 裡的和 script 做的是 `BelowRangePosition()`）；`<script>` 的是 `PrepareScript` 收到的 `script_start_position`，script 做的和 `document.write` 裡的是 `MinimumPosition()`。`ReportViolationWithLocation` 把它交給 `CaptureSourceLocationForReporting(context, context_url, 行, 列)`（行、列都是 1 起算）。那個函式（片段和摘要）：抓得到正在跑的 script 的 stack 就用 stack 的位置，抓不到才用傳進來的 URL、行、列。`GatherSecurityPolicyViolationEventData`（逐字）：行是 0 的當成沒有位置，`sourceFile` 空、行和列是 0；有的話 `sourceFile` 是去掉 query 再照回報的規則剝過的 URL。
+- **sample**（逐字）：`kMaxSampleLength = 40`；內容先去頭尾的空白再取前 40 個字元；只在 directive 有 `'report-sample'` 時給（`directive.source_list->report_sample ? source : g_empty_string`）。
+- **事件的目標**（`DispatchViolationEventInternal`，片段逐字）：排一個 task；文件裡是 `element && element->isConnected() && element->GetDocument() == document` 時發在元素上，否則發在 document；worker 發在 global；worklet 不發。程式裡沒有看到 shadow tree 的判斷。
+- **網路報告的去重**（`PostViolationReport`，逐字）：把整份 `{"csp-report": {…}}` 序列化，存它的字串的 hash（`ShouldSendViolationReport`、`DidSendViolationReport`）。所以鍵裡有 `document-uri`、`referrer`、`violated-directive`、`effective-directive`、`original-policy`、`disposition`、`blocked-uri`、`status-code`、`script-sample`，有值時還有 `line-number`、`column-number`、`source-file`。註解：「Only POST unique reports to the external endpoint; repeated reports add no value on the server side, as they're indistinguishable」，事件每一筆都發。交給 delegate 的 `PostViolationReport` 的那一行在這個判斷裡面，而 delegate 的那個函式（片段）同時排 `ReportingObserver` 的 report 和送 `report-uri`：照讀到的，Chromium 的 `ReportingObserver` 也跟著去重，和這裡現在的做法（`ReportingObserver` 不去重）不一樣；這一點只有片段，沒有整段逐字確認。
+- **`'unsafe-inline'`**（`CSPSourceListAllowAllInline`，逐字）：`allow_inline && !CSPSourceListIsHashOrNoncePresent(source_list) && (!IsScriptDirective(directive_type) || !source_list.allow_dynamic)`。
+- **hash**（逐字）：`CSPDirectiveListAllowHash` 是 `CheckUnsafeHashesAllowed(inline_type, directive) && CheckHash(directive, hash_value)`，`CheckHash` 在沒有 directive 時是准；`CSPSourceListAllowHash` 逐一比。
+- **nonceable**（逐字）：`HTMLScriptElement::GetNonceForElement` 是 `IsNonceableElement(this) ? nonce() : g_null_atom`，`PrepareScript` 把它交給 `AllowInlineScriptForCSP`。`<style>` 直接傳 `element.nonce()`，不問 nonceable。
+- **nonce 的隱藏**（`core/html/html_element.cc`，2026-12-19 讀，逐字的部分）：`HTMLElement::InsertedInto` 先呼叫 `Element::InsertedInto`（註解：讓 `InActiveDocument()` 更新），接著無條件呼叫 `HideNonce()`；條件（header 送來的 policy 等）在 `HideNonce` 裡，它的定義沒有讀到。`nonce` 屬性的變更走 `OnNonceAttrChanged`（內容沒有逐字讀到）。插入時同步隱藏，和 WPT 的 `nonce-hiding/nonces.html`（`appendChild` 之後馬上 `getAttribute` 是空字串）一致。
+- **沒讀到的**：`Element::HideNonce` 和誰呼叫它、`HTMLElement::OnNonceAttrChanged`、複製元素時 nonce 怎麼帶（`element.cc` 的那幾段沒讀到）。這三件照 HTML 的 `nonce` 那一節做。
 
 ### `eval`、wasm
 

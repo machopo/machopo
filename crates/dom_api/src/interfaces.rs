@@ -3288,6 +3288,7 @@ crate::declare! {
         method blur() = focus::blur;
         // `HTMLOrSVGElement`'s.
         attribute dataset: DOMStringMap, get = dataset::dataset;
+        attribute nonce: DomString, get = csp::nonce, set = csp::set_nonce;
     }
 
     dictionary AssignedNodesOptions {
@@ -5346,6 +5347,7 @@ crate::declare! {
         method blur() = focus::blur;
         #[ce_reactions]
         attribute autofocus: bool, get = reflect::boolean::<{ local::AUTOFOCUS }>, set = reflect::set_boolean::<{ local::AUTOFOCUS }>;
+        attribute nonce: DomString, get = csp::nonce, set = csp::set_nonce;
 
         // HTML's `GlobalEventHandlers`, as `HTMLElement`'s.
         #[front]

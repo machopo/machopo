@@ -138,6 +138,14 @@ pub enum MediaOwner<'gc> {
     Rule(Gc<'gc, CssRule>),
 }
 
+/// A `<style>`'s (the bits a script's "already started" and
+/// "non-blocking" take: a `<style>` is no script): its document's policies
+/// refused its text (`style_block_updated`); its document's parser isn't
+/// done with its text (`style_parsing_started`). Either way it has no
+/// sheet.
+const STYLE_BLOCKED: u32 = crate::ALREADY_STARTED;
+const STYLE_PARSING: u32 = crate::NON_BLOCKING;
+
 impl<'gc> Cx<'_, 'gc> {
     // --- Which elements have a sheet.
 
@@ -204,11 +212,12 @@ impl<'gc> Cx<'_, 'gc> {
 
     // --- An element's sheet.
 
-    /// `style`, a `<style>` the parser made, has its start tag end on `line`
-    /// of its document's markup, where its text starts (DevTools' `CSS`
-    /// tells where its sheet's text is from it).
-    pub fn set_style_parser_line(&self, style: NodeRef<'gc>, line: u32) {
-        self.element_data(style).parser_line.set(line);
+    /// `element`, a `<script>` or a `<style>` the parser made, has its start
+    /// tag end on `line` of its document's markup, where its text starts
+    /// (DevTools' `CSS` tells where a sheet's text is from it; a violation
+    /// of its document's policies by its text, where that is).
+    pub fn set_text_parser_line(&self, element: NodeRef<'gc>, line: u32) {
+        self.element_data(element).parser_line.set(line);
     }
 
     /// `element`, which loads something (`<link>`, `<img>`, `<script>`,
@@ -229,10 +238,10 @@ impl<'gc> Cx<'_, 'gc> {
         Some(data.load_line.replace(0)).filter(|&line| line != 0)
     }
 
-    /// The line `style`'s start tag ends on in its document's markup, if
-    /// the parser made it (`set_style_parser_line`).
-    pub fn style_parser_line(&self, style: NodeRef<'gc>) -> Option<u32> {
-        let data = style
+    /// The line `element`'s start tag ends on in its document's markup, if
+    /// the parser made it (`set_text_parser_line`).
+    pub fn text_parser_line(&self, element: NodeRef<'gc>) -> Option<u32> {
+        let data = element
             .data
             .get(self.gc)?
             .downcast::<crate::style::ElementData>()?;
@@ -306,9 +315,78 @@ impl<'gc> Cx<'_, 'gc> {
             );
             return Some(self.own_sheet(owner, sheet));
         }
+        if owner.flags.get() & (STYLE_BLOCKED | STYLE_PARSING) != 0 {
+            if let Some(sheet) = current {
+                sheet.owner.set(self.gc, None);
+            }
+            return None;
+        }
         match current {
             Some(current) if current.owner.get(self.gc).is_some() => Some(current),
             _ => Some(self.new_style_sheet_of(owner)),
+        }
+    }
+
+    // --- A `<style>`'s text and its document's policies.
+
+    /// `style`, a `<style>` its document's parser just made: if the
+    /// document has policies, neither asked of them nor given a sheet till
+    /// the parser is done with its text (`style_parsed`), as what it put in
+    /// so far isn't all of it (Blink's `StyleElement::created_by_parser_`).
+    /// Whether it waits.
+    pub fn style_parsing_started(&self, style: NodeRef<'gc>) -> bool {
+        if !self.is_style_element(style)
+            || !self.has_content_security_policies(self.document_of(style))
+        {
+            return false;
+        }
+        self.set_flag(style, STYLE_PARSING, true);
+        true
+    }
+
+    /// `node`, an element its document's parser is done with: if a
+    /// `<style>` that waited for it (`style_parsing_started`), asked of its
+    /// document's policies now, and its sheet its tree scope's if it has
+    /// one (HTML's "update a style block" as the parser pops it). Whether
+    /// it was one.
+    pub fn style_parsed(&self, node: NodeRef<'gc>) -> bool {
+        if !self.is_style_element(node) || !self.flag(node, STYLE_PARSING) {
+            return false;
+        }
+        self.set_flag(node, STYLE_PARSING, false);
+        if self.is_connected(node) {
+            self.style_block_updated(node);
+            self.owner_sheet_changed(node);
+        }
+        true
+    }
+
+    /// HTML's "update a style block", its policies' step, for `style`: a
+    /// `<style>` connected, its text or `type` changed while it is, or its
+    /// parser done with it. Its text of CSS's type is asked of its
+    /// document's policies (`csp_allows_inline`); refused, it has no sheet
+    /// and an `error` event is queued at it (Blink's
+    /// `StyleElement::CreateSheet`, then
+    /// `NotifyLoadedSheetAndAllCriticalSubresources`; HTML has no event on
+    /// this path, WPT's tests and Chrome do), each time. Before the text is
+    /// shared with another `<style>`'s: what the policies refuse is never
+    /// parsed.
+    #[cold]
+    pub(crate) fn style_block_updated(&self, style: NodeRef<'gc>) {
+        if self.flag(style, STYLE_PARSING) || !self.is_connected(style) {
+            return;
+        }
+        let blocked = self.has_content_security_policies(self.document_of(style))
+            && self.is_css_type(style)
+            && !self.csp_allows_inline(
+                style,
+                site::csp::InlineType::Style,
+                &self.child_text_content(style).to_str(),
+                false,
+            );
+        self.set_flag(style, STYLE_BLOCKED, blocked);
+        if blocked {
+            self.queue_element_task(style, names::event::ERROR);
         }
     }
 
@@ -399,6 +477,7 @@ impl<'gc> Cx<'_, 'gc> {
     pub(crate) fn style_children_changed(&self, owner: NodeRef<'gc>) {
         if self.is_style_element(owner) {
             self.sheet_owner_removed(owner);
+            self.style_block_updated(owner);
         }
     }
 

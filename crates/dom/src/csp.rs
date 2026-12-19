@@ -6,6 +6,10 @@
 //! a refusal tells the page: its console, and a `securitypolicyviolation`
 //! event at the document or the worker's global.
 //!
+//! Inline content (a `<script>`'s or a `<style>`'s text) is checked as
+//! the element is about to run or apply it, by its document's policies;
+//! what it is refused is told at the element.
+//!
 //! A request is checked as it is made, in the document that makes it,
 //! before anything the documents of this DOM share is looked at (the list
 //! of available images is one for all of them): an image another document
@@ -13,13 +17,13 @@
 //! checked as each comes, by what the DOM kept of a document's request
 //! (`Dom::sent_request`), by what a worker's thread kept of a worker's.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use elise::{Gc, GcObject, LocalExternal};
+use elise::{External, Gc, GcObject, LocalExternal};
 use site::csp::{
-    CspViolationReportFields, Delivery, Disposition, FetchMetadata, Policy, RequestDestination,
-    SelfSource, Violation,
+    CspViolationReportFields, Delivery, Disposition, FetchMetadata, Hash, HashAlgorithm,
+    InlineCheck, InlineType, Policy, RequestDestination, SelfSource, Violation,
 };
 use url::Url;
 
@@ -56,6 +60,27 @@ impl<'gc> CspContext<'gc> {
     pub fn worker(global: Gc<'gc, WorkerGlobalScope>) -> Self {
         Self(CspHolder::Worker(global))
     }
+}
+
+/// What an element carries for its document's policies beside its
+/// attributes, made as it first has some: HTML's `[[CryptographicNonce]]`
+/// (Blink's `ElementRareData` keeps the nonce too), and whether the parser
+/// met an attribute twice in its start tag (CSP3's "is element
+/// nonceable?"; Blink's `Element::HasDuplicateAttribute`).
+#[derive(GcObject)]
+pub struct ElementCspData {
+    /// None for the empty string. Taken and put back (a move, no borrow).
+    nonce: External<Cell<Option<Box<str>>>>,
+    duplicate_attributes: Cell<bool>,
+}
+
+/// The element whose inline content a violation is of, and where its
+/// content is (CSP3's violation's element, source file, line and column):
+/// its document's URL and the line its start tag ends on, for one the
+/// parser made; none for one script made.
+struct InlineSite<'gc> {
+    element: NodeRef<'gc>,
+    place: Option<(Url, u32)>,
 }
 
 /// The policies a document's `<meta>` gave it, for the host to tell the
@@ -310,6 +335,63 @@ impl<'gc> Cx<'_, 'gc> {
         .any(Violation::blocks)
     }
 
+    /// Whether `element`'s document's policies let its inline content of
+    /// `kind`, `source`, be (CSP3's "should element's inline type behavior
+    /// be blocked by Content Security Policy?"; Blink's
+    /// `ContentSecurityPolicy::AllowInline`), `parser_inserted` telling
+    /// whether the parser inserted a `<script>`. Each policy that refuses it
+    /// is told to the console and by a `securitypolicyviolation` event at
+    /// the element; an enforced one's refusal is the content's. The
+    /// digests are made only of the algorithms the policies' hashes name,
+    /// none for a document whose policies have no hash.
+    pub fn csp_allows_inline(
+        &self,
+        element: NodeRef<'gc>,
+        kind: InlineType,
+        source: &str,
+        parser_inserted: bool,
+    ) -> bool {
+        let document = self.document_of(element);
+        let policies = self.document_content_security_policies(document);
+        // Most documents have none: nothing to hash or look at.
+        if policies.is_empty() {
+            return true;
+        }
+        let nonce = self.csp_nonce(element);
+        let digests: Vec<Hash> = site::csp::inline_hash_algorithms(&policies, kind)
+            .into_iter()
+            .map(|algorithm| Hash {
+                algorithm,
+                digest: webcrypto::digest(digest_algorithm(algorithm), source.as_bytes()),
+            })
+            .collect();
+        let check = InlineCheck {
+            kind,
+            nonce: &nonce,
+            parser_inserted,
+            digests: &digests,
+            source,
+        };
+        let violations = site::csp::violations_of_inline(&policies, &check, || {
+            webcrypto::digest(webcrypto::HashAlgorithm::Sha256, source.as_bytes())
+        });
+        let allowed = !violations.iter().any(Violation::blocks);
+        if !violations.is_empty() {
+            let place = self.text_parser_line(element).and_then(|line| {
+                self.with_parsed_document_url(document, |url| url.cloned())
+                    .map(|url| (url, line))
+            });
+            for violation in violations {
+                let site = InlineSite {
+                    element,
+                    place: place.clone(),
+                };
+                self.report_csp_violation_of(CspContext::document(document), violation, Some(site));
+            }
+        }
+        allowed
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "CSP3's request check: each is the request's or its context's"
@@ -345,6 +427,18 @@ impl<'gc> Cx<'_, 'gc> {
     /// `securitypolicyviolation` event at the document or the worker's
     /// global, in a task of its own.
     fn report_csp_violation(&self, at: CspContext<'gc>, violation: Violation) {
+        self.report_csp_violation_of(at, violation, None);
+    }
+
+    /// [`Self::report_csp_violation`], of inline content at `site` if any:
+    /// its event fired at its element (while it is in the document), its
+    /// place told.
+    fn report_csp_violation_of(
+        &self,
+        at: CspContext<'gc>,
+        violation: Violation,
+        site: Option<InlineSite<'gc>>,
+    ) {
         let directive = violation.effective_directive.name();
         let origin = match at.0 {
             CspHolder::Document(document) => self.document_origin(document),
@@ -353,23 +447,42 @@ impl<'gc> Cx<'_, 'gc> {
         let mut values = SecurityPolicyViolationEventValues {
             document_uri: String::new(),
             referrer: String::new(),
-            blocked_uri: site::csp::strip_blocked_url_for_report(
-                &violation.blocked_url,
-                violation.effective_directive,
-                origin.as_ref(),
-            ),
+            blocked_uri: match &violation.blocked {
+                site::csp::Blocked::Url(url) => site::csp::strip_blocked_url_for_report(
+                    url,
+                    violation.effective_directive,
+                    origin.as_ref(),
+                ),
+                site::csp::Blocked::Inline => "inline".to_owned(),
+            },
             effective_directive: directive.to_owned(),
             violated_directive: directive.to_owned(),
             original_policy: violation.original_policy,
             // No script runs as a request is made (an element's is made in
             // a microtask, a background's as style is), so there is no
-            // place to tell: Blink's is as empty then.
+            // place to tell: Blink's is as empty then. Inline content's is
+            // where the parser found its element; its column the first, as
+            // html5ever tells no column.
             source_file: String::new(),
-            sample: String::new(),
+            sample: violation.sample,
             report_only: violation.disposition == Disposition::Report,
             status_code: 0,
             line_number: 0,
             column_number: 0,
+        };
+        let (target, line) = match site {
+            Some(InlineSite { element, place }) => {
+                if let Some((url, line)) = place {
+                    values.source_file = site::csp::strip_url_for_report(&url);
+                    values.line_number = line;
+                    values.column_number = 1;
+                }
+                (
+                    Some(element),
+                    Some(values.line_number).filter(|&line| line != 0),
+                )
+            }
+            None => (None, None),
         };
         let level = if values.report_only {
             ConsoleLevel::Info
@@ -399,16 +512,19 @@ impl<'gc> Cx<'_, 'gc> {
                         .document_url(document)
                         .map(|url| url.to_string())
                         .unwrap_or_default(),
-                    line: None,
+                    // DevTools' lines are 0-based.
+                    line: line.map(|line| line.saturating_sub(1)),
                 });
                 // A document no window shows has no one to hear of it.
                 let Some(window) = self.window_of(document) else {
                     return;
                 };
                 let context = self.window_context(window);
+                // At the element, or its document if it left it by the
+                // time the task runs (`dom_api`'s).
                 self.push_element_task(
                     window,
-                    document,
+                    target.unwrap_or(document),
                     names::event::SECURITYPOLICYVIOLATION,
                     crate::window::SECURITY_POLICY_VIOLATION,
                     0,
@@ -497,6 +613,7 @@ impl<'gc> Cx<'_, 'gc> {
                 source_file: fields.source_file.clone(),
                 line_number: fields.line_number,
                 column_number: fields.column_number,
+                sample: fields.sample.clone(),
             };
             if self.record_csp_network_report(context, dedup_key) {
                 self.changes
@@ -694,10 +811,200 @@ impl<'gc> Cx<'_, 'gc> {
         });
     }
 
+    // --- An element's nonce.
+
+    /// `element`'s data for its document's policies; made first if `make`
+    /// and it has none.
+    fn element_csp_data(
+        &self,
+        element: NodeRef<'gc>,
+        make: bool,
+    ) -> Option<Gc<'gc, ElementCspData>> {
+        let rare = self.node_rare(element, make)?;
+        let edge = &rare.into_ref().csp;
+        if let Some(data) = edge.get(self.gc) {
+            return Some(data);
+        }
+        if !make {
+            return None;
+        }
+        let data = self.gc.alloc_beside(
+            element,
+            &sites::OTHER,
+            ElementCspDataInit {
+                nonce: External::new(Cell::new(None)),
+                duplicate_attributes: Cell::new(false),
+            },
+        );
+        edge.set(self.gc, Some(data));
+        Some(data)
+    }
+
+    /// `element`'s nonce (HTML's `[[CryptographicNonce]]`, the `nonce` IDL
+    /// attribute's): its `nonce` attribute's value as it was last set, or
+    /// what script set; empty for none.
+    pub fn nonce(&self, element: NodeRef<'gc>) -> String {
+        let Some(data) = self.element_csp_data(element, false) else {
+            return String::new();
+        };
+        let cell = data.into_ref().nonce.get();
+        let nonce = cell.take();
+        let value = nonce.as_deref().unwrap_or_default().to_owned();
+        cell.set(nonce);
+        value
+    }
+
+    /// `element`'s nonce is `nonce` now (the `nonce` IDL attribute's
+    /// setter; its attribute stays as it is).
+    pub fn set_nonce(&self, element: NodeRef<'gc>, nonce: &str) {
+        let data = if nonce.is_empty() {
+            self.element_csp_data(element, false)
+        } else {
+            self.element_csp_data(element, true)
+        };
+        if let Some(data) = data {
+            data.into_ref()
+                .nonce
+                .get()
+                .set((!nonce.is_empty()).then(|| nonce.into()));
+        }
+    }
+
+    /// `element`'s `nonce` attribute is `value` now (HTML's attribute
+    /// change steps for it, an `HTMLOrSVGElement`'s): its nonce too.
+    #[cold]
+    pub(crate) fn nonce_attribute_changed(&self, element: NodeRef<'gc>, value: Option<&str>) {
+        let namespace = element.qualified_name().namespace();
+        if namespace != names::HTML_NAMESPACE
+            && namespace != names::SVG_NAMESPACE
+            && namespace != names::MATHML_NAMESPACE
+        {
+            return;
+        }
+        let value = value.unwrap_or_default();
+        if !value.is_empty() {
+            self.see(crate::form::NONCES_SEEN);
+        }
+        self.set_nonce(element, value);
+    }
+
+    /// `copy`, a clone of `element`, has its nonce (HTML's cloning steps of
+    /// an `HTMLOrSVGElement`): not the attribute it was given, which may
+    /// have been emptied.
+    pub(crate) fn nonce_cloned(&self, element: NodeRef<'gc>, copy: NodeRef<'gc>) {
+        if self.has_seen(crate::form::NONCES_SEEN) {
+            self.set_nonce(copy, &self.nonce(element));
+        }
+    }
+
+    /// The parser met an attribute twice in `element`'s start tag: its
+    /// nonce counts for nothing (`csp_nonce`).
+    pub fn set_duplicate_attributes(&self, element: NodeRef<'gc>) {
+        if let Some(data) = self.element_csp_data(element, true) {
+            data.duplicate_attributes.set(true);
+        }
+    }
+
+    /// The nonce `element`'s inline content or script's request is asked
+    /// of its document's policies with (CSP3's "is element nonceable?";
+    /// Blink's `ContentSecurityPolicy::IsNonceableElement`): none if its
+    /// start tag had an attribute twice, or, a script's, if an attribute's
+    /// name or value has `<script`, `<style` or `<link` in it, ASCII
+    /// case-insensitively: markup injected before a nonced element,
+    /// that leaves an attribute open, swallows the element's start tag into
+    /// its own, nonce and all.
+    pub fn csp_nonce(&self, element: NodeRef<'gc>) -> String {
+        let Some(data) = self.element_csp_data(element, false) else {
+            return String::new();
+        };
+        if data.duplicate_attributes.get() {
+            return String::new();
+        }
+        let name = element.qualified_name();
+        let script = name.local() == names::local::SCRIPT
+            && (name.namespace() == names::HTML_NAMESPACE
+                || name.namespace() == names::SVG_NAMESPACE);
+        if script {
+            let dangling = |text: &str| {
+                ["<script", "<style", "<link"]
+                    .iter()
+                    .any(|tag| contains_ignore_ascii_case(text, tag))
+            };
+            for index in 0..self.attribute_count(element) {
+                let Some(attribute) = self.attribute_at(element, index) else {
+                    break;
+                };
+                if dangling(&names::get(attribute.name.local))
+                    || dangling(&attribute.value.to_str())
+                {
+                    return String::new();
+                }
+            }
+        }
+        self.nonce(element)
+    }
+
+    /// Whether the elements connected to `document` have their `nonce`
+    /// attributes hidden: it has a policy its response gave it (HTML's
+    /// `HTMLOrSVGElement` "becomes browsing-context connected" steps; a
+    /// document with policies is a frame's, so in a browsing context).
+    /// Asked once for a subtree.
+    pub(crate) fn hides_nonces(&self, document: NodeRef<'gc>) -> bool {
+        self.has_seen(crate::form::NONCES_SEEN)
+            && self
+                .document_content_security_policies(document)
+                .iter()
+                .any(|policy| policy.delivery() == Delivery::Header)
+    }
+
+    /// `element`, connected to a document that `hides_nonces`: its `nonce`
+    /// attribute emptied, its nonce kept (Blink's `HTMLElement::HideNonce`):
+    /// a nonce is no longer where a selector, or script that reads
+    /// attributes, finds it to give to markup it injects.
+    pub(crate) fn hide_nonce(&self, element: NodeRef<'gc>) {
+        let hidden = self
+            .attribute_value_by_id(element, names::local::NONCE)
+            .is_none_or(|value| value.borrow().is_empty());
+        if hidden {
+            return;
+        }
+        let nonce = self.nonce(element);
+        self.set_attribute_numbered(element, names::local::NONCE, "");
+        self.set_nonce(element, &nonce);
+    }
+
+    /// The parser gave `element`, an `<html>` or a `<body>` already in the
+    /// tree, the attributes of a second start tag of it that it lacked
+    /// (Blink's `HTMLConstructionSite::MergeAttributesFromTokenIntoElement`,
+    /// then `HideNonce`): a `nonce` among them is hidden as one connected
+    /// is. Markup injected before a nonced script, a tag left open, gives
+    /// the script's nonce to it so.
+    pub fn attributes_merged(&self, element: NodeRef<'gc>) {
+        if self.is_connected(element) && self.hides_nonces(self.document_of(element)) {
+            self.hide_nonce(element);
+        }
+    }
+
     /// The policies `<meta>`s gave documents since the last time, in
     /// order, taken.
     pub fn take_added_content_security_policies(&self) -> Vec<AddedContentSecurityPolicies> {
         std::mem::take(&mut *self.changes.csp.added.borrow_mut())
+    }
+}
+
+/// `text` has `needle` (ASCII, lowercase) in it, ASCII case-insensitively.
+fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
+    text.as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// `algorithm` as `webcrypto` names it.
+fn digest_algorithm(algorithm: HashAlgorithm) -> webcrypto::HashAlgorithm {
+    match algorithm {
+        HashAlgorithm::Sha256 => webcrypto::HashAlgorithm::Sha256,
+        HashAlgorithm::Sha384 => webcrypto::HashAlgorithm::Sha384,
+        HashAlgorithm::Sha512 => webcrypto::HashAlgorithm::Sha512,
     }
 }
 

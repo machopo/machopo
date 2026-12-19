@@ -45,6 +45,7 @@ const CLASSES_STALE: u32 = 1 << 25;
 pub(crate) const HAS_ID: u32 = 1 << 26;
 
 const AUTOFOCUS_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::AUTOFOCUS);
+const NONCE_ATTRIBUTE: QualifiedName = QualifiedName::plain(names::local::NONCE);
 /// An element's: its data holds its `style` attribute's declarations
 /// (`ElementData::inline_style`), so that a change of the attribute
 /// clears them. Changing an attribute of any other element looks at this
@@ -557,8 +558,9 @@ pub struct ElementData {
     /// own rules match.
     state_dependencies: Cell<u32>,
     /// The line its start tag ends on in its document's markup, where its
-    /// text starts, for a `<style>` the parser made (0: none): where
-    /// DevTools tells its sheet's text is.
+    /// text starts, for a `<script>` or a `<style>` the parser made (0:
+    /// none): where DevTools tells a sheet's text is, and a violation of
+    /// its document's policies by the text.
     pub(crate) parser_line: Cell<u32>,
     /// The line it starts on, for an element the document's parser made
     /// that loads something (0: none), till its load takes it: where
@@ -1505,6 +1507,8 @@ impl<'gc> Cx<'_, 'gc> {
         } else if at.qualified_name() == LINK_ELEMENT {
             // Script that connected a `<link>` asked for its sheet.
             self.element_asked_for_load(at, false);
+        } else {
+            self.style_block_updated(at);
         }
         match self.containing_shadow_root(at) {
             Some(root) => self.shadow_sheets_changed(root),
@@ -1624,6 +1628,13 @@ impl<'gc> Cx<'_, 'gc> {
         let autofocus = self.autofocus_bloom();
         let names = self.has_seen(crate::form::NAMES_SEEN);
         let top_layer = self.has_seen_top_layer();
+        // From the first `nonce` attribute on, in a document with a policy
+        // from its response: the elements with one, their attributes
+        // emptied after the walk (setting one runs its own steps).
+        let nonces = self
+            .hides_nonces(self.document_of(parent))
+            .then(|| crate::bloom::attribute_bloom(names::local::NONCE));
+        let mut hide = Vec::new();
         // Through its hosts' shadow trees too (DOM's "shadow-including"):
         // they are connected; their ids and sheets are their shadow
         // roots', not the document's.
@@ -1644,6 +1655,12 @@ impl<'gc> Cx<'_, 'gc> {
             }
             if steps && self.has_connection_steps(at, autofocus) {
                 self.connection_steps(at);
+            }
+            if let Some(bits) = nonces
+                && at.bloom.get() & bits == bits
+                && self.kind(at) == NodeKind::Element
+            {
+                hide.push(at);
             }
             self.sheet_owner_moved(at, &mut sheets, false);
             // A shadow root connected again: its sheets may have changed
@@ -1691,6 +1708,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if uses {
             self.svg_use_subtree_changed(parent);
+        }
+        for element in hide {
+            self.hide_nonce(element);
         }
     }
 
@@ -1866,6 +1886,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if name == crate::slot::SLOT_ATTRIBUTE || name == crate::slot::NAME_ATTRIBUTE {
             self.slot_name_changed(element, name, old, new);
+        }
+        if name == NONCE_ATTRIBUTE {
+            self.nonce_attribute_changed(element, new);
         }
         if name == crate::slot::NAME_ATTRIBUTE {
             self.name_attribute_changed(element, old);
@@ -2256,6 +2279,14 @@ impl<'gc> Cx<'_, 'gc> {
         if self.owns_style_sheets(element) {
             if name == QualifiedName::plain(names::local::MEDIA) {
                 self.sheet_owner_media_changed(element, new.unwrap_or_default());
+            }
+            // A `<style>` of another type now, or of CSS's again: asked of
+            // its document's policies again (Blink's
+            // `HTMLStyleElement::ParseAttribute`).
+            if name == QualifiedName::plain(names::local::TYPE)
+                && element.qualified_name() != LINK_ELEMENT
+            {
+                self.style_block_updated(element);
             }
             if element.qualified_name() == LINK_ELEMENT {
                 self.element_asked_for_load(element, false);

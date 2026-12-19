@@ -13,6 +13,7 @@
 - `serialize`：版本 1 的緊湊 little-endian `CryptoKey` 二進位編解碼器（`EncodedKey` 於 `Drop` 時以 `zeroize` 清除並在 `Debug` 輸出中遮蔽，`encode_key_data`／`decode_key_data`），供 HTML structured serialization 與 IndexedDB 複用；解碼端嚴格重驗版本、欄位範圍、演算法與金鑰材料一致性並拒絕尾端殘餘 bytes。
 - `CryptoOp`、`CryptoResult`、`CryptoError`、`CryptoErrorKind`、`CryptoJob`：呼叫端同步依 WebIDL 字典順序正規化並複製輸入快照後交給背景執行緒 `CryptoWorker` 的純資料訊息。
 - `execute(op)`：於背景執行緒呼叫 `aws-lc-rs` 執行全部 12 個 `SubtleCrypto` 操作。
+- `digest(algorithm, data)`：同步的 SHA-1／256／384／512，給要在當下得到結果的呼叫端（CSP 的 inline 內容的 hash）；`execute` 的 `digest` 也用它。
 
 ## 測試
 

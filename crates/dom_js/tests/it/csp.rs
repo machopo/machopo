@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dom_api::{DevToolsFrameToken, ScriptEngine};
-use site::csp::{Delivery, Directive, Disposition, Policy, SelfSource, Violation};
+use site::csp::{Blocked, Delivery, Directive, Disposition, Policy, SelfSource, Violation};
 
 use crate::history::Page;
 
@@ -572,7 +572,8 @@ fn found_at_a_redirect(asked: &str, disposition: Disposition) -> Violation {
         effective_directive: Directive::ConnectSrc,
         original_policy: "connect-src 'self'".to_owned(),
         disposition,
-        blocked_url: url::Url::parse(asked).unwrap(),
+        blocked: Blocked::Url(url::Url::parse(asked).unwrap()),
+        sample: String::new(),
         message: "Connecting to 'https://other.test/x' violates the browser's.".to_owned(),
         report_to: None,
         report_uris: Vec::new(),
@@ -852,7 +853,8 @@ fn what_the_browser_found_of_a_frames_navigation_is_told_of_its_parent() {
         effective_directive: Directive::FrameSrc,
         original_policy: "frame-src 'none'".to_owned(),
         disposition: Disposition::Enforce,
-        blocked_url: url::Url::parse(blocked).unwrap(),
+        blocked: Blocked::Url(url::Url::parse(blocked).unwrap()),
+        sample: String::new(),
         message: format!("Framing '{blocked}' violates the browser's.\n"),
         report_to: None,
         report_uris: Vec::new(),
@@ -884,5 +886,371 @@ fn what_the_browser_found_of_a_frames_navigation_is_told_of_its_parent() {
         log(&mut page),
         "true https://other.test frame-src enforce|\
          true https://example.test/child?q frame-src enforce"
+    );
+}
+
+/// `text`, an enforced (or report-only) policy as a response's header
+/// gives it, the page's document's.
+fn header_policy(page: &mut Page, text: &str, disposition: Disposition) {
+    let own = SelfSource::new("https", "example.test", Some(443));
+    let policies: Arc<[Policy]> = [Policy::parse(text, disposition, Delivery::Header, &own)].into();
+    let document = document(page);
+    page.engine.dom_mut().mutate(|cx| {
+        cx.set_document_content_security_policies(document.get(cx.gc), policies);
+    });
+}
+
+/// The page's helpers for inline content: `ran`, what inline scripts ran;
+/// `told`, what the `securitypolicyviolation`s said (their target's name,
+/// `blockedURI`, `effectiveDirective`, `disposition`, `sample`, and where);
+/// `inline` and `style`, an element of the text inserted.
+fn inline_page(url: &str) -> (Page, Told) {
+    let (mut page, told) = page(url);
+    page.eval(
+        "var ran = []; var told = []; \
+         addEventListener('securitypolicyviolation', e => told.push([e.target.nodeName, \
+           e.blockedURI, e.effectiveDirective, e.disposition, JSON.stringify(e.sample), \
+           e.sourceFile, e.lineNumber, e.columnNumber].join(' '))); \
+         function inline(text, nonce, type) { var s = document.createElement('script'); \
+           if (nonce) s.setAttribute('nonce', nonce); if (type) s.type = type; s.text = text; \
+           document.body.appendChild(s); return s; } \
+         function style(text, nonce) { var s = document.createElement('style'); \
+           if (nonce) s.setAttribute('nonce', nonce); s.textContent = text; \
+           s.onerror = () => ran.push('error'); document.body.appendChild(s); return s; } 0",
+    );
+    (page, told)
+}
+
+fn told(page: &mut Page) -> String {
+    page.eval("var was = told.join('|'); told = []; was")
+}
+
+fn ran(page: &mut Page) -> String {
+    page.eval("var was = ran.join(); ran = []; was")
+}
+
+/// An inline script runs only if its document's policy lets it: its
+/// element's nonce, a hash of its text (UTF-8's; SHA-256, -384 or -512),
+/// `'unsafe-inline'` with neither in the list. One refused doesn't run, and fires no `error`: a
+/// `securitypolicyviolation` at it says `inline`, the console as Chromium
+/// says it. A module's too.
+#[test]
+fn an_inline_script_runs_only_as_its_documents_policy_lets_it() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval(
+        "meta(\"script-src 'nonce-abc' \
+           'sha384-chdkw5b6dNk1L/P2uylhlBcNOjp/H3NOOFWTyAR5sHreXMaio04cMBek1BovjwCa' \
+           'sha256-xETDhijO2z32O/iU//UA4rFdF1aW0z4ABLfDyXjgRWQ=' \
+           'sha512-3ghAGikdgBUiYrK8p/4DUM7qj0JWN5j2qjOaJ4VCzJ0U9ChGbmrpRHuQ/dIhj/3PCZ91mhgUcefMpbu6pxy1+A==' \
+           'unsafe-inline'\"); \
+         inline('ran.push(1)', 'abc'); inline('ran.push(2)'); inline('ran.push(3)'); \
+         inline('ran.push(4)', 'def'); inline('ran.push(\"é\")'); \
+         inline('ran.push(6)', 'abc', 'module'); inline('ran.push(7)', '', 'module'); \
+         inline('ran.push(8)'); 0",
+    );
+    turn(&mut page);
+    // A module's runs in a task of its own, after.
+    assert_eq!(ran(&mut page), "1,3,é,8,6");
+    assert_eq!(
+        told(&mut page),
+        ["SCRIPT inline script-src-elem enforce \"\"  0 0"; 3].join("|")
+    );
+    let console = console(&mut page);
+    assert_eq!(console.len(), 3);
+    assert_eq!(
+        console[0],
+        (
+            dom::ConsoleLevel::Error,
+            "Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-abc' 'sha384-chdkw5b6dNk1L/P2uylhlBcNOjp/H3NOOFWTyAR5sHreXMaio04cMBek1BovjwCa' 'sha256-xETDhijO2z32O/iU//UA4rFdF1aW0z4ABLfDyXjgRWQ=' 'sha512-3ghAGikdgBUiYrK8p/4DUM7qj0JWN5j2qjOaJ4VCzJ0U9ChGbmrpRHuQ/dIhj/3PCZ91mhgUcefMpbu6pxy1+A==' 'unsafe-inline''. Note that 'unsafe-inline' is ignored if either a hash or nonce value is present in the source list. The action has been blocked.".to_owned()
+        )
+    );
+    assert_eq!(
+        page.eval("log.filter(l => l.startsWith('error')).length"),
+        "0"
+    );
+}
+
+/// `'strict-dynamic'` lets an inline script that script inserted run, not
+/// one the parser did (that is the parser's, which the nonce is for). A
+/// policy that only reports lets it run and tells, its sample with
+/// `'report-sample'`: its text without the whitespace around it, 40
+/// characters at most.
+#[test]
+fn strict_dynamic_and_report_only_let_an_inline_script_run() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval("meta(\"script-src 'strict-dynamic' 'nonce-abc'\"); inline('ran.push(1)'); 0");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "1");
+    assert_eq!(told(&mut page), "");
+
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(
+        &mut page,
+        "script-src 'none' 'report-sample'",
+        Disposition::Report,
+    );
+    page.eval("inline('\\n  ran.push(1); /* past forty characters, it is cut */  \\n'); 0");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "1");
+    assert_eq!(
+        told(&mut page),
+        "SCRIPT inline script-src-elem report \"ran.push(1); /* past forty characters, i\"  0 0"
+    );
+    assert_eq!(console(&mut page)[0].0, dom::ConsoleLevel::Info);
+}
+
+/// An inline style its document's policy refuses has no sheet, and an
+/// `error` event, each time its text changes and is still refused (as
+/// Chrome, which WPT tests); one of another type is asked nothing. A
+/// nonce, or a hash of its text, lets it be.
+#[test]
+fn an_inline_style_its_policy_refuses_has_no_sheet_and_an_error() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval(
+        "meta(\"style-src 'nonce-abc' 'sha256-SNJDlN1Iy2mnt7DOjQIyDb2LQE6O5PQiSZomcdzawQ4='\"); \
+         var a = style('q {}', 'abc'), b = style('q {}'), c = style('p {}'); 0",
+    );
+    assert_eq!(
+        page.eval("[a.sheet !== null, b.sheet !== null, c.sheet !== null].join()"),
+        "true,false,true"
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "error");
+    assert_eq!(
+        told(&mut page),
+        "STYLE inline style-src-elem enforce \"\"  0 0"
+    );
+    let console = console(&mut page);
+    assert_eq!(
+        console,
+        [(
+            dom::ConsoleLevel::Error,
+            "Applying inline style violates the following Content Security Policy directive 'style-src 'nonce-abc' 'sha256-SNJDlN1Iy2mnt7DOjQIyDb2LQE6O5PQiSZomcdzawQ4=''. Either the 'unsafe-inline' keyword, a hash ('sha256-tkEwFriqLJdxxjcMQ1vSu1PG4/QcbFJwRUvd9tjHLvk='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.".to_owned()
+        )]
+    );
+    // Its text changed: asked again, refused again; the hash's text: let be.
+    page.eval("b.firstChild.data = 'r {}'; 0");
+    assert_eq!(page.eval("String(b.sheet)"), "null");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "error");
+    page.eval("b.firstChild.data = 'p {}'; 0");
+    assert_eq!(page.eval("String(b.sheet !== null)"), "true");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "");
+    told(&mut page);
+    // `textContent` takes its text out, then puts the new in: each change
+    // asks (DOM's "replace all"; Chrome sets a lone text's data instead).
+    page.eval("b.textContent = 'r {}'; 0");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "error,error");
+    // Of another type: no sheet anyway, nothing asked; of CSS's again:
+    // asked.
+    told(&mut page);
+    page.eval("b.type = 'text/plain'; b.textContent = 'z {}'; 0");
+    turn(&mut page);
+    assert_eq!(
+        (ran(&mut page), told(&mut page)),
+        (String::new(), String::new())
+    );
+    page.eval("b.type = 'text/css'; 0");
+    assert_eq!(page.eval("String(b.sheet)"), "null");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "error");
+}
+
+/// A violation by an element that left its document before the event's
+/// task ran is told at the document.
+#[test]
+fn a_violation_by_an_element_gone_is_told_at_its_document() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval("meta(\"style-src 'none'\"); style('p {}').remove(); 0");
+    turn(&mut page);
+    assert_eq!(
+        told(&mut page),
+        "#document inline style-src-elem enforce \"\"  0 0"
+    );
+}
+
+/// An element's nonce is its own (`nonce`): its attribute sets it, script
+/// sets it alone. In a document whose policy came with its response, the
+/// attribute of one connected is emptied, the nonce kept (and counted);
+/// a clone has the nonce. One a `<meta>` gave hides nothing.
+#[test]
+fn a_nonce_is_hidden_from_the_attribute_and_kept() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(&mut page, "script-src 'nonce-abc'", Disposition::Enforce);
+    page.eval(
+        "var s = document.createElement('script'); s.setAttribute('nonce', 'abc'); \
+         s.text = 'ran.push(1)'; var before = [s.getAttribute('nonce'), s.nonce]; \
+         document.body.appendChild(s); var c = s.cloneNode(true); 0",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "1");
+    assert_eq!(
+        page.eval(
+            "[before, s.getAttribute('nonce'), s.nonce, c.getAttribute('nonce'), c.nonce].join('/')"
+        ),
+        "abc,abc//abc//abc"
+    );
+    page.eval("s.nonce = 'def'; 0");
+    assert_eq!(
+        page.eval("[s.getAttribute('nonce'), s.nonce].join('/')"),
+        "/def"
+    );
+    // Script's nonce, with no attribute: counted.
+    page.eval(
+        "var t = document.createElement('script'); t.nonce = 'abc'; t.text = 'ran.push(2)'; \
+               document.body.appendChild(t); 0",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "2");
+    // An SVG element's too.
+    assert_eq!(
+        page.eval(
+            "var g = document.createElementNS('http://www.w3.org/2000/svg', 'g'); \
+                   g.setAttribute('nonce', 'x'); document.body.appendChild(g); \
+                   [g.getAttribute('nonce'), g.nonce].join('/')"
+        ),
+        "/x"
+    );
+
+    // An attribute already empty is left as it is: no mutation record.
+    page.eval(
+        "var records = 0; var e = document.createElement('div'); e.setAttribute('nonce', ''); \
+         new MutationObserver(r => records += r.length).observe(e, { attributes: true }); \
+         document.body.appendChild(e); var f = document.createElement('div'); \
+         f.setAttribute('nonce', 'abc'); \
+         new MutationObserver(r => records += 10 * r.length).observe(f, { attributes: true }); \
+         document.body.appendChild(f); 0",
+    );
+    turn(&mut page);
+    assert_eq!(page.eval("records"), "10");
+
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval("meta(\"script-src 'nonce-abc'\"); var s = inline('ran.push(1)', 'abc'); 0");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "1");
+    assert_eq!(page.eval("s.getAttribute('nonce')"), "abc");
+}
+
+/// A script's nonce counts for nothing if an attribute of it has `<script`,
+/// `<style` or `<link` in its name or value: markup injected before it may
+/// have swallowed its start tag.
+#[test]
+fn a_nonce_of_a_script_an_attribute_may_have_swallowed_counts_for_nothing() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.eval(
+        "meta(\"script-src 'nonce-abc'\"); \
+         inline('ran.push(1)', 'abc').setAttribute('x', 1); \
+         var s = document.createElement('script'); s.setAttribute('nonce', 'abc'); \
+         s.setAttribute('data', 'a<Style'); s.text = 'ran.push(2)'; document.body.appendChild(s); 0",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "1");
+    // An external one's request carries no nonce, and is refused.
+    let sink = crate::fetch::Sink::on(&mut page);
+    page.eval(
+        "var t = document.createElement('script'); t.setAttribute('nonce', 'abc'); \
+         t.setAttribute('data', '<link'); t.src = 'https://other.test/a.js'; \
+         document.body.appendChild(t); 0",
+    );
+    let sent: Vec<String> = sink
+        .take()
+        .into_iter()
+        .map(|sent| match sent {
+            crate::fetch::Sent::Refused(url) => format!("refused {url}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(sent, ["refused https://other.test/a.js"]);
+}
+
+/// A violation by inline content is reported over the network as one of a
+/// URL is, `blockedURI` `inline`; two of different texts at the same place
+/// (here none: script made them) are two reports, the same text again
+/// none more.
+#[test]
+fn inline_violations_are_reported_once_each() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(
+        &mut page,
+        "script-src 'none' 'report-sample'; report-uri /r",
+        Disposition::Enforce,
+    );
+    page.eval("inline('a()'); inline('b()'); inline('a()'); 0");
+    turn(&mut page);
+    let reports: Vec<(String, String, Option<String>)> = page
+        .engine
+        .dom_mut()
+        .take_pending_csp_reports()
+        .into_iter()
+        .map(|report| {
+            (
+                report.fields.blocked_url,
+                report.fields.sample,
+                report.fields.source_file,
+            )
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            ("inline".to_owned(), "a()".to_owned(), None),
+            ("inline".to_owned(), "b()".to_owned(), None),
+        ]
+    );
+}
+
+/// Inline content its document's parser made is told where it is: the
+/// document's URL, the line its start tag ends on, column 1 (the parser
+/// gives no column). A script the parser inserted isn't let be by
+/// `'strict-dynamic'`: the nonce is for it.
+#[test]
+fn inline_content_the_parser_made_is_told_where_it_is() {
+    let mut page = crate::document_write::Page::load(
+        "<!DOCTYPE html><meta http-equiv=content-security-policy \
+         content=\"script-src 'strict-dynamic' 'nonce-abc'; style-src 'none'\">\n\
+         <script nonce=abc>var ran = [], told = []; addEventListener('securitypolicyviolation', \
+           e => told.push([e.target.nodeName, e.sourceFile, e.lineNumber, e.columnNumber].join(' ')));\
+         </script>\n\n<script>ran.push(1)</script><style\n>p {}</style>",
+    );
+    page.tasks();
+    assert_eq!(page.eval("ran.join()"), "");
+    assert_eq!(
+        page.eval("told.join('|')"),
+        "SCRIPT https://example.test/a/ 4 1|STYLE https://example.test/a/ 5 1"
+    );
+}
+
+/// A nonce the parser gives the document's `<body>` or `<html>` with the
+/// attributes of a second start tag of it is hidden as one connected is:
+/// markup injected before a nonced script, the tag left open, would give
+/// the script's nonce to it so, for a selector to find.
+#[test]
+fn a_nonce_the_parser_merges_into_the_body_is_hidden() {
+    let mut page = crate::document_write::Page::new();
+    let own = SelfSource::new("https", "example.test", Some(443));
+    let policies: Arc<[Policy]> = [Policy::parse(
+        "script-src 'nonce-secret'",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    )]
+    .into();
+    page.with_document(|cx, document| {
+        cx.set_document_content_security_policies(document, policies);
+    });
+    page.body(
+        "<!DOCTYPE html><body>\n<body\n<script nonce=\"secret\"></script>\
+         <html\n<script nonce=\"secret\"></script>",
+        true,
+    );
+    page.parse();
+    assert_eq!(
+        page.eval(
+            "[document.body.getAttribute('nonce'), document.body.nonce, \
+              document.documentElement.getAttribute('nonce'), document.documentElement.nonce].join()"
+        ),
+        ",secret,,secret"
     );
 }

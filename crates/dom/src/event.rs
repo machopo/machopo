@@ -1971,6 +1971,7 @@ impl<'gc> Cx<'_, 'gc> {
                 collections: None,
                 named_collections: None,
                 animations: None,
+                csp: None,
             },
         )
     }

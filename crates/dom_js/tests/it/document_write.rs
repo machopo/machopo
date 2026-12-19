@@ -24,7 +24,7 @@ const URL: &str = "https://example.test/a/";
 
 /// A frame's document as its host loads it: its loader given the body a
 /// piece at a time, its parser run as the host's tasks run it.
-struct Page {
+pub(crate) struct Page {
     // Before the engine: the roots drop first.
     _document: dom::NodeRoot,
     engine: Option<Box<dyn ScriptEngine>>,
@@ -34,7 +34,7 @@ struct Page {
 
 impl Page {
     /// A new document, none of its body come yet.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::of_type("text/html")
     }
 
@@ -85,7 +85,7 @@ impl Page {
     }
 
     /// The whole of `html` loaded: parsed as far as it goes.
-    fn load(html: &str) -> Self {
+    pub(crate) fn load(html: &str) -> Self {
         let mut page = Self::new();
         page.body(html, true);
         page.parse();
@@ -96,8 +96,21 @@ impl Page {
         self.engine.as_deref_mut().expect("the engine")
     }
 
+    /// `f` given the DOM and the document.
+    pub(crate) fn with_document<R>(
+        &mut self,
+        f: impl for<'gc> FnOnce(&dom::Cx<'_, 'gc>, dom::NodeRef<'gc>) -> R,
+    ) -> R {
+        let document = &self._document;
+        self.engine
+            .as_deref_mut()
+            .expect("the engine")
+            .dom_mut()
+            .mutate(|cx| f(cx, document.get(cx.gc)))
+    }
+
     /// The body's next piece (`last`: its end).
-    fn body(&mut self, html: &str, last: bool) {
+    pub(crate) fn body(&mut self, html: &str, last: bool) {
         let frame = self.frame;
         let loader = self.engine().document_loader(frame).expect("its loader");
         loader.body_data(html.as_bytes(), last);
@@ -107,7 +120,7 @@ impl Page {
     }
 
     /// The parser run till it stops for something other than its budget.
-    fn parse(&mut self) -> ParseOutcome {
+    pub(crate) fn parse(&mut self) -> ParseOutcome {
         let run = ParseRun {
             budget: &|_| Duration::from_secs(60),
             after_script: Duration::from_secs(60),
@@ -126,7 +139,7 @@ impl Page {
 
     /// The tasks due run, each by its number as the host's scheduler
     /// does (a parser's task runs its parser), till none is.
-    fn tasks(&mut self) {
+    pub(crate) fn tasks(&mut self) {
         let run = ParseRun {
             budget: &|_| Duration::from_secs(60),
             after_script: Duration::from_secs(60),
@@ -166,7 +179,7 @@ impl Page {
     }
 
     /// What the expression `source` gives, as a string.
-    fn eval(&mut self, source: &str) -> String {
+    pub(crate) fn eval(&mut self, source: &str) -> String {
         self.run(&format!(
             "testRunner.reportHarnessResults(String({source}));"
         ));

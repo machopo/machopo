@@ -537,7 +537,8 @@ fn carried(engine: &mut dom_js::V8Engine) -> Vec<(String, String, bool)> {
 /// Policy: its element's nonce, not the parser's (script inserted it); a
 /// module graph's descendants the root's; an `import()` its referencing
 /// script's (a classic one's as it runs, its element's; a module's as
-/// its graph fetched it); a `modulepreload` its link's nonce; an
+/// its graph fetched it); a `modulepreload` its link's nonce (not its
+/// attribute, which may have been hidden); an
 /// `import()` from a script with no element (an event handler's) neither.
 #[test]
 fn a_scripts_requests_carry_its_nonce_and_parser_metadata() {
@@ -555,7 +556,13 @@ fn a_scripts_requests_carry_its_nonce_and_parser_metadata() {
          l.rel = 'modulepreload';
          l.href = 'pre.mjs';
          l.setAttribute('nonce', 'ghi');
-         document.body.appendChild(l);",
+         document.body.appendChild(l);
+         const m = document.createElement('link');
+         m.rel = 'modulepreload';
+         m.href = 'pre2.mjs';
+         m.setAttribute('nonce', 'x');
+         m.nonce = 'jkl';
+         document.body.appendChild(m);",
     );
     let roots = fetches(&mut engine);
     let of = |url: &str| {
@@ -571,11 +578,12 @@ fn a_scripts_requests_carry_its_nonce_and_parser_metadata() {
             fetch.request.metadata.parser_inserted,
         )
     };
-    assert_eq!(roots.len(), 4);
+    assert_eq!(roots.len(), 5);
     assert_eq!(metadata("c.js"), ("abc".to_owned(), false));
     assert_eq!(metadata("m.mjs"), ("def".to_owned(), false));
     assert_eq!(metadata("p.js"), (String::new(), false));
     assert_eq!(metadata("pre.mjs"), ("ghi".to_owned(), false));
+    assert_eq!(metadata("pre2.mjs"), ("jkl".to_owned(), false));
 
     // The module's import and its `import()` carry its root's.
     module_fetched(

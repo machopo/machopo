@@ -7,7 +7,7 @@
 //! stopped at runs, so a sheet before it blocks it) and as the host asks
 //! (`ScriptEngine::send_sheet_fetches`, after a task).
 
-use dom::{Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentSheet, names};
+use dom::{Dom, NodeId, NodeRef, NodeRoot, ScriptCors, SentSheet};
 
 use crate::{DevToolsFrameToken, FrameId, FrameLayout, LoadSink};
 
@@ -76,10 +76,7 @@ pub fn send_sheet_fetches(
                         id: cx.node_id(at),
                         href,
                         cors,
-                        nonce: cx
-                            .attribute_value_by_id(at, names::local::NONCE)
-                            .map(|value| value.borrow().to_str().into_owned())
-                            .unwrap_or_default(),
+                        nonce: cx.nonce(at),
                         blocks_nothing: in_shadow || cx.is_alternate_stylesheet(at),
                         parser_inserted: cx.script_flags(at).parser_inserted,
                         media: cx

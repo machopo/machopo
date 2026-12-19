@@ -374,7 +374,7 @@ fn the_document_parser_notes_where_styles_start() {
         styles.push(made);
         styles
             .into_iter()
-            .map(|style| cx.style_parser_line(style))
+            .map(|style| cx.text_parser_line(style))
             .collect()
     });
     assert_eq!(lines, [Some(2), Some(6), None, None]);
@@ -570,4 +570,165 @@ fn a_srcdoc_document_is_never_quirks_for_lack_of_a_doctype() {
         let mode = host.dom.read(|cx| cx.quirks_mode(document.get(cx.gc)));
         assert_eq!(mode, expected, "srcdoc: {srcdoc}");
     }
+}
+
+/// A document with a window, its policy what `<meta>` the markup gives
+/// it, its parser fed `chunks` one run each: what `look` finds after each
+/// run, then after the parse.
+fn parse_in_runs<T>(
+    chunks: &[&str],
+    look: impl for<'gc> Fn(&dom::Cx<'_, 'gc>, dom::NodeRef<'gc>) -> T,
+) -> Vec<T> {
+    use html::parser::Parser;
+    let mut host = TestHost::new();
+    let document = host.dom.mutate(|cx| {
+        let document = cx.create_document(true);
+        cx.create_window(document);
+        cx.root(document)
+    });
+    let mut parser = Parser::<TestHost>::new(&host.dom, &document);
+    let mut seen = Vec::new();
+    for chunk in chunks {
+        parser.push(chunk);
+        let (_, back) = parser.resume(host);
+        host = back;
+        seen.push(host.dom.read(|cx| look(cx, document.get(cx.gc))));
+    }
+    host = parser.finish(host);
+    seen.push(host.dom.read(|cx| look(cx, document.get(cx.gc))));
+    drop(document);
+    seen
+}
+
+/// Whether the elements `ids` name have a sheet.
+fn sheets<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>, ids: &[&str]) -> String {
+    ids.iter()
+        .map(|id| match cx.element_by_id(document, id) {
+            Some(style) if cx.owner_sheet(style).is_some() => "sheet",
+            Some(_) => "none",
+            None => "-",
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// In a document with a policy, a `<style>` the parser makes has no sheet
+/// till the parser is done with its text (what it put in so far isn't all
+/// of it), then its text is asked of the policy: a nonce or a hash of all
+/// of it lets it be, nothing else. Without a policy, a `<style>` has its
+/// sheet of the text so far, as before.
+#[test]
+fn a_parsers_style_is_asked_of_its_documents_policy_once_its_text_is_in() {
+    let seen = parse_in_runs(
+        &[
+            "<!DOCTYPE html><head><meta http-equiv=content-security-policy \
+             content=\"style-src 'nonce-abc' 'sha256-SNJDlN1Iy2mnt7DOjQIyDb2LQE6O5PQiSZomcdzawQ4='\">\
+             <style id=a nonce=abc>p {",
+            "}</style><style id=b>p {}</style><style id=c>q {}</style><style id=d type=text/plain>q {}",
+            "</style>",
+        ],
+        |cx, document| sheets(cx, document, &["a", "b", "c", "d"]),
+    );
+    assert_eq!(
+        seen,
+        [
+            "none - - -",
+            "sheet sheet none none",
+            "sheet sheet none none",
+            "sheet sheet none none"
+        ]
+    );
+    let seen = parse_in_runs(
+        &["<!DOCTYPE html><style id=a>p {", "}</style>"],
+        |cx, document| sheets(cx, document, &["a"]),
+    );
+    assert_eq!(seen, ["sheet", "sheet", "sheet"]);
+}
+
+/// The nonce of an element whose start tag had an attribute twice, or, a
+/// script's, an attribute whose name or value has `<script`, `<style` or
+/// `<link` in it, counts for nothing; it is still its nonce. One a
+/// fragment's parser makes too.
+#[test]
+fn a_nonce_of_an_element_markup_may_have_swallowed_counts_for_nothing() {
+    let mut dom = Dom::new();
+    let document = html::parser::parse_document(
+        &mut dom,
+        "<!DOCTYPE html><script id=a nonce=abc></script>\
+         <script id=b nonce=abc nonce=def></script>\
+         <script id=c nonce=abc data=\"x<STYLE\"></script>\
+         <script id=d nonce=abc a<sCript=1></script>\
+         <script id=e nonce=abc data=\"<link rel\"></script>\
+         <style id=f nonce=abc data=\"<script\"></style>\
+         <style id=g nonce=abc id=h></style>",
+        true,
+    );
+    let nonces: Vec<String> = dom.read(|cx| {
+        let document = document.root().get(cx.gc);
+        ["a", "b", "c", "d", "e", "f", "g"]
+            .iter()
+            .map(|id| {
+                let element = cx.element_by_id(document, id).unwrap();
+                format!("{}/{}", cx.nonce(element), cx.csp_nonce(element))
+            })
+            .collect()
+    });
+    assert_eq!(
+        nonces,
+        ["abc/abc", "abc/", "abc/", "abc/", "abc/", "abc/abc", "abc/"]
+    );
+    drop(document);
+
+    let shared = crate::harness::dom();
+    let (div, _) = context(&shared, QuirksMode::NoQuirks);
+    let fragment = html::parser::parse_fragment(
+        &mut shared.borrow_mut(),
+        &div,
+        "<style nonce=abc nonce=def></style><style nonce=abc></style>",
+        true,
+    );
+    let nonces: Vec<String> = shared.borrow_mut().read(|cx| {
+        let first = cx.first_child(fragment.root().get(cx.gc)).unwrap();
+        let second = cx.next_sibling(first).unwrap();
+        [first, second]
+            .into_iter()
+            .map(|style| cx.csp_nonce(style))
+            .collect()
+    });
+    assert_eq!(nonces, ["", "abc"]);
+}
+
+/// The document's parser notes the line a `<script>`'s start tag ends on,
+/// where its text starts, as a `<style>`'s: a violation by its text is
+/// told there.
+#[test]
+fn the_document_parser_notes_where_scripts_start() {
+    let mut dom = Dom::new();
+    let document = html::parser::parse_document(
+        &mut dom,
+        "<!DOCTYPE html>\n<script>a()</script>\n\n<script\n src=x></script>",
+        false,
+    );
+    let lines: Vec<Option<u32>> = dom.read(|cx| {
+        let document = document.root().get(cx.gc);
+        let mut lines = Vec::new();
+        let mut at = cx.first_child(document);
+        while let Some(node) = at {
+            if cx.is_html_script(node) {
+                lines.push(cx.text_parser_line(node));
+            }
+            at = cx.first_child(node).or_else(|| {
+                let mut up = Some(node);
+                while let Some(here) = up {
+                    if let Some(next) = cx.next_sibling(here) {
+                        return Some(next);
+                    }
+                    up = cx.parent(here);
+                }
+                None
+            });
+        }
+        lines
+    });
+    assert_eq!(lines, [Some(2), Some(5)]);
 }

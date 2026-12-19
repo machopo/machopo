@@ -1096,20 +1096,45 @@ pub struct FetchMetadata {
     pub parser_inserted: bool,
 }
 
-/// A request a policy refuses (CSP3's violation): what the console, the
-/// `securitypolicyviolation` event and a report say of it.
+/// What a violation refused (CSP3's violation's resource; Blink's
+/// `ContentSecurityPolicyViolationType`): a request's URL, or inline
+/// content, which `blockedURI` names `inline`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocked {
+    /// The URL asked for before any redirect, so that where a redirect
+    /// led isn't told to the page.
+    Url(Url),
+    Inline,
+}
+
+impl Blocked {
+    /// The URL refused, for a request's violation.
+    #[must_use]
+    pub fn url(&self) -> Option<&Url> {
+        match self {
+            Self::Url(url) => Some(url),
+            Self::Inline => None,
+        }
+    }
+}
+
+/// A request or inline content a policy refuses (CSP3's violation): what
+/// the console, the `securitypolicyviolation` event and a report say of
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
-    /// The directive the request was asked of (`effectiveDirective`), not
-    /// the one it fell back to.
+    /// The directive the request or the content was asked of
+    /// (`effectiveDirective`), not the one it fell back to.
     pub effective_directive: Directive,
     /// The policy's text (`originalPolicy`).
     pub original_policy: String,
     /// Whether the policy refuses the request or only tells of it.
     pub disposition: Disposition,
-    /// The URL asked for before any redirect: what `blockedURI` is made
-    /// of, so that where a redirect led isn't told to the page.
-    pub blocked_url: Url,
+    /// What `blockedURI` is made of.
+    pub blocked: Blocked,
+    /// The start of the content refused (`sample`), if the directive that
+    /// governed has `'report-sample'`; empty otherwise, and for a URL.
+    pub sample: String,
     /// What the console is told, as Chromium words it.
     pub message: String,
     /// Parsed `report-to` endpoint name on the triggering policy, if any.
@@ -1270,7 +1295,8 @@ pub fn violations_of_request(
                 effective_directive: effective,
                 original_policy: policy.text.clone(),
                 disposition: policy.disposition,
-                blocked_url: before_redirects.clone(),
+                blocked: Blocked::Url(before_redirects.clone()),
+                sample: String::new(),
                 message: url_violation_message(policy, effective, &refusal, note, url),
                 report_to: policy.report_to().map(str::to_owned),
                 report_uris: policy.effective_report_uris().to_vec(),
@@ -1335,7 +1361,8 @@ pub fn violations_of_navigation(
                 original_policy: policy.text.clone(),
                 disposition: policy.disposition,
                 message: navigation_violation_message(policy, effective, &refusal, &blocked_url),
-                blocked_url: blocked_url.clone(),
+                blocked: Blocked::Url(blocked_url.clone()),
+                sample: String::new(),
                 report_to: policy.report_to().map(str::to_owned),
                 report_uris: policy.effective_report_uris().to_vec(),
             })
@@ -1417,13 +1444,223 @@ pub fn violations_of_form_action(policies: &[Policy], url: &Url) -> Vec<Violatio
                 effective_directive: effective,
                 original_policy: policy.text.clone(),
                 disposition: policy.disposition,
-                blocked_url: url.clone(),
+                blocked: Blocked::Url(url.clone()),
+                sample: String::new(),
                 message: url_violation_message(policy, effective, &refusal, None, url),
                 report_to: policy.report_to().map(str::to_owned),
                 report_uris: policy.effective_report_uris().to_vec(),
             })
         })
         .collect()
+}
+
+/// What inline content is (CSP3's type for "should element's inline type
+/// behavior be blocked"; Blink's `ContentSecurityPolicy::InlineType`): a
+/// `<script>`'s text, classic or module, or a `<style>`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineType {
+    Script,
+    Style,
+}
+
+impl InlineType {
+    /// The directive it is asked of (CSP3's "effective directive for
+    /// inline checks").
+    #[must_use]
+    pub const fn directive(self) -> Directive {
+        match self {
+            Self::Script => Directive::ScriptSrcElem,
+            Self::Style => Directive::StyleSrcElem,
+        }
+    }
+
+    /// Whether `'strict-dynamic'` makes `'unsafe-inline'` count for nothing
+    /// for it (CSP3's "does a source list allow all inline behavior for
+    /// type", which looks at the type, not at the directive that governs).
+    const fn is_script(self) -> bool {
+        matches!(self, Self::Script)
+    }
+
+    /// How Chromium's console message of its violation starts
+    /// (`CheckInlineAndReportViolation`).
+    const fn console_what(self) -> &'static str {
+        match self {
+            Self::Script => "Executing inline script",
+            Self::Style => "Applying inline style",
+        }
+    }
+}
+
+/// Inline content to be asked of a document's policies, with what its
+/// element carries for them.
+#[derive(Debug, Clone, Copy)]
+pub struct InlineCheck<'a> {
+    pub kind: InlineType,
+    /// The element's nonce as the check counts it (CSP3's "is element
+    /// nonceable?" said yes): empty for none.
+    pub nonce: &'a str,
+    /// Whether the HTML parser inserted the element (`'strict-dynamic'`
+    /// lets a `<script>` it didn't run, as Blink has it).
+    pub parser_inserted: bool,
+    /// The content's digests, one of each algorithm
+    /// [`inline_hash_algorithms`] named.
+    pub digests: &'a [Hash],
+    /// The content: what `sample` starts with.
+    pub source: &'a str,
+}
+
+/// The most characters of the content a violation's `sample` has (CSP3's
+/// "obtain the blocked sample"; Blink's `kMaxSampleLength`).
+pub const MAX_SAMPLE_CHARS: usize = 40;
+
+/// The algorithms of the hash sources the directives that govern `kind`
+/// in `policies` have, in order and once each (Blink's
+/// `hash_algorithms_used_`): those of the content's digests the check
+/// needs, none if no policy has a hash.
+#[must_use]
+pub fn inline_hash_algorithms(policies: &[Policy], kind: InlineType) -> Vec<HashAlgorithm> {
+    let mut algorithms: Vec<HashAlgorithm> = policies
+        .iter()
+        .filter_map(|policy| policy.governing(kind.directive()))
+        .flat_map(|governing| governing.list.hashes.iter().map(|hash| hash.algorithm))
+        .collect();
+    algorithms.sort_unstable();
+    algorithms.dedup();
+    algorithms
+}
+
+/// The violations of `policies` by inline content, one for each policy
+/// whose directive that governs it doesn't let it be (CSP3's "should
+/// element's inline type behavior be blocked by Content Security Policy?";
+/// Blink's `ContentSecurityPolicy::AllowInline`). The content is refused
+/// if one of them [`Violation::blocks`]. `sha256` gives its SHA-256
+/// digest, for a message to tell, called at most once and only for a
+/// violation whose policy has no `sha256` hash among `check.digests`.
+#[must_use]
+pub fn violations_of_inline(
+    policies: &[Policy],
+    check: &InlineCheck<'_>,
+    sha256: impl FnOnce() -> Vec<u8>,
+) -> Vec<Violation> {
+    let effective = check.kind.directive();
+    let mut sha256 = Some(sha256);
+    let mut hash_text = None;
+    let mut violations = Vec::new();
+    for policy in policies {
+        let Some(governing) = policy.governing(effective) else {
+            continue;
+        };
+        if inline_allowed(governing.list, check) {
+            continue;
+        }
+        let hash = hash_text.get_or_insert_with(|| {
+            let digest = check
+                .digests
+                .iter()
+                .find(|digest| digest.algorithm == HashAlgorithm::Sha256)
+                .map(|digest| digest.digest.clone())
+                .or_else(|| sha256.take().map(|sha256| sha256()))
+                .unwrap_or_default();
+            format!(
+                "sha256-{}",
+                base64::engine::general_purpose::STANDARD.encode(digest)
+            )
+        });
+        violations.push(Violation {
+            effective_directive: effective,
+            original_policy: policy.text.clone(),
+            disposition: policy.disposition,
+            blocked: Blocked::Inline,
+            sample: if governing.list.reports_sample() {
+                blocked_sample(check.source)
+            } else {
+                String::new()
+            },
+            message: inline_violation_message(policy, check.kind, &governing, hash),
+            report_to: policy.report_to().map(str::to_owned),
+            report_uris: policy.effective_report_uris().to_vec(),
+        });
+    }
+    violations
+}
+
+/// Whether `list` lets the inline content be (CSP3's "does element match
+/// source list for type and source?"; Blink's `CheckHashAgainstPolicy`,
+/// then `CSPDirectiveListAllowInline`): a digest of the content its
+/// hashes have; the element's nonce; for a `<script>` the parser didn't
+/// insert, `'strict-dynamic'` (Blink's, not CSP3's); `'unsafe-inline'`,
+/// unless the list has a nonce or a hash (or, for a script,
+/// `'strict-dynamic'`), which it is the fallback of.
+fn inline_allowed(list: &SourceList, check: &InlineCheck<'_>) -> bool {
+    if check
+        .digests
+        .iter()
+        .any(|digest| list.hashes.contains(digest))
+    {
+        return true;
+    }
+    if list.allows_nonce(check.nonce) {
+        return true;
+    }
+    if check.kind == InlineType::Script && list.allow_dynamic && !check.parser_inserted {
+        return true;
+    }
+    list.allow_inline
+        && list.nonces.is_empty()
+        && list.hashes.is_empty()
+        && !(check.kind.is_script() && list.allow_dynamic)
+}
+
+/// `source`'s start as a violation's `sample` tells it (CSP3's "obtain the
+/// blocked sample"; Blink's `GatherSecurityPolicyViolationEventData`):
+/// without its whitespace before and after, its first
+/// [`MAX_SAMPLE_CHARS`] characters.
+fn blocked_sample(source: &str) -> String {
+    source
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .chars()
+        .take(MAX_SAMPLE_CHARS)
+        .collect()
+}
+
+/// What Chromium's `CheckInlineAndReportViolation` tells the console of
+/// inline content of `kind` that `refusal`, the directive governing it in
+/// `policy`, refused, `hash` being what its digest would be as a source.
+fn inline_violation_message(
+    policy: &Policy,
+    kind: InlineType,
+    refusal: &Refusal<'_>,
+    hash: &str,
+) -> String {
+    let list = refusal.list;
+    let mut message = format!(
+        "{} violates the following Content Security Policy directive '{} {}'.",
+        kind.console_what(),
+        refusal.directive.name(),
+        refusal.value,
+    );
+    if list.allow_inline && (!list.nonces.is_empty() || !list.hashes.is_empty()) {
+        message.push_str(
+            " Note that 'unsafe-inline' is ignored if either a hash or nonce value is present in the source list.",
+        );
+    } else {
+        message.push_str(&format!(
+            " Either the 'unsafe-inline' keyword, a hash ('{hash}'), or a nonce ('nonce-...') is required to enable inline execution."
+        ));
+        if refusal.directive == Directive::DefaultSrc {
+            message.push_str(&format!(
+                " Note also that '{}-src' was not explicitly set, so 'default-src' is used as a fallback.",
+                if kind.is_script() { "script" } else { "style" },
+            ));
+        }
+    }
+    message.push_str(match policy.disposition {
+        Disposition::Enforce => " The action has been blocked.",
+        Disposition::Report => {
+            " The policy is report-only, so the violation has been logged but no further action has been taken."
+        }
+    });
+    message
 }
 
 /// What Chromium adds to a violation's message when `'strict-dynamic'`

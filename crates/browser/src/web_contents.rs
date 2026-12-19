@@ -16473,7 +16473,10 @@ mod tests {
                     effective_directive: site::csp::Directive::FrameSrc,
                     original_policy: "frame-src 'none'".to_owned(),
                     disposition: site::csp::Disposition::Enforce,
-                    blocked_url: url::Url::parse("https://b.example/").unwrap(),
+                    blocked: site::csp::Blocked::Url(
+                        url::Url::parse("https://b.example/").unwrap(),
+                    ),
+                    sample: String::new(),
                     message: "Framing".to_owned(),
                     report_to: None,
                     report_uris: Vec::new(),

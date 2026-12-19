@@ -639,6 +639,9 @@ pub struct NodeRareData {
     /// An element's CSS animations and transitions, once it has had one
     /// (`animations`).
     pub(crate) animations: Member<animations::ElementAnimationsData>,
+    /// An element's nonce, and whether its start tag had an attribute
+    /// twice, once it has either (`csp`).
+    pub(crate) csp: Member<csp::ElementCspData>,
 }
 
 /// A template's contents' data (Blink's `TemplateContentDocumentFragment`):
@@ -3942,6 +3945,7 @@ impl<'gc> Cx<'_, 'gc> {
                 self.input_cloned(node, copy);
                 self.textarea_cloned(node, copy);
                 self.script_cloned(node, copy);
+                self.nonce_cloned(node, copy);
                 self.option_cloned(node, copy);
                 if deep
                     && let (Some(from), Some(to)) =

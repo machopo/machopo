@@ -351,7 +351,7 @@ impl CssAgent {
                         let (start_line, start_column) = owner
                             .filter(|_| inline)
                             .and_then(|owner| {
-                                let line = cx.style_parser_line(owner)?;
+                                let line = cx.text_parser_line(owner)?;
                                 text_position(markup?, line, &text)
                             })
                             .unwrap_or((0, 0));

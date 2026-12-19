@@ -40,6 +40,9 @@ pub struct CspDedupKey {
     pub source_file: Option<String>,
     pub line_number: Option<u32>,
     pub column_number: Option<u32>,
+    /// Inline content's: two refused at the same place (none, or the same
+    /// line: the parser's column isn't told) are told apart by their text.
+    pub sample: String,
 }
 
 /// Typed payload of a [`ReportBody`] (extensible for CSP and COEP bodies).
