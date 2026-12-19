@@ -1,0 +1,159 @@
+# RFC 0246：child 之間的通道
+
+- 開始日期：2026-12-19
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 3 條）
+- 細節：`details.md`
+- 進度和驗收：`progress.md`
+
+## 摘要
+
+[RFC 0245](../0245-gpu-process-roadmap/README.md) 路線圖的 C。`ipc` 的通道現在只在 host（Browser）和它的每個 child 之間，child 之間的訊息都經過 host。這份讓 host 建一條通道、把兩端各放進一則訊息交給它的兩個 child，兩個 child 從此直接講話；其中一端是能附 handle 的一端（建共用記憶體的那一端），另一端不是，和 host 對 child 的通道一樣。GPU process 之後就用它接每個 renderer（RFC 0245 的已決定的事項第 3 條），這份只做 `ipc` 這一層，不動 `browser` 和 `renderer`。
+
+通道的一端是訊息裡的一個值（照「檔案跟著訊息走」的做法），不是核心的 control 訊息（已決定的事項第 1 條）：核心的協定不變，改的是 codec 認得一種新的值、平台層多兩個函式、`soundness.md` 多一種信任。分三個階段，一個平台一個，都在 Linux 的機器上寫，macOS 和 Windows 的測試到那個平台的機器上跑過才算做完（第 3 條）。
+
+## 動機
+
+現況（`details.md` 的「現在的樣子」）：
+
+- 通道只在 host 和 child 之間。child 拿它那一端只有啟動時那一次（Linux 是環境變數指的 fd，macOS 是 rendezvous，Windows 是繼承的 handle）。
+- child 之間要講話有兩條路：訊息由 host 轉送；大的內容寫進通道（lane）的 region，host 轉送時只帶編號。每一則訊息都經過 host 的 IO thread。
+- 跟著訊息走的 handle 只有兩種：region 和開著的檔案；只有 host 附得了。
+
+GPU process 要收每個 renderer 的 frame、回 `BeginFrame`，之後還有 GPU raster 和 WebGPU 的指令。這些經過 Browser 的 IO thread 的話，它忙時畫面跟著慢；三家都讓 renderer 直連 GPU process（[RFC 0245 讀三家原始碼的結果](../0245-gpu-process-roadmap/details.md)）。
+
+目標：
+
+1. host 能建一條通道，把兩端交給它的兩個 child，在它們啟動之後的任何時候（GPU process 重開時，現有的 renderer 要拿到新的通道）。
+2. 拿到「能附 handle 的一端」的 child 在那條通道上做 host 現在做的事：建 region、附 handle、把對方的每個位元組當成惡意的。拿到另一端的 child 和現在的 child 一樣。
+3. `soundness.md` 的 G1 到 G11 在這種通道上照樣成立，寫明哪幾條的論證變了；「信任誰」多一種關係。
+4. 三個平台都做；每個平台的測試在那個平台上跑過才算那個階段做完。
+
+**不在範圍內**（已決定的事項第 2 條）：
+
+- child 往 host 附 handle（GPU process 把 dmabuf、IOSurface 交給 Browser）：那是 GPU process 和多層 OS layer 那兩份要的，不是 child 之間的通道。
+- child 自己建通道、交給別人；兩個 child 之間的通道（lane）不經過 host 就開。
+- `browser`、`renderer`、`viz` 怎麼用它：GPU process 那一份。
+- 互不信任的兩端之間的通道（兩個 renderer 直連）。
+
+要解決的 `docs/limitations.md` 裡的限制：無（現在沒有東西需要 child 之間的通道）。
+
+## 設計概要
+
+從用 `ipc` 的人的角度（之後的 GPU process）：
+
+```rust
+// host（Browser）：兩個都是它的 child
+let (attaching, plain) = ipc::channel_end::pair(&to_gpu, &to_renderer)?;
+to_gpu.send(destination, &ConnectClient { client, end: attaching })?;
+to_renderer.send(destination, &ConnectGpu { end: plain })?;
+
+// GPU process：收到訊息的值裡就是它的那一端
+let ConnectClient { client, end } = received.decode()?;
+let (link, endpoint) = ipc::endpoint::endpoint(end.into_channel()?, Config {
+    may_attach: true,
+    peer_may_attach: false,
+    ..config
+});
+io.join(endpoint, handler);
+
+// renderer：一樣，設定是不能附的一端
+let ConnectGpu { end } = received.decode()?;
+let (link, endpoint) = ipc::endpoint::endpoint(end.into_channel()?, Config {
+    may_attach: false,
+    peer_may_attach: true,
+    ..config
+});
+io.join(endpoint, handler);
+```
+
+- 之後這條通道和 host 對 child 的通道沒有差別：`send`、region、data pipe、`SharedBuffer` 都照舊，GPU process 站在 host 的位置。
+- 一端只能送一次、只能變成一條通道一次。沒送出去、或收的 process 沒拿就結束了，另一端聽到「對方不在了」。
+- 不能附的一端在這條通道上附 handle 是壞訊息（現在的規則）。所以哪個 child 能附，是 host 給它哪一種端、加上收的一端的設定決定的，renderer 自己改設定沒有用。
+- host 對兩個 child 的通道照常在；兩條通道之間沒有先後，上層要自己處理（那是用它的那一份的事）。
+
+## 詳細設計
+
+細節在 `details.md`；這裡是大意。
+
+### 值和 codec
+
+- `ChannelEnd`（新的模組 `channel_end`）：包著平台的通道的一端，不能複製。序列化時經過 thread-local 交給這條通道的 codec（和 `ReadOnlyFile`、data pipe 的 `Consumer` 一樣的做法，照 I9、I12 的規則：只在同一條 thread 的同一次序列化或解碼裡交接），codec 把它的 handle 放進訊息的 handle 裡，payload 寫的是第幾個；別的 serializer 被拒絕。和檔案不同的是送出去就不是這一端的了。
+- 只有能附 handle 的一端送得了（`Config::may_attach`），另一端送是 `SendError::Refused`。收的一端照值說的把那幾個 handle 變成 `ChannelEnd`；handle 不是通道的一端時是壞訊息（現有的 `Rejected`）。
+- G3 的說法改成：每個 handle 最多變成值裡的一個檔案或通道的一端的一部分，沒被拿走的跟著訊息關掉。
+
+### 平台層
+
+`Platform` 多兩個函式（照 `send_file`、`file` 的樣子）：一端變成要附的 handle，和收到的 handle 變回一端。host 另有一個建一對的函式，要兩條通道當參數（平台要的東西在它們身上：macOS 是對方是誰，Windows 是 child 的 process handle）。
+
+| 平台 | 一端是什麼 | 怎麼交 | 收的一端怎麼確認 |
+| --- | --- | --- | --- |
+| Linux | 一對 Unix stream socket 的一個 fd | 跟著訊息的 `SCM_RIGHTS` | 是 `AF_UNIX` 的 stream socket（`inherited` 現在的檢查） |
+| macOS | 一個 receive right 加一個通往對方的 send right | 兩個 right 跟著訊息（訊息層已經搬得動 receive right，通道層的 handle 現在只有 send right，要改） | right 的種類和個數；對方是誰由 host 說，第一則訊息之後記下 audit token（現在的做法） |
+| Windows | named pipe 的一端；能附的那一端另外要對方的 process handle（只有 `PROCESS_DUP_HANDLE`）才能把 handle 複製過去 | host 複製進 child，數值寫在表頭（現在的做法） | 是 pipe（`inherited` 現在的檢查） |
+
+Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows 上能附的那一端怎麼附 handle」，第 3 階段開始時定）。
+
+### `soundness.md`
+
+- 「信任誰」多一條：**拿到不能附的一端的 child 信任拿到能附的一端的 child**，像 child 信任 host（I5 的那幾處現在也對它成立）；反過來不信任。兩個 child 都信任 host 給的那一端是對的。
+- K4（對方不在了一定會知道）、K5（通道的另一端只有對方）在「一端曾經在訊息裡」的情況下重新論證：一端在 host 手上、在路上、在收的 process 手上，三個時候各是誰拿著（`details.md` 的「一端在路上的時候」）。
+- I7（一條通道只有一條 thread 讀）：收到的一端只能變成通道一次、加入一個迴圈一次（現在的規則）。
+- 核心的協定（訊息、順序、region、data pipe）不變，TLA+ 的模型不用改；牽線是兩則普通的訊息。
+
+### 測試
+
+- **跨 process**（`crates/ipc/tests/it/process_channel.rs`，三個平台共用）：host 加兩個 child，一個拿能附的一端。兩個 child 互送訊息（小的、放進 region 的、data pipe）；拿能附的一端的建 region、另一個只能讀或只能寫它給的；不能附的一端附 handle 是壞訊息、只關那一條；一個 child 結束或被 kill，另一個聽到、host 的通道照常；一端沒送出去、或收的 child 沒拿就結束，另一端聽到；host 結束時兩個 child 都聽到（各自和 host 的通道）；不是通道的 handle（檔案）變不成一端。
+- **每個平台自己的**（`linux_channel.rs`、`mach_channel.rs`、`windows_channel.rs`）：一端跟著訊息過去之後送的一方手上沒有；收到的一端的檢查。
+- **codec 和端點**：`ChannelEnd` 只被這條通道的 codec 序列化、只送一次、不能附的一端送不出去（照 `file_in_message.rs` 的樣子）；`endpoint` fuzzer 的輸入加上這種 handle（沒有權限的一端留不下 handle 的性質照舊）。
+- **Miri**：核心和 codec 的單元測試照舊在 Miri 底下。
+- **mutation test**：每個階段新的檢查。
+- **量測**：`bench.py ipc --against` 確認現有的路沒有變慢；另外量一次「兩個 child 直連」和「經過 host 轉送」同一串訊息的延遲和吞吐量，補上 RFC 0245 第 3 條當時沒有的數字（寫進 `progress.md`，不改那一條的決定）。
+- 只靠審查的：K5 對「同一個使用者的其他 process」的部分（現有的缺口，不變）。
+
+### 分階段
+
+1. **核心和 Linux**：`ChannelEnd`、codec、`Platform` 的兩個函式、Linux 的實作、共用的跨 process 測試、fuzzer、`soundness.md`、量測。macOS 和 Windows 先回「這個平台沒有」（送不出去），測試在那兩個平台上略過。
+2. **macOS**：通道層的 handle 改成收得下 receive right；建一對、交接、認對方。
+3. **Windows**：pipe 的一端當 handle；能附的那一端怎麼附 handle（待決定）。
+
+每個階段開始前只定那一階段的事。第 2、3 階段的程式可以在 Linux 上寫、對那個 target 做型別檢查（`cargo check --target`，2026-12-19 試過兩個 target 都過），但測試要在那個平台上跑過（已決定的事項第 3 條）。
+
+## 缺點
+
+- **信任多一層**：拿到不能附的一端的 child（renderer）把另一個 child（GPU process）當成 host 一樣信任。被攻破的 GPU process 能讓 renderer 出記憶體錯誤（RFC 0245 第 3 條已經接受）。
+- **一個 child 有兩條通道**：它們之間沒有先後。現在「所有東西都經過 Browser」給的全域順序，直連之後沒有。
+- **平台層多三份要審查的程式**，其中 macOS 和 Windows 的 CI 不跑（`crates/ipc/soundness.md` 的「還守不住的」）。
+- **Windows 上不管選哪個做法都有代價**：給 GPU process `PROCESS_DUP_HANDLE` 等於讓它完全控制 renderer；由 Browser 代做要多一段協定。
+
+## 理由和其他做法
+
+- **核心多一種 control 訊息**（像通道（lane）的 `open_lane`：host 呼叫 `connect(&a, &b)`，核心自己送給兩邊，child 那邊由 handler 收到新的通道）。不選（已決定的事項第 1 條）：核心的協定和 TLA+ 的模型都要改；值的做法只動 codec，而且上層本來就要送一則訊息說這條通道是給誰的。
+- **經過 host 轉送**：RFC 0245 第 3 條已經不選。
+- **兩端互不信任的通道**：核心要多一種角色（兩邊都不建 region，或 region 都由 host 建）。RFC 0245 第 3 條已經不選。
+- **child 啟動時就給第二個端**（像現在的第一個）：GPU process 重開時現有的 renderer 拿不到新的，還是要能在訊息裡交。
+
+## 先例
+
+- **Chromium**：Mojo 的 message pipe 的一端可以放在任何訊息裡（`pending_remote`、`pending_receiver`）；renderer 向 Browser 要 GPU 的通道（`EstablishGpuChannel`），Browser 建一條 pipe、一端給 GPU process、一端回給 renderer。Windows 上不是 broker 的 process 之間帶 handle 的訊息由 broker 轉【照記憶，第 3 階段開始時讀原始碼】。
+- **Firefox**：UI process 用兩邊的 pid 建一對 `Endpoint`，各放進一則訊息送給 content process 和 GPU process（`GPUProcessManager::CreateContentBridges`）。
+- **WebKit**：web process 建一對連線，一端經過 UI process 交給 GPU process。
+
+三家都是「一端是訊息裡的值」。照做的是這一點和「由 host 牽線」；不照 WebKit 讓 child 自己建（machopo 的 child 不能附 handle）。
+
+## 已決定的事項
+
+2026-12-19 確認：
+
+1. **通道的一端是訊息裡的一個值**：新的型別 `ChannelEnd`，放在上層訊息的欄位裡，codec 把它的 handle 附上去，照 `ReadOnlyFile` 的做法。不選核心的 control 訊息（host 呼叫 `connect(&a, &b)`、child 由 handler 收到）：核心的協定、TLA+ 的模型和 handler 的介面都要改，而且上層本來就要送一則訊息說這條通道是給誰的（哪個 client），那則訊息和 control 訊息之間還要對得起來。三家都是值（Mojo 的 pipe 的一端、Firefox 的 `Endpoint`、WebKit 的連線的 handle）。代價：codec 多認一種值，`endpoint` 的 fuzzer 要加這種 handle。
+2. **範圍只到 child 之間的通道**：host 建一對、交給它的兩個 child、一端能附 handle。這條通道是雙向的：訊息、region（能附的一端建，可以給對方寫或只給對方讀）、data pipe 兩個方向都有；只有 OS 的 handle（檔案、通道的一端）是從能附的一端往另一端，和 host 對 child 一樣。不做 child 往 host 附 handle（GPU process 把 dmabuf、IOSurface 交給 Browser）：要交的是哪幾種 handle 取決於 GPU process 怎麼把畫面交給視窗，那一題還沒開始；它會動到 I4（交給核心的 handle 是 kernel 搬進來的），應該和實際要交的東西一起設計。也不做 child 自己建通道、互不信任的直連、`browser` 和 `renderer` 怎麼用它。代價：GPU process 那一份做到 Wayland 和 macOS 的交畫面時要再改一次 `ipc`（記在「之後的可能」和 RFC 0245 的路線圖）。
+3. **三個階段都在 Linux 的機器上寫，macOS 和 Windows 的測試到那個平台的機器上跑**：第 2、3 階段的程式在這台寫、對那個 target 做型別檢查（`cargo check -p ipc --tests --target`）；那個平台的機器拉 branch，跑那個平台的測試和 mutation test，跑出來的問題回報或就地修。每個階段的 `progress.md` 寫明在哪台機器上跑過，沒跑過的階段不算做完；第 1 階段做完可以先 merge。GPU process 那一份開始前三個平台都要跑過。不選另外兩個階段整個交給那個平台的機器：平台層的介面要三個平台一起看才定得準（一端在 Linux 是一個 fd、macOS 是兩個 right、Windows 能附的那一端可能多一個 process handle），只對著 Linux 定的話多半要回頭改。不選只做 Linux：GPU process 只能先在 Linux 上做。為什麼不能只寫「沒有跑」：CI 不跑 macOS 和 Windows 的平台層（`crates/ipc/soundness.md` 的「還守不住的」），而這份改的是帶 `unsafe` 的平台層，K4、K5 有幾格要靠測試確認 kernel 的行為。代價：第 2、3 階段寫完要等另外兩台機器跑過才能收尾。
+
+## 待決定
+
+1. **Windows 上能附的那一端怎麼附 handle**（第 3 階段開始時定）：給它對方的 process handle（只有 `PROCESS_DUP_HANDLE`；它因此能把對方的任何 handle 複製出來），或由 host 代為複製。
+
+## 之後的可能
+
+- child 往 host 附 handle（GPU process 把 OS 的 buffer 交給 Browser）：GPU process 和多層 OS layer 那兩份開始時定，可能是 `Config` 把「能附 handle」和「建 region」分開。
+- 一條通道跨兩個 child 的通道（lane）：GPU process 讀 renderer 寫的 region 現在用不到（GPU process 自己建 region 給 renderer 寫）。
+- `ipc` 分成獨立的專案：等這份和 GPU process 那一份改完它的介面。
