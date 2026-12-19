@@ -402,26 +402,53 @@ impl PropertyTrees {
     /// so what keeps the axes keeps them exactly (cc's
     /// `TransformTree::CombineTransformsBetween`).
     ///
-    /// Where only 2D translations are between, as the two are under the
-    /// same node that is more than one, this is the difference of their
-    /// sums of the translations to that node, worked out once for all
-    /// nodes, as Blink's `GeometryMapper` takes it: what multiplying the
-    /// matrices gives, unless a sum rounds.
+    /// Each run of 2D translations on the way is the difference of the
+    /// sums of the translations to the node above it that is more than one,
+    /// worked out once for all nodes, as Blink's `GeometryMapper` takes
+    /// those between two nodes under the same such node: only the matrices
+    /// of the nodes that are more than translations are multiplied (on a
+    /// page an SVG `viewBox`'s scale among the offsets of the boxes and the
+    /// groups around it), as WebRender multiplies only where a transform is
+    /// more than a scale and an offset. While those are flat, what
+    /// flattens on the way changes nothing, and this is what multiplying
+    /// every matrix gives, unless a sum rounds.
     pub fn to_ancestor(
+        &self,
+        node: TransformNodeId,
+        ancestor: TransformNodeId,
+    ) -> Option<Transform> {
+        let roots = &self.transforms().translation_roots;
+        let (ancestor_root, [ancestor_x, ancestor_y]) = roots[ancestor.0];
+        let mut to: Option<Transform> = None;
+        let mut on_the_way = node;
+        loop {
+            let (root, [x, y]) = roots[on_the_way.0];
+            if root == ancestor_root {
+                while on_the_way != ancestor {
+                    on_the_way = self.transform[on_the_way.0].parent?;
+                }
+                let (x, y) = (x - ancestor_x, y - ancestor_y);
+                return Some(to.map_or(Transform::translate(x, y), |to| to.translated(x, y)));
+            }
+            let root = &self.transform[root.0];
+            if !root.matrix.is_flat() {
+                return self.multiplied_to_ancestor(node, ancestor);
+            }
+            to = Some(match to {
+                None => root.matrix.then_translate(x, y),
+                Some(to) => root.matrix.then(&to.translated(x, y)),
+            });
+            on_the_way = root.parent?;
+        }
+    }
+
+    /// [`Self::to_ancestor`] by each matrix on the way, with what each
+    /// flattens and the 3D planes they keep.
+    fn multiplied_to_ancestor(
         &self,
         mut node: TransformNodeId,
         ancestor: TransformNodeId,
     ) -> Option<Transform> {
-        let roots = &self.transforms().translation_roots;
-        let (root, [x, y]) = roots[node.0];
-        let (ancestor_root, [ancestor_x, ancestor_y]) = roots[ancestor.0];
-        if root == ancestor_root {
-            let mut on_the_way = node;
-            while on_the_way != ancestor {
-                on_the_way = self.transform[on_the_way.0].parent?;
-            }
-            return Some(Transform::translate(x - ancestor_x, y - ancestor_y));
-        }
         let mut chain = Vec::new();
         while node != ancestor {
             let n = &self.transform[node.0];
@@ -872,22 +899,49 @@ impl TransformCache {
         self.plane_anchors.clear();
         self.translation_roots.clear();
         for (index, node) in nodes.iter().enumerate() {
-            let (to_root, plane_anchor) = match node.parent {
-                None => (node.matrix, None),
-                Some(parent) => Self::child(
-                    node,
-                    &nodes[parent.0],
-                    &self.to_root[parent.0],
-                    self.plane_anchors[parent.0].as_ref(),
-                ),
+            let translation = node.matrix.to_2d_translation();
+            let (to_root, plane_anchor, singular) = match node.parent {
+                None => (node.matrix, None, !node.matrix.is_invertible()),
+                Some(parent) => {
+                    let parent_node = &nodes[parent.0];
+                    let parent_to_root = &self.to_root[parent.0];
+                    let parent_anchor = self.plane_anchors[parent.0].as_ref();
+                    match translation {
+                        // Most nodes only move what is under them (a box's
+                        // offset, a scroll): such a node's transform to the
+                        // root is its parent's with the last column moved,
+                        // and as invertible as its parent's (which, if not,
+                        // makes the parent singular already), so it takes no
+                        // product and no determinant, as Blink's
+                        // `GeometryMapperTransformCache::Update` takes a
+                        // translation as an offset, without a matrix.
+                        Some([x, y])
+                            if x.is_finite()
+                                && y.is_finite()
+                                && Self::only_moves(
+                                    node,
+                                    parent_node,
+                                    parent_to_root,
+                                    parent_anchor,
+                                ) =>
+                        {
+                            (parent_to_root.then_translate(x, y), None, false)
+                        }
+                        _ => {
+                            let (to_root, anchor) =
+                                Self::child(node, parent_node, parent_to_root, parent_anchor);
+                            let singular = !node.matrix.is_invertible() || !to_root.is_invertible();
+                            (to_root, anchor, singular)
+                        }
+                    }
+                }
             };
             let backface_matrix = plane_anchor.map_or(to_root, |(_, in_plane)| in_plane);
             let culled = node.backface_hidden && backface_matrix.is_back_face_visible();
-            let singular = !node.matrix.is_invertible() || !to_root.is_invertible();
             let (parent_culled, parent_singular) = node.parent.map_or((false, false), |parent| {
                 (self.backface_culled[parent.0], self.singular[parent.0])
             });
-            let translation_root = match (node.parent, node.matrix.to_2d_translation()) {
+            let translation_root = match (node.parent, translation) {
                 (Some(parent), Some([x, y])) => {
                     let (root, [to_x, to_y]) = self.translation_roots[parent.0];
                     (root, [to_x + x, to_y + y])
@@ -919,6 +973,24 @@ impl TransformCache {
                 .iter()
                 .zip(nodes)
                 .all(|(input, node)| *input == CacheInput::of(node))
+    }
+
+    /// Whether [`Self::child`] takes `node`, a 2D translation, to its
+    /// parent's transform to the root followed by the translation, with no
+    /// plane anchor: what it flattens is flat already, and no 3D plane is
+    /// carried on through it.
+    fn only_moves(
+        node: &TransformNode,
+        parent: &TransformNode,
+        parent_to_root: &Transform,
+        parent_anchor: Option<&(Transform, Transform)>,
+    ) -> bool {
+        if node.flattens_inherited_transform {
+            (node.sorting_context_id == 0 || node.sorting_context_id != parent.sorting_context_id)
+                && parent_to_root.is_flat()
+        } else {
+            parent_anchor.is_none()
+        }
     }
 
     /// `node`'s transform to the root and plane anchor, from its parent's.
@@ -1018,6 +1090,161 @@ mod tests {
         assert_eq!(roots[turned.0], (turned, [0.0, 0.0]));
         assert_eq!(roots[in_turned.0], (turned, [3.0, 4.0]));
         assert_eq!(roots[unmoved.0], (turned, [3.0, 4.0]));
+    }
+
+    /// A node's transform to the root, plane anchor and whether it is
+    /// singular.
+    type WorkedOut = (Transform, Option<(Transform, Transform)>, bool);
+
+    /// Each node's [`WorkedOut`], by [`TransformCache::child`] and the
+    /// determinants for every node, translations too.
+    fn the_long_way(nodes: &[TransformNode]) -> Vec<WorkedOut> {
+        let mut out: Vec<WorkedOut> = Vec::new();
+        for node in nodes {
+            let (to_root, anchor, parent_singular) = match node.parent {
+                None => (node.matrix, None, false),
+                Some(parent) => {
+                    let (parent_to_root, parent_anchor, parent_singular) = &out[parent.0];
+                    let (to_root, anchor) = TransformCache::child(
+                        node,
+                        &nodes[parent.0],
+                        parent_to_root,
+                        parent_anchor.as_ref(),
+                    );
+                    (to_root, anchor, *parent_singular)
+                }
+            };
+            let singular =
+                parent_singular || !node.matrix.is_invertible() || !to_root.is_invertible();
+            out.push((to_root, anchor, singular));
+        }
+        out
+    }
+
+    #[test]
+    fn a_translation_comes_to_what_the_product_does() {
+        let mut trees = PropertyTrees::root_only();
+        let root = TransformNodeId(0);
+        let mut add = |parent: TransformNodeId, matrix, flattens, context| {
+            let id = trees.add_transform(parent, matrix);
+            let node = &mut trees.transform[id.0];
+            node.flattens_inherited_transform = flattens;
+            node.sorting_context_id = context;
+            id
+        };
+        let moved = |x, y| Transform::translate(x, y);
+        let turned_3d = Transform::rotate_y(50.0);
+        // In 2D.
+        let a = add(root, moved(1.0, 2.0), true, 0);
+        let b = add(a, Transform::rotate(30.0), true, 0);
+        add(b, moved(3.0, 4.0), true, 0);
+        add(b, moved(3.0, 4.0), false, 0);
+        // A translation flattening what is turned edge-on, whose flattened
+        // matrix is singular though the turn is not.
+        let edge_on = add(root, Transform::rotate_y(90.0), true, 0);
+        let flattened = add(edge_on, moved(1.0, 2.0), true, 0);
+        add(flattened, moved(5.0, 0.0), true, 0);
+        // A translation that doesn't flatten what is turned in 3D.
+        let turned = add(root, turned_3d, false, 1);
+        let kept = add(turned, moved(1.0, 2.0), false, 1);
+        add(kept, turned_3d, false, 1);
+        // A flattened translation in a 3D rendering context's flat leaf,
+        // which anchors its children to its plane.
+        let in_context = add(root, moved(2.0, 0.0), false, 2);
+        let leaf = add(in_context, moved(0.0, 3.0), true, 2);
+        let on_plane = add(leaf, moved(4.0, 4.0), false, 2);
+        add(on_plane, turned_3d, false, 2);
+        // A nested context under such a plane.
+        let leaf_turned = add(turned, turned_3d, true, 1);
+        let nested = add(leaf_turned, moved(1.0, 1.0), false, 3);
+        add(nested, turned_3d, false, 3);
+        let in_plane = add(leaf_turned, moved(1.0, 1.0), false, 1);
+        add(in_plane, turned_3d, false, 1);
+        // Under a singular node, and a translation by what isn't finite.
+        let squashed = add(root, Transform::scale(0.0, 1.0), true, 0);
+        add(squashed, moved(1.0, 1.0), true, 0);
+        add(root, moved(f64::INFINITY, 1.0), true, 0);
+        add(root, moved(1.0, f64::NAN), true, 0);
+        trees.update_transforms();
+
+        let long_way = the_long_way(&trees.transform);
+        let cache = trees.transforms();
+        assert!(cache.singular[flattened.0] && !cache.singular[edge_on.0]);
+        for (index, (to_root, anchor, singular)) in long_way.into_iter().enumerate() {
+            assert_eq!(cache.singular[index], singular, "node {index}");
+            if !singular {
+                assert_eq!(cache.to_root[index], to_root, "node {index}");
+                assert_eq!(cache.plane_anchors[index], anchor, "node {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn to_an_ancestor_by_runs_of_translations_is_what_each_matrix_multiplied_gives() {
+        let mut trees = PropertyTrees::root_only();
+        let root = TransformNodeId(0);
+        let mut add = |parent: TransformNodeId, matrix, flattens, context| {
+            let id = trees.add_transform(parent, matrix);
+            let node = &mut trees.transform[id.0];
+            node.flattens_inherited_transform = flattens;
+            node.sorting_context_id = context;
+            id
+        };
+        let moved = |x, y| Transform::translate(x, y);
+        let a = add(root, moved(10.0, 20.0), true, 0);
+        let scaled = add(a, Transform::scale(0.5, 2.0), true, 0);
+        let c = add(scaled, moved(3.0, 4.0), true, 0);
+        let d = add(c, moved(1.0, -1.0), true, 0);
+        let turned = add(d, Transform::rotate(30.0), true, 0);
+        add(turned, moved(2.0, 2.0), true, 0);
+        add(scaled, moved(5.0, 5.0), true, 0);
+        // Flat, though it is more than an affine one.
+        let mut seen_at_a_slant = Transform::IDENTITY;
+        seen_at_a_slant.0[3] = 0.001;
+        let slanted = add(a, seen_at_a_slant, true, 0);
+        add(slanted, moved(4.0, 0.0), true, 0);
+        // Not flat: what flattens under it changes the product.
+        let turned_3d = add(root, Transform::rotate_y(40.0), true, 0);
+        let e = add(turned_3d, moved(1.0, 1.0), true, 0);
+        let f = add(e, Transform::scale(2.0, 2.0), true, 0);
+        add(f, moved(3.0, 0.0), true, 0);
+        // Flat matrices in a 3D rendering context.
+        let in_context = add(root, moved(1.0, 0.0), false, 5);
+        let leaf = add(in_context, Transform::scale(2.0, 3.0), true, 5);
+        let on_plane = add(leaf, moved(0.0, 2.0), false, 5);
+        let nested = add(on_plane, Transform::rotate(10.0), false, 6);
+        add(nested, moved(1.0, 1.0), false, 6);
+        trees.update_transforms();
+
+        let close = |a: &Transform, b: &Transform| {
+            a.0.iter()
+                .zip(&b.0)
+                .all(|(a, b)| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0))
+        };
+        let nodes = trees.transform.len();
+        let mut found = 0;
+        for node in (0..nodes).map(TransformNodeId) {
+            for ancestor in (0..nodes).map(TransformNodeId) {
+                let by_runs = trees.to_ancestor(node, ancestor);
+                let multiplied = trees.multiplied_to_ancestor(node, ancestor);
+                match (&by_runs, &multiplied) {
+                    (Some(by_runs), Some(multiplied)) => {
+                        found += 1;
+                        assert!(
+                            close(by_runs, multiplied),
+                            "{node:?} to {ancestor:?}: {by_runs:?}, {multiplied:?}"
+                        );
+                    }
+                    _ => assert_eq!(
+                        by_runs.is_some(),
+                        multiplied.is_some(),
+                        "{node:?} to {ancestor:?}"
+                    ),
+                }
+            }
+        }
+        // Each node to itself and to each node around it.
+        assert_eq!(found, 73);
     }
 
     #[cfg(debug_assertions)]

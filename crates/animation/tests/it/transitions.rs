@@ -974,3 +974,94 @@ fn custom_property_transitions_all_initial_change_reverse_and_discrete() {
         "universal `*` registered property must not transition"
     );
 }
+
+#[test]
+fn custom_properties_and_longhands_start_in_the_order_their_entries_name_them() {
+    use animation::{CustomTransitionEnv, PropertyName};
+    use computed_style::VariableValue;
+    use css::{PropertyRegistration, PropertyRegistry, SystemColors};
+
+    let registration = |name: &str| {
+        Arc::new(
+            PropertyRegistration::new(name, "<length>", false, Some("0px"), None)
+                .expect("valid registration"),
+        )
+    };
+    let (a, b) = (registration("--a"), registration("--b"));
+    let registry = PropertyRegistry::build([&a, &b], [], 1);
+    let length = |name: &str, value: &str| {
+        let syntax = &registry.get(name).expect("registered").syntax;
+        let specified = css::SpecifiedCustomValue::parse_for_syntax(value, syntax).expect("parsed");
+        VariableValue::Typed(Arc::new(
+            specified.compute(&css::values::ComputeContext::plain(16.0)),
+        ))
+    };
+    // Each by the last entry that names it, in the order first named.
+    let listed = |properties: &[&str], durations: &[f32]| {
+        let mut list = (*transitions(properties, 1.0, 0.0)).clone();
+        list.duration = durations.into();
+        Arc::new(list)
+    };
+    let mut before = ComputedStyle::initial();
+    before.transitions = listed(
+        &["--b", "opacity", "--a", "--b", "opacity"],
+        &[1.0, 2.0, 3.0, 4.0, 5.0],
+    );
+    let before = Arc::new(before);
+    let mut after = (*before).clone();
+    after.opacity = 0.5;
+    for (name, value) in [("--a", "10px"), ("--b", "20px")] {
+        after
+            .rare_mut()
+            .non_inherited_variables
+            .set_value(name.into(), Some(length(name, value)));
+    }
+    let after = Arc::new(after);
+    let env = CustomTransitionEnv {
+        before_registry: &registry,
+        after_registry: &registry,
+        viewport: (800.0, 600.0),
+        system_colors: &SystemColors::DEFAULT,
+    };
+    let mut animations = ElementAnimations::default();
+    let (mut order, mut events) = (0u64, Vec::new());
+    animations.style_change_with_registry(&before, &after, 0.0, &mut order, &mut events, Some(env));
+    let started = |animations: &ElementAnimations| {
+        animations
+            .transitions
+            .iter()
+            .map(|t| match &t.owner {
+                Owner::Transition(owner) => (owner.property.clone(), t.id, t.timing.duration),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        started(&animations),
+        [
+            (PropertyName::Custom("--b".into()), 1, 4000.0),
+            (PropertyName::Longhand(LonghandId::Opacity), 2, 5000.0),
+            (PropertyName::Custom("--a".into()), 3, 3000.0),
+        ]
+    );
+
+    // No entry names `--b` any more: it is canceled, the others run on.
+    let mut relisted = (*after).clone();
+    relisted.transitions = listed(&["opacity", "--a"], &[5.0, 3.0]);
+    let relisted = Arc::new(relisted);
+    animations.style_change_with_registry(
+        &after,
+        &relisted,
+        0.0,
+        &mut order,
+        &mut events,
+        Some(env),
+    );
+    assert_eq!(
+        started(&animations),
+        [
+            (PropertyName::Longhand(LonghandId::Opacity), 2, 5000.0),
+            (PropertyName::Custom("--a".into()), 3, 3000.0),
+        ]
+    );
+}

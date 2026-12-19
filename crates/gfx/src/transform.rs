@@ -255,6 +255,52 @@ impl Transform {
         Self(m)
     }
 
+    /// Whether [`Self::flatten`] leaves this as it is: its third row and
+    /// column are `[0, 0, 1, 0]` (`gfx::Transform::IsFlat`).
+    pub fn is_flat(&self) -> bool {
+        let m = &self.0;
+        m[2] == 0.0
+            && m[6] == 0.0
+            && m[8] == 0.0
+            && m[9] == 0.0
+            && m[10] == 1.0
+            && m[11] == 0.0
+            && m[14] == 0.0
+    }
+
+    /// `self` after a 2D translation by `(x, y)`, as
+    /// `self.then(&Transform::translate(x, y))` but only the last column
+    /// worked out, by eight multiplications for [`Self::then`]'s 64
+    /// (`gfx::Transform::Translate`, `Matrix44::PreTranslate`). The same
+    /// but for the sign of a zero, and where `self` has an entry that is
+    /// not finite, which the product spreads to its column as NaN.
+    pub fn then_translate(&self, x: f64, y: f64) -> Self {
+        let mut m = self.0;
+        m[12] += m[0] * x + m[4] * y;
+        m[13] += m[1] * x + m[5] * y;
+        m[14] += m[2] * x + m[6] * y;
+        m[15] += m[3] * x + m[7] * y;
+        Self(m)
+    }
+
+    /// `self` followed by a 2D translation by `(x, y)`, as
+    /// `Transform::translate(x, y).then(self)` but only the first two rows
+    /// worked out, by eight multiplications (`gfx::Transform::PostTranslate`).
+    /// The same but for the sign of a zero, and where `self` has an entry
+    /// that is not finite.
+    pub fn translated(&self, x: f64, y: f64) -> Self {
+        let mut m = self.0;
+        m[0] += x * m[3];
+        m[1] += y * m[3];
+        m[4] += x * m[7];
+        m[5] += y * m[7];
+        m[8] += x * m[11];
+        m[9] += y * m[11];
+        m[12] += x * m[15];
+        m[13] += y * m[15];
+        Self(m)
+    }
+
     /// The 2D offset if this is a pure 2D translation.
     pub fn as_translation(&self) -> Option<PointF> {
         self.to_2d_translation()
@@ -1437,6 +1483,57 @@ mod tests {
         ];
         for t in not {
             assert_eq!(t.to_2d_translation(), None, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_translation_and_a_matrix_are_their_product() {
+        let matrices = [
+            Transform::IDENTITY,
+            Transform::rotate(30.0).then(&Transform::scale(2.0, 0.5)),
+            Transform::rotate_y(40.0).then(&Transform::translate_3d(1.0, 2.0, 3.0)),
+            Transform::perspective(200.0).then(&Transform::rotate_x(20.0)),
+            Transform([
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0,
+            ]),
+        ];
+        for m in matrices {
+            for (x, y) in [(0.0, 0.0), (3.0, -4.5), (-0.25, 1e6)] {
+                assert_eq!(
+                    m.then_translate(x, y),
+                    m.then(&Transform::translate(x, y)),
+                    "{m:?} by {x}, {y}"
+                );
+                assert_eq!(
+                    m.translated(x, y),
+                    Transform::translate(x, y).then(&m),
+                    "{x}, {y} by {m:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_matrix_is_flat_when_flatten_keeps_it() {
+        let flat = [
+            Transform::IDENTITY,
+            Transform::rotate(30.0).then(&Transform::translate(1.0, 2.0)),
+            Transform::from_2d_f64(1.0, 0.5, 0.0, 1.0, 0.0, 0.0),
+            // Perspective in x and y keeps the third row and column.
+            Transform([
+                1.0, 0.0, 0.0, 0.01, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]),
+        ];
+        for t in flat {
+            assert!(t.is_flat(), "{t:?}");
+            assert_eq!(t.flatten(), t);
+        }
+        for entry in [2, 6, 8, 9, 10, 11, 14] {
+            let mut t = Transform::IDENTITY;
+            t.0[entry] += 0.5;
+            assert!(!t.is_flat(), "entry {entry}");
+            assert_ne!(t.flatten(), t);
         }
     }
 }

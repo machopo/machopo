@@ -70,6 +70,7 @@
 | `Window.scrollTo` 捲到 (0, 0) 時不更新 layout（Blink 的 `LocalDOMWindow::scrollTo`：(0, 0) 不會被夾住）；只有一軸、非有限的數、`scrollBy` 和 `Element.scrollTo` 照舊先 layout。NewsSite-Nuxt 每次換頁都捲到頂，但 Speedometer 的時間不變：省下的 layout 移到下一個 frame（量測的紀錄的「`Window.scrollTo(0, 0)` 不更新 layout」） | `cargo test -p dom_api --test it geometry::the_window_scrolls_to_its_origin_without_a_layout`、`cargo test -p shell --test it geometry::scrolling_the_window_to_its_top_before_a_layout` |
 | SVG 圖片用 frame 的 UA stylesheet，不再每張圖從文字 parse 一次（2026-10-21 Windows 的取樣：每次約 0.3 到 1 ms，TodoMVC 的勾選框是 SVG 圖片，12 個 TodoMVC suite 每個 iteration 合計約 9 ms） | `cargo test -p renderer --lib frame_view::tests::an_svg_image_shares_the_user_agent_style_sheet`（debug build 的 `style::user_agent_style_sheets_parsed_for_testing`） |
 | paint 的 transform 到 root 的矩陣、背面朝外、不可逆和 2D 平移的位移在 pre-paint 之後照 node 的順序算一次存著，`unscrolled` 有矩陣真的改變時才重算；`to_ancestor` 在只隔著平移的 node 之間用位移相減（3D transform 讓 Complex-DOM 的 suite 慢 15%，量測的紀錄的「3D transform 讓 Complex-DOM 的 suite 變慢的修正」） | `cargo test -p gfx --lib transform::`、`cargo test -p paint --lib property_trees::`、`cargo test -p paint --test it property_trees:: layerize::` |
+| 只是平移的 transform node 到 root 的矩陣只動 parent 的最後一欄、不算行列式；`to_ancestor` 往上把每一段平移當成一個位移，只乘不只是平移的 node 的矩陣（路上都是平的時候）；transition 的 `all` 配對的清單不帶自訂屬性的名稱（高峰以來的退步，量測的紀錄的「高峰以來的退步：原因和兩處修正」） | `cargo test -p gfx --lib transform::`、`cargo test -p paint --lib property_trees::`、`cargo test -p paint --test it property_trees::`、`cargo test -p animation` |
 
 ## 做過的檢查
 
@@ -148,6 +149,15 @@
   - `mutants-svg-user-agent.toml`（SVG 圖片共用 UA stylesheet，3 條，每條 3 到 8 秒）：frame 傳一份重新 parse 的、SVG 圖片自己 parse、計數不加，全部抓到。最後一條要測試先確認建 frame 自己的 engine 時計數加一，否則計數不動時「沒有重新 parse」永遠成立。
   - `mutants-scroll-origin.toml`（`Window.scrollTo(0, 0)` 不更新 layout，7 條）：一律 layout、只看 left、只看 top、任一軸是 0、缺的軸當 0、捲到別處，由 `dom_api` 的測試抓到；不捲動由 `shell` 的測試抓到（`dom_api` 的假 client 只記錄被問了什麼）。全部抓到。
 - **跑過的**：
+  - 高峰以來的退步修正（2026-12-19，Fedora 45）：
+    - `cargo test -p gfx -p paint -p animation`；`sanity.py deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`；`cargo test --workspace --no-fail-fast` 71 個測試 binary、8497 個全部通過，`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 沒有問題。
+    - mutation test 一份 26 條，全部抓到：
+      - 平移的捷徑 7 條（不是有限的數、攤平 3D 的 parent、flat leaf、帶著平面的 parent、變成 singular、少了平移），由 `paint` 對每個 node 拿原本的算法比對的測試抓到。
+      - `then_translate`、`translated`、`is_flat` 7 條，由 `gfx` 的測試抓到。
+      - `to_ancestor` 5 條（穿過 3D 的矩陣、少了第一段、中間一段或最後一段平移、把旁邊的當成上面的），由 `paint` 對每一對 node 拿逐個乘的結果比對的測試抓到。
+      - transition 7 條，由 `animation` 的測試抓到。其中「短清單裡同一個 longhand 列兩次時用第一個」第一次沒抓到：只有 longhand 的清單走另一條捷徑，走不到這裡。補了的測試讓清單裡有自訂屬性、`opacity` 列兩次。
+    - WPT `css/css-transforms/`、`css/css-transitions/`、`css/css-properties-values-api/`、`css/css-animations/`、`web-animations/`、`svg/`：19015 個結果，和 `fc53e2c9` 逐一相同。53 個和預期不同的（`web-animations/` 的合成和 3D transform 的計算值、`css/css-transforms/transform-iframe-scroll-position.html` 等）在 `fc53e2c9` 上一樣。
+    - `test.py reftest transforms svg paint effects scroll position`：66 個裡 11 個和 scroller 有關的失敗，在 `fc53e2c9` 上一樣（截圖多了 overlay 捲軸，不是這次的改動）。
   - 3D transform 的退步修正（2026-12-14，Fedora 45）：`sanity.py deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`。mutation test 四份：
     - transform 快取 16 個：15 個由 `paint` 的測試抓到，「父節點的背面朝外不傳下去」由 `test.py wpt css/css-transforms/` 抓到。
     - 平移的位移和 debug 的檢查 12 個：全部抓到。
@@ -174,6 +184,62 @@
 ## 量測的紀錄
 
 新的在前。2026-10-13 的盤點時，Complex-DOM 和 NewsSite 在 kun 上還少算了用 `var()` 的 style 和 `::before`、`::after` 的 box，那時以前的比較表裡它們的比值偏低；「2d-2 之後的 trace」的 `ParseHTML` 被高估，以最後一次為準。
+
+### 高峰以來的退步：原因和兩處修正（2026-12-19，Fedora 45，接電源）
+
+使用者要求找出 machopo.org 上 12/12（`72b384af`，26.87）之後分數掉下來的原因（12/18 的 25.05；那次還在 `c2839932` 之前）。本機 Ryzen AI 9 HX 370，瀏覽器在 CPU 0-3、12-15，接電源。高峰的 `third_party.toml` 和現在的只差註解，所以用不掛在 branch 上的 commit `00f90ceb`（高峰的樹加上現在的 `third_party.toml`）當 `--against`。
+
+main（`fc53e2c9`）對高峰，20 個 suite 兩邊輪流各 3 次：總時間的幾何平均 +1.7%。慢最多的是 observable-plot +7.6%、Nuxt +4.9%、Angular +4.7%、Lit +4.7%；`c2839932` 修過的 NewsSite-Next +0.2%、TipTap +0.9%、CodeMirror +1.0%，Svelte −6.1%。renderer 的最高記憶體多 3% 到 9%，沒有查。
+
+時間的雜訊大：同一版的 Angular 三次是 26.5、27.7、28.4。`--sample` 留下的 trace 裡，計時的區間中 main thread 幾乎沒有空閒（Angular 每個 iteration 31.8 ms 裡只有 0.13 ms），區間的長短和 cycle 一起變。Angular 的 cycle 對高峰 −0.8%，所以它時間上的 +4.7% 是雜訊，不是在等別的 thread。下面都看指令數（`--sample`，3 次的中位數，百萬個，對高峰）：
+
+| suite | 指令 | transform | layerize、pre-paint | style | transition |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NewsSite-Nuxt | +4.0% | +62 | pre-paint +30 | +52 | +29 |
+| Charts-observable-plot | +2.2% | +84 | layerize +17 | — | — |
+| TodoMVC-Lit-Complex-DOM | +4.8% | +24 | — | +32 | — |
+| TodoMVC-Angular-Complex-DOM | +1.4% | +30 | layerize +11 | +15 | — |
+
+逐段各取樣一次（12/17 的 `11f59968`，之後的 `9e2f0fe4`、`18d30a08`、`0ab3beb2`、`b2401053`），Nuxt 的：
+- 12/17 到 12/18 的大退步是 RFC 0232 的 style（+186）和 RFC 0234 的 layout（+86），`c2839932` 修回來了。
+- 還在的有三處：
+  - 3D transform（12/13 起；12/14 接受的只量了 Complex-DOM，沒量 Nuxt 和 observable-plot）。
+  - RFC 0236 第 3 階段的 transition（+30）。
+  - style 剩下的：12/17 之前 +31、之後 +27，Lit +32。分散在 selector matching、container query 和 `@property` 加的檢查，找不到單一的來源，記成已知、不追。
+
+3D transform 和 transition 的兩處照使用者的決定直接在 `main` 上修（三家引擎的做法由 subagent 讀它們今天的原始碼）：
+- **只是平移的 transform node**：`TransformCache::update` 對每個 node 做一次 4×4 乘法、兩次 4×4 的行列式（判斷可不可逆）。大部分的 node 只是平移，而它本來就為平移的位移判斷了 `to_2d_translation`。現在一個 node 只是平移、攤平的東西已經是平的、也沒有帶著 3D 的平面時：
+  - 到 root 的矩陣是 parent 的只動最後一欄（`Transform::then_translate`，8 次乘法，Chromium 的 `Transform::Translate`）；
+  - 不可逆沿用 parent 的，不算行列式。
+
+  Blink 的 `GeometryMapperTransformCache::Update` 對平移只加位移，不建矩陣、不判斷可不可逆。12/14 試過、拿掉的兩種做法這次都沒有用：在矩陣旁存種類、每次從元素判斷種類。
+- **`to_ancestor` 跨過不只是平移的 node**：先在慢路徑暫時加紀錄，跑一次 observable-plot（2 個 iteration，5000 次）。鏈長 4 到 6 個 node，都是平的 2D；不只是平移的只有一個，SVG `viewBox` 的縮放（0.392）。慢路徑每次都配一個 `Vec`、乘 4 到 5 次 4×4。現在往上沿著每一段平移走：一段平移是 cache 裡位移的差，只乘不只是平移的 node 的矩陣（`Transform::translated`，Chromium 的 `PostTranslate`）。路上的矩陣都是平的時候，攤平不改變什麼，結果和逐個乘一樣（差在加總的捨入，和原本只隔著平移時一樣）；遇到不是平的才照舊逐個乘。WebRender 也只在不是縮放加位移的地方乘；Blink 用快取的 to/from plane root（多存反矩陣，不建議）。
+- **transition 的 `all`**：配對的元素從 `(PropertyName, usize)`（RFC 0236 為了 `@property` 改的，`PropertyName` 帶 `Arc<str>`）換成不用 drop 的 `Matched`。longhand 帶著 entry 的 index，自訂屬性只記它在旁邊名稱清單裡的位置。開始的先後（事件照它排）不變。Blink、WebKit、Gecko 都把 longhand 和自訂屬性分開放。
+
+修正對 `fc53e2c9`（`--sample`，7 個 suite 輪流各 3 次）：
+
+| suite | 指令 | cycle | transform 的指令 |
+| --- | ---: | ---: | ---: |
+| NewsSite-Nuxt | −0.9% | +1.5% | 112 → 90 |
+| Charts-observable-plot | −1.9% | −0.9% | 104 → 47 |
+| TodoMVC-Lit-Complex-DOM | −0.8% | −1.3% | 52 → 34 |
+| TodoMVC-Angular-Complex-DOM | −0.9% | +0.2% | — |
+| TodoMVC-React-Complex-DOM | −1.7% | −2.0% | — |
+| TodoMVC-Preact-Complex-DOM | −2.0% | +1.1% | — |
+| TodoMVC-Svelte-Complex-DOM | −1.0% | −0.2% | — |
+
+observable-plot 的 `to_ancestor` 32 → 9、`then` 27 → 5、`Vec` 10 → 0。cycle 在雜訊內有升有降，所以 Nuxt 再各跑 5 次：cycle −1.6%、指令 −0.9%。
+
+transition 的部分：
+- 指令（含呼叫的函式，中位數）114 → 99。
+- cycle 36 → 38，在雜訊內，沒有看得到的差別。
+- 和 12/17 比還多約 23：剩下的在逐個 longhand 找正在跑的和已經完成的 transition（Blink 用以屬性為 key 的 `HashMap`），沒有再改。
+
+Nuxt 的 style 多了 53，在 taffy、`BoxTree`、inline layout、cascade，都不是這次改的。它的 hydration 看時間，工作會在類別之間移動。
+
+對高峰剩下的（指令，不同場次的同一版差不到 1%）：Nuxt 4997 → 5170（+3.5%），observable-plot 4219 → 4244（+0.6%），Lit 1702 → 1766（+3.8%），Angular 2227 → 2237（+0.4%），React-Complex-DOM 2970 → 3017（+1.6%）。observable-plot 剩下的 transform 主要是 `map_rect`（17），對 2D 的矩陣照樣算 4 個角的齊次座標。
+
+對 Chromium 的比值：網站上高峰（`72b384af`）各 suite 的比值，乘上本機這一版對高峰的時間變化，估計網站上約 0.84（高峰 0.827，12/18 0.890；網站上 Chrome 的分數 22.22 → 22.29，沒有變）。本機對 Fedora 的 Chromium 158.0.8127.88（沒有 PGO）跑了 20 個 suite、各 10 個 iteration，幾何平均 0.895；它和網站的數字不能直接比：機器和 Chromium 的 build 不同，同一個 suite 的比值差很多（TodoMVC-WebComponents 本機 1.02、網站上 0.75～0.77，Charts-chartjs 本機 0.71、網站上 0.56～0.62）。
 
 ### 3D transform 讓 Complex-DOM 的 suite 變慢的修正（2026-12-14，Fedora 45，接電源）
 

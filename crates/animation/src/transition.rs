@@ -89,14 +89,48 @@ pub struct ElementAnimations {
     removed: Vec<Animation>,
 }
 
+/// A property a transition-property entry names (see
+/// [`matching_transitions`]): an animatable physical longhand, with the
+/// index of the last entry that names it, or a custom property, by its
+/// place in [`MatchingTransitions::customs`], which holds its name and
+/// that index. Holding no name, the list `all` makes of every animatable
+/// longhand is as small, and as cheap to make and drop, as one of
+/// longhands alone (as Blink, WebKit and Gecko keep longhands and custom
+/// properties apart).
+#[derive(Debug, Clone, Copy)]
+enum Matched {
+    Longhand(LonghandId, usize),
+    Custom(usize),
+}
+
+/// What [`matching_transitions`] finds, in the order the entries name them.
+struct MatchingTransitions {
+    matched: Vec<Matched>,
+    customs: Vec<(Arc<str>, usize)>,
+}
+
+impl MatchingTransitions {
+    /// Whether an entry names `property`.
+    fn names(&self, property: &PropertyName) -> bool {
+        match property {
+            PropertyName::Longhand(id) => self
+                .matched
+                .iter()
+                .any(|m| matches!(m, Matched::Longhand(longhand, _) if longhand == id)),
+            PropertyName::Custom(name) => self.customs.iter().any(|(custom, _)| custom == name),
+        }
+    }
+}
+
 /// The transition-property entry that matches each animatable physical
 /// longhand or registered non-universal custom property, the last one that
 /// names it (css-transitions 1): its index in the lists.
 fn matching_transitions(
     style: &ComputedStyle,
     after_registry: Option<&css::PropertyRegistry>,
-) -> Vec<(PropertyName, usize)> {
-    let mut matched: Vec<(PropertyName, usize)> = Vec::new();
+) -> MatchingTransitions {
+    let mut matched: Vec<Matched> = Vec::new();
+    let mut customs: Vec<(Arc<str>, usize)> = Vec::new();
     // Direct-index table lazily allocated only when `matched` exceeds
     // `LINEAR_LIMIT` (e.g. `transition-property: all`), avoiding a 4 KiB
     // allocation for small named property lists.
@@ -105,47 +139,55 @@ fn matching_transitions(
     // direction.
     let writing_direction = style.writing_direction();
     fn add_physical(
-        matched: &mut Vec<(PropertyName, usize)>,
+        matched: &mut Vec<Matched>,
         at: &mut Vec<Option<usize>>,
         id: LonghandId,
         i: usize,
     ) {
         const LINEAR_LIMIT: usize = 16;
         if at.is_empty() {
-            if let Some(entry) = matched
-                .iter_mut()
-                .find(|(existing, _)| *existing == PropertyName::Longhand(id))
-            {
-                entry.1 = i;
-                return;
+            for entry in matched.iter_mut() {
+                if let Matched::Longhand(existing, index) = entry
+                    && *existing == id
+                {
+                    *index = i;
+                    return;
+                }
             }
             if matched.len() < LINEAR_LIMIT {
-                matched.push((PropertyName::Longhand(id), i));
+                matched.push(Matched::Longhand(id, i));
                 return;
             }
             at.resize(LonghandId::COUNT, None);
-            for (idx, (existing, _)) in matched.iter().enumerate() {
-                if let PropertyName::Longhand(existing) = existing {
+            for (idx, entry) in matched.iter().enumerate() {
+                if let Matched::Longhand(existing, _) = entry {
                     at[existing.index()] = Some(idx);
                 }
             }
         }
         match at[id.index()] {
-            Some(entry) => matched[entry].1 = i,
+            Some(entry) => {
+                if let Matched::Longhand(_, index) = &mut matched[entry] {
+                    *index = i;
+                }
+            }
             None => {
                 at[id.index()] = Some(matched.len());
-                matched.push((PropertyName::Longhand(id), i));
+                matched.push(Matched::Longhand(id, i));
             }
         }
     }
-    fn add_custom(matched: &mut Vec<(PropertyName, usize)>, name: Arc<str>, i: usize) {
-        if let Some(entry) = matched
-            .iter_mut()
-            .find(|(existing, _)| matches!(existing, PropertyName::Custom(n) if *n == name))
-        {
+    fn add_custom(
+        matched: &mut Vec<Matched>,
+        customs: &mut Vec<(Arc<str>, usize)>,
+        name: Arc<str>,
+        i: usize,
+    ) {
+        if let Some(entry) = customs.iter_mut().find(|(existing, _)| *existing == name) {
             entry.1 = i;
         } else {
-            matched.push((PropertyName::Custom(name), i));
+            matched.push(Matched::Custom(customs.len()));
+            customs.push((name, i));
         }
     }
     let mut sorted_registered_custom: Option<Vec<Arc<str>>> = None;
@@ -172,7 +214,7 @@ fn matching_transitions(
                         names
                     });
                     for name in names.iter() {
-                        add_custom(&mut matched, Arc::clone(name), i);
+                        add_custom(&mut matched, &mut customs, Arc::clone(name), i);
                     }
                 }
             }
@@ -181,7 +223,7 @@ fn matching_transitions(
                     if let Some(reg) = after_registry.and_then(|r| r.get(name))
                         && !reg.syntax.is_universal()
                     {
-                        add_custom(&mut matched, Arc::clone(&reg.name), i);
+                        add_custom(&mut matched, &mut customs, Arc::clone(&reg.name), i);
                     }
                 } else {
                     for_each_longhand_of(name, |id| {
@@ -194,7 +236,7 @@ fn matching_transitions(
             }
         }
     }
-    matched
+    MatchingTransitions { matched, customs }
 }
 
 impl ElementAnimations {
@@ -669,7 +711,7 @@ impl ElementAnimations {
                 }
             }
         }
-        let matched = matching_transitions(after, custom_env.map(|env| env.after_registry));
+        let matching = matching_transitions(after, custom_env.map(|env| env.after_registry));
         let generation = *order;
         // A running transition no entry matches any more is canceled; a
         // completed one forgotten.
@@ -677,7 +719,7 @@ impl ElementAnimations {
         if !self.transitions.is_empty() {
             let mut kept = Vec::new();
             for t in std::mem::take(&mut self.transitions) {
-                if matched.iter().any(|(id, _)| *id == owner(&t).property) {
+                if matching.names(&owner(&t).property) {
                     kept.push(t);
                 } else {
                     canceled.push(t);
@@ -686,8 +728,7 @@ impl ElementAnimations {
             self.transitions = kept;
         }
         if !self.completed.is_empty() {
-            self.completed
-                .retain(|(id, _)| matched.iter().any(|(other, _)| other == id));
+            self.completed.retain(|(id, _)| matching.names(id));
         }
         // Each listed transition's times, worked out lazily on demand so
         // unchanged properties avoid formatting/allocating `times`.
@@ -703,9 +744,10 @@ impl ElementAnimations {
             }
             *times[i].get_or_insert_with(|| (milliseconds(raw_duration), milliseconds(raw_delay)))
         };
-        for (property, i) in matched {
+        let MatchingTransitions { matched, customs } = matching;
+        for property in matched {
             match property {
-                PropertyName::Longhand(longhand) => {
+                Matched::Longhand(longhand, i) => {
                     let key = PropertyName::Longhand(longhand);
                     // A completed transition to another value is forgotten.
                     if !self.completed.is_empty() {
@@ -802,7 +844,9 @@ impl ElementAnimations {
                         );
                     }
                 }
-                PropertyName::Custom(name) => {
+                Matched::Custom(place) => {
+                    let (name, i) = &customs[place];
+                    let (name, i) = (Arc::clone(name), *i);
                     let Some(env) = custom_env else {
                         continue;
                     };
