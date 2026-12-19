@@ -1,13 +1,14 @@
 # RFC 0243：CSP 的 inline 和 `eval`
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 4 條；進度在 [`progress.md`](progress.md)）
+- 狀態：✅ 已完成：2026-12-19（已決定的事項第 1 到 16 條；四段都完成）
+- 進度：[`progress.md`](progress.md)
 - 路線圖：RFC 0237 的 P3（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：[`details.md`](details.md)（現有的接點、規範的演算法、Chromium 的做法和讀了哪些檔案、V8 的 API、WPT）
 
 ## 摘要
 
-RFC 0239 做完時，一份文件的 CSP 擋得住外部的 script、stylesheet 和連線，擋不住寫在頁面裡的：inline 的 `<script>` 和 `<style>`、事件屬性、`style` 屬性、`javascript:` URL、`eval`。這份把它們接上：`'unsafe-inline'`、nonce、hash（sha256／384／512）、`'strict-dynamic'`、`'unsafe-hashes'` 對 inline 的檢查，`script-src-attr`、`style-src-attr`，`'unsafe-eval'` 和 `'wasm-unsafe-eval'`（V8 的兩個 callback 和字串的 timer），`nonce` 的 IDL 屬性和隱藏，以及 `base-uri`。做完是路線圖的 M1。
+RFC 0239 做完時，一份文件的 CSP 擋得住外部的 script、stylesheet 和連線，擋不住寫在頁面裡的：inline 的 `<script>` 和 `<style>`、事件屬性、`style` 屬性、`javascript:` URL、`eval`。這份把它們接上：`'unsafe-inline'`、nonce、hash（sha256／384／512）、`'strict-dynamic'`、`'unsafe-hashes'` 對 inline 的檢查，`script-src-attr`、`style-src-attr`，`'unsafe-eval'` 和 `'wasm-unsafe-eval'`（V8 的兩個 callback 和字串的 timer），`nonce` 的 IDL 屬性和隱藏，以及 `base-uri`。做完時路線圖的 M1 達成（P1、P2 已經完成）。
 
 全部在 renderer 查（RFC 0237 的第 3 條）：這些只有它看得到。違規走 RFC 0242 接好的那條回報的路：`ReportingObserver`、`report-to`、`report-uri` 不用另外接，這份把它們要的欄位（`inline`／`eval`、`sample`、來源位置）填上。
 
@@ -83,11 +84,11 @@ Content-Security-Policy: script-src 'nonce-abc' 'strict-dynamic'; style-src 'sel
 
 - **`<script>`**：`dom_api` 的 `prepare_script`，在決定是 inline 之後、交出 `Prepared::Inline` 或排 inline module 之前（HTML 的「prepare the script element」；Blink 的 `ScriptLoader::PrepareScript`）。被擋的什麼都不發生（不發 `error`），元素照樣記成 already started。
 - **`<style>`**：sheet 是用到時才做的（`dom` 的 `owner_sheet`），而且同一份文件裡文字一樣的 `<style>` 共用內容。查在規範的「update a style block」的時候（已決定第 5 條）：連進文件、連著時子節點或 `type` 變了、parser 做完它的 children；parser 還沒做完的不查。結果記在元素上，`owner_sheet` 只看結果，所以檢查在共用的快取之前（RFC 0238 第 6 條的規則：先於幾份東西共用的）。被擋的沒有 sheet（`sheet` 是 `null`），每被擋一次就在元素上排一個 `error`（2026-12-19 做第 1 段時改：原本寫不發，因為規範在這條路上沒有；但 Chromium 發，WPT 的 `style-src-error-event-fires`、`style-src-inline-style-nonce-blocked-error-event` 等的就是它）。准的照舊不發 `load`（machopo 的 `<style>` 本來就不發，不在這份）。`type` 不是 CSS 的不查（規範先看 `type`；Chromium 不論 `type` 都查）。parser 做的 `<style>` 只在文件已經有 policy 時等它的文字收完，等的時候沒有 sheet（Chromium 一律等；沒有 policy 的頁面照舊，行為不變）。`textContent` 換掉文字是「先拿掉、再放進」兩次子節點的變動，各查一次（DOM 的 replace all；Chromium 對只有一個文字子節點的改成直接改 data，只查一次）。
-- **事件屬性**：屬性被設定時查（parser、`setAttribute`；`dom` 的 `handler_attribute_changed`），被擋的不設 handler、舊的留著（HTML 的 attribute change steps；Chromium 的 `ShouldBlockInlineScriptAttributeSet`）。設定時沒查到的（複製來的、在沒有視窗的文件裡設的）第一次編譯時查（`dom_js` 的 `compile_event_handler`；Chromium 的 `GetCompiledHandler`），被擋的當成 null（已決定第 8 條）。違規不帶來源位置（Chromium 傳 `BelowRangePosition`，WPT 的 `targeting-for-inline-handler-in-markup.html` 要行號 0）；script 設的帶正在跑的 script 的位置（第 3 段）。編譯時才查到的在查到的當下補上位置（觸發事件的 script 的），不等之後的 listener 跑的 script。
+- **事件屬性**：屬性被設定時查（parser、`setAttribute`；`dom` 的 `handler_attribute_changed`），被擋的不設 handler、舊的留著（HTML 的 attribute change steps；Chromium 的 `ShouldBlockInlineScriptAttributeSet`）。設定時沒查到的（複製來的、在沒有視窗的文件裡設的）第一次編譯時查（`dom_js` 的 `compile_event_handler`；Chromium 的 `GetCompiledHandler`），被擋的當成 null（已決定第 8 條）。違規不帶來源位置（Chromium 傳 `BelowRangePosition`，WPT 的 `targeting-for-inline-handler-in-markup.html` 要行號 0）；script 設的帶正在跑的 script 的位置。編譯時才查到的在查到的當下補上位置（觸發事件的 script 的），不等之後的 listener 跑的 script。
 - **`style` 屬性**：屬性被設定時查（parser、`setAttribute`），複製節點時不查（WPT 的 `inline-style-allowed-while-cloning-objects`；Chromium 的 `kByCloning`）；被擋的屬性照樣在，元素沒有任何 inline 的宣告，之前的也不留（已決定第 9 條），記在元素上，`inline_style` 看到就不解析。`el.style` 的 CSSOM 寫回屬性不查，寫回之後被擋的記號清掉。parser 設的帶文件的 URL 和 parser 的行（Chromium 用 parser 當時的位置）。
 - **`javascript:` URL**：查兩次（已決定第 10 條）。導覽開始時，在排進被導覽的文件的 task 之前，查發起導覽的文件的 policy，違規發在發起的文件，被導覽的是它裡面的 iframe 時發在那個 iframe 上（Chromium 的 `FrameLoader::AllowRequestForThisFrame` 呼叫 origin window 的 `AllowInlineJavascriptUrl`，元素是 `DeprecatedLocalOwner()`）；`dom_api` 的 `run_javascript_urls` 執行每一個之前，再查被導覽的文件自己的 policy，違規發在它那裡（Chromium 的 `CheckAndGetJavascriptUrl`）。兩次都對 percent-decode 過、含 `javascript:` 的整個 URL（Chromium 的 `DecodeUrlEscapeSequences`）。iframe 的 `src` 是 `javascript:` 時發起的是 iframe 的文件。`window.open` 和 `target=_blank` 的新視窗的只查 opener 的：machopo 把新視窗的 `javascript:` 交給 Browser 載入，本來就不跑（2026-12-19 做第 2 段時發現，記在 `docs/limitations.md`，不在這份）。
 - **`eval` 和 wasm**：下面。
-- **`<base>`**：`dom` 的 base URL 重算時（`crates/dom/src/base.rs`），第一個有 `href` 的 `<base>` 解析出來的 URL 不合 `base-uri` 就用 fallback 的 base URL（Blink 的 `Document::ProcessBaseElement`）。`base-uri` 沒有 fallback。
+- **`<base>`**：`<base>` 連上、拿掉或 `href` 改了的當下（`crates/dom/src/base.rs` 的 `base_changed`），文件的 policy 有 `base-uri` 時，馬上拿第一個有 `href` 的 `<base>` 解析出來的 URL 問 `base-uri`，結果記在文件上；之後算 base URL 時，記著被擋的用 fallback 的 base URL（Blink 的 `Document::ProcessBaseElement`；已決定第 15 條）。沒有 `base-uri` 的文件照原本的懶算法。之後才加的 policy 不回頭查已經在的 `<base>`。被擋的 `<base>` 每查一次報一次（Chromium 也是）。違規發在 document 上，沒有元素，`blockedURI` 是整個 URL（去掉 fragment 和帳號密碼），位置是 parser 的行或正在跑的 script 的位置。`base-uri` 沒有 fallback。草稿寫 base URL 重算時查（2026-12-19 第 4 段開始時改：那樣違規的時機看誰先要 base URL，之後加的 `<meta>` 會擋到已經在的 `<base>`）。
 
 ### nonce
 
@@ -109,7 +110,7 @@ Content-Security-Policy: script-src 'nonce-abc' 'strict-dynamic'; style-src 'sel
 - `site::csp::Violation` 的 `blocked_url` 改成「被擋的是什麼」：URL、`inline`、`eval`、`wasm-eval`；多一個 `sample`（有 `'report-sample'` 時內容的前 40 個字元）。`report_to`、`report_uris`（RFC 0242 加的）照現有的三個做違規的函式從 policy 填。
 - 事件的目標：inline 的是那個元素，它的 shadow-including root 不是那份文件時改成 document（CSP3 的「Report a violation」）；`eval` 的是 document 或 worker 的 global。事件冒泡、composed（已有）。
 - console 的字照 Chromium 現在的（`details.md` 的「Chromium 的做法」：`Executing inline script violates the following Content Security Policy directive '…'. Either the 'unsafe-inline' keyword, a hash ('sha256-…'), or a nonce ('nonce-...') is required to enable inline execution.`）。
-- `sourceFile`、`lineNumber`、`columnNumber`（已決定第 6 條）：parser 做的 `<script>`、`<style>`、`style` 屬性填文件的 URL、parser 記的行、列 1（Blink 傳 `context_url` 和 `context_position`；html5ever 不給列）。script 做的元素、script 設的屬性、script 發起的 `javascript:` 和 `eval` 的填正在跑的 script 的 URL、行、列（第 3 段；Blink 的 `CaptureSourceLocationForReporting` 也是先拿 stack，拿不到才用元素的位置）：`eval` 的在 callback 裡從 stack 拿；`dom` 裡查到的，事件的 task 先排、值先不做，engine 在那個操作結束時補上位置再做值和報告，沒等到的（不是 script 做的）由 task 做、沒有位置。`eval` 出來的程式碼裡做的沒有位置（V8 不給 `eval` 的程式網址）。
+- `sourceFile`、`lineNumber`、`columnNumber`（已決定第 6 條）：parser 做的 `<script>`、`<style>`、`style` 屬性、`<base>` 填文件的 URL、parser 記的行、列 1（Blink 傳 `context_url` 和 `context_position`；html5ever 不給列）。script 做的元素、script 設的屬性、script 發起的 `javascript:`、`<base>` 和 `eval` 的填正在跑的 script 的 URL、行、列（Blink 的 `CaptureSourceLocationForReporting` 也是先拿 stack，拿不到才用元素的位置）：`eval` 的在 callback 裡從 stack 拿；`dom` 裡查到的，事件的 task 先排、值先不做，engine 在那個操作結束時補上位置再做值和報告，沒等到的（不是 script 做的）由 task 做、沒有位置。`eval` 出來的程式碼裡做的沒有位置（V8 不給 `eval` 的程式網址）。
 - **報告**（RFC 0242 做好的，`details.md` 的「回報的路」）：`report_csp_violation` 從事件的值做出 `CspViolationReportFields`，交給 `ReportingObserver`，policy 有 `report-to` 或 `report-uri` 時排一份網路的報告。這份不改這條路，只讓事件的值不再是空的：`blocked_uri` 是 `inline`／`eval`／`wasm-eval`，`sample`、`source_file`、行和列有值，報告就跟著有。要一起看的有兩處：
   - **網路報告的去重**：鍵是文件的 URL、被擋的 URL、effective directive、policy 的原文、disposition 和來源位置，沒有 `sample`。inline 的違規被擋的都是 `inline`，沒有來源位置的話同一份文件裡不同的 inline script 只送得出第一份報告。所以來源位置在這份不是可有可無的，鍵也加 `sample`（已決定第 7 條）。
   - **Browser 查到的違規**（`WireCspViolation`）只有 URL 的，這份不動。
@@ -123,7 +124,7 @@ Content-Security-Policy: script-src 'nonce-abc' 'strict-dynamic'; style-src 'sel
 - `bindings`：callback 的單元測試；新的 `unsafe` 照 `crates/bindings/soundness.md` 更新。
 - `shell` 的端到端：console 的訊息；inline 的違規的報告送到 `report-uri`、`report-to` 的端點，帶 `inline` 和 `script-sample`。
 - WPT：`content-security-policy/` 的 `script-src/`、`style-src/`、`script-src-attr-elem/`（已經收了，預期失敗的重看）和新收的 `style-src-attr-elem/`、`unsafe-eval/`、`unsafe-hashes/`、`wasm-unsafe-eval/`、`nonce-hiding/`、`base-uri/`；RFC 0238、0239 收的目錄裡因為 inline 而預期失敗的重看；RFC 0242 收的 `reporting/`、`reporting-api/` 裡等 inline、nonce、`eval` 的重看（`report-clips-sample`、`report-only-unsafe-eval`、`report-multiple-violations-02`、`report-uri-effective-directive`、`report-uri-from-child-frame`、`report-uri-scheme-relative`、`link-preload-report-only-nonce`）。
-- 每一段：mutation test。不排效能量測（`blink-perf` 和 Speedometer 只在有人要求時量）：沒有 policy 的文件在每個入口先看清單是空的就回去，不算 digest、不碰 nonce（2026-12-19 做第 1 段時改：原本寫每段用 `blink-perf` 量，和專案量測的規則不合）。
+- 每一段：mutation test。驗收、mutation test 和 WPT 的結果在 `progress.md`。不排效能量測（`blink-perf` 和 Speedometer 只在有人要求時量）：沒有 policy 的文件在每個入口先看清單是空的就回去，不算 digest、不碰 nonce（2026-12-19 做第 1 段時改：原本寫每段用 `blink-perf` 量，和專案量測的規則不合）。
 
 ### 分階段
 
@@ -234,13 +235,24 @@ Content-Security-Policy: script-src 'nonce-abc' 'strict-dynamic'; style-src 'sel
    - 查的結果（2026-12-19 做第 3 段時）：`string-compilation-nonce-*` 和 `-base-url-*` 的 `setTimeout` 那項通過。`code-cache-nonce.html` 和 `code-cache-base-url.html` 的原因是 V8 的 compilation cache：eval 的 cache 的鍵是原始碼和外層的函式，不含呼叫者的 host-defined options，第二個 frame 的 `new Function` 拿到第一個編的函式、帶著第一個的選項；`MACHOPO_V8_FLAGS=--no-compilation-cache` 時兩份都通過。要修得改 V8（鍵加上選項）或關掉 cache，記成限制（`docs/limitations.md` 的「Script」）。Chrome 的 `code-cache-nonce.html` 的第三項也失敗。
    - 不選「和 Chromium 一樣不帶」（`ScheduledAction::Execute` 用預設的 `ScriptFetchOptions`，有 TODO crbug.com/1133238）：WPT 的 `string-compilation-nonce-*` 失敗，只准 nonce 的 `script-src` 擋掉字串 timer 裡的 `import()`。
 
+第 4 段開始時，2026-12-19，使用者決定（依據在 `details.md` 的「第 4 段開始時讀的」）。
+
+15. **`base-uri` 在 `<base>` 連上、拿掉或 `href` 改了的當下查**，結果記在文件上，之後算 base URL 照它（被擋的用 fallback）；只有 policy 有 `base-uri` 的文件這樣做。之後才加的 policy 不回頭查。
+   - 為什麼：Chromium 的 `ProcessBaseElement` 在這三個時刻馬上跑、加 policy 時不重跑，HTML 的「set the frozen base URL」也在這些時刻；沒有 `base-uri` 的文件（幾乎全部）照原本的懶算法，不多花時間。
+   - 不選「算 base URL 時才查」：改最少，但違規的時機看誰先要 base URL；`<meta>` 加在 `<base>` 之後、第一次要之前的話會擋到它（和 Chromium、HTML 不同）；`about:blank`、srcdoc 的文件每次要都重算，同一個違規會一直報，要另外去重。
+
+16. **V8 的 compilation cache 造成的 `code-cache-*` 失敗這份不處理**，留在「之後的可能」。
+   - 為什麼：要修得改 V8（cache 的鍵加上呼叫者的選項，要 fork 的 CI 重建 V8）或關掉 cache（每個頁面的 `eval`、`new Function` 變慢，要量）；兩份測試都是同樣原始碼的 `new Function` 在不同 frame 裡的邊角情況，Chrome 的 `code-cache-nonce.html` 也有一項失敗。
+   - 不選「這段改 V8 的 fork」：一次 V8 的建置和 release，換兩份邊角的測試。
+   - 不選「這段先量關掉 cache 的成本」：量完多半還是要改 V8，關掉 cache 的成本落在每個頁面。
+
 ## 待決定
 
-開始之前要定的都定了（已決定的事項第 1 到 3 條），第 1 段的也定了（第 5 到 7 條），第 2 段的也定了（第 8 到 10 條），第 3 段的也定了（第 11 到 14 條；`eval` 的違規的位置照第 6 條：callback 裡從 stack 拿，`dom` 裡查到的由 engine 在操作結束時補上，照 console 訊息的做法）。
+都定了（已決定的事項第 1 到 16 條）。
 
 ## 之後的可能
 
-- 路線圖的 P4、X、I（I 用這份的 hash）。
+- 路線圖的 X、I（I 用這份的 hash；P4 的 RFC 0244 在這份之前併進 `main`）。
 - Trusted Types 有了之後，`eval` 的 callback 是它的入口之一。
 - `eval` 的 hash（Chromium 在 flag 後面）。
 - V8 的 compilation cache 不分呼叫者的 host-defined options（已決定第 14 條的查的結果）：改 V8 讓鍵含選項，或在有 nonce 的頁面不用 cache；兩者都要量成本。

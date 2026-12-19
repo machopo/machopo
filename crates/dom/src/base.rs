@@ -42,10 +42,12 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// `node` (connected, or disconnected) is a `<base>`, or its `href`
     /// changed: its document's base URL is worked out again at the next
-    /// ask.
+    /// ask, its first `<base>` asked of its policies now.
     pub(crate) fn base_changed(&self, node: NodeRef<'gc>) {
         if self.is_base(node) {
-            self.base_url_stale(self.document_of(node));
+            let document = self.document_of(node);
+            self.base_url_stale(document);
+            self.csp_check_base(document);
         }
     }
 
@@ -186,7 +188,7 @@ impl<'gc> Cx<'_, 'gc> {
         {
             let fallback = self.fallback_base_url(document);
             let encoding = self.document_encoding(document);
-            return match (self.first_base_href(document), fallback) {
+            return match (self.base_href_let_be(document), fallback) {
                 (Some(href), Some(fallback)) => {
                     f(Some(&frozen_base_url(&fallback, &href, encoding)))
                 }
@@ -201,7 +203,7 @@ impl<'gc> Cx<'_, 'gc> {
             return f(kept.as_ref());
         }
         let encoding = self.document_encoding(document);
-        let base = own.map(|fallback| match self.first_base_href(document) {
+        let base = own.map(|fallback| match self.base_href_let_be(document) {
             Some(href) => frozen_base_url(&fallback, &href, encoding),
             None => fallback,
         });
@@ -211,9 +213,20 @@ impl<'gc> Cx<'_, 'gc> {
         result
     }
 
+    /// The `href` of `document`'s first `<base>` with one, unless
+    /// `base-uri` refused it as it came (`csp_check_base`): the base URL
+    /// falls back from it then.
+    fn base_href_let_be(&self, document: NodeRef<'gc>) -> Option<String> {
+        let href = self.first_base_href(document)?;
+        let refused = self.document_data(document).is_some_and(|data| {
+            data.into_ref().refused_base_href.borrow().as_deref() == Some(href.as_str())
+        });
+        (!refused).then_some(href)
+    }
+
     /// The `href` of `document`'s first `<base>` with one, in tree order
     /// (not in shadow trees).
-    fn first_base_href(&self, document: NodeRef<'gc>) -> Option<String> {
+    pub(crate) fn first_base_href(&self, document: NodeRef<'gc>) -> Option<String> {
         if !self.has_seen(crate::form::BASES_SEEN) {
             return None;
         }

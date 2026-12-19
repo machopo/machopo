@@ -1162,7 +1162,8 @@ content-security-policy/frame-ancestors/
 # handler and `style` attributes and `javascript:` URLs (a hash with
 # `'unsafe-hashes'`); strings compiled as script (`eval`, `Function`, a
 # string timer, refused as it is made) and WebAssembly (`'unsafe-eval'`,
-# `'wasm-unsafe-eval'`); the console message and the
+# `'wasm-unsafe-eval'`); `base-uri` for a `<base>` (asked as it comes,
+# goes or changes its `href`); the console message and the
 # `securitypolicyviolation` event, at a document, an element or a
 # worker's global. What fails is what machopo doesn't check yet: reports
 # sent to a server, SRI, Trusted Types, service workers, `filesystem:` URLs,
@@ -1220,6 +1221,7 @@ content-security-policy/inside-worker/
 content-security-policy/frame-src/
 content-security-policy/child-src/
 content-security-policy/form-action/
+content-security-policy/base-uri/
 content-security-policy/navigation/
 content-security-policy/reporting/
 content-security-policy/reporting-api/

@@ -637,6 +637,52 @@ fn what_each_fetch_directive_refuses_is_logged_as_chrome_logs_it() {
     );
 }
 
+/// What the policies refuse on the page itself is logged as Chrome logs
+/// it: the parser's inline script where the parser found it, a string
+/// compiled as script and a `<base>` where the script is.
+#[test]
+fn what_the_page_itself_is_refused_is_logged_as_chrome_logs_it() {
+    let html = "<!DOCTYPE html>\n<script>var x = 1;</script>\n<script nonce=n>\
+                try { eval('2'); } catch (e) {}\n\
+                document.head.append(Object.assign(document.createElement('base'), \
+                { href: 'https://other.test/' }));</script>";
+    let server = server(&[(
+        "/",
+        Route::ok("text/html", html).with_header(
+            "Content-Security-Policy",
+            "script-src 'nonce-n'; base-uri 'self'",
+        ),
+    )]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Log.enable", json!({}));
+    let url = server.url("/");
+    load(&mut page, &url);
+    let security = |text: &str, line: u32| json!({ "source": "security", "level": "error", "text": text, "url": url, "lineNumber": line });
+    for expected in [
+        security(
+            "Executing inline script violates the following Content Security Policy directive \
+             'script-src 'nonce-n''. Either the 'unsafe-inline' keyword, a hash \
+             ('sha256-9nfWt3DNT14o+tZCP3YilfLwTrhLI98eqbN689B7ajY='), or a nonce ('nonce-...') \
+             is required to enable inline execution. The action has been blocked.",
+            1,
+        ),
+        security(
+            "Evaluating a string as JavaScript violates the following Content Security Policy \
+             directive because 'unsafe-eval' is not an allowed source of script: \
+             \"script-src 'nonce-n'\".\n The action has been blocked.",
+            2,
+        ),
+        security(
+            "Setting the document's base URI to 'https://other.test/' violates the following \
+             Content Security Policy directive: \"base-uri 'self'\". The action has been blocked.",
+            3,
+        ),
+    ] {
+        assert_eq!(timeless(next_entry(&mut page)), expected);
+    }
+}
+
 /// A redirect the browser follows itself, of a synchronous XHR's and an
 /// `EventSource`'s request, is asked of the document's policy as the
 /// renderer asks of a `fetch()`'s: refused, it is logged as Chrome logs it,

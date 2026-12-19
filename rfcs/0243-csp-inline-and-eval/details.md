@@ -128,6 +128,15 @@ agent 讀的：`main` 的原始碼（raw.githubusercontent.com 的 mirror）。�
 - **rusty_v8**（釘住的 `44a64b1`）：`PinScope::get_current_host_defined_options` 有（`v8__Isolate__GetCurrentHostDefinedOptions`）。`src/binding.cc` 在 `BUILD.gn` 的來源裡，編進預先建好的 library，改它要重建 V8。
 - **machopo**：WebDriver 的 `executeScript` 用 `v8::Script::compile`（`dom_js` 的 `webdriver.rs`），V8 的 API 編譯不問 callback，不受 `eval` 的開關影響；字串的 timer 也是（`listeners.rs` 的 `call_timer`）。policy 都經過 `dom` 的 `set_document_content_security_policies` 和 `set_worker_global_content_security_policies` 設。
 
+### 第 4 段開始時讀的
+
+2026-12-19，agent 從 `main` 抓 `html_base_element.cc`、`document.cc`（讀了一部分：0 到 39886、139886 到 219658 字元）、`content_security_policy.cc`、`csp_directive_list.cc` 讀的，逐字的引文；沒讀到的部分裡可能還有呼叫 `ProcessBaseElement` 的地方。
+
+- **什麼時候查**：`HTMLBaseElement` 的 `InsertedInto`、`RemovedFrom`（連著文件時）和 `ParseAttribute`（`href`、`target`，在文件的樹裡時）呼叫 `Document::ProcessBaseElement`。文件的 URL 變了（`SetURL`）只呼叫 `UpdateBaseURL`，用記著的 `base_element_url_`，不重查；`ContentSecurityPolicy::AddPolicies` 不呼叫它，之後加的 policy 不回頭查。
+- **`ProcessBaseElement`**：第一個有 `href` 的 `<base>`，對 `FallbackBaseURL()` 解析；`data:`、`javascript:` 的寫 console 錯誤；解析出的 URL 和記著的不同時才問 `AllowBaseURI`，准的記它，不准的（和 `data:`、`javascript:`）記 fallback。被擋之後記的是 fallback，所以下一次跑還會再問、再報一次。
+- **`AllowBaseURI`**：只查 `base-uri`；report-only 的報、照樣准，enforce 的報、擋。違規沒有元素（`element=nullptr`），在 document 上；位置交給 `delegate->GetSourceLocation()`。`blockedURI` 是整個 URL 去掉 fragment 和帳號密碼（只有 `frame-src`、`object-src` 砍到 origin）。網路報告去重，事件和 console 每次都有。console 的字開頭是 `Setting the document's base URI to '`（machopo 的 `site::csp` 已經有）。
+- **srcdoc、`about:blank`**：`FallbackBaseURL` 是記著的 fallback（srcdoc 的是同源的 parent 的 base URL），`<base>` 對它解析。
+
 ### `eval`、wasm
 
 - **callback**（`bindings/core/v8/v8_initializer.cc`，整個檔讀過）：`InitializeMainThread` 和 `InitializeWorker` 都裝 `SetModifyCodeGenerationFromStringsCallback(CodeGenerationCheckCallbackInMainThread)` 和 `SetAllowWasmCodeGenerationCallback(WasmCodeGenerationCheckCallback)`，worker 沒有另一組。callback 用 `ToExecutionContext(context)` 找到 execution context，拿它的 `ContentSecurityPolicy`，呼叫 `AllowEval(kReport, kWillThrowException, 整個字串)`；wasm 的呼叫 `AllowWasmCodeGeneration`，字串截到 `kMaxSampleLength`。Trusted Types 的檢查在 CSP 之前。

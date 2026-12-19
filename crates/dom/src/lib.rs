@@ -922,6 +922,9 @@ pub struct DocumentData {
     /// base URL as it was made; a srcdoc document's, its container's as its
     /// iframe let it go (`base`).
     pub(crate) about_base_url: LocalExternal<RefCell<Option<::url::Url>>>,
+    /// The `href` of its first `<base>` with one that `base-uri` refused as
+    /// it came, which its base URL falls back from (`csp`).
+    pub(crate) refused_base_href: LocalExternal<RefCell<Option<Box<str>>>>,
     /// Its content language: its response's `Content-Language`, or its
     /// `<meta http-equiv="content-language">`'s, the last set (`language`).
     pub(crate) content_language: LocalExternal<RefCell<Option<Box<str>>>>,

@@ -1780,6 +1780,98 @@ fn inline_content_script_made_is_told_where_the_script_is() {
     );
 }
 
+/// A `<base>`'s URL is asked of `base-uri` as it comes, goes or changes
+/// its `href`: one refused leaves the base URL the fallback and is told at
+/// the document, where the script is, each time it is asked (a `data:`
+/// one isn't asked); a report-only policy tells and lets it be; a policy added later leaves a
+/// `<base>` there be; the next `<base>` is asked as a refused first one
+/// goes.
+#[test]
+fn a_base_url_is_asked_of_base_uri_as_the_base_comes() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(&mut page, "base-uri 'self'", Disposition::Enforce);
+    page.exec(
+        "var b = document.createElement('base'); b.href = 'https://other.test/x/#f';\n\
+         document.head.appendChild(b);",
+    );
+    assert_eq!(page.value("document.baseURI"), "https://example.test/page");
+    turn(&mut page);
+    assert_eq!(
+        told(&mut page),
+        "#document https://other.test/x/ base-uri enforce \"\" https://example.test/ 2 15"
+    );
+    page.exec("b.href = 'https://example.test/b/';");
+    assert_eq!(page.value("document.baseURI"), "https://example.test/b/");
+    page.exec("b.href = 'https://other.test/x/';");
+    assert_eq!(page.value("document.baseURI"), "https://example.test/page");
+    turn(&mut page);
+    assert_eq!(told(&mut page).matches("base-uri enforce").count(), 1);
+    // A `data:` one is never a base URL, and not asked.
+    page.exec("b.href = 'data:text/html,x';");
+    assert_eq!(page.value("document.baseURI"), "https://example.test/page");
+    turn(&mut page);
+    assert_eq!(told(&mut page), "");
+    page.exec("b.href = 'https://other.test/x/';");
+    turn(&mut page);
+    told(&mut page);
+
+    // Another `<base>` coming after it asks the refused first one again;
+    // the next is asked as the first goes.
+    page.exec(
+        "var c = document.createElement('base'); c.href = 'https://example.test/c/';\n\
+         document.head.appendChild(c); b.remove();",
+    );
+    assert_eq!(page.value("document.baseURI"), "https://example.test/c/");
+    turn(&mut page);
+    assert_eq!(
+        told(&mut page),
+        "#document https://other.test/x/ base-uri enforce \"\" https://example.test/ 2 15"
+    );
+
+    // Report-only: told, and let be.
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(&mut page, "base-uri 'none'", Disposition::Report);
+    page.exec(
+        "var b = document.createElement('base'); b.href = '/r/'; document.head.appendChild(b);",
+    );
+    assert_eq!(page.value("document.baseURI"), "https://example.test/r/");
+    turn(&mut page);
+    assert_eq!(
+        told(&mut page),
+        "#document https://example.test/r/ base-uri report \"\" https://example.test/ 1 71"
+    );
+
+    // A policy added later leaves the `<base>` there be.
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.exec(
+        "var b = document.createElement('base'); b.href = 'https://other.test/';\n\
+         document.head.appendChild(b);",
+    );
+    header_policy(&mut page, "base-uri 'self'", Disposition::Enforce);
+    assert_eq!(page.value("document.baseURI"), "https://other.test/");
+    turn(&mut page);
+    assert_eq!(told(&mut page), "");
+}
+
+/// The parser's `<base>` is asked as the parser inserts it, after the
+/// `<meta>` before it, and told where the parser is.
+#[test]
+fn the_parsers_base_is_asked_as_it_is_inserted() {
+    let mut page = crate::document_write::Page::load(
+        "<!DOCTYPE html><script>var told = []; addEventListener('securitypolicyviolation', \
+         e => told.push([e.blockedURI, e.sourceFile, e.lineNumber].join(' ')));</script>\n\
+         <meta http-equiv=content-security-policy content=\"base-uri 'self'\">\n\
+         <base href=https://other.test/>\n\
+         <script>var base = document.baseURI;</script>",
+    );
+    page.tasks();
+    assert_eq!(page.eval("base"), "https://example.test/a/");
+    assert_eq!(
+        page.eval("told.join('|')"),
+        "https://other.test/ https://example.test/a/ 3"
+    );
+}
+
 /// An iframe's initial `about:blank` has its parent's policies as it is
 /// made, and asks them of strings from the first; one made before its
 /// parent had any keeps none.
@@ -1797,4 +1889,22 @@ fn an_about_blank_iframe_asks_of_strings_as_its_parent() {
            try { log.push(w.eval('1')); } catch (e) { log.push(e.name); } }",
     );
     assert_eq!(crate::frames::log(&mut engine), "EvalError / 1");
+}
+
+/// An iframe's initial `about:blank` asks its `<base>` of the policies it
+/// has from its parent, its base URL falling back to its parent's.
+#[test]
+fn an_about_blank_iframes_base_is_asked_of_its_parents_policies() {
+    let mut engine = crate::frames::engine();
+    crate::frames::run(
+        &mut engine,
+        "document.documentElement.insertBefore(document.createElement('head'), document.body); \
+         var m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy'; \
+         m.content = \"base-uri 'none'\"; document.head.appendChild(m); \
+         var f = document.body.appendChild(document.createElement('iframe')); \
+         var d = f.contentDocument; var b = d.createElement('base'); \
+         b.href = 'https://other.test/'; d.head.appendChild(b); \
+         log.push(d.baseURI === document.baseURI);",
+    );
+    assert_eq!(crate::frames::log(&mut engine), "true");
 }

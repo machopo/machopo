@@ -1470,7 +1470,21 @@ fn navigation_violation_message(
 /// `ContentSecurityPolicy::AllowFormAction`, with Blink's words.
 #[must_use]
 pub fn violations_of_form_action(policies: &[Policy], url: &Url) -> Vec<Violation> {
-    let effective = Directive::FormAction;
+    violations_of_url(policies, Directive::FormAction, url)
+}
+
+/// The violations of `policies` by a `<base>` whose URL is `url` (CSP3's
+/// "is base allowed for document?", Blink's
+/// `ContentSecurityPolicy::AllowBaseURI`): `base-uri` alone, as it has no
+/// fallback, told in Blink's words.
+#[must_use]
+pub fn violations_of_base_url(policies: &[Policy], url: &Url) -> Vec<Violation> {
+    violations_of_url(policies, Directive::BaseUri, url)
+}
+
+/// The violations of `policies` by `url` asked of `effective` and of no
+/// redirect, with no request behind it.
+fn violations_of_url(policies: &[Policy], effective: Directive, url: &Url) -> Vec<Violation> {
     policies
         .iter()
         .filter_map(|policy| {

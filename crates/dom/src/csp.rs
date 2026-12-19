@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use elise::{External, Gc, GcObject, LocalExternal};
 use site::csp::{
-    CspViolationReportFields, Delivery, Disposition, EvalKind, FetchMetadata, Hash, HashAlgorithm,
-    InlineCheck, InlineType, Policy, RequestDestination, SelfSource, Violation,
+    CspViolationReportFields, Delivery, Directive, Disposition, EvalKind, FetchMetadata, Hash,
+    HashAlgorithm, InlineCheck, InlineType, Policy, RequestDestination, SelfSource, Violation,
 };
 use url::Url;
 
@@ -411,26 +411,84 @@ impl<'gc> Cx<'_, 'gc> {
         };
         let site = || InlineSite {
             element: Some(element),
-            place: match line {
-                Ok(line) => self
-                    .with_parsed_document_url(document, |url| url.map(Url::to_string))
-                    .map_or(SitePlace::Nowhere, |url| {
-                        SitePlace::At(ScriptPlace {
-                            url,
-                            line,
-                            // html5ever tells no column.
-                            column: 1,
-                        })
-                    }),
-                Err(true) => SitePlace::Script,
-                Err(false) => SitePlace::Nowhere,
-            },
+            place: self.site_place(document, line),
         };
         let nonce = || match kind {
             InlineType::Script | InlineType::Style => self.csp_nonce(element),
             _ => String::new(),
         };
         self.csp_allows_inline_in(document, kind, source, parser_inserted, nonce, site)
+    }
+
+    /// Where a violation in `document` is told: at `line` of its URL, the
+    /// parser's line; else at the script running as the operation ends if
+    /// `Err(true)`, nowhere if `Err(false)`.
+    fn site_place(&self, document: NodeRef<'gc>, line: Result<u32, bool>) -> SitePlace {
+        match line {
+            Ok(line) => self
+                .with_parsed_document_url(document, |url| url.map(Url::to_string))
+                .map_or(SitePlace::Nowhere, |url| {
+                    SitePlace::At(ScriptPlace {
+                        url,
+                        line,
+                        // html5ever tells no column.
+                        column: 1,
+                    })
+                }),
+            Err(true) => SitePlace::Script,
+            Err(false) => SitePlace::Nowhere,
+        }
+    }
+
+    /// `document`'s first `<base>` with an `href` asked of `base-uri`, as
+    /// a `<base>` is connected or disconnected or its `href` changes
+    /// (CSP3's "is base allowed for document?", Blink's
+    /// `ProcessBaseElement`): one an enforced policy refuses is kept for
+    /// the base URL to fall back from, and each policy that refuses it is
+    /// told at the document, where the parser is or the script is. Asked
+    /// only then: a policy added later leaves a `<base>` there be, as
+    /// Blink's does; a refused one is told again each time it is asked, as
+    /// Blink's is.
+    pub(crate) fn csp_check_base(&self, document: NodeRef<'gc>) {
+        let policies = self.document_content_security_policies(document);
+        // Most documents' policies have no `base-uri` (it has no
+        // fallback): their base URL is left to be worked out as it is
+        // asked. Policies are only ever added, so none was refused.
+        if !policies
+            .iter()
+            .any(|policy| policy.governing(Directive::BaseUri).is_some())
+        {
+            return;
+        }
+        let Some(data) = self.document_data(document) else {
+            return;
+        };
+        let refused = self.first_base_href(document).filter(|href| {
+            let encoding = self.document_encoding(document);
+            let Some(url) = self.fallback_base_url(document).and_then(|fallback| {
+                crate::encoding::parse_url_with_encoding(Some(&fallback), href, encoding).ok()
+            }) else {
+                return false;
+            };
+            // Never a base URL anyway, and not asked (Blink's).
+            if matches!(url.scheme(), "data" | "javascript") {
+                return false;
+            }
+            let violations = site::csp::violations_of_base_url(&policies, &url);
+            let blocked = violations.iter().any(Violation::blocks);
+            let line = Some(self.changes.parser_line.get())
+                .filter(|&line| line != 0)
+                .ok_or(true);
+            for violation in violations {
+                let site = InlineSite {
+                    element: None,
+                    place: self.site_place(document, line),
+                };
+                self.report_csp_violation_of(CspContext::document(document), violation, Some(site));
+            }
+            blocked
+        });
+        *data.into_ref().refused_base_href.borrow_mut() = refused.map(String::into_boxed_str);
     }
 
     /// Whether `document`'s policies let it run `url`, a `javascript:`

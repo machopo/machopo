@@ -1555,6 +1555,41 @@ fn a_javascript_action_is_asked_of_form_action_in_blinks_words() {
     );
 }
 
+/// A `<base>`'s URL is asked of `base-uri` alone, never of
+/// `default-src`, and told in Blink's words.
+#[test]
+fn a_base_url_is_asked_of_base_uri_alone() {
+    let target = url("https://b.example/x/#f");
+    assert!(violations_of_base_url(&[policy("default-src 'none'")], &target).is_empty());
+    assert!(
+        violations_of_base_url(&[policy("base-uri 'self'")], &url("https://a.example/y/"))
+            .is_empty()
+    );
+    let got = violations_of_base_url(
+        &[
+            policy("base-uri 'self'"),
+            report_only("base-uri https://c.example"),
+            policy("img-src 'none'"),
+        ],
+        &target,
+    );
+    let [enforced, reported] = got.as_slice() else {
+        panic!("two violations: {got:?}");
+    };
+    assert_eq!(enforced.effective_directive, Directive::BaseUri);
+    assert_eq!(enforced.blocked, Blocked::Url(target.clone()));
+    assert!(enforced.blocks());
+    assert!(!reported.blocks());
+    assert_eq!(
+        enforced.message,
+        "Setting the document's base URI to 'https://b.example/x/#f' violates the following Content Security Policy directive: \"base-uri 'self'\". The action has been blocked."
+    );
+    assert_eq!(
+        reported.message,
+        "Setting the document's base URI to 'https://b.example/x/#f' violates the following Content Security Policy directive: \"base-uri https://c.example\". The policy is report-only, so the violation has been logged but no further action has been taken."
+    );
+}
+
 /// What a report tells a document of: a frame's or an object's URL of
 /// another origin than the document's (or of a document with none) cut to
 /// that origin, as Blink cuts it; others as any URL is stripped.

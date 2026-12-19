@@ -2354,6 +2354,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         reloaded_past_cache: Cell::new(false),
         base_url: LocalExternal::new(RefCell::new(None)),
         about_base_url: LocalExternal::new(RefCell::new(None)),
+        refused_base_href: LocalExternal::new(RefCell::new(None)),
         content_language: LocalExternal::new(RefCell::new(None)),
         autofocus_candidates: elise::External::new(Cell::new(Vec::new())),
         autofocus_processed: Cell::new(false),

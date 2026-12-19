@@ -2056,3 +2056,95 @@ fn data_url_iframe_inherits_initiator_sandbox_and_sandboxed_srcdoc_reloads() {
 
     tab.shutdown(&mut tabs.hosts);
 }
+
+/// What a document's policies refuse on the page itself is reported as
+/// a request's refusal is: an inline script, a string compiled as script
+/// and a `<base>`, to `report-uri` as `application/csp-report` and to
+/// `report-to`'s endpoint as `application/reports+json`, `blockedURI`
+/// saying `inline`, `eval` or the URL, `'report-sample'` giving the
+/// sample.
+#[test]
+fn inline_eval_and_base_violations_are_reported_with_their_samples() {
+    use std::time::{Duration, Instant};
+
+    let srv = server(&[
+        (
+            "/page",
+            ServerRoute::ok(
+                "text/html",
+                "<script>blocked()</script>\
+                 <script nonce=n>try { eval('1+1') } catch (e) {}</script>\
+                 <base href=\"https://other.test/x/\">",
+            )
+            .with_header(
+                CSP,
+                "script-src 'nonce-n' 'report-sample'; base-uri 'self'; report-uri /collect-uri",
+            )
+            .with_header(REPORT_ONLY, "script-src 'nonce-n'; report-to ep")
+            .with_header("Reporting-Endpoints", r#"ep="/collect-ep""#),
+        ),
+        ("/collect-uri", ServerRoute::ok("text/plain", "ok")),
+        ("/collect-ep", ServerRoute::ok("text/plain", "ok")),
+    ]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    tabs.load(0, &mut [&mut tab], &srv.url("/page"));
+
+    let bodies = |target: &str| -> Vec<(Option<String>, String)> {
+        srv.requests()
+            .into_iter()
+            .filter(|request| request.method == "POST" && request.target == target)
+            .map(|request| {
+                (
+                    request.header("content-type").map(str::to_owned),
+                    String::from_utf8_lossy(&request.body).into_owned(),
+                )
+            })
+            .collect()
+    };
+    let reported = |target: &str, wanted: &[&str]| {
+        let bodies = bodies(target);
+        wanted
+            .iter()
+            .all(|field| bodies.iter().any(|(_, body)| body.contains(field)))
+    };
+    let uri_wanted = [
+        r#""blocked-uri":"inline""#,
+        r#""script-sample":"blocked()""#,
+        r#""blocked-uri":"eval""#,
+        r#""script-sample":"1+1""#,
+        r#""blocked-uri":"https://other.test/x/""#,
+        r#""effective-directive":"base-uri""#,
+    ];
+    let ep_wanted = [r#""blockedURL":"inline""#, r#""blockedURL":"eval""#];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !(reported("/collect-uri", &uri_wanted) && reported("/collect-ep", &ep_wanted))
+    {
+        if let Ok((tid, event)) = tabs.events.recv_timeout(Duration::from_millis(25)) {
+            crate::cross_origin_opener_policy::hand_on(
+                &mut [&mut tab],
+                &mut tabs.hosts,
+                tid,
+                event,
+            );
+        }
+    }
+    let uri = bodies("/collect-uri");
+    assert!(reported("/collect-uri", &uri_wanted), "{uri:?}");
+    assert!(
+        uri.iter()
+            .all(|(kind, _)| kind.as_deref() == Some("application/csp-report")),
+        "{uri:?}"
+    );
+    let ep = bodies("/collect-ep");
+    assert!(reported("/collect-ep", &ep_wanted), "{ep:?}");
+    assert!(
+        ep.iter().all(
+            |(kind, body)| kind.as_deref() == Some("application/reports+json")
+                && body.contains(r#""disposition":"report""#)
+                && body.contains(r#""sample":"""#)
+        ),
+        "report-only, no 'report-sample': {ep:?}"
+    );
+}
