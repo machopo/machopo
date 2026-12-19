@@ -63,6 +63,7 @@ impl ImeHarness {
             RendererFlags {
                 test_fonts: true,
                 web_tests: true,
+                hide_scrollbars: true,
                 wait_for_all_pipeline_stages_before_draw: true,
                 automation: true,
                 user_agent: browser::user_agent(),

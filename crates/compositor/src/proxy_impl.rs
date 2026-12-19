@@ -4963,7 +4963,7 @@ mod tests {
                 .collect()
         };
 
-        // Disabled by default (`web_tests: true`): scrolling emits zero scrollbar quads.
+        // Disabled (`--hide-scrollbars`, headless): scrolling emits zero scrollbar quads.
         let mut disabled = drawn_with_settings(
             LayerTreeSettings {
                 wait_for_all_pipeline_stages_before_draw: false,

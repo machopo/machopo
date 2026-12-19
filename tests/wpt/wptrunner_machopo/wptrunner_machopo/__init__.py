@@ -31,11 +31,13 @@ def check_args(**kwargs):
 
 
 def machopo_args(ca_cert_path):
-    """The driver's arguments that pass machopo WPT's network settings, and the
-    test fonts (Ahem, and Lato for every generic family): results that don't
-    change with the platform or the fonts a machine has, as the expectations
-    assume."""
-    args = ["--test-fonts", "--host-resolver-rules", HOST_RESOLVER_RULES]
+    """The driver's arguments that pass machopo WPT's network settings, the
+    test fonts (Ahem, and Lato for every generic family) and no overlay
+    scrollbars: results that don't change with the platform, the fonts a
+    machine has or how soon after a scroll a screenshot is taken (a scroll
+    shows the scrollbars for a second, as Chrome's runs turn off
+    `ScrollbarAnimations`), as the expectations assume."""
+    args = ["--test-fonts", "--hide-scrollbars", "--host-resolver-rules", HOST_RESOLVER_RULES]
     if ca_cert_path:
         args += ["--additional-trust-anchors", ca_cert_path]
     # The same run with each tab's renderer in machopo's own process, when

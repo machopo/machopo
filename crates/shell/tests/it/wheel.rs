@@ -190,3 +190,21 @@ document.addEventListener('wheel', e => { document.querySelector('title').textCo
     assert_eq!(frame.title.as_deref(), Some("false"));
     assert_eq!(pixel(&frame, 10, 10), [255; 4], "the container scrolled");
 }
+
+/// A headless run, whose frames tests compare, draws no overlay scrollbar
+/// as the wheel scrolls a scroller: once the blue box at its top has
+/// scrolled away, only the page's white shows.
+#[test]
+fn the_wheel_shows_no_scrollbar_headless() {
+    let url = page(
+        "no-scrollbar.html",
+        r#"<!DOCTYPE html><style>html, body { margin: 0 }
+#scroller { width: 150px; height: 150px; overflow: auto }</style>
+<div id="scroller"><div style="height: 50px; background: blue"></div><div style="height: 600px"></div></div>"#,
+    );
+    let frame = after(&url, &[wheel(50.0, 50.0, 100.0, Modifiers::NONE)]);
+    let drawn = (0..frame.size.height)
+        .flat_map(|y| (0..frame.size.width).map(move |x| (x, y)))
+        .find(|&(x, y)| pixel(&frame, x, y) != [255; 4]);
+    assert_eq!(drawn, None);
+}

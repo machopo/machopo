@@ -166,6 +166,7 @@ impl OopifTab {
             RendererFlags {
                 test_fonts: true,
                 web_tests: false,
+                hide_scrollbars: false,
                 wait_for_all_pipeline_stages_before_draw: true,
                 automation: true,
                 user_agent: browser::user_agent(),
@@ -2084,6 +2085,7 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
         RendererFlags {
             test_fonts: true,
             web_tests: false,
+            hide_scrollbars: false,
             wait_for_all_pipeline_stages_before_draw: true,
             automation: true,
             user_agent: browser::user_agent(),
@@ -2707,6 +2709,7 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
         RendererFlags {
             test_fonts: true,
             web_tests: false,
+            hide_scrollbars: false,
             wait_for_all_pipeline_stages_before_draw: true,
             automation: false,
             user_agent: browser::user_agent(),

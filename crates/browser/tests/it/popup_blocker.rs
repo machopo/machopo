@@ -30,6 +30,7 @@ fn flags(automation: bool) -> RendererFlags {
     RendererFlags {
         test_fonts: true,
         web_tests: false,
+        hide_scrollbars: false,
         wait_for_all_pipeline_stages_before_draw: true,
         automation,
         user_agent: browser::user_agent(),

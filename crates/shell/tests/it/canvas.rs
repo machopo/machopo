@@ -1275,6 +1275,7 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
     let flags = RendererFlags {
         test_fonts: true,
         web_tests: false,
+        hide_scrollbars: false,
         wait_for_all_pipeline_stages_before_draw: false,
         automation: true,
         user_agent: browser::user_agent(),

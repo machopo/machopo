@@ -438,6 +438,7 @@ fn a_renderer_process_keeps_the_tile_memory_it_is_given() {
             browser::RendererFlags {
                 test_fonts: false,
                 web_tests: false,
+                hide_scrollbars: false,
                 wait_for_all_pipeline_stages_before_draw: true,
                 automation: false,
                 user_agent: browser::user_agent(),
@@ -1093,6 +1094,7 @@ fn a_worker_only_renderer_process_starts_handles_bad_message_and_shuts_down() {
     let flags = || browser::RendererFlags {
         test_fonts: false,
         web_tests: false,
+        hide_scrollbars: false,
         wait_for_all_pipeline_stages_before_draw: false,
         automation: false,
         user_agent: browser::user_agent(),

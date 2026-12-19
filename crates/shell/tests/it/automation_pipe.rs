@@ -3178,6 +3178,38 @@ fn pages_are_captured_as_png() {
     assert!(browser.end().success());
 }
 
+/// With `--hide-scrollbars` a scroller scrolled shows no overlay
+/// scrollbar: a screenshot just after the scroll has only the page in it,
+/// as one a second later would (without the switch, the scrollbar shows
+/// for that second).
+#[test]
+fn hidden_scrollbars_dont_show_as_a_scroller_scrolls() {
+    let page = "<!DOCTYPE html><style>html, body { margin: 0 } \
+        #scroller { width: 300px; height: 200px; overflow: auto } \
+        #top { height: 50px; background: blue }</style>\
+        <div id=scroller><div id=top></div><div style='height: 600px'></div></div>";
+    let server = server(&[("/", Route::ok("text/html", page))]);
+    let mut browser = Browser::start_with(&["--hide-scrollbars"]);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    // Once the page has been drawn: its first frame starts where script
+    // put it, which no scrollbar shows for.
+    let frames = "return new Promise(drawn => \
+        requestAnimationFrame(() => requestAnimationFrame(drawn)))";
+    script(&mut browser, &session, frames, json!([])).unwrap();
+    let scroll = "document.getElementById('scroller').scrollTop = 100";
+    script(&mut browser, &session, scroll, json!([])).unwrap();
+    let shot = browser
+        .call(Some(&session), "Page.captureScreenshot", json!({}))
+        .unwrap();
+    let ((width, height), pixels) = png(shot["data"].as_str().unwrap());
+    // The blue box scrolled out of view, and nothing drawn over the page.
+    let drawn = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .find(|&(x, y)| pixel(&pixels, width, x, y) != [255, 255, 255]);
+    assert_eq!(drawn, None);
+}
+
 /// `--scale 2`: the page has two device pixels per CSS px, and its
 /// screenshots are twice its CSS size (as wptrunner's reftests at 2x, a
 /// subsuite with Chromium's `--force-device-scale-factor`, see them).

@@ -303,6 +303,7 @@ pub(crate) fn tab_with_launcher(
         browser::RendererFlags {
             test_fonts: false,
             web_tests: false,
+            hide_scrollbars: false,
             wait_for_all_pipeline_stages_before_draw: wait,
             automation,
             user_agent: browser::user_agent(),
@@ -477,6 +478,7 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
         browser::RendererFlags {
             test_fonts: false,
             web_tests: false,
+            hide_scrollbars: false,
             wait_for_all_pipeline_stages_before_draw: true,
             automation: false,
             user_agent: browser::user_agent(),

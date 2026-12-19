@@ -623,6 +623,7 @@ impl App {
                 process_per_tab: self.process_per_tab,
                 wait_for_all_pipeline_stages_before_draw: false,
                 caret_blink_interval,
+                hide_scrollbars: false,
                 profile: self.profile.clone(),
                 // Where it opens (Chromium's `initial_screen_size`): moved
                 // to another, its renderers keep what they were given.

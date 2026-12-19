@@ -168,6 +168,7 @@ impl Harness {
             flags: RendererFlags {
                 test_fonts: true,
                 web_tests: false,
+                hide_scrollbars: false,
                 wait_for_all_pipeline_stages_before_draw: true,
                 automation: true,
                 user_agent: browser::user_agent(),
@@ -1195,6 +1196,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
         flags: RendererFlags {
             test_fonts: true,
             web_tests: false,
+            hide_scrollbars: false,
             wait_for_all_pipeline_stages_before_draw: true,
             automation: true,
             user_agent: browser::user_agent(),
@@ -2196,6 +2198,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
     let flags = RendererFlags {
         test_fonts: true,
         web_tests: false,
+        hide_scrollbars: false,
         wait_for_all_pipeline_stages_before_draw: false,
         automation: true,
         user_agent: browser::user_agent(),
@@ -3308,6 +3311,7 @@ impl OopifDisplayHarness {
             flags: RendererFlags {
                 test_fonts: true,
                 web_tests: false,
+                hide_scrollbars: false,
                 wait_for_all_pipeline_stages_before_draw: true,
                 automation: true,
                 user_agent: browser::user_agent(),
@@ -7765,6 +7769,7 @@ fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: Renderer
         flags: RendererFlags {
             test_fonts: true,
             web_tests: false,
+            hide_scrollbars: false,
             wait_for_all_pipeline_stages_before_draw: true,
             automation: true,
             user_agent: browser::user_agent(),
@@ -8528,6 +8533,7 @@ fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLaunche
         flags: RendererFlags {
             test_fonts: true,
             web_tests: false,
+            hide_scrollbars: false,
             wait_for_all_pipeline_stages_before_draw: true,
             automation: true,
             user_agent: browser::user_agent(),

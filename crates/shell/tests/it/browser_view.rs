@@ -629,6 +629,7 @@ fn test_flags() -> browser::RendererFlags {
     browser::RendererFlags {
         test_fonts: true,
         web_tests: false,
+        hide_scrollbars: false,
         wait_for_all_pipeline_stages_before_draw: true,
         // To read what pages write (`Window::until_text`).
         automation: true,

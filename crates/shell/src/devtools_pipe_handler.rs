@@ -75,6 +75,8 @@ pub struct Options {
     pub process_per_tab: bool,
     /// `RendererFlags::wait_for_all_pipeline_stages_before_draw`.
     pub wait_for_all_pipeline_stages_before_draw: bool,
+    /// `RendererFlags::hide_scrollbars` (`--hide-scrollbars`).
+    pub hide_scrollbars: bool,
     /// `--remote-debugging-port`: other clients too, over HTTP and
     /// websockets.
     pub remote_debugging: Option<devtools_http_handler::Options>,
@@ -99,6 +101,7 @@ impl Default for Options {
             num_image_decode_threads: None,
             process_per_tab: false,
             wait_for_all_pipeline_stages_before_draw: false,
+            hide_scrollbars: false,
             remote_debugging: None,
             profile: browser::Profile::in_memory(),
             hang_timeouts: None,
@@ -254,6 +257,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
                 .wait_for_all_pipeline_stages_before_draw,
             // A web test's: no blinking, so each frame is the same.
             caret_blink_interval: None,
+            hide_scrollbars: options.hide_scrollbars,
             profile: options.profile,
             // Headless: the output is the screen.
             screen: None,

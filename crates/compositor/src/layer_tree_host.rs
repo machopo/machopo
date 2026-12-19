@@ -78,8 +78,9 @@ pub struct LayerTreeSettings {
     /// always animates regardless of this flag.
     pub smooth_scroll_gestures: bool,
     /// Whether compositor-native overlay scrollbars are drawn and interactive
-    /// (`true` in windowed and automation/scenario modes, `false` in `web_tests`
-    /// so WPT reftests and pixel tests keep exact baseline screenshots).
+    /// (cc's `LayerTreeSettings::scrollbar_animator`): not where screenshots
+    /// are compared (headless pixel tests, WPT and the reftests), as a
+    /// scroll shows them for a second; in a window and the scenarios.
     pub overlay_scrollbars: bool,
 }
 

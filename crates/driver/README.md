@@ -7,7 +7,7 @@ cargo build -p shell -p driver
 target/debug/machopodriver --port 4444
 ```
 
-選項見 `machopodriver --help`（預設啟動同一個目錄裡的 `machopo`；`--binary-arg` 把參數交給 machopo，例如 `--test-fonts`、WPT 的 `--host-resolver-rules`）。只聽 `127.0.0.1`。
+選項見 `machopodriver --help`（預設啟動同一個目錄裡的 `machopo`；`--binary-arg` 把參數交給 machopo，例如 `--test-fonts`、`--hide-scrollbars`、WPT 的 `--host-resolver-rules`）。只聽 `127.0.0.1`。
 
 ## 怎麼運作
 

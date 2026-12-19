@@ -1364,6 +1364,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
     let flags = RendererFlags {
         test_fonts: true,
         web_tests: false,
+        hide_scrollbars: false,
         wait_for_all_pipeline_stages_before_draw: true,
         automation: false,
         user_agent: browser::user_agent(),
@@ -2089,6 +2090,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
     let flags = RendererFlags {
         test_fonts: true,
         web_tests: false,
+        hide_scrollbars: false,
         wait_for_all_pipeline_stages_before_draw: false,
         automation: false,
         user_agent: browser::user_agent(),

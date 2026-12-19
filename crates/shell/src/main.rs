@@ -60,7 +60,8 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--scale F] [--test-fonts
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
-           [--wait-for-all-pipeline-stages-before-draw]] [--scale F]
+           [--wait-for-all-pipeline-stages-before-draw] [--hide-scrollbars]]
+           [--scale F]
            [--host-resolver-rules RULES] [--additional-trust-anchors PEM] [--test-fonts]
            [--num-raster-threads N] [--num-style-threads N]
            [--num-image-decode-threads N] [--user-data-dir DIR]
@@ -167,6 +168,10 @@ Options:
                       With --remote-debugging-pipe --headless: wait for each
                       started main frame to commit before answering Viz's
                       BeginFrame (no 8 ms commit deadline), for tests.
+  --hide-scrollbars   With --remote-debugging-pipe --headless: draw no
+                      overlay scrollbars, as Chromium's switch, for tests
+                      that compare screenshots (a scroll shows them for a
+                      second).
   --host-resolver-rules RULES
                       With --remote-debugging-pipe: hosts that resolve to a fixed
                       address, or not at all, as Chromium's switch; web
@@ -329,6 +334,8 @@ struct PipeArgs {
     /// `BeginImplFrame` commit deadline so every started main frame commits
     /// on the `BeginFrame` that started it.
     wait_for_all_pipeline_stages_before_draw: bool,
+    /// `--hide-scrollbars`: no overlay scrollbars.
+    hide_scrollbars: bool,
     /// `--remote-debugging-io-pipes`: on Windows, the pipe's two handles
     /// (elsewhere it is 3 and 4, whatever this says, as Chrome's).
     io_pipes: Option<String>,
@@ -344,6 +351,7 @@ impl Default for PipeArgs {
             additional_trust_anchors: None,
             hang_timeout: None,
             wait_for_all_pipeline_stages_before_draw: false,
+            hide_scrollbars: false,
             io_pipes: None,
         }
     }
@@ -361,6 +369,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut io_pipes = None;
     let mut hang_timeout = None;
     let mut wait_for_all_pipeline_stages_before_draw = false;
+    let mut hide_scrollbars = false;
     let mut host_resolver_rules = None;
     let mut additional_trust_anchors = None;
     let mut num_raster_threads = None;
@@ -474,6 +483,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             "--wait-for-all-pipeline-stages-before-draw" => {
                 wait_for_all_pipeline_stages_before_draw = true;
             }
+            "--hide-scrollbars" => hide_scrollbars = true,
             "--additional-trust-anchors" => {
                 additional_trust_anchors =
                     Some(PathBuf::from(value("--additional-trust-anchors")?));
@@ -565,6 +575,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 .into(),
         );
     }
+    if hide_scrollbars && !(pipe && headless) {
+        return Err(
+            "--hide-scrollbars only applies with --remote-debugging-pipe --headless".into(),
+        );
+    }
     if remote_debugging_port.is_none() && remote_allow_origins.is_some() {
         return Err("--remote-allow-origins only applies with --remote-debugging-port".into());
     }
@@ -602,6 +617,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
             additional_trust_anchors,
             hang_timeout,
             wait_for_all_pipeline_stages_before_draw,
+            hide_scrollbars,
             io_pipes,
         }),
     })))
@@ -950,6 +966,7 @@ fn main() -> ExitCode {
                 process_per_tab: args.process_per_tab,
                 wait_for_all_pipeline_stages_before_draw: args_pipe
                     .wait_for_all_pipeline_stages_before_draw,
+                hide_scrollbars: args_pipe.hide_scrollbars,
                 remote_debugging: args.remote_debugging,
                 profile,
                 hang_timeouts: args_pipe.hang_timeout.map(|limit| browser::HangTimeouts {
@@ -1420,6 +1437,11 @@ mod tests {
             ])
             .contains("--remote-debugging-pipe --headless")
         );
+        assert!(err(&["--hide-scrollbars"]).contains("--remote-debugging-pipe --headless"));
+        assert!(
+            err(&["--remote-debugging-pipe", "--hide-scrollbars"])
+                .contains("--remote-debugging-pipe --headless")
+        );
         for bad in ["0", "-1", "1.5", "soon"] {
             assert!(
                 err(&[
@@ -1454,6 +1476,7 @@ mod tests {
                 additional_trust_anchors: Some("ca.pem".into()),
                 hang_timeout: None,
                 wait_for_all_pipeline_stages_before_draw: false,
+                hide_scrollbars: false,
                 io_pipes: Some("12,34".into()),
             })
         );
@@ -1483,6 +1506,13 @@ mod tests {
             .pipe,
             Some(PipeArgs {
                 wait_for_all_pipeline_stages_before_draw: true,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            run(&["--remote-debugging-pipe", "--headless", "--hide-scrollbars"]).pipe,
+            Some(PipeArgs {
+                hide_scrollbars: true,
                 ..Default::default()
             })
         );

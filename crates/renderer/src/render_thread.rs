@@ -159,6 +159,14 @@ pub struct RendererFlags {
     /// (Chromium's `RendererPreferences::caret_blink_interval`); `None`:
     /// it doesn't blink, as in web tests.
     pub caret_blink_interval: Option<std::time::Duration>,
+    /// The compositor draws no overlay scrollbars (Chromium's
+    /// `--hide-scrollbars`, `WebPreferences::hide_scrollbars`): where
+    /// screenshots are compared (headless pixel tests, and WPT and our
+    /// reftests, whose runner passes the switch), as a scroll shows them
+    /// for a second and a screenshot would have them or not by when it is
+    /// taken. Not with `web_tests`, which those runs through the pipe
+    /// aren't, nor with `automation`, whose scenarios try the scrollbars.
+    pub hide_scrollbars: bool,
     /// How long the parser parses at a time once its document has its
     /// body, and how much text it is given at a time.
     pub parser_budget: ParserBudget,
@@ -379,6 +387,7 @@ struct CompositorFlags {
     num_raster_threads: Option<usize>,
     num_image_decode_threads: Option<usize>,
     tile_memory_limit: Option<u64>,
+    hide_scrollbars: bool,
 }
 
 /// Returns the `BeginImplFrame` commit deadline for a local root's threaded
@@ -1053,6 +1062,7 @@ impl RenderThread {
             num_raster_threads: flags.num_raster_threads,
             num_image_decode_threads: flags.num_image_decode_threads,
             tile_memory_limit: flags.tile_memory_limit,
+            hide_scrollbars: flags.hide_scrollbars,
         };
         let style_pool = Arc::new(style::StylePool::new(
             flags
@@ -2266,7 +2276,7 @@ impl RenderThread {
                             .tile_memory_limit
                             .unwrap_or(defaults.tile_memory_limit),
                         smooth_scroll_gestures: !self.thread.automation && !self.thread.web_tests,
-                        overlay_scrollbars: !self.thread.web_tests,
+                        overlay_scrollbars: !self.thread.compositor_flags.hide_scrollbars,
                         ..defaults
                     },
                     Box::new(frame_sink),
@@ -5654,6 +5664,7 @@ mod tests {
         RendererFlags {
             test_fonts: true,
             web_tests: false,
+            hide_scrollbars: false,
             wait_for_all_pipeline_stages_before_draw: false,
             automation: false,
             user_agent: String::new(),

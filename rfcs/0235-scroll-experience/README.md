@@ -109,7 +109,7 @@
 
 - **補齊 `ScrollTreeNode` Metadata（`crates/paint/src/property_trees.rs`、`crates/renderer/src/compositing.rs`、`crates/compositor/src/property_trees.rs`、`crates/compositor/src/layer_tree_host.rs`）**：
   - `paint::ScrollNode` 新增 `is_rtl`，`compositor::ScrollTreeNode` 補充 `container: RectF`（padding box，在 `transform` 空間）、`overflow_clip: ClipNodeId`、`effect: EffectNodeId`、`is_rtl: bool`（決定垂直捲軸靠右或靠左），由 `PaintArtifactCompositor::resolve_scroll_effects` 回填對應的 compositor `EffectNodeId`；頂層 `FrameView::viewport_is_rtl` 經 `LayerTreeHost::set_viewport_is_rtl` 與 `CommitState` 送達 compositor。
-  - 僅於 `!web_tests` 啟用 `LayerTreeSettings::overlay_scrollbars`（涵蓋真實視窗與 `automation`/`tests/scenarios/`，`web_tests` 停用繪製以保 WPT reftest 與 `headless.rs` 基線零影響），且僅對 `viewport_scroll_node` 與已升層的 `composited_scrollers` 繪製，`overflow: hidden` 或無法溢位者不繪製。
+  - 僅於 `!RendererFlags::hide_scrollbars` 啟用 `LayerTreeSettings::overlay_scrollbars`（涵蓋真實視窗與 `automation`/`tests/scenarios/`；`headless.rs` 的像素測試設定它，WPT 與 reftest 由 wptrunner 帶 `--hide-scrollbars`，保住截圖基線；原本以 `web_tests` 判斷，2026-12-19 改，理由見已決定的事項 3-2A），且僅對 `viewport_scroll_node` 與已升層的 `composited_scrollers` 繪製，`overflow: hidden` 或無法溢位者不繪製。
 - **幾何與視覺設計（`crates/compositor/src/overlay_scrollbar.rs`，高對比雙底色安全）**：
   - 靜止隱藏（`opacity = 0.0`），捲動或游標進入熱區（邊緣 `14 CSS px`）立即顯現（`opacity = 1.0`），捲動停止且游標不在熱區時等待 `1,000 ms` 後以 `200 ms` 線性淡出至 `0.0` 後休眠；hover／拖曳時由常態寬 `6 CSS px` 展開至 `10 CSS px` 並浮現淡色軌道 `rgba(128, 128, 128, 0.14)`。
   - Thumb 長度由 `ScrollerGeometry::compute` 依 `visible / content` 比例計算並夾緊最小 `32 CSS px`，保留邊緣 `2 px` 內縮 margin 與膠囊圓角（`RRectF::uniform` 半徑 = 寬度一半）；雙軸皆可捲時於底角留出 `14 CSS px` 角落空隙（RTL 垂直靠左、水平留白在左）。
@@ -173,7 +173,7 @@
 - **2026-12-18（2-2A）**：`InputEvent::MouseWheel` 新增固定 1-byte `phase: WheelPhase`（`None`/`Started`/`Moved`/`Ended`/`Cancelled`，零 `legacy_unbounded`），由 `shell/src/window.rs` 透傳 `winit::event::TouchPhase`，並於 `CompositorRunner` 搭配 100 ms 閒置計時器作為無 phase 平台與離散滾輪的退路；不省略 `WheelPhase` 僅靠計時器（2-2B）。
 - **2026-12-18（2-3A）**：視窗模式按住捲動鍵連發期間延後 `scrollend`，待對應 `keyup` 且動畫停穩（加 ~150 ms 備援逾時與失焦清理）才派發單一 `scrollend`；自動化即時模式下單次按鍵於捲動結束即派發；不於每次 key repeat 重複噴發 `scrollend`（2-3B）。
 - **2026-12-18（3-1A）**：Overlay 捲軸採高對比雙層圓角膠囊設計（常態寬 `6 CSS px`、邊緣內縮 `2 px`、熱區 `14 px` 內 hover/拖曳展開至 `10 px` 並浮現淡色軌道 `rgba(128,128,128,0.14)`、最小 thumb 長度 `32 px`、圓角半徑為寬度一半；以 `1 px` 半透明亮外框 `rgba(255,255,255,0.35)` 配深灰內核常態 `rgba(60,60,60,0.55)`／hover 與拖曳 `rgba(40,40,40,0.78)` 確保深淺底色皆清晰；捲動或 hover 即顯現、停捲且離開熱區後延遲 `1,000 ms` 再以 `200 ms` 淡出至 `0.0` 後休眠）；不採單層中性灰膠囊（3-1B）。
-- **2026-12-18（3-2A）**：Overlay 捲軸預設靜止隱藏（`opacity = 0.0`），僅於 `!web_tests` 啟用（涵蓋真實視窗與 `automation`／`tests/scenarios/`，讓情境測試可直接透過滾輪、hover、點擊軌道與拖曳驗證），`web_tests: true`（WPT reftest 與 `headless.rs` 像素測試）預設停用繪製以保既有截圖基線零擾動；不在 `web_tests` 全面繪製重算基線（3-2B）。
+- **2026-12-18（3-2A）**：Overlay 捲軸預設靜止隱藏（`opacity = 0.0`），僅於 `!web_tests` 啟用（涵蓋真實視窗與 `automation`／`tests/scenarios/`，讓情境測試可直接透過滾輪、hover、點擊軌道與拖曳驗證），`web_tests: true`（WPT reftest 與 `headless.rs` 像素測試）預設停用繪製以保既有截圖基線零擾動；不在 `web_tests` 全面繪製重算基線（3-2B）。2026-12-19 修正：WPT 與 reftest 由 machopodriver 以 `--remote-debugging-pipe --headless` 啟動，是 `web_tests: false`，捲軸其實開著，捲動之後一秒內截的圖拍到捲軸（machopo 的 11 個 scroller 的 reftest、WPT 的 `css/css-transforms/transform-iframe-scroll-position.html`）。改成 `RendererFlags::hide_scrollbars`（Chromium 的 `--hide-scrollbars`）：`headless.rs` 設定它，WPT 與 reftest 由 wptrunner 帶這個參數（Chrome 的 wptrunner 同樣由跑測試的一方關掉 `ScrollbarAnimations`）；不改成在 automation 下全關，情境測試要用捲軸。
 
 ## 待決定
 
