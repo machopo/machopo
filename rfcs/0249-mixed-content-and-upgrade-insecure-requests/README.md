@@ -1,0 +1,267 @@
+# RFC 0249：Mixed Content 補完、`upgrade-insecure-requests` 與 `block-all-mixed-content`
+
+- 開始日期：2026-12-19
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 6 條）
+- 路線圖：RFC 0237 的 X（`../0237-csp-and-web-security-roadmap/roadmap.md`）
+- 細節：`details.md`
+- 進度：`progress.md`
+
+## 摘要
+
+補齊 W3C Mixed Content Level 2 與 Upgrade Insecure Requests，涵蓋所有子資源請求、轉址、子 frame 導覽、表單送出與 worker，並接通 CSP 的 `upgrade-insecure-requests`、`block-all-mixed-content` 與導覽請求標頭 `Upgrade-Insecure-Requests: 1`；完成本份即達成 RFC 0237 路線圖的里程碑 M2。
+
+核心架構照 Chromium 分邊、共用 `crates/site/src/` 新增的 `mixed_content` 模組（已決定的事項第 1 到 6 條；純 safe Rust、零新外部 crate、零 `unsafe`、零新增 `legacy_unbounded`）：
+
+1. **子資源與 `WebSocket` 在 renderer 依 Fetch §4.1 順序執行「升級 → CSP → Mixed Content 阻擋」**，讓 `upgrade-insecure-requests` 與圖片自動升級（`destination == Image && mode == NoCors`、非 IP host、未設 `block-all-mixed-content`）發生在共用快取與既有 renderer CSP 檢查之前；`ResourceRequest` 新增 1-byte `upgrade_if_insecure: bool`，由 `net::url_loader` 在每一跳轉址（通知 `RedirectCheck`／`ReceivedRedirect` 之前）就地升級 `http:` → `https:`（`:80` 改為預設埠），同時覆蓋 renderer 跟與 Browser 跟的所有轉址。
+2. **導覽（主 frame、`<iframe>`、表單送出、`window.open`）在 Browser（`WebContents`）執行升級與 Mixed Content 檢查**，並於 `net::url_loader` 為所有 `RequestMode::Navigate` 請求（HTTP cache 查詢前）附加 `Upgrade-Insecure-Requests: 1`。
+3. **分離 `prohibits_mixed_security_contexts`（祖先鏈 OR）與 `is_web_secure_context`（祖先鏈 AND）**，並將輕量 `InsecureRequestPolicy(u8)` 與有界 `UpgradeInsecureNavigationsSet` 納入 `PolicyContainer`、`CommitNavigation`、`SharedWorkerInit` 與 `FrameTree`，解決三層嵌套（`http → https → srcdoc`）漏判與跨源 OOPIF 繼承 `upgrade-insecure-requests`／`block-all-mixed-content` 的需求。
+
+## 動機
+
+### 現況與問題
+
+完整盤點見 `details.md` 的「machopo 現況盤點」。主要缺口如下：
+
+1. **Mixed Content 只擋 `WebSocket` 與 `EventSource`**：`crates/net/src/security.rs` 的 `is_mixed_content` 全庫僅兩處呼叫點（`crates/net/src/websocket.rs` 與 `crates/net/src/url_loader.rs` 僅限 `request.event_source.is_some()`）。`https:` 頁面仍可直接載入 `http:` 的 `<script>`、`<link rel="stylesheet">`、`<img>`、CSS 背景圖、`@font-face`、`fetch()`、XHR、`sendBeacon()`、`<iframe>`、`Worker`／`SharedWorker`、`importScripts()` 與表單；圖片也不自動升級為 `https:`。
+2. **既有 `is_mixed_content` 漏掉中間祖先層**：目前僅比對 `(origin, top_frame_origin)`（且 `top_frame_origin` 取自序列化的 `top_frame_site`），對 `http://a.test` → `https://b.test` → `about:srcdoc`（opaque）這類三層嵌套，無法從自身與頂層判斷中間有 potentially trustworthy 祖先。另 `DedicatedWorker` 的 `Worker::effective_policy_container()` 直接沿用建立者的 `is_web_secure_context`，尚未像 `SharedWorker` 依腳本最終 URL 重算。
+3. **`upgrade-insecure-requests` 與 `block-all-mixed-content` 只解析不生效**：`crates/site/src/csp.rs` 已解析 `Directive::UpgradeInsecureRequests` 與 `Directive::BlockAllMixedContent`（含 Report-Only 忽略規則與非空值警告），但尚無任何查詢、跨源 `<iframe>` 繼承、URL 升級或嚴格阻擋邏輯，也沒有對導覽請求送出 `Upgrade-Insecure-Requests: 1` 標頭。
+4. **DevTools 回報缺口**：`NetErrorCode::BlockedByClient` 同時供 loopback 埠與嵌入憑證封鎖使用，`NetError::devtools_blocked_reason` 回傳 `None`（未區分 `"mixed-content"`）；被 Mixed Content 擋下或自動升級的請求也沒有輸出 console 安全訊息。
+
+### 目標
+
+1. 依 W3C Mixed Content Level 2 攔截所有 blockable mixed content（`<script>`、module、`modulepreload`、`<link rel="stylesheet">`、`@font-face`/`FontFace`、`fetch()`、sync/async XHR、`sendBeacon()`、`EventSource`、`WebSocket`、`Worker`/`SharedWorker` 主腳本與靜態 import、`importScripts()`、子 `<iframe>` 導覽，以及上述所有請求的轉址）。
+2. 依 Mixed Content Level 2 自動升級 upgradeable mixed content（machopo 目前為 `destination == Image && mode == NoCors` 且非 IP 位址 host 的 `<img>` 與 CSS 背景圖，含轉址），升級失敗不退回 HTTP；當啟用 `block-all-mixed-content` 時改為直接阻擋不自動升級。
+3. 依 W3C Upgrade Insecure Requests 實作 `upgrade-insecure-requests`（header 與 `<meta>`）：子資源與子 `<iframe>` 導覽一律將 `http:`/`ws:` 升級為 `https:`/`wss:`（`:80` 轉預設埠，非 `80` 埠保留），頂層與新分頁導覽依 `upgrade_insecure_navigations_set` 升級，轉址每一跳亦升級，且跨源 OOPIF `<iframe>`、local scheme（`about:blank`/`srcdoc`/`blob:`/`data:`）、history entry 與 `DedicatedWorker` 正確繼承；所有 HTTP(S) 導覽請求送出 `Upgrade-Insecure-Requests: 1`。
+4. 嚴格遵守 Fetch §4.1 檢查順序（`upgrade-insecure-requests` → Mixed Content 自動升級 → CSP → Mixed Content 阻擋），使既有的 `upgrade-insecure-requests-reporting.https.html` 與 `report-original-url-on-mixed-content-frame.https.sub.html` 預期失敗收斂，並輸出對齊 Chromium 的 console 安全訊息與 DevTools `Network.loadingFailed` `blockedReason: "mixed-content"`。
+5. 納管並收斂 WPT `mixed-content/` 與 `upgrade-insecure-requests/` 兩個目錄。
+
+### 不在範圍內
+
+- **machopo 尚未實作的 Web 平台資源類型**：`<audio>`、`<video>`、`<object>`、`<embed>`、`<link rel="preload">`／`prefetch`／`icon`（favicon）、CSS `@import`、Service Worker、Worklet、WebTransport（待日後新增對應資源時直接掛入同一個檢查／升級表）。
+- **瀏覽器互動式 Mixed Form 警告 UI**（類似 Chrome 攔截頁讓使用者點擊「仍要送出」）：頂層不安全表單照已決定的事項第 4 條僅記 console 安全警告，不實作表單阻擋互動頁。
+- **DevTools `Audits.issueAdded`（`MixedContentIssueDetails`）與 `Network.requestWillBeSent` 的 `mixedContentType` 細分**：同 RFC 0238 第 8 條，DevTools 出口以 console（`Log.entryAdded`）與 `Network.loadingFailed` 的 `blockedReason` 為主；`Audits` 與 `mixedContentType` 列入「之後的可能」。
+- **HSTS（`Strict-Transport-Security`）與 HTTPS-First Mode**：已由 RFC 0237 排在路線圖範圍外。
+- **SRI（Subresource Integrity）**：屬於 RFC 0248（RFC 0237 路線圖的 I，已排程；P1–P4、R、F 均已完成於 `main`）。
+
+### 要解決的 `docs/limitations.md` 限制
+
+- 「網路」的「Mixed Content 只檢查 `WebSocket` 和 `EventSource`：… CSP 的 `upgrade-insecure-requests`、`block-all-mixed-content` 不算」整條刪除（若有剩餘邊角限制則改寫成現行行為）。
+- 「DevTools」中 `Log` 的括號註解（「Chrome 還有 mixed content、deprecation、violation……」）：拿掉 mixed content。
+- 「隔離」的 CSP 限制條目中若仍列出未執行的相關項目一併核對更新。
+
+## 設計概要
+
+- **對網頁作者**：
+  - 在 `https://`（或 `http://localhost`）頁面中：
+    - `fetch("http://example.test/api")`、`<script src="http://example.test/a.js">`、`<link rel="stylesheet" href="http://example.test/a.css">`、`<iframe src="http://example.test/">`、`<img crossorigin src="http://example.test/a.png">`、`@font-face` 與 `new Worker(...)` 皆會被 Mixed Content 阻擋，console 出現 Chromium 同文錯誤訊息，請求不會以明文送出；原本指向 `https://` 但 302 轉址至 `http://` 的請求亦在轉址點被阻擋。
+    - `<img src="http://example.test/pic.png">` 與 CSS `background-image: url("http://example.test/bg.png")` 會自動升級為 `https://example.test/...`；若目標支援 HTTPS 則正常顯示，若不支援則以載入失敗結束，絕不退回明文 HTTP。
+    - 送出 `Content-Security-Policy: block-all-mixed-content` 時，上述圖片亦不再自動升級，直接阻擋。
+    - 送出 `Content-Security-Policy: upgrade-insecure-requests`（HTTP header 或 `<meta>`）時，頁面及其所有子 `<iframe>`（含跨源 OOPIF）與 `DedicatedWorker` 的 `http:`/`ws:` 子資源、子框導覽與轉址，以及連往同站／已登記 `(host, port)` 的導覽與表單，都會在進入 CSP 檢查與網路層前先靜默改寫為 `https:`/`wss:`；一般導覽請求皆自動攜帶 `Upgrade-Insecure-Requests: 1`。
+    - 連向 `http://localhost`、`http://*.localhost`、`http://127.0.0.1`、`http://[::1]` 屬於 potentially trustworthy URL，不會被 Mixed Content 阻擋。
+- **對後續維護者**：
+  - Mixed Content 分類、祖先安全語意、URL 升級與 console 訊息格式化全部集中在 `crates/site/src/` 新增的 `mixed_content` 模組，renderer、Browser 與 `net` 共用同一份規則。
+  - 新增一種子資源請求時，只需走既有的請求前檢查入口（先升級、再 CSP、再 Mixed Content 阻擋），轉址升級由 `ResourceRequest::upgrade_if_insecure` 在 `net::url_loader` 自動處理。
+
+## 詳細設計
+
+完整現況盤點、W3C 演算法對照與未採用方案比較見 `details.md`。下列架構落實已決定的事項第 1 到 6 條（`1A`、`2A`、`3A`、`4A`、`4C`、`5A`）。
+
+### 1. 共用規則層（`crates/site/src/` 新增的 `mixed_content` 模組與 `crates/site/src/csp.rs`）
+
+開啟與 `crates/site/src/csp.rs` 相同的無 panic clippy lint（`unwrap_used`、`expect_used`、`indexing_slicing`、`panic`、`unreachable`）。
+
+- **`InsecureRequestPolicy(u8)`**（`#[derive(Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]`，對應 Chromium `blink::mojom::InsecureRequestPolicy`）：
+  - `LEAVE_INSECURE_REQUESTS_ALONE = 0`
+  - `BLOCK_ALL_MIXED_CONTENT = 1 << 0`
+  - `UPGRADE_INSECURE_REQUESTS = 1 << 1`
+  - 支援位元聯集（`union`），在 `crates/site/src/csp.rs` 提供 `insecure_requests_policy_of(policies: &[Policy]) -> InsecureRequestPolicy`：僅統計 `Disposition::Enforce` 的 `Directive::UpgradeInsecureRequests` 與 `Directive::BlockAllMixedContent`（`report-only` 的 `block-all-mixed-content` 另由 helper 查詢供第 1／2 階段對照 WPT 處理）。
+- **`UpgradeInsecureNavigationHost` 與 `UpgradeInsecureNavigationsSet`**：
+  - 表示 W3C Upgrade Insecure Requests §3.2 的 `(host, port)` tuple 集合（對正規化後的 ASCII lowercase host 與有效 port 建構，其中 port `80`／`443` 視為預設對應）；集合設上限 `MAX_UPGRADE_INSECURE_NAVIGATIONS = 256`（超出時停止新增，維持跨行程線材完全有界）。
+  - 於 `crates/protocol` 實作 `MaxWireLen`（零 `legacy_unbounded`）。
+- **URL 升級函式**：
+  - `upgrade_insecure_url(url: &Url) -> Option<Url>`：將 `http:` 改為 `https:`、`ws:` 改為 `wss:`；若原本顯式指定 port `80` 則設為 `None`（走 `443` 預設埠），非 `80` 埠原樣保留（對齊 W3C Upgrade Insecure Requests §4.1 與 WPT `upgrade-insecure-requests/` 行為）；其他 scheme 或無法重寫時回傳 `None`。
+  - `is_upgradeable_mixed_content(destination, mode, url, policy)`：僅在 `destination == Image`、`mode == NoCors`、`url.scheme() == "http"`、`!is_potentially_trustworthy_url(url)`、`!is_ip_address_host(url)`（`Host::Ipv4`／`Host::Ipv6`）且 `!policy.contains(BLOCK_ALL_MIXED_CONTENT)` 時回傳 `true`。
+  - `should_upgrade_for_uir(url, is_navigation, is_subframe_navigation, policy, navigations_set)`：
+    - 若 `!policy.contains(UPGRADE_INSECURE_REQUESTS)` 或 URL 非 `http:`/`ws:`（以及 potentially trustworthy 例外，依待決定第 2 階段細節確認）→ `false`。
+    - 非導覽請求或子 frame 導覽 → `true`。
+    - 頂層／新分頁導覽 → 查 `navigations_set` 是否包含目標的 `(host, port)`。
+- **Mixed Content 阻擋判定與訊息**：
+  - `is_blocked_mixed_content(prohibits_mixed_security_contexts, destination, mode, url, policy) -> bool`：當 `prohibits_mixed_security_contexts` 且 `!site::is_potentially_trustworthy_url(url)` 時，除了依 Mixed Content Level 2 不阻擋的例外（如非 loopback IP 位址圖片的最終策略待第 1 階段對 WPT 確認）一律阻擋。
+  - Console 訊息格式化函式對齊 Chromium `MixedContentChecker` 原文（區分 blocked、auto-upgraded 與 mixed form warning）。
+
+### 2. 安全狀態儲存與跨行程繼承
+
+- **`net::PolicyContainer`**（`crates/net/src/policy_container.rs`）新增三個小型欄位：
+  - `prohibits_mixed_security_contexts: bool`
+  - `insecure_requests_policy: InsecureRequestPolicy`
+  - `upgrade_insecure_navigations_set: Arc<[UpgradeInsecureNavigationHost]>`（空集合零配置，與 `content_security_policies: Arc<[Policy]>` 同一共享模式，不讓 `PolicyContainer` 複製昂貴）
+- **Browser 端計算與繼承（`crates/browser/src/frame_tree.rs`、`web_contents.rs`、`navigation_controller.rs`）**：
+  - **`prohibits_mixed_security_contexts`（祖先鏈 OR）**：
+    - 在 `WebContents::commit` 中與 `is_web_secure_context` 並排計算：
+      - 一般文件（非錯誤頁、非 local scheme）：`site::is_potentially_trustworthy_url(&url) || parent_prohibits_mixed`（其中 `file:` 依實測對照 Chromium 處理）。
+      - local scheme（`about:blank`/`srcdoc`/`blob:`/`data:`）：`inherited.prohibits_mixed_security_contexts || parent_prohibits_mixed`。
+      - 錯誤頁：`parent_prohibits_mixed`。
+    - 因為每層皆 OR `parent_prohibits_mixed`，任意深度（含 `http → https → srcdoc`）都精確反映「自己或任一祖先為 potentially trustworthy」。
+  - **`insecure_requests_policy` 與 `upgrade_insecure_navigations_set`（含跨源 OOPIF 繼承）**：
+    - 子 `<iframe>` commit（**不論同源或跨源**）：先繼承父 frame 的 `insecure_requests_policy` 與 `upgrade_insecure_navigations_set`，再疊加自身回應 CSP（或 local scheme 繼承的 CSP）；若自身 CSP 啟用 `UPGRADE_INSECURE_REQUESTS` 且具 tuple origin，把自身 `(host, port)` 加入集合。
+    - 頂層頁與 `window.open`：不從 opener 繼承 HTTP(S) 新文件的 `upgrade-insecure-requests`（初始 `about:blank` 與 local scheme 仍隨 `PolicyContainer` 繼承）。
+    - `<meta>` 動態新增 CSP（`DidAddContentSecurityPolicies`）：Browser 在 `FrameTree::add_content_security_policies` 解析完新 policy 後，同步聯集更新 `node.policy_container.insecure_requests_policy`（以及若新增 `UPGRADE_INSECURE_REQUESTS` 則把 `node.origin` 加入 `upgrade_insecure_navigations_set`），並同步推入 `LoaderParams`（不新增 IPC 訊息）。
+  - **Worker**：
+    - `DedicatedWorker`：`Worker::for_child` 繼承建立者 `PolicyContainer` 的 `prohibits_mixed_security_contexts` 與 `insecure_requests_policy`；在 `WorkerScriptCheck::check_head` 解析完腳本回應頭後，將回應的 `insecure_requests_policy` 聯集進去，並修正 `is_web_secure_context`／`prohibits_mixed_security_contexts` 納入腳本最終 URL（`blob:` 取 `blob_maker`）。
+    - `SharedWorker`：`on_script_fetched` 對 network scheme 僅套用腳本自身回應的 `insecure_requests_policy`（local scheme 用 `blob_maker`/`owner`），`prohibits_mixed_security_contexts` 依自身 URL（或 `blob_maker`/`owner`）決定，透過 `SharedWorkerInit` 傳給 worker renderer。
+- **IPC 擴充（`crates/protocol/src/network.rs`、`crates/protocol/src/renderer.rs`，全有界、零 `legacy_unbounded`）**：
+  - `ResourceRequest` 新增 `pub upgrade_if_insecure: bool`。
+  - `NetErrorCode` 新增 `BlockedByMixedContent`（`name() => "ERR_BLOCKED_BY_CLIENT"`，`devtools_blocked_reason() => Some("mixed-content")`）。
+  - `CommitNavigation` 新增 `prohibits_mixed_security_contexts: bool`、`insecure_requests_policy: InsecureRequestPolicy`、`upgrade_insecure_navigations_set: WireUpgradeInsecureNavigationsSet`。
+  - `SharedWorkerInit` 新增 `prohibits_mixed_security_contexts: bool`、`insecure_requests_policy: InsecureRequestPolicy`。
+- **Renderer 端狀態（`crates/dom/src/lib.rs`、`execution_context.rs`、`worker_global.rs`、`dom_api/src/frame_ops.rs`、`renderer/src/render_thread/documents.rs`、`worker_thread.rs`）**：
+  - `ExecutionContext`（由 `Window` 與 `WorkerGlobalScope` 共用）新增 `prohibits_mixed_security_contexts: Cell<bool>` 與 `insecure_requests_policy: Cell<InsecureRequestPolicy>`；`DocumentData` 新增 `upgrade_insecure_navigations_set`。
+  - 同行程初始 `about:blank`、Remote→Local swap、`window.open` 初始 `about:blank` 與 `javascript:` URL 均比照既有 `is_secure_context`／CSP 路徑繼承上述欄位；`<meta>` 在 `dom/src/csp.rs` 解析完即時更新文件自身的 `insecure_requests_policy` 與 `upgrade_insecure_navigations_set`。
+
+### 3. 請求、轉址與導覽的檢查與升級管線
+
+#### 3.1 Renderer 端所有子資源與 `WebSocket` 出發點
+
+在 `crates/dom/src/csp.rs`（或同級模組）提供統一的請求前入口（例如 `prepare_outgoing_request`），照 Fetch §4.1 順序回傳 `Allow { url, upgrade_if_insecure }` 或 `Block`：
+
+1. **`upgrade-insecure-requests` 升級**：若 `should_upgrade_for_uir(...)` 成立，改寫 URL（`http:`→`https:`、`ws:`→`wss:`）並設 `upgrade_if_insecure = true`。
+2. **Mixed Content 自動升級**：若未於步驟 1 升級且 `prohibits_mixed_security_contexts` 且 `is_upgradeable_mixed_content(...)` 成立，改寫 URL（`http:`→`https:`）、設 `upgrade_if_insecure = true`，寫入 `ConsoleNote`（`ConsoleSource::Security`, `ConsoleLevel::Warning`）。
+3. **既有 CSP 檢查**：以**升級後的 URL** 呼叫既有的 `csp_allows_request`（確保 `img-src https:` 放行升級後的圖、被擋時 `blockedURI` 為升級後 URL）。
+4. **Mixed Content 阻擋檢查**：以升級後的 URL 執行 `is_blocked_mixed_content`；若阻擋則寫入 `ConsoleNote`（`ConsoleSource::Security`, `ConsoleLevel::Error`）並拒絕請求，走各資源既有之非同步／同步失敗路徑（`BlockedByMixedContent`），**不查共用快取、不送 IPC**。
+
+涵蓋 `details.md` 盤點出的全部出發點：
+- `<img>` / `<picture>` / `srcset`（含同步快取命中捷徑前預檢與 microtask `fetch_request`）
+- CSS `background-image` / `image-set()`（`FrameView::collect_style_background_images` → `background_image_with_policy`，在共用 image cache 之前）
+- `<script>`（classic、wasm、module、靜態 `import`、動態 `import()`）與 `<link rel="modulepreload">`
+- `<link rel="stylesheet">`
+- `@font-face` 與 `new FontFace()`（在 `WebFontStore` 查詢共用快取前，依 `FrameView` 同步過來的 `prohibits_mixed_security_contexts` 與 `insecure_requests_policy` 升級／阻擋）
+- `fetch()`、async／sync `XMLHttpRequest`、`navigator.sendBeacon()`
+- `EventSource`、`WebSocket`（`ws:`→`wss:` 在 CSP 檢查前升級；保留 `net::websocket` 的 Mixed Content 兜底檢查並改用 `prohibits_mixed_security_contexts`）
+- `new Worker`、`new SharedWorker`、worker 內的 `importScripts()`、worker 內靜態/動態 module import、worker 內 `fetch()`/XHR/`EventSource`/`WebSocket`/巢狀 `Worker`
+
+（註：DevTools `CSS` refetch 與 CSP `report-uri`／`report-to` 依規範另行處理；`report-uri` 是否受 Mixed Content 影響於第 1 階段對 WPT 確認。）
+
+#### 3.2 `net::url_loader` 與轉址每一跳
+
+- **Browser `check_request`（`crates/browser/src/render_process_host.rs`）**：
+  - 檢查 `params.policy_container.insecure_requests_policy.contains(UPGRADE_INSECURE_REQUESTS)`：若 Browser 端已啟用，強制將 `request.upgrade_if_insecure = true`（同時允許 renderer 因 `<meta>` 或圖片自動升級而傳來的 `true`，只加嚴不放寬）。
+  - 把 `prohibits_mixed_security_contexts` 與 `insecure_requests_policy` 帶入 `LoadOptions`（行程內不跨 IPC）供 Browser 跟隨轉址檢查使用。
+- **`net::url_loader::load`（`crates/net/src/url_loader.rs`）**：
+  - **導覽標頭**：對 `request.mode == RequestMode::Navigate`（HTTP(S) 每個 hop），在 `http_cache::transaction::send` 之前（與 `Sec-Fetch-*` 並排）若未自訂則附加 `Upgrade-Insecure-Requests: 1`。
+  - **轉址升級**：在 `redirect_target(&url, &raw)` 產出 `Some(next)` 後、呼叫 `cors.redirect`／`redirects.check(&next)`／`redirects.wait_at` **之前**，若 `request.upgrade_if_insecure` 且 `next.scheme() == "http"`，呼叫 `site::mixed_content::upgrade_insecure_url(&next)` 就地改寫 `next`（與 Chromium `URLRequestJob::IsRedirectResponse` 同位置）。
+  - **轉址 Mixed Content 阻擋**：
+    - Renderer 跟隨的轉址（`AtRedirects::Wait`）：`render_thread.rs`（`did_receive_redirect`）與 `worker_thread.rs`（`worker_redirect_received`／`load_with_timeout`）在現有 CSP redirect 檢查之後檢查 `is_blocked_mixed_content`；拒絕則送 `CancelResource` 並注入 `NetErrorCode::BlockedByMixedContent` + `ConsoleNote`。
+    - Browser 自行跟隨的轉址（sync XHR、`EventSource`、worker 主腳本、detached keepalive）：在 `RedirectCheck`（`RedirectCsp` 之後）檢查 `is_blocked_mixed_content`，拒絕回傳 `NetErrorCode::BlockedByMixedContent`（並淘汰原只針對 `EventSource` 的特例 `check_event_source_security`）。
+
+#### 3.3 Browser 端導覽（`crates/browser/src/web_contents.rs`）
+
+- **`WebContents::start_navigation` 與 `on_navigation_redirected`**：
+  1. **導覽升級**（早於 `check_navigation_csp`）：
+     - 子 `<iframe>` 導覽：依 parent（或目標 frame 繼承鏈）的 `insecure_requests_policy` 判斷 `UPGRADE_INSECURE_REQUESTS`；啟用時將目標 URL 升級並設 `request.upgrade_if_insecure = true`。
+     - 頂層／新分頁導覽（含表單送出與 `CreateNewWindow`）：依發起者的 `upgrade_insecure_navigations_set` 判斷目標 `(host, port)` 是否在集合內；命中則升級（轉址每一跳亦重查 `upgrade_insecure_navigations_set`）。
+  2. **既有導覽 CSP 檢查**（`frame-src`、`form-action`）：看到已升級的 URL。
+  3. **導覽 Mixed Content 檢查**（對應 Chromium `MixedContentNavigationThrottle`）：
+     - 子 `<iframe>` 導覽：若 `parent.policy_container.prohibits_mixed_security_contexts` 且目標 URL 非 potentially trustworthy（排除 `about:blank`/`about:srcdoc`/`data:`/`blob:https:` 等本身即 trustworthy 者），則以 `NetErrorCode::BlockedByMixedContent` 拒絕、送出 console 安全訊息並 commit 錯誤頁（同 `frame-ancestors`／`frame-src` 流程）。
+     - 表單送出：照已決定的事項第 4 條（`4A`），送往子 `<iframe>` 由子框檢查擋下；頂層與新分頁送出安全 console warning 而不強制硬擋。
+  - **回應階段**：因轉址已在 `net` 升級且 `on_navigation_redirected` 已檢過每一跳，不需在 `commit_response` 重複檢查（同 RFC 0239 第 11 條結論）。
+
+### 測試
+
+- **`crates/site` 單元測試**：`InsecureRequestPolicy` 位元與 CSP 抽取、`UpgradeInsecureNavigationsSet` 上限與 `(host, port)` 比對、`upgrade_insecure_url`（`http:`/`ws:`、`:80`→預設埠、非 `80` 埠保留、帶 path/query/fragment/credentials）、`is_upgradeable_mixed_content`（`Image` + `NoCors` vs `Cors`、IPv4/IPv6 host、`block-all-mixed-content`、loopback/`localhost`）、`is_blocked_mixed_content` 與 console 訊息文字。
+- **`crates/protocol` 單元測試**：`ResourceRequest::upgrade_if_insecure`、`NetErrorCode::BlockedByMixedContent`（`ERR_BLOCKED_BY_CLIENT` + `"mixed-content"`）、`WireUpgradeInsecureNavigationsSet` 上限與編解碼 round-trip；`python3 scripts/sanity.py boundary`。
+- **`crates/net` 單元測試**：`upgrade_if_insecure` 在轉址時升級 `Location`（含 `:80` 與非 `80` 埠）、`Upgrade-Insecure-Requests: 1` 只加在 `Navigate` 且進 HTTP cache `Vary`、`WebSocket` 與 `url_loader` 的 Mixed Content 阻擋。
+- **`crates/dom`、`crates/dom_api`、`crates/dom_js`、`crates/renderer` 測試**：全種類子資源與 worker 請求在送出前依「升級 → CSP → 阻擋」執行、共用 image/font 快取前先檢、`<img crossorigin>` 不自動升級、`<meta>` 動態啟用 `upgrade-insecure-requests`／`block-all-mixed-content`、轉址阻擋與升級、console 訊息輸出。
+- **`crates/browser` 整合測試（真 renderer + 本機 HTTPS/HTTP server）**：三層嵌套 `http → https → srcdoc` Mixed Content、跨源 OOPIF `<iframe>` 繼承 `upgrade-insecure-requests`／`block-all-mixed-content`／`upgrade_insecure_navigations_set`、頂層同站導覽與跨站導覽區別、表單送出、子框 Mixed Content 錯誤頁、sync XHR／`EventSource`／worker 主腳本／detached keepalive 轉址、`about:blank`/`srcdoc`/`blob:`/`data:` 與 history 繼承。
+- **`crates/shell` 端到端測試（`devtools_log`）**：驗證 Mixed Content 阻擋與自動升級出現在 DevTools `Log.entryAdded`（`source: "security"`）且 `Network.loadingFailed` 帶 `blockedReason: "mixed-content"`。
+- **WPT**：納管 `mixed-content/`（532 檔）與 `upgrade-insecure-requests/`（253 檔），並複驗既有的 `content-security-policy/securitypolicyviolation/upgrade-insecure-requests-reporting.https.html`、`content-security-policy/reporting/report-original-url-on-mixed-content-frame.https.sub.html`、`websockets/mixed-content.https.any.js`。
+- **每階段皆執行 mutation test**，以及全量 `sanity.py`、`cargo fmt`、`clippy` 與 `cargo test --workspace`。
+
+### 分階段
+
+已決定的事項第 6 條（`5A`，分 3 階段推進）：
+
+1. **第 1 階段 — 共用底座與 Mixed Content 補完（含圖片自動升級與 `block-all-mixed-content`）**：`site` 新增 `mixed_content` 模組、`prohibits_mixed_security_contexts`（祖先鏈 OR）與 `BLOCK_ALL_MIXED_CONTENT` 跨行程繼承、`ResourceRequest::upgrade_if_insecure` 與 `NetErrorCode::BlockedByMixedContent`、`net` 轉址升級與統一 Mixed Content 阻擋、renderer 全請求出發點與轉址檢查、Browser 子框導覽阻擋與頂層表單警告；單元／整合／DevTools 測試與 mutation test。
+2. **第 2 階段 — `upgrade-insecure-requests` 完整實作**：`UpgradeInsecureNavigationsSet` 與跨源 OOPIF／`<meta>`／local scheme／history／worker 繼承、renderer 與 Browser 導覽升級（早於 CSP）、`Upgrade-Insecure-Requests: 1` 導覽請求標頭、既有 2 份 CSP WPT 轉綠、整合測試與 mutation test。
+3. **第 3 階段 — WPT 整目錄納管（`mixed-content/`、`upgrade-insecure-requests/`）與收尾**：納管兩目錄並針對實測邊角修補、更新 `docs/` 與 crate README、完成 M2 里程碑收斂與 mutation test。
+
+## 缺點
+
+- **每個子資源請求出發點多一次安全上下文判斷**：無 `upgrade-insecure-requests` 且 `!prohibits_mixed_security_contexts` 的一般 `http:` 頁面僅讀一個 `bool` 與一個 `u8` 旗標即跳過（O(1)），幾乎零開銷；`https:` 頁面則多一次 URL scheme／trustworthy 檢查。
+- **跨行程訊息略增**：`CommitNavigation` 多 `prohibits_mixed_security_contexts`（1 B）、`insecure_requests_policy`（1 B）與 `upgrade_insecure_navigations_set`（絕大多數頁面為空、只佔長度欄位，最多 256 筆有界）；`ResourceRequest` 多 `upgrade_if_insecure`（1 B）。
+- **圖片自動升級失敗不退回 HTTP**：HTTPS 頁面若內嵌僅支援 HTTP 的舊網站圖片會破圖（與 Chrome／Firefox／Safari 現行行為一致）。
+- **尚未實作的資源類型留待後續**：`<audio>`／`<video>`／`<object>`／Service Worker 等在 WPT `mixed-content/` 中仍須保留最小 `.ini` 預期。
+
+## 理由和其他做法
+
+完整選項比較表見 `details.md` 的「設計選項完整比較」。核心取捨摘要：
+
+- **不選全放 Browser／`net`（`1B`）**：子資源 CSP 已在 renderer 執行，若升級延到 Browser 才做，`upgrade-insecure-requests` 會被 renderer 的 CSP 先誤擋，且無法攔截 renderer 內的共用圖片／字型快取命中。
+- **不選複用 `is_web_secure_context` 或現場掃 `content_security_policies`（`2B`）**：`is_web_secure_context` 是祖先鏈 AND（誤放 `http:` 主頁內 `https:` iframe 的 mixed content），且跨源 OOPIF 不能繼承父頁整份 CSP 清單，必須獨立攜帶 `insecure_requests_policy` 與 `upgrade_insecure_navigations_set`。
+- **不選跳過圖片自動升級（`3B`）**：違背 Mixed Content Level 2、三家瀏覽器現行行為與 RFC 0237 路線圖目標，且 WPT `mixed-content/` 大量 `img-tag` 測試會失敗。
+- **不選頂層 mixed form 硬擋（`4B`）或不送 `Upgrade-Insecure-Requests: 1`（`4D`）**：前者與三家預設行為不同，後者會讓 WPT 標頭測試失敗且實作成本僅數行。
+
+## 先例
+
+詳見 `details.md` 的「規範與瀏覽器對照」：
+
+- **Chromium**：
+  - `third_party/blink/renderer/core/loader/mixed_content_checker.cc`（`UpgradeInsecureRequest`、`ShouldAutoupgrade`、`ShouldBlockFetch`、`IsMixedFormAction`）：子資源在 Blink 先依 `InsecureRequestPolicy` 升級、再 autoupgrade（排除 IP host 與非 `no-cors`）、再 CSP、再阻擋。
+  - `net/url_request/url_request.h` 與 `net/url_request/url_request_job.cc`（`upgrade_if_insecure_`、`IsRedirectResponse`）：在 network stack 轉址時依 `upgrade_if_insecure` 直接把 `http:` Location 升級成 `https:`。
+  - `content/browser/renderer_host/navigation_request.cc` 與 `mixed_content_navigation_throttle.cc`：導覽自動附掛 `Upgrade-Insecure-Requests: 1`，在 Browser 端升級與攔截子 frame Mixed Content。
+  - `PolicyContainerPolicies`／`FrameReplicationState` 跨行程同步 `insecure_request_policy` 與 `insecure_navigations_set`。
+- **Firefox / WebKit**：
+  - Firefox 以 `nsILoadInfo` 旗標在 channel 層處理升級與轉址升級；WebKit 在 WebContent 與 Network process 各做升級。三家皆實施 Mixed Content Level 2 圖片自動升級（失敗不退回 HTTP）、跨源 iframe 繼承 `upgrade-insecure-requests` 與導覽附掛 `Upgrade-Insecure-Requests: 1`。
+
+## 已決定的事項
+
+沿用 RFC 0237 已決定的事項第 2、3、4 條（範圍包含 Mixed Content 補完、`upgrade-insecure-requests`、`block-all-mixed-content`；子資源檢查在 renderer、導覽檢查在 Browser）。
+
+以下於 **2026-12-19** 逐條確認：
+
+1. **`1A` — 檢查與升級照 Chromium 分邊，並以 `ResourceRequest::upgrade_if_insecure` 讓 `net::url_loader` 統一對所有轉址升級**：
+   - 子資源與 `WebSocket` 在 renderer 出發點（共用圖片／字型快取與既有 CSP 檢查之前）依 Fetch §4.1 順序執行「`upgrade-insecure-requests` 升級 → Mixed Content 自動升級 → CSP 檢查 → Mixed Content 阻擋」；`ResourceRequest` 新增 1-byte `upgrade_if_insecure: bool`（Browser 在 `check_request` 依 `PolicyContainer` 只加嚴不放寬），由 `net::url_loader` 在轉址通知 `RedirectCheck`／`ReceivedRedirect` 前就地升級 `http:` → `https:`（`:80` 改預設埠）；導覽升級與阻擋在 Browser（`WebContents`）；Browser 自行跟隨的轉址由 Browser／`net` 擋 Mixed Content；純判定與升級邏輯集中於 `site`。
+   - 理由：嚴格遵守 Fetch §4.1 順序（避免 `upgrade-insecure-requests` 被既有 renderer CSP 提前誤擋）、攔截於 renderer 共用快取前、無政策頁面 O(1) 早退，且與 Chromium 架構一致。
+   - 不選 `1B`（全放 Browser／`net`）：與既有 renderer CSP 順序衝突（WPT `upgrade-insecure-requests-reporting.https.html` 必敗），且漏過 renderer 共用圖片／字型快取。
+2. **`2A` — `site` 新增 `mixed_content` 模組定義 `InsecureRequestPolicy(u8)` 與有界 `UpgradeInsecureNavigationsSet`，連同 `prohibits_mixed_security_contexts: bool` 納入 `PolicyContainer`、`CommitNavigation`、`SharedWorkerInit` 與 `dom`**：
+   - `prohibits_mixed_security_contexts` 為祖先鏈 OR（`self_trustworthy || parent_prohibits_mixed`），與祖先鏈 AND 的 `is_web_secure_context` 分離；`UpgradeInsecureNavigationsSet` 採顯式有界 `(host, port)` 集合（上限 256 筆、host 上限 255 bytes，`Arc` 共享、空集合零配置，跨行程實作 `MaxWireLen`、零 `legacy_unbounded`）；支援跨源 OOPIF 繼承與 `<meta>` 沿用既有 `DidAddContentSecurityPolicies` 同步更新（零新 IPC 訊息），並同步修正 `DedicatedWorker` 的 `Worker::effective_policy_container()` 納入主腳本最終 URL。
+   - 理由：修正三層嵌套（`http → https → srcdoc`）漏判，且跨源 OOPIF 不能繼承父頁整份 CSP 清單，必須獨立攜帶 `insecure_requests_policy` 與 `upgrade_insecure_navigations_set`；顯式 `(host, port)` 較 Chromium 的 `u32` host hash 無雜湊碰撞並直接貼合 W3C 規範。
+   - 不選 `2B`（沿用 `is_web_secure_context` 與現場掃描 `content_security_policies`）：誤放 `http → https` 嵌套，且無法讓跨源 OOPIF 繼承 `upgrade-insecure-requests`。
+3. **`3A` — 完整實作 Mixed Content Level 2 圖片自動升級，並以 `block-all-mixed-content` 嚴格阻擋**：
+   - 對 `prohibits_mixed_security_contexts == true`、`destination == Image && mode == NoCors`、目標為非 potentially trustworthy 的 `http:`、host 非 IP 位址且未設 `BLOCK_ALL_MIXED_CONTENT` 的請求自動升級為 `https:`（`:80` 轉預設埠、非 `80` 埠保留），立起 `upgrade_if_insecure = true`，失敗絕不退回 HTTP；`<img crossorigin>`（`Cors`）不自動升級直接阻擋；啟用 `block-all-mixed-content` 時關閉自動升級改為直接阻擋（若同時設 `upgrade-insecure-requests` 則前者優先）。
+   - 理由：對齊 Mixed Content Level 2、Chrome／Firefox／Safari 現行行為與 RFC 0237 目標，覆蓋 WPT `mixed-content/` 的 `img-tag` autoupgrade 與 `opt-in-blocks` 測試。
+   - 不選 `3B`（不做自動升級）：大批 `mixed-content/` WPT 失敗且與三家現行行為背離。
+4. **`4A` — Mixed Form 有 `upgrade-insecure-requests` 時依導覽規則升級，送往子 `<iframe>` 由子框阻擋，頂層與新分頁僅記 console 安全警告不強制硬擋**：
+   - 不實作瀏覽器互動式表單確認頁（列於「之後的可能」）。
+   - 理由：對齊 Chromium（`MixedContentChecker::IsMixedFormAction`）、Firefox、WebKit 預設不無條件靜默硬擋頂層不安全表單的行為，避免破壞既有網站與自動化流程。
+   - 不選 `4B`（頂層一律硬擋）：比三家預設更嚴，可能破壞既有網站與 WPT 預期。
+5. **`4C` — 在 `net::url_loader` 對所有 HTTP(S) `RequestMode::Navigate` 請求（HTTP cache 查詢前）一律附加 `Upgrade-Insecure-Requests: 1`**：
+   - 作者未自訂時附加；子資源與 CORS preflight 不附加；置於 cache 查詢前使 HTTP cache `Vary` 自動生效。
+   - 理由：對齊 W3C Upgrade Insecure Requests §3.1 與 Chromium `navigation_request.cc`，僅數行程式即可通過 WPT 標頭測試。
+   - 不選 `4D`（不送該標頭）：違反規範 §3.1，WPT 標頭測試失敗。
+6. **`5A` — 新增 `NetErrorCode::BlockedByMixedContent`（`ERR_BLOCKED_BY_CLIENT` + DevTools `blockedReason: "mixed-content"`），並分 3 階段推進**：
+   - 第 1 階段：底座＋Mixed Content 補完（含圖片自動升級與 `block-all-mixed-content`）；第 2 階段：`upgrade-insecure-requests` 完整實作與 `Upgrade-Insecure-Requests: 1`；第 3 階段：納管 `mixed-content/` 與 `upgrade-insecure-requests/` WPT 並收尾達成 M2。
+   - 理由：獨立 `NetErrorCode` 變體可讓 DevTools 精確回報 `"mixed-content"` 而不誤標共用 `BlockedByClient` 的 loopback port／embedded credentials 封鎖且零欄位膨脹；分 3 階段使每段審查與 mutation test 範圍適中，且兩項功能到位後於第 3 階段一次納管 WPT 不必反覆修改暫時性 `.ini`。
+   - 不選 `5B`（併為 2 階段）：第 1 階段同時跨 8 個 crate 與大量導覽／繼承邏輯，單次審查與突變範圍過大。
+
+## 待決定
+
+開始實作前的大設計選擇皆已確認（已決定的事項第 1 到 6 條）。
+
+各階段開始前再定的細部事項（屆時對照規範原文與 WPT 實測決定）：
+
+- **第 1 階段開始前**：
+  - 非 loopback IP 位址圖片（如 `http://192.168.1.1/a.png`）不自動升級後是依 Mixed Content Level 2 阻擋還是作為 optionally-blockable 放行並警告；`file:` 頂層頁是否視為 `prohibits_mixed_security_contexts`。
+  - `Content-Security-Policy-Report-Only: block-all-mixed-content` 的 console／報告行為，以及 CSP `report-uri` POST 是否受 Mixed Content 阻擋。
+  - `RendererMsg::AddMessageToConsole` 是否擴充 `ConsoleSource`（讓 Browser 擋下的子框 Mixed Content 與 `X-Frame-Options` 等能以 `source: "security"` 進入 `LogAgent`）。
+- **第 2 階段開始前**：
+  - `upgrade-insecure-requests` 對 `http://localhost`／`http://127.0.0.1`（potentially trustworthy URL）是否跳過升級（對照 W3C Upgrade Insecure Requests §4.1 與 WPT `upgrade-insecure-requests/` 實測）。
+  - `UpgradeInsecureNavigationsSet` 的鍵值正規化細節（預設埠 `80`/`443` 與非預設埠的配對規則）與跨源 `<iframe>` 動態 `<meta>` 更新是否需透過 `FrameReplicationState` 即時推播給已存在的子 OOPIF。
+- **第 3 階段開始前**：
+  - WPT `mixed-content/` 中 `form-tag` 與不支援資源類型（`<audio>`/`<video>`/`<object>`/Service Worker/Worklet）的預期清單收斂策略。
+
+## 之後的可能
+
+- **新增媒體／嵌入元素後的升級與阻擋**：實作 `<audio>`、`<video>`、`<object>`、`<embed>`、`<link rel="preload">`／`prefetch`／favicon、CSS `@import`、Service Worker 時，直接加入 `site` 的 Mixed Content 目的地分類表。
+- **DevTools `Audits.issueAdded`（`MixedContentIssueDetails`）與 `Network.requestWillBeSent` `mixedContentType`**：待 machopo 建立 `Audits` domain 時一併補上。
+- **瀏覽器視窗的 Mixed Form 確認頁與安全鎖頭指示器**：於 `crates/shell` UI 顯示連線安全性與不安全表單提交提示。
+- **HSTS（`Strict-Transport-Security`）與 HTTPS-First Mode**：獨立於 CSP 路線圖的網路層安全功能。
