@@ -3881,6 +3881,14 @@ impl CommitParams {
         self.sandbox_flags
     }
 
+    /// Combines additional sandbox restrictions (such as a response's or
+    /// inherited policy container's CSP `sandbox` directive) into this
+    /// navigation's commit flags without mutating the frame's persistent
+    /// `pending_sandbox`.
+    pub(crate) fn union_sandbox_flags(&mut self, flags: protocol::sandbox::SandboxFlags) {
+        self.sandbox_flags = self.sandbox_flags | flags;
+    }
+
     /// Snapshotted container permissions policy (`<iframe allow>`) for this navigation.
     pub(crate) fn set_container_policy(
         &mut self,
@@ -10728,6 +10736,7 @@ pub(crate) mod tests {
                     origin: a.clone(),
                     local: false,
                 },
+                false,
             )
             .unwrap()
             .isolated(isolation.cloned())
@@ -10769,6 +10778,7 @@ pub(crate) mod tests {
                     origin: url::Url::parse(url).unwrap().origin(),
                     local: false,
                 },
+                false,
             )
             .unwrap()
         };
@@ -10844,6 +10854,7 @@ pub(crate) mod tests {
                 origin: url::Url::parse("https://b.example/").unwrap().origin(),
                 local: false,
             },
+            false,
         )
         .unwrap();
 

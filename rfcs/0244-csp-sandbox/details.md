@@ -75,10 +75,10 @@
 ## WPT 盤點
 
 - **待納管新目錄**：`content-security-policy/sandbox/`（RFC 0237 `details.md` 盤點為 45 檔，含 support 檔）。
-- **既有直接受惠 `.ini`**：
-  - `tests/wpt/metadata/html/cross-origin-opener-policy/coop-csp-sandbox.https.html.ini`
-  - `tests/wpt/metadata/html/cross-origin-opener-policy/coop-csp-sandbox-navigate.https.html.ini`
-  - `tests/wpt/metadata/html/cross-origin-opener-policy/coop-navigate-same-origin-csp-sandbox.html.ini`
+- **既有的 COOP＋CSP sandbox 測試（第 1 階段已全數通過並移除對應 `.ini`）**：
+  - `html/cross-origin-opener-policy/coop-csp-sandbox.https.html`
+  - `html/cross-origin-opener-policy/coop-csp-sandbox-navigate.https.html`
+  - `html/cross-origin-opener-policy/coop-navigate-same-origin-csp-sandbox.html`
 - **既有可連帶檢視 `.ini`**：
   - `tests/wpt/metadata/html/browsers/sandboxing/*.ini`（`sandbox-document-open.html.ini`、`sandbox-javascript-window-open.html.ini`、`sandbox-window-open-srcdoc.html.ini`、`window-open-blank-from-different-initiator.html.ini`；`sandbox-inherited-from-required-csp.html.ini` 屬 `<iframe csp>` 不在範圍內）
   - `tests/wpt/metadata/content-security-policy/inheritance/` 下的 4 份 `sandboxed`/`unsandboxed` `blob`/`data`-scheme `.ini`（`sandboxed-blob-scheme.html.ini`、`sandboxed-data-scheme.html.ini`、`unsandboxed-blob-scheme.html.ini`、`unsandboxed-data-scheme.html.ini`）

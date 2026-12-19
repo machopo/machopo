@@ -802,3 +802,86 @@ fn window_close_flushes_queued_remote_post_message_before_request_close() {
     assert_eq!(*client.0.borrow(), vec!["route", "close"]);
     assert_eq!(eval(&mut engine, popup_root, "localFired"), "1");
 }
+
+#[test]
+fn opaque_origin_remote_post_message_never_matches_slash_or_null() {
+    let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
+    let top = engine.top_frame();
+    let page = engine.page_of(top).expect("a page");
+    engine.create_remote_frame(RemoteFrameInit {
+        token: TOP,
+        devtools_token: DevToolsFrameToken(TOP.0),
+        page,
+        parent: None,
+        previous_sibling: None,
+        is_main_frame: true,
+        replication: FrameReplicationState::default(),
+    });
+    let token = dom_api::new_frame_token();
+    let root = engine.create_local_root(page, token, DevToolsFrameToken(token.0));
+    engine.configure_local_root(
+        root,
+        false,
+        Some(TOP),
+        FrameReplicationState::default(),
+        None,
+    );
+    let router = Router::default();
+    engine
+        .local_root(root)
+        .expect("the local root")
+        .set_frame_client(Box::new(router.clone()));
+    engine
+        .create_sandboxed_window(
+            root,
+            "https://b.test/sandboxed",
+            Instant::now(),
+            dom_api::SandboxFlags::ORIGIN,
+            false,
+            true,
+            true,
+            None,
+        )
+        .expect("sandboxed opaque window");
+
+    // `targetOrigin: "/"` and opaque URL targets must neuter transferred buffers
+    // without routing any cross-process message; `"*"` still routes with `"null"`.
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "(globalThis.b1 = new Uint8Array([1, 2]).buffer, \
+              globalThis.b2 = new Uint8Array([3, 4]).buffer, \
+              parent.postMessage('slash', '/', [b1]), \
+              parent.postMessage('default'), \
+              parent.postMessage('data-target', 'data:text/html,x', [b2]), \
+              parent.postMessage('wild', '*'), \
+              [window.origin, b1.byteLength, b2.byteLength].join(','))"
+        ),
+        "null,0,0"
+    );
+    engine.run_all_due_tasks();
+    let routed = std::mem::take(&mut *router.0.borrow_mut());
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].source_origin, "null");
+    assert_eq!(routed[0].target_origin, None);
+
+    // Receiving side must also refuse `target_origin: Some("null")` even when the
+    // target document itself has an opaque origin.
+    eval(
+        &mut engine,
+        root,
+        "(globalThis.got = [], addEventListener('message', e => got.push(e.data + '@' + e.origin)), 0)",
+    );
+    let msg = routed[0].message.clone();
+    assert!(engine.post_message_event(
+        token,
+        Some(TOP),
+        "null".to_owned(),
+        Some("null".to_owned()),
+        msg.clone(),
+    ));
+    assert!(engine.post_message_event(token, Some(TOP), "null".to_owned(), None, msg,));
+    engine.run_all_due_tasks();
+    assert_eq!(eval(&mut engine, root, "got.join(';')"), "wild@null");
+}

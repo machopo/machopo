@@ -285,13 +285,18 @@ fn main_frame_info(
     resources: &Rc<FrameResources>,
     cross_origin_isolated: bool,
     is_secure_context: bool,
+    sandboxed_origin: bool,
 ) -> Option<FrameInfo> {
     let token = token?;
     // As Blink's `SecurityOrigin::ToRawString`: an opaque one's scheme
     // and host are empty.
-    let origin = match url.origin() {
-        origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
-        url::Origin::Opaque(_) => "://".to_owned(),
+    let origin = if sandboxed_origin {
+        "://".to_owned()
+    } else {
+        match url.origin() {
+            origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
+            url::Origin::Opaque(_) => "://".to_owned(),
+        }
     };
     Some(FrameInfo {
         id: token.to_string(),
@@ -550,6 +555,7 @@ impl ActiveRoot<'_> {
                 &Rc::default(),
                 cross_origin_isolated,
                 is_secure_context,
+                sandbox.contains(protocol::sandbox::SandboxFlags::ORIGIN),
             )
         {
             self.root.page_agent.update(vec![main]);
@@ -1915,6 +1921,7 @@ impl ActiveRoot<'_> {
                 &url,
                 mime_type,
                 navigation.as_ref(),
+                sandbox,
                 is_secure_context,
             )
         {
@@ -2585,6 +2592,9 @@ impl ActiveRoot<'_> {
             &next.resources,
             cross_origin_isolated,
             is_secure_context,
+            document_origin
+                .as_ref()
+                .is_some_and(|origin| !origin.is_tuple()),
         )
         .map(|mut info| {
             // The document's, which isn't its URL's for an `about:blank`
@@ -2828,6 +2838,7 @@ impl ActiveRoot<'_> {
         url: &Url,
         mime_type: &str,
         navigation: Option<&ChildCommit<'_>>,
+        sandbox: protocol::sandbox::SandboxFlags,
         is_secure_context: bool,
     ) -> Option<FrameInfo> {
         let frames = self.document_frame_infos();
@@ -2842,16 +2853,20 @@ impl ActiveRoot<'_> {
             Some(origin @ url::Origin::Tuple(..)) => origin.ascii_serialization(),
             _ => "://".to_owned(),
         };
-        let origin = match navigation.and_then(|navigation| navigation.origin_source.as_ref()) {
-            Some(source) => serialize(
-                self.engine
-                    .as_mut()?
-                    .dom_mut()
-                    .read(|cx| cx.document_origin(source.get(cx.gc))),
-            ),
-            // An `about:` document's own is its parent's.
-            None if matches!(url.scheme(), "about" | "javascript") => parent.origin.clone(),
-            None => serialize(Some(url.origin())),
+        let origin = if sandbox.contains(protocol::sandbox::SandboxFlags::ORIGIN) {
+            "://".to_owned()
+        } else {
+            match navigation.and_then(|navigation| navigation.origin_source.as_ref()) {
+                Some(source) => serialize(
+                    self.engine
+                        .as_mut()?
+                        .dom_mut()
+                        .read(|cx| cx.document_origin(source.get(cx.gc))),
+                ),
+                // An `about:` document's own is its parent's.
+                None if matches!(url.scheme(), "about" | "javascript") => parent.origin.clone(),
+                None => serialize(Some(url.origin())),
+            }
         };
         Some(FrameInfo {
             id,

@@ -650,16 +650,14 @@ impl ScriptEngine for V8Engine {
             };
             // Not of that origin any more (it navigated since the browser
             // looked, or the browser's renderer isn't to be believed):
-            // the message is lost, and the ports with it.
+            // the message is lost, and the ports with it. An opaque origin
+            // never matches any cross-process `target_origin` (including
+            // `"null"`).
             if let Some(target_origin) = &target_origin {
-                let origin = dom_api::origin(cx, document).map_or_else(
-                    || "null".to_owned(),
-                    |origin| match origin {
-                        origin @ url::Origin::Tuple(..) => origin.ascii_serialization(),
-                        url::Origin::Opaque(_) => "null".to_owned(),
-                    },
-                );
-                if origin != *target_origin {
+                let matches = dom_api::origin(cx, document)
+                    .filter(url::Origin::is_tuple)
+                    .is_some_and(|origin| origin.ascii_serialization() == *target_origin);
+                if !matches {
                     return;
                 }
             }

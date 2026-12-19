@@ -617,6 +617,9 @@ pub struct Policy {
     report_to: Option<String>,
     /// Parsed `report-uri` URI-references (up to [`MAX_REPORT_URIS`]).
     report_uris: Vec<String>,
+    /// Parsed `sandbox` flags from an enforced header `sandbox` directive
+    /// (`SandboxFlags::NONE` when absent or ignored in report-only / `<meta>`).
+    sandbox: crate::sandbox::SandboxFlags,
     errors: Vec<String>,
 }
 
@@ -654,6 +657,7 @@ impl Policy {
             directives: Vec::new(),
             report_to: None,
             report_uris: Vec::new(),
+            sandbox: crate::sandbox::SandboxFlags::NONE,
             errors: Vec::new(),
         };
         // A name seen counts as seen even when its directive is then left
@@ -746,6 +750,14 @@ impl Policy {
                     .take(MAX_REPORT_URIS)
                     .map(str::to_owned)
                     .collect();
+            } else if directive == Directive::Sandbox {
+                let parsed = crate::sandbox::parse(value);
+                policy.sandbox = parsed.flags;
+                if let Some(err) = parsed.error {
+                    policy.errors.push(format!(
+                        "Error while parsing the 'sandbox' Content Security Policy directive: {err}"
+                    ));
+                }
             }
             policy.directives.push(Entry {
                 directive,
@@ -815,6 +827,13 @@ impl Policy {
     #[must_use]
     pub fn report_uris(&self) -> &[String] {
         &self.report_uris
+    }
+
+    /// The parsed `sandbox` flags enforced by this policy (`SandboxFlags::NONE`
+    /// when absent or ignored in report-only / `<meta>`).
+    #[must_use]
+    pub fn sandbox_flags(&self) -> crate::sandbox::SandboxFlags {
+        self.sandbox
     }
 
     /// The effective `report-uri` targets for violation reporting per CSP3
@@ -918,6 +937,18 @@ pub fn of_headers(self_source: &SelfSource, headers: &[(String, String)]) -> Vec
     })
     .flat_map(|(value, disposition)| parse(value, disposition, Delivery::Header, self_source))
     .collect()
+}
+
+/// Union of the enforced header `sandbox` flags across `policies`
+/// (`SandboxFlags::NONE` when none carries a `sandbox` directive).
+#[must_use]
+pub fn sandbox_flags_of(policies: &[Policy]) -> crate::sandbox::SandboxFlags {
+    policies
+        .iter()
+        .filter(|policy| policy.disposition == Disposition::Enforce)
+        .fold(crate::sandbox::SandboxFlags::NONE, |acc, policy| {
+            acc | policy.sandbox_flags()
+        })
 }
 
 /// The policy that stands for one a document can't carry: nothing loads,

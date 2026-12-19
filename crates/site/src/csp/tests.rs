@@ -2250,3 +2250,90 @@ fn report_to_and_report_uri_parsing_override_and_serializers() {
     assert!(with_loc_legacy.contains(r#""source-file":"https://example.test/a.js""#));
     assert!(with_loc_legacy.contains(r#""disposition":"report""#));
 }
+
+#[test]
+fn sandbox_directive_parses_tokens_reports_invalid_and_unions_policies() {
+    use crate::sandbox::SandboxFlags as F;
+
+    let own = SelfSource::new("https", "a.example", Some(443));
+
+    // Empty `sandbox` restricts everything and produces no parse errors.
+    let all = Policy::parse("sandbox", Disposition::Enforce, Delivery::Header, &own);
+    assert_eq!(all.sandbox_flags(), F::ALL);
+    assert!(all.errors().is_empty());
+
+    // Valid tokens lift their corresponding flags.
+    let scripts_and_origin = Policy::parse(
+        "sandbox allow-scripts allow-same-origin",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    );
+    assert!(!scripts_and_origin.sandbox_flags().contains(F::SCRIPTS));
+    assert!(
+        !scripts_and_origin
+            .sandbox_flags()
+            .contains(F::AUTOMATIC_FEATURES)
+    );
+    assert!(!scripts_and_origin.sandbox_flags().contains(F::ORIGIN));
+    assert!(scripts_and_origin.sandbox_flags().contains(F::FORMS));
+    assert!(scripts_and_origin.errors().is_empty());
+
+    // Invalid tokens emit Chromium's console error while valid tokens still apply.
+    let with_invalid = Policy::parse(
+        "sandbox bogus allow-forms bogus nope",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    );
+    assert!(!with_invalid.sandbox_flags().contains(F::FORMS));
+    assert!(with_invalid.sandbox_flags().contains(F::SCRIPTS));
+    assert_eq!(
+        with_invalid.errors(),
+        [
+            "Error while parsing the 'sandbox' Content Security Policy directive: 'bogus', 'nope' are invalid sandbox flags."
+        ]
+    );
+
+    // Duplicate `sandbox` in a single policy keeps only the first directive.
+    let dup = Policy::parse(
+        "sandbox allow-scripts; sandbox",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    );
+    assert!(!dup.sandbox_flags().contains(F::SCRIPTS));
+    assert_eq!(
+        dup.errors(),
+        ["Ignoring duplicate Content-Security-Policy directive 'sandbox'."]
+    );
+
+    // Multiple policies (comma-separated / multiple headers) take the stricter union
+    // across disjoint restrictions (first restricts FORMS, second restricts SCRIPTS,
+    // third has no `sandbox` directive so it must not overwrite earlier policies).
+    let combined = of_headers(
+        &own,
+        &[
+            (
+                "content-security-policy".to_owned(),
+                "sandbox allow-scripts allow-same-origin, sandbox allow-forms allow-same-origin, img-src 'self'"
+                    .to_owned(),
+            ),
+            (
+                "content-security-policy-report-only".to_owned(),
+                "sandbox".to_owned(),
+            ),
+        ],
+    );
+    let flags = sandbox_flags_of(&combined);
+    assert!(flags.contains(F::SCRIPTS));
+    assert!(flags.contains(F::FORMS));
+    assert!(!flags.contains(F::ORIGIN));
+
+    // Report-only and `<meta>` policies ignore `sandbox` and contribute NONE.
+    let report_only = Policy::parse("sandbox", Disposition::Report, Delivery::Header, &own);
+    let meta = Policy::parse("sandbox", Disposition::Enforce, Delivery::Meta, &own);
+    assert_eq!(report_only.sandbox_flags(), F::NONE);
+    assert_eq!(meta.sandbox_flags(), F::NONE);
+    assert_eq!(sandbox_flags_of(&[report_only, meta]), F::NONE);
+}

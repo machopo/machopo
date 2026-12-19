@@ -1425,6 +1425,7 @@ mod tests {
                 origin: url::Url::parse(url).unwrap().origin(),
                 local: false,
             },
+            false,
         )
         .unwrap()
     }

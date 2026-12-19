@@ -52,7 +52,7 @@
 
 - **對網頁開發者**：
   - 伺服器於 HTTP 回應送出 `Content-Security-Policy: sandbox`（或 `sandbox allow-scripts allow-forms ...`）時，頂層文件與子 iframe 皆會受對應沙箱旗標限制：未帶 `allow-same-origin` 時文件為獨立 opaque origin（`window.origin === "null"`，無法存取 cookie／`localStorage`／`sessionStorage`／`IndexedDB`，`fetch` 送出 `Origin: null`），未帶 `allow-scripts` 時封鎖所有腳本與事件處理器，未帶 `allow-forms` 時禁止表單送出，未帶 `allow-popups` 時禁止 `window.open` 與 `target=_blank`；帶無效 token 時於 DevTools Console 顯示 Chromium 同文錯誤訊息。
-  - 若同一 HTTP 回應同時帶有非 `unsafe-none` 的 `Cross-Origin-Opener-Policy` 與 `Content-Security-Policy: sandbox`，瀏覽器依 HTML 規範以網路錯誤阻擋；若 COOP `same-origin` 頁面導覽至同 URL 來源但帶 `CSP: sandbox`（無 `allow-same-origin`）之頁面，因目標成為 opaque origin 而正確切換 browsing context group。
+  - 若未逃逸之 sandboxed popup（含由帶 `CSP: sandbox` 的文件所開啟且未設 `allow-popups-to-escape-sandbox` 之視窗）導覽至帶有非 `unsafe-none` `Cross-Origin-Opener-Policy` 之回應，瀏覽器依 HTML 規範以網路錯誤阻擋；若未受 popup 沙箱限制之視窗收到同時帶 `COOP: same-origin` 與 `CSP: sandbox`（無 `allow-same-origin`）之回應，該文件會正常 commit 為 opaque origin，並因跨源與開啟端切換 browsing context group。
   - 頂層文件的 `CSP: sandbox` 僅作用於該份文件及其後代／未逃逸 popup／繼承的 local scheme；該頂層視窗之後導覽至未帶 `CSP: sandbox` 的頁面時即解除沙箱。
 - **對後續維護者**：
   - `SandboxFlags` 與解析函式集中於 `crates/site/src/` 新增的 `sandbox` 模組（`protocol::sandbox` 完整 re-export），`site::csp::Policy` 內建 `sandbox_flags()` 與錯誤收錄。
@@ -74,8 +74,8 @@
     - `blob:` 與 `data:` 回應於 Step 4 取得 `inherited_policy_container` 後，執行 `commit_params.union_sandbox_flags(site::csp::sandbox_flags_of(&inherited_policy_container.content_security_policies))`。
   - 在 `WebContents::commit_about_page`：從 `document.policy_container.content_security_policies` 執行 `commit_params.union_sandbox_flags(site::csp::sandbox_flags_of(...))`，確保 `about:blank`、`about:srcdoc` 及 session history 還原的 `kept_policy_container` 一律一致套用 CSP `sandbox`。
 - **COOP 互動修正（`crates/browser/src/web_contents.rs`）**：
-  - Step 6 組裝 `CoopStepInput` 時，若 `commit_params.sandbox_flags().contains(SandboxFlags::ORIGIN)`，則傳給 `status.on_response` 的 `origin` 改為 `url::Origin::new_opaque()`（而非 `url.origin()`），使 COOP `same-origin` 導覽至同 URL 但帶 `CSP: sandbox`（無 `allow-same-origin`）之頁面正確偵測跨源並觸發 BCG swap。
-  - `refuses_sandboxed(commit_params.sandbox_flags(), policy)` 因已在 Step 2 併入回應的 CSP `sandbox`，任何同時帶非 `unsafe-none` COOP 與 `CSP: sandbox`（無論是否帶 `allow-same-origin`）的 HTTP(S) 回應都會被拒並 commit `CoopSandboxedIframeCannotNavigateToCoopPage` 錯誤頁；`!blob` 守衛維持不變（照 Chromium `SanitizeResponse`）。
+  - Step 6 組裝 `CoopStepInput` 時，若 `commit_params.sandbox_flags().contains(SandboxFlags::ORIGIN)`（含回應自身的 `CSP: sandbox`），則傳給 `status.on_response` 的 `origin` 改為 `url::Origin::new_opaque()`（而非 `url.origin()`），使 `COOP: same-origin` 導覽至同 URL 但帶 `CSP: sandbox`（無 `allow-same-origin`）之頁面正確偵測跨源並觸發 BCG swap。
+  - `refuses_sandboxed(creation_sandbox, policy)` 僅檢查回應合併前的 `creation_sandbox`（即 browsing context 的 popup creation `pending_sandbox`；原本規劃在合併回應 `CSP: sandbox` 後一併拒絕，實測 WPT `coop-navigate-same-origin-csp-sandbox.html` 與 `coop-csp-sandbox.https.html` 確認 HTML §7.5.6 僅對 popup creation 沙箱拒絕 COOP，回應自身帶 `CSP: sandbox`＋COOP 會正常 commit 並於其開啟未逃逸子 popup 時將沙箱寫入該 popup 的 `pending_sandbox` 而拒絕子 popup 的 COOP 回應）；`!blob` 守衛維持不變（照 Chromium `SanitizeResponse`）。
 - **頂層 Opaque `SiteInfo` 與 `kept_site` 核對（`crates/browser/src/site_info.rs`、`crates/browser/src/web_contents.rs`）**：
   - `SiteInfo::of_document(url, origin, sandboxed_origin: bool)`：對非 `about:` URL，當 `sandboxed_origin` 為 `true` 時直接回傳 `Some(SiteInfo::for_origin(origin.origin.clone()))`（獨特 opaque `SiteInfo::Web`）；錯誤頁（`document.error_page == true`）傳入 `sandboxed_origin = false`，維持既有的 URL site 行為。
   - `SiteInfo` 新增 `pub(crate) fn is_opaque_web(&self) -> bool`（`matches!(self, Self::Web { site, .. } if site.is_opaque())`）。
@@ -96,7 +96,7 @@
   - `crates/dom_api/src/frame.rs`：`sandbox_allows_navigation`／`sandbox_allows_remote_navigation` 區分「`target` 是自己的 top-level（`top_of(source) == target`）」與「其他頂層視窗」，並補齊 HTML 的 permitted sandboxed navigator（允許 sandboxed 文件導覽自己開出的 popup）；本地 `frame::close` 補上與 `remote_close` 一致的 `sandbox_allows_navigation` 檢查。
   - `crates/browser/src/frame_tree.rs`（`did_open_document`）：修正 sandboxed opaque opener 對同 opaque origin 初始 `about:blank` popup 呼叫 `document.open()` 時的 `DocumentOpenedAtAnotherOrigin` 檢查。
 - **WPT 納管與收斂**：
-  - 納管整目錄 `content-security-policy/sandbox/` 至 `tests/wpt/include.txt`，檢視並更新 `tests/wpt/metadata/html/cross-origin-opener-policy/coop-*csp-sandbox*.ini`、`html/browsers/sandboxing/*.ini`、`content-security-policy/inheritance/*.ini` 與 `tests/wpt/README.md`。
+  - 納管整目錄 `content-security-policy/sandbox/` 至 `tests/wpt/include.txt`，檢視並更新 `html/browsers/sandboxing/*.ini`、`content-security-policy/inheritance/*.ini` 與 `tests/wpt/README.md`（既有的 3 支 COOP＋CSP sandbox WPT 已於第 1 階段全過並刪除 `.ini`）。
   - 補齊 `docs/test-gaps.md` 所註記的 `data:` 網址文件繼承發起者 sandbox 測試。
 
 ### 測試

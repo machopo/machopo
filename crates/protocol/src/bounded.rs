@@ -241,6 +241,7 @@ impl_fixed_wire_len! {
     gfx::ScrollBehaviorOption => 1,
     gfx::ScrollIntoViewParams => 4,
     site::ReferrerPolicy => 1,
+    site::sandbox::SandboxFlags => 5,
     ipc::TimeTicks => 15,
     ipc::data_pipe::Consumer => 5,
     ipc::file::ReadOnlyFile => 5,
@@ -1177,6 +1178,10 @@ mod tests {
             },
         );
         assert_tight_bound("site::ReferrerPolicy", &site::ReferrerPolicy::UnsafeUrl);
+        assert!(
+            encoded_len(&site::sandbox::SandboxFlags::ALL)
+                <= site::sandbox::SandboxFlags::MAX_WIRE_LEN
+        );
         assert!(encoded_len(&ipc::TimeTicks::now()) <= ipc::TimeTicks::MAX_WIRE_LEN);
 
         // Verify IPC handle/pipe encodings match their 5-byte varint upper bound.

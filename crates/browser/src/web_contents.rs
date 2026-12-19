@@ -5137,11 +5137,16 @@ impl WebContents {
         peers: &mut Peers<'_>,
         frame: FrameTreeNodeId,
         navigation_id: u64,
-        commit_params: CommitParams,
+        mut commit_params: CommitParams,
         document: CommittedDocument,
         origin: CommittedOrigin,
         source: CommitSource,
     ) {
+        if !document.error_page {
+            let csp_sandbox =
+                site::csp::sandbox_flags_of(&document.policy_container.content_security_policies);
+            commit_params.union_sandbox_flags(csp_sandbox);
+        }
         if !document.error_page
             && let Some(reason) = self.check_child_navigation_coep_adherence(
                 frame,
@@ -5442,12 +5447,29 @@ impl WebContents {
         );
         params.set_script_engine(script_engine);
         // A reload's or a traversal's to the same URL, the site its
-        // entry's document committed as (a `data:` URL's opaque one).
+        // entry's document committed as (a `data:` URL's or sandboxed
+        // document's opaque one), discarded if the response flipped between
+        // opaque sandboxed and tuple origins across reloads.
         let isolation = self.isolation_of(root, document, origin);
+        let sandboxed_origin = !document.error_page
+            && params
+                .sandbox_flags()
+                .contains(protocol::sandbox::SandboxFlags::ORIGIN);
         let base_site = self
             .controller
             .kept_site(&self.frame_tree, root, navigation_id, &document.url)
-            .or_else(|| SiteInfo::of_document(&document.url, origin))
+            .filter(|kept| {
+                if document.error_page {
+                    true
+                } else if sandboxed_origin {
+                    kept.is_opaque_web()
+                } else if origin.origin.is_tuple() {
+                    !kept.is_opaque_web()
+                } else {
+                    true
+                }
+            })
+            .or_else(|| SiteInfo::of_document(&document.url, origin, sandboxed_origin))
             .map(|site| site.isolated(isolation.clone()));
         let main_site = Rc::clone(self.main_site_instance());
         // In a browsing instance of its own, it is in a renderer of its
@@ -7930,6 +7952,29 @@ impl WebContents {
                 return;
             }
         };
+        // Snapshot the frame's pre-response sandbox flags (popup creation /
+        // iframe attribute / local-scheme initiator) before unioning CSP
+        // `sandbox`: HTML's COOP sandboxing refusal checks only the browsing
+        // context's popup sandboxing flags (`creation_sandbox`), whereas a
+        // response carrying both COOP and its own `CSP: sandbox` commits with
+        // an opaque origin (triggering COOP's origin mismatch swap) and then
+        // propagates its active sandbox to any popups it opens.
+        let creation_sandbox = commit_params.sandbox_flags();
+        // Resolve local/blob inherited policy containers and union any CSP
+        // `sandbox` directive into this commit's sandbox flags (never into the
+        // frame's persistent `pending_sandbox`) before `frame-ancestors`
+        // reporting and COOP evaluation.
+        let blob = crate::render_process_host::is_blob_url(&head.url);
+        let inherited_policy_container = if blob {
+            Some(blob_policy_container.clone())
+        } else {
+            is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default())
+        };
+        let csp_sandbox = inherited_policy_container.as_ref().map_or_else(
+            || site::csp::sandbox_flags_of(&policies),
+            |inherited| site::csp::sandbox_flags_of(&inherited.content_security_policies),
+        );
+        commit_params.union_sandbox_flags(csp_sandbox);
         // Step 3: Evaluate CSP `frame-ancestors` before COEP navigation
         // adherence so a `frame-ancestors` refusal does not emit a COEP
         // navigation report; COEP navigation adherence runs before
@@ -7986,12 +8031,6 @@ impl WebContents {
         // Step 4: Resolve the document's embedder policy (inherited for local
         // / `blob:` schemes, response headers in a secure context otherwise)
         // and check child COEP navigation adherence before `X-Frame-Options`.
-        let blob = crate::render_process_host::is_blob_url(&head.url);
-        let inherited_policy_container = if blob {
-            Some(blob_policy_container.clone())
-        } else {
-            is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default())
-        };
         let document_embedder_policy = inherited_policy_container.as_ref().map_or_else(
             || self.embedder_policy_of_response(frame, &head.url, &head.headers),
             |inherited| net::cross_origin_embedder_policy::EmbedderPolicy {
@@ -8087,15 +8126,23 @@ impl WebContents {
             return;
         }
         // A top-level document's opener policy, its response compared with
-        // the step before (Chromium's `EnforceCOOP`); a sandboxed popup is
-        // refused a response with any, and swaps all the same. A blob's
-        // document has its maker's, but its response has none: not refused
-        // (Chromium's `SanitizeResponse` reads the response's headers).
+        // the step before (Chromium's `EnforceCOOP`); a sandboxed document
+        // (from popup creation or CSP `sandbox`) is refused a response with
+        // any non-`unsafe-none` COOP and swaps all the same. A blob's document
+        // has its maker's, but its response has none: not refused (Chromium's
+        // `SanitizeResponse` reads the response's headers).
+        let sandboxed_coop_origin = commit_params
+            .sandbox_flags()
+            .contains(protocol::sandbox::SandboxFlags::ORIGIN);
         let full_opener_policy = match opener_policy.as_mut() {
             Some(status) => {
                 let (full_policy, origin, destination) = if blob {
-                    let origin = url::Url::parse(&head.url)
-                        .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin());
+                    let origin = if sandboxed_coop_origin {
+                        url::Origin::new_opaque()
+                    } else {
+                        url::Url::parse(&head.url)
+                            .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin())
+                    };
                     (
                         net::cross_origin_opener_policy::OpenerPolicy {
                             value: blob_policy_container.opener_policy,
@@ -8111,8 +8158,13 @@ impl WebContents {
                         None,
                     )
                 } else {
-                    let (full_policy, origin) =
+                    let (full_policy, parsed_origin) =
                         cross_origin_opener_policy::of_response_full(&head.url, &head.headers);
+                    let origin = if sandboxed_coop_origin {
+                        url::Origin::new_opaque()
+                    } else {
+                        parsed_origin
+                    };
                     let destination = Self::coop_response_destination(
                         &head.url,
                         &origin,
@@ -8136,7 +8188,7 @@ impl WebContents {
         let policy = full_opener_policy.value;
         if let Some(status) = opener_policy.as_mut()
             && !blob
-            && cross_origin_opener_policy::refuses_sandboxed(commit_params.sandbox_flags(), policy)
+            && cross_origin_opener_policy::refuses_sandboxed(creation_sandbox, policy)
         {
             status.force_swap();
             status.error_page();
@@ -11213,7 +11265,8 @@ impl WebContents {
             };
             if target_origin.is_some_and(|target_origin| {
                 tree.origin(node).is_none_or(|origin| {
-                    crate::frame_tree::serialize_origin(origin) != target_origin.as_str()
+                    !origin.is_tuple()
+                        || crate::frame_tree::serialize_origin(origin) != target_origin.as_str()
                 })
             }) {
                 break 'deliver None;
@@ -15696,6 +15749,101 @@ mod tests {
             staying,
             protocol::renderer::TransferableMessage::default()
         )));
+        contents.shutdown(&mut hosts);
+    }
+
+    #[test]
+    fn route_message_event_refuses_null_target_origin_for_opaque_target() {
+        let (viz_tx, _viz_rx) = crossbeam_channel::unbounded();
+        let mut hosts = RenderProcessHosts::new();
+        let mut contents = WebContents::new(
+            TabId(0),
+            &mut hosts,
+            test_flags(),
+            RendererLauncher::Detached,
+            viz_tx,
+            None,
+            test_partition(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let parent_host = contents.frame_tree.root_host().clone();
+        let r_parent = parent_host.renderer_id();
+        let root_token = parent_host.local_token;
+        let child = contents
+            .frame_tree
+            .add_child_from(
+                r_parent,
+                root_token,
+                local_frame_token(),
+                &protocol::bounded_frame_name("child"),
+                false,
+                SandboxFlags::ORIGIN,
+                &protocol::permissions_policy::WireContainerPolicy::empty(),
+            )
+            .unwrap()
+            .unwrap();
+        let child_token = local_frame_token();
+        let (child_host, child_rx) = FrameHost::channel_for_testing(r_parent.0 + 1, child_token);
+        let _ = contents.frame_tree.set_speculative_host(child, child_host);
+        contents.frame_tree.committing_on(
+            child,
+            child_token,
+            1,
+            "https://b.example/sandboxed",
+            CommittedOrigin::opaque(),
+            SandboxFlags::ORIGIN,
+            net::policy_container::PolicyContainer::default(),
+        );
+        contents
+            .frame_tree
+            .did_commit_on(child, child_token, 1, "https://b.example/sandboxed")
+            .unwrap();
+        let remote = remote_frame_token();
+        contents.frame_tree.insert_proxy(
+            child,
+            r_parent,
+            RemoteFrameProxy {
+                token: remote,
+                site_instance: Rc::clone(&parent_host.site_instance),
+            },
+        );
+
+        let send = |contents: &mut WebContents,
+                    hosts: &mut RenderProcessHosts,
+                    target_origin: Option<&str>| {
+            contents.on_renderer_message_for_root(
+                hosts,
+                r_parent,
+                Some(root_token),
+                &RendererHostMsg::RouteMessageEvent {
+                    source: None,
+                    source_origin: protocol::Unverified::new(
+                        protocol::BoundedUrl::try_new("null").unwrap(),
+                    ),
+                    target: remote,
+                    target_origin: target_origin.map(|s| protocol::BoundedUrl::try_new(s).unwrap()),
+                    message: protocol::renderer::TransferableMessage::default(),
+                },
+            );
+        };
+
+        // Named `"null"` target_origin MUST be dropped even when target is opaque.
+        send(&mut contents, &mut hosts, Some("null"));
+        assert!(
+            child_rx.drain_browser_messages_for_testing().is_empty(),
+            "browser router must not deliver target_origin=\"null\" to an opaque target"
+        );
+
+        // Wildcard (`None`) delivers normally.
+        send(&mut contents, &mut hosts, None);
+        assert!(
+            child_rx
+                .drain_browser_messages_for_testing()
+                .iter()
+                .any(|(_, msg)| matches!(msg, RendererMsg::PostMessageEvent { .. })),
+            "wildcard target_origin must still deliver to an opaque target"
+        );
         contents.shutdown(&mut hosts);
     }
 

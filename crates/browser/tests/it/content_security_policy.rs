@@ -1329,3 +1329,416 @@ fn csp_reporting_end_to_end_for_frame_ancestors_and_renderer_violations() {
         "standalone page img-src report-uri must flush in after_task"
     );
 }
+
+/// Top-level `Content-Security-Policy: sandbox` isolates an opaque origin into
+/// its own renderer process, preserves the opaque `kept_site` across matching
+/// reloads, swaps back when the server flips between opaque and tuple across
+/// reloads, clears on subsequent navigation to an unsandboxed page, combines
+/// strictly with `<iframe sandbox>`, and propagates to `about:srcdoc`, `data:`,
+/// and `blob:` documents.
+#[test]
+fn csp_sandbox_enforces_top_level_opaque_isolation_merges_with_iframe_and_clears_on_navigation() {
+    use protocol::sandbox::SandboxFlags as F;
+
+    let probe = |tag: &str| {
+        format!(
+            "<script>\
+             let cookieErr = 'ok';\
+             try {{ void document.cookie; }} catch (e) {{ cookieErr = e.name; }}\
+             let storageErr = 'ok';\
+             try {{ void localStorage.length; }} catch (e) {{ storageErr = e.name; }}\
+             document.title = ['{tag}', window.origin, cookieErr, storageErr].join('|');\
+             </script>"
+        )
+    };
+    let sandbox_page_1 = format!(
+        "<!DOCTYPE html>{}\
+         <iframe id='srcdoc' srcdoc='<p>sd</p>'></iframe>\
+         <iframe id='data' src='data:text/html,<p>d</p>'></iframe>\
+         <script>\
+           const blob = document.createElement('iframe');\
+           blob.src = URL.createObjectURL(new Blob(['<p>b</p>'], {{type: 'text/html'}}));\
+           document.body.append(blob);\
+         </script>",
+        probe("sb1")
+    );
+    let sandbox_page_2 = format!("<!DOCTYPE html>{}", probe("sb2"));
+    let plain_page = format!(
+        "<!DOCTYPE html>{}\
+         <iframe id='merged' sandbox='allow-scripts' src='/iframe-origin-only'></iframe>",
+        probe("plain")
+    );
+    let iframe_origin_only = "<!DOCTYPE html><script>document.title = 'ran';</script><p>sub</p>";
+    let flip_route = ServerRoute::ok("text/html", format!("<!DOCTYPE html>{}", probe("f1"))).then(
+        ServerRoute::ok("text/html", format!("<!DOCTYPE html>{}", probe("f2")))
+            .with_header(CSP, "sandbox allow-scripts")
+            .then(ServerRoute::ok(
+                "text/html",
+                format!("<!DOCTYPE html>{}", probe("f3")),
+            )),
+    );
+
+    let server = server(&[
+        ("/plain", ServerRoute::ok("text/html", plain_page)),
+        (
+            "/sandboxed",
+            ServerRoute::ok("text/html", sandbox_page_1)
+                .with_header(CSP, "sandbox allow-scripts")
+                .then(
+                    ServerRoute::ok("text/html", sandbox_page_2)
+                        .with_header(CSP, "sandbox allow-scripts"),
+                ),
+        ),
+        (
+            "/sandboxed-strict",
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><title>no-script</title><script>document.title='ran';</script>",
+            )
+            .with_header(CSP, "sandbox"),
+        ),
+        (
+            "/iframe-origin-only",
+            ServerRoute::ok("text/html", iframe_origin_only)
+                .with_header(CSP, "sandbox allow-same-origin"),
+        ),
+        ("/flip", flip_route),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let plain_url = server.url_for_host("a.test", "/plain");
+    let sandboxed_url = server.url_for_host("a.test", "/sandboxed");
+    let strict_url = server.url_for_host("a.test", "/sandboxed-strict");
+    let flip_url = server.url_for_host("a.test", "/flip");
+    let expected_tuple_origin = url::Url::parse(&plain_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+
+    // 1. Unsandboxed top-level page + iframe merging `<iframe sandbox="allow-scripts">`
+    //    with response `CSP: sandbox allow-same-origin` -> union keeps BOTH `ORIGIN` and `SCRIPTS`.
+    tabs.load(0, &mut [&mut tab], &plain_url);
+    let child_url = server.url_for_host("a.test", "/iframe-origin-only");
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == format!("plain|{expected_tuple_origin}|ok|ok")
+            && child(tabs[0], 0)
+                .is_some_and(|f| tabs[0].frame_tree().url(f) == Some(child_url.as_str()))
+    });
+    let plain_renderer = tab.renderer_id();
+    let root = tab.frame_tree().root();
+    assert_eq!(tab.frame_tree().sandbox(root), F::NONE);
+    let merged_child = child(&tab, 0).expect("merged iframe");
+    let merged_flags = tab.frame_tree().sandbox(merged_child);
+    assert!(merged_flags.contains(F::ORIGIN), "{merged_flags:?}");
+    assert!(merged_flags.contains(F::SCRIPTS), "{merged_flags:?}");
+    assert!(
+        !tab.frame_tree()
+            .origin(merged_child)
+            .expect("child origin")
+            .is_tuple()
+    );
+
+    // 2. Same-site navigation to top-level `CSP: sandbox allow-scripts` MUST swap into
+    //    a dedicated opaque renderer process and enforce opaque origin/cookie/storage.
+    tabs.load(0, &mut [&mut tab], &sandboxed_url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        let tree = tabs[0].frame_tree();
+        let children = tree.children(tree.root());
+        tabs[0].title() == "sb1|null|SecurityError|SecurityError"
+            && children.len() == 3
+            && children.iter().all(|&f| {
+                tree.url(f).is_some_and(|u| {
+                    u == "about:srcdoc" || u.starts_with("data:") || u.starts_with("blob:null/")
+                })
+            })
+    });
+    let sandboxed_renderer = tab.renderer_id();
+    assert_ne!(
+        sandboxed_renderer, plain_renderer,
+        "top-level CSP sandbox opaque document must not share renderer with unsandboxed same-site"
+    );
+    let root = tab.frame_tree().root();
+    assert!(!tab.frame_tree().origin(root).unwrap().is_tuple());
+    assert!(tab.frame_tree().sandbox(root).contains(F::ORIGIN));
+    assert!(!tab.frame_tree().sandbox(root).contains(F::SCRIPTS));
+    for &c in tab.frame_tree().children(root) {
+        assert!(tab.frame_tree().sandbox(c).contains(F::ORIGIN));
+        assert!(!tab.frame_tree().origin(c).unwrap().is_tuple());
+    }
+
+    // 3. Reloading the same CSP-sandboxed opaque page keeps its opaque `kept_site`
+    //    (same opaque renderer, no unnecessary process respawn).
+    tab.reload(&mut tabs.hosts);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "sb2|null|SecurityError|SecurityError"
+    });
+    assert_eq!(
+        tab.renderer_id(),
+        sandboxed_renderer,
+        "reloading a still-sandboxed opaque page reuses its opaque kept_site"
+    );
+
+    // 4. Empty `CSP: sandbox` blocks inline scripts on a top-level page.
+    tabs.load(0, &mut [&mut tab], &strict_url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "no-script"
+    });
+    assert_eq!(tab.frame_tree().sandbox(tab.frame_tree().root()), F::ALL);
+
+    // 5. Navigating away from CSP-sandboxed top-level page to `/plain` MUST clear
+    //    sandbox flags (`pending_sandbox` was never polluted).
+    tabs.load(0, &mut [&mut tab], &plain_url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == format!("plain|{expected_tuple_origin}|ok|ok")
+    });
+    assert_eq!(tab.frame_tree().sandbox(tab.frame_tree().root()), F::NONE);
+    assert!(
+        tab.frame_tree()
+            .origin(tab.frame_tree().root())
+            .unwrap()
+            .is_tuple()
+    );
+
+    // 6. Reloading `/flip` as the server flips tuple -> CSP sandbox opaque -> tuple
+    //    MUST discard mismatched `kept_site` and swap renderer processes both times.
+    tabs.load(0, &mut [&mut tab], &flip_url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == format!("f1|{expected_tuple_origin}|ok|ok")
+    });
+    let flip_tuple_1 = tab.renderer_id();
+
+    tab.reload(&mut tabs.hosts);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "f2|null|SecurityError|SecurityError"
+    });
+    let flip_opaque = tab.renderer_id();
+    assert_ne!(
+        flip_opaque, flip_tuple_1,
+        "reload adding CSP sandbox must discard tuple kept_site and swap to opaque renderer"
+    );
+
+    tab.reload(&mut tabs.hosts);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == format!("f3|{expected_tuple_origin}|ok|ok")
+    });
+    let flip_tuple_2 = tab.renderer_id();
+    assert_ne!(
+        flip_tuple_2, flip_opaque,
+        "reload removing CSP sandbox must discard opaque kept_site and swap to tuple renderer"
+    );
+
+    tab.shutdown(&mut tabs.hosts);
+}
+
+/// A response carrying both `COOP: same-origin` and `CSP: sandbox` commits in an
+/// unsandboxed popup (swapping BCG when `CSP: sandbox` makes the origin opaque),
+/// while any popup opened *from* that CSP-sandboxed document (without
+/// `allow-popups-to-escape-sandbox`) inherits its sandbox into `pending_sandbox`
+/// and is refused a `COOP: same-origin` document with
+/// `CoopSandboxedIframeCannotNavigateToCoopPage`. Navigating the first
+/// CSP-sandboxed popup itself to a `COOP: same-origin` document succeeds because
+/// `CSP: sandbox` does not pollute `pending_sandbox`.
+#[test]
+fn csp_sandbox_coop_refusal_and_bcg_swap() {
+    use protocol::network::BlockedByResponseReason;
+
+    let server = server(&[
+        (
+            "/coop-opener",
+            ServerRoute::ok("text/html", "<title>coop-opener</title>")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin"),
+        ),
+        (
+            "/coop-and-sandbox-same-origin",
+            ServerRoute::ok("text/html", "<title>cs-same</title>")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin")
+                .with_header(CSP, "sandbox allow-popups allow-scripts allow-same-origin"),
+        ),
+        (
+            "/coop-and-sandbox-opaque",
+            ServerRoute::ok("text/html", "<title>cs-opaque</title>")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin")
+                .with_header(CSP, "sandbox allow-popups allow-scripts"),
+        ),
+        (
+            "/sandbox-only",
+            ServerRoute::ok("text/html", "<title>sandbox-only</title>")
+                .with_header(CSP, "sandbox allow-popups allow-scripts"),
+        ),
+        (
+            "/coop-only",
+            ServerRoute::ok("text/html", "<title>coop-only</title>")
+                .with_header("Cross-Origin-Opener-Policy", "same-origin"),
+        ),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let partition = test_partition();
+    let mut opener = tabs.tab_in(0, partition);
+    tabs.load(0, &mut [&mut opener], &server.url("/coop-opener"));
+    let opener_bi = opener.browsing_instance();
+    let opener_token = opener
+        .frame_tree()
+        .local_token(opener.frame_tree().root())
+        .expect("opener token");
+
+    // 1. Opening a popup from a `COOP: same-origin` document to a same-URL-origin
+    //    `COOP: same-origin` + `CSP: sandbox allow-popups allow-scripts` (opaque)
+    //    response MUST commit and swap BCG (because the response's origin is opaque,
+    //    not same-origin with opener), and a child popup opened *from* it inherits
+    //    `pending_sandbox != NONE` and is refused a COOP page.
+    let elsewhere = |path: &str| server.url(path).replace("127.0.0.1", "localhost");
+    let mut popup = tabs.popup(&mut opener, opener_token, 1, "");
+    popup.set_opens_windows(true);
+    tabs.load(
+        1,
+        &mut [&mut opener, &mut popup],
+        &server.url("/coop-and-sandbox-opaque"),
+    );
+    pump_until(
+        &mut [&mut opener, &mut popup],
+        &mut tabs.hosts,
+        &tabs.events,
+        &|tabs| tabs[1].title() == "cs-opaque",
+    );
+    assert_ne!(popup.browsing_instance(), opener_bi);
+
+    let popup_token = popup
+        .frame_tree()
+        .local_token(popup.frame_tree().root())
+        .expect("popup token");
+    let mut nested = tabs.popup(&mut popup, popup_token, 2, "");
+    nested.navigate(&mut tabs.hosts, elsewhere("/coop-only"));
+    let (tid, error) = pump_till_refused(
+        &mut [&mut opener, &mut popup, &mut nested],
+        &mut tabs.hosts,
+        &tabs.events,
+    );
+    assert_eq!(tid, Some(protocol::TabId(2)));
+    assert_eq!(
+        error.blocked_by_response,
+        Some(BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage),
+    );
+    nested.shutdown(&mut tabs.hosts);
+    popup.shutdown(&mut tabs.hosts);
+
+    // 2. Same-origin `COOP: same-origin` + `CSP: sandbox ... allow-same-origin`
+    //    keeps the same browsing instance (tuple origin matches), and a popup opened
+    //    from it still inherits `pending_sandbox != NONE` and is refused a COOP page.
+    tabs.load(
+        0,
+        &mut [&mut opener],
+        &server.url("/coop-and-sandbox-same-origin"),
+    );
+    pump_until(&mut [&mut opener], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "cs-same"
+    });
+    assert_eq!(opener.browsing_instance(), opener_bi);
+    let opener_token = opener
+        .frame_tree()
+        .local_token(opener.frame_tree().root())
+        .expect("opener token");
+    let mut nested2 = tabs.popup(&mut opener, opener_token, 3, "");
+    nested2.navigate(&mut tabs.hosts, elsewhere("/coop-only"));
+    let (tid, error) = pump_till_refused(
+        &mut [&mut opener, &mut nested2],
+        &mut tabs.hosts,
+        &tabs.events,
+    );
+    assert_eq!(tid, Some(protocol::TabId(3)));
+    assert_eq!(
+        error.blocked_by_response,
+        Some(BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage),
+    );
+    nested2.shutdown(&mut tabs.hosts);
+
+    // 3. Normal popup -> `CSP: sandbox` (no COOP) -> `COOP: same-origin` (no CSP sandbox)
+    //    must succeed because CSP sandbox does not pollute `pending_sandbox`.
+    tabs.load(0, &mut [&mut opener], &server.url("/coop-opener"));
+    let opener_token = opener
+        .frame_tree()
+        .local_token(opener.frame_tree().root())
+        .expect("opener token");
+    let mut popup2 = tabs.popup(&mut opener, opener_token, 4, "");
+    tabs.load(
+        1,
+        &mut [&mut opener, &mut popup2],
+        &elsewhere("/sandbox-only"),
+    );
+    pump_until(
+        &mut [&mut opener, &mut popup2],
+        &mut tabs.hosts,
+        &tabs.events,
+        &|tabs| tabs[1].title() == "sandbox-only",
+    );
+    let bi_before = popup2.browsing_instance();
+    tabs.load(1, &mut [&mut opener, &mut popup2], &elsewhere("/coop-only"));
+    pump_until(
+        &mut [&mut opener, &mut popup2],
+        &mut tabs.hosts,
+        &tabs.events,
+        &|tabs| tabs[1].title() == "coop-only",
+    );
+    assert_ne!(popup2.browsing_instance(), bi_before);
+
+    popup2.shutdown(&mut tabs.hosts);
+    opener.shutdown(&mut tabs.hosts);
+}
+
+/// Traversing history back to an `about:blank` entry whose `kept_policy_container`
+/// holds `CSP: sandbox` restores its sandbox flags through `commit_about_page`
+/// even when the frame has no persistent `pending_sandbox` and no live initiator.
+#[test]
+fn csp_sandbox_restores_on_about_blank_history_traversal() {
+    use protocol::sandbox::SandboxFlags as F;
+
+    let server = server(&[
+        (
+            "/start",
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><script>onload = () => { location.href = 'about:blank'; };</script>",
+            )
+            .with_header(CSP, "sandbox allow-scripts"),
+        ),
+        (
+            "/other",
+            ServerRoute::ok("text/html", "<!DOCTYPE html><title>other</title>"),
+        ),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let start_url = server.url_for_host("a.test", "/start");
+    let other_url = server.url_for_host("a.test", "/other");
+
+    tab.navigate(&mut tabs.hosts, start_url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].frame_tree().url(tabs[0].frame_tree().root()) == Some("about:blank")
+            && tabs[0]
+                .frame_tree()
+                .has_committed_real_load(tabs[0].frame_tree().root())
+    });
+    let root = tab.frame_tree().root();
+    assert!(tab.frame_tree().sandbox(root).contains(F::ORIGIN));
+
+    tabs.load(0, &mut [&mut tab], &other_url);
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "other"
+    });
+    assert_eq!(tab.frame_tree().sandbox(tab.frame_tree().root()), F::NONE);
+
+    assert!(tab.go_back(&mut tabs.hosts));
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].frame_tree().url(tabs[0].frame_tree().root()) == Some("about:blank")
+    });
+    let root = tab.frame_tree().root();
+    assert!(
+        tab.frame_tree().sandbox(root).contains(F::ORIGIN),
+        "history traversal back to about:blank must restore CSP sandbox from kept_policy_container"
+    );
+    assert!(!tab.frame_tree().origin(root).unwrap().is_tuple());
+
+    tab.shutdown(&mut tabs.hosts);
+}

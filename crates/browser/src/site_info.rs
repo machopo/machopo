@@ -120,14 +120,29 @@ impl SiteInfo {
         }
     }
 
+    /// Whether this is a web site keyed to an opaque origin (such as a `data:`
+    /// URL, `blob:null/...`, or a top-level document sandboxed without
+    /// `allow-same-origin`).
+    pub(crate) fn is_opaque_web(&self) -> bool {
+        matches!(self, Self::Web { site, .. } if site.is_opaque())
+    }
+
     /// The site of a main-frame document at `url`, committed with `origin`:
     /// whose its content is (Chromium's `SiteInfo`, an `about:blank`'s by its
     /// origin, as `GetPossiblyOverriddenOriginFromUrl` has it). An
     /// `about:blank` of its initiator's origin is that origin's site (a local
     /// file's, the local files'); one of an opaque origin is empty, no one's,
-    /// and has none: it goes in whatever renderer the tab has. An error page
-    /// is its URL's, where it failed to go: its content is the browser's.
-    pub(crate) fn of_document(url: &str, origin: &CommittedOrigin) -> Option<Self> {
+    /// and has none: it goes in whatever renderer the tab has. A non-`about:`
+    /// non-error document whose `sandboxed_origin` is set (`SandboxFlags::ORIGIN`)
+    /// gets a dedicated opaque web site so it never shares a process lock with
+    /// unsandboxed documents of its URL's site. An error page passes
+    /// `sandboxed_origin = false` and stays at its URL's site: its content is
+    /// the browser's.
+    pub(crate) fn of_document(
+        url: &str,
+        origin: &CommittedOrigin,
+        sandboxed_origin: bool,
+    ) -> Option<Self> {
         if crate::loader::about_path(url) == Some("blank") {
             return match &origin.origin {
                 tuple @ url::Origin::Tuple(..) => Some(Self::Web {
@@ -138,6 +153,9 @@ impl SiteInfo {
                 }),
                 url::Origin::Opaque(_) => origin.local.then_some(Self::File),
             };
+        }
+        if sandboxed_origin && crate::loader::about_path(url).is_none() {
+            return Some(Self::for_origin(origin.origin.clone()));
         }
         Self::of_url(url)
     }
@@ -156,7 +174,7 @@ impl SiteInfo {
     pub(crate) fn of_subframe(url: &str, origin: &CommittedOrigin) -> Option<Self> {
         if let Some(path) = crate::loader::about_path(url) {
             return match path {
-                "blank" => Self::of_document(url, origin),
+                "blank" => Self::of_document(url, origin, false),
                 "srcdoc" => None,
                 _ => Some(Self::BuiltIn(path.to_owned())),
             };
@@ -258,7 +276,7 @@ mod tests {
 
     /// The site of a document at `url`, of its URL's origin.
     fn site(url: &str) -> Option<SiteInfo> {
-        SiteInfo::of_document(url, &origin(url))
+        SiteInfo::of_document(url, &origin(url), false)
     }
 
     /// Whether a renderer locked to `from`'s site takes a document at `to`.
@@ -290,11 +308,15 @@ mod tests {
     /// one's, any takes, and it leaves the renderer as it was.
     #[test]
     fn about_blank_is_its_origins() {
-        let blank = |of: &str| SiteInfo::of_document("about:blank#x", &origin(of));
+        let blank = |of: &str| SiteInfo::of_document("about:blank#x", &origin(of), false);
         assert_eq!(blank("https://c.example/"), site("https://c.example/"));
         assert_eq!(blank("file:///a/x.html"), Some(SiteInfo::File));
         assert_eq!(
-            SiteInfo::of_document("about:blank", &CommittedOrigin::opaque()),
+            SiteInfo::of_document("about:blank", &CommittedOrigin::opaque(), false),
+            None
+        );
+        assert_eq!(
+            SiteInfo::of_document("about:blank", &CommittedOrigin::opaque(), true),
             None
         );
         let a = site("https://a.example/");
@@ -333,11 +355,34 @@ mod tests {
         assert!(!takes("https://a.example/", "blob:https://b.example/0"));
     }
 
-    /// An error page is of where it failed to go.
+    /// An error page is of where it failed to go; a sandboxed opaque top-level
+    /// document gets a unique opaque web site distinct from its URL's site.
     #[test]
     fn an_error_page_is_its_urls() {
-        let error = SiteInfo::of_document("https://b.example/x", &CommittedOrigin::opaque());
+        let error = SiteInfo::of_document("https://b.example/x", &CommittedOrigin::opaque(), false);
         assert_eq!(error, site("https://b.example/"));
+        assert!(!error.as_ref().unwrap().is_opaque_web());
+
+        let sandboxed_1 =
+            SiteInfo::of_document("https://b.example/x", &CommittedOrigin::opaque(), true).unwrap();
+        let sandboxed_2 =
+            SiteInfo::of_document("https://b.example/x", &CommittedOrigin::opaque(), true).unwrap();
+        assert!(sandboxed_1.is_opaque_web());
+        assert_ne!(Some(&sandboxed_1), site("https://b.example/").as_ref());
+        assert_ne!(sandboxed_1, sandboxed_2);
+        assert!(!admits(
+            site("https://b.example/").as_ref(),
+            Some(&sandboxed_1)
+        ));
+        assert!(!allows_origin(
+            Some(&sandboxed_1),
+            &url::Url::parse("https://b.example/").unwrap().origin()
+        ));
+        // Built-in `about:` pages keep their `BuiltIn` site even if flagged.
+        assert_eq!(
+            SiteInfo::of_document("about:demo", &CommittedOrigin::opaque(), true),
+            Some(SiteInfo::BuiltIn("demo".to_owned()))
+        );
     }
 
     /// A cross-origin isolated group's site is another than the same site

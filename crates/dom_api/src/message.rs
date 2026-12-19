@@ -219,14 +219,13 @@ pub(crate) fn remote_window_post_message<'gc>(
         url::Origin::Opaque(_) => "null".to_owned(),
     };
     let target_origin = match message.target_origin.unwrap_or("/") {
-        "*" => None,
-        "/" => Some(
-            incumbent
-                .as_ref()
-                .map_or_else(|| "null".to_owned(), serialize),
-        ),
-        url => Some(serialize(
-            &url::Url::parse(url)
+        "*" => Some(None),
+        "/" => incumbent
+            .as_ref()
+            .filter(|origin| origin.is_tuple())
+            .map(|origin| Some(origin.ascii_serialization())),
+        url => {
+            let parsed = url::Url::parse(url)
                 .map_err(|_| {
                     ApiError::Dom(DomException {
                         name: ExceptionName::Syntax,
@@ -235,10 +234,19 @@ pub(crate) fn remote_window_post_message<'gc>(
                         ),
                     })
                 })?
-                .origin(),
-        )),
+                .origin();
+            parsed
+                .is_tuple()
+                .then(|| Some(parsed.ascii_serialization()))
+        }
     };
     let Some(payload) = message.ship(cx) else {
+        return Ok(());
+    };
+    // An opaque target origin (such as `"/"` from an opaque sender or a
+    // `data:` target URL) can never be same-origin with any document in
+    // another process; ports were still shipped/neutered above per HTML.
+    let Some(target_origin) = target_origin else {
         return Ok(());
     };
     let Some(window) = window else {

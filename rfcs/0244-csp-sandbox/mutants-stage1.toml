@@ -1,0 +1,166 @@
+# RFC 0244 Stage 1 mutation test specification (temporary; deleted upon RFC completion).
+timeout = 300
+
+[[mutant]]
+name = "site: Directive::Sandbox does not store parsed flags"
+file = "crates/site/src/csp.rs"
+from = '''policy.sandbox = parsed.flags;'''
+to = '''policy.sandbox = crate::sandbox::SandboxFlags::NONE;'''
+test = ["cargo", "test", "-q", "-p", "site", "sandbox_directive_parses_tokens_reports_invalid_and_unions_policies"]
+
+[[mutant]]
+name = "site: Directive::Sandbox skips invalid token error"
+file = "crates/site/src/csp.rs"
+from = '''if let Some(err) = parsed.error {'''
+to = '''if let Some(err) = Option::<String>::None {'''
+test = ["cargo", "test", "-q", "-p", "site", "sandbox_directive_parses_tokens_reports_invalid_and_unions_policies"]
+
+[[mutant]]
+name = "site: sandbox_flags_of does not union across multiple policies"
+file = "crates/site/src/csp.rs"
+from = '''acc | policy.sandbox_flags()'''
+to = '''policy.sandbox_flags()'''
+test = ["cargo", "test", "-q", "-p", "site", "sandbox_directive_parses_tokens_reports_invalid_and_unions_policies"]
+
+[[mutant]]
+name = "site: sandbox_flags_of ignores disposition filter"
+file = "crates/site/src/csp.rs"
+from = '''.filter(|policy| policy.disposition == Disposition::Enforce)'''
+to = '''.filter(|policy| policy.disposition == Disposition::Report)'''
+test = ["cargo", "test", "-q", "-p", "site", "sandbox_directive_parses_tokens_reports_invalid_and_unions_policies"]
+
+[[mutant]]
+name = "browser: SiteInfo::is_opaque_web always false"
+file = "crates/browser/src/site_info.rs"
+from = '''matches!(self, Self::Web { site, .. } if site.is_opaque())'''
+to = '''false'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "site_info::tests::an_error_page_is_its_urls"]
+
+[[mutant]]
+name = "browser: SiteInfo::of_document ignores sandboxed_origin"
+file = "crates/browser/src/site_info.rs"
+from = '''if sandboxed_origin && crate::loader::about_path(url).is_none() {'''
+to = '''if false && sandboxed_origin && crate::loader::about_path(url).is_none() {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "site_info::tests::an_error_page_is_its_urls"]
+
+[[mutant]]
+name = "browser: SiteInfo::of_document overrides built-in about: pages when sandboxed_origin"
+file = "crates/browser/src/site_info.rs"
+from = '''if sandboxed_origin && crate::loader::about_path(url).is_none() {'''
+to = '''if sandboxed_origin {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "site_info::tests::an_error_page_is_its_urls"]
+
+[[mutant]]
+name = "browser: commit_about_page skips CSP sandbox union"
+file = "crates/browser/src/web_contents.rs"
+from = '''let csp_sandbox =
+                site::csp::sandbox_flags_of(&document.policy_container.content_security_policies);
+            commit_params.union_sandbox_flags(csp_sandbox);'''
+to = '''let _ = &document.policy_container.content_security_policies;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::csp_sandbox_restores_on_about_blank_history_traversal"]
+
+[[mutant]]
+name = "browser: prepare_main_frame_commit drops sandboxed_origin isolation"
+file = "crates/browser/src/web_contents.rs"
+from = '''let sandboxed_origin = !document.error_page
+            && params
+                .sandbox_flags()
+                .contains(protocol::sandbox::SandboxFlags::ORIGIN);'''
+to = '''let sandboxed_origin = false;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::csp_sandbox_enforces_top_level_opaque_isolation_merges_with_iframe_and_clears_on_navigation"]
+
+[[mutant]]
+name = "browser: prepare_main_frame_commit keeps tuple kept_site on reload adding CSP sandbox"
+file = "crates/browser/src/web_contents.rs"
+from = '''} else if sandboxed_origin {
+                    kept.is_opaque_web()'''
+to = '''} else if sandboxed_origin {
+                    true'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::csp_sandbox_enforces_top_level_opaque_isolation_merges_with_iframe_and_clears_on_navigation"]
+
+[[mutant]]
+name = "browser: prepare_main_frame_commit keeps opaque kept_site on reload removing CSP sandbox"
+file = "crates/browser/src/web_contents.rs"
+from = '''} else if origin.origin.is_tuple() {
+                    !kept.is_opaque_web()'''
+to = '''} else if origin.origin.is_tuple() {
+                    true'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::csp_sandbox_enforces_top_level_opaque_isolation_merges_with_iframe_and_clears_on_navigation"]
+
+[[mutant]]
+name = "browser: commit_response skips CSP sandbox union"
+file = "crates/browser/src/web_contents.rs"
+from = '''let csp_sandbox = inherited_policy_container.as_ref().map_or_else(
+            || site::csp::sandbox_flags_of(&policies),
+            |inherited| site::csp::sandbox_flags_of(&inherited.content_security_policies),
+        );
+        commit_params.union_sandbox_flags(csp_sandbox);'''
+to = '''let _ = (&inherited_policy_container, &policies);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::csp_sandbox_enforces_top_level_opaque_isolation_merges_with_iframe_and_clears_on_navigation"]
+
+[[mutant]]
+name = "browser: COOP status.on_response ignores CSP sandbox opaque origin"
+file = "crates/browser/src/web_contents.rs"
+from = '''let sandboxed_coop_origin = commit_params
+            .sandbox_flags()
+            .contains(protocol::sandbox::SandboxFlags::ORIGIN);'''
+to = '''let sandboxed_coop_origin = false;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::csp_sandbox_coop_refusal_and_bcg_swap"]
+
+[[mutant]]
+name = "browser: COOP refuses_sandboxed checks response CSP sandbox instead of creation_sandbox"
+file = "crates/browser/src/web_contents.rs"
+from = '''&& cross_origin_opener_policy::refuses_sandboxed(creation_sandbox, policy)'''
+to = '''&& cross_origin_opener_policy::refuses_sandboxed(commit_params.sandbox_flags(), policy)'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "content_security_policy::csp_sandbox_coop_refusal_and_bcg_swap"]
+
+[[mutant]]
+name = "browser: route_message_event allows target_origin null on opaque target"
+file = "crates/browser/src/web_contents.rs"
+from = '''!origin.is_tuple()
+                        || crate::frame_tree::serialize_origin(origin) != target_origin.as_str()'''
+to = '''crate::frame_tree::serialize_origin(origin) != target_origin.as_str()'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "route_message_event_refuses_null_target_origin_for_opaque_target"]
+
+[[mutant]]
+name = "dom_api: remote_window_post_message routes opaque slash target"
+file = "crates/dom_api/src/message.rs"
+from = '''"/" => incumbent
+            .as_ref()
+            .filter(|origin| origin.is_tuple())
+            .map(|origin| Some(origin.ascii_serialization())),'''
+to = '''"/" => Some(Some(incumbent.as_ref().map_or_else(|| "null".to_owned(), serialize))),'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_message::opaque_origin_remote_post_message_never_matches_slash_or_null"]
+
+[[mutant]]
+name = "dom_api: remote_window_post_message routes opaque URL target"
+file = "crates/dom_api/src/message.rs"
+from = '''parsed
+                .is_tuple()
+                .then(|| Some(parsed.ascii_serialization()))'''
+to = '''Some(Some(serialize(&parsed)))'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_message::opaque_origin_remote_post_message_never_matches_slash_or_null"]
+
+[[mutant]]
+name = "dom_js: post_message_event delivers target_origin null to opaque target"
+file = "crates/dom_js/src/engine.rs"
+from = '''let matches = dom_api::origin(cx, document)
+                    .filter(url::Origin::is_tuple)
+                    .is_some_and(|origin| origin.ascii_serialization() == *target_origin);'''
+to = '''let matches = dom_api::origin(cx, document)
+                    .is_some_and(|origin| origin.ascii_serialization() == *target_origin);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "remote_message::opaque_origin_remote_post_message_never_matches_slash_or_null"]
+
+[[mutant]]
+name = "renderer: main_frame_info ignores sandboxed_origin"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''let origin = if sandboxed_origin {'''
+to = '''let origin = if false && sandboxed_origin {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "devtools_log::csp_sandbox_invalid_token_is_logged_and_frame_navigated_reports_opaque_origin"]
+
+[[mutant]]
+name = "renderer: committing_child_info ignores SandboxFlags::ORIGIN"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''let origin = if sandbox.contains(protocol::sandbox::SandboxFlags::ORIGIN) {'''
+to = '''let origin = if false && sandbox.contains(protocol::sandbox::SandboxFlags::ORIGIN) {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "devtools_log::csp_sandbox_invalid_token_is_logged_and_frame_navigated_reports_opaque_origin"]

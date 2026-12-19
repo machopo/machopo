@@ -879,3 +879,74 @@ fn frame_ancestors_violation_replays_on_late_log_enable_and_clears() {
     evaluate(&mut page, "0", None);
     assert_eq!(entries(&mut page), Vec::<Value>::new());
 }
+
+/// An invalid token in `Content-Security-Policy: sandbox` is reported to the
+/// console using Chromium's wording without extra IPC, and `Page.frameNavigated`
+/// reports `"://"` as the opaque origin immediately on commit.
+#[test]
+fn csp_sandbox_invalid_token_is_logged_and_frame_navigated_reports_opaque_origin() {
+    let server = server(&[
+        (
+            "/sandbox",
+            Route::ok("text/html", "<!DOCTYPE html><p>sandboxed</p>")
+                .with_header("Content-Security-Policy", "sandbox allow-scripts bogus"),
+        ),
+        (
+            "/parent",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><iframe src=\"/child\"></iframe>",
+            ),
+        ),
+        (
+            "/child",
+            Route::ok("text/html", "<!DOCTYPE html><p>child</p>")
+                .with_header("Content-Security-Policy", "sandbox"),
+        ),
+    ]);
+    let sandbox_url = server.url("/sandbox");
+    let parent_url = server.url("/parent");
+    let child_url = server.url("/child");
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Log.enable", json!({}));
+    page.call(None, "Page.enable", json!({}));
+    page.take_events("");
+
+    // 1. Top-level CSP sandbox: `Page.frameNavigated` immediately reports `"://"`
+    //    and the invalid token logs Chromium's console error.
+    page.call(None, "Page.navigate", json!({ "url": sandbox_url }));
+    let navigated = page.event("Page.frameNavigated");
+    assert_eq!(navigated["params"]["frame"]["url"], sandbox_url);
+    assert_eq!(
+        navigated["params"]["frame"]["securityOrigin"], "://",
+        "main Page.frameNavigated must report opaque securityOrigin immediately for CSP sandbox: {navigated}"
+    );
+    assert_eq!(
+        timeless(next_entry(&mut page)),
+        json!({
+            "source": "security",
+            "level": "error",
+            "text": "Error while parsing the 'sandbox' Content Security Policy directive: 'bogus' is an invalid sandbox flag.",
+            "url": sandbox_url,
+        })
+    );
+
+    // 2. Same-site child iframe with `CSP: sandbox`: `committing_child_info`
+    //    immediately reports `"://"` on `Page.frameNavigated`.
+    page.take_events("");
+    page.call(None, "Page.navigate", json!({ "url": parent_url }));
+    let mut child_origin = None;
+    while child_origin.is_none() {
+        let navigated = page.event("Page.frameNavigated");
+        let frame = &navigated["params"]["frame"];
+        if frame["url"] == child_url {
+            child_origin = frame["securityOrigin"].as_str().map(str::to_owned);
+        }
+    }
+    assert_eq!(
+        child_origin.as_deref(),
+        Some("://"),
+        "child Page.frameNavigated must report opaque securityOrigin immediately for CSP sandbox"
+    );
+}
