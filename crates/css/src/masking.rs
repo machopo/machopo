@@ -21,11 +21,14 @@ use crate::values::{ComputeContext, Length, LengthPercentage, ParseResult, write
 /// bottom, left) `None` for `auto`. Boxed so rare `clip` does not inflate `Value`.
 pub type SpecifiedClip = Option<Box<[Option<Length>; 4]>>;
 
-pub(crate) fn clip_uses_local_font_metric(clip: &SpecifiedClip) -> bool {
+pub(crate) fn clip_any_unit(
+    clip: &SpecifiedClip,
+    pred: fn(crate::values::LengthUnit) -> bool,
+) -> bool {
     clip.as_deref().is_some_and(|edges| {
         edges
             .iter()
-            .any(|edge| edge.as_ref().is_some_and(Length::uses_local_font_metric))
+            .any(|edge| edge.as_ref().is_some_and(|l| l.any_unit(pred)))
     })
 }
 
@@ -138,8 +141,8 @@ pub enum SpecifiedShapeRadius {
 }
 
 impl SpecifiedShapeRadius {
-    fn uses_local_font_metric(&self) -> bool {
-        matches!(self, Self::Length(lp) if lp.uses_local_font_metric())
+    fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        matches!(self, Self::Length(lp) if lp.any_unit(pred))
     }
 
     fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
@@ -340,47 +343,42 @@ pub enum SpecifiedBasicShape {
 }
 
 impl SpecifiedBasicShape {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         let radii_uses = |radii: &SpecifiedRadii| {
             radii.as_ref().is_some_and(|corners| {
                 corners
                     .iter()
-                    .any(|(h, v)| h.uses_local_font_metric() || v.uses_local_font_metric())
+                    .any(|(h, v)| h.any_unit(pred) || v.any_unit(pred))
             })
         };
         match self {
             Self::Inset { insets, radii } => {
-                insets.iter().any(LengthPercentage::uses_local_font_metric) || radii_uses(radii)
+                insets.iter().any(|l| l.any_unit(pred)) || radii_uses(radii)
             }
             Self::Rect { edges, radii } => {
-                edges.iter().any(|e| {
-                    e.as_ref()
-                        .is_some_and(LengthPercentage::uses_local_font_metric)
-                }) || radii_uses(radii)
+                edges
+                    .iter()
+                    .any(|e| e.as_ref().is_some_and(|l| l.any_unit(pred)))
+                    || radii_uses(radii)
             }
             Self::Xywh { values, radii } => {
-                values.iter().any(LengthPercentage::uses_local_font_metric) || radii_uses(radii)
+                values.iter().any(|l| l.any_unit(pred)) || radii_uses(radii)
             }
             Self::Circle { radius, center } => {
-                radius
-                    .as_ref()
-                    .is_some_and(SpecifiedShapeRadius::uses_local_font_metric)
-                    || center
-                        .as_ref()
-                        .is_some_and(SpecifiedPosition::uses_local_font_metric)
+                radius.as_ref().is_some_and(|r| r.any_unit(pred))
+                    || center.as_ref().is_some_and(|c| c.any_unit(pred))
             }
             Self::Ellipse { radii, center } => {
-                radii.as_ref().is_some_and(|(rx, ry)| {
-                    rx.uses_local_font_metric() || ry.uses_local_font_metric()
-                }) || center
+                radii
                     .as_ref()
-                    .is_some_and(SpecifiedPosition::uses_local_font_metric)
+                    .is_some_and(|(rx, ry)| rx.any_unit(pred) || ry.any_unit(pred))
+                    || center.as_ref().is_some_and(|c| c.any_unit(pred))
             }
             Self::Polygon { round, points, .. } => {
-                round.as_ref().is_some_and(Length::uses_local_font_metric)
+                round.as_ref().is_some_and(|l| l.any_unit(pred))
                     || points
                         .iter()
-                        .any(|(x, y)| x.uses_local_font_metric() || y.uses_local_font_metric())
+                        .any(|(x, y)| x.any_unit(pred) || y.any_unit(pred))
             }
             Self::Path { .. } => false,
         }
@@ -795,8 +793,8 @@ pub enum SpecifiedClipPath {
 }
 
 impl SpecifiedClipPath {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        matches!(self, Self::Shape(shape, _) if shape.uses_local_font_metric())
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        matches!(self, Self::Shape(shape, _) if shape.any_unit(pred))
     }
 }
 

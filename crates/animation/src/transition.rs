@@ -1256,10 +1256,27 @@ impl ElementAnimations {
     /// `base` with its CSS animations' values at `now`, then each running
     /// transition's over them, in their order (css-cascade's animation
     /// origin, below the transition one).
+    /// Union of environment-dependent unit flags across all active CSS
+    /// animations, script animations, and transitions.
+    pub fn unit_flags(&self) -> computed_style::UnitFlags {
+        let mut flags = self.css_animations.unit_flags();
+        for a in &self.others {
+            flags = flags.union(a.effect.unit_flags());
+        }
+        for t in &self.transitions {
+            flags = flags.union(t.effect.unit_flags());
+        }
+        flags
+    }
+
     pub fn apply(&self, now: f64, base: &ComputedStyle) -> ComputedStyle {
         let mut style = self.apply_css_animations(now, base);
         for t in &self.transitions {
             t.apply(now, &mut style);
+        }
+        let anim_units = self.unit_flags();
+        if !style.unit_flags.contains(anim_units) {
+            style.unit_flags = style.unit_flags.union(anim_units);
         }
         style
     }

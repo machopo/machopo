@@ -924,7 +924,7 @@ impl LayerTreeHostImpl {
             container_scrolls.insert(node.element, scroll);
         }
         self.container_scrolls = container_scrolls;
-        if self.settings.overlay_scrollbars {
+        if self.settings.overlay_scrollbars && !self.overlay_scrollbars.is_empty() {
             let mut live: HashSet<ElementId> = state
                 .property_trees
                 .scroll
@@ -2470,6 +2470,13 @@ impl LayerTreeHostImpl {
         &self,
         state: &CommitState,
     ) -> Vec<raster::ImageDecodeRequest> {
+        if !state
+            .layers
+            .iter()
+            .any(|layer| matches!(layer, Layer::Picture(p) if p.display_list.has_images()))
+        {
+            return Vec::new();
+        }
         let previous = self.pending_tree.as_ref().or(self.active_tree.as_ref());
         let same_document = previous.is_some_and(|tree| tree.document_id == state.document_id);
         let scale = state.device_scale_factor;
@@ -2529,6 +2536,9 @@ impl LayerTreeHostImpl {
             let Layer::Picture(layer) = layer else {
                 continue;
             };
+            if !layer.display_list.has_images() {
+                continue;
+            }
             if drawn.get(layer.properties.effect.0) != Some(&true)
                 || state
                     .property_trees
@@ -2655,6 +2665,9 @@ impl LayerTreeHostImpl {
             let LayerImpl::Picture(layer) = layer else {
                 continue;
             };
+            if !layer.layer.display_list.has_images() {
+                continue;
+            }
             if drawn.get(layer.layer.properties.effect.0) != Some(&true)
                 || tree
                     .property_trees
@@ -3187,6 +3200,9 @@ impl LayerTreeHostImpl {
             let mut uncached: Vec<raster::ImageDecodeRequest> = Vec::new();
             let mut index_by_key: HashMap<(u64, u32), usize> = HashMap::new();
             for job in &jobs {
+                if !job.list.has_images() {
+                    continue;
+                }
                 let found = raster::collect_uncached_images(
                     &job.list,
                     &job.ops,

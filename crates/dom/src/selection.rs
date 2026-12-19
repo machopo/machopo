@@ -265,10 +265,18 @@ impl<'gc> Cx<'_, 'gc> {
         let Some((start, end)) = self.selection_composed_endpoints(selection) else {
             return;
         };
-        let start_in_removed_shadow = !self.is_inclusive_ancestor(removed, start.0)
-            && self.is_shadow_including_inclusive_ancestor(removed, start.0);
-        let end_in_removed_shadow = !self.is_inclusive_ancestor(removed, end.0)
-            && self.is_shadow_including_inclusive_ancestor(removed, end.0);
+        const IN_OR_IS_SHADOW: u8 = crate::shadow::IN_SHADOW_TREE | crate::shadow::SHADOW_ROOT;
+        let in_removed_shadow = |node: NodeRef<'gc>| -> bool {
+            node.scope.get() & IN_OR_IS_SHADOW != 0
+                && !self.is_inclusive_ancestor(removed, node)
+                && self.is_shadow_including_inclusive_ancestor(removed, node)
+        };
+        let start_in_removed_shadow = in_removed_shadow(start.0);
+        let end_in_removed_shadow = if Gc::ptr_eq(start.0, end.0) {
+            start_in_removed_shadow
+        } else {
+            in_removed_shadow(end.0)
+        };
         if !start_in_removed_shadow && !end_in_removed_shadow {
             return;
         }

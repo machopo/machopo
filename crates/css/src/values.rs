@@ -38,13 +38,18 @@ pub fn parse_length_px_with_metrics<'i>(
 ) -> ParseResult<'i, f32> {
     let length = Length::parse(input, false)?;
     let used = Cell::new(false);
-    let cx = ComputeContext {
-        font_size: initial_font.font_size,
-        parent_font_size: initial_font.font_size,
+    let rare = RareComputeContext {
         root_font: initial_font,
         cached_font_metrics: Cell::new(Some(initial_font.as_font_relative_metrics())),
         lh_line_height: computed_style::LineHeight::Px(initial_font.lh),
+        ..RareComputeContext::plain()
+    };
+    let cx = ComputeContext {
+        font_size: initial_font.font_size,
+        parent_font_size: initial_font.font_size,
+        root_font_size: initial_font.font_size,
         viewport: Some((viewport, &used)),
+        rare: Some(&rare),
         ..ComputeContext::plain(initial_font.font_size)
     };
     // A math function that works out to NaN or an infinity is no size
@@ -270,13 +275,11 @@ impl FontMetricsLookup for FontMetricsCell<'_> {
     }
 }
 
-/// What a computed value depends on besides the declaration itself.
-pub struct ComputeContext<'a> {
-    /// The element's own computed font size: what `em` means everywhere
-    /// but in `font-size` itself.
-    pub font_size: f32,
-    /// What `em` means in `font-size`.
-    pub parent_font_size: f32,
+/// Cold font-metric (`ex`/`cap`/`ch`/`ic`/`lh`/`rex`/`rcap`/`rch`/`ric`/`rlh`)
+/// and query-container (`cq*`) context for [`ComputeContext`], allocated on the
+/// stack only when a declaration block may evaluate those units so the hot
+/// [`ComputeContext`] stays 72 bytes and `Sync` when `rare` is `None`.
+pub struct RareComputeContext<'a> {
     /// What `rem`/`rex`/`rcap`/`rch`/`ric`/`rlh` mean: the root element's
     /// resolved font metrics (for the root itself during `font-size`, the
     /// initial ones).
@@ -312,10 +315,6 @@ pub struct ComputeContext<'a> {
     /// in Pass 2.
     pub lh_line_height: computed_style::LineHeight,
     pub lh_font_for_metrics: Option<&'a computed_style::FontDescription>,
-    /// Set when an `em` length is resolved against `font_size`, so callers can
-    /// tell whether non-inherited values depend on the element's computed
-    /// `font-size` (`None` outside non-inherited cascade).
-    pub em_used: Option<&'a Cell<bool>>,
     /// Set when an element font-metric unit (`ex`, `cap`, `ch`, `ic`, or `lh`
     /// under `line-height: normal`) is resolved.
     pub font_metric_used: Option<&'a Cell<bool>>,
@@ -330,11 +329,6 @@ pub struct ComputeContext<'a> {
     /// including via `var()` expansion — so the worker delegates the node to
     /// the main thread.
     pub needs_font_provider: Option<&'a Cell<bool>>,
-    /// What viewport units (`vw`) are of: the frame's viewport in px, and
-    /// what to set when one is used (the style then depends on it, Blink's
-    /// `ComputedStyle::HasViewportUnits`). `None` outside an element
-    /// (canvas), where they are 0.
-    pub viewport: Option<(gfx::SizeF, &'a Cell<bool>)>,
     /// Content-box dimensions of the nearest eligible ancestor size query
     /// containers on each axis (`cqw`/`cqi` -> `inline`, `cqh`/`cqb` -> `block`).
     /// `None` on an axis falls back to the small viewport size (marking
@@ -343,27 +337,13 @@ pub struct ComputeContext<'a> {
     /// Records which container axes were referenced by container-relative
     /// length units (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`).
     pub container_units_used: Option<&'a Cell<ContainerUnitAxes>>,
-    /// What the system colors (`ButtonFace`...) are: the platform's, from
-    /// the browser; outside a document, [`gfx::SystemColors::DEFAULT`].
-    pub system_colors: &'a gfx::SystemColors,
-    /// What `-webkit-link` and `-webkit-activelink` are: the document's.
-    pub link_colors: TextLinkColors,
-    /// The element's resolved `color-scheme` (Blink's `mojom::ColorScheme`),
-    /// selecting light vs dark branches of `light-dark()` and system colors.
-    pub color_scheme: computed_style::UsedColorScheme,
-    /// Set when a non-inherited property reads `color_scheme` (`light-dark()`
-    /// or a scheme-sensitive system color), guarding `MatchedPropertiesCache`
-    /// partial hits.
-    pub color_scheme_used: Option<&'a Cell<bool>>,
 }
 
-impl ComputeContext<'_> {
-    /// Standalone context with synthetic fallback font metrics, default system
-    /// colors, and no tracking cells.
-    pub const fn plain(font_size: f32) -> Self {
+impl RareComputeContext<'_> {
+    /// Standalone cold context with synthetic fallback root metrics and no
+    /// tracking cells or active containers.
+    pub const fn plain() -> Self {
         Self {
-            font_size,
-            parent_font_size: font_size,
             root_font: RootFontMetrics::INITIAL_FALLBACK,
             root_font_source: None,
             root_lh_source: None,
@@ -373,18 +353,69 @@ impl ComputeContext<'_> {
             cached_font_metrics: Cell::new(None),
             lh_line_height: computed_style::LineHeight::Normal,
             lh_font_for_metrics: None,
-            em_used: None,
             font_metric_used: None,
             lh_used: None,
             root_font_metric_used: None,
             needs_font_provider: None,
-            viewport: None,
             container_sizes: ContainerUnitSizes::NONE,
             container_units_used: None,
-            system_colors: &gfx::SystemColors::DEFAULT,
-            link_colors: TextLinkColors::DEFAULT,
+        }
+    }
+}
+
+/// What a computed value depends on besides the declaration itself.
+pub struct ComputeContext<'a> {
+    /// The element's own computed font size: what `em` means everywhere
+    /// but in `font-size` itself.
+    pub font_size: f32,
+    /// What `em` means in `font-size`.
+    pub parent_font_size: f32,
+    /// What `rem` means: the root element's computed font size (kept inline on
+    /// the hot path so `rem` never touches [`RareComputeContext`]).
+    pub root_font_size: f32,
+    /// The element's resolved `color-scheme` (Blink's `mojom::ColorScheme`),
+    /// selecting light vs dark branches of `light-dark()` and system colors.
+    pub color_scheme: computed_style::UsedColorScheme,
+    /// What `-webkit-link` and `-webkit-activelink` are: the document's.
+    pub link_colors: TextLinkColors,
+    /// What the system colors (`ButtonFace`...) are: the platform's, from
+    /// the browser; outside a document, [`gfx::SystemColors::DEFAULT`].
+    pub system_colors: &'a gfx::SystemColors,
+    /// What viewport units (`vw`) are of: the frame's viewport in px, and
+    /// what to set when one is used (the style then depends on it, Blink's
+    /// `ComputedStyle::HasViewportUnits`). `None` outside an element
+    /// (canvas), where they are 0.
+    pub viewport: Option<(gfx::SizeF, &'a Cell<bool>)>,
+    /// Set when an `em` length is resolved against `font_size`, so callers can
+    /// tell whether non-inherited values depend on the element's computed
+    /// `font-size` (`None` outside non-inherited cascade).
+    pub em_used: Option<&'a Cell<bool>>,
+    /// Set when a non-inherited property reads `color_scheme` (`light-dark()`
+    /// or a scheme-sensitive system color), guarding `MatchedPropertiesCache`
+    /// partial hits.
+    pub color_scheme_used: Option<&'a Cell<bool>>,
+    /// Cold font-metric and query-container context; `None` on the common path
+    /// without font-metric or `cq*` units.
+    pub rare: Option<&'a RareComputeContext<'a>>,
+}
+
+const _: () = assert!(std::mem::size_of::<ComputeContext<'_>>() <= 80);
+
+impl ComputeContext<'_> {
+    /// Standalone context with synthetic fallback font metrics, default system
+    /// colors, and no tracking cells.
+    pub const fn plain(font_size: f32) -> Self {
+        Self {
+            font_size,
+            parent_font_size: font_size,
+            root_font_size: RootFontMetrics::INITIAL_FALLBACK.font_size,
             color_scheme: computed_style::UsedColorScheme::Light,
+            link_colors: TextLinkColors::DEFAULT,
+            system_colors: &gfx::SystemColors::DEFAULT,
+            viewport: None,
+            em_used: None,
             color_scheme_used: None,
+            rare: None,
         }
     }
 
@@ -407,55 +438,64 @@ impl ComputeContext<'_> {
         }
     }
 
-    /// Lazily resolves [`FontRelativeMetrics`] for `self.font_for_metrics` and
+    /// Lazily resolves [`FontRelativeMetrics`] for `rare.font_for_metrics` and
     /// records `font_metric_used`.
     #[inline]
     pub(crate) fn resolve_font_metrics(&self) -> FontRelativeMetrics {
-        if let Some(used) = self.font_metric_used {
+        let Some(rare) = self.rare else {
+            return FontRelativeMetrics::fallback(self.font_size);
+        };
+        if let Some(used) = rare.font_metric_used {
             used.set(true);
         }
-        if let Some(cached) = self.cached_font_metrics.get() {
+        if let Some(cached) = rare.cached_font_metrics.get() {
             return cached;
         }
-        let metrics = match self.font_for_metrics {
-            Some(font) => self.query_font_metrics(font),
+        let metrics = match rare.font_for_metrics {
+            Some(font) => Self::query_font_metrics(rare, font),
             None => FontRelativeMetrics::fallback(self.font_size),
         };
-        self.cached_font_metrics.set(Some(metrics));
+        rare.cached_font_metrics.set(Some(metrics));
         metrics
     }
 
-    fn query_font_metrics(&self, font: &computed_style::FontDescription) -> FontRelativeMetrics {
-        if let Some(provider) = self.font_metrics {
+    fn query_font_metrics(
+        rare: &RareComputeContext<'_>,
+        font: &computed_style::FontDescription,
+    ) -> FontRelativeMetrics {
+        if let Some(provider) = rare.font_metrics {
             provider.lookup_font_metrics(font)
         } else {
-            if let Some(needs) = self.needs_font_provider {
+            if let Some(needs) = rare.needs_font_provider {
                 needs.set(true);
             }
             FontRelativeMetrics::fallback(font.size)
         }
     }
 
-    /// Resolves `1lh` in px against `(self.lh_line_height, self.lh_font_for_metrics)`.
+    /// Resolves `1lh` in px against `(rare.lh_line_height, rare.lh_font_for_metrics)`.
     pub(crate) fn resolve_lh(&self) -> f32 {
-        if let Some(used) = self.lh_used {
+        let Some(rare) = self.rare else {
+            return FontRelativeMetrics::fallback(self.font_size).normal_line_height;
+        };
+        if let Some(used) = rare.lh_used {
             used.set(true);
         }
-        let lh_font_size = self.lh_font_for_metrics.map_or(self.font_size, |f| f.size);
-        match self.lh_line_height {
+        let lh_font_size = rare.lh_font_for_metrics.map_or(self.font_size, |f| f.size);
+        match rare.lh_line_height {
             computed_style::LineHeight::Px(px) => px,
             computed_style::LineHeight::Number(n) => {
                 computed_style::LineHeight::number_px(n, lh_font_size)
             }
             computed_style::LineHeight::Normal => {
-                if let Some(used) = self.font_metric_used {
+                if let Some(used) = rare.font_metric_used {
                     used.set(true);
                 }
-                let metrics = match (self.lh_font_for_metrics, self.font_for_metrics) {
+                let metrics = match (rare.lh_font_for_metrics, rare.font_for_metrics) {
                     (Some(lh_f), Some(f)) if std::ptr::eq(lh_f, f) => self.resolve_font_metrics(),
-                    (Some(lh_f), _) => self.query_font_metrics(lh_f),
+                    (Some(lh_f), _) => Self::query_font_metrics(rare, lh_f),
                     (None, _) => {
-                        if let Some(cached) = self.cached_font_metrics.get() {
+                        if let Some(cached) = rare.cached_font_metrics.get() {
                             cached
                         } else {
                             FontRelativeMetrics::fallback(lh_font_size)
@@ -467,31 +507,34 @@ impl ComputeContext<'_> {
         }
     }
 
-    /// Lazily resolves [`RootFontMetrics`] when `!self.root_font.resolved`.
+    /// Lazily resolves [`RootFontMetrics`] when `!rare.root_font.resolved`.
     fn resolve_root_font(&self) -> RootFontMetrics {
-        if let Some(used) = self.root_font_metric_used {
+        let Some(rare) = self.rare else {
+            return RootFontMetrics::fallback(self.root_font_size);
+        };
+        if let Some(used) = rare.root_font_metric_used {
             used.set(true);
         }
-        if self.root_font.resolved {
-            return self.root_font;
+        if rare.root_font.resolved {
+            return rare.root_font;
         }
-        if let Some(cached) = self.resolved_root_font.get() {
+        if let Some(cached) = rare.resolved_root_font.get() {
             return cached;
         }
-        let resolved = match (self.font_metrics, self.root_font_source) {
+        let resolved = match (rare.font_metrics, rare.root_font_source) {
             (Some(provider), Some((font, line_height))) => {
                 let metrics = provider.lookup_font_metrics(font);
                 RootFontMetrics::from_font(font.size, line_height, metrics)
             }
             (None, _) => {
-                if let Some(needs) = self.needs_font_provider {
+                if let Some(needs) = rare.needs_font_provider {
                     needs.set(true);
                 }
-                self.root_font
+                rare.root_font
             }
-            (Some(_), None) => self.root_font,
+            (Some(_), None) => rare.root_font,
         };
-        self.resolved_root_font.set(Some(resolved));
+        rare.resolved_root_font.set(Some(resolved));
         resolved
     }
 
@@ -509,17 +552,20 @@ impl ComputeContext<'_> {
     /// Resolves `1rlh` in px, honoring `root_lh_source` on `:root` during
     /// `line-height` and otherwise reading `resolve_root_font().lh`.
     pub(crate) fn resolve_rlh(&self) -> f32 {
-        if let Some(used) = self.root_font_metric_used {
+        let Some(rare) = self.rare else {
+            return RootFontMetrics::fallback(self.root_font_size).lh;
+        };
+        if let Some(used) = rare.root_font_metric_used {
             used.set(true);
         }
-        if let Some((font, line_height)) = self.root_lh_source {
+        if let Some((font, line_height)) = rare.root_lh_source {
             return match line_height {
                 computed_style::LineHeight::Px(px) => px,
                 computed_style::LineHeight::Number(n) => {
                     computed_style::LineHeight::number_px(n, font.size)
                 }
                 computed_style::LineHeight::Normal => {
-                    self.query_font_metrics(font).normal_line_height
+                    Self::query_font_metrics(rare, font).normal_line_height
                 }
             };
         }
@@ -859,6 +905,31 @@ impl LengthUnit {
         matches!(self, Self::Ex | Self::Cap | Self::Ch | Self::Ic | Self::Lh)
     }
 
+    /// Whether this unit reads [`RareComputeContext`] (local/root font-metric
+    /// units or query-container `cq*` units).
+    #[inline]
+    pub const fn is_rare_unit(self) -> bool {
+        matches!(
+            self,
+            Self::Ex
+                | Self::Cap
+                | Self::Ch
+                | Self::Ic
+                | Self::Lh
+                | Self::Rex
+                | Self::Rcap
+                | Self::Rch
+                | Self::Ric
+                | Self::Rlh
+                | Self::Cqw
+                | Self::Cqh
+                | Self::Cqi
+                | Self::Cqb
+                | Self::Cqmin
+                | Self::Cqmax
+        )
+    }
+
     /// Whether this unit is viewport-relative (`vw`, `vh`, `vmin`, `vmax`, ...).
     #[inline]
     pub const fn is_viewport(self) -> bool {
@@ -947,12 +1018,6 @@ impl Length {
         }
     }
 
-    /// Whether this length references an element-local font-metric unit
-    /// (`ex`, `cap`, `ch`, `ic`, `lh`).
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.any_unit(LengthUnit::is_local_font_metric)
-    }
-
     pub const fn px(value: f32) -> Self {
         Self::Dimension {
             value,
@@ -989,7 +1054,7 @@ impl Length {
                     }
                     v * cx.font_size
                 }
-                LengthUnit::Rem => v * cx.root_font.font_size,
+                LengthUnit::Rem => v * cx.root_font_size,
                 LengthUnit::Ex => v * cx.resolve_font_metrics().x_height,
                 LengthUnit::Cap => v * cx.resolve_font_metrics().cap_height,
                 LengthUnit::Ch => v * cx.resolve_font_metrics().zero_advance,
@@ -1019,9 +1084,15 @@ impl Length {
                 | LengthUnit::Cqb
                 | LengthUnit::Cqmin
                 | LengthUnit::Cqmax => {
-                    if let Some(used) = cx.container_units_used {
-                        used.set(used.get().union(unit.container_axes()));
-                    }
+                    let container_sizes = match cx.rare {
+                        Some(rare) => {
+                            if let Some(used) = rare.container_units_used {
+                                used.set(used.get().union(unit.container_axes()));
+                            }
+                            rare.container_sizes
+                        }
+                        None => ContainerUnitSizes::NONE,
+                    };
                     let fallback_width = || match cx.viewport {
                         Some((size, used)) => {
                             used.set(true);
@@ -1039,19 +1110,19 @@ impl Length {
                     // `horizontal-tb`: inline axis is width, block axis is height.
                     let side = match unit {
                         LengthUnit::Cqw | LengthUnit::Cqi => {
-                            cx.container_sizes.inline.unwrap_or_else(fallback_width)
+                            container_sizes.inline.unwrap_or_else(fallback_width)
                         }
                         LengthUnit::Cqh | LengthUnit::Cqb => {
-                            cx.container_sizes.block.unwrap_or_else(fallback_height)
+                            container_sizes.block.unwrap_or_else(fallback_height)
                         }
                         LengthUnit::Cqmin => {
-                            let inline = cx.container_sizes.inline.unwrap_or_else(fallback_width);
-                            let block = cx.container_sizes.block.unwrap_or_else(fallback_height);
+                            let inline = container_sizes.inline.unwrap_or_else(fallback_width);
+                            let block = container_sizes.block.unwrap_or_else(fallback_height);
                             inline.min(block)
                         }
                         LengthUnit::Cqmax => {
-                            let inline = cx.container_sizes.inline.unwrap_or_else(fallback_width);
-                            let block = cx.container_sizes.block.unwrap_or_else(fallback_height);
+                            let inline = container_sizes.inline.unwrap_or_else(fallback_width);
+                            let block = container_sizes.block.unwrap_or_else(fallback_height);
                             inline.max(block)
                         }
                         _ => unreachable!("matched container unit"),
@@ -1106,9 +1177,6 @@ impl LengthPercentage {
 
     /// Whether this length-percentage references an element-local font-metric
     /// unit (`ex`, `cap`, `ch`, `ic`, `lh`).
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.any_unit(LengthUnit::is_local_font_metric)
-    }
     /// Whether this is literally `0px` (not `0%` or `0em`).
     pub(crate) fn is_zero_px(&self) -> bool {
         matches!(self, Self::Length(length) if length.is_zero_px())
@@ -1283,10 +1351,6 @@ impl SpecifiedColor {
 
     pub(crate) fn any_unit(&self, pred: fn(LengthUnit) -> bool) -> bool {
         matches!(self, Self::Extended(ext) if ext.any_unit(pred))
-    }
-
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.any_unit(LengthUnit::is_local_font_metric)
     }
 
     /// Whether computing this color depends on `color-scheme` or platform/link
@@ -2455,9 +2519,7 @@ mod tests {
         let lh_used = Cell::new(false);
         let root_font_metric_used = Cell::new(false);
 
-        let ctx = ComputeContext {
-            font_size: 16.0,
-            parent_font_size: 16.0,
+        let rare = RareComputeContext {
             root_font,
             font_metrics: Some(cell.as_lookup()),
             font_for_metrics: Some(font),
@@ -2466,6 +2528,13 @@ mod tests {
             font_metric_used: Some(&font_metric_used),
             lh_used: Some(&lh_used),
             root_font_metric_used: Some(&root_font_metric_used),
+            ..RareComputeContext::plain()
+        };
+        let ctx = ComputeContext {
+            font_size: 16.0,
+            parent_font_size: 16.0,
+            root_font_size: root_font.font_size,
+            rare: Some(&rare),
             ..ComputeContext::plain(16.0)
         };
 
@@ -2491,9 +2560,7 @@ mod tests {
         // Local font-metric units + `lh` under `normal` hit the provider once
         // via `cached_font_metrics`.
         let cell = FontMetricsCell::new(&mut provider);
-        let ctx = ComputeContext {
-            font_size: 16.0,
-            parent_font_size: 16.0,
+        let rare = RareComputeContext {
             root_font,
             font_metrics: Some(cell.as_lookup()),
             font_for_metrics: Some(font),
@@ -2502,6 +2569,13 @@ mod tests {
             font_metric_used: Some(&font_metric_used),
             lh_used: Some(&lh_used),
             root_font_metric_used: Some(&root_font_metric_used),
+            ..RareComputeContext::plain()
+        };
+        let ctx = ComputeContext {
+            font_size: 16.0,
+            parent_font_size: 16.0,
+            root_font_size: root_font.font_size,
+            rare: Some(&rare),
             ..ComputeContext::plain(16.0)
         };
         assert_eq!(parse("2ex").to_px(&ctx), 17.0);
@@ -2517,12 +2591,16 @@ mod tests {
         // setting `needs_font_provider`, whereas `ch` or `lh` under `Normal`
         // requests main-thread delegation.
         let needs = Cell::new(false);
-        let worker_ctx = ComputeContext {
-            font_size: 16.0,
+        let worker_rare = RareComputeContext {
             lh_line_height: computed_style::LineHeight::Px(30.0),
             lh_font_for_metrics: Some(font),
             font_for_metrics: Some(font),
             needs_font_provider: Some(&needs),
+            ..RareComputeContext::plain()
+        };
+        let worker_ctx = ComputeContext {
+            font_size: 16.0,
+            rare: Some(&worker_rare),
             ..ComputeContext::plain(16.0)
         };
         assert_eq!(parse("2lh").to_px(&worker_ctx), 60.0);
@@ -2531,12 +2609,16 @@ mod tests {
         assert!(needs.get());
 
         let needs_normal = Cell::new(false);
-        let worker_normal_ctx = ComputeContext {
-            font_size: 16.0,
+        let worker_normal_rare = RareComputeContext {
             lh_line_height: computed_style::LineHeight::Normal,
             lh_font_for_metrics: Some(font),
             font_for_metrics: Some(font),
             needs_font_provider: Some(&needs_normal),
+            ..RareComputeContext::plain()
+        };
+        let worker_normal_ctx = ComputeContext {
+            font_size: 16.0,
+            rare: Some(&worker_normal_rare),
             ..ComputeContext::plain(16.0)
         };
         assert_eq!(parse("1lh").to_px(&worker_normal_ctx), 16.0);
@@ -2548,13 +2630,17 @@ mod tests {
         let parent_font = (**font).clone();
         let distinct_font_metric_used = Cell::new(false);
         let distinct_cell = FontMetricsCell::new(&mut provider);
-        let distinct_ctx = ComputeContext {
-            font_size: 16.0,
+        let distinct_rare = RareComputeContext {
             font_metrics: Some(distinct_cell.as_lookup()),
             font_for_metrics: Some(font),
             lh_line_height: computed_style::LineHeight::Normal,
             lh_font_for_metrics: Some(&parent_font),
             font_metric_used: Some(&distinct_font_metric_used),
+            ..RareComputeContext::plain()
+        };
+        let distinct_ctx = ComputeContext {
+            font_size: 16.0,
+            rare: Some(&distinct_rare),
             ..ComputeContext::plain(16.0)
         };
         assert_eq!(parse("2lh").to_px(&distinct_ctx), 44.0);

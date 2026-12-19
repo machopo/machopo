@@ -747,11 +747,12 @@ impl SourceNode {
             SourceKind::Svg(nested) | SourceKind::Symbol(nested) => {
                 // `width` and `height` are `auto` as 100%; a `<use>`'s
                 // win where they aren't.
-                let size_of = |size: &Size, used: Option<&LengthPercentage>, base: f32| match used
-                    .or_else(|| size.length_percentage())
-                {
+                let size_of = |size: &Size, used: Option<&LengthPercentage>, base: f32| match used {
                     Some(lp) => units.resolve(lp, base).max(0.0),
-                    None => base,
+                    None => match size.to_length_percentage() {
+                        Some(lp) => units.resolve(&lp, base).max(0.0),
+                        None => base,
+                    },
                 };
                 let rect = RectF::new(
                     units.x(&style.svg_non_inherited.x),
@@ -1085,9 +1086,9 @@ fn empty_shape_bbox(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> 
     let svg = &style.svg_non_inherited;
     let (rx, ry) = match kind {
         SourceKind::Rect => {
-            let length = |size: &Size, base: f32| match size {
-                Size::LengthPercentage(lp) => units.resolve(lp, base).max(0.0),
-                _ => 0.0,
+            let length = |size: &Size, base: f32| match size.to_length_percentage() {
+                Some(lp) => units.resolve(&lp, base).max(0.0),
+                None => 0.0,
             };
             return Some(RectF::new(
                 units.x(&svg.x),
@@ -1122,9 +1123,9 @@ fn shape_path(kind: &SourceKind, style: &ComputedStyle, units: &Units) -> Option
     let mut path = Path::new();
     match kind {
         SourceKind::Rect => {
-            let length = |size: &Size, base: f32| match size {
-                Size::LengthPercentage(lp) => units.resolve(lp, base),
-                _ => 0.0,
+            let length = |size: &Size, base: f32| match size.to_length_percentage() {
+                Some(lp) => units.resolve(&lp, base),
+                None => 0.0,
             };
             let (x, y) = (units.x(&svg.x), units.y(&svg.y));
             let w = length(&style.box_data.width, units.viewport.width);

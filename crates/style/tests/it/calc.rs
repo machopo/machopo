@@ -20,7 +20,7 @@ fn specified(property: &str, value: &str) -> Option<String> {
 }
 
 fn px(v: f32) -> Size {
-    Size::LengthPercentage(LengthPercentage::Px(v))
+    Size::Px(v)
 }
 
 #[test]
@@ -139,11 +139,11 @@ fn computed() {
     assert_eq!(s["a"].box_data.width, px(25.0));
     assert_eq!(
         s["a"].box_data.height,
-        Size::LengthPercentage(LengthPercentage::Calc {
+        Size::Calc {
             px: -10.0,
             percent: 50.0,
             non_negative: true,
-        })
+        }
     );
     assert_eq!(s["b"].box_data.width, px(10.0));
     assert_eq!(
@@ -165,10 +165,7 @@ fn computed() {
     assert_eq!(s["c"].box_data.width, px(12.0));
     // A percentage in `font-size` is of the parent's.
     assert_eq!(s["d"].font.size, 22.0);
-    assert_eq!(
-        s["e"].box_data.width,
-        Size::LengthPercentage(LengthPercentage::Percent(50.0))
-    );
+    assert_eq!(s["e"].box_data.width, Size::Percent(50.0));
     // `line-height`'s percentage is of the font size.
     assert_eq!(s["e"].line_height, computed_style::LineHeight::Px(15.0));
 }
@@ -182,11 +179,11 @@ fn with_var() {
     );
     assert_eq!(
         s["a"].box_data.width,
-        Size::LengthPercentage(LengthPercentage::Calc {
+        Size::Calc {
             px: -24.0,
             percent: 100.0,
             non_negative: true,
-        })
+        }
     );
     assert_eq!(s["b"].box_data.width, px(16.0));
 }
@@ -650,14 +647,8 @@ fn the_other_math_functions_computed() {
     let s = styles(
         "<p id=a style='width: round(10%, 3%)'><p id=b style='width: calc(10% * sign(1em))'>",
     );
-    assert_eq!(
-        s["a"].box_data.width,
-        Size::LengthPercentage(LengthPercentage::Percent(9.0))
-    );
-    assert_eq!(
-        s["b"].box_data.width,
-        Size::LengthPercentage(LengthPercentage::Percent(10.0))
-    );
+    assert_eq!(s["a"].box_data.width, Size::Percent(9.0));
+    assert_eq!(s["b"].box_data.width, Size::Percent(10.0));
 }
 
 #[test]
@@ -714,9 +705,12 @@ fn mixed_length_percentage_math_functions() {
          </div>",
     );
 
-    let width_lp = |id: &str| match &s[id].box_data.width {
-        Size::LengthPercentage(lp) => lp,
-        other => panic!("{id}: {other:?}"),
+    let width_lp = |id: &str| {
+        s[id]
+            .box_data
+            .width
+            .to_length_percentage()
+            .unwrap_or_else(|| panic!("{id}: {:?}", s[id].box_data.width))
     };
     let margin_lp = |id: &str| match &s[id].surround.margin.left {
         LengthPercentageOrAuto::LengthPercentage(lp) => lp,
@@ -1045,4 +1039,255 @@ fn font_relative_units_root_changes_invalidation_media_and_parallel_delegation()
     });
     par_rlh.recalc_with_fonts(None);
     assert_eq!(par_rlh.style("r0").box_data.height, px(100.0));
+}
+
+#[test]
+fn linear_calc_fast_path_preserves_zero_px_scaling_and_non_finite_fallbacks() {
+    let s = styles(
+        "<div style='font-size: 10px'>
+           <p id=zero style='width: calc(100% + 0px)'>
+           <p id=scaled style='width: calc(2 * (50% - 1em))'>
+           <p id=neg style='margin-left: calc(100% - 20px)'>
+           <p id=pct_only style='width: calc(30% + 20%)'>
+           <p id=inf style='width: calc(infinity * (100% - 10px))'>
+         </div>",
+    );
+    assert_eq!(
+        s["zero"].box_data.width,
+        Size::Calc {
+            px: 0.0,
+            percent: 100.0,
+            non_negative: true,
+        }
+    );
+    assert_eq!(
+        computed_value(&s["zero"], "width").as_deref(),
+        Some("calc(100% + 0px)")
+    );
+    assert_eq!(
+        s["scaled"].box_data.width,
+        Size::Calc {
+            px: -20.0,
+            percent: 100.0,
+            non_negative: true,
+        }
+    );
+    assert_eq!(
+        s["neg"].surround.margin.left,
+        LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Calc {
+            px: -20.0,
+            percent: 100.0,
+            non_negative: false,
+        })
+    );
+    assert_eq!(s["pct_only"].box_data.width, Size::Percent(50.0));
+    assert!(matches!(s["inf"].box_data.width, Size::Expr(_)));
+}
+
+#[test]
+fn mpc_survives_font_generation_bumps_without_font_units_even_with_transitions() {
+    use css::{FontMetricsProvider, FontRelativeMetrics};
+
+    struct BumpableFonts {
+        ch_ratio: f32,
+        generation: u64,
+    }
+
+    impl FontMetricsProvider for BumpableFonts {
+        fn font_metrics(&mut self, font: &computed_style::FontDescription) -> FontRelativeMetrics {
+            FontRelativeMetrics {
+                x_height: 0.5 * font.size,
+                cap_height: 0.7 * font.size,
+                zero_advance: self.ch_ratio * font.size,
+                ideograph_advance: font.size,
+                normal_line_height: 1.2 * font.size,
+            }
+        }
+
+        fn generation(&self) -> (u64, u64) {
+            (0, self.generation)
+        }
+    }
+
+    let mut fonts = BumpableFonts {
+        ch_ratio: 0.5,
+        generation: 1,
+    };
+
+    let mut page = Page::parsed(
+        "<style>
+            .card { width: 100px; transition: opacity 1s; opacity: 1; }
+            .card.dim { opacity: 0.2; }
+            .metric { font-size: 20px; width: 10ch; }
+        </style>
+        <div id=root>
+            <div id=a class=card></div>
+            <div id=b class=card></div>
+        </div>",
+    );
+    page.recalc_with_fonts(Some(&mut fonts));
+    // Trigger a real CSS transition on `#a` (no font-metric units involved).
+    page.with("a", |cx, el| cx.set_attribute(el, "class", "card dim"));
+    page.recalc_with_fonts(Some(&mut fonts));
+
+    // Simulate lazy system-font loading bumping `FontMetricsProvider::generation()`.
+    // Neither `#a`'s transition nor `.card` uses font-metric units, so MPC must stay warm.
+    fonts.generation = 2;
+    let hits_before = page.engine.matched_properties_for_testing().1;
+    page.with("root", |cx, root| {
+        let doc = cx.document_of(root);
+        let el = cx.create_element(doc, dom::QualName::html("div"));
+        cx.set_attribute(el, "class", "card");
+        cx.set_attribute(el, "id", "c");
+        cx.append_child(root, el).unwrap();
+    });
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert!(
+        page.engine.matched_properties_for_testing().1 > hits_before,
+        "MPC should not be cleared by font generation bumps when no font-metric units are used"
+    );
+    assert!(Arc::ptr_eq(&page.style("b"), &page.style("c")));
+
+    // Now introduce an element with `width: 10ch`: its font-metric unit is tracked,
+    // and MPC adopts generation 2 so a same-generation sibling still hits MPC,
+    // while a subsequent generation bump (to 3) invalidates and recomputes `10ch`.
+    page.with("root", |cx, root| {
+        let doc = cx.document_of(root);
+        let el = cx.create_element(doc, dom::QualName::html("div"));
+        cx.set_attribute(el, "class", "metric");
+        cx.set_attribute(el, "id", "m1");
+        cx.append_child(root, el).unwrap();
+    });
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert_eq!(page.style("m1").box_data.width, px(100.0));
+
+    let hits_before_m2 = page.engine.matched_properties_for_testing().1;
+    page.with("root", |cx, root| {
+        let doc = cx.document_of(root);
+        let el = cx.create_element(doc, dom::QualName::html("div"));
+        cx.set_attribute(el, "class", "metric");
+        cx.set_attribute(el, "id", "m2");
+        cx.append_child(root, el).unwrap();
+    });
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert!(
+        page.engine.matched_properties_for_testing().1 > hits_before_m2,
+        "MPC should adopt current font generation without flushing on first font-metric use"
+    );
+    assert!(Arc::ptr_eq(&page.style("m1"), &page.style("m2")));
+
+    fonts.ch_ratio = 0.8;
+    fonts.generation = 3;
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert_eq!(page.style("m1").box_data.width, px(160.0));
+    assert_eq!(page.style("m2").box_data.width, px(160.0));
+}
+
+#[test]
+fn parallel_workers_resolve_explicit_lh_warm_ch_mpc_and_unregistered_var_transitions() {
+    use css::{FontMetricsProvider, FontRelativeMetrics};
+
+    struct FixedFonts;
+    impl FontMetricsProvider for FixedFonts {
+        fn font_metrics(&mut self, font: &computed_style::FontDescription) -> FontRelativeMetrics {
+            FontRelativeMetrics {
+                x_height: 0.5 * font.size,
+                cap_height: 0.75 * font.size,
+                zero_advance: 0.6 * font.size,
+                ideograph_advance: font.size,
+                normal_line_height: 1.2 * font.size,
+            }
+        }
+        fn generation(&self) -> (u64, u64) {
+            (0, 1)
+        }
+    }
+
+    let mut html = String::from(
+        "<style>
+            .lh { line-height: 20px; height: 2lh; }
+            .ch { font-size: 10px; width: 10ch; }
+            .tr { transition: all 0.5s; --theme: light; color: black; }
+            .dark .tr { --theme: dark; }
+        </style>
+        <div id=host>",
+    );
+    for i in 0..32 {
+        html.push_str(&format!("<div id=l{i} class=lh></div>"));
+    }
+    html.push_str("</div><div id=tr_host>");
+    for i in 0..32 {
+        html.push_str(&format!("<div id=t{i} class=tr></div>"));
+    }
+    html.push_str("</div>");
+
+    let mut page = Page::parsed(&html);
+    page.engine
+        .set_pool(Some(Arc::new(style::StylePool::new(4))));
+    page.engine.set_parallel_threshold_for_testing(8);
+    let mut fonts = FixedFonts;
+
+    // 1. Explicit `line-height: 20px; height: 2lh;` needs no font provider and
+    //    styles directly on parallel workers on the very first walk.
+    page.recalc_with_fonts(Some(&mut fonts));
+    let styled_initial = page.engine.parallel_elements_for_testing();
+    assert!(
+        styled_initial >= 64,
+        "expected both .lh and .tr elements to style on workers, got {styled_initial}"
+    );
+    assert_eq!(page.style("l0").box_data.height, px(40.0));
+
+    // 2. Changing only an unregistered custom property `--theme` on `.tr`
+    //    (with `transition: all 0.5s` and empty `PropertyRegistry`) must not
+    //    delegate to the main thread.
+    page.with("tr_host", |cx, host| {
+        cx.set_attribute(host, "class", "dark")
+    });
+    let walks_before_var = page.engine.parallel_walks_for_testing();
+    let styled_before_var = page.engine.parallel_elements_for_testing();
+    page.recalc_with_fonts(Some(&mut fonts));
+    let delta_var = page.engine.parallel_elements_for_testing() - styled_before_var;
+    let delta_walks = page.engine.parallel_walks_for_testing() - walks_before_var;
+    assert!(
+        delta_var >= 32,
+        "unregistered --var change on transitioning elements should stay on workers (delta_var={delta_var}, delta_walks={delta_walks})"
+    );
+    assert_eq!(
+        page.style("t0").variables.get("--theme").map(|v| &**v),
+        Some("dark")
+    );
+
+    // 3. Seed L2 MPC with `.ch` via one main-thread element, then append 24
+    //    `.ch` siblings: parallel workers hit L2 MPC lock-free without delegating.
+    page.with("host", |cx, host| {
+        let doc = cx.document_of(host);
+        let seed = cx.create_element(doc, dom::QualName::html("div"));
+        cx.set_attribute(seed, "class", "ch");
+        cx.set_attribute(seed, "id", "ch_seed");
+        cx.append_child(host, seed).unwrap();
+    });
+    page.recalc_with_fonts(Some(&mut fonts));
+    assert_eq!(page.style("ch_seed").box_data.width, px(60.0));
+
+    let walks_before_ch = page.engine.parallel_walks_for_testing();
+    let styled_before_ch = page.engine.parallel_elements_for_testing();
+    let mpc_before_ch = page.engine.matched_properties_for_testing();
+    page.with("host", |cx, host| {
+        let doc = cx.document_of(host);
+        for i in 0..24 {
+            let el = cx.create_element(doc, dom::QualName::html("div"));
+            cx.set_attribute(el, "class", "ch");
+            cx.set_attribute(el, "id", &format!("ch{i}"));
+            cx.append_child(host, el).unwrap();
+        }
+    });
+    page.recalc_with_fonts(Some(&mut fonts));
+    let delta_ch = page.engine.parallel_elements_for_testing() - styled_before_ch;
+    let delta_walks_ch = page.engine.parallel_walks_for_testing() - walks_before_ch;
+    let mpc_after_ch = page.engine.matched_properties_for_testing();
+    assert!(
+        delta_ch >= 24,
+        "warm L2 MPC `.ch` elements should hit directly on parallel workers (delta_ch={delta_ch}, delta_walks_ch={delta_walks_ch}, mpc_before={mpc_before_ch:?}, mpc_after={mpc_after_ch:?})"
+    );
+    assert_eq!(page.style("ch0").box_data.width, px(60.0));
 }

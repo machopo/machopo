@@ -34,7 +34,7 @@ pub struct UnparsedValue {
     pub(crate) shorthand: Option<Shorthand>,
     /// What the `url()`s it is substituted to resolve in: where it was
     /// parsed's (Blink's `CSSUnparsedDeclarationValue`'s parser context).
-    pub(crate) url_context: Option<UrlContext>,
+    pub(crate) url_context: Option<Arc<UrlContext>>,
 }
 
 impl UnparsedValue {
@@ -78,8 +78,9 @@ impl UnparsedValue {
         let declarations = parse_longhands(self.shorthand, longhand, &mut parser).ok()?;
         let mut declarations: Vec<Declaration> = declarations.into_iter().map(|(d, _)| d).collect();
         if let Some(base) = &self.url_context {
+            let mut shared = Some(Arc::clone(base));
             for declaration in &mut declarations {
-                declaration.resolve_urls(base, &mut Vec::new());
+                declaration.resolve_urls(base, &mut shared, &mut Vec::new());
             }
         }
         Some(declarations)

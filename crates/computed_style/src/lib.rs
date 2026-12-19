@@ -215,46 +215,335 @@ pub enum LengthPercentageOrAuto {
 /// `width`, `height`, `min-width`, `min-height` (css-sizing 3/4): `auto`,
 /// a length or percentage, an intrinsic size keyword, `fit-content(<lp>)`,
 /// or `stretch` (Blink's `Length`).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Flattens [`LengthPercentage`]'s variants alongside `FitContentLimit` behind
+/// an `Arc` so the entire enum stays 16 bytes (instead of 24 bytes when two
+/// variants each carried a 16-byte `LengthPercentage`).
+#[derive(Debug, Clone)]
 pub enum Size {
     Auto,
-    LengthPercentage(LengthPercentage),
     MinContent,
     MaxContent,
     FitContent,
-    FitContentLimit(LengthPercentage),
     Stretch,
+    Px(f32),
+    Percent(f32),
+    Calc {
+        px: f32,
+        percent: f32,
+        non_negative: bool,
+    },
+    Expr(Arc<CalcExpression>),
+    FitContentLimit(Arc<LengthPercentage>),
+}
+
+const _: () = assert!(std::mem::size_of::<Size>() == 16);
+
+impl PartialEq for Size {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Auto, Self::Auto)
+            | (Self::MinContent, Self::MinContent)
+            | (Self::MaxContent, Self::MaxContent)
+            | (Self::FitContent, Self::FitContent)
+            | (Self::Stretch, Self::Stretch) => true,
+            (Self::Px(a), Self::Px(b)) | (Self::Percent(a), Self::Percent(b)) => a == b,
+            (
+                Self::Calc {
+                    px: ap,
+                    percent: apc,
+                    non_negative: ann,
+                },
+                Self::Calc {
+                    px: bp,
+                    percent: bpc,
+                    non_negative: bnn,
+                },
+            ) => ap == bp && apc == bpc && ann == bnn,
+            (Self::Expr(a), Self::Expr(b)) => arc_eq(a, b),
+            (Self::FitContentLimit(a), Self::FitContentLimit(b)) => arc_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl Size {
-    /// The length or percentage, if it is one.
-    pub fn length_percentage(&self) -> Option<&LengthPercentage> {
+    /// Converts a [`LengthPercentage`] into a [`Size`] without heap allocation.
+    #[inline]
+    pub fn from_length_percentage(lp: LengthPercentage) -> Self {
+        match lp {
+            LengthPercentage::Px(px) => Self::Px(px),
+            LengthPercentage::Percent(percent) => Self::Percent(percent),
+            LengthPercentage::Calc {
+                px,
+                percent,
+                non_negative,
+            } => Self::Calc {
+                px,
+                percent,
+                non_negative,
+            },
+            LengthPercentage::Expr(expr) => Self::Expr(expr),
+        }
+    }
+
+    /// Constructs `fit-content(<length-percentage>)`.
+    #[inline]
+    pub fn fit_content_limit(lp: LengthPercentage) -> Self {
+        Self::FitContentLimit(Arc::new(lp))
+    }
+
+    /// Returns this size as a [`LengthPercentage`] if it is one (not a sizing
+    /// keyword or `fit-content(<lp>)`).
+    #[inline]
+    pub fn to_length_percentage(&self) -> Option<LengthPercentage> {
         match self {
-            Self::LengthPercentage(v) => Some(v),
+            Self::Px(px) => Some(LengthPercentage::Px(*px)),
+            Self::Percent(percent) => Some(LengthPercentage::Percent(*percent)),
+            Self::Calc {
+                px,
+                percent,
+                non_negative,
+            } => Some(LengthPercentage::Calc {
+                px: *px,
+                percent: *percent,
+                non_negative: *non_negative,
+            }),
+            Self::Expr(expr) => Some(LengthPercentage::Expr(Arc::clone(expr))),
+            Self::Auto
+            | Self::MinContent
+            | Self::MaxContent
+            | Self::FitContent
+            | Self::FitContentLimit(_)
+            | Self::Stretch => None,
+        }
+    }
+
+    /// Whether this size is a `<length-percentage>` value.
+    #[inline]
+    pub fn is_length_percentage(&self) -> bool {
+        matches!(
+            self,
+            Self::Px(_) | Self::Percent(_) | Self::Calc { .. } | Self::Expr(_)
+        )
+    }
+
+    /// Its length in px if it is a basis-independent `<length>`.
+    #[inline]
+    pub fn px(&self) -> Option<f32> {
+        match self {
+            Self::Px(px) => Some(*px),
             _ => None,
+        }
+    }
+
+    /// Whether this size is a `<length-percentage>` that depends on a basis.
+    #[inline]
+    pub fn has_percent(&self) -> bool {
+        matches!(self, Self::Percent(_) | Self::Calc { .. } | Self::Expr(_))
+    }
+
+    /// Resolves this size against `basis` if it is a `<length-percentage>`.
+    #[inline]
+    pub fn resolve(&self, basis: f32) -> Option<f32> {
+        let v = match self {
+            Self::Px(px) => *px,
+            Self::Percent(percent) => *percent / 100.0 * basis,
+            Self::Calc {
+                px,
+                percent,
+                non_negative,
+            } => {
+                let v = *px + *percent / 100.0 * basis;
+                if *non_negative { v.max(0.0) } else { v }
+            }
+            Self::Expr(expr) => return Some(expr.evaluate(basis)),
+            Self::Auto
+            | Self::MinContent
+            | Self::MaxContent
+            | Self::FitContent
+            | Self::FitContentLimit(_)
+            | Self::Stretch => return None,
+        };
+        Some(clamp_css_length(v))
+    }
+
+    /// Enforces non-negativity on `<length-percentage>` and `fit-content(<lp>)`
+    /// variants.
+    pub fn clamp_non_negative(&mut self) {
+        match self {
+            Self::Px(px) => *px = px.max(0.0),
+            Self::Percent(percent) => *percent = percent.max(0.0),
+            Self::Calc { non_negative, .. } => *non_negative = true,
+            Self::Expr(expr) => {
+                if !expr.non_negative {
+                    Arc::make_mut(expr).non_negative = true;
+                }
+            }
+            Self::FitContentLimit(limit) => Arc::make_mut(limit).clamp_non_negative(),
+            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent | Self::Stretch => {
+            }
         }
     }
 }
 
 /// `max-width` / `max-height` (css-sizing 3/4): `none`, a length or
 /// percentage, an intrinsic size keyword, `fit-content(<lp>)`, or `stretch`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum MaxSize {
     None,
-    LengthPercentage(LengthPercentage),
     MinContent,
     MaxContent,
     FitContent,
-    FitContentLimit(LengthPercentage),
     Stretch,
+    Px(f32),
+    Percent(f32),
+    Calc {
+        px: f32,
+        percent: f32,
+        non_negative: bool,
+    },
+    Expr(Arc<CalcExpression>),
+    FitContentLimit(Arc<LengthPercentage>),
+}
+
+const _: () = assert!(std::mem::size_of::<MaxSize>() == 16);
+
+impl PartialEq for MaxSize {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None)
+            | (Self::MinContent, Self::MinContent)
+            | (Self::MaxContent, Self::MaxContent)
+            | (Self::FitContent, Self::FitContent)
+            | (Self::Stretch, Self::Stretch) => true,
+            (Self::Px(a), Self::Px(b)) | (Self::Percent(a), Self::Percent(b)) => a == b,
+            (
+                Self::Calc {
+                    px: ap,
+                    percent: apc,
+                    non_negative: ann,
+                },
+                Self::Calc {
+                    px: bp,
+                    percent: bpc,
+                    non_negative: bnn,
+                },
+            ) => ap == bp && apc == bpc && ann == bnn,
+            (Self::Expr(a), Self::Expr(b)) => arc_eq(a, b),
+            (Self::FitContentLimit(a), Self::FitContentLimit(b)) => arc_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl MaxSize {
-    /// The length or percentage, if it is one.
-    pub fn length_percentage(&self) -> Option<&LengthPercentage> {
+    /// Converts a [`LengthPercentage`] into a [`MaxSize`] without heap allocation.
+    #[inline]
+    pub fn from_length_percentage(lp: LengthPercentage) -> Self {
+        match lp {
+            LengthPercentage::Px(px) => Self::Px(px),
+            LengthPercentage::Percent(percent) => Self::Percent(percent),
+            LengthPercentage::Calc {
+                px,
+                percent,
+                non_negative,
+            } => Self::Calc {
+                px,
+                percent,
+                non_negative,
+            },
+            LengthPercentage::Expr(expr) => Self::Expr(expr),
+        }
+    }
+
+    /// Constructs `fit-content(<length-percentage>)`.
+    #[inline]
+    pub fn fit_content_limit(lp: LengthPercentage) -> Self {
+        Self::FitContentLimit(Arc::new(lp))
+    }
+
+    /// Returns this max-size as a [`LengthPercentage`] if it is one (not a
+    /// sizing keyword or `fit-content(<lp>)`).
+    #[inline]
+    pub fn to_length_percentage(&self) -> Option<LengthPercentage> {
         match self {
-            Self::LengthPercentage(v) => Some(v),
+            Self::Px(px) => Some(LengthPercentage::Px(*px)),
+            Self::Percent(percent) => Some(LengthPercentage::Percent(*percent)),
+            Self::Calc {
+                px,
+                percent,
+                non_negative,
+            } => Some(LengthPercentage::Calc {
+                px: *px,
+                percent: *percent,
+                non_negative: *non_negative,
+            }),
+            Self::Expr(expr) => Some(LengthPercentage::Expr(Arc::clone(expr))),
+            Self::None
+            | Self::MinContent
+            | Self::MaxContent
+            | Self::FitContent
+            | Self::FitContentLimit(_)
+            | Self::Stretch => None,
+        }
+    }
+
+    /// Its length in px if it is a basis-independent `<length>`.
+    #[inline]
+    pub fn px(&self) -> Option<f32> {
+        match self {
+            Self::Px(px) => Some(*px),
             _ => None,
+        }
+    }
+
+    /// Whether this max-size is a `<length-percentage>` that depends on a basis.
+    #[inline]
+    pub fn has_percent(&self) -> bool {
+        matches!(self, Self::Percent(_) | Self::Calc { .. } | Self::Expr(_))
+    }
+
+    /// Resolves this max-size against `basis` if it is a `<length-percentage>`.
+    #[inline]
+    pub fn resolve(&self, basis: f32) -> Option<f32> {
+        let v = match self {
+            Self::Px(px) => *px,
+            Self::Percent(percent) => *percent / 100.0 * basis,
+            Self::Calc {
+                px,
+                percent,
+                non_negative,
+            } => {
+                let v = *px + *percent / 100.0 * basis;
+                if *non_negative { v.max(0.0) } else { v }
+            }
+            Self::Expr(expr) => return Some(expr.evaluate(basis)),
+            Self::None
+            | Self::MinContent
+            | Self::MaxContent
+            | Self::FitContent
+            | Self::FitContentLimit(_)
+            | Self::Stretch => return None,
+        };
+        Some(clamp_css_length(v))
+    }
+
+    /// Enforces non-negativity on `<length-percentage>` and `fit-content(<lp>)`
+    /// variants.
+    pub fn clamp_non_negative(&mut self) {
+        match self {
+            Self::Px(px) => *px = px.max(0.0),
+            Self::Percent(percent) => *percent = percent.max(0.0),
+            Self::Calc { non_negative, .. } => *non_negative = true,
+            Self::Expr(expr) => {
+                if !expr.non_negative {
+                    Arc::make_mut(expr).non_negative = true;
+                }
+            }
+            Self::FitContentLimit(limit) => Arc::make_mut(limit).clamp_non_negative(),
+            Self::None | Self::MinContent | Self::MaxContent | Self::FitContent | Self::Stretch => {
+            }
         }
     }
 }
@@ -360,6 +649,8 @@ pub enum FlexBasis {
     Content,
     Size(Size),
 }
+
+const _: () = assert!(std::mem::size_of::<FlexBasis>() == 16);
 
 /// `<track-breadth>` (css-grid 2): how big a grid track wants to be. `L`
 /// is the length type: computed here, as declared in `style`.
@@ -3156,6 +3447,8 @@ pub struct BoxData {
     pub effective_z_index: Option<i32>,
 }
 
+const _: () = assert!(std::mem::size_of::<BoxData>() <= 136);
+
 impl BoxData {
     pub fn initial() -> Self {
         Self {
@@ -3277,6 +3570,8 @@ pub struct FlexData {
     /// `None` is `auto`: the parent's `justify-items`.
     pub justify_self: Option<ItemAlignment>,
 }
+
+const _: () = assert!(std::mem::size_of::<FlexData>() <= 96);
 
 impl FlexData {
     pub fn initial() -> Self {
@@ -3916,6 +4211,22 @@ thread_local! {
     static CASCADE_START_BORDER: Arc<BorderData> = Arc::new(BorderData::cascade_start());
 }
 
+/// Fast copy-on-write for non-inherited `Arc` style groups: when `arc` is still
+/// the thread-local initial singleton, builds `initial()` directly so LLVM
+/// emits a branchless constant store instead of cloning every `LengthPercentage`
+/// / `StyleColor` variant in `T::clone`.
+#[inline]
+fn make_mut_initial<T: Clone>(
+    arc: &mut Arc<T>,
+    is_initial: impl FnOnce(&Arc<T>) -> bool,
+    initial: impl FnOnce() -> T,
+) -> &mut T {
+    if Arc::strong_count(arc) > 1 && is_initial(arc) {
+        *arc = Arc::new(initial());
+    }
+    Arc::make_mut(arc)
+}
+
 impl ComputedStyle {
     /// Every property at its initial value.
     pub fn initial() -> Self {
@@ -4269,28 +4580,48 @@ impl ComputedStyle {
 
     /// Box sizing, dimensions, `vertical-align`, and `z-index`, to set one.
     pub fn box_data_mut(&mut self) -> &mut BoxData {
-        Arc::make_mut(&mut self.box_data)
+        make_mut_initial(
+            &mut self.box_data,
+            |arc| INITIAL.with(|i| Arc::ptr_eq(arc, &i.box_data)),
+            BoxData::initial,
+        )
     }
 
     /// `margin`, `padding`, and `inset`, to set one.
     pub fn surround_mut(&mut self) -> &mut SurroundData {
-        Arc::make_mut(&mut self.surround)
+        make_mut_initial(
+            &mut self.surround,
+            |arc| INITIAL.with(|i| Arc::ptr_eq(arc, &i.surround)),
+            SurroundData::initial,
+        )
     }
 
     /// `border-width`, `border-style`, and `border-color`, to set one.
     pub fn border_mut(&mut self) -> &mut BorderData {
-        Arc::make_mut(&mut self.border)
+        make_mut_initial(
+            &mut self.border,
+            BorderData::is_cascade_start,
+            BorderData::cascade_start,
+        )
     }
 
     /// Flex and grid alignment/gap properties, to set one.
     pub fn flex_mut(&mut self) -> &mut FlexData {
-        Arc::make_mut(&mut self.flex)
+        make_mut_initial(
+            &mut self.flex,
+            |arc| INITIAL.with(|i| Arc::ptr_eq(arc, &i.flex)),
+            FlexData::initial,
+        )
     }
 
     /// `transform`, `transform-origin`, `transform-box`, and `box-shadow`, to
     /// set one.
     pub fn effects_mut(&mut self) -> &mut EffectsData {
-        Arc::make_mut(&mut self.effects)
+        make_mut_initial(
+            &mut self.effects,
+            |arc| INITIAL.with(|i| Arc::ptr_eq(arc, &i.effects)),
+            EffectsData::initial,
+        )
     }
 
     /// The `transition-*` longhands, to set one.
@@ -4301,6 +4632,70 @@ impl ComputedStyle {
     /// The rare non-inherited properties, to set one: this style's own
     /// copy of them (copied if shared).
     pub fn rare_mut(&mut self) -> &mut RareNonInherited {
+        if Arc::strong_count(&self.rare) > 1 {
+            let cloned_initial = INITIAL.with(|i| {
+                Arc::ptr_eq(&self.rare, &i.rare).then(|| {
+                    let r = &*i.rare;
+                    RareNonInherited {
+                        animations: r.animations.clone(),
+                        grid_template_columns: TrackList::none(),
+                        grid_template_rows: TrackList::none(),
+                        grid_template_areas: None,
+                        grid_auto_columns: Arc::clone(&r.grid_auto_columns),
+                        grid_auto_rows: Arc::clone(&r.grid_auto_rows),
+                        grid_auto_flow: GridAutoFlow::Row,
+                        grid_row_start: GridLine::Auto,
+                        grid_row_end: GridLine::Auto,
+                        grid_column_start: GridLine::Auto,
+                        grid_column_end: GridLine::Auto,
+                        border_radius: Corners::all_cloned(CornerRadius::ZERO),
+                        counter_reset: Arc::clone(&r.counter_reset),
+                        counter_increment: Arc::clone(&r.counter_increment),
+                        counter_set: Arc::clone(&r.counter_set),
+                        content: Content::Normal,
+                        object_fit: ObjectFit::Fill,
+                        object_position: Position2D::CENTER,
+                        aspect_ratio: AspectRatio::Auto,
+                        contain_intrinsic_width: ContainIntrinsicSize::None,
+                        contain_intrinsic_height: ContainIntrinsicSize::None,
+                        box_orient: BoxOrient::Horizontal,
+                        box_direction: BoxDirection::Normal,
+                        box_pack: BoxPack::Start,
+                        box_align: BoxAlign::Stretch,
+                        box_flex: 0.0,
+                        box_ordinal_group: 1,
+                        line_clamp: None,
+                        contain: Contain::NONE,
+                        container_type: ContainerType::Normal,
+                        container_name: ContainerName::None,
+                        clip: None,
+                        clip_path: ClipPath::None,
+                        text_decoration_style: TextDecorationStyle::Solid,
+                        text_decoration_color: StyleColor::CurrentColor,
+                        text_decoration_thickness: TextDecorationThickness::Auto,
+                        non_inherited_variables: StyleVariables::new(),
+                        highlight_variables: None,
+                        filter: Arc::clone(&r.filter),
+                        backdrop_filter: Arc::clone(&r.backdrop_filter),
+                        isolation: Isolation::Auto,
+                        specified_display_webkit_box: false,
+                        resize: Resize::None,
+                        scroll_behavior: ScrollBehavior::Auto,
+                        overflow_anchor: OverflowAnchor::Auto,
+                        border_image: BorderImage::initial(),
+                        outline_width: 3.0,
+                        outline_style: OutlineStyle::Line(BorderStyle::None),
+                        outline_color: StyleColor::CurrentColor,
+                        outline_offset: 0.0,
+                        perspective: None,
+                        perspective_origin: Position2D::CENTER,
+                    }
+                })
+            });
+            if let Some(fresh) = cloned_initial {
+                self.rare = Arc::new(fresh);
+            }
+        }
         Arc::make_mut(&mut self.rare)
     }
 
@@ -4329,7 +4724,11 @@ impl ComputedStyle {
     /// The non-inherited SVG properties (gradient stops and shape geometry),
     /// to set one: this style's own copy.
     pub fn svg_non_inherited_mut(&mut self) -> &mut SvgNonInherited {
-        Arc::make_mut(&mut self.svg_non_inherited)
+        make_mut_initial(
+            &mut self.svg_non_inherited,
+            |arc| INITIAL.with(|i| Arc::ptr_eq(arc, &i.svg_non_inherited)),
+            SvgNonInherited::initial,
+        )
     }
 
     /// Whether the inherited properties are the same in both: if they are,
@@ -5199,7 +5598,7 @@ mod tests {
         assert_ne!(base, s);
 
         let mut s = base.clone();
-        s.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(10.0));
+        s.box_data_mut().width = Size::Px(10.0);
         assert_ne!(base, s);
 
         let mut s = base.clone();
@@ -5277,7 +5676,7 @@ mod tests {
         parent.font_mut().size = 24.0;
         parent.rare_inherited_mut().border_collapse = BorderCollapse::Collapse;
         parent.svg_mut().fill = SvgPaint::None;
-        parent.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(50.0));
+        parent.box_data_mut().width = Size::Px(50.0);
         parent.surround_mut().margin.top =
             LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(8.0));
         parent.border_mut().width.top = 2.0;
@@ -5390,7 +5789,7 @@ mod tests {
         source.position = Position::Relative;
         source.opacity = 0.5;
         source.background_color = StyleColor::Rgba(Color::rgb(9, 8, 7));
-        source.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(42.0));
+        source.box_data_mut().width = Size::Px(42.0);
         source.surround_mut().padding.top = LengthPercentage::Px(6.0);
         source.border_mut().width.left = 2.0;
         source.flex_mut().flex_grow = 3.0;

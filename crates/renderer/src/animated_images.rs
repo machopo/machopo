@@ -244,6 +244,11 @@ impl AnimatedImageController {
         }
     }
 
+    /// Whether any animated image track is currently tracked for this local root.
+    pub(crate) fn has_tracks(&self) -> bool {
+        !self.tracks.is_empty()
+    }
+
     /// Current animation frame index for `image_id` (`0` if still or unknown).
     pub(crate) fn frame_index(&self, image_id: u64) -> u32 {
         self.tracks

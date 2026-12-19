@@ -62,10 +62,6 @@ impl SpecifiedImage {
         }
     }
 
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
-    }
-
     pub(crate) fn uses_color_scheme(&self) -> bool {
         match self {
             Self::None | Self::Url(_) => false,
@@ -1058,10 +1054,6 @@ impl SpecifiedPositionComponent {
         }
     }
 
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
-    }
-
     pub(crate) fn compute(&self, cx: &ComputeContext<'_>) -> PositionComponent {
         let start = |offset| PositionComponent {
             from_end: false,
@@ -1178,10 +1170,6 @@ pub struct SpecifiedPosition {
 impl SpecifiedPosition {
     pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         self.x.any_unit(pred) || self.y.any_unit(pred)
-    }
-
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
     }
 }
 
@@ -1373,16 +1361,13 @@ pub enum SpecifiedBackgroundSize {
 impl SpecifiedBackgroundSize {
     pub(crate) const AUTO: Self = Self::Explicit(None, None);
 
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         match self {
             Self::Cover | Self::Contain => false,
             Self::Explicit(w, h) => {
-                w.as_ref()
-                    .is_some_and(LengthPercentage::uses_local_font_metric)
-                    || h.as_ref().is_some_and(|h| {
-                        h.as_ref()
-                            .is_some_and(LengthPercentage::uses_local_font_metric)
-                    })
+                w.as_ref().is_some_and(|l| l.any_unit(pred))
+                    || h.as_ref()
+                        .is_some_and(|h| h.as_ref().is_some_and(|l| l.any_unit(pred)))
             }
         }
     }

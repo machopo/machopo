@@ -589,6 +589,32 @@ pub enum UsageHint {
 /// Where an op may draw when that isn't known: everywhere, in effect.
 const EVERYWHERE: RectF = RectF::new(-1e30, -1e30, 2e30, 2e30);
 
+/// Whether `op` (or any nested record, clipped op, or tiled shader inside it)
+/// references a raster [`ImageData`], matching what raster's image collector
+/// and animated-image tracker inspect.
+pub fn op_has_image(op: &PaintOp) -> bool {
+    match op {
+        PaintOp::DrawImage { .. } => true,
+        PaintOp::DrawRecord { record, .. } => record.has_images(),
+        PaintOp::DrawClipped { op, .. } => op_has_image(op),
+        PaintOp::DrawRect { flags, .. }
+        | PaintOp::DrawRRect { flags, .. }
+        | PaintOp::DrawDRRect { flags, .. }
+        | PaintOp::DrawLine { flags, .. }
+        | PaintOp::DrawShadow { flags, .. }
+        | PaintOp::DrawPath { flags, .. }
+        | PaintOp::DrawGlyphs { flags, .. } => match flags.shader.as_deref() {
+            Some(PaintShader::Tiled(tiled)) => match &tiled.image {
+                ShaderImage::Image(_) => true,
+                ShaderImage::Record { record, .. } => record.has_images(),
+                ShaderImage::Gradient(_) => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// `cc::DisplayItemList`: an immutable-after-finalize list of ops plus the
 /// union of the rects they touch, and each op's visual rect: a drawing
 /// op's as given (or everywhere, if none was), and once finalized, a state
@@ -603,6 +629,7 @@ pub struct DisplayItemList {
     usage: UsageHint,
     rtree: Option<rtree::RTree>,
     finalized: bool,
+    has_images: bool,
 }
 
 impl DisplayItemList {
@@ -632,6 +659,9 @@ impl DisplayItemList {
             None if is_state_op(&op) => RectF::default(),
             None => EVERYWHERE,
         });
+        if !self.has_images && op_has_image(&op) {
+            self.has_images = true;
+        }
         self.ops.push(op);
     }
 
@@ -667,6 +697,7 @@ impl DisplayItemList {
         self.push(PaintOp::Save, None);
         self.push(PaintOp::Translate { dx, dy }, None);
         self.ops.extend(other.ops.iter().cloned());
+        self.has_images |= other.has_images;
         self.visual_rects
             .extend(other.visual_rects.iter().map(|r| r.offset(dx, dy)));
         self.push(PaintOp::Restore, None);
@@ -775,6 +806,12 @@ impl DisplayItemList {
 
     pub fn bounds(&self) -> RectF {
         self.bounds
+    }
+
+    /// Whether any op in this list (including nested records and tiled
+    /// shaders) references a raster [`ImageData`].
+    pub fn has_images(&self) -> bool {
+        self.has_images
     }
 
     /// The ops to play to draw `rect` (in the layer's space, CSS px), in
@@ -1557,5 +1594,61 @@ mod tests {
         assert_eq!(Dash::new(&[4.0, -1.0], 0.0), None);
         assert_eq!(Dash::new(&[4.0, f32::INFINITY], 0.0), None);
         assert_eq!(Dash::new(&[4.0, 2.0], f32::NAN), None);
+    }
+
+    #[test]
+    fn display_item_list_tracks_has_images_across_ops_records_and_push_list_at() {
+        let mut plain = DisplayItemList::new();
+        plain.push_op(PaintOp::DrawRect {
+            rect: RectF::new(0.0, 0.0, 10.0, 10.0),
+            flags: PaintFlags::fill(Color::BLACK),
+        });
+        assert!(!plain.has_images());
+
+        let image = ImageData::new(vec![255u8, 0, 0, 255]);
+        let mut direct = DisplayItemList::record();
+        direct.push_op(PaintOp::DrawImage {
+            image: image.clone(),
+            src: None,
+            dst: RectF::new(0.0, 0.0, 4.0, 4.0),
+            filter: FilterQuality::Low,
+            flags: None,
+        });
+        assert!(direct.has_images());
+
+        // `DrawRecord` propagates `has_images` from the inner list.
+        let mut via_record = DisplayItemList::new();
+        via_record.push_op(PaintOp::DrawRecord {
+            record: Arc::new(direct.clone()),
+            size: SizeF::new(4.0, 4.0),
+            dst: RectF::new(0.0, 0.0, 4.0, 4.0),
+        });
+        assert!(via_record.has_images());
+
+        // `DrawClipped` and tiled `ShaderImage::Image` both mark `has_images`.
+        let mut via_shader = DisplayItemList::new();
+        let mut flags = PaintFlags::fill(Color::BLACK);
+        flags.shader = Some(Arc::new(PaintShader::Tiled(TiledShader {
+            image: ShaderImage::Image(image),
+            tile: RectF::new(0.0, 0.0, 4.0, 4.0),
+            spacing: SizeF::default(),
+            repeat_x: true,
+            repeat_y: true,
+            transform: Affine::IDENTITY,
+            filter: FilterQuality::Low,
+            decal: false,
+        })));
+        via_shader.push_op(PaintOp::DrawClipped {
+            polygon: Arc::from([PointF::new(0.0, 0.0), PointF::new(4.0, 4.0)]),
+            op: Box::new(PaintOp::DrawRect {
+                rect: RectF::new(0.0, 0.0, 4.0, 4.0),
+                flags,
+            }),
+        });
+        assert!(via_shader.has_images());
+
+        // `push_list_at` propagates `has_images` into a previously image-free list.
+        plain.push_list_at(&direct, 5.0, 5.0);
+        assert!(plain.has_images());
     }
 }

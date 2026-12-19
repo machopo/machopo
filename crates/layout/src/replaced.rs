@@ -273,8 +273,8 @@ impl Replaced {
         !crate::applied_containment(style).contains(computed_style::Contain::INLINE_SIZE)
             && self.natural_dimensions() == (None, None)
             && self.ratio().is_some()
-            && style.box_data.width.length_percentage().is_none()
-            && style.box_data.height.length_percentage().is_none()
+            && !style.box_data.width.is_length_percentage()
+            && !style.box_data.height.is_length_percentage()
     }
 
     /// The natural size after applying `size` or `inline-size` containment and
@@ -391,25 +391,21 @@ impl Replaced {
                       to_content: &dyn Fn(f32) -> f32| {
             let min = match min {
                 computed_style::Size::Auto => 0.0,
-                computed_style::Size::LengthPercentage(v) => {
-                    specified_lp(v, base).map_or(0.0, to_content)
-                }
                 computed_style::Size::Stretch => stretch.unwrap_or(0.0),
                 computed_style::Size::MinContent
                 | computed_style::Size::MaxContent
                 | computed_style::Size::FitContent
                 | computed_style::Size::FitContentLimit(_) => intrinsic.unwrap_or(0.0),
+                other => specified_size(other, base).map_or(0.0, to_content),
             };
             let max = match max {
                 MaxSize::None => f32::INFINITY,
-                MaxSize::LengthPercentage(v) => {
-                    specified_lp(v, base).map_or(f32::INFINITY, to_content)
-                }
                 MaxSize::Stretch => stretch.unwrap_or(f32::INFINITY),
                 MaxSize::MinContent
                 | MaxSize::MaxContent
                 | MaxSize::FitContent
                 | MaxSize::FitContentLimit(_) => intrinsic.unwrap_or(f32::INFINITY),
+                other => specified_max_size(other, base).map_or(f32::INFINITY, to_content),
             };
             // A `max-*` below the `min-*` is the `min-*` (§ 10.4).
             (min, max.max(min))
@@ -661,7 +657,23 @@ fn ratio_width_from_height(
 /// Resolves `size` when it is a length/percentage; intrinsic keywords and
 /// `auto` return `None`.
 fn specified_size(size: &computed_style::Size, base: Option<f32>) -> Option<f32> {
-    size.length_percentage().and_then(|v| specified_lp(v, base))
+    if let Some(px) = size.px() {
+        return Some(px);
+    }
+    if size.has_percent() {
+        return base.and_then(|base| size.resolve(base));
+    }
+    None
+}
+
+fn specified_max_size(size: &MaxSize, base: Option<f32>) -> Option<f32> {
+    if let Some(px) = size.px() {
+        return Some(px);
+    }
+    if size.has_percent() {
+        return base.and_then(|base| size.resolve(base));
+    }
+    None
 }
 
 fn specified_lp(v: &LengthPercentage, base: Option<f32>) -> Option<f32> {
@@ -736,7 +748,7 @@ mod tests {
         let size = |v| match v {
             LengthPercentageOrAuto::Auto => computed_style::Size::Auto,
             LengthPercentageOrAuto::LengthPercentage(v) => {
-                computed_style::Size::LengthPercentage(v)
+                computed_style::Size::from_length_percentage(v)
             }
         };
         let mut style = ComputedStyle::initial();
@@ -873,7 +885,7 @@ mod tests {
         let image = loaded(40, 30);
         let mut style = ComputedStyle::initial();
         let box_data = style.box_data_mut();
-        box_data.width = computed_style::Size::LengthPercentage(LengthPercentage::Px(60.0));
+        box_data.width = computed_style::Size::Px(60.0);
         box_data.box_sizing = BoxSizing::BorderBox;
         let padding = &mut style.surround_mut().padding;
         padding.left = LengthPercentage::Px(10.0);
@@ -885,7 +897,7 @@ mod tests {
             SizeF::new(40.0, 30.0)
         );
         let mut style = ComputedStyle::initial();
-        style.box_data_mut().max_width = MaxSize::LengthPercentage(LengthPercentage::Px(20.0));
+        style.box_data_mut().max_width = MaxSize::Px(20.0);
         let style = Arc::new(style);
         assert_eq!(image.content_size(&style, Some(200.0)).width, 20.0);
     }
@@ -897,9 +909,9 @@ mod tests {
     #[test]
     fn min_and_max_keep_the_ratio() {
         let image = loaded(200, 100);
-        let max = |v: f32| MaxSize::LengthPercentage(LengthPercentage::Px(v));
+        let max = |v: f32| MaxSize::Px(v);
         let none = || MaxSize::None;
-        let min_px = |v: f32| computed_style::Size::LengthPercentage(LengthPercentage::Px(v));
+        let min_px = |v: f32| computed_style::Size::Px(v);
         let size = |width, height, min: [f32; 2], [max_w, max_h]: [MaxSize; 2]| {
             let mut style = (*with(width, height)).clone();
             let box_data = style.box_data_mut();
@@ -973,8 +985,8 @@ mod tests {
         let mut style = (*with(AUTO, AUTO)).clone();
         let box_data = style.box_data_mut();
         box_data.box_sizing = BoxSizing::BorderBox;
-        box_data.max_width = MaxSize::LengthPercentage(LengthPercentage::Px(60.0));
-        box_data.min_height = computed_style::Size::LengthPercentage(LengthPercentage::Px(40.0));
+        box_data.max_width = MaxSize::Px(60.0);
+        box_data.min_height = computed_style::Size::Px(40.0);
         style.surround_mut().padding = computed_style::Sides::all_cloned(five);
         let size = image.content_size(&style, Some(500.0));
         assert_eq!((size.width, size.height), (50.0, 30.0));

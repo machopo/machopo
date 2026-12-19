@@ -13,7 +13,7 @@ use computed_style::Size;
 use crate::Page;
 
 fn px(value: f32) -> Size {
-    Size::LengthPercentage(computed_style::LengthPercentage::Px(value))
+    Size::Px(value)
 }
 
 fn width(page: &mut Page, id: &str) -> Size {

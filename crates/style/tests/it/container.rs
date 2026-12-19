@@ -14,7 +14,7 @@ use crate::{Page, find};
 
 fn px_size(size: &Size) -> f32 {
     match size {
-        Size::LengthPercentage(LengthPercentage::Px(px)) => *px,
+        Size::Px(px) => *px,
         other => panic!("expected px Size, got {other:?}"),
     }
 }

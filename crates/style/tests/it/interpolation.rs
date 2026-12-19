@@ -288,10 +288,10 @@ fn lengths_and_percentages() {
     assert!(
         matches!(
             out.box_data.width,
-            computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Calc {
+            computed_style::Size::Calc {
                 non_negative: true,
                 ..
-            })
+            }
         ),
         "{:?}",
         out.box_data.width
@@ -1238,7 +1238,7 @@ fn contain_intrinsic_size_interpolation() {
 #[test]
 fn mixed_calc_expression_interpolation() {
     use computed_style::{
-        BasicShape, ClipPath, LengthPercentageOrAuto, ShapeRadius, Size, TransformOperation,
+        BasicShape, ClipPath, LengthPercentageOrAuto, ShapeRadius, TransformOperation,
     };
 
     let interp_style = |property: &str, from: &str, to: &str, progress: f64| {
@@ -1254,7 +1254,7 @@ fn mixed_calc_expression_interpolation() {
     // Expr <-> Px
     assert!(interpolates("width", "min(50%, 100px)", "200px"));
     let mid = interp_style("width", "min(50%, 100px)", "200px", 0.5);
-    let Size::LengthPercentage(lp) = &mid.box_data.width else {
+    let Some(lp) = mid.box_data.width.to_length_percentage() else {
         panic!("expected length-percentage, got {:?}", mid.box_data.width);
     };
     assert_eq!(lp.resolve(100.0), 125.0);
@@ -1267,7 +1267,7 @@ fn mixed_calc_expression_interpolation() {
 
     // Expr <-> Expr
     let both = interp_style("width", "min(50%, 100px)", "max(20%, 40px)", 0.25);
-    let Size::LengthPercentage(lp) = &both.box_data.width else {
+    let Some(lp) = both.box_data.width.to_length_percentage() else {
         panic!("expected length-percentage");
     };
     // At basis=100: min=50, max=40 -> 0.75*50 + 0.25*40 = 47.5

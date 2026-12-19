@@ -146,7 +146,7 @@ fn presentational_hints_count_by_their_values() {
 fn another_viewport_cascades_again() {
     let mut page =
         Page::new("<style>.v { width: 10vw }</style><div id=box><div class=v id=a></div></div>");
-    let px = |v| computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(v));
+    let px = |v| computed_style::Size::Px(v);
     for (width, expected) in [(1000.0, 100.0), (500.0, 50.0)] {
         let hits = cache(&page).1;
         page.set_viewport(SizeF::new(width, 400.0), 1.0);
@@ -214,7 +214,7 @@ fn another_root_font_size_cascades_again() {
     page.recalc();
     assert_eq!(
         page.style("p").box_data.width,
-        computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(40.0))
+        computed_style::Size::Px(40.0)
     );
 }
 
@@ -462,7 +462,7 @@ fn partial_hit_shares_non_inherited_groups_and_backfills_full_hit() {
 #[test]
 fn fit_content_limit_respects_font_size_and_viewport() {
     use computed_style::{LengthPercentage, Size};
-    let fit_px = |v| Size::FitContentLimit(LengthPercentage::Px(v));
+    let fit_px = |v| Size::fit_content_limit(LengthPercentage::Px(v));
 
     let mut page = Page::new(
         "<style>
@@ -483,7 +483,7 @@ fn fit_content_limit_respects_font_size_and_viewport() {
     assert_eq!(page.style("e2").box_data.width, fit_px(48.0));
     assert_eq!(
         page.style("e2").box_data.max_width,
-        computed_style::MaxSize::FitContentLimit(LengthPercentage::Px(72.0))
+        computed_style::MaxSize::fit_content_limit(LengthPercentage::Px(72.0))
     );
 
     for (vw, expected) in [(1000.0, 100.0), (600.0, 60.0)] {

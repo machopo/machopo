@@ -110,6 +110,6 @@ pub use crate::stylesheet::{
 pub use crate::svg::{parse_d_attribute, path_from_string};
 pub use crate::values::{
     ContainerUnitAxes, ContainerUnitSizes, FontMetricsCell, FontMetricsLookup, FontMetricsProvider,
-    FontRelativeMetrics, RootFontMetrics,
+    FontRelativeMetrics, RareComputeContext, RootFontMetrics,
 };
 pub use gfx::SystemColors;

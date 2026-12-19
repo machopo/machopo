@@ -39,12 +39,12 @@ pub enum SpecifiedFallback {
 }
 
 impl SpecifiedPaint {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         match self {
             Self::None | Self::UrlOnly(_) => false,
-            Self::Color(color) => color.uses_local_font_metric(),
+            Self::Color(color) => color.any_unit(pred),
             Self::UrlWithFallback(pair) => {
-                matches!(&pair.1, SpecifiedFallback::Color(color) if color.uses_local_font_metric())
+                matches!(&pair.1, SpecifiedFallback::Color(color) if color.any_unit(pred))
             }
         }
     }

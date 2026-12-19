@@ -164,15 +164,20 @@ impl SpecifiedCanvasFont {
     ) -> CanvasFont {
         let font = &self.0;
         let provider_cell = font_metrics.map(FontMetricsCell::new);
-        let cx = ComputeContext {
-            font_size: parent.font.size,
-            parent_font_size: parent.font.size,
+        let rare = crate::values::RareComputeContext {
             root_font,
             root_font_source,
             font_metrics: provider_cell.as_ref().map(FontMetricsCell::as_lookup),
             font_for_metrics: Some(&parent.font),
             lh_line_height: parent.line_height,
             lh_font_for_metrics: Some(&parent.font),
+            ..crate::values::RareComputeContext::plain()
+        };
+        let cx = ComputeContext {
+            font_size: parent.font.size,
+            parent_font_size: parent.font.size,
+            root_font_size: root_font.font_size,
+            rare: Some(&rare),
             ..ComputeContext::plain(parent.font.size)
         };
         CanvasFont {
@@ -309,12 +314,17 @@ impl CanvasSpacing {
         font_metrics: FontRelativeMetrics,
         root_font: RootFontMetrics,
     ) -> f32 {
-        self.0.to_px(&ComputeContext {
-            font_size,
-            parent_font_size: font_size,
+        let rare = crate::values::RareComputeContext {
             root_font,
             cached_font_metrics: Cell::new(Some(font_metrics)),
             lh_line_height: computed_style::LineHeight::Px(font_metrics.normal_line_height),
+            ..crate::values::RareComputeContext::plain()
+        };
+        self.0.to_px(&ComputeContext {
+            font_size,
+            parent_font_size: font_size,
+            root_font_size: root_font.font_size,
+            rare: Some(&rare),
             ..ComputeContext::plain(font_size)
         })
     }

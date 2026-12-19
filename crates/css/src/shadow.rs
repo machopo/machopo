@@ -22,21 +22,12 @@ pub struct SpecifiedShadow {
 }
 
 impl SpecifiedShadow {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.x.uses_local_font_metric()
-            || self.y.uses_local_font_metric()
-            || self
-                .blur
-                .as_ref()
-                .is_some_and(Length::uses_local_font_metric)
-            || self
-                .spread
-                .as_ref()
-                .is_some_and(Length::uses_local_font_metric)
-            || self
-                .color
-                .as_ref()
-                .is_some_and(SpecifiedColor::uses_local_font_metric)
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        self.x.any_unit(pred)
+            || self.y.any_unit(pred)
+            || self.blur.as_ref().is_some_and(|l| l.any_unit(pred))
+            || self.spread.as_ref().is_some_and(|l| l.any_unit(pred))
+            || self.color.as_ref().is_some_and(|c| c.any_unit(pred))
     }
 
     /// `inset? && <length>{2,4} && <color>?`: the parts in any order, the

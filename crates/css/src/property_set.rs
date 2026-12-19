@@ -55,7 +55,7 @@ pub(crate) struct CustomDeclaration {
     /// escapes so registered `<url>` / `<image>` values resolve relative URLs
     /// against the declaring stylesheet (Blink's parser context on
     /// `CSSVariableData`).
-    pub(crate) url_context: Option<UrlContext>,
+    pub(crate) url_context: Option<Arc<UrlContext>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -222,6 +222,7 @@ const FLAG_NORMAL_LINE_HEIGHT: u32 = 1 << 14;
 const FLAG_IMPORTANT_LINE_HEIGHT: u32 = 1 << 15;
 const FLAG_USES_LOCAL_FONT_METRIC: u32 = 1 << 16;
 const FLAG_HAS_UNPARSED: u32 = 1 << 17;
+const FLAG_USES_RARE_UNIT: u32 = 1 << 18;
 
 /// A declaration block (Blink's `CSSPropertyValueSet`, mutable or not:
 /// machopo parses a `style` attribute again for every CSSOM change, so one type
@@ -307,8 +308,11 @@ impl CssPropertyValueSet {
                     }
                     if matches!(declaration.value, Value::Unparsed(_)) {
                         flags |= FLAG_HAS_UNPARSED;
-                    } else if declaration.value.uses_local_font_metric() {
-                        flags |= FLAG_USES_LOCAL_FONT_METRIC;
+                    } else if declaration.value.uses_rare_unit() {
+                        flags |= FLAG_USES_RARE_UNIT;
+                        if declaration.value.uses_local_font_metric() {
+                            flags |= FLAG_USES_LOCAL_FONT_METRIC;
+                        }
                     }
                     if matches!(
                         declaration.value,
@@ -432,16 +436,20 @@ impl CssPropertyValueSet {
     /// later change of the base URL doesn't change.
     pub fn resolve_urls(&mut self, base: &UrlContext) {
         let mut unparsed = Vec::new();
+        let mut shared_base: Option<Arc<UrlContext>> = None;
         for value in &mut self.values {
             match &mut value.declaration {
                 PropertyDeclaration::Longhand(declaration) => {
-                    declaration.resolve_urls(base, &mut unparsed);
+                    declaration.resolve_urls(base, &mut shared_base, &mut unparsed);
                 }
                 PropertyDeclaration::Custom(custom) => {
                     if custom.url_context.is_none()
                         && custom_value_may_need_url_context(&custom.value)
                     {
-                        custom.url_context = Some(base.clone());
+                        let arc = shared_base
+                            .get_or_insert_with(|| Arc::new(base.clone()))
+                            .clone();
+                        custom.url_context = Some(arc);
                     }
                 }
             }
@@ -514,7 +522,7 @@ impl CssPropertyValueSet {
             .iter()
             .filter_map(move |value| match &value.declaration {
                 PropertyDeclaration::Custom(custom) if value.important == important => {
-                    Some((&custom.name, &custom.value, custom.url_context.as_ref()))
+                    Some((&custom.name, &custom.value, custom.url_context.as_deref()))
                 }
                 _ => None,
             })
@@ -595,6 +603,15 @@ impl CssPropertyValueSet {
     pub fn uses_local_font_metric(&self) -> bool {
         debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
         self.flags & FLAG_USES_LOCAL_FONT_METRIC != 0
+    }
+
+    /// Whether any parsed longhand in the block directly uses a cold unit
+    /// requiring [`crate::RareComputeContext`] (`ex`/`cap`/`ch`/`ic`/`lh`,
+    /// `rex`/`rcap`/`rch`/`ric`/`rlh`, or `cq*`).
+    #[inline]
+    pub fn uses_rare_unit(&self) -> bool {
+        debug_assert_eq!(self.flags, Self::compute_flags(&self.values));
+        self.flags & FLAG_USES_RARE_UNIT != 0
     }
 
     /// Whether any longhand in the block contains `var()` (`Value::Unparsed`).
@@ -827,7 +844,7 @@ impl CssPropertyValueSet {
                 return false;
             };
             let url_context = if custom_value_may_need_url_context(&value) {
-                base()
+                base().map(Arc::new)
             } else {
                 None
             };
@@ -851,15 +868,16 @@ impl CssPropertyValueSet {
         let mut changed = false;
         let mut unparsed = Vec::new();
         let mut base = Some(base);
-        let mut resolved: Option<UrlContext> = None;
+        let mut resolved: Option<Arc<UrlContext>> = None;
         for (mut declaration, implicit) in declarations {
             // One with no `url()` resolves to itself.
             if declaration.has_unresolved_urls() {
                 if let Some(base) = base.take() {
-                    resolved = base();
+                    resolved = base().map(Arc::new);
                 }
-                if let Some(base) = &resolved {
-                    declaration.resolve_urls(base, &mut unparsed);
+                if let Some(base) = resolved.as_ref() {
+                    let mut shared = Some(Arc::clone(base));
+                    declaration.resolve_urls(base, &mut shared, &mut unparsed);
                 }
             }
             changed |= self.set_without_flags(PropertyValue {

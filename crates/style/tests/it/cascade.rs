@@ -71,15 +71,18 @@ fn style_of<'a>(
 
 /// `#id`'s width, which these tests give as `auto` or a length.
 fn width(styles: &BTreeMap<String, Option<ComputedStyle>>, id: &str) -> LengthPercentageOrAuto {
-    match &style_of(styles, id).box_data.width {
-        Size::Auto => LengthPercentageOrAuto::Auto,
-        Size::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v.clone()),
-        other => panic!("#{id}'s width is {other:?}"),
+    let w = &style_of(styles, id).box_data.width;
+    if *w == Size::Auto {
+        LengthPercentageOrAuto::Auto
+    } else if let Some(lp) = w.to_length_percentage() {
+        LengthPercentageOrAuto::LengthPercentage(lp)
+    } else {
+        panic!("#{id}'s width is {w:?}")
     }
 }
 
 fn size_px(v: f32) -> Size {
-    Size::LengthPercentage(LengthPercentage::Px(v))
+    Size::Px(v)
 }
 
 fn px(v: f32) -> LengthPercentageOrAuto {
@@ -172,7 +175,7 @@ fn selectors_match_by_their_kinds() {
     assert_eq!(page.style("big").color, GREEN, "an HTML tag in any case");
     assert_eq!(
         page.style("e2").box_data.width,
-        computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(2.0)),
+        computed_style::Size::Px(2.0),
         "by its tag's bucket"
     );
     assert_ne!(page.style("f").color, BLUE, "classes are case-sensitive");
@@ -527,10 +530,7 @@ fn flex_properties() {
     assert_eq!(l.flex.flex_direction, FlexDirection::ColumnReverse);
     assert_eq!(l.flex.flex_wrap, FlexWrap::WrapReverse);
     assert_eq!((l.flex.flex_grow, l.flex.flex_shrink), (2.5, 0.0));
-    assert_eq!(
-        l.flex.flex_basis,
-        FlexBasis::Size(Size::LengthPercentage(LengthPercentage::Percent(50.0)))
-    );
+    assert_eq!(l.flex.flex_basis, FlexBasis::Size(Size::Percent(50.0)));
     assert_eq!(l.flex.order, -2);
     assert_eq!(l.flex.justify_content, ContentAlignment::SpaceEvenly);
     assert_eq!(l.flex.align_content, ContentAlignment::FlexEnd);
@@ -612,7 +612,7 @@ fn flex_shorthand() {
             style.flex.flex_basis.clone(),
         )
     };
-    let percent = |p| FlexBasis::Size(Size::LengthPercentage(LengthPercentage::Percent(p)));
+    let percent = |p| FlexBasis::Size(Size::Percent(p));
     let auto = || FlexBasis::Size(Size::Auto);
     let px = |v| FlexBasis::Size(size_px(v));
     assert_eq!(flex("none"), (0.0, 0.0, auto()));
@@ -643,18 +643,12 @@ fn values() {
     let all = style_of(&s, "all");
     assert_eq!(all.display, Display::Block);
     assert_eq!(all.box_data.box_sizing, BoxSizing::BorderBox);
-    assert_eq!(
-        all.box_data.width,
-        Size::LengthPercentage(LengthPercentage::Percent(50.0))
-    );
+    assert_eq!(all.box_data.width, Size::Percent(50.0));
     // No `font-size` yet: `em` and `rem` are 16px.
     assert_eq!(all.box_data.height, size_px(32.0));
     assert_eq!(all.box_data.min_width, size_px(16.0));
     assert_eq!(all.box_data.min_height, size_px(10.0));
-    assert_eq!(
-        all.box_data.max_width,
-        MaxSize::LengthPercentage(LengthPercentage::Px(100.0))
-    );
+    assert_eq!(all.box_data.max_width, MaxSize::Px(100.0));
     assert_eq!(all.box_data.max_height, MaxSize::None);
     assert_eq!(
         all.surround.margin,
@@ -761,10 +755,7 @@ fn what_is_ignored() {
     assert_eq!(d.surround.margin, Sides::all_cloned(px(0.0)));
     assert_eq!(d.box_data.min_width, Size::Auto);
     // `type=text/css` is case-insensitive; other types are not CSS.
-    assert_eq!(
-        d.box_data.max_width,
-        MaxSize::LengthPercentage(LengthPercentage::Px(3.0))
-    );
+    assert_eq!(d.box_data.max_width, MaxSize::Px(3.0));
     // Template contents are not in the document: not styled, and their
     // `<style>` doesn't apply.
     assert_eq!(s["in-template"], None);
@@ -2113,12 +2104,12 @@ fn intrinsic_size_keywords() {
     assert_eq!(ext.box_data.width, Size::Stretch);
     assert_eq!(
         ext.box_data.height,
-        Size::FitContentLimit(LengthPercentage::Px(10.0))
+        Size::fit_content_limit(LengthPercentage::Px(10.0))
     );
     assert_eq!(ext.box_data.min_width, Size::MinContent);
     assert_eq!(
         ext.box_data.min_height,
-        Size::FitContentLimit(LengthPercentage::Percent(25.0))
+        Size::fit_content_limit(LengthPercentage::Percent(25.0))
     );
     assert_eq!(ext.box_data.max_width, MaxSize::MaxContent);
     assert_eq!(ext.box_data.max_height, MaxSize::Stretch);
@@ -2138,10 +2129,7 @@ fn intrinsic_size_keywords() {
         (&size_px(1.0), &size_px(2.0))
     );
     assert_eq!(i.box_data.min_width, size_px(3.0));
-    assert_eq!(
-        i.box_data.max_width,
-        MaxSize::LengthPercentage(LengthPercentage::Px(4.0))
-    );
+    assert_eq!(i.box_data.max_width, MaxSize::Px(4.0));
     assert_eq!(i.surround.margin.left, px(5.0));
 }
 

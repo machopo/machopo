@@ -12,6 +12,19 @@ pub(crate) fn milliseconds(seconds: f32) -> f64 {
     if seconds == 0.0 {
         return f64::from(seconds);
     }
+    // Fast path for exact integer-millisecond values (`0.1s`, `0.25s`, `300ms`,
+    // `1s`, ...): if rounding to integer ms round-trips cleanly back to the
+    // exact input `f32`, avoid decimal float formatting and re-parsing.
+    if seconds.is_finite() && seconds.abs() < 1_000.0 {
+        let rounded = (f64::from(seconds) * 1000.0).round();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "exact f32 round-trip check guards the fast path; sub-ms values fall through"
+        )]
+        if (rounded / 1000.0) as f32 == seconds {
+            return rounded;
+        }
+    }
     // Format into a stack buffer instead of allocating a `String`: every
     // finite `f32` decimal representation fits in 64 bytes.
     let mut buf = [0u8; 64];
@@ -288,6 +301,8 @@ mod tests {
         assert_eq!(milliseconds(0.1), 100.0);
         assert_eq!(milliseconds(0.15), 150.0);
         assert_eq!(milliseconds(-0.25), -250.0);
+        assert_eq!(milliseconds(0.1234), 0.1234_f64 * 1000.0);
         assert_eq!(milliseconds(1.0), 1000.0);
+        assert_eq!(milliseconds(1500.5), 1_500_500.0);
     }
 }

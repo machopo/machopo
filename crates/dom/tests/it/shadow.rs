@@ -578,3 +578,70 @@ fn shadow_selection_ordering_flat_boundaries_and_host_removal() {
         assert!(elise::Gc::ptr_eq(cx.range_end(new_primary).0, after));
     });
 }
+
+#[test]
+fn shadow_including_position_handles_deep_trees_and_far_siblings() {
+    use std::cmp::Ordering;
+    let mut dom = Dom::new();
+    dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let root = cx.create_element(doc, QualName::html("div"));
+        cx.append_child(doc, root).unwrap();
+
+        // Build > 16 levels deep so the ancestor chain exercises heap spill,
+        // with a wide sibling list at the bottom to test alternating sibling scans.
+        let mut parent = root;
+        for _ in 0..20 {
+            let child = cx.create_element(doc, QualName::html("div"));
+            cx.append_child(parent, child).unwrap();
+            parent = child;
+        }
+        let mut siblings = Vec::new();
+        for _ in 0..10 {
+            let el = cx.create_element(doc, QualName::html("span"));
+            cx.append_child(parent, el).unwrap();
+            siblings.push(el);
+        }
+        let host = siblings[3];
+        let shadow = cx.attach_shadow(host, open());
+        let inside_shadow = cx.create_text(doc, "s");
+        cx.append_child(shadow, inside_shadow).unwrap();
+        let light_child = cx.create_text(doc, "l");
+        cx.append_child(host, light_child).unwrap();
+
+        let points = [
+            (parent, 0),
+            (siblings[0], 0),
+            (parent, 1),
+            (siblings[1], 0),
+            (parent, 3),
+            (host, 0),
+            (shadow, 0),
+            (inside_shadow, 0),
+            (inside_shadow, 1),
+            (light_child, 0),
+            (host, 1),
+            (parent, 4),
+            (siblings[9], 0),
+            (parent, 10),
+        ];
+        for i in 0..points.len() {
+            assert_eq!(
+                cx.shadow_including_position(points[i], points[i]),
+                Ordering::Equal
+            );
+            for j in (i + 1)..points.len() {
+                assert_eq!(
+                    cx.shadow_including_position(points[i], points[j]),
+                    Ordering::Less,
+                    "point {i} < point {j}"
+                );
+                assert_eq!(
+                    cx.shadow_including_position(points[j], points[i]),
+                    Ordering::Greater,
+                    "point {j} > point {i}"
+                );
+            }
+        }
+    });
+}

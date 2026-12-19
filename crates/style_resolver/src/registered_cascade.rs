@@ -19,7 +19,7 @@ use computed_style::{ComputedStyle, StyleVariables, UnitFlags, VariableValue};
 use css::UrlContext;
 use css::properties::{self, CssWideKeyword, Declaration, LonghandId, Value};
 use css::property_registry::{PropertyRegistration, PropertyRegistry, SpecifiedCustomValue};
-use css::values::{ComputeContext, ContainerUnitAxes, RootFontMetrics};
+use css::values::{ComputeContext, ContainerUnitAxes, RareComputeContext, RootFontMetrics};
 use css::variables::{CustomDeclared, UnparsedValue, VarLookup, has_var, substitute_var_lookup};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -155,7 +155,7 @@ pub(crate) fn cascade_as_registered<'a, 'b>(
     blocks: &'a [Block<'b>],
     parent: &'a ComputedStyle,
     is_root: bool,
-    env: Environment,
+    env: &'a Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     fonts: CascadeFonts<'a>,
@@ -388,9 +388,7 @@ pub(crate) fn cascade_as_registered<'a, 'b>(
         )
     };
     let used_color_scheme = style.used_color_scheme();
-    let cx_inherited = ComputeContext {
-        font_size: style.font.size,
-        parent_font_size: parent.font.size,
+    let rare_inherited = RareComputeContext {
         root_font: pass2_root_font,
         root_font_source: pass2_root_source,
         root_lh_source: None,
@@ -400,22 +398,26 @@ pub(crate) fn cascade_as_registered<'a, 'b>(
         cached_font_metrics: Cell::new(lh_cached_metrics),
         lh_line_height: style.line_height,
         lh_font_for_metrics: Some(&own_font),
-        em_used: None,
         font_metric_used: Some(&trackers.inherited_font_metric_used),
         lh_used: None,
         root_font_metric_used: Some(&trackers.inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
-        viewport: Some((env.viewport, &trackers.inherited_viewport_used)),
         container_sizes: fonts.container_sizes,
         container_units_used: Some(&trackers.container_units_used),
+    };
+    let cx_inherited = ComputeContext {
+        font_size: style.font.size,
+        parent_font_size: parent.font.size,
+        root_font_size: pass2_root_font.font_size,
+        em_used: None,
+        viewport: Some((env.viewport, &trackers.inherited_viewport_used)),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
         color_scheme: used_color_scheme,
         color_scheme_used: None,
+        rare: Some(&rare_inherited),
     };
-    let cx_non_inherited = ComputeContext {
-        font_size: style.font.size,
-        parent_font_size: parent.font.size,
+    let rare_non_inherited = RareComputeContext {
         root_font: pass2_root_font,
         root_font_source: pass2_root_source,
         root_lh_source: None,
@@ -425,18 +427,24 @@ pub(crate) fn cascade_as_registered<'a, 'b>(
         cached_font_metrics: Cell::new(lh_cached_metrics),
         lh_line_height: style.line_height,
         lh_font_for_metrics: Some(&own_font),
-        em_used: Some(&trackers.non_inherited_em_used),
         font_metric_used: Some(&trackers.non_inherited_font_metric_used),
         lh_used: Some(&trackers.non_inherited_lh_used),
         root_font_metric_used: Some(&trackers.non_inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
-        viewport: Some((env.viewport, &trackers.non_inherited_viewport_used)),
         container_sizes: fonts.container_sizes,
         container_units_used: Some(&trackers.container_units_used),
+    };
+    let cx_non_inherited = ComputeContext {
+        font_size: style.font.size,
+        parent_font_size: parent.font.size,
+        root_font_size: pass2_root_font.font_size,
+        em_used: Some(&trackers.non_inherited_em_used),
+        viewport: Some((env.viewport, &trackers.non_inherited_viewport_used)),
         system_colors: &env.system_colors,
         link_colors: env.link_colors,
         color_scheme: used_color_scheme,
         color_scheme_used: Some(&trackers.non_inherited_color_scheme_used),
+        rare: Some(&rare_non_inherited),
     };
 
     let mut substituted: Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)> = Vec::new();
@@ -614,7 +622,7 @@ struct RegisteredCascade<'a, 'b> {
     blocks: &'a [Block<'b>],
     parent: &'a ComputedStyle,
     is_root: bool,
-    env: Environment,
+    env: &'a Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     fonts: CascadeFonts<'a>,
@@ -877,9 +885,7 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                 } else {
                     self.fonts.root_source
                 };
-                let cx = ComputeContext {
-                    font_size: self.parent.font.size,
-                    parent_font_size: self.parent.font.size,
+                let rare = RareComputeContext {
                     root_font: self.env.root_font,
                     root_font_source: stage_a_root_source,
                     root_lh_source: None,
@@ -889,22 +895,28 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                     cached_font_metrics: Cell::new(None),
                     lh_line_height: self.parent.line_height,
                     lh_font_for_metrics: Some(&self.parent.font),
-                    em_used: None,
                     font_metric_used: Some(&self.trackers.inherited_font_metric_used),
                     lh_used: None,
                     root_font_metric_used: Some(&self.trackers.inherited_root_font_metric_used),
                     needs_font_provider: needs_provider_cell,
-                    viewport: Some((self.env.viewport, &self.trackers.inherited_viewport_used)),
                     container_sizes: self.fonts.container_sizes,
                     container_units_used: Some(&self.trackers.container_units_used),
+                };
+                let cx = ComputeContext {
+                    font_size: self.parent.font.size,
+                    parent_font_size: self.parent.font.size,
+                    root_font_size: self.env.root_font.font_size,
+                    em_used: None,
+                    viewport: Some((self.env.viewport, &self.trackers.inherited_viewport_used)),
                     system_colors: &self.env.system_colors,
                     link_colors: self.env.link_colors,
                     color_scheme: self.parent.used_color_scheme(),
                     color_scheme_used: None,
+                    rare: Some(&rare),
                 };
                 properties::apply(&mut self.style, id, active_decl, self.parent, &cx);
                 if !self.is_root
-                    && let Some(resolved_root) = cx.resolved_root_font.get()
+                    && let Some(resolved_root) = rare.resolved_root_font.get()
                 {
                     self.resolved_non_root = resolved_root;
                 }
@@ -941,9 +953,7 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                 } else {
                     (self.resolved_non_root, self.fonts.root_source, None)
                 };
-                let cx = ComputeContext {
-                    font_size: self.style.font.size,
-                    parent_font_size: self.parent.font.size,
+                let rare = RareComputeContext {
                     root_font: lh_root_font,
                     root_font_source: lh_root_source,
                     root_lh_source: lh_root_lh_source,
@@ -953,24 +963,30 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                     cached_font_metrics: Cell::new(None),
                     lh_line_height: self.parent.line_height,
                     lh_font_for_metrics: Some(&self.parent.font),
-                    em_used: None,
                     font_metric_used: Some(&self.trackers.inherited_font_metric_used),
                     lh_used: None,
                     root_font_metric_used: Some(&self.trackers.inherited_root_font_metric_used),
                     needs_font_provider: needs_provider_cell,
-                    viewport: Some((self.env.viewport, &self.trackers.inherited_viewport_used)),
                     container_sizes: self.fonts.container_sizes,
                     container_units_used: Some(&self.trackers.container_units_used),
+                };
+                let cx = ComputeContext {
+                    font_size: self.style.font.size,
+                    parent_font_size: self.parent.font.size,
+                    root_font_size: lh_root_font.font_size,
+                    em_used: None,
+                    viewport: Some((self.env.viewport, &self.trackers.inherited_viewport_used)),
                     system_colors: &self.env.system_colors,
                     link_colors: self.env.link_colors,
                     color_scheme: self.parent.used_color_scheme(),
                     color_scheme_used: None,
+                    rare: Some(&rare),
                 };
                 properties::apply(&mut self.style, id, active_decl, self.parent, &cx);
-                if let Some(m) = cx.cached_font_metrics.get() {
+                if let Some(m) = rare.cached_font_metrics.get() {
                     self.lh_cached_metrics = Some(m);
                 }
-                if let Some(r) = cx.resolved_root_font.get() {
+                if let Some(r) = rare.resolved_root_font.get() {
                     self.lh_resolved_root = Some(r);
                 }
             }
@@ -1041,9 +1057,7 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                 self.fonts.root_source,
             )
         };
-        let cx = ComputeContext {
-            font_size: self.style.font.size,
-            parent_font_size: self.parent.font.size,
+        let rare = RareComputeContext {
             root_font,
             root_font_source: root_source,
             root_lh_source: None,
@@ -1053,7 +1067,6 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
             cached_font_metrics: Cell::new(self.lh_cached_metrics),
             lh_line_height: self.style.line_height,
             lh_font_for_metrics: Some(&own_font),
-            em_used: (!is_inherited).then_some(&self.trackers.non_inherited_em_used),
             font_metric_used: Some(if is_inherited {
                 &self.trackers.inherited_font_metric_used
             } else {
@@ -1066,6 +1079,14 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                 &self.trackers.non_inherited_root_font_metric_used
             }),
             needs_font_provider: needs_provider_cell,
+            container_sizes: self.fonts.container_sizes,
+            container_units_used: Some(&self.trackers.container_units_used),
+        };
+        let cx = ComputeContext {
+            font_size: self.style.font.size,
+            parent_font_size: self.parent.font.size,
+            root_font_size: root_font.font_size,
+            em_used: (!is_inherited).then_some(&self.trackers.non_inherited_em_used),
             viewport: Some((
                 self.env.viewport,
                 if is_inherited {
@@ -1074,20 +1095,19 @@ impl<'a, 'b> RegisteredCascade<'a, 'b> {
                     &self.trackers.non_inherited_viewport_used
                 },
             )),
-            container_sizes: self.fonts.container_sizes,
-            container_units_used: Some(&self.trackers.container_units_used),
             system_colors: &self.env.system_colors,
             link_colors: self.env.link_colors,
             color_scheme: self.style.used_color_scheme(),
             color_scheme_used: (!is_inherited)
                 .then_some(&self.trackers.non_inherited_color_scheme_used),
+            rare: Some(&rare),
         };
         let typed = spec.compute(&cx);
-        if let Some(m) = cx.cached_font_metrics.get() {
+        if let Some(m) = rare.cached_font_metrics.get() {
             self.lh_cached_metrics = Some(m);
         }
         if !self.is_root
-            && let Some(r) = cx.resolved_root_font.get()
+            && let Some(r) = rare.resolved_root_font.get()
         {
             self.resolved_non_root = r;
         }

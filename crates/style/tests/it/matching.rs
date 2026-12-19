@@ -72,7 +72,7 @@ fn style<'a>(styles: &'a [Styled], id: &str) -> &'a ComputedStyle {
 }
 
 fn px(v: f32) -> Size {
-    Size::LengthPercentage(LengthPercentage::Px(v))
+    Size::Px(v)
 }
 
 const SHEETS: &str = "<style>
@@ -823,7 +823,7 @@ fn easy_selector_handles_compounds_backtracking_quirks_namespaces_and_shadow_bou
 
 #[test]
 fn bytecode_attributes_operators_namespaces_and_attr_bucket() {
-    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let px = |v| Size::Px(v);
     let css = "
         [data-flag] { width: 10px }
         [data-eq='Foo'] { height: 11px }
@@ -892,10 +892,10 @@ fn bytecode_attributes_operators_namespaces_and_attr_bucket() {
 
 #[test]
 fn bytecode_quirks_hover_active_links_lang_dir_and_forced_states() {
-    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let px = |v| Size::Px(v);
     let lp_auto =
         |v| computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
-    let lp_none = |v| computed_style::MaxSize::LengthPercentage(LengthPercentage::Px(v));
+    let lp_none = |v| computed_style::MaxSize::Px(v);
 
     // Quirks mode `:hover` / `:active` quirk: bare `:hover` and `:hover:active`
     // only match links (`<a href>`/`<area href>`), whereas compound `div:hover`,
@@ -982,8 +982,8 @@ fn bytecode_quirks_hover_active_links_lang_dir_and_forced_states() {
 
 #[test]
 fn bytecode_structural_nth_sibling_backtracking_and_invalidation() {
-    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
-    let lp_none = |v| computed_style::MaxSize::LengthPercentage(LengthPercentage::Px(v));
+    let px = |v| Size::Px(v);
+    let lp_none = |v| computed_style::MaxSize::Px(v);
     let css = "
         :root { width: 100px }
         .box:empty { height: 10px }
@@ -1070,7 +1070,7 @@ fn bytecode_structural_nth_sibling_backtracking_and_invalidation() {
 
 #[test]
 fn bytecode_has_marker_selection_skip_key_and_multi_rule_index_caches() {
-    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let px = |v| Size::Px(v);
     let lp_auto =
         |v| computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(v));
 
@@ -1223,7 +1223,7 @@ fn bytecode_has_marker_selection_skip_key_and_multi_rule_index_caches() {
 
 #[test]
 fn bytecode_shadow_host_slotted_parts_and_namespaced_attrs_zero_fallback() {
-    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let px = |v| Size::Px(v);
     let mut page = Page::new(
         "<!DOCTYPE html>
         <style>

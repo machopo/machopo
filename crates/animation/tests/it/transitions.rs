@@ -15,7 +15,7 @@ use css::properties::LonghandId;
 /// {duration}s linear {delay}s`.
 fn styled(width: f32, property: &str, duration: f32, delay: f32) -> Arc<ComputedStyle> {
     let mut style = ComputedStyle::initial();
-    style.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(width));
+    style.box_data_mut().width = Size::Px(width);
     style.transitions = transitions(&[property], duration, delay);
     Arc::new(style)
 }
@@ -39,7 +39,7 @@ fn transitions(properties: &[&str], duration: f32, delay: f32) -> Arc<Transition
 
 fn width(style: &ComputedStyle) -> f32 {
     match &style.box_data.width {
-        Size::LengthPercentage(LengthPercentage::Px(px)) => *px,
+        Size::Px(px) => *px,
         other => panic!("{other:?}"),
     }
 }
@@ -459,10 +459,10 @@ fn events_go_in_order() {
     let mut a = ComputedStyle::initial();
     a.transitions = transitions(&["opacity", "width"], 1.0, 0.0);
     a.transitions_mut().delay = Arc::new([0.5, 0.0]);
-    a.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(0.0));
+    a.box_data_mut().width = Size::Px(0.0);
     let mut b = a.clone();
     b.opacity = 0.0;
-    b.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(10.0));
+    b.box_data_mut().width = Size::Px(10.0);
     let mut e = Element::new(Arc::new(a));
     e.change(Arc::new(b), 0.0);
     e.tick(2000.0);

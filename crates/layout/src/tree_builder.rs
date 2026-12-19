@@ -1539,7 +1539,12 @@ impl BoxTree {
             StyleDifference::Layout
                 if self.boxes[index].control.is_some()
                     || self.boxes[index].button
-                    || self.boxes[index].empty_line.is_some() =>
+                    || self.boxes[index].is_inner_editor
+                    || (self.boxes[index].empty_line.is_some()
+                        && (old.font != style.font
+                            || old.line_height != style.line_height
+                            || old.white_space_collapse.preserves_newlines()
+                                != style.white_space_collapse.preserves_newlines())) =>
             {
                 return false;
             }
@@ -1841,14 +1846,14 @@ impl BoxTree {
         let inner_editor = control::empty_line_height(control(dom, element), &style, cx.text);
         layout_box.is_inner_editor = inner_editor.is_some();
         layout_box.empty_line = inner_editor.or_else(|| {
-            (dom.is_editing_host(element)
+            (layout_box.control.is_none()
+                && !layout_box.button
                 && matches!(
                     style.display,
                     Display::Block | Display::FlowRoot | Display::InlineBlock | Display::ListItem
                 )
-                && layout_box.control.is_none()
-                && !layout_box.button)
-                .then(|| control::empty_caret_metrics(cx.text, &style).2)
+                && dom.is_editing_host(element))
+            .then(|| control::empty_caret_metrics(cx.text, &style).2)
         });
         layout_box.placeholder = control::is_placeholder(control(dom, element));
         let index = self.allocate(layout_box);

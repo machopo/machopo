@@ -193,7 +193,7 @@ impl SourceText {
                 continue;
             };
             let font = &shaped.fonts[run.font_index];
-            let metrics = shaped.run_metrics(shaped_run_idx);
+            let metrics = shaped.run_metrics_kept(&mut cx.text().fonts, shaped_run_idx);
             let first_char = char_of(first_cluster.byte_range().start);
             let first_owner = owners.get(first_char).copied().unwrap_or(0);
             let style = &elements[first_owner].style;

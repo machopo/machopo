@@ -11,7 +11,7 @@ use crate::Page;
 const GREEN: Color = Color::rgb(0, 128, 0);
 
 fn px(px: f32) -> Size {
-    Size::LengthPercentage(LengthPercentage::Px(px))
+    Size::Px(px)
 }
 
 #[test]

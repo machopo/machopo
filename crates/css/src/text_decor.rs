@@ -38,8 +38,8 @@ pub enum SpecifiedThickness {
 }
 
 impl SpecifiedThickness {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        matches!(self, Self::Length(lp) if lp.uses_local_font_metric())
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        matches!(self, Self::Length(lp) if lp.any_unit(pred))
     }
 
     /// `auto | from-font | <length-percentage>`, negative ones too (used

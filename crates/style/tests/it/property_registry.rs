@@ -15,7 +15,7 @@ use style_resolver::{computed_value_with_registry, custom_property_names_with_re
 use crate::{Page, attach_shadow};
 
 fn px(v: f32) -> Size {
-    Size::LengthPercentage(LengthPercentage::Px(v))
+    Size::Px(v)
 }
 
 #[test]

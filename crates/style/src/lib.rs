@@ -107,7 +107,7 @@ use selectors::matching::{
 use style_resolver::animation_style::{self, Recascade, Restyle, StyleChange, Timeline};
 use style_resolver::cascade::{
     Block, BlockSource, Blocks, CascadeFonts, CascadePriority, Environment, MatchedPropertiesCache,
-    cascade_highlight, push_block, push_presentational_hints,
+    all_longhands, cascade_highlight, push_block, push_presentational_hints,
 };
 
 use crate::bloom::StyleBloom;
@@ -166,6 +166,12 @@ pub struct ExplainedRule {
     /// The indexes of its selectors the element matches.
     pub matching_selectors: Vec<usize>,
 }
+
+/// Sentinel `Environment::font_generation` used while a document has no
+/// font-metric or root-font-metric unit usage (`ch`/`ex`/`cap`/`ic`/`lh` under
+/// `normal`, or `r*`), so lazy font loading during layout/paint never flushes
+/// `MatchedPropertiesCache` or `KeyframeSource` on pages without those units.
+const UNUSED_FONT_GENERATION: (u64, u64) = (u64::MAX, u64::MAX);
 
 /// A document's style (Blink's `StyleEngine` and `StyleResolver`): its
 /// sheets, what the cascade shares between elements, and the frame's
@@ -1180,15 +1186,20 @@ impl StyleEngine {
             (Some(root_style), false, None) => RootFontMetrics::fallback(root_style.font.size),
             (None, _, _) => initial_root_font,
         };
+        let was_font_metrics_used = self.font_metrics_used || self.root_font_metrics_used;
         let env = Environment {
             viewport: self.viewport,
             system_colors: self.system_colors,
             link_colors,
             root_font,
-            font_generation,
+            font_generation: if was_font_metrics_used {
+                font_generation
+            } else {
+                UNUSED_FONT_GENERATION
+            },
             property_registry_generation: self.property_registry.generation(),
         };
-        self.matched_properties.sync_environment(env);
+        self.matched_properties.sync_environment(&env);
         let cache = std::mem::take(&mut self.matched_properties);
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
@@ -1270,7 +1281,7 @@ impl StyleEngine {
             font_metrics_used: self.font_metrics_used,
             root_font_metrics_used: self.root_font_metrics_used,
             containers: &mut self.containers,
-            active_containers: smallvec::SmallVec::new(),
+            active_containers: Vec::new(),
             pseudo_self_container: None,
             has_style_container_queries,
             has_style_inherit_queries,
@@ -1454,6 +1465,10 @@ impl StyleEngine {
         walk.match_caches.clear();
         self.match_caches = walk.match_caches;
         self.matched_properties = walk.cache;
+        if !was_font_metrics_used && (self.font_metrics_used || self.root_font_metrics_used) {
+            self.matched_properties
+                .adopt_font_generation(font_generation);
+        }
         self.flat_arena = walk.flat_arena;
         if self.names_stale {
             self.give_names(cx, document);
@@ -1587,8 +1602,7 @@ impl StyleEngine {
             }
             at = cx.flat_tree_parent(node);
         }
-        let mut ancestors_above: smallvec::SmallVec<[container::ActiveContainer; 8]> =
-            smallvec::SmallVec::new();
+        let mut ancestors_above: Vec<container::ActiveContainer> = Vec::new();
         let mut parent_rendered = true;
         let mut parent_layout_style: Arc<ComputedStyle> = self.initial.clone();
         for &anc in ancestors.iter().rev() {
@@ -1626,12 +1640,17 @@ impl StyleEngine {
             (Some(rs), false, None) => RootFontMetrics::fallback(rs.font.size),
             (None, _, _) => initial_root_font,
         };
+        let was_font_metrics_used = self.font_metrics_used || self.root_font_metrics_used;
         let env = Environment {
             viewport: self.viewport,
             system_colors: self.system_colors,
             link_colors: self.link_colors,
             root_font,
-            font_generation,
+            font_generation: if was_font_metrics_used {
+                font_generation
+            } else {
+                UNUSED_FONT_GENERATION
+            },
             property_registry_generation: self.property_registry.generation(),
         };
 
@@ -1653,7 +1672,7 @@ impl StyleEngine {
             let mut eval_cx = container::EvalContext {
                 cx,
                 token: Some(&*token),
-                env,
+                env: &env,
                 font_metrics: font_lookup,
                 root_style: existing_root.as_deref(),
                 property_registry: &self.property_registry,
@@ -1729,7 +1748,7 @@ impl StyleEngine {
             .to_active(element_id);
 
         let initial = &self.initial;
-        self.matched_properties.sync_environment(env);
+        self.matched_properties.sync_environment(&env);
         let cache = std::mem::take(&mut self.matched_properties);
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
@@ -1913,6 +1932,10 @@ impl StyleEngine {
         walk.match_caches.clear();
         self.match_caches = walk.match_caches;
         self.matched_properties = walk.cache;
+        if !was_font_metrics_used && (self.font_metrics_used || self.root_font_metrics_used) {
+            self.matched_properties
+                .adopt_font_generation(font_generation);
+        }
         self.flat_arena = walk.flat_arena;
         if self.names_stale {
             self.give_names(cx, document);
@@ -1982,7 +2005,7 @@ impl StyleEngine {
             property_registry_generation: self.property_registry.generation(),
         };
         let mut cache = MatchedPropertiesCache::default();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
         let shadow_changes = rustc_hash::FxHashMap::default();
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
@@ -2064,7 +2087,7 @@ impl StyleEngine {
             font_metrics_used: false,
             root_font_metrics_used: false,
             containers: &mut containers,
-            active_containers: smallvec::SmallVec::new(),
+            active_containers: Vec::new(),
             pseudo_self_container: None,
             has_style_container_queries: false,
             has_style_inherit_queries: false,
@@ -2256,7 +2279,7 @@ impl StyleEngine {
             property_registry_generation: self.property_registry.generation(),
         };
         let mut cache = MatchedPropertiesCache::default();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
         let shadow_changes = rustc_hash::FxHashMap::default();
         let bloom = self.bloom.take().unwrap_or_else(StyleBloom::new);
         debug_assert!(bloom.is_empty());
@@ -2335,7 +2358,7 @@ impl StyleEngine {
             font_metrics_used: false,
             root_font_metrics_used: false,
             containers: &mut self.containers,
-            active_containers: smallvec::SmallVec::new(),
+            active_containers: Vec::new(),
             pseudo_self_container: None,
             has_style_container_queries: false,
             has_style_inherit_queries: false,
@@ -2387,9 +2410,9 @@ impl StyleEngine {
             parent,
             layout_parent: initial,
             is_root: false,
-            env,
+            env: &env,
             control: None,
-            applies: |_| true,
+            applies: all_longhands,
             shared_parent: None,
             blocking_wheel: cx.has_own_blocking_wheel_listener(element),
             inert: None,
@@ -3548,7 +3571,7 @@ struct Walk<'s, 'a, 'gc> {
     /// Per-container state borrowed mutably from `StyleEngine`.
     containers: &'s mut rustc_hash::FxHashMap<NodeId, container::ContainerState>,
     /// Flat-tree ancestor query containers currently in scope.
-    active_containers: smallvec::SmallVec<[container::ActiveContainer; 8]>,
+    active_containers: Vec<container::ActiveContainer>,
     /// Optional container entry for the element itself when evaluating its own
     /// pseudo-elements (`explain`, `backdrop_style_for`, `verify`).
     pseudo_self_container: Option<container::ActiveContainer>,
@@ -4364,6 +4387,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 author: self.author,
                 svg_table,
                 has_seen_animations,
+                has_containers: !self.containers.is_empty(),
                 moved: parents.moved,
             },
             &mut arena,
@@ -4386,9 +4410,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             && let Some(root_style) = &self.root_style
         {
             self.env.root_font = compute_root_font(root_style, self.font_metrics);
-            self.cache.sync_environment(self.env);
+            self.cache.sync_environment(&self.env);
         }
-        arena.prepare_scratches(num_threads, self.env);
+        arena.prepare_scratches(num_threads, &self.env);
         let name_snapshot = names::snapshot();
         let author_refs: smallvec::SmallVec<[parallel::ParallelAuthorIndex<'_>; 8]> = self
             .author
@@ -4398,7 +4422,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let shared = parallel::ParallelShared {
             ua: self.ua,
             author: &author_refs,
-            env: self.env,
+            env: &self.env,
             initial: self.initial,
             is_html_document: self.is_html_document,
             quirks: self.quirks,
@@ -4460,7 +4484,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         #[cfg(debug_assertions)]
         let mut verify_cache = {
             let mut c = MatchedPropertiesCache::default();
-            c.sync_environment(self.env);
+            c.sync_environment(&self.env);
             c
         };
         let mut w = 0usize;
@@ -4782,7 +4806,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // A delegated sibling earlier in Phase 3c may have lazily resolved
         // `self.env.root_font` (switching `resolved: false -> true`). Sync
         // `verify_cache` before swapping it in.
-        verify_cache.sync_environment(self.env);
+        verify_cache.sync_environment(&self.env);
         std::mem::swap(&mut self.cache, verify_cache);
 
         let inline = self.cx.inline_style(node);
@@ -5082,11 +5106,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }
         // What it had: whether its style changes (the same `Arc` if not).
         let before = existing.as_ref().map(Arc::as_ptr);
-        let old_for_container = existing.clone();
-        let (mut style, inherited) = match existing {
+        let (mut style, inherited, old_for_container) = match existing {
             Some(style) if !own && moved_on => {
                 let sampled = self.sample_animations(element, style, token);
-                (sampled, false)
+                (sampled, false, None)
             }
             Some(style) if !own => {
                 if self.has_debug_verify(element)
@@ -5095,7 +5118,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 {
                     self.verify(element, parents, &style, token);
                 }
-                (style, false)
+                (style, false, None)
             }
             existing => {
                 let is_root = element_is_root(self.cx, element);
@@ -5143,24 +5166,23 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 {
                     subtree = true;
                 }
-                (style, differs)
+                (style, differs, old)
             }
         };
         self.cx.clear_style_flags(element);
         let unit_flags = self.element_unit_flags(element, Some(&style), token);
-        let has_anim = self.cx.element_has_animations(element);
-        if unit_flags.has_viewport() || has_anim {
+        if unit_flags.has_viewport() {
             self.viewport_used = true;
         }
-        if unit_flags.has_font_metric() || has_anim {
+        if unit_flags.has_font_metric() {
             self.font_metrics_used = true;
         }
-        if unit_flags.has_root_font_metric() || has_anim {
+        if unit_flags.has_root_font_metric() {
             self.root_font_metrics_used = true;
         }
         let id = self.cx.node_id(element);
         let is_container = container::is_container_style(&style);
-        let was_container = self.containers.contains_key(&id);
+        let was_container = !self.containers.is_empty() && self.containers.contains_key(&id);
         if !is_container && was_container {
             self.containers.remove(&id);
             subtree = true;
@@ -5321,7 +5343,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         let mut eval_cx = container::EvalContext {
                             cx: self.cx,
                             token: Some(&*token),
-                            env: self.env,
+                            env: &self.env,
                             font_metrics: self.font_metrics,
                             root_style: self.root_style.as_deref(),
                             property_registry: self.property_registry,
@@ -5412,7 +5434,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     let mut eval_cx = container::EvalContext {
                         cx: self.cx,
                         token: Some(&*token),
-                        env: self.env,
+                        env: &self.env,
                         font_metrics: self.font_metrics,
                         root_style: self.root_style.as_deref(),
                         property_registry: self.property_registry,
@@ -5894,9 +5916,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         flags
     }
 
-    /// Whether `style` (`element`'s) or one of its pseudo-elements' uses
-    /// viewport units, or it has animations (whose keyframes may: their
-    /// values are cascaded as they are sampled).
+    /// Whether `style` (`element`'s), its pseudo-elements', or its animations'
+    /// keyframes/transitions use viewport units.
     fn uses_viewport(
         &self,
         element: NodeRef<'gc>,
@@ -5905,11 +5926,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     ) -> bool {
         self.element_unit_flags(element, style, token)
             .has_viewport()
-            || self.cx.element_has_animations(element)
     }
 
-    /// Whether `style` (`element`'s) or one of its pseudo-elements' uses
-    /// font-metric or root-font-metric units, or it has animations.
+    /// Whether `style` (`element`'s), its pseudo-elements', or its animations'
+    /// keyframes/transitions use font-metric or root-font-metric units.
     fn uses_font_metrics(
         &self,
         element: NodeRef<'gc>,
@@ -5917,9 +5937,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         token: &LocalToken,
     ) -> bool {
         let flags = self.element_unit_flags(element, style, token);
-        flags.has_font_metric()
-            || flags.has_root_font_metric()
-            || self.cx.element_has_animations(element)
+        flags.has_font_metric() || flags.has_root_font_metric()
     }
 
     /// Marks to be styled again every earlier element sibling of
@@ -6188,7 +6206,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 property_registry: self.active_property_registry(),
             };
             let (highlight, variables) =
-                cascade_highlight(selection, style, inherited, self.env, selection_fonts);
+                cascade_highlight(selection, style, inherited, &self.env, selection_fonts);
             (Some(Arc::new(highlight)), variables)
         } else {
             (parent_style.rare_inherited.highlight.clone(), None)
@@ -6238,10 +6256,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             } {
                 continue;
             }
-            let applies = if marker {
+            let applies: fn(LonghandId) -> bool = if marker {
                 LonghandId::applies_to_marker
             } else {
-                |_| true
+                all_longhands
             };
             let pseudo_layout_parent = if backdrop {
                 self.initial
@@ -6269,7 +6287,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 parent: style,
                 layout_parent: pseudo_layout_parent,
                 is_root: false,
-                env: self.env,
+                env: &self.env,
                 control: None,
                 applies,
                 shared_parent: None,
@@ -6280,47 +6298,29 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 fonts: pseudo_fonts,
             };
             let mut pseudo_style = pseudo_cascade.cascade(None, None, Some(&mut self.cache));
-            if !self.env.root_font.resolved
-                && pseudo_style.has_root_font_metric_units()
-                && let Some(root_style) = &self.root_style
-            {
-                self.env.root_font = compute_root_font(root_style, self.font_metrics);
-                self.cache.sync_environment(self.env);
-            }
             if let Content::Items(items) = &pseudo_style.rare.content
                 && items
                     .iter()
                     .any(|item| matches!(item, ContentItem::Attr { .. }))
             {
-                let items = items
-                    .iter()
-                    .map(|item| match item {
-                        ContentItem::Attr { name, .. } => {
-                            let local = self.attribute_name(element, name);
-                            self.attr_names.push(names::intern(&local));
-                            ContentItem::Attr {
-                                name: name.clone(),
-                                value: self.attribute_text(element, &local).into(),
-                            }
-                        }
-                        other => other.clone(),
-                    })
-                    .collect();
+                let items =
+                    resolve_content_attr_items(self.cx, element, items, &mut self.attr_names);
                 Arc::make_mut(&mut pseudo_style).rare_mut().content = Content::Items(items);
             }
             let rendered = element_rendered
                 && pseudo_style.display != Display::None
                 && (marker || backdrop || pseudo_style.rare.content != Content::None);
             let old = old_pseudo.as_ref().and_then(|old| old.get(pseudo));
-            if self.cx.element_has_pseudo_animations(element)
+            let animated_now = self.cx.element_has_pseudo_animations(element)
                 || animation_style::may_start_change(
                     old,
                     &pseudo_style,
                     rendered,
                     moved,
                     self.registry_changed(),
-                )
-            {
+                    !self.property_registry.is_empty(),
+                );
+            if animated_now {
                 pseudo_style = self.animate(
                     element,
                     TargetChange {
@@ -6332,6 +6332,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     pseudo_style,
                     &pseudo_cascade,
                 );
+            }
+            if animated_now
+                && !self.has_animated_elements
+                && self.cx.element_has_animations(element)
+            {
+                self.has_animated_elements = true;
+            }
+            if !self.env.root_font.resolved
+                && pseudo_style.has_root_font_metric_units()
+                && let Some(root_style) = &self.root_style
+            {
+                self.env.root_font = compute_root_font(root_style, self.font_metrics);
+                self.cache.sync_environment(&self.env);
             }
             if pseudo_style.unit_flags.has_viewport() {
                 self.viewport_used = true;
@@ -6403,7 +6416,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// events queued in its document. The animations that leave it
     /// (canceled, replaced, done) stay off it while script holds them.
     fn animate(
-        &mut self,
+        &self,
         element: NodeRef<'gc>,
         target: TargetChange<'_>,
         base: Arc<ComputedStyle>,
@@ -6439,9 +6452,6 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 (style, sent, removed)
             })
         };
-        if !self.has_animated_elements && cx.element_has_animations(element) {
-            self.has_animated_elements = true;
-        }
         if !sent.is_empty() {
             cx.queue_animation_events(element, target.pseudo, sent);
         }
@@ -6941,13 +6951,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // The root's own `rem`/`r*` in `font-size` and `rlh` in `line-height`
         // must see the initial font metrics, never its previous computed style
         // (a root of `2rem` would double on every restyle).
-        let own_env = if is_root {
-            Environment {
+        let root_own_env;
+        let own_env: &Environment = if is_root {
+            root_own_env = Environment {
                 root_font: self.initial_root_font,
                 ..self.env
-            }
+            };
+            &root_own_env
         } else {
-            self.env
+            &self.env
         };
         let own_root_source = (!is_root && !self.env.root_font.resolved)
             .then(|| {
@@ -6973,7 +6985,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             is_root,
             env: own_env,
             control: form_control(self.cx, element),
-            applies: |_| true,
+            applies: all_longhands,
             shared_parent: Some(parent),
             blocking_wheel,
             inert,
@@ -6987,6 +6999,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let element_rendered = change
             .as_ref()
             .is_some_and(|change| change.rendered && style.display != Display::None);
+        let mut animated_own = false;
         let style = match &change {
             Some(change)
                 if self.cx.element_has_animations(element)
@@ -6996,8 +7009,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         element_rendered,
                         change.moved,
                         self.registry_changed(),
+                        !self.property_registry.is_empty(),
                     ) =>
             {
+                animated_own = true;
                 self.animate(
                     element,
                     TargetChange {
@@ -7012,12 +7027,16 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             }
             _ => style,
         };
+        if animated_own && !self.has_animated_elements && self.cx.element_has_animations(element) {
+            self.has_animated_elements = true;
+        }
         self.record_container_unit_usage(own_cq_used.get(), own_cq_inline, own_cq_block);
         // Once `:root` has its final style (including animations), update the
         // walk's `root_style` and `env.root_font`. Keep `env.root_font`
         // unresolved until a rule actually uses `rex`/`rcap`/`rch`/`ric`/`rlh`
         // so normal pages never trigger font loading during style.
-        let pseudo_env = if is_root {
+        let root_pseudo_env;
+        let pseudo_env: &Environment = if is_root {
             if change.is_some() {
                 self.root_style = Some(style.clone());
             }
@@ -7031,15 +7050,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             } else {
                 RootFontMetrics::fallback(style.font.size)
             };
-            let next_env = Environment {
+            root_pseudo_env = Environment {
                 root_font: next_root_font,
                 ..self.env
             };
-            if change.is_some() && self.env != next_env {
-                self.env = next_env;
-                self.cache.sync_environment(self.env);
+            if change.is_some() && self.env != root_pseudo_env {
+                self.env = root_pseudo_env;
+                self.cache.sync_environment(&self.env);
             }
-            next_env
+            &root_pseudo_env
         } else {
             if change.is_some()
                 && !self.env.root_font.resolved
@@ -7047,9 +7066,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 && let Some(root_style) = &self.root_style
             {
                 self.env.root_font = compute_root_font(root_style, self.font_metrics);
-                self.cache.sync_environment(self.env);
+                self.cache.sync_environment(&self.env);
             }
-            self.env
+            &self.env
         };
         // If this element establishes a query container, or stylesheets contain
         // `@container style(...)` queries, its pseudo-elements (including
@@ -7101,6 +7120,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 style.rare_mut().highlight_variables = variables;
             }
         }
+        let root_pseudo_env_opt = is_root.then_some(*pseudo_env);
         let mut pseudo_styles = PseudoStyles::default();
         let list_item = style.display == Display::ListItem;
         if list_item && !self.linear {
@@ -7132,10 +7152,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             } {
                 continue;
             }
-            let applies = if marker {
+            let applies: fn(LonghandId) -> bool = if marker {
                 LonghandId::applies_to_marker
             } else {
-                |_| true
+                all_longhands
             };
             // A `display: contents` element's pseudo-elements' boxes go where
             // its own would; `::backdrop` lives directly in the initial
@@ -7148,7 +7168,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             } else {
                 &*style
             };
-            let current_pseudo_env = if is_root { pseudo_env } else { self.env };
+            let current_pseudo_env: &Environment =
+                root_pseudo_env_opt.as_ref().unwrap_or(&self.env);
+            let use_pseudo_cache = root_pseudo_env_opt.as_ref().is_none_or(|e| *e == self.env);
             let pseudo_root_source = (!current_pseudo_env.root_font.resolved)
                 .then(|| {
                     self.root_style
@@ -7178,16 +7200,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 pseudo: Some(pseudo),
                 fonts: pseudo_fonts,
             };
-            let pseudo_cache = (current_pseudo_env == self.env).then_some(&mut self.cache);
+            let pseudo_cache = use_pseudo_cache.then_some(&mut self.cache);
             let mut pseudo_style = pseudo_cascade.cascade(None, None, pseudo_cache);
-            if change.is_some()
-                && !self.env.root_font.resolved
-                && pseudo_style.has_root_font_metric_units()
-                && let Some(root_style) = &self.root_style
-            {
-                self.env.root_font = compute_root_font(root_style, self.font_metrics);
-                self.cache.sync_environment(self.env);
-            }
             // `attr()`'s values are the element's: after the matched
             // properties cache, which shares the rest.
             if let Content::Items(items) = &pseudo_style.rare.content
@@ -7195,24 +7209,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     .iter()
                     .any(|item| matches!(item, ContentItem::Attr { .. }))
             {
-                let items = items
-                    .iter()
-                    .map(|item| match item {
-                        ContentItem::Attr { name, .. } => {
-                            let local = self.attribute_name(element, name);
-                            self.attr_names.push(names::intern(&local));
-                            ContentItem::Attr {
-                                name: name.clone(),
-                                value: self.attribute_text(element, &local).into(),
-                            }
-                        }
-                        other => other.clone(),
-                    })
-                    .collect();
+                let items =
+                    resolve_content_attr_items(self.cx, element, items, &mut self.attr_names);
                 Arc::make_mut(&mut pseudo_style).rare_mut().content = Content::Items(items);
             }
             // A `::before` or `::after` with no `content` has no box: as if
             // it were not there.
+            let mut animated_pseudo = false;
             if let Some(change) = &change {
                 let rendered = element_rendered
                     && pseudo_style.display != Display::None
@@ -7225,8 +7228,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         rendered,
                         change.moved,
                         self.registry_changed(),
+                        !self.property_registry.is_empty(),
                     )
                 {
+                    animated_pseudo = true;
                     pseudo_style = self.animate(
                         element,
                         TargetChange {
@@ -7239,6 +7244,20 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         &pseudo_cascade,
                     );
                 }
+            }
+            if animated_pseudo
+                && !self.has_animated_elements
+                && self.cx.element_has_animations(element)
+            {
+                self.has_animated_elements = true;
+            }
+            if change.is_some()
+                && !self.env.root_font.resolved
+                && pseudo_style.has_root_font_metric_units()
+                && let Some(root_style) = &self.root_style
+            {
+                self.env.root_font = compute_root_font(root_style, self.font_metrics);
+                self.cache.sync_environment(&self.env);
             }
             let slot = match pseudo {
                 PseudoId::Before => &mut pseudo_styles.before,
@@ -7411,25 +7430,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// names are there (Blink's `CSSAttrValue` lookup). Not an XHTML one,
     /// which machopo parses as HTML but Chrome as XML (`text/html` alone).
     fn attribute_name<'n>(&self, element: NodeRef<'gc>, name: &'n str) -> Cow<'n, str> {
-        let document = self.cx.document_of(element);
-        let html = self
-            .cx
-            .qualified_name(element)
-            .is_some_and(|qualified| qualified.namespace() == names::HTML_NAMESPACE)
-            && self.cx.is_html_document(document)
-            && *self.cx.document_content_type(document).to_str() == *"text/html";
-        if html && name.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(name)
-        }
+        element_attribute_name(self.cx, element, name)
     }
 
     fn attribute_text(&self, element: NodeRef<'gc>, name: &str) -> String {
-        self.cx
-            .attribute_value_ns(element, None, name)
-            .map(|value| value.borrow().to_str().into_owned())
-            .unwrap_or_default()
+        element_attribute_text(self.cx, element, name)
     }
 
     /// Each rule of `index` that `element` matches, for the element itself
@@ -7556,7 +7561,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                 let mut eval_cx = container::EvalContext {
                                     cx: self.cx,
                                     token,
-                                    env: self.env,
+                                    env: &self.env,
                                     font_metrics: self.font_metrics,
                                     root_style: self.root_style.as_deref(),
                                     property_registry: self.property_registry,
@@ -7610,7 +7615,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let active_containers = &self.active_containers;
         let pseudo_self_container = self.pseudo_self_container.as_ref();
         let record_container_cache = self.record_container_cache;
-        let eval_env = self.env;
+        let eval_env = &self.env;
         let eval_font_metrics = self.font_metrics;
         let eval_root_style = self.root_style.as_deref();
         let eval_property_registry = self.property_registry;
@@ -8080,4 +8085,50 @@ fn assert_tree_style_clean<'gc>(
 fn element_is_root<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> bool {
     cx.parent(element)
         .is_some_and(|parent| cx.kind(parent) == NodeKind::Document)
+}
+
+fn element_attribute_name<'n, 'gc>(
+    cx: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    name: &'n str,
+) -> Cow<'n, str> {
+    let document = cx.document_of(element);
+    let html = cx
+        .qualified_name(element)
+        .is_some_and(|qualified| qualified.namespace() == names::HTML_NAMESPACE)
+        && cx.is_html_document(document)
+        && *cx.document_content_type(document).to_str() == *"text/html";
+    if html && name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+fn element_attribute_text<'gc>(cx: &Cx<'_, 'gc>, element: NodeRef<'gc>, name: &str) -> String {
+    cx.attribute_value_ns(element, None, name)
+        .map(|value| value.borrow().to_str().into_owned())
+        .unwrap_or_default()
+}
+
+fn resolve_content_attr_items<'gc>(
+    cx: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    items: &[ContentItem],
+    attr_names: &mut Vec<dom::NameId>,
+) -> Arc<[ContentItem]> {
+    items
+        .iter()
+        .map(|item| match item {
+            ContentItem::Attr { name, .. } => {
+                let local = element_attribute_name(cx, element, name);
+                attr_names.push(names::intern(&local));
+                ContentItem::Attr {
+                    name: name.clone(),
+                    value: element_attribute_text(cx, element, &local).into(),
+                }
+            }
+            other => other.clone(),
+        })
+        .collect()
 }

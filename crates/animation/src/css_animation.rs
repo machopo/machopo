@@ -391,12 +391,13 @@ impl KeyframeEffect {
             style,
             easing: EasingFunction::Linear,
         };
+        let unit_flags = from.unit_flags.union(to.unit_flags);
         Self {
             source: None,
             declared: None,
             properties: vec![(property, vec![frame(0.0, from), frame(1.0, to)])],
             custom_properties: Vec::new(),
-            unit_flags: computed_style::UnitFlags::NONE,
+            unit_flags,
         }
     }
 
@@ -416,6 +417,7 @@ impl KeyframeEffect {
             value,
             easing: EasingFunction::Linear,
         };
+        let unit_flags = from_style.unit_flags.union(to_style.unit_flags);
         Self {
             source: None,
             declared: None,
@@ -428,7 +430,7 @@ impl KeyframeEffect {
                     frame(1.0, to_style, to_value),
                 ],
             }],
-            unit_flags: computed_style::UnitFlags::NONE,
+            unit_flags,
         }
     }
 
@@ -447,6 +449,12 @@ impl KeyframeEffect {
     /// An effect of no keyframes (an animation without an effect).
     pub fn empty() -> Self {
         Self::declared_only(Arc::default())
+    }
+
+    /// Environment-dependent unit flags referenced by any keyframe of this effect.
+    #[inline]
+    pub fn unit_flags(&self) -> computed_style::UnitFlags {
+        self.unit_flags
     }
 
     /// Whether style has to compute script's keyframes on an element whose

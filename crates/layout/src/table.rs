@@ -34,19 +34,19 @@ use computed_style::{
 use dom::{Cx, NodeRef, QualifiedName};
 use gfx::{PointF, SizeF};
 use taffy::{
-    AvailableSpace, AxisStaticPosition, LayoutInput, LayoutOutput, LayoutPartialTree, OofCandidate,
-    OofCandidates, OofPositioningArea, RequestedAxis, ResolveOrZero, RunMode, SizingMode,
-    compute_leaf_layout, compute_oof_layout,
+    AvailableSpace, AxisStaticPosition, LayoutInput, LayoutOutput, OofCandidate, OofCandidates,
+    OofPositioningArea, RequestedAxis, ResolveOrZero, RunMode, SizingMode, compute_leaf_layout,
+    compute_oof_layout,
 };
 
-use crate::inline::{AtomicInlines, Edge, InlineItem, relative_offset};
+use crate::inline::{Edge, InlineItem, relative_offset};
 use crate::logical::{
     BoxStrut, LogicalOffset, LogicalRect, LogicalSize, PhysicalSide, WritingModeConverter,
     start_sides, to_physical_delta,
 };
 use crate::{
     BoxRole, BoxTree, Child, CollapsedBorder, CollapsedBorders, ContentContext, LayoutBox,
-    LayoutRunner, TableColumn, border_rect, content_box_inset,
+    LayoutDriver, TableColumn, border_rect, content_box_inset,
 };
 
 /// The boxes of a table, by their `display`.
@@ -950,7 +950,7 @@ struct LaidOutCell {
     output: LayoutOutput,
 }
 
-impl LayoutRunner<'_, '_, '_> {
+impl BoxTree {
     /// Table `index`'s structure.
     fn grid(&self, index: usize) -> Grid {
         let parts = |of: usize, part: TablePart| -> Vec<usize> {
@@ -1120,14 +1120,16 @@ impl LayoutRunner<'_, '_, '_> {
             column_boxes,
         }
     }
+}
 
+trait TableLayoutDriver: LayoutDriver + Sized {
     /// Cell `index`'s widths for column sizing (Blink's
     /// `CreateCellInlineConstraint`): its content's min-content and
     /// max-content widths, its own `width` replacing the maximum (no
     /// narrower than the minimum), `min-width` and `max-width` holding
     /// them; a percentage `width` is kept as one.
     fn cell_constraint(&mut self, index: usize) -> CellConstraint {
-        let style = self.boxes[index].style.clone();
+        let style = self.tree().boxes[index].style.clone();
         // Its percentages (its padding's) of 0: the table's width isn't
         // known yet (Blink's); a `calc()`'s length counts.
         let mut content = |space| {
@@ -1158,36 +1160,46 @@ impl LayoutRunner<'_, '_, '_> {
         };
         let min_content = content(AvailableSpace::MinContent);
         let max_content = content(AvailableSpace::MaxContent);
-        let edge = self.cell_edge(index, 0.0);
+        let edge = self.tree().cell_edge(index, 0.0);
         let inset = edge.padding.left + edge.padding.right + edge.border.left + edge.border.right;
         let border_box = |px: f32| match style.box_data.box_sizing {
             BoxSizing::ContentBox => px + inset,
             BoxSizing::BorderBox => px.max(inset),
         };
-        let (width, percent) = match &style.box_data.width {
-            Size::LengthPercentage(v) if let Some(p) = percent_width(v) => (None, Some(p.max(0.0))),
-            Size::LengthPercentage(v) => (v.px().map(border_box), None),
-            _ => (None, None),
+        let (width, percent) = if let Some(p) = percent_width(&style.box_data.width) {
+            (None, Some(p.max(0.0)))
+        } else {
+            (style.box_data.width.px().map(border_box), None)
         };
         let min_width = match &style.box_data.min_width {
-            Size::LengthPercentage(v) => v.px().map(border_box),
+            Size::Px(px) => Some(border_box(*px)),
             Size::MinContent => Some(min_content),
             Size::MaxContent => Some(max_content),
             Size::FitContentLimit(v) => v
                 .px()
                 .map(|px| border_box(px).min(max_content).max(min_content)),
-            Size::Auto | Size::FitContent | Size::Stretch => None,
+            Size::Auto
+            | Size::FitContent
+            | Size::Stretch
+            | Size::Percent(_)
+            | Size::Calc { .. }
+            | Size::Expr(_) => None,
         };
         // A `max-width` under the `min-width` is the `min-width` (Blink's
         // `InlineSizesFromStyle`).
         let max_width = match &style.box_data.max_width {
-            MaxSize::LengthPercentage(v) => v.px().map(border_box),
+            MaxSize::Px(px) => Some(border_box(*px)),
             MaxSize::MinContent => Some(min_content),
             MaxSize::MaxContent => Some(max_content),
             MaxSize::FitContentLimit(v) => v
                 .px()
                 .map(|px| border_box(px).min(max_content).max(min_content)),
-            MaxSize::None | MaxSize::FitContent | MaxSize::Stretch => None,
+            MaxSize::None
+            | MaxSize::FitContent
+            | MaxSize::Stretch
+            | MaxSize::Percent(_)
+            | MaxSize::Calc { .. }
+            | MaxSize::Expr(_) => None,
         }
         .map(|max| max.max(min_width.unwrap_or(0.0)));
         let mut min = min_content.max(min_width.unwrap_or(0.0));
@@ -1214,7 +1226,8 @@ impl LayoutRunner<'_, '_, '_> {
             .iter()
             .zip(&grid.defs)
             .map(|(&starts, def)| {
-                let mut column = def.map_or_else(Column::default, |def| self.defined_column(def));
+                let mut column =
+                    def.map_or_else(Column::default, |def| self.tree().defined_column(def));
                 column.mergeable = !starts && column.max == 0.0 && column.percent.is_none();
                 column
             })
@@ -1247,7 +1260,9 @@ impl LayoutRunner<'_, '_, '_> {
         }
         columns
     }
+}
 
+impl BoxTree {
     /// Where `grid`'s column groups and columns are, the groups first (they
     /// are painted under the columns), its columns at `locations` in the
     /// grid's content box, which is at `origin` in the table (`converter`
@@ -1302,7 +1317,7 @@ impl LayoutRunner<'_, '_, '_> {
         let own = &self.boxes[def.index].style.box_data.width;
         match (own, def.group) {
             (Size::Auto, Some(group)) => match &self.boxes[group].style.box_data.width {
-                width @ Size::LengthPercentage(v) if v.px().is_some() => width,
+                width @ Size::Px(_) => width,
                 _ => own,
             },
             _ => own,
@@ -1320,20 +1335,17 @@ impl LayoutRunner<'_, '_, '_> {
             collapsed: style.visibility == Visibility::Collapse,
             ..Column::default()
         };
-        if let Size::LengthPercentage(v) = &style.box_data.min_width
-            && let Some(px) = v.px().filter(|&px| px > 0.0)
-        {
+        if let Some(px) = style.box_data.min_width.px().filter(|&px| px > 0.0) {
             column.min = px;
             column.set = true;
         }
-        if let Size::LengthPercentage(v) = self.column_width(def) {
-            if let Some(px) = v.px().filter(|&px| px > 0.0) {
-                column.max = px.max(column.min);
-                column.constrained = true;
-                column.set = true;
-            } else if let Some(p) = percent_width(v).filter(|&p| p > 0.0) {
-                column.percent = Some(p);
-            }
+        let col_width = self.column_width(def);
+        if let Some(px) = col_width.px().filter(|&px| px > 0.0) {
+            column.max = px.max(column.min);
+            column.constrained = true;
+            column.set = true;
+        } else if let Some(p) = percent_width(col_width).filter(|&p| p > 0.0) {
+            column.percent = Some(p);
         }
         column
     }
@@ -1359,16 +1371,15 @@ impl LayoutRunner<'_, '_, '_> {
                     return column;
                 };
                 column.collapsed = self.boxes[def.index].style.visibility == Visibility::Collapse;
-                if let Size::LengthPercentage(v) = self.column_width(def) {
-                    if let Some(p) = percent_width(v) {
-                        column.percent = Some(p.max(0.0));
-                        *defined = true;
-                    } else if let Some(px) = v.px() {
-                        column.constrained = true;
-                        column.min = px.max(0.0);
-                        column.max = px.max(0.0);
-                        *defined = true;
-                    }
+                let col_width = self.column_width(def);
+                if let Some(p) = percent_width(col_width) {
+                    column.percent = Some(p.max(0.0));
+                    *defined = true;
+                } else if let Some(px) = col_width.px() {
+                    column.constrained = true;
+                    column.min = px.max(0.0);
+                    column.max = px.max(0.0);
+                    *defined = true;
                 }
                 column
             })
@@ -1389,55 +1400,55 @@ impl LayoutRunner<'_, '_, '_> {
             let edge = self.cell_edge(cell.index, 0.0);
             let inset =
                 edge.padding.left + edge.padding.right + edge.border.left + edge.border.right;
-            match &style.box_data.width {
-                Size::LengthPercentage(v) if let Some(p) = percent_width(v) => {
-                    // A spanning cell shares out its percentage, not its
-                    // padding (Blink's).
-                    let padding = match style.box_data.box_sizing {
-                        BoxSizing::ContentBox if span == 1 => inset,
-                        _ => 0.0,
-                    };
-                    for column in spanned {
-                        column.percent = Some(p.max(0.0) / span as f32);
-                        column.percent_padding = padding;
-                    }
+            if let Some(p) = percent_width(&style.box_data.width) {
+                // A spanning cell shares out its percentage, not its
+                // padding (Blink's).
+                let padding = match style.box_data.box_sizing {
+                    BoxSizing::ContentBox if span == 1 => inset,
+                    _ => 0.0,
+                };
+                for column in spanned {
+                    column.percent = Some(p.max(0.0) / span as f32);
+                    column.percent_padding = padding;
                 }
-                Size::LengthPercentage(v) if let Some(px) = v.px() => {
-                    let width = match style.box_data.box_sizing {
-                        BoxSizing::ContentBox => px + inset,
-                        BoxSizing::BorderBox => px.max(inset),
-                    };
-                    #[expect(
-                        clippy::arithmetic_side_effects,
-                        reason = "a cell spans a column at least"
-                    )]
-                    let each = ((width - spacing * (span - 1) as f32) / span as f32).max(0.0);
-                    for column in spanned {
-                        column.constrained = true;
-                        column.min = each;
-                        column.max = each;
-                    }
+            } else if let Some(px) = style.box_data.width.px() {
+                let width = match style.box_data.box_sizing {
+                    BoxSizing::ContentBox => px + inset,
+                    BoxSizing::BorderBox => px.max(inset),
+                };
+                #[expect(
+                    clippy::arithmetic_side_effects,
+                    reason = "a cell spans a column at least"
+                )]
+                let each = ((width - spacing * (span - 1) as f32) / span as f32).max(0.0);
+                for column in spanned {
+                    column.constrained = true;
+                    column.min = each;
+                    column.max = each;
                 }
-                _ => {}
             }
         }
         columns
     }
+}
 
+impl<D: LayoutDriver> TableLayoutDriver for D {}
+
+pub(crate) trait TableCompute: LayoutDriver + Sized {
     /// Lays table `index` out: a leaf to taffy, whose measure sizes the
     /// columns and, unless only its width is asked for, the rows, and,
     /// laid out for real, places its parts. The table's own `width`,
     /// `height` and their limits are worked out here, not by the leaf:
     /// the grid's content keeps a table from being narrower or shorter
     /// than it (css-tables 3, "Computing the table width").
-    pub(crate) fn compute_table(&mut self, index: usize, inputs: LayoutInput) -> LayoutOutput {
-        let style = self.boxes[index].style.clone();
-        let grid = self.grid(index);
+    fn compute_table(&mut self, index: usize, inputs: LayoutInput) -> LayoutOutput {
+        let style = self.tree().boxes[index].style.clone();
+        let grid = self.tree().grid(index);
         // Collapsed borders: each cell's are the half of its edges, the
         // table's the half of its outermost ones; the table has no padding
         // and no border spacing (css-tables 3; Blink's `TableBorders`).
         let borders = (style.rare_inherited.border_collapse == BorderCollapse::Collapse)
-            .then(|| self.table_borders(index, &grid));
+            .then(|| self.tree().table_borders(index, &grid));
         let rows = grid
             .sections
             .iter()
@@ -1448,11 +1459,11 @@ impl LayoutRunner<'_, '_, '_> {
                 let border = borders
                     .as_ref()
                     .map(|b| b.border(at, (cell.rowspan, cell.colspan)));
-                self.set_cell_border(cell.index, border);
+                self.tree_mut().set_cell_border(cell.index, border);
                 let layered = [section, row.index, cell.index]
                     .iter()
-                    .any(|&i| self.boxes[i].style.is_stacked());
-                let b = &mut self.boxes[cell.index];
+                    .any(|&i| self.tree().boxes[i].style.is_stacked());
+                let b = &mut self.tree_mut().boxes[cell.index];
                 let inside = border.is_some() && layered;
                 if b.background_inside_border != inside {
                     b.background_inside_border = inside;
@@ -1461,7 +1472,7 @@ impl LayoutRunner<'_, '_, '_> {
             }
         }
         // Its sizes are worked out here, not by the leaf.
-        let mut leaf_style = self.boxes[index].taffy_style.clone();
+        let mut leaf_style = self.tree().boxes[index].taffy_style.clone();
         leaf_style.size = taffy::Size::auto();
         leaf_style.min_size = taffy::Size::auto();
         leaf_style.max_size = taffy::Size::auto();
@@ -1482,7 +1493,8 @@ impl LayoutRunner<'_, '_, '_> {
         // layout"; Blink's `IsFixedTableLayout`).
         let fixed = style.table_layout == TableLayout::Fixed && style.box_data.width != Size::Auto;
         let columns = if fixed {
-            self.fixed_column_constraints(&grid, spacing.horizontal)
+            self.tree()
+                .fixed_column_constraints(&grid, spacing.horizontal)
         } else {
             self.column_constraints(&grid, spacing.horizontal)
         };
@@ -1528,6 +1540,14 @@ impl LayoutRunner<'_, '_, '_> {
             Some(px) => Some(px),
             None => base.map(|base| v.resolve(base)),
         };
+        let resolve_size = |v: &Size, base: Option<f32>| match v.px() {
+            Some(px) => Some(px),
+            None => base.and_then(|base| v.resolve(base)),
+        };
+        let resolve_max = |v: &MaxSize, base: Option<f32>| match v.px() {
+            Some(px) => Some(px),
+            None => base.and_then(|base| v.resolve(base)),
+        };
         let (parent_width, parent_height) = (inputs.parent_size.width, inputs.parent_size.height);
         let available_width = inputs.available_space.width.into_option();
         let fit_limit = |v: &LengthPercentage| {
@@ -1535,32 +1555,30 @@ impl LayoutRunner<'_, '_, '_> {
                 .map(|w| border_box(w, inset_x).min(intrinsic_max).max(table_min))
         };
         let css_width = match &style.box_data.width {
-            Size::LengthPercentage(v) => resolve(v, parent_width).map(|w| border_box(w, inset_x)),
             Size::MinContent => Some(table_min),
             Size::MaxContent => Some(intrinsic_max),
             Size::FitContentLimit(v) => fit_limit(v),
             Size::Stretch => available_width.map(|w| w.max(table_min)),
             Size::Auto | Size::FitContent => None,
+            other => resolve_size(other, parent_width).map(|w| border_box(w, inset_x)),
         };
         let min_width = match &style.box_data.min_width {
-            Size::LengthPercentage(v) => resolve(v, parent_width).map(|w| border_box(w, inset_x)),
             Size::MinContent => Some(table_min),
             Size::MaxContent => Some(intrinsic_max),
             Size::FitContent => available_width.map(|w| w.min(intrinsic_max).max(table_min)),
             Size::FitContentLimit(v) => fit_limit(v),
             Size::Stretch => available_width,
             Size::Auto => None,
+            other => resolve_size(other, parent_width).map(|w| border_box(w, inset_x)),
         };
         let max_width = match &style.box_data.max_width {
-            MaxSize::LengthPercentage(v) => {
-                resolve(v, parent_width).map(|w| border_box(w, inset_x))
-            }
             MaxSize::MinContent => Some(table_min),
             MaxSize::MaxContent => Some(intrinsic_max),
             MaxSize::FitContent => available_width.map(|w| w.min(intrinsic_max).max(table_min)),
             MaxSize::FitContentLimit(v) => fit_limit(v),
             MaxSize::Stretch => available_width,
             MaxSize::None => None,
+            other => resolve_max(other, parent_width).map(|w| border_box(w, inset_x)),
         };
         let stretch_height = || {
             let h = parent_height?;
@@ -1572,14 +1590,12 @@ impl LayoutRunner<'_, '_, '_> {
             Some((h - m(&style.surround.margin.top) - m(&style.surround.margin.bottom)).max(0.0))
         };
         let css_height = match &style.box_data.height {
-            Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
             Size::Stretch => stretch_height(),
-            _ => None,
+            other => resolve_size(other, parent_height).map(|h| border_box(h, inset_y)),
         };
         let min_height = match &style.box_data.min_height {
-            Size::LengthPercentage(v) => resolve(v, parent_height).map(|h| border_box(h, inset_y)),
             Size::Stretch => stretch_height(),
-            _ => None,
+            other => resolve_size(other, parent_height).map(|h| border_box(h, inset_y)),
         };
         let aspect_ratio = style.rare.aspect_ratio.layout_ratio();
         let (ratio_adj_x, ratio_adj_y) = if style.rare.aspect_ratio.uses_content_box()
@@ -1698,7 +1714,7 @@ impl LayoutRunner<'_, '_, '_> {
                             for cell in grid.cells() {
                                 let spanned = &columns[slots(cell.column, cell.colspan)];
                                 let hidden = spanned.iter().all(|c| c.collapsed);
-                                let b = &mut self.boxes[cell.index];
+                                let b = &mut self.tree_mut().boxes[cell.index];
                                 if b.hidden != hidden {
                                     b.hidden = hidden;
                                     b.needs_fragment = true;
@@ -1708,7 +1724,7 @@ impl LayoutRunner<'_, '_, '_> {
                             // layout of their own (Blink's
                             // `ClearNeedsLayout` of each column).
                             for column in &grid.column_boxes {
-                                let b = &mut self.boxes[column.index];
+                                let b = &mut self.tree_mut().boxes[column.index];
                                 b.needs_layout = false;
                                 b.needs_fragment = false;
                             }
@@ -1720,7 +1736,7 @@ impl LayoutRunner<'_, '_, '_> {
                             - layout.collapsed;
                     }
                     for &caption in &grid.captions {
-                        if self.boxes[caption].style.rare_inherited.caption_side == side {
+                        if self.tree().boxes[caption].style.rare_inherited.caption_side == side {
                             y += self.lay_out_caption(
                                 caption,
                                 writing_direction,
@@ -1757,8 +1773,12 @@ impl LayoutRunner<'_, '_, '_> {
                 y: at.y + placed.by.y,
             };
             match &placed.edge {
-                Some(edge) => self.place(placed.index, location, placed.size, edge),
-                None => self.set_part_layout(placed.index, location, placed.size),
+                Some(edge) => self
+                    .tree_mut()
+                    .place(placed.index, location, placed.size, edge),
+                None => self
+                    .tree_mut()
+                    .set_part_layout(placed.index, location, placed.size),
             }
             let mut theirs = placed.candidates;
             theirs.translate(location);
@@ -1766,22 +1786,27 @@ impl LayoutRunner<'_, '_, '_> {
         }
         let (table_columns, collapsed_borders) = match placed_columns {
             Some((locations, origin)) => (
-                self.table_columns(&grid, &locations, origin, &converter),
+                self.tree()
+                    .table_columns(&grid, &locations, origin, &converter),
                 borders.as_ref().map(|borders| {
-                    Arc::new(self.collapsed_borders(borders, &grid, &locations, origin, &converter))
+                    Arc::new(
+                        self.tree()
+                            .collapsed_borders(borders, &grid, &locations, origin, &converter),
+                    )
                 }),
             ),
             None => (Vec::new(), None),
         };
-        self.boxes[index].table_baseline = baseline;
-        self.boxes[index].table_columns = table_columns;
-        self.boxes[index].collapsed_border = table_border;
-        self.boxes[index].collapsed_borders = collapsed_borders;
+        let b = &mut self.tree_mut().boxes[index];
+        b.table_baseline = baseline;
+        b.table_columns = table_columns;
+        b.collapsed_border = table_border;
+        b.collapsed_borders = collapsed_borders;
         // Its own out-of-flow children, at the start of its content box.
-        let children = self.boxes[index].children.clone();
+        let children = self.tree().boxes[index].children.clone();
         for (order, &child) in children.iter().enumerate() {
-            if self.boxes[usize::from(child)].style.is_out_of_flow() {
-                candidates.push(self.static_candidate(
+            if self.tree().boxes[usize::from(child)].style.is_out_of_flow() {
+                candidates.push(self.tree().static_candidate(
                     index,
                     child,
                     order,
@@ -1810,7 +1835,11 @@ impl LayoutRunner<'_, '_, '_> {
         });
         output
     }
+}
 
+impl<D: LayoutDriver> TableCompute for D {}
+
+trait TableGridLayout: LayoutDriver + Sized {
     /// Lays caption `index` out as wide as its table, `width`, at `y` along
     /// its block direction (placed there if laid out for real, in
     /// `pending`, with the out-of-flow boxes it passes up), and returns its
@@ -1824,7 +1853,7 @@ impl LayoutRunner<'_, '_, '_> {
         pending: Option<&mut Vec<Pending>>,
     ) -> f32 {
         let perform = pending.is_some();
-        let style = self.boxes[index].style.clone();
+        let style = self.tree().boxes[index].style.clone();
         // `auto` margins are 0.
         let edge = Edge::of(&style, width);
         let m = edge.margin;
@@ -1872,37 +1901,6 @@ impl LayoutRunner<'_, '_, '_> {
         output.size.height + m.top + m.bottom
     }
 
-    /// Gives table part `index` its place and size, and `edge`'s padding
-    /// and border (no margins but a caption's): its fragment is made
-    /// again if they changed.
-    fn place(
-        &mut self,
-        index: usize,
-        location: taffy::Point<f32>,
-        size: taffy::Size<f32>,
-        edge: &Edge,
-    ) {
-        let rect = |s: computed_style::Sides<f32>| taffy::Rect {
-            top: s.top,
-            right: s.right,
-            bottom: s.bottom,
-            left: s.left,
-        };
-        let b = &mut self.boxes[index];
-        let layout = taffy::Layout {
-            location,
-            size,
-            padding: rect(edge.padding),
-            border: rect(edge.border),
-            margin: rect(edge.margin),
-            ..b.layout
-        };
-        if layout != b.layout {
-            b.layout = layout;
-            b.needs_fragment = true;
-        }
-    }
-
     /// Lays out `grid`'s rows and cells in its columns, `locations` in its
     /// content box, `width` wide (Blink's `ComputeRowBlockSize` and
     /// `TableLayoutAlgorithm::GenerateFragment`): each row as tall as its
@@ -1948,15 +1946,12 @@ impl LayoutRunner<'_, '_, '_> {
         let mut sections = Vec::with_capacity(grid.sections.len());
         // Each row group's own fixed `height` (a percentage only takes
         // what the table's `height` leaves, below).
-        let own_height = |tree: &Self, index: usize| match &tree.boxes[index].style.box_data.height
-        {
-            Size::LengthPercentage(v) => v.px(),
-            _ => None,
-        };
+        let own_height =
+            |tree: &BoxTree, index: usize| tree.boxes[index].style.box_data.height.px();
         for section in &grid.sections {
             let mut rows = self.row_heights(section, locations, cell_basis, spacing);
             // Its own `height` is a minimum, spread over its rows.
-            if let Some(px) = own_height(self, section.index) {
+            if let Some(px) = own_height(self.tree(), section.index) {
                 if rows.heights.is_empty() {
                     rows.empty_height = px;
                 } else {
@@ -1995,15 +1990,15 @@ impl LayoutRunner<'_, '_, '_> {
         let mut content = content;
         if definite {
             for (section, rows) in grid.sections.iter().zip(sections.iter_mut()) {
-                let Size::LengthPercentage(v) = &self.boxes[section.index].style.box_data.height
-                else {
-                    continue;
-                };
-                if v.px().is_some() {
+                let height_style = &self.tree().boxes[section.index].style.box_data.height;
+                if !height_style.has_percent() {
                     continue;
                 }
+                let Some(resolved) = height_style.resolve(min_height) else {
+                    continue;
+                };
                 let have = section_height(&rows.heights, spacing) + rows.empty_height;
-                let grow = (v.resolve(min_height) - have).min(min_height - content);
+                let grow = (resolved - have).min(min_height - content);
                 if grow <= 0.0 {
                     continue;
                 }
@@ -2024,20 +2019,21 @@ impl LayoutRunner<'_, '_, '_> {
                 .sections
                 .iter()
                 .zip(&sections)
-                .map(
-                    |(section, rows)| match &self.boxes[section.index].style.box_data.height {
-                        Size::LengthPercentage(v) if v.px().is_none() => 2,
-                        Size::LengthPercentage(_) => 1,
+                .map(|(section, rows)| {
+                    match &self.tree().boxes[section.index].style.box_data.height {
+                        v if v.has_percent() => 2,
+                        Size::Px(_) => 1,
                         _ if rows.constrained.iter().any(|&c| c) => 1,
                         _ => 0,
-                    },
-                )
+                    }
+                })
                 .collect();
             let bodies: Vec<bool> = grid
                 .sections
                 .iter()
                 .map(|s| {
-                    self.boxes[s.index].style.display == Display::Table(TableDisplay::RowGroup)
+                    self.tree().boxes[s.index].style.display
+                        == Display::Table(TableDisplay::RowGroup)
                 })
                 .collect();
             let lowest = tier.iter().copied().min().unwrap_or(0);
@@ -2071,12 +2067,14 @@ impl LayoutRunner<'_, '_, '_> {
             .sections
             .iter()
             .map(|section| {
-                let group = self.boxes[section.index].style.visibility == Visibility::Collapse;
+                let group =
+                    self.tree().boxes[section.index].style.visibility == Visibility::Collapse;
                 section
                     .rows
                     .iter()
                     .map(|row| {
-                        group || self.boxes[row.index].style.visibility == Visibility::Collapse
+                        group
+                            || self.tree().boxes[row.index].style.visibility == Visibility::Collapse
                     })
                     .collect()
             })
@@ -2132,7 +2130,7 @@ impl LayoutRunner<'_, '_, '_> {
                 )]
                 let b = lineless[r].map_or(b, |i| {
                     let laid = &cells[i].laid;
-                    let layout = &self.boxes[laid.cell.index].layout;
+                    let layout = &self.tree().boxes[laid.cell.index].layout;
                     heights[slots(r, laid.cell.rowspan)].iter().sum::<f32>()
                         + spacing * (laid.cell.rowspan - 1) as f32
                         - layout.padding.bottom
@@ -2186,8 +2184,8 @@ impl LayoutRunner<'_, '_, '_> {
                         LogicalOffset::new(0.0, row_y[r]),
                         SizeF::new(size.width, size.height),
                     );
-                    let location = self.place_part(row.index, at, size, row_width);
-                    self.boxes[row.index].hidden = collapsed[r];
+                    let location = self.tree_mut().place_part(row.index, at, size, row_width);
+                    self.tree_mut().boxes[row.index].hidden = collapsed[r];
                     let mut unclaimed = self.claim_out_of_flow(row.index, row_candidates, size);
                     unclaimed.translate(location);
                     section_candidates.append(&mut unclaimed);
@@ -2201,7 +2199,7 @@ impl LayoutRunner<'_, '_, '_> {
                         origin.block_offset + y,
                     ),
                     size: section_size,
-                    by: relative_offset(&self.boxes[section.index].style, width, None),
+                    by: relative_offset(&self.tree().boxes[section.index].style, width, None),
                     edge: None,
                     candidates,
                 });
@@ -2246,17 +2244,18 @@ impl LayoutRunner<'_, '_, '_> {
         definite: bool,
     ) -> OofCandidates {
         let index = laid.cell.index;
-        let style = self.boxes[index].style.clone();
+        let style = self.tree().boxes[index].style.clone();
         let definite = definite || laid.css_height > 0.0;
-        let percent_children = definite && self.boxes[index].children.iter().any(|&child| {
-            let style = &self.boxes[usize::from(child)].style;
-            !style.is_out_of_flow()
-                && (matches!(style.box_data.height, Size::Stretch)
-                    || matches!(&style.box_data.height, Size::LengthPercentage(v) if v.has_percent())
-                    || matches!(style.box_data.min_height, Size::Stretch)
-                    || matches!(&style.box_data.min_height, Size::LengthPercentage(v) if v.has_percent())
-                    || matches!(style.box_data.max_height, MaxSize::Stretch))
-        });
+        let percent_children = definite
+            && self.tree().boxes[index].children.iter().any(|&child| {
+                let style = &self.tree().boxes[usize::from(child)].style;
+                !style.is_out_of_flow()
+                    && (matches!(style.box_data.height, Size::Stretch)
+                        || style.box_data.height.has_percent()
+                        || matches!(style.box_data.min_height, Size::Stretch)
+                        || style.box_data.min_height.has_percent()
+                        || matches!(style.box_data.max_height, MaxSize::Stretch))
+            });
         let narrowed;
         let laid = if cell_width != laid.width {
             narrowed = self.lay_out_cell(laid.cell, cell_width, width);
@@ -2314,9 +2313,9 @@ impl LayoutRunner<'_, '_, '_> {
         };
         let edge = Edge {
             margin: computed_style::Sides::all(0.0),
-            ..self.cell_edge(index, width)
+            ..self.tree().cell_edge(index, width)
         };
-        self.place(
+        self.tree_mut().place(
             index,
             location,
             taffy::Size {
@@ -2325,18 +2324,19 @@ impl LayoutRunner<'_, '_, '_> {
             },
             &edge,
         );
-        self.shift_content(index, shift);
+        self.tree_mut().shift_content(index, shift);
         let mut theirs = match output {
             Some(mut output) => output.oof_candidates.take(),
             None => laid.output.oof_candidates.clone(),
         };
         // The static positions move with the content they follow; in a
         // cell with nothing in flow, they stay at its top (Blink's).
-        let b = &self.boxes[index];
+        let tree = self.tree();
+        let b = &tree.boxes[index];
         let in_flow = b.inline.as_ref().is_some_and(|inline| inline.has_content())
             || b.children
                 .iter()
-                .any(|&child| !self.boxes[usize::from(child)].style.is_out_of_flow());
+                .any(|&child| !tree.boxes[usize::from(child)].style.is_out_of_flow());
         let moved = to_physical_delta(
             style.writing_direction(),
             LogicalOffset::new(0.0, if in_flow { shift } else { 0.0 }),
@@ -2346,46 +2346,6 @@ impl LayoutRunner<'_, '_, '_> {
             y: location.y + moved.y,
         });
         theirs
-    }
-
-    /// Gives row group or row `index` its place, `at` moved by its own
-    /// `position: relative` (in a containing block `width` wide), and its
-    /// `size`, and returns the place. Its fragment is made again: its cells
-    /// or rows may have moved.
-    fn place_part(
-        &mut self,
-        index: usize,
-        at: PointF,
-        size: taffy::Size<f32>,
-        width: f32,
-    ) -> taffy::Point<f32> {
-        let by = relative_offset(&self.boxes[index].style, width, None);
-        let location = taffy::Point {
-            x: at.x + by.x,
-            y: at.y + by.y,
-        };
-        self.set_part_layout(index, location, size);
-        location
-    }
-
-    /// Gives row group or row `index` its `location` and `size`: no
-    /// padding, border or margins. Its fragment is made again.
-    fn set_part_layout(
-        &mut self,
-        index: usize,
-        location: taffy::Point<f32>,
-        size: taffy::Size<f32>,
-    ) {
-        let b = &mut self.boxes[index];
-        b.layout = taffy::Layout {
-            location,
-            size,
-            padding: taffy::Rect::zero(),
-            border: taffy::Rect::zero(),
-            margin: taffy::Rect::zero(),
-            ..b.layout
-        };
-        b.needs_fragment = true;
     }
 
     /// The heights of `section`'s rows (Blink's `ComputeRowBlockSize`):
@@ -2406,11 +2366,8 @@ impl LayoutRunner<'_, '_, '_> {
         let mut lineless = Vec::with_capacity(section.rows.len());
         let mut cells = Vec::new();
         for (r, row) in section.rows.iter().enumerate() {
-            let row_style = self.boxes[row.index].style.clone();
-            let own = match &row_style.box_data.height {
-                Size::LengthPercentage(v) => v.px(),
-                _ => None,
-            };
+            let row_style = self.tree().boxes[row.index].style.clone();
+            let own = row_style.box_data.height.px();
             // A fixed height, its own or a cell's, constrains it (Blink's
             // `TableTypes::Row::is_constrained`): it takes more height only
             // when no other row can.
@@ -2424,7 +2381,7 @@ impl LayoutRunner<'_, '_, '_> {
                 let laid = self.lay_out_cell(cell, cell_width, width);
                 let needs = laid.content_height.max(laid.css_height);
                 let aligned = !matches!(
-                    self.boxes[cell.index].style.box_data.vertical_align,
+                    self.tree().boxes[cell.index].style.box_data.vertical_align,
                     VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom
                 );
                 // Below the baseline, its content: its `height` makes the
@@ -2522,8 +2479,8 @@ impl LayoutRunner<'_, '_, '_> {
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
             },
         );
-        let style = self.boxes[index].style.clone();
-        let edge = self.cell_edge(index, table_width);
+        let style = self.tree().boxes[index].style.clone();
+        let edge = self.tree().cell_edge(index, table_width);
         let (p, b) = (edge.padding, edge.border);
         // Its padding and border first: its lines are placed inside them.
         {
@@ -2533,24 +2490,26 @@ impl LayoutRunner<'_, '_, '_> {
                 bottom: s.bottom,
                 left: s.left,
             };
-            let layout = &mut self.boxes[index].layout;
+            let layout = &mut self.tree_mut().boxes[index].layout;
             layout.padding = rect(p);
             layout.border = rect(b);
             layout.margin = taffy::Rect::zero();
         }
         let content_height = output.size.height;
         let inset_y = p.top + p.bottom + b.top + b.bottom;
-        let css_height = match &style.box_data.height {
-            Size::LengthPercentage(v) => v.px().map_or(0.0, |px| match style.box_data.box_sizing {
-                BoxSizing::ContentBox => px + inset_y,
-                BoxSizing::BorderBox => px.max(inset_y),
-            }),
-            _ => 0.0,
-        };
+        let css_height =
+            style
+                .box_data
+                .height
+                .px()
+                .map_or(0.0, |px| match style.box_data.box_sizing {
+                    BoxSizing::ContentBox => px + inset_y,
+                    BoxSizing::BorderBox => px.max(inset_y),
+                });
         // Without a line, the bottom of its content box as laid out, not
         // at its `height` (Blink's: the row's baseline isn't pushed down).
-        let shift = self.boxes[index].content_shift;
-        let line = self.first_line(index).map(|line| line.y - shift);
+        let shift = self.tree().boxes[index].content_shift;
+        let line = self.tree().first_line(index).map(|line| line.y - shift);
         let baseline = line.unwrap_or(content_height - p.bottom - b.bottom);
         LaidOutCell {
             cell,
@@ -2562,9 +2521,112 @@ impl LayoutRunner<'_, '_, '_> {
             output,
         }
     }
+
+    /// Lays out the out-of-flow boxes among `candidates` that row group or
+    /// row `index`, `size` big, is the containing block of (a positioned
+    /// one), and returns the others.
+    fn claim_out_of_flow(
+        &mut self,
+        index: usize,
+        mut candidates: OofCandidates,
+        size: taffy::Size<f32>,
+    ) -> OofCandidates {
+        let children = self.tree().boxes[index].children.clone();
+        for (order, &child) in children.iter().enumerate() {
+            if self.tree().boxes[usize::from(child)].style.is_out_of_flow() {
+                candidates.push(self.tree().static_candidate(
+                    index,
+                    child,
+                    order,
+                    PointF::new(0.0, 0.0),
+                ));
+            }
+        }
+        let mut output = LayoutOutput::from_outer_size(size);
+        output.oof_candidates = candidates;
+        output.oof_positioning_area = Some(OofPositioningArea {
+            size,
+            offset: taffy::Point::ZERO,
+        });
+        compute_oof_layout(self, index.into(), &mut output);
+        output.oof_candidates
+    }
 }
 
+impl<D: LayoutDriver> TableGridLayout for D {}
+
 impl BoxTree {
+    /// Gives table part `index` its place and size, and `edge`'s padding
+    /// and border (no margins but a caption's): its fragment is made
+    /// again if they changed.
+    fn place(
+        &mut self,
+        index: usize,
+        location: taffy::Point<f32>,
+        size: taffy::Size<f32>,
+        edge: &Edge,
+    ) {
+        let rect = |s: computed_style::Sides<f32>| taffy::Rect {
+            top: s.top,
+            right: s.right,
+            bottom: s.bottom,
+            left: s.left,
+        };
+        let b = &mut self.boxes[index];
+        let layout = taffy::Layout {
+            location,
+            size,
+            padding: rect(edge.padding),
+            border: rect(edge.border),
+            margin: rect(edge.margin),
+            ..b.layout
+        };
+        if layout != b.layout {
+            b.layout = layout;
+            b.needs_fragment = true;
+        }
+    }
+
+    /// Gives row group or row `index` its place, `at` moved by its own
+    /// `position: relative` (in a containing block `width` wide), and its
+    /// `size`, and returns the place. Its fragment is made again: its cells
+    /// or rows may have moved.
+    fn place_part(
+        &mut self,
+        index: usize,
+        at: PointF,
+        size: taffy::Size<f32>,
+        width: f32,
+    ) -> taffy::Point<f32> {
+        let by = relative_offset(&self.boxes[index].style, width, None);
+        let location = taffy::Point {
+            x: at.x + by.x,
+            y: at.y + by.y,
+        };
+        self.set_part_layout(index, location, size);
+        location
+    }
+
+    /// Gives row group or row `index` its `location` and `size`: no
+    /// padding, border or margins. Its fragment is made again.
+    fn set_part_layout(
+        &mut self,
+        index: usize,
+        location: taffy::Point<f32>,
+        size: taffy::Size<f32>,
+    ) {
+        let b = &mut self.boxes[index];
+        b.layout = taffy::Layout {
+            location,
+            size,
+            padding: taffy::Rect::zero(),
+            border: taffy::Rect::zero(),
+            margin: taffy::Rect::zero(),
+            ..b.layout
+        };
+        b.needs_fragment = true;
+    }
+
     /// Moves cell `index`'s content by `shift` along its block direction
     /// from where its layout put it: its in-flow children by what they
     /// aren't moved already, its lines when its fragment is made.
@@ -2589,34 +2651,6 @@ impl BoxTree {
         b.content_shift = shift;
         b.needs_fragment = true;
     }
-}
-
-impl LayoutRunner<'_, '_, '_> {
-    /// Lays out the out-of-flow boxes among `candidates` that row group or
-    /// row `index`, `size` big, is the containing block of (a positioned
-    /// one), and returns the others.
-    fn claim_out_of_flow(
-        &mut self,
-        index: usize,
-        mut candidates: OofCandidates,
-        size: taffy::Size<f32>,
-    ) -> OofCandidates {
-        let children = self.boxes[index].children.clone();
-        for (order, &child) in children.iter().enumerate() {
-            if self.boxes[usize::from(child)].style.is_out_of_flow() {
-                candidates.push(self.static_candidate(index, child, order, PointF::new(0.0, 0.0)));
-            }
-        }
-        let mut output = LayoutOutput::from_outer_size(size);
-        output.oof_candidates = candidates;
-        output.oof_positioning_area = Some(OofPositioningArea {
-            size,
-            offset: taffy::Point::ZERO,
-        });
-        compute_oof_layout(self, index.into(), &mut output);
-        output.oof_candidates
-    }
-
     /// Out-of-flow child `child` of table box `parent` with its static
     /// position at `at`, aligned there as taffy's block layout aligns a
     /// block's out-of-flow children.
@@ -2671,10 +2705,10 @@ struct RowCell {
 
 /// A cell's or column's `width` as a percentage: a `calc()` of one and
 /// 0px is the percentage alone, any other `calc()` with one isn't one.
-fn percent_width(v: &LengthPercentage) -> Option<f32> {
+fn percent_width(v: &Size) -> Option<f32> {
     match v {
-        LengthPercentage::Percent(p) => Some(*p),
-        LengthPercentage::Calc {
+        Size::Percent(p) => Some(*p),
+        Size::Calc {
             px: 0.0, percent, ..
         } => Some(*percent),
         _ => None,

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use computed_style::{ComputedStyle, LengthPercentage, Size};
+use computed_style::{ComputedStyle, Size};
 use gfx::SizeF;
 
 use crate::Page;
@@ -33,7 +33,7 @@ impl Page {
 
 fn width(style: &ComputedStyle) -> Option<f32> {
     match style.box_data.width {
-        Size::LengthPercentage(LengthPercentage::Px(px)) => Some(px),
+        Size::Px(px) => Some(px),
         _ => None,
     }
 }

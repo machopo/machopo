@@ -89,10 +89,6 @@ pub struct ScaledMetrics {
     pub leading: f32,
     pub x_height: Option<f32>,
     pub cap_height: Option<f32>,
-    /// Horizontal advance width of U+0030 `'0'` (`ch` unit), if the face maps `'0'`.
-    pub zero_advance: Option<f32>,
-    /// Horizontal advance width of U+6C34 `'水'` (`ic` unit), if the face maps `'水'`.
-    pub ideograph_advance: Option<f32>,
     pub underline_offset: Option<f32>,
     pub underline_size: Option<f32>,
     pub strikethrough_offset: Option<f32>,
@@ -106,32 +102,12 @@ fn scaled_metrics_from_face(
 ) -> ScaledMetrics {
     let skrifa_size = skrifa::instance::Size::new(size);
     let m = face.metrics(skrifa_size, location);
-    let charmap = face.charmap();
-    // Read unscaled font-unit advances (preserving HVAR variation deltas) and
-    // scale by `size / units_per_em` in f32, matching `face.metrics` without
-    // skrifa's 16.16 fixed-point drift (e.g. Ahem `1000 / 1000 * 20px == 20px`).
-    let unscaled_glyphs = face.glyph_metrics(skrifa::instance::Size::unscaled(), location);
-    let scale = if m.units_per_em > 0 {
-        size / f32::from(m.units_per_em)
-    } else {
-        0.0
-    };
-    let zero_advance = charmap
-        .map('0')
-        .and_then(|gid| unscaled_glyphs.advance_width(gid))
-        .map(|adv| adv * scale);
-    let ideograph_advance = charmap
-        .map('\u{6C34}')
-        .and_then(|gid| unscaled_glyphs.advance_width(gid))
-        .map(|adv| adv * scale);
     ScaledMetrics {
         ascent: m.ascent,
         descent: -m.descent,
         leading: m.leading,
         x_height: m.x_height,
         cap_height: m.cap_height,
-        zero_advance,
-        ideograph_advance,
         underline_offset: m.underline.map(|u| u.offset),
         underline_size: m.underline.map(|u| u.thickness),
         strikethrough_offset: m.strikeout.map(|s| s.offset),
@@ -1441,20 +1417,47 @@ mod tests {
     }
 
     #[test]
-    fn scaled_metrics_reads_zero_and_ideograph_advances() {
+    fn scaled_metrics_and_glyph_advances() {
         let ahem = super::scaled_metrics(super::AHEM, 0, 20.0, &[]);
-        assert_eq!(ahem.zero_advance, Some(20.0));
-        assert_eq!(ahem.ideograph_advance, Some(20.0));
         assert_eq!(ahem.x_height, Some(16.0));
         assert_eq!(ahem.ascent, 16.0);
         assert_eq!(ahem.descent, 4.0);
 
         let lato = super::scaled_metrics(super::LATO, 0, 20.0, &[]);
-        let zero = lato.zero_advance.expect("Lato maps '0'");
-        assert!(zero > 8.0 && zero < 16.0, "Lato '0' advance = {zero}");
-        assert_eq!(lato.ideograph_advance, None);
         assert!(lato.x_height.is_some_and(|v| v > 0.0));
         assert!(lato.cap_height.is_some_and(|v| v > 0.0));
+
+        let mut fonts = super::FontContext::new_test_fonts();
+        let ahem_id = fonts
+            .collection
+            .family_id("Ahem")
+            .expect("Ahem in test fonts");
+        let ahem_face = fonts
+            .font_for_char_in_families(&[ahem_id], super::Attributes::default(), '0')
+            .expect("Ahem maps '0'");
+        assert_eq!(
+            super::selected_font_glyph_advance(&ahem_face, '0', 20.0, &[]),
+            Some(20.0)
+        );
+        assert_eq!(
+            super::selected_font_glyph_advance(&ahem_face, '\u{6C34}', 20.0, &[]),
+            Some(20.0)
+        );
+
+        let lato_id = fonts
+            .collection
+            .family_id("Lato")
+            .expect("Lato in test fonts");
+        let lato_face = fonts
+            .font_for_char_in_families(&[lato_id], super::Attributes::default(), '0')
+            .expect("Lato maps '0'");
+        let zero = super::selected_font_glyph_advance(&lato_face, '0', 20.0, &[])
+            .expect("Lato '0' advance");
+        assert!(zero > 8.0 && zero < 16.0, "Lato '0' advance = {zero}");
+        assert_eq!(
+            super::selected_font_glyph_advance(&lato_face, '\u{6C34}', 20.0, &[]),
+            None
+        );
 
         // Non-positive font size produces zeroed default metrics.
         assert_eq!(

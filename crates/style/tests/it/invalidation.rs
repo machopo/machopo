@@ -18,7 +18,7 @@ const RED: Color = Color::rgb(255, 0, 0);
 const BLUE: Color = Color::rgb(0, 0, 255);
 
 fn px(px: f32) -> computed_style::Size {
-    computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(px))
+    computed_style::Size::Px(px)
 }
 
 #[test]

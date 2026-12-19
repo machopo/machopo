@@ -457,7 +457,6 @@ fn style_color_to_css(style: &ComputedStyle, value: &StyleColor, dest: &mut Stri
 fn size_to_css(size: &Size, dest: &mut String) {
     match size {
         Size::Auto => dest.push_str("auto"),
-        Size::LengthPercentage(value) => length_percentage(value, dest),
         Size::MinContent => dest.push_str("min-content"),
         Size::MaxContent => dest.push_str("max-content"),
         Size::FitContent => dest.push_str("fit-content"),
@@ -467,13 +466,27 @@ fn size_to_css(size: &Size, dest: &mut String) {
             dest.push(')');
         }
         Size::Stretch => dest.push_str("stretch"),
+        Size::Px(px) => length_percentage(&LengthPercentage::Px(*px), dest),
+        Size::Percent(percent) => length_percentage(&LengthPercentage::Percent(*percent), dest),
+        Size::Calc {
+            px,
+            percent,
+            non_negative,
+        } => length_percentage(
+            &LengthPercentage::Calc {
+                px: *px,
+                percent: *percent,
+                non_negative: *non_negative,
+            },
+            dest,
+        ),
+        Size::Expr(expr) => crate::calc::write_computed_expr(expr, dest),
     }
 }
 
 fn max_size_to_css(size: &MaxSize, dest: &mut String) {
     match size {
         MaxSize::None => dest.push_str("none"),
-        MaxSize::LengthPercentage(value) => length_percentage(value, dest),
         MaxSize::MinContent => dest.push_str("min-content"),
         MaxSize::MaxContent => dest.push_str("max-content"),
         MaxSize::FitContent => dest.push_str("fit-content"),
@@ -483,6 +496,21 @@ fn max_size_to_css(size: &MaxSize, dest: &mut String) {
             dest.push(')');
         }
         MaxSize::Stretch => dest.push_str("stretch"),
+        MaxSize::Px(px) => length_percentage(&LengthPercentage::Px(*px), dest),
+        MaxSize::Percent(percent) => length_percentage(&LengthPercentage::Percent(*percent), dest),
+        MaxSize::Calc {
+            px,
+            percent,
+            non_negative,
+        } => length_percentage(
+            &LengthPercentage::Calc {
+                px: *px,
+                percent: *percent,
+                non_negative: *non_negative,
+            },
+            dest,
+        ),
+        MaxSize::Expr(expr) => crate::calc::write_computed_expr(expr, dest),
     }
 }
 

@@ -363,3 +363,61 @@ fn empty_editing_host_has_line_if_empty_and_visual_lines() {
         "removing contenteditable dynamically collapses empty div back to 0 height"
     );
 }
+
+#[test]
+fn non_empty_editing_host_lays_out_once_and_restyles_incrementally() {
+    let html = r#"<!doctype html>
+    <style>
+      .scroller { display: flex; width: 400px; }
+      #ed { flex: 1; font-size: 16px; line-height: 20px; padding-bottom: 10px; }
+      #ed p { margin: 0; }
+    </style>
+    <div class="scroller">
+      <div id="ed" contenteditable="true">
+        <p>Line one of the document</p>
+        <p>Line two of the document</p>
+        <p>Line three of the document</p>
+      </div>
+    </div>"#;
+    let mut page = crate::page::Page::new(html);
+    let first = page.lay_out();
+    let ed_id = page.id("ed");
+    assert_eq!(
+        first.rect("ed").height,
+        70.0,
+        "3 lines (60px) + 10px padding-bottom"
+    );
+    // Each paragraph's inline content should break once in PerformLayout, not
+    // twice from an eager empty_line probe or ComputeSize -> PerformLayout upgrade.
+    assert!(
+        first.layout.lines_broken <= 3,
+        "non-empty editing host broke lines too many times: {}",
+        first.layout.lines_broken
+    );
+
+    // Changing a layout property that does not alter font/line-height/white-space
+    // on the editing host should restyle incrementally without rebuilding or
+    // reshaping its child boxes.
+    let update = page.change(|cx, _| {
+        let ed = cx.node_by_id(ed_id).unwrap();
+        cx.set_attribute(ed, "style", "padding-bottom: 24px;");
+    });
+    let second = page.lay_out();
+    assert_eq!(
+        second.rect("ed").height,
+        84.0,
+        "3 lines (60px) + 24px padding-bottom"
+    );
+    assert_eq!(
+        update.built, 0,
+        "padding-bottom change on editing host should not rebuild its box subtree"
+    );
+    assert_eq!(
+        update.shaped, 0,
+        "padding-bottom change on editing host should not reshape its child paragraphs"
+    );
+    assert!(
+        update.restyled > 0,
+        "padding-bottom change on editing host should take the incremental restyle path"
+    );
+}

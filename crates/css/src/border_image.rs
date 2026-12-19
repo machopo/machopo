@@ -27,8 +27,8 @@ pub enum SpecifiedBorderImageWidth {
 }
 
 impl SpecifiedBorderImageWidth {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        matches!(self, Self::LengthPercentage(lp) if lp.uses_local_font_metric())
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        matches!(self, Self::LengthPercentage(lp) if lp.any_unit(pred))
     }
 }
 
@@ -40,8 +40,8 @@ pub enum SpecifiedBorderImageOutset {
 }
 
 impl SpecifiedBorderImageOutset {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        matches!(self, Self::Length(len) if len.uses_local_font_metric())
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        matches!(self, Self::Length(len) if len.any_unit(pred))
     }
 }
 

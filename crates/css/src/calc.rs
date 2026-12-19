@@ -287,6 +287,35 @@ impl Calc {
                 px
             });
         }
+        // Zero-allocation fast path for linear mixed expressions like
+        // `calc(100% - 20px)` or `calc(50% + 2em)`: avoids building and
+        // immediately discarding a temporary `CalcExprNode` tree.
+        if let Some((px, percent)) = try_eval_linear_lp(&self.node, cx) {
+            return match (px, percent) {
+                (Some(px), Some(percent)) => computed_style::LengthPercentage::Calc {
+                    px: computed_style::clamp_css_length(px),
+                    percent: computed_style::clamp_css_length(percent),
+                    non_negative: self.non_negative,
+                },
+                (None, Some(percent)) => {
+                    let v = computed_style::clamp_css_length(percent);
+                    computed_style::LengthPercentage::Percent(if self.non_negative {
+                        v.max(0.0)
+                    } else {
+                        v
+                    })
+                }
+                (Some(px), None) => {
+                    let v = computed_style::clamp_css_length(px);
+                    computed_style::LengthPercentage::Px(if self.non_negative {
+                        v.max(0.0)
+                    } else {
+                        v
+                    })
+                }
+                (None, None) => computed_style::LengthPercentage::ZERO,
+            };
+        }
         lower_node_length_percentage(&self.node, cx).into_length_percentage(self.non_negative)
     }
 
@@ -1473,7 +1502,7 @@ fn parse_absolute<'i>(input: &mut Parser<'i, '_>, kind: Kind) -> ParseResult<'i,
     if needs_element(&calc.node, true) {
         return Err(input.new_custom_error(()));
     }
-    let value = calc.compute(&no_element()).number;
+    let value = calc.compute(&NO_ELEMENT).number;
     Ok(match kind {
         Kind::Angle => clamp_angle(value),
         _ => censor(value),
@@ -1481,10 +1510,9 @@ fn parse_absolute<'i>(input: &mut Parser<'i, '_>, kind: Kind) -> ParseResult<'i,
 }
 
 /// Where a math function is worked out with no element: nothing in it
-/// needs one ([`needs_element`]).
-const fn no_element() -> ComputeContext<'static> {
-    ComputeContext::plain(0.0)
-}
+/// needs one ([`needs_element`]). Promoted to `.rodata` because
+/// `ComputeContext` owns no `Cell`s.
+const NO_ELEMENT: ComputeContext<'static> = ComputeContext::plain(0.0);
 
 fn contains_unit(node: &Node, predicate: fn(LengthUnit) -> bool) -> bool {
     match node {
@@ -1597,6 +1625,50 @@ fn node_kind(node: &Node) -> Kind {
             .find(|k| *k != Kind::Number)
             .unwrap_or(Kind::Number),
         Node::Divide(parts) => node_kind(&parts[0]),
+    }
+}
+
+/// Evaluates linear `<length-percentage>` trees (sums, negations, and finite
+/// scalar products of lengths and percentages) directly into `(px, percent)`
+/// without allocating intermediate [`CalcExprNode`] vectors. Returns `None`
+/// for non-linear nodes (`min`, `max`, `clamp`, `round`, etc.) or non-finite
+/// scalar products over mixed sums so the caller falls back to full lowering.
+fn try_eval_linear_lp(node: &Node, cx: &ComputeContext) -> Option<(Option<f32>, Option<f32>)> {
+    if !contains_percent(node) {
+        let lin = evaluate(node, cx);
+        return match node_kind(node) {
+            Kind::Length => Some((Some(lin.px), None)),
+            _ => None,
+        };
+    }
+    match node {
+        Node::Percent(p) => Some((None, Some(*p))),
+        Node::Sum(terms) => {
+            let mut px: Option<f32> = None;
+            let mut pct: Option<f32> = None;
+            for term in terms {
+                let (t_px, t_pct) = try_eval_linear_lp(term, cx)?;
+                if let Some(v) = t_px {
+                    px = Some(px.map_or(v, |cur| cur + v));
+                }
+                if let Some(v) = t_pct {
+                    pct = Some(pct.map_or(v, |cur| cur + v));
+                }
+            }
+            Some((px, pct))
+        }
+        Node::Negate(inner) => {
+            let (px, pct) = try_eval_linear_lp(inner, cx)?;
+            Some((px.map(|v| -v), pct.map(|v| -v)))
+        }
+        Node::Product(k, inner) => {
+            let (px, pct) = try_eval_linear_lp(inner, cx)?;
+            if px.is_some() && pct.is_some() && !k.is_finite() {
+                return None;
+            }
+            Some((px.map(|v| v * *k), pct.map(|v| v * *k)))
+        }
+        _ => None,
     }
 }
 
@@ -1810,7 +1882,7 @@ pub(crate) fn parse_percentage<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i
         Node::Percent(percent) => Ok(censor(percent)),
         // Of percentages only (`round(10%, 3%)`): a percentage of
         // percentages needs no element.
-        ref node if !needs_element(node, false) => Ok(censor(calc.evaluate(&no_element()).percent)),
+        ref node if !needs_element(node, false) => Ok(censor(calc.evaluate(&NO_ELEMENT).percent)),
         _ => Err(input.new_custom_error(())),
     }
 }

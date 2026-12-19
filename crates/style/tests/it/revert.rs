@@ -48,14 +48,8 @@ fn revert_and_revert_layer_with_ua_hints_inline_and_important() {
     // `revert` skips presentational hints -> `auto`; `revert-layer` lands on hints -> `44px x 33px`.
     assert_eq!(page.style("img-revert").box_data.width, Size::Auto);
     assert_eq!(page.style("img-revert").box_data.height, Size::Auto);
-    assert_eq!(
-        page.style("img-rl").box_data.width,
-        Size::LengthPercentage(LengthPercentage::Px(44.0))
-    );
-    assert_eq!(
-        page.style("img-rl").box_data.height,
-        Size::LengthPercentage(LengthPercentage::Px(33.0))
-    );
+    assert_eq!(page.style("img-rl").box_data.width, Size::Px(44.0));
+    assert_eq!(page.style("img-rl").box_data.height, Size::Px(33.0));
     assert_eq!(page.style("inline-rl").color, GREEN);
     assert_eq!(page.style("inline-rl-imp").color, GREEN);
     // Reverting author background on a `<button>` restores native button appearance.
@@ -115,10 +109,7 @@ fn revert_layer_shadow_dom_host_slotted_and_presentational_hints() {
         StyleColor::Rgba(Color::TRANSPARENT)
     );
     // Shadow `:host` author rule beats presentational hint `width="200"`.
-    assert_eq!(
-        page.style("host-hint").box_data.width,
-        Size::LengthPercentage(LengthPercentage::Px(100.0))
-    );
+    assert_eq!(page.style("host-hint").box_data.width, Size::Px(100.0));
 }
 
 #[test]
@@ -229,10 +220,7 @@ fn parallel_style_matches_single_threaded_with_revert_and_all() {
         let n1 = single.style("n1");
         assert_eq!(n1.color, GREEN);
         assert_eq!(n1.font.size, 20.0);
-        assert_eq!(
-            n1.box_data.width,
-            Size::LengthPercentage(LengthPercentage::Px(40.0))
-        );
+        assert_eq!(n1.box_data.width, Size::Px(40.0));
         let n2 = single.style("n2");
         assert_eq!(n2.color, GREEN);
         assert_eq!(n2.display, Display::Block);
@@ -242,10 +230,7 @@ fn parallel_style_matches_single_threaded_with_revert_and_all() {
 
         // Confirm `<img id="im0">` width reverted to hint `40px` while height reverted to `auto`.
         let img_computed = single.style("im0");
-        assert_eq!(
-            img_computed.box_data.width,
-            Size::LengthPercentage(LengthPercentage::Px(40.0))
-        );
+        assert_eq!(img_computed.box_data.width, Size::Px(40.0));
         assert_eq!(img_computed.box_data.height, Size::Auto);
         single.all_styles()
     };

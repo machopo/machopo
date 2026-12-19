@@ -1415,6 +1415,9 @@ impl FrameView {
     /// containers are left untouched so `update_lifecycle_and_layers` hands
     /// them straight to the compositor without a double-start.
     pub(crate) fn tick_smooth_scrolls(&mut self, now: Instant, defer_composited: bool) -> bool {
+        if !self.has_active_smooth_scrolls() {
+            return false;
+        }
         let held = self.held_scroll_key.map(|h| (h.doc, h.target));
         let wheel_targets = self.main_wheel_gesture.targets.clone();
         self.tick_smooth_scrolls_inner(now, defer_composited, held, &wheel_targets)
@@ -1427,26 +1430,30 @@ impl FrameView {
         held: Option<(NodeId, Option<NodeId>)>,
         wheel_targets: &[(NodeId, Option<NodeId>)],
     ) -> bool {
-        let doc = self.document_node;
-        let is_root = self.owner.is_none();
-        let has_viewport = self.scroll.viewport_node.is_some();
-        let before = self.scroll_offsets();
-        let composited_origins = &self.composited_origins;
-        let scrolled = self.scroll.tick_smooth_scrolls(
-            self.fragment.as_deref(),
-            now,
-            |t| {
-                defer_composited
-                    && is_root
-                    && match t {
-                        None => has_viewport,
-                        Some(el) => composited_origins.contains_key(&el),
-                    }
-            },
-            |t| held == Some((doc, t)) || wheel_targets.contains(&(doc, t)),
-        );
-        let containers = self.containers_moved(&before);
-        let mut any = scrolled.viewport || scrolled.containers || containers;
+        let mut any = if self.scroll.has_main_smooth_animations() {
+            let doc = self.document_node;
+            let is_root = self.owner.is_none();
+            let has_viewport = self.scroll.viewport_node.is_some();
+            let before = self.scroll_offsets();
+            let composited_origins = &self.composited_origins;
+            let scrolled = self.scroll.tick_smooth_scrolls(
+                self.fragment.as_deref(),
+                now,
+                |t| {
+                    defer_composited
+                        && is_root
+                        && match t {
+                            None => has_viewport,
+                            Some(el) => composited_origins.contains_key(&el),
+                        }
+                },
+                |t| held == Some((doc, t)) || wheel_targets.contains(&(doc, t)),
+            );
+            let containers = self.containers_moved(&before);
+            scrolled.viewport || scrolled.containers || containers
+        } else {
+            false
+        };
         for child in &mut self.children {
             any |= child.tick_smooth_scrolls_inner(now, false, held, wheel_targets);
         }
@@ -2117,7 +2124,14 @@ impl FrameView {
         viewport: SizeF,
         device_scale_factor: f32,
     ) {
-        self.update_style_and_layout_inner(cx, token, text, viewport, device_scale_factor, None);
+        self.update_style_and_layout_inner(
+            cx,
+            token,
+            text,
+            viewport,
+            device_scale_factor,
+            LayoutTarget::All,
+        );
     }
 
     /// Style and layout brought up to date only along the ancestor chain from
@@ -2139,7 +2153,7 @@ impl FrameView {
             text,
             viewport,
             device_scale_factor,
-            Some(document),
+            LayoutTarget::Through(document),
         );
     }
 
@@ -2150,10 +2164,14 @@ impl FrameView {
         text: &mut TextContext,
         viewport: SizeF,
         device_scale_factor: f32,
-        target: Option<NodeId>,
+        target: LayoutTarget,
     ) {
         self.update_style_and_layout_only(cx, token, text, viewport, device_scale_factor);
-        if target != Some(self.document_node) {
+        let target_doc = match target {
+            LayoutTarget::All => None,
+            LayoutTarget::Through(doc) | LayoutTarget::AncestorsOf(doc) => Some(doc),
+        };
+        if target_doc != Some(self.document_node) {
             // Each child frame's (or, when `target` is set, only the child
             // frame whose subtree contains `target`), at its iframe's content
             // box (0×0 where the iframe has no box: Blink still styles and
@@ -2161,7 +2179,7 @@ impl FrameView {
             // frames are pre-painted again.
             let mut children = std::mem::take(&mut self.children);
             for child in &mut children {
-                if let Some(doc) = target
+                if let Some(doc) = target_doc
                     && child.view_of(doc).is_none()
                 {
                     continue;
@@ -2198,14 +2216,18 @@ impl FrameView {
                 // don't start from that style), shown as it last was. Its
                 // viewport follows its iframe all the same, so its media
                 // queries see its size (Blink's child frame has it from its
-                // owner's layout before it is styled). The top-level frame's
-                // rendering waits as a whole (`RenderThread::render_blocked`).
-                if cx
-                    .node_by_id(child.document_node)
-                    .is_some_and(|document| cx.render_blocked(document))
+                // owner's layout before it is styled). When updating only
+                // ancestors for a style-only query (`AncestorsOf`), likewise
+                // update the target child's viewport without laying it out.
+                let stop_before_child =
+                    matches!(target, LayoutTarget::AncestorsOf(doc) if child.document_node == doc);
+                if stop_before_child
+                    || cx
+                        .node_by_id(child.document_node)
+                        .is_some_and(|document| cx.render_blocked(document))
                 {
                     child.set_viewport_unstyled(child_viewport, device_scale_factor);
-                    if target.is_some() {
+                    if target_doc.is_some() {
                         break;
                     }
                     continue;
@@ -2250,7 +2272,7 @@ impl FrameView {
                 child.paint_dirty = false;
                 child.needs_pre_paint = false;
                 child.scroll.needs_pre_paint = false;
-                if target.is_some() {
+                if target_doc.is_some() {
                     break;
                 }
             }
@@ -2549,34 +2571,44 @@ impl FrameView {
         } else if self.ancestor_layout_dirty_to(selected, cx) {
             // Ancestor style/layout changes can resize a child `<iframe>`'s
             // viewport (affecting `@media`, viewport units, `cq*` fallback, and
-            // `@container` inside the child); bring the ancestor chain up to
-            // date first (Blink's `Document::UpdateStyleAndLayoutTreeForNode`).
-            self.update_style_and_layout_for(
+            // `@container` inside the child); bring only the ancestor frames
+            // strictly above `selected` up to date so `selected` itself stays
+            // style-only unless it has size containers (Blink's
+            // `Document::UpdateStyleAndLayoutTreeForNode`).
+            self.update_style_and_layout_inner(
                 cx,
                 token,
                 text,
                 viewport,
                 device_scale_factor,
-                selected,
+                LayoutTarget::AncestorsOf(selected),
             );
         }
-        let frame = if self.view_of(selected).is_some() {
-            self.view_of_mut(selected).expect("just found")
-        } else {
-            &mut *self
-        };
-        frame.update_style(cx, token, text);
-        let frame = self.view_of(selected).unwrap_or(&*self);
-        if !frame.style.has_size_containers() {
+        let Some(frame_own_needs_layout) = ({
+            let frame = if self.document_node == selected {
+                &mut *self
+            } else if let Some(child) = self.view_of_mut(selected) {
+                child
+            } else {
+                &mut *self
+            };
+            frame.update_style(cx, token, text);
+            frame
+                .style
+                .has_size_containers()
+                .then(|| frame.needs_layout || frame.box_tree.is_none())
+        }) else {
             return;
-        }
+        };
         let Some(node_ref) = cx.node_by_id(node) else {
             return;
         };
+        let parent_dirty = !frame_own_needs_layout
+            && selected != self.document_node
+            && self.ancestor_layout_dirty_to(selected, cx);
+        let frame_needs_layout = frame_own_needs_layout || parent_dirty;
+        let frame = self.view_of(selected).unwrap_or(&*self);
         let frame_doc = frame.document.get(cx.gc);
-        let parent_dirty =
-            selected != self.document_node && self.ancestor_layout_dirty_to(selected, cx);
-        let frame_needs_layout = frame.needs_layout || frame.box_tree.is_none() || parent_dirty;
         let needs_upgrade = if cx.kind(node_ref) == dom::NodeKind::Document {
             frame_needs_layout
                 || frame.style.has_pending_containers()
@@ -2892,7 +2924,9 @@ impl FrameView {
                     canvas_background: last.canvas_background,
                 }));
             }
-            if let Some(artifact) = self.paint_controller.last_artifact() {
+            if let Some(artifact) = self.paint_controller.last_artifact()
+                && (artifact.has_images || self.animated_images.has_tracks())
+            {
                 let anim_viewport = self.animated_image_viewport();
                 let _ = self.animated_images.sync_painted_artifact(
                     artifact,
@@ -2956,14 +2990,16 @@ impl FrameView {
                 .paint(fragment, painted, self.document_size, &images);
         }
         drop(paint_tree);
-        let anim_viewport = self.animated_image_viewport();
-        let _ = self.animated_images.sync_painted_artifact(
-            &artifact,
-            pre,
-            self.scroll.viewport,
-            anim_viewport,
-            std::time::Instant::now(),
-        );
+        if artifact.has_images || self.animated_images.has_tracks() {
+            let anim_viewport = self.animated_image_viewport();
+            let _ = self.animated_images.sync_painted_artifact(
+                &artifact,
+                pre,
+                self.scroll.viewport,
+                anim_viewport,
+                std::time::Instant::now(),
+            );
+        }
         let region = trace_event::in_scope(
             trace_event::trace_event!("paint::main_thread_scroll_hit_test_region"),
             || paint::main_thread_scroll_hit_test_region(&artifact, pre, &layers),
@@ -4584,6 +4620,18 @@ impl Frame {
         )
     }
 
+    pub(crate) fn document_viewport(&self, document: NodeId) -> Option<SizeF> {
+        if document == self.view.document_node {
+            Some(self.viewport)
+        } else {
+            let view = self.view.view_of(document)?;
+            if view.fragment.is_none() && !view.needs_layout {
+                return None;
+            }
+            Some(view.viewport)
+        }
+    }
+
     pub(crate) fn set_viewport(&mut self, viewport: SizeF, device_scale_factor: f32) -> bool {
         let changed = (viewport, device_scale_factor) != (self.viewport, self.device_scale_factor);
         if update_root_viewport_resize(&mut self.last_viewport_size, viewport) {
@@ -5103,6 +5151,18 @@ fn container_outside_layout_dirty<'gc>(
     false
 }
 
+/// Which frames [`FrameView::update_style_and_layout_inner`] should lay out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutTarget {
+    /// Every frame in this subtree.
+    All,
+    /// The ancestor chain down to and including `document`.
+    Through(NodeId),
+    /// Only the ancestors strictly above `document`: propagates the resulting
+    /// iframe viewport size to `document` without laying out `document` itself.
+    AncestorsOf(NodeId),
+}
+
 impl dom_api::FrameLayout for Frame {
     fn font_loading(&mut self) -> Option<&mut dyn dom_api::FontLoadingHost> {
         Some(self)
@@ -5114,6 +5174,10 @@ impl dom_api::FrameLayout for Frame {
 
     fn media_environment(&self, document: NodeId) -> Option<css::media::MediaEnvironment> {
         Frame::media_environment(self, document)
+    }
+
+    fn document_viewport(&self, document: NodeId) -> Option<SizeF> {
+        Frame::document_viewport(self, document)
     }
 
     fn property_registry(&self, document: NodeId) -> Option<Arc<css::PropertyRegistry>> {
@@ -10670,10 +10734,7 @@ mod tests {
                     .width
                     .clone()
             });
-            assert_eq!(
-                local_width,
-                computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(200.0))
-            );
+            assert_eq!(local_width, computed_style::Size::Px(200.0));
         }
 
         page.update(SizeF::new(400.0, 400.0), 1.0);
@@ -10781,10 +10842,7 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(inside_style.color.to_srgb(), gfx::Color::rgb(1, 0, 0));
-        assert_eq!(
-            inside_style.box_data.width,
-            computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(100.0))
-        );
+        assert_eq!(inside_style.box_data.width, computed_style::Size::Px(100.0));
 
         // Resize `#c` to 500px, then query unrelated `#outside`: must NOT trigger layout!
         page.dom.mutate(|cx| {
@@ -10811,10 +10869,7 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(inside_style.color.to_srgb(), gfx::Color::rgb(0, 128, 0));
-        assert_eq!(
-            inside_style.box_data.width,
-            computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(250.0))
-        );
+        assert_eq!(inside_style.box_data.width, computed_style::Size::Px(250.0));
 
         // Paint-only edit strictly inside `#c`: querying `#inside` updates style WITHOUT layout!
         page.dom.mutate(|cx| {
@@ -10846,12 +10901,7 @@ mod tests {
                 .and_then(|p| p.get(computed_style::PseudoId::Before))
                 .map(|s| s.box_data.width.clone())
         });
-        assert_eq!(
-            before_width,
-            Some(computed_style::Size::LengthPercentage(
-                computed_style::LengthPercentage::Px(50.0)
-            ))
-        );
+        assert_eq!(before_width, Some(computed_style::Size::Px(50.0)));
     }
 
     #[test]
@@ -10949,7 +10999,6 @@ mod tests {
 
     #[test]
     fn container_queries_child_iframe_resize_updates_on_get_computed_style() {
-        use dom_api::FrameId;
         let mut page = Page::new(
             "<!doctype html><body style='margin: 0'>\
                <iframe id=f style='display: block; width: 200px; height: 80px; border: 0'></iframe>\
@@ -10980,7 +11029,7 @@ mod tests {
             gfx::SystemColors::DEFAULT,
         );
         page.view
-            .show_child(None, child_view.into_child(FrameId(1), iframe_id));
+            .show_child(None, child_view.into_child(dom_api::FrameId(1), iframe_id));
         let t_id = page
             .dom
             .read(|cx| cx.node_id(cx.element_by_id(child_doc.get(cx.gc), "t").unwrap()));
@@ -11038,6 +11087,86 @@ mod tests {
             computed_style::LengthPercentageOrAuto::LengthPercentage(
                 computed_style::LengthPercentage::Px(12.0)
             )
+        );
+    }
+
+    #[test]
+    fn update_style_for_element_in_child_iframe_without_containers_skips_child_layout() {
+        let mut page = Page::new(
+            "<!doctype html><body style='margin:0'>\
+               <iframe id=f style='display:block;width:200px;height:80px;border:0'></iframe>\
+             </body>",
+        );
+        let top = page.view.document.clone();
+        let iframe_id = page
+            .dom
+            .read(|cx| cx.node_id(cx.element_by_id(top.get(cx.gc), "f").unwrap()));
+        let child_doc = html::parser::parse_document(
+            &mut page.dom,
+            "<!doctype html><style>\
+               #t { color: rgb(255, 0, 0); }\
+               @media (min-width: 300px) { #t { color: rgb(0, 128, 0); } }\
+             </style>\
+             <body><div id=t>hello</div></body>",
+            true,
+        )
+        .root()
+        .clone();
+        let child_doc_id = page.dom.read(|cx| cx.node_id(child_doc.get(cx.gc)));
+        let child_view = FrameView::new(
+            child_doc.clone(),
+            child_doc_id,
+            DocumentId::default(),
+            gfx::SystemColors::DEFAULT,
+        );
+        page.view
+            .show_child(None, child_view.into_child(dom_api::FrameId(1), iframe_id));
+        let t_id = page
+            .dom
+            .read(|cx| cx.node_id(cx.element_by_id(child_doc.get(cx.gc), "t").unwrap()));
+
+        // Mutating parent iframe width leaves parent layout dirty; style-only
+        // query in the child iframe must lay out the parent to propagate the
+        // new viewport and resolve `@media`, without laying out the child.
+        page.dom.mutate(|cx| {
+            let iframe = cx.node_by_id(iframe_id).unwrap();
+            cx.set_attribute(
+                iframe,
+                "style",
+                "display: block; width: 400px; height: 120px; border: 0",
+            );
+        });
+        {
+            let Page {
+                dom,
+                token,
+                text,
+                view,
+                ..
+            } = &mut page;
+            dom.mutate(|cx| {
+                view.update_style_for_element(
+                    cx,
+                    token,
+                    text,
+                    SizeF::new(800.0, 600.0),
+                    1.0,
+                    child_doc_id,
+                    t_id,
+                );
+            });
+        }
+        let color = page.dom.read(|cx| {
+            cx.computed_style(cx.node_by_id(t_id).unwrap(), &page.token)
+                .unwrap()
+                .color
+                .to_srgb()
+        });
+        assert_eq!(color, gfx::Color::rgb(0, 128, 0));
+        let child = page.view.view_of(child_doc_id).unwrap();
+        assert!(
+            child.fragment.is_none(),
+            "style-only query in container-free child iframe must not lay out the child"
         );
     }
 

@@ -166,8 +166,8 @@ const FONT_SIZE_KEYWORDS: [(&str, f32); 8] = [
 const FONT_SIZE_RATIO: f32 = 1.2;
 
 impl FontSize {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        matches!(self, Self::LengthPercentage(lp) if lp.uses_local_font_metric())
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        matches!(self, Self::LengthPercentage(lp) if lp.any_unit(pred))
     }
 
     pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {
@@ -302,8 +302,8 @@ pub enum LineHeightValue {
 }
 
 impl LineHeightValue {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        matches!(self, Self::LengthPercentage(lp) if lp.uses_local_font_metric())
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        matches!(self, Self::LengthPercentage(lp) if lp.any_unit(pred))
     }
 
     pub(crate) fn parse<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, Self> {

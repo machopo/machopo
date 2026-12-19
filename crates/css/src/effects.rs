@@ -76,10 +76,6 @@ impl TransformFunction {
         }
     }
 
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
-    }
-
     /// Returns the CSS function spelling preserved for registered custom
     /// properties.
     pub(crate) fn kind(&self) -> computed_style::TransformFunctionKind {
@@ -756,13 +752,10 @@ pub struct SpecifiedTranslate {
 }
 
 impl SpecifiedTranslate {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        self.x.uses_local_font_metric()
-            || self
-                .y
-                .as_ref()
-                .is_some_and(LengthPercentage::uses_local_font_metric)
-            || self.z.as_ref().is_some_and(Length::uses_local_font_metric)
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        self.x.any_unit(pred)
+            || self.y.as_ref().is_some_and(|v| v.any_unit(pred))
+            || self.z.as_ref().is_some_and(|v| v.any_unit(pred))
     }
 }
 
@@ -1108,11 +1101,10 @@ pub struct SpecifiedTransformOrigin {
 }
 
 impl SpecifiedTransformOrigin {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
-        let comp = |c: &OriginComponent| matches!(c, OriginComponent::Length(lp) if lp.uses_local_font_metric());
-        comp(&self.x)
-            || comp(&self.y)
-            || self.z.as_ref().is_some_and(Length::uses_local_font_metric)
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
+        let comp =
+            |c: &OriginComponent| matches!(c, OriginComponent::Length(lp) if lp.any_unit(pred));
+        comp(&self.x) || comp(&self.y) || self.z.as_ref().is_some_and(|v| v.any_unit(pred))
     }
 }
 

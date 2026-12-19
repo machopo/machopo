@@ -106,12 +106,23 @@ pub(crate) fn property_names<'gc>(
     element: NodeRef<'gc>,
     target: StyleTarget,
 ) -> Vec<String> {
-    let Some(ctx) = style_and_context_of_target(cx, element, target) else {
+    if target == StyleTarget::OtherPseudo {
+        return Vec::new();
+    }
+    let doc_id = cx.node_id(cx.document_of(element));
+    let Some((style, registry)) = cx
+        .with_style(element, |layout| {
+            let style = resolve_target_style(cx, layout, element, target)?;
+            let registry = layout.property_registry(doc_id);
+            Some((style, registry))
+        })
+        .flatten()
+    else {
         return Vec::new();
     };
-    let mut custom = match &ctx.registry {
-        Some(reg) => style_resolver::custom_property_names_with_registry(&ctx.style, reg),
-        None => style_resolver::custom_property_names(&ctx.style),
+    let mut custom = match &registry {
+        Some(reg) => style_resolver::custom_property_names_with_registry(&style, reg),
+        None => style_resolver::custom_property_names(&style),
     };
     custom.sort_unstable();
     style_resolver::computable_properties()
@@ -179,15 +190,34 @@ pub(crate) fn property_value<'gc>(
     target: StyleTarget,
     property: &str,
 ) -> String {
+    // Custom properties (`--*`) are never shorthands, flow-relative, or
+    // layout-dependent; only they need the property registry, viewport, and
+    // system colors. Standard properties skip those lookups entirely.
+    if property.starts_with("--") {
+        let Some(TargetStyleContext {
+            style,
+            registry,
+            viewport,
+            system_colors,
+        }) = style_and_context_of_target(cx, element, target)
+        else {
+            return String::new();
+        };
+        return match &registry {
+            Some(reg) => style_resolver::computed_value_with_registry(
+                &style,
+                property,
+                reg,
+                viewport,
+                &system_colors,
+            )
+            .unwrap_or_default(),
+            None => style_resolver::computed_value(&style, property).unwrap_or_default(),
+        };
+    }
     // The style first, as Blink does (`UpdateStyleAndLayoutTreeForElement`,
     // then `EnsureComputedStyle`): nothing to read without one.
-    let Some(TargetStyleContext {
-        style,
-        registry,
-        viewport,
-        system_colors,
-    }) = style_and_context_of_target(cx, element, target)
-    else {
+    let Some(style) = style_of_target(cx, element, target) else {
         return String::new();
     };
     // A shorthand Chrome writes from the style itself.
@@ -236,17 +266,7 @@ pub(crate) fn property_value<'gc>(
             return "none".to_owned();
         }
     }
-    match &registry {
-        Some(reg) => style_resolver::computed_value_with_registry(
-            &style,
-            property,
-            reg,
-            viewport,
-            &system_colors,
-        )
-        .unwrap_or_default(),
-        None => style_resolver::computed_value(&style, property).unwrap_or_default(),
-    }
+    style_resolver::computed_value(&style, property).unwrap_or_default()
 }
 
 /// A layout-dependent property's resolved value from the element's box:
@@ -370,12 +390,73 @@ struct TargetStyleContext {
     system_colors: gfx::SystemColors,
 }
 
+fn resolve_target_style<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    layout: &mut dyn FrameLayout,
+    element: NodeRef<'gc>,
+    target: StyleTarget,
+) -> Option<Arc<ComputedStyle>> {
+    let style = layout.computed_style(cx, element)?;
+    let resolved = match target {
+        StyleTarget::Element | StyleTarget::OtherPseudo => style,
+        StyleTarget::Pseudo(pseudo) => layout
+            .pseudo_style(cx, element, pseudo)
+            .or_else(|| {
+                (pseudo == PseudoId::Backdrop)
+                    .then(|| layout.compute_backdrop_style(cx, element))
+                    .flatten()
+            })
+            .unwrap_or_else(|| {
+                Arc::new(style_resolver::pseudo_style_without_rules(&style, pseudo))
+            }),
+        // The placeholder element's, or (a control without one) what
+        // cascading nothing gives it, as Chrome.
+        StyleTarget::Placeholder => cx
+            .placeholder_element(element)
+            .and_then(|placeholder| layout.computed_style(cx, placeholder))
+            .unwrap_or_else(|| Arc::new(ComputedStyle::inherit(&style))),
+        // The element's style with its highlight's properties (the
+        // root's initial ones while no `::selection` rule matches it or
+        // an ancestor: a transparent background, the element's color).
+        StyleTarget::Selection => {
+            let highlight = style
+                .rare_inherited
+                .highlight
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(computed_style::HighlightStyle::initial);
+            let mut selection = (*style).clone();
+            highlight.apply_to(&mut selection);
+            if let Some(variables) = &style.rare.highlight_variables {
+                selection.variables = variables.clone();
+            }
+            Arc::new(selection)
+        }
+    };
+    Some(resolved)
+}
+
+/// The style a declaration for `target` shows: the element's, or one of its
+/// pseudo-elements'. A pseudo-element no rule matches has the style cascading
+/// nothing gives it (Blink's `EnsureComputedStyle` computes it when asked);
+/// one machopo doesn't have, none.
+fn style_of_target<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    target: StyleTarget,
+) -> Option<Arc<ComputedStyle>> {
+    if target == StyleTarget::OtherPseudo {
+        return None;
+    }
+    cx.with_style(element, |layout| {
+        resolve_target_style(cx, layout, element, target)
+    })
+    .flatten()
+}
+
 /// The style a declaration for `target` shows together with its document's
 /// active [`style_resolver::PropertyRegistry`], viewport size, and system
-/// colors: the element's, or one of its pseudo-elements'. A pseudo-element no
-/// rule matches has the style cascading nothing gives it (Blink's
-/// `EnsureComputedStyle` computes it when asked); one machopo doesn't have,
-/// none.
+/// colors (only needed when resolving custom properties `--*`).
 fn style_and_context_of_target<'gc>(
     cx: &ApiCx<'_, 'gc>,
     element: NodeRef<'gc>,
@@ -386,47 +467,10 @@ fn style_and_context_of_target<'gc>(
     }
     let doc_id = cx.node_id(cx.document_of(element));
     cx.with_style(element, |layout| {
-        let style = layout.computed_style(cx, element)?;
-        let resolved = match target {
-            StyleTarget::Element | StyleTarget::OtherPseudo => style,
-            StyleTarget::Pseudo(pseudo) => layout
-                .pseudo_style(cx, element, pseudo)
-                .or_else(|| {
-                    (pseudo == PseudoId::Backdrop)
-                        .then(|| layout.compute_backdrop_style(cx, element))
-                        .flatten()
-                })
-                .unwrap_or_else(|| {
-                    Arc::new(style_resolver::pseudo_style_without_rules(&style, pseudo))
-                }),
-            // The placeholder element's, or (a control without one) what
-            // cascading nothing gives it, as Chrome.
-            StyleTarget::Placeholder => cx
-                .placeholder_element(element)
-                .and_then(|placeholder| layout.computed_style(cx, placeholder))
-                .unwrap_or_else(|| Arc::new(ComputedStyle::inherit(&style))),
-            // The element's style with its highlight's properties (the
-            // root's initial ones while no `::selection` rule matches it or
-            // an ancestor: a transparent background, the element's color).
-            StyleTarget::Selection => {
-                let highlight = style
-                    .rare_inherited
-                    .highlight
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(computed_style::HighlightStyle::initial);
-                let mut selection = (*style).clone();
-                highlight.apply_to(&mut selection);
-                if let Some(variables) = &style.rare.highlight_variables {
-                    selection.variables = variables.clone();
-                }
-                Arc::new(selection)
-            }
-        };
+        let resolved = resolve_target_style(cx, layout, element, target)?;
         let registry = layout.property_registry(doc_id);
         let viewport = layout
-            .media_environment(doc_id)
-            .map(|env| gfx::SizeF::new(env.width, env.height))
+            .document_viewport(doc_id)
             .unwrap_or_else(|| layout.viewport().size);
         let system_colors = layout.system_colors();
         Some(TargetStyleContext {

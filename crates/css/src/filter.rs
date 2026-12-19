@@ -63,10 +63,10 @@ pub enum SpecifiedFilter {
 }
 
 impl SpecifiedFilter {
-    pub(crate) fn uses_local_font_metric(&self) -> bool {
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         match self {
-            Self::Blur(Some(len)) => len.uses_local_font_metric(),
-            Self::DropShadow(shadow) => shadow.uses_local_font_metric(),
+            Self::Blur(Some(len)) => len.any_unit(pred),
+            Self::DropShadow(shadow) => shadow.any_unit(pred),
             Self::Blur(None) | Self::Amount(..) | Self::HueRotate(_) => false,
         }
     }

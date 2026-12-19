@@ -88,7 +88,7 @@ pub struct Recascade<'a, 'b> {
     pub parent: &'b ComputedStyle,
     pub layout_parent: &'b ComputedStyle,
     pub is_root: bool,
-    pub env: Environment,
+    pub env: &'b Environment,
     /// The form control the element is, if any (a pseudo-element is none).
     pub control: Option<theme::Control>,
     pub applies: fn(LonghandId) -> bool,
@@ -289,6 +289,7 @@ pub fn may_start_change(
     rendered: bool,
     moved: bool,
     registry_changed: bool,
+    has_registered_properties: bool,
 ) -> bool {
     if !rendered {
         return false;
@@ -311,7 +312,17 @@ pub fn may_start_change(
     if Arc::ptr_eq(old, base) {
         return false;
     }
-    may_transition(base) && !css::interpolate::diff_groups(old, base).is_empty()
+    if !may_transition(base) {
+        return false;
+    }
+    let mut diff = css::interpolate::diff_groups(old, base);
+    // Unregistered custom properties can never start a CSS transition; ignore
+    // variable-only diffs when no `@property` / `CSS.registerProperty()` entry
+    // is registered so parallel style workers stay off the main thread.
+    if !has_registered_properties {
+        diff = diff.without(css::interpolate::StyleGroupMask::VARIABLES);
+    }
+    !diff.is_empty()
 }
 
 /// `change`'s target's style change event, its animations in `slot` (none
@@ -413,11 +424,16 @@ pub fn style_change(
         if animations.is_empty() {
             return base;
         }
-        let style = if animations.is_running() {
+        let mut style = if animations.is_running() {
             Arc::new(apply_with_recascade(&animations, now, &base, restyle))
         } else {
             base.clone()
         };
+        let keyframe_units = animations.unit_flags();
+        if !style.unit_flags.contains(keyframe_units) {
+            let style_mut = Arc::make_mut(&mut style);
+            style_mut.unit_flags = style_mut.unit_flags.union(keyframe_units);
+        }
         *slot = Some(AnimatedStyle {
             animations,
             base,
@@ -493,8 +509,8 @@ pub fn style_change(
         base.clone()
     };
     // A new viewport, font load, or root font change styles it again for its
-    // keyframes' environment-dependent units.
-    let keyframe_units = entry.animations.css_animations.unit_flags();
+    // keyframes' and transitions' environment-dependent units.
+    let keyframe_units = entry.animations.unit_flags();
     if !style.unit_flags.contains(keyframe_units) {
         let style_mut = Arc::make_mut(&mut style);
         style_mut.unit_flags = style_mut.unit_flags.union(keyframe_units);
@@ -959,16 +975,31 @@ mod tests {
             &animated,
             false,
             false,
+            false,
             false
         ));
         // Rendered + animation-name -> true even when new or moved.
-        assert!(may_start_change(None, &animated, true, false, false));
-        assert!(may_start_change(Some(&base), &animated, true, true, false));
+        assert!(may_start_change(None, &animated, true, false, false, false));
+        assert!(may_start_change(
+            Some(&base),
+            &animated,
+            true,
+            true,
+            false,
+            false
+        ));
 
         // Transitions: never on new element, moved element, display: none old,
         // pointer-equal style, value-equal style, or zero duration/delay.
-        assert!(!may_start_change(None, &changed, true, false, false));
-        assert!(!may_start_change(Some(&base), &changed, true, true, false));
+        assert!(!may_start_change(None, &changed, true, false, false, false));
+        assert!(!may_start_change(
+            Some(&base),
+            &changed,
+            true,
+            true,
+            false,
+            false
+        ));
         let mut hidden = (*base).clone();
         hidden.display = Display::None;
         let hidden = Arc::new(hidden);
@@ -977,23 +1008,53 @@ mod tests {
             &changed,
             true,
             false,
+            false,
             false
         ));
-        assert!(!may_start_change(Some(&base), &base, true, false, false));
+        assert!(!may_start_change(
+            Some(&base),
+            &base,
+            true,
+            false,
+            false,
+            false
+        ));
         assert!(!may_start_change(
             Some(&base),
             &equal_clone,
             true,
             false,
+            false,
             false
         ));
         // Registry change with unchanged style still checks transitions (initial-value change).
-        assert!(may_start_change(Some(&base), &base, true, false, true));
+        assert!(may_start_change(
+            Some(&base),
+            &base,
+            true,
+            false,
+            true,
+            true
+        ));
 
         let zero = with_transition_all(0.5, 0.0, 0.0);
-        assert!(!may_start_change(Some(&base), &zero, true, false, false));
+        assert!(!may_start_change(
+            Some(&base),
+            &zero,
+            true,
+            false,
+            false,
+            false
+        ));
         let delayed = with_transition_all(0.5, 0.0, 0.5);
-        assert!(may_start_change(Some(&base), &delayed, true, false, false));
+        assert!(may_start_change(
+            Some(&base),
+            &delayed,
+            true,
+            false,
+            false,
+            false
+        ));
         let mut prop_none = (*changed).clone();
         prop_none.transitions_mut().property = Arc::new([TransitionProperty::None]);
         assert!(!may_start_change(
@@ -1001,11 +1062,43 @@ mod tests {
             &Arc::new(prop_none),
             true,
             false,
+            false,
             false
         ));
 
         // Actual transition candidate -> true.
-        assert!(may_start_change(Some(&base), &changed, true, false, false));
+        assert!(may_start_change(
+            Some(&base),
+            &changed,
+            true,
+            false,
+            false,
+            false
+        ));
+
+        // Unregistered custom-property-only diff cannot transition when registry is empty,
+        // but must check transitions when registered custom properties exist.
+        let mut var_changed = (*base).clone();
+        var_changed
+            .variables
+            .set("--theme".into(), Some("dark".into()));
+        let var_changed = Arc::new(var_changed);
+        assert!(!may_start_change(
+            Some(&base),
+            &var_changed,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(may_start_change(
+            Some(&base),
+            &var_changed,
+            true,
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -1054,6 +1147,7 @@ mod tests {
             Some(&old),
             &changed_timing,
             true,
+            false,
             false,
             false
         ));

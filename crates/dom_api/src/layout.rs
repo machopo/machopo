@@ -293,6 +293,14 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// The CSS viewport size of `document`'s frame without looking up initial
+    /// font metrics: used by registered custom-property serialization that
+    /// needs viewport units without paying for font resolution.
+    fn document_viewport(&self, document: NodeId) -> Option<SizeF> {
+        self.media_environment(document)
+            .map(|env| SizeF::new(env.width, env.height))
+    }
+
     /// Active merged custom property registry (`@property` +
     /// `CSS.registerProperty()`) for `document`, used by `getComputedStyle()`
     /// to enumerate and resolve registered initial values and `<color>`

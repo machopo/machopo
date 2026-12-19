@@ -352,6 +352,12 @@ pub(crate) struct OverlayScrollbarController {
 }
 
 impl OverlayScrollbarController {
+    /// Whether no scroller currently has any visible, hovered, or dragged
+    /// overlay scrollbar state.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bars.is_empty() && self.hovered.is_none() && self.active_drag.is_none()
+    }
+
     /// Current opacity of `element`'s overlay scrollbars (`0.0` when hidden).
     pub(crate) fn opacity(&self, element: ElementId) -> f32 {
         self.bars.get(&element).map_or(0.0, |s| s.opacity)

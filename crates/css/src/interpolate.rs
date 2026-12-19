@@ -218,6 +218,11 @@ impl StyleGroupMask {
     pub fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    #[inline]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 
 /// Returns a bitmask of `ComputedStyle` storage groups that may hold a
@@ -252,37 +257,41 @@ pub fn diff_groups(a: &ComputedStyle, b: &ComputedStyle) -> StyleGroupMask {
     {
         mask |= StyleGroupMask::INLINE.0;
     }
-    if !Arc::ptr_eq(&a.box_data, &b.box_data) {
+    #[inline]
+    fn arc_ne<T: PartialEq>(x: &Arc<T>, y: &Arc<T>) -> bool {
+        !Arc::ptr_eq(x, y) && x != y
+    }
+    if arc_ne(&a.box_data, &b.box_data) {
         mask |= StyleGroupMask::BOX_DATA.0;
     }
-    if !Arc::ptr_eq(&a.surround, &b.surround) {
+    if arc_ne(&a.surround, &b.surround) {
         mask |= StyleGroupMask::SURROUND.0;
     }
-    if !Arc::ptr_eq(&a.border, &b.border) {
+    if arc_ne(&a.border, &b.border) {
         mask |= StyleGroupMask::BORDER.0;
     }
-    if !Arc::ptr_eq(&a.flex, &b.flex) {
+    if arc_ne(&a.flex, &b.flex) {
         mask |= StyleGroupMask::FLEX.0;
     }
-    if !Arc::ptr_eq(&a.effects, &b.effects) {
+    if arc_ne(&a.effects, &b.effects) {
         mask |= StyleGroupMask::EFFECTS.0;
     }
-    if !Arc::ptr_eq(&a.font, &b.font) {
+    if arc_ne(&a.font, &b.font) {
         mask |= StyleGroupMask::FONT.0;
     }
-    if !Arc::ptr_eq(&a.backgrounds, &b.backgrounds) {
+    if arc_ne(&a.backgrounds, &b.backgrounds) {
         mask |= StyleGroupMask::BACKGROUNDS.0;
     }
-    if !Arc::ptr_eq(&a.rare, &b.rare) {
+    if arc_ne(&a.rare, &b.rare) {
         mask |= StyleGroupMask::RARE.0;
     }
-    if !Arc::ptr_eq(&a.rare_inherited, &b.rare_inherited) {
+    if arc_ne(&a.rare_inherited, &b.rare_inherited) {
         mask |= StyleGroupMask::RARE_INHERITED.0;
     }
-    if !Arc::ptr_eq(&a.svg, &b.svg) {
+    if arc_ne(&a.svg, &b.svg) {
         mask |= StyleGroupMask::SVG.0;
     }
-    if !Arc::ptr_eq(&a.svg_non_inherited, &b.svg_non_inherited) {
+    if arc_ne(&a.svg_non_inherited, &b.svg_non_inherited) {
         mask |= StyleGroupMask::SVG_NON_INHERITED.0;
     }
     if !a.variables.same_map(&b.variables)
@@ -1148,12 +1157,12 @@ impl Animate for LengthPercentageOrAuto {
 
 impl Animate for MaxSize {
     fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        if let (Some(a), Some(b)) = (self.to_length_percentage(), other.to_length_percentage()) {
+            return Some(Self::from_length_percentage(a.animate(&b, progress, cx)?));
+        }
         match (self, other) {
-            (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
-                Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
-            }
             (Self::FitContentLimit(a), Self::FitContentLimit(b)) => {
-                Some(Self::FitContentLimit(a.animate(b, progress, cx)?))
+                Some(Self::fit_content_limit(a.animate(b, progress, cx)?))
             }
             _ => None,
         }
@@ -1162,12 +1171,12 @@ impl Animate for MaxSize {
 
 impl Animate for Size {
     fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        if let (Some(a), Some(b)) = (self.to_length_percentage(), other.to_length_percentage()) {
+            return Some(Self::from_length_percentage(a.animate(&b, progress, cx)?));
+        }
         match (self, other) {
-            (Self::LengthPercentage(a), Self::LengthPercentage(b)) => {
-                Some(Self::LengthPercentage(a.animate(b, progress, cx)?))
-            }
             (Self::FitContentLimit(a), Self::FitContentLimit(b)) => {
-                Some(Self::FitContentLimit(a.animate(b, progress, cx)?))
+                Some(Self::fit_content_limit(a.animate(b, progress, cx)?))
             }
             _ => None,
         }
@@ -2355,14 +2364,8 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
             lp(v)
         }
     };
-    let clamp_size = |size: &mut Size| match size {
-        Size::LengthPercentage(v) | Size::FitContentLimit(v) => lp(v),
-        _ => {}
-    };
-    let clamp_max_size = |size: &mut MaxSize| match size {
-        MaxSize::LengthPercentage(v) | MaxSize::FitContentLimit(v) => lp(v),
-        _ => {}
-    };
+    let clamp_size = |size: &mut Size| size.clamp_non_negative();
+    let clamp_max_size = |size: &mut MaxSize| size.clamp_non_negative();
     match id {
         Width => clamp_size(&mut style.box_data_mut().width),
         Height => clamp_size(&mut style.box_data_mut().height),
@@ -2943,7 +2946,7 @@ mod tests {
         let mut cases: Vec<(&str, ComputedStyle, StyleGroupMask, LonghandId)> = Vec::new();
 
         let mut s = base.clone();
-        s.box_data_mut().width = Size::LengthPercentage(LengthPercentage::Px(42.0));
+        s.box_data_mut().width = Size::Px(42.0);
         cases.push(("box_data", s, StyleGroupMask::BOX_DATA, LonghandId::Width));
 
         let mut s = base.clone();

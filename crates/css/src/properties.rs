@@ -34,7 +34,6 @@ use crate::effects::{
     parse_rotate, parse_scale, parse_transform, parse_transform_box, parse_transform_origin,
     parse_transform_style, parse_translate,
 };
-use crate::filter::SpecifiedFilter;
 use crate::font::{
     FontSize as FontSizeValue, FontWeight as FontWeightValue, LineHeightValue, parse_font_family,
 };
@@ -3245,7 +3244,7 @@ impl SizeValue {
         use computed_style::Size;
         match self {
             Self::Auto => Size::Auto,
-            Self::LengthPercentage(v) => Size::LengthPercentage(v.compute(cx)),
+            Self::LengthPercentage(v) => Size::from_length_percentage(v.compute(cx)),
             Self::MinContent | Self::WebkitMinContent => Size::MinContent,
             Self::MaxContent | Self::WebkitMaxContent => Size::MaxContent,
             Self::FitContent | Self::WebkitFitContent => Size::FitContent,
@@ -3260,7 +3259,7 @@ impl SizeValue {
         use computed_style::MaxSize;
         match self {
             Self::None => MaxSize::None,
-            Self::LengthPercentage(v) => MaxSize::LengthPercentage(v.compute(cx)),
+            Self::LengthPercentage(v) => MaxSize::from_length_percentage(v.compute(cx)),
             Self::MinContent | Self::WebkitMinContent => MaxSize::MinContent,
             Self::MaxContent | Self::WebkitMaxContent => MaxSize::MaxContent,
             Self::FitContent | Self::WebkitFitContent => MaxSize::FitContent,
@@ -3599,72 +3598,58 @@ impl Value {
     /// Whether this parsed declaration directly contains an element-local
     /// font-metric length unit (`ex`, `cap`, `ch`, `ic`, `lh`).
     pub(crate) fn uses_local_font_metric(&self) -> bool {
+        self.any_unit(crate::values::LengthUnit::is_local_font_metric)
+    }
+
+    /// Whether this parsed declaration directly contains a cold unit requiring
+    /// [`crate::RareComputeContext`] (local/root font-metric or `cq*` units).
+    pub(crate) fn uses_rare_unit(&self) -> bool {
+        self.any_unit(crate::values::LengthUnit::is_rare_unit)
+    }
+
+    pub(crate) fn any_unit(&self, pred: fn(crate::values::LengthUnit) -> bool) -> bool {
         match self {
-            Self::AutoOr(opt) | Self::Gap(opt) => opt
-                .as_ref()
-                .is_some_and(LengthPercentage::uses_local_font_metric),
+            Self::AutoOr(opt) | Self::Gap(opt) => opt.as_ref().is_some_and(|v| v.any_unit(pred)),
             Self::Size(SizeValue::LengthPercentage(lp))
             | Self::FitContentLimit(lp)
-            | Self::LengthPercentage(lp) => lp.uses_local_font_metric(),
+            | Self::LengthPercentage(lp) => lp.any_unit(pred),
             Self::LineWidth(LineWidth::Length(len))
             | Self::Length(len)
             | Self::ContainIntrinsicLength(len)
             | Self::ContainIntrinsicAutoLength(len)
-            | Self::TabSize(SpecifiedTabSize::Length(len)) => len.uses_local_font_metric(),
-            Self::Perspective(len) => len.as_deref().is_some_and(Length::uses_local_font_metric),
-            Self::Spacing(len) => len.as_ref().is_some_and(Length::uses_local_font_metric),
-            Self::BoxShadows(shadows) => {
-                shadows.iter().any(SpecifiedShadow::uses_local_font_metric)
-            }
-            Self::Color(color) => color.uses_local_font_metric(),
-            Self::CaretColor(color) => color
-                .as_ref()
-                .is_some_and(SpecifiedColor::uses_local_font_metric),
+            | Self::TabSize(SpecifiedTabSize::Length(len)) => len.any_unit(pred),
+            Self::Perspective(len) => len.as_deref().is_some_and(|l| l.any_unit(pred)),
+            Self::Spacing(len) => len.as_ref().is_some_and(|l| l.any_unit(pred)),
+            Self::BoxShadows(shadows) => shadows.iter().any(|s| s.any_unit(pred)),
+            Self::Color(color) => color.any_unit(pred),
+            Self::CaretColor(color) => color.as_ref().is_some_and(|c| c.any_unit(pred)),
             Self::CornerRadius(pair) => {
-                pair.0.uses_local_font_metric()
-                    || pair
-                        .1
-                        .as_ref()
-                        .is_some_and(LengthPercentage::uses_local_font_metric)
+                pair.0.any_unit(pred) || pair.1.as_ref().is_some_and(|v| v.any_unit(pred))
             }
-            Self::BackgroundImages(images) => {
-                images.iter().any(SpecifiedImage::uses_local_font_metric)
-            }
-            Self::BorderImageSource(image) => image.uses_local_font_metric(),
-            Self::PositionsX(pos) | Self::PositionsY(pos) => pos
-                .iter()
-                .any(SpecifiedPositionComponent::uses_local_font_metric),
-            Self::BackgroundSizes(sizes) => sizes
-                .iter()
-                .any(SpecifiedBackgroundSize::uses_local_font_metric),
-            Self::TextDecorationThickness(thickness) => thickness.uses_local_font_metric(),
-            Self::Filter(filters) => filters.iter().any(SpecifiedFilter::uses_local_font_metric),
-            Self::Transform(ops) => ops.iter().any(TransformFunction::uses_local_font_metric),
-            Self::Translate(t) => t
-                .as_deref()
-                .is_some_and(SpecifiedTranslate::uses_local_font_metric),
-            Self::TransformOrigin(origin) => origin.uses_local_font_metric(),
-            Self::PerspectiveOrigin(pos) | Self::ObjectPosition(pos) => {
-                pos.uses_local_font_metric()
-            }
-            Self::Clip(clip) => crate::masking::clip_uses_local_font_metric(clip),
-            Self::ClipPath(path) => path.uses_local_font_metric(),
-            Self::TrackList(list) => crate::grid::track_list_uses_local_font_metric(list),
+            Self::BackgroundImages(images) => images.iter().any(|img| img.any_unit(pred)),
+            Self::BorderImageSource(image) => image.any_unit(pred),
+            Self::PositionsX(pos) | Self::PositionsY(pos) => pos.iter().any(|p| p.any_unit(pred)),
+            Self::BackgroundSizes(sizes) => sizes.iter().any(|s| s.any_unit(pred)),
+            Self::TextDecorationThickness(thickness) => thickness.any_unit(pred),
+            Self::Filter(filters) => filters.iter().any(|f| f.any_unit(pred)),
+            Self::Transform(ops) => ops.iter().any(|o| o.any_unit(pred)),
+            Self::Translate(t) => t.as_deref().is_some_and(|t| t.any_unit(pred)),
+            Self::TransformOrigin(origin) => origin.any_unit(pred),
+            Self::PerspectiveOrigin(pos) | Self::ObjectPosition(pos) => pos.any_unit(pred),
+            Self::Clip(clip) => crate::masking::clip_any_unit(clip, pred),
+            Self::ClipPath(path) => path.any_unit(pred),
+            Self::TrackList(list) => crate::grid::track_list_any_unit(list, pred),
             Self::TrackSizes(sizes) => sizes
                 .iter()
-                .any(crate::grid::track_size_uses_local_font_metric),
-            Self::FontSize(fs) => fs.uses_local_font_metric(),
-            Self::LineHeight(lh) => lh.uses_local_font_metric(),
-            Self::Paint(paint) => paint.uses_local_font_metric(),
+                .any(|s| crate::grid::track_size_any_unit(s, pred)),
+            Self::FontSize(fs) => fs.any_unit(pred),
+            Self::LineHeight(lh) => lh.any_unit(pred),
+            Self::Paint(paint) => paint.any_unit(pred),
             Self::Dasharray(arr) => arr
                 .as_deref()
-                .is_some_and(|list| list.iter().any(LengthPercentage::uses_local_font_metric)),
-            Self::BorderImageWidth(widths) => widths
-                .iter()
-                .any(crate::border_image::SpecifiedBorderImageWidth::uses_local_font_metric),
-            Self::BorderImageOutset(outsets) => outsets
-                .iter()
-                .any(crate::border_image::SpecifiedBorderImageOutset::uses_local_font_metric),
+                .is_some_and(|list| list.iter().any(|v| v.any_unit(pred))),
+            Self::BorderImageWidth(widths) => widths.iter().any(|w| w.any_unit(pred)),
+            Self::BorderImageOutset(outsets) => outsets.iter().any(|o| o.any_unit(pred)),
             Self::Display(_)
             | Self::BoxSizing(_)
             | Self::Position(_)
@@ -3817,6 +3802,7 @@ impl Declaration {
     pub(crate) fn resolve_urls(
         &mut self,
         base: &UrlContext,
+        shared_base: &mut Option<Arc<UrlContext>>,
         unparsed: &mut Vec<(Arc<UnparsedValue>, Arc<UnparsedValue>)>,
     ) {
         match &mut self.value {
@@ -3848,8 +3834,11 @@ impl Declaration {
                 let new = match done {
                     Some((_, new)) => new.clone(),
                     None => {
+                        let arc = shared_base
+                            .get_or_insert_with(|| Arc::new(base.clone()))
+                            .clone();
                         let new = Arc::new(UnparsedValue {
-                            url_context: Some(base.clone()),
+                            url_context: Some(arc),
                             ..(**value).clone()
                         });
                         unparsed.push((value.clone(), new.clone()));
@@ -5471,7 +5460,7 @@ pub fn apply(
             set_box!(
                 style,
                 width,
-                computed_style::Size::FitContentLimit(v.compute(cx))
+                computed_style::Size::fit_content_limit(v.compute(cx))
             )
         }
         (Height, Value::Size(v)) => set_box!(style, height, v.compute(cx)),
@@ -5479,7 +5468,7 @@ pub fn apply(
             set_box!(
                 style,
                 height,
-                computed_style::Size::FitContentLimit(v.compute(cx))
+                computed_style::Size::fit_content_limit(v.compute(cx))
             )
         }
         (MinWidth, Value::Size(v)) => set_box!(style, min_width, v.compute(cx)),
@@ -5487,7 +5476,7 @@ pub fn apply(
             set_box!(
                 style,
                 min_width,
-                computed_style::Size::FitContentLimit(v.compute(cx))
+                computed_style::Size::fit_content_limit(v.compute(cx))
             )
         }
         (MinHeight, Value::Size(v)) => set_box!(style, min_height, v.compute(cx)),
@@ -5495,7 +5484,7 @@ pub fn apply(
             set_box!(
                 style,
                 min_height,
-                computed_style::Size::FitContentLimit(v.compute(cx))
+                computed_style::Size::fit_content_limit(v.compute(cx))
             )
         }
         (MaxWidth, Value::Size(v)) => set_box!(style, max_width, v.compute_max(cx)),
@@ -5503,7 +5492,7 @@ pub fn apply(
             set_box!(
                 style,
                 max_width,
-                computed_style::MaxSize::FitContentLimit(v.compute(cx))
+                computed_style::MaxSize::fit_content_limit(v.compute(cx))
             )
         }
         (MaxHeight, Value::Size(v)) => set_box!(style, max_height, v.compute_max(cx)),
@@ -5511,7 +5500,7 @@ pub fn apply(
             set_box!(
                 style,
                 max_height,
-                computed_style::MaxSize::FitContentLimit(v.compute(cx))
+                computed_style::MaxSize::fit_content_limit(v.compute(cx))
             )
         }
         (MarginTop | MarginRight | MarginBottom | MarginLeft, Value::AutoOr(v)) => {
@@ -5759,7 +5748,7 @@ pub fn apply(
         (FlexBasis, Value::FitContentLimit(v)) => set_flex!(
             style,
             flex_basis,
-            computed_style::FlexBasis::Size(computed_style::Size::FitContentLimit(v.compute(cx)))
+            computed_style::FlexBasis::Size(computed_style::Size::fit_content_limit(v.compute(cx)))
         ),
         (Order, Value::Integer(v)) => set_flex!(style, order, v),
         (JustifyContent, Value::ContentAlignment(v)) => set_flex!(style, justify_content, v),

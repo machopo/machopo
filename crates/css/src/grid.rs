@@ -17,19 +17,25 @@ use crate::values::{ComputeContext, LengthPercentage, ParseResult, write_number}
 /// A track list as declared: lengths may still be in `em`.
 pub(crate) type SpecifiedTrackList = TrackList<LengthPercentage>;
 
-pub(crate) fn track_size_uses_local_font_metric(size: &TrackSize<LengthPercentage>) -> bool {
-    let breadth = |b: &TrackBreadth<LengthPercentage>| matches!(b, TrackBreadth::LengthPercentage(lp) if lp.uses_local_font_metric());
+pub(crate) fn track_size_any_unit(
+    size: &TrackSize<LengthPercentage>,
+    pred: fn(crate::values::LengthUnit) -> bool,
+) -> bool {
+    let breadth = |b: &TrackBreadth<LengthPercentage>| matches!(b, TrackBreadth::LengthPercentage(lp) if lp.any_unit(pred));
     match size {
         TrackSize::Breadth(b) => breadth(b),
         TrackSize::MinMax(min, max) => breadth(min) || breadth(max),
-        TrackSize::FitContent(lp) => lp.uses_local_font_metric(),
+        TrackSize::FitContent(lp) => lp.any_unit(pred),
     }
 }
 
-pub(crate) fn track_list_uses_local_font_metric(list: &SpecifiedTrackList) -> bool {
+pub(crate) fn track_list_any_unit(
+    list: &SpecifiedTrackList,
+    pred: fn(crate::values::LengthUnit) -> bool,
+) -> bool {
     list.tracks.iter().any(|track| match track {
-        GridTrack::Size(size) => track_size_uses_local_font_metric(size),
-        GridTrack::Repeat(_, sizes, _) => sizes.iter().any(track_size_uses_local_font_metric),
+        GridTrack::Size(size) => track_size_any_unit(size, pred),
+        GridTrack::Repeat(_, sizes, _) => sizes.iter().any(|s| track_size_any_unit(s, pred)),
     })
 }
 

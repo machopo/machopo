@@ -329,7 +329,7 @@ fn a_hosts_child_coming_styles_by_position_in_every_slot() {
 }
 
 fn px(px: f32) -> computed_style::Size {
-    computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(px))
+    computed_style::Size::Px(px)
 }
 
 const RED: gfx::Color = gfx::Color::rgb(255, 0, 0);
@@ -831,7 +831,7 @@ fn a_use_copy_matches_its_uses_trees_rules() {
 const GREEN: gfx::Color = gfx::Color::rgb(0, 128, 0);
 
 fn size_px(v: f32) -> computed_style::Size {
-    computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(v))
+    computed_style::Size::Px(v)
 }
 
 /// A shadow tree's `<style>` matches only its tree's elements, and the

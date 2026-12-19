@@ -18,7 +18,7 @@ fn var(s: &BTreeMap<String, ComputedStyle>, id: &str, name: &str) -> String {
 }
 
 fn px(v: f32) -> Size {
-    Size::LengthPercentage(LengthPercentage::Px(v))
+    Size::Px(v)
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> Color {

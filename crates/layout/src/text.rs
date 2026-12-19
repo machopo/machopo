@@ -202,49 +202,26 @@ impl TextContext {
             weight: entry.font_weight,
         };
         let has_doc_font = self.fonts.has_document_font_in(&entry.families);
-        let (first, zero_override, ideo_override) = if has_doc_font {
-            let families = entry.families.clone();
-            let variations = entry.variations.clone();
-            let first = self
-                .fonts
+        let families = entry.families.clone();
+        let variations = entry.variations.clone();
+        let first = if has_doc_font {
+            self.fonts
                 .first_available_font_for_metrics(&families, attrs)
-                .map(|f| selected_font_metrics(&f, size, &variations));
-            let zero = self
-                .fonts
-                .font_for_char_in_families(&families, attrs, '0')
-                .and_then(|f| selected_font_glyph_advance(&f, '0', size, &variations));
-            let ideo = self
-                .fonts
-                .font_for_char_in_families(&families, attrs, '\u{6C34}')
-                .and_then(|f| selected_font_glyph_advance(&f, '\u{6C34}', size, &variations));
-            (first, Some(zero), Some(ideo))
+                .map(|f| selected_font_metrics(&f, size, &variations))
         } else {
-            let mut m = entry.metrics;
-            if let Some(ref mut metrics) = m
-                && entry.families.len() > 1
-                && (metrics.zero_advance.is_none() || metrics.ideograph_advance.is_none())
-            {
-                let families = entry.families.clone();
-                let variations = entry.variations.clone();
-                if metrics.zero_advance.is_none() {
-                    metrics.zero_advance = self
-                        .fonts
-                        .font_for_char_in_families(&families, attrs, '0')
-                        .and_then(|f| selected_font_glyph_advance(&f, '0', size, &variations));
-                }
-                if metrics.ideograph_advance.is_none() {
-                    metrics.ideograph_advance = self
-                        .fonts
-                        .font_for_char_in_families(&families, attrs, '\u{6C34}')
-                        .and_then(|f| {
-                            selected_font_glyph_advance(&f, '\u{6C34}', size, &variations)
-                        });
-                }
-            }
-            (m, None, None)
+            entry.metrics
         };
-        let had_first = first.is_some();
-        let mut metrics = first.or_else(|| {
+        let zero = self
+            .fonts
+            .font_for_char_in_families(&families, attrs, '0')
+            .and_then(|f| selected_font_glyph_advance(&f, '0', size, &variations));
+        let ideo = self
+            .fonts
+            .font_for_char_in_families(&families, attrs, '\u{6C34}')
+            .and_then(|f| selected_font_glyph_advance(&f, '\u{6C34}', size, &variations));
+        let (metrics, zero_advance, ideograph_advance) = if let Some(m) = first {
+            (Some(m), zero, ideo)
+        } else {
             // When none of the declared families has an available face (for
             // instance, an unloaded `@font-face` without a generic fallback),
             // match inline shaping's default `sans-serif` fallback face so
@@ -252,26 +229,26 @@ impl TextContext {
             let fallback_families = [computed_style::FontFamily::Generic(
                 computed_style::GenericFamily::SansSerif,
             )];
-            let families = self.fonts.resolve_family_stack(&fallback_families);
+            let fallback = self.fonts.resolve_family_stack(&fallback_families);
             let variations = crate::font_features::variations(font);
-            self.fonts
-                .first_available_font(&families, attrs)
-                .map(|first| selected_font_metrics(&first, size, &variations))
-        });
-        if let Some(ref mut m) = metrics {
-            if let Some(zero) = zero_override
-                && (zero.is_some() || had_first)
-            {
-                m.zero_advance = zero;
-            }
-            if let Some(ideo) = ideo_override
-                && (ideo.is_some() || had_first)
-            {
-                m.ideograph_advance = ideo;
-            }
-        }
+            let fallback_face = self.fonts.first_available_font(&fallback, attrs);
+            let m = fallback_face
+                .as_ref()
+                .map(|f| selected_font_metrics(f, size, &variations));
+            let fb_zero = zero.or_else(|| {
+                fallback_face
+                    .as_ref()
+                    .and_then(|f| selected_font_glyph_advance(f, '0', size, &variations))
+            });
+            let fb_ideo = ideo.or_else(|| {
+                fallback_face
+                    .as_ref()
+                    .and_then(|f| selected_font_glyph_advance(f, '\u{6C34}', size, &variations))
+            });
+            (m, fb_zero, fb_ideo)
+        };
         let result = match metrics {
-            Some(m) => scaled_to_font_relative_metrics(m, size),
+            Some(m) => scaled_to_font_relative_metrics(m, zero_advance, ideograph_advance, size),
             None => css::FontRelativeMetrics::fallback(size),
         };
         if self.fonts.pending_web_fonts_len() == pending_before {
@@ -303,7 +280,12 @@ impl css::FontMetricsProvider for TextContext {
 /// Converts a first-available font's [`ScaledMetrics`] into CSS Values 4
 /// [`css::FontRelativeMetrics`] (Blink's `SimpleFontData` metric fallbacks,
 /// and `LineHeightSpec::Normal` rounding for `1lh`).
-fn scaled_to_font_relative_metrics(m: ScaledMetrics, size: f32) -> css::FontRelativeMetrics {
+fn scaled_to_font_relative_metrics(
+    m: ScaledMetrics,
+    zero_advance: Option<f32>,
+    ideograph_advance: Option<f32>,
+    size: f32,
+) -> css::FontRelativeMetrics {
     let x_height = m
         .x_height
         .filter(|&v| v > 0.0 && v.is_finite())
@@ -322,12 +304,10 @@ fn scaled_to_font_relative_metrics(m: ScaledMetrics, size: f32) -> css::FontRela
         });
     // Per CSS Values 4 § 6.1.1, a present `'0'` or `'水'` glyph with `0`
     // advance yields `0px` (not the missing-glyph fallback `0.5em`/`1em`).
-    let zero_advance = m
-        .zero_advance
+    let zero_advance = zero_advance
         .filter(|&v| v >= 0.0 && v.is_finite())
         .unwrap_or(0.5 * size);
-    let ideograph_advance = m
-        .ideograph_advance
+    let ideograph_advance = ideograph_advance
         .filter(|&v| v >= 0.0 && v.is_finite())
         .unwrap_or(size);
     // Match `inline::items::LineHeightSpec::Normal::resolve` to the pixel.
@@ -1142,10 +1122,10 @@ mod tests {
                 leading: 0.4,
                 x_height: None,
                 cap_height: None,
-                zero_advance: None,
-                ideograph_advance: None,
                 ..ScaledMetrics::default()
             },
+            None,
+            None,
             20.0,
         );
         assert_eq!(no_cap.x_height, 10.0);
@@ -1159,10 +1139,10 @@ mod tests {
                 ascent: 16.0,
                 descent: 4.0,
                 leading: 0.0,
-                zero_advance: Some(0.0),
-                ideograph_advance: Some(0.0),
                 ..ScaledMetrics::default()
             },
+            Some(0.0),
+            Some(0.0),
             20.0,
         );
         assert_eq!(zero_glyphs.zero_advance, 0.0);

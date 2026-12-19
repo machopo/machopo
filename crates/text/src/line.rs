@@ -380,7 +380,7 @@ pub fn shape_line_ranged(
 
     for run_index in visual_order {
         let run = &shaped.runs[run_index];
-        let metrics = shaped.run_metrics(run_index);
+        let metrics = shaped.run_metrics_kept(fonts, run_index);
         ascent = ascent.max(metrics.ascent);
         descent = descent.max(metrics.descent);
         leading = leading.max(metrics.leading);

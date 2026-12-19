@@ -334,7 +334,7 @@ fn clean_sibling_fast_path_skips_untouched_siblings_and_preserves_viewport_and_a
     page.recalc();
     assert_eq!(
         page.style("vw").box_data.width,
-        computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(400.0))
+        computed_style::Size::Px(400.0)
     );
 
     // Once animations are seen, a clean sibling whose animation moved on must
@@ -351,7 +351,7 @@ fn clean_sibling_fast_path_skips_untouched_siblings_and_preserves_viewport_and_a
     assert!(Arc::ptr_eq(&clean_mid, &page.style("clean")));
     assert_eq!(
         page.style("anim").box_data.width,
-        computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(50.0))
+        computed_style::Size::Px(50.0)
     );
 }
 

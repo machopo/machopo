@@ -328,6 +328,9 @@ pub struct PaintArtifact {
     pub id: PaintId,
     /// The items taken unchanged from the paint before, if any were.
     pub cached: Option<CachedItems>,
+    /// Whether any recorded display item (including nested records and tiled
+    /// shaders) references a raster image.
+    pub has_images: bool,
 }
 
 impl PaintArtifact {
@@ -350,6 +353,7 @@ impl Default for PaintArtifact {
             device_scale_factor: 1.0,
             id: PaintId::next(),
             cached: None,
+            has_images: false,
         }
     }
 }
@@ -2456,6 +2460,9 @@ impl Painter<'_> {
             item.kind,
             DisplayItemKind::Canvas | DisplayItemKind::RemoteFrame { .. }
         );
+        if !self.artifact.has_images && compositor_paint::op_has_image(&item.op) {
+            self.artifact.has_images = true;
+        }
         self.artifact.items.push(item);
         self.cached.push(cached);
         let items = &self.artifact.items;

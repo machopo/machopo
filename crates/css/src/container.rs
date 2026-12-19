@@ -2258,30 +2258,34 @@ fn resolve_css_wide_custom_value(
         let parent = style_cx.parent_style.resolve();
         match parent {
             Some(parent_style) => {
-                let parent_cx = ComputeContext {
-                    font_size: parent_style.font.size,
-                    parent_font_size: parent_style.font.size,
-                    root_font: cx.root_font,
-                    root_font_source: cx.root_font_source,
-                    root_lh_source: cx.root_lh_source,
-                    resolved_root_font: std::cell::Cell::new(None),
-                    font_metrics: cx.font_metrics,
+                let parent_rare = cx.rare.map(|rare| crate::values::RareComputeContext {
+                    root_font: rare.root_font,
+                    root_font_source: rare.root_font_source,
+                    root_lh_source: rare.root_lh_source,
+                    resolved_root_font: std::cell::Cell::new(rare.resolved_root_font.get()),
+                    font_metrics: rare.font_metrics,
                     font_for_metrics: Some(&parent_style.font),
                     cached_font_metrics: std::cell::Cell::new(None),
                     lh_line_height: parent_style.line_height,
                     lh_font_for_metrics: Some(&parent_style.font),
-                    em_used: cx.em_used,
-                    font_metric_used: cx.font_metric_used,
-                    lh_used: cx.lh_used,
-                    root_font_metric_used: cx.root_font_metric_used,
-                    needs_font_provider: cx.needs_font_provider,
-                    viewport: cx.viewport,
-                    container_sizes: cx.container_sizes,
-                    container_units_used: cx.container_units_used,
-                    system_colors: cx.system_colors,
-                    link_colors: cx.link_colors,
+                    font_metric_used: rare.font_metric_used,
+                    lh_used: rare.lh_used,
+                    root_font_metric_used: rare.root_font_metric_used,
+                    needs_font_provider: rare.needs_font_provider,
+                    container_sizes: rare.container_sizes,
+                    container_units_used: rare.container_units_used,
+                });
+                let parent_cx = ComputeContext {
+                    font_size: parent_style.font.size,
+                    parent_font_size: parent_style.font.size,
+                    root_font_size: cx.root_font_size,
                     color_scheme: parent_style.used_color_scheme(),
+                    link_colors: cx.link_colors,
+                    system_colors: cx.system_colors,
+                    viewport: cx.viewport,
+                    em_used: cx.em_used,
                     color_scheme_used: cx.color_scheme_used,
+                    rare: parent_rare.as_ref(),
                 };
                 resolve_container_custom_value(name, &parent_style, registry, &parent_cx)
             }
@@ -2539,11 +2543,15 @@ mod tests {
         // `cq*` units inside `@container` resolve against `cx.container_sizes`.
         let cq_query = ContainerQueryList::parse("(width = 50cqw)").unwrap();
         assert!(cq_query.uses_container_units());
-        let mut cx = ComputeContext::plain(16.0);
-        cx.container_sizes = ContainerUnitSizes {
-            inline: Some(400.0),
-            block: Some(300.0),
+        let rare = crate::values::RareComputeContext {
+            container_sizes: ContainerUnitSizes {
+                inline: Some(400.0),
+                block: Some(300.0),
+            },
+            ..crate::values::RareComputeContext::plain()
         };
+        let mut cx = ComputeContext::plain(16.0);
+        cx.rare = Some(&rare);
         assert!(cq_query.queries()[0].evaluate(box_200_100, &cx));
     }
 
@@ -2551,13 +2559,17 @@ mod tests {
     fn container_units_resolution_and_viewport_fallback() {
         let vp_used = std::cell::Cell::new(false);
         let cq_used = std::cell::Cell::new(ContainerUnitAxes::NONE);
+        let rare = crate::values::RareComputeContext {
+            container_sizes: ContainerUnitSizes {
+                inline: Some(200.0),
+                block: None,
+            },
+            container_units_used: Some(&cq_used),
+            ..crate::values::RareComputeContext::plain()
+        };
         let mut cx = ComputeContext::plain(16.0);
         cx.viewport = Some((SizeF::new(800.0, 600.0), &vp_used));
-        cx.container_sizes = ContainerUnitSizes {
-            inline: Some(200.0),
-            block: None,
-        };
-        cx.container_units_used = Some(&cq_used);
+        cx.rare = Some(&rare);
 
         // `cqw` / `cqi` use inline container (200px), not viewport.
         assert_eq!(
@@ -2858,12 +2870,16 @@ mod tests {
         set_raw_var(&mut style, "--inherited", Some("baz"));
         set_raw_var(&mut style, "--overridden", Some("bar"));
 
+        let rare = crate::values::RareComputeContext {
+            container_sizes: ContainerUnitSizes {
+                inline: Some(200.0),
+                block: None,
+            },
+            ..crate::values::RareComputeContext::plain()
+        };
         let mut cx = ComputeContext::plain(20.0);
         cx.color_scheme = computed_style::UsedColorScheme::Dark;
-        cx.container_sizes = ContainerUnitSizes {
-            inline: Some(200.0),
-            block: None,
-        };
+        cx.rare = Some(&rare);
         set_typed_var(&mut parent, &registry, &cx, "--reg-len", "100px");
         set_typed_var(&mut style, &registry, &cx, "--reg-len", "100px");
         set_typed_var(

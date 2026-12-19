@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use computed_style::{Display, LengthPercentage, Size, StyleColor};
+use computed_style::{Display, Size, StyleColor};
 use css::StyleSheetContents;
 use dom::{RuleParent, Rules};
 use gfx::{Color, SizeF};
@@ -132,18 +132,9 @@ fn cascade_layers_important_inline_hints_and_revert_layer() {
     assert_eq!(page.style("rl-imp").color, GREEN);
     assert_eq!(page.style("rl-var").color, GREEN);
     assert_eq!(page.style("rl-all").color, GREEN);
-    assert_eq!(
-        page.style("rl-all").box_data.width,
-        Size::LengthPercentage(LengthPercentage::Px(75.0))
-    );
-    assert_eq!(
-        page.style("hint-vs-layer").box_data.width,
-        Size::LengthPercentage(LengthPercentage::Px(100.0))
-    );
-    assert_eq!(
-        page.style("hint-rl").box_data.width,
-        Size::LengthPercentage(LengthPercentage::Px(44.0))
-    );
+    assert_eq!(page.style("rl-all").box_data.width, Size::Px(75.0));
+    assert_eq!(page.style("hint-vs-layer").box_data.width, Size::Px(100.0));
+    assert_eq!(page.style("hint-rl").box_data.width, Size::Px(44.0));
     assert_eq!(page.style("hint-rev").box_data.width, Size::Auto);
     assert_eq!(
         page.pseudo("marker-item")

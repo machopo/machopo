@@ -220,10 +220,10 @@ pub(crate) fn adjust_style(style: &mut ComputedStyle) {
     if set_width.is_some() || set_height.is_some() {
         let box_data = style.box_data_mut();
         if let Some(w) = set_width {
-            box_data.width = Size::LengthPercentage(LengthPercentage::Px(w));
+            box_data.width = Size::Px(w);
         }
         if let Some(h) = set_height {
-            box_data.height = Size::LengthPercentage(LengthPercentage::Px(h));
+            box_data.height = Size::Px(h);
         }
     }
 }

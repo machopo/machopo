@@ -11,7 +11,7 @@ use css::container::{
     ContainerQuery, ContainerQueryList, ContainerQuerySize, ParentStyleLookup, StyleEvalContext,
 };
 use css::rule_set::RuleSet;
-use css::values::{ComputeContext, ContainerUnitAxes, ContainerUnitSizes};
+use css::values::{ComputeContext, ContainerUnitAxes, ContainerUnitSizes, RareComputeContext};
 use dom::{Cx, LocalToken, NodeKind, NodeRef, names};
 use gfx::NodeId;
 use rustc_hash::FxHashMap;
@@ -386,7 +386,7 @@ pub(crate) fn resolve_container_unit_sizes(
 pub(crate) struct EvalContext<'a, 'b, 'gc> {
     pub(crate) cx: &'a Cx<'b, 'gc>,
     pub(crate) token: Option<&'a LocalToken>,
-    pub(crate) env: Environment,
+    pub(crate) env: &'a Environment,
     pub(crate) font_metrics: Option<&'a dyn FontMetricsLookup>,
     pub(crate) root_style: Option<&'a ComputedStyle>,
     pub(crate) property_registry: &'a css::PropertyRegistry,
@@ -444,9 +444,7 @@ fn evaluate_query_against(
         .then(|| eval_cx.root_style.map(|rs| (&*rs.font, rs.line_height)))
         .flatten();
     let root_lh_source = eval_cx.root_style.map(|rs| (&*rs.font, rs.line_height));
-    let compute_cx = ComputeContext {
-        font_size: entry_style.font.size,
-        parent_font_size: entry_style.font.size,
+    let rare_cx = RareComputeContext {
         root_font: eval_cx.env.root_font,
         root_font_source,
         root_lh_source,
@@ -456,18 +454,24 @@ fn evaluate_query_against(
         cached_font_metrics: Cell::new(None),
         lh_line_height: entry_style.line_height,
         lh_font_for_metrics: Some(&entry_style.font),
-        em_used: None,
         font_metric_used: Some(&fm_cell),
         lh_used: None,
         root_font_metric_used: Some(&rfm_cell),
         needs_font_provider: None,
-        viewport: Some((eval_cx.env.viewport, &vp_cell)),
         container_sizes: ancestor_cq_sizes,
         container_units_used: Some(&cq_cell),
+    };
+    let compute_cx = ComputeContext {
+        font_size: entry_style.font.size,
+        parent_font_size: entry_style.font.size,
+        root_font_size: eval_cx.env.root_font.font_size,
+        em_used: None,
+        viewport: Some((eval_cx.env.viewport, &vp_cell)),
         system_colors: &eval_cx.env.system_colors,
         link_colors: eval_cx.env.link_colors,
         color_scheme: entry_style.used_color_scheme(),
         color_scheme_used: Some(&cs_cell),
+        rare: Some(&rare_cx),
     };
     let result = if query.has_style_feature() {
         let cx = eval_cx.cx;

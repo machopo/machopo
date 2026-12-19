@@ -11,7 +11,7 @@ use dom::{Cx, NodeRef};
 use crate::{Page, attach_shadow, find, restyled};
 
 fn px(px: f32) -> computed_style::Size {
-    computed_style::Size::LengthPercentage(computed_style::LengthPercentage::Px(px))
+    computed_style::Size::Px(px)
 }
 
 fn width(page: &mut Page, id: &str) -> computed_style::Size {

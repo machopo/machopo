@@ -16,8 +16,8 @@ use css::StyleRule;
 use css::properties::{self, CssWideKeyword, Declaration, LonghandId, Value};
 use css::stylesheet::Origin;
 use css::values::{
-    ComputeContext, ContainerUnitAxes, ContainerUnitSizes, FontMetricsLookup, RootFontMetrics,
-    SpecifiedColor,
+    ComputeContext, ContainerUnitAxes, ContainerUnitSizes, FontMetricsLookup, RareComputeContext,
+    RootFontMetrics, SpecifiedColor,
 };
 use css::variables::{CustomDeclared, UnparsedValue, compute_custom_properties_with_rollback};
 use gfx::SizeF;
@@ -401,7 +401,7 @@ pub fn cascade_highlight(
     blocks: &[Block<'_>],
     element: &ComputedStyle,
     parent: Option<&HighlightStyle>,
-    env: Environment,
+    env: &Environment,
     fonts: CascadeFonts<'_>,
 ) -> (HighlightStyle, Option<computed_style::StyleVariables>) {
     let (highlight, variables, _) = cascade_highlight_inner(blocks, element, parent, env, fonts);
@@ -416,7 +416,7 @@ pub fn try_cascade_highlight(
     blocks: &[Block<'_>],
     element: &ComputedStyle,
     parent: Option<&HighlightStyle>,
-    env: Environment,
+    env: &Environment,
     property_registry: Option<&css::PropertyRegistry>,
 ) -> Option<(HighlightStyle, Option<computed_style::StyleVariables>)> {
     let fonts = CascadeFonts {
@@ -432,7 +432,7 @@ fn cascade_highlight_inner(
     blocks: &[Block<'_>],
     element: &ComputedStyle,
     parent: Option<&HighlightStyle>,
-    env: Environment,
+    env: &Environment,
     fonts: CascadeFonts<'_>,
 ) -> (HighlightStyle, Option<computed_style::StyleVariables>, bool) {
     debug_assert!(
@@ -587,6 +587,17 @@ fn cascade_highlight_inner(
     )
 }
 
+/// Canonical `applies` predicate allowing every CSS longhand: shared across
+/// main-thread and parallel-worker cascades so `MatchedPropertiesCache` entries
+/// compare equal by function pointer address across threads and call sites.
+///
+/// Kept out-of-line (`#[inline(never)]`) so every codegen unit resolves the
+/// exact same symbol address when compared via `std::ptr::fn_addr_eq`.
+#[inline(never)]
+pub fn all_longhands(_: LonghandId) -> bool {
+    true
+}
+
 /// The style of a pseudo-element no rule matches, of an element whose
 /// style is `element`: what cascading no declarations gives (Blink's
 /// `EnsureComputedStyle` computes it when asked), with no `content` (a
@@ -612,7 +623,7 @@ pub fn pseudo_style_without_rules(element: &ComputedStyle, pseudo: PseudoId) -> 
             in_top_layer: false,
             pseudo: None,
         },
-        Environment {
+        &Environment {
             viewport: SizeF::default(),
             system_colors: gfx::SystemColors::DEFAULT,
             link_colors: css::values::TextLinkColors::DEFAULT,
@@ -620,7 +631,7 @@ pub fn pseudo_style_without_rules(element: &ComputedStyle, pseudo: PseudoId) -> 
             font_generation: (0, 0),
             property_registry_generation: 0,
         },
-        |_| true,
+        all_longhands,
         None,
         None,
         None,
@@ -651,7 +662,7 @@ pub fn cascade_blocks(
     parent: &ComputedStyle,
     layout_parent: &ComputedStyle,
     position: Position,
-    env: Environment,
+    env: &Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     shared_parent: Option<&Arc<ComputedStyle>>,
@@ -684,7 +695,7 @@ pub(crate) fn cascade_blocks_animated(
     parent: &ComputedStyle,
     layout_parent: &ComputedStyle,
     position: Position,
-    env: Environment,
+    env: &Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     animated_custom: &[animation::AnimatedCustomProperty],
@@ -719,7 +730,7 @@ pub(crate) fn cascade_blocks_animated(
         return styled();
     };
     debug_assert!(
-        cache.has_environment(&env),
+        cache.has_environment(env),
         "MatchedPropertiesCache::sync_environment must be called before cascade_blocks"
     );
     let key = CacheKey {
@@ -785,7 +796,7 @@ pub fn cascade_blocks_l1_l2(
     parent: &ComputedStyle,
     layout_parent: &ComputedStyle,
     position: Position,
-    env: Environment,
+    env: &Environment,
     applies: fn(LonghandId) -> bool,
     shared_parent: Option<&Arc<ComputedStyle>>,
     l1: &mut MatchedPropertiesCache,
@@ -821,7 +832,7 @@ pub fn cascade_blocks_l1_l2(
         )));
     }
     debug_assert!(
-        l1.has_environment(&env) && l2.has_environment(&env),
+        l1.has_environment(env) && l2.has_environment(env),
         "MatchedPropertiesCache::sync_environment must be called before cascade_blocks_l1_l2"
     );
     let key = CacheKey {
@@ -964,7 +975,7 @@ pub fn cascade_declarations(
     blocks: &[Block<'_>],
     parent: &ComputedStyle,
     is_root: bool,
-    env: Environment,
+    env: &Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     fonts: CascadeFonts<'_>,
@@ -988,7 +999,7 @@ fn cascade_declarations_with_deps(
     blocks: &[Block<'_>],
     parent: &ComputedStyle,
     is_root: bool,
-    env: Environment,
+    env: &Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     fonts: CascadeFonts<'_>,
@@ -1013,7 +1024,7 @@ fn cascade_declarations_with_deps_animated(
     blocks: &[Block<'_>],
     parent: &ComputedStyle,
     is_root: bool,
-    env: Environment,
+    env: &Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     animated_custom: &[animation::AnimatedCustomProperty],
@@ -1347,25 +1358,51 @@ fn apply_line_height(
     }
 }
 
-/// Scans matched blocks in O(blocks) bit-checks to classify whether extended
-/// high-priority font/line-height resolution or Pass-2 font metrics are needed.
+/// Pre-pass summary of `blocks` in O(blocks) bit-checks so `cascade_as` and
+/// `cascade_inherited_only` skip unused high-priority passes, `Arc::clone(&style.font)`,
+/// and `RareComputeContext` stack initialization on the common fast path.
+#[derive(Clone, Copy)]
+struct BlockNeeds {
+    has_font_size: bool,
+    has_font_metric_prop: bool,
+    has_line_height: bool,
+    has_color_scheme: bool,
+    needs_high_priority_font: bool,
+    needs_pass2_font_metrics: bool,
+    needs_rare: bool,
+}
+
 #[inline]
-fn scan_font_metric_needs(blocks: &[Block<'_>], is_root: bool) -> (bool, bool) {
-    if is_root {
-        return (true, true);
-    }
+fn scan_block_needs(blocks: &[Block<'_>], is_root: bool) -> BlockNeeds {
+    let mut has_font_size = false;
+    let mut has_font_metric_prop = false;
+    let mut has_line_height = false;
+    let mut has_color_scheme = false;
     let mut uses_local = false;
+    let mut uses_rare = false;
     let mut has_unparsed = false;
-    let mut has_font_or_lh = false;
     for (_, block, important, _) in blocks {
+        has_font_size |= block.has_font_size(*important);
+        has_font_metric_prop |= block.has_font_metric_prop(*important);
+        has_line_height |= block.has_line_height(*important);
+        has_color_scheme |= block.has_color_scheme(*important);
         uses_local |= block.uses_local_font_metric();
+        uses_rare |= block.uses_rare_unit();
         has_unparsed |= block.has_unparsed();
-        has_font_or_lh |=
-            block.has_font_metric_prop(*important) || block.has_line_height(*important);
     }
-    let needs_high_priority_font = uses_local || (has_unparsed && has_font_or_lh);
-    let needs_pass2_font_metrics = uses_local || has_unparsed;
-    (needs_high_priority_font, needs_pass2_font_metrics)
+    let has_font_or_lh = has_font_metric_prop || has_line_height;
+    let needs_high_priority_font = is_root || uses_local || (has_unparsed && has_font_or_lh);
+    let needs_pass2_font_metrics = is_root || uses_local || has_unparsed;
+    let needs_rare = is_root || uses_rare || has_unparsed;
+    BlockNeeds {
+        has_font_size,
+        has_font_metric_prop,
+        has_line_height,
+        has_color_scheme,
+        needs_high_priority_font,
+        needs_pass2_font_metrics,
+        needs_rare,
+    }
 }
 
 /// Resolves `color-scheme` across `blocks` in descending priority order
@@ -1434,7 +1471,7 @@ fn cascade_as(
     blocks: &[Block<'_>],
     parent: &ComputedStyle,
     is_root: bool,
-    env: Environment,
+    env: &Environment,
     applies: fn(LonghandId) -> bool,
     animated_font_size: Option<f32>,
     animated_custom: &[animation::AnimatedCustomProperty],
@@ -1472,8 +1509,7 @@ fn cascade_as(
     let own_variables = compute_element_variables(blocks, &parent.variables);
     let variables = own_variables.as_ref().unwrap_or(&parent.variables);
 
-    let (needs_high_priority_font, needs_pass2_font_metrics) =
-        scan_font_metric_needs(blocks, is_root);
+    let needs = scan_block_needs(blocks, is_root);
 
     let mut substituted: Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)> = Vec::new();
     let inherited_viewport_used = std::cell::Cell::new(false);
@@ -1494,87 +1530,101 @@ fn cascade_as(
         fonts.root_source
     };
 
-    let font_cx = ComputeContext {
-        font_size: parent.font.size,
-        parent_font_size: parent.font.size,
-        root_font: env.root_font,
-        root_font_source: stage_a_root_source,
-        root_lh_source: None,
-        resolved_root_font: std::cell::Cell::new(None),
-        font_metrics,
-        font_for_metrics: Some(&parent.font),
-        cached_font_metrics: std::cell::Cell::new(None),
-        lh_line_height: parent.line_height,
-        lh_font_for_metrics: Some(&parent.font),
-        em_used: None,
-        font_metric_used: Some(&inherited_font_metric_used),
-        lh_used: None,
-        root_font_metric_used: Some(&inherited_root_font_metric_used),
-        needs_font_provider: needs_provider_cell,
-        viewport: Some((env.viewport, &inherited_viewport_used)),
-        container_sizes: fonts.container_sizes,
-        container_units_used: Some(&container_units_used),
-        system_colors: &env.system_colors,
-        link_colors: env.link_colors,
-        color_scheme: parent.used_color_scheme(),
-        color_scheme_used: None,
-    };
-
     let mut seen = Declared::default();
-    // Stage A: `font-size` (`em`/`ex`/`cap`/`ch`/`ic`/`lh` resolve against
-    // `parent`; on `:root`, `rem`/`r*` resolve against initial `env.root_font`).
-    // An animation's `font-size` wins over every declaration.
+    let mut resolved_non_root = env.root_font;
+
+    // Stage A / B / D pre-pass: only build `font_cx` (and its cold `RareComputeContext`)
+    // when at least one block actually declares `font-size`, a font-metric
+    // property, or `color-scheme`.
+    let run_font_size =
+        animated_font_size.is_none() && needs.has_font_size && applies(LonghandId::FontSize);
+    let run_font_metrics = needs.needs_high_priority_font && needs.has_font_metric_prop;
+    let run_color_scheme = needs.has_color_scheme && applies(LonghandId::ColorScheme);
     if let Some(font_size) = animated_font_size {
         if style.font.size != font_size {
             style.font_mut().size = font_size;
         }
         seen.insert(LonghandId::FontSize.index());
-    } else if applies(LonghandId::FontSize) {
-        apply_font_size(
-            blocks,
-            &mut style,
-            parent,
-            variables,
-            &font_cx,
-            &mut substituted,
-        );
-        // Mark `FontSize` seen even if `var()` failed at computed-value time
-        // or all declarations reverted, since `apply_font_size` already
-        // scanned every `has_font_size` block.
-        seen.insert(LonghandId::FontSize.index());
     }
-
-    // Stage B: `FontDescription` metric properties when needed (all inherited,
-    // none take lengths).
-    if needs_high_priority_font {
-        apply_font_metric_properties(
-            blocks,
-            &mut style,
-            parent,
-            variables,
-            &font_cx,
-            applies,
-            &mut seen,
-            &mut substituted,
-        );
+    if run_font_size || run_font_metrics || run_color_scheme {
+        let font_rare = needs.needs_rare.then(|| RareComputeContext {
+            root_font: env.root_font,
+            root_font_source: stage_a_root_source,
+            root_lh_source: None,
+            resolved_root_font: std::cell::Cell::new(None),
+            font_metrics,
+            font_for_metrics: Some(&parent.font),
+            cached_font_metrics: std::cell::Cell::new(None),
+            lh_line_height: parent.line_height,
+            lh_font_for_metrics: Some(&parent.font),
+            font_metric_used: Some(&inherited_font_metric_used),
+            lh_used: None,
+            root_font_metric_used: Some(&inherited_root_font_metric_used),
+            needs_font_provider: needs_provider_cell,
+            container_sizes: fonts.container_sizes,
+            container_units_used: Some(&container_units_used),
+        });
+        let font_cx = ComputeContext {
+            font_size: parent.font.size,
+            parent_font_size: parent.font.size,
+            root_font_size: env.root_font.font_size,
+            color_scheme: parent.used_color_scheme(),
+            link_colors: env.link_colors,
+            system_colors: &env.system_colors,
+            viewport: Some((env.viewport, &inherited_viewport_used)),
+            em_used: None,
+            color_scheme_used: None,
+            rare: font_rare.as_ref(),
+        };
+        if run_font_size {
+            apply_font_size(
+                blocks,
+                &mut style,
+                parent,
+                variables,
+                &font_cx,
+                &mut substituted,
+            );
+            seen.insert(LonghandId::FontSize.index());
+        }
+        if run_font_metrics {
+            apply_font_metric_properties(
+                blocks,
+                &mut style,
+                parent,
+                variables,
+                &font_cx,
+                applies,
+                &mut seen,
+                &mut substituted,
+            );
+        }
+        if run_color_scheme {
+            apply_color_scheme(
+                blocks,
+                &mut style,
+                parent,
+                variables,
+                &font_cx,
+                &mut substituted,
+            );
+            seen.insert(LonghandId::ColorScheme.index());
+        }
+        if !is_root && let Some(r) = font_rare.as_ref().and_then(|r| r.resolved_root_font.get()) {
+            resolved_non_root = r;
+        }
     }
 
     // `style.font` is final now; clone its `Arc` only when Stage C or Pass 2
     // can actually query font metrics (zero atomic ops on the common fast path).
-    let own_font = needs_pass2_font_metrics.then(|| Arc::clone(&style.font));
-    let resolved_non_root = if is_root {
-        env.root_font
-    } else {
-        font_cx.resolved_root_font.get().unwrap_or(env.root_font)
-    };
+    let own_font = needs
+        .needs_pass2_font_metrics
+        .then(|| Arc::clone(&style.font));
 
-    // Stage C: `line-height` when needed (`em`/`ex`/`cap`/`ch`/`ic` resolve
-    // against `own_font`, while `lh` resolves against `parent`; on `:root`,
-    // `rem`/`rex`/`rcap`/`rch`/`ric` resolve lazily against `:root`'s own font
-    // while `rlh` resolves lazily against initial `(parent.font, parent.line_height)`).
+    // Stage C: `line-height` when needed and at least one block declares it.
     let mut lh_cached_metrics = None;
     let mut lh_resolved_root = None;
-    if needs_high_priority_font && applies(LonghandId::LineHeight) {
+    if needs.needs_high_priority_font && needs.has_line_height && applies(LonghandId::LineHeight) {
         let (lh_root_font, lh_root_source, lh_root_lh_source) = if is_root {
             if font_metrics.is_some() {
                 (
@@ -1605,9 +1655,7 @@ fn cascade_as(
         } else {
             (resolved_non_root, fonts.root_source, None)
         };
-        let lh_cx = ComputeContext {
-            font_size: style.font.size,
-            parent_font_size: parent.font.size,
+        let lh_rare = RareComputeContext {
             root_font: lh_root_font,
             root_font_source: lh_root_source,
             root_lh_source: lh_root_lh_source,
@@ -1617,18 +1665,24 @@ fn cascade_as(
             cached_font_metrics: std::cell::Cell::new(None),
             lh_line_height: parent.line_height,
             lh_font_for_metrics: Some(&parent.font),
-            em_used: None,
             font_metric_used: Some(&inherited_font_metric_used),
             lh_used: None,
             root_font_metric_used: Some(&inherited_root_font_metric_used),
             needs_font_provider: needs_provider_cell,
-            viewport: Some((env.viewport, &inherited_viewport_used)),
             container_sizes: fonts.container_sizes,
             container_units_used: Some(&container_units_used),
-            system_colors: &env.system_colors,
-            link_colors: env.link_colors,
+        };
+        let lh_cx = ComputeContext {
+            font_size: style.font.size,
+            parent_font_size: parent.font.size,
+            root_font_size: lh_root_font.font_size,
             color_scheme: parent.used_color_scheme(),
+            link_colors: env.link_colors,
+            system_colors: &env.system_colors,
+            viewport: Some((env.viewport, &inherited_viewport_used)),
+            em_used: None,
             color_scheme_used: None,
+            rare: Some(&lh_rare),
         };
         apply_line_height(
             blocks,
@@ -1639,30 +1693,13 @@ fn cascade_as(
             &mut substituted,
         );
         seen.insert(LonghandId::LineHeight.index());
-        lh_cached_metrics = lh_cx.cached_font_metrics.get();
-        lh_resolved_root = lh_cx.resolved_root_font.get();
-    }
-
-    // Stage D: `color-scheme`.
-    if applies(LonghandId::ColorScheme) {
-        apply_color_scheme(
-            blocks,
-            &mut style,
-            parent,
-            variables,
-            &font_cx,
-            &mut substituted,
-        );
-        seen.insert(LonghandId::ColorScheme.index());
+        lh_cached_metrics = lh_rare.cached_font_metrics.get();
+        lh_resolved_root = lh_rare.resolved_root_font.get();
     }
 
     // Pass 2: apply all remaining winning longhands directly from highest
     // priority down, each block from its end so the later of a flow-relative
-    // property and its physical counterpart wins. `style.font`, `style.line_height`
-    // (whenever high-priority ran), and `style.used_color_scheme()` are final
-    // now, so separate inherited / non-inherited `ComputeContext`s track
-    // non-inherited `em`, font-metric, `lh`, root-font-metric, viewport-unit,
-    // and color-scheme usage independently for partial hits.
+    // property and its physical counterpart wins.
     let (pass2_root_font, pass2_root_source) = if is_root {
         if font_metrics.is_some() {
             let own_metrics = lh_cached_metrics
@@ -1695,9 +1732,7 @@ fn cascade_as(
         )
     };
     let used_color_scheme = style.used_color_scheme();
-    let cx_inherited = ComputeContext {
-        font_size: style.font.size,
-        parent_font_size: parent.font.size,
+    let rare_inherited = needs.needs_rare.then(|| RareComputeContext {
         root_font: pass2_root_font,
         root_font_source: pass2_root_source,
         root_lh_source: None,
@@ -1707,22 +1742,26 @@ fn cascade_as(
         cached_font_metrics: std::cell::Cell::new(lh_cached_metrics),
         lh_line_height: style.line_height,
         lh_font_for_metrics: own_font.as_deref(),
-        em_used: None,
         font_metric_used: Some(&inherited_font_metric_used),
         lh_used: None,
         root_font_metric_used: Some(&inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
-        viewport: Some((env.viewport, &inherited_viewport_used)),
         container_sizes: fonts.container_sizes,
         container_units_used: Some(&container_units_used),
-        system_colors: &env.system_colors,
-        link_colors: env.link_colors,
-        color_scheme: used_color_scheme,
-        color_scheme_used: None,
-    };
-    let cx_non_inherited = ComputeContext {
+    });
+    let cx_inherited = ComputeContext {
         font_size: style.font.size,
         parent_font_size: parent.font.size,
+        root_font_size: pass2_root_font.font_size,
+        color_scheme: used_color_scheme,
+        link_colors: env.link_colors,
+        system_colors: &env.system_colors,
+        viewport: Some((env.viewport, &inherited_viewport_used)),
+        em_used: None,
+        color_scheme_used: None,
+        rare: rare_inherited.as_ref(),
+    };
+    let rare_non_inherited = needs.needs_rare.then(|| RareComputeContext {
         root_font: pass2_root_font,
         root_font_source: pass2_root_source,
         root_lh_source: None,
@@ -1732,18 +1771,24 @@ fn cascade_as(
         cached_font_metrics: std::cell::Cell::new(lh_cached_metrics),
         lh_line_height: style.line_height,
         lh_font_for_metrics: own_font.as_deref(),
-        em_used: Some(&non_inherited_em_used),
         font_metric_used: Some(&non_inherited_font_metric_used),
         lh_used: Some(&non_inherited_lh_used),
         root_font_metric_used: Some(&non_inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
-        viewport: Some((env.viewport, &non_inherited_viewport_used)),
         container_sizes: fonts.container_sizes,
         container_units_used: Some(&container_units_used),
-        system_colors: &env.system_colors,
-        link_colors: env.link_colors,
+    });
+    let cx_non_inherited = ComputeContext {
+        font_size: style.font.size,
+        parent_font_size: parent.font.size,
+        root_font_size: pass2_root_font.font_size,
         color_scheme: used_color_scheme,
+        link_colors: env.link_colors,
+        system_colors: &env.system_colors,
+        viewport: Some((env.viewport, &non_inherited_viewport_used)),
+        em_used: Some(&non_inherited_em_used),
         color_scheme_used: Some(&non_inherited_color_scheme_used),
+        rare: rare_non_inherited.as_ref(),
     };
     let mut flow_relative = false;
     // What the author set of a form control's background and border (Blink's
@@ -1751,13 +1796,14 @@ fn cascade_as(
     // them it is drawn as CSS does.
     let mut author = theme::AuthorStyled::default();
     let mut cutoffs = RevertCutoffs::default();
+    let filter_applies = !std::ptr::fn_addr_eq(applies, all_longhands as fn(LonghandId) -> bool);
     for (priority, block, important, _) in blocks.iter().rev() {
         let is_author = priority.is_author();
         for declaration in block.declarations(*important).rev() {
             let id = declaration.id.physical_for(writing_direction);
             flow_relative |= id != declaration.id;
             let index = id.index();
-            if seen.contains(index) || !applies(id) {
+            if seen.contains(index) || (filter_applies && !applies(id)) {
                 continue;
             }
             if !cutoffs.is_empty() && !cutoffs.allows(id, *priority) {
@@ -1855,7 +1901,7 @@ fn cascade_inherited_only(
     style: &mut ComputedStyle,
     blocks: &[Block<'_>],
     parent: &ComputedStyle,
-    env: Environment,
+    env: &Environment,
     applies: fn(LonghandId) -> bool,
     fonts: CascadeFonts<'_>,
 ) -> bool {
@@ -1863,8 +1909,7 @@ fn cascade_inherited_only(
     let own_variables = compute_element_variables(blocks, &parent.variables);
     let variables = own_variables.as_ref().unwrap_or(&parent.variables);
 
-    let (needs_high_priority_font, needs_pass2_font_metrics) =
-        scan_font_metric_needs(blocks, false);
+    let needs = scan_block_needs(blocks, false);
 
     let mut substituted: Vec<(Arc<UnparsedValue>, Option<Vec<Declaration>>)> = Vec::new();
     let inherited_viewport_used = std::cell::Cell::new(false);
@@ -1874,58 +1919,73 @@ fn cascade_inherited_only(
     let needs_font_provider = std::cell::Cell::new(false);
     let needs_provider_cell = font_metrics.is_none().then_some(&needs_font_provider);
 
-    let font_cx = ComputeContext {
-        font_size: parent.font.size,
-        parent_font_size: parent.font.size,
-        root_font: env.root_font,
-        root_font_source: fonts.root_source,
-        root_lh_source: None,
-        resolved_root_font: std::cell::Cell::new(None),
-        font_metrics,
-        font_for_metrics: Some(&parent.font),
-        cached_font_metrics: std::cell::Cell::new(None),
-        lh_line_height: parent.line_height,
-        lh_font_for_metrics: Some(&parent.font),
-        em_used: None,
-        font_metric_used: Some(&inherited_font_metric_used),
-        lh_used: None,
-        root_font_metric_used: Some(&inherited_root_font_metric_used),
-        needs_font_provider: needs_provider_cell,
-        viewport: Some((env.viewport, &inherited_viewport_used)),
-        container_sizes: fonts.container_sizes,
-        container_units_used: Some(&container_units_used),
-        system_colors: &env.system_colors,
-        link_colors: env.link_colors,
-        color_scheme: parent.used_color_scheme(),
-        color_scheme_used: None,
-    };
-
     let mut seen = Declared::default();
-    if applies(LonghandId::FontSize) {
-        apply_font_size(blocks, style, parent, variables, &font_cx, &mut substituted);
-        seen.insert(LonghandId::FontSize.index());
-    }
-    if needs_high_priority_font {
-        apply_font_metric_properties(
-            blocks,
-            style,
-            parent,
-            variables,
-            &font_cx,
-            applies,
-            &mut seen,
-            &mut substituted,
-        );
+    let mut resolved_root = env.root_font;
+    let run_font_size = needs.has_font_size && applies(LonghandId::FontSize);
+    let run_font_metrics = needs.needs_high_priority_font && needs.has_font_metric_prop;
+    let run_color_scheme = needs.has_color_scheme && applies(LonghandId::ColorScheme);
+    if run_font_size || run_font_metrics || run_color_scheme {
+        let font_rare = needs.needs_rare.then(|| RareComputeContext {
+            root_font: env.root_font,
+            root_font_source: fonts.root_source,
+            root_lh_source: None,
+            resolved_root_font: std::cell::Cell::new(None),
+            font_metrics,
+            font_for_metrics: Some(&parent.font),
+            cached_font_metrics: std::cell::Cell::new(None),
+            lh_line_height: parent.line_height,
+            lh_font_for_metrics: Some(&parent.font),
+            font_metric_used: Some(&inherited_font_metric_used),
+            lh_used: None,
+            root_font_metric_used: Some(&inherited_root_font_metric_used),
+            needs_font_provider: needs_provider_cell,
+            container_sizes: fonts.container_sizes,
+            container_units_used: Some(&container_units_used),
+        });
+        let font_cx = ComputeContext {
+            font_size: parent.font.size,
+            parent_font_size: parent.font.size,
+            root_font_size: env.root_font.font_size,
+            color_scheme: parent.used_color_scheme(),
+            link_colors: env.link_colors,
+            system_colors: &env.system_colors,
+            viewport: Some((env.viewport, &inherited_viewport_used)),
+            em_used: None,
+            color_scheme_used: None,
+            rare: font_rare.as_ref(),
+        };
+        if run_font_size {
+            apply_font_size(blocks, style, parent, variables, &font_cx, &mut substituted);
+            seen.insert(LonghandId::FontSize.index());
+        }
+        if run_font_metrics {
+            apply_font_metric_properties(
+                blocks,
+                style,
+                parent,
+                variables,
+                &font_cx,
+                applies,
+                &mut seen,
+                &mut substituted,
+            );
+        }
+        if run_color_scheme {
+            apply_color_scheme(blocks, style, parent, variables, &font_cx, &mut substituted);
+            seen.insert(LonghandId::ColorScheme.index());
+        }
+        if let Some(r) = font_rare.as_ref().and_then(|r| r.resolved_root_font.get()) {
+            resolved_root = r;
+        }
     }
 
-    let own_font = needs_pass2_font_metrics.then(|| Arc::clone(&style.font));
-    let resolved_root = font_cx.resolved_root_font.get().unwrap_or(env.root_font);
+    let own_font = needs
+        .needs_pass2_font_metrics
+        .then(|| Arc::clone(&style.font));
     let mut lh_cached_metrics = None;
     let mut lh_resolved_root = None;
-    if needs_high_priority_font && applies(LonghandId::LineHeight) {
-        let lh_cx = ComputeContext {
-            font_size: style.font.size,
-            parent_font_size: parent.font.size,
+    if needs.needs_high_priority_font && needs.has_line_height && applies(LonghandId::LineHeight) {
+        let lh_rare = RareComputeContext {
             root_font: resolved_root,
             root_font_source: fonts.root_source,
             root_lh_source: None,
@@ -1935,33 +1995,34 @@ fn cascade_inherited_only(
             cached_font_metrics: std::cell::Cell::new(None),
             lh_line_height: parent.line_height,
             lh_font_for_metrics: Some(&parent.font),
-            em_used: None,
             font_metric_used: Some(&inherited_font_metric_used),
             lh_used: None,
             root_font_metric_used: Some(&inherited_root_font_metric_used),
             needs_font_provider: needs_provider_cell,
-            viewport: Some((env.viewport, &inherited_viewport_used)),
             container_sizes: fonts.container_sizes,
             container_units_used: Some(&container_units_used),
-            system_colors: &env.system_colors,
-            link_colors: env.link_colors,
+        };
+        let lh_cx = ComputeContext {
+            font_size: style.font.size,
+            parent_font_size: parent.font.size,
+            root_font_size: resolved_root.font_size,
             color_scheme: parent.used_color_scheme(),
+            link_colors: env.link_colors,
+            system_colors: &env.system_colors,
+            viewport: Some((env.viewport, &inherited_viewport_used)),
+            em_used: None,
             color_scheme_used: None,
+            rare: Some(&lh_rare),
         };
         apply_line_height(blocks, style, parent, variables, &lh_cx, &mut substituted);
         seen.insert(LonghandId::LineHeight.index());
-        lh_cached_metrics = lh_cx.cached_font_metrics.get();
-        lh_resolved_root = lh_cx.resolved_root_font.get();
-    }
-    if applies(LonghandId::ColorScheme) {
-        apply_color_scheme(blocks, style, parent, variables, &font_cx, &mut substituted);
-        seen.insert(LonghandId::ColorScheme.index());
+        lh_cached_metrics = lh_rare.cached_font_metrics.get();
+        lh_resolved_root = lh_rare.resolved_root_font.get();
     }
 
-    let cx = ComputeContext {
-        font_size: style.font.size,
-        parent_font_size: parent.font.size,
-        root_font: lh_resolved_root.unwrap_or(resolved_root),
+    let pass2_root = lh_resolved_root.unwrap_or(resolved_root);
+    let rare = needs.needs_rare.then(|| RareComputeContext {
+        root_font: pass2_root,
         root_font_source: fonts.root_source,
         root_lh_source: None,
         resolved_root_font: std::cell::Cell::new(None),
@@ -1970,20 +2031,27 @@ fn cascade_inherited_only(
         cached_font_metrics: std::cell::Cell::new(lh_cached_metrics),
         lh_line_height: style.line_height,
         lh_font_for_metrics: own_font.as_deref(),
-        em_used: None,
         font_metric_used: Some(&inherited_font_metric_used),
         lh_used: None,
         root_font_metric_used: Some(&inherited_root_font_metric_used),
         needs_font_provider: needs_provider_cell,
-        viewport: Some((env.viewport, &inherited_viewport_used)),
         container_sizes: fonts.container_sizes,
         container_units_used: Some(&container_units_used),
-        system_colors: &env.system_colors,
-        link_colors: env.link_colors,
+    });
+    let cx = ComputeContext {
+        font_size: style.font.size,
+        parent_font_size: parent.font.size,
+        root_font_size: pass2_root.font_size,
         color_scheme: style.used_color_scheme(),
+        link_colors: env.link_colors,
+        system_colors: &env.system_colors,
+        viewport: Some((env.viewport, &inherited_viewport_used)),
+        em_used: None,
         color_scheme_used: None,
+        rare: rare.as_ref(),
     };
     let mut cutoffs = RevertCutoffs::default();
+    let filter_applies = !std::ptr::fn_addr_eq(applies, all_longhands as fn(LonghandId) -> bool);
     for (priority, block, important, _) in blocks.iter().rev() {
         if !block.has_inherited(*important) {
             continue;
@@ -1994,7 +2062,7 @@ fn cascade_inherited_only(
                 continue;
             }
             let index = id.index();
-            if seen.contains(index) || !applies(id) {
+            if seen.contains(index) || (filter_applies && !applies(id)) {
                 continue;
             }
             if !cutoffs.is_empty() && !cutoffs.allows(id, *priority) {
@@ -2636,12 +2704,22 @@ impl MatchedPropertiesCache {
     /// clearing the cache if viewport, system colors, or link colors changed.
     /// Call once per style walk before `cascade_blocks` (verified by debug
     /// assertion) so per-element lookups pay zero `Environment` comparison cost.
-    pub fn sync_environment(&mut self, env: Environment) {
-        if self.env != Some(env) {
+    pub fn sync_environment(&mut self, env: &Environment) {
+        if self.env.as_ref() != Some(env) {
             if !self.is_empty() {
                 self.clear();
             }
-            self.env = Some(env);
+            self.env = Some(*env);
+        }
+    }
+
+    /// Stamps `font_generation` onto the cached environment without clearing
+    /// entries when a walk transitions from no font-metric units to using them
+    /// (every entry already in the cache was resolved under `font_generation`
+    /// or did not depend on font metrics).
+    pub fn adopt_font_generation(&mut self, font_generation: (u64, u64)) {
+        if let Some(env) = self.env.as_mut() {
+            env.font_generation = font_generation;
         }
     }
 
@@ -2759,7 +2837,7 @@ impl MatchedPropertiesCache {
         &self,
         key: &CacheKey<'_, '_>,
         base_hash: u64,
-        env: Environment,
+        env: &Environment,
     ) -> PartialReadonlyLookup {
         if self.partial_buckets.is_empty() {
             return PartialReadonlyLookup::Miss;
@@ -2943,7 +3021,7 @@ impl MatchedPropertiesCache {
         key: &CacheKey<'_, '_>,
         base_hash: u64,
         full_hash: u64,
-        env: Environment,
+        env: &Environment,
         fonts: CascadeFonts<'_>,
     ) -> PartialLookup {
         if self.partial_buckets.is_empty() {
@@ -3228,7 +3306,7 @@ fn same_lh_deps(a: &ComputedStyle, b: &ComputedStyle) -> bool {
 fn try_partial_hit(
     entry: &CacheEntry,
     key: &CacheKey<'_, '_>,
-    env: Environment,
+    env: &Environment,
     fonts: CascadeFonts<'_>,
 ) -> PartialOutcome {
     debug_assert!(
@@ -3608,7 +3686,7 @@ mod tests {
             &blocks,
             &parent,
             false,
-            test_env(),
+            &test_env(),
             |_| true,
             None,
             CascadeFonts::default(),
@@ -3616,7 +3694,7 @@ mod tests {
         assert_eq!(cascaded.style.font.size, 24.0);
         assert_eq!(
             cascaded.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(48.0))
+            computed_style::Size::Px(48.0)
         );
 
         // Invalid `font-size: var(--missing)` wins and becomes `unset` (= parent's 16px),
@@ -3630,7 +3708,7 @@ mod tests {
             &blocks,
             &parent,
             false,
-            test_env(),
+            &test_env(),
             |_| true,
             None,
             CascadeFonts::default(),
@@ -3638,7 +3716,7 @@ mod tests {
         assert_eq!(cascaded.style.font.size, 16.0);
         assert_eq!(
             cascaded.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(32.0))
+            computed_style::Size::Px(32.0)
         );
 
         // Relative `font-size: calc(2em + 0px)` evaluates `em` via `cx.font_size`;
@@ -3650,7 +3728,7 @@ mod tests {
             &blocks,
             &parent,
             false,
-            test_env(),
+            &test_env(),
             |_| true,
             None,
             CascadeFonts::default(),
@@ -3658,7 +3736,7 @@ mod tests {
         assert_eq!(cascaded.style.font.size, 32.0);
         assert_eq!(
             cascaded.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(64.0))
+            computed_style::Size::Px(64.0)
         );
 
         // Animated `font-size` wins even over `!important` declarations and drives `em`.
@@ -3671,7 +3749,7 @@ mod tests {
             &blocks,
             &parent,
             false,
-            test_env(),
+            &test_env(),
             |_| true,
             Some(20.0),
             CascadeFonts::default(),
@@ -3679,7 +3757,7 @@ mod tests {
         assert_eq!(cascaded.style.font.size, 20.0);
         assert_eq!(
             cascaded.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(40.0))
+            computed_style::Size::Px(40.0)
         );
     }
 
@@ -3705,7 +3783,7 @@ mod tests {
             &blocks,
             &parent,
             false,
-            test_env(),
+            &test_env(),
             |_| true,
             None,
             CascadeFonts::default(),
@@ -3788,14 +3866,14 @@ mod tests {
         }
 
         let env1 = test_env();
-        cache.sync_environment(env1);
+        cache.sync_environment(&env1);
         let k_low = key_with(&author_normal_low, &parent);
         let k_low_hash = MatchedPropertiesCache::hash(&k_low);
         cache.add(&k_low, &style);
         assert_eq!(cache.len(), 1);
 
         // Re-syncing the identical environment keeps cached entries intact.
-        cache.sync_environment(env1);
+        cache.sync_environment(&env1);
         assert_eq!(cache.len(), 1);
 
         // Same rule, origin, and importance with different specificity/order shares entry.
@@ -3821,7 +3899,7 @@ mod tests {
             viewport: SizeF::new(1024.0, 768.0),
             ..env1
         };
-        cache.sync_environment(env2);
+        cache.sync_environment(&env2);
         assert!(cache.is_empty());
         assert!(cache.find(&key_with(&author_normal_low, &parent)).is_none());
         cache.add(&key_with(&author_normal_low, &parent), &style);
@@ -3833,7 +3911,7 @@ mod tests {
             viewport: SizeF::new(1280.0, 720.0),
             ..env1
         };
-        cache.sync_environment(env3);
+        cache.sync_environment(&env3);
         assert!(cache.is_empty());
         cache.add(&key_with(&author_normal_high, &parent), &style);
         assert_eq!(cache.len(), 1);
@@ -3875,7 +3953,7 @@ mod tests {
         };
         let env = test_env();
         let mut cache = MatchedPropertiesCache::default();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
 
         let run = |cache: &mut MatchedPropertiesCache,
                    blocks: &[Block<'_>],
@@ -3886,7 +3964,7 @@ mod tests {
                 parent,
                 parent,
                 position,
-                env,
+                &env,
                 |_| true,
                 None,
                 Some(parent),
@@ -3981,10 +4059,7 @@ mod tests {
         let before = cache.partial_hits;
         let se3 = run(&mut cache, &b_em, &p20_a, test_position());
         assert_eq!(cache.partial_hits, before);
-        assert_eq!(
-            se3.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(40.0))
-        );
+        assert_eq!(se3.box_data.width, computed_style::Size::Px(40.0));
         // 16px still hits way 1 in the 2-way partial bucket!
         let se4 = run(&mut cache, &b_em, &p16_c, test_position());
         assert_eq!(cache.partial_hits, before + 1);
@@ -4007,10 +4082,7 @@ mod tests {
         let before = cache.partial_hits;
         let sr2 = run(&mut cache, &b_rel_em, &p20_a, test_position());
         assert_eq!(cache.partial_hits, before);
-        assert_eq!(
-            sr2.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(80.0))
-        );
+        assert_eq!(sr2.box_data.width, computed_style::Size::Px(80.0));
 
         // `SearchFieldCancelButton` sizes from `style.font.size`: declines partial hit on font-size change.
         let r_auto = parse_rule(".btn { appearance: auto; }");
@@ -4089,10 +4161,7 @@ mod tests {
         let before = cache.partial_hits;
         let snv3 = run(&mut cache, &b_nvar, &p_w20, test_position());
         assert_eq!(cache.partial_hits, before);
-        assert_eq!(
-            snv3.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(20.0))
-        );
+        assert_eq!(snv3.box_data.width, computed_style::Size::Px(20.0));
 
         // 6. `::marker` guard (list-style-position) + inherited text-indent zeroing.
         let r_marker = parse_rule(".m { padding: 2px; }");
@@ -4198,7 +4267,7 @@ mod tests {
         // `clear()` clears `partial_buckets` too (verify against `b_nvw`,
         // which just partial-hit above so it is guaranteed present before `clear()`).
         cache.clear();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
         let before = cache.partial_hits;
         let _after_clear = run(&mut cache, &b_nvw, &p_blue, test_position());
         assert_eq!(cache.partial_hits, before);
@@ -4237,7 +4306,7 @@ mod tests {
 
         let env = test_env();
         let mut l2 = MatchedPropertiesCache::default();
-        l2.sync_environment(env);
+        l2.sync_environment(&env);
 
         let r_box = parse_rule(".card { width: 42px; padding: 6px; }");
         let b_box = [block_of(&r_box)];
@@ -4267,7 +4336,7 @@ mod tests {
         // Empty L2 returns None for both full and partial read-only lookups.
         assert!(l2.find_readonly(&k_red).is_none());
         assert!(matches!(
-            l2.find_partial_hashed_readonly(&k_blue, base_blue, env),
+            l2.find_partial_hashed_readonly(&k_blue, base_blue, &env),
             PartialReadonlyLookup::Miss
         ));
 
@@ -4277,7 +4346,7 @@ mod tests {
             &p_red,
             &p_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_red),
@@ -4314,7 +4383,7 @@ mod tests {
                 assert!(l2.find_readonly(&k_blue).is_none());
 
                 let PartialReadonlyLookup::Hit(partial) =
-                    l2.find_partial_hashed_readonly(&k_blue, base_blue, env)
+                    l2.find_partial_hashed_readonly(&k_blue, base_blue, &env)
                 else {
                     panic!("expected partial readonly hit");
                 };
@@ -4322,7 +4391,7 @@ mod tests {
                 assert!(Arc::ptr_eq(&partial.style().box_data, &s_red.box_data));
 
                 let mut worker_l1 = MatchedPropertiesCache::default();
-                worker_l1.sync_environment(env);
+                worker_l1.sync_environment(&env);
                 worker_l1.backfill_partial(&k_blue, full_blue, &partial);
                 let style = partial.into_style();
                 let backfilled = worker_l1
@@ -4342,11 +4411,11 @@ mod tests {
 
         // `backfill_partial` skips `explicit_inheritance` styles.
         let mut exp_l1 = MatchedPropertiesCache::default();
-        exp_l1.sync_environment(env);
+        exp_l1.sync_environment(&env);
         let mut exp_style = (*s_blue).clone();
         exp_style.explicit_inheritance = true;
         let PartialReadonlyLookup::Hit(template_hit) =
-            l2.find_partial_hashed_readonly(&k_blue, base_blue, env)
+            l2.find_partial_hashed_readonly(&k_blue, base_blue, &env)
         else {
             panic!("expected partial readonly hit");
         };
@@ -4361,13 +4430,13 @@ mod tests {
         let mut other_env_l1 = MatchedPropertiesCache::default();
         let mut env2 = env;
         env2.viewport = SizeF::new(1024.0, 768.0);
-        other_env_l1.sync_environment(env2);
+        other_env_l1.sync_environment(&env2);
         let _ = cascade_blocks(
             &b_box,
             &p_green,
             &p_green,
             test_position(),
-            env2,
+            &env2,
             all_apply,
             None,
             Some(&p_green),
@@ -4439,13 +4508,13 @@ mod tests {
         let b_pad = [rule_block(&r_pad)];
 
         let mut l2 = MatchedPropertiesCache::default();
-        l2.sync_environment(env);
+        l2.sync_environment(&env);
         let s_l2 = cascade_blocks(
             &b_margin,
             &p_red,
             &p_red,
             pos,
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_red),
@@ -4455,7 +4524,7 @@ mod tests {
         assert_eq!(l2.len(), 1);
 
         let mut l1 = MatchedPropertiesCache::with_sets(16);
-        l1.sync_environment(env);
+        l1.sync_environment(&env);
 
         // 1. L2 full hit: returns same Arc, increments L1 hits without mutating L1 len.
         let hit_l2 = cascade_blocks_l1_l2(
@@ -4463,7 +4532,7 @@ mod tests {
             &p_red,
             &p_red,
             pos,
-            env,
+            &env,
             all_apply,
             Some(&p_red),
             &mut l1,
@@ -4481,7 +4550,7 @@ mod tests {
             &p_blue,
             &p_blue,
             pos,
-            env,
+            &env,
             all_apply,
             Some(&p_blue),
             &mut l1,
@@ -4500,7 +4569,7 @@ mod tests {
             &p_blue,
             &p_blue,
             pos,
-            env,
+            &env,
             all_apply,
             Some(&p_blue),
             &mut l1,
@@ -4517,7 +4586,7 @@ mod tests {
             &p_red,
             &p_red,
             pos,
-            env,
+            &env,
             all_apply,
             Some(&p_red),
             &mut l1,
@@ -4534,7 +4603,7 @@ mod tests {
             &p_blue,
             &p_blue,
             pos,
-            env,
+            &env,
             all_apply,
             Some(&p_blue),
             &mut l1,
@@ -4609,9 +4678,9 @@ mod tests {
             .collect();
 
         let mut l2 = MatchedPropertiesCache::default();
-        l2.sync_environment(env);
+        l2.sync_environment(&env);
         let mut l1 = MatchedPropertiesCache::with_sets(64);
-        l1.sync_environment(env);
+        l1.sync_environment(&env);
 
         // Insert 20 unique entries (> MERGE_ALL_MAX_LEN = 16).
         for rule in &rules {
@@ -4621,7 +4690,7 @@ mod tests {
                 &p_a,
                 &p_a,
                 pos,
-                env,
+                &env,
                 all_apply,
                 Some(&p_a),
                 &mut l1,
@@ -4636,7 +4705,7 @@ mod tests {
             &p_a,
             &p_a,
             pos,
-            env,
+            &env,
             all_apply,
             Some(&p_a),
             &mut l1,
@@ -4650,7 +4719,7 @@ mod tests {
             &p_b,
             &p_b,
             pos,
-            env,
+            &env,
             all_apply,
             Some(&p_b),
             &mut l1,
@@ -4701,7 +4770,7 @@ mod tests {
             &p_a,
             &p_a,
             pos,
-            env,
+            &env,
             all_apply,
             Some(&p_a),
             &mut l1,
@@ -4755,7 +4824,7 @@ mod tests {
                 &blocks,
                 parent,
                 false,
-                test_env(),
+                &test_env(),
                 |_| true,
                 None,
                 CascadeFonts::default(),
@@ -4892,10 +4961,7 @@ mod tests {
             &parent,
         );
         assert_eq!(res.style.color, gfx::Color::rgb(0, 128, 0));
-        assert_eq!(
-            res.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(44.0))
-        );
+        assert_eq!(res.style.box_data.width, computed_style::Size::Px(44.0));
         assert_eq!(res.style.display, Display::Block);
 
         // Shadow `:host` (`tree_order = 1`, `tree = !1`) must still outrank `PRESENTATIONAL_HINT`.
@@ -4917,7 +4983,7 @@ mod tests {
         );
         assert_eq!(
             res_host_hint.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(100.0))
+            computed_style::Size::Px(100.0)
         );
 
         // 3. CSS Cascade 5 § 7.3.5 (`revert-layer-005`): `!important` `revert-layer` in L2 skips
@@ -5149,7 +5215,7 @@ mod tests {
             &blocks,
             &parent,
             false,
-            test_env(),
+            &test_env(),
             |_| true,
             None,
             CascadeFonts::default(),
@@ -5162,10 +5228,7 @@ mod tests {
         );
         assert_eq!(res.style.variables.get("--fs").map(|s| &**s), Some("20px"));
         assert_eq!(res.style.font.size, 25.0);
-        assert_eq!(
-            res.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(50.0))
-        );
+        assert_eq!(res.style.box_data.width, computed_style::Size::Px(50.0));
         assert_eq!(res.style.variables.get("--cy1"), None);
         assert_eq!(res.style.variables.get("--cy2"), None);
         assert_eq!(res.style.variables.get("--cycle-self"), None);
@@ -5190,7 +5253,7 @@ mod tests {
             &blocks_all,
             &parent,
             false,
-            test_env(),
+            &test_env(),
             |_| true,
             None,
             CascadeFonts::default(),
@@ -5198,7 +5261,7 @@ mod tests {
         assert_eq!(res_all.style.display, Display::Block);
         assert_eq!(
             res_all.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(100.0))
+            computed_style::Size::Px(100.0)
         );
         assert_eq!(
             res_all.style.rare_inherited.direction,
@@ -5223,7 +5286,7 @@ mod tests {
             &blocks_iacvt,
             &parent,
             false,
-            test_env(),
+            &test_env(),
             |_| true,
             None,
             CascadeFonts::default(),
@@ -5283,7 +5346,7 @@ mod tests {
             )],
             &elem,
             None,
-            test_env(),
+            &test_env(),
             CascadeFonts::default(),
         );
         assert!(!hl.author_colors);
@@ -5300,7 +5363,7 @@ mod tests {
             )],
             &elem,
             None,
-            test_env(),
+            &test_env(),
             CascadeFonts::default(),
         );
         assert_eq!(hl2.color, StyleColor::CurrentColor);
@@ -5312,7 +5375,7 @@ mod tests {
             &[rule_block(&hl_l1, 0, 1, 0), rule_block(&hl_l2, 0, 2, 1)],
             &elem,
             None,
-            test_env(),
+            &test_env(),
             CascadeFonts::default(),
         );
         assert!(hl3.author_colors);
@@ -5337,7 +5400,7 @@ mod tests {
 
         let env = test_env();
         let mut cache = MatchedPropertiesCache::default();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
 
         fn all_apply(_: LonghandId) -> bool {
             true
@@ -5348,7 +5411,7 @@ mod tests {
             &p_a,
             &p_a,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_a),
@@ -5364,7 +5427,7 @@ mod tests {
             &p_a,
             &p_a,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_a),
@@ -5379,7 +5442,7 @@ mod tests {
             &p_a,
             &p_a,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_a),
@@ -5396,7 +5459,7 @@ mod tests {
             &p_b,
             &p_b,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_b),
@@ -5411,7 +5474,7 @@ mod tests {
             &p_b,
             &p_b,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_b),
@@ -5448,7 +5511,7 @@ mod tests {
     fn top_layer_backdrop_and_inert_adjustments_and_partial_cache_hits() {
         let mut cache = MatchedPropertiesCache::default();
         let env = test_env();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
         let all_apply: fn(LonghandId) -> bool = |_| true;
         let p_inert = Arc::new({
             let mut s = ComputedStyle::initial();
@@ -5498,7 +5561,7 @@ mod tests {
             &p_inert,
             &p_inert,
             tl_pos,
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_inert),
@@ -5516,7 +5579,7 @@ mod tests {
             &p_inert,
             &p_inert,
             tl_pos,
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_inert),
@@ -5539,7 +5602,7 @@ mod tests {
             &p_inert,
             &p_inert,
             escape_pos,
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_inert),
@@ -5553,7 +5616,7 @@ mod tests {
             &p_inert2,
             &p_inert2,
             escape_pos,
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_inert2),
@@ -5656,19 +5719,13 @@ mod tests {
             &b_order,
             &initial,
             false,
-            env,
+            &env,
             all_apply,
             None,
             CascadeFonts::with_provider(cell.as_lookup()),
         );
-        assert_eq!(
-            res.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(200.0))
-        );
-        assert_eq!(
-            res.style.box_data.height,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(80.0))
-        );
+        assert_eq!(res.style.box_data.width, computed_style::Size::Px(200.0));
+        assert_eq!(res.style.box_data.height, computed_style::Size::Px(80.0));
         assert_eq!(
             res.style.surround.margin.left,
             computed_style::LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(80.0))
@@ -5687,18 +5744,18 @@ mod tests {
             &b_revert,
             &initial,
             false,
-            env,
+            &env,
             all_apply,
             None,
             CascadeFonts::with_provider(cell.as_lookup()),
         );
         assert_eq!(
             res_rev.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(200.0))
+            computed_style::Size::Px(200.0)
         );
         assert_eq!(
             res_rev.style.box_data.height,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(60.0))
+            computed_style::Size::Px(60.0)
         );
 
         // 3. `:root` rules (CSS Values 4 § 6.1.1):
@@ -5713,7 +5770,7 @@ mod tests {
             &b_root_rlh,
             &initial,
             true,
-            env,
+            &env,
             all_apply,
             None,
             CascadeFonts::with_provider(cell.as_lookup()),
@@ -5729,7 +5786,7 @@ mod tests {
         );
         assert_eq!(
             root_res.style.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(100.0))
+            computed_style::Size::Px(100.0)
         );
         assert!(root_res.style.has_root_font_metric_units());
 
@@ -5742,7 +5799,7 @@ mod tests {
             &b_root_rem,
             &initial,
             true,
-            env,
+            &env,
             all_apply,
             None,
             CascadeFonts::with_provider(cell.as_lookup()),
@@ -5759,7 +5816,7 @@ mod tests {
         // 4. MPC partial-hit guards for `ch` (`font-family`) and `lh` (`line-height`
         //    and unitless `line-height` + `font-size`), plus `font_generation` env clear.
         let mut cache = MatchedPropertiesCache::default();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
         let p_ahem_red = Arc::new({
             let mut s = ComputedStyle::initial();
             s.font_mut().family = Arc::new([FontFamily::Named("Ahem".into())]);
@@ -5791,17 +5848,14 @@ mod tests {
             &p_ahem_red,
             &p_ahem_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_ahem_red),
             Some(&mut cache),
             CascadeFonts::with_provider(cell.as_lookup()),
         );
-        assert_eq!(
-            sc1.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(200.0))
-        );
+        assert_eq!(sc1.box_data.width, computed_style::Size::Px(200.0));
         // Same font, different color -> partial hit!
         let before = cache.partial_hits;
         let sc2 = cascade_blocks(
@@ -5809,7 +5863,7 @@ mod tests {
             &p_ahem_blue,
             &p_ahem_blue,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_ahem_blue),
@@ -5826,7 +5880,7 @@ mod tests {
             &p_other_red,
             &p_other_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_other_red),
@@ -5834,10 +5888,7 @@ mod tests {
             CascadeFonts::with_provider(cell.as_lookup()),
         );
         assert_eq!(cache.partial_hits, before);
-        assert_eq!(
-            sc3.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(120.0))
-        );
+        assert_eq!(sc3.box_data.width, computed_style::Size::Px(120.0));
 
         // `lh` with unitless `line-height: 2`: same line-height + different color partial-hits;
         // same unitless `line-height: 2` + different `font-size` (30px vs 20px) MUST miss!
@@ -5848,24 +5899,21 @@ mod tests {
             &p_ahem_red,
             &p_ahem_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_ahem_red),
             Some(&mut cache),
             CascadeFonts::with_provider(cell.as_lookup()),
         );
-        assert_eq!(
-            sl1.box_data.height,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(80.0))
-        );
+        assert_eq!(sl1.box_data.height, computed_style::Size::Px(80.0));
         let before = cache.partial_hits;
         let _sl2 = cascade_blocks(
             &b_lh,
             &p_ahem_blue,
             &p_ahem_blue,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_ahem_blue),
@@ -5879,7 +5927,7 @@ mod tests {
             &p_ahem_fs30,
             &p_ahem_fs30,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_ahem_fs30),
@@ -5887,17 +5935,14 @@ mod tests {
             CascadeFonts::with_provider(cell.as_lookup()),
         );
         assert_eq!(cache.partial_hits, before);
-        assert_eq!(
-            sl3.box_data.height,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(120.0))
-        );
+        assert_eq!(sl3.box_data.height, computed_style::Size::Px(120.0));
 
         // `font_generation` change clears MPC.
         let env_gen2 = Environment {
             font_generation: (1, 0),
             ..env
         };
-        cache.sync_environment(env_gen2);
+        cache.sync_environment(&env_gen2);
         assert!(cache.is_empty());
 
         // 5. Parallel worker `cascade_blocks_l1_l2`: `var()` expanding to `10ch`
@@ -5907,15 +5952,15 @@ mod tests {
         let b_var_ch = [rule_block(&r_var_ch, CascadePriority::UNLAYERED_LAYER, 1)];
         let mut l2 = MatchedPropertiesCache::default();
         let mut l1 = MatchedPropertiesCache::with_sets(16);
-        l2.sync_environment(env);
-        l1.sync_environment(env);
+        l2.sync_environment(&env);
+        l1.sync_environment(&env);
         assert!(
             cascade_blocks_l1_l2(
                 &b_var_ch,
                 &p_ahem_red,
                 &p_ahem_red,
                 test_position(),
-                env,
+                &env,
                 all_apply,
                 Some(&p_ahem_red),
                 &mut l1,
@@ -5930,23 +5975,20 @@ mod tests {
             &p_ahem_red,
             &p_ahem_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_ahem_red),
             Some(&mut l2),
             CascadeFonts::with_provider(cell.as_lookup()),
         );
-        assert_eq!(
-            s_main.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(200.0))
-        );
+        assert_eq!(s_main.box_data.width, computed_style::Size::Px(200.0));
         let s_worker = cascade_blocks_l1_l2(
             &b_var_ch,
             &p_ahem_red,
             &p_ahem_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             Some(&p_ahem_red),
             &mut l1,
@@ -5999,7 +6041,7 @@ mod tests {
             property_registry_generation: 0,
         };
         let mut cache = MatchedPropertiesCache::default();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
 
         // Rule using `cqw` resolves against `container_sizes`, sets
         // `UnitFlags::CONTAINER_UNITS`, records axes, and stays out of MPC.
@@ -6011,7 +6053,7 @@ mod tests {
             &parent,
             &parent,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&parent),
@@ -6025,14 +6067,8 @@ mod tests {
                 ..CascadeFonts::default()
             },
         );
-        assert_eq!(
-            s1.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(20.0))
-        );
-        assert_eq!(
-            s1.box_data.height,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(20.0))
-        );
+        assert_eq!(s1.box_data.width, computed_style::Size::Px(20.0));
+        assert_eq!(s1.box_data.height, computed_style::Size::Px(20.0));
         assert!(s1.unit_flags.has_container_units());
         assert_eq!(axes.get(), ContainerUnitAxes::BOTH);
         assert!(cache.is_empty(), "cq* styles must never enter MPC");
@@ -6043,7 +6079,7 @@ mod tests {
             &parent,
             &parent,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&parent),
@@ -6056,15 +6092,9 @@ mod tests {
                 ..CascadeFonts::default()
             },
         );
-        assert_eq!(
-            s2.box_data.width,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(50.0))
-        );
+        assert_eq!(s2.box_data.width, computed_style::Size::Px(50.0));
         // `cqh` falls back to small viewport height (600px) when block is None.
-        assert_eq!(
-            s2.box_data.height,
-            computed_style::Size::LengthPercentage(LengthPercentage::Px(120.0))
-        );
+        assert_eq!(s2.box_data.height, computed_style::Size::Px(120.0));
         assert!(s2.unit_flags.has_container_units());
         assert!(s2.unit_flags.has_viewport());
         assert!(cache.is_empty());
@@ -6078,7 +6108,7 @@ mod tests {
             &parent,
             &parent,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&parent),
@@ -6090,7 +6120,7 @@ mod tests {
             &p_px,
             &p_px,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_px),
@@ -6105,7 +6135,7 @@ mod tests {
             &parent,
             &parent,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&parent),
@@ -6118,7 +6148,7 @@ mod tests {
             &p_cq,
             &p_cq,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_cq),
@@ -6142,7 +6172,7 @@ mod tests {
             &p_cq,
             &p_cq,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_cq),
@@ -6230,7 +6260,7 @@ mod tests {
         //    `font-size` stays unset (16px, NOT 42px fallback) and `--em` falls back to 3px.
         let r_em = parse_rule("#a { --em: 2em; font-size: var(--em, 42px); }");
         let b_em = [rule_block(&r_em, CascadePriority::UNLAYERED_LAYER, 0)];
-        let s_em = cascade_declarations(&b_em, &parent, false, env, all_apply, None, fonts);
+        let s_em = cascade_declarations(&b_em, &parent, false, &env, all_apply, None, fonts);
         assert_eq!(s_em.style.font.size, 16.0);
         assert_eq!(
             css::computed_value_with_registry(
@@ -6251,7 +6281,7 @@ mod tests {
             "#b { --em: 3em; --y: var(--em); font-size: var(--y); --zx: var(--em, 5px); --zy: var(--y, 5px); }",
         );
         let b_trans = [rule_block(&r_trans, CascadePriority::UNLAYERED_LAYER, 0)];
-        let s_trans = cascade_declarations(&b_trans, &parent, false, env, all_apply, None, fonts);
+        let s_trans = cascade_declarations(&b_trans, &parent, false, &env, all_apply, None, fonts);
         assert_eq!(s_trans.style.font.size, 16.0);
         assert_eq!(
             s_trans.style.variables.get("--zx").map(|s| &**s),
@@ -6265,7 +6295,7 @@ mod tests {
         // 3. `rem` in `font-size`: cycle on `:root`, valid on non-root!
         let r_rem = parse_rule("#c { --rem: 2rem; font-size: var(--rem, 42px); }");
         let b_rem = [rule_block(&r_rem, CascadePriority::UNLAYERED_LAYER, 0)];
-        let s_root_rem = cascade_declarations(&b_rem, &parent, true, env, all_apply, None, fonts);
+        let s_root_rem = cascade_declarations(&b_rem, &parent, true, &env, all_apply, None, fonts);
         assert_eq!(s_root_rem.style.font.size, 16.0);
         assert_eq!(
             css::computed_value_with_registry(
@@ -6279,7 +6309,7 @@ mod tests {
             Some("4px")
         );
         let s_non_root_rem =
-            cascade_declarations(&b_rem, &parent, false, env, all_apply, None, fonts);
+            cascade_declarations(&b_rem, &parent, false, &env, all_apply, None, fonts);
         assert_eq!(s_non_root_rem.style.font.size, 32.0);
         assert_eq!(
             s_non_root_rem
@@ -6293,7 +6323,7 @@ mod tests {
         // 4. `lh` cycle on `line-height` and `font-size`.
         let r_lh = parse_rule("#d { --lh: 2lh; line-height: var(--lh, 42px); }");
         let b_lh = [rule_block(&r_lh, CascadePriority::UNLAYERED_LAYER, 0)];
-        let s_lh = cascade_declarations(&b_lh, &parent, false, env, all_apply, None, fonts);
+        let s_lh = cascade_declarations(&b_lh, &parent, false, &env, all_apply, None, fonts);
         assert_eq!(s_lh.style.line_height, computed_style::LineHeight::Px(20.0));
         assert_eq!(
             css::computed_value_with_registry(
@@ -6317,7 +6347,7 @@ mod tests {
                 &[rule_block(&r_parent, CascadePriority::UNLAYERED_LAYER, 0)],
                 &parent,
                 false,
-                env,
+                &env,
                 all_apply,
                 None,
                 fonts,
@@ -6339,7 +6369,7 @@ mod tests {
             )],
             &s_p,
             false,
-            env,
+            &env,
             all_apply,
             None,
             fonts,
@@ -6387,13 +6417,13 @@ mod tests {
             0,
         )];
         let mut cache = MatchedPropertiesCache::default();
-        cache.sync_environment(env);
+        cache.sync_environment(&env);
         let s_inh_a = cascade_blocks(
             &b_child_inh,
             &s_p,
             &s_p,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&s_p),
@@ -6417,7 +6447,7 @@ mod tests {
                 &[rule_block(&r_parent2, CascadePriority::UNLAYERED_LAYER, 0)],
                 &parent,
                 false,
-                env,
+                &env,
                 all_apply,
                 None,
                 fonts,
@@ -6429,7 +6459,7 @@ mod tests {
             &s_p2,
             &s_p2,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&s_p2),
@@ -6456,7 +6486,7 @@ mod tests {
                 )],
                 &parent,
                 true,
-                env,
+                &env,
                 all_apply,
                 None,
                 fonts,
@@ -6472,7 +6502,7 @@ mod tests {
             )],
             &s_root_light,
             false,
-            env,
+            &env,
             all_apply,
             None,
             fonts,
@@ -6508,7 +6538,7 @@ mod tests {
             &p_red,
             &p_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_red),
@@ -6521,7 +6551,7 @@ mod tests {
             &p_blue,
             &p_blue,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_blue),
@@ -6539,7 +6569,7 @@ mod tests {
             &p_red,
             &p_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_red),
@@ -6552,7 +6582,7 @@ mod tests {
             &p_red,
             &p_red,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_red),
@@ -6568,7 +6598,7 @@ mod tests {
             &p_blue,
             &p_blue,
             test_position(),
-            env,
+            &env,
             all_apply,
             None,
             Some(&p_blue),
@@ -6585,7 +6615,7 @@ mod tests {
             property_registry_generation: 2,
             ..env
         };
-        cache.sync_environment(env_gen2);
+        cache.sync_environment(&env_gen2);
         assert!(cache.is_empty());
 
         // 9. `getComputedStyle` `<color>` `currentcolor` resolution and enumeration.
@@ -6594,7 +6624,7 @@ mod tests {
             &[rule_block(&r_col, CascadePriority::UNLAYERED_LAYER, 0)],
             &parent,
             false,
-            env,
+            &env,
             all_apply,
             None,
             fonts,

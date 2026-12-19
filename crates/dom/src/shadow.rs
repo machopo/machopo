@@ -339,79 +339,132 @@ impl<'gc> Cx<'_, 'gc> {
     ) -> std::cmp::Ordering {
         use std::cmp::Ordering;
 
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ShadowStep {
-            ShadowRoot,
-            LightChild(u32),
-        }
-
         if Gc::ptr_eq(a.0, b.0) {
             return a.1.cmp(&b.1);
         }
 
-        let collect_path = |mut node: NodeRef<'gc>| -> Vec<ShadowStep> {
-            let mut steps = Vec::new();
-            loop {
-                if let Some(parent) = self.parent(node) {
-                    steps.push(ShadowStep::LightChild(self.index(node)));
-                    node = parent;
-                } else if let Some(host) = self.shadow_host(node) {
-                    steps.push(ShadowStep::ShadowRoot);
-                    node = host;
-                } else {
-                    break;
+        // Stack-first ancestor chain (node -> ... -> root): avoids heap
+        // allocation for typical DOM depths (<= 16) without needing `smallvec`.
+        const INLINE_DEPTH: usize = 16;
+        enum Chain<'gc> {
+            Inline([NodeRef<'gc>; INLINE_DEPTH], usize),
+            Heap(Vec<NodeRef<'gc>>),
+        }
+        impl<'gc> Chain<'gc> {
+            fn collect(cx: &Cx<'_, 'gc>, start: NodeRef<'gc>) -> Self {
+                let mut chain = Self::Inline([start; INLINE_DEPTH], 0);
+                let mut cur = Some(start);
+                while let Some(node) = cur {
+                    match &mut chain {
+                        Self::Inline(buf, len) => {
+                            if *len < INLINE_DEPTH {
+                                buf[*len] = node;
+                                *len = len.saturating_add(1);
+                            } else {
+                                let mut vec = Vec::with_capacity(INLINE_DEPTH.saturating_mul(2));
+                                vec.extend_from_slice(buf);
+                                vec.push(node);
+                                chain = Self::Heap(vec);
+                            }
+                        }
+                        Self::Heap(vec) => vec.push(node),
+                    }
+                    cur = cx.parent_or_shadow_host(node);
+                }
+                chain
+            }
+
+            fn as_slice(&self) -> &[NodeRef<'gc>] {
+                match self {
+                    Self::Inline(buf, len) => &buf[..*len],
+                    Self::Heap(vec) => vec.as_slice(),
                 }
             }
-            steps.reverse();
-            steps
-        };
+        }
 
-        let path_a = collect_path(a.0);
-        let path_b = collect_path(b.0);
-        let common = path_a.len().min(path_b.len());
-        for i in 0..common {
-            if path_a[i] != path_b[i] {
-                return match (path_a[i], path_b[i]) {
-                    (ShadowStep::ShadowRoot, ShadowStep::LightChild(_)) => Ordering::Less,
-                    (ShadowStep::LightChild(_), ShadowStep::ShadowRoot) => Ordering::Greater,
-                    (ShadowStep::LightChild(x), ShadowStep::LightChild(y)) => x.cmp(&y),
-                    (ShadowStep::ShadowRoot, ShadowStep::ShadowRoot) => Ordering::Equal,
-                };
+        let chain_a = Chain::collect(self, a.0);
+        let chain_b = Chain::collect(self, b.0);
+        let mut sa = chain_a.as_slice();
+        let mut sb = chain_b.as_slice();
+        while let (Some((la, ra)), Some((lb, rb))) = (sa.split_last(), sb.split_last()) {
+            if Gc::ptr_eq(*la, *lb) {
+                sa = ra;
+                sb = rb;
+            } else {
+                break;
             }
         }
-        if path_a.len() < path_b.len() {
-            // `a.0` is a strict shadow-including ancestor of `b.0`.
-            match path_b[common] {
-                ShadowStep::ShadowRoot => {
+
+        // Checks whether `child`'s sibling index is `< offset` in
+        // O(min(index, offset)) time instead of scanning all prior siblings.
+        let child_index_less_than = |child: NodeRef<'gc>, offset: u32| -> bool {
+            if offset == 0 {
+                return false;
+            }
+            let mut count = 0u32;
+            let mut prev = self.previous_sibling(child);
+            while let Some(p) = prev {
+                count = count.saturating_add(1);
+                if count >= offset {
+                    return false;
+                }
+                prev = self.previous_sibling(p);
+            }
+            true
+        };
+
+        match (sa.last().copied(), sb.last().copied()) {
+            (None, None) => a.1.cmp(&b.1),
+            (None, Some(child_b)) => {
+                // `a.0` is a strict shadow-including ancestor of `b.0`.
+                if child_b.scope.get() & SHADOW_ROOT != 0 {
                     if a.1 == 0 {
                         Ordering::Less
                     } else {
                         Ordering::Greater
                     }
-                }
-                ShadowStep::LightChild(idx) => {
-                    if idx < a.1 {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
+                } else if child_index_less_than(child_b, a.1) {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
                 }
             }
-        } else {
-            // `b.0` is a strict shadow-including ancestor of `a.0`.
-            match path_a[common] {
-                ShadowStep::ShadowRoot => {
+            (Some(child_a), None) => {
+                // `b.0` is a strict shadow-including ancestor of `a.0`.
+                if child_a.scope.get() & SHADOW_ROOT != 0 {
                     if b.1 == 0 {
                         Ordering::Greater
                     } else {
                         Ordering::Less
                     }
+                } else if child_index_less_than(child_a, b.1) {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
                 }
-                ShadowStep::LightChild(idx) => {
-                    if idx < b.1 {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
+            }
+            (Some(child_a), Some(child_b)) => {
+                // Distinct children (or one shadow root) of the same LCA.
+                if child_a.scope.get() & SHADOW_ROOT != 0 {
+                    return Ordering::Less;
+                }
+                if child_b.scope.get() & SHADOW_ROOT != 0 {
+                    return Ordering::Greater;
+                }
+                // Alternating lockstep forward scan finishes in
+                // O(min(distance(a, b), distance_to_end)) steps.
+                let mut na = self.next_sibling(child_a);
+                let mut nb = self.next_sibling(child_b);
+                loop {
+                    match (na, nb) {
+                        (Some(n), _) if Gc::ptr_eq(n, child_b) => return Ordering::Less,
+                        (_, Some(n)) if Gc::ptr_eq(n, child_a) => return Ordering::Greater,
+                        (None, _) => return Ordering::Greater,
+                        (_, None) => return Ordering::Less,
+                        (Some(a_next), Some(b_next)) => {
+                            na = self.next_sibling(a_next);
+                            nb = self.next_sibling(b_next);
+                        }
                     }
                 }
             }

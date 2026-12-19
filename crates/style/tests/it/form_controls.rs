@@ -425,7 +425,7 @@ fn the_ua_rules_follow_the_platforms_system_colors() {
 /// one drawn as CSS (`appearance: none`) has none.
 #[test]
 fn check_boxes_and_radio_buttons_are_the_themes_size() {
-    use computed_style::{LengthPercentage, Size};
+    use computed_style::Size;
     let s = styles(
         "<input type=checkbox id=checkbox><input type=radio id=radio>
          <input type=checkbox style='width: 20px' id=wide>
@@ -433,7 +433,7 @@ fn check_boxes_and_radio_buttons_are_the_themes_size() {
          <input type=checkbox style='appearance: none' id=none>
          <input type=range id=range>",
     );
-    let px = |v| Size::LengthPercentage(LengthPercentage::Px(v));
+    let px = |v| Size::Px(v);
     for id in ["checkbox", "radio"] {
         assert_eq!(
             (&s[id].box_data.width, &s[id].box_data.height),
@@ -447,10 +447,7 @@ fn check_boxes_and_radio_buttons_are_the_themes_size() {
     );
     assert_eq!(
         (&s["tall"].box_data.width, &s["tall"].box_data.height),
-        (
-            &px(13.0),
-            &Size::LengthPercentage(LengthPercentage::Percent(50.0))
-        )
+        (&px(13.0), &Size::Percent(50.0))
     );
     assert_eq!(
         (&s["none"].box_data.width, &s["none"].box_data.height),

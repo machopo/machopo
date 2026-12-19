@@ -23,7 +23,8 @@ use smallvec::SmallVec;
 use style_resolver::animation_style;
 use style_resolver::cascade::{
     Block, BlockSource, Blocks, CascadePriority, Environment, MatchedPropertiesCache, Position,
-    cascade_blocks_l1_l2, push_block, push_presentational_hints, try_cascade_highlight,
+    all_longhands, cascade_blocks_l1_l2, push_block, push_presentational_hints,
+    try_cascade_highlight,
 };
 
 use crate::bloom::StyleBloom;
@@ -525,7 +526,7 @@ pub(crate) struct FlatTreeArena {
 }
 
 impl FlatTreeArena {
-    pub(crate) fn prepare_scratches(&mut self, num_threads: usize, env: Environment) {
+    pub(crate) fn prepare_scratches(&mut self, num_threads: usize, env: &Environment) {
         if self.scratches.len() < num_threads {
             let needed = num_threads.saturating_sub(self.scratches.len());
             for _ in 0..needed {
@@ -1013,6 +1014,7 @@ pub(crate) struct FlattenConfig<'s> {
     pub(crate) author: &'s [ScopedIndex],
     pub(crate) svg_table: Option<&'s SvgHintTable>,
     pub(crate) has_seen_animations: bool,
+    pub(crate) has_containers: bool,
     pub(crate) moved: bool,
 }
 
@@ -1030,6 +1032,7 @@ struct FlattenInfo<'s, 'gc> {
     seen_dir: bool,
     seen_editing: bool,
     has_seen_animations: bool,
+    has_containers: bool,
     moved: bool,
     modal_dialog: Option<NodeRef<'gc>>,
 }
@@ -1101,6 +1104,7 @@ pub(crate) fn flatten_for_parallel<'gc>(
         seen_dir: cx.has_seen_dir(),
         seen_editing: cx.has_seen_content_editable(),
         has_seen_animations: cfg.has_seen_animations,
+        has_containers: cfg.has_containers,
         moved: cfg.moved,
         modal_dialog: cx.topmost_modal_dialog(document),
     };
@@ -1364,7 +1368,8 @@ fn flatten_element<'gc>(
     let must_delegate = cx.is_shadow_host(element)
         || cx.is_slot(element)
         || cx.user_agent_shadow_root(element).is_some()
-        || existing_style.is_some_and(|s| crate::container::is_container_style(s))
+        || (info.has_containers
+            && existing_style.is_some_and(|s| crate::container::is_container_style(s)))
         || info.moved
         || (info.has_seen_animations
             && (cx.element_has_animations(element)
@@ -1907,7 +1912,7 @@ pub(crate) type ParallelAuthorIndex<'s> = (&'s RuleIndex, usize, Option<&'s [u16
 pub(crate) struct ParallelShared<'s> {
     pub(crate) ua: &'s RuleIndex,
     pub(crate) author: &'s [ParallelAuthorIndex<'s>],
-    pub(crate) env: Environment,
+    pub(crate) env: &'s Environment,
     pub(crate) initial: &'s ComputedStyle,
     pub(crate) is_html_document: bool,
     pub(crate) quirks: bool,
@@ -2759,13 +2764,6 @@ fn style_single_node<'s>(
         } else {
             &matched_rules[0]
         };
-        if own_blocks
-            .iter()
-            .any(|(_, block, _, _)| block.uses_local_font_metric())
-        {
-            delegate_node(out_slot);
-            return None;
-        }
         let active_registry =
             (!shared.property_registry.is_empty()).then_some(shared.property_registry);
         let Some(style) = cascade_blocks_l1_l2(
@@ -2797,6 +2795,7 @@ fn style_single_node<'s>(
             element_rendered,
             false,
             shared.registry_changed,
+            !shared.property_registry.is_empty(),
         )
     {
         delegate_node(out_slot);
@@ -2805,13 +2804,6 @@ fn style_single_node<'s>(
 
     // `::selection` highlight cascade.
     if !matched_rules[5].is_empty() {
-        if matched_rules[5]
-            .iter()
-            .any(|(_, block, _, _)| block.uses_local_font_metric())
-        {
-            delegate_node(out_slot);
-            return None;
-        }
         let inherited = style.rare_inherited.highlight.clone();
         let active_registry =
             (!shared.property_registry.is_empty()).then_some(shared.property_registry);
@@ -2863,13 +2855,6 @@ fn style_single_node<'s>(
             blocks.is_empty()
         } {
             continue;
-        }
-        if blocks
-            .iter()
-            .any(|(_, block, _, _)| block.uses_local_font_metric())
-        {
-            delegate_node(out_slot);
-            return None;
         }
         let applies: fn(LonghandId) -> bool = if marker {
             LonghandId::applies_to_marker
@@ -3030,10 +3015,6 @@ fn style_single_node<'s>(
         out_flags,
     };
     descend
-}
-
-fn all_longhands(_: LonghandId) -> bool {
-    true
 }
 
 /// Checks whether any flattened child of `idx` had `explicit_inheritance` in

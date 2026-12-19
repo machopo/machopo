@@ -964,9 +964,13 @@ const fn percent_scales(space: ColorSpace) -> [f64; 3] {
     }
 }
 
-/// Static evaluation context for math functions with no element-dependent units.
-const fn no_element() -> ComputeContext<'static> {
-    ComputeContext::plain(0.0)
+/// Static evaluation context (promoted to `.rodata`) for math functions with
+/// no element-dependent units.
+const NO_ELEMENT: ComputeContext<'static> = ComputeContext::plain(0.0);
+
+#[inline]
+const fn no_element() -> &'static ComputeContext<'static> {
+    &NO_ELEMENT
 }
 
 fn invalid<'i, T>(input: &Parser<'i, '_>) -> ParseResult<'i, T> {
@@ -1118,7 +1122,7 @@ fn finish_legacy(
         ));
     }
     let func = SpecifiedColorFunction { space, channels };
-    match func.compute_inner(&no_element(), preserve_polar_legacy) {
+    match func.compute_inner(no_element(), preserve_polar_legacy) {
         StyleColor::Rgba(c) if !has_none => SpecifiedColor::Rgba(c),
         StyleColor::Extended(ext) => {
             let css = ext.resolve_css(&computed_style::ComputedColor::BLACK);
@@ -1137,7 +1141,7 @@ fn finish_modern(space: ColorSpace, channels: [ChannelValue; 4]) -> SpecifiedCol
     }
     let func = SpecifiedColorFunction { space, channels };
     let css = func
-        .compute(&no_element())
+        .compute(no_element())
         .resolve_css(&computed_style::ComputedColor::BLACK);
     SpecifiedColor::extended(ExtendedSpecifiedColor::Resolved(css))
 }
@@ -1556,7 +1560,7 @@ mod tests {
         ] {
             assert_eq!(specified_css(input).as_deref(), Some(expected), "{input}");
             assert_eq!(
-                computed_css(input, &no_element()).as_deref(),
+                computed_css(input, no_element()).as_deref(),
                 Some(expected),
                 "computed {input}"
             );
@@ -1619,17 +1623,17 @@ mod tests {
             Some("color(srgb calc(NaN) 0 0)")
         );
         assert_eq!(
-            computed_css("lch(50 calc(infinity) 0)", &no_element()).as_deref(),
+            computed_css("lch(50 calc(infinity) 0)", no_element()).as_deref(),
             Some("lch(50 calc(infinity) 0)")
         );
         assert_eq!(
-            computed_css("lch(50 10 calc(infinity))", &no_element()).as_deref(),
+            computed_css("lch(50 10 calc(infinity))", no_element()).as_deref(),
             Some("lch(50 10 0)")
         );
         assert_eq!(
             computed_css(
                 "rgb(calc(infinity) calc(-infinity) calc(0 / 0))",
-                &no_element()
+                no_element()
             )
             .as_deref(),
             Some("rgb(255, 0, 0)")
@@ -1637,7 +1641,7 @@ mod tests {
         assert_eq!(
             computed_css(
                 "lab(calc(-50) calc(infinity) calc(-infinity))",
-                &no_element()
+                no_element()
             )
             .as_deref(),
             Some("lab(0 calc(infinity) calc(-infinity))")
@@ -1769,18 +1773,18 @@ mod tests {
 
         // Author `hsl()`/`hwb()` powerless hues are preserved inside `color-mix()`.
         assert_eq!(
-            computed_css("color-mix(in hsl, hsl(0 100% 100%), blue)", &no_element()).as_deref(),
+            computed_css("color-mix(in hsl, hsl(0 100% 100%), blue)", no_element()).as_deref(),
             Some("color(srgb 1 0.5 1)")
         );
         assert_eq!(
-            computed_css("color-mix(in hwb, hwb(0 50 50), blue)", &no_element()).as_deref(),
+            computed_css("color-mix(in hwb, hwb(0 50 50), blue)", no_element()).as_deref(),
             Some("color(srgb 0.75 0.25 0.75)")
         );
         // Out-of-range `calc()` weights clamp to `[0%, 100%]` at compute time.
         assert_eq!(
             computed_css(
                 "color-mix(in srgb, red calc(150%), blue calc(-20%))",
-                &no_element()
+                no_element()
             )
             .as_deref(),
             Some("color(srgb 1 0 0)")
@@ -1929,7 +1933,7 @@ mod tests {
         assert_eq!(
             computed_css(
                 "lch(from blue calc((49.44 - l) * infinity) 0 0)",
-                &no_element()
+                no_element()
             )
             .as_deref(),
             Some("lch(100 0 0)")
@@ -1937,28 +1941,28 @@ mod tests {
         assert!(
             computed_css(
                 "hsl(from hsl(50 50 50) h s calc((sin(l * (50rad / (50deg * (180 / pi)))) + 1) * 50))",
-                &no_element()
+                no_element()
             )
             .is_some()
         );
         assert_eq!(
             computed_css(
                 "rgb(from color(srgb none 0.5 0.25 / none) r calc(r + 0) b)",
-                &no_element()
+                no_element()
             )
             .as_deref(),
             Some("color(srgb none 0 0.25 / none)")
         );
         assert_eq!(
-            computed_css("rgb(from rgb(255 0 0 / 0.5) b g r)", &no_element()).as_deref(),
+            computed_css("rgb(from rgb(255 0 0 / 0.5) b g r)", no_element()).as_deref(),
             Some("color(srgb 0 0 1 / 0.501961)")
         );
         assert_eq!(
-            computed_css("rgb(from color(srgb 1 0 0 / 0.5) b g r)", &no_element()).as_deref(),
+            computed_css("rgb(from color(srgb 1 0 0 / 0.5) b g r)", no_element()).as_deref(),
             Some("color(srgb 0 0 1 / 0.5)")
         );
         assert_eq!(
-            computed_css("hsl(339.803 266.585% none)", &no_element()).as_deref(),
+            computed_css("hsl(339.803 266.585% none)", no_element()).as_deref(),
             Some("hsl(339.803 266.585% none)")
         );
         let mut small = String::new();

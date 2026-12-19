@@ -897,8 +897,7 @@ pub(crate) fn commit_styles<'gc>(
     let style_ctx = cx.with_style(document, |layout| {
         let registry = layout.property_registry(doc_id);
         let viewport = layout
-            .media_environment(doc_id)
-            .map(|env| gfx::SizeF::new(env.width, env.height))
+            .document_viewport(doc_id)
             .unwrap_or_else(|| layout.viewport().size);
         let system_colors = layout.system_colors();
         (registry, viewport, system_colors)
