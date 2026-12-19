@@ -741,7 +741,8 @@ class MachopoTests(BrowserTests, unittest.TestCase):
                 '[title="a,b"], [title="a\\",b"], .h:not-a-class': [":not-a-class"],
             },
         )
-        self.assertEqual(got["atRules"], ["CSSFontFeatureValuesRule", "nesting"])
+        # Nesting is kept as a style rule's own rules, which machopo has.
+        self.assertEqual(got["atRules"], ["CSSFontFeatureValuesRule"])
         self.assertEqual(got["elements"], ["svg|circle: SVGNotACircle (machopo: SVGCircleElement)"])
 
     def test_the_inventorys_runs_post_how_far_they_got(self):
