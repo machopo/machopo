@@ -1,7 +1,7 @@
 # RFC 0246：child 之間的通道
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 3 條）
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 4 條）
 - 細節：`details.md`
 - 進度和驗收：`progress.md`
 
@@ -89,13 +89,13 @@ io.join(endpoint, handler);
 | --- | --- | --- | --- |
 | Linux | 一對 Unix stream socket 的一個 fd | 跟著訊息的 `SCM_RIGHTS` | 是 `AF_UNIX` 的 stream socket（`inherited` 現在的檢查） |
 | macOS | 一個 receive right 加一個通往對方的 send right | 兩個 right 跟著訊息（訊息層已經搬得動 receive right，通道層的 handle 現在只有 send right，要改） | right 的種類和個數；對方是誰由 host 說，第一則訊息之後記下 audit token（現在的做法） |
-| Windows | named pipe 的一端；能附的那一端另外要對方的 process handle（只有 `PROCESS_DUP_HANDLE`）才能把 handle 複製過去 | host 複製進 child，數值寫在表頭（現在的做法） | 是 pipe（`inherited` 現在的檢查） |
+| Windows | named pipe 的一端；能附的那一端另外帶著對方的 process handle（只有 `PROCESS_DUP_HANDLE`），用它把 handle 複製過去（已決定的事項第 4 條） | host 複製進 child，數值寫在表頭（現在的做法）；能附的一端是兩個 handle | 是 pipe（`inherited` 現在的檢查）；process handle 照 I5 信任 host（只有 `PROCESS_DUP_HANDLE` 時問不出它是不是 process） |
 
-Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows 上能附的那一端怎麼附 handle」，第 3 階段開始時定）。
+Windows 的通道在平台層本來就不對稱（host 那一端的寫入有表頭，child 那一端沒有），所以一端是哪一種由它自己帶著：帶著對方的 process handle 的那一端照 host 那一端寫和讀，另一端照 child 那一端。
 
 ### `soundness.md`
 
-- 「信任誰」多一條：**拿到不能附的一端的 child 信任拿到能附的一端的 child**，像 child 信任 host（I5 的那幾處現在也對它成立）；反過來不信任。兩個 child 都信任 host 給的那一端是對的。
+- 「信任誰」多一條：**拿到不能附的一端的 child 信任拿到能附的一端的 child**，像 child 信任 host（I5 的那幾處現在也對它成立）；反過來不信任。兩個 child 都信任 host 給的那一端是對的。Windows 上這份信任是完全的：能附的一端帶著的 process handle 讓它能控制另一個 child（已決定的事項第 4 條）。
 - K4（對方不在了一定會知道）、K5（通道的另一端只有對方）在「一端曾經在訊息裡」的情況下重新論證：一端在 host 手上、在路上、在收的 process 手上，三個時候各是誰拿著（`details.md` 的「一端在路上的時候」）。
 - I7（一條通道只有一條 thread 讀）：收到的一端只能變成通道一次、加入一個迴圈一次（現在的規則）。
 - 核心的協定（訊息、順序、region、data pipe）不變，TLA+ 的模型不用改；牽線是兩則普通的訊息。
@@ -103,7 +103,7 @@ Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows
 ### 測試
 
 - **跨 process**（`crates/ipc/tests/it/ends_between_children.rs`，三個平台共用，host 和 child 用 `process_channel.rs` 的；2026-12-19 改成另一個檔案：`process_channel.rs` 是一個 host 對一個 child 的，這裡的每個測試是一個 host 加兩個 child，角色也不同）：host 加兩個 child，一個拿能附的一端。兩個 child 互送訊息（小的、放進 region 的、data pipe）；拿能附的一端的建 region、另一個只能讀或只能寫它給的；不能附的一端附 handle 是壞訊息、只關那一條；一個 child 結束或被 kill，另一個聽到、host 的通道照常；一端沒送出去、或收的 child 沒拿就結束，另一端聽到；host 結束時兩個 child 都聽到（各自和 host 的通道）；不是通道的 handle（檔案）變不成一端。
-- **每個平台自己的**（`linux_channel.rs`、`mach_channel.rs`、`windows_channel.rs`）：一端跟著訊息過去之後送的一方手上沒有；收到的一端的檢查。
+- **每個平台自己的**（`linux_channel.rs`、`mach_channel.rs`；Windows 的在 `src/platform/windows/channel.rs` 的單元測試）：一端跟著訊息過去之後送的一方手上沒有；收到的一端的檢查。Windows 的原本打算放在 `windows_channel.rs`，2026-12-19 改到單元測試：要兩條「child 是這個 process」的 host 的通道，拿這個 process 的 handle 要 `unsafe`，整合測試裡沒有 `unsafe`；單元測試已經有這樣的通道和兩端在同一個 process 裡的 waiter。
 - **codec 和端點**：`ChannelEnd` 只被這條通道的 codec 序列化、只送一次、不能附的一端送不出去（照 `file_in_message.rs` 的樣子）；`endpoint` fuzzer 的輸入加上這種 handle（沒有權限的一端留不下 handle 的性質照舊）。
 - **Miri**：核心和 codec 的單元測試照舊在 Miri 底下。
 - **mutation test**：每個階段新的檢查。
@@ -114,7 +114,7 @@ Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows
 
 1. **核心和 Linux**：`ChannelEnd`、codec、`Platform` 的新函式、Linux 的實作、共用的跨 process 測試、fuzzer、`soundness.md`、量測。macOS 和 Windows 先回「這個平台沒有」（送不出去），測試在那兩個平台上略過。
 2. **macOS**：通道層的 handle 改成收得下 receive right；建一對、交接、認對方。
-3. **Windows**：pipe 的一端當 handle；能附的那一端怎麼附 handle（待決定）。
+3. **Windows**：pipe 的一端當 handle；能附的那一端帶著對方的 process handle（已決定的事項第 4 條）。2026-12-19 整個在 Windows 的機器上寫和跑（第 3 條原本打算在 Linux 上寫、到 Windows 上跑；這一段的程式少，到 Windows 的機器上時直接在那裡寫）。
 
 每個階段開始前只定那一階段的事。第 2、3 階段的程式可以在 Linux 上寫、對那個 target 做型別檢查（`cargo check --target`，2026-12-19 試過兩個 target 都過），但測試要在那個平台上跑過（已決定的事項第 3 條）。
 
@@ -123,7 +123,7 @@ Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows
 - **信任多一層**：拿到不能附的一端的 child（renderer）把另一個 child（GPU process）當成 host 一樣信任。被攻破的 GPU process 能讓 renderer 出記憶體錯誤（RFC 0245 第 3 條已經接受）。
 - **一個 child 有兩條通道**：它們之間沒有先後。現在「所有東西都經過 Browser」給的全域順序，直連之後沒有。
 - **平台層多三份要審查的程式**，其中 macOS 和 Windows 的 CI 不跑（`crates/ipc/soundness.md` 的「還守不住的」）。
-- **Windows 上不管選哪個做法都有代價**：給 GPU process `PROCESS_DUP_HANDLE` 等於讓它完全控制 renderer；由 Browser 代做要多一段協定。
+- **Windows 上拿能附的一端的 child 能完全控制另一個**（已決定的事項第 4 條）：只有 `PROCESS_DUP_HANDLE` 的 process handle 也複製得出對方的 pseudo handle，拿到全部權限（2026-12-19 在 Windows 11 上實測）。被攻破的 GPU process 在 Windows 上直接控制每個連著它的 renderer；在 Linux 和 macOS 上要另外找 renderer 信任它那幾處（I5）的記憶體錯誤。
 
 ## 理由和其他做法
 
@@ -134,11 +134,11 @@ Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows
 
 ## 先例
 
-- **Chromium**：Mojo 的 message pipe 的一端可以放在任何訊息裡（`pending_remote`、`pending_receiver`）；renderer 向 Browser 要 GPU 的通道（`EstablishGpuChannel`），Browser 建一條 pipe、一端給 GPU process、一端回給 renderer。Windows 上不是 broker 的 process 之間帶 handle 的訊息由 broker 轉【照記憶，第 3 階段開始時讀原始碼】。
+- **Chromium**：Mojo 的 message pipe 的一端可以放在任何訊息裡（`pending_remote`、`pending_receiver`）；renderer 向 Browser 要 GPU 的通道（`EstablishGpuChannel`），Browser 建一條 pipe、一端給 GPU process、一端回給 renderer。Windows 上兩個不是 broker 的 process 之間不直接傳 handle：broker 介紹兩個 process 時給的 transport 不帶對方的 process handle，parcel 裡的 handle 經過 broker 轉（broker 從送的一方拉出來、複製進收的一方），其餘的內容直接送，收的一方照序號把兩半合起來；複製 handle 時不收 pseudo handle（2026-12-19 讀 `mojo/core/ipcz_driver/transport.cc`、`third_party/ipcz/src/ipcz/node.cc`、`node_link.cc`，`details.md` 的「Windows」）。
 - **Firefox**：UI process 用兩邊的 pid 建一對 `Endpoint`，各放進一則訊息送給 content process 和 GPU process（`GPUProcessManager::CreateContentBridges`）。
 - **WebKit**：web process 建一對連線，一端經過 UI process 交給 GPU process。
 
-三家都是「一端是訊息裡的值」。照做的是這一點和「由 host 牽線」；不照 WebKit 讓 child 自己建（machopo 的 child 不能附 handle）。
+三家都是「一端是訊息裡的值」。照做的是這一點和「由 host 牽線」；不照 WebKit 讓 child 自己建（machopo 的 child 不能附 handle）；Windows 上不照 Chromium 由 broker 轉 handle（已決定的事項第 4 條）。
 
 ## 已決定的事項
 
@@ -148,9 +148,11 @@ Windows 上能附的那一端怎麼附 handle 還沒定（待決定的「Windows
 2. **範圍只到 child 之間的通道**：host 建一對、交給它的兩個 child、一端能附 handle。這條通道是雙向的：訊息、region（能附的一端建，可以給對方寫或只給對方讀）、data pipe 兩個方向都有；只有 OS 的 handle（檔案、通道的一端）是從能附的一端往另一端，和 host 對 child 一樣。不做 child 往 host 附 handle（GPU process 把 dmabuf、IOSurface 交給 Browser）：要交的是哪幾種 handle 取決於 GPU process 怎麼把畫面交給視窗，那一題還沒開始；它會動到 I4（交給核心的 handle 是 kernel 搬進來的），應該和實際要交的東西一起設計。也不做 child 自己建通道、互不信任的直連、`browser` 和 `renderer` 怎麼用它。代價：GPU process 那一份做到 Wayland 和 macOS 的交畫面時要再改一次 `ipc`（記在「之後的可能」和 RFC 0245 的路線圖）。
 3. **三個階段都在 Linux 的機器上寫，macOS 和 Windows 的測試到那個平台的機器上跑**：第 2、3 階段的程式在這台寫、對那個 target 做型別檢查（`cargo check -p ipc --tests --target`）；那個平台的機器拉 branch，跑那個平台的測試和 mutation test，跑出來的問題回報或就地修。每個階段的 `progress.md` 寫明在哪台機器上跑過，沒跑過的階段不算做完；第 1 階段做完可以先 merge。GPU process 那一份開始前三個平台都要跑過。不選另外兩個階段整個交給那個平台的機器：平台層的介面要三個平台一起看才定得準（一端在 Linux 是一個 fd、macOS 是兩個 right、Windows 能附的那一端可能多一個 process handle），只對著 Linux 定的話多半要回頭改。不選只做 Linux：GPU process 只能先在 Linux 上做。為什麼不能只寫「沒有跑」：CI 不跑 macOS 和 Windows 的平台層（`crates/ipc/soundness.md` 的「還守不住的」），而這份改的是帶 `unsafe` 的平台層，K4、K5 有幾格要靠測試確認 kernel 的行為。代價：第 2、3 階段寫完要等另外兩台機器跑過才能收尾。
 
+4. **Windows 上能附的那一端帶著對方的 process handle**（2026-12-19 確認，第 3 階段開始時）：host 建一對時把另一個 child 的 process handle（只有 `PROCESS_DUP_HANDLE`，host 對每個 child 本來就留著一個）複製一份，和 pipe 的一端一起放進給能附的一端的值；拿到它的 child 在那條通道上照 host 現在的做法，把 handle 複製進對方、數值寫在表頭。不選由 host 代為複製（Chromium 的做法，`details.md` 的「Windows」）：拿能附的一端的 child 要先把 handle 交給 host，那就是第 2 條不做的「child 往 host 附 handle」（Windows 上 child 寫的位元組現在沒有表頭，host 沒有把位元組變成 handle 的程式，要改，動到 I4）；Browser 多一個解析 child 輸入的地方（哪條通道、哪幾個 handle、交給誰）；收的一端要把兩條通道來的東西對起來、等齊了才交給核心；帶 handle 的訊息要等 Browser 的 IO thread。也不選這個階段先不做 Windows：違反第 3 條「GPU process 那一份開始前三個平台都要跑過」。代價：只有 `PROCESS_DUP_HANDLE` 也拿得到對方的全部權限（2026-12-19 在 Windows 11 上實測：複製對方的 pseudo handle，拿到的 handle 結束得了它），所以在 Windows 上，拿能附的一端的 child 能完全控制另一個。renderer 本來就信任 GPU process（RFC 0245 第 3 條，被攻破時能讓 renderer 出記憶體錯誤），這裡把它在 Windows 上變成直接的；OS 的權限沒有升級（renderer 的 sandbox 比 GPU process 的緊），多出來的是讀得到每個連著它的 renderer 的資料。差別只在平台層裡面：之後要換成 host 代為複製（GPU process 那一份設計 child 往 host 附 handle 時），`ChannelEnd`、`Link::channel_ends` 和用它們的程式都不用改。
+
 ## 待決定
 
-1. **Windows 上能附的那一端怎麼附 handle**（第 3 階段開始時定）：給它對方的 process handle（只有 `PROCESS_DUP_HANDLE`；它因此能把對方的任何 handle 複製出來），或由 host 代為複製。
+無。
 
 ## 之後的可能
 

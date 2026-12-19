@@ -11,15 +11,16 @@
 | --- | --- | --- |
 | 1 核心和 Linux | ✅ | 2026-12-19 |
 | 2 macOS | | |
-| 3 Windows | | |
+| 3 Windows | ✅ | 2026-12-19 |
 
 ## 驗收
 
 | 項目 | 怎麼驗證 |
 | --- | --- |
-| host 建一對、兩個 child 直接講話（訊息、region、管道，兩個方向） | `crates/ipc/tests/it/ends_between_children.rs` 的 `two_children_talk_over_the_channel_their_host_gave_them`（真的 process）；`end_in_message.rs` 的 `a_host_has_two_children_talk_without_it_one_attaching_as_a_host_does`（`local`，兩個方向的 region） |
+| host 建一對、兩個 child 直接講話（訊息、region、管道，兩個方向） | `crates/ipc/tests/it/ends_between_children.rs` 的 `two_children_talk_over_the_channel_their_host_gave_them`（真的 process，Linux 和 Windows）；`end_in_message.rs` 的 `a_host_has_two_children_talk_without_it_one_attaching_as_a_host_does`（`local`，兩個方向的 region） |
 | 只有能附的一端建得出、送得出一端；一端只送一次 | `end_in_message.rs` 的 `only_a_host_makes_ends_and_a_child_sends_none`、`only_the_codec_sends_an_end_once_and_only_from_an_end_that_attaches` |
-| 收的一端的檢查（不是這則訊息的、交過的、不是一端的 handle） | `end_in_message.rs` 的 `handles_that_arent_…`、`a_handle_two_ends_name_is_one_ends_…`；`linux_channel.rs` 的 `an_end_that_crosses_is_one_unix_stream_socket` |
+| 收的一端的檢查（不是這則訊息的、交過的、不是一端的 handle） | `end_in_message.rs` 的 `handles_that_arent_…`、`a_handle_two_ends_name_is_one_ends_…`；`linux_channel.rs` 的 `an_end_that_crosses_is_one_unix_stream_socket`；Windows 的 `src/platform/windows/channel.rs` 的 `an_end_that_crosses_is_a_pipe_and_the_one_that_attaches_has_the_others_process`（`cargo test -p ipc --lib -- an_end_that_crosses`） |
+| Windows 上能附的一端帶著另一個 child 的 process handle（只有 `PROCESS_DUP_HANDLE`）、另一端沒有，兩端照 host 和 child 那一端寫和讀 | 同上一個測試；跨 process 的 `ends_between_children.rs` 整組（`cargo test -p ipc --test it -- ends_between_children`） |
 | 一端在路上的每個時候沒了，另一端聽到（K4） | `ends_between_children.rs` 的 `an_end_never_sent_is_its_peer_gone`、`an_end_that_a_child_never_read_is_its_peer_gone`、`a_child_killed_is_heard_by_the_other_whose_host_channel_goes_on`；`end_in_message.rs` 的 `an_end_still_in_its_hosts_queue_goes_with_the_channel` |
 | 拿不能附的一端的 child 不被信任的地方照舊（附 handle 是壞訊息、只關那一條；region map 不成可寫） | `ends_between_children.rs` 的 `a_handle_from_the_child_that_may_not_attach_closes_that_channel_alone`、`a_child_cant_map_to_write_what_the_other_sends_it` |
 | 現有的路沒有變慢 | `bench.py ipc --against` |
@@ -52,3 +53,17 @@
   | 1 MiB 的訊息 | 33,100 MiB/s（24,700–43,000） | 13,200 MiB/s（11,200–14,200） | 吞吐量是直連的 1/2.44（1/2.06–1/3.06） |
 
   每次 run 之間的絕對值差到兩倍（固定核心也是），同一次 run 裡的比例穩定。補的是 RFC 0245 第 3 條當時沒有的數字，不改那一條的決定。
+
+### 3：Windows（2026-12-19，Windows 11 Home 10.0.26300，Intel Core i9-13900K）
+
+- **開始前定的**：已決定的事項第 4 條（能附的一端帶著對方的 process handle）。定之前查證了兩件事，寫在 `details.md` 的「Windows」：只有 `PROCESS_DUP_HANDLE` 的 process handle 複製得出對方的 pseudo handle、拿到全部權限（在這台用 PowerShell 和 P/Invoke 對一個 `ping.exe` 試：只開 `PROCESS_DUP_HANDLE` 時 `GetProcessId`、`TerminateProcess` 都是 `ERROR_ACCESS_DENIED`，複製它的 pseudo handle 之後兩個都成功，它的結束碼是給的 42）；Chromium 的 ipcz 在兩個不是 broker 的 process 之間由 broker 轉 handle。
+- **實作**：`platform/windows/channel.rs` 的 `PendingEnd`（pipe 的一端，能附的那一端另外帶著 process handle）和 `Platform` 的四個函式；`End` 的 `host` 欄位改名 `attaches`（拿能附的一端的 child 也是這一種），讀寫的程式沒有改。
+- **新的測試**：`src/platform/windows/channel.rs` 的 `an_end_that_crosses_is_a_pipe_and_the_one_that_attaches_has_the_others_process`（不放 `windows_channel.rs` 的理由在 README 的「測試」）；`ends_between_children.rs` 的 7 個不用改就在 Windows 上編、通過（拿不能附的一端的 child 附 handle 時，Windows 的 child 那一端寫入時放掉 handle，能附的那一端的核心照樣是 `HandlesNotAllowed`）。`cargo test -p ipc`：136 + 184 個通過，1 個略過（`windows_channel::measure`，平常就略過）。
+- **Mutation test**（`mutants-windows.toml`，9 條，在這台跑）：9 條都抓到。另外各用一組測試跑一次，看是誰抓到的：
+  - 單元測試和跨 process 的都抓到：能附的一端不帶 process、process 跟著不能附的一端、送的時候不帶 process、變成通道時丟掉 process。
+  - 只有單元測試抓到：沒有 process handle 的通道也建得出一對、不是 pipe 的 handle 是一端、三個 handle 是一端（跨 process 的測試裡 host 是我們的，給的一端都對）。
+  - 能附的一端帶的是這條通道的 child 的 process、不是另一個的：兩個都抓到（單元測試裡兩個「child」都是這個 process，抓到的是「另一條通道沒有 process 時建不出」那一行；跨 process 的是能附的 child 把 handle 複製進自己）。
+  - codec 寫的個數固定成 1：只有跨 process 的抓到。第 1 階段在 Linux 和 `local` 上是等價的、沒有列；Windows 上能附的一端是兩個 handle，這條第一次測得到。
+- **沒有跑的**：`endpoint`、`frame` 的 fuzzer 和 Miri（核心、codec 和端點都沒有改；fuzzer 跑在 `local` 上，碰不到 Windows 的平台層）；`bench.py ipc --against`（讀寫的路只改了欄位的名字，跑的東西一樣）；`latency/` 的直連和轉送（只在 Linux 上量過）。
+- **整個 workspace**（這台第一次編整個 workspace）：`cargo test --workspace --no-fail-fast` 71 個 binary、8,535 個通過、3 個失敗，都在 `shell` 的 `it`、全速並行的時候：`automation_pipe::discovery_tells_of_the_tabs`（`killed` 對 `crashed`）、`automation_pipe::the_machopo_domain_uses_the_window`（Ctrl+Home 之後的截圖和之前不同；第一次不加 `--no-fail-fast` 跑時也是它失敗）、`xhr::sync_xhr_worker_types_timeout_and_concurrent_async`（dedicated worker 的同步 XHR 讀 614,409 個位元組的串流時是 `stream-error`）。三個各自單獨跑 5 次都通過；`cargo test -p shell --test it -- --test-threads=8` 1,106 個都通過。第一個和第三個在別的 RFC 的 `progress.md` 記過是 Windows 上全速並行時不穩定的（0220、0224、0233），第二個是第一次記。原因沒有查：這一步沒有改到 host 對 child 的通道會走的程式（只有欄位改名），新的函式只有 `channel_ends` 會叫，現在沒有東西叫它。`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通過。
+- **其他檢查**：`cargo clippy -p ipc --all-targets -- -D warnings`、`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs 都通過。

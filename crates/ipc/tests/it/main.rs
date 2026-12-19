@@ -13,10 +13,10 @@ mod codec;
 mod data_pipe;
 mod disk_space;
 mod end_in_message;
-// Wherever a platform makes channels' ends.
 mod endpoint;
 mod endpoint_fuzz;
-#[cfg(target_os = "linux")]
+// Wherever a platform makes channels' ends.
+#[cfg(any(target_os = "linux", windows))]
 mod ends_between_children;
 mod file_in_message;
 mod frame_fuzz;

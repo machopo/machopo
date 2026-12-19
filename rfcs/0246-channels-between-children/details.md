@@ -36,9 +36,15 @@
 
 - 通道的一端是 named pipe 的一端。兩端不對稱：host 那一端的每次寫入前面有表頭（幾個位元組、幾個 handle、每個 handle 在 child 裡的數值），寫入當下用它留的 child 的 process handle（只有 `PROCESS_DUP_HANDLE`）把 handle 複製進 child；child 那一端寫的是核心的位元組、沒有表頭，host 這一側沒有把位元組變成 handle 的程式。
 - host 建一對：`pipe()` 已經在同一個 process 裡建好兩端。server 那一端複製進拿能附的一端的 child，client 那一端複製進另一個。
-- **能附的那一端要對方的 process handle**（`Channel::host(pipe, child)`）。拿到它的 child 沒有。兩個做法（`README.md` 的待決定）：
-  - host 把另一個 child 的 process handle（只有 `PROCESS_DUP_HANDLE`）也複製給它。這個權限能把那個 process 的任何 handle 複製出來，包括它自己的 process 的 handle，等於完全控制它【照記憶：`DuplicateHandle` 複製對方的 current-process pseudo handle 拿得到全部權限；第 3 階段開始時確認】。
-  - handle 由 host 代為複製：拿能附的一端的 child 把要附的 handle 先交給 host，host 複製進另一個 child、把數值告訴它。要 child 往 host 交 handle（現在沒有）和一段多出來的協定；Chromium 的 Mojo 在 Windows 上由 broker 做【照記憶】。
+- **能附的那一端要對方的 process handle**（`Channel::host(pipe, child)`）。拿到它的 child 沒有。兩個做法，選了第一個（`README.md` 的已決定的事項第 4 條）：
+  - host 把另一個 child 的 process handle（只有 `PROCESS_DUP_HANDLE`）也複製給它。這個權限能把那個 process 的任何 handle 複製出來，包括它自己的 process 的 handle，等於完全控制它。2026-12-19 在 Windows 11（10.0.26300）上實測：對一個 process 只開 `PROCESS_DUP_HANDLE`，`GetProcessId` 和 `TerminateProcess` 都是 `ERROR_ACCESS_DENIED`；用它 `DuplicateHandle` 那個 process 的 pseudo handle（`-1`）、`DUPLICATE_SAME_ACCESS`，拿到的 handle `GetProcessId` 得到、`TerminateProcess` 結束得了它。Microsoft 的「Process Security and Access Rights」也寫了這件事。
+  - handle 由 host 代為複製：拿能附的一端的 child 把要附的 handle 先交給 host，host 複製進另一個 child、把數值告訴它。要 child 往 host 交 handle（現在沒有）和一段多出來的協定。
+- **Chromium 的做法**（2026-12-19 讀 `mojo/core/ipcz_driver/transport.cc`、`transport.h`、`invitation.cc`、`third_party/ipcz/src/ipcz/node.cc`、`node_link.cc`、`node_messages_generator.h`）：
+  - 一條 transport 能不能直接傳 handle 看 `CanTransmitHandles`：一端是 broker，或手上有對方的 process handle、而且被對方信任。由誰複製看 `handle_owner`：送的一方把 handle 複製進收的一方（`kRecipient`），或只送數值、收的一方從送的一方拉出來（`kSender`）。`EncodeHandle`、`DecodeHandle` 都不收 pseudo handle。
+  - broker 介紹兩個 process 時（`Node::IntroduceRemoteNodes`）建一對 transport、各給一個，不帶對方的 process handle（broker 到 child 的 transport 不信任對方，`ShouldSerializeProcessHandle` 是 false）。所以 renderer 和 GPU process 之間不直接傳 handle。
+  - 傳不了時，parcel 裡的 handle 經過 broker 轉（`AcceptParcelDriverObjects`：broker 從送的一方拉出來，用它對收的一方的 process handle 複製進去），其餘的直接送（`AcceptParcelWithoutDriverObjects`）；收的一方照 `(sublink, sequence_number)` 把兩半合起來，先到的等後到的。整則訊息轉送時（`NodeLink::Transmit` 的 `RelayMessage`）也靠序號排回順序。
+  - 【沒查證】browser 給 child 的 process handle 有哪些權限、`Message::CanTransmitOn` 的內容。
+- **Firefox 的做法**（同一天讀 `ipc/chromium/src/chrome/common/ipc_channel_win.cc`）：只有 privileged 的那一端（`MODE_SERVER`）用對方的 pid `OpenProcess(PROCESS_DUP_HANDLE)`，送的時候複製進對方、收的時候從對方拉出來（`DUPLICATE_CLOSE_SOURCE`）；另一端只寫、只收數值。content process 和 GPU process 之間哪一端是 privileged【沒查證】。
 
 ## 一端在路上的時候
 
@@ -74,5 +80,4 @@ K5：一端只經過 host 的兩條通道過去，每條通道的另一端只有
 
 - 寫出去了、child 還沒讀就結束時，Linux 和 macOS 的 kernel 會放掉訊息裡的 fd 和 right（上表標的兩格）。
 - macOS 的通道層 handle 改成兩種 right 之後，「收到的 receive right 不是 handle，放掉」那條規則的測試要怎麼改（現在有測試守著它）。
-- Windows 的 `PROCESS_DUP_HANDLE` 能拿到多少。
-- 一則訊息最多 16 個 handle：一端在 macOS 上佔兩個、Windows 上能附的那一端可能佔兩個，夠用，但要寫進上限的說明。
+- 一則訊息最多 16 個 handle：一端在 macOS 上佔兩個、Windows 上能附的那一端佔兩個（pipe 和對方的 process handle），夠用，但要寫進上限的說明。
