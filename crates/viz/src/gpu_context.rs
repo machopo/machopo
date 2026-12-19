@@ -120,12 +120,6 @@ pub fn instance() -> wgpu::Instance {
     instance_with(wgpu::InstanceDescriptor::new_without_display_handle)
 }
 
-/// The adapter the process draws with, once something has drawn.
-pub fn adapter_info() -> Option<wgpu::AdapterInfo> {
-    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.as_ref().map(|context| context.adapter.get_info())
-}
-
 /// The device every renderer draws with, and what drawing needs on it.
 pub(crate) struct GpuContext {
     /// Which device this is, counting from 0: what was put on another

@@ -1415,7 +1415,6 @@ mod tests {
                 test_flags(),
                 &RendererLauncher::Detached,
                 self.viz_tx.clone(),
-                None,
                 partition.clone(),
                 Box::new(move |renderer, msg| {
                     let cb = on_event.lock().unwrap();

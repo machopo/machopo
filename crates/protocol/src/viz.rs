@@ -5,12 +5,12 @@
 //! (textures) those quads reference. Viz aggregates the frames of every
 //! surface into one and draws it.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-use crate::MaxWireLen;
 use crate::bounded::{checked_add, checked_mul, varint_max_len};
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
 use crate::message_name::Named;
+use crate::{BigBuffer, MaxWireLen};
 use base::numerics::saturated_cast;
 use gfx::{Color, RRectF, RectF, Size, Transform, Vector2dF};
 use serde::{Deserialize, Serialize};
@@ -256,24 +256,6 @@ impl SharedImage {
     pub fn from_mailbox(mailbox: Mailbox) -> Self {
         Self { mailbox }
     }
-}
-
-/// Viz's GPU as the browser sees it (Chromium's `viz::ContextProvider`):
-/// whether there is one for a renderer's shared images, and where to hear
-/// that it was lost. The browser's alone: a renderer hears through a
-/// message.
-pub trait ContextProvider: Send + Sync {
-    /// Tells `observer` when the GPU is lost. Held weakly: it is told until
-    /// its client drops it (Chromium's clients remove theirs).
-    fn add_context_lost_observer(&self, observer: Weak<dyn ContextLostObserver>);
-}
-
-/// `viz::ContextLostObserver`: the GPU the shared images were on was lost
-/// (a driver reset, say) and Viz has a new one. Every shared image made
-/// before is gone: the client drops them and makes new ones. Called on
-/// Viz's thread, so it posts to the client's own.
-pub trait ContextLostObserver: Send + Sync {
-    fn on_context_lost(&self);
 }
 
 /// `viz::TransferableResource`: a shared image its client made, as a
@@ -1131,41 +1113,18 @@ pub enum DisplayMsg {
     /// A copy of the next frame drawn, even if nothing changed
     /// (`viz::Surface::RequestCopyOfOutput`, which DevTools' screenshots
     /// and web tests' pixel dumps use).
-    RequestCopyOfOutput(CopyOutputRequest),
+    /// Viz answers it with `VizHostMsg::CopyOutputResult`, under the
+    /// number the browser gave it.
+    RequestCopyOfOutput(CopyOutputRequestId),
     Shutdown,
 }
 
-/// `viz::CopyOutputRequest`: asks for a copy of what Viz draws next, which
-/// it hands to the callback once drawn. The callback stands in, in one
-/// process, for the pipe the result would go back on; it isn't sent across
-/// processes. Dropped unanswered if Viz goes first.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct CopyOutputRequest {
-    #[serde(skip)]
-    callback: Option<Arc<dyn Fn(Option<CopyOutputResult>) + Send + Sync>>,
-}
-
-impl CopyOutputRequest {
-    /// `callback` gets the copy, or `None` if the output can't be read
-    /// back.
-    pub fn new(callback: impl Fn(Option<CopyOutputResult>) + Send + Sync + 'static) -> Self {
-        Self {
-            callback: Some(Arc::new(callback)),
-        }
-    }
-
-    pub fn send_result(self, result: Option<CopyOutputResult>) {
-        if let Some(callback) = self.callback {
-            callback(result);
-        }
-    }
-}
-
-impl std::fmt::Debug for CopyOutputRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CopyOutputRequest")
-    }
-}
+/// The number the browser gives a copy request
+/// (`DisplayMsg::RequestCopyOfOutput`; Chromium's `viz::CopyOutputRequest`,
+/// whose result goes back on a pipe of its own), which Viz's answer names
+/// (`VizHostMsg::CopyOutputResult`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct CopyOutputRequestId(pub u64);
 
 /// Viz -> client (`viz.mojom.CompositorFrameSinkClient`): what Viz tells
 /// the client that submits frames for a sink, by way of the client's
@@ -1178,11 +1137,13 @@ pub enum CompositorFrameSinkClientMsg {
     /// GPU (or weren't taken): Viz holds their buffer no more, and the
     /// client draws its next into it.
     SharedImagePixelsReturned(Mailbox),
-    /// Viz couldn't make a shared image of the client's process for want
-    /// of memory (every client's together at Viz's limit, or the GPU's
-    /// out): the process's compositor lets all its tiles go and rasters
-    /// them again (Chromium's GPU process loses the client's context, its
-    /// channel stopped).
+    /// The client's shared images are gone: Viz took a new GPU device
+    /// (every client hears it), or couldn't make one of the client's
+    /// process for want of memory (every client's together at Viz's
+    /// limit, or the GPU's out; each of that process's clients hears it).
+    /// The client lets all its tiles go and rasters them again (Chromium's
+    /// GPU process loses the client's context,
+    /// `CommandBufferClient::OnDestroyed`).
     ContextLost,
 }
 
@@ -1246,14 +1207,45 @@ pub enum VizHostMsg {
     /// does (Chromium's `mojo::ReportBadMessage`): the browser ends the
     /// process it has that sink in.
     BadMessage(FrameSinkId),
+    /// The copy the request with this number asked for, of the next frame
+    /// drawn; `None` if the output can't be read back (Chromium's
+    /// `CopyOutputResultSender`).
+    CopyOutputResult(CopyOutputRequestId, Option<CopyOutputResult>),
+    /// Viz has no GPU device that draws, and draws nothing more: none
+    /// could be made, or a lost one's next one can't draw (Chromium's GPU
+    /// process ends itself so, `GpuHostImpl::DidFailInitialize`). The
+    /// browser ends as closing it does.
+    GpuFailed(String),
+    /// The GPU Viz draws with: once it has a device, and again each time it
+    /// takes a new one (Chromium's `GpuHostImpl::DidInitialize`).
+    GpuInfo(GpuInfo),
 }
 
 /// `viz::CopyOutputResult`: the output as drawn, in physical pixels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CopyOutputResult {
     pub size: Size,
-    /// RGBA8, premultiplied, tightly packed.
-    pub pixels: Vec<u8>,
+    /// RGBA8, premultiplied, tightly packed: `size`'s width times its
+    /// height times 4 bytes, which the browser checks.
+    pub pixels: BigBuffer,
+}
+
+/// The GPU Viz draws with, as its adapter says (Chromium's
+/// `gpu::GPUInfo::GPUDevice`, with what else machopo knows of it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuInfo {
+    /// PCI ids; 0 where the platform has none.
+    pub vendor_id: u32,
+    pub device_id: u32,
+    /// The adapter's name.
+    pub device_string: String,
+    /// The driver's name, and its version or what else it says of itself.
+    pub driver_vendor: String,
+    pub driver_version: String,
+    /// What kind of adapter: integrated, discrete, a CPU...
+    pub adapter_type: String,
+    /// The graphics API drawn with: Vulkan, Metal, DX12...
+    pub backend: String,
 }
 
 /// Everything the Viz thread receives. In Chromium these arrive on separate

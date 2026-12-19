@@ -789,7 +789,7 @@ impl Runner<'_> {
             .map_err(|e| format!("Machopo.captureWindow: {e}"))?;
         Ok(Some(CopyOutputResult {
             size: Size::new(frame.width, frame.height),
-            pixels,
+            pixels: pixels.into(),
         }))
     }
 
@@ -934,7 +934,7 @@ mod tests {
         }
         CopyOutputResult {
             size: Size::new(4, 2),
-            pixels,
+            pixels: pixels.into(),
         }
     }
 
@@ -978,7 +978,7 @@ mod tests {
         }
         let bigger = CopyOutputResult {
             size: Size::new(3, 3),
-            pixels,
+            pixels: pixels.into(),
         };
         let top_left = Some(RectF::new(0.0, 0.0, 2.0, 2.0));
         assert!(!differs(&before, &bigger, top_left));

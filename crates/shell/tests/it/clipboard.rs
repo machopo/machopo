@@ -110,7 +110,6 @@ impl ClipboardHarness {
             },
             browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
             viz_tx.clone(),
-            None,
             browser::StoragePartition::new(
                 &browser::Profile::in_memory(),
                 NetworkContextParams {

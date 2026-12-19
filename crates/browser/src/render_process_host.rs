@@ -28,9 +28,8 @@ use protocol::renderer::{
 };
 use protocol::request::{RequestIds, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
-    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender,
-    ContextLostObserver, ContextProvider, EmbedToken, FrameSinkClient, FrameSinkId,
-    InvalidFrameSinkMsg, ToSink, VizMsg,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender, EmbedToken,
+    FrameSinkClient, FrameSinkId, InvalidFrameSinkMsg, ToSink, VizMsg,
 };
 use protocol::{
     DedicatedWorkerToken, DevToolsFrameToken, LocalFrameToken, PageToken, RemoteFrameToken,
@@ -663,9 +662,10 @@ impl RendererHandle {
 
     /// The end Viz tells this local root's compositor by, registered with
     /// its frame sink (`VizMsg::RegisterFrameSinkId`): each message as the
-    /// compositor's own. A `BeginFrame` and pixels returned are this local
-    /// root's; a context lost is the process's, so all its local roots'
-    /// (Chromium's GPU channel, lost, is the process's).
+    /// compositor's own, this local root's. A context lost that is the
+    /// process's (its images had no memory) or every client's (a new GPU
+    /// device) comes by each of its sinks' ends, as Chromium's GPU process
+    /// tells each command buffer's client.
     pub fn frame_sink_client(&self) -> FrameSinkClient {
         let to_compositor = self.to_compositor.clone();
         let local_root = self.local_root;
@@ -689,7 +689,7 @@ impl RendererHandle {
             }
             CompositorFrameSinkClientMsg::ContextLost => {
                 log_unsent(
-                    to_compositor.send(None, CompositorMsg::ContextLost),
+                    to_compositor.send(Some(local_root), CompositorMsg::ContextLost),
                     "context lost",
                 );
             }
@@ -842,9 +842,6 @@ pub struct RenderProcessHost {
     /// one names it by its number alone. Shared: those threads each hold
     /// it, and number a request with one atomic step.
     request_ids: Arc<RequestIds>,
-    /// Told by Viz when the GPU is lost, while this is alive; it tells the
-    /// renderer.
-    _context_lost: Option<Arc<dyn ContextLostObserver>>,
     /// A renderer in this process: its main thread, and the thread that
     /// takes its messages.
     renderer_thread: Option<JoinHandle<()>>,
@@ -2128,21 +2125,6 @@ impl RendererId {
 /// its blob URLs are registered under: unique among this browser's.
 static RENDERER_IDS: AtomicSequenceNumber<u64> = AtomicSequenceNumber::<u64>::starting_at(1);
 
-/// Passes on Viz's news that the GPU was lost to the renderer's compositor,
-/// as a message (Chromium's renderer hears it through its GPU channel): the
-/// renderer registers nothing with Viz.
-struct ContextLostForwarder(CompositorSender);
-
-impl ContextLostObserver for ContextLostForwarder {
-    fn on_context_lost(&self) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "legacy unhandled send result"
-        )]
-        let _ = self.0.send(None, CompositorMsg::ContextLost);
-    }
-}
-
 impl RenderProcessHost {
     /// Launches the renderer as `launcher` says, with `flags`.
     /// `on_message` runs on the IO thread for every message
@@ -2154,11 +2136,10 @@ impl RenderProcessHost {
         flags: RendererFlags,
         launcher: &RendererLauncher,
         viz: Sender<VizMsg>,
-        gpu: Option<Arc<dyn ContextProvider>>,
         partition: StoragePartition,
         on_message: RendererMessageCallback,
     ) -> std::io::Result<Self> {
-        Self::launch_inner(flags, launcher, viz, gpu, partition, on_message, false)
+        Self::launch_inner(flags, launcher, viz, partition, on_message, false)
     }
 
     /// Launches a worker-only renderer (no `LocalRoot`, no GPU shared memory;
@@ -2171,14 +2152,13 @@ impl RenderProcessHost {
         partition: StoragePartition,
         on_message: RendererMessageCallback,
     ) -> std::io::Result<Self> {
-        Self::launch_inner(flags, launcher, viz, None, partition, on_message, true)
+        Self::launch_inner(flags, launcher, viz, partition, on_message, true)
     }
 
     fn launch_inner(
         flags: RendererFlags,
         launcher: &RendererLauncher,
         viz: Sender<VizMsg>,
-        gpu: Option<Arc<dyn ContextProvider>>,
         partition: StoragePartition,
         on_message: RendererMessageCallback,
         worker_only: bool,
@@ -2402,12 +2382,6 @@ impl RenderProcessHost {
                     (to_renderer, to_compositor, None, None, None, None)
                 }
             };
-        let context_lost = gpu.as_ref().map(|gpu| {
-            let forwarder: Arc<dyn ContextLostObserver> =
-                Arc::new(ContextLostForwarder(to_compositor.clone()));
-            gpu.add_context_lost_observer(Arc::downgrade(&forwarder));
-            forwarder
-        });
         Ok(Self {
             to_renderer,
             to_compositor,
@@ -2417,7 +2391,6 @@ impl RenderProcessHost {
             queue_full,
             budget,
             request_ids,
-            _context_lost: context_lost,
             renderer_thread,
             io_thread,
             terminator,
@@ -10616,7 +10589,6 @@ pub(crate) mod tests {
             flags,
             &RendererLauncher::Detached,
             viz,
-            None,
             partition,
             on_message,
         )

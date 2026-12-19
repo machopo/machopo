@@ -176,7 +176,7 @@ request 的號碼由 Browser 編；callback 留在 Browser 的表裡，Viz 只�
 | `BeginFrameObserver` 的六個 closure | 這一份 | 路線圖 |
 | `CopyOutputRequest` 的 callback 和像素 | 這一份 | 路線圖 |
 | `hit_test_observer` | 這一份 | 給 host 的訊息之一；和 `FrameTokenChanged` 的先後要保持（先 hit test），兩者要在同一條路上 |
-| `ContextProvider` 和 context lost 的 observer | 這一份 | 路線圖。Viz 送一則「device 沒了」，observer 的清單搬到 Browser 這一側 |
+| `ContextProvider` 和 context lost 的 observer | 這一份 | 路線圖。原本是 Viz 送一則「device 沒了」、observer 的清單搬到 Browser 這一側；2026-12-20 改成 Viz 經過每個 sink 的端點直接告訴 client，observer 拿掉（`README.md` 的已決定的事項第 10 條） |
 | `on_failure` | 這一份 | 給 host 的訊息之一，一個字串 |
 | `adapter_info()` 的 global | 這一份 | Browser 讀 Viz 的 process 的 global，換成 Viz 建好 device 時送一則、Browser 留一份 |
 | `SetBackgroundColor`、`LoseContext`、記憶體的額度 | 不用動 | 已經是值 |
@@ -234,7 +234,7 @@ B 比 A 多抓到的只有「有程式假設 Viz 說完、Browser 當場就處�
 
 **做的時候改的**（2026-12-20，`README.md` 的已決定的事項第 8 條）：D 的「給 Browser 的在 UI thread 上查表」裡，sink 的表沒有做：給 Browser 的訊息照 sink 的號碼（`client_id = 分頁的號碼 + 1`）算出分頁，分頁的 frame tree 本來就記著哪些 sink 是它的、屬於哪個 renderer。UI thread 上的表只剩第 2 階段的截圖的 callback、context lost 的 observer 和 `GpuInfo`。
 
-**跟著出現、第 2 階段開始前要定的**：截圖的結果是給 Browser 的訊息，改在 UI thread 上分送之後，automation 的 callback（`crates/shell/src/automation_session.rs` 的兩處：裁切、編 PNG、base64）會在 UI thread 上跑，現在是在 `CrGpuMain` 上。headless 的兩處（`crates/shell/src/headless.rs`）只把結果存起來。
+**跟著出現、第 2 階段開始前要定的**（2026-12-20 確認：在 UI thread 上做完，`README.md` 的已決定的事項第 9 條）：截圖的結果是給 Browser 的訊息，改在 UI thread 上分送之後，automation 的 callback（`crates/shell/src/automation_session.rs` 的兩處：裁切、編 PNG、base64）會在 UI thread 上跑，現在是在 `CrGpuMain` 上。headless 的兩處（`crates/shell/src/headless.rs`）只把結果存起來。
 
 **第 2 件：「第一次 activation」由誰判斷**（2026-12-19 確認：`Display` 判斷，`README.md` 的已決定的事項第 7 條）。現在每個驅動 Viz 的地方各自留一個 `first_frames` 集合（`grep -rn first_frames crates`：`crates/viz/src/thread.rs`、`crates/shell/src/headless.rs`、`shell` 的三個測試檔）；這一份這些地方都要改，改成轉交 `Display` 回傳的訊息，比各自翻譯少一份重複。
 
@@ -247,7 +247,7 @@ B 比 A 多抓到的只有「有程式假設 Viz 說完、Browser 當場就處�
 
 ## 沒確認的
 
-- Chromium 的 context lost 怎麼從 GPU process 到每個 client、GPU 的資訊怎麼到 Browser：【沒讀】。這一份的做法（一則給 host 的訊息）照的是 Firefox 的 `NotifyDeviceReset` 和 machopo 現在的 observer。
+- Chromium 的 GPU 的資訊怎麼到 Browser：【沒讀】。context lost 怎麼到 client 2026-12-20 讀了（`README.md` 的已決定的事項第 10 條）：每個 command buffer 的 `gpu_channel.mojom` 的 `CommandBufferClient::OnDestroyed`，到 client 的 `ContextProviderCommandBuffer::OnLostContext`，不經過 Browser。
 - `VizMsg` 和往外的訊息能不能都有編譯時的長度上限（`MaxWireLen`）：`VizMsg` 和 `DisplayMsg` 現在沒有（`CompositorFrameSinkMsg` 有，因為它從 renderer 來）；往外的訊息裡 hit test 的清單（renderer 給的那一份條數有上限，聚合之後的沒查）、`on_failure` 的字串、截圖的像素要各自看。這一份只要求能序列化；上限在接到通道時（GPU process 那一份）一定要有，做得到的這一份先做。
 - 自己跑 Viz 的 14 個測試檔和 `headless.rs` 改起來是不是都只是機械的替換：只讀了 `headless.rs`，其他只看了 grep 的結果。
 
@@ -256,3 +256,4 @@ B 比 A 多抓到的只有「有程式假設 Viz 說完、Browser 當場就處�
 - Chromium（main，2026-12-19）：`services/viz/public/mojom/compositing/copy_output_request.mojom`、`copy_output_result.mojom`、`bitmap_in_shared_memory.mojom`、`compositor_frame_sink.mojom`；`services/viz/public/cpp/compositing/copy_output_request_mojom_traits.cc`、`bitmap_in_shared_memory_mojom_traits.cc`；`services/viz/privileged/mojom/compositing/frame_sink_manager.mojom`、`display_private.mojom`；`services/viz/privileged/mojom/gl/gpu_service.mojom`；`components/viz/common/frame_sinks/copy_output_request.cc`；`components/viz/host/host_frame_sink_manager.h`、`host_frame_sink_manager.cc`；`components/viz/service/frame_sinks/compositor_frame_sink_impl.h`、`compositor_frame_sink_support.cc`；`third_party/ipcz/src/ipcz/router.cc`；`components/viz/service/hit_test/hit_test_aggregator.cc`；`mojo/public/cpp/bindings/README.md`；`content/browser/gpu/gpu_process_host.cc`、`gpu_main_thread_factory.cc`；`content/gpu/in_process_gpu_thread.cc`；`content/public/common/content_switches.cc`、`process_type.h`；`content/browser/child_process_launcher.h`、`child_process_launcher_helper.h`、`browser_child_process_host_impl.h`；`content/browser/worker_host/shared_worker_service_impl.cc`；`content/browser/renderer_host/debug_urls.cc`。
 - Firefox（main，2026-12-19）：`gfx/layers/ipc/PWebRenderBridge.ipdl`、`PCompositorBridge.ipdl`、`PCompositorBridgeTypes.ipdlh`、`PUiCompositorController.ipdl`；`gfx/layers/wr/WebRenderLayerManager.cpp`、`WebRenderBridgeParent.cpp`；`gfx/layers/BufferTexture.cpp`；`gfx/ipc/CompositorSession.h`、`InProcessCompositorSession.cpp`、`GPUProcessManager.cpp`、`GPUProcessHost.cpp`、`PGPU.ipdl`、`GPUParent.cpp`；`ipc/glue/MessageChannel.cpp`、`NodeController.cpp`、`GeckoChildProcessHost.h`、`GeckoChildProcessHost.cpp`；`xpcom/geckoprocesstypes_generator/geckoprocesstypes/__init__.py`；`dom/ipc/RemoteType.h`、`ContentParent.cpp`。
 - WebKit（main `40eb125f`）：`Source/WebKit/WebProcess/WebPage/WebPage.messages.in`、`WebPage.cpp`；`Source/WebKit/Shared/graphics/ImageBufferBackendHandle.h`；`Source/WebCore/platform/graphics/ShareableBitmap.cpp`；`Source/WebKit/GPUProcess/graphics/RemoteImageBuffer.messages.in`、`RemoteImageBuffer.cpp`；`Source/WebKit/UIProcess/Launcher/ProcessLauncher.h`、`glib/ProcessLauncherGLib.cpp`、`cocoa/ProcessLauncherCocoa.mm`；`Source/WebKit/UIProcess/AuxiliaryProcessProxy.h`、`AuxiliaryProcessProxy.cpp`、`WebProcessProxy.h`；`Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp`；`Source/WebKit/Shared/IPCTester.cpp`；`Source/WebKit/UIProcess/WebProcessPool.cpp`、`GPU/GPUProcessProxy.cpp`。
+- 第 2 階段開始時讀的（main，2026-12-20；已決定的事項第 9、10 條）：Chromium 的 `content/browser/devtools/protocol/page_handler.cc`（`PageHandler::ScreenshotCaptured`，原文）、`content/browser/renderer_host/delegated_frame_host.cc`、`services/viz/public/cpp/gpu/context_provider_command_buffer.cc`、`gpu/ipc/client/command_buffer_proxy_impl.cc`、`gpu/ipc/common/gpu_channel.mojom`；Firefox 的 `remote/shared/Capture.sys.mjs`、`remote/webdriver-bidi/modules/root/browsingContext.sys.mjs`、`remote/marionette/actors/MarionetteCommandsParent.sys.mjs`、`gfx/ipc/GPUProcessManager.cpp`、`gfx/ipc/PGPU.ipdl`、`dom/ipc/PContent.ipdl`；WebKit 的 `Source/WebKit/UIProcess/Automation/WebAutomationSession.cpp`、`cocoa/WebAutomationSessionCocoa.mm`、`skia/WebAutomationSessionSkia.cpp`、`cairo/WebAutomationSessionCairo.cpp`、`Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.cpp`、`Source/WebKit/WebProcess/GPU/graphics/RemoteGraphicsContextGLProxy.messages.in`、`Source/WebKit/WebProcess/GPU/GPUProcessConnection.cpp`。截圖那一部分有的是讀的 agent 看到的摘要，不是原文：Firefox 的 `WindowGlobalParent::DrawSnapshot`、WebKit 的 `WebAutomationSessionProxy::takeScreenshot`。

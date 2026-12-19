@@ -76,7 +76,7 @@ use protocol::input::{InputEvent, KeyboardEvent, Modifiers, MouseButton, ScrollD
 use protocol::network::{CompletionStatus, RequestDestination, ResourceRequest};
 use protocol::renderer::RendererHostMsg;
 use protocol::request::{ReplyWay, RequestFailure, Responder};
-use protocol::viz::{CopyOutputRequest, CopyOutputResult, DisplayMsg, VizMsg};
+use protocol::viz::CopyOutputResult;
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 use protocol::{DevToolsFrameToken, TabId};
 use serde_json::{Value, json};
@@ -2045,6 +2045,7 @@ impl AutomationSession {
             | ContentsEvent::IdleFrameReady { .. }
             | ContentsEvent::IdleFrameFailed
             | ContentsEvent::HitTestRegions(_)
+            | ContentsEvent::Gpu(_)
             | ContentsEvent::ReadClipboard { .. }
             | ContentsEvent::WriteClipboard { .. }
             | ContentsEvent::TextInputStateChanged(_)
@@ -2900,20 +2901,21 @@ impl AutomationSession {
             Method::SystemInfoGetInfo => {
                 // Chrome's shape: the GPU in `gpu.devices`, what else it
                 // knows of it in `gpu.auxAttributes` (machopo's adapter type,
-                // `Cpu` when it draws on the CPU, and its backend).
-                let (devices, aux) = match viz::gpu_context::adapter_info() {
-                    Some(adapter) => (
+                // `Cpu` when it draws on the CPU, and its backend), as Viz
+                // last said.
+                let (devices, aux) = match browser.gpu_info() {
+                    Some(gpu) => (
                         json!([{
-                            "vendorId": adapter.vendor,
-                            "deviceId": adapter.device,
+                            "vendorId": gpu.vendor_id,
+                            "deviceId": gpu.device_id,
                             "vendorString": "",
-                            "deviceString": adapter.name,
-                            "driverVendor": adapter.driver,
-                            "driverVersion": adapter.driver_info,
+                            "deviceString": gpu.device_string,
+                            "driverVendor": gpu.driver_vendor,
+                            "driverVersion": gpu.driver_version,
                         }]),
                         json!({
-                            "adapterType": format!("{:?}", adapter.device_type),
-                            "backend": format!("{:?}", adapter.backend),
+                            "adapterType": gpu.adapter_type,
+                            "backend": gpu.backend,
                         }),
                     ),
                     None => (json!([]), json!({})),
@@ -4228,8 +4230,9 @@ fn rect_of(value: &WebDriverValue) -> Option<RectF> {
 
 /// Asks Viz for a copy of the next frame it draws, for `capture`: its
 /// tab's view, or the part `clip` of it, in physical px, as a PNG in
-/// base64 (encoded on Viz's thread).
-fn copy_page(browser: &BrowserWindow, capture: PageCapture) {
+/// base64. Cut out and encoded on the UI thread, as Firefox and WebKit do
+/// theirs: a screenshot is the driver's alone, which waits for it.
+fn copy_page(browser: &mut BrowserWindow, capture: PageCapture) {
     let PageCapture { tab, reply, clip } = capture;
     let view = browser.view();
     let Some(bounds) = view.web_view_bounds(tab) else {
@@ -4259,11 +4262,7 @@ fn copy_page(browser: &BrowserWindow, capture: PageCapture) {
     if area.is_empty() || right <= left || bottom <= top {
         return reply.answer(Err(unable("nothing of the page to capture")));
     }
-    let reply = std::sync::Mutex::new(Some(reply));
-    let request = CopyOutputRequest::new(move |result: Option<CopyOutputResult>| {
-        let Some(reply) = reply.lock().ok().and_then(|mut reply| reply.take()) else {
-            return;
-        };
+    browser.request_copy_of_output(move |result: Option<CopyOutputResult>| {
         let Some(frame) = result else {
             return reply.answer(Err(unable("this window can't read back what it draws")));
         };
@@ -4304,19 +4303,12 @@ fn copy_page(browser: &BrowserWindow, capture: PageCapture) {
             json!({ "data": data })
         }));
     });
-    let _ = browser
-        .viz()
-        .send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(request)));
 }
 
 /// Asks Viz for a copy of the next frame it draws, the whole window's, for
-/// `reply` (`Machopo.captureWindow`'s result, encoded on Viz's thread).
-fn copy_output(browser: &BrowserWindow, reply: Reply) {
-    let reply = std::sync::Mutex::new(Some(reply));
-    let request = CopyOutputRequest::new(move |result: Option<CopyOutputResult>| {
-        let Some(reply) = reply.lock().ok().and_then(|mut reply| reply.take()) else {
-            return;
-        };
+/// `reply` (`Machopo.captureWindow`'s result, encoded on the UI thread).
+fn copy_output(browser: &mut BrowserWindow, reply: Reply) {
+    browser.request_copy_of_output(move |result: Option<CopyOutputResult>| {
         reply.answer(match result {
             Some(frame) => serde_json::to_value(CaptureResult {
                 width: frame.size.width,
@@ -4330,9 +4322,6 @@ fn copy_output(browser: &BrowserWindow, reply: Reply) {
             )),
         });
     });
-    let _ = browser
-        .viz()
-        .send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(request)));
 }
 
 #[cfg(test)]

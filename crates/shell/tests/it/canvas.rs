@@ -1126,7 +1126,6 @@ fn dedicated_worker_placeholder_flush_is_vsync_gated_coalesced_and_flushed_on_cl
                 self.flags.clone(),
                 browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
                 self.viz.clone(),
-                None,
                 self.partition.clone(),
                 Box::new(move |t, ev| {
                     let _ = host.send((t, ev));

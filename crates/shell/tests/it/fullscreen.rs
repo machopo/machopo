@@ -27,9 +27,7 @@ use net::test_server::{Route, TestServer};
 use protocol::TabId;
 use protocol::input::MouseButton;
 use protocol::renderer::{CursorType, RendererHostMsg};
-use protocol::viz::{
-    CompositorFrameSinkMsg, CopyOutputRequest, CopyOutputResult, FrameSinkId, VizMsg,
-};
+use protocol::viz::{CompositorFrameSinkMsg, CopyOutputRequestId, FrameSinkId, VizMsg};
 use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, Command as BrowserCommand, TabFactory};
 use shell::chrome::UiLayout;
 use shell::keyboard::KeyInput;
@@ -94,7 +92,6 @@ impl TabFactory for FullscreenTabs {
             self.flags.clone(),
             self.launcher.clone(),
             self.viz.clone(),
-            None,
             self.partition.clone(),
             Box::new(move |tab, ev| {
                 let _ = host.send((tab, ev));
@@ -349,15 +346,14 @@ impl FullscreenHarness {
 
     fn capture_pixel(&mut self, x: u32, y: u32) -> [u8; 4] {
         self.pump_viz();
-        let (tx, rx) = unbounded::<Option<CopyOutputResult>>();
-        self.display
-            .request_copy_of_output(CopyOutputRequest::new(move |res| {
-                let _ = tx.send(res);
-            }));
+        self.display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(self.display.draw_and_swap(), "display drew copy frame");
-        let copy = rx
-            .recv_timeout(TIMEOUT)
+        let copy = self
+            .display
+            .take_copy_results()
+            .pop()
             .expect("copy result delivered")
+            .1
             .expect("offscreen renderer supports readback");
         let idx = ((y as usize) * (copy.size.width as usize) + (x as usize)) * 4;
         [

@@ -258,7 +258,6 @@ impl SharedBrowser {
             default_flags(),
             self.launcher.clone(),
             self.viz.tx.clone(),
-            None,
             self.partition.clone(),
             Box::new(move |tab_opt, event| {
                 let _ = tx.send((tab_opt, event));
@@ -573,9 +572,9 @@ fn two_tabs_share_one_process_and_paint_independently_multi_process() {
 }
 
 /// What Viz tells of shared images it didn't make reaches the renderer
-/// process, through any of its sinks: a context lost has every local root
-/// of it let its images go and make them again, and a bad message ends it,
-/// in each tab it is in.
+/// process: a context lost, which Viz tells each of its sinks, has each
+/// local root let its images go and make them again, and a bad message
+/// for any of its sinks ends it, in each tab it is in.
 fn run_viz_tells_the_renderer_process_of_images_not_made(launcher: RendererLauncher) {
     // A dot: its tile has pixels, a shared image.
     let page = r#"<!DOCTYPE html><style>html,body{margin:0;background:#fff}</style>
@@ -598,16 +597,17 @@ fn run_viz_tells_the_renderer_process_of_images_not_made(launcher: RendererLaunc
     browser.wait_for(|b, _| sinks.iter().all(|&sink| !b.viz.live(sink).is_empty()));
     let before = sinks.map(|sink| browser.viz.live(sink));
 
-    browser
-        .viz
-        .client(sinks[0])
-        .send(CompositorFrameSinkClientMsg::ContextLost);
-    browser.wait_for(|b, _| {
-        sinks.iter().zip(&before).all(|(&sink, old)| {
+    // Each by its own end, to its own local root.
+    for (&sink, old) in sinks.iter().zip(&before) {
+        browser
+            .viz
+            .client(sink)
+            .send(CompositorFrameSinkClientMsg::ContextLost);
+        browser.wait_for(|b, _| {
             let now = b.viz.live(sink);
             !now.is_empty() && now.is_disjoint(old)
-        })
-    });
+        });
+    }
     assert!(!browser.tab(tab_a).is_crashed());
 
     browser.viz_tells_the_browser(VizHostMsg::BadMessage(sinks[1]));
@@ -888,7 +888,6 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
         default_flags(),
         &launcher,
         viz.tx.clone(),
-        None,
         in_memory(),
         Box::new(move |_renderer, result| {
             if let Ok(Routed { local_root, msg }) = result {

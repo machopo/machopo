@@ -15,14 +15,14 @@
 //! do, what was on the old device isn't drawn.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use base::numerics::{f32_from_f64, saturated_cast};
 use gfx::{PointF, RRectF, RectF, Size, Transform};
 use protocol::viz::{
-    BlendMode, CompositorRenderPass, ContextLostObserver, ContextProvider, CopyOutputResult,
-    FilterOperation, MAX_TEXTURE_SIZE, Material, RenderPassId, ResourceId, SharedQuadState,
+    BlendMode, CompositorRenderPass, CopyOutputResult, FilterOperation, GpuInfo, MAX_TEXTURE_SIZE,
+    Material, RenderPassId, ResourceId, SharedQuadState,
 };
 pub use viz_platform::MakeSurface;
 #[cfg(test)]
@@ -824,7 +824,6 @@ const RECREATE_WAITS: [Duration; 3] = [
 #[derive(Default)]
 pub struct GpuSharedImages {
     gpu: RwLock<Option<Arc<GpuContext>>>,
-    observers: Mutex<Vec<Weak<dyn ContextLostObserver>>>,
 }
 
 impl GpuSharedImages {
@@ -834,17 +833,6 @@ impl GpuSharedImages {
 
     fn set_gpu(&self, gpu: Option<Arc<GpuContext>>) {
         *self.gpu.write().unwrap_or_else(|e| e.into_inner()) = gpu;
-    }
-
-    /// Tells every client still there that the device was lost.
-    fn context_lost(&self) {
-        let observers: Vec<_> = {
-            let observers = self.observers.lock().unwrap_or_else(|e| e.into_inner());
-            observers.iter().filter_map(Weak::upgrade).collect()
-        };
-        for observer in observers {
-            observer.on_context_lost();
-        }
     }
 }
 
@@ -928,14 +916,6 @@ impl GpuSharedImages {
         let ((), _) = gpu.scoped("the shared images' copies", || {
             gpu.queue.submit(gpu.take_staged());
         });
-    }
-}
-
-impl ContextProvider for GpuSharedImages {
-    fn add_context_lost_observer(&self, observer: Weak<dyn ContextLostObserver>) {
-        let mut observers = self.observers.lock().unwrap_or_else(|e| e.into_inner());
-        observers.retain(|o| o.strong_count() > 0);
-        observers.push(observer);
     }
 }
 
@@ -1733,11 +1713,15 @@ pub struct WgpuRenderer {
     /// Made the first time a pass has filters, on this device.
     filter_pipelines: Option<FilterPipelines>,
     filter_textures: FilterTextures,
-    /// Told, once, that a lost device's next one can't draw
-    /// ([`on_failure`](Self::on_failure)).
-    on_failure: Option<Box<dyn FnOnce(String) + Send>>,
+    /// Why a lost device's next one can't draw, till Viz takes it to tell
+    /// the browser ([`DirectRenderer::take_failure`]).
+    failure: Option<String>,
     /// That has happened: nothing is drawn any more.
     failed: bool,
+    /// It moved to a new device since it was last asked
+    /// ([`DirectRenderer::took_new_device`]): the clients' shared images
+    /// were on the old one.
+    new_device: bool,
 }
 
 impl WgpuRenderer {
@@ -1805,22 +1789,12 @@ impl WgpuRenderer {
             filtered: HashMap::new(),
             filter_pipelines: None,
             filter_textures: FilterTextures::default(),
-            on_failure: None,
+            failure: None,
             failed: false,
+            new_device: false,
         };
         renderer.share_device();
         renderer
-    }
-
-    /// What is told, once, if the device is lost and no next one can draw
-    /// (none can be made, or the window's surface can't take it): nothing
-    /// is drawn after. Chromium's GPU process ends itself so, and the
-    /// browser decides what next; Viz here is a thread of the browser's,
-    /// which is to end as closing it does, its profile and trace written.
-    #[must_use]
-    pub fn on_failure(mut self, told: impl FnOnce(String) + Send + 'static) -> Self {
-        self.on_failure = Some(Box::new(told));
-        self
     }
 
     #[expect(
@@ -1838,12 +1812,15 @@ impl WgpuRenderer {
         self.output.as_ref().map_or(Size::default(), Output::size)
     }
 
-    /// Draws no more, and says why.
+    /// Draws no more, and keeps why, once, for Viz to tell the browser: the
+    /// device is lost and no next one can draw (none can be made, or the
+    /// window's surface can't take it). Chromium's GPU process ends itself
+    /// so, and the browser decides what next; here the browser is to end as
+    /// closing it does, its profile and trace written.
     fn fail(&mut self, error: String) {
         tracing::error!(%error, "viz: can't draw any more");
-        self.failed = true;
-        if let Some(told) = self.on_failure.take() {
-            told(error);
+        if !std::mem::replace(&mut self.failed, true) {
+            self.failure = Some(error);
         }
     }
 
@@ -1858,9 +1835,9 @@ impl WgpuRenderer {
     }
 
     /// The device was lost: moves to the next one (made now, unless
-    /// another renderer has), and tells the clients, whose shared images
-    /// were on the old one. An error if it can't: there is nothing to draw
-    /// with.
+    /// another renderer has), and keeps that it did, for Viz to tell the
+    /// clients, whose shared images were on the old one. An error if it
+    /// can't: there is nothing to draw with.
     fn recreate_context(&mut self) -> Result<(), String> {
         self.shared_images.set_gpu(None);
         self.resources.clear();
@@ -1916,7 +1893,7 @@ impl WgpuRenderer {
                         "viz: moved to a new GPU device"
                     );
                     self.share_device();
-                    self.shared_images.context_lost();
+                    self.new_device = true;
                     return Ok(());
                 }
                 Err(err) => {
@@ -2020,6 +1997,27 @@ impl DirectRenderer for WgpuRenderer {
     fn lose_context(&mut self) {
         tracing::warn!("viz: losing the GPU device on request");
         self.context.lose();
+    }
+
+    fn took_new_device(&mut self) -> bool {
+        std::mem::take(&mut self.new_device)
+    }
+
+    fn take_failure(&mut self) -> Option<String> {
+        self.failure.take()
+    }
+
+    fn gpu_info(&self) -> Option<GpuInfo> {
+        let adapter = self.adapter_info();
+        Some(GpuInfo {
+            vendor_id: adapter.vendor,
+            device_id: adapter.device,
+            device_string: adapter.name,
+            driver_vendor: adapter.driver,
+            driver_version: adapter.driver_info,
+            adapter_type: format!("{:?}", adapter.device_type),
+            backend: format!("{:?}", adapter.backend),
+        })
     }
 
     /// Clients put no more shared images on the device, the GPU finishes
@@ -3226,7 +3224,7 @@ impl Readback {
         self.buffer.unmap();
         Some(CopyOutputResult {
             size: self.size,
-            pixels,
+            pixels: pixels.into(),
         })
     }
 }
@@ -3256,8 +3254,6 @@ fn tightly_packed_rgba(rows: &[u8], size: Size, stride: u32, bgra: bool) -> Vec<
 #[cfg(test)]
 mod tests {
     //! What needs no device; drawing is in `drawing_tests`.
-
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
 
@@ -3414,24 +3410,6 @@ mod tests {
         }
     }
 
-    /// Counts the times it is told.
-    struct Observer(Arc<AtomicU64>);
-
-    impl ContextLostObserver for Observer {
-        fn on_context_lost(&self) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a test's count: far from wrapping"
-            )]
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    fn observer() -> (Arc<dyn ContextLostObserver>, Arc<AtomicU64>) {
-        let told = Arc::new(AtomicU64::new(0));
-        (Arc::new(Observer(told.clone())), told)
-    }
-
     /// The surface is configured with an 8-bit, non-sRGB format wherever
     /// one is offered, whatever the surface puts first.
     #[test]
@@ -3496,23 +3474,6 @@ mod tests {
             images.create_shared_image(Size::new(1, 1), &[0; 4]).err()
                 == Some(SharedImageFailure::NoGpu)
         );
-    }
-
-    #[test]
-    fn the_clients_still_there_hear_the_device_was_lost() {
-        let images = GpuSharedImages::new();
-        let (kept, kept_told) = observer();
-        let (dropped, dropped_told) = observer();
-        images.add_context_lost_observer(Arc::downgrade(&kept));
-        images.add_context_lost_observer(Arc::downgrade(&dropped));
-        drop(dropped);
-        images.context_lost();
-        assert_eq!(kept_told.load(Ordering::Relaxed), 1);
-        assert_eq!(dropped_told.load(Ordering::Relaxed), 0);
-        // The one gone is forgotten when another comes.
-        let (another, _) = observer();
-        images.add_context_lost_observer(Arc::downgrade(&another));
-        assert_eq!(images.observers.lock().unwrap().len(), 2);
     }
 
     /// A pass draws the whole pixels its output rect covers, at most the
@@ -3649,8 +3610,6 @@ mod drawing_tests {
     use gfx::{Color, PointF, RRectF, RectF, Size, SizeF, Transform, Vector2dF};
     use protocol::viz::*;
 
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
     use crate::Display;
 
@@ -3708,14 +3667,11 @@ mod drawing_tests {
 
     /// Draws what `display` has and reads it back.
     fn draw(display: &mut Display<WgpuRenderer>) -> CopyOutputResult {
-        let copy = Arc::new(Mutex::new(None));
-        let into = copy.clone();
-        display.request_copy_of_output(CopyOutputRequest::new(move |result| {
-            *into.lock().unwrap() = Some(result);
-        }));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(display.draw_and_swap());
-        let result = copy.lock().unwrap().take().expect("answered");
-        result.expect("read back")
+        let mut answers = display.take_copy_results();
+        assert_eq!(answers.len(), 1, "answered once");
+        answers.remove(0).1.expect("read back")
     }
 
     fn px(copy: &CopyOutputResult, x: u32, y: u32) -> [u8; 4] {
@@ -3736,17 +3692,10 @@ mod drawing_tests {
     /// what it is asked then neither draws nor panics, its output gone or
     /// not.
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "a test's counter")]
     fn a_renderer_that_cant_draw_says_so_once_and_draws_no_more() {
         let _gpu = gpu();
         let size = Size::new(4, 4);
-        let told = Arc::new(AtomicU64::new(0));
-        let counted = told.clone();
-        let renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new())
-            .expect("an adapter")
-            .on_failure(move |_| {
-                counted.fetch_add(1, Ordering::Relaxed);
-            });
+        let renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).expect("an adapter");
         let mut display = Display::new(renderer, SINK);
         display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
         // A frame with a texture, its shared image made before the renderer
@@ -3758,9 +3707,11 @@ mod drawing_tests {
             &[0, 0, 255, 255].repeat(4),
         );
         display.flush_shared_images();
+        assert_eq!(display.take_failure(), None);
         display.renderer_mut().fail("the test's".into());
         display.renderer_mut().fail("again".into());
-        assert_eq!(told.load(Ordering::Relaxed), 1);
+        assert_eq!(display.take_failure().as_deref(), Some("the test's"));
+        assert_eq!(display.take_failure(), None, "once");
         let mut f = frame(
             size,
             SharedQuadState::default(),
@@ -3788,13 +3739,12 @@ mod drawing_tests {
         assert_eq!(display.renderer().size(), Size::default());
         display.resize(Size::new(8, 8));
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
-        let copy = Arc::new(Mutex::new(None));
-        let into = copy.clone();
-        display.request_copy_of_output(CopyOutputRequest::new(move |result| {
-            *into.lock().unwrap() = Some(result);
-        }));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         display.draw_and_swap();
-        assert!(matches!(copy.lock().unwrap().take(), Some(None)));
+        assert_eq!(
+            display.take_copy_results(),
+            [(CopyOutputRequestId(1), None)]
+        );
     }
 
     #[test]
@@ -4514,34 +4464,14 @@ mod drawing_tests {
         assert!(device.upgrade().is_none(), "gone with the last renderer");
     }
 
-    /// Counts the times it is told.
-    struct Observer(Arc<AtomicU64>);
-
-    impl ContextLostObserver for Observer {
-        fn on_context_lost(&self) {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a test's count: far from wrapping"
-            )]
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     /// A lost device is made again once, by the first renderer to draw;
-    /// every renderer moves to it, and their clients hear of it.
+    /// every renderer moves to it, and says so once, for Viz to tell its
+    /// clients.
     #[test]
     fn a_lost_device_is_made_again_for_every_renderer() {
         let _gpu = gpu();
         let size = Size::new(2, 2);
         let images = [GpuSharedImages::new(), GpuSharedImages::new()];
-        let told = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
-        let observers: Vec<Arc<dyn ContextLostObserver>> = told
-            .iter()
-            .map(|t| Arc::new(Observer(t.clone())) as Arc<dyn ContextLostObserver>)
-            .collect();
-        for (images, observer) in images.iter().zip(&observers) {
-            images.add_context_lost_observer(Arc::downgrade(observer));
-        }
         let mut displays = images.clone().map(|images| {
             let mut display = Display::new(WgpuRenderer::offscreen(size, images).unwrap(), SINK);
             display.add_frame_sink(SINK, protocol::viz::ChildProcessId::BROWSER);
@@ -4565,7 +4495,10 @@ mod drawing_tests {
         assert_eq!(a.renderer().context.generation, before + 1);
         assert!(Arc::ptr_eq(&a.renderer().context, &b.renderer().context));
         assert!(!a.renderer().context.is_lost());
-        assert_eq!(told.map(|t| t.load(Ordering::Relaxed)), [1, 1]);
+        for display in &mut displays {
+            assert!(display.took_new_device());
+            assert!(!display.took_new_device(), "once");
+        }
         // Shared images go on the new device.
         assert!(
             images[0]

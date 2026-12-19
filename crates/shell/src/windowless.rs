@@ -9,20 +9,19 @@
 //! wait for what they expect.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use base::numerics::clamp_round;
 use browser::{ContentsEvent, ContentsEventCallback};
-use crossbeam_channel::{Receiver, Sender, select, unbounded};
+use crossbeam_channel::{Receiver, select, unbounded};
 use gfx::Size;
 use protocol::TabId;
 use protocol::automation::{Message, WindowState};
 use protocol::input::MouseButton;
-use protocol::viz::{ContextLostObserver, ContextProvider};
 use winit::keyboard::ModifiersState;
 
 use crate::automation::{self, Client, Context, Failure};
 use crate::automation_session::{AutomationSession, ClientEvent, Input};
+use crate::browser_view::UiFrameSinkEvent;
 use crate::browser_window::{self, BrowserWindow};
 use crate::devtools_pipe_handler::Read;
 use crate::keyboard::KeyInput;
@@ -75,68 +74,31 @@ pub fn run_file(
     run(&scenario, &context, options)
 }
 
-/// Hears that the GPU device was lost and Viz has a new one: the toolbar's
-/// tiles go on it again (the window's `ContextLost` event); or that it has
-/// none that draws, and machopo is to end (`failed`).
-pub struct ContextLost {
-    pub receiver: Receiver<()>,
-    pub failed: Receiver<String>,
-    _observer: Arc<dyn ContextLostObserver>,
-}
-
-struct SendContextLost(Sender<()>);
-
-impl ContextLostObserver for SendContextLost {
-    fn on_context_lost(&self) {
-        let _ = self.0.send(());
-    }
-}
-
 /// A browser window without the platform's window, `size` physical px:
 /// Viz draws into a texture of its own, which frames are read back from,
 /// on the process's GPU device, and the tiles go straight onto it as in the
-/// window (Chromium's shared images).
+/// window (Chromium's shared images). What Viz tells the browser's own
+/// compositor comes by the receiver, for [`drive`].
 pub fn start(
     options: browser_window::Options,
     size: Size,
     scale: f32,
     clipboard: Box<dyn Clipboard>,
     on_message: ContentsEventCallback,
-) -> Result<(BrowserWindow, ContextLost, Receiver<()>), String> {
-    let shared_images = viz::GpuSharedImages::new();
-    let gpu: Arc<dyn ContextProvider> = shared_images.clone();
-    let (failure, failed) = unbounded();
-    let (ui_bf_tx, ui_bf_rx) = unbounded();
+) -> Result<(BrowserWindow, Receiver<UiFrameSinkEvent>), String> {
+    let (ui_tx, ui_rx) = unbounded();
     let browser = BrowserWindow::start(
         options,
         size,
         scale,
-        Some(gpu.clone()),
-        move || {
-            viz::WgpuRenderer::offscreen(size, shared_images).map(|renderer| {
-                renderer.on_failure(move |error| {
-                    let _ = failure.send(error);
-                })
-            })
-        },
+        move || viz::WgpuRenderer::offscreen(size, viz::GpuSharedImages::new()),
         clipboard,
         on_message,
-        Box::new(move || {
-            let _ = ui_bf_tx.send(());
+        Box::new(move |event| {
+            let _ = ui_tx.send(event);
         }),
     )?;
-    let (lost, receiver) = unbounded();
-    let observer: Arc<dyn ContextLostObserver> = Arc::new(SendContextLost(lost));
-    gpu.add_context_lost_observer(Arc::downgrade(&observer));
-    Ok((
-        browser,
-        ContextLost {
-            receiver,
-            failed,
-            _observer: observer,
-        },
-        ui_bf_rx,
-    ))
+    Ok((browser, ui_rx))
 }
 
 /// The browser window a scenario's `window` settings ask for: the test
@@ -169,7 +131,7 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
     };
     let size = physical(options.width, options.height, options.scale);
     let (host_tx, host_rx) = unbounded();
-    let (mut browser, context_lost, ui_begin_frame) = start(
+    let (mut browser, ui_frame_sink) = start(
         browser_options(&window),
         size,
         options.scale,
@@ -205,8 +167,7 @@ pub fn run(scenario: &Scenario, context: &Context, options: &Options) -> Result<
             &mut browser,
             &mut session,
             &host_rx,
-            &ui_begin_frame,
-            &context_lost,
+            &ui_frame_sink,
             &commands,
             &crossbeam_channel::never(),
             &done,
@@ -237,7 +198,7 @@ pub enum Ended<T> {
     Closed,
     /// The renderers' messages stopped.
     RendererGone,
-    /// Viz has no GPU device that draws (`WgpuRenderer::on_failure`):
+    /// Viz has no GPU device that draws (`VizHostMsg::GpuFailed`):
     /// machopo ends as closing it does, with an error.
     GpuFailed(String),
 }
@@ -254,14 +215,13 @@ pub fn drive<T>(
     browser: &mut BrowserWindow,
     session: &mut AutomationSession,
     host_rx: &Receiver<(Option<TabId>, ContentsEvent)>,
-    ui_begin_frame: &Receiver<()>,
-    context_lost: &ContextLost,
+    ui_frame_sink: &Receiver<UiFrameSinkEvent>,
     commands: &Receiver<Read>,
     clients: &Receiver<ClientEvent>,
     done: &Receiver<T>,
     scale: f32,
 ) -> Ended<T> {
-    let mut ui_bf = ui_begin_frame.clone();
+    let mut ui_frame_sink = ui_frame_sink.clone();
     loop {
         // A renderer's deadline: one that hasn't answered in time doesn't
         // respond, which the session tells of.
@@ -275,13 +235,11 @@ pub fn drive<T>(
                     session.sync(browser);
                 }
             }
-            recv(ui_bf) -> msg => {
-                if msg.is_ok() {
-                    browser.on_ui_begin_frame();
-                } else {
-                    ui_bf = crossbeam_channel::never();
-                }
-            }
+            recv(ui_frame_sink) -> event => match event {
+                Ok(UiFrameSinkEvent::BeginFrame) => browser.on_ui_begin_frame(),
+                Ok(UiFrameSinkEvent::ContextLost) => browser.view_mut().did_lose_context(),
+                Err(_) => ui_frame_sink = crossbeam_channel::never(),
+            },
             recv(host_rx) -> msg => {
                 let Ok((tab, event)) = msg else {
                     return Ended::RendererGone;
@@ -292,7 +250,10 @@ pub fn drive<T>(
                 {
                     session.on_contents_event(tab, &event, browser);
                 }
-                let delivered = browser.view_mut().on_contents_event(tab, event);
+                let delivered = match browser.on_contents_event(tab, event) {
+                    Ok(delivered) => delivered,
+                    Err(error) => return Ended::GpuFailed(error),
+                };
                 if delivered.is_empty() {
                     session.sync(browser);
                 } else {
@@ -303,16 +264,6 @@ pub fn drive<T>(
                 if browser.view().close_requested() {
                     return Ended::Closed;
                 }
-            }
-            recv(context_lost.receiver) -> _ => {
-                browser.view_mut().did_lose_context();
-            }
-            // Its sender goes with Viz's renderer: gone while this runs,
-            // Viz never had one that draws.
-            recv(context_lost.failed) -> error => {
-                return Ended::GpuFailed(
-                    error.unwrap_or_else(|_| "Viz has ended without a renderer".into()),
-                );
             }
             recv(commands) -> read => match read {
                 Ok(read) => {

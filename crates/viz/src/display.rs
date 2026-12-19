@@ -6,8 +6,8 @@ use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
-    CopyOutputRequest, CopyOutputResult, FrameSinkClient, FrameSinkId, LocalSurfaceId, Mailbox,
-    SharedImageLimits, VizHostMsg, pixels_fit,
+    CopyOutputRequestId, CopyOutputResult, FrameSinkClient, FrameSinkId, GpuInfo, LocalSurfaceId,
+    Mailbox, SharedImageLimits, VizHostMsg, pixels_fit,
 };
 
 /// A shared image as its renderer keeps it (its texture): what Viz's table
@@ -19,8 +19,9 @@ pub type SharedImageHandle = Arc<dyn Any + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharedImageFailure {
     /// No GPU to put it on (none yet, or a lost one not made again yet),
-    /// or a renderer that keeps no shared images: every client hears of a
-    /// new GPU as one (`ContextLostObserver`), and makes its images again.
+    /// or a renderer that keeps no shared images: every client is told of
+    /// a new GPU (`CompositorFrameSinkClientMsg::ContextLost`), and makes
+    /// its images again.
     NoGpu,
     /// The GPU had no memory for it: its client's process is told
     /// ([`TellClient::ContextLost`]).
@@ -35,22 +36,29 @@ pub enum TellClient {
     Nothing,
     /// Its process asked for more than it may have: the browser ends it.
     BadMessage,
-    /// There was no memory for it: its process's compositor lets its
-    /// tiles go and rasters them again.
+    /// There was no memory for it: its process's compositors let their
+    /// tiles go and raster them again.
     ContextLost,
 }
 
 impl TellClient {
-    /// Tells `sink`'s client, by its end, what it is to hear; what the
-    /// browser is to hear instead (a bad message, which the browser ends
-    /// the process for) is returned, for the browser's way.
+    /// Tells the clients, by their ends, what they are to hear of `sink`'s
+    /// image: a context lost, every sink of its process (`process`, as
+    /// [`Display::sinks_in_process_of`] gives them), as its images are all
+    /// counted together; what the browser is to hear instead (a bad
+    /// message, which the browser ends the process for) is returned, for
+    /// the browser's way.
     #[must_use]
-    pub fn tell(self, sink: FrameSinkId, client: Option<&FrameSinkClient>) -> Option<VizHostMsg> {
+    pub fn tell<'a>(
+        self,
+        sink: FrameSinkId,
+        process: impl IntoIterator<Item = &'a FrameSinkClient>,
+    ) -> Option<VizHostMsg> {
         match self {
             Self::Nothing => None,
             Self::BadMessage => Some(VizHostMsg::BadMessage(sink)),
             Self::ContextLost => {
-                if let Some(client) = client {
+                for client in process {
                     client.send(CompositorFrameSinkClientMsg::ContextLost);
                 }
                 None
@@ -78,7 +86,7 @@ pub trait DirectRenderer {
     /// Draws `frame` and presents / swaps.
     fn draw_frame(&mut self, frame: &AggregatedFrame<'_>);
     /// Draws `frame` as [`draw_frame`](Self::draw_frame) does, and returns
-    /// a copy of the output as drawn (for `CopyOutputRequest`s).
+    /// a copy of the output as drawn (for copy requests).
     fn draw_frame_and_copy(
         &mut self,
         frame: &AggregatedFrame<'_>,
@@ -102,6 +110,24 @@ pub trait DirectRenderer {
     /// Loses the GPU device as a driver reset would (`about:gpucrash`);
     /// the next draw makes a new one.
     fn lose_context(&mut self) {}
+    /// Whether it moved to a new GPU device since it was last asked: every
+    /// client's shared images were on the old one, and each is told
+    /// (Chromium's GPU process tells each command buffer's client,
+    /// `CommandBufferClient::OnDestroyed`).
+    fn took_new_device(&mut self) -> bool {
+        false
+    }
+    /// Why it draws no more, once: it has no GPU device that draws (a
+    /// lost one's next one couldn't be made, or can't draw). Viz tells the
+    /// browser, which ends as closing it does.
+    fn take_failure(&mut self) -> Option<String> {
+        None
+    }
+    /// The GPU it draws with, for the browser (none if it draws with no
+    /// GPU).
+    fn gpu_info(&self) -> Option<GpuInfo> {
+        None
+    }
     /// Viz is ending: what was submitted to the GPU is finished, and the
     /// device let go if nothing else draws with it.
     fn shutdown(&mut self) {}
@@ -279,7 +305,7 @@ pub(crate) struct DisplayCore {
     /// Most recent physical output size passed to resize.
     output_size: Option<Size>,
     /// Answered by the next draw.
-    copy_requests: Vec<CopyOutputRequest>,
+    copy_requests: Vec<CopyOutputRequestId>,
     /// Latest aggregated hit-test snapshot emitted on draw.
     hit_test_regions: Option<Arc<[AggregatedHitTestRegion]>>,
     /// Optional observer notified whenever [`Self::hit_test_regions`] changes.
@@ -346,6 +372,19 @@ impl DisplayCore {
 
     pub(crate) fn add_frame_sink(&mut self, sink: FrameSinkId, process: ChildProcessId) {
         self.frame_sinks.insert(sink, process);
+    }
+
+    /// The registered sinks of `sink`'s process, `sink` among them; none if
+    /// it isn't registered.
+    pub(crate) fn sinks_in_process_of(
+        &self,
+        sink: FrameSinkId,
+    ) -> impl Iterator<Item = FrameSinkId> + '_ {
+        let process = self.frame_sinks.get(&sink).copied();
+        self.frame_sinks
+            .iter()
+            .filter(move |&(_, &of)| Some(of) == process)
+            .map(|(&sink, _)| sink)
     }
 
     pub(crate) fn register_frame_sink_hierarchy(
@@ -595,19 +634,19 @@ impl DisplayCore {
         self.needs_draw = true;
     }
 
-    pub(crate) fn request_copy_of_output(&mut self, request: CopyOutputRequest) {
+    pub(crate) fn request_copy_of_output(&mut self, request: CopyOutputRequestId) {
         self.copy_requests.push(request);
         self.needs_draw = true;
     }
 
-    pub(crate) fn take_copy_requests(&mut self) -> Vec<CopyOutputRequest> {
+    pub(crate) fn take_copy_requests(&mut self) -> Vec<CopyOutputRequestId> {
         std::mem::take(&mut self.copy_requests)
     }
 
-    /// Re-prepends unanswered `CopyOutputRequest`s returned from a skipped
+    /// Re-prepends unanswered copy requests returned from a skipped
     /// (`CopyFailure::NotDrawn`) draw so they wait for the next drawn frame
     /// without busy-spinning on a hidden/occluded window.
-    pub(crate) fn requeue_copy_requests(&mut self, mut retry: Vec<CopyOutputRequest>) {
+    pub(crate) fn requeue_copy_requests(&mut self, mut retry: Vec<CopyOutputRequestId>) {
         if retry.is_empty() {
             return;
         }
@@ -720,6 +759,9 @@ pub struct Display<R: DirectRenderer> {
     renderer: R,
     /// Whether a shared image was made since the last flush.
     shared_images_made: bool,
+    /// The answers to copy requests drawn for, till the driver takes them
+    /// ([`Self::take_copy_results`]).
+    copy_results: Vec<(CopyOutputRequestId, Option<CopyOutputResult>)>,
 }
 
 impl<R: DirectRenderer> Display<R> {
@@ -731,6 +773,7 @@ impl<R: DirectRenderer> Display<R> {
             core: DisplayCore::new(root_frame_sink),
             renderer,
             shared_images_made: false,
+            copy_results: Vec::new(),
         }
     }
 
@@ -884,6 +927,19 @@ impl<R: DirectRenderer> Display<R> {
         self.core.set_needs_draw();
     }
 
+    /// Whether the renderer moved to a new GPU device since it was last
+    /// asked (after a draw): whoever drives the display tells every
+    /// client, as Viz's thread does.
+    pub fn took_new_device(&mut self) -> bool {
+        self.renderer.took_new_device()
+    }
+
+    /// The registered sinks of `sink`'s process, `sink` among them: the
+    /// clients a context lost of its images goes to ([`TellClient::tell`]).
+    pub fn sinks_in_process_of(&self, sink: FrameSinkId) -> impl Iterator<Item = FrameSinkId> + '_ {
+        self.core.sinks_in_process_of(sink)
+    }
+
     /// Viz is ending: the renderer finishes what it gave the GPU and lets
     /// the device go (Chromium's display, destroyed, takes its output
     /// surface and GPU context with it).
@@ -891,10 +947,28 @@ impl<R: DirectRenderer> Display<R> {
         self.renderer.shutdown();
     }
 
-    /// Hands a copy of the next frame drawn to `request`: one is drawn even
-    /// if nothing changed.
-    pub fn request_copy_of_output(&mut self, request: CopyOutputRequest) {
+    /// Asks for a copy of the next frame drawn, under `request`'s number
+    /// ([`Self::take_copy_results`]): one is drawn even if nothing changed.
+    pub fn request_copy_of_output(&mut self, request: CopyOutputRequestId) {
         self.core.request_copy_of_output(request);
+    }
+
+    /// The answers to the copy requests drawn for since last asked, each
+    /// once: the copy, or `None` if the output can't be read back. Whoever
+    /// drives the display tells the browser (`VizHostMsg::CopyOutputResult`),
+    /// as Viz's thread does.
+    pub fn take_copy_results(&mut self) -> Vec<(CopyOutputRequestId, Option<CopyOutputResult>)> {
+        std::mem::take(&mut self.copy_results)
+    }
+
+    /// Why the renderer draws no more, once ([`DirectRenderer::take_failure`]).
+    pub fn take_failure(&mut self) -> Option<String> {
+        self.renderer.take_failure()
+    }
+
+    /// The GPU the renderer draws with ([`DirectRenderer::gpu_info`]).
+    pub fn gpu_info(&self) -> Option<GpuInfo> {
+        self.renderer.gpu_info()
     }
 
     /// `sink` has gone: its surface goes, any embedder waiting on it is
@@ -941,9 +1015,9 @@ impl<R: DirectRenderer> Display<R> {
                             return true;
                         }
                     };
-                    for request in self.core.copy_requests.drain(..) {
-                        request.send_result(copy.clone());
-                    }
+                    let answered = self.core.copy_requests.drain(..);
+                    self.copy_results
+                        .extend(answered.map(|request| (request, copy.clone())));
                 }
                 self.core.finish_draw(frame.embedded);
                 true
@@ -1099,18 +1173,10 @@ mod tests {
         }
     }
 
-    /// What each copy request got, in order.
-    type Copies = Arc<Mutex<Vec<Option<CopyOutputResult>>>>;
-
-    fn request(copies: &Copies) -> CopyOutputRequest {
-        let copies = copies.clone();
-        CopyOutputRequest::new(move |result| copies.lock().unwrap().push(result))
-    }
-
     fn copy_of(color: [u8; 4]) -> Option<CopyOutputResult> {
         Some(CopyOutputResult {
             size: Size::new(2, 1),
-            pixels: color.repeat(2),
+            pixels: color.repeat(2).into(),
         })
     }
 
@@ -1224,31 +1290,38 @@ mod tests {
         assert!(display.draw_and_swap());
         assert!(!display.needs_draw());
 
-        let copies = Copies::default();
-        display.request_copy_of_output(request(&copies));
-        display.request_copy_of_output(request(&copies));
+        display.request_copy_of_output(CopyOutputRequestId(1));
+        display.request_copy_of_output(CopyOutputRequestId(2));
         assert!(display.needs_draw());
-        assert!(copies.lock().unwrap().is_empty());
+        assert!(display.take_copy_results().is_empty());
         assert!(display.draw_and_swap());
         let white = copy_of([255; 4]);
-        assert_eq!(*copies.lock().unwrap(), [white.clone(), white]);
+        assert_eq!(
+            display.take_copy_results(),
+            [
+                (CopyOutputRequestId(1), white.clone()),
+                (CopyOutputRequestId(2), white)
+            ]
+        );
 
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame(Color::BLACK));
         assert!(display.draw_and_swap());
-        assert_eq!(copies.lock().unwrap().len(), 2);
+        assert!(display.take_copy_results().is_empty());
     }
 
     /// Before anything can be drawn, a request waits for the first frame.
     #[test]
     fn a_copy_request_waits_for_a_frame() {
         let mut display = Display::new(Copying, ROOT);
-        let copies = Copies::default();
-        display.request_copy_of_output(request(&copies));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(!display.draw_and_swap());
-        assert!(copies.lock().unwrap().is_empty());
+        assert!(display.take_copy_results().is_empty());
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame(Color::BLACK));
         assert!(display.draw_and_swap());
-        assert_eq!(*copies.lock().unwrap(), [copy_of([0, 0, 0, 255])]);
+        assert_eq!(
+            display.take_copy_results(),
+            [(CopyOutputRequestId(1), copy_of([0, 0, 0, 255]))]
+        );
     }
 
     /// A frame drawn into nothing (a hidden window) answers no request:
@@ -1276,14 +1349,16 @@ mod tests {
         }
         let mut display = Display::new(Hidden::default(), ROOT);
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame(Color::WHITE));
-        let copies = Copies::default();
-        display.request_copy_of_output(request(&copies));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(display.draw_and_swap());
-        assert!(copies.lock().unwrap().is_empty());
+        assert!(display.take_copy_results().is_empty());
         display.renderer_mut().shown = true;
         display.set_needs_draw();
         assert!(display.draw_and_swap());
-        assert_eq!(*copies.lock().unwrap(), [copy_of([1, 2, 3, 255])]);
+        assert_eq!(
+            display.take_copy_results(),
+            [(CopyOutputRequestId(1), copy_of([1, 2, 3, 255]))]
+        );
     }
 
     /// A renderer that can't read its output back still draws, and answers
@@ -1292,11 +1367,13 @@ mod tests {
     fn a_renderer_that_cant_copy_answers_none() {
         let mut display = Display::new(Renderer::default(), ROOT);
         display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame(Color::WHITE));
-        let copies = Copies::default();
-        display.request_copy_of_output(request(&copies));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(display.draw_and_swap());
         assert_eq!(display.renderer().drawn, 1);
-        assert_eq!(*copies.lock().unwrap(), [None]);
+        assert_eq!(
+            display.take_copy_results(),
+            [(CopyOutputRequestId(1), None)]
+        );
     }
 
     /// The root's frame embeds a tab's surface: a new frame from the tab is
@@ -1997,11 +2074,10 @@ mod tests {
         );
         assert!(activated.is_empty());
         assert!(display.has_pending_surfaces());
-        let copies = Copies::default();
-        display.request_copy_of_output(request(&copies));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         // Must defer drawing stale 2x1 root frame onto 4x2 output while 4x2 root is pending.
         assert!(!display.draw_and_swap());
-        assert!(copies.lock().unwrap().is_empty());
+        assert!(display.take_copy_results().is_empty());
 
         // Child activation cascades root 4x2 activation and unblocks draw + copy request.
         let activated = display.submit_compositor_frame(
@@ -2019,7 +2095,10 @@ mod tests {
         );
         assert!(display.needs_draw());
         assert!(display.draw_and_swap());
-        assert_eq!(*copies.lock().unwrap(), [copy_of([0, 0, 0, 255])]);
+        assert_eq!(
+            display.take_copy_results(),
+            [(CopyOutputRequestId(1), copy_of([0, 0, 0, 255]))]
+        );
 
         // Second resize to 6x3 with deadline=2: stays deferred through 1 tick, draws on tick 2.
         display.resize(Size::new(6, 3));

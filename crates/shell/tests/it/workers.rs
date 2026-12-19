@@ -1166,7 +1166,6 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
                 self.flags.clone(),
                 self.launcher.clone(),
                 self.viz.clone(),
-                None,
                 self.partition.clone(),
                 Box::new(move |t, ev| {
                     let _ = host.send((t, ev));
@@ -1987,7 +1986,6 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
                 self.flags.clone(),
                 browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
                 self.viz.clone(),
-                None,
                 self.partition.clone(),
                 Box::new(move |t, ev| {
                     let _ = host.send((t, ev));

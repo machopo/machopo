@@ -198,7 +198,6 @@ impl OopifTab {
             },
             launcher,
             viz_tx.clone(),
-            None,
             partition,
             Box::new(move |tab, ev| {
                 let _ = events_tx.send((tab, ev));
@@ -2118,7 +2117,6 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
         },
         in_process_launcher(),
         viz_tx.clone(),
-        None,
         site_partition(),
         Box::new(move |tab, ev| {
             let _ = events_tx.send((tab, ev));
@@ -2754,7 +2752,6 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
         },
         in_process_launcher(),
         viz_tx.clone(),
-        None,
         site_partition(),
         Box::new(move |tab, ev| {
             let _ = events_tx.send((tab, ev));

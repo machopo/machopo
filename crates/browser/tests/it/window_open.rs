@@ -122,7 +122,6 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
         flags(true),
         RendererLauncher::InProcess(SCRIPT_ENGINES),
         viz_tx,
-        None,
         in_memory(),
         Box::new(move |_, ev| {
             let _ = event_tx.send(ev);
@@ -355,7 +354,6 @@ fn new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap() 
         flags(true),
         RendererLauncher::InProcess(SCRIPT_ENGINES),
         viz_tx.clone(),
-        None,
         in_memory(),
         Box::new(move |tab, ev| {
             let _ = tx0.send((tab, ev));

@@ -281,9 +281,8 @@ RENDERER_SIDE = {
 # framework.
 BROWSER_SIDE = {"blob_storage", "browser", "indexed_db", "net", "os_crypt", "viz", "viz_platform", "shell", "ui"}
 # What their code must not name: Viz's whole queue (the renderer gets a
-# `CompositorFrameSinkSender`, bound to its sink), and Viz's context lost
-# observers (the browser tells the renderer, with `CompositorMsg::ContextLost`).
-RENDERER_SIDE_FORBIDDEN = re.compile(r"\bVizMsg\b|\.add_context_lost_observer\(")
+# `CompositorFrameSinkSender`, bound to its sink).
+RENDERER_SIDE_FORBIDDEN = re.compile(r"\bVizMsg\b")
 
 # In `protocol`, what doesn't cross a process: skipped fields, trait
 # objects, weak references, closures and function pointers. Lines (trimmed)
@@ -298,12 +297,7 @@ PROTOCOL_ALLOWED = {
     },
     "crates/protocol/src/viz.rs": {
         # Between the browser and Viz, which stays in the browser process.
-        "#[serde(skip)]": "`CopyOutputRequest`'s callback and the client's end, `FrameSinkClient`",
-        "fn add_context_lost_observer(&self, observer: Weak<dyn ContextLostObserver>);":
-            "the browser's `ContextProvider`, which a renderer has none of",
-        "callback: Option<Arc<dyn Fn(Option<CopyOutputResult>) + Send + Sync>>,": "browser and Viz",
-        "pub fn new(callback: impl Fn(Option<CopyOutputResult>) + Send + Sync + 'static) -> Self {":
-            "browser and Viz",
+        "#[serde(skip)]": "the client's end, `FrameSinkClient`",
         # A client's end within the browser process; a channel's end once
         # Viz is in a process of its own.
         "send: Option<Arc<dyn Fn(CompositorFrameSinkClientMsg) + Send + Sync>>,":
@@ -344,9 +338,6 @@ PROTOCOL_BIG_BUFFER = (
     "crates/protocol/src/relay_buffer.rs",
 )
 PROTOCOL_BYTES_ALLOWED = {
-    "crates/protocol/src/viz.rs": {
-        "pub pixels: Vec<u8>,": "`CopyOutputResult`'s: Viz to the browser, in one process",
-    },
     "crates/protocol/src/prescan.rs": {
         "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":
             "a `<meta>`'s attributes as the prescan reads them: a function's, not a message's",
@@ -481,10 +472,10 @@ PROTOCOL_WIRE_LEN_SKIP_FILES = (
 PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED = {
     "crates/protocol/src/viz.rs": {
         "DisplayMsg": "in-process browser -> Viz control messages",
-        "CopyOutputRequest": "in-process browser -> Viz callback request",
         "FrameSinkClient": "a client's end within the browser process, handed to Viz",
         "VizHostMsg": "in-process Viz -> browser; bounded once it crosses a process",
         "CopyOutputResult": "in-process Viz -> browser screenshot pixels",
+        "GpuInfo": "in-process Viz -> browser; bounded once it crosses a process",
         "VizMsg": "in-process browser <-> Viz thread queue",
     },
 }
@@ -860,7 +851,7 @@ LET_UNDERSCORE_EXPECT_ALLOWED = {
     "crates/browser/src/content_settings.rs": 2,
     "crates/browser/src/font_data_service.rs": 1,
     "crates/browser/src/port_router.rs": 1,
-    "crates/browser/src/render_process_host.rs": 8,
+    "crates/browser/src/render_process_host.rs": 7,
     "crates/browser/src/web_contents.rs": 15,
     "crates/compositor/src/begin_frame_observers.rs": 4,
     "crates/compositor/src/mojo_embedder.rs": 2,
@@ -988,7 +979,7 @@ BROWSER_UNBOUNDED_CHANNELS_ALLOWED = {
     "crates/shell/src/devtools_pipe_handler.rs": 5,
     "crates/shell/src/headless.rs": 2,
     "crates/shell/src/window.rs": 1,
-    "crates/shell/src/windowless.rs": 7,
+    "crates/shell/src/windowless.rs": 5,
     "crates/viz/src/thread.rs": 2,
     "crates/viz/src/wgpu_renderer.rs": 1,
 }

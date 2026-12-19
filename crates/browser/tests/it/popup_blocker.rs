@@ -138,7 +138,6 @@ fn make_tab(
         flags(automation),
         RendererLauncher::InProcess(SCRIPT_ENGINES),
         viz_tx,
-        None,
         partition,
         Box::new(move |_, ev| {
             let _ = event_tx.send(ev);

@@ -135,7 +135,6 @@ impl OacTab {
             oac_flags(),
             launcher,
             viz_tx.clone(),
-            None,
             oac_partition(),
             Box::new(move |tab, ev| {
                 let _ = events_tx.send((tab, ev));

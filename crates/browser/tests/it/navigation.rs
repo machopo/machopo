@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use base::AtomicSequenceNumber;
@@ -17,8 +17,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use net::test_server::{Route, TestServer, refused_port};
 use protocol::renderer::{BeginNavigationKind, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
-    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, ContextLostObserver, ContextProvider,
-    DisplayMsg, VizHostMsg, VizMsg,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, DisplayMsg, VizHostMsg, VizMsg,
 };
 use protocol::{LocalFrameToken, TabId};
 use viz::BeginFrameSource;
@@ -195,27 +194,7 @@ fn tab_with_viz_flags(
     Receiver<VizMsg>,
     BeginFrameSource,
 ) {
-    tab_with_viz_gpu(wait, automation, None)
-}
-
-/// [`tab_with_viz_flags`], whose compositor puts its tiles on `gpu`.
-fn tab_with_viz_gpu(
-    wait: bool,
-    automation: bool,
-    gpu: Option<Arc<dyn ContextProvider>>,
-) -> (
-    TestTab,
-    Receiver<ContentsEvent>,
-    Receiver<VizMsg>,
-    BeginFrameSource,
-) {
-    tab_with_viz_colors(
-        wait,
-        automation,
-        gpu,
-        gfx::SystemColors::DEFAULT,
-        in_memory(),
-    )
+    tab_with_viz_colors(wait, automation, gfx::SystemColors::DEFAULT, in_memory())
 }
 
 /// [`tab`], whose renderer's parser has `parser_budget`.
@@ -225,7 +204,6 @@ fn tab_with_parser_budget(
     let (web_contents, host_rx, _, _) = tab_with_flags(
         false,
         false,
-        None,
         gfx::SystemColors::DEFAULT,
         parser_budget,
         browser::NEW_CONTENT_RENDERING_DELAY,
@@ -234,12 +212,11 @@ fn tab_with_parser_budget(
     (web_contents, host_rx)
 }
 
-/// [`tab_with_viz_gpu`], whose renderer has `system_colors` as the
+/// [`tab_with_viz_flags`], whose renderer has `system_colors` as the
 /// platform's.
 fn tab_with_viz_colors(
     wait: bool,
     automation: bool,
-    gpu: Option<Arc<dyn ContextProvider>>,
     system_colors: gfx::SystemColors,
     partition: StoragePartition,
 ) -> (
@@ -251,7 +228,6 @@ fn tab_with_viz_colors(
     tab_with_flags(
         wait,
         automation,
-        gpu,
         system_colors,
         Default::default(),
         browser::NEW_CONTENT_RENDERING_DELAY,
@@ -277,7 +253,6 @@ pub(crate) fn in_memory() -> StoragePartition {
 fn tab_with_flags(
     wait: bool,
     automation: bool,
-    gpu: Option<Arc<dyn ContextProvider>>,
     system_colors: gfx::SystemColors,
     parser_budget: browser::ParserBudget,
     new_content_rendering_delay: Duration,
@@ -292,7 +267,6 @@ fn tab_with_flags(
         in_process(),
         wait,
         automation,
-        gpu,
         system_colors,
         parser_budget,
         new_content_rendering_delay,
@@ -306,7 +280,6 @@ pub(crate) fn tab_with_launcher(
     launcher: browser::RendererLauncher,
     wait: bool,
     automation: bool,
-    gpu: Option<Arc<dyn ContextProvider>>,
     system_colors: gfx::SystemColors,
     parser_budget: browser::ParserBudget,
     new_content_rendering_delay: Duration,
@@ -335,7 +308,6 @@ pub(crate) fn tab_with_launcher(
             parser_budget,
             new_content_rendering_delay,
         },
-        gpu,
         partition,
     )
 }
@@ -344,7 +316,6 @@ pub(crate) fn tab_with_launcher(
 pub(crate) fn tab_with_renderer_flags(
     launcher: browser::RendererLauncher,
     flags: browser::RendererFlags,
-    gpu: Option<Arc<dyn ContextProvider>>,
     partition: StoragePartition,
 ) -> (
     TestTab,
@@ -363,7 +334,6 @@ pub(crate) fn tab_with_renderer_flags(
         flags,
         launcher,
         viz_tx,
-        gpu,
         partition,
         Box::new(move |_tab, msg| {
             let _ = host_tx.send(msg);
@@ -531,7 +501,6 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
             message_codec: None,
         }),
         viz_tx,
-        None,
         in_memory(),
         Box::new(move |_tab, msg| {
             let _ = host_tx.send(msg);
@@ -614,7 +583,6 @@ pub(crate) fn tab_launched(
         launcher,
         true,
         automation,
-        None,
         system_colors,
         Default::default(),
         browser::NEW_CONTENT_RENDERING_DELAY,
@@ -941,7 +909,6 @@ fn a_new_document_that_cant_be_drawn_shows_empty_after_the_delay() {
     let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_flags(
         true,
         false,
-        None,
         gfx::SystemColors::DEFAULT,
         Default::default(),
         delay,
@@ -997,7 +964,6 @@ fn a_drawn_document_blocked_by_a_sheet_after_isnt_shown_empty() {
     let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_flags(
         true,
         false,
-        None,
         gfx::SystemColors::DEFAULT,
         Default::default(),
         delay,
@@ -1637,42 +1603,12 @@ fn the_gpu_crash_url_loses_the_gpu_and_navigates_nowhere() {
     web_contents.shutdown();
 }
 
-/// Viz's GPU, played by the test: its being there has the renderer make
-/// shared images (by messages, which `DrivenViz` takes); `lose` plays Viz
-/// losing the device.
-#[derive(Default)]
-pub(crate) struct RecordingGpu {
-    observers: Mutex<Vec<Weak<dyn ContextLostObserver>>>,
-}
-
-impl RecordingGpu {
-    /// Tells the observers still there; how many.
-    pub(crate) fn lose(&self) -> usize {
-        let observers: Vec<_> = {
-            let observers = self.observers.lock().unwrap();
-            observers.iter().filter_map(Weak::upgrade).collect()
-        };
-        for observer in &observers {
-            observer.on_context_lost();
-        }
-        observers.len()
-    }
-}
-
-impl ContextProvider for RecordingGpu {
-    fn add_context_lost_observer(&self, observer: Weak<dyn ContextLostObserver>) {
-        self.observers.lock().unwrap().push(observer);
-    }
-}
-
-/// When Viz loses the GPU, the browser (the one observer, not the
-/// renderer) tells the renderer's compositor with a message, and the
-/// compositor lets go of every shared image it made.
+/// When Viz takes a new GPU device, it tells each client by the end it
+/// was registered with: the tab's end tells its local root's compositor,
+/// which lets go of every shared image it made.
 #[test]
 fn losing_the_gpu_drops_the_renderers_shared_images() {
-    let gpu = Arc::new(RecordingGpu::default());
-    let (mut web_contents, host_rx, viz_rx, begin_frames) =
-        tab_with_viz_gpu(true, false, Some(gpu.clone()));
+    let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_viz_flags(true, false);
     web_contents.resize(gfx::Size::new(200, 200), 1.0);
     web_contents.navigate("data:text/html,<p>tiles");
     let mut viz = DrivenViz::new(viz_rx, begin_frames);
@@ -1681,7 +1617,9 @@ fn losing_the_gpu_drops_the_renderers_shared_images() {
         !viz.shared_images.is_empty()
     });
     let before = viz.shared_images.clone();
-    assert_eq!(gpu.lose(), 1, "only the browser watches the GPU");
+    web_contents
+        .frame_sink_client()
+        .send(CompositorFrameSinkClientMsg::ContextLost);
     // Those it had are destroyed (and the tiles made again, as new ones).
     viz.run_until(
         &mut web_contents,
@@ -3622,7 +3560,6 @@ document.querySelector('base').setAttribute('href', '/later/');
         let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_flags(
             true,
             false,
-            None,
             gfx::SystemColors::DEFAULT,
             Default::default(),
             Duration::from_millis(300),
@@ -3952,7 +3889,6 @@ document.querySelector('base').setAttribute('href', '/later/');
         let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_flags(
             true,
             false,
-            None,
             gfx::SystemColors::DEFAULT,
             Default::default(),
             // Longer than the sheet takes: the page before shows till the

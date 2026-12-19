@@ -6,7 +6,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
@@ -20,9 +19,10 @@ use protocol::input::{MouseButton, ScrollDelta};
 use protocol::renderer::{CursorType, RendererHostMsg};
 use protocol::viz::VizHostMsg;
 use protocol::viz::{
-    CompositorFrameSinkMsg, CopyOutputRequest, CopyOutputResult, FrameSinkId, VizMsg,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
+    FrameSinkId, VizMsg,
 };
-use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory};
+use shell::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use shell::browser_view_layout::{tab_strip_height, toolbar_height};
 use shell::chrome::{self, CustomLayout, UiLayout, UiState, WebViewSlot, WebViewSlotProps};
 use shell::omnibox::Clipboard;
@@ -84,6 +84,9 @@ struct Window {
     /// Receives one signal each time Viz issues a `BeginFrame` for
     /// `BROWSER_FRAME_SINK`.
     ui_begin_frames: Receiver<()>,
+    /// Receives one signal each time Viz tells `BROWSER_FRAME_SINK` its
+    /// shared images are gone.
+    ui_context_lost: Receiver<()>,
     clipboard: SharedClipboard,
 }
 
@@ -99,14 +102,18 @@ impl Window {
         let closed = Rc::default();
         let clipboard = SharedClipboard::default();
         let (ui_bf_tx, ui_begin_frames) = unbounded();
-        let mut view = BrowserView::new_with_begin_frame(
+        let (ui_lost_tx, ui_context_lost) = unbounded();
+        let mut view = BrowserView::new_with_ui_frame_sink(
             web_contents,
             hosts,
             viz_tx.clone(),
             true,
             Box::new(clipboard.clone()),
-            Box::new(move || {
-                let _ = ui_bf_tx.send(());
+            Box::new(move |event| {
+                let _ = match event {
+                    UiFrameSinkEvent::BeginFrame => ui_bf_tx.send(()),
+                    UiFrameSinkEvent::ContextLost => ui_lost_tx.send(()),
+                };
             }),
         );
         view.set_mac(true);
@@ -132,6 +139,7 @@ impl Window {
             clients: HashMap::new(),
             toolbar_images: 0,
             ui_begin_frames,
+            ui_context_lost,
             clipboard,
         }
     }
@@ -499,16 +507,12 @@ impl Window {
     }
 
     fn try_read_back(&mut self) -> Option<CopyOutputResult> {
-        let copy = Arc::new(std::sync::Mutex::new(None));
-        let into = copy.clone();
-        self.display
-            .request_copy_of_output(CopyOutputRequest::new(move |result| {
-                *into.lock().unwrap() = result;
-            }));
+        self.display.request_copy_of_output(CopyOutputRequestId(1));
         if !self.display.draw_and_swap() {
             return None;
         }
-        Some(copy.lock().unwrap().take().expect("read back"))
+        let (_, copy) = self.display.take_copy_results().pop().expect("answered");
+        Some(copy.expect("read back"))
     }
 
     /// A primary-button click at `(x, y)`, CSS px of the window.
@@ -650,7 +654,6 @@ fn start_contents(
         test_flags(),
         browser::RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
         viz.clone(),
-        None,
         browser::StoragePartition::new(
             &browser::Profile::in_memory(),
             NetworkContextParams {
@@ -934,8 +937,9 @@ fn a_new_frame_from_the_tab_alone_is_drawn() {
     window.close();
 }
 
-/// When the GPU is lost, the toolbar's tiles are rastered again and sent
-/// in a frame of their own, drawn as before.
+/// When the GPU is lost, Viz tells the toolbar's sink, whose embedder hears
+/// it; the toolbar's tiles are rastered again and sent in a frame of their
+/// own, drawn as before.
 #[test]
 fn the_toolbar_is_drawn_again_when_the_gpu_is_lost() {
     let server = server(&[("/", GREEN_PAGE)]);
@@ -944,6 +948,12 @@ fn the_toolbar_is_drawn_again_when_the_gpu_is_lost() {
     assert_eq!(window.pixel(1, TOOLBAR_Y as u32 + 1), TOOLBAR);
     let rastered = window.toolbar_images;
     assert!(rastered > 0);
+    assert!(window.ui_context_lost.try_recv().is_err());
+    window.clients[&BROWSER_FRAME_SINK].send(CompositorFrameSinkClientMsg::ContextLost);
+    window
+        .ui_context_lost
+        .try_recv()
+        .expect("the embedder hears it");
     window.view.did_lose_context();
     assert_eq!(
         window.until_frame_from(BROWSER_FRAME_SINK),

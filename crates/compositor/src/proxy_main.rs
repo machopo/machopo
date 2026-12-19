@@ -413,19 +413,14 @@ impl CompositorRunner {
                 }
                 CompositorTask::Barrier(on_done) => on_done(),
                 CompositorTask::Exit => break,
+                // Each is a local root's: a context lost too comes to each
+                // by its own frame sink.
                 CompositorTask::External(Routed {
                     local_root: None,
                     msg,
-                }) => match msg {
-                    CompositorMsg::ContextLost => {
-                        for proxy in proxies.values_mut() {
-                            proxy.did_lose_layer_tree_frame_sink();
-                        }
-                    }
-                    other => {
-                        tracing::warn!(?other, "unrouted non-broadcast compositor message dropped");
-                    }
-                },
+                }) => {
+                    tracing::warn!(?msg, "unrouted compositor message dropped");
+                }
                 CompositorTask::External(Routed {
                     local_root: Some(token),
                     msg,
@@ -973,10 +968,11 @@ mod tests {
             "input goes on to the main thread, aimed at the drawn document"
         );
 
-        // The GPU lost, broadcast process-wide: the compositor thread asks
-        // for a `BeginFrame` and draws. (The layer is of one color: no tile
-        // was on the GPU.)
-        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
+        // The GPU lost: the compositor thread asks for a `BeginFrame` and
+        // draws. (The layer is of one color: no tile was on the GPU.)
+        viz_sender
+            .send(Some(root), CompositorMsg::ContextLost)
+            .unwrap();
         assert_eq!(viz.recv_timeout(TIMEOUT), Ok(ToViz::NeedsBeginFrame(true)));
         viz_sender
             .send(
@@ -1148,14 +1144,22 @@ mod tests {
             Ok(ToViz::NeedsBeginFrame(false))
         );
 
-        // Process-level ContextLost broadcasts to every active ProxyImpl.
+        // A context lost goes to its local root alone; one for no local
+        // root is dropped.
         viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
-        assert_eq!(
-            viz_a.recv_timeout(TIMEOUT),
-            Ok(ToViz::NeedsBeginFrame(true))
-        );
+        viz_sender
+            .send(Some(root_b), CompositorMsg::ContextLost)
+            .unwrap();
         assert_eq!(
             viz_b.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        assert!(viz_a.try_recv().is_err(), "root A's context isn't lost");
+        viz_sender
+            .send(Some(root_a), CompositorMsg::ContextLost)
+            .unwrap();
+        assert_eq!(
+            viz_a.recv_timeout(TIMEOUT),
             Ok(ToViz::NeedsBeginFrame(true))
         );
 
@@ -1657,7 +1661,11 @@ mod tests {
             begin_frame(*root, 2);
             main_frame_asked(main_rx);
         }
-        viz_sender.send(None, CompositorMsg::ContextLost).unwrap();
+        for (root, _, _) in &roots {
+            viz_sender
+                .send(Some(*root), CompositorMsg::ContextLost)
+                .unwrap();
+        }
         let mut alive: Vec<usize> = (0..3)
             .map(|_| alive_rx.recv_timeout(TIMEOUT).unwrap())
             .collect();

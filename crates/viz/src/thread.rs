@@ -11,9 +11,11 @@
 //!
 //! `CrGpuMain` exclusively owns the [`DirectRenderer`], uploads
 //! `CreateSharedImage` pixel buffers in strict FIFO order ahead of
-//! `DrawFrame`, drops each pixel buffer before firing `on_pixels_returned`,
-//! executes draws / `CopyOutputRequest` readbacks / `LoseContext` / `Shutdown`,
-//! and sends `SwapAck` back to `VizCompositorThread`.
+//! `DrawFrame`, drops each pixel buffer before telling its client its
+//! pixels are returned, executes draws / copy readbacks / `LoseContext` /
+//! `Shutdown`, and sends `SwapAck` back to `VizCompositorThread`. What it
+//! has for the browser (a copy, the GPU it draws with, that it can't draw)
+//! goes by Viz's way to the browser itself.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,7 +28,7 @@ use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::message_name::Named;
 use protocol::viz::{
-    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequest, DisplayMsg,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, DisplayMsg,
     FrameSinkClient, FrameSinkId, Mailbox, ResourceId, TransferableResource, VizHostMsg, VizMsg,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
@@ -91,7 +93,7 @@ enum VizToGpu {
     LoseContext,
     DrawFrame {
         frame: OwnedAggregatedFrame,
-        copy_requests: Vec<CopyOutputRequest>,
+        copy_requests: Vec<CopyOutputRequestId>,
     },
     Shutdown,
 }
@@ -100,11 +102,11 @@ enum VizToGpu {
 enum GpuToViz {
     /// `make_renderer()` succeeded and `CrGpuMain` is ready for commands.
     Ready,
-    /// A [`VizToGpu::DrawFrame`] finished. Any `CopyOutputRequest`s from a
+    /// A [`VizToGpu::DrawFrame`] finished. Any copy requests from a
     /// skipped (`CopyFailure::NotDrawn`) draw are returned to wait for the next
     /// drawn frame.
     SwapAck {
-        retry_copy_requests: Vec<CopyOutputRequest>,
+        retry_copy_requests: Vec<CopyOutputRequestId>,
     },
     /// `DirectRenderer::create_shared_image` made none, so
     /// `VizCompositorThread` can reclaim the quota slot if still current,
@@ -115,6 +117,9 @@ enum GpuToViz {
         id: SharedImageId,
         failure: SharedImageFailure,
     },
+    /// The renderer moved to a new GPU device: every client is told, by
+    /// its end, which `VizCompositorThread` holds.
+    NewDevice,
 }
 
 enum WakeEvent {
@@ -184,10 +189,19 @@ fn wait_for_event(
 }
 
 /// Runs on the dedicated `CrGpuMain` thread, owning `renderer` and the live
-/// GPU shared-image table exclusively.
-fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: Sender<GpuToViz>) {
+/// GPU shared-image table exclusively. What it has for the browser goes to
+/// `host`.
+fn run_gpu_main<R: DirectRenderer>(
+    mut renderer: R,
+    rx: Receiver<VizToGpu>,
+    tx: Sender<GpuToViz>,
+    host: &FrameSinkManagerClient,
+) {
     let mut gpu_images: HashMap<SharedImageId, SharedImageHandle> = HashMap::new();
     let mut images_created_since_flush = false;
+    if let Some(info) = renderer.gpu_info() {
+        host(VizHostMsg::GpuInfo(info));
+    }
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -290,26 +304,37 @@ fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: 
                     renderer.draw_frame(&borrowed);
                     Vec::new()
                 } else {
-                    match renderer.draw_frame_and_copy(&borrowed) {
+                    let copy = match renderer.draw_frame_and_copy(&borrowed) {
+                        Ok(copy) => Ok(Some(copy)),
+                        Err(CopyFailure::Unsupported) => Ok(None),
+                        Err(CopyFailure::NotDrawn) => Err(()),
+                    };
+                    match copy {
                         Ok(copy) => {
                             for request in copy_requests {
-                                request.send_result(Some(copy.clone()));
+                                host(VizHostMsg::CopyOutputResult(request, copy.clone()));
                             }
                             Vec::new()
                         }
-                        Err(CopyFailure::Unsupported) => {
-                            for request in copy_requests {
-                                request.send_result(None);
-                            }
-                            Vec::new()
-                        }
-                        Err(CopyFailure::NotDrawn) => copy_requests,
+                        // Nothing was drawn: they wait for a frame that is.
+                        Err(()) => copy_requests,
                     }
                 };
                 // Drop borrowed frame before leases so resolved GPU handles
                 // stay alive for the full duration of the draw call.
                 drop(borrowed);
                 drop(owned_leases);
+                if renderer.took_new_device() {
+                    if let Some(info) = renderer.gpu_info() {
+                        host(VizHostMsg::GpuInfo(info));
+                    }
+                    if tx.send(GpuToViz::NewDevice).is_err() {
+                        break;
+                    }
+                }
+                if let Some(error) = renderer.take_failure() {
+                    host(VizHostMsg::GpuFailed(error));
+                }
                 if tx
                     .send(GpuToViz::SwapAck {
                         retry_copy_requests,
@@ -376,6 +401,7 @@ where
         .spawn(move || {
             let (to_gpu, gpu_rx) = unbounded::<VizToGpu>();
             let (gpu_tx, from_gpu) = unbounded::<GpuToViz>();
+            let gpu_host = Arc::clone(&host);
 
             let gpu_thread = match std::thread::Builder::new()
                 .name("CrGpuMain".into())
@@ -384,13 +410,14 @@ where
                         Ok(r) => r,
                         Err(e) => {
                             tracing::error!("viz: failed to create renderer: {e}");
+                            gpu_host(VizHostMsg::GpuFailed(e));
                             return;
                         }
                     };
                     if gpu_tx.send(GpuToViz::Ready).is_err() {
                         return;
                     }
-                    run_gpu_main(renderer, gpu_rx, gpu_tx);
+                    run_gpu_main(renderer, gpu_rx, gpu_tx, &gpu_host);
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
@@ -466,8 +493,14 @@ where
                         },
                         failure,
                     );
-                    if let Some(msg) = tell.tell(sink, clients.get(&sink)) {
+                    let process = core.sinks_in_process_of(sink);
+                    if let Some(msg) = tell.tell(sink, process.filter_map(|s| clients.get(&s))) {
                         host(msg);
+                    }
+                }
+                GpuToViz::NewDevice => {
+                    for client in clients.values() {
+                        client.send(CompositorFrameSinkClientMsg::ContextLost);
                     }
                 }
             };
@@ -606,7 +639,10 @@ where
                                             ),
                                         );
                                     }
-                                    if let Some(msg) = tell.tell(sink, client) {
+                                    let process = core.sinks_in_process_of(sink);
+                                    if let Some(msg) =
+                                        tell.tell(sink, process.filter_map(|s| clients.get(&s)))
+                                    {
                                         host(msg);
                                     }
                                 }
@@ -804,7 +840,7 @@ mod tests {
     use gfx::{Color, RectF, Size};
     use protocol::viz::{
         BeginFrameArgs, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
-        CompositorRenderPass, CopyOutputRequest, CopyOutputResult, LocalSurfaceId, Mailbox,
+        CompositorRenderPass, CopyOutputRequestId, CopyOutputResult, LocalSurfaceId, Mailbox,
         RenderPassId, SharedQuadState,
     };
     use viz_platform::advance_interval;
@@ -831,6 +867,34 @@ mod tests {
         Arc::new(|_| {})
     }
 
+    /// What a copy request with that number is answered with.
+    type Copies = crossbeam_channel::Receiver<(CopyOutputRequestId, Option<CopyOutputResult>)>;
+
+    /// The browser's way, hearing the answers to copy requests alone.
+    fn copies() -> (FrameSinkManagerClient, Copies) {
+        let (tx, rx) = unbounded();
+        let host: FrameSinkManagerClient = Arc::new(move |msg| {
+            if let VizHostMsg::CopyOutputResult(request, copy) = msg {
+                tx.send((request, copy)).unwrap();
+            }
+        });
+        (host, rx)
+    }
+
+    /// Asks for a copy numbered `request`, and waits for its answer, which
+    /// is to come once.
+    fn copy(tx: &Sender<VizMsg>, copies: &Copies, request: u64) -> Option<CopyOutputResult> {
+        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
+            CopyOutputRequestId(request),
+        )))
+        .unwrap();
+        let (answered, copy) = copies
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the copy comes");
+        assert_eq!(answered, CopyOutputRequestId(request));
+        copy
+    }
+
     /// The browser's way, taking what Viz tells it of each sink to what a
     /// test is listening with for that sink, as the browser's UI thread
     /// takes it to whose the sink is; hit-test regions to `on_hit_test`.
@@ -838,6 +902,9 @@ mod tests {
     struct Hearing {
         sinks: Arc<Mutex<HashMap<FrameSinkId, FrameSinkManagerClient>>>,
         hit_test: Arc<Mutex<Option<FrameSinkManagerClient>>>,
+        /// What Viz tells the browser of no sink but hit tests: copies, its
+        /// GPU.
+        others: Arc<Mutex<Option<FrameSinkManagerClient>>>,
     }
 
     impl Hearing {
@@ -853,6 +920,9 @@ mod tests {
                     VizHostMsg::AggregatedHitTestRegionListUpdated(_) => {
                         hearing.hit_test.lock().unwrap().clone()
                     }
+                    VizHostMsg::CopyOutputResult(_, _)
+                    | VizHostMsg::GpuFailed(_)
+                    | VizHostMsg::GpuInfo(_) => hearing.others.lock().unwrap().clone(),
                 };
                 if let Some(listener) = listener {
                     listener(msg);
@@ -880,6 +950,13 @@ mod tests {
 
         fn on_hit_test(&self, listener: impl Fn(VizHostMsg) + Send + Sync + 'static) {
             *self.hit_test.lock().unwrap() = Some(Arc::new(listener));
+        }
+
+        /// Listens for the answers to copy requests.
+        fn copies(&self) -> Copies {
+            let (host, copies) = copies();
+            *self.others.lock().unwrap() = Some(host);
+            copies
         }
     }
 
@@ -911,7 +988,7 @@ mod tests {
         ) -> Result<CopyOutputResult, crate::CopyFailure> {
             Ok(CopyOutputResult {
                 size: Size::new(1, 1),
-                pixels: frame.background_color.premultiplied().to_vec(),
+                pixels: frame.background_color.premultiplied().to_vec().into(),
             })
         }
     }
@@ -1130,11 +1207,18 @@ mod tests {
     /// A client whose process asks past its limit is told it sent a bad
     /// message, and one with every client's at theirs that its context is
     /// lost; so is one the GPU has no memory for, whose room is given back.
+    /// A context lost is its process's: each of its sinks hears it (its
+    /// other local roots' images are counted with it), another process's
+    /// don't.
     #[test]
     fn the_thread_tells_a_client_of_an_image_not_made() {
         const TAB: FrameSinkId = FrameSinkId {
             client_id: 1,
             sink_id: 1,
+        };
+        const SUBFRAME: FrameSinkId = FrameSinkId {
+            client_id: 1,
+            sink_id: 2,
         };
         const OTHER: FrameSinkId = FrameSinkId {
             client_id: 2,
@@ -1166,6 +1250,7 @@ mod tests {
         )
         .unwrap();
         let (to_tab, tab_told) = unbounded();
+        let (to_subframe, subframe_told) = unbounded();
         let (to_other, other_told) = unbounded();
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
@@ -1177,6 +1262,12 @@ mod tests {
             TAB,
             ChildProcessId(1),
             telling(&hearing, TAB, &to_tab),
+        ))
+        .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(
+            SUBFRAME,
+            ChildProcessId(1),
+            telling(&hearing, SUBFRAME, &to_subframe),
         ))
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
@@ -1199,7 +1290,203 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(made.load(Ordering::Relaxed), 1);
         assert_eq!(tab_told.try_iter().collect::<Vec<_>>(), ["bad message"]);
+        assert_eq!(
+            subframe_told.try_iter().collect::<Vec<_>>(),
+            ["context lost"]
+        );
         assert_eq!(other_told.try_iter().collect::<Vec<_>>(), ["context lost"]);
+    }
+
+    /// Takes a new device at the draw after it loses one, whose number is
+    /// its GPU's name; or, `failing`, can't draw with it.
+    #[derive(Default)]
+    struct NewDevice {
+        lost: bool,
+        new: bool,
+        device: u32,
+        failing: bool,
+        failure: Option<String>,
+    }
+
+    impl DirectRenderer for NewDevice {
+        fn resize(&mut self, _: Size) {}
+        fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
+            if std::mem::take(&mut self.lost) {
+                if self.failing {
+                    self.failure.get_or_insert_with(|| "no device".into());
+                } else {
+                    self.new = true;
+                    self.device += 1;
+                }
+            }
+        }
+        fn lose_context(&mut self) {
+            self.lost = true;
+        }
+        fn took_new_device(&mut self) -> bool {
+            std::mem::take(&mut self.new)
+        }
+        fn take_failure(&mut self) -> Option<String> {
+            self.failure.take()
+        }
+        fn gpu_info(&self) -> Option<protocol::viz::GpuInfo> {
+            Some(protocol::viz::GpuInfo {
+                device_id: self.device,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The browser's way, hearing what Viz tells it of its GPU alone.
+    fn gpu_news() -> (
+        FrameSinkManagerClient,
+        crossbeam_channel::Receiver<VizHostMsg>,
+    ) {
+        let (tx, rx) = unbounded();
+        let host: FrameSinkManagerClient = Arc::new(move |msg| {
+            if matches!(msg, VizHostMsg::GpuFailed(_) | VizHostMsg::GpuInfo(_)) {
+                tx.send(msg).unwrap();
+            }
+        });
+        (host, rx)
+    }
+
+    fn device(id: u32) -> VizHostMsg {
+        VizHostMsg::GpuInfo(protocol::viz::GpuInfo {
+            device_id: id,
+            ..Default::default()
+        })
+    }
+
+    /// The renderer's new device is every client's context lost, once
+    /// each: their shared images were on the old one. Chromium's GPU
+    /// process tells each command buffer's client itself.
+    #[test]
+    fn a_new_device_is_every_clients_context_lost() {
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let sinks = [
+            root,
+            FrameSinkId {
+                client_id: 1,
+                sink_id: 1,
+            },
+            FrameSinkId {
+                client_id: 1,
+                sink_id: 2,
+            },
+            FrameSinkId {
+                client_id: 2,
+                sink_id: 1,
+            },
+        ];
+        let (tx, rx) = unbounded();
+        let (host, news) = gpu_news();
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            host,
+            || Ok(NewDevice::default()),
+        )
+        .unwrap();
+        let (told, heard) = unbounded();
+        for (i, sink) in sinks.into_iter().enumerate() {
+            let told = told.clone();
+            let process = ChildProcessId(u64::from(sink.client_id));
+            let client = FrameSinkClient::new(move |msg| {
+                if msg == CompositorFrameSinkClientMsg::ContextLost {
+                    told.send(i).unwrap();
+                }
+            });
+            tx.send(VizMsg::RegisterFrameSinkId(sink, process, client))
+                .unwrap();
+        }
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(1, Color::BLACK),
+            },
+        ))
+        .unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::LoseContext)).unwrap();
+        let mut each: Vec<usize> = (0..sinks.len())
+            .map(|_| heard.recv_timeout(Duration::from_secs(10)).expect("told"))
+            .collect();
+        each.sort_unstable();
+        assert_eq!(each, [0, 1, 2, 3]);
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+        assert!(heard.try_recv().is_err(), "once each");
+        // The browser hears of the GPU as Viz starts, and of the new one.
+        assert_eq!(news.try_iter().collect::<Vec<_>>(), [device(0), device(1)]);
+    }
+
+    /// The browser is told that Viz can't draw: a lost device's next one
+    /// can't (the renderer says so once), or no renderer could be made.
+    #[test]
+    fn the_browser_hears_viz_cant_draw() {
+        let root = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        let (tx, rx) = unbounded();
+        let (host, news) = gpu_news();
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            host,
+            || {
+                Ok(NewDevice {
+                    failing: true,
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap();
+        tx.send(VizMsg::FrameSink(
+            root,
+            CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(1, Color::BLACK),
+            },
+        ))
+        .unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::LoseContext)).unwrap();
+        assert_eq!(
+            news.recv_timeout(Duration::from_secs(10)).unwrap(),
+            device(0)
+        );
+        assert_eq!(
+            news.recv_timeout(Duration::from_secs(10)).unwrap(),
+            VizHostMsg::GpuFailed("no device".into())
+        );
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+
+        let (tx, rx) = unbounded::<VizMsg>();
+        let (host, news) = gpu_news();
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            Default::default(),
+            host,
+            || Err::<NewDevice, _>("no adapter".into()),
+        )
+        .unwrap();
+        thread.join().unwrap();
+        drop(tx);
+        assert_eq!(
+            news.try_iter().collect::<Vec<_>>(),
+            [VizHostMsg::GpuFailed("no adapter".into())]
+        );
     }
 
     /// The renderer is shut down as the thread ends, told to or with no
@@ -1379,7 +1666,8 @@ mod tests {
         thread.join().unwrap();
     }
 
-    /// A copy request reaches the display, which draws for it.
+    /// A copy request reaches the display, which draws for it; the browser
+    /// is answered by its number, once.
     #[test]
     fn a_copy_request_is_answered_with_the_next_frame() {
         let (tx, rx) = unbounded();
@@ -1387,12 +1675,13 @@ mod tests {
             client_id: 0,
             sink_id: 1,
         };
+        let (host, copies) = copies();
         let thread = spawn_viz_compositor_thread(
             rx,
             root,
             BeginFrameSource::new(),
             Default::default(),
-            no_host(),
+            host,
             || Ok(Copying),
         )
         .unwrap();
@@ -1404,19 +1693,11 @@ mod tests {
             },
         ))
         .unwrap();
-        let (copy_tx, copy_rx) = unbounded();
-        let request = CopyOutputRequest::new(move |result| {
-            let _ = copy_tx.send(result);
-        });
-        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(request)))
-            .unwrap();
-        let copy = copy_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the copy comes")
-            .expect("read back");
-        assert_eq!(copy.pixels, [0, 0, 0, 255]);
+        let copied = copy(&tx, &copies, 7).expect("read back");
+        assert_eq!(*copied.pixels, [0, 0, 0, 255]);
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
+        assert!(copies.try_recv().is_err(), "once");
     }
 
     /// The browser is told a client's first frame has come, once: what
@@ -1430,6 +1711,7 @@ mod tests {
             sink_id: 1,
         };
         let hearing = Hearing::default();
+        let copies = hearing.copies();
         let thread = spawn_viz_compositor_thread(
             rx,
             root,
@@ -1492,16 +1774,7 @@ mod tests {
         // What came after it was handled before the root's frame is drawn
         // and read back.
         submit_to(root, 1);
-        let (copy_tx, copy_rx) = unbounded();
-        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
-            CopyOutputRequest::new(move |_| {
-                let _ = copy_tx.send(());
-            }),
-        )))
-        .unwrap();
-        copy_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the root drawn");
+        copy(&tx, &copies, 1);
         assert!(first.try_recv().is_err(), "once");
         tx.send(VizMsg::InvalidateFrameSinkId(tab)).unwrap();
         register();
@@ -1863,7 +2136,7 @@ mod tests {
                 self.draw_frame(frame);
                 Ok(CopyOutputResult {
                     size: Size::new(1, 1),
-                    pixels: vec![0, 0, 0, 255],
+                    pixels: vec![0, 0, 0, 255].into(),
                 })
             }
         }
@@ -1882,12 +2155,13 @@ mod tests {
             client_id: 0,
             sink_id: 1,
         };
+        let (host, copies) = copies();
         let thread = spawn_viz_compositor_thread(
             rx,
             root,
             BeginFrameSource::new(),
             Default::default(),
-            no_host(),
+            host,
             move || Ok(renderer),
         )
         .unwrap();
@@ -1945,19 +2219,7 @@ mod tests {
             },
         ))
         .unwrap();
-        let (copy1_tx, copy1_rx) = unbounded();
-        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
-            CopyOutputRequest::new(move |r| {
-                let _ = copy1_tx.send(r);
-            }),
-        )))
-        .unwrap();
-        assert!(
-            copy1_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("first copy")
-                .is_some()
-        );
+        assert!(copy(&tx, &copies, 1).is_some(), "first copy");
         assert!(
             made.lock().unwrap()[0].upgrade().is_some(),
             "destroyed mailbox stays alive while active frame references it"
@@ -1972,37 +2234,13 @@ mod tests {
             },
         ))
         .unwrap();
-        let (copy2_tx, copy2_rx) = unbounded();
-        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
-            CopyOutputRequest::new(move |r| {
-                let _ = copy2_tx.send(r);
-            }),
-        )))
-        .unwrap();
-        assert!(
-            copy2_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("second copy")
-                .is_some()
-        );
+        assert!(copy(&tx, &copies, 2).is_some(), "second copy");
 
         // Causal barrier on `CrGpuMain` BEFORE `Shutdown`: `ReleaseSharedImage`
         // sent when frame 1's final lease dropped is processed strictly ahead
         // of this third copy, proving GPU textures are freed live rather than
         // leaked until shutdown.
-        let (copy3_tx, copy3_rx) = unbounded();
-        tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
-            CopyOutputRequest::new(move |r| {
-                let _ = copy3_tx.send(r);
-            }),
-        )))
-        .unwrap();
-        assert!(
-            copy3_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("third copy barrier")
-                .is_some()
-        );
+        assert!(copy(&tx, &copies, 3).is_some(), "third copy barrier");
         assert!(
             made.lock().unwrap()[0].upgrade().is_none(),
             "GPU texture must be released live once no frame references it"
@@ -2016,7 +2254,7 @@ mod tests {
         assert!(flushed.load(Ordering::Relaxed));
     }
 
-    /// A `CopyOutputRequest` whose draw hits `CopyFailure::NotDrawn` (hidden /
+    /// A copy request whose draw hits `CopyFailure::NotDrawn` (hidden /
     /// occluded window) is returned to `VizCompositorThread` and answered on
     /// the next drawn frame without spinning.
     #[test]
@@ -2042,7 +2280,7 @@ mod tests {
                 if self.shown.load(Ordering::SeqCst) {
                     Ok(CopyOutputResult {
                         size: Size::new(1, 1),
-                        pixels: frame.background_color.premultiplied().to_vec(),
+                        pixels: frame.background_color.premultiplied().to_vec().into(),
                     })
                 } else {
                     Err(CopyFailure::NotDrawn)
@@ -2059,12 +2297,13 @@ mod tests {
             shown: Arc::clone(&shown),
             drew: Arc::clone(&drew),
         };
+        let (host, copies) = copies();
         let thread = spawn_viz_compositor_thread(
             rx,
             root,
             BeginFrameSource::new(),
             Default::default(),
-            no_host(),
+            host,
             move || Ok(renderer),
         )
         .unwrap();
@@ -2078,31 +2317,28 @@ mod tests {
             },
         ))
         .unwrap();
-        let (copy_tx, copy_rx) = unbounded();
         tx.send(VizMsg::Display(DisplayMsg::RequestCopyOfOutput(
-            CopyOutputRequest::new(move |r| {
-                let _ = copy_tx.send(r);
-            }),
+            CopyOutputRequestId(1),
         )))
         .unwrap();
 
         // Wait for the first (skipped) draw attempt via a causal barrier,
-        // confirming copy_rx is still unanswered and Viz is not busy-spinning.
+        // confirming the copy is still unanswered and Viz is not busy-spinning.
         let deadline = Instant::now() + Duration::from_secs(5);
         while !drew.load(Ordering::Relaxed) {
             assert!(Instant::now() < deadline, "first draw attempt never ran");
             std::thread::yield_now();
         }
-        assert!(copy_rx.try_recv().is_err(), "NotDrawn must not answer copy");
+        assert!(copies.try_recv().is_err(), "NotDrawn must not answer copy");
 
         // Now mark the window visible and trigger ForceRedraw: queued copy succeeds.
         shown.store(true, Ordering::SeqCst);
         tx.send(VizMsg::Display(DisplayMsg::ForceRedraw)).unwrap();
-        let copy = copy_rx
+        let (request, copy) = copies
             .recv_timeout(Duration::from_secs(10))
-            .expect("copy answered after ForceRedraw")
-            .expect("pixels");
-        assert_eq!(copy.pixels, [0, 0, 255, 255]);
+            .expect("copy answered after ForceRedraw");
+        assert_eq!(request, CopyOutputRequestId(1));
+        assert_eq!(*copy.expect("pixels").pixels, [0, 0, 255, 255]);
 
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();

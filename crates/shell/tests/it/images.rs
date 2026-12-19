@@ -938,7 +938,6 @@ fn windowed_async_image_decoding_scrolls_and_animates_without_stalling() {
                 self.flags.clone(),
                 RendererLauncher::InProcess(shell::SCRIPT_ENGINES),
                 self.viz.clone(),
-                None,
                 self.partition.clone(),
                 Box::new(move |t, ev| {
                     let _ = host.send((t, ev));

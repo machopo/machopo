@@ -244,7 +244,7 @@ pub fn gpu_failed(error: &str) -> String {
 pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
     let size = physical(options.width, options.height, options.scale);
     let (host_tx, host_rx) = unbounded();
-    let (mut browser, context_lost, ui_begin_frame) = windowless::start(
+    let (mut browser, ui_frame_sink) = windowless::start(
         browser_window::Options {
             test_fonts: options.test_fonts,
             automation: true,
@@ -310,8 +310,7 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
         &mut browser,
         &mut session,
         &host_rx,
-        &ui_begin_frame,
-        &context_lost,
+        &ui_frame_sink,
         &commands,
         &clients,
         &ended,
@@ -319,8 +318,8 @@ pub fn run(pipe: Pipe, options: Options) -> Result<(), String> {
     );
     let ending = std::time::Instant::now();
     browser.shutdown();
-    // The writer ends with the outbox's last sender, the session's (a
-    // frame Viz still copies holds one only until it answers), having
+    // The writer ends with the outbox's last sender, the session's (a copy
+    // still waiting holds one only till Viz answers or has gone), having
     // written what it was given; so do the websockets' connections, which
     // the server waits for as it stops.
     drop(session);

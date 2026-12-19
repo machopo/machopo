@@ -159,7 +159,6 @@ impl DetachedWorld {
             default_flags(),
             RendererLauncher::Detached,
             self.viz_tx.clone(),
-            None,
             self.partition.clone(),
             Box::new(move |tab, event| {
                 let _ = tx

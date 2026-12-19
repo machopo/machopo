@@ -9,17 +9,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use browser::{
-    ContentsEventCallback, NetworkContextParams, RenderProcessHosts, RendererFlags,
-    StoragePartition, WebContents,
+    ContentsEvent, ContentsEventCallback, GpuHost, NetworkContextParams, RenderProcessHosts,
+    RendererFlags, StoragePartition, WebContents,
 };
 use crossbeam_channel::Sender;
 use gfx::{Color, Size};
 use protocol::TabId;
-use protocol::viz::{ContextProvider, DisplayMsg, VizMsg};
+use protocol::renderer::RendererHostMsg;
+use protocol::viz::{CopyOutputResult, DisplayMsg, GpuInfo, VizMsg};
 use viz::DirectRenderer;
 use viz_platform::{SoftwareVSyncSource, VSyncSource};
 
-use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory};
+use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use crate::omnibox::Clipboard;
 
 /// How the window's tabs run.
@@ -59,6 +60,8 @@ pub struct Options {
 pub struct BrowserWindow {
     view: BrowserView,
     viz: Sender<VizMsg>,
+    /// The copies the window asks Viz for, and its GPU.
+    gpu_host: GpuHost,
     viz_thread: Option<JoinHandle<()>>,
     /// The profile's storage, as the tabs' is: closed as the window shuts
     /// down, once they have.
@@ -68,21 +71,20 @@ pub struct BrowserWindow {
 impl BrowserWindow {
     /// Starts the first tab's renderer and the Viz thread, drawing with
     /// what `make_renderer` makes there, into an output `size` physical px
-    /// at `scale`. `gpu` is the GPU Viz draws with, whose loss each tab's
-    /// renderer is told of (with `None`, none is). Every tab's renderer's
-    /// messages go to `on_message`, on the IO thread; Viz's `BeginFrame`
-    /// notifications for `BROWSER_FRAME_SINK` go to `on_ui_begin_frame`, on
-    /// Viz's thread; the embedder hands both to the view on the UI thread.
-    #[allow(clippy::too_many_arguments)]
+    /// at `scale`. Every tab's renderer's messages go to `on_message`, on
+    /// the IO thread, and what Viz tells the browser, on Viz's; what Viz
+    /// tells `BROWSER_FRAME_SINK` goes to `on_ui_frame_sink`, on Viz's
+    /// thread. The embedder hands each to the window on the UI thread
+    /// ([`Self::on_contents_event`], [`Self::on_ui_begin_frame`],
+    /// [`BrowserView::did_lose_context`]).
     pub fn start<R, F>(
         options: Options,
         size: Size,
         scale: f32,
-        gpu: Option<Arc<dyn ContextProvider>>,
         make_renderer: F,
         clipboard: Box<dyn Clipboard>,
         on_message: ContentsEventCallback,
-        on_ui_begin_frame: Box<dyn Fn() + Send + Sync>,
+        on_ui_frame_sink: Box<dyn Fn(UiFrameSinkEvent) + Send + Sync>,
     ) -> Result<Self, String>
     where
         R: DirectRenderer + 'static,
@@ -92,12 +94,11 @@ impl BrowserWindow {
             options,
             size,
             scale,
-            gpu,
             Box::new(SoftwareVSyncSource::default_60hz()),
             make_renderer,
             clipboard,
             on_message,
-            on_ui_begin_frame,
+            on_ui_frame_sink,
         )
     }
 
@@ -108,12 +109,11 @@ impl BrowserWindow {
         options: Options,
         size: Size,
         scale: f32,
-        gpu: Option<Arc<dyn ContextProvider>>,
         vsync: Box<dyn VSyncSource>,
         make_renderer: F,
         clipboard: Box<dyn Clipboard>,
         on_message: ContentsEventCallback,
-        on_ui_begin_frame: Box<dyn Fn() + Send + Sync>,
+        on_ui_frame_sink: Box<dyn Fn(UiFrameSinkEvent) + Send + Sync>,
     ) -> Result<Self, String>
     where
         R: DirectRenderer + 'static,
@@ -158,7 +158,6 @@ impl BrowserWindow {
                 new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
             },
             viz: viz_tx.clone(),
-            gpu: gpu.clone(),
             partition: partition.clone(),
             on_message: Arc::new(Mutex::new(on_message)),
         };
@@ -189,18 +188,19 @@ impl BrowserWindow {
         )
         .map_err(|e| format!("spawn viz thread: {e}"))?;
 
-        let mut view = BrowserView::new_with_begin_frame(
+        let mut view = BrowserView::new_with_ui_frame_sink(
             web_contents,
             hosts,
             viz_tx.clone(),
             options.test_fonts,
             clipboard,
-            on_ui_begin_frame,
+            on_ui_frame_sink,
         );
         view.set_tab_factory(Box::new(tabs));
         view.resize(size, scale);
         Ok(Self {
             view,
+            gpu_host: GpuHost::new(viz_tx.clone()),
             viz: viz_tx,
             viz_thread: Some(viz_thread),
             partition,
@@ -218,6 +218,37 @@ impl BrowserWindow {
     /// Viz's end, for what the window asks of the display.
     pub fn viz(&self) -> &Sender<VizMsg> {
         &self.viz
+    }
+
+    /// What a tab's renderer, its navigation or Viz told the browser,
+    /// posted to the UI thread: what Viz told of no tab goes to the
+    /// window's [`GpuHost`], the rest to the view, whose messages for the
+    /// renderers are returned. That Viz can't draw is returned as `Err`,
+    /// for the embedder to end machopo as closing the window does.
+    pub fn on_contents_event(
+        &mut self,
+        tab: Option<TabId>,
+        event: ContentsEvent,
+    ) -> Result<Vec<(TabId, RendererHostMsg)>, String> {
+        match event {
+            ContentsEvent::Gpu(event) => self.gpu_host.on_event(event).map_or(Ok(Vec::new()), Err),
+            event => Ok(self.view.on_contents_event(tab, event)),
+        }
+    }
+
+    /// Asks Viz for a copy of the next frame it draws, physical px, which
+    /// goes to `callback` on the UI thread (as [`Self::on_contents_event`]
+    /// takes Viz's answer); `None` if it can't be read back.
+    pub fn request_copy_of_output(
+        &mut self,
+        callback: impl FnOnce(Option<CopyOutputResult>) + 'static,
+    ) {
+        self.gpu_host.request_copy_of_output(callback);
+    }
+
+    /// The GPU Viz draws with, as it last said.
+    pub fn gpu_info(&self) -> Option<&GpuInfo> {
+        self.gpu_host.gpu_info()
     }
 
     /// The output is now `size` physical px, at `scale` (immediate path:
@@ -275,6 +306,7 @@ impl BrowserWindow {
         if let Some(t) = self.viz_thread.take() {
             let _ = t.join();
         }
+        self.gpu_host.viz_gone();
         self.partition.close();
     }
 }
@@ -430,7 +462,6 @@ struct WindowTabs {
     launcher: browser::RendererLauncher,
     flags: RendererFlags,
     viz: Sender<VizMsg>,
-    gpu: Option<Arc<dyn ContextProvider>>,
     /// The window's profile's storage, which holds the profile (its
     /// folder the window's while it is up).
     partition: StoragePartition,
@@ -451,7 +482,6 @@ impl TabFactory for WindowTabs {
             self.flags.clone(),
             self.launcher.clone(),
             self.viz.clone(),
-            self.gpu.clone(),
             self.partition.clone(),
             Box::new(move |tab, msg| {
                 let on_message = on_message.lock().unwrap_or_else(|e| e.into_inner());
@@ -542,7 +572,6 @@ mod tests {
                 new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
             },
             viz,
-            gpu: None,
             partition: StoragePartition::new(
                 &browser::Profile::in_memory(),
                 NetworkContextParams {

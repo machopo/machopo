@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1 Viz 往外的訊息和 host | ✅ | 2026-12-20 |
-| 2 剩下的 closure 和共用的東西 | | |
+| 2 剩下的 closure 和共用的東西 | ✅ | 2026-12-20 |
 | 3 child 的種類和 launcher | | |
 
 ## 驗收
@@ -21,8 +21,12 @@
 | Viz 的 thread：給 client 的經過登記時給的端點（`BeginFrame`、像素還回來、context lost、做不出來的 image），給 Browser 的經過 host（activation、hit test 先更新再說 token、壞訊息） | `cargo test -p viz --lib thread::` |
 | 給 Browser 的照 sink 的號碼到分頁，Browser 自己的沒有人收，hit test 給 embedder | `cargo test -p browser --lib web_contents::tests::what_viz_tells_the_browser_goes_to_the_tab_whose_sink_it_names` |
 | sink 的壞訊息結束用那個 sink 的 renderer（現在的或 speculative 的 local root），不是分頁的 sink 的不結束任何 renderer | `cargo test -p browser --lib web_contents::tests::a_frame_sinks_bad_message_ends_its_renderer` |
-| renderer 的端點：`BeginFrame` 給那個 local root、context lost 給那個 process 的每個 local root；像素還回來給那個 local root | `cargo test -p browser --test it multi_local_root::`；`cargo test -p shell --test it hot_paths::ten_frames` |
+| renderer 的端點：`BeginFrame`、context lost、像素還回來都給那個 local root（context lost 由 Viz 告訴那個 process 的每個 sink，已決定的事項第 10 條） | `cargo test -p browser --test it multi_local_root::`；`cargo test -p shell --test it hot_paths::ten_frames` |
 | headless、視窗的 Viz、工具列照舊：第一個 frame、frame token、像素還回來、工具列的 `BeginFrame` | `cargo test -p shell --lib headless::`、`cargo test -p shell --test it windowless::`、`cargo test -p shell --test it browser_view::` |
+| 截圖是回答的訊息：Browser 編的號碼、`BigBuffer` 的像素；只回給要的那一個、只回一次，長度不對的是「沒有結果」，不認得的號碼丟掉，Viz 不在了時等著的拿到「沒有結果」 | `cargo test -p browser --lib gpu_host::`、`cargo test -p viz --lib thread::`、`cargo test -p shell --test it windowless::a_copy_waiting_at_shutdown_gets_none` |
+| device 遺失經過登記的端點：換了新的 device 時每個 sink 聽到一次，記憶體不夠時那個 process 的每個 sink 聽到一次、別的 process 的沒有；工具列的端點叫 embedder；headless 照樣告訴自己的 client | `cargo test -p viz --lib thread::a_new_device_is_every_clients_context_lost`、`thread::the_thread_tells_a_client_of_an_image_not_made`、`cargo test -p shell --test it browser_view::the_toolbar_is_drawn_again_when_the_gpu_is_lost`、`cargo test -p shell --lib headless::` |
+| Viz 畫不了、GPU 的資訊是給 Browser 的訊息，畫不了時 machopo 結束 | `cargo test -p viz --lib thread::the_browser_hears_viz_cant_draw`、`cargo test -p browser --lib gpu_host::the_gpu_is_as_viz_last_said`、`cargo test -p shell --test it windowless::viz_that_cant_draw_ends_the_run` |
+| `protocol::viz` 不剩 callback 和 `Vec<u8>` | `python3 scripts/sanity.py boundary`、`cargo test -p protocol --test it boundary::` |
 | 行為不變 | `python3 scripts/test.py scenarios`、`python3 scripts/test.py scenarios --window` |
 
 ## 做過的檢查
@@ -42,6 +46,18 @@
 | 參考：`bench.py ipc` 的 `websocket-small-messages`（一則小訊息到自己一個 process 的 renderer，2026-12-19 的 `compare.md`） | 2.7 µs |
 
 鎖每則多 7 到 35 ns。最後選的做法沒有這把鎖，不選它的理由是擁有方式，不是這個成本。
+
+### 第 2 階段開始前：截圖的編碼要多久（2026-12-20，Linux，24 核）
+
+決定截圖的 callback 在哪條 thread 上跑時量的（`README.md` 的已決定的事項第 9 條）：一個單獨的 Rust 程式，和 machopo 同版本的 `png`（0.18.1）、`base64`（0.22.1），照 `shell::headless::encode_png` 和 `automation_session.rs` 的 `copy_page`、`copy_output` 做；dev 照 machopo 的設定（自己的程式 opt-level 1、依賴 2）。圖是真視窗情境的兩張截圖（網頁的畫面），各跑 7 次：
+
+| | 800×600 | 1365×1024 |
+| --- | --- | --- |
+| `Page.captureScreenshot`（裁切、PNG、base64），dev | 6.4 到 9.9 ms（中位數 6.5） | 25.9 到 28.2 ms（中位數 26.1） |
+| 同上，release | 4.0 到 9.3 ms（中位數 8.7） | 18.1 到 19.2 ms（中位數 18.3） |
+| `Machopo.captureWindow`（原始像素的 base64），中位數 | 0.8 ms（dev）、1.7 ms（release） | 3.4 ms（dev）、2.8 ms（release） |
+
+情境的 `wait-change` 約每 16 ms 截一次再等下一個 frame（`automation.rs` 的 `POLL`），約 33 ms 一次，`captureWindow` 放在 UI thread 上時約佔它一成。
 
 ### 第 1 步：Viz 往外的訊息和 host（2026-12-20，Linux，24 核，AMD Radeon 890M，Wayland）
 
@@ -69,3 +85,34 @@
   - `python3 scripts/sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs；`python3 scripts/protocol_overview.py --check`：過。
   - `python3 scripts/test.py scenarios`：152 次，0 個失敗。
   - `python3 scripts/test.py scenarios --window`：115 次，1 個失敗（上面的 `scroll-experience`，修好後重跑過）；pipe 和平台層的測試過。
+
+### 第 2 步：剩下的 closure 和共用的東西（2026-12-20，Linux，24 核，AMD Radeon 890M，Wayland）
+
+- **做的**：
+  - 截圖：`DisplayMsg::RequestCopyOfOutput` 只帶 Browser 編的號碼（`CopyOutputRequestId`），`CrGpuMain` 把結果（像素是 `BigBuffer`）當成 `VizHostMsg::CopyOutputResult` 丟到 UI thread。`browser::GpuHost`（Chromium 的 `viz::GpuHostImpl`，`BrowserWindow` 拿著）留著號碼到 callback 的表：長度不是寬乘高乘 4 的當成沒有結果，不認得的號碼丟掉，Viz 不在了（送不出去、`BrowserWindow::shutdown`、host 丟掉）時等著的拿到沒有結果。automation 的截圖在 UI thread 的 callback 裡裁切、編碼（已決定的事項第 9 條）。`viz::Display` 的截圖改成給號碼、之後 `take_copy_results`。
+  - device 遺失（已決定的事項第 10 條）：`ContextProvider`、`ContextLostObserver`、`GpuSharedImages` 的 observer、`RenderProcessHost` 的 `ContextLostForwarder`、`window.rs` 的 `ToolbarContextLost`、`windowless.rs` 的 `SendContextLost` 和各處的 `gpu` 參數拿掉。`WgpuRenderer` 換了 device 時記下來（`DirectRenderer::took_new_device`），`CrGpuMain` 畫完看到就告訴 `VizCompositorThread`（`GpuToViz::NewDevice`），它經過每個登記的端點送 `ContextLost`；記憶體不夠時告訴那個 process 的每個 sink（`Display::sinks_in_process_of`）。renderer 的端點送給自己那個 local root，compositor 拿掉「沒有 local root 就給每一個」的路；工具列的端點叫 embedder 的 callback（`UiFrameSinkEvent`，`BrowserView::new_with_begin_frame` 改名 `new_with_ui_frame_sink`）。headless 自己驅動的 `Display` 畫完時看 `took_new_device`，告訴自己的 client。
+  - `on_failure` 換成 `VizHostMsg::GpuFailed`（`DirectRenderer::take_failure`，`CrGpuMain` 畫完看），建不起 renderer 時也送；`BrowserWindow::on_contents_event` 回 `Err`，沒有平台視窗的回 `Ended::GpuFailed`，視窗收尾、以結束碼 1 結束。
+  - `GpuInfo`：`CrGpuMain` 開始時和換了 device 時說，`SystemInfo.getInfo` 問 `BrowserWindow::gpu_info`；`viz::gpu_context::adapter_info()` 沒有人用了，拿掉。
+  - `sanity.py`：`protocol::viz` 的例外只剩 client 的端點，`Vec<u8>` 的例外拿掉，沒有 `MaxWireLen` 的清單拿掉 `CopyOutputRequest`、加上 `GpuInfo`，renderer 這一側禁止的名字只剩 `VizMsg`；兩個只能變短的計數跟著變少（`render_process_host.rs` 的 `let_underscore_must_use` 8 → 7、`windowless.rs` 的無界 channel 7 → 5）。
+- **行為的改變**：
+  - 工具列的 shared image 因為記憶體不夠被拒絕時，現在也聽到 context lost、重新 raster（原本沒有人告訴它，`docs/limitations.md` 的那一句拿掉）。
+  - 視窗一開始就建不起 renderer 時，原本 Viz 的 thread 結束、視窗留著不畫；現在和 device 重建不了一樣，machopo 收尾、以結束碼 1 結束。沒有平台視窗的原本靠通道斷了結束，現在也是 `Ended::GpuFailed`。
+  - 一個 process 的記憶體不夠時，原本 renderer 的端點送「沒有 local root」的 `ContextLost`、由 compositor 給每個 local root；現在 Viz 告訴那個 process 的每個 sink，各自送給自己的 local root，結果一樣（每個 local root 聽到一次）。
+- **新的測試**：
+  - `protocol` 的 `boundary::what_viz_tells_the_client_and_the_browser_round_trips` 加上三種新的訊息，`CopyOutputRequestId` 加進 `crosses_wire`。
+  - `viz` 的 `thread::a_new_device_is_every_clients_context_lost`、`thread::the_browser_hears_viz_cant_draw`；`thread::the_thread_tells_a_client_of_an_image_not_made` 加上同一個 process 的子 frame 的 sink（也聽到）。`wgpu_renderer` 的 observer 的測試換成 `took_new_device`、`take_failure`。
+  - `browser` 的 `gpu_host::` 4 個；`web_contents::tests::what_viz_tells_the_browser_goes_to_the_tab_whose_sink_it_names` 加上新的三種。
+  - `compositor` 的 `proxy_main` 的三個測試改成每個 local root 各自聽到；沒有 local root 的丟掉，告訴 B 時 A 沒有聽到（照因果等）。
+  - `shell` 的 `windowless::viz_that_cant_draw_ends_the_run`、`windowless::a_copy_waiting_at_shutdown_gets_none`；`headless::apply_headless_activated_tracks_root_activation_and_skips_pending` 加上換了 device 時每個 client 聽到；`browser_view::the_toolbar_is_drawn_again_when_the_gpu_is_lost` 改成經過工具列的端點。
+  - `browser` 的 `multi_local_root::viz_tells_the_renderer_process_of_images_not_made_*` 改成經過每個 sink 自己的端點（Viz 現在各自告訴它們）；`navigation`、`renderer_process` 的 GPU 遺失的測試改成經過分頁的端點。
+- **mutation test**（`rfcs/0247-viz-process-boundary/mutants-stage2.toml`，32 條）：
+  - 30 條第一次就抓到：記憶體不夠時只告訴一個 client、告訴每個 process 的；`CrGpuMain` 開始時和換了 device 時不說 GPU、不告訴 Viz 的 thread 換了 device；換了 device 時不告訴 client、只告訴一個；畫不了、建不起 renderer 時不說；截圖不回、沒畫出來時不再要；renderer 每次失敗都說、不記換了 device、記了不清、失敗說兩次；`GpuHost` 不看長度、一個像素算 3 個位元組、Viz 不在時留著等的、送不出去時不回、不回傳失敗、不留 GPU 的資訊；分送時截圖、失敗、GPU 的資訊沒有人收；renderer 的端點送「沒有 local root」的 context lost；compositor 把沒有 local root 的 context lost 給每一個；工具列的 embedder 沒聽到 context lost；收尾時等著的截圖不回；headless 換了 device 時不告訴 client、不留第一個截圖。
+  - 2 條第一次 hung（跑到 900 秒的期限）：`BrowserWindow::on_contents_event` 不回 `Err`、`windowless::drive` 看到 `Err` 照樣繼續。`viz_that_cant_draw_ends_the_run` 送完失敗之後通道還開著，`drive` 沒有別的理由停；改成送完就放掉送的一端（照常的話失敗在通道斷之前讀到），兩條都變成失敗、抓到。
+  - 跑完檔案都還原了（每條的 `from` 都還在原處各一次，原檔的目錄是空的）。
+- **只靠審查的**：視窗把 `UiFrameSinkEvent` 轉成 `ShellEvent`、`Err` 時收尾（`docs/test-gaps.md` 的兩列跟著改）；「同一個 process 裡不編碼」照測試計畫加進 `docs/test-gaps.md` 的「缺少的工具和檢查」。
+- **跑過的**：
+  - `cargo test --workspace --no-fail-fast`：8562 個通過、2 個 ignored、0 個失敗。
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`：過（clippy 抓到一個：`shell` 的 `windowless.rs` 測試裡 `browser()` 的回傳型別太複雜，收成一個 `type`）。
+  - `python3 scripts/sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs；`python3 scripts/sanity_boundary_test.py`；`python3 scripts/protocol_overview.py --check`：過。
+  - `python3 scripts/test.py scenarios`：152 次，0 個失敗。
+  - `python3 scripts/test.py scenarios --window`：115 次，0 個失敗；pipe 和平台層的測試過。看過 `gpu-crash` 的 `recovered.png`：`about:gpucrash` 之後分頁列、工具列和網頁都重新畫出來了（工具列經過它的端點聽到 context lost）。

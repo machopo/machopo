@@ -101,7 +101,6 @@ impl TabFactory for OopifTabs {
             self.flags.clone(),
             self.launcher.clone(),
             self.viz.clone(),
-            None,
             self.partition.clone(),
             Box::new(move |tab, ev| {
                 let _ = host.send((tab, ev));
@@ -1178,7 +1177,7 @@ fn oopif_pixel_nested_a_b_c_and_a_b_a_multi_process() {
 /// sad-face pixels on child crash, and blue pixel recovery on re-navigation.
 #[test]
 fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
-    use protocol::viz::{CompositorFrameSinkMsg, CopyOutputRequest, FrameSinkId};
+    use protocol::viz::{CompositorFrameSinkMsg, CopyOutputRequestId, FrameSinkId};
     use shell::browser_view::BROWSER_FRAME_SINK;
     use viz::{Display, GpuSharedImages, WgpuRenderer};
 
@@ -1357,13 +1356,13 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
             }
         }
         pump_viz(display, begin_frames, clients, frame_time);
-        let copy = Arc::new(std::sync::Mutex::new(None));
-        let into = copy.clone();
-        display.request_copy_of_output(CopyOutputRequest::new(move |res| {
-            *into.lock().unwrap() = res;
-        }));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(display.draw_and_swap(), "display draws composite frame");
-        copy.lock().unwrap().take().expect("copy output result")
+        let mut copies = display.take_copy_results();
+        copies
+            .pop()
+            .and_then(|(_, copy)| copy)
+            .expect("copy output result")
     };
 
     let px_of = |copy: &protocol::viz::CopyOutputResult, x: u32, y: u32| -> [u8; 4] {
@@ -3608,20 +3607,18 @@ impl OopifDisplayHarness {
     }
 
     fn capture_rgba(&mut self) -> (u32, u32, Vec<u8>) {
-        use protocol::viz::CopyOutputRequest;
-
         self.sync_visual_state();
-        let (tx, rx) = unbounded();
         self.display
-            .request_copy_of_output(CopyOutputRequest::new(move |copy| {
-                let _ = tx.send(copy);
-            }));
+            .request_copy_of_output(protocol::viz::CopyOutputRequestId(1));
         assert!(self.display.draw_and_swap(), "display draws frame for copy");
-        let copy = rx
-            .recv_timeout(TIMEOUT)
+        let copy = self
+            .display
+            .take_copy_results()
+            .pop()
             .expect("copy output result")
+            .1
             .expect("offscreen copy succeeds");
-        (copy.size.width, copy.size.height, copy.pixels)
+        (copy.size.width, copy.size.height, copy.pixels.into())
     }
 
     fn shutdown(mut self) {
@@ -7670,7 +7667,7 @@ fn oopif_message_channel_with_a_popup_multi_process() {
 ///    and transparent pass-through showing the parent background).
 fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: RendererLauncher) {
     use protocol::viz::{
-        CompositorFrame, CompositorFrameSinkMsg, CopyOutputRequest,
+        CompositorFrame, CompositorFrameSinkMsg, CopyOutputRequestId,
         DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkId, LocalSurfaceId,
     };
     use shell::browser_view::BROWSER_FRAME_SINK;
@@ -7853,13 +7850,13 @@ fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: Renderer
     };
 
     let readback = |display: &mut Display<WgpuRenderer>| -> protocol::viz::CopyOutputResult {
-        let copy = Arc::new(std::sync::Mutex::new(None));
-        let into = copy.clone();
-        display.request_copy_of_output(CopyOutputRequest::new(move |res| {
-            *into.lock().unwrap() = res;
-        }));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(display.draw_and_swap(), "display draws composite frame");
-        copy.lock().unwrap().take().expect("copy output result")
+        let mut copies = display.take_copy_results();
+        copies
+            .pop()
+            .and_then(|(_, copy)| copy)
+            .expect("copy output result")
     };
 
     let px_of = |copy: &protocol::viz::CopyOutputResult, x: u32, y: u32| -> [u8; 4] {
@@ -8415,7 +8412,7 @@ fn oopif_pixel_resize_sync_grow_shrink_rapid_and_gutter_timeout_multi_process() 
 /// recovery when a child crashes while its parent is pending on a resize.
 fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLauncher) {
     use protocol::viz::{
-        CompositorFrame, CompositorFrameSinkMsg, CopyOutputRequest, FrameSinkId, LocalSurfaceId,
+        CompositorFrame, CompositorFrameSinkMsg, CopyOutputRequestId, FrameSinkId, LocalSurfaceId,
     };
     use shell::browser_view::BROWSER_FRAME_SINK;
     use viz::{Display, GpuSharedImages, WgpuRenderer};
@@ -8586,13 +8583,13 @@ fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLaunche
         };
 
     let readback = |display: &mut Display<WgpuRenderer>| -> protocol::viz::CopyOutputResult {
-        let copy = Arc::new(std::sync::Mutex::new(None));
-        let into = copy.clone();
-        display.request_copy_of_output(CopyOutputRequest::new(move |res| {
-            *into.lock().unwrap() = res;
-        }));
+        display.request_copy_of_output(CopyOutputRequestId(1));
         assert!(display.draw_and_swap(), "display draws composite frame");
-        copy.lock().unwrap().take().expect("copy output result")
+        let mut copies = display.take_copy_results();
+        copies
+            .pop()
+            .and_then(|(_, copy)| copy)
+            .expect("copy output result")
     };
 
     let px_of = |copy: &protocol::viz::CopyOutputResult, x: u32, y: u32| -> [u8; 4] {

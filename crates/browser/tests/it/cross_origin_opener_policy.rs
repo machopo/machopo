@@ -191,7 +191,6 @@ impl Tabs {
             flags(),
             RendererLauncher::InProcess(SCRIPT_ENGINES),
             self.viz.clone(),
-            None,
             partition,
             events,
         )

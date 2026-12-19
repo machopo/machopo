@@ -256,6 +256,23 @@ pub trait TabFactory {
     fn destroy(&mut self, hosts: &mut RenderProcessHosts, contents: WebContents);
 }
 
+/// What Viz tells the browser's own compositor that the UI thread is
+/// woken for, by the end the view registers `BROWSER_FRAME_SINK` with
+/// (Chromium's `ui::Compositor` hears both through its
+/// `LayerTreeFrameSink`). Called on Viz's thread: the embedder posts it to
+/// the UI thread, which calls [`BrowserWindow::on_ui_begin_frame`] or
+/// [`BrowserView::did_lose_context`].
+///
+/// [`BrowserWindow::on_ui_begin_frame`]: crate::browser_window::BrowserWindow::on_ui_begin_frame
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiFrameSinkEvent {
+    /// A `BeginFrame` for `BROWSER_FRAME_SINK`.
+    BeginFrame,
+    /// The toolbar's shared images are gone: Viz took a new GPU device, or
+    /// had no memory for one of them. Its tiles go on again.
+    ContextLost,
+}
+
 pub struct BrowserView {
     tabs: TabStripModel<WebContents>,
     /// What the web views after the first show (as Chromium's docked
@@ -416,26 +433,26 @@ impl BrowserView {
         test_fonts: bool,
         clipboard: Box<dyn Clipboard>,
     ) -> Self {
-        Self::new_with_begin_frame(
+        Self::new_with_ui_frame_sink(
             web_contents,
             hosts,
             viz,
             test_fonts,
             clipboard,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
     }
 
-    /// Like [`Self::new`], invoking `on_begin_frame` on Viz's thread whenever
-    /// Viz issues a `BeginFrame` for `BROWSER_FRAME_SINK`. The embedder wakes
-    /// the UI thread to call [`Self::on_ui_begin_frame`].
-    pub fn new_with_begin_frame(
+    /// Like [`Self::new`], invoking `on_ui_frame_sink` on Viz's thread with
+    /// what Viz tells `BROWSER_FRAME_SINK` that the UI thread is to act on.
+    /// The embedder wakes the UI thread for it.
+    pub fn new_with_ui_frame_sink(
         web_contents: WebContents,
         hosts: RenderProcessHosts,
         viz: Sender<VizMsg>,
         test_fonts: bool,
         clipboard: Box<dyn Clipboard>,
-        on_begin_frame: Box<dyn Fn() + Send + Sync>,
+        on_ui_frame_sink: Box<dyn Fn(UiFrameSinkEvent) + Send + Sync>,
     ) -> Self {
         // `BROWSER_FRAME_SINK` with Viz, so interactive resize coalescing
         // can follow Viz's 60 Hz `BeginFrame`s, and the buffers of the
@@ -445,16 +462,18 @@ impl BrowserView {
         let shared_images = compositor::SharedImages::new(move |msg| sink.send(msg));
         let returned = Arc::downgrade(&shared_images);
         let pool = returned.clone();
-        // A context lost goes unheard: the toolbar's tiles whose images
-        // Viz didn't make stay undrawn until it draws them again.
         let client = FrameSinkClient::new(move |msg| match msg {
-            CompositorFrameSinkClientMsg::OnBeginFrame(_) => on_begin_frame(),
+            CompositorFrameSinkClientMsg::OnBeginFrame(_) => {
+                on_ui_frame_sink(UiFrameSinkEvent::BeginFrame);
+            }
             CompositorFrameSinkClientMsg::SharedImagePixelsReturned(mailbox) => {
                 if let Some(images) = returned.upgrade() {
                     images.pixels_returned(mailbox);
                 }
             }
-            CompositorFrameSinkClientMsg::ContextLost => {}
+            CompositorFrameSinkClientMsg::ContextLost => {
+                on_ui_frame_sink(UiFrameSinkEvent::ContextLost);
+            }
         });
         let _ = viz.send(VizMsg::RegisterFrameSinkId(
             BROWSER_FRAME_SINK,
@@ -2904,6 +2923,8 @@ impl BrowserView {
             | ContentsEvent::TestReportDelivered { .. }
             | ContentsEvent::IdleFrameReady { .. }
             | ContentsEvent::IdleFrameFailed => Vec::new(),
+            // The `GpuHost`'s, which `BrowserWindow` takes before the view.
+            ContentsEvent::Gpu(_) => Vec::new(),
             // Latest Viz aggregated hit-test snapshot for cross-process routing.
             ContentsEvent::HitTestRegions(regions) => {
                 self.set_hit_test_regions(regions);
@@ -3799,8 +3820,9 @@ impl BrowserView {
         self.registered_hierarchy = want;
     }
 
-    /// The GPU was lost and Viz has a new one: the toolbar's tiles go on
-    /// it again. (The renderers hear of it from their own hosts.)
+    /// The toolbar's shared images are gone (Viz took a new GPU device, or
+    /// had no memory for one of them): its tiles go on again. (The
+    /// renderers hear of it by their own sinks' ends.)
     pub fn did_lose_context(&mut self) {
         self.compositor.did_lose_layer_tree_frame_sink();
         if !self.size.is_empty() {

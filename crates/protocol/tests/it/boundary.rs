@@ -27,7 +27,8 @@ use protocol::renderer::{
 };
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
-    FrameSinkId, HitTestFlags, LocalSurfaceId, Mailbox, ToSink, VizHostMsg, VizMsg,
+    CopyOutputRequestId, CopyOutputResult, FrameSinkId, GpuInfo, HitTestFlags, LocalSurfaceId,
+    Mailbox, ToSink, VizHostMsg, VizMsg,
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
@@ -73,7 +74,9 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     crosses_wire::<CompositorFrameSinkClientMsg>();
     // Viz -> browser.
     crosses::<VizHostMsg>();
-    // In-process browser <-> Viz queue (holds `#[serde(skip)]` callbacks).
+    crosses_wire::<CopyOutputRequestId>();
+    // In-process browser <-> Viz queue (holds the clients' ends, which are
+    // `#[serde(skip)]`).
     crosses::<VizMsg>();
 }
 
@@ -116,6 +119,24 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
         VizHostMsg::FrameTokenChanged(sink, 42, local_surface_id),
         VizHostMsg::AggregatedHitTestRegionListUpdated(std::sync::Arc::from([region, region])),
         VizHostMsg::BadMessage(sink),
+        VizHostMsg::CopyOutputResult(
+            CopyOutputRequestId(7),
+            Some(CopyOutputResult {
+                size: gfx::Size::new(2, 1),
+                pixels: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
+            }),
+        ),
+        VizHostMsg::CopyOutputResult(CopyOutputRequestId(8), None),
+        VizHostMsg::GpuFailed("no adapter".into()),
+        VizHostMsg::GpuInfo(GpuInfo {
+            vendor_id: 0x1002,
+            device_id: 0x150e,
+            device_string: "AMD Radeon 890M".into(),
+            driver_vendor: "radv".into(),
+            driver_version: "Mesa".into(),
+            adapter_type: "IntegratedGpu".into(),
+            backend: "Vulkan".into(),
+        }),
     ] {
         assert_eq!(round_trip(&msg), msg);
     }

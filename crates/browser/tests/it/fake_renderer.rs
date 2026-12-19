@@ -82,7 +82,6 @@ impl FakeRenderer {
             },
             RendererLauncher::Detached,
             viz,
-            None,
             partition,
             Box::new(move |_tab, event| {
                 let _ = events.lock().unwrap_or_else(|e| e.into_inner()).send(event);

@@ -18,8 +18,8 @@ use protocol::renderer::{RendererHostMsg, RendererMsg, Routed};
 use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, ToSink, VizMsg};
 
 use crate::navigation::{
-    DrivenViz, RecordingGpu, SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, next_commit,
-    next_message, tab_launched, tab_with_launcher,
+    DrivenViz, SCRIPT_ENGINES, TIMEOUT, TestTab, in_memory, next_commit, next_message,
+    tab_launched, tab_with_launcher,
 };
 
 /// Set in the test run that is to be a renderer.
@@ -397,32 +397,23 @@ fn a_document_longer_than_its_commit_carries_loads_in_a_renderer_process() {
     web_contents.shutdown();
 }
 
-/// A tab with a renderer process and a Viz that has a GPU, played by the
-/// test.
-fn tab_with_a_gpu() -> (
+/// A tab with a renderer process and a Viz played by the test.
+fn tab_in_a_process() -> (
     TestTab,
     crossbeam_channel::Receiver<browser::ContentsEvent>,
     DrivenViz,
-    Arc<RecordingGpu>,
 ) {
-    let gpu = Arc::new(RecordingGpu::default());
     let (mut web_contents, host_rx, viz_rx, begin_frames) = tab_with_launcher(
         as_a_process(),
         true,
         false,
-        Some(gpu.clone()),
         gfx::SystemColors::DEFAULT,
         Default::default(),
         browser::NEW_CONTENT_RENDERING_DELAY,
         in_memory(),
     );
     web_contents.resize(gfx::Size::new(600, 600), 1.0);
-    (
-        web_contents,
-        host_rx,
-        DrivenViz::new(viz_rx, begin_frames),
-        gpu,
-    )
+    (web_contents, host_rx, DrivenViz::new(viz_rx, begin_frames))
 }
 
 /// The tile memory the browser gives a renderer process is what its
@@ -431,7 +422,6 @@ fn tab_with_a_gpu() -> (
 /// page's background color).
 #[test]
 fn a_renderer_process_keeps_the_tile_memory_it_is_given() {
-    let gpu = Arc::new(RecordingGpu::default());
     let (mut web_contents, host_rx, viz_rx, begin_frames) =
         crate::navigation::tab_with_renderer_flags(
             as_a_process(),
@@ -451,7 +441,6 @@ fn a_renderer_process_keeps_the_tile_memory_it_is_given() {
                 parser_budget: Default::default(),
                 new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
             },
-            Some(gpu.clone()),
             in_memory(),
         );
     web_contents.resize(gfx::Size::new(600, 600), 1.0);
@@ -482,7 +471,7 @@ fn a_renderer_processs_tiles_go_to_the_gpu_in_shared_memory() {
     // the messages: each tile is drawn in shared memory the browser gave
     // the renderer when it started it, which is what Viz is handed, to
     // copy to the GPU, once.
-    let (mut web_contents, host_rx, mut viz, _gpu) = tab_with_a_gpu();
+    let (mut web_contents, host_rx, mut viz) = tab_in_a_process();
     viz.keep_pixels = true;
     web_contents.navigate(TILES);
     viz.until_loaded(&mut web_contents, &host_rx);
@@ -517,7 +506,7 @@ fn a_renderer_process_out_of_shared_memory_waits_and_is_given_more() {
     // out. It waits, asking for more, which the browser gives: later
     // tiles are in shared memory too, past what it started with, and
     // none of them in its message.
-    let (mut web_contents, host_rx, mut viz, _gpu) = tab_with_a_gpu();
+    let (mut web_contents, host_rx, mut viz) = tab_in_a_process();
     viz.keep_pixels = true;
     web_contents.resize(gfx::Size::new(1600, 1600), 1.0);
     web_contents.navigate(many_tiles());
@@ -540,16 +529,18 @@ fn a_renderer_process_out_of_shared_memory_waits_and_is_given_more() {
 
 #[test]
 fn losing_the_gpu_has_a_renderer_process_make_its_tiles_again() {
-    let (mut web_contents, host_rx, mut viz, gpu) = tab_with_a_gpu();
+    let (mut web_contents, host_rx, mut viz) = tab_in_a_process();
     web_contents.navigate(TILES);
     viz.until_loaded(&mut web_contents, &host_rx);
     viz.run_until(&mut web_contents, &host_rx, "tiles on the GPU", |viz, _| {
         !viz.shared_images.is_empty()
     });
     let before = viz.shared_images.clone();
-    // The browser is told by Viz, and tells the renderer's compositor
-    // over the channel.
-    assert_eq!(gpu.lose(), 1, "only the browser watches the GPU");
+    // Viz tells the tab's end, which tells the renderer's compositor over
+    // the channel.
+    web_contents
+        .frame_sink_client()
+        .send(protocol::viz::CompositorFrameSinkClientMsg::ContextLost);
     viz.run_until(
         &mut web_contents,
         &host_rx,
@@ -641,7 +632,6 @@ fn a_renderer_processs_frames_are_its_tabs_sinks() {
         as_a_process(),
         true,
         false,
-        None,
         gfx::SystemColors::DEFAULT,
         Default::default(),
         browser::NEW_CONTENT_RENDERING_DELAY,
@@ -989,7 +979,6 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
             launching(role),
             true,
             false,
-            None,
             gfx::SystemColors::DEFAULT,
             Default::default(),
             browser::NEW_CONTENT_RENDERING_DELAY,
@@ -1064,7 +1053,6 @@ fn a_renderer_process_sending_to_an_unknown_frame_sink_is_killed() {
         launching("an unknown frame sink"),
         true,
         false,
-        None,
         gfx::SystemColors::DEFAULT,
         Default::default(),
         browser::NEW_CONTENT_RENDERING_DELAY,

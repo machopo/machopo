@@ -45,6 +45,7 @@ mod font_data_service;
 mod frame_lifecycle;
 mod frame_tree;
 mod fullscreen;
+mod gpu_host;
 mod gpu_memory;
 mod hang_monitor;
 mod indexed_db;
@@ -80,6 +81,7 @@ pub use cookie_crypto::{
 };
 pub use dom_storage::{CommitOptions, DomStorageContext, DomStorageLimits, OpenAnswer, ToRenderer};
 pub use frame_tree::{FrameTree, FrameTreeNodeId, MAX_TAB_SRCDOC_BYTES};
+pub use gpu_host::{CopyOutputCallback, GpuHost, GpuHostEvent};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
 pub use hang_monitor::{HangTimeouts, Overdue};
 pub use navigation_controller::{

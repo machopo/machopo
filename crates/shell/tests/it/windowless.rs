@@ -3,7 +3,9 @@
 //! written for each test, with Viz's thread, its `BeginFrame`s and real
 //! time.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, unbounded};
@@ -16,7 +18,7 @@ use protocol::automation::{
 use protocol::renderer::RendererHostMsg;
 use shell::automation::{Context, Failure};
 use shell::automation_session::{AutomationSession, ClientEvent, ClientId, Input, Outbox};
-use shell::browser_view;
+use shell::browser_view::{self, UiFrameSinkEvent};
 use shell::browser_window::{self, BrowserWindow};
 use shell::omnibox::Clipboard;
 use shell::windowless::{self, Options};
@@ -462,27 +464,25 @@ impl Clipboard for NoClipboard {
     fn write(&mut self, _: &str) {}
 }
 
-/// A browser window without the platform's, for the tests that drive its
-/// session themselves.
-fn browser() -> (
+/// A browser window, what its tabs tell the embedder, and what Viz tells
+/// its own UI's sink.
+type Browser = (
     BrowserWindow,
     Receiver<(Option<TabId>, browser::ContentsEvent)>,
-    windowless::ContextLost,
-) {
+    Receiver<UiFrameSinkEvent>,
+);
+
+/// A browser window without the platform's, for the tests that drive its
+/// session themselves.
+fn browser() -> Browser {
     browser_at(1.0)
 }
 
 /// [`browser`], 400×300 physical px at `scale`.
-fn browser_at(
-    scale: f32,
-) -> (
-    BrowserWindow,
-    Receiver<(Option<TabId>, browser::ContentsEvent)>,
-    windowless::ContextLost,
-) {
+fn browser_at(scale: f32) -> Browser {
     let size = Size::new(400, 300);
     let (host_tx, host_rx) = unbounded();
-    let (browser, context_lost, _ui_begin_frame) = windowless::start(
+    let (browser, ui_frame_sink) = windowless::start(
         browser_window::Options {
             test_fonts: true,
             automation: true,
@@ -496,7 +496,7 @@ fn browser_at(
         }),
     )
     .unwrap();
-    (browser, host_rx, context_lost)
+    (browser, host_rx, ui_frame_sink)
 }
 
 fn command(id: i32, method: Method) -> Command {
@@ -535,7 +535,7 @@ fn answered(messages: &Receiver<Message>, id: i32) -> bool {
 fn waiting_for_a_load_waits_for_did_finish_load() {
     let temp = pages("load", &[("one.html", BUTTON)]);
     let dir = temp.path();
-    let (mut browser, host_rx, _context_lost) = browser();
+    let (mut browser, host_rx, _ui_frame_sink) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     let url = shell::to_url(&dir.join("one.html").to_string_lossy());
@@ -556,7 +556,7 @@ fn waiting_for_a_load_waits_for_did_finish_load() {
         assert!(!answered(&messages, 2));
         let (tab, event) = host_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut finished = false;
-        for (tab, msg) in browser.view_mut().on_contents_event(tab, event) {
+        for (tab, msg) in browser.on_contents_event(tab, event).unwrap() {
             session.on_renderer_message(tab, &msg, &mut browser);
             if matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
                 finished = true;
@@ -737,12 +737,12 @@ fn a_query_waits_for_the_input_given() {
 fn waiting_for_a_load_waits_for_the_shown_tabs() {
     let temp = pages("tab-loads", &[("one.html", BUTTON)]);
     let dir = temp.path();
-    let (mut browser, host_rx, _context_lost) = browser();
+    let (mut browser, host_rx, _ui_frame_sink) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     let until_loaded = |browser: &mut BrowserWindow, session: &mut AutomationSession, of: TabId| loop {
         let (tab, event) = host_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        for (tab, msg) in browser.view_mut().on_contents_event(tab, event) {
+        for (tab, msg) in browser.on_contents_event(tab, event).unwrap() {
             session.on_renderer_message(tab, &msg, browser);
             if tab == of && matches!(msg, RendererHostMsg::DidFinishLoad { .. }) {
                 return;
@@ -779,7 +779,7 @@ fn waiting_for_a_load_waits_for_the_shown_tabs() {
 /// 400×300 physical px window is 200×150; a size not given stays.
 #[test]
 fn the_windows_bounds_are_css_px() {
-    let (mut browser, _host_rx, _context_lost) = browser_at(2.0);
+    let (mut browser, _host_rx, _ui_frame_sink) = browser_at(2.0);
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     let window = Method::BrowserGetWindowForTarget(GetTargetInfo::default());
@@ -838,7 +838,7 @@ fn cdp_window_state_fullscreen_and_normal_bounds_roundtrip() {
     use protocol::automation::WindowState;
     use protocol::renderer::ScreenInfo;
 
-    let (mut browser, _host_rx, _context_lost) = browser_at(2.0);
+    let (mut browser, _host_rx, _ui_frame_sink) = browser_at(2.0);
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
 
@@ -1001,7 +1001,7 @@ fn cdp_window_state_fullscreen_and_normal_bounds_roundtrip() {
 fn a_renderer_gone_fails_what_waits_for_it() {
     let temp = pages("gone", &[("one.html", BUTTON)]);
     let dir = temp.path();
-    let (mut browser, _host_rx, _context_lost) = browser();
+    let (mut browser, _host_rx, _ui_frame_sink) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     let url = shell::to_url(&dir.join("one.html").to_string_lossy());
@@ -1074,7 +1074,7 @@ fn a_renderer_gone_fails_what_waits_for_it() {
 /// tab removal, without relying on a late `RendererGone`.
 #[test]
 fn closing_a_tab_fails_its_pending_waits() {
-    let (mut browser, _host_rx, _context_lost) = browser();
+    let (mut browser, _host_rx, _ui_frame_sink) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     browser.view_mut().run(browser_view::Command::NewTab);
@@ -1123,7 +1123,7 @@ fn closing_a_tab_fails_its_pending_waits() {
 /// both may be there when `drive` looks, and what it came to wins.
 #[test]
 fn what_the_runner_came_to_wins_over_its_channel_closing() {
-    let (mut browser, host_rx, context_lost) = browser();
+    let (mut browser, host_rx, ui_frame_sink) = browser();
     let (outbox, _messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     // `select!` picks among what is ready at random.
@@ -1135,8 +1135,7 @@ fn what_the_runner_came_to_wins_over_its_channel_closing() {
             &mut browser,
             &mut session,
             &host_rx,
-            &crossbeam_channel::never(),
-            &context_lost,
+            &ui_frame_sink,
             &commands,
             &crossbeam_channel::never(),
             &done,
@@ -1147,12 +1146,57 @@ fn what_the_runner_came_to_wins_over_its_channel_closing() {
     browser.shutdown();
 }
 
+/// Viz that can't draw ends the run with its error, as closing does.
+#[test]
+fn viz_that_cant_draw_ends_the_run() {
+    let (mut browser, _host_rx, ui_frame_sink) = browser();
+    let (outbox, _messages) = unbounded();
+    let mut session = AutomationSession::new(&browser, outbox);
+    let (host_tx, host_rx) = unbounded();
+    host_tx
+        .send((
+            None,
+            browser::ContentsEvent::Gpu(browser::GpuHostEvent::GpuFailed("no device".into())),
+        ))
+        .unwrap();
+    // Then nothing more: a run that went on past it ends as the renderers'
+    // messages stop.
+    drop(host_tx);
+    let (_commands_tx, commands) = unbounded();
+    let ended = windowless::drive::<()>(
+        &mut browser,
+        &mut session,
+        &host_rx,
+        &ui_frame_sink,
+        &commands,
+        &crossbeam_channel::never(),
+        &crossbeam_channel::never(),
+        1.0,
+    );
+    assert!(matches!(ended, windowless::Ended::GpuFailed(error) if error == "no device"));
+    browser.shutdown();
+}
+
+/// A copy still waiting as the browser shuts down gets none then, not
+/// when the browser goes: machopo may end at once, and what the callback
+/// holds (an automation reply, the pipe's writer waiting on it) is let go.
+#[test]
+fn a_copy_waiting_at_shutdown_gets_none() {
+    let (mut browser, _host_rx, _ui_frame_sink) = browser();
+    let answered = Rc::new(Cell::new(None));
+    let into = Rc::clone(&answered);
+    browser.request_copy_of_output(move |copy| into.set(Some(copy.is_none())));
+    assert_eq!(answered.get(), None);
+    browser.shutdown();
+    assert_eq!(answered.get(), Some(true));
+}
+
 /// A remote debugging client of a window a person uses (no driver): the
 /// browser's methods are there, the `Machopo` domain isn't; one that has gone
 /// takes its sessions with it.
 #[test]
 fn without_a_driver_there_is_no_machopo_domain() {
-    let (mut browser, _host_rx, _context_lost) = browser();
+    let (mut browser, _host_rx, _ui_frame_sink) = browser();
     let mut session = AutomationSession::for_remote_debugging(&browser);
     let connect = |session: &mut AutomationSession, browser: &mut BrowserWindow| {
         let (outbox, messages) = unbounded::<Message>();
@@ -1245,7 +1289,7 @@ fn without_a_driver_there_is_no_machopo_domain() {
 /// renderer is not to be trusted).
 #[test]
 fn a_renderers_devtools_messages_are_checked() {
-    let (mut browser, _host_rx, _context_lost) = browser();
+    let (mut browser, _host_rx, _ui_frame_sink) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     let attach = Method::TargetAttachToTarget(AttachToTarget {
@@ -1443,7 +1487,7 @@ fn window_block_popups_setting_controls_unprompted_popups() {
 /// root went as the request came) fails, as one whose target closed.
 #[test]
 fn a_screenshot_whose_frame_is_let_go_fails() {
-    let (mut browser, _host_rx, _context_lost) = browser();
+    let (mut browser, _host_rx, _ui_frame_sink) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     let attach = Method::TargetAttachToTarget(AttachToTarget {
@@ -1484,7 +1528,7 @@ fn a_command_passed_to_the_renderer_is_answered_once() {
         Disconnect,
         Wait,
     }
-    let (mut browser, host_rx, _context_lost) = browser();
+    let (mut browser, host_rx, _ui_frame_sink) = browser();
     let mut session = AutomationSession::new(&browser, Outbox::new(|_| true));
     let target_id = session.target_id(TabId(0)).expect("the tab is seen");
     let evaluate = |id, session_id: &str| Command {
@@ -1567,7 +1611,7 @@ fn a_command_passed_to_the_renderer_is_answered_once() {
             {
                 session.on_contents_event(tab, &event, &mut browser);
             }
-            for (tab, msg) in browser.view_mut().on_contents_event(tab, event) {
+            for (tab, msg) in browser.on_contents_event(tab, event).unwrap() {
                 if is_reply && then != Then::Wait {
                     assert!(
                         !matches!(
@@ -1617,7 +1661,7 @@ fn a_command_passed_to_the_renderer_is_answered_once() {
 /// its answer was longer than a message may be.
 #[test]
 fn a_webdriver_command_the_renderer_fails_is_answered_so() {
-    let (mut browser, _host_rx, _context_lost) = browser();
+    let (mut browser, _host_rx, _ui_frame_sink) = browser();
     let (outbox, messages) = unbounded();
     let mut session = AutomationSession::new(&browser, outbox);
     let query = Method::MachopoQueryElement(QueryElement {

@@ -24,9 +24,9 @@ use protocol::TabId;
 use protocol::automation::{Message, WindowState};
 use protocol::input::{MouseButton, ScrollDelta, WheelPhase};
 use protocol::renderer::CursorType;
-use protocol::viz::{ContextLostObserver, ContextProvider, DisplayMsg, VizMsg};
+use protocol::viz::{DisplayMsg, VizMsg};
 use shell::automation_session::{AutomationSession, ClientEvent, Input, Reply};
-use shell::browser_view::Command;
+use shell::browser_view::{Command, UiFrameSinkEvent};
 use shell::browser_window::{
     self, BrowserWindow, FullscreenLatch, FullscreenSyncAction, RedrawGate,
 };
@@ -57,8 +57,8 @@ enum ShellEvent {
     /// Viz issued a `BeginFrame` for `BROWSER_FRAME_SINK`: flush coalesced
     /// interactive window/sidebar resizes and tick resize backpressure.
     UiBeginFrame,
-    /// The GPU was lost, and Viz has a new one: the toolbar's tiles go on
-    /// it again.
+    /// The toolbar's shared images are gone (Viz took a new GPU device, or
+    /// had no memory for one of them): its tiles go on again.
     ContextLost,
     /// Viz asks for a new surface for the window (only the thread that
     /// made the window can make one).
@@ -71,9 +71,6 @@ enum ShellEvent {
     DevTools(ClientEvent),
     /// SIGTERM, SIGINT or SIGHUP: machopo ends as when the window closes.
     Signal,
-    /// Viz has no GPU device that draws: machopo ends as when the window
-    /// closes, with an error.
-    GpuFailed(String),
 }
 
 /// The window's half of a run that drives it (`machopo
@@ -107,16 +104,6 @@ fn is_input(event: &WindowEvent) -> bool {
     )
 }
 
-/// Tells the UI thread the GPU was lost (Chromium's `ui::Compositor` hears
-/// it through its `LayerTreeFrameSink`).
-struct ToolbarContextLost(EventLoopProxy<ShellEvent>);
-
-impl ContextLostObserver for ToolbarContextLost {
-    fn on_context_lost(&self) {
-        let _ = self.0.send_event(ShellEvent::ContextLost);
-    }
-}
-
 /// The OS clipboard through `arboard`; without one (no display server),
 /// copying and pasting do nothing.
 struct SystemClipboard(Option<arboard::Clipboard>);
@@ -139,8 +126,6 @@ impl Clipboard for SystemClipboard {
 struct Running {
     window: Arc<Window>,
     browser: BrowserWindow,
-    /// Told while the window lives.
-    _context_lost: Arc<dyn ContextLostObserver>,
     /// What was last applied to the window.
     cursor: CursorType,
     title: String,
@@ -603,12 +588,7 @@ impl App {
         };
 
         let proxy = self.proxy.clone();
-        let ui_begin_frame = self.proxy.clone();
-        // Tiles go straight onto the GPU Viz draws with once its device is up
-        // (Chromium's `ContextProvider` to the GPU process).
-        let shared_images = viz::GpuSharedImages::new();
-        let failed = self.proxy.clone();
-        let gpu: Arc<dyn ContextProvider> = shared_images.clone();
+        let ui_frame_sink = self.proxy.clone();
         let clipboard = arboard::Clipboard::new()
             .map_err(|err| tracing::warn!(%err, "no clipboard"))
             .ok();
@@ -633,21 +613,19 @@ impl App {
             },
             size,
             scale,
-            Some(gpu.clone()),
             vsync,
-            move || {
-                viz::WgpuRenderer::with_presenter(presenter, shared_images).map(|renderer| {
-                    renderer.on_failure(move |error| {
-                        let _ = failed.send_event(ShellEvent::GpuFailed(error));
-                    })
-                })
-            },
+            // Tiles go straight onto the GPU Viz draws with once its device
+            // is up (Chromium's shared images).
+            move || viz::WgpuRenderer::with_presenter(presenter, viz::GpuSharedImages::new()),
             Box::new(SystemClipboard(clipboard)),
             Box::new(move |tab, msg| {
                 let _ = proxy.send_event(ShellEvent::FromContents(tab, Box::new(msg)));
             }),
-            Box::new(move || {
-                let _ = ui_begin_frame.send_event(ShellEvent::UiBeginFrame);
+            Box::new(move |event| {
+                let _ = ui_frame_sink.send_event(match event {
+                    UiFrameSinkEvent::BeginFrame => ShellEvent::UiBeginFrame,
+                    UiFrameSinkEvent::ContextLost => ShellEvent::ContextLost,
+                });
             }),
         )?;
         // Through the pipe the tab starts with a document, as Chrome's
@@ -662,14 +640,9 @@ impl App {
             browser.view_mut().set_color_mode(initial_mode);
             browser.view_mut().navigate(&self.initial_url);
         }
-        let context_lost: Arc<dyn ContextLostObserver> =
-            Arc::new(ToolbarContextLost(self.proxy.clone()));
-        gpu.add_context_lost_observer(Arc::downgrade(&context_lost));
-
         let mut running = Running {
             window,
             browser,
-            _context_lost: context_lost,
             cursor: CursorType::Pointer,
             title: String::new(),
             ime: None,
@@ -1181,10 +1154,6 @@ impl ApplicationHandler<ShellEvent> for App {
             }
             return self.exit(event_loop);
         }
-        if let ShellEvent::GpuFailed(error) = event {
-            self.error = Some(devtools_pipe_handler::gpu_failed(&error));
-            return self.exit(event_loop);
-        }
         let Some(running) = &mut self.running else {
             return;
         };
@@ -1198,7 +1167,13 @@ impl ApplicationHandler<ShellEvent> for App {
                 {
                     session.on_contents_event(tab, &event, &mut running.browser);
                 }
-                running.browser.view_mut().on_contents_event(tab, event)
+                match running.browser.on_contents_event(tab, event) {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        self.error = Some(devtools_pipe_handler::gpu_failed(&error));
+                        return self.exit(event_loop);
+                    }
+                }
             }
             ShellEvent::UiBeginFrame => {
                 running.browser.on_ui_begin_frame();
@@ -1244,7 +1219,7 @@ impl ApplicationHandler<ShellEvent> for App {
                 }
                 return self.exit(event_loop);
             }
-            ShellEvent::Signal | ShellEvent::GpuFailed(_) => return,
+            ShellEvent::Signal => return,
             ShellEvent::DevTools(event) => {
                 let Some(session) = self.session.as_mut() else {
                     return;

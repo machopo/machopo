@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
@@ -21,7 +21,7 @@ use gfx::Size;
 use protocol::input::InputEvent;
 use protocol::renderer::RendererHostMsg;
 use protocol::viz::{
-    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, ContextProvider, CopyOutputRequest,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
     FrameSinkClient, VizHostMsg, VizMsg,
 };
 use protocol::{LocalFrameToken, TabId};
@@ -422,8 +422,7 @@ fn drive_with_partition(
     let mut results = None;
     // Drawn on the process's GPU device, into a texture read back at the
     // end; tiles go straight onto the device (shared images).
-    let shared_images = GpuSharedImages::new();
-    let renderer = WgpuRenderer::offscreen(viewport_size, shared_images.clone())?;
+    let renderer = WgpuRenderer::offscreen(viewport_size, GpuSharedImages::new())?;
     let (events_tx, events) = unbounded::<Event>();
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let forward = {
@@ -448,7 +447,6 @@ fn drive_with_partition(
         ..network
     };
     let launcher = launcher.unwrap_or(browser::RendererLauncher::InProcess(script_engine));
-    let gpu = Some(shared_images as Arc<dyn ContextProvider>);
     let partition = StoragePartition::new(profile, network)
         .map_err(|e| format!("failed to start the storage and the network service: {e}"))?;
     setup_partition(&partition);
@@ -481,7 +479,6 @@ fn drive_with_partition(
         },
         launcher,
         viz_tx,
-        gpu,
         partition,
         Box::new(move |_tab, event| {
             let _ = events_tx.send(match event {
@@ -578,7 +575,7 @@ fn drive_with_partition(
     // the first frame read back as it is drawn.
     let mut drawn_tokens = Vec::new();
     let mut load_token = None;
-    let first_copy = Arc::new(Mutex::new(None));
+    let mut first_copy = None;
     let started = Instant::now();
     let mut first_drawn_after = None;
     // Once the loaded page is drawn: the input goes out, and then every ack,
@@ -630,10 +627,11 @@ fn drive_with_partition(
                     activated,
                     root_sink,
                     &viz_host,
+                    &clients,
                     &mut display,
                     |regions| web_contents.set_hit_test_regions(regions),
                     &mut frames_drawn,
-                    &first_copy,
+                    &mut first_copy,
                     &mut drawn_token,
                     &mut drawn_tokens,
                     &mut first_drawn_after,
@@ -756,10 +754,11 @@ fn drive_with_partition(
                     activated,
                     root_sink,
                     &viz_host,
+                    &clients,
                     &mut display,
                     |regions| web_contents.set_hit_test_regions(regions),
                     &mut frames_drawn,
-                    &first_copy,
+                    &mut first_copy,
                     &mut drawn_token,
                     &mut drawn_tokens,
                     &mut first_drawn_after,
@@ -811,10 +810,11 @@ fn drive_with_partition(
                     activated,
                     root_sink,
                     &viz_host,
+                    &clients,
                     &mut display,
                     |regions| web_contents.set_hit_test_regions(regions),
                     &mut frames_drawn,
-                    &first_copy,
+                    &mut first_copy,
                     &mut drawn_token,
                     &mut drawn_tokens,
                     &mut first_drawn_after,
@@ -831,10 +831,11 @@ fn drive_with_partition(
                     activated,
                     root_sink,
                     &viz_host,
+                    &clients,
                     &mut display,
                     |regions| web_contents.set_hit_test_regions(regions),
                     &mut frames_drawn,
-                    &first_copy,
+                    &mut first_copy,
                     &mut drawn_token,
                     &mut drawn_tokens,
                     &mut first_drawn_after,
@@ -1048,22 +1049,21 @@ fn drive_with_partition(
 
     // The last frame drawn, drawn again and read back; transparent if
     // there was none.
-    let copy = Arc::new(Mutex::new(None));
-    let into = copy.clone();
-    display.request_copy_of_output(CopyOutputRequest::new(move |result| {
-        *into.lock().unwrap_or_else(|e| e.into_inner()) = result;
-    }));
+    display.request_copy_of_output(LAST_COPY);
     display.draw_and_swap();
-    let copied = copy.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut copied = None;
+    for (request, copy) in display.take_copy_results() {
+        match request {
+            FIRST_COPY => first_copy = copy,
+            _ => copied = copy,
+        }
+    }
     let (size, pixels) = match copied {
-        Some(copied) => (copied.size, copied.pixels),
+        Some(copied) => (copied.size, copied.pixels.into()),
         None => (viewport_size, vec![0; transparent_len(viewport_size)]),
     };
     let first_pixels = first_copy
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .map(|copied| copied.pixels)
+        .map(|copied| copied.pixels.into())
         .unwrap_or_default();
     let frames_drawn_after_load = load_token.map_or(0, |load| {
         drawn_tokens.iter().filter(|&&token| token > load).count()
@@ -1098,14 +1098,22 @@ fn create_shared_image<R: viz::DirectRenderer>(
     display.flush_shared_images();
     // The buffer is the renderer's again.
     drop(pixels);
-    let client = clients.get(&sink);
-    if let Some(client) = client {
+    if let Some(client) = clients.get(&sink) {
         client.send(CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
             mailbox,
         ));
     }
-    tell_the_browser(viz_host, tell.tell(sink, client));
+    let process = display.sinks_in_process_of(sink);
+    tell_the_browser(
+        viz_host,
+        tell.tell(sink, process.filter_map(|s| clients.get(&s))),
+    );
 }
+
+/// The copy of the first frame that shows the page drawn, as it is drawn.
+const FIRST_COPY: CopyOutputRequestId = CopyOutputRequestId(1);
+/// The copy of the last frame drawn, drawn again.
+const LAST_COPY: CopyOutputRequestId = CopyOutputRequestId(2);
 
 /// `client`'s `BeginFrame`s, as the `BeginFrameSource` sends them.
 fn begin_frames_to(client: FrameSinkClient) -> viz::BeginFrameClient {
@@ -1125,6 +1133,8 @@ fn tell_the_browser(viz_host: &Sender<Event>, told: impl IntoIterator<Item = Viz
 
 /// Delivers surface-activation callbacks, draws when `display.needs_draw()`,
 /// and advances `drawn_token` strictly when the main root sink activated.
+/// A new GPU device the draw took is every client's context lost, as Viz's
+/// thread tells them.
 #[expect(
     clippy::too_many_arguments,
     reason = "borrows headless loop bookkeeping directly without extra allocation"
@@ -1133,10 +1143,11 @@ fn apply_headless_activated<R: viz::DirectRenderer>(
     told: Vec<VizHostMsg>,
     root_sink: protocol::viz::FrameSinkId,
     viz_host: &Sender<Event>,
+    clients: &HashMap<protocol::viz::FrameSinkId, FrameSinkClient>,
     display: &mut Display<R>,
     mut set_hit_test: impl FnMut(Arc<[protocol::viz::AggregatedHitTestRegion]>),
     frames_drawn: &mut usize,
-    first_copy: &Arc<Mutex<Option<protocol::viz::CopyOutputResult>>>,
+    first_copy: &mut Option<CopyOutputResult>,
     drawn_token: &mut Option<u64>,
     drawn_tokens: &mut Vec<u64>,
     first_drawn_after: &mut Option<Duration>,
@@ -1149,12 +1160,18 @@ fn apply_headless_activated<R: viz::DirectRenderer>(
     });
     tell_the_browser(viz_host, told);
     if *frames_drawn == 0 && root_activated_token.is_some() && display.needs_draw() {
-        let into = first_copy.clone();
-        display.request_copy_of_output(CopyOutputRequest::new(move |result| {
-            *into.lock().unwrap_or_else(|e| e.into_inner()) = result;
-        }));
+        display.request_copy_of_output(FIRST_COPY);
     }
     if display.needs_draw() && display.draw_and_swap() {
+        // The only copies asked for while the page loads.
+        for (_, copy) in display.take_copy_results() {
+            *first_copy = copy;
+        }
+        if display.took_new_device() {
+            for client in clients.values() {
+                client.send(CompositorFrameSinkClientMsg::ContextLost);
+            }
+        }
         if let Some(regions) = display.hit_test_regions() {
             set_hit_test(Arc::clone(regions));
         }
@@ -1214,6 +1231,8 @@ fn transparent_len(size: Size) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use gfx::{Color, RectF};
     use protocol::viz::{
@@ -1248,12 +1267,18 @@ mod tests {
             .collect()
     }
 
+    #[derive(Default)]
     struct CopyingRenderer {
         draws: usize,
+        /// Whether the draw took a new GPU device.
+        new_device: bool,
     }
 
     impl viz::DirectRenderer for CopyingRenderer {
         fn resize(&mut self, _: Size) {}
+        fn took_new_device(&mut self) -> bool {
+            std::mem::take(&mut self.new_device)
+        }
         fn draw_frame(&mut self, _: &viz::AggregatedFrame<'_>) {
             self.draws = self.draws.saturating_add(1);
         }
@@ -1264,7 +1289,7 @@ mod tests {
             self.draws = self.draws.saturating_add(1);
             Ok(CopyOutputResult {
                 size: Size::new(1, 1),
-                pixels: frame.background_color.premultiplied().to_vec(),
+                pixels: frame.background_color.premultiplied().to_vec().into(),
             })
         }
         fn create_shared_image(
@@ -1290,7 +1315,7 @@ mod tests {
             client_id: 2,
             sink_id: 1,
         };
-        let mut display = Display::new(CopyingRenderer { draws: 0 }, root);
+        let mut display = Display::new(CopyingRenderer::default(), root);
         display.add_frame_sink(root, ChildProcessId(1));
         display.add_frame_sink(child, ChildProcessId(2));
         display.set_shared_image_limits(protocol::viz::SharedImageLimits {
@@ -1413,7 +1438,7 @@ mod tests {
                 }
             };
 
-        let mut display = Display::new(CopyingRenderer { draws: 0 }, root);
+        let mut display = Display::new(CopyingRenderer::default(), root);
         display.add_frame_sink(child, ChildProcessId(2));
         display.register_frame_sink_hierarchy(root, child);
 
@@ -1433,8 +1458,19 @@ mod tests {
                 .count()
         };
         let mut frames_drawn = 0;
-        let first_copy = Arc::new(Mutex::new(None));
+        let mut first_copy = None;
         let mut drawn_token = None;
+        // What each client heard of its context, as Viz tells it.
+        let lost = Arc::new(Mutex::new(Vec::new()));
+        let client = |sink: FrameSinkId| {
+            let lost = Arc::clone(&lost);
+            FrameSinkClient::new(move |msg| {
+                if msg == CompositorFrameSinkClientMsg::ContextLost {
+                    lost.lock().unwrap().push(sink);
+                }
+            })
+        };
+        let clients = HashMap::from([(root, client(root)), (child, client(child))]);
         let mut drawn_tokens = Vec::new();
         let mut first_drawn_after = None;
         let started = Instant::now();
@@ -1448,15 +1484,16 @@ mod tests {
             make_frame(10, Some(child_v1), 4, Some(child_v1)),
         );
         display.set_needs_draw();
-        let premature_copy = Arc::new(Mutex::new(None));
+        let mut premature_copy = None;
         apply_headless_activated(
             act,
             root,
             &viz_host,
+            &clients,
             &mut display,
             |_| {},
             &mut frames_drawn,
-            &premature_copy,
+            &mut premature_copy,
             &mut drawn_token,
             &mut drawn_tokens,
             &mut first_drawn_after,
@@ -1467,7 +1504,7 @@ mod tests {
         assert_eq!(frames_drawn, 0);
         assert!(tokens_of(&told, root).is_empty());
         assert_eq!(firsts_of(&told, root), 0);
-        assert!(premature_copy.lock().unwrap().is_none());
+        assert!(premature_copy.is_none());
 
         // 2. Child submits child_v1: cascades root activation, draws once, captures first_copy, advances drawn_token.
         let act =
@@ -1476,17 +1513,18 @@ mod tests {
             act,
             root,
             &viz_host,
+            &clients,
             &mut display,
             |_| {},
             &mut frames_drawn,
-            &first_copy,
+            &mut first_copy,
             &mut drawn_token,
             &mut drawn_tokens,
             &mut first_drawn_after,
             started,
         );
         assert!(
-            premature_copy.lock().unwrap().is_none(),
+            premature_copy.is_none(),
             "first_copy must not have been queued before root activated"
         );
         assert_eq!(drawn_token, Some(10));
@@ -1496,19 +1534,25 @@ mod tests {
         assert_eq!(tokens_of(&told, root), vec![10]);
         assert_eq!(tokens_of(&told, child), vec![20]);
         assert_eq!(firsts_of(&told, root), 1);
-        assert!(first_copy.lock().unwrap().is_some());
+        assert!(first_copy.is_some());
 
-        // 3. Child submits an independent update (token 21): draws updated output, does NOT touch root drawn_token.
+        assert!(lost.lock().unwrap().is_empty());
+
+        // 3. Child submits an independent update (token 21): draws updated
+        //    output, does NOT touch root drawn_token. The draw takes a new
+        //    GPU device: every client is told.
+        display.renderer_mut().new_device = true;
         let act =
             display.submit_compositor_frame(child, lsid(1, 0x22), make_frame(21, None, 0, None));
         apply_headless_activated(
             act,
             root,
             &viz_host,
+            &clients,
             &mut display,
             |_| {},
             &mut frames_drawn,
-            &first_copy,
+            &mut first_copy,
             &mut drawn_token,
             &mut drawn_tokens,
             &mut first_drawn_after,
@@ -1517,6 +1561,9 @@ mod tests {
         assert_eq!(display.renderer().draws, 2);
         assert_eq!(drawn_token, Some(10));
         assert_eq!(frames_drawn, 1);
+        let mut lost_by = lost.lock().unwrap().clone();
+        lost_by.sort_by_key(|sink| sink.client_id);
+        assert_eq!(lost_by, [root, child]);
         told.extend(heard(&host));
         assert_eq!(tokens_of(&told, child), vec![20, 21]);
 
@@ -1537,10 +1584,11 @@ mod tests {
             expired,
             root,
             &viz_host,
+            &clients,
             &mut display,
             |_| {},
             &mut frames_drawn,
-            &first_copy,
+            &mut first_copy,
             &mut drawn_token,
             &mut drawn_tokens,
             &mut first_drawn_after,

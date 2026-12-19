@@ -447,7 +447,6 @@ impl TabFactory for TestTabs {
             self.flags.clone(),
             self.launcher.clone(),
             self.viz.clone(),
-            None,
             self.partition.clone(),
             Box::new(move |tab, ev| {
                 let _ = host.send((tab, ev));

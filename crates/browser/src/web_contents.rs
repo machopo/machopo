@@ -23,9 +23,8 @@ use protocol::renderer::{
 };
 use protocol::request::{RequestFailure, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
-    AggregatedHitTestRegion, ChildProcessId, ContextProvider, DisplayMsg, EmbedToken,
-    FrameSinkClient, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
-    SurfaceRange, VizHostMsg, VizMsg,
+    AggregatedHitTestRegion, ChildProcessId, DisplayMsg, EmbedToken, FrameSinkClient, FrameSinkId,
+    LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId, SurfaceRange, VizHostMsg, VizMsg,
 };
 use protocol::{
     DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
@@ -46,6 +45,7 @@ use crate::frame_tree::{
     RemoteFrameProxy,
 };
 use crate::fullscreen::{FullscreenAction, FullscreenCoordinator, FullscreenTransition};
+use crate::gpu_host::GpuHostEvent;
 use crate::hang_monitor::Overdue;
 use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter};
 use crate::navigation_controller::{
@@ -238,6 +238,9 @@ pub enum ContentsEvent {
     /// Viz published a fresh aggregated hit-test snapshot for the display tree
     /// ([`viz_host_event`]).
     HitTestRegions(Arc<[AggregatedHitTestRegion]>),
+    /// What Viz told of no tab, for the embedder's
+    /// [`GpuHost`](crate::GpuHost) ([`viz_host_event`]).
+    Gpu(GpuHostEvent),
     /// Sequential focus traversal (`Tab` / `Shift+Tab`) ran past the last (or
     /// first, `reverse`) focusable element of the entire tab's frame tree:
     /// the embedder should return focus to browser chrome (`TakeFocus`).
@@ -311,7 +314,9 @@ fn tab_of_frame_sink(sink: FrameSinkId) -> Option<TabId> {
 /// the tab whose sink it names, which takes it on its UI thread as its own
 /// only if the sink is still one of its renderers' (Viz may tell of a sink
 /// the tab has let go). The browser's own sink has no one to hear of it.
-/// Called where Viz's way to the browser posts to the UI thread.
+/// What is of no sink is the embedder's: hit-test regions, and what goes
+/// to its [`GpuHost`](crate::GpuHost). Called where Viz's way to the browser posts to the
+/// UI thread.
 pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)> {
     match msg {
         VizHostMsg::FirstSurfaceActivation(sink) => Some((
@@ -329,6 +334,14 @@ pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)>
             Some(tab_of_frame_sink(sink)?),
             ContentsEvent::FrameSinkBadMessage(sink),
         )),
+        VizHostMsg::CopyOutputResult(request, copy) => Some((
+            None,
+            ContentsEvent::Gpu(GpuHostEvent::CopyOutputResult(request, copy)),
+        )),
+        VizHostMsg::GpuFailed(error) => {
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuFailed(error))))
+        }
+        VizHostMsg::GpuInfo(info) => Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuInfo(info)))),
     }
 }
 
@@ -1024,7 +1037,6 @@ fn is_local_scheme(url: &str) -> bool {
 struct Launch {
     flags: RendererFlags,
     launcher: RendererLauncher,
-    gpu: Option<Arc<dyn ContextProvider>>,
     /// Every renderer's messages, and every navigation's events, go here.
     on_event: Arc<Mutex<ContentsEventCallback>>,
 }
@@ -1040,7 +1052,6 @@ impl Launch {
             self.flags.clone(),
             &self.launcher,
             viz.clone(),
-            self.gpu.clone(),
             partition.clone(),
             Box::new(move |renderer, msg| {
                 let on_event = on_event.lock().unwrap_or_else(|e| e.into_inner());
@@ -1586,22 +1597,13 @@ pub struct BlockedPopup {
 pub const MAX_TITLE_CHARS: usize = protocol::MAX_TITLE_UTF16_UNITS;
 
 impl WebContents {
-    /// `gpu` is the GPU Viz draws with, the renderer's tiles' shared
-    /// images on it: the renderer is told when it is lost (with `None`,
-    /// never).
-    ///
     /// Creates a tab in a new, independent [`BrowsingInstanceId`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "creating a tab takes its host table, flags, launcher, viz, gpu, storage, and callback"
-    )]
     pub fn new(
         tab: TabId,
         hosts: &mut RenderProcessHosts,
         flags: RendererFlags,
         launcher: RendererLauncher,
         viz: Sender<VizMsg>,
-        gpu: Option<Arc<dyn ContextProvider>>,
         partition: StoragePartition,
         on_event: ContentsEventCallback,
     ) -> std::io::Result<Self> {
@@ -1612,7 +1614,6 @@ impl WebContents {
             flags,
             launcher,
             viz,
-            gpu,
             partition,
             on_event,
         )
@@ -1623,7 +1624,7 @@ impl WebContents {
     /// script engine) share that `RenderProcessHost`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "creating a tab takes its host table, browsing instance, flags, launcher, viz, gpu, storage, and callback"
+        reason = "creating a tab takes its host table, browsing instance, flags, launcher, viz, storage, and callback"
     )]
     pub fn new_in_browsing_instance(
         tab: TabId,
@@ -1632,7 +1633,6 @@ impl WebContents {
         flags: RendererFlags,
         launcher: RendererLauncher,
         viz: Sender<VizMsg>,
-        gpu: Option<Arc<dyn ContextProvider>>,
         partition: StoragePartition,
         on_event: ContentsEventCallback,
     ) -> std::io::Result<Self> {
@@ -1655,7 +1655,6 @@ impl WebContents {
         let launch = Launch {
             flags,
             launcher,
-            gpu,
             on_event: Arc::new(Mutex::new(on_event)),
         };
         let process = launch.process(&viz, &partition)?;
@@ -1901,7 +1900,6 @@ impl WebContents {
         let launch = Launch {
             flags,
             launcher,
-            gpu: opener.launch.gpu.clone(),
             on_event: Arc::new(Mutex::new(on_event)),
         };
         let contents = Self {
@@ -7106,7 +7104,8 @@ impl WebContents {
             | ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. }
             | ContentsEvent::NavigationAborted { .. }
-            | ContentsEvent::CspViolation { .. } => {}
+            | ContentsEvent::CspViolation { .. }
+            | ContentsEvent::Gpu(_) => {}
         }
     }
 
@@ -13708,7 +13707,6 @@ mod tests {
             flags,
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(move |_, event| {
                 let _ = events_tx.send(event);
@@ -14147,7 +14145,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx.clone(),
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -14324,7 +14321,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -14401,7 +14397,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -14478,7 +14473,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -14665,7 +14659,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -14792,7 +14785,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -14865,7 +14857,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -15195,7 +15186,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -15274,7 +15264,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -15386,7 +15375,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -15460,7 +15448,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -15738,7 +15725,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -15849,7 +15835,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -15944,7 +15929,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -16172,7 +16156,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -16288,7 +16271,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -16402,7 +16384,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -17440,7 +17421,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
@@ -17480,8 +17460,8 @@ mod tests {
     }
 
     /// What Viz tells the browser of a sink goes to the tab whose sink it
-    /// is; of the browser's own sink, to no one; hit-test regions, to the
-    /// embedder.
+    /// is; of the browser's own sink, to no one; hit-test regions, and
+    /// copies and its GPU (the `GpuHost`'s), to the embedder.
     #[test]
     fn what_viz_tells_the_browser_goes_to_the_tab_whose_sink_it_names() {
         let tab = TabId(7);
@@ -17507,6 +17487,23 @@ mod tests {
         assert!(matches!(
             viz_host_event(VizHostMsg::AggregatedHitTestRegionListUpdated(regions)),
             Some((None, ContentsEvent::HitTestRegions(_)))
+        ));
+        let request = protocol::viz::CopyOutputRequestId(4);
+        assert!(matches!(
+            viz_host_event(VizHostMsg::CopyOutputResult(request, None)),
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::CopyOutputResult(r, None)))) if r == request
+        ));
+        assert!(matches!(
+            viz_host_event(VizHostMsg::GpuFailed("lost".into())),
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuFailed(e)))) if e == "lost"
+        ));
+        let info = protocol::viz::GpuInfo {
+            device_id: 9,
+            ..Default::default()
+        };
+        assert!(matches!(
+            viz_host_event(VizHostMsg::GpuInfo(info.clone())),
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuInfo(i)))) if i == info
         ));
         let browsers = FrameSinkId {
             client_id: 0,
@@ -17584,7 +17581,6 @@ mod tests {
             test_flags(),
             RendererLauncher::Detached,
             viz_tx,
-            None,
             test_partition(),
             Box::new(|_, _| {}),
         )
