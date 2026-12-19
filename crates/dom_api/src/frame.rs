@@ -222,6 +222,9 @@ pub enum FrameRequest {
 /// a script runs after the iframes before it in tree order got their
 /// browsing contexts.
 pub fn update_elements<H: FrameHost>(host: &mut H) {
+    // What realms compile strings by, before a script of the steps below
+    // runs.
+    update_code_generation(host);
     // The policies `<meta>`s gave documents, before the navigations and
     // workers the steps below start, which inherit them from the browser.
     for added in host.mutate(|cx| cx.take_added_content_security_policies()) {
@@ -263,6 +266,21 @@ pub fn update_elements<H: FrameHost>(host: &mut H) {
     // The navigations script asked for: the host's (a fragment's
     // `popstate` first).
     crate::history::update_navigations(host);
+    // And the policies the new frames' documents inherited.
+    update_code_generation(host);
+}
+
+/// The realms of the documents whose policies began or ceased to refuse
+/// strings compiled as script told so (Blink tells the realm as the policy
+/// comes, `ContentSecurityPolicy::ApplyPolicySideEffectsToDelegate`; the
+/// DOM's operation can't reach the engine): before script runs again.
+fn update_code_generation<H: FrameHost>(host: &mut H) {
+    for document in host.mutate(|cx| cx.take_code_generation_changes()) {
+        let document = host.read(|cx| cx.node_by_id(document).map(|document| cx.root(document)));
+        if let Some(document) = document {
+            host.code_generation_changed(&document);
+        }
+    }
 }
 
 fn update_element_changes<H: FrameHost>(host: &mut H) {

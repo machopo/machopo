@@ -2353,6 +2353,9 @@ impl ScriptEngine for V8Engine {
                 if dom.console_notes_unplaced() {
                     dom.place_console_notes(None);
                 }
+                if dom.csp_violations_unplaced() {
+                    dom.mutate(|cx| cx.place_csp_violations(None));
+                }
             }
         });
     }

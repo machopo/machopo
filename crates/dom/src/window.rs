@@ -1759,14 +1759,27 @@ impl<'gc> Cx<'_, 'gc> {
         })
     }
 
-    /// Sets `document`'s Content Security Policies.
+    /// Sets `document`'s Content Security Policies: if they refuse strings
+    /// compiled as script now and didn't, or the other way, its realm is to
+    /// be told (`Cx::take_code_generation_changes`).
     pub fn set_document_content_security_policies(
         &self,
         document: NodeRef<'gc>,
         policies: Arc<[site::csp::Policy]>,
     ) {
+        let refuses = |policies: &[site::csp::Policy]| {
+            site::csp::refuses_eval(policies, site::csp::EvalKind::Script)
+        };
         let data = self.ensure_document_data(document);
-        *data.into_ref().content_security_policies.get().borrow_mut() = policies;
+        let changed = {
+            let mut current = data.into_ref().content_security_policies.get().borrow_mut();
+            let refused = refuses(&current);
+            *current = policies;
+            refuses(&current) != refused
+        };
+        if changed {
+            self.code_generation_changed(document);
+        }
     }
 
     /// Whether `feature` is enabled in `document`'s Permissions Policy without

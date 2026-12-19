@@ -107,6 +107,10 @@ impl dom_api::FrameHost for Host<'_, '_, '_, '_> {
     fn script_on_stack(&mut self) -> bool {
         crate::frames::script_on_stack(self.scope)
     }
+
+    fn code_generation_changed(&mut self, document: &dom::NodeRoot) {
+        crate::conditional_features::code_generation_changed(self.scope, document);
+    }
 }
 
 impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
@@ -2157,7 +2161,7 @@ pub(crate) fn call_timer(
         // A string: HTML's timer task runs it as a classic script without
         // a URL (Blink's `ScheduledAction`: its stack says `<anonymous>`),
         // what it throws reported as its document's (its arguments
-        // ignored).
+        // ignored: they hold the options of the script that made it).
         Err(_) => {
             let scope = scope.scope();
             let url = url.map_or_else(|| "about:blank".to_owned(), |url| url.to_string());
@@ -2166,11 +2170,21 @@ pub(crate) fn call_timer(
                 return;
             };
             let name = v8::String::empty(scope);
-            // What an `import()` in it resolves against: its document's base
-            // URL (HTML's settings object's API base URL).
-            let options = base_url
-                .as_ref()
-                .map(|base| bindings::script_options(scope, base.as_str(), Some("same-origin")));
+            // What an `import()` in it is fetched with (HTML's timer
+            // initialization steps): the options and base URL of the
+            // script that made it, not parser-inserted; else the default
+            // classic script's and its document's base URL (the settings
+            // object's API base URL). Blink's has the default and no
+            // base URL (crbug.com/1133238).
+            let made_by = arguments.and_then(|arguments| {
+                let options = v8::Local::<v8::Array>::try_from(arguments).ok()?;
+                timer_script_options(scope, options, base_url.as_ref())
+            });
+            let options = made_by.or_else(|| {
+                base_url.as_ref().and_then(|base| {
+                    bindings::script_options(scope, base.as_str(), Some("same-origin"))
+                })
+            });
             let origin = v8::ScriptOrigin::new(
                 scope,
                 name.into(),
@@ -2182,7 +2196,7 @@ pub(crate) fn call_timer(
                 false,
                 false,
                 false,
-                options.flatten(),
+                options,
             );
             let ran = v8::Script::compile(scope, source, Some(&origin))
                 .and_then(|script| script.run(scope));
@@ -2191,6 +2205,68 @@ pub(crate) fn call_timer(
             }
         }
     }
+}
+
+/// The fetch options of the script running (its host-defined options), as
+/// a string timer keeps them for its own script: its base URL, credentials
+/// mode, referrer policy and nonce, strings (empty for none). None with no
+/// script running, or one with no options (an event handler's).
+pub(crate) fn calling_script_options<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+) -> Option<v8::Local<'s, v8::Array>> {
+    let scope = scope.scope();
+    let options = scope.get_current_host_defined_options()?;
+    let base_url = bindings::referrer_base_url(scope, options)?;
+    let credentials = bindings::referrer_credentials(scope, options).unwrap_or_default();
+    let policy = bindings::referrer_policy(scope, options).unwrap_or_default();
+    let (nonce, _) = bindings::referrer_fetch_metadata(scope, options);
+    let values: Vec<v8::Local<'s, v8::Value>> = [base_url, credentials, policy, nonce]
+        .iter()
+        .map(|value| v8::String::new(scope, value).map(Into::into))
+        .collect::<Option<_>>()?;
+    Some(v8::Array::new_with_elements(scope, &values))
+}
+
+/// A string timer's script options of `kept` (`calling_script_options`):
+/// the script's base URL (`base_url`, its document's, if it had none),
+/// credentials mode (`same-origin`, the default classic script's, if
+/// none), referrer policy and nonce; not parser-inserted.
+fn timer_script_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    kept: v8::Local<'s, v8::Array>,
+    base_url: Option<&url::Url>,
+) -> Option<v8::Local<'s, v8::Data>> {
+    let mut read = (0..4).map(|index| {
+        kept.get_index(scope, index)
+            .map(|value| value.to_rust_string_lossy(scope))
+            .unwrap_or_default()
+    });
+    let (base, credentials, policy, nonce) = (
+        read.next().unwrap_or_default(),
+        read.next().unwrap_or_default(),
+        read.next().unwrap_or_default(),
+        read.next().unwrap_or_default(),
+    );
+    let base = if base.is_empty() {
+        base_url?.to_string()
+    } else {
+        base
+    };
+    let credentials = if credentials.is_empty() {
+        "same-origin"
+    } else {
+        credentials.as_str()
+    };
+    bindings::script_options_with_fetch(
+        scope,
+        &base,
+        &bindings::ReferrerFetchOptions {
+            credentials: Some(credentials),
+            referrer_policy: Some(policy.as_str()),
+            nonce: &nonce,
+            parser_inserted: false,
+        },
+    )
 }
 
 /// Where what a callback threw is reported: at the global of the

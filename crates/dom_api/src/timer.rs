@@ -87,9 +87,26 @@ fn add<'gc, O: OpFront>(
     timeout: i32,
     repeat: bool,
 ) -> i32 {
+    let string = op.string_timer();
+    // A string is compiled as script: asked of the realm's policies as the
+    // timer is made, refused none is made (Blink's `DOMTimer`'s
+    // `IsAllowed`, `AllowEval`; HTML asks as it runs). Its id is 0, which
+    // no timer has.
+    if let Some(string) = &string
+        && !cx.csp_allows_string_compilation(
+            context,
+            site::csp::EvalKind::Script,
+            &string.source,
+            string.place.clone(),
+        )
+    {
+        return 0;
+    }
     let timer = cx.add_timer(context, timeout.into(), repeat);
     op.store_callback(cx, cx.timer_callback_edge(timer), handler);
-    if let Some(arguments) = arguments {
+    if string.is_some() {
+        op.store_string_timer_options(cx, cx.timer_arguments_edge(timer));
+    } else if let Some(arguments) = arguments {
         op.store_rest(cx, cx.timer_arguments_edge(timer), arguments);
     }
     cx.timer_state(timer).id

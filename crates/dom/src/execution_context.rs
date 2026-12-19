@@ -95,7 +95,7 @@ pub struct ExecutionContext {
     /// The `securitypolicyviolation` events queued at its window's
     /// document or its worker's global, in order (`csp`); taken and put
     /// back.
-    pub(crate) csp_violations: LocalExternal<Cell<Vec<crate::SecurityPolicyViolationEventValues>>>,
+    pub(crate) csp_violations: LocalExternal<Cell<Vec<crate::csp::QueuedCspViolation>>>,
     /// Its `crypto`, once asked for.
     pub(crate) crypto: Member<crate::Crypto>,
     /// Its `crypto.subtle`, once asked for.

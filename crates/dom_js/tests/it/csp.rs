@@ -112,8 +112,10 @@ fn console(page: &mut Page) -> Vec<(dom::ConsoleLevel, String)> {
         .collect()
 }
 
+/// What `log` has, emptied. Read by a script, not `eval` (which a policy
+/// may refuse), as the other helpers' are.
 fn log(page: &mut Page) -> String {
-    page.eval("var was = log.join('|'); log = []; was")
+    page.value("log.splice(0).join('|')")
 }
 
 /// A `<meta>` in the `<head>` gives the document its policy from then
@@ -181,12 +183,12 @@ fn a_violations_event_says_what_was_refused_and_by_which_policy() {
         ),
         ("seen.target === document", "true"),
     ] {
-        assert_eq!(page.eval(member), value, "{member}");
+        assert_eq!(page.value(member), value, "{member}");
     }
     // A URL that isn't HTTP(S)'s is told by its scheme alone.
-    page.eval("img('data:image/png;base64,AAAA'); 0");
+    page.exec("img('data:image/png;base64,AAAA')");
     assert!(turn(&mut page).is_empty());
-    assert_eq!(page.eval("seen.blockedURI"), "data");
+    assert_eq!(page.value("seen.blockedURI"), "data");
     assert!(
         console(&mut page)[0]
             .1
@@ -373,12 +375,12 @@ fn metas_past_the_limit_refuse_everything() {
             "The Content Security Policy 'img-src *' is more than a document carries (TooManyPolicies). Everything is refused in its place.".to_owned()
         )]
     );
-    page.eval("img('https://example.test/b.png'); 0");
+    page.exec("img('https://example.test/b.png')");
     assert!(turn(&mut page).is_empty());
     console(&mut page);
 
     // Again: told again, added once.
-    page.eval("meta('img-src *'); 0");
+    page.exec("meta('img-src *')");
     assert_eq!(policies(&mut page).len(), site::csp::MAX_POLICIES + 1);
     assert_eq!(told.borrow_mut().split_off(0), [(Vec::new(), true)]);
     // One policy too long, with room for it.
@@ -922,11 +924,11 @@ fn inline_page(url: &str) -> (Page, Told) {
 }
 
 fn told(page: &mut Page) -> String {
-    page.eval("var was = told.join('|'); told = []; was")
+    page.value("told.splice(0).join('|')")
 }
 
 fn ran(page: &mut Page) -> String {
-    page.eval("var was = ran.join(); ran = []; was")
+    page.value("ran.splice(0).join()")
 }
 
 /// An inline script runs only if its document's policy lets it: its
@@ -965,7 +967,7 @@ fn an_inline_script_runs_only_as_its_documents_policy_lets_it() {
         )
     );
     assert_eq!(
-        page.eval("log.filter(l => l.startsWith('error')).length"),
+        page.value("log.filter(l => l.startsWith('error')).length"),
         "0"
     );
 }
@@ -989,7 +991,7 @@ fn strict_dynamic_and_report_only_let_an_inline_script_run() {
         "script-src 'none' 'report-sample'",
         Disposition::Report,
     );
-    page.eval("inline('\\n  ran.push(1); /* past forty characters, it is cut */  \\n'); 0");
+    page.exec("inline('\\n  ran.push(1); /* past forty characters, it is cut */  \\n')");
     turn(&mut page);
     assert_eq!(ran(&mut page), "1");
     assert_eq!(
@@ -1079,58 +1081,58 @@ fn a_violation_by_an_element_gone_is_told_at_its_document() {
 fn a_nonce_is_hidden_from_the_attribute_and_kept() {
     let (mut page, _) = inline_page("https://example.test/page");
     header_policy(&mut page, "script-src 'nonce-abc'", Disposition::Enforce);
-    page.eval(
+    page.exec(
         "var s = document.createElement('script'); s.setAttribute('nonce', 'abc'); \
          s.text = 'ran.push(1)'; var before = [s.getAttribute('nonce'), s.nonce]; \
-         document.body.appendChild(s); var c = s.cloneNode(true); 0",
+         document.body.appendChild(s); var c = s.cloneNode(true);",
     );
     turn(&mut page);
     assert_eq!(ran(&mut page), "1");
     assert_eq!(
-        page.eval(
+        page.value(
             "[before, s.getAttribute('nonce'), s.nonce, c.getAttribute('nonce'), c.nonce].join('/')"
         ),
         "abc,abc//abc//abc"
     );
-    page.eval("s.nonce = 'def'; 0");
+    page.exec("s.nonce = 'def'");
     assert_eq!(
-        page.eval("[s.getAttribute('nonce'), s.nonce].join('/')"),
+        page.value("[s.getAttribute('nonce'), s.nonce].join('/')"),
         "/def"
     );
     // Script's nonce, with no attribute: counted.
-    page.eval(
+    page.exec(
         "var t = document.createElement('script'); t.nonce = 'abc'; t.text = 'ran.push(2)'; \
-               document.body.appendChild(t); 0",
+               document.body.appendChild(t);",
     );
     turn(&mut page);
     assert_eq!(ran(&mut page), "2");
     // An SVG element's too.
+    page.exec(
+        "var g = document.createElementNS('http://www.w3.org/2000/svg', 'g'); \
+         g.setAttribute('nonce', 'x'); document.body.appendChild(g);",
+    );
     assert_eq!(
-        page.eval(
-            "var g = document.createElementNS('http://www.w3.org/2000/svg', 'g'); \
-                   g.setAttribute('nonce', 'x'); document.body.appendChild(g); \
-                   [g.getAttribute('nonce'), g.nonce].join('/')"
-        ),
+        page.value("[g.getAttribute('nonce'), g.nonce].join('/')"),
         "/x"
     );
 
     // An attribute already empty is left as it is: no mutation record.
-    page.eval(
+    page.exec(
         "var records = 0; var e = document.createElement('div'); e.setAttribute('nonce', ''); \
          new MutationObserver(r => records += r.length).observe(e, { attributes: true }); \
          document.body.appendChild(e); var f = document.createElement('div'); \
          f.setAttribute('nonce', 'abc'); \
          new MutationObserver(r => records += 10 * r.length).observe(f, { attributes: true }); \
-         document.body.appendChild(f); 0",
+         document.body.appendChild(f);",
     );
     turn(&mut page);
-    assert_eq!(page.eval("records"), "10");
+    assert_eq!(page.value("records"), "10");
 
     let (mut page, _) = inline_page("https://example.test/page");
     page.eval("meta(\"script-src 'nonce-abc'\"); var s = inline('ran.push(1)', 'abc'); 0");
     turn(&mut page);
     assert_eq!(ran(&mut page), "1");
-    assert_eq!(page.eval("s.getAttribute('nonce')"), "abc");
+    assert_eq!(page.value("s.getAttribute('nonce')"), "abc");
 }
 
 /// A script's nonce counts for nothing if an attribute of it has `<script`,
@@ -1149,10 +1151,10 @@ fn a_nonce_of_a_script_an_attribute_may_have_swallowed_counts_for_nothing() {
     assert_eq!(ran(&mut page), "1");
     // An external one's request carries no nonce, and is refused.
     let sink = crate::fetch::Sink::on(&mut page);
-    page.eval(
+    page.exec(
         "var t = document.createElement('script'); t.setAttribute('nonce', 'abc'); \
          t.setAttribute('data', '<link'); t.src = 'https://other.test/a.js'; \
-         document.body.appendChild(t); 0",
+         document.body.appendChild(t);",
     );
     let sent: Vec<String> = sink
         .take()
@@ -1177,7 +1179,7 @@ fn inline_violations_are_reported_once_each() {
         "script-src 'none' 'report-sample'; report-uri /r",
         Disposition::Enforce,
     );
-    page.eval("inline('a()'); inline('b()'); inline('a()'); 0");
+    page.exec("inline('a()'); inline('b()'); inline('a()');");
     turn(&mut page);
     let reports: Vec<(String, String, Option<String>)> = page
         .engine
@@ -1290,7 +1292,8 @@ fn an_event_handler_attribute_is_asked_as_it_is_set() {
 
 /// What lets an event handler be is `script-src-attr`'s, not
 /// `script-src-elem`'s; a report-only policy's refusal is told once, as
-/// it is set, not again as it is compiled.
+/// it is set, not again as it is compiled: where the script that set it
+/// is (V8's column of the call's name).
 #[test]
 fn an_event_handler_is_asked_of_script_src_attr_once() {
     let (mut page, _) = inline_page("https://example.test/page");
@@ -1305,15 +1308,15 @@ fn an_event_handler_is_asked_of_script_src_attr_once() {
 
     let (mut page, _) = inline_page("https://example.test/page");
     header_policy(&mut page, "script-src 'none'", Disposition::Report);
-    page.eval(
+    page.exec(
         "var d = document.body.appendChild(document.createElement('div')); \
-         d.setAttribute('onclick', 'ran.push(1)'); d.click(); d.click(); 0",
+         d.setAttribute('onclick', 'ran.push(1)'); d.click(); d.click();",
     );
     turn(&mut page);
     assert_eq!(ran(&mut page), "1,1");
     assert_eq!(
         told(&mut page),
-        "DIV inline script-src-attr report \"\"  0 0"
+        "DIV inline script-src-attr report \"\" https://example.test/ 1 69"
     );
 }
 
@@ -1339,6 +1342,23 @@ fn an_event_handler_set_without_asking_is_asked_as_it_is_compiled() {
     assert_eq!(
         told(&mut page),
         ["DIV inline script-src-attr enforce \"\"  0 0"; 2].join("|")
+    );
+
+    // Told where the script that fired the event is, not where a listener
+    // after the handler runs.
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.exec(
+        "var c = document.createElement('div'); c.setAttribute('onclick', 'ran.push(1)'); \
+         var k = c.cloneNode(); meta(\"script-src 'nonce-abc'\");",
+    );
+    page.exec(
+        "document.body.append(k); k.addEventListener('click', () => document.createElement('p'));\n\
+         k.click();",
+    );
+    turn(&mut page);
+    assert_eq!(
+        told(&mut page),
+        "DIV inline script-src-attr enforce \"\" https://example.test/ 2 3"
     );
 }
 
@@ -1465,6 +1485,17 @@ fn a_javascript_url_is_asked_as_it_starts_and_as_it_runs() {
         told(&mut page),
         "#document inline script-src-elem enforce \"\"  0 0"
     );
+
+    // Refused as it starts: told where the script that started it is.
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(&mut page, "script-src 'self'", Disposition::Enforce);
+    page.exec("ran.push(0);\n  location.href = 'javascript:ran.push(5)';");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "0");
+    assert_eq!(
+        told(&mut page),
+        "#document inline script-src-elem enforce \"\" https://example.test/ 2 17"
+    );
 }
 
 /// An iframe's `javascript:` `src` its document's policy refuses goes
@@ -1503,4 +1534,267 @@ fn an_iframes_javascript_src_is_asked_of_its_documents_policy() {
     );
     engine.run_all_due_tasks();
     assert_eq!(crate::frames::log(&mut engine), "IFRAME");
+}
+
+/// What `eval` with a policy's refusal throws, and its message (V8's).
+const REFUSED_EVAL: &str = "EvalError: Code generation from strings disallowed for this context";
+
+/// A string compiled as script (`eval`, `Function`) is asked of
+/// `script-src`: one refused throws V8's `EvalError` and is told at the
+/// document, where the script that asked is (V8's column of the call), as
+/// Chromium tells it; a value that isn't a string is no code and is let
+/// through, unasked. A policy that only reports lets it run and tells,
+/// its sample with `'report-sample'`.
+#[test]
+fn a_string_compiled_as_script_is_asked_of_script_src() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(&mut page, "script-src 'self'", Disposition::Enforce);
+    assert_eq!(page.value("eval(5)"), "5");
+    assert_eq!(told(&mut page), "");
+    page.exec(
+        "var thrown = []; try { eval('ran.push(1)'); } catch (e) { thrown.push(String(e)); }\n\
+         try { new Function('ran.push(2)'); } catch (e) { thrown.push(String(e)); }",
+    );
+    assert_eq!(page.value("thrown.join('|')"), [REFUSED_EVAL; 2].join("|"));
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "");
+    assert_eq!(
+        told(&mut page),
+        "#document eval script-src enforce \"\" https://example.test/ 1 24|\
+         #document eval script-src enforce \"\" https://example.test/ 2 7"
+    );
+    let console = console(&mut page);
+    assert_eq!(
+        console[0],
+        (
+            dom::ConsoleLevel::Error,
+            "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: \"script-src 'self'\".\n The action has been blocked.".to_owned()
+        )
+    );
+    assert_eq!(console.len(), 2);
+
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(
+        &mut page,
+        "script-src 'self' 'report-sample'",
+        Disposition::Report,
+    );
+    page.exec("var got = eval(' 6 * 7 ');");
+    assert_eq!(page.value("got"), "42");
+    turn(&mut page);
+    assert_eq!(
+        told(&mut page),
+        "#document eval script-src report \"6 * 7\" https://example.test/ 1 11"
+    );
+    assert_eq!(self::console(&mut page)[0].0, dom::ConsoleLevel::Info);
+}
+
+/// A realm asks its policies of strings from the moment one refuses them
+/// (a `<meta>`'s added, the document's set again) till none does: a script
+/// inserted with the `<meta>` in one operation asks, as does the next
+/// script of the parser's `<meta>`'s document.
+#[test]
+fn a_realm_asks_of_strings_while_a_policy_refuses_them() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    assert_eq!(page.value("eval('1')"), "1");
+    page.exec("meta(\"script-src 'self' 'unsafe-eval'\")");
+    assert_eq!(page.value("eval('2')"), "2");
+    page.exec("meta(\"default-src 'self'\")");
+    assert_eq!(page.value("eval('3')"), "!EvalError");
+    let document = document(&mut page);
+    page.engine.dom_mut().mutate(|cx| {
+        cx.set_document_content_security_policies(document.get(cx.gc), Arc::from([]));
+    });
+    assert_eq!(page.value("eval('4')"), "4");
+    header_policy(&mut page, "script-src 'self'", Disposition::Report);
+    assert_eq!(page.value("eval('5')"), "5");
+    turn(&mut page);
+    assert_eq!(told(&mut page).matches("eval").count(), 2);
+
+    // A `<meta>` and a script inserted at once: the script's steps come
+    // after the policy, its `eval` refused.
+    let (mut page, _) = inline_page("https://example.test/page");
+    page.exec(
+        "var m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy'; \
+         m.content = \"script-src 'self' 'unsafe-inline'\"; \
+         var s = document.createElement('script'); \
+         s.text = 'try { eval(\"1\"); ran.push(\"ran\"); } catch (e) { ran.push(e.name); }'; \
+         document.head.append(m, s);",
+    );
+    assert_eq!(ran(&mut page), "EvalError");
+
+    // The parser's `<meta>`: its document's next script asks.
+    let mut page = crate::document_write::Page::load(
+        "<!DOCTYPE html><meta http-equiv=content-security-policy \
+         content=\"script-src 'nonce-abc'\">\n\
+         <script nonce=abc>var got; try { eval('1'); got = 'ran'; } catch (e) { got = e.name; }\
+         </script>",
+    );
+    page.tasks();
+    assert_eq!(page.eval("got"), "EvalError");
+
+    // The parser's `<meta>` and a timer set before it: the realm asks from
+    // the `<meta>`'s insertion, not only from the next script element.
+    let mut page = crate::document_write::Page::load(
+        "<!DOCTYPE html><script>var got = 'none'; setTimeout(() => { \
+         try { eval('1'); got = 'ran'; } catch (e) { got = e.name; } });</script>\
+         <meta http-equiv=content-security-policy content=\"script-src 'nonce-abc'\">",
+    );
+    page.tasks();
+    assert_eq!(page.eval("got"), "EvalError");
+}
+
+/// A string timer is asked as it is made: one refused is none, its id 0,
+/// as Blink has it; one a policy only reports runs. A function's is asked
+/// nothing.
+#[test]
+fn a_string_timer_is_asked_as_it_is_made() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(
+        &mut page,
+        "script-src 'self' 'report-sample'",
+        Disposition::Enforce,
+    );
+    assert_eq!(
+        page.value(
+            "[setTimeout('ran.push(1)'), setInterval('ran.push(2)', 1), \
+             setTimeout(() => ran.push(3)) > 0].join()"
+        ),
+        "0,0,true"
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "3");
+    let told = told(&mut page);
+    assert!(
+        told.starts_with(
+            "#document eval script-src enforce \"ran.push(1)\" https://example.test/ 1 "
+        ) && told.contains("|#document eval script-src enforce \"ran.push(2)\" "),
+        "{told}"
+    );
+
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(&mut page, "script-src 'self'", Disposition::Report);
+    assert_eq!(page.value("setTimeout('ran.push(1)') > 0"), "true");
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "1");
+    assert!(self::told(&mut page).starts_with("#document eval script-src report"));
+}
+
+/// A string timer's script is fetched with the options of the script that
+/// made the timer (HTML's timer initialization steps): an `import()` in
+/// it carries that script's nonce, which one made without gets none.
+#[test]
+fn a_string_timers_import_carries_its_makers_nonce() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(
+        &mut page,
+        "script-src 'nonce-abc' 'unsafe-eval'",
+        Disposition::Enforce,
+    );
+    let sink = crate::fetch::Sink::on(&mut page);
+    page.exec(
+        "inline(\"setTimeout(\\\"import('https://other.test/a.mjs')\\\")\", 'abc'); \
+         setTimeout(\"import('https://other.test/b.mjs')\");",
+    );
+    turn(&mut page);
+    let mut sent: Vec<String> = sink
+        .take()
+        .into_iter()
+        .map(|sent| match sent {
+            crate::fetch::Sent::Script(request, _) => format!("sent {}", request.url),
+            crate::fetch::Sent::Refused(url) => format!("refused {url}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            "refused https://other.test/b.mjs",
+            "sent https://other.test/a.mjs"
+        ]
+    );
+}
+
+/// WebAssembly is asked of `script-src` as it is compiled: `'unsafe-eval'`
+/// or `'wasm-unsafe-eval'` lets it be; refused, it throws V8's
+/// `CompileError` and is told as Chromium tells it, `wasm-eval`.
+#[test]
+fn webassembly_is_asked_of_script_src() {
+    const MODULE: &str = "new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))";
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(&mut page, "script-src 'self'", Disposition::Enforce);
+    assert_eq!(
+        page.value(&format!("{MODULE} && 'compiled'")),
+        "!CompileError"
+    );
+    turn(&mut page);
+    let told = told(&mut page);
+    assert!(
+        told.starts_with("#document wasm-eval script-src enforce \"\" https://example.test/ 1 "),
+        "{told}"
+    );
+    assert_eq!(
+        console(&mut page)[0].1,
+        "Compiling or instantiating a WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script: \"script-src 'self'\". The action has been blocked."
+    );
+
+    for allowed in ["script-src 'wasm-unsafe-eval'", "script-src 'unsafe-eval'"] {
+        let (mut page, _) = inline_page("https://example.test/page");
+        header_policy(&mut page, allowed, Disposition::Enforce);
+        assert_eq!(
+            page.value(&format!("{MODULE} && 'compiled'")),
+            "compiled",
+            "{allowed}"
+        );
+        let eval = if allowed.contains("wasm") {
+            "!EvalError"
+        } else {
+            "1"
+        };
+        assert_eq!(page.value("eval('1')"), eval, "{allowed}");
+    }
+}
+
+/// Inline content script made, not the parser, is told where the script
+/// that made it is: a script element as it is connected, a `style`
+/// attribute as it is set.
+#[test]
+fn inline_content_script_made_is_told_where_the_script_is() {
+    let (mut page, _) = inline_page("https://example.test/page");
+    header_policy(
+        &mut page,
+        "script-src 'self'; style-src 'self'",
+        Disposition::Enforce,
+    );
+    page.exec(
+        "var s = document.createElement('script'); s.text = 'ran.push(1)';\n\
+         document.body.appendChild(s);\n  document.body.setAttribute('style', 'color: red');",
+    );
+    turn(&mut page);
+    assert_eq!(ran(&mut page), "");
+    assert_eq!(
+        told(&mut page),
+        "SCRIPT inline script-src-elem enforce \"\" https://example.test/ 2 15|\
+         BODY inline style-src-attr enforce \"\" https://example.test/ 3 17"
+    );
+}
+
+/// An iframe's initial `about:blank` has its parent's policies as it is
+/// made, and asks them of strings from the first; one made before its
+/// parent had any keeps none.
+#[test]
+fn an_about_blank_iframe_asks_of_strings_as_its_parent() {
+    let mut engine = crate::frames::engine();
+    crate::frames::run(
+        &mut engine,
+        "var before = document.body.appendChild(document.createElement('iframe')); \
+         document.documentElement.insertBefore(document.createElement('head'), document.body); \
+         var m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy'; \
+         m.content = \"script-src 'self'\"; document.head.appendChild(m); \
+         var f = document.body.appendChild(document.createElement('iframe')); \
+         for (var w of [f.contentWindow, before.contentWindow]) { \
+           try { log.push(w.eval('1')); } catch (e) { log.push(e.name); } }",
+    );
+    assert_eq!(crate::frames::log(&mut engine), "EvalError / 1");
 }

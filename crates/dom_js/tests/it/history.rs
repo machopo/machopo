@@ -55,14 +55,26 @@ impl Page {
     /// `source`'s completion value as a string, or the name of what it
     /// throws, `!` first.
     pub(crate) fn eval(&mut self, source: &str) -> String {
-        let source = format!(
-            "testRunner.reportHarnessResults((() => {{ try {{ return String((0, eval)({source:?})); }} \
+        self.value(&format!("(0, eval)({source:?})"))
+    }
+
+    /// `expression`'s value as a string, or the name of what it throws,
+    /// `!` first, evaluated as a script of its own ([`exec`](Self::exec)).
+    pub(crate) fn value(&mut self, expression: &str) -> String {
+        self.exec(&format!(
+            "testRunner.reportHarnessResults((() => {{ try {{ return String(({expression})); }} \
              catch (e) {{ return '!' + e.name; }} }})())"
-        );
+        ));
+        self.engine.take_harness_results().expect("reported")
+    }
+
+    /// `source` run as a classic script of its own, its declarations the
+    /// page's: not through `eval`, which a policy of the page may refuse.
+    pub(crate) fn exec(&mut self, source: &str) {
         self.engine.run_classic_script(
             self.engine.top_frame(),
             &ClassicScript {
-                source: &source,
+                source,
                 url: "https://example.test/",
                 base_url: None,
                 line: 1,
@@ -74,7 +86,6 @@ impl Page {
             },
         );
         self.engine.perform_microtask_checkpoint();
-        self.engine.take_harness_results().expect("reported")
     }
 
     /// The navigations script asked for since.

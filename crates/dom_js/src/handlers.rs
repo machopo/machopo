@@ -48,6 +48,11 @@ pub(crate) fn compile_event_handler(
             ))
         })
     };
+    // Its violation is where the script that fires the event is (none for
+    // the user's), now: a listener's script after it isn't.
+    if refused.is_some() {
+        crate::state::place_at_script(scope);
+    }
     if refused == Some(true) {
         let (state, _) = scope.state_mut();
         state

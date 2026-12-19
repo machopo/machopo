@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use elise::{External, Gc, GcObject, LocalExternal};
 use site::csp::{
-    CspViolationReportFields, Delivery, Disposition, FetchMetadata, Hash, HashAlgorithm,
+    CspViolationReportFields, Delivery, Disposition, EvalKind, FetchMetadata, Hash, HashAlgorithm,
     InlineCheck, InlineType, Policy, RequestDestination, SelfSource, Violation,
 };
 use url::Url;
@@ -78,14 +78,47 @@ pub struct ElementCspData {
     style_attribute_blocked: Cell<bool>,
 }
 
+/// Where a violation was (CSP3's violation's source file, line and
+/// column; Blink's `SourceLocation`): the script that was running, or
+/// where the parser was in a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptPlace {
+    /// The script's URL as its engine names it (its document's for an
+    /// inline script), or the document's.
+    pub url: String,
+    /// 1-based.
+    pub line: u32,
+    /// 1-based.
+    pub column: u32,
+}
+
 /// The element whose inline content a violation is of (none for a
-/// `javascript:` URL's, not the frame's owner's), and where its content
-/// is (CSP3's violation's element, source file, line and column): its
-/// document's URL and the line the parser was at, for content the parser
-/// made; none for content script made.
+/// `javascript:` URL's, not the frame's owner's, or for a string's), and
+/// where it is (CSP3's violation's element, source file, line and
+/// column).
 struct InlineSite<'gc> {
     element: Option<NodeRef<'gc>>,
-    place: Option<(Url, u32)>,
+    place: SitePlace,
+}
+
+/// Where a violation is told to be.
+enum SitePlace {
+    /// Where the parser was, or the script that asked.
+    At(ScriptPlace),
+    /// The script running as the operation ends, if one is (Blink captures
+    /// it as it reports: a DOM operation can't, as V8 allocates for it):
+    /// the engine places it then (`Cx::place_csp_violations`), else its
+    /// task tells it of no place.
+    Script,
+    Nowhere,
+}
+
+/// A `securitypolicyviolation` event queued in an execution context, for
+/// its task: its members, or the violation they are to be made of once
+/// the engine has said where the script running is.
+pub(crate) enum QueuedCspViolation {
+    Told(SecurityPolicyViolationEventValues),
+    Unplaced { serial: u64, violation: Violation },
 }
 
 /// The policies a document's `<meta>` gave it, for the host to tell the
@@ -136,6 +169,14 @@ pub struct PendingCspReport {
 pub(crate) struct CspChanges {
     added: RefCell<Vec<AddedContentSecurityPolicies>>,
     reports: RefCell<Vec<PendingCspReport>>,
+    /// The violations told at the script running as the operation ends:
+    /// each one's document and number (`QueuedCspViolation::Unplaced`).
+    unplaced: RefCell<Vec<(NodeId, u64)>>,
+    /// The number the next one gets.
+    serial: Cell<u64>,
+    /// The documents whose policies began or ceased to refuse strings
+    /// compiled as script, for the engine to tell their realms.
+    code_generation: RefCell<Vec<NodeId>>,
 }
 
 /// A `SecurityPolicyViolationEvent`'s members.
@@ -360,19 +401,30 @@ impl<'gc> Cx<'_, 'gc> {
         parser_inserted: bool,
     ) -> bool {
         let document = self.document_of(element);
+        let parser_line = Some(self.changes.parser_line.get()).filter(|&line| line != 0);
+        // What the parser made is where it was (an event handler's
+        // nowhere, as Blink's); what script made, where that script is.
         let line = match kind {
-            InlineType::Script | InlineType::Style => self.text_parser_line(element),
-            InlineType::StyleAttribute => {
-                Some(self.changes.parser_line.get()).filter(|&line| line != 0)
-            }
-            InlineType::ScriptAttribute | InlineType::Navigation => None,
+            InlineType::Script | InlineType::Style => self.text_parser_line(element).ok_or(true),
+            InlineType::StyleAttribute => parser_line.ok_or(true),
+            InlineType::ScriptAttribute | InlineType::Navigation => Err(parser_line.is_none()),
         };
         let site = || InlineSite {
             element: Some(element),
-            place: line.and_then(|line| {
-                self.with_parsed_document_url(document, |url| url.cloned())
-                    .map(|url| (url, line))
-            }),
+            place: match line {
+                Ok(line) => self
+                    .with_parsed_document_url(document, |url| url.map(Url::to_string))
+                    .map_or(SitePlace::Nowhere, |url| {
+                        SitePlace::At(ScriptPlace {
+                            url,
+                            line,
+                            // html5ever tells no column.
+                            column: 1,
+                        })
+                    }),
+                Err(true) => SitePlace::Script,
+                Err(false) => SitePlace::Nowhere,
+            },
         };
         let nonce = || match kind {
             InlineType::Script | InlineType::Style => self.csp_nonce(element),
@@ -389,12 +441,15 @@ impl<'gc> Cx<'_, 'gc> {
     /// of the document that navigates as it starts, and of the one
     /// navigated as it runs it. A violation is told at `owner`, the frame
     /// navigated's owner (its document if `owner` isn't in it), or the
-    /// document.
+    /// document; at the script running as the operation ends if
+    /// `by_script` (a navigation script may have started), else nowhere
+    /// (one run in its task).
     pub fn csp_allows_javascript_url(
         &self,
         document: NodeRef<'gc>,
         url: &str,
         owner: Option<NodeRef<'gc>>,
+        by_script: bool,
     ) -> bool {
         self.csp_allows_inline_in(
             document,
@@ -404,9 +459,123 @@ impl<'gc> Cx<'_, 'gc> {
             String::new,
             || InlineSite {
                 element: owner,
-                place: None,
+                place: if by_script {
+                    SitePlace::Script
+                } else {
+                    SitePlace::Nowhere
+                },
             },
         )
+    }
+
+    /// Whether `context`'s policies let a string be compiled as `kind`
+    /// (CSP3's "EnsureCSPDoesNotBlockStringCompilation" and
+    /// "EnsureCSPDoesNotBlockWasmByteCompilation"; Blink's
+    /// `ContentSecurityPolicy::AllowEval` and `AllowWasmCodeGeneration`),
+    /// `source` the string (a module's is empty). Each policy that refuses
+    /// it is told at the document or the worker's global, at `place`, the
+    /// script that asked (none if none was running).
+    pub fn csp_allows_string_compilation(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        kind: EvalKind,
+        source: &str,
+        place: Option<ScriptPlace>,
+    ) -> bool {
+        let Some(at) = self.csp_context(context) else {
+            return true;
+        };
+        let policies = self.csp_policies(at);
+        if policies.is_empty() {
+            return true;
+        }
+        let violations = site::csp::violations_of_eval(&policies, kind, source);
+        let allowed = !violations.iter().any(Violation::blocks);
+        for violation in violations {
+            let place = place.clone().map_or(SitePlace::Nowhere, SitePlace::At);
+            self.report_csp_violation_of(
+                at,
+                violation,
+                Some(InlineSite {
+                    element: None,
+                    place,
+                }),
+            );
+        }
+        allowed
+    }
+
+    /// Whether one of `context`'s policies, a report-only one too, refuses
+    /// strings compiled as script: its realm compiles none without asking
+    /// ([`Self::csp_allows_string_compilation`]; Blink's
+    /// `ContentSecurityPolicy::ApplyPolicySideEffectsToDelegate` disables
+    /// eval for either).
+    pub fn csp_refuses_string_compilation(&self, context: Gc<'gc, ExecutionContext>) -> bool {
+        self.csp_context(context)
+            .is_some_and(|at| site::csp::refuses_eval(&self.csp_policies(at), EvalKind::Script))
+    }
+
+    /// `document`'s policies began or ceased to refuse strings compiled as
+    /// script: the engine is to tell its realm before script runs again
+    /// (`Dom::take_code_generation_changes`, with the operation's other
+    /// steps).
+    pub(crate) fn code_generation_changed(&self, document: NodeRef<'gc>) {
+        let id = self.node_id(document);
+        let mut changed = self.changes.csp.code_generation.borrow_mut();
+        if !changed.contains(&id) {
+            changed.push(id);
+        }
+        // The bit is enough, the parser's `<meta>` too: what runs script
+        // after the parser inserts it reports the DOM's bits first (its
+        // `<script>`, as the engine runs it; a custom element's
+        // constructor, after a microtask checkpoint; a task, after the
+        // parser's ends with one).
+        self.changes
+            .microtasks
+            .set(self.changes.microtasks.get() | Microtasks::ELEMENTS);
+    }
+
+    /// The violations told at the script running as the operation ends are
+    /// at `place`, the engine's (none with no script running): their
+    /// events' members made now, and their reports.
+    pub fn place_csp_violations(&self, place: Option<&ScriptPlace>) {
+        let unplaced = std::mem::take(&mut *self.changes.csp.unplaced.borrow_mut());
+        for (document, serial) in unplaced {
+            let Some(document) = self.node_by_id(document) else {
+                continue;
+            };
+            // Gone with its window, or told already by its task.
+            let Some(window) = self.window_of(document) else {
+                continue;
+            };
+            let context = self.window_context(window);
+            let cell = context.into_ref().csp_violations.get();
+            let mut queued = cell.take();
+            let index = queued.iter().position(|queued| {
+                matches!(queued, QueuedCspViolation::Unplaced { serial: of, .. } if *of == serial)
+            });
+            let found = index.and_then(|index| queued.get_mut(index)).map(|queued| {
+                std::mem::replace(queued, QueuedCspViolation::Told(Default::default()))
+            });
+            cell.set(queued);
+            let (Some(index), Some(QueuedCspViolation::Unplaced { violation, .. })) =
+                (index, found)
+            else {
+                continue;
+            };
+            let values = self.deliver_csp_violation(
+                CspContext::document(document),
+                context,
+                violation,
+                place,
+            );
+            // Where it was: making the reports takes nothing from the queue.
+            let mut queued = cell.take();
+            if let Some(slot) = queued.get_mut(index) {
+                *slot = QueuedCspViolation::Told(values);
+            }
+            cell.set(queued);
+        }
     }
 
     /// [`Self::csp_allows_inline`] of content of `document`'s, the
@@ -534,15 +703,112 @@ impl<'gc> Cx<'_, 'gc> {
         self.report_csp_violation_of(at, violation, None);
     }
 
-    /// [`Self::report_csp_violation`], of inline content at `site` if any:
-    /// its event fired at its element (while it is in the document), its
-    /// place told.
+    /// [`Self::report_csp_violation`], of inline content or a string at
+    /// `site` if any: its event fired at its element (while it is in the
+    /// document), its place told.
     fn report_csp_violation_of(
         &self,
         at: CspContext<'gc>,
         violation: Violation,
         site: Option<InlineSite<'gc>>,
     ) {
+        let (element, place) = site.map_or((None, SitePlace::Nowhere), |site| {
+            (site.element, site.place)
+        });
+        let level = match violation.disposition {
+            Disposition::Report => ConsoleLevel::Info,
+            Disposition::Enforce => ConsoleLevel::Error,
+        };
+        let (document, url) = match at.0 {
+            CspHolder::Document(document) => (
+                Some(self.node_id(document)),
+                self.document_url(document)
+                    .map(|url| url.to_string())
+                    .unwrap_or_default(),
+            ),
+            CspHolder::Worker(global) => (None, self.worker_global_url(global).to_string()),
+        };
+        let note = ConsoleNote {
+            document,
+            source: ConsoleSource::Security,
+            level,
+            text: violation.message.clone(),
+            url,
+            line: None,
+        };
+        match &place {
+            // DevTools' lines are 0-based.
+            SitePlace::At(place) => self.add_console_note(ConsoleNote {
+                url: place.url.clone(),
+                line: Some(place.line.saturating_sub(1)),
+                ..note
+            }),
+            SitePlace::Script => self.add_console_note_at_script(note),
+            SitePlace::Nowhere => self.add_console_note(note),
+        }
+        let context = match at.0 {
+            CspHolder::Document(document) => {
+                // A document no window shows has no one to hear of it.
+                let Some(window) = self.window_of(document) else {
+                    return;
+                };
+                // At the element, or its document if it left it by the
+                // time the task runs (`dom_api`'s).
+                self.push_element_task(
+                    window,
+                    element.unwrap_or(document),
+                    names::event::SECURITYPOLICYVIOLATION,
+                    crate::window::SECURITY_POLICY_VIOLATION,
+                    0,
+                );
+                let context = self.window_context(window);
+                if let SitePlace::Script = place {
+                    let serial = self.changes.csp.serial.get();
+                    // A number for each violation of the DOM's life: 2^64
+                    // of them never come.
+                    self.changes.csp.serial.set(serial.saturating_add(1));
+                    self.changes
+                        .csp
+                        .unplaced
+                        .borrow_mut()
+                        .push((self.node_id(document), serial));
+                    self.changes
+                        .microtasks
+                        .set(self.changes.microtasks.get() | Microtasks::STACKS);
+                    self.queue_csp_violation(
+                        context,
+                        QueuedCspViolation::Unplaced { serial, violation },
+                    );
+                    return;
+                }
+                context
+            }
+            CspHolder::Worker(global) => {
+                let context = self.worker_global_context(global);
+                self.push_context_task(context, crate::window::SECURITY_POLICY_VIOLATION, 0);
+                context
+            }
+        };
+        let place = match place {
+            SitePlace::At(place) => Some(place),
+            SitePlace::Script | SitePlace::Nowhere => None,
+        };
+        let values = self.deliver_csp_violation(at, context, violation, place.as_ref());
+        self.queue_csp_violation(context, QueuedCspViolation::Told(values));
+    }
+
+    /// What `violation` of `at`'s policies, at `place`, tells besides the
+    /// console (CSP3's "report a violation"): its
+    /// `securitypolicyviolation` event's members, returned for its task; a
+    /// report for `context`'s observers; and one for the network if its
+    /// policy says where, once per context.
+    fn deliver_csp_violation(
+        &self,
+        at: CspContext<'gc>,
+        context: Gc<'gc, ExecutionContext>,
+        violation: Violation,
+        place: Option<&ScriptPlace>,
+    ) -> SecurityPolicyViolationEventValues {
         let directive = violation.effective_directive.name();
         let origin = match at.0 {
             CspHolder::Document(document) => self.document_origin(document),
@@ -558,15 +824,15 @@ impl<'gc> Cx<'_, 'gc> {
                     origin.as_ref(),
                 ),
                 site::csp::Blocked::Inline => "inline".to_owned(),
+                site::csp::Blocked::Eval => "eval".to_owned(),
+                site::csp::Blocked::WasmEval => "wasm-eval".to_owned(),
             },
             effective_directive: directive.to_owned(),
             violated_directive: directive.to_owned(),
             original_policy: violation.original_policy,
             // No script runs as a request is made (an element's is made in
             // a microtask, a background's as style is), so there is no
-            // place to tell: Blink's is as empty then. Inline content's is
-            // where the parser found its element; its column the first, as
-            // html5ever tells no column.
+            // place to tell: Blink's is as empty then.
             source_file: String::new(),
             sample: violation.sample,
             report_only: violation.disposition == Disposition::Report,
@@ -574,23 +840,16 @@ impl<'gc> Cx<'_, 'gc> {
             line_number: 0,
             column_number: 0,
         };
-        let (target, line) = match site {
-            Some(InlineSite { element, place }) => {
-                if let Some((url, line)) = place {
-                    values.source_file = site::csp::strip_url_for_report(&url);
-                    values.line_number = line;
-                    values.column_number = 1;
-                }
-                (element, Some(values.line_number).filter(|&line| line != 0))
-            }
-            None => (None, None),
-        };
-        let level = if values.report_only {
-            ConsoleLevel::Info
-        } else {
-            ConsoleLevel::Error
-        };
-        let (context, doc_id, loader, base_url, origin, referrer_policy) = match at.0 {
+        if let Some(place) = place {
+            // A script's name that is no URL (a string timer's) tells no
+            // file.
+            values.source_file = Url::parse(&place.url)
+                .map(|url| site::csp::strip_url_for_report(&url))
+                .unwrap_or_default();
+            values.line_number = place.line;
+            values.column_number = place.column;
+        }
+        let (doc_id, loader, base_url, origin, referrer_policy) = match at.0 {
             CspHolder::Document(document) => {
                 values.document_uri = self.with_parsed_document_url(document, |url| {
                     url.map(site::csp::strip_url_for_report).unwrap_or_default()
@@ -604,32 +863,6 @@ impl<'gc> Cx<'_, 'gc> {
                     .and_then(|window| self.navigation_timing(window))
                     .and_then(|timing| u16::try_from(timing.response_status).ok())
                     .unwrap_or(0);
-                self.add_console_note(ConsoleNote {
-                    document: Some(self.node_id(document)),
-                    source: ConsoleSource::Security,
-                    level,
-                    text: violation.message,
-                    url: self
-                        .document_url(document)
-                        .map(|url| url.to_string())
-                        .unwrap_or_default(),
-                    // DevTools' lines are 0-based.
-                    line: line.map(|line| line.saturating_sub(1)),
-                });
-                // A document no window shows has no one to hear of it.
-                let Some(window) = self.window_of(document) else {
-                    return;
-                };
-                let context = self.window_context(window);
-                // At the element, or its document if it left it by the
-                // time the task runs (`dom_api`'s).
-                self.push_element_task(
-                    window,
-                    target.unwrap_or(document),
-                    names::event::SECURITYPOLICYVIOLATION,
-                    crate::window::SECURITY_POLICY_VIOLATION,
-                    0,
-                );
                 let base_url = self
                     .with_parsed_document_url(document, |url| {
                         url.filter(|u| matches!(u.scheme(), "http" | "https"))
@@ -644,7 +877,6 @@ impl<'gc> Cx<'_, 'gc> {
                     .map(|o| o.ascii_serialization())
                     .unwrap_or_else(|| "null".to_owned());
                 (
-                    context,
                     Some(self.node_id(document)),
                     self.document_loader(document).map(|dl| dl.loader),
                     base_url,
@@ -658,21 +890,10 @@ impl<'gc> Cx<'_, 'gc> {
             CspHolder::Worker(global) => {
                 let url = self.worker_global_url(global);
                 values.document_uri = site::csp::strip_url_for_report(url);
-                self.add_console_note(ConsoleNote {
-                    document: None,
-                    source: ConsoleSource::Security,
-                    level,
-                    text: violation.message,
-                    url: url.to_string(),
-                    line: None,
-                });
-                let context = self.worker_global_context(global);
-                self.push_context_task(context, crate::window::SECURITY_POLICY_VIOLATION, 0);
                 let base_url =
                     matches!(url.scheme(), "http" | "https").then(|| url.as_str().to_owned());
                 let origin = self.worker_global_origin(global).ascii_serialization();
                 (
-                    context,
                     None,
                     None,
                     base_url,
@@ -694,7 +915,6 @@ impl<'gc> Cx<'_, 'gc> {
             line_number: (values.line_number != 0).then_some(values.line_number),
             column_number: (values.column_number != 0).then_some(values.column_number),
         };
-        self.queue_csp_violation(context, values);
         // Deliver to ReportingObserver unconditionally (no network dedup).
         let _ = self.queue_report(
             context,
@@ -733,21 +953,19 @@ impl<'gc> Cx<'_, 'gc> {
                     });
             }
         }
+        values
     }
 
-    /// `values` queued in `context`, for its task to take.
-    fn queue_csp_violation(
-        &self,
-        context: Gc<'gc, ExecutionContext>,
-        values: SecurityPolicyViolationEventValues,
-    ) {
+    /// `queued` in `context`, for its task to take.
+    fn queue_csp_violation(&self, context: Gc<'gc, ExecutionContext>, queued: QueuedCspViolation) {
         let cell = context.into_ref().csp_violations.get();
-        let mut queued = cell.take();
-        queued.push(values);
-        cell.set(queued);
+        let mut all = cell.take();
+        all.push(queued);
+        cell.set(all);
     }
 
-    /// The first violation queued in `context` (its task runs).
+    /// The first violation queued in `context` (its task runs): one the
+    /// engine didn't place told of no place now.
     pub(crate) fn take_csp_violation(
         &self,
         context: Gc<'gc, ExecutionContext>,
@@ -756,7 +974,13 @@ impl<'gc> Cx<'_, 'gc> {
         let mut queued = cell.take();
         let first = (!queued.is_empty()).then(|| queued.remove(0));
         cell.set(queued);
-        first
+        match first? {
+            QueuedCspViolation::Told(values) => Some(values),
+            QueuedCspViolation::Unplaced { violation, .. } => {
+                let at = self.csp_context(context)?;
+                Some(self.deliver_csp_violation(at, context, violation, None))
+            }
+        }
     }
 
     /// Makes `event` a `SecurityPolicyViolationEvent` of `values`.
@@ -1097,6 +1321,14 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn take_added_content_security_policies(&self) -> Vec<AddedContentSecurityPolicies> {
         std::mem::take(&mut *self.changes.csp.added.borrow_mut())
     }
+
+    /// The documents whose policies began or ceased to refuse strings
+    /// compiled as script since the last time, taken: their realms to be
+    /// told before script runs again (Blink's `DisableEval` does it as the
+    /// policy comes).
+    pub fn take_code_generation_changes(&self) -> Vec<NodeId> {
+        std::mem::take(&mut *self.changes.csp.code_generation.borrow_mut())
+    }
 }
 
 /// `text` has `needle` (ASCII, lowercase) in it, ASCII case-insensitively.
@@ -1120,5 +1352,11 @@ impl Dom {
     /// queued since the last drain, in generation order.
     pub fn take_pending_csp_reports(&self) -> Vec<PendingCspReport> {
         std::mem::take(&mut *self.changes.csp.reports.borrow_mut())
+    }
+
+    /// Whether a violation waits to be placed at the script running
+    /// (`Cx::place_csp_violations`).
+    pub fn csp_violations_unplaced(&self) -> bool {
+        !self.changes.csp.unplaced.borrow().is_empty()
     }
 }

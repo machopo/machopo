@@ -2111,3 +2111,32 @@ fn a_module_workers_static_imports_are_not_asked_of_its_own_policies() {
         ["refuse module https://example.test/b.mjs"]
     );
 }
+
+/// A worker's strings compiled as script are asked of its own policies,
+/// which it has from its start: refused, `eval` throws and a string timer
+/// is none, each told at its global; WebAssembly too.
+#[test]
+fn a_workers_strings_are_asked_of_its_own_policies() {
+    let (mut engine, _) = worker_with_policy("script-src 'self'");
+    assert_eq!(
+        result(
+            &mut engine,
+            "(() => { globalThis.got = []; \
+               addEventListener('securitypolicyviolation', e => \
+                 got.push([e.target === self, e.blockedURI, e.effectiveDirective].join(' '))); \
+               var thrown; try { eval('1'); } catch (e) { thrown = e.name; } \
+               var module; try { new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])); } \
+               catch (e) { module = e.name; } \
+               return [thrown, setTimeout('1'), module, eval(2)].join(); })()"
+        ),
+        "EvalError,0,CompileError,2"
+    );
+    run_tasks_till_idle(&mut engine);
+    assert_eq!(
+        result(&mut engine, "got.join('|')"),
+        "true eval script-src|true wasm-eval script-src|true eval script-src"
+    );
+
+    let (mut engine, _) = worker_with_policy("img-src 'none'");
+    assert_eq!(result(&mut engine, "eval('3')"), "3");
+}

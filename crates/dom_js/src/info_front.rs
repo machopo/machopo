@@ -872,8 +872,21 @@ pub(crate) struct InfoFront<'s, K: InfoKind<'s> = Method> {
     /// The incumbent realm's window, as well as the entry's
     /// (`Front::prepare_entry_and_incumbent_windows`).
     incumbent_window: Option<v8::Local<'s, v8::Object>>,
+    /// A timer's handler that is a string (`Front::timer_handler_arg`):
+    /// what its check needs, and the fetch options of the script that
+    /// made it.
+    string_timer: Option<StringTimerArg<'s>>,
     /// What the call notes as its result is given.
     noted: K::Noted,
+}
+
+/// A string timer's, read before the operation (`InfoFront::
+/// timer_handler_arg`).
+pub(crate) struct StringTimerArg<'s> {
+    check: Option<dom_api::StringTimer>,
+    /// The calling script's base URL, credentials mode, referrer policy
+    /// and nonce, as strings (empty for none); none for no script's.
+    options: Option<v8::Local<'s, v8::Array>>,
 }
 
 /// A plain member's call in its operation: what of V8 it may use and the
@@ -884,6 +897,7 @@ pub(crate) struct InfoOp<'o, 's, K: InfoKind<'s> = Method> {
     window: bool,
     other_window: Option<v8::Local<'s, v8::Object>>,
     incumbent_window: Option<v8::Local<'s, v8::Object>>,
+    string_timer: Option<StringTimerArg<'s>>,
     noted: &'o mut K::Noted,
     caches: &'o mut Caches,
 }
@@ -949,6 +963,7 @@ impl<'s, K: InfoKind<'s>> InfoFront<'s, K> {
             window: false,
             other_window: None,
             incumbent_window: None,
+            string_timer: None,
             noted: K::Noted::default(),
         }
     }
@@ -1336,6 +1351,7 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
             window,
             other_window,
             incumbent_window,
+            string_timer: self.string_timer.take(),
             noted: &mut self.noted,
             caches: &mut state.caches,
         };
@@ -1365,6 +1381,7 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
             window,
             other_window,
             incumbent_window,
+            string_timer: self.string_timer.take(),
             noted: &mut self.noted,
             caches,
         };
@@ -1671,16 +1688,41 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
     }
 
     /// A function as it is, anything else its `ToString` (which may run
-    /// script, before the operation: a scope).
+    /// script, before the operation: a scope), with what the string's
+    /// check and script need: the calling script's fetch options (HTML's
+    /// timer initialization steps), and where a policy of the realm may
+    /// refuse strings, the string and where that script is.
     #[inline(always)]
     fn timer_handler_arg(&mut self, index: usize) -> Option<Callback<v8::Local<'s, v8::Value>>> {
         let value = K::arg(&self.info, index);
         if value.is_function() {
             return Some(Callback(value));
         }
-        self.info
-            .with_scope(|mut scope, _| value.to_string(scope.scope()))
-            .map(|string| Callback(string.into()))
+        let (string, timer) = self.info.with_scope(|mut scope, _| {
+            let string = value.to_string(scope.scope())?;
+            let options = crate::listeners::calling_script_options(&mut scope);
+            let refused = !scope
+                .scope()
+                .get_current_context()
+                .is_code_generation_from_strings_allowed();
+            let check = if refused {
+                dom_api::StringTimer {
+                    source: string.to_rust_string_lossy(scope.scope()),
+                    place: crate::state::script_place(&mut scope),
+                }
+            } else {
+                dom_api::StringTimer::default()
+            };
+            Some((
+                string,
+                StringTimerArg {
+                    check: Some(check),
+                    options,
+                },
+            ))
+        })?;
+        self.string_timer = Some(timer);
+        Some(Callback(string.into()))
     }
 
     #[inline(always)]
@@ -3173,6 +3215,18 @@ impl<'s, K: InfoKind<'s>> OpFront for InfoOp<'_, 's, K> {
 
     fn store_rest(&mut self, _: &ApiCx<'_, '_>, edge: &JsEdge, rest: v8::Local<'s, v8::Array>) {
         self.no_gc.set_strong_value(edge, rest.into());
+    }
+
+    fn string_timer(&mut self) -> Option<dom_api::StringTimer> {
+        self.string_timer.as_mut()?.check.take()
+    }
+
+    /// The calling script's fetch options as the arguments: an array no
+    /// script sees (`listeners::call_timer` reads it).
+    fn store_string_timer_options(&mut self, _: &ApiCx<'_, '_>, edge: &JsEdge) {
+        if let Some(options) = self.string_timer.as_ref().and_then(|timer| timer.options) {
+            self.no_gc.set_strong_value(edge, options.into());
+        }
     }
 
     /// The engine's number for the callback (V8's identity hash).

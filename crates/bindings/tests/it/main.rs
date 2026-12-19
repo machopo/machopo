@@ -11,6 +11,7 @@
     reason = "tests"
 )]
 
+mod code_generation;
 mod cppgc_traced;
 mod cpu_profiles;
 mod devtools_context_groups;

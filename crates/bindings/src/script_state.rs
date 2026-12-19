@@ -323,6 +323,79 @@ unsafe extern "C" fn shared_array_buffer_enabled(context: v8::Local<v8::Context>
     check(scope, context)
 }
 
+/// Whether a realm's policies let a string be compiled as script, or
+/// WebAssembly be (`set_code_generation_checks`): the context's realm,
+/// the string (a module's is empty).
+pub type CodeGenerationCheck =
+    fn(&mut v8::PinScope<'_, '_>, v8::Local<'_, v8::Context>, v8::Local<'_, v8::String>) -> bool;
+
+/// What V8 asks as script compiles a string (`eval`, `Function` and the
+/// rest) in a context that doesn't compile them unasked
+/// (`v8::Context::set_allow_generation_from_strings`), and as it compiles
+/// WebAssembly in any (Blink's `V8Initializer`'s
+/// `CodeGenerationCheckCallbackInMainThread` and
+/// `WasmCodeGenerationCheckCallback`): `strings` and `wasm` say. A value
+/// that isn't a string isn't compiled: V8 hands it back, nothing asked.
+/// The checks may tell the page of a refusal, and run no JS.
+pub fn set_code_generation_checks(
+    isolate: &mut v8::Isolate,
+    strings: CodeGenerationCheck,
+    wasm: CodeGenerationCheck,
+) {
+    isolate.set_slot(CodeGenerationSlot { strings, wasm });
+    isolate.set_modify_code_generation_from_strings_callback(modify_code_generation);
+    isolate.set_allow_wasm_code_generation_callback(allow_wasm_code_generation);
+}
+
+struct CodeGenerationSlot {
+    strings: CodeGenerationCheck,
+    wasm: CodeGenerationCheck,
+}
+
+/// V8's `ModifyCodeGenerationFromStringsCallback`: the isolate's check's
+/// answer for a string, the source never changed.
+fn modify_code_generation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: v8::Local<'s, v8::Value>,
+    _is_code_like: bool,
+) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
+    let allowed = match v8::Local::<v8::String>::try_from(source) {
+        // Asked only of a realm that compiles none unasked: none without a
+        // check to ask.
+        Ok(string) => scope
+            .get_slot::<CodeGenerationSlot>()
+            .map(|slot| slot.strings)
+            .is_some_and(|check| {
+                let context = scope.get_current_context();
+                check(scope, context, string)
+            }),
+        // Not compiled: V8 hands it back as it is when let through.
+        Err(_) => true,
+    };
+    v8::ModifyCodeGenerationFromStringsResult {
+        codegen_allowed: allowed,
+        modified_source: None,
+    }
+}
+
+/// V8's `AllowWasmCodeGenerationCallback`: the isolate's check's answer.
+unsafe extern "C" fn allow_wasm_code_generation(
+    context: v8::Local<v8::Context>,
+    source: v8::Local<v8::String>,
+) -> bool {
+    // SAFETY: V8 calls this on the isolate's thread only as script compiles
+    // WebAssembly (`wasm::IsWasmCodegenAllowed`), in a handle scope of the
+    // call's, with the context of the script's realm: a callback scope may
+    // be opened on it.
+    v8::callback_scope!(unsafe scope, context);
+    let Some(check) = scope.get_slot::<CodeGenerationSlot>().map(|slot| slot.wasm) else {
+        return true;
+    };
+    let context = v8::Local::new(scope, context);
+    let source = v8::Local::new(scope, source);
+    check(scope, context, source)
+}
+
 extern "C" fn promise_reject_callback(message: v8::PromiseRejectMessage) {
     // SAFETY: V8 calls this on the isolate's thread with a valid message,
     // inside script execution, so a callback scope may be opened on it.

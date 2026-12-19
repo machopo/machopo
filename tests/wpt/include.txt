@@ -1160,15 +1160,21 @@ content-security-policy/frame-ancestors/
 # and `<style>` (a nonce, unless markup may have swallowed it, a hash of
 # the text, `'unsafe-inline'`), the nonce hidden from its attribute; event
 # handler and `style` attributes and `javascript:` URLs (a hash with
-# `'unsafe-hashes'`); the console message and the
+# `'unsafe-hashes'`); strings compiled as script (`eval`, `Function`, a
+# string timer, refused as it is made) and WebAssembly (`'unsafe-eval'`,
+# `'wasm-unsafe-eval'`); the console message and the
 # `securitypolicyviolation` event, at a document, an element or a
-# worker's global. What fails is what machopo doesn't check yet: `eval`
-# (a worker's string `setTimeout` too), reports sent to a
-# server, SRI, Trusted Types, service workers, `filesystem:` URLs,
+# worker's global. What fails is what machopo doesn't check yet: reports
+# sent to a server, SRI, Trusted Types, service workers, `filesystem:` URLs,
 # favicons, SVG `<use>` and CSS filters' images,
-# `upgrade-insecure-requests`, and the tentative hashes of a script's URL. Besides those, what machopo doesn't
-# have: `<link rel=preload>` (four of `font-src/`), `@import`, JSON and
-# text modules, WebTransport, audio worklets; a face whose family no text
+# `upgrade-insecure-requests`, and the tentative hashes of a script's URL
+# and of a string compiled as script (`unsafe-eval/tentative/`). Besides
+# those, what machopo doesn't have: `<link rel=preload>` (four of
+# `font-src/`), `@import`, JSON and text modules, WebTransport, audio
+# worklets, WebAssembly's `compileStreaming` and `instantiateStreaming`; a
+# `WebAssembly.Module` posted to a realm its policy refuses WebAssembly in
+# isn't asked of it, as Chromium's isn't
+# (`wasm-unsafe-eval/postMessage-wasm-module.html`); a face whose family no text
 # uses isn't loaded (`font-src/font-stylesheet-font-blocked.sub.html`); a
 # `WebSocket`'s violation names its `ws:` URL, as Chrome's does, not the
 # `http:` one its request has (`blockeduri-ws-wss-scheme.html`, the
@@ -1182,12 +1188,9 @@ content-security-policy/frame-ancestors/
 # sandboxed `srcdoc` document's `<meta>` matches nothing
 # (`meta/sandbox-iframe.html`); a URL violation has no source file or line
 # (the four `securitypolicyviolation-block-*image*`, which Chrome and Safari
-# fail too), nor has an inline one by an element or an attribute script
-# made (`targeting-for-inline-style-in-shadow-dom.html`, the
-# `targeting-for-inline-handler-*` a script sets the handler of), nor a
-# `javascript:` URL's, and one by an element
-# the parser made is at column 1, html5ever telling no column
-# (`blockeduri-inline.html`); a refused `style` attribute stays, its
+# fail too), and one by an element the parser made is at column 1,
+# html5ever telling no column (`blockeduri-inline.html`); a refused `style`
+# attribute stays, its
 # element without declarations, as Chrome's (three of
 # `inline-style-allowed-while-cloning-objects.sub.html`); an SVG
 # `<script>` isn't run
@@ -1205,6 +1208,8 @@ content-security-policy/connect-src/
 content-security-policy/default-src/
 content-security-policy/font-src/
 content-security-policy/script-src/
+content-security-policy/unsafe-eval/
+content-security-policy/wasm-unsafe-eval/
 content-security-policy/script-src-attr-elem/
 content-security-policy/style-src/
 content-security-policy/style-src-attr-elem/

@@ -2220,6 +2220,22 @@ pub trait OpFront: FrontTypes {
         unreachable!("a front end binding a member with rest arguments stores them")
     }
 
+    /// The handler [`Front::timer_handler_arg`] read, if it was no
+    /// function: what asking the realm's policies of the string needs.
+    /// None for a front end whose handlers are all functions.
+    fn string_timer(&mut self) -> Option<StringTimer> {
+        None
+    }
+
+    /// `edge` (a new string timer's arguments', which it runs without) made
+    /// to refer to the fetch options of the script that made the timer
+    /// (HTML's timer initialization steps: what an `import()` in the
+    /// string is fetched with). Nothing for a front end with no script
+    /// options.
+    fn store_string_timer_options(&mut self, cx: &ApiCx<'_, '_>, edge: &JsEdge) {
+        let _ = (cx, edge);
+    }
+
     /// A constructor's new object: the call's own new wrapper (JS's `this`
     /// in a constructor) made its.
     fn construct_object<'gc>(&mut self, cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) {
@@ -2455,6 +2471,17 @@ pub trait OpFront: FrontTypes {
 /// store it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Callback<H>(pub H);
+
+/// A timer's handler that is a string, as the front end read it before the
+/// operation: what the realm's policies are asked of it with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StringTimer {
+    /// The string, for a violation's sample: read only where a policy
+    /// may refuse it (empty elsewhere).
+    pub source: String,
+    /// The script that made the timer, where a policy may refuse it.
+    pub place: Option<dom::ScriptPlace>,
+}
 
 /// An item of `Blob`'s constructor's parts as the front end took it
 /// (`Front::blob_parts_arg`): a string, bytes copied, or a blob's wrapper.
@@ -3786,6 +3813,15 @@ pub trait FrameHost: ScriptHost {
     /// Whether script is running now: what is made now, script made
     /// (Blink's `is_created_by_script`).
     fn script_on_stack(&mut self) -> bool;
+
+    /// `document`'s policies began or ceased to refuse strings compiled as
+    /// script (`Cx::csp_refuses_string_compilation`): its window's realm
+    /// compiles them without asking or asks first (Blink's
+    /// `ScriptController::SetEvalForWorld`). Nothing for an engine that
+    /// compiles no strings.
+    fn code_generation_changed(&mut self, document: &dom::NodeRoot) {
+        let _ = document;
+    }
 }
 
 /// What HTML's `define` reads off a constructor

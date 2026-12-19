@@ -85,11 +85,11 @@ pub use promise_resolvers::{
     release as release_promise, take_resolver,
 };
 pub use script_state::{
-    GlobalTemplate, NativeErrorCheck, ReferrerFetchOptions, RejectedPromise, ScriptError,
-    ScriptLocation, ScriptState, SharedArrayBufferCheck, V8PerIsolateData, referrer_base_url,
-    referrer_credentials, referrer_fetch_metadata, referrer_policy, run_classic_script_in,
-    script_options, script_options_with_fetch, script_options_with_referrer,
-    set_native_error_check, set_shared_array_buffer_check,
+    CodeGenerationCheck, GlobalTemplate, NativeErrorCheck, ReferrerFetchOptions, RejectedPromise,
+    ScriptError, ScriptLocation, ScriptState, SharedArrayBufferCheck, V8PerIsolateData,
+    referrer_base_url, referrer_credentials, referrer_fetch_metadata, referrer_policy,
+    run_classic_script_in, script_options, script_options_with_fetch, script_options_with_referrer,
+    set_code_generation_checks, set_native_error_check, set_shared_array_buffer_check,
 };
 pub use unified_heap::{
     Boilerplate, BoilerplateLocal, Detachedness, EmbedderHeap, EmbedderHeapState,

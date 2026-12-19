@@ -1136,6 +1136,10 @@ pub enum Blocked {
     /// led isn't told to the page.
     Url(Url),
     Inline,
+    /// A string compiled as script (`blockedURI` `eval`).
+    Eval,
+    /// WebAssembly compiled (`blockedURI` `wasm-eval`).
+    WasmEval,
 }
 
 impl Blocked {
@@ -1144,7 +1148,7 @@ impl Blocked {
     pub fn url(&self) -> Option<&Url> {
         match self {
             Self::Url(url) => Some(url),
-            Self::Inline => None,
+            Self::Inline | Self::Eval | Self::WasmEval => None,
         }
     }
 }
@@ -1734,6 +1738,117 @@ fn inline_violation_message(
                 if kind.is_script() { "script" } else { "style" },
             ));
         }
+    }
+    message.push_str(match policy.disposition {
+        Disposition::Enforce => " The action has been blocked.",
+        Disposition::Report => {
+            " The policy is report-only, so the violation has been logged but no further action has been taken."
+        }
+    });
+    message
+}
+
+/// What is compiled that isn't fetched: a string as script, or
+/// WebAssembly, both asked of `script-src` (CSP3's
+/// "EnsureCSPDoesNotBlockStringCompilation" and
+/// "EnsureCSPDoesNotBlockWasmByteCompilation").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalKind {
+    /// `eval`, `new Function` and the rest of what compiles a string, a
+    /// string `setTimeout` or `setInterval`.
+    Script,
+    /// `WebAssembly`'s compiling or instantiating a module.
+    Wasm,
+}
+
+impl EvalKind {
+    /// Whether `list`, the directive that governs, lets it be (Blink's
+    /// `CheckAllowEval`, `CheckWasmEval`): `'unsafe-eval'`, or for
+    /// WebAssembly `'wasm-unsafe-eval'` too.
+    const fn allowed_by(self, list: &SourceList) -> bool {
+        match self {
+            Self::Script => list.allow_eval,
+            Self::Wasm => list.allow_eval || list.allow_wasm_unsafe_eval,
+        }
+    }
+}
+
+/// Whether one of `policies`, a report-only one too, refuses what `kind`
+/// is: a realm's compiling from strings is turned off then, for the
+/// engine to ask each time ([`violations_of_eval`]) whether one blocks
+/// (Blink's `CSPDirectiveListShouldDisableEval`; report-only ones too, as
+/// `ApplyPolicySideEffectsToDelegate` says, for their reports).
+#[must_use]
+pub fn refuses_eval(policies: &[Policy], kind: EvalKind) -> bool {
+    policies.iter().any(|policy| {
+        policy
+            .governing(Directive::ScriptSrc)
+            .is_some_and(|governing| !kind.allowed_by(governing.list))
+    })
+}
+
+/// The violations of `policies` by `source` compiled as `kind`, one for
+/// each policy whose `script-src` (or what it falls back to) refuses it
+/// (Blink's `CSPDirectiveListAllowEval`,
+/// `CSPDirectiveListAllowWasmCodeGeneration`). It is refused if one of
+/// them [`Violation::blocks`].
+#[must_use]
+pub fn violations_of_eval(policies: &[Policy], kind: EvalKind, source: &str) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for policy in policies {
+        let Some(governing) = policy.governing(Directive::ScriptSrc) else {
+            continue;
+        };
+        if kind.allowed_by(governing.list) {
+            continue;
+        }
+        violations.push(Violation {
+            effective_directive: Directive::ScriptSrc,
+            original_policy: policy.text.clone(),
+            disposition: policy.disposition,
+            blocked: match kind {
+                EvalKind::Script => Blocked::Eval,
+                EvalKind::Wasm => Blocked::WasmEval,
+            },
+            sample: if governing.list.reports_sample() {
+                blocked_sample(source)
+            } else {
+                String::new()
+            },
+            message: eval_violation_message(policy, kind, &governing),
+            report_to: policy.report_to().map(str::to_owned),
+            report_uris: policy.effective_report_uris().to_vec(),
+        });
+    }
+    violations
+}
+
+/// What Chromium's `CheckEvalAndReportViolation` and
+/// `CheckWasmEvalAndReportViolation` tell the console of what `kind` is
+/// that `refusal`, the directive governing it in `policy`, refused, with
+/// `ReportEvalViolation`'s end. A string's message has a line break
+/// before that end, a module's none, as Chromium's have.
+fn eval_violation_message(policy: &Policy, kind: EvalKind, refusal: &Refusal<'_>) -> String {
+    let mut message = format!(
+        "{}: \"{} {}\".",
+        match kind {
+            EvalKind::Script => {
+                "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script"
+            }
+            EvalKind::Wasm => {
+                "Compiling or instantiating a WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script"
+            }
+        },
+        refusal.directive.name(),
+        refusal.value,
+    );
+    if refusal.directive == Directive::DefaultSrc {
+        message.push_str(
+            " Note that 'script-src' was not explicitly set, so 'default-src' is used as a fallback.",
+        );
+    }
+    if kind == EvalKind::Script {
+        message.push('\n');
     }
     message.push_str(match policy.disposition {
         Disposition::Enforce => " The action has been blocked.",

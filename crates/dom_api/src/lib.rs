@@ -321,9 +321,9 @@ pub use typed::{
     DictOrBool, Dictionary, DomStr, EmptyStringDefault, ErrorEventObject, FrameHost, Front,
     FrontHost, FrontTypes, HtmlConstructed, NewElement, NewObject, NodeObject, NullableStr,
     ObjectType, OpFront, PromiseRejectionEventObject, Rest, RetType, ScriptHost, Sequence,
-    StringPairsArg, Strings, TargetObject, TimerHandler, TransferArg, TypedMember, TypedVisitor,
-    UnrestrictedDouble, accepts_node, html_element_interface, interface_of, node_interface,
-    node_interface_of, realm_document, visit_typed,
+    StringPairsArg, StringTimer, Strings, TargetObject, TimerHandler, TransferArg, TypedMember,
+    TypedVisitor, UnrestrictedDouble, accepts_node, html_element_interface, interface_of,
+    node_interface, node_interface_of, realm_document, visit_typed,
 };
 pub use validity::flush_pending_validity_patterns;
 pub use webdriver::{

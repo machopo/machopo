@@ -2869,3 +2869,124 @@ fn an_inline_violation_has_a_sample_with_report_sample() {
     assert_eq!(got[0].report_to.as_deref(), Some("g"));
     assert!(got[0].report_uris.is_empty(), "report-to overrides it");
 }
+
+/// A string is asked of `script-src` (or `default-src`), never of
+/// `script-src-elem` or `-attr`, and let be by `'unsafe-eval'` alone;
+/// WebAssembly by `'wasm-unsafe-eval'` too. A policy that says nothing
+/// of scripts lets both be.
+#[test]
+fn a_string_or_wasm_is_asked_of_script_src() {
+    let refused = |text: &str, kind| !violations_of_eval(&[policy(text)], kind, "1").is_empty();
+    for kind in [EvalKind::Script, EvalKind::Wasm] {
+        assert!(refused("script-src 'self'", kind), "{kind:?}");
+        assert!(refused("default-src 'self'", kind), "{kind:?}");
+        assert!(!refused("script-src 'unsafe-eval'", kind), "{kind:?}");
+        assert!(!refused("default-src 'UNSAFE-EVAL'", kind), "{kind:?}");
+        assert!(!refused("img-src 'none'", kind), "{kind:?}");
+        assert!(
+            !refused("script-src 'unsafe-eval'; script-src-elem 'none'", kind),
+            "{kind:?}"
+        );
+        assert!(
+            refused("script-src 'self'; script-src-elem 'unsafe-eval'", kind),
+            "{kind:?}"
+        );
+        assert!(
+            refused("script-src 'self'; script-src-attr 'unsafe-eval'", kind),
+            "{kind:?}"
+        );
+        // Not even `'unsafe-inline'`, a nonce or a hash.
+        assert!(
+            refused(
+                "script-src 'unsafe-inline' 'nonce-a' 'strict-dynamic'",
+                kind
+            ),
+            "{kind:?}"
+        );
+    }
+    assert!(refused("script-src 'wasm-unsafe-eval'", EvalKind::Script));
+    assert!(!refused("script-src 'wasm-unsafe-eval'", EvalKind::Wasm));
+    assert!(!refused("default-src 'wasm-unsafe-eval'", EvalKind::Wasm));
+}
+
+/// A realm compiles strings unasked unless a policy, a report-only one
+/// too, refuses them; WebAssembly doesn't count.
+#[test]
+fn a_realm_asks_of_strings_while_a_policy_refuses_them() {
+    assert!(!refuses_eval(&[], EvalKind::Script));
+    assert!(refuses_eval(
+        &[policy("script-src 'self'")],
+        EvalKind::Script
+    ));
+    assert!(refuses_eval(
+        &[report_only("default-src 'none'")],
+        EvalKind::Script
+    ));
+    assert!(refuses_eval(
+        &[policy("img-src 'none'"), report_only("script-src 'self'")],
+        EvalKind::Script
+    ));
+    assert!(!refuses_eval(
+        &[policy("script-src 'unsafe-eval'"), policy("img-src 'none'")],
+        EvalKind::Script
+    ));
+    // `script-src-elem`'s doesn't count.
+    assert!(refuses_eval(
+        &[policy("script-src 'self'; script-src-elem 'unsafe-eval'")],
+        EvalKind::Script
+    ));
+    assert!(!refuses_eval(
+        &[policy("script-src 'wasm-unsafe-eval'")],
+        EvalKind::Wasm
+    ));
+    assert!(refuses_eval(&[policy("script-src 'self'")], EvalKind::Wasm));
+}
+
+/// A string's violation is told as Chromium tells it: `eval` blocked,
+/// `script-src` its effective directive, the directive that governed and
+/// its fallback note, a line break before the end; a module's has
+/// `wasm-eval` and no line break. The sample is the string's start with
+/// `'report-sample'`; each policy's is its own.
+#[test]
+fn a_string_violation_is_told_as_chromium_tells_it() {
+    let [violation] = violations_of_eval(
+        &[policy("default-src 'self' 'report-sample'; report-to g")],
+        EvalKind::Script,
+        "  1 + 1  ",
+    )
+    .try_into()
+    .unwrap();
+    assert_eq!(violation.effective_directive, Directive::ScriptSrc);
+    assert_eq!(violation.blocked, Blocked::Eval);
+    assert_eq!(violation.sample, "1 + 1");
+    assert_eq!(violation.report_to.as_deref(), Some("g"));
+    assert!(violation.blocks());
+    assert_eq!(
+        violation.message,
+        "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: \"default-src 'self' 'report-sample'\". Note that 'script-src' was not explicitly set, so 'default-src' is used as a fallback.\n The action has been blocked."
+    );
+    let [violation] = violations_of_eval(&[report_only("script-src 'self'")], EvalKind::Wasm, "")
+        .try_into()
+        .unwrap();
+    assert_eq!(violation.blocked, Blocked::WasmEval);
+    assert_eq!(violation.sample, "");
+    assert!(!violation.blocks());
+    assert_eq!(
+        violation.message,
+        "Compiling or instantiating a WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script: \"script-src 'self'\". The policy is report-only, so the violation has been logged but no further action has been taken."
+    );
+    let got = violations_of_eval(
+        &[
+            policy("script-src 'self'"),
+            policy("script-src 'unsafe-eval'"),
+            report_only("default-src 'none'"),
+        ],
+        EvalKind::Script,
+        "x",
+    );
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].original_policy, "script-src 'self'");
+    assert_eq!(got[0].sample, "", "no 'report-sample'");
+    assert_eq!(got[1].original_policy, "default-src 'none'");
+    assert_eq!(got[1].disposition, Disposition::Report);
+}

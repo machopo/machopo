@@ -96,7 +96,8 @@ pub(crate) fn initiator_allows_javascript_url<'gc>(
         return true;
     }
     let owner = document.and_then(|document| cx.frame_owner(document));
-    cx.csp_allows_javascript_url(initiator, &percent_decode(url.as_str()), owner)
+    // At the script that started it, if one did.
+    cx.csp_allows_javascript_url(initiator, &percent_decode(url.as_str()), owner, true)
 }
 
 /// HTML's navigate of `document`'s frame to `url` (absolute already), its
@@ -242,7 +243,7 @@ pub(crate) fn run_javascript_urls<H: ScriptHost>(host: &mut H, document: &NodeRo
         if !host.mutate(|cx| {
             let document = document.get(cx.gc);
             !cx.has_content_security_policies(document)
-                || cx.csp_allows_javascript_url(document, &percent_decode(&url), None)
+                || cx.csp_allows_javascript_url(document, &percent_decode(&url), None, false)
         }) {
             continue;
         }
