@@ -292,14 +292,14 @@ pub(crate) fn focusing_steps_with<H: ScriptHost>(
     set_focused_element(host, document, element, visible, selection)
 }
 
-/// Who calls `window.focus()`: no argument of script's (the member takes
-/// none), but the incumbent realm's window as the call starts, which
-/// taking an argument is when a front end can still find it. What script
-/// passes is ignored, as any argument past a member's last is.
+/// Who calls `window.focus()` or `window.close()`: no argument of script's
+/// (the member takes none), but the incumbent realm's window as the call
+/// starts, which taking an argument is when a front end can still find it.
+/// What script passes is ignored, as any argument past a member's last is.
 pub struct FocusCaller;
 
 /// `FocusCaller` in the call: the incumbent realm's window, if it is one.
-pub struct Caller<'gc>(Option<Gc<'gc, Window>>);
+pub struct Caller<'gc>(pub(crate) Option<Gc<'gc, Window>>);
 
 impl crate::typed::ArgType for FocusCaller {
     const DESC: crate::declare::TypeDesc = crate::declare::TypeDesc::Any;

@@ -780,6 +780,17 @@ impl ScriptEngine for V8Engine {
         state.frames.set_frame_opener(&mut state.dom, frame, opener);
     }
 
+    fn set_frame_permitted_sandboxed_navigator(
+        &mut self,
+        frame: dom_api::FrameToken,
+        navigator: Option<dom_api::FrameToken>,
+    ) {
+        let state = self.state();
+        state
+            .frames
+            .set_frame_permitted_sandboxed_navigator(&mut state.dom, frame, navigator);
+    }
+
     fn set_port_bridge(&mut self, bridge: std::sync::Arc<dyn dom_api::PortBridge>) {
         self.state().port_bridge = bridge;
     }

@@ -1139,23 +1139,31 @@ pub(crate) fn set_name<'gc>(
 }
 
 /// `close()`: HTML's `Window.prototype.close()` (Blink's
-/// `LocalDOMWindow::close`). A child browsing context is never
-/// script-closable; a top-level one is script-closable if script created it
+/// `LocalDOMWindow::close`). A child browsing context (local or under a remote
+/// parent) is never script-closable; the calling document's sandbox must allow
+/// navigating `this`; a top-level one is script-closable if script created it
 /// (`window.open`) or its page's session history has at most one entry.
 pub(crate) fn close<'gc>(
     cx: &crate::ApiCx<'_, 'gc>,
     this: elise::Gc<'gc, dom::Window>,
+    caller: crate::focus::Caller<'gc>,
 ) -> Result<(), crate::ApiError> {
     if is_discarded(cx, this) || cx.window_closing(this) {
         return Ok(());
     }
     let document = cx.window_document(this);
-    if cx.frame_owner(document).is_some() {
+    if cx.frame_owner(document).is_some() || cx.window_remote_parent(this).is_some() {
+        return Ok(());
+    }
+    let initiator = caller
+        .0
+        .map_or(document, |window| cx.window_document(window));
+    if !sandbox_allows_navigation(cx, initiator, document) {
         return Ok(());
     }
     if !cx.window_opened_by_script(this) && cx.document_session_history(document).length > 1 {
         cx.warn_console(
-            Some(cx.node_id(document)),
+            Some(cx.node_id(initiator)),
             "Scripts may close only the windows that were opened by them.".to_owned(),
         );
         return Ok(());
@@ -1605,9 +1613,11 @@ pub fn may_open_window<'gc>(cx: &dom::Cx<'_, 'gc>, document: dom::NodeRef<'gc>, 
 
 /// Whether `source`'s frame may navigate `target`'s, as `source`'s sandbox
 /// has it (Blink's `LocalFrame::CanNavigate`, HTML's "allowed to
-/// navigate"): its own, any below it, and the top-level one with
-/// `allow-top-navigation` (or `-by-user-activation` and the user's
-/// activation); not another, its ancestors and siblings. What it may not
+/// navigate"): its own, any below it, an auxiliary top-level window whose
+/// one permitted sandboxed navigator is `source`, and `source`'s own
+/// top-level browsing context with `allow-top-navigation` (or
+/// `-by-user-activation` and the user's activation); not another, its
+/// ancestors, siblings, or another tab's top-level window. What it may not
 /// the console is told of, at the script asking.
 pub(crate) fn sandbox_allows_navigation<'gc>(
     cx: &dom::Cx<'_, 'gc>,
@@ -1619,29 +1629,59 @@ pub(crate) fn sandbox_allows_navigation<'gc>(
     if elise::Gc::ptr_eq(source, target) || !flags.contains(SandboxFlags::NAVIGATION) {
         return true;
     }
-    // Below it: its own frame on the way up from the target's.
-    let mut at = target;
+    let source_window = cx.window_of(source);
+    let target_window = cx.window_of(target);
+    // Below it: `source`'s own frame on the way up from `target`'s (including
+    // through any remote parent in between).
     let mut below = false;
-    // A frame tree is fewer than u16::MAX deep.
-    for _ in 0..u16::MAX {
-        let Some(owner) = cx.frame_owner(at) else {
-            break;
-        };
-        at = cx.document_of(owner);
-        if elise::Gc::ptr_eq(at, source) {
-            below = true;
-            break;
+    if let (Some(source_window), Some(target_window)) = (source_window, target_window) {
+        let mut at = dom::DomWindow::Local(target_window);
+        // A frame tree is fewer than u16::MAX deep.
+        for _ in 0..u16::MAX {
+            let Some(parent) = parent_of(cx, at) else {
+                break;
+            };
+            if parent.ptr_eq(source_window.into()) {
+                below = true;
+                break;
+            }
+            at = parent;
+        }
+    } else {
+        let mut at = target;
+        // A frame tree is fewer than u16::MAX deep.
+        for _ in 0..u16::MAX {
+            let Some(owner) = cx.frame_owner(at) else {
+                break;
+            };
+            at = cx.document_of(owner);
+            if elise::Gc::ptr_eq(at, source) {
+                below = true;
+                break;
+            }
         }
     }
     if below {
         return true;
     }
-    // A local root under a parent of another process isn't the top-level
-    // frame, though it has no owner here.
-    let top = cx.frame_owner(target).is_none()
+    // HTML's "one permitted sandboxed navigator": the sandboxed browsing
+    // context that created `target` as an auxiliary top-level browsing context.
+    if let (Some(source_window), Some(target_window)) = (source_window, target_window)
         && cx
-            .window_of(target)
-            .is_none_or(|window| cx.window_remote_parent(window).is_none());
+            .window_permitted_sandboxed_navigator(target_window)
+            .is_some_and(|navigator| navigator.ptr_eq(source_window.into()))
+    {
+        return true;
+    }
+    // Only `source`'s own top-level browsing context counts as `top` for
+    // `allow-top-navigation` / `allow-top-navigation-by-user-activation`
+    // (never a local root under a remote parent or another tab's top-level).
+    let top = match (source_window, target_window) {
+        (Some(source_window), Some(target_window)) => {
+            top_of(cx, source_window.into()).ptr_eq(target_window.into())
+        }
+        _ => false,
+    };
     let target_origin = cx
         .document_origin(target)
         .map_or_else(|| "null".to_owned(), |origin| origin.ascii_serialization());
@@ -1675,7 +1715,14 @@ pub(crate) fn sandbox_allows_remote_navigation<'gc>(
         }
         at = parent;
     }
-    let top = cx.remote_window_parent(target).is_none();
+    // HTML's "one permitted sandboxed navigator".
+    if source_window.is_some_and(|window| {
+        cx.remote_window_permitted_sandboxed_navigator(target)
+            .is_some_and(|navigator| navigator.ptr_eq(window.into()))
+    }) {
+        return true;
+    }
+    let top = source_window.is_some_and(|window| top_of(cx, window.into()).ptr_eq(target.into()));
     refuse_sandboxed_navigation(cx, source, flags, top, None)
 }
 

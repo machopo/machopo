@@ -2710,31 +2710,52 @@ impl FrameTree {
         Ok(())
     }
 
+    /// Whether this tree has a frame whose committed origin equals `origin`
+    /// and whose URL (ignoring fragment) equals `url`.
+    pub(crate) fn has_document_with_origin_and_url(&self, origin: &url::Origin, url: &str) -> bool {
+        let target = url.split('#').next();
+        self.all_nodes().any(|(_, other)| {
+            other.origin == *origin
+                && other.url.as_deref().and_then(|u| u.split('#').next()) == target
+        })
+    }
+
     /// Script opened `frame`'s document, which takes `url`, that of the
     /// document whose script opened it (`DidOpenDocumentInputStream`): its
     /// URL now. A frame the tree doesn't have, or a URL of another origin
     /// than the frame's document's, is a bad message. `about:blank` and
     /// `about:srcdoc` name no origin, and load nothing of another's. Any
-    /// other URL that names none (`file:`, `data:`, a page of the
-    /// browser's own) is to be that of a document of the frame's origin
-    /// in the tree, less its fragment: the frame's reload loads it.
+    /// other URL when either the URL or the frame's document has an opaque
+    /// origin (such as `file:`, `data:`, a built-in page, or a sandboxed
+    /// document) must match a document of the frame's exact origin in this
+    /// tree (or a peer tab checked by `peer_matches`), less its fragment.
+    #[cfg(test)]
     pub(crate) fn did_open_document(
         &mut self,
         frame: FrameTreeNodeId,
         url: &str,
     ) -> Result<(), BadMessageReason> {
+        self.did_open_document_with_peer_check(frame, url, |_| false)
+    }
+
+    /// As [`did_open_document`](Self::did_open_document), additionally
+    /// consulting `peer_matches` for opaque-origin documents (such as a
+    /// sandboxed opener calling `document.open()` on its initial `about:blank`
+    /// popup in another tab).
+    pub(crate) fn did_open_document_with_peer_check(
+        &mut self,
+        frame: FrameTreeNodeId,
+        url: &str,
+        peer_matches: impl FnOnce(&url::Origin) -> bool,
+    ) -> Result<(), BadMessageReason> {
         let Some(origin) = self.origin(frame) else {
             return Err(BadMessageReason::DocumentOpenedInUnknownFrame);
         };
-        let less_fragment = |url: &str| url.split('#').next().map(str::to_owned);
         let named = url::Url::parse(url).ok().map(|url| url.origin());
         let same_origin = match named {
             _ if matches!(crate::loader::about_path(url), Some("blank" | "srcdoc")) => true,
-            Some(named) if named.is_tuple() => named == *origin,
-            Some(_) => self.all_nodes().any(|(_, other)| {
-                other.origin == *origin
-                    && other.url.as_deref().and_then(less_fragment) == less_fragment(url)
-            }),
+            Some(named) if named.is_tuple() && origin.is_tuple() => named == *origin,
+            Some(_) => self.has_document_with_origin_and_url(origin, url) || peer_matches(origin),
             None => false,
         };
         if !same_origin {
@@ -3812,6 +3833,64 @@ mod tests {
         assert_eq!(
             tree.did_open_document(FrameTreeNodeId(999_999), "about:blank"),
             Err(BadMessageReason::DocumentOpenedInUnknownFrame)
+        );
+    }
+
+    /// An opaque sandboxed document whose URL has a tuple scheme (e.g. an HTTP
+    /// page with `CSP: sandbox allow-scripts`) may call `document.open()` on
+    /// itself or on a peer tab's initial `about:blank` popup that inherited
+    /// its exact opaque origin, while forged URLs or mismatched opaque origins
+    /// are rejected.
+    #[test]
+    fn did_open_document_allows_same_opaque_origin_tuple_url_and_peer() {
+        let (mut opener_tree, root) = tree();
+        commit(&mut opener_tree, root, 1, "https://a.test/sandbox#init");
+        let opaque_a = url::Origin::new_opaque();
+        opener_tree.node_mut(root).unwrap().origin = opaque_a.clone();
+
+        // Self `document.open()` on an opaque CSP-sandboxed document succeeds
+        // for its own URL (ignoring fragment), and rejects other URLs even on
+        // the same host.
+        assert_eq!(
+            opener_tree.did_open_document(root, "https://a.test/sandbox#after"),
+            Ok(())
+        );
+        assert_eq!(
+            opener_tree.did_open_document(root, "https://a.test/other"),
+            Err(BadMessageReason::DocumentOpenedAtAnotherOrigin)
+        );
+        assert_eq!(
+            opener_tree.did_open_document(root, "https://b.test/sandbox"),
+            Err(BadMessageReason::DocumentOpenedAtAnotherOrigin)
+        );
+
+        // A peer tab (`about:blank`) holding the exact same opaque origin may
+        // adopt the opener's tuple URL via `peer_matches`, whereas a distinct
+        // opaque origin is rejected.
+        let (mut popup_tree, popup_root) = tree();
+        commit(&mut popup_tree, popup_root, 1, "about:blank");
+        popup_tree.node_mut(popup_root).unwrap().origin = opaque_a.clone();
+        assert_eq!(
+            popup_tree.did_open_document_with_peer_check(
+                popup_root,
+                "https://a.test/sandbox",
+                |origin| opener_tree
+                    .has_document_with_origin_and_url(origin, "https://a.test/sandbox"),
+            ),
+            Ok(())
+        );
+        let opaque_other = url::Origin::new_opaque();
+        let (mut popup_tree2, popup_root2) = tree();
+        commit(&mut popup_tree2, popup_root2, 1, "about:blank");
+        popup_tree2.node_mut(popup_root2).unwrap().origin = opaque_other;
+        assert_eq!(
+            popup_tree2.did_open_document_with_peer_check(
+                popup_root2,
+                "https://a.test/sandbox",
+                |origin| opener_tree
+                    .has_document_with_origin_and_url(origin, "https://a.test/sandbox"),
+            ),
+            Err(BadMessageReason::DocumentOpenedAtAnotherOrigin)
         );
     }
 

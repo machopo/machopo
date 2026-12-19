@@ -1023,6 +1023,16 @@ impl ScriptEngine for WasmEngine {
         self.frames.set_frame_opener(dom, frame, opener);
     }
 
+    fn set_frame_permitted_sandboxed_navigator(
+        &mut self,
+        frame: dom_api::FrameToken,
+        navigator: Option<dom_api::FrameToken>,
+    ) {
+        let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
+        self.frames
+            .set_frame_permitted_sandboxed_navigator(dom, frame, navigator);
+    }
+
     fn set_opened_by_script(&mut self, root: FrameId) {
         let dom = self.dom.as_mut().expect("the DOM, outside a guest's turn");
         self.frames.set_opened_by_script(dom, root);

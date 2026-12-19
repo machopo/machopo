@@ -320,3 +320,101 @@ fn a_frame_swapped_out_takes_the_frames_in_it() {
     assert!(engine.frame_token(child).is_none() && engine.frame_token(inner).is_none());
     assert!(engine.child_frames(child).is_empty() && engine.child_frames(root).is_empty());
 }
+
+/// A sandboxed frame with `allow-top-navigation` may navigate its OWN remote
+/// top-level ancestor, never another tab's remote top-level window — unless
+/// the frame is that remote window's one permitted sandboxed navigator, which
+/// allows navigation and `close()` even without `allow-top-navigation` and
+/// even after `opener` is cleared.
+#[test]
+fn sandboxed_remote_navigation_honors_permitted_navigator_and_rejects_other_top_level() {
+    let (mut engine, root, router) = sandboxed(SandboxFlags::NAVIGATION);
+    let source_token = engine.frame_token(root).expect("local frame token");
+    let other_page = engine.create_page();
+    let other_top = RemoteFrameToken([0x44; 16]);
+    engine.create_remote_frame(dom_api::RemoteFrameInit {
+        token: other_top,
+        devtools_token: dom_api::DevToolsFrameToken([0x45; 16]),
+        page: other_page,
+        parent: None,
+        previous_sibling: None,
+        is_main_frame: true,
+        replication: dom_api::FrameReplicationState {
+            name: protocol::bounded_frame_name("other_top"),
+        },
+    });
+    engine.set_remote_page_state(other_top, true, 1);
+
+    // 1. Even with `allow-top-navigation` (`TOP_NAVIGATION` not set), `root`
+    //    must NOT navigate or close `other_top` (not its own top-level frame).
+    assert_eq!(
+        eval(&mut engine, root, "open('/bad', 'other_top') === null"),
+        "false"
+    );
+    assert!(
+        router.1.borrow().is_empty(),
+        "must not navigate another tab's top-level window: {:?}",
+        router.1.borrow()
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "open('', 'other_top').location = '/bad2'"
+        ),
+        "threw SecurityError"
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "(() => { const w = open('', 'other_top'); w.close(); return w.closed; })()"
+        ),
+        "false"
+    );
+
+    // 2. Marking `root` as `other_top`'s one permitted sandboxed navigator
+    //    allows navigating AND closing `other_top`, even with `TOP_NAVIGATION`
+    //    restricted and no `opener` link.
+    let document = engine
+        .local_root(root)
+        .expect("local root")
+        .document()
+        .expect("doc");
+    engine.dom_mut().mutate(|cx| {
+        dom_api::set_document_sandbox(
+            cx,
+            document.get(cx.gc),
+            SandboxFlags::NAVIGATION
+                | SandboxFlags::TOP_NAVIGATION
+                | SandboxFlags::TOP_NAVIGATION_BY_USER_ACTIVATION,
+        );
+    });
+    engine.set_frame_opener(dom_api::FrameToken::Remote(other_top), None);
+    engine.set_frame_permitted_sandboxed_navigator(
+        dom_api::FrameToken::Remote(other_top),
+        Some(dom_api::FrameToken::Local(source_token)),
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "(open('', 'other_top').location = '/ok', 'set')"
+        ),
+        "set"
+    );
+    let asked = std::mem::take(&mut *router.1.borrow_mut());
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        (asked[0].0, asked[0].2.as_str()),
+        (other_top, "https://b.test/ok")
+    );
+    assert_eq!(
+        eval(
+            &mut engine,
+            root,
+            "(() => { const w = open('', 'other_top'); w.close(); return w.closed; })()"
+        ),
+        "true"
+    );
+}

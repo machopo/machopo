@@ -882,6 +882,9 @@ struct LocalRootWidget {
     /// The frame that opened its browsing context, as the browser told
     /// with it: the engine's once it has the local root.
     opener: Option<FrameToken>,
+    /// The sandboxed frame permitted to navigate this auxiliary browsing
+    /// context, as the browser told with it.
+    permitted_sandboxed_navigator: Option<FrameToken>,
     /// Script opened its page, as the browser told with it.
     opened_by_script: bool,
     /// Browser sender bound to `self.token`.
@@ -980,6 +983,7 @@ pub(super) struct PendingRemoteFrame {
     pub(super) is_main_frame: bool,
     pub(super) replication: FrameReplicationState,
     pub(super) opener: Option<FrameToken>,
+    pub(super) permitted_sandboxed_navigator: Option<FrameToken>,
     /// Its page's state, for a main frame's, as the browser last told
     /// (`RemoteMainFrameState`).
     pub(super) page_state: Option<(bool, u32)>,
@@ -2021,6 +2025,7 @@ impl RenderThread {
         replication: FrameReplicationState,
         replaces: Option<RemoteFrameToken>,
         opener: Option<FrameToken>,
+        permitted_sandboxed_navigator: Option<FrameToken>,
         opened_by_script: bool,
         frame_sink_id: FrameSinkId,
         visual_properties: VisualProperties,
@@ -2104,6 +2109,7 @@ impl RenderThread {
             replication,
             replaces,
             opener,
+            permitted_sandboxed_navigator,
             opened_by_script,
             to_browser: bound,
             widget,
@@ -2367,8 +2373,9 @@ impl RenderThread {
                 replication: FrameReplicationState::default(),
                 replaces: None,
                 // Script of this process opened it: the engine has its
-                // opener from the open.
+                // opener and permitted sandboxed navigator from the open.
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 opened_by_script: false,
                 to_browser: opened.to_browser,
                 widget,
@@ -2521,6 +2528,7 @@ impl RenderThread {
         match (&mut self.engine, root_frame, swap) {
             (Some(engine), Some(root_frame), Some(swap)) if let Some(page_id) = page_id => {
                 let opener = swap.opener;
+                let permitted_sandboxed_navigator = swap.permitted_sandboxed_navigator;
                 let token = swap.token;
                 drop(engine.swap_local_root_to_remote(
                     root_frame,
@@ -2535,6 +2543,10 @@ impl RenderThread {
                     },
                 ));
                 engine.set_frame_opener(FrameToken::Remote(token), opener);
+                engine.set_frame_permitted_sandboxed_navigator(
+                    FrameToken::Remote(token),
+                    permitted_sandboxed_navigator,
+                );
                 self.sync_devtools_wants();
                 return;
             }
@@ -2553,6 +2565,7 @@ impl RenderThread {
                     true,
                     swap.replication,
                     swap.opener,
+                    swap.permitted_sandboxed_navigator,
                 );
                 self.sync_devtools_wants();
                 return;
@@ -2586,6 +2599,7 @@ impl RenderThread {
         is_main_frame: bool,
         replication: FrameReplicationState,
         opener: Option<FrameToken>,
+        permitted_sandboxed_navigator: Option<FrameToken>,
     ) {
         if !self.pages.iter().any(|p| p.token == page) {
             self.pages.push(PageState {
@@ -2614,6 +2628,10 @@ impl RenderThread {
                     replication,
                 });
                 engine.set_frame_opener(FrameToken::Remote(token), opener);
+                engine.set_frame_permitted_sandboxed_navigator(
+                    FrameToken::Remote(token),
+                    permitted_sandboxed_navigator,
+                );
             }
             return;
         }
@@ -2629,6 +2647,7 @@ impl RenderThread {
             existing.is_main_frame = is_main_frame;
             existing.replication = replication;
             existing.opener = opener;
+            existing.permitted_sandboxed_navigator = permitted_sandboxed_navigator;
             existing.crashed = false;
             return;
         }
@@ -2641,6 +2660,7 @@ impl RenderThread {
             is_main_frame,
             replication,
             opener,
+            permitted_sandboxed_navigator,
             page_state: None,
             surface_id: None,
             crashed: false,
@@ -2829,6 +2849,7 @@ impl RenderThread {
                 replication,
                 replaces,
                 opener,
+                permitted_sandboxed_navigator,
                 opened_by_script,
                 frame_sink_id,
                 visual_properties,
@@ -2845,6 +2866,7 @@ impl RenderThread {
                     replication,
                     replaces,
                     opener,
+                    permitted_sandboxed_navigator,
                     opened_by_script,
                     frame_sink_id,
                     visual_properties,
@@ -2871,6 +2893,7 @@ impl RenderThread {
                 is_main_frame,
                 replication,
                 opener,
+                permitted_sandboxed_navigator,
             } => {
                 self.handle_create_remote_frame(
                     page,
@@ -2881,6 +2904,7 @@ impl RenderThread {
                     is_main_frame,
                     replication,
                     opener,
+                    permitted_sandboxed_navigator,
                 );
             }
             RendererMsg::SwapLocalToRemote {
@@ -5274,6 +5298,13 @@ mod tests {
 
         fn set_frame_opener(&mut self, _: dom_api::FrameToken, _: Option<dom_api::FrameToken>) {}
 
+        fn set_frame_permitted_sandboxed_navigator(
+            &mut self,
+            _: dom_api::FrameToken,
+            _: Option<dom_api::FrameToken>,
+        ) {
+        }
+
         fn set_navigation_timing(&mut self, _: dom_api::FrameId, _: dom::NavigationTiming) {}
         fn navigation_body_ended(&mut self, _: dom_api::FrameId, _: f64, _: u64, _: u64) {}
 
@@ -6152,6 +6183,7 @@ mod tests {
             RendererMsg::CreateLocalRoot {
                 opened_by_script: false,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 local_root: root,
                 devtools_frame_token: DevToolsFrameToken([0x23; 16]),
                 page: PageToken(0x24),
@@ -6386,6 +6418,7 @@ mod tests {
             None,
             RendererMsg::CreateRemoteFrame {
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 page,
                 token: parent_remote,
                 devtools_frame_token: DevToolsFrameToken([0xA1; 16]),
@@ -6417,6 +6450,7 @@ mod tests {
             None,
             RendererMsg::CreateRemoteFrame {
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 page,
                 token: dropped_remote,
                 devtools_frame_token: DevToolsFrameToken([0xA2; 16]),
@@ -6448,6 +6482,7 @@ mod tests {
             RendererMsg::CreateLocalRoot {
                 opened_by_script: false,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 local_root: sub_local,
                 devtools_frame_token: DevToolsFrameToken([0xB3; 16]),
                 page,
@@ -7141,6 +7176,7 @@ mod tests {
             None,
             RendererMsg::CreateRemoteFrame {
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 page,
                 token: remote,
                 devtools_frame_token: DevToolsFrameToken([0x11; 16]),
@@ -7167,6 +7203,7 @@ mod tests {
             RendererMsg::CreateLocalRoot {
                 opened_by_script: false,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 local_root: root,
                 devtools_frame_token: DevToolsFrameToken([0x22; 16]),
                 page,
@@ -7251,6 +7288,7 @@ mod tests {
                 is_focused_frame: true,
                 replaces: None,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 opened_by_script: false,
             },
         ));
@@ -7345,6 +7383,7 @@ mod tests {
                 is_focused_frame: true,
                 replaces: None,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 opened_by_script: false,
             },
         ));
@@ -7367,6 +7406,7 @@ mod tests {
                 is_focused_frame: false,
                 replaces: None,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 opened_by_script: false,
             },
         ));
@@ -7530,6 +7570,7 @@ mod tests {
             is_focused_frame: is_main_frame,
             replaces: None,
             opener: None,
+            permitted_sandboxed_navigator: None,
             opened_by_script: false,
         };
         assert!(thread.handle_message(None, create(root_a1, true, 1)));
@@ -7624,6 +7665,7 @@ mod tests {
                 is_focused_frame: true,
                 replaces: None,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 opened_by_script: false,
             },
         ));

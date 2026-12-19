@@ -494,6 +494,7 @@ pub struct RemoteMainFrame {
     pub devtools_frame_token: crate::DevToolsFrameToken,
     pub replication: FrameReplicationState,
     pub opener: Option<crate::FrameToken>,
+    pub permitted_sandboxed_navigator: Option<crate::FrameToken>,
 }
 
 /// Maximum combined length (1 GiB) of the contents of a single
@@ -1187,6 +1188,10 @@ pub enum RendererMsg {
         /// `CreateFrameParams::opener_frame_token`): its window's `opener`.
         /// None for a subframe, and for a main frame with none here.
         opener: Option<crate::FrameToken>,
+        /// The sandboxed frame permitted to navigate this auxiliary top-level
+        /// browsing context (HTML's "one permitted sandboxed navigator"), as
+        /// this renderer process knows it; unaffected by `window.opener = null`.
+        permitted_sandboxed_navigator: Option<crate::FrameToken>,
         /// Whether script opened its page (Chromium's
         /// `window_was_opened_by_another_window`): a main frame's window
         /// that script may close whatever its session history's length.
@@ -1241,6 +1246,10 @@ pub enum RendererMsg {
         /// process knows it (Chromium's `opener_frame_token`): what its
         /// window's `opener` answers. None for a child frame's.
         opener: Option<crate::FrameToken>,
+        /// The sandboxed frame permitted to navigate this auxiliary top-level
+        /// browsing context (HTML's "one permitted sandboxed navigator"), as
+        /// this renderer process knows it; unaffected by `window.opener = null`.
+        permitted_sandboxed_navigator: Option<crate::FrameToken>,
     },
     /// Replaces a local frame in this local root with a remote frame proxy
     /// without destroying its owning `<iframe>` element (Blink's

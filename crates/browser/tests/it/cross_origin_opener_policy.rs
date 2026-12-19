@@ -245,6 +245,33 @@ impl Tabs {
         opened
     }
 
+    /// Opens a script-requested `NewWindowParams` returned by
+    /// `opener.take_new_windows()` as tab `tab` and replies `window_opened`.
+    pub(crate) fn open_pending_window(
+        &mut self,
+        opener: &mut WebContents,
+        params: &browser::NewWindowParams,
+        tab: u32,
+    ) -> WebContents {
+        let events = self.to_events();
+        let (mut opened, initial_loader) = WebContents::new_window_in(
+            &mut self.hosts,
+            TabId(tab),
+            opener,
+            params,
+            flags(),
+            RendererLauncher::InProcess(SCRIPT_ENGINES),
+            self.viz.clone(),
+            events,
+        )
+        .expect("the popup is made");
+        opened.set_opens_windows(true);
+        opener
+            .window_opened(params, &opened, initial_loader)
+            .unwrap();
+        opened
+    }
+
     /// `tab` navigates to `url`, the others handed their events, till its
     /// main frame commits it.
     pub(crate) fn load(&mut self, tab: usize, tabs: &mut [&mut WebContents], url: &str) {

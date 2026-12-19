@@ -505,6 +505,12 @@ pub struct WebContents {
     /// script hasn't disowned it. That tab or that frame may be gone since:
     /// whoever reads it looks.
     opener: Option<(TabId, FrameTreeNodeId)>,
+    /// HTML's "one permitted sandboxed navigator" (Chromium's
+    /// `FrameTreeNode::one_permitted_sandboxed_navigator_`): the sandboxed
+    /// frame (`SandboxFlags::NAVIGATION`) that opened this tab via
+    /// `window.open` / `target=_blank`, preserved across `window.opener = null`
+    /// and cleared only on browsing-instance swap.
+    permitted_sandboxed_navigator: Option<(TabId, FrameTreeNodeId)>,
     /// Script opened the tab (`WebContentsImpl::opened_by_another_window_`):
     /// script may close it whatever its session history's length, in
     /// whichever renderer its documents are, opener or none.
@@ -1450,6 +1456,9 @@ pub struct NewWindowParams {
     /// What its documents are sandboxed by: the opener's document's flags,
     /// unless they let its windows escape them.
     sandbox: protocol::sandbox::SandboxFlags,
+    /// Whether the opener's active document had `SandboxFlags::NAVIGATION`,
+    /// making it this auxiliary window's one permitted sandboxed navigator.
+    opener_sandboxed_navigation: bool,
     /// Its initial `about:blank`'s policy container: the opener's
     /// document's (HTML's creator's), with the opener's top-level
     /// document's opener policy, if the opener is of its origin.
@@ -1619,6 +1628,7 @@ impl WebContents {
             replication: FrameReplicationState::default(),
             replaces: None,
             opener: None,
+            permitted_sandboxed_navigator: None,
             opened_by_script: false,
             frame_sink_id,
             visual_properties,
@@ -1674,6 +1684,7 @@ impl WebContents {
             last_devtools_message_swallowed: false,
             renderer_replaced: false,
             opener: None,
+            permitted_sandboxed_navigator: None,
             opened_by_script: false,
             initial_coop_reporter: None,
             focus_requested: false,
@@ -1891,6 +1902,7 @@ impl WebContents {
             last_devtools_message_swallowed: false,
             renderer_replaced: false,
             opener: Some(opened_by),
+            permitted_sandboxed_navigator: params.opener_sandboxed_navigation.then_some(opened_by),
             opened_by_script: true,
             initial_coop_reporter: params
                 .initial_coop_url
@@ -3408,6 +3420,7 @@ impl WebContents {
             noopener,
             initiator: origin,
             sandbox: propagated_sandbox,
+            opener_sandboxed_navigation: sandbox.contains(SandboxFlags::NAVIGATION),
             policy_container,
             has_user_activation: asked.user_gesture,
             referrer,
@@ -3943,6 +3956,7 @@ impl WebContents {
         let related = browsing_instance == self.main_site_instance().browsing_instance();
         if !related {
             self.opener = None;
+            self.permitted_sandboxed_navigator = None;
         }
         let replication = self
             .frame_tree
@@ -3977,6 +3991,7 @@ impl WebContents {
             replication: replication.clone(),
             replaces: None,
             opener: None,
+            permitted_sandboxed_navigator: None,
             opened_by_script: self.opened_by_script,
             frame_sink_id,
             visual_properties: new_visual_properties,
@@ -4032,6 +4047,8 @@ impl WebContents {
         if related {
             self.create_opener_proxies(hosts, peers, &new_instance);
             init.opener = self.opener_token_in(peers, new_renderer);
+            init.permitted_sandboxed_navigator =
+                self.permitted_sandboxed_navigator_token_in(peers, new_renderer);
         }
         let old_surface = self.surface_id();
         let old_sink = old_surface.frame_sink_id;
@@ -4086,6 +4103,8 @@ impl WebContents {
             devtools_frame_token: self.frame_tree.root_devtools_token(),
             replication,
             opener: self.opener_token_in(peers, old_renderer),
+            permitted_sandboxed_navigator: self
+                .permitted_sandboxed_navigator_token_in(peers, old_renderer),
         });
         let swapped = swap.as_ref().map(|swap| swap.token);
         let replaced = hosts.release_local_root_swapping(
@@ -5594,6 +5613,7 @@ impl WebContents {
         frame: FrameTreeNodeId,
         target_instance: &Rc<SiteInstance>,
         opener: Option<FrameToken>,
+        permitted_sandboxed_navigator: Option<FrameToken>,
     ) {
         let Some(target_rph) = hosts.host(target_instance) else {
             return;
@@ -5624,6 +5644,7 @@ impl WebContents {
             is_main_frame: frame == self.frame_tree.root(),
             replication,
             opener,
+            permitted_sandboxed_navigator,
         });
         self.frame_tree.insert_proxy(
             frame,
@@ -5644,19 +5665,29 @@ impl WebContents {
     /// reaches any frame from any other (`top.frames[1].frames[0]`) and
     /// counts and names them with no round trip to the browser. In tree
     /// order: each after its parent and the siblings before it.
-    /// `root_opener` is what that renderer knows the main frame's opener
-    /// by, for its proxy there.
+    /// `root_opener` and `root_permitted_sandboxed_navigator` are what that
+    /// renderer knows the main frame's opener and permitted sandboxed
+    /// navigator by, for its proxy there.
     fn create_proxies_for_site_instance(
         &mut self,
         hosts: &RenderProcessHosts,
         target_instance: &Rc<SiteInstance>,
         root_opener: Option<FrameToken>,
+        root_permitted_sandboxed_navigator: Option<FrameToken>,
     ) {
         let root = self.frame_tree.root();
         let mut stack = vec![root];
         while let Some(frame) = stack.pop() {
             let opener = root_opener.filter(|_| frame == root);
-            self.ensure_proxy(hosts, frame, target_instance, opener);
+            let permitted_sandboxed_navigator =
+                root_permitted_sandboxed_navigator.filter(|_| frame == root);
+            self.ensure_proxy(
+                hosts,
+                frame,
+                target_instance,
+                opener,
+                permitted_sandboxed_navigator,
+            );
             stack.extend(self.frame_tree.children(frame).iter().rev().copied());
         }
     }
@@ -5706,6 +5737,21 @@ impl WebContents {
             .token_in(node, renderer)
     }
 
+    /// What `renderer` knows this tab's one permitted sandboxed navigator by,
+    /// if it knows it (its local frame there or its proxy).
+    fn permitted_sandboxed_navigator_token_in(
+        &self,
+        peers: &Peers<'_>,
+        renderer: RendererId,
+    ) -> Option<FrameToken> {
+        let (tab, node) = self.permitted_sandboxed_navigator?;
+        peers
+            .tabs
+            .iter()
+            .find(|contents| contents.tab == tab)?
+            .token_in(node, renderer)
+    }
+
     /// `RenderFrameHostManager::CreateOpenerProxies`: `target_instance`'s
     /// renderer, which a frame of this tab goes to, mirrors the tree of
     /// the tab that opened this one, and of the one that opened that, and
@@ -5742,8 +5788,16 @@ impl WebContents {
                 .tabs
                 .get(at)
                 .and_then(|contents| contents.opener_token_in(peers, renderer));
+            let permitted = peers.tabs.get(at).and_then(|contents| {
+                contents.permitted_sandboxed_navigator_token_in(peers, renderer)
+            });
             if let Some(contents) = peers.tabs.get_mut(at) {
-                contents.create_proxies_for_site_instance(hosts, target_instance, opener);
+                contents.create_proxies_for_site_instance(
+                    hosts,
+                    target_instance,
+                    opener,
+                    permitted,
+                );
             }
         }
     }
@@ -5759,7 +5813,7 @@ impl WebContents {
             return;
         };
         for (_, proxy) in self.frame_tree.proxies(parent) {
-            self.ensure_proxy(hosts, frame, &proxy.site_instance, None);
+            self.ensure_proxy(hosts, frame, &proxy.site_instance, None, None);
         }
     }
 
@@ -6180,7 +6234,9 @@ impl WebContents {
             let target_renderer = hosts.host(&existing)?.id();
             self.create_opener_proxies(hosts, peers, &existing);
             let root_opener = self.opener_token_in(peers, target_renderer);
-            self.create_proxies_for_site_instance(hosts, &existing, root_opener);
+            let root_permitted =
+                self.permitted_sandboxed_navigator_token_in(peers, target_renderer);
+            self.create_proxies_for_site_instance(hosts, &existing, root_opener, root_permitted);
             let parent_remote = self
                 .frame_tree
                 .proxy(parent, target_renderer)
@@ -6206,7 +6262,9 @@ impl WebContents {
             // (`top.opener`): the new renderer mirrors those trees first.
             self.create_opener_proxies(hosts, peers, &instance);
             let root_opener = self.opener_token_in(peers, target_renderer);
-            self.create_proxies_for_site_instance(hosts, &instance, root_opener);
+            let root_permitted =
+                self.permitted_sandboxed_navigator_token_in(peers, target_renderer);
+            self.create_proxies_for_site_instance(hosts, &instance, root_opener, root_permitted);
             let parent_remote = self
                 .frame_tree
                 .proxy(parent, target_renderer)
@@ -6241,6 +6299,7 @@ impl WebContents {
                 replication,
                 replaces,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 opened_by_script: false,
                 frame_sink_id,
                 visual_properties: spec_visual_properties,
@@ -6348,7 +6407,7 @@ impl WebContents {
             // Still with frames in the tree, the renderer it left mirrors
             // it: a proxy where its local root was.
             if self.frame_tree.has_renderer(old_host.renderer_id()) {
-                self.ensure_proxy(hosts, node, &old_host.site_instance, None);
+                self.ensure_proxy(hosts, node, &old_host.site_instance, None, None);
             }
         } else if !old_host.crashed {
             let remote = remote_frame_token();
@@ -11291,7 +11350,14 @@ impl WebContents {
             {
                 self.create_opener_proxies(hosts, peers, &host.site_instance);
                 let root_opener = self.opener_token_in(peers, host.renderer_id());
-                self.create_proxies_for_site_instance(hosts, &host.site_instance, root_opener);
+                let root_permitted =
+                    self.permitted_sandboxed_navigator_token_in(peers, host.renderer_id());
+                self.create_proxies_for_site_instance(
+                    hosts,
+                    &host.site_instance,
+                    root_opener,
+                    root_permitted,
+                );
             }
             let source =
                 source.and_then(|source| match self.token_in(source, host.renderer_id()) {
@@ -11686,7 +11752,14 @@ impl WebContents {
                     }
                 };
                 if let Some(url) = url {
-                    if let Err(reason) = self.frame_tree.did_open_document(node, url) {
+                    if let Err(reason) =
+                        self.frame_tree
+                            .did_open_document_with_peer_check(node, url, |origin| {
+                                peers.tabs.iter().any(|tab| {
+                                    tab.frame_tree.has_document_with_origin_and_url(origin, url)
+                                })
+                            })
+                    {
                         return self.received_bad_message_from(hosts, renderer, reason);
                     }
                     if node == self.frame_tree.root() {

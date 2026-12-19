@@ -1419,7 +1419,7 @@ crate::declare! {
         attribute originAgentCluster: bool, get = window_or_worker_global_scope::origin_agent_cluster;
         // HTML's `Window.prototype.close` / `closed` (cross-origin accessible).
         #[cross_origin]
-        method close() = frame::close;
+        method close(caller?: FocusCaller) = frame::close;
         #[cross_origin]
         attribute closed: bool, get = frame::closed;
         #[replaceable]

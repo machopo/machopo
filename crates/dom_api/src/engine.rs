@@ -1583,6 +1583,14 @@ pub trait ScriptEngine: ParserHost {
     /// if one has) or a proxy.
     fn set_frame_opener(&mut self, frame: crate::FrameToken, opener: Option<crate::FrameToken>);
 
+    /// Sets `frame`'s one permitted sandboxed navigator (HTML's auxiliary
+    /// top-level browsing context permission, unaffected by `opener = null`).
+    fn set_frame_permitted_sandboxed_navigator(
+        &mut self,
+        frame: crate::FrameToken,
+        navigator: Option<crate::FrameToken>,
+    );
+
     /// Whether `root` is a currently live local root in this engine.
     fn has_local_root(&mut self, root: crate::FrameId) -> bool;
 

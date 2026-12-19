@@ -484,6 +484,30 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// The window of `window`'s browsing context's one permitted sandboxed
+    /// navigator (`Cx::frame_permitted_sandboxed_navigator`), if any.
+    pub fn window_permitted_sandboxed_navigator(
+        &self,
+        window: Gc<'gc, Window>,
+    ) -> Option<crate::DomWindow<'gc>> {
+        let navigator = self.frame_permitted_sandboxed_navigator(self.window_frame(window)?)?;
+        self.frame_window(navigator)
+    }
+
+    /// Sets `window`'s browsing context's one permitted sandboxed navigator.
+    pub fn set_window_permitted_sandboxed_navigator(
+        &self,
+        window: Gc<'gc, Window>,
+        navigator: Option<crate::DomWindow<'gc>>,
+    ) {
+        if let Some(frame) = self.window_frame(window) {
+            self.set_frame_permitted_sandboxed_navigator(
+                frame,
+                navigator.and_then(|navigator| self.frame_of_window(navigator)),
+            );
+        }
+    }
+
     /// `window`'s browsing context's name (`window.name`); empty for a
     /// window whose document left its frame.
     pub fn window_name(&self, window: Gc<'gc, Window>) -> String {

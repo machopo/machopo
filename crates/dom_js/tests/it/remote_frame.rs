@@ -900,6 +900,11 @@ fn subframe_local_root_is_distinct_from_main_frame() {
         cx.set_window_opened_by_script(win, true);
     });
     run_in(&mut engine, sub_root, sub_url, "window.close();");
+    assert_eq!(
+        eval_str(&mut engine, sub_root, sub_url, "window.closed"),
+        "false",
+        "subframe local root under a remote parent must never close itself"
+    );
     let sub_events = sub_client.take();
     assert!(
         sub_events.iter().all(|e| match e {

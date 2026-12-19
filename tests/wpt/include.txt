@@ -1202,6 +1202,7 @@ content-security-policy/form-action/
 content-security-policy/navigation/
 content-security-policy/reporting/
 content-security-policy/reporting-api/
+content-security-policy/sandbox/
 
 # W3C Reporting API v1 (`Reporting-Endpoints`, `ReportingObserver`, and
 # WebDriver `generate_test_report`) with CSP violation reporting (`report-to`

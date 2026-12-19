@@ -74,6 +74,12 @@ pub struct Frame {
     /// noopener, one script set `opener` to null on, or one no page
     /// opened.
     opener: Member<Frame>,
+    /// HTML's "one permitted sandboxed navigator" (Chromium's
+    /// `FrameTreeNode::one_permitted_sandboxed_navigator_`): the sandboxed
+    /// frame (`SandboxFlags::NAVIGATION`) that created this auxiliary
+    /// top-level browsing context, which remains allowed to navigate it even
+    /// after `window.opener = null`.
+    permitted_sandboxed_navigator: Member<Frame>,
     /// Its top-level browsing context was made by script (HTML's "is
     /// created by script", Blink's `Page::OpenedByDOM`), which script may
     /// close: `window.open` here, or as the browser told.
@@ -120,6 +126,7 @@ impl<'gc> Cx<'_, 'gc> {
                 devtools_token: Cell::new(None),
                 name: LocalExternal::new(Cell::new(String::new())),
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 opened_by_script: Cell::new(false),
                 closing: Cell::new(false),
             },
@@ -400,10 +407,33 @@ impl<'gc> Cx<'_, 'gc> {
         frame.opener.set(self.gc, opener);
     }
 
-    /// Every frame in the tree whose opener is `before` has `after` as it
-    /// instead: `after` is `before`'s browsing context from now (its
-    /// document went to another process, or came from one, and the frame
-    /// with it; Blink's `Frame::Swap` moves the opened frames over).
+    /// The sandboxed frame permitted to navigate `frame` (HTML's "one
+    /// permitted sandboxed navigator"), while it is in the tree.
+    pub fn frame_permitted_sandboxed_navigator(
+        &self,
+        frame: Gc<'gc, Frame>,
+    ) -> Option<Gc<'gc, Frame>> {
+        let navigator = frame.permitted_sandboxed_navigator.get(self.gc)?;
+        if navigator.detached.get() {
+            frame.permitted_sandboxed_navigator.set(self.gc, None);
+            return None;
+        }
+        Some(navigator)
+    }
+
+    /// Sets `frame`'s one permitted sandboxed navigator.
+    pub fn set_frame_permitted_sandboxed_navigator(
+        &self,
+        frame: Gc<'gc, Frame>,
+        navigator: Option<Gc<'gc, Frame>>,
+    ) {
+        frame.permitted_sandboxed_navigator.set(self.gc, navigator);
+    }
+
+    /// Every frame in the tree whose opener or permitted sandboxed navigator
+    /// is `before` has `after` instead: `after` is `before`'s browsing context
+    /// from now (its document went to another process, or came from one, and
+    /// the frame with it; Blink's `Frame::Swap` moves the opened frames over).
     pub fn retarget_frame_openers(&self, before: Gc<'gc, Frame>, after: Gc<'gc, Frame>) {
         let frames: Vec<Gc<'gc, Frame>> = self
             .changes
@@ -420,6 +450,15 @@ impl<'gc> Cx<'_, 'gc> {
                 .is_some_and(|opener| Gc::ptr_eq(opener, before))
             {
                 frame.opener.set(self.gc, Some(after));
+            }
+            if frame
+                .permitted_sandboxed_navigator
+                .get(self.gc)
+                .is_some_and(|navigator| Gc::ptr_eq(navigator, before))
+            {
+                frame
+                    .permitted_sandboxed_navigator
+                    .set(self.gc, Some(after));
             }
         }
     }

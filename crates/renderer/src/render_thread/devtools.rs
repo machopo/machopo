@@ -206,11 +206,19 @@ impl RenderThread {
             engine.set_page_focused(id, page.page_focused);
             engine.set_page_visible(id, !page.page_hidden);
         }
-        // Each frame's opener, once every frame it may be is made.
+        // Each frame's opener and permitted sandboxed navigator, once every
+        // frame it may reference is made.
         let mut openers = Vec::new();
+        let mut permitted_navigators = Vec::new();
         for pending in self.pending_remote_frames.drain(..) {
             if pending.opener.is_some() {
                 openers.push((FrameToken::Remote(pending.token), pending.opener));
+            }
+            if pending.permitted_sandboxed_navigator.is_some() {
+                permitted_navigators.push((
+                    FrameToken::Remote(pending.token),
+                    pending.permitted_sandboxed_navigator,
+                ));
             }
             let Some(page_id) = self
                 .pages
@@ -258,6 +266,12 @@ impl RenderThread {
             if root.opener.is_some() {
                 openers.push((FrameToken::Local(root.token), root.opener));
             }
+            if root.permitted_sandboxed_navigator.is_some() {
+                permitted_navigators.push((
+                    FrameToken::Local(root.token),
+                    root.permitted_sandboxed_navigator,
+                ));
+            }
             if root.opened_by_script {
                 engine.set_opened_by_script(root_frame);
             }
@@ -269,6 +283,9 @@ impl RenderThread {
         }
         for (frame, opener) in openers {
             engine.set_frame_opener(frame, opener);
+        }
+        for (frame, navigator) in permitted_navigators {
+            engine.set_frame_permitted_sandboxed_navigator(frame, navigator);
         }
         self.engine = Some(engine);
         self.sync_devtools_wants();
@@ -305,6 +322,12 @@ impl RenderThread {
         );
         if root.opener.is_some() {
             engine.set_frame_opener(FrameToken::Local(root.token), root.opener);
+        }
+        if root.permitted_sandboxed_navigator.is_some() {
+            engine.set_frame_permitted_sandboxed_navigator(
+                FrameToken::Local(root.token),
+                root.permitted_sandboxed_navigator,
+            );
         }
         if root.opened_by_script {
             engine.set_opened_by_script(root_frame);

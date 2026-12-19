@@ -576,7 +576,6 @@ impl SharedWorkerService {
             proc_key,
             &worker_origin,
             &worker_isolation,
-            opaque,
             &launch,
         ) {
             Some(renderer) => renderer,
@@ -595,7 +594,10 @@ impl SharedWorkerService {
         };
         worker_trusted.embedder_policy = embedder_policy;
         worker_trusted.referrer_policy = referrer_policy;
-        let reporting_source = if !is_blob && !is_data_url {
+        // Opaque workers (such as `data:` or those created by a sandboxed
+        // document) have no tuple origin and never register Reporting API
+        // endpoints.
+        let reporting_source = if !opaque && !is_blob && !is_data_url {
             url::Url::parse(&response.head.url)
                 .ok()
                 .and_then(|parsed_url| {
@@ -812,7 +814,6 @@ impl SharedWorkerService {
         proc_key: Option<WorkerProcessKey>,
         origin: &url::Origin,
         isolation: &Option<url::Origin>,
-        opaque: bool,
         launch: &WorkerProcessLaunch,
     ) -> Option<RendererId> {
         if let Some(key) = &proc_key
@@ -830,12 +831,13 @@ impl SharedWorkerService {
                 return None;
             }
         };
-        if !opaque {
-            let lock = SiteInfo::for_origin(origin.clone()).isolated(isolation.clone());
-            if rph.set_site_info(lock).is_err() {
-                tracing::error!("fresh worker-only renderer rejected site lock");
-                return None;
-            }
+        // Lock every worker-only process — including opaque ones (`data:` or
+        // sandboxed-origin workers) — to its own SiteInfo so no worker process
+        // ever runs unlocked.
+        let lock = SiteInfo::for_origin(origin.clone()).isolated(isolation.clone());
+        if rph.set_site_info(lock).is_err() {
+            tracing::error!("fresh worker-only renderer rejected site lock");
+            return None;
         }
         let renderer = pool.add_worker_host(rph);
         if let Some(key) = proc_key {
@@ -3668,6 +3670,184 @@ mod tests {
         )
         .unwrap();
         assert!(f.started_worker().is_secure_context);
+
+        p.close();
+    }
+
+    /// Opaque `SharedWorker`s (from a `data:` URL or an opaque/sandboxed
+    /// creator) always lock their dedicated worker-only process to their own
+    /// opaque `SiteInfo`, never register `Reporting-Endpoints`, and tuple
+    /// `SharedWorker` script responses carrying `Content-Security-Policy:
+    /// sandbox` remain non-opaque (matching WPT `shared-worker-sandbox.html`
+    /// and `w3c/webappsec-csp#279`).
+    #[test]
+    fn opaque_shared_worker_locks_worker_process_and_skips_reporting_source() {
+        let mut f = Fixture::new();
+        let p = f.partition.clone();
+
+        // 1. A `data:` SharedWorker locks its worker-only process to an opaque
+        //    `SiteInfo` (instead of running unlocked).
+        let (r_tuple, root_tuple, l_tuple) = f.add_client(&p, "https://a.test/");
+        let (p1, _) = f.export_port(&p, r_tuple, 1);
+        f.connect(
+            &p,
+            r_tuple,
+            root_tuple,
+            l_tuple,
+            1,
+            "data:text/javascript,onconnect = () => {};",
+            "data-lock",
+            false,
+            CredentialsMode::SameOrigin,
+            p1,
+        )
+        .unwrap();
+        let t_data = f.worker_tokens()[0];
+        f.hosts.on_shared_worker_script_fetched(
+            t_data,
+            js_response(
+                "data:text/javascript,onconnect = () => {};",
+                "onconnect = () => {};",
+                None,
+            ),
+            None,
+        );
+        let w_data = f.hosts.shared_worker_renderer_for_testing(t_data).unwrap();
+        let data_site = f
+            .hosts
+            .host_by_id(w_data)
+            .expect("worker host")
+            .site_info()
+            .expect("opaque worker-only process must hold an opaque SiteInfo lock");
+        assert!(data_site.is_opaque_web(), "got {data_site:?}");
+
+        // 2. An opaque-origin creator (e.g. sandboxed document) connecting to
+        //    a `blob:null/...` worker must lock its worker-only process to an
+        //    opaque `SiteInfo` and never register a `Reporting-Endpoints`
+        //    source even if a non-blob/non-data response head carries one.
+        let (r_opaque, root_opaque, l_opaque) = f.add_client(&p, "data:text/html,sandboxed");
+        let opaque_blob = "blob:null/44444444-4444-4444-4444-444444444444";
+        p.network()
+            .register_blob_url(
+                r_opaque.0,
+                None,
+                BlobPartition::Opaque {
+                    renderer: r_opaque.0,
+                    loader: l_opaque,
+                    worker: None,
+                },
+                opaque_blob,
+                "text/javascript".to_owned(),
+                b"onconnect = () => {};".to_vec().into(),
+                net::policy_container::PolicyContainer::default(),
+            )
+            .unwrap();
+        let (p2, _) = f.export_port(&p, r_opaque, 2);
+        f.connect(
+            &p,
+            r_opaque,
+            root_opaque,
+            l_opaque,
+            2,
+            opaque_blob,
+            "opaque-rep",
+            false,
+            CredentialsMode::SameOrigin,
+            p2,
+        )
+        .unwrap();
+        let t_opaque = f
+            .worker_tokens()
+            .into_iter()
+            .find(|t| *t != t_data)
+            .unwrap();
+        let rep_before = p.network().allocate_reporting_source();
+        let mut opaque_resp = js_response(
+            "https://a.test/opaque-owner-worker.js",
+            "onconnect = () => {};",
+            None,
+        );
+        opaque_resp.as_mut().unwrap().head.headers.push((
+            "Reporting-Endpoints".to_owned(),
+            r#"default="https://a.test/reports""#.to_owned(),
+        ));
+        f.hosts
+            .on_shared_worker_script_fetched(t_opaque, opaque_resp, None);
+        let rep_after = p.network().allocate_reporting_source();
+        assert_eq!(
+            rep_after.0,
+            rep_before.0 + 1,
+            "opaque SharedWorker must not allocate or register a Reporting-Endpoints source"
+        );
+        let w_opaque = f
+            .hosts
+            .shared_worker_renderer_for_testing(t_opaque)
+            .unwrap();
+        let opaque_site = f
+            .hosts
+            .host_by_id(w_opaque)
+            .expect("opaque worker host")
+            .site_info()
+            .expect("opaque-creator worker process must hold a SiteInfo lock");
+        assert!(opaque_site.is_opaque_web(), "got {opaque_site:?}");
+
+        // 3. A tuple-origin SharedWorker carrying `Reporting-Endpoints` AND
+        //    `Content-Security-Policy: sandbox allow-scripts` stays non-opaque
+        //    and DOES register its reporting source.
+        let (p3, _) = f.export_port(&p, r_tuple, 3);
+        f.connect(
+            &p,
+            r_tuple,
+            root_tuple,
+            l_tuple,
+            3,
+            "https://a.test/csp-sandbox-worker.js",
+            "csp-sandbox",
+            false,
+            CredentialsMode::SameOrigin,
+            p3,
+        )
+        .unwrap();
+        let t_tuple = f
+            .worker_tokens()
+            .into_iter()
+            .find(|t| *t != t_data && *t != t_opaque)
+            .unwrap();
+        let rep_tuple_before = p.network().allocate_reporting_source();
+        let mut tuple_resp = js_response(
+            "https://a.test/csp-sandbox-worker.js",
+            "onconnect = () => {};",
+            None,
+        );
+        tuple_resp.as_mut().unwrap().head.headers.push((
+            "Reporting-Endpoints".to_owned(),
+            r#"default="https://a.test/reports""#.to_owned(),
+        ));
+        tuple_resp.as_mut().unwrap().head.headers.push((
+            "Content-Security-Policy".to_owned(),
+            "sandbox allow-scripts".to_owned(),
+        ));
+        f.hosts
+            .on_shared_worker_script_fetched(t_tuple, tuple_resp, None);
+        let rep_tuple_after = p.network().allocate_reporting_source();
+        assert_eq!(
+            rep_tuple_after.0,
+            rep_tuple_before.0 + 2,
+            "non-opaque SharedWorker with Reporting-Endpoints must register a reporting source"
+        );
+        let w_tuple = f.hosts.shared_worker_renderer_for_testing(t_tuple).unwrap();
+        let init_tuple = f
+            .drain_messages(w_tuple)
+            .into_iter()
+            .find_map(|m| match m {
+                RendererMsg::CreateSharedWorker(init) => Some(*init),
+                _ => None,
+            })
+            .expect("CreateSharedWorker for tuple worker");
+        assert!(
+            !init_tuple.opaque,
+            "SharedWorker response with CSP sandbox stays non-opaque per WPT shared-worker-sandbox"
+        );
 
         p.close();
     }

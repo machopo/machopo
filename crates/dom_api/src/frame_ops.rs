@@ -1056,7 +1056,13 @@ pub fn open_window<H: ScriptHost>(
             let opener_doc = opener.get(cx.gc);
             crate::frame::commit_document(cx, doc, Some("about:blank"), sandbox, Some(opener_doc));
             cx.set_document_origin_agent_cluster(doc, cx.document_origin_agent_cluster(opener_doc));
-            cx.set_window_opener(window, cx.window_of(opener_doc).map(Into::into));
+            let opener_window = cx.window_of(opener_doc).map(Into::into);
+            cx.set_window_opener(window, opener_window);
+            if crate::frame::document_sandbox(cx, opener_doc)
+                .contains(crate::SandboxFlags::NAVIGATION)
+            {
+                cx.set_window_permitted_sandboxed_navigator(window, opener_window);
+            }
             cx.set_window_name(window, asked.name.to_owned());
             cx.set_window_opened_by_script(window, true);
             if let Some(loader) = initial_loader {
@@ -1638,6 +1644,10 @@ impl<E: FrameEngine> Frames<E> {
                 .local_root_data_mut(root)
                 .and_then(|data| data.opener.take())
                 .and_then(|opener| self.window_of_token(dom, opener));
+            let permitted_sandboxed_navigator = self
+                .local_root_data_mut(root)
+                .and_then(|data| data.permitted_sandboxed_navigator.take())
+                .and_then(|navigator| self.window_of_token(dom, navigator));
             dom.mutate(|cx| {
                 let Some(window) = cx.window_of(document.get(cx.gc)) else {
                     return;
@@ -1647,6 +1657,9 @@ impl<E: FrameEngine> Frames<E> {
                 }
                 if let Some(opener) = &opener {
                     cx.set_window_opener(window, opener.get(cx));
+                }
+                if let Some(navigator) = &permitted_sandboxed_navigator {
+                    cx.set_window_permitted_sandboxed_navigator(window, navigator.get(cx));
                 }
             });
             if let Some(replaced) = replaced {
@@ -1727,6 +1740,37 @@ impl<E: FrameEngine> Frames<E> {
             match target.as_ref().and_then(|target| target.get(cx)) {
                 Some(dom::DomWindow::Local(window)) => cx.set_window_opener(window, opener),
                 Some(dom::DomWindow::Remote(window)) => cx.set_remote_window_opener(window, opener),
+                None => {}
+            }
+        });
+    }
+
+    /// Sets `frame`'s one permitted sandboxed navigator, as replicated by the
+    /// browser (`ScriptEngine::set_frame_permitted_sandboxed_navigator`).
+    pub fn set_frame_permitted_sandboxed_navigator(
+        &mut self,
+        dom: &mut Dom,
+        frame: FrameToken,
+        navigator: Option<FrameToken>,
+    ) {
+        if let FrameToken::Local(local) = frame
+            && let Some(id) = self.of_token(dom, local)
+            && self.get(id).is_none_or(|frame| frame.initial)
+            && let Some(data) = self.local_root_data_mut(id)
+        {
+            data.permitted_sandboxed_navigator = navigator;
+        }
+        let target = self.window_of_token(dom, frame);
+        let navigator = navigator.and_then(|navigator| self.window_of_token(dom, navigator));
+        dom.mutate(|cx| {
+            let navigator = navigator.as_ref().and_then(|navigator| navigator.get(cx));
+            match target.as_ref().and_then(|target| target.get(cx)) {
+                Some(dom::DomWindow::Local(window)) => {
+                    cx.set_window_permitted_sandboxed_navigator(window, navigator);
+                }
+                Some(dom::DomWindow::Remote(window)) => {
+                    cx.set_remote_window_permitted_sandboxed_navigator(window, navigator);
+                }
                 None => {}
             }
         });

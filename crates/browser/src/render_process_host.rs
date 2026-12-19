@@ -503,6 +503,9 @@ pub struct LocalRootInit {
     /// The frame that opened its browsing context, as that renderer knows
     /// it (a main frame's; none for one nothing there opened).
     pub opener: Option<protocol::FrameToken>,
+    /// The sandboxed frame permitted to navigate this auxiliary top-level
+    /// browsing context, as that renderer knows it.
+    pub permitted_sandboxed_navigator: Option<protocol::FrameToken>,
     /// Whether script opened its page (a main frame's).
     pub opened_by_script: bool,
     pub frame_sink_id: FrameSinkId,
@@ -2470,6 +2473,7 @@ impl RenderProcessHost {
             replication: init.replication,
             replaces: init.replaces,
             opener: init.opener,
+            permitted_sandboxed_navigator: init.permitted_sandboxed_navigator,
             opened_by_script: init.opened_by_script,
             frame_sink_id: init.frame_sink_id,
             visual_properties: init.visual_properties,

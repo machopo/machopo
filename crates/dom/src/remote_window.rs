@@ -184,6 +184,30 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// The window of `window`'s browsing context's one permitted sandboxed
+    /// navigator (`Cx::frame_permitted_sandboxed_navigator`), if any.
+    pub fn remote_window_permitted_sandboxed_navigator(
+        &self,
+        window: Gc<'gc, RemoteWindow>,
+    ) -> Option<DomWindow<'gc>> {
+        let navigator = self.frame_permitted_sandboxed_navigator(window.frame.get(self.gc)?)?;
+        self.frame_window(navigator)
+    }
+
+    /// Sets `window`'s browsing context's one permitted sandboxed navigator.
+    pub fn set_remote_window_permitted_sandboxed_navigator(
+        &self,
+        window: Gc<'gc, RemoteWindow>,
+        navigator: Option<DomWindow<'gc>>,
+    ) {
+        if let Some(frame) = window.frame.get(self.gc) {
+            self.set_frame_permitted_sandboxed_navigator(
+                frame,
+                navigator.and_then(|navigator| self.frame_of_window(navigator)),
+            );
+        }
+    }
+
     /// Whether script here closed `window`.
     pub fn remote_window_closing(&self, window: Gc<'gc, RemoteWindow>) -> bool {
         window

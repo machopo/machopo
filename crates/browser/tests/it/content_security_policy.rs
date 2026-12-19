@@ -1742,3 +1742,317 @@ fn csp_sandbox_restores_on_about_blank_history_traversal() {
 
     tab.shutdown(&mut tabs.hosts);
 }
+
+/// A top-level `CSP: sandbox allow-scripts allow-popups` page (opaque process)
+/// remains its popup's one permitted sandboxed navigator across a cross-process
+/// swap and after the popup clears `window.opener = null`, and may also call
+/// `document.open()` on its own opaque tuple-URL document without triggering a
+/// bad-message renderer termination.
+#[test]
+fn csp_sandbox_permitted_navigator_survives_cross_process_swap_and_opener_null() {
+    let other = server(&[
+        (
+            "/p1",
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><title>p1</title>\
+                 <script>window.opener = null; document.title = 'p1-disowned';</script>",
+            ),
+        ),
+        (
+            "/p2",
+            ServerRoute::ok("text/html", "<!DOCTYPE html><title>p2</title>"),
+        ),
+    ]);
+    let p1_url = other.url_for_host("b.test", "/p1");
+    let p2_url = other.url_for_host("b.test", "/p2");
+
+    let opener_html = format!(
+        "<!DOCTYPE html><title>opener-init</title><script>\
+           globalThis.w = window.open('{p1_url}');\
+           window.addEventListener('message', e => {{\
+             if (e.data === 'nav') {{\
+               try {{\
+                 globalThis.w.location = '{p2_url}';\
+                 document.title = 'nav-ok';\
+               }} catch (err) {{\
+                 document.title = 'nav-err:' + err.name;\
+               }}\
+             }} else if (e.data === 'open-self') {{\
+               document.open();\
+               document.write('<title>opened-self</title>');\
+               document.close();\
+             }}\
+           }});\
+           document.title = globalThis.w ? 'opened' : 'null';\
+         </script>"
+    );
+
+    let main_server = server(&[(
+        "/opener",
+        ServerRoute::ok("text/html", opener_html)
+            .with_header(CSP, "sandbox allow-scripts allow-popups"),
+    )]);
+
+    let mut tabs = Tabs::new();
+    let mut opener = tabs.tab_in(0, test_partition());
+    let opener_url = main_server.url_for_host("a.test", "/opener");
+
+    let dispatch_with_peers = |all: &mut Vec<browser::WebContents>,
+                               hosts: &mut browser::RenderProcessHosts,
+                               tab: Option<protocol::TabId>,
+                               event: browser::ContentsEvent| {
+        match event {
+            browser::ContentsEvent::Renderer {
+                renderer,
+                local_root,
+                msg,
+            } => {
+                let route = hosts.route(renderer, local_root, &msg);
+                let check_renderer = !matches!(route, browser::Route::EveryTab);
+                let ids = match route {
+                    browser::Route::LocalRoot { tab, .. } => vec![tab],
+                    browser::Route::Renderer(ids) => ids,
+                    browser::Route::EveryTab => all.iter().map(|c| c.tab()).collect(),
+                    _ => Vec::new(),
+                };
+                for id in ids {
+                    let Some(idx) = all.iter().position(|c| c.tab() == id) else {
+                        continue;
+                    };
+                    if check_renderer && !all[idx].has_renderer(renderer) {
+                        continue;
+                    }
+                    let (before, rest) = all.split_at_mut(idx);
+                    let (target, after) = rest.split_first_mut().unwrap();
+                    let mut peers =
+                        browser::Peers::new(before.iter_mut().chain(after.iter_mut()).collect());
+                    target.on_renderer_message_for_root_with(
+                        hosts, &mut peers, renderer, local_root, &msg,
+                    );
+                    let initiated_elsewhere = target.take_initiated_elsewhere();
+                    for elsewhere in initiated_elsewhere {
+                        let sender_renderer = elsewhere.renderer();
+                        let state = before.iter().chain(after.iter()).find_map(|peer| {
+                            let owner = peer.renderer_of_local(elsewhere.initiator())?;
+                            (owner == sender_renderer)
+                                .then(|| peer.initiator_state(elsewhere.initiator()))
+                                .flatten()
+                        });
+                        let mut peers = browser::Peers::new(
+                            before.iter_mut().chain(after.iter_mut()).collect(),
+                        );
+                        target.begin_initiated_elsewhere_with(hosts, &mut peers, elsewhere, state);
+                    }
+                }
+            }
+            other => {
+                if let Some(id) = tab
+                    && let Some(idx) = all.iter().position(|c| c.tab() == id)
+                {
+                    let (before, rest) = all.split_at_mut(idx);
+                    let (target, after) = rest.split_first_mut().unwrap();
+                    let mut peers =
+                        browser::Peers::new(before.iter_mut().chain(after.iter_mut()).collect());
+                    target.on_navigation_event_with(hosts, &mut peers, other);
+                }
+            }
+        }
+    };
+
+    opener.navigate(&mut tabs.hosts, opener_url);
+    let mut all = vec![opener];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !(all.len() == 2 && all[0].title() == "opened" && all[1].title() == "p1-disowned") {
+        let Ok((tab, event)) = tabs
+            .events
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        else {
+            panic!(
+                "timed out waiting for popup p1-disowned: tabs={}, titles={:?}",
+                all.len(),
+                all.iter().map(|t| t.title()).collect::<Vec<_>>()
+            );
+        };
+        dispatch_with_peers(&mut all, &mut tabs.hosts, tab, event);
+        if all.len() == 1 {
+            for params in all[0].take_new_windows() {
+                let popup = tabs.open_pending_window(&mut all[0], &params, 1);
+                all.push(popup);
+            }
+        }
+    }
+    assert_eq!(all[0].title(), "opened");
+    assert_eq!(all[1].title(), "p1-disowned");
+    assert_ne!(
+        all[0].renderer_id(),
+        all[1].renderer_id(),
+        "popup on b.test must have swapped into a different renderer process"
+    );
+
+    // Trigger `w.location = p2_url` from the sandboxed opener after `window.opener = null`.
+    run_script(&mut all[0], 1, "window.postMessage('nav', '*');");
+    while !(all[0].title() == "nav-ok" && all[1].title() == "p2") {
+        let Ok((tab, event)) = tabs
+            .events
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        else {
+            panic!(
+                "timed out waiting for p2: titles={:?}",
+                all.iter().map(|t| t.title()).collect::<Vec<_>>()
+            );
+        };
+        dispatch_with_peers(&mut all, &mut tabs.hosts, tab, event);
+    }
+    assert_eq!(all[0].title(), "nav-ok");
+    assert_eq!(all[1].title(), "p2");
+
+    // Calling `document.open()` on the opaque CSP-sandboxed opener itself must
+    // commit cleanly without killing the renderer with DocumentOpenedAtAnotherOrigin.
+    run_script(&mut all[0], 2, "window.postMessage('open-self', '*');");
+    while all[0].title() != "opened-self" {
+        let Ok((tab, event)) = tabs
+            .events
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        else {
+            panic!(
+                "timed out waiting for opened-self: title={:?}, crashed={}",
+                all[0].title(),
+                all[0].is_crashed()
+            );
+        };
+        dispatch_with_peers(&mut all, &mut tabs.hosts, tab, event);
+    }
+    assert!(!all[0].is_crashed());
+
+    for mut tab in all {
+        tab.shutdown(&mut tabs.hosts);
+    }
+}
+
+/// Verifies two sandbox navigation inheritance paths:
+/// 1. Navigating an iframe to a `data:` URL inherits its initiator's active
+///    sandbox flags in `WebContents::begin_navigation` even after the iframe's
+///    `sandbox` attribute (`pending_sandbox`) has been removed and without any
+///    CSP header.
+/// 2. A sandboxed `about:srcdoc` iframe (opaque origin distinct from its
+///    parent) reloading itself via `location.reload()` succeeds via
+///    `may_commit_srcdoc`'s self-reload rule rather than failing with an error
+///    page.
+#[test]
+fn data_url_iframe_inherits_initiator_sandbox_and_sandboxed_srcdoc_reloads() {
+    use protocol::sandbox::SandboxFlags as F;
+
+    let server = server(&[
+        (
+            "/data-host",
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><body>\
+                 <iframe id='f' sandbox='allow-scripts allow-same-origin' src='/child'></iframe>\
+                 <script>\
+                   window.addEventListener('message', e => {\
+                     if (e.data === 'child-ready') {\
+                       const f = document.getElementById('f');\
+                       f.removeAttribute('sandbox');\
+                       f.contentWindow.postMessage('go-data', '*');\
+                     } else if (e.data === 'data-loaded') {\
+                       document.title = 'DATA-DONE';\
+                     } else if (e.data === 'plain-loaded') {\
+                       document.title = 'PLAIN-DONE';\
+                     }\
+                   });\
+                 </script></body>",
+            ),
+        ),
+        (
+            "/plain",
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><script>parent.postMessage('plain-loaded', '*');</script>",
+            ),
+        ),
+        (
+            "/child",
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><script>\
+                   window.addEventListener('message', e => {\
+                     if (e.data === 'go-data') {\
+                       location.href = 'data:text/html,<script>parent.postMessage(\"data-loaded\",\"*\")<' + '/script>';\
+                     }\
+                   });\
+                   parent.postMessage('child-ready', '*');\
+                 </script>",
+            ),
+        ),
+        (
+            "/srcdoc-host",
+            ServerRoute::ok(
+                "text/html",
+                "<!DOCTYPE html><body>\
+                 <iframe id='s' sandbox='allow-scripts' srcdoc=\"<script>\
+                   parent.postMessage('srcdoc-ran', '*');\
+                   window.addEventListener('message', e => { if (e.data === 'reload') location.reload(); });\
+                 </script>\"></iframe>\
+                 <script>\
+                   let count = 0;\
+                   window.addEventListener('message', e => {\
+                     if (e.data === 'srcdoc-ran') {\
+                       count++;\
+                       if (count === 1) {\
+                         document.getElementById('s').contentWindow.postMessage('reload', '*');\
+                       } else {\
+                         document.title = 'SRCDOC-RELOADED-' + count;\
+                       }\
+                     }\
+                   });\
+                 </script></body>",
+            ),
+        ),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+
+    // 1. `data:` navigation after `removeAttribute('sandbox')` keeps initiator sandbox.
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &server.url_for_host("a.test", "/data-host"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "DATA-DONE"
+    });
+    let root = tab.frame_tree().root();
+    let child = tab.frame_tree().children(root)[0];
+    assert!(
+        tab.frame_tree().sandbox(child).contains(F::FORMS),
+        "data: child must inherit initiator's active sandbox flags even when pending_sandbox is NONE: {:?}",
+        tab.frame_tree().sandbox(child)
+    );
+    // Navigating the same iframe to a plain HTTP URL confirms its `sandbox`
+    // attribute (`pending_sandbox`) was indeed cleared before the `data:` load.
+    run_script(&mut tab, 10, "document.getElementById('f').src = '/plain';");
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "PLAIN-DONE"
+    });
+    let child = tab.frame_tree().children(tab.frame_tree().root())[0];
+    assert_eq!(tab.frame_tree().sandbox(child), F::NONE);
+
+    // 2. Sandboxed opaque `about:srcdoc` reloading itself must re-commit `about:srcdoc`.
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &server.url_for_host("a.test", "/srcdoc-host"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title() == "SRCDOC-RELOADED-2"
+    });
+    let root = tab.frame_tree().root();
+    let srcdoc_child = tab.frame_tree().children(root)[0];
+    assert_eq!(tab.frame_tree().url(srcdoc_child), Some("about:srcdoc"));
+    assert!(tab.frame_tree().sandbox(srcdoc_child).contains(F::ORIGIN));
+
+    tab.shutdown(&mut tabs.hosts);
+}

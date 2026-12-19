@@ -45,6 +45,10 @@ pub struct LocalRootData<E: FrameEngine> {
     /// told before its first document committed (taken then: the window's
     /// `opener` has it from there on).
     pub opener: Option<FrameToken>,
+    /// The sandboxed frame permitted to navigate this auxiliary browsing
+    /// context (HTML's "one permitted sandboxed navigator"), as the browser
+    /// told before its first document committed.
+    pub permitted_sandboxed_navigator: Option<FrameToken>,
     /// Its engine's own.
     pub engine: E::Root,
     /// This local root's mouse/hover/pointer state (reset on local-root commit).
@@ -317,6 +321,7 @@ impl<E: FrameEngine> Frames<E> {
                 remote_parent: None,
                 replaces: None,
                 opener: None,
+                permitted_sandboxed_navigator: None,
                 replication: FrameReplicationState::default(),
                 engine,
                 event_handler: crate::EventHandler::default(),

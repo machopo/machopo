@@ -1919,3 +1919,158 @@ fn a_popups_document_opened_takes_its_openers_url_if_it_names_an_origin() {
         );
     }
 }
+
+/// Local `sandbox_allows_navigation` and `Window.prototype.close()` enforce:
+/// 1. A sandboxed opener (`SandboxFlags::NAVIGATION`) becomes its popup's
+///    one permitted sandboxed navigator and can navigate and `close()` it even
+///    without `allow-top-navigation` and after `popup.opener = null`.
+/// 2. An unsandboxed opener does not receive `permitted_sandboxed_navigator` on
+///    its popup; if the opener later becomes sandboxed (or another sandboxed
+///    iframe with `allow-top-navigation` reaches that popup), it may NOT
+///    navigate or `close()` that other top-level window.
+/// 3. Local `window.close()` checks `sandbox_allows_navigation`: a sandboxed
+///    iframe without `allow-top-navigation` cannot close its own `top`, whereas
+///    one with `allow-top-navigation` can.
+#[test]
+fn sandboxed_local_permitted_navigator_and_window_close_checks() {
+    use protocol::sandbox::SandboxFlags;
+
+    // 1. Sandboxed top-level opener -> opens popup -> popup clears `opener = null`
+    //    -> opener can still navigate and close popup via permitted_sandboxed_navigator.
+    let (mut engine, opener_root, _, client) = setup("https://example.test/s", OpenMode::Allow);
+    let opener_doc = engine.local_root(opener_root).unwrap().document().unwrap();
+    engine.dom_mut().mutate(|cx| {
+        dom_api::set_document_sandbox(
+            cx,
+            opener_doc.get(cx.gc),
+            SandboxFlags::NAVIGATION
+                | SandboxFlags::TOP_NAVIGATION
+                | SandboxFlags::TOP_NAVIGATION_BY_USER_ACTIVATION,
+        );
+    });
+    run(
+        &mut engine,
+        opener_root,
+        "https://example.test/s",
+        "globalThis.pop = window.open('');",
+    );
+    let pop_token = client.opened_tokens()[0];
+    let pop_root = engine.frame_of_token(pop_token).expect("popup frame");
+    run(
+        &mut engine,
+        pop_root,
+        "about:blank",
+        "window.opener = null;",
+    );
+    let _ = client.take_navigations();
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            opener_root,
+            "https://example.test/s",
+            "(() => { try { pop.location.href = '/allowed'; return 'ok'; } catch (e) { return e.name; } })()"
+        ),
+        "ok"
+    );
+    assert!(
+        client
+            .take_navigations()
+            .iter()
+            .any(|n| matches!(&n.navigation, FrameNavigation::To { url, .. } if url == "https://example.test/allowed"))
+    );
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            opener_root,
+            "https://example.test/s",
+            "(() => { pop.close(); return pop.closed; })()"
+        ),
+        "true"
+    );
+
+    // 2. Unsandboxed opener -> opens popup -> opener later becomes sandboxed
+    //    (even with `allow-top-navigation`): popup is NOT opener's own `top`
+    //    and has no `permitted_sandboxed_navigator`, so both navigation and
+    //    `close()` must be refused.
+    let (mut engine, root2, _, client2) = setup("https://example.test/u", OpenMode::Allow);
+    run(
+        &mut engine,
+        root2,
+        "https://example.test/u",
+        "globalThis.otherPop = window.open('');",
+    );
+    let doc2 = engine.local_root(root2).unwrap().document().unwrap();
+    engine.dom_mut().mutate(|cx| {
+        dom_api::set_document_sandbox(cx, doc2.get(cx.gc), SandboxFlags::NAVIGATION);
+    });
+    let _ = client2.take_navigations();
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            root2,
+            "https://example.test/u",
+            "(() => { try { otherPop.location.href = '/denied'; return 'ok'; } catch (e) { return e.name; } })()"
+        ),
+        "SecurityError"
+    );
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            root2,
+            "https://example.test/u",
+            "(() => { otherPop.close(); return otherPop.closed; })()"
+        ),
+        "false"
+    );
+    assert!(client2.take_navigations().is_empty());
+
+    // 3. Sandboxed iframe calling `top.close()`: refused without
+    //    `allow-top-navigation`, allowed with `allow-top-navigation`.
+    let (mut engine, root3, _, client3) = setup("https://example.test/t", OpenMode::Allow);
+    run(
+        &mut engine,
+        root3,
+        "https://example.test/t",
+        "const html = document.createElement('html');\
+         const body = document.createElement('body');\
+         const f1 = document.createElement('iframe');\
+         f1.sandbox = 'allow-scripts allow-same-origin';\
+         const f2 = document.createElement('iframe');\
+         f2.sandbox = 'allow-scripts allow-same-origin allow-top-navigation';\
+         body.appendChild(f1); body.appendChild(f2); html.appendChild(body); document.appendChild(html);",
+    );
+    let children = engine.child_frames(root3);
+    let f1 = children[0];
+    let f2 = children[1];
+    let _ = client3.take_navigations();
+    run(&mut engine, f1, "about:blank", "top.close();");
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            root3,
+            "https://example.test/t",
+            "window.closed"
+        ),
+        "false",
+        "sandboxed iframe without allow-top-navigation must not close top"
+    );
+    assert!(client3.take_navigations().is_empty());
+
+    run(&mut engine, f2, "about:blank", "top.close();");
+    assert_eq!(
+        eval_in(
+            &mut engine,
+            root3,
+            "https://example.test/t",
+            "window.closed"
+        ),
+        "true",
+        "sandboxed iframe with allow-top-navigation may close its own top"
+    );
+    assert!(
+        client3
+            .take_navigations()
+            .iter()
+            .any(|n| matches!(n.navigation, FrameNavigation::Close))
+    );
+}
