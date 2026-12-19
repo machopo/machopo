@@ -1522,12 +1522,14 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             return;
         }
         let request_id = self.next_request_id();
+        let streaming = crate::loader::fetch_streams_response(request);
         let earlier = self.fetches.borrow_mut().insert(
             request_id,
             WorkerFetch {
                 id: request.id,
                 keepalive: request.keepalive,
                 is_xhr: request.is_xhr,
+                streaming,
                 url: request.url.clone(),
             },
         );
@@ -1549,19 +1551,21 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     }
 
     /// After the tasks posted before, it fails as the browser refusing it
-    /// would have answered (`ERR_BLOCKED_BY_CSP`): a beacon's whole, the
-    /// others' as their stream's end.
+    /// would have answered (`ERR_BLOCKED_BY_CSP`): a non-streaming one's
+    /// (beacon or SRI `fetch()`) whole, the others' as their stream's end.
     fn refuse_fetch(&self, request: &dom::FetchRequest) {
         if self.shared.stopping() {
             return;
         }
         let request_id = self.next_request_id();
+        let streaming = crate::loader::fetch_streams_response(request);
         let earlier = self.fetches.borrow_mut().insert(
             request_id,
             WorkerFetch {
                 id: request.id,
                 keepalive: request.keepalive,
                 is_xhr: request.is_xhr,
+                streaming,
                 url: request.url.clone(),
             },
         );
@@ -1572,7 +1576,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             WorkerTask::Browser(Box::new(crate::loader::load_failure(
                 request_id,
                 Some(self.token),
-                !request.is_beacon,
+                streaming,
                 error,
             ))),
         );
@@ -2633,6 +2637,7 @@ struct WorkerFetch {
     id: u64,
     keepalive: bool,
     is_xhr: bool,
+    streaming: bool,
     /// What it asked for, which its redirects' violations name.
     url: String,
 }
@@ -2803,6 +2808,7 @@ fn worker_request_failure(
     worker: WorkerToken,
     websockets: &RefCell<crate::websocket::WebSocketManager>,
     blob_readers: &RefCell<crate::blob::BlobReaderManager>,
+    fetches: &HashMap<u64, WorkerFetch>,
     module_fetches: &HashMap<u64, ModuleFetch>,
 ) -> Option<RendererMsg> {
     if websockets.borrow_mut().request_failed(id) {
@@ -2814,16 +2820,19 @@ fn worker_request_failure(
             event,
         });
     }
-    Some(worker_load_failure(id, module_fetches, worker))
+    Some(worker_load_failure(id, fetches, module_fetches, worker))
 }
 
 fn worker_load_failure(
     id: u64,
+    fetches: &HashMap<u64, WorkerFetch>,
     module_fetches: &HashMap<u64, ModuleFetch>,
     worker: WorkerToken,
 ) -> RendererMsg {
     let error = NetError::new(NetErrorCode::Failed, String::new());
-    let streaming = !module_fetches.contains_key(&id);
+    let streaming = fetches
+        .get(&id)
+        .map_or(!module_fetches.contains_key(&id), |fetch| fetch.streaming);
     crate::loader::load_failure(id, Some(worker), streaming, error)
 }
 
@@ -3270,6 +3279,7 @@ fn run_worker_loop(
                                 worker_token,
                                 websockets,
                                 blob_readers,
+                                &fetches.borrow(),
                                 &module_fetches.borrow(),
                             )
                         });
@@ -3309,24 +3319,25 @@ fn worker_redirect_received(
     url: &str,
 ) {
     // What it asked for, whether its graph's static import (its creator's
-    // policies'), and whether it streams.
+    // policies'), whether it is a `fetch()`/XHR (`Empty` destination), and
+    // whether its response streams.
     let fetch = fetches
         .borrow()
         .get(&request_id)
-        .map(|fetch| (fetch.url.clone(), false, true));
+        .map(|fetch| (fetch.url.clone(), false, true, fetch.streaming));
     let asked = fetch.or_else(|| {
         module_fetches
             .borrow()
             .get(&request_id)
-            .map(|module| (module.url.clone(), module.outside, false))
+            .map(|module| (module.url.clone(), module.outside, false, false))
     });
-    let Some((asked, outside, streaming)) = asked else {
+    let Some((asked, outside, is_fetch, streaming)) = asked else {
         return;
     };
     let allowed = if outside {
         outside_csp.allows(&asked, url, true)
     } else {
-        let destination = if streaming {
+        let destination = if is_fetch {
             site::csp::RequestDestination::Empty
         } else {
             site::csp::RequestDestination::Script
@@ -4024,6 +4035,7 @@ mod tests {
             use_cors_preflight: false,
             is_xhr,
             is_beacon: false,
+            integrity: String::new(),
         }
     }
 
@@ -4413,15 +4425,28 @@ mod tests {
                 id: 9,
             },
         };
-        let fetches = RefCell::new(HashMap::from([(
-            1,
-            WorkerFetch {
-                id: 1,
-                keepalive: false,
-                is_xhr: false,
-                url: "https://a.example/f".to_owned(),
-            },
-        )]));
+        let fetches = RefCell::new(HashMap::from([
+            (
+                1,
+                WorkerFetch {
+                    id: 1,
+                    keepalive: false,
+                    is_xhr: false,
+                    streaming: true,
+                    url: "https://a.example/f".to_owned(),
+                },
+            ),
+            (
+                5,
+                WorkerFetch {
+                    id: 5,
+                    keepalive: false,
+                    is_xhr: false,
+                    streaming: false,
+                    url: "https://a.example/sri".to_owned(),
+                },
+            ),
+        ]));
         let module = |url: &str, outside| ModuleFetch {
             url: url.to_owned(),
             outside,
@@ -4447,6 +4472,7 @@ mod tests {
         };
         redirect(1, "https://a.example/g");
         redirect(1, "https://other.example/g");
+        redirect(5, "https://other.example/sri");
         redirect(2, "https://other.example/d.js");
         redirect(3, "https://a.example/t.js");
         redirect(3, "https://other.example/t.js");
@@ -4463,6 +4489,11 @@ mod tests {
                     Csp::Empty,
                     "https://a.example/f".to_owned(),
                     "https://other.example/g".to_owned()
+                ),
+                (
+                    Csp::Empty,
+                    "https://a.example/sri".to_owned(),
+                    "https://other.example/sri".to_owned()
                 ),
                 (
                     Csp::Script,
@@ -4485,7 +4516,9 @@ mod tests {
             .collect();
         assert_eq!(
             sent,
-            ["follow 1", "cancel 1", "cancel 2", "follow 3", "cancel 3"]
+            [
+                "follow 1", "cancel 1", "cancel 5", "cancel 2", "follow 3", "cancel 3"
+            ]
         );
         let failed: Vec<_> = std::iter::from_fn(|| host.tasks.try_next(|_| true))
             .map(|task| match task {
@@ -4509,7 +4542,7 @@ mod tests {
                 _ => "other".to_owned(),
             })
             .collect();
-        assert_eq!(failed, ["end 1", "response 2", "response 3"]);
+        assert_eq!(failed, ["end 1", "response 5", "response 2", "response 3"]);
         // The static import's told its creator.
         let told = std::iter::from_fn(|| {
             renderer
@@ -4646,6 +4679,9 @@ mod tests {
         host.refuse_fetch(&request);
         request.is_beacon = true;
         host.refuse_fetch(&request);
+        let mut sri_request = fetch_request(false);
+        sri_request.integrity = "sha256-KHIDZcXnR2oBHk9DrAA+5fFiR6JjudYjqoXtMR1zvzk=".into();
+        host.refuse_fetch(&sri_request);
         assert_eq!(browser.try_iter().count(), 0);
         let blocked = |error: &NetError| error.code == NetErrorCode::BlockedByCsp;
         assert!(matches!(
@@ -4663,7 +4699,14 @@ mod tests {
                 RendererMsg::ResourceResponse { result: Err(error), .. } if blocked(error)
             )
         ));
-        assert_eq!(host.fetches.borrow().len(), 2);
+        assert!(matches!(
+            host.tasks.try_next(|_| true),
+            Some(WorkerTask::Browser(msg)) if matches!(
+                &*msg,
+                RendererMsg::ResourceResponse { result: Err(error), .. } if blocked(error)
+            )
+        ));
+        assert_eq!(host.fetches.borrow().len(), 3);
     }
 
     /// A worker's module load that failed ends as its response; another
@@ -4678,16 +4721,31 @@ mod tests {
                 outside: true,
             },
         )]);
+        let fetches = HashMap::from([(
+            5,
+            WorkerFetch {
+                id: 5,
+                keepalive: false,
+                is_xhr: false,
+                streaming: false,
+                url: "https://a.example/sri".to_owned(),
+            },
+        )]);
         assert!(matches!(
-            worker_load_failure(3, &modules, worker),
+            worker_load_failure(3, &fetches, &modules, worker),
             RendererMsg::ResourceResponse { request_id: 3, worker: Some(w), result: Err(error) }
                 if w == worker && error.code == NetErrorCode::Failed
         ));
         assert!(matches!(
-            worker_load_failure(4, &modules, worker),
+            worker_load_failure(4, &fetches, &modules, worker),
             RendererMsg::ResourceComplete { request_id: 4, worker: Some(w), status }
                 if w == worker
                     && status.error.as_ref().is_some_and(|error| error.code == NetErrorCode::Failed)
+        ));
+        assert!(matches!(
+            worker_load_failure(5, &fetches, &modules, worker),
+            RendererMsg::ResourceResponse { request_id: 5, worker: Some(w), result: Err(error) }
+                if w == worker && error.code == NetErrorCode::Failed
         ));
     }
 
@@ -4746,8 +4804,10 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        let fetches = HashMap::new();
         let modules = HashMap::new();
-        let failure = |id| worker_request_failure(id, worker, &websockets, &blob_readers, &modules);
+        let failure =
+            |id| worker_request_failure(id, worker, &websockets, &blob_readers, &fetches, &modules);
 
         assert!(failure(5).is_none());
         assert!(browser.try_iter().any(|routed| matches!(

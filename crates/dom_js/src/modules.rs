@@ -95,6 +95,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
         importer: Option<&Url>,
         referrer_policy: dom::ReferrerPolicy,
         metadata: &site::csp::FetchMetadata,
+        integrity: &str,
     ) -> u64 {
         let document = match self.realm {
             Realm::Document(document) => document,
@@ -148,6 +149,7 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
             charset: None,
             referrer_policy: snapshotted_policy,
             metadata: metadata.clone(),
+            integrity: integrity.to_owned(),
         };
         let importer_url = importer.map(|importer| importer.as_str().to_owned());
         let initiator = if matches!(self.root, LoadInitiator::Script(_)) {
@@ -587,6 +589,7 @@ pub(crate) fn import_dynamically<'s>(
     let metadata = site::csp::FetchMetadata {
         nonce,
         parser_inserted,
+        integrity: Vec::new(),
     };
     // Preserve non-HTTP(S) `resource_name` URLs (e.g. `data:`, `blob:`) so the
     // caller treats them as having no referrer rather than falling back to the
@@ -666,6 +669,7 @@ pub(crate) fn import_dynamically<'s>(
                     importer.as_ref(),
                     referrer_policy,
                     metadata,
+                    "",
                 )
             },
         ),
@@ -731,6 +735,7 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
                         None,
                         start.referrer_policy,
                         start.metadata,
+                        &start.integrity,
                     ),
                     Err(_) => Vec::new(),
                 },
@@ -791,10 +796,13 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
                 _ => ScriptCors::Anonymous,
             };
             let referrer_policy = dom_api::element_referrer_policy(cx, element);
-            // HTML's "modulepreload": the link's nonce, not the parser's.
+            let integrity = attr(names::local::INTEGRITY).unwrap_or_default();
+            // HTML's "modulepreload": the link's nonce, not the parser's;
+            // `Modulator` attaches `integrity` to the root fetch's CSP metadata.
             let metadata = site::csp::FetchMetadata {
                 nonce: cx.nonce(element),
                 parser_inserted: false,
+                integrity: Vec::new(),
             };
             Some((
                 cx.root(document),
@@ -802,6 +810,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
                 credentials,
                 referrer_policy,
                 metadata,
+                integrity,
                 u64::from(cx.node_id(element).get()),
             ))
         })
@@ -811,7 +820,8 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
         let (state, _) = scope.state();
         LoadInitiator::Element(state.dom.read(|cx| cx.node_id(link.get(cx.gc))))
     };
-    let Some((document, url, credentials, referrer_policy, metadata, link)) = found else {
+    let Some((document, url, credentials, referrer_policy, metadata, integrity, link)) = found
+    else {
         return;
     };
     with_modules(
@@ -828,6 +838,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
                 None,
                 referrer_policy,
                 metadata,
+                &integrity,
             )
         },
     );

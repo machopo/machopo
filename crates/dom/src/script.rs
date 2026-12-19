@@ -48,9 +48,13 @@ pub struct ScriptRequest {
     /// module's policy, falling back to its document's policy).
     pub referrer_policy: crate::ReferrerPolicy,
     /// What its document's Content Security Policy asks of besides its URL
-    /// (HTML's script fetch options' cryptographic nonce and parser
+    /// (HTML's script fetch options' cryptographic nonce, integrity and parser
     /// metadata): its element's, or a module's root's.
     pub metadata: site::csp::FetchMetadata,
+    /// Snapshotted Subresource Integrity metadata (`<script integrity>` or
+    /// `<link rel=modulepreload integrity>`): empty when absent or for
+    /// non-root module descendants.
+    pub integrity: String,
 }
 
 /// A `crossorigin` attribute's credentials mode (HTML's CORS settings
@@ -576,9 +580,9 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// A connected element's attribute `name` changed from `old` to `new`
     /// (`frame::frame_owner_attribute_changed`): a modulepreload link's
-    /// `rel`, `href`, `as` or `crossorigin` to another value recorded (the
-    /// same value isn't processed again: whatwg/html#11400, as Blink's
-    /// `HTMLLinkElementAttributeValueChanges`).
+    /// `rel`, `href`, `as`, `crossorigin` or `integrity` to another value
+    /// recorded (the same value isn't processed again: whatwg/html#11400, as
+    /// Blink's `HTMLLinkElementAttributeValueChanges`).
     pub(crate) fn link_attribute_changed(
         &self,
         element: NodeRef<'gc>,
@@ -591,6 +595,7 @@ impl<'gc> Cx<'_, 'gc> {
             names::local::HREF,
             names::local::AS,
             names::local::CROSSORIGIN,
+            names::local::INTEGRITY,
         ]
         .into_iter()
         .any(|local| name == QualifiedName::plain(local));

@@ -56,6 +56,7 @@ fn send<'gc>(
             blocks_render,
             blocks_scripts,
             metadata: Default::default(),
+            integrity: String::new(),
         },
     );
 }

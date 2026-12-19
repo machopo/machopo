@@ -517,8 +517,9 @@ preload/reflected-as-value.html
 # the document's base URL.
 html/semantics/document-metadata/the-base-element/
 
-# `<link rel=modulepreload>`, the files of `preload/` that test it. Most fail for APIs machopo doesn't have yet (`URL`), module types it
-# doesn't (JSON, CSS, text) and SRI.
+# `<link rel=modulepreload>`, the files of `preload/` that test it. Most fail
+# for APIs machopo doesn't have yet (`URL`, import maps) and module types it
+# doesn't (JSON, CSS, text).
 preload/avoid-delaying-onload-link-modulepreload-exec.html
 preload/avoid-delaying-onload-link-modulepreload.html
 preload/link-header-modulepreload.html
@@ -1226,6 +1227,13 @@ content-security-policy/navigation/
 content-security-policy/reporting/
 content-security-policy/reporting-api/
 content-security-policy/sandbox/
+
+# Subresource Integrity (W3C SRI): SHA-256 / SHA-384 / SHA-512 verification
+# for classic `<script>` and `<link rel="stylesheet">` (including alternate
+# stylesheets enabled via `link.disabled = false`). Signature-based SRI
+# (`signatures/`), `Integrity-Policy` (`integrity-policy/`), and
+# `Unencoded-Digest` (`unencoded-digest/`) are omitted.
+subresource-integrity/subresource-integrity.html
 
 # W3C Reporting API v1 (`Reporting-Endpoints`, `ReportingObserver`, and
 # WebDriver `generate_test_report`) with CSP violation reporting (`report-to`

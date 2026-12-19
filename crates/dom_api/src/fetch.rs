@@ -233,7 +233,14 @@ fn start<'gc, O: OpFront>(
         }
     };
     let promise = cx.new_promise_number();
-    let record = cx.add_fetch(context, signal, promise, data.redirect, data.credentials);
+    let record = cx.add_fetch(
+        context,
+        signal,
+        promise,
+        data.redirect,
+        data.credentials,
+        Some(data.integrity.as_str()),
+    );
     let fetch_id = cx.fetch_state(record).id;
     if data.keepalive {
         let reserved = cx.try_reserve_keepalive_bytes(context, fetch_id, keepalive_bytes);
@@ -273,6 +280,7 @@ fn start<'gc, O: OpFront>(
             use_cors_preflight: false,
             is_xhr: false,
             is_beacon: false,
+            integrity: data.integrity,
         },
     );
     Ok(FetchStartOutcome {
@@ -386,6 +394,7 @@ pub(crate) fn send_beacon<'gc, O: OpFront>(
             use_cors_preflight: false,
             is_xhr: false,
             is_beacon: true,
+            integrity: String::new(),
         },
     );
     Ok(true)
@@ -485,10 +494,47 @@ pub fn did_receive_response<H: ScriptHost>(
         cx.finish_fetch(record);
         let state = cx.fetch_state(record);
         let signal = cx.fetch_signal(record);
+        let integrity = cx.take_fetch_integrity(record);
         let Ok(response) = response else {
             cx.release_keepalive_bytes(context, id);
             return Some((state.promise, None));
         };
+        if let Some(integrity) = integrity.as_deref()
+            && site::sri::has_valid_metadata(integrity)
+        {
+            // Fetch §4.5 step 21 ("main fetch"): responses without a CORS-same-
+            // origin readable body (opaque, opaque-redirect, or null-body
+            // statuses 101/103/204/205/304) cannot satisfy recognized SRI
+            // metadata and fail with a network error.
+            let ineligible = response.tainting == ResponseTainting::Opaque
+                || (state.redirect == RequestRedirect::Manual
+                    && crate::response::is_redirect_status(response.status))
+                || crate::response::is_null_body_status(response.status);
+            let check = if ineligible {
+                Err(site::sri::IntegrityFailure::Ineligible)
+            } else {
+                match &response.body {
+                    FetchedResponseBody::Inline(bytes) => {
+                        crate::subresource::verify_integrity(bytes, false, integrity)
+                    }
+                    // Fail closed if a streaming body ever reaches SRI verification
+                    // (renderer disables `stream_response` when metadata is valid).
+                    FetchedResponseBody::Stream(_) => Err(site::sri::IntegrityFailure::Ineligible),
+                }
+            };
+            if let Err(failure) = check {
+                cx.add_console_note(dom::ConsoleNote {
+                    source: dom::ConsoleSource::Security,
+                    level: dom::ConsoleLevel::Error,
+                    text: site::sri::console_error_message(&response.url, &failure),
+                    url: response.url,
+                    line: None,
+                    document: cx.context_document_id(context),
+                });
+                cx.release_keepalive_bytes(context, id);
+                return Some((state.promise, None));
+            }
+        }
         let (response, stream_id) =
             make_response(cx, context, state.redirect, state.credentials, response);
         // Release keepalive quota immediately when no streaming response body

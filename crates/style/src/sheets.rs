@@ -12,6 +12,9 @@ pub(crate) fn of_preferred_set<'gc>(
     owner: NodeRef<'gc>,
     preferred: &mut Option<String>,
 ) -> bool {
+    if cx.link_explicitly_enabled(owner) {
+        return true;
+    }
     let title = cx
         .get_attribute(owner, "title")
         .map(|title| title.to_str().into_owned())

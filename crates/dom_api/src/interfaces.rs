@@ -3803,7 +3803,7 @@ crate::declare! {
             set = reflect::set_string::<{ local::REFERRERPOLICY }>;
         #[ce_reactions]
         attribute disabled: bool, get = reflect::boolean::<{ local::DISABLED }>,
-            set = reflect::set_boolean::<{ local::DISABLED }>;
+            set = html::set_link_disabled;
         attribute sheet: Option<CSSStyleSheet>, get = css_style_sheet::sheet;
         // Obsolete.
         #[ce_reactions]

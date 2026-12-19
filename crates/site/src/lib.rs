@@ -23,6 +23,7 @@ pub mod permissions_policy;
 mod referrer_policy;
 pub mod reporting;
 pub mod sandbox;
+pub mod sri;
 pub mod structured_headers;
 pub mod user_agent;
 

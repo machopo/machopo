@@ -62,8 +62,12 @@ pub struct ModuleStart {
     pub credentials: ScriptCors,
     pub referrer_policy: dom::ReferrerPolicy,
     /// Its element's nonce and parser metadata, which its graph's fetches
-    /// carry.
+    /// carry (without the root element's `integrity`).
     pub metadata: FetchMetadata,
+    /// Snapshotted Subresource Integrity metadata for an external root
+    /// module (`<script type=module src integrity>`): empty for inline
+    /// module scripts and never inherited by static `import` descendants.
+    pub integrity: String,
     pub deferred: bool,
 }
 
@@ -138,12 +142,14 @@ pub fn prepare_wasm_script<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> Prepa
     let referrer_policy = crate::image::element_referrer_policy(cx, script)
         .or_fallback(cx.document_referrer_policy(document))
         .effective();
+    let integrity = attr(names::local::INTEGRITY).unwrap_or_default();
     Prepared::Wasm(ScriptRequest {
         url: url.into(),
         cors,
         charset: None,
         referrer_policy,
-        metadata: fetch_metadata(cx, script, flags.parser_inserted),
+        metadata: fetch_metadata(cx, script, flags.parser_inserted, &integrity),
+        integrity,
     })
 }
 
@@ -248,6 +254,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
             },
             cors.unwrap_or(ScriptCors::Anonymous),
             crate::image::element_referrer_policy(cx, script),
+            String::new(),
         );
     };
     // HTML queues an `error` event for an empty `src` (stripped of ASCII
@@ -261,6 +268,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         cx.queue_element_task(script, names::event::ERROR);
         return Prepared::Nothing;
     };
+    let integrity = attr(names::local::INTEGRITY).unwrap_or_default();
     if module {
         return queue_module(
             cx,
@@ -270,6 +278,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
             ModuleSource::External(url.into()),
             cors.unwrap_or(ScriptCors::Anonymous),
             crate::image::element_referrer_policy(cx, script),
+            integrity,
         );
     }
     let referrer_policy = crate::image::element_referrer_policy(cx, script)
@@ -280,7 +289,8 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         cors,
         charset: attr(names::local::CHARSET),
         referrer_policy,
-        metadata: fetch_metadata(cx, script, flags.parser_inserted),
+        metadata: fetch_metadata(cx, script, flags.parser_inserted, &integrity),
+        integrity,
     };
     // HTML's step that picks the list it waits in.
     if flags.parser_inserted && !is_async {
@@ -294,24 +304,32 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     Prepared::Queued
 }
 
-/// What `script`'s fetch options carry for its document's Content
+/// What `script`'s descendant fetch options carry for its document's Content
 /// Security Policy: its nonce (none if it isn't nonceable) and parser
-/// metadata (the parser inserted it). An `import()` in its script carries
-/// them too.
+/// metadata (the parser inserted it), without its `integrity` attribute
+/// (HTML's descendant script fetch options). An `import()` in its script
+/// carries them too.
 pub fn script_fetch_metadata<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> FetchMetadata {
-    fetch_metadata(cx, script, cx.script_flags(script).parser_inserted)
+    fetch_metadata(cx, script, cx.script_flags(script).parser_inserted, "")
 }
 
-/// [`script_fetch_metadata`], with whether the parser inserted it as
-/// prepare has it.
+/// [`script_fetch_metadata`], with whether the parser inserted it and
+/// snapshotted `integrity` metadata (for external script requests' CSP hash
+/// allowlisting) as prepare has them.
 fn fetch_metadata<'gc>(
     cx: &Cx<'_, 'gc>,
     script: NodeRef<'gc>,
     parser_inserted: bool,
+    integrity: &str,
 ) -> FetchMetadata {
     FetchMetadata {
         nonce: cx.csp_nonce(script),
         parser_inserted,
+        integrity: if integrity.is_empty() {
+            Vec::new()
+        } else {
+            site::sri::parse_metadata(integrity)
+        },
     }
 }
 
@@ -329,6 +347,10 @@ pub fn uses_credentials<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>) -> bool {
 /// A module script queued in the DOM (`Cx::queue_module_script`): the
 /// parser's without `async` is deferred (its list the parser's), any other
 /// runs as soon as it can, or in order; its graph the engine's to fetch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HTML's prepare-a-script options for queuing a module graph"
+)]
 fn queue_module<'gc>(
     cx: &Cx<'_, 'gc>,
     script: NodeRef<'gc>,
@@ -337,6 +359,7 @@ fn queue_module<'gc>(
     source: ModuleSource,
     credentials: ScriptCors,
     referrer_policy: dom::ReferrerPolicy,
+    integrity: String,
 ) -> Prepared {
     let external = matches!(source, ModuleSource::External(_));
     let deferred = flags.parser_inserted && !is_async;
@@ -347,8 +370,10 @@ fn queue_module<'gc>(
         source,
         credentials,
         referrer_policy,
-        // Its fetch options' nonce and parser metadata.
-        metadata: fetch_metadata(cx, script, flags.parser_inserted),
+        // Descendant fetch options' nonce and parser metadata; `Modulator`
+        // attaches `integrity` to the root module fetch alone.
+        metadata: fetch_metadata(cx, script, flags.parser_inserted, ""),
+        integrity,
         deferred,
     })
 }
@@ -735,6 +760,7 @@ pub fn send_script_fetches_for(
                     module: fetch.module,
                     wasm: fetch.wasm,
                     metadata: fetch.request.metadata,
+                    integrity: fetch.request.integrity,
                 },
             );
         }

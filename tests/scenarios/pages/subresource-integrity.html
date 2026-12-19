@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Subresource Integrity Scenario</title>
+<p id="sri-swatch">swatch</p>
+<p id="result">pending</p>
+<script>
+  const SCRIPT_GOOD = "sha256-Q2LRWDa1xAzZ90slZ8IRXmKuFRJqITbD9BqVmnfBRiU=";
+  const CSS_GOOD = "sha256-v14Zl5ImKQRwCyw43Qe8PLum2XEbABa9rLxK8TvlFIs=";
+  const BAD = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+  const loadEl = (el) => new Promise((resolve) => {
+    el.onload = () => resolve("load");
+    el.onerror = () => resolve("error");
+    document.head.appendChild(el);
+  });
+
+  (async () => {
+    window.__sriScriptRuns = 0;
+
+    const okCss = document.createElement("link");
+    okCss.rel = "stylesheet";
+    okCss.href = "sri-style.css";
+    okCss.integrity = CSS_GOOD;
+    const okCssRes = await loadEl(okCss);
+    const swatchColor = getComputedStyle(document.getElementById("sri-swatch")).color;
+
+    const badCss = document.createElement("link");
+    badCss.rel = "stylesheet";
+    badCss.href = "sri-style.css?bad";
+    badCss.integrity = BAD;
+    const badCssRes = await loadEl(badCss);
+
+    const okJs = document.createElement("script");
+    okJs.src = "sri-script.js";
+    okJs.integrity = SCRIPT_GOOD;
+    const okJsRes = await loadEl(okJs);
+
+    const badJs = document.createElement("script");
+    badJs.src = "sri-script.js?bad";
+    badJs.integrity = BAD;
+    const badJsRes = await loadEl(badJs);
+
+    const fetchOk = (await fetch("sri-script.js", { integrity: SCRIPT_GOOD })).status;
+    let fetchBad = "unexpected";
+    try {
+      await fetch("sri-script.js", { integrity: BAD });
+    } catch (e) {
+      fetchBad = e.name;
+    }
+
+    const crossUrl = `http://b.test:${location.port}/sri-script.js`;
+    let opaqueBad = "unexpected";
+    try {
+      await fetch(crossUrl, { mode: "no-cors", integrity: SCRIPT_GOOD });
+    } catch (e) {
+      opaqueBad = e.name;
+    }
+
+    const workerCode = `
+      (async () => {
+        const ok = (await fetch(${JSON.stringify(new URL("sri-script.js", location.href).href)}, { integrity: ${JSON.stringify(SCRIPT_GOOD)} })).status;
+        let bad = "unexpected";
+        try {
+          await fetch(${JSON.stringify(new URL("sri-script.js", location.href).href)}, { integrity: ${JSON.stringify(BAD)} });
+        } catch (e) {
+          bad = e.name;
+        }
+        postMessage(ok + ":" + bad);
+      })();
+    `;
+    const workerUrl = URL.createObjectURL(new Blob([workerCode], { type: "text/javascript" }));
+    const workerRes = await new Promise((resolve, reject) => {
+      const w = new Worker(workerUrl);
+      w.onmessage = (e) => { w.terminate(); resolve(e.data); };
+      w.onerror = (e) => reject(new Error(e.message || "worker error"));
+    });
+    URL.revokeObjectURL(workerUrl);
+
+    document.getElementById("result").textContent =
+      `css=${okCssRes}:${badCssRes}:${swatchColor} js=${okJsRes}:${badJsRes}:runs=${window.__sriScriptRuns} fetch=${fetchOk}:${fetchBad}:opaque=${opaqueBad} worker=${workerRes}`;
+  })().catch((err) => {
+    document.getElementById("result").textContent = `ERR:${err.name}:${err.message}`;
+  });
+</script>

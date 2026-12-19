@@ -330,6 +330,7 @@ fn an_external_scripts_fetch() {
         charset: charset.map(str::to_owned),
         referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,
         metadata: Default::default(),
+        integrity: String::new(),
     };
     assert_eq!(
         requests,

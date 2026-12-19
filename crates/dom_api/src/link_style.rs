@@ -21,6 +21,7 @@ struct LinkToLoad {
     href: String,
     cors: Option<ScriptCors>,
     nonce: String,
+    integrity: String,
     blocks_nothing: bool,
     parser_inserted: bool,
     media: Option<String>,
@@ -77,6 +78,10 @@ pub fn send_sheet_fetches(
                         href,
                         cors,
                         nonce: cx.nonce(at),
+                        integrity: cx
+                            .get_attribute(at, "integrity")
+                            .map(|value| value.to_str().into_owned())
+                            .unwrap_or_default(),
                         blocks_nothing: in_shadow || cx.is_alternate_stylesheet(at),
                         parser_inserted: cx.script_flags(at).parser_inserted,
                         media: cx
@@ -135,6 +140,7 @@ pub fn send_sheet_fetches(
         let metadata = site::csp::FetchMetadata {
             nonce: link.nonce,
             parser_inserted: false,
+            integrity: Vec::new(),
         };
         let allowed = dom.read(|cx| {
             cx.csp_allows_request(
@@ -171,6 +177,7 @@ pub fn send_sheet_fetches(
                     blocks_render: !link.blocks_nothing,
                     blocks_scripts,
                     metadata,
+                    integrity: link.integrity,
                 },
             );
         });

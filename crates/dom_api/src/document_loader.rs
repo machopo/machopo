@@ -567,7 +567,12 @@ pub fn script_fetched(
         }
     };
     if sent.module {
-        let module = subresource::module_loaded(result);
+        let module = unwrap_loaded(
+            engine.as_mut(),
+            document,
+            result,
+            subresource::module_loaded(result, &sent.integrity),
+        );
         if module.is_none() {
             note_failed(engine.as_mut());
         }
@@ -579,7 +584,12 @@ pub fn script_fetched(
         return (true, engine);
     }
     let parsers = if sent.wasm {
-        let loaded = subresource::wasm_loaded(result);
+        let loaded = unwrap_loaded(
+            engine.as_mut(),
+            document,
+            result,
+            subresource::wasm_loaded(result, &sent.integrity),
+        );
         if loaded.is_none() {
             note_failed(engine.as_mut());
         }
@@ -588,7 +598,17 @@ pub fn script_fetched(
             .mutate(|cx| cx.wasm_script_fetched(sent.key, loaded))
     } else {
         let loaded = at.and_then(|(_, encoding)| {
-            subresource::script_loaded(result, sent.charset.as_deref(), encoding)
+            unwrap_loaded(
+                engine.as_mut(),
+                document,
+                result,
+                subresource::script_loaded(
+                    result,
+                    sent.charset.as_deref(),
+                    encoding,
+                    &sent.integrity,
+                ),
+            )
         });
         if loaded.is_none() {
             note_failed(engine.as_mut());
@@ -656,7 +676,12 @@ pub fn sheet_fetched(
                 || document_url.is_some_and(|document| url.origin() == document.origin())
         }
     };
-    let css = subresource::stylesheet_text(result, quirks, encoding);
+    let css = unwrap_loaded(
+        engine.as_mut(),
+        sent.document,
+        result,
+        subresource::stylesheet_text(result, quirks, encoding, &sent.integrity),
+    );
     if css.is_none() {
         note_load_failed(
             engine.dom_mut(),
@@ -713,6 +738,33 @@ pub fn sheet_fetched(
 /// A sheet's text and what it was parsed into, kept for DevTools
 /// (`sheet_fetched`'s).
 pub type KeptSheetText = Option<(std::sync::Arc<css::StyleSheetContents>, String)>;
+
+/// Unwraps a subresource load outcome, emitting a security console note when
+/// blocked by Subresource Integrity.
+fn unwrap_loaded<T>(
+    engine: &mut dyn ScriptEngine,
+    document: dom::NodeId,
+    result: &crate::subresource::SubresourceResult<'_>,
+    outcome: Result<Option<T>, String>,
+) -> Option<T> {
+    match outcome {
+        Ok(loaded) => loaded,
+        Err(text) => {
+            let url = crate::subresource::failed_url(result);
+            engine.dom_mut().mutate(|cx| {
+                cx.add_console_note(dom::ConsoleNote {
+                    document: Some(document),
+                    source: dom::ConsoleSource::Security,
+                    level: dom::ConsoleLevel::Error,
+                    text,
+                    url,
+                    line: None,
+                });
+            });
+            None
+        }
+    }
+}
 
 /// `url`, of a subresource of the document `document`, noted as failed.
 fn note_load_failed(dom: &mut Dom, document: dom::NodeId, url: String) {

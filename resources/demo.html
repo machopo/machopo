@@ -1419,6 +1419,47 @@
         });
       })();
     </script>
+    <div class="script" id="sri-demo">
+      <p>Subresource Integrity (<code>&lt;script integrity&gt;</code> and
+         <code>fetch(..., { integrity })</code>): click to verify that a matching SHA-256 digest
+         allows script execution and <code>fetch()</code> while a mismatched digest blocks both.</p>
+      <p>
+        <button id="sri-check-btn" type="button">Check Subresource Integrity</button>
+      </p>
+      <p id="sri-note">Subresource Integrity not checked yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("sri-note");
+        const scriptSrc = "data:text/javascript,window.__sriDemoRuns = (window.__sriDemoRuns || 0) + 1;";
+        const scriptGood = "sha256-CcuyceGBfTM45sGkMlZ6V9fMAUKMlvguBqwnP5dT/g4=";
+        const dataUrl = "data:text/plain,hello sri";
+        const dataGood = "sha256-oWKvb5mcM3rN0zVDhrFXWJ/bCBHJwzqsEBynUdq27cg=";
+        const badHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const loadScript = (integrity) => new Promise((resolve) => {
+          const s = document.createElement("script");
+          s.src = scriptSrc;
+          s.integrity = integrity;
+          s.onload = () => resolve("ok");
+          s.onerror = () => resolve("blocked");
+          document.body.appendChild(s);
+        });
+        document.getElementById("sri-check-btn").addEventListener("click", async () => {
+          window.__sriDemoRuns = 0;
+          const okScript = await loadScript(scriptGood);
+          const badScript = await loadScript(badHash);
+          const okFetch = await (await fetch(dataUrl, { integrity: dataGood })).text();
+          let badFetch = "unexpected";
+          try {
+            await fetch(dataUrl, { integrity: badHash });
+          } catch (e) {
+            badFetch = e.name;
+          }
+          note.textContent =
+            `script=${okScript}:${badScript}:runs=${window.__sriDemoRuns} fetch=${okFetch}:${badFetch}`;
+        });
+      })();
+    </script>
     <div class="script" id="websocket-demo">
       <p>WebSocket API (<code>WebSocket</code> and <code>CloseEvent</code>): click to verify the
          constructors, readyState constants, synchronous URL fragment and duplicate subprotocol

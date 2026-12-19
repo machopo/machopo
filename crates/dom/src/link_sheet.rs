@@ -15,12 +15,19 @@
 
 use elise::{Gc, HeapVector};
 
-use crate::{ALREADY_STARTED, Cx, Dom, NodeId, NodeRef};
+use crate::{ALREADY_STARTED, Cx, Dom, NON_BLOCKING, NodeId, NodeRef};
 
 /// A `<link>`'s: its sheet was asked for in its document (the bit a
 /// script's "already started" takes: a `<link>` is no script). Its
 /// adoption into another document asks again there.
 const SHEET_REQUESTED: u32 = ALREADY_STARTED;
+
+/// A `<link>`'s: HTML's "explicitly enabled" flag (Blink's
+/// `HTMLLinkElement::explicitly_enabled_`), set when `link.disabled = false`
+/// is assigned so an `alternate stylesheet` applies regardless of the
+/// preferred stylesheet set. Reuses `NON_BLOCKING` (`INTEGRATION_POINT`),
+/// which `<link>` otherwise never uses.
+const LINK_EXPLICITLY_ENABLED: u32 = NON_BLOCKING;
 
 /// A `<link>`'s sheet whose request the host sent (`Cx::sheet_sent`):
 /// its element, its document, the URL asked for, and whether it blocks its
@@ -35,6 +42,9 @@ pub struct SentSheet {
     /// What its document's policies were asked of besides its URL (its
     /// `<link>`'s nonce), asked again at each redirect.
     pub metadata: site::csp::FetchMetadata,
+    /// Snapshotted Subresource Integrity metadata (`<link integrity>`):
+    /// verified once the body arrives.
+    pub integrity: String,
 }
 
 impl Dom {
@@ -86,6 +96,25 @@ impl<'gc> Cx<'_, 'gc> {
     pub fn set_sheet_requested(&self, link: NodeRef<'gc>) {
         if self.is_link_element(link) {
             self.set_flag(link, SHEET_REQUESTED, true);
+        }
+    }
+
+    /// Whether `link` was explicitly enabled via `link.disabled = false`
+    /// (HTML's "explicitly enabled" flag on `<link>`).
+    pub fn link_explicitly_enabled(&self, link: NodeRef<'gc>) -> bool {
+        self.is_link_element(link) && self.flag(link, LINK_EXPLICITLY_ENABLED)
+    }
+
+    /// Sets HTML's "explicitly enabled" flag on `<link>`, invalidating its
+    /// tree scope's collected sheets when the flag changes while connected.
+    pub fn set_link_explicitly_enabled(&self, link: NodeRef<'gc>, enabled: bool) {
+        if !self.is_link_element(link) {
+            return;
+        }
+        let was = self.flag(link, LINK_EXPLICITLY_ENABLED);
+        self.set_flag(link, LINK_EXPLICITLY_ENABLED, enabled);
+        if was != enabled && self.is_connected(link) {
+            self.owner_sheet_changed(link);
         }
     }
 

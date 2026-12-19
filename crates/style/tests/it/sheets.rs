@@ -165,3 +165,40 @@ fn a_sheets_edits_apply() {
     page.recalc();
     assert_eq!(page.style("p").color, RED, "a new sheet");
 }
+
+/// An alternate `<link rel="alternate stylesheet">` explicitly enabled via
+/// `link.disabled = false` applies even when its title is not in the preferred
+/// set, and stops applying once cleared.
+#[test]
+fn explicitly_enabled_alternate_stylesheet_applies() {
+    let mut page = Page::new(
+        "<!doctype html><style title=main>p { color: blue }</style>\
+         <link id=alt rel='alternate stylesheet' title=alt href=a.css><p id=p>a</p>",
+    );
+    give(&mut page, "alt", "p { color: red }");
+    assert_eq!(
+        page.style("p").color,
+        BLUE,
+        "alternate not in preferred set"
+    );
+
+    page.with("alt", |cx, link| {
+        cx.set_link_explicitly_enabled(link, true);
+    });
+    page.recalc();
+    assert_eq!(
+        page.style("p").color,
+        RED,
+        "explicitly enabled alternate applies"
+    );
+
+    page.with("alt", |cx, link| {
+        cx.set_link_explicitly_enabled(link, false);
+    });
+    page.recalc();
+    assert_eq!(
+        page.style("p").color,
+        BLUE,
+        "clearing explicitly enabled stops applying"
+    );
+}

@@ -28,8 +28,10 @@
 )]
 
 use base64::Engine as _;
-use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use url::Url;
+
+pub use crate::sri::{Hash, HashAlgorithm};
+use crate::sri::{decode_base64_digest, is_base64, strip_prefix_ignore_case};
 
 /// The most bytes of a policy's text a document carries: each policy
 /// crosses between the browser and a renderer as its text, and a message's
@@ -369,22 +371,6 @@ impl std::fmt::Display for Source {
         }
         f.write_str(&self.path)
     }
-}
-
-/// A hash source's algorithm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum HashAlgorithm {
-    Sha256,
-    Sha384,
-    Sha512,
-}
-
-/// A hash source (`'sha256-…'`): what an inline script's or style's digest
-/// is to be.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hash {
-    pub algorithm: HashAlgorithm,
-    pub digest: Vec<u8>,
 }
 
 /// A directive's source list (Chromium's `CSPSourceList`): `'self'`, `*`,
@@ -1115,16 +1101,17 @@ impl RequestDestination {
 }
 
 /// What a request carries for the policies besides its URL (Fetch's
-/// request's cryptographic nonce metadata and parser metadata): the nonce
-/// of the element it is for (empty for none), and whether the HTML parser
-/// inserted that element. Only a script's and a stylesheet's are asked
-/// of; every other request has the default, a module's descendants and
-/// an `import()` their referencing script's (HTML's descendant script
-/// fetch options).
+/// request's cryptographic nonce metadata, integrity metadata and parser
+/// metadata): the nonce of the element it is for (empty for none), whether
+/// the HTML parser inserted that element, and the parsed SRI hashes of an
+/// external script or `modulepreload` element (empty for none, and for a
+/// module's descendants and dynamic `import()`). Only a script's and a
+/// stylesheet's are asked of; every other request has the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FetchMetadata {
     pub nonce: String,
     pub parser_inserted: bool,
+    pub integrity: Vec<Hash>,
 }
 
 /// What a violation refused (CSP3's violation's resource; Blink's
@@ -1904,6 +1891,19 @@ fn refusal_of_request<'p>(
     {
         return None;
     }
+    // CSP3 §6.7.2.1 ("Does request match source list?"; Chromium's
+    // `CSPDirectiveListAllowFromSource`): an external script whose parsed SRI
+    // integrity metadata is non-empty and whose hashes are all present in the
+    // governing source list is allowed, including under `'strict-dynamic'`.
+    if effective == Directive::ScriptSrcElem
+        && !metadata.integrity.is_empty()
+        && metadata
+            .integrity
+            .iter()
+            .all(|hash| list.hashes.contains(hash))
+    {
+        return None;
+    }
     if effective == Directive::WorkerSrc && list.allows_dynamic() {
         return None;
     }
@@ -2068,40 +2068,12 @@ fn is_http_token_byte(b: u8) -> bool {
         )
 }
 
-/// `text` without `prefix` before it, any ASCII case.
-fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    text.get(..prefix.len())
-        .filter(|head| head.eq_ignore_ascii_case(prefix))
-        .and_then(|_| text.get(prefix.len()..))
-}
-
-/// Chromium's `IsBase64`: base64 or base64url characters, one at least,
-/// then two `=` at most.
-fn is_base64(text: &str) -> bool {
-    let data = text.trim_end_matches('=');
-    !data.is_empty()
-        && text.len().saturating_sub(data.len()) <= 2
-        && data
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_' | '/'))
-}
-
 /// A nonce source's value (`'nonce-…'`; Chromium's `ParseNonce`).
 fn parse_nonce(token: &str) -> Option<&str> {
     strip_prefix_ignore_case(token, "'nonce-")?
         .strip_suffix('\'')
         .filter(|nonce| is_base64(nonce))
 }
-
-/// What a hash source's digest decodes with: base64url, padded or not,
-/// whatever its last character's spare bits (Chromium's `Base64UrlDecode`
-/// with `IGNORE_PADDING`).
-const HASH_ENGINE: GeneralPurpose = GeneralPurpose::new(
-    &base64::alphabet::URL_SAFE,
-    GeneralPurposeConfig::new()
-        .with_decode_allow_trailing_bits(true)
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
-);
 
 /// A hash source (`'sha256-…'`; Chromium's `ParseHash`): an algorithm,
 /// with or without a dash after `sha`, and a digest in base64 or
@@ -2120,12 +2092,7 @@ fn parse_hash(token: &str) -> Option<Hash> {
     .find_map(|(prefix, algorithm)| {
         strip_prefix_ignore_case(token, prefix).map(|digest| (algorithm, digest))
     })?;
-    if !is_base64(digest) {
-        return None;
-    }
-    let digest = HASH_ENGINE
-        .decode(digest.replace('+', "-").replace('/', "_"))
-        .ok()?;
+    let digest = decode_base64_digest(digest)?;
     Some(Hash { algorithm, digest })
 }
 

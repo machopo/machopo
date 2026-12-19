@@ -226,6 +226,9 @@ pub struct FetchRecord {
     promise: Cell<u64>,
     redirect: Cell<u8>,
     credentials: Cell<u8>,
+    /// Snapshotted Subresource Integrity metadata (`Request.integrity`):
+    /// `None` when empty so non-SRI fetches incur no heap allocation.
+    integrity: LocalExternal<Cell<Option<Box<str>>>>,
 }
 
 /// A `fetch()`'s request for the host to send (Fetch's "fetch", the parts
@@ -269,6 +272,9 @@ pub struct FetchRequest {
     /// keepalive `POST` using non-streaming completion and DevTools resource
     /// type `"Ping"` while keeping `Sec-Fetch-Dest: empty`).
     pub is_beacon: bool,
+    /// Snapshotted Subresource Integrity metadata (`Request.integrity`): empty
+    /// when absent (and for XHR / `sendBeacon`).
+    pub integrity: String,
 }
 
 /// What the host is to do with `fetch()`'s requests, in order: the DOM's
@@ -405,6 +411,9 @@ pub struct SentScript {
     /// What its document's policies were asked of besides its URL, asked
     /// again at each redirect.
     pub metadata: site::csp::FetchMetadata,
+    /// Snapshotted Subresource Integrity metadata (`<script integrity>` or
+    /// `<link rel=modulepreload integrity>`): verified once the body arrives.
+    pub integrity: String,
 }
 
 impl crate::Dom {
@@ -644,8 +653,10 @@ impl<'gc> Cx<'_, 'gc> {
         promise: u64,
         redirect: RequestRedirect,
         credentials: RequestCredentials,
+        integrity: Option<&str>,
     ) -> Gc<'gc, FetchRecord> {
         let id = self.new_promise_number();
+        let integrity = integrity.filter(|s| !s.is_empty()).map(Box::from);
         let record = self.gc.alloc_in(
             &sites::OTHER,
             FetchRecordInit {
@@ -655,6 +666,7 @@ impl<'gc> Cx<'_, 'gc> {
                 promise: Cell::new(promise),
                 redirect: Cell::new(index_of(&REDIRECTS, redirect)),
                 credentials: Cell::new(index_of(&CREDENTIALS, credentials)),
+                integrity: LocalExternal::new(Cell::new(integrity)),
             },
         );
         let fetches = match context.fetches.get(self.gc) {
@@ -688,6 +700,12 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub fn fetch_signal(&self, record: Gc<'gc, FetchRecord>) -> Gc<'gc, EventTargetImpl> {
         record.signal.get(self.gc).expect("a fetch's signal")
+    }
+
+    /// Takes the snapshotted SRI `integrity` string from `record` (once, on
+    /// response handover).
+    pub fn take_fetch_integrity(&self, record: Gc<'gc, FetchRecord>) -> Option<String> {
+        record.into_ref().integrity.take().map(String::from)
     }
 
     /// `context`'s fetch in flight numbered `id`, if it has it.

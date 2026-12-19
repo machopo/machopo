@@ -1,0 +1,13 @@
+# about:demo's inline Subresource Integrity panel (<script> and fetch() over
+# data: URLs) plus a loopback HTTP page exercising <link rel="stylesheet">,
+# <script>, same-origin fetch(), cross-origin no-cors opaque fetch(), and
+# DedicatedWorker fetch() with matching and mismatched SHA-256 digests.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #sri-demo
+click #sri-check-btn
+wait-text #sri-note "script=ok:blocked:runs=1 fetch=hello sri:TypeError"
+navigate-site a.test pages/subresource-integrity.html
+wait-loaded
+wait-text #result "css=load:error:rgb(0, 128, 0) js=load:error:runs=1 fetch=200:TypeError:opaque=TypeError worker=200:TypeError"

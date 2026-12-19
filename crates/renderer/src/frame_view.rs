@@ -7401,6 +7401,7 @@ mod tests {
                             blocks_render: true,
                             blocks_scripts: false,
                             metadata: Default::default(),
+                            integrity: String::new(),
                         },
                     );
                 } else {

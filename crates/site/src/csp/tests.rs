@@ -1676,6 +1676,7 @@ fn violations_of(
     let metadata = FetchMetadata {
         nonce: nonce.to_owned(),
         parser_inserted,
+        integrity: Vec::new(),
     };
     violations_of_request(policies, destination, &metadata, &target, &target, false)
 }
@@ -3024,4 +3025,73 @@ fn a_string_violation_is_told_as_chromium_tells_it() {
     assert_eq!(got[0].sample, "", "no 'report-sample'");
     assert_eq!(got[1].original_policy, "default-src 'none'");
     assert_eq!(got[1].disposition, Disposition::Report);
+}
+
+#[test]
+fn external_script_integrity_hashes_allow_script_src_elem_including_strict_dynamic() {
+    let h256 = "sha256-L7/UQ9VWpyG7C9RDEC4ctS5hI3Zcw+ta+haPGlByG9c=";
+    let h512 = "sha512-rYCVMxWV5nq8IsMo+UZNObWtEiWGok/vDN8BMoEQi41s0znSes6E1Q2aag3Lw3u2J1w2rqH7uF2ws6FpQhfSOA==";
+    let policies = [policy(&format!(
+        "script-src 'strict-dynamic' 'ShA256-L7/UQ9VWpyG7C9RDEC4ctS5hI3Zcw+ta+haPGlByG9c=' '{h512}'"
+    ))];
+    let target = url("https://cdn.example/a.js");
+
+    let check = |dest, raw: &str, redirected: bool| {
+        let metadata = FetchMetadata {
+            nonce: String::new(),
+            parser_inserted: true,
+            integrity: crate::sri::parse_metadata(raw),
+        };
+        violations_of_request(&policies, dest, &metadata, &target, &target, redirected)
+    };
+
+    // Single matching hash, multiple matching hashes, and matching + unknown algorithm.
+    assert!(check(RequestDestination::Script, h256, false).is_empty());
+    assert!(check(RequestDestination::Script, &format!("{h256} {h512}"), false).is_empty());
+    assert!(
+        check(
+            RequestDestination::Script,
+            &format!("{h256} sha999-xyz"),
+            false
+        )
+        .is_empty()
+    );
+    // Allowed across redirects as well.
+    assert!(check(RequestDestination::Script, h256, true).is_empty());
+
+    // Empty, mismatched, or partially matching hashes are refused.
+    assert_eq!(check(RequestDestination::Script, "", false).len(), 1);
+    assert_eq!(
+        check(RequestDestination::Script, "sha256-xyz", false).len(),
+        1
+    );
+    assert_eq!(
+        check(
+            RequestDestination::Script,
+            &format!("{h256} sha256-xyz"),
+            false
+        )
+        .len(),
+        1
+    );
+
+    // Does not apply to stylesheets (`style-src-elem`).
+    let style_policies = [policy(&format!("style-src '{h256}'"))];
+    let style_meta = FetchMetadata {
+        nonce: String::new(),
+        parser_inserted: true,
+        integrity: crate::sri::parse_metadata(h256),
+    };
+    assert_eq!(
+        violations_of_request(
+            &style_policies,
+            RequestDestination::Style,
+            &style_meta,
+            &target,
+            &target,
+            false,
+        )
+        .len(),
+        1
+    );
 }

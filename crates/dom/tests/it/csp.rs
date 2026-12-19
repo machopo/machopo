@@ -534,6 +534,7 @@ fn fetch_request(id: u64, document: Option<dom::NodeId>, url: &str) -> FetchRequ
         use_cors_preflight: false,
         is_xhr: false,
         is_beacon: false,
+        integrity: String::new(),
     }
 }
 
@@ -703,10 +704,12 @@ fn a_requests_nonce_and_parser_metadata_are_asked_at_each_hop() {
         let with_nonce = &FetchMetadata {
             nonce: "abc".into(),
             parser_inserted: false,
+            integrity: Vec::new(),
         };
         let parsers = &FetchMetadata {
             nonce: String::new(),
             parser_inserted: true,
+            integrity: Vec::new(),
         };
         let (asked, elsewhere) = ("https://example.test/a.js", "https://other.test/b.js");
 
@@ -760,6 +763,7 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
     let carried = FetchMetadata {
         nonce: "abc".into(),
         parser_inserted: true,
+        integrity: Vec::new(),
     };
     dom.note_image_sent(
         1,
@@ -782,6 +786,7 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
             module: false,
             wasm: false,
             metadata: carried.clone(),
+            integrity: String::new(),
         },
     );
     dom.mutate(|cx| {
@@ -797,7 +802,9 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
                 metadata: FetchMetadata {
                     nonce: "def".into(),
                     parser_inserted: false,
+                    integrity: Vec::new(),
                 },
+                integrity: String::new(),
             },
         );
     });
@@ -841,6 +848,7 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
             FetchMetadata {
                 nonce: "def".into(),
                 parser_inserted: false,
+                integrity: Vec::new(),
             },
             "https://a.test/s.css"
         ))

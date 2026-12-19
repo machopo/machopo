@@ -52,91 +52,150 @@ pub fn is_blocked_as_script(essence: &str) -> bool {
         || essence == "text/csv"
 }
 
-/// A classic script's response as HTML's "fetch a classic script" and Fetch's
-/// "should response to request be blocked due to nosniff?" take it: none for
-/// a failed load, a status that isn't ok, a MIME type no script is
-/// (`is_blocked_as_script`), or a non-JavaScript MIME type under `nosniff`;
+/// Converts a [`site::sri::HashAlgorithm`] to [`webcrypto::HashAlgorithm`].
+const fn webcrypto_algorithm(algorithm: site::sri::HashAlgorithm) -> webcrypto::HashAlgorithm {
+    match algorithm {
+        site::sri::HashAlgorithm::Sha256 => webcrypto::HashAlgorithm::Sha256,
+        site::sri::HashAlgorithm::Sha384 => webcrypto::HashAlgorithm::Sha384,
+        site::sri::HashAlgorithm::Sha512 => webcrypto::HashAlgorithm::Sha512,
+    }
+}
+
+/// Verifies `bytes` against W3C Subresource Integrity `integrity` metadata
+/// (shared between subresource elements and `fetch()`). Empty or
+/// unrecognized-only metadata passes without hashing; opaque responses fail
+/// with [`site::sri::IntegrityFailure::Ineligible`].
+pub fn verify_integrity(
+    bytes: &[u8],
+    opaque: bool,
+    integrity: &str,
+) -> Result<(), site::sri::IntegrityFailure> {
+    if integrity.is_empty() {
+        return Ok(());
+    }
+    let metadata = site::sri::parse_metadata(integrity);
+    site::sri::check_integrity(&metadata, opaque, |algorithm| {
+        webcrypto::digest(webcrypto_algorithm(algorithm), bytes)
+    })
+}
+
+/// Verifies `response` against `integrity`, returning a Chromium-formatted
+/// console error message when blocked.
+fn check_subresource_integrity(
+    response: &SubresourceResponse<'_>,
+    integrity: &str,
+) -> Result<(), String> {
+    verify_integrity(response.body, response.opaque, integrity)
+        .map_err(|failure| site::sri::console_error_message(response.url, &failure))
+}
+
+/// A classic script's response as HTML's "fetch a classic script", Fetch's
+/// "should response to request be blocked due to nosniff?" and W3C SRI take
+/// it: `Ok(None)` for a failed load, a status that isn't ok, a MIME type no
+/// script is (`is_blocked_as_script`), or a non-JavaScript MIME type under
+/// `nosniff`; `Err(console_message)` when blocked by Subresource Integrity;
 /// else its text decoded (a BOM, the response's charset, the `charset`
 /// attribute's label, the document's encoding, in that order), its URL after
 /// redirects, and whether its errors are muted (another origin's, `no-cors`).
-#[must_use]
 pub fn script_loaded(
     result: &SubresourceResult<'_>,
     charset: Option<&str>,
     document_encoding: &'static encoding_rs::Encoding,
-) -> Option<dom::LoadedScript> {
-    let response = result.as_ref().ok()?;
+    integrity: &str,
+) -> Result<Option<dom::LoadedScript>, String> {
+    let Ok(response) = result.as_ref() else {
+        return Ok(None);
+    };
     if !(200..300).contains(&response.status)
         || is_blocked_as_script(response.mime_type)
         || (response.nosniff && !crate::is_javascript_mime_type(response.mime_type))
     {
-        return None;
+        return Ok(None);
     }
+    check_subresource_integrity(response, integrity)?;
     let fallback = charset
         .and_then(|label| encoding_rs::Encoding::for_label(label.trim().as_bytes()))
         .unwrap_or(document_encoding);
-    Some(dom::LoadedScript {
+    Ok(Some(dom::LoadedScript {
         source: crate::encoding::decode_script(response.charset, response.body, fallback),
         url: response.url.to_owned(),
         muted: response.opaque,
-    })
+    }))
 }
 
-/// A wasm script's response: none for a failed load, a status that isn't
-/// ok, or a MIME type that isn't `application/wasm` (as
-/// `WebAssembly.compileStreaming` asks); else its bytes and its URL after
-/// redirects.
-#[must_use]
-pub fn wasm_loaded(result: &SubresourceResult<'_>) -> Option<(Vec<u8>, String)> {
-    let response = result.as_ref().ok()?;
+/// A wasm script's response: `Ok(None)` for a failed load, a status that
+/// isn't ok, or a MIME type that isn't `application/wasm` (as
+/// `WebAssembly.compileStreaming` asks); `Err(console_message)` when blocked
+/// by Subresource Integrity; else its bytes and its URL after redirects.
+pub fn wasm_loaded(
+    result: &SubresourceResult<'_>,
+    integrity: &str,
+) -> Result<Option<(Vec<u8>, String)>, String> {
+    let Ok(response) = result.as_ref() else {
+        return Ok(None);
+    };
     if !(200..300).contains(&response.status) || response.mime_type != "application/wasm" {
-        return None;
+        return Ok(None);
     }
-    Some((response.body.to_vec(), response.url.to_owned()))
+    check_subresource_integrity(response, integrity)?;
+    Ok(Some((response.body.to_vec(), response.url.to_owned())))
 }
 
-/// A module's response as HTML's "fetch a single module script" takes it:
-/// none for a failed load, a status that isn't ok, or a MIME type that
-/// isn't JavaScript's; else its text, UTF-8, and its URL after redirects
+/// A module's response as HTML's "fetch a single module script" and W3C SRI
+/// take it: `Ok(None)` for a failed load, a status that isn't ok, or a MIME
+/// type that isn't JavaScript's; `Err(console_message)` when blocked by
+/// Subresource Integrity; else its text, UTF-8, and its URL after redirects
 /// (its base URL).
-#[must_use]
-pub fn module_loaded(result: &SubresourceResult<'_>) -> Option<crate::module::FetchedModule> {
-    let response = result.as_ref().ok()?;
+pub fn module_loaded(
+    result: &SubresourceResult<'_>,
+    integrity: &str,
+) -> Result<Option<crate::module::FetchedModule>, String> {
+    let Ok(response) = result.as_ref() else {
+        return Ok(None);
+    };
     if !(200..300).contains(&response.status) || !crate::is_javascript_mime_type(response.mime_type)
     {
-        return None;
+        return Ok(None);
     }
+    check_subresource_integrity(response, integrity)?;
     let (source, _) = encoding_rs::UTF_8.decode_with_bom_removal(response.body);
-    Some(crate::module::FetchedModule {
-        url: url::Url::parse(response.url).ok()?,
+    let Ok(url) = url::Url::parse(response.url) else {
+        return Ok(None);
+    };
+    Ok(Some(crate::module::FetchedModule {
+        url,
         source: source.into_owned(),
         referrer_policy: response.referrer_policy,
-    })
+    }))
 }
 
 /// A sheet's text, decoded (a BOM, the response's charset, the document's
-/// encoding): none for a failed load, an error status, or a MIME type that
-/// isn't `text/css` unless the document is in quirks mode and the response is
-/// CORS-same-origin (`!opaque`) without `X-Content-Type-Options: nosniff`
-/// (HTML "link type `stylesheet`" and Fetch §4.9).
-#[must_use]
+/// encoding): `Ok(None)` for a failed load, an error status, or a MIME type
+/// that isn't `text/css` unless the document is in quirks mode and the
+/// response is CORS-same-origin (`!opaque`) without
+/// `X-Content-Type-Options: nosniff` (HTML "link type `stylesheet`" and
+/// Fetch §4.9); `Err(console_message)` when blocked by Subresource Integrity.
 pub fn stylesheet_text(
     result: &SubresourceResult<'_>,
     quirks: bool,
     document_encoding: &'static encoding_rs::Encoding,
-) -> Option<String> {
-    let response = result.as_ref().ok()?;
+    integrity: &str,
+) -> Result<Option<String>, String> {
+    let Ok(response) = result.as_ref() else {
+        return Ok(None);
+    };
     let quirks_fallback = quirks && !response.opaque && !response.nosniff;
     if !(200..300).contains(&response.status)
         || (response.mime_type != "text/css" && !quirks_fallback)
     {
-        return None;
+        return Ok(None);
     }
-    Some(crate::encoding::decode_stylesheet(
+    check_subresource_integrity(response, integrity)?;
+    Ok(Some(crate::encoding::decode_stylesheet(
         response.charset,
         response.body,
         document_encoding,
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -168,20 +227,31 @@ mod tests {
             script_loaded(
                 &response(200, "text/plain", false, false),
                 None,
-                encoding_rs::UTF_8
+                encoding_rs::UTF_8,
+                ""
             )
+            .unwrap()
             .is_some()
         );
         assert!(
-            script_loaded(&response(200, "", false, false), None, encoding_rs::UTF_8).is_some()
+            script_loaded(
+                &response(200, "", false, false),
+                None,
+                encoding_rs::UTF_8,
+                ""
+            )
+            .unwrap()
+            .is_some()
         );
         for blocked in ["image/png", "audio/mpeg", "video/mp4", "text/csv"] {
             assert!(
                 script_loaded(
                     &response(200, blocked, false, false),
                     None,
-                    encoding_rs::UTF_8
+                    encoding_rs::UTF_8,
+                    ""
                 )
+                .unwrap()
                 .is_none(),
                 "{blocked}"
             );
@@ -193,8 +263,10 @@ mod tests {
                 script_loaded(
                     &response(200, rejected, false, true),
                     None,
-                    encoding_rs::UTF_8
+                    encoding_rs::UTF_8,
+                    ""
                 )
+                .unwrap()
                 .is_none(),
                 "{rejected}"
             );
@@ -208,8 +280,10 @@ mod tests {
                 script_loaded(
                     &response(200, allowed, false, true),
                     None,
-                    encoding_rs::UTF_8
+                    encoding_rs::UTF_8,
+                    ""
                 )
+                .unwrap()
                 .is_some(),
                 "{allowed}"
             );
@@ -223,16 +297,20 @@ mod tests {
             stylesheet_text(
                 &response(200, "text/css", false, false),
                 false,
-                encoding_rs::UTF_8
+                encoding_rs::UTF_8,
+                ""
             )
+            .unwrap()
             .is_some()
         );
         assert!(
             stylesheet_text(
                 &response(200, "text/plain", false, false),
                 false,
-                encoding_rs::UTF_8
+                encoding_rs::UTF_8,
+                ""
             )
+            .unwrap()
             .is_none()
         );
 
@@ -241,41 +319,149 @@ mod tests {
             stylesheet_text(
                 &response(200, "text/plain", false, false),
                 true,
-                encoding_rs::UTF_8
+                encoding_rs::UTF_8,
+                ""
             )
+            .unwrap()
             .is_some()
         );
         assert!(
             stylesheet_text(
                 &response(200, "text/plain", true, false),
                 true,
-                encoding_rs::UTF_8
+                encoding_rs::UTF_8,
+                ""
             )
+            .unwrap()
             .is_none()
         );
         assert!(
             stylesheet_text(
                 &response(200, "text/plain", false, true),
                 true,
-                encoding_rs::UTF_8
+                encoding_rs::UTF_8,
+                ""
             )
+            .unwrap()
             .is_none()
         );
         assert!(
             stylesheet_text(
                 &response(200, "text/css", false, true),
                 true,
-                encoding_rs::UTF_8
+                encoding_rs::UTF_8,
+                ""
             )
+            .unwrap()
             .is_some()
         );
         assert!(
             stylesheet_text(
                 &response(404, "text/css", false, false),
                 true,
-                encoding_rs::UTF_8
+                encoding_rs::UTF_8,
+                ""
             )
+            .unwrap()
             .is_none()
+        );
+    }
+
+    #[test]
+    fn subresource_integrity_checks_hash_strength_and_opacity() {
+        use base64::Engine as _;
+
+        let body = b"body{}";
+        let sha256 = format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD
+                .encode(webcrypto::digest(webcrypto::HashAlgorithm::Sha256, body))
+        );
+        let sha512 = format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD
+                .encode(webcrypto::digest(webcrypto::HashAlgorithm::Sha512, body))
+        );
+
+        // Matching hash succeeds on script, module, wasm, and stylesheet.
+        assert!(
+            script_loaded(
+                &response(200, "text/javascript", false, false),
+                None,
+                encoding_rs::UTF_8,
+                &sha256
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            module_loaded(&response(200, "text/javascript", false, false), &sha512)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            wasm_loaded(&response(200, "application/wasm", false, false), &sha256)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            stylesheet_text(
+                &response(200, "text/css", false, false),
+                false,
+                encoding_rs::UTF_8,
+                &sha256
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // Mismatch and opaque responses return descriptive console error messages.
+        let mismatch = script_loaded(
+            &response(200, "text/javascript", false, false),
+            None,
+            encoding_rs::UTF_8,
+            "sha256-deadbeef",
+        )
+        .unwrap_err();
+        assert!(mismatch.contains("Failed to find a valid digest"));
+
+        let wasm_mismatch = wasm_loaded(
+            &response(200, "application/wasm", false, false),
+            "sha256-deadbeef",
+        )
+        .unwrap_err();
+        assert!(wasm_mismatch.contains("Failed to find a valid digest"));
+        assert!(wasm_loaded(&response(200, "application/wasm", true, false), &sha256).is_err());
+
+        let opaque = stylesheet_text(
+            &response(200, "text/css", true, false),
+            false,
+            encoding_rs::UTF_8,
+            &sha256,
+        )
+        .unwrap_err();
+        assert!(opaque.contains("requires the request to be CORS enabled"));
+
+        // Strongest algorithm mismatch overrides weaker algorithm match.
+        let stronger_bad = format!("{sha256} sha512-deadbeef");
+        assert!(
+            module_loaded(
+                &response(200, "text/javascript", false, false),
+                &stronger_bad
+            )
+            .is_err()
+        );
+
+        // Unknown / malformed integrity metadata passes even on opaque responses.
+        assert!(
+            script_loaded(
+                &response(200, "text/javascript", true, false),
+                None,
+                encoding_rs::UTF_8,
+                "foo666-abc sha256-..."
+            )
+            .unwrap()
+            .is_some()
         );
     }
 }

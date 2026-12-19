@@ -1,9 +1,8 @@
 //! Fetch's `Request` (https://fetch.spec.whatwg.org/#request-class, Blink's
 //! `core/fetch/request.cc`): its constructor, which
-//! `fetch()` runs too, and its members. machopo keeps `referrer`,
-//! `referrerPolicy`, `integrity`, `keepalive` and `priority` as script gave
-//! them, checked, but acts on none of them: it sends no `Referer`, and has
-//! no SRI. `cache` goes with the request, as the HTTP cache's load flags.
+//! `fetch()` runs too, and its members. `cache`, `referrer`, `referrerPolicy`,
+//! `keepalive`, and `integrity` are enforced by `fetch()` and the network
+//! service; `priority` is kept as script gave it without affecting scheduling.
 
 use dom::{
     DomString, EventTargetImpl, ExecutionContext, HeadersGuard, Referrer, Request, RequestCache,

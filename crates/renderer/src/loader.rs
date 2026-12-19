@@ -408,6 +408,14 @@ pub(crate) fn sanitize_referrer_for_request(
     Some(protocol::Unverified::new(sanitized))
 }
 
+/// Whether `request` uses streaming `data_pipe` response delivery: beacons
+/// have no reader, and `fetch()` requests with recognized Subresource
+/// Integrity metadata buffer the complete response body via `BodyCollector` so
+/// the digest is verified before resolving `Response`.
+pub(crate) fn fetch_streams_response(request: &dom::FetchRequest) -> bool {
+    !request.is_beacon && !site::sri::has_valid_metadata(&request.integrity)
+}
+
 /// The network service's request for a `fetch()`'s, or `None` when the URL
 /// exceeds [`protocol::MAX_URL_BYTES`].
 pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> Option<ResourceRequest> {
@@ -444,12 +452,11 @@ pub(crate) fn fetch_resource_request(request: &dom::FetchRequest) -> Option<Reso
     resource.keepalive = request.keepalive;
     resource.use_cors_preflight = request.use_cors_preflight;
     // Async `fetch()` and async `XMLHttpRequest` stream their response to the
-    // script that reads it. A beacon's has no reader: it comes as any load
-    // taken whole (its pipe collected on the IO thread), and main drops it,
-    // giving back its keepalive quota, as Blink's `SendBeaconCommon` lets a
-    // `RawResource` with no client read its body. A synchronous XHR clears
-    // this flag before sending.
-    resource.stream_response = !request.is_beacon;
+    // script that reads it, except beacons (no reader) and `fetch()` with
+    // recognized SRI metadata (buffered whole via `BodyCollector` so integrity
+    // is verified before resolving `Response`). A synchronous XHR clears this
+    // flag before sending.
+    resource.stream_response = fetch_streams_response(request);
     Some(resource)
 }
 
@@ -587,7 +594,9 @@ pub(crate) fn sync_xhr_outcome(result: LoadResult) -> dom_api::SyncXhrOutcome {
 /// A module's response as HTML's "fetch a single module script" takes it
 /// (`dom_api::subresource::module_loaded`).
 pub(crate) fn module_loaded(result: &LoadResult) -> Option<dom_api::module::FetchedModule> {
-    dom_api::subresource::module_loaded(&subresource(result, ""))
+    dom_api::subresource::module_loaded(&subresource(result, ""), "")
+        .ok()
+        .flatten()
 }
 
 /// `result`, a subresource's, as the engine's side takes it
@@ -928,6 +937,7 @@ mod tests {
             use_cors_preflight: false,
             is_xhr: false,
             is_beacon: true,
+            integrity: String::new(),
         };
         let beacon = fetch_resource_request(&base).unwrap();
         assert!(!beacon.stream_response);
@@ -937,6 +947,19 @@ mod tests {
         normal.is_beacon = false;
         let fetched = fetch_resource_request(&normal).unwrap();
         assert!(fetched.stream_response);
+
+        // Recognized SRI metadata disables streaming; unknown/malformed keeps it.
+        let mut sri = normal.clone();
+        sri.integrity = "sha256-KHIDZcXnR2oBHk9DrAA+5fFiR6JjudYjqoXtMR1zvzk=".into();
+        assert!(!fetch_resource_request(&sri).unwrap().stream_response);
+
+        let mut unknown_sri = normal;
+        unknown_sri.integrity = "foo666-abc sha256-...".into();
+        assert!(
+            fetch_resource_request(&unknown_sri)
+                .unwrap()
+                .stream_response
+        );
     }
 
     #[test]
@@ -959,6 +982,7 @@ mod tests {
             use_cors_preflight: false,
             is_xhr: false,
             is_beacon: false,
+            integrity: String::new(),
         };
         let prefix = "https://a.test/";
         let exact = format!(
@@ -1106,6 +1130,7 @@ mod tests {
             use_cors_preflight: false,
             is_xhr: false,
             is_beacon: false,
+            integrity: String::new(),
         };
         let resource = fetch_resource_request(&req).unwrap();
         assert_eq!(

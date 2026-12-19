@@ -50,6 +50,19 @@ pub(crate) fn template_content<'gc>(
         .expect("a template has its contents"))
 }
 
+/// `HTMLLinkElement.disabled` setter (HTML §4.2.4): reflects the `disabled`
+/// content attribute and updates HTML's "explicitly enabled" flag so
+/// `link.disabled = false` enables an `alternate stylesheet`.
+pub(crate) fn set_link_disabled<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: NodeRef<'gc>,
+    value: bool,
+) -> Result<(), ApiError> {
+    crate::reflect::set_boolean::<{ names::local::DISABLED }>(cx, this, value)?;
+    cx.set_link_explicitly_enabled(this, !value);
+    Ok(())
+}
+
 /// `HTMLTemplateElement`'s `shadowRootMode`: its `shadowrootmode`
 /// attribute, limited to its known values (`open`, `closed`, ASCII case
 /// insensitively; else the empty string).

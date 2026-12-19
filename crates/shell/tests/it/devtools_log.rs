@@ -996,3 +996,107 @@ fn csp_sandbox_invalid_token_is_logged_and_frame_navigated_reports_opaque_origin
         "child Page.frameNavigated must report opaque securityOrigin immediately for CSP sandbox"
     );
 }
+
+/// Subresource Integrity failures across `<script>`, `<link rel="stylesheet">`,
+/// and `fetch()` emit Chromium-style `security` / `error` entries in DevTools'
+/// `Log` domain, while matching integrity succeeds cleanly.
+#[test]
+fn sri_failures_log_security_console_entries_for_script_stylesheet_and_fetch() {
+    const BAD_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const DATA_BODY: &str = "hello sri";
+    const DATA_HASH: &str = "sha256-oWKvb5mcM3rN0zVDhrFXWJ/bCBHJwzqsEBynUdq27cg=";
+    const SCRIPT_BODY: &str = "window.sriRan = true;";
+    const SCRIPT_HASH: &str = "sha256-182DmBBoPOcw4Nudp5poWcaqAEAp16Vnc0pry6QyMeI=";
+    const CSS_BODY: &str = "body { color: red; }";
+    const CSS_HASH: &str = "sha256-XeYlw2NVzOfB1UCIJqCyGr+0n7bA4fFslFpvKu84IAw=";
+
+    let html = format!(
+        "<!DOCTYPE html>\
+         <link rel=stylesheet href=/bad.css integrity=\"{BAD_HASH}\">\
+         <script src=/bad.js integrity=\"{BAD_HASH}\"></script>\
+         <p>sri</p>"
+    );
+    let server = server(&[
+        ("/", Route::ok("text/html", html)),
+        ("/bad.css", Route::ok("text/css", CSS_BODY)),
+        ("/bad.js", Route::ok("text/javascript", SCRIPT_BODY)),
+        ("/data.txt", Route::ok("text/plain", DATA_BODY)),
+    ]);
+    let css_url = server.url("/bad.css");
+    let js_url = server.url("/bad.js");
+    let data_url = server.url("/data.txt");
+
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Log.enable", json!({}));
+    load(&mut page, &server.url("/"));
+
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        seen.push(timeless(next_entry(&mut page)));
+    }
+    let script_expected = format!(
+        "Failed to find a valid digest in the 'integrity' attribute for resource '{js_url}' with computed SHA-256 integrity '{}'. The resource has been blocked.",
+        &SCRIPT_HASH["sha256-".len()..]
+    );
+    let css_expected = format!(
+        "Failed to find a valid digest in the 'integrity' attribute for resource '{css_url}' with computed SHA-256 integrity '{}'. The resource has been blocked.",
+        &CSS_HASH["sha256-".len()..]
+    );
+    assert!(
+        seen.contains(&json!({
+            "source": "security",
+            "level": "error",
+            "text": script_expected,
+            "url": js_url,
+        })),
+        "missing script SRI log in {seen:#?}"
+    );
+    assert!(
+        seen.contains(&json!({
+            "source": "security",
+            "level": "error",
+            "text": css_expected,
+            "url": css_url,
+        })),
+        "missing stylesheet SRI log in {seen:#?}"
+    );
+
+    // Blocked script must not have executed; valid `fetch()` succeeds and
+    // mismatched `fetch()` rejects and logs a Security error entry.
+    let fetch_result = page.call(
+        None,
+        "Runtime.evaluate",
+        json!({
+            "expression": format!(
+                "(async () => {{\
+                   const okResp = await fetch('/data.txt', {{ integrity: '{DATA_HASH}' }});\
+                   const okText = await okResp.text();\
+                   let badErr = 'none';\
+                   try {{ await fetch('/data.txt', {{ integrity: '{BAD_HASH}' }}); }} catch (e) {{ badErr = e.name + ':' + e.message; }}\
+                   return [Boolean(window.sriRan), okResp.status, okText, badErr].join('|');\
+                 }})()"
+            ),
+            "awaitPromise": true,
+            "returnByValue": true,
+        }),
+    );
+    assert_eq!(
+        fetch_result["result"]["result"]["value"], "false|200|hello sri|TypeError:Failed to fetch",
+        "{fetch_result}"
+    );
+
+    let fetch_expected = format!(
+        "Failed to find a valid digest in the 'integrity' attribute for resource '{data_url}' with computed SHA-256 integrity '{}'. The resource has been blocked.",
+        &DATA_HASH["sha256-".len()..]
+    );
+    assert_eq!(
+        timeless(next_entry(&mut page)),
+        json!({
+            "source": "security",
+            "level": "error",
+            "text": fetch_expected,
+            "url": data_url,
+        })
+    );
+}

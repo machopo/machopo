@@ -1456,6 +1456,7 @@ fn a_sheet_blocks_a_script_written_from_outside_the_parser() {
                 blocks_render: true,
                 blocks_scripts: true,
                 metadata: Default::default(),
+                integrity: String::new(),
             },
         );
     });

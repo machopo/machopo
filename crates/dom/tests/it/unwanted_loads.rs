@@ -316,6 +316,7 @@ fn sheet<'gc>(cx: &Cx<'_, 'gc>, body: NodeRef<'gc>, request_id: u64) -> NodeRef<
             blocks_render: true,
             blocks_scripts: true,
             metadata: Default::default(),
+            integrity: String::new(),
         },
     );
     link
@@ -372,6 +373,7 @@ fn the_sheets_and_scripts_of_a_discarded_document_are_unwanted() {
             charset: None,
             referrer_policy: dom::ReferrerPolicy::Default,
             metadata: Default::default(),
+            integrity: String::new(),
         };
         cx.queue_script(script, request, false);
         cx.root(document)
@@ -388,6 +390,7 @@ fn the_sheets_and_scripts_of_a_discarded_document_are_unwanted() {
             module: false,
             wasm: false,
             metadata: Default::default(),
+            integrity: String::new(),
         },
     );
     dom.mutate(|cx| {

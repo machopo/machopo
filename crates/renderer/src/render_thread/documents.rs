@@ -6239,7 +6239,10 @@ impl ActiveRoot<'_> {
             &crate::loader::subresource(result, ""),
             quirks,
             encoding,
-        );
+            "",
+        )
+        .ok()
+        .flatten();
         let base = result
             .as_ref()
             .ok()
@@ -7569,7 +7572,7 @@ impl dom_api::LoadSink for RendererLoadSink {
             );
         }
         self.request_urls
-            .sent_by_sink(request_id, self.local_root, true);
+            .sent_by_sink(request_id, self.local_root, resource.stream_response);
         if self
             .to_browser
             .send(RendererHostMsg::FetchResource {
@@ -8526,6 +8529,7 @@ mod tests {
             use_cors_preflight: false,
             is_xhr: true,
             is_beacon: false,
+            integrity: String::new(),
         };
         let origin = dom_api::FetchOrigin {
             loader: Some(dom::DocumentLoader {
@@ -8544,6 +8548,72 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .is_ok()
         );
+    }
+
+    /// `RendererLoadSink::start_fetch` records `resource.stream_response` in
+    /// `RequestUrls` so a failed or CSP-refused SRI `fetch()` delivers a
+    /// non-streaming `ResourceResponse` rather than `ResourceComplete`.
+    #[test]
+    fn start_fetch_records_non_streaming_for_sri_in_request_urls() {
+        use dom_api::LoadSink;
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser_tx, browser_rx) = crossbeam_channel::unbounded();
+        let to_browser = BrowserSender::from(to_browser_tx);
+        let log_agent = Rc::new(super::super::log_agent::LogAgent::new(to_browser.clone()));
+        let request_urls = crate::loader::RequestUrls::default();
+        let mut sink = RendererLoadSink {
+            local_root: LocalFrameToken([1; 16]),
+            to_browser: to_browser.clone(),
+            scheduler: renderer.scheduler.clone(),
+            request_urls: request_urls.clone(),
+            blob_urls: crate::loader::BlobUrls::new(to_browser.clone()),
+            network_agent: Rc::new(super::super::network_agent::NetworkAgent::new(
+                to_browser, 1, log_agent,
+            )),
+            xhr_streams: XhrStreams::default(),
+        };
+        let origin = dom_api::FetchOrigin {
+            loader: Some(dom::DocumentLoader {
+                loader: 1,
+                navigation: None,
+            }),
+            ..dom_api::FetchOrigin::default()
+        };
+        let mut req = dom::FetchRequest {
+            id: 1,
+            document: Some(dom::NodeId::from_raw(1)),
+            url: "https://a.example/data".to_owned(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+            mode: dom::RequestMode::Cors,
+            credentials: dom::RequestCredentials::SameOrigin,
+            redirect: dom::RequestRedirect::Follow,
+            cache: dom::RequestCache::Default,
+            initiator: "https://a.example".to_owned(),
+            referrer: None,
+            referrer_policy: dom::ReferrerPolicy::Default,
+            keepalive: false,
+            use_cors_preflight: false,
+            is_xhr: false,
+            is_beacon: false,
+            integrity: String::new(),
+        };
+        let plain_id = sink.start_fetch(FrameId(0), &req, &origin).expect("plain");
+        req.id = 2;
+        req.integrity = "sha256-KHIDZcXnR2oBHk9DrAA+5fFiR6JjudYjqoXtMR1zvzk=".to_owned();
+        let sri_id = sink.start_fetch(FrameId(0), &req, &origin).expect("sri");
+
+        assert!(matches!(
+            request_urls.failure(plain_id),
+            Some(RendererMsg::ResourceComplete { .. })
+        ));
+        assert!(matches!(
+            request_urls.failure(sri_id),
+            Some(RendererMsg::ResourceResponse { .. })
+        ));
+        assert_eq!(browser_rx.try_iter().count(), 2);
     }
 
     /// A font call that fails is a font the system doesn't have.

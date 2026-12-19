@@ -54,6 +54,7 @@ fn fetch_request(id: u64) -> FetchRequest {
         use_cors_preflight: false,
         is_xhr: false,
         is_beacon: false,
+        integrity: String::new(),
     }
 }
 
@@ -209,6 +210,7 @@ fn fetches_say_who_asked() {
             charset: None,
             referrer_policy: dom::ReferrerPolicy::Default,
             metadata: Default::default(),
+            integrity: String::new(),
         };
         cx.queue_script(script, request("https://example.test/a.js"), false);
         cx.queue_module_fetch(

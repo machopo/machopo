@@ -43,6 +43,7 @@ fn a_wasm_scripts_request_carries_its_nonce_and_the_parsers_mark() {
         FetchMetadata {
             nonce: "abc".into(),
             parser_inserted: true,
+            integrity: Vec::new(),
         }
     );
 }

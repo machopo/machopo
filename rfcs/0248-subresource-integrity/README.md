@@ -1,7 +1,7 @@
 # RFC 0248：Subresource Integrity（SRI）
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 5 條）
+- 狀態：✅ 已完成：2026-12-19（已決定的事項第 1 到 5 條；兩階段全數完成於 macOS Apple Silicon）
 - 進度：[`progress.md`](progress.md)
 - 路線圖：RFC 0237 的 I（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：[`details.md`](details.md)（現有的接點、規範演算法與邊角、Chromium 對照、WPT 盤點）
@@ -34,21 +34,20 @@
 4. 補上 CSP3 §6.7.2.1 外部 script（`script-src-elem`／`script-src`／`default-src`，含 `'strict-dynamic'` 與轉址每跳）以 `integrity` hash 放行。
 5. 驗證失敗時在文件／worker 的 console 輸出 Chromium 風格的安全性錯誤訊息。
 
-### 要解決的 `docs/limitations.md` 項目
+### 既有的限制與更新結果
 
-做完時照這份清單更新或刪除：
+已完成 `docs/limitations.md` 更新：
 
-- 「Script」：`「<script>` 的 `integrity` 不管。」刪除。
-- 「DOM 和 HTML」：`HTMLScriptElement`／`HTMLLinkElement` 條目末句關於 `<script>` 與 `<link>` 的 `integrity` 只有 reflection 的敘述刪除；`<link>` 條目「`integrity` 只有 reflection（SRI 沒有）。」改為記錄現行 SRI 行為與不在範圍內項目。
-- 「DOM 和 HTML」：`XMLHttpRequest`／`fetch()` 條目「`Request` 的 `integrity`、`priority` 照規範檢查、讀得回來，但不改變行為：沒有 SRI；」改為只有 `priority` 不改變行為。
-- 「隔離」：CSP 條目「`script-src-elem`（外部的 script、module 和它 import 的、`import()`、`modulepreload`：帶元素的 `nonce` 和是不是 parser 插入的…）」補上外部 script 的 `integrity` hash 放行。
+- 「Script」：移除 `<script>` 不管 `integrity` 之限制。
+- 「DOM 和 HTML」：移除 `<link>` `integrity` 只有 reflection 與 `fetch()` 無 SRI 之敘述，改記為現行 SRI 支援範圍與 `fetch()` 有效 SRI 改採非串流整份緩衝驗證。
+- 「隔離」：於 CSP 條目 `script-src-elem` 補上外部 script SRI hash 放行，並新增獨立 SRI 條目記錄支援範圍與不在範圍內草案。
 
 ### 不在範圍內
 
 - **簽章式 SRI**（`ed25519-…`、`Accept-Signature` header、`subresource-integrity/signatures/tentative/`）：RFC 0237 路線圖已明定不做。
 - **`Integrity-Policy`／`Integrity-Policy-Report-Only` 標頭**（`subresource-integrity/integrity-policy/`）與 **`Unencoded-Digest` 標頭**（`subresource-integrity/unencoded-digest/tentative/`）：分別屬獨立的新草案，非 classic SRI。
 - **`<link rel="preload">`**（`preload/subresource-integrity*.html`）：machopo 尚未實作 `rel="preload"`。
-- **Import map 的 `integrity` 欄位**（`import-maps/*integrity*.html`、`preload/modulepreload-sri-importmap.html`）：machopo 尚未實作 import map。
+- **Import map 的 `integrity` 欄位**（`import-maps/*integrity*.html`）：machopo 尚未實作 import map（註：`preload/modulepreload-sri-importmap.html` 僅測 modulepreload SRI 失敗不汙染 module map，未依賴 import map 解析，隨本 RFC 一併通過並移除 `.ini`）。
 - **CSS `url(...)` 的 `integrity(...)` 修飾子**（`css/css-values/urls/integrity/`）：CSS Values 5 草案，machopo 未實作。
 - **JSON／CSS／text module 的 SRI**（`html/semantics/scripting-1/the-script-element/{css,json,text}-module/integrity.html`）：machopo 僅支援 JavaScript module。
 
@@ -83,7 +82,7 @@
 ### 1. 共用解析與比對（`site::sri`）
 
 - 將 `crates/site/src/csp.rs` 現有的 `HashAlgorithm`（`Sha256 < Sha384 < Sha512`，已衍生 `Ord`）、`Hash`、`is_base64`、`HASH_ENGINE` 與 `strip_prefix_ignore_case` 抽至 `crates/site/src/` 共用處（`site::sri`，並於 `site::csp` 維持 `pub use` re-export，外部零破壞）。
-- 在 `crates/site/src/` 新增 `sri` 模組（開啟與 `csp.rs` 相同的非測試無 panic clippy lint）：
+- 在 `crates/site/src/` 實作 `sri` 模組（`crates/site/src/sri.rs`，開啟與 `csp.rs` 相同的非測試無 panic clippy lint）：
   - `parse_metadata(raw: &str) -> Vec<Hash>`：
     1. 依 ASCII 空白切 token。
     2. 每個 token 在第一個 `?` 處切開（忽略 `?` 後選項）。
@@ -103,12 +102,12 @@
   - `dom_js/src/modules.rs`：`preload` 快照 `<link rel="modulepreload">` 的 `integrity` 屬性；`dom_api/src/module.rs::Modulator` 僅對根模組（`fetch_tree_with_referrer` 的第一次 `fetch_single`）傳遞 `integrity`，靜態 `import` 後代與動態 `import()` 一律傳空字串（符合 HTML descendant script fetch options；`bindings::ReferrerFetchOptions` 不需更動）。
   - 檢查 `dom/src/script.rs::link_attribute_changed`：依 HTML §4.6.6.11 確認 `integrity` 屬性變更對 `modulepreload` 的處理。
 - **收齊後驗證（`crates/dom_api/src/subresource.rs` 與 `document_loader.rs`）**：
-  - 抽出共用函式 `verify_subresource_integrity(response: &SubresourceResponse<'_>, integrity: &str) -> Result<(), IntegrityFailure>`：
+  - 抽出共用函式 `verify_integrity(bytes: &[u8], opaque: bool, integrity: &str) -> Result<(), IntegrityFailure>`（同時供 `fetch()` 複用）與 `check_subresource_integrity(response: &SubresourceResponse<'_>, integrity: &str) -> Result<(), String>`：
     1. 若 `integrity.is_empty()` 直接 `Ok(())`（熱路徑零配置）。
     2. 呼叫 `site::sri::parse_metadata(integrity)`；若為空集合（全為未知演算法或格式錯誤）直接 `Ok(())`。
     3. 若 `response.opaque` 回傳 `Err(IntegrityFailure::Ineligible)`。
     4. 取 `strongest_algorithm`，用 `webcrypto::digest` 對 `response.body`（已還原 `Content-Encoding`、尚未字元解碼的原始位元組）算一次雜湊並比對；不合則回傳 `Err(IntegrityFailure::Mismatch { .. })`。
-  - `script_loaded`、`module_loaded`、`wasm_loaded`、`stylesheet_text` 各自接收 `integrity: &str`，在 status 與 MIME 檢查後呼叫 `verify_subresource_integrity`（驗證失敗時由 `document_loader` 記錄 `ConsoleNote { source: ConsoleSource::Security, level: ConsoleLevel::Error, .. }` 並回傳 `None`，走既有失敗路徑觸發 `error`、記 `note_load_failed`、解除 render／script blocking、移出 module map）。
+  - `script_loaded`、`module_loaded`、`wasm_loaded`、`stylesheet_text` 各自接收 `integrity: &str`，在 status 與 MIME 檢查後呼叫 `check_subresource_integrity`（驗證失敗時由 `document_loader` 記錄 `ConsoleNote { source: ConsoleSource::Security, level: ConsoleLevel::Error, .. }` 並回傳 `None`，走既有失敗路徑觸發 `error`、記 `note_load_failed`、解除 render／script blocking、移出 module map）。
 - **`<link rel="alternate stylesheet" disabled>` 啟用**：
   - 依 HTML §4.2.4，`<link>` 借用 `Node::flags` 上對 `<link>` 閒置的 `NON_BLOCKING` 位元（`LINK_EXPLICITLY_ENABLED`，不增大 `Node` 56 B），當 `HTMLLinkElement.disabled` IDL setter 被設為 `false` 時置位（移除 `disabled` 屬性後於 `style::sheets::of_preferred_set` 放行該 alternate stylesheet），使 `subresource-integrity/subresource-integrity.html` 最後兩支 `alternate stylesheet` 測試通過。
 
@@ -122,10 +121,9 @@
 
 - `dom::FetchRequest` 新增 `pub integrity: String`（由 `dom_api/src/fetch.rs::start` 從 `RequestData.integrity` 填入；`send_beacon` 與 `XMLHttpRequest` 填 `String::new()`）。
 - `dom::FetchRecord` 保存 `integrity`（透過 `LocalExternal<Cell<Option<Box<str>>>>`，無 `integrity` 時不配置）。
-- `crates/renderer/src/loader.rs` 的 `fetch_resource_request`：
-  - `let needs_sri = !request.integrity.is_empty() && !site::sri::parse_metadata(&request.integrity).is_empty();`
-  - `resource.stream_response = !request.is_beacon && !needs_sri;`
-  - 修正 `crates/renderer/src/render_thread/documents.rs` 的 `start_fetch` 中 `request_urls.sent_by_sink` 硬編碼 `true` 為傳入 `resource.stream_response`，並同步修正 `crates/renderer/src/worker_thread.rs` 的 `refuse_fetch` 之 `streaming` 旗標，確保非串流 `fetch()` 遇到轉址 CSP 拒絕或通道失敗時送回 `ResourceResponse` 而非 `ResourceComplete`。
+- `crates/renderer/src/loader.rs` 的 `fetch_streams_response` 與 `fetch_resource_request`：
+  - `fetch_streams_response` 僅在 `!request.is_beacon && !site::sri::has_valid_metadata(&request.integrity)` 時為 `true`，並指派給 `resource.stream_response`。
+  - 修正 `crates/renderer/src/render_thread/documents.rs` 的 `start_fetch` 中 `request_urls.sent_by_sink` 硬編碼 `true` 為傳入 `resource.stream_response`，並在 `crates/renderer/src/worker_thread.rs` 的 `WorkerFetch` 保存 `streaming` 旗標（同步修正 `refuse_fetch`、`worker_redirect_received` 與 `worker_load_failure`，使 `destination` 保持 `Empty` 而失敗通知依 `streaming` 送出 `ResourceResponse` 而非 `ResourceComplete`）。
   - 當 `stream_response == false` 時，Browser 端既有的 `fetch_for_renderer` 會送出 `ResourceResponseHead { collect: true }`，由 renderer IO thread 的 `BodyCollector` 收齊（守 1 GiB `BODY_LIMIT`），完成後投遞 `ResourceResponse` 至 main thread 或 worker thread，呼叫 `engine.fetch_response(id, fetched_response(&result))`。
 - `crates/dom_api/src/fetch.rs` 的 `did_receive_response`：
   - 若 `FetchRecord` 攜帶非空已解析 SRI metadata：
@@ -141,9 +139,9 @@
   - `fetch()`（Window／DedicatedWorker／SharedWorker）：成功／失敗／opaque／opaque-redirect／204 null-body／404 帶合法 body／未知演算法維持串流／`keepalive` 配額回收／`AbortSignal` 取消。
   - `shell` 端對端驗證 DevTools Console 收到 SRI 失敗錯誤訊息。
 - **WPT**：
-  - 新增納管：`subresource-integrity/subresource-integrity.html`。
-  - 既有收斂並預期移除 `.ini`：`fetch/api/basic/integrity.sub.any.js`、`html/semantics/scripting-1/the-script-element/module/integrity.html`、`preload/modulepreload-sri.html`、`content-security-policy/script-src/script-src-sri_hash.sub.html`、`content-security-policy/default-src/default-src-sri_hash.sub.html`、`content-security-policy/script-src/script-src-strict_dynamic_hashes.html`、`content-security-policy/script-src/script-src-report-only-policy-works-with-external-hash-policy.html`；以及縮減 `preload/modulepreload.html.ini` 的兩項 SRI 預期。
-- **情境與示範**：`about:demo`（`resources/demo.html`）與 `tests/scenarios/` 補上 SRI 示範與驗證情境。
+  - 新增納管：`subresource-integrity/subresource-integrity.html`（零 `.ini` 全通過）。
+  - 既有收斂並移除 `.ini`：`fetch/api/basic/integrity.sub.any.js`、`html/semantics/scripting-1/the-script-element/module/integrity.html`、`preload/modulepreload-sri.html`、`preload/modulepreload-sri-importmap.html`、`content-security-policy/script-src/script-src-sri_hash.sub.html`、`content-security-policy/default-src/default-src-sri_hash.sub.html`、`content-security-policy/script-src/script-src-strict_dynamic_hashes.html`、`content-security-policy/script-src/script-src-report-only-policy-works-with-external-hash-policy.html`；並移除 `preload/modulepreload.html.ini` 的兩項 SRI 預期。
+- **情境與示範**：`about:demo`（`resources/demo.html` 的 `#sri-demo`）與 `tests/scenarios/subresource-integrity.txt`（含 `tests/scenarios/pages/subresource-integrity.html`、`sri-script.js`、`sri-style.css`）。
 - **Mutation test**：每階段完成時對改動的核心邏輯跑 `test.py mutate`。
 
 ### 分階段
