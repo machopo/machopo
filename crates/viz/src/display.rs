@@ -5,9 +5,9 @@ use std::sync::Arc;
 use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::viz::{
-    AggregatedHitTestRegion, BeginFrameObserver, ChildProcessId, CompositorFrame,
-    CopyOutputRequest, CopyOutputResult, FrameSinkId, LocalSurfaceId, Mailbox, SharedImageLimits,
-    pixels_fit,
+    AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
+    CopyOutputRequest, CopyOutputResult, FrameSinkClient, FrameSinkId, LocalSurfaceId, Mailbox,
+    SharedImageLimits, VizHostMsg, pixels_fit,
 };
 
 /// A shared image as its renderer keeps it (its texture): what Viz's table
@@ -41,12 +41,20 @@ pub enum TellClient {
 }
 
 impl TellClient {
-    /// Tells `client`, as its process's way to the browser.
-    pub fn tell(self, client: &BeginFrameObserver) {
+    /// Tells `sink`'s client, by its end, what it is to hear; what the
+    /// browser is to hear instead (a bad message, which the browser ends
+    /// the process for) is returned, for the browser's way.
+    #[must_use]
+    pub fn tell(self, sink: FrameSinkId, client: Option<&FrameSinkClient>) -> Option<VizHostMsg> {
         match self {
-            Self::Nothing => {}
-            Self::BadMessage => client.on_bad_message(),
-            Self::ContextLost => client.on_context_lost(),
+            Self::Nothing => None,
+            Self::BadMessage => Some(VizHostMsg::BadMessage(sink)),
+            Self::ContextLost => {
+                if let Some(client) = client {
+                    client.send(CompositorFrameSinkClientMsg::ContextLost);
+                }
+                None
+            }
         }
     }
 }
@@ -276,6 +284,10 @@ pub(crate) struct DisplayCore {
     hit_test_regions: Option<Arc<[AggregatedHitTestRegion]>>,
     /// Optional observer notified whenever [`Self::hit_test_regions`] changes.
     hit_test_observer: Option<HitTestObserver>,
+    /// The sinks whose first frame has come (`FrameSinkManagerImpl`
+    /// reports each one's first activation once): the registered ones and
+    /// the root, forgotten as each is removed.
+    first_activated: HashSet<FrameSinkId>,
 }
 
 impl DisplayCore {
@@ -294,7 +306,30 @@ impl DisplayCore {
             copy_requests: Vec::new(),
             hit_test_regions: None,
             hit_test_observer: None,
+            first_activated: HashSet::new(),
         }
+    }
+
+    /// What the browser hears of `activated`: each sink's first frame,
+    /// once (`OnFirstSurfaceActivation`), and every frame's token
+    /// (`OnFrameTokenChanged`). The browser drops what it hears of a sink
+    /// that isn't one of its tabs' (its own UI's, the root's, among them):
+    /// a sink submits only while registered, but for the root, so Viz has
+    /// no sink to leave out. Told of nothing only if nothing activated,
+    /// which the hit test's update goes by.
+    fn told(&mut self, activated: Vec<ActivatedSurface>) -> Vec<VizHostMsg> {
+        let mut told = Vec::with_capacity(activated.len());
+        for surface in activated {
+            if self.first_activated.insert(surface.sink) {
+                told.push(VizHostMsg::FirstSurfaceActivation(surface.sink));
+            }
+            told.push(VizHostMsg::FrameTokenChanged(
+                surface.sink,
+                surface.frame_token,
+                surface.local_surface_id,
+            ));
+        }
+        told
     }
 
     pub(crate) fn set_hit_test_observer(&mut self, observer: HitTestObserver) {
@@ -327,24 +362,24 @@ impl DisplayCore {
         &mut self,
         parent: FrameSinkId,
         child: FrameSinkId,
-    ) -> Vec<ActivatedSurface> {
+    ) -> Vec<VizHostMsg> {
         let (removed, activated) = self.surfaces.unregister_hierarchy(parent, child);
         if removed || self.should_redraw_for(&activated) {
             self.needs_draw = true;
         }
-        activated
+        self.told(activated)
     }
 
     pub(crate) fn has_pending_surfaces(&self) -> bool {
         self.surfaces.has_pending_surfaces()
     }
 
-    pub(crate) fn tick_deadlines(&mut self) -> Vec<ActivatedSurface> {
+    pub(crate) fn tick_deadlines(&mut self) -> Vec<VizHostMsg> {
         let activated = self.surfaces.tick_deadlines();
         if self.should_redraw_for(&activated) {
             self.needs_draw = true;
         }
-        activated
+        self.told(activated)
     }
 
     fn should_redraw_for(&self, activated: &[ActivatedSurface]) -> bool {
@@ -363,7 +398,7 @@ impl DisplayCore {
         sink: FrameSinkId,
         local_surface_id: LocalSurfaceId,
         frame: CompositorFrame,
-    ) -> Vec<ActivatedSurface> {
+    ) -> Vec<VizHostMsg> {
         if sink != self.root_frame_sink && !self.frame_sinks.contains_key(&sink) {
             tracing::debug!(?sink, "viz: dropping a frame of a sink it doesn't know");
             return Vec::new();
@@ -395,7 +430,7 @@ impl DisplayCore {
         if self.should_redraw_for(&activated) {
             self.needs_draw = true;
         }
-        activated
+        self.told(activated)
     }
 
     /// Validates `CreateSharedImage` authority, pixel size, mailbox uniqueness,
@@ -580,7 +615,9 @@ impl DisplayCore {
         self.copy_requests = retry;
     }
 
-    pub(crate) fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
+    pub(crate) fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<VizHostMsg> {
+        // Registered again, its first frame is told again.
+        self.first_activated.remove(&sink);
         // A process with no sinks left has ended, or is ending: what it was
         // told goes with it.
         if let Some(process) = self.frame_sinks.remove(&sink)
@@ -600,7 +637,7 @@ impl DisplayCore {
         });
         self.embedded.remove(&sink);
         self.needs_draw = true;
-        activated
+        self.told(activated)
     }
 
     pub(crate) fn set_needs_draw(&mut self) {
@@ -727,13 +764,13 @@ impl<R: DirectRenderer> Display<R> {
     }
 
     /// Revokes `parent`'s authorization to embed `child`
-    /// (`UnregisterFrameSinkHierarchy`). Returns any surfaces unblocked and
-    /// activated immediately as a result.
+    /// (`UnregisterFrameSinkHierarchy`). Returns what the browser is to hear
+    /// of the surfaces unblocked and activated immediately as a result.
     pub fn unregister_frame_sink_hierarchy(
         &mut self,
         parent: FrameSinkId,
         child: FrameSinkId,
-    ) -> Vec<ActivatedSurface> {
+    ) -> Vec<VizHostMsg> {
         self.core.unregister_frame_sink_hierarchy(parent, child)
     }
 
@@ -744,8 +781,9 @@ impl<R: DirectRenderer> Display<R> {
     }
 
     /// Advances all pending activation deadlines by one `BeginFrame` tick and
-    /// returns every surface forcibly activated.
-    pub fn tick_deadlines(&mut self) -> Vec<ActivatedSurface> {
+    /// returns what the browser is to hear of every surface forcibly
+    /// activated.
+    pub fn tick_deadlines(&mut self) -> Vec<VizHostMsg> {
         self.core.tick_deadlines()
     }
 
@@ -767,14 +805,16 @@ impl<R: DirectRenderer> Display<R> {
     /// frame hasn't is the default one, or nothing), and what wgpu reports
     /// of it is caught.
     ///
-    /// Returns every surface activated by this submission (including cascaded
-    /// embedders), empty if the frame was dropped as stale or queued pending.
+    /// Returns what the browser is to hear of every surface activated by
+    /// this submission (including cascaded embedders): a registered sink's
+    /// first frame once, and each frame's token. Empty if the frame was
+    /// dropped as stale or queued pending.
     pub fn submit_compositor_frame(
         &mut self,
         sink: FrameSinkId,
         local_surface_id: LocalSurfaceId,
         frame: CompositorFrame,
-    ) -> Vec<ActivatedSurface> {
+    ) -> Vec<VizHostMsg> {
         self.core
             .submit_compositor_frame(sink, local_surface_id, frame)
     }
@@ -859,8 +899,9 @@ impl<R: DirectRenderer> Display<R> {
 
     /// `sink` has gone: its surface goes, any embedder waiting on it is
     /// unblocked immediately, and the next draw shows what is left
-    /// (`SurfaceManager::InvalidateFrameSinkId`).
-    pub fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<ActivatedSurface> {
+    /// (`SurfaceManager::InvalidateFrameSinkId`). Returns what the browser is
+    /// to hear of the surfaces that unblocked.
+    pub fn remove_frame_sink(&mut self, sink: FrameSinkId) -> Vec<VizHostMsg> {
         self.core.remove_frame_sink(sink)
     }
 
@@ -1087,6 +1128,52 @@ mod tests {
         display.remove_frame_sink(tab);
         assert!(display.core.surfaces.latest(tab).is_none());
         assert!(display.needs_draw());
+    }
+
+    /// The browser hears a sink's first frame once, and every frame's
+    /// token; registered again, its first frame again. The root, which
+    /// submits unregistered, is heard of too.
+    #[test]
+    fn the_browser_hears_a_sinks_first_frame_once_and_each_token() {
+        let tab = FrameSinkId {
+            client_id: 2,
+            sink_id: 1,
+        };
+        let id = LocalSurfaceId::default();
+        let mut display = Display::new(Renderer::default(), ROOT);
+        display.add_frame_sink(tab, ChildProcessId(1));
+        let with_token = |token| {
+            let mut frame = frame(Color::WHITE);
+            frame.metadata.frame_token = token;
+            frame
+        };
+        assert_eq!(
+            display.submit_compositor_frame(tab, id, with_token(1)),
+            [
+                VizHostMsg::FirstSurfaceActivation(tab),
+                VizHostMsg::FrameTokenChanged(tab, 1, id),
+            ]
+        );
+        assert_eq!(
+            display.submit_compositor_frame(tab, id, with_token(2)),
+            [VizHostMsg::FrameTokenChanged(tab, 2, id)]
+        );
+        assert_eq!(
+            display.submit_compositor_frame(ROOT, id, with_token(3)),
+            [
+                VizHostMsg::FirstSurfaceActivation(ROOT),
+                VizHostMsg::FrameTokenChanged(ROOT, 3, id),
+            ]
+        );
+        display.remove_frame_sink(tab);
+        display.add_frame_sink(tab, ChildProcessId(1));
+        assert_eq!(
+            display.submit_compositor_frame(tab, id, with_token(4)),
+            [
+                VizHostMsg::FirstSurfaceActivation(tab),
+                VizHostMsg::FrameTokenChanged(tab, 4, id),
+            ]
+        );
     }
 
     /// Only the root and the registered sinks submit: the frames of a sink
@@ -1922,7 +2009,14 @@ mod tests {
             lsid(1, 2),
             sized(4.0, 2.0, Color::BLACK, None, 0),
         );
-        assert_eq!(activated.len(), 2);
+        assert_eq!(
+            activated,
+            [
+                VizHostMsg::FirstSurfaceActivation(tab),
+                VizHostMsg::FrameTokenChanged(tab, 1, lsid(1, 2)),
+                VizHostMsg::FrameTokenChanged(ROOT, 1, lsid(2, 1)),
+            ]
+        );
         assert!(display.needs_draw());
         assert!(display.draw_and_swap());
         assert_eq!(*copies.lock().unwrap(), [copy_of([0, 0, 0, 255])]);
@@ -1941,9 +2035,10 @@ mod tests {
         assert!(!display.draw_and_swap());
         assert!(display.tick_deadlines().is_empty());
         assert!(!display.draw_and_swap());
-        let expired = display.tick_deadlines();
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].sink, ROOT);
+        assert_eq!(
+            display.tick_deadlines(),
+            [VizHostMsg::FrameTokenChanged(ROOT, 1, lsid(3, 1))]
+        );
         assert!(display.needs_draw());
         assert!(display.draw_and_swap());
     }

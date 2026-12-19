@@ -2039,6 +2039,7 @@ impl AutomationSession {
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::FirstFrame(_)
             | ContentsEvent::FrameTokenChanged(_, _, _)
+            | ContentsEvent::FrameSinkBadMessage(_)
             | ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::InputEventAck { .. }
             | ContentsEvent::IdleFrameReady { .. }

@@ -13,11 +13,12 @@ use browser::{
     NetworkContextParams, OpenUrlParams, Profile, RenderProcessHosts, Route as HostRoute,
     StoragePartition, WebContents,
 };
-use crossbeam_channel::{Receiver, RecvTimeoutError, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use net::test_server::{Route, TestServer, refused_port};
 use protocol::renderer::{BeginNavigationKind, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
-    CompositorFrameSinkMsg, ContextLostObserver, ContextProvider, DisplayMsg, VizMsg,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, ContextLostObserver, ContextProvider,
+    DisplayMsg, VizHostMsg, VizMsg,
 };
 use protocol::{LocalFrameToken, TabId};
 use viz::BeginFrameSource;
@@ -28,6 +29,24 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct TestTab {
     pub(crate) contents: WebContents,
     pub(crate) hosts: RenderProcessHosts,
+    /// Where what Viz tells the browser of the tab's sinks reaches the
+    /// tab's events, as the embedder posts it to its UI thread
+    /// ([`viz_tells_the_browser`]). Weak: the tab's callback owns the
+    /// sender, so once the tab has shut down (its callback let go) what Viz
+    /// tells of it reaches no one and the channel closes, which tests wait
+    /// for to know they have every message.
+    pub(crate) viz_host: Weak<Sender<ContentsEvent>>,
+}
+
+/// Viz tells the browser `msg`, which reaches the tab's events at `host`
+/// as the embedder posts it (`browser::viz_host_event`), while the tab
+/// is there.
+pub(crate) fn viz_tells_the_browser(host: &Weak<Sender<ContentsEvent>>, msg: VizHostMsg) {
+    if let Some(host) = host.upgrade()
+        && let Some((_, event)) = browser::viz_host_event(msg)
+    {
+        let _ = host.send(event);
+    }
 }
 
 impl Deref for TestTab {
@@ -335,6 +354,8 @@ pub(crate) fn tab_with_renderer_flags(
 ) {
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
+    let host_tx = Arc::new(host_tx);
+    let viz_host = Arc::downgrade(&host_tx);
     let mut hosts = RenderProcessHosts::new();
     let contents = WebContents::new(
         TabId(TAB_IDS.get_next()),
@@ -350,11 +371,21 @@ pub(crate) fn tab_with_renderer_flags(
     )
     .expect("renderer starts");
     let mut begin_frames = BeginFrameSource::new();
+    let client = contents.frame_sink_client();
     begin_frames.add_client(
         contents.frame_sink_id(),
-        Box::new(contents.begin_frame_sender()),
+        Box::new(move |args| client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args))),
     );
-    (TestTab { contents, hosts }, host_rx, viz_rx, begin_frames)
+    (
+        TestTab {
+            contents,
+            hosts,
+            viz_host,
+        },
+        host_rx,
+        viz_rx,
+        begin_frames,
+    )
 }
 
 /// The renderer's message `event` is, or `None` for a navigation's
@@ -471,6 +502,8 @@ pub(crate) fn next_message(
 fn a_renderer_that_ends_on_its_own_is_reported_gone() {
     let (viz_tx, _viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
+    let host_tx = Arc::new(host_tx);
+    let viz_host = Arc::downgrade(&host_tx);
     let mut hosts = RenderProcessHosts::new();
     let contents = WebContents::new(
         TabId(TAB_IDS.get_next()),
@@ -505,7 +538,11 @@ fn a_renderer_that_ends_on_its_own_is_reported_gone() {
         }),
     )
     .expect("renderer starts");
-    let mut web_contents = TestTab { contents, hosts };
+    let mut web_contents = TestTab {
+        contents,
+        hosts,
+        viz_host,
+    };
     web_contents.navigate("data:text/html,page");
     let gone = loop {
         match next_message(&mut web_contents, &host_rx, Duration::from_secs(20)) {
@@ -584,12 +621,12 @@ pub(crate) fn tab_launched(
         partition,
     );
     let initial_sink = web_contents.frame_sink_id();
-    let initial_observer = web_contents.begin_frame_observer();
+    let viz_host = web_contents.viz_host.clone();
     web_contents.resize(gfx::Size::new(200, 200), 1.0);
     // Viz, minus the drawing: frames are dropped, and `BeginFrame`s go to the
     // renderer back to back, as headless sends them.
     std::thread::spawn(move || {
-        let mut clients = HashMap::from([(initial_sink, initial_observer)]);
+        let mut clients = HashSet::from([initial_sink]);
         let mut frame_time = 0.0;
         loop {
             if begin_frames.wants_begin_frame() {
@@ -602,9 +639,16 @@ pub(crate) fn tab_launched(
                         local_surface_id,
                         frame,
                     } = &msg
-                        && let Some(client) = clients.get(&sink)
+                        && clients.contains(&sink)
                     {
-                        client.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                        viz_tells_the_browser(
+                            &viz_host,
+                            VizHostMsg::FrameTokenChanged(
+                                sink,
+                                frame.metadata.frame_token,
+                                *local_surface_id,
+                            ),
+                        );
                     }
                     begin_frames.did_receive(sink, &msg);
                 }
@@ -613,11 +657,14 @@ pub(crate) fn tab_launched(
                     begin_frames.remove_client(sink);
                     clients.remove(&sink);
                 }
-                Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
-                    let begin_frame = observer.clone();
-                    begin_frames
-                        .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));
-                    clients.insert(sink, observer);
+                Ok(VizMsg::RegisterFrameSinkId(sink, _, client)) => {
+                    begin_frames.add_client(
+                        sink,
+                        Box::new(move |args| {
+                            client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args))
+                        }),
+                    );
+                    clients.insert(sink);
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -751,7 +798,11 @@ impl DrivenViz {
                                     } else {
                                         drop(pixels);
                                     }
-                                    web_contents.shared_image_pixels_returned(mailbox);
+                                    web_contents.frame_sink_client().send(
+                                        CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
+                                            mailbox,
+                                        ),
+                                    );
                                 }
                                 CompositorFrameSinkMsg::DestroySharedImage { mailbox } => {
                                     self.shared_images.remove(&mailbox.0);
@@ -759,10 +810,12 @@ impl DrivenViz {
                                 _ => {}
                             }
                         }
-                        Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
+                        Ok(VizMsg::RegisterFrameSinkId(sink, _, client)) => {
                             self.begin_frames.add_client(
                                 sink,
-                                Box::new(move |args| observer.on_begin_frame(args)),
+                                Box::new(move |args| {
+                                    client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args))
+                                }),
                             );
                         }
                         Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
@@ -9997,7 +10050,9 @@ fn a_closed_tabs_renderer_whose_script_runs_on_is_stopped() {
             web_contents.on_renderer_message(&msg);
         }
     }
-    let TestTab { contents, hosts } = &mut web_contents;
+    let TestTab {
+        contents, hosts, ..
+    } = &mut web_contents;
     let ending = contents.shutdown(hosts);
     let (ended, ends) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || ended.send(ending.join()));

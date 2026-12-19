@@ -16,11 +16,14 @@ use browser::{
     ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags, Route,
     StoragePartition, WebContents,
 };
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{Sender, unbounded};
 use gfx::Size;
 use protocol::input::InputEvent;
 use protocol::renderer::RendererHostMsg;
-use protocol::viz::{CompositorFrameSinkMsg, ContextProvider, CopyOutputRequest, VizMsg};
+use protocol::viz::{
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, ContextProvider, CopyOutputRequest,
+    FrameSinkClient, VizHostMsg, VizMsg,
+};
 use protocol::{LocalFrameToken, TabId};
 use viz::{BeginFrameSource, Display, GpuSharedImages, WgpuRenderer};
 
@@ -436,6 +439,9 @@ fn drive_with_partition(
             })
             .map_err(|e| format!("failed to start the frame forwarder: {e}"))?
     };
+    // Where what Viz tells the browser reaches the tab: after what is
+    // queued, as from Viz's own thread.
+    let viz_host = events_tx.clone();
     let user_agent = browser::user_agent();
     let network = NetworkContextParams {
         user_agent: user_agent.clone(),
@@ -539,16 +545,14 @@ fn drive_with_partition(
     let mut begin_frames = BeginFrameSource::new();
     begin_frames.add_client(
         web_contents.frame_sink_id(),
-        Box::new(web_contents.begin_frame_sender()),
+        begin_frames_to(web_contents.frame_sink_client()),
     );
-    // Each renderer's sink's way back to it, for the pixels of its shared
+    // Each renderer's sink's client's end, for the pixels of its shared
     // images: the tab has the one it was made with, and another for each
     // renderer that takes the tab's place (a navigation to another site).
-    // Those whose first frame has come, which each is told once.
-    let mut first_frames = std::collections::HashSet::new();
     let mut clients = HashMap::from([(
         web_contents.frame_sink_id(),
-        web_contents.begin_frame_observer(),
+        web_contents.frame_sink_client(),
     )]);
     let mut frame_time = 0.0;
     let mut title = None;
@@ -625,8 +629,7 @@ fn drive_with_partition(
                 apply_headless_activated(
                     activated,
                     root_sink,
-                    &clients,
-                    &mut first_frames,
+                    &viz_host,
                     &mut display,
                     |regions| web_contents.set_hit_test_regions(regions),
                     &mut frames_drawn,
@@ -752,8 +755,7 @@ fn drive_with_partition(
                 apply_headless_activated(
                     activated,
                     root_sink,
-                    &clients,
-                    &mut first_frames,
+                    &viz_host,
                     &mut display,
                     |regions| web_contents.set_hit_test_regions(regions),
                     &mut frames_drawn,
@@ -772,7 +774,15 @@ fn drive_with_partition(
                     pixels,
                 },
             ))) => {
-                create_shared_image(&mut display, &clients, sink, mailbox, size, pixels);
+                create_shared_image(
+                    &mut display,
+                    &clients,
+                    &viz_host,
+                    sink,
+                    mailbox,
+                    size,
+                    pixels,
+                );
             }
             Ok(Event::Viz(VizMsg::FrameSink(
                 sink,
@@ -782,29 +792,25 @@ fn drive_with_partition(
             // renderer that takes its place (a navigation to another site)
             // has a sink of its own, which the output shows from then on,
             // while out-of-process subframes register as embedded sinks.
-            Ok(Event::Viz(VizMsg::RegisterFrameSinkId(sink, process, observer))) => {
+            Ok(Event::Viz(VizMsg::RegisterFrameSinkId(sink, process, client))) => {
                 // The root too, for its process: its shared images are
                 // counted with its subframes' of the same process.
                 display.add_frame_sink(sink, process);
                 if sink == web_contents.frame_sink_id() {
                     display.set_root_frame_sink(sink);
                 }
-                let begin_frame = observer.clone();
-                begin_frames
-                    .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));
-                clients.insert(sink, observer);
+                begin_frames.add_client(sink, begin_frames_to(client.clone()));
+                clients.insert(sink, client);
             }
             Ok(Event::Viz(VizMsg::InvalidateFrameSinkId(sink))) => {
                 begin_frames.remove_client(sink);
                 clients.remove(&sink);
-                first_frames.remove(&sink);
                 let activated = display.remove_frame_sink(sink);
                 let root_sink = web_contents.frame_sink_id();
                 apply_headless_activated(
                     activated,
                     root_sink,
-                    &clients,
-                    &mut first_frames,
+                    &viz_host,
                     &mut display,
                     |regions| web_contents.set_hit_test_regions(regions),
                     &mut frames_drawn,
@@ -824,8 +830,7 @@ fn drive_with_partition(
                 apply_headless_activated(
                     activated,
                     root_sink,
-                    &clients,
-                    &mut first_frames,
+                    &viz_host,
                     &mut display,
                     |regions| web_contents.set_hit_test_regions(regions),
                     &mut frames_drawn,
@@ -1082,7 +1087,8 @@ fn drive_with_partition(
 /// of one not made.
 fn create_shared_image<R: viz::DirectRenderer>(
     display: &mut Display<R>,
-    clients: &HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+    clients: &HashMap<protocol::viz::FrameSinkId, FrameSinkClient>,
+    viz_host: &Sender<Event>,
     sink: protocol::viz::FrameSinkId,
     mailbox: protocol::viz::Mailbox,
     size: Size,
@@ -1092,9 +1098,28 @@ fn create_shared_image<R: viz::DirectRenderer>(
     display.flush_shared_images();
     // The buffer is the renderer's again.
     drop(pixels);
-    if let Some(client) = clients.get(&sink) {
-        client.on_pixels_returned(mailbox);
-        tell.tell(client);
+    let client = clients.get(&sink);
+    if let Some(client) = client {
+        client.send(CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
+            mailbox,
+        ));
+    }
+    tell_the_browser(viz_host, tell.tell(sink, client));
+}
+
+/// `client`'s `BeginFrame`s, as the `BeginFrameSource` sends them.
+fn begin_frames_to(client: FrameSinkClient) -> viz::BeginFrameClient {
+    Box::new(move |args| client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args)))
+}
+
+/// What Viz tells the browser (`told`) reaches the tab as the embedder
+/// posts it (`browser::viz_host_event`): after what is queued, as from Viz's
+/// own thread.
+fn tell_the_browser(viz_host: &Sender<Event>, told: impl IntoIterator<Item = VizHostMsg>) {
+    for msg in told {
+        if let Some((_, event)) = browser::viz_host_event(msg) {
+            let _ = viz_host.send(Event::Navigation(Box::new(event)));
+        }
     }
 }
 
@@ -1105,10 +1130,9 @@ fn create_shared_image<R: viz::DirectRenderer>(
     reason = "borrows headless loop bookkeeping directly without extra allocation"
 )]
 fn apply_headless_activated<R: viz::DirectRenderer>(
-    activated: Vec<viz::ActivatedSurface>,
+    told: Vec<VizHostMsg>,
     root_sink: protocol::viz::FrameSinkId,
-    clients: &HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
-    first_frames: &mut std::collections::HashSet<protocol::viz::FrameSinkId>,
+    viz_host: &Sender<Event>,
     display: &mut Display<R>,
     mut set_hit_test: impl FnMut(Arc<[protocol::viz::AggregatedHitTestRegion]>),
     frames_drawn: &mut usize,
@@ -1118,18 +1142,12 @@ fn apply_headless_activated<R: viz::DirectRenderer>(
     first_drawn_after: &mut Option<Duration>,
     started: Instant,
 ) {
-    let mut root_activated_token = None;
-    for item in activated {
-        if item.sink == root_sink {
-            root_activated_token = Some(item.frame_token);
-        }
-        if let Some(client) = clients.get(&item.sink) {
-            if first_frames.insert(item.sink) {
-                client.on_first_frame();
-            }
-            client.on_frame_token(item.frame_token, item.local_surface_id);
-        }
-    }
+    // The root's newest frame activated, which a draw now shows.
+    let root_activated_token = told.iter().rev().find_map(|msg| match msg {
+        VizHostMsg::FrameTokenChanged(sink, token, _) if *sink == root_sink => Some(*token),
+        _ => None,
+    });
+    tell_the_browser(viz_host, told);
     if *frames_drawn == 0 && root_activated_token.is_some() && display.needs_draw() {
         let into = first_copy.clone();
         display.request_copy_of_output(CopyOutputRequest::new(move |result| {
@@ -1199,10 +1217,36 @@ mod tests {
     use super::*;
     use gfx::{Color, RectF};
     use protocol::viz::{
-        BeginFrameObserver, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
-        CompositorRenderPass, CopyOutputResult, DrawQuad, EmbedToken, FrameSinkId, LocalSurfaceId,
-        Mailbox, Material, RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
+        ChildProcessId, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass,
+        CopyOutputResult, DrawQuad, EmbedToken, FrameSinkId, LocalSurfaceId, Mailbox, Material,
+        RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
     };
+
+    /// What the tab heard Viz tell the browser of a sink.
+    #[derive(Debug, PartialEq)]
+    enum Heard {
+        First(FrameSinkId),
+        Token(FrameSinkId, u64),
+        Bad(FrameSinkId),
+    }
+
+    /// What has reached the tab of what Viz told the browser.
+    fn heard(events: &crossbeam_channel::Receiver<Event>) -> Vec<Heard> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Navigation(event) => match *event {
+                    ContentsEvent::FirstFrame(sink) => Some(Heard::First(sink)),
+                    ContentsEvent::FrameTokenChanged(sink, token, _) => {
+                        Some(Heard::Token(sink, token))
+                    }
+                    ContentsEvent::FrameSinkBadMessage(sink) => Some(Heard::Bad(sink)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
 
     struct CopyingRenderer {
         draws: usize,
@@ -1255,25 +1299,56 @@ mod tests {
             bytes: 4,
         });
         let told = Arc::new(Mutex::new(Vec::new()));
-        let observer = |sink: &'static str| {
-            let (returned, lost, bad) = (told.clone(), told.clone(), told.clone());
-            BeginFrameObserver::new(|_| {})
-                .with_pixels_returned(move |_| returned.lock().unwrap().push((sink, "returned")))
-                .with_context_lost(move || lost.lock().unwrap().push((sink, "context lost")))
-                .with_bad_message(move || bad.lock().unwrap().push((sink, "bad message")))
+        let client = |sink: &'static str| {
+            let told = told.clone();
+            FrameSinkClient::new(move |msg| {
+                told.lock().unwrap().push(match msg {
+                    CompositorFrameSinkClientMsg::SharedImagePixelsReturned(_) => {
+                        (sink, "returned")
+                    }
+                    CompositorFrameSinkClientMsg::ContextLost => (sink, "context lost"),
+                    CompositorFrameSinkClientMsg::OnBeginFrame(_) => (sink, "begin frame"),
+                });
+            })
         };
-        let clients = HashMap::from([(root, observer("root")), (child, observer("child"))]);
+        let clients = HashMap::from([(root, client("root")), (child, client("child"))]);
+        let (viz_host, host) = unbounded();
         let pixel = || protocol::RegionBuffer::from(ipc::local::writer(4).unwrap());
         let one = Size::new(1, 1);
-        create_shared_image(&mut display, &clients, root, Mailbox(1), one, pixel());
-        create_shared_image(&mut display, &clients, root, Mailbox(2), one, pixel());
-        create_shared_image(&mut display, &clients, child, Mailbox(1), one, pixel());
+        create_shared_image(
+            &mut display,
+            &clients,
+            &viz_host,
+            root,
+            Mailbox(1),
+            one,
+            pixel(),
+        );
+        create_shared_image(
+            &mut display,
+            &clients,
+            &viz_host,
+            root,
+            Mailbox(2),
+            one,
+            pixel(),
+        );
+        assert_eq!(heard(&host), [Heard::Bad(root)]);
+        create_shared_image(
+            &mut display,
+            &clients,
+            &viz_host,
+            child,
+            Mailbox(1),
+            one,
+            pixel(),
+        );
+        assert_eq!(heard(&host), []);
         assert_eq!(
             *told.lock().unwrap(),
             [
                 ("root", "returned"),
                 ("root", "returned"),
-                ("root", "bad message"),
                 ("child", "returned"),
                 ("child", "context lost"),
             ]
@@ -1342,26 +1417,21 @@ mod tests {
         display.add_frame_sink(child, ChildProcessId(2));
         display.register_frame_sink_hierarchy(root, child);
 
-        let root_tokens = Arc::new(Mutex::new(Vec::new()));
-        let child_tokens = Arc::new(Mutex::new(Vec::new()));
-        let root_first = Arc::new(Mutex::new(0_usize));
-        let rt = Arc::clone(&root_tokens);
-        let ct = Arc::clone(&child_tokens);
-        let rf = Arc::clone(&root_first);
-        let clients = HashMap::from([
-            (
-                root,
-                BeginFrameObserver::new(|_| {})
-                    .with_first_frame(move || *rf.lock().unwrap() += 1)
-                    .with_frame_token(move |t, _| rt.lock().unwrap().push(t)),
-            ),
-            (
-                child,
-                BeginFrameObserver::new(|_| {})
-                    .with_frame_token(move |t, _| ct.lock().unwrap().push(t)),
-            ),
-        ]);
-        let mut first_frames = std::collections::HashSet::new();
+        let (viz_host, host) = unbounded();
+        let mut told = Vec::new();
+        let tokens_of = |told: &[Heard], of| -> Vec<u64> {
+            told.iter()
+                .filter_map(|heard| match heard {
+                    Heard::Token(sink, token) if *sink == of => Some(*token),
+                    _ => None,
+                })
+                .collect()
+        };
+        let firsts_of = |told: &[Heard], of| {
+            told.iter()
+                .filter(|heard| **heard == Heard::First(of))
+                .count()
+        };
         let mut frames_drawn = 0;
         let first_copy = Arc::new(Mutex::new(None));
         let mut drawn_token = None;
@@ -1382,8 +1452,7 @@ mod tests {
         apply_headless_activated(
             act,
             root,
-            &clients,
-            &mut first_frames,
+            &viz_host,
             &mut display,
             |_| {},
             &mut frames_drawn,
@@ -1393,10 +1462,11 @@ mod tests {
             &mut first_drawn_after,
             started,
         );
+        told.extend(heard(&host));
         assert_eq!(drawn_token, None);
         assert_eq!(frames_drawn, 0);
-        assert!(root_tokens.lock().unwrap().is_empty());
-        assert_eq!(*root_first.lock().unwrap(), 0);
+        assert!(tokens_of(&told, root).is_empty());
+        assert_eq!(firsts_of(&told, root), 0);
         assert!(premature_copy.lock().unwrap().is_none());
 
         // 2. Child submits child_v1: cascades root activation, draws once, captures first_copy, advances drawn_token.
@@ -1405,8 +1475,7 @@ mod tests {
         apply_headless_activated(
             act,
             root,
-            &clients,
-            &mut first_frames,
+            &viz_host,
             &mut display,
             |_| {},
             &mut frames_drawn,
@@ -1423,9 +1492,10 @@ mod tests {
         assert_eq!(drawn_token, Some(10));
         assert_eq!(drawn_tokens, vec![10]);
         assert_eq!(frames_drawn, 1);
-        assert_eq!(*root_tokens.lock().unwrap(), vec![10]);
-        assert_eq!(*child_tokens.lock().unwrap(), vec![20]);
-        assert_eq!(*root_first.lock().unwrap(), 1);
+        told.extend(heard(&host));
+        assert_eq!(tokens_of(&told, root), vec![10]);
+        assert_eq!(tokens_of(&told, child), vec![20]);
+        assert_eq!(firsts_of(&told, root), 1);
         assert!(first_copy.lock().unwrap().is_some());
 
         // 3. Child submits an independent update (token 21): draws updated output, does NOT touch root drawn_token.
@@ -1434,8 +1504,7 @@ mod tests {
         apply_headless_activated(
             act,
             root,
-            &clients,
-            &mut first_frames,
+            &viz_host,
             &mut display,
             |_| {},
             &mut frames_drawn,
@@ -1448,7 +1517,8 @@ mod tests {
         assert_eq!(display.renderer().draws, 2);
         assert_eq!(drawn_token, Some(10));
         assert_eq!(frames_drawn, 1);
-        assert_eq!(*child_tokens.lock().unwrap(), vec![20, 21]);
+        told.extend(heard(&host));
+        assert_eq!(tokens_of(&told, child), vec![20, 21]);
 
         // 4. Root submits pending frame (token 11, deadline 2) on missing child_v2: ticks twice -> activates & updates drawn_token.
         let child_v2 = SurfaceId {
@@ -1466,8 +1536,7 @@ mod tests {
         apply_headless_activated(
             expired,
             root,
-            &clients,
-            &mut first_frames,
+            &viz_host,
             &mut display,
             |_| {},
             &mut frames_drawn,
@@ -1480,7 +1549,8 @@ mod tests {
         assert_eq!(drawn_token, Some(11));
         assert_eq!(drawn_tokens, vec![10, 11]);
         assert_eq!(frames_drawn, 2);
-        assert_eq!(*root_tokens.lock().unwrap(), vec![10, 11]);
-        assert_eq!(*root_first.lock().unwrap(), 1);
+        told.extend(heard(&host));
+        assert_eq!(tokens_of(&told, root), vec![10, 11]);
+        assert_eq!(firsts_of(&told, root), 1);
     }
 }

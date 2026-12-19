@@ -19,8 +19,9 @@ use protocol::renderer::{
 };
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{
-    ChildProcessId, CompositorFrame, CompositorFrameSinkMsg, EmbedToken, FrameSinkId,
-    LocalSurfaceId, Material, SurfaceId, VizMsg,
+    ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
+    EmbedToken, FrameSinkClient, FrameSinkId, LocalSurfaceId, Material, SurfaceId, VizHostMsg,
+    VizMsg,
 };
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 use protocol::{FrameToken, LocalFrameToken, TabId};
@@ -33,6 +34,19 @@ use crate::renderer_process::as_a_process;
 
 pub(crate) fn in_process_launcher() -> RendererLauncher {
     RendererLauncher::InProcess(SCRIPT_ENGINES)
+}
+
+/// Viz tells the browser `msg`, which reaches the tab's events at `events`
+/// as the embedder posts it (`browser::viz_host_event`).
+fn viz_tells_the_browser(events: &Sender<(Option<TabId>, ContentsEvent)>, msg: VizHostMsg) {
+    if let Some(event) = browser::viz_host_event(msg) {
+        let _ = events.send(event);
+    }
+}
+
+/// `client`'s `BeginFrame`s, as a `BeginFrameSource` sends them.
+fn begin_frames_to(client: FrameSinkClient) -> viz::BeginFrameClient {
+    Box::new(move |args| client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args)))
 }
 
 fn site_partition() -> StoragePartition {
@@ -90,10 +104,11 @@ impl OopifTab {
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
         let viz_log = Arc::new(Mutex::new(VizLog::default()));
         let pump_log = Arc::clone(&viz_log);
+        let (events_tx, events_rx) = unbounded();
+        let viz_host = events_tx.clone();
         std::thread::spawn(move || {
             let mut begin_frames = BeginFrameSource::new();
-            let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> =
-                HashMap::new();
+            let mut clients = HashSet::new();
             let mut frame_time = 0.0;
             loop {
                 if begin_frames.wants_begin_frame() {
@@ -114,8 +129,15 @@ impl OopifTab {
                                     log.latest_frames.insert(sink, (local_surface_id, frame));
                                     *log.frame_counts.entry(sink).or_default() += 1;
                                 }
-                                if let Some(client) = clients.get(&sink) {
-                                    client.on_frame_token(token, local_surface_id);
+                                if clients.contains(&sink) {
+                                    viz_tells_the_browser(
+                                        &viz_host,
+                                        VizHostMsg::FrameTokenChanged(
+                                            sink,
+                                            token,
+                                            local_surface_id,
+                                        ),
+                                    );
                                 }
                             }
                             CompositorFrameSinkMsg::SetNeedsBeginFrame(wants) => {
@@ -128,14 +150,10 @@ impl OopifTab {
                             _ => {}
                         }
                     }
-                    Ok(VizMsg::RegisterFrameSinkId(sink, process, observer)) => {
+                    Ok(VizMsg::RegisterFrameSinkId(sink, process, client)) => {
                         pump_log.lock().unwrap().processes.insert(sink, process);
-                        let begin_frame = observer.clone();
-                        begin_frames.add_client(
-                            sink,
-                            Box::new(move |args| begin_frame.on_begin_frame(args)),
-                        );
-                        clients.insert(sink, observer);
+                        begin_frames.add_client(sink, begin_frames_to(client));
+                        clients.insert(sink);
                     }
                     Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
                         begin_frames.remove_client(sink);
@@ -158,7 +176,6 @@ impl OopifTab {
                 }
             }
         });
-        let (events_tx, events_rx) = unbounded();
         let mut hosts = RenderProcessHosts::new();
         let mut contents = WebContents::new(
             TabId(0),
@@ -191,7 +208,7 @@ impl OopifTab {
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         contents.resize(Size::new(640, 480), 1.0);
         contents.devtools_attach("s1");
@@ -2078,6 +2095,7 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
     // sink and prove `ContentsEvent::VisualStateReady` waits for Viz.
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (events_tx, events_rx) = unbounded();
+    let viz_host = events_tx.clone();
     let mut hosts = RenderProcessHosts::new();
     let mut contents = WebContents::new(
         TabId(0),
@@ -2110,13 +2128,13 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
     let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
         contents.frame_sink_id(),
         contents.frame_sink_process(),
-        contents.begin_frame_observer(),
+        contents.frame_sink_client(),
     ));
     contents.resize(Size::new(400, 300), 1.0);
     contents.navigate(&mut hosts, a_url);
 
     let mut begin_frames = BeginFrameSource::new();
-    let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> = HashMap::new();
+    let mut clients: HashSet<FrameSinkId> = HashSet::new();
     let mut latest_frames: HashMap<FrameSinkId, (LocalSurfaceId, CompositorFrame)> = HashMap::new();
     let mut held_sink: Option<FrameSinkId> = None;
     let mut held_tokens: Vec<(FrameSinkId, u64, LocalSurfaceId)> = Vec::new();
@@ -2126,7 +2144,7 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
     let pump = |contents: &mut WebContents,
                 hosts: &mut RenderProcessHosts,
                 begin_frames: &mut BeginFrameSource,
-                clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                clients: &mut HashSet<FrameSinkId>,
                 latest_frames: &mut HashMap<FrameSinkId, (LocalSurfaceId, CompositorFrame)>,
                 held_sink: Option<FrameSinkId>,
                 held_tokens: &mut Vec<(FrameSinkId, u64, LocalSurfaceId)>,
@@ -2134,10 +2152,9 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
                 frame_time: &mut f64| {
         while let Ok(msg) = viz_rx.try_recv() {
             match msg {
-                VizMsg::RegisterFrameSinkId(sink, _, observer) => {
-                    let bf = observer.clone();
-                    begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
-                    clients.insert(sink, observer);
+                VizMsg::RegisterFrameSinkId(sink, _, client) => {
+                    begin_frames.add_client(sink, begin_frames_to(client));
+                    clients.insert(sink);
                 }
                 VizMsg::InvalidateFrameSinkId(sink) => {
                     begin_frames.remove_client(sink);
@@ -2154,8 +2171,11 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
                         latest_frames.insert(sink, (local_surface_id, frame));
                         if held_sink == Some(sink) {
                             held_tokens.push((sink, token, local_surface_id));
-                        } else if let Some(client) = clients.get(&sink) {
-                            client.on_frame_token(token, local_surface_id);
+                        } else if clients.contains(&sink) {
+                            viz_tells_the_browser(
+                                &viz_host,
+                                VizHostMsg::FrameTokenChanged(sink, token, local_surface_id),
+                            );
                         }
                     }
                 }
@@ -2265,8 +2285,11 @@ fn visual_state_waits_for_viz_frame_token_and_converges_nested_oopifs() {
     // with converged parent/child LocalSurfaceIds across A -> B -> C.
     held_sink = None;
     for (sink, token, local_surface_id) in held_tokens.drain(..) {
-        if let Some(client) = clients.get(&sink) {
-            client.on_frame_token(token, local_surface_id);
+        if clients.contains(&sink) {
+            viz_tells_the_browser(
+                &viz_host,
+                VizHostMsg::FrameTokenChanged(sink, token, local_surface_id),
+            );
         }
     }
     while !ready_states.iter().any(|&(id, _)| id == 101) {
@@ -2651,9 +2674,11 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
     let premature_pump = Arc::clone(&premature);
     let drawn_pump = Arc::clone(&drawn_sinks);
     let events_pump = Arc::clone(&viz_events);
+    let (events_tx, events_rx) = unbounded();
+    let viz_host = events_tx.clone();
     let pump_thread = std::thread::spawn(move || {
         let mut begin_frames = BeginFrameSource::new();
-        let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> = HashMap::new();
+        let mut clients: HashSet<FrameSinkId> = HashSet::new();
         let mut registered: HashSet<FrameSinkId> = HashSet::new();
         let mut invalidated: HashSet<FrameSinkId> = HashSet::new();
         let mut frame_time = 0.0;
@@ -2663,12 +2688,11 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
                 frame_time += 1000.0 / 60.0;
             }
             match viz_rx.recv() {
-                Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
+                Ok(VizMsg::RegisterFrameSinkId(sink, _, client)) => {
                     registered.insert(sink);
                     events_pump.lock().unwrap().push((true, sink));
-                    let bf = observer.clone();
-                    begin_frames.add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
-                    clients.insert(sink, observer);
+                    begin_frames.add_client(sink, begin_frames_to(client));
+                    clients.insert(sink);
                 }
                 Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
                     invalidated.insert(sink);
@@ -2690,8 +2714,15 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
                     } = msg
                     {
                         drawn_pump.lock().unwrap().insert(sink);
-                        if let Some(client) = clients.get(&sink) {
-                            client.on_frame_token(frame.metadata.frame_token, local_surface_id);
+                        if clients.contains(&sink) {
+                            viz_tells_the_browser(
+                                &viz_host,
+                                VizHostMsg::FrameTokenChanged(
+                                    sink,
+                                    frame.metadata.frame_token,
+                                    local_surface_id,
+                                ),
+                            );
                         }
                     }
                 }
@@ -2701,7 +2732,6 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
         }
     });
 
-    let (events_tx, events_rx) = unbounded();
     let mut hosts = RenderProcessHosts::new();
     let mut contents = WebContents::new(
         TabId(0),
@@ -2734,7 +2764,7 @@ fn register_frame_sink_id_precedes_renderer_frames_on_swap_and_subframe() {
     let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
         contents.frame_sink_id(),
         contents.frame_sink_process(),
-        contents.begin_frame_observer(),
+        contents.frame_sink_client(),
     ));
     contents.resize(Size::new(640, 480), 1.0);
     contents.set_focus(true);

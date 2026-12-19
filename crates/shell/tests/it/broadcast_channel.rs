@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
 use browser::{
     ContentsEvent, HostMappingRules, NetworkContextParams, NewWindowParams, Profile,
     RenderProcessHosts, RendererFlags, RendererLauncher, RendererProcess, StoragePartition,
@@ -17,6 +18,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::Size;
 use net::test_server::{Route, TestServer};
 use protocol::TabId;
+use protocol::viz::VizHostMsg;
 use protocol::viz::VizMsg;
 use shell::browser_view::{BrowserView, TabFactory};
 use shell::headless;
@@ -455,7 +457,7 @@ impl TabFactory for TestTabs {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         Ok(contents)
     }
@@ -484,7 +486,7 @@ impl TabFactory for TestTabs {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         Ok((contents, initial_loader))
     }
@@ -501,7 +503,9 @@ struct MultiTabHarness {
     host: Receiver<(Option<TabId>, ContentsEvent)>,
     viz: Receiver<VizMsg>,
     begin_frames: BeginFrameSource,
-    clients: HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+    clients: HashMap<protocol::viz::FrameSinkId, protocol::viz::FrameSinkClient>,
+    /// Where what Viz tells the browser reaches the tabs\' events.
+    viz_host: Sender<(Option<TabId>, ContentsEvent)>,
     frame_time: f64,
 }
 
@@ -509,6 +513,7 @@ impl MultiTabHarness {
     fn start(host_rules: &str) -> Self {
         let (viz_tx, viz) = unbounded::<VizMsg>();
         let (host_tx, host) = unbounded();
+        let viz_host = host_tx.clone();
         let partition = StoragePartition::new(
             &Profile::in_memory(),
             NetworkContextParams {
@@ -552,6 +557,7 @@ impl MultiTabHarness {
             viz,
             begin_frames: BeginFrameSource::new(),
             clients: HashMap::new(),
+            viz_host,
             frame_time: 0.0,
         }
     }
@@ -562,7 +568,7 @@ impl MultiTabHarness {
                 VizMsg::RegisterFrameSinkId(sink, _, observer) => {
                     let begin_frame = observer.clone();
                     self.begin_frames
-                        .add_client(sink, Box::new(move |args| begin_frame.on_begin_frame(args)));
+                        .add_client(sink, begin_frames_to(begin_frame));
                     self.clients.insert(sink, observer);
                 }
                 VizMsg::InvalidateFrameSinkId(sink) => {
@@ -574,9 +580,16 @@ impl MultiTabHarness {
                         local_surface_id,
                         frame,
                     } = &msg
-                        && let Some(client) = self.clients.get(&sink)
+                        && self.clients.contains_key(&sink)
                     {
-                        client.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                        viz_tells_the_browser(
+                            &self.viz_host,
+                            [VizHostMsg::FrameTokenChanged(
+                                sink,
+                                frame.metadata.frame_token,
+                                *local_surface_id,
+                            )],
+                        );
                     }
                     self.begin_frames.did_receive(sink, &msg);
                 }

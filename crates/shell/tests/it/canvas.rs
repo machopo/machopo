@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
 use net::test_server::{Route, TestServer};
+use protocol::viz::VizHostMsg;
 use shell::headless;
 
 /// `page` in this test's scratch directory, as a `file:` URL.
@@ -1134,7 +1136,7 @@ fn dedicated_worker_placeholder_flush_is_vsync_gated_coalesced_and_flushed_on_cl
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
                 contents.frame_sink_process(),
-                contents.begin_frame_observer(),
+                contents.frame_sink_client(),
             ));
             Ok(contents)
         }
@@ -1264,6 +1266,7 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
 
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
+    let viz_host = host_tx.clone();
     let partition = StoragePartition::new(
         &Profile::in_memory(),
         NetworkContextParams {
@@ -1328,7 +1331,7 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
     let pump =
         |view: &mut BrowserView,
          begin_frames: &mut BeginFrameSource,
-         clients: &mut HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+         clients: &mut HashMap<protocol::viz::FrameSinkId, protocol::viz::FrameSinkClient>,
          sink_needs: &mut HashMap<protocol::viz::FrameSinkId, bool>,
          frame_time: &mut f64,
          issue_frames: bool| {
@@ -1336,7 +1339,7 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
                 match msg {
                     VizMsg::RegisterFrameSinkId(sink, _, obs) => {
                         let o = obs.clone();
-                        begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
+                        begin_frames.add_client(sink, begin_frames_to(o));
                         clients.insert(sink, obs);
                         sink_needs.insert(sink, false);
                     }
@@ -1353,9 +1356,16 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
                             local_surface_id,
                             frame,
                         } = &msg
-                            && let Some(c) = clients.get(&sink)
+                            && clients.contains_key(&sink)
                         {
-                            c.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                            viz_tells_the_browser(
+                                &viz_host,
+                                [VizHostMsg::FrameTokenChanged(
+                                    sink,
+                                    frame.metadata.frame_token,
+                                    *local_surface_id,
+                                )],
+                            );
                         }
                         begin_frames.did_receive(sink, &msg);
                     }
@@ -1375,7 +1385,7 @@ w.postMessage({ kind: 'init', canvas: off }, [off]);
                      begin_frames: &mut BeginFrameSource,
                      clients: &mut HashMap<
         protocol::viz::FrameSinkId,
-        protocol::viz::BeginFrameObserver,
+        protocol::viz::FrameSinkClient,
     >,
                      sink_needs: &mut HashMap<protocol::viz::FrameSinkId, bool>,
                      frame_time: &mut f64,

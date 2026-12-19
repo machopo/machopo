@@ -1041,7 +1041,7 @@ pub enum CompositorFrameSinkMsg {
     /// before the frame that shows them, which names the mailbox alone; the
     /// channel keeps the two in order, so there are no sync tokens. Viz
     /// hands the buffer back once the pixels are on the GPU
-    /// ([`BeginFrameObserver::on_pixels_returned`]): the client draws its next
+    /// ([`CompositorFrameSinkClientMsg::SharedImagePixelsReturned`]): the client draws its next
     /// into it. The pixels are shared with whoever drew them, not copied
     /// into the message: the client's own buffer within a process, and a
     /// region of the channel's it drew in from a process of its own
@@ -1167,142 +1167,85 @@ impl std::fmt::Debug for CopyOutputRequest {
     }
 }
 
-/// Where Viz sends a client's `BeginFrame`s
-/// (`CompositorFrameSinkClient::OnBeginFrame`): the browser makes it, for
-/// the client's compositor. The callback stands in, in one process, for
-/// the pipe to the client; it isn't sent across processes (Viz stays in
-/// the browser process, which forwards it).
-#[derive(Clone, Serialize, Deserialize)]
-pub struct BeginFrameObserver {
-    #[serde(skip)]
-    send: Option<Arc<dyn Fn(BeginFrameArgs) + Send + Sync>>,
-    #[serde(skip)]
-    pixels_returned: Option<Arc<dyn Fn(Mailbox) + Send + Sync>>,
-    #[serde(skip)]
-    first_frame: Option<Arc<dyn Fn() + Send + Sync>>,
-    #[serde(skip)]
-    frame_token: Option<Arc<dyn Fn(u64, LocalSurfaceId) + Send + Sync>>,
-    #[serde(skip)]
-    context_lost: Option<Arc<dyn Fn() + Send + Sync>>,
-    #[serde(skip)]
-    bad_message: Option<Arc<dyn Fn() + Send + Sync>>,
+/// Viz -> client (`viz.mojom.CompositorFrameSinkClient`): what Viz tells
+/// the client that submits frames for a sink, by way of the client's
+/// [`FrameSinkClient`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, MaxWireLen)]
+pub enum CompositorFrameSinkClientMsg {
+    /// `OnBeginFrame`: a frame is due.
+    OnBeginFrame(BeginFrameArgs),
+    /// The pixels `CreateSharedImage` brought for the mailbox are on the
+    /// GPU (or weren't taken): Viz holds their buffer no more, and the
+    /// client draws its next into it.
+    SharedImagePixelsReturned(Mailbox),
+    /// Viz couldn't make a shared image of the client's process for want
+    /// of memory (every client's together at Viz's limit, or the GPU's
+    /// out): the process's compositor lets all its tiles go and rasters
+    /// them again (Chromium's GPU process loses the client's context, its
+    /// channel stopped).
+    ContextLost,
 }
 
-impl BeginFrameObserver {
-    pub fn new(send: impl Fn(BeginFrameArgs) + Send + Sync + 'static) -> Self {
+/// The client's end that Viz tells it by ([`CompositorFrameSinkClientMsg`]),
+/// handed to Viz with the sink (`VizMsg::RegisterFrameSinkId`; Chromium's
+/// `PendingRemote<CompositorFrameSinkClient>`, which the browser passes on
+/// to Viz in `CreateCompositorFrameSink`). Viz owns it, and its GPU thread
+/// a copy for each shared image it puts on the GPU: no table is shared
+/// between the threads. Within the browser process it is a callback, called
+/// on Viz's threads, that puts the message on the client's way; what goes
+/// by it is data, but the end itself doesn't cross a process.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FrameSinkClient {
+    #[serde(skip)]
+    send: Option<Arc<dyn Fn(CompositorFrameSinkClientMsg) + Send + Sync>>,
+}
+
+impl FrameSinkClient {
+    /// `send` is called on Viz's threads, so it only posts `msg` to the
+    /// client's own (as a channel write does).
+    pub fn new(send: impl Fn(CompositorFrameSinkClientMsg) + Send + Sync + 'static) -> Self {
         Self {
             send: Some(Arc::new(send)),
-            pixels_returned: None,
-            first_frame: None,
-            frame_token: None,
-            context_lost: None,
-            bad_message: None,
         }
     }
 
-    /// Also told when Viz couldn't make a shared image of the client's
-    /// process for want of memory (every client's together at Viz's limit,
-    /// or the GPU's out): the process's compositor lets all its tiles go
-    /// and rasters them again (Chromium's GPU process loses the client's
-    /// context, its channel stopped).
-    #[must_use]
-    pub fn with_context_lost(mut self, lost: impl Fn() + Send + Sync + 'static) -> Self {
-        self.context_lost = Some(Arc::new(lost));
-        self
-    }
-
-    /// Viz made the client's process no shared image for want of memory.
-    pub fn on_context_lost(&self) {
-        if let Some(lost) = &self.context_lost {
-            lost();
-        }
-    }
-
-    /// Also told when the client's process asked Viz for more shared
-    /// images than it may have, which its compositor, keeping to its own
-    /// tile memory, never does (Chromium's `mojo::ReportBadMessage`): the
-    /// browser ends the process.
-    #[must_use]
-    pub fn with_bad_message(mut self, bad: impl Fn() + Send + Sync + 'static) -> Self {
-        self.bad_message = Some(Arc::new(bad));
-        self
-    }
-
-    /// The client's process asked for more shared images than it may have.
-    pub fn on_bad_message(&self) {
-        if let Some(bad) = &self.bad_message {
-            bad();
-        }
-    }
-
-    /// Also told when the client's first frame has come (Chromium's
-    /// `OnFirstSurfaceActivation`): what showed in its place till then
-    /// may go.
-    #[must_use]
-    pub fn with_first_frame(mut self, first: impl Fn() + Send + Sync + 'static) -> Self {
-        self.first_frame = Some(Arc::new(first));
-        self
-    }
-
-    /// The client's first frame has come.
-    pub fn on_first_frame(&self) {
-        if let Some(first) = &self.first_frame {
-            first();
-        }
-    }
-
-    /// Also told each time Viz activates a submitted frame of this client
-    /// (Chromium's `HostFrameSinkClient::OnFrameTokenChanged` /
-    /// `OnRenderFrameMetadataChangedAfterActivation`), carrying both the
-    /// frame's `frame_token` and activated `LocalSurfaceId` so browser-side
-    /// visual-state waits and resize backpressure observe exact activation.
-    #[must_use]
-    pub fn with_frame_token(
-        mut self,
-        on_token: impl Fn(u64, LocalSurfaceId) + Send + Sync + 'static,
-    ) -> Self {
-        self.frame_token = Some(Arc::new(on_token));
-        self
-    }
-
-    /// Viz has activated a frame carrying `token` and `local_surface_id`
-    /// from this client.
-    pub fn on_frame_token(&self, token: u64, local_surface_id: LocalSurfaceId) {
-        if let Some(on_token) = &self.frame_token {
-            on_token(token, local_surface_id);
-        }
-    }
-
-    /// Also told when the pixels of a shared image the client made have
-    /// gone to the GPU, and their buffer is the client's again.
-    #[must_use]
-    pub fn with_pixels_returned(
-        mut self,
-        returned: impl Fn(Mailbox) + Send + Sync + 'static,
-    ) -> Self {
-        self.pixels_returned = Some(Arc::new(returned));
-        self
-    }
-
-    /// The pixels `CreateSharedImage` brought for `mailbox` are on the GPU
-    /// (or weren't taken): Viz holds their buffer no more.
-    pub fn on_pixels_returned(&self, mailbox: Mailbox) {
-        if let Some(returned) = &self.pixels_returned {
-            returned(mailbox);
-        }
-    }
-
-    pub fn on_begin_frame(&self, args: BeginFrameArgs) {
+    pub fn send(&self, msg: CompositorFrameSinkClientMsg) {
         if let Some(send) = &self.send {
-            send(args);
+            send(msg);
         }
     }
 }
 
-impl std::fmt::Debug for BeginFrameObserver {
+impl std::fmt::Debug for FrameSinkClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BeginFrameObserver")
+        f.write_str("FrameSinkClient")
     }
+}
+
+/// Viz -> browser (`viz.mojom.FrameSinkManagerClient`): what Viz tells the
+/// browser, each of a frame sink the browser registered. The browser, which
+/// keeps whose each sink is, takes it to them on its UI thread; one of a
+/// sink it doesn't know (invalidated already, or a number it never gave)
+/// is dropped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum VizHostMsg {
+    /// `OnFirstSurfaceActivation`: the sink's first frame has come, once
+    /// for each time it is registered. What showed in its place may go.
+    FirstSurfaceActivation(FrameSinkId),
+    /// `OnFrameTokenChanged`: Viz activated a frame of the sink carrying
+    /// this frame token and `LocalSurfaceId`, so visual-state waits and
+    /// resize backpressure observe exact activation.
+    FrameTokenChanged(FrameSinkId, u64, LocalSurfaceId),
+    /// `OnAggregatedHitTestRegionListUpdated`: the display's aggregated
+    /// hit-test regions changed. Sent before the `FrameTokenChanged` of the
+    /// activation that changed them, so input that follows a frame token
+    /// sees the new regions.
+    AggregatedHitTestRegionListUpdated(Arc<[AggregatedHitTestRegion]>),
+    /// The sink's process asked Viz for more shared images than it may
+    /// have, which its compositor, keeping to its own tile memory, never
+    /// does (Chromium's `mojo::ReportBadMessage`): the browser ends the
+    /// process it has that sink in.
+    BadMessage(FrameSinkId),
 }
 
 /// `viz::CopyOutputResult`: the output as drawn, in physical pixels.
@@ -1322,9 +1265,9 @@ pub enum VizMsg {
     Display(DisplayMsg),
     /// `HostFrameSinkManager::RegisterFrameSinkId`, from the browser: a new
     /// client (a tab's renderer) may submit frames for this sink and ask
-    /// for `BeginFrame`s, which go to the observer. Its shared images are
-    /// counted with the rest of its process's.
-    RegisterFrameSinkId(FrameSinkId, ChildProcessId, BeginFrameObserver),
+    /// for `BeginFrame`s, which go to its end, with the rest Viz tells it.
+    /// Its shared images are counted with the rest of its process's.
+    RegisterFrameSinkId(FrameSinkId, ChildProcessId, FrameSinkClient),
     /// `HostFrameSinkManager::InvalidateFrameSinkId`: the client has gone
     /// (its tab was closed). No more `BeginFrame`s, and its surface goes.
     InvalidateFrameSinkId(FrameSinkId),

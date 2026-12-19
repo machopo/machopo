@@ -15,7 +15,7 @@
 //! executes draws / `CopyOutputRequest` readbacks / `LoseContext` / `Shutdown`,
 //! and sends `SwapAck` back to `VizCompositorThread`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -26,16 +26,22 @@ use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::message_name::Named;
 use protocol::viz::{
-    BeginFrameObserver, CompositorFrameSinkMsg, CopyOutputRequest, DisplayMsg, FrameSinkId,
-    Mailbox, ResourceId, TransferableResource, VizMsg,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequest, DisplayMsg,
+    FrameSinkClient, FrameSinkId, Mailbox, ResourceId, TransferableResource, VizHostMsg, VizMsg,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::display::{DisplayCore, SharedImageFailure, SharedImageHandle};
 use crate::{
     AggregatedFrame, BeginFrameSource, CopyFailure, DirectRenderer, DisplayScheduler,
-    HitTestObserver, OwnedAggregatedFrame,
+    OwnedAggregatedFrame,
 };
+
+/// Viz's way to the browser (`mojom::FrameSinkManagerClient`), for what it
+/// tells the browser ([`VizHostMsg`]). Called on Viz's threads, so it only
+/// posts the message to the browser's UI thread, which takes it to whose
+/// it is; once Viz is a process of its own, its channel to the browser.
+pub type FrameSinkManagerClient = Arc<dyn Fn(VizHostMsg) + Send + Sync>;
 
 /// How long a client's `BeginFrame` may go unanswered before it is logged.
 const UNANSWERED: Duration = Duration::from_secs(1);
@@ -74,7 +80,9 @@ enum VizToGpu {
         id: SharedImageId,
         size: Size,
         pixels: SharedBuffer,
-        observer: Option<BeginFrameObserver>,
+        /// The client's end, for its pixels' buffer back: a copy of
+        /// `VizCompositorThread`'s, so the two threads share no table.
+        client: Option<FrameSinkClient>,
     },
     FlushSharedImages,
     ReleaseSharedImage(SharedImageId),
@@ -189,7 +197,7 @@ fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: 
                 id,
                 size,
                 pixels,
-                observer,
+                client,
             } => {
                 let created = renderer.create_shared_image(size, (&pixels).into());
                 // The buffer is the client's again, whether or not an image
@@ -215,8 +223,10 @@ fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: 
                         });
                     }
                 }
-                if let Some(observer) = observer {
-                    observer.on_pixels_returned(mailbox);
+                if let Some(client) = client {
+                    client.send(CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
+                        mailbox,
+                    ));
                 }
             }
             VizToGpu::FlushSharedImages => {
@@ -321,35 +331,14 @@ fn run_gpu_main<R: DirectRenderer>(mut renderer: R, rx: Receiver<VizToGpu>, tx: 
 /// Spawns `VizCompositorThread` paired with `CrGpuMain` using the default
 /// 60 Hz software VSync source. `make_renderer` runs on `CrGpuMain`, so GPU
 /// device creation and every draw happen there without blocking scheduling.
+/// What Viz tells the browser goes to `host`; what it tells a client, to
+/// the client's end, which comes with its sink.
 pub fn spawn_viz_compositor_thread<R, F>(
     rx: Receiver<VizMsg>,
     root_frame_sink: FrameSinkId,
     begin_frames: BeginFrameSource,
     shared_image_limits: protocol::viz::SharedImageLimits,
-    make_renderer: F,
-) -> std::io::Result<JoinHandle<()>>
-where
-    R: DirectRenderer + 'static,
-    F: FnOnce() -> Result<R, String> + Send + 'static,
-{
-    spawn_viz_compositor_thread_with_hit_test(
-        rx,
-        root_frame_sink,
-        begin_frames,
-        shared_image_limits,
-        None,
-        make_renderer,
-    )
-}
-
-/// Like [`spawn_viz_compositor_thread`], also notifying `hit_test_observer`
-/// whenever a drawn frame produces a changed aggregated hit-test snapshot.
-pub fn spawn_viz_compositor_thread_with_hit_test<R, F>(
-    rx: Receiver<VizMsg>,
-    root_frame_sink: FrameSinkId,
-    begin_frames: BeginFrameSource,
-    shared_image_limits: protocol::viz::SharedImageLimits,
-    hit_test_observer: Option<HitTestObserver>,
+    host: FrameSinkManagerClient,
     make_renderer: F,
 ) -> std::io::Result<JoinHandle<()>>
 where
@@ -361,20 +350,20 @@ where
         root_frame_sink,
         begin_frames,
         shared_image_limits,
-        hit_test_observer,
+        host,
         Box::new(SoftwareVSyncSource::default_60hz()),
         make_renderer,
     )
 }
 
-/// Like [`spawn_viz_compositor_thread_with_hit_test`], driven by `vsync`
-/// (native platform display VSync or software/test VSync source).
+/// Like [`spawn_viz_compositor_thread`], driven by `vsync` (native
+/// platform display VSync or software/test VSync source).
 pub fn spawn_viz_compositor_thread_with_vsync<R, F>(
     rx: Receiver<VizMsg>,
     root_frame_sink: FrameSinkId,
     mut begin_frames: BeginFrameSource,
     shared_image_limits: protocol::viz::SharedImageLimits,
-    hit_test_observer: Option<HitTestObserver>,
+    host: FrameSinkManagerClient,
     mut vsync: Box<dyn VSyncSource>,
     make_renderer: F,
 ) -> std::io::Result<JoinHandle<()>>
@@ -417,27 +406,25 @@ where
 
             let mut core = DisplayCore::new(root_frame_sink);
             core.set_shared_image_limits(shared_image_limits);
-            if let Some(observer) = hit_test_observer {
-                core.set_hit_test_observer(observer);
-            }
+            let hit_test_host = Arc::clone(&host);
+            core.set_hit_test_observer(Arc::new(move |regions| {
+                hit_test_host(VizHostMsg::AggregatedHitTestRegionListUpdated(regions));
+            }));
             let mut scheduler = DisplayScheduler::new();
             let mut next_shared_image_id: SequenceNumber<u64> = SequenceNumber::starting_at(1);
 
-            // The clients, for what Viz tells each besides its `BeginFrame`s.
-            let mut clients: HashMap<FrameSinkId, BeginFrameObserver> = HashMap::new();
-            // Those whose first frame has come.
-            let mut first_frames: HashSet<FrameSinkId> = HashSet::new();
+            // The clients' ends, for what Viz tells each besides its
+            // `BeginFrame`s: this thread's alone (`CrGpuMain` gets a copy of
+            // one with each shared image it makes), so no lock.
+            let mut clients: HashMap<FrameSinkId, FrameSinkClient> = HashMap::new();
 
             let start = Instant::now();
             // A VSync tick that fired while all interested clients were still
             // busy answering the previous BeginFrame (Chromium's MISSED catch-up).
             let mut missed_vsync: Option<VSyncTick> = None;
 
-            let notify_activated = |core: &mut DisplayCore,
-                                    clients: &HashMap<FrameSinkId, BeginFrameObserver>,
-                                    first_frames: &mut HashSet<FrameSinkId>,
-                                    activated: Vec<crate::ActivatedSurface>| {
-                if activated.is_empty() {
+            let notify_activated = |core: &mut DisplayCore, told: Vec<VizHostMsg>| {
+                if told.is_empty() {
                     return;
                 }
                 // Publish aggregated hit-test regions strictly BEFORE
@@ -447,20 +434,15 @@ where
                 // `VisualStateReady` always sees the newly activated surface's
                 // hit-test data.
                 core.update_hit_test();
-                for item in activated {
-                    if let Some(client) = clients.get(&item.sink) {
-                        if first_frames.insert(item.sink) {
-                            client.on_first_frame();
-                        }
-                        client.on_frame_token(item.frame_token, item.local_surface_id);
-                    }
+                for msg in told {
+                    host(msg);
                 }
             };
 
             let handle_gpu_msg = |msg: GpuToViz,
                                   scheduler: &mut DisplayScheduler,
                                   core: &mut DisplayCore,
-                                  clients: &HashMap<FrameSinkId, BeginFrameObserver>| match msg {
+                                  clients: &HashMap<FrameSinkId, FrameSinkClient>| match msg {
                 GpuToViz::Ready => {}
                 GpuToViz::SwapAck {
                     retry_copy_requests,
@@ -484,8 +466,8 @@ where
                         },
                         failure,
                     );
-                    if let Some(client) = clients.get(&sink) {
-                        tell.tell(client);
+                    if let Some(msg) = tell.tell(sink, clients.get(&sink)) {
+                        host(msg);
                     }
                 }
             };
@@ -574,11 +556,10 @@ where
                                 frame,
                             },
                         ) => {
-                            let activated =
-                                core.submit_compositor_frame(sink, local_surface_id, frame);
-                            if !activated.is_empty() {
+                            let told = core.submit_compositor_frame(sink, local_surface_id, frame);
+                            if !told.is_empty() {
                                 hit_test_dirty = false;
-                                notify_activated(&mut core, &clients, &mut first_frames, activated);
+                                notify_activated(&mut core, told);
                             }
                         }
                         VizMsg::FrameSink(_, CompositorFrameSinkMsg::SetNeedsBeginFrame(_))
@@ -606,7 +587,7 @@ where
                                         id,
                                         size,
                                         pixels: pixels.into(),
-                                        observer: clients.get(&sink).cloned(),
+                                        client: clients.get(&sink).cloned(),
                                     })
                                     .is_err()
                                 {
@@ -617,9 +598,16 @@ where
                                 Err(not_made) => {
                                     drop(pixels);
                                     let tell = core.refuse(not_made);
-                                    if let Some(client) = clients.get(&sink) {
-                                        client.on_pixels_returned(mailbox);
-                                        tell.tell(client);
+                                    let client = clients.get(&sink);
+                                    if let Some(client) = client {
+                                        client.send(
+                                            CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
+                                                mailbox,
+                                            ),
+                                        );
+                                    }
+                                    if let Some(msg) = tell.tell(sink, client) {
+                                        host(msg);
                                     }
                                 }
                             }
@@ -652,24 +640,25 @@ where
                             core.request_copy_of_output(request);
                         }
                         VizMsg::Display(DisplayMsg::Shutdown) => break 'run,
-                        VizMsg::RegisterFrameSinkId(sink, process, observer) => {
+                        VizMsg::RegisterFrameSinkId(sink, process, client) => {
                             core.add_frame_sink(sink, process);
-                            clients.insert(sink, observer.clone());
+                            clients.insert(sink, client.clone());
                             begin_frames.add_client(
                                 sink,
-                                Box::new(move |args| observer.on_begin_frame(args)),
+                                Box::new(move |args| {
+                                    client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args));
+                                }),
                             );
                         }
                         VizMsg::InvalidateFrameSinkId(sink) => {
                             begin_frames.remove_client(sink);
                             clients.remove(&sink);
-                            first_frames.remove(&sink);
-                            let activated = core.remove_frame_sink(sink);
-                            if activated.is_empty() {
+                            let told = core.remove_frame_sink(sink);
+                            if told.is_empty() {
                                 hit_test_dirty = true;
                             } else {
                                 hit_test_dirty = false;
-                                notify_activated(&mut core, &clients, &mut first_frames, activated);
+                                notify_activated(&mut core, told);
                             }
                         }
                         VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
@@ -677,12 +666,12 @@ where
                             hit_test_dirty = true;
                         }
                         VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                            let activated = core.unregister_frame_sink_hierarchy(parent, child);
-                            if activated.is_empty() {
+                            let told = core.unregister_frame_sink_hierarchy(parent, child);
+                            if told.is_empty() {
                                 hit_test_dirty = true;
                             } else {
                                 hit_test_dirty = false;
-                                notify_activated(&mut core, &clients, &mut first_frames, activated);
+                                notify_activated(&mut core, told);
                             }
                         }
                     }
@@ -739,8 +728,8 @@ where
                 let due_tick = external_tick.or_else(|| vsync.poll_tick(now));
                 if let Some(tick) = due_tick {
                     if had_pending_surfaces && core.has_pending_surfaces() {
-                        let activated = core.tick_deadlines();
-                        notify_activated(&mut core, &clients, &mut first_frames, activated);
+                        let told = core.tick_deadlines();
+                        notify_activated(&mut core, told);
                     }
                     let allow_begin_frame = scheduler
                         .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces());
@@ -814,7 +803,7 @@ mod tests {
     use crossbeam_channel::unbounded;
     use gfx::{Color, RectF, Size};
     use protocol::viz::{
-        BeginFrameObserver, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
+        BeginFrameArgs, ChildProcessId, CompositorFrame, CompositorFrameMetadata,
         CompositorRenderPass, CopyOutputRequest, CopyOutputResult, LocalSurfaceId, Mailbox,
         RenderPassId, SharedQuadState,
     };
@@ -822,6 +811,77 @@ mod tests {
 
     use super::*;
     use crate::AggregatedFrame;
+
+    /// A client's end that hears nothing.
+    fn deaf() -> FrameSinkClient {
+        FrameSinkClient::new(|_| {})
+    }
+
+    /// A client's end that hears its `BeginFrame`s alone.
+    fn begin_frames_to(on: impl Fn(BeginFrameArgs) + Send + Sync + 'static) -> FrameSinkClient {
+        FrameSinkClient::new(move |msg| {
+            if let CompositorFrameSinkClientMsg::OnBeginFrame(args) = msg {
+                on(args);
+            }
+        })
+    }
+
+    /// The browser's way, hearing nothing.
+    fn no_host() -> FrameSinkManagerClient {
+        Arc::new(|_| {})
+    }
+
+    /// The browser's way, taking what Viz tells it of each sink to what a
+    /// test is listening with for that sink, as the browser's UI thread
+    /// takes it to whose the sink is; hit-test regions to `on_hit_test`.
+    #[derive(Clone, Default)]
+    struct Hearing {
+        sinks: Arc<Mutex<HashMap<FrameSinkId, FrameSinkManagerClient>>>,
+        hit_test: Arc<Mutex<Option<FrameSinkManagerClient>>>,
+    }
+
+    impl Hearing {
+        fn host(&self) -> FrameSinkManagerClient {
+            let hearing = self.clone();
+            Arc::new(move |msg| {
+                let listener = match &msg {
+                    VizHostMsg::FirstSurfaceActivation(sink)
+                    | VizHostMsg::FrameTokenChanged(sink, _, _)
+                    | VizHostMsg::BadMessage(sink) => {
+                        hearing.sinks.lock().unwrap().get(sink).cloned()
+                    }
+                    VizHostMsg::AggregatedHitTestRegionListUpdated(_) => {
+                        hearing.hit_test.lock().unwrap().clone()
+                    }
+                };
+                if let Some(listener) = listener {
+                    listener(msg);
+                }
+            })
+        }
+
+        /// Listens for what Viz tells the browser of `sink`.
+        fn on(&self, sink: FrameSinkId, listener: impl Fn(VizHostMsg) + Send + Sync + 'static) {
+            self.sinks.lock().unwrap().insert(sink, Arc::new(listener));
+        }
+
+        /// Listens for `sink`'s frame tokens alone.
+        fn on_frame_token(
+            &self,
+            sink: FrameSinkId,
+            listener: impl Fn(u64, LocalSurfaceId) + Send + Sync + 'static,
+        ) {
+            self.on(sink, move |msg| {
+                if let VizHostMsg::FrameTokenChanged(_, token, local_surface_id) = msg {
+                    listener(token, local_surface_id);
+                }
+            });
+        }
+
+        fn on_hit_test(&self, listener: impl Fn(VizHostMsg) + Send + Sync + 'static) {
+            *self.hit_test.lock().unwrap() = Some(Arc::new(listener));
+        }
+    }
 
     /// Counts the times its device is lost.
     struct Renderer(Arc<AtomicU32>);
@@ -977,15 +1037,19 @@ mod tests {
             images_per_client: 1,
             ..Default::default()
         };
-        let thread =
-            spawn_viz_compositor_thread(rx, root, BeginFrameSource::new(), limits, move || {
-                Ok(renderer)
-            })
-            .unwrap();
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            limits,
+            no_host(),
+            move || Ok(renderer),
+        )
+        .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
             ChildProcessId::BROWSER,
-            BeginFrameObserver::new(|_| {}),
+            deaf(),
         ))
         .unwrap();
         for mailbox in [1, 2] {
@@ -1031,12 +1095,24 @@ mod tests {
         }
     }
 
-    /// What a client is told, in order.
-    fn telling(told: &crossbeam_channel::Sender<&'static str>) -> BeginFrameObserver {
+    /// What a client's process is told, in order: by its end, and by the
+    /// browser (which `hearing` stands for) of its `sink`.
+    fn telling(
+        hearing: &Hearing,
+        sink: FrameSinkId,
+        told: &crossbeam_channel::Sender<&'static str>,
+    ) -> FrameSinkClient {
         let (lost, bad) = (told.clone(), told.clone());
-        BeginFrameObserver::new(|_| {})
-            .with_context_lost(move || lost.send("context lost").unwrap())
-            .with_bad_message(move || bad.send("bad message").unwrap())
+        hearing.on(sink, move |msg| {
+            if msg == VizHostMsg::BadMessage(sink) {
+                bad.send("bad message").unwrap();
+            }
+        });
+        FrameSinkClient::new(move |msg| {
+            if msg == CompositorFrameSinkClientMsg::ContextLost {
+                lost.send("context lost").unwrap();
+            }
+        })
     }
 
     fn create(tx: &Sender<VizMsg>, sink: FrameSinkId, mailbox: u64) {
@@ -1079,29 +1155,34 @@ mod tests {
             images_per_client: 1,
             bytes: 4,
         };
-        let thread =
-            spawn_viz_compositor_thread(rx, root, BeginFrameSource::new(), limits, move || {
-                Ok(renderer)
-            })
-            .unwrap();
+        let hearing = Hearing::default();
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            root,
+            BeginFrameSource::new(),
+            limits,
+            hearing.host(),
+            move || Ok(renderer),
+        )
+        .unwrap();
         let (to_tab, tab_told) = unbounded();
         let (to_other, other_told) = unbounded();
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
             ChildProcessId::BROWSER,
-            BeginFrameObserver::new(|_| {}),
+            deaf(),
         ))
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             TAB,
             ChildProcessId(1),
-            telling(&to_tab),
+            telling(&hearing, TAB, &to_tab),
         ))
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             OTHER,
             ChildProcessId(2),
-            telling(&to_other),
+            telling(&hearing, OTHER, &to_other),
         ))
         .unwrap();
         // None on the GPU: its room is the next's.
@@ -1138,6 +1219,7 @@ mod tests {
                 root,
                 BeginFrameSource::new(),
                 Default::default(),
+                no_host(),
                 move || Ok(renderer),
             )
             .unwrap();
@@ -1165,6 +1247,7 @@ mod tests {
             root,
             BeginFrameSource::new(),
             Default::default(),
+            no_host(),
             move || Ok(renderer),
         )
         .unwrap();
@@ -1188,6 +1271,7 @@ mod tests {
             root,
             BeginFrameSource::new(),
             Default::default(),
+            no_host(),
             || Ok(Copying),
         )
         .unwrap();
@@ -1198,7 +1282,7 @@ mod tests {
         // It answers each at once, so another follows every interval.
         let (frames_tx, frames) = unbounded();
         let answer = tx.clone();
-        let observer = BeginFrameObserver::new(move |args| {
+        let observer = begin_frames_to(move |args| {
             let _ = frames_tx.send(args);
             let _ = answer.send(VizMsg::FrameSink(
                 tab,
@@ -1246,6 +1330,7 @@ mod tests {
             root,
             BeginFrameSource::new(),
             Default::default(),
+            no_host(),
             || Ok(Copying),
         )
         .unwrap();
@@ -1264,8 +1349,10 @@ mod tests {
         // so it may draw into it again.
         let (returned_tx, returned) = unbounded();
         let held = Arc::downgrade(&pixels);
-        let observer = BeginFrameObserver::new(|_| {}).with_pixels_returned(move |mailbox| {
-            let _ = returned_tx.send((mailbox, held.strong_count()));
+        let observer = FrameSinkClient::new(move |msg| {
+            if let CompositorFrameSinkClientMsg::SharedImagePixelsReturned(mailbox) = msg {
+                let _ = returned_tx.send((mailbox, held.strong_count()));
+            }
         });
         tx.send(VizMsg::RegisterFrameSinkId(
             tab,
@@ -1305,6 +1392,7 @@ mod tests {
             root,
             BeginFrameSource::new(),
             Default::default(),
+            no_host(),
             || Ok(Copying),
         )
         .unwrap();
@@ -1331,8 +1419,9 @@ mod tests {
         thread.join().unwrap();
     }
 
-    /// A client is told its first frame has come, once: what showed in its
-    /// place may go. One registered again (a new sink) is told again.
+    /// The browser is told a client's first frame has come, once: what
+    /// showed in its place may go. One registered again (a new sink) is
+    /// told of again.
     #[test]
     fn a_client_is_told_its_first_frame_once() {
         let (tx, rx) = unbounded();
@@ -1340,11 +1429,13 @@ mod tests {
             client_id: 0,
             sink_id: 1,
         };
+        let hearing = Hearing::default();
         let thread = spawn_viz_compositor_thread(
             rx,
             root,
             BeginFrameSource::new(),
             Default::default(),
+            hearing.host(),
             || Ok(Copying),
         )
         .unwrap();
@@ -1368,19 +1459,17 @@ mod tests {
         let register = || {
             let first_tx = first_tx.clone();
             let token_tx = token_tx.clone();
-            let observer = BeginFrameObserver::new(|_| {})
-                .with_first_frame(move || {
+            hearing.on(tab, move |msg| match msg {
+                VizHostMsg::FirstSurfaceActivation(_) => {
                     let _ = first_tx.send(());
-                })
-                .with_frame_token(move |token, _| {
+                }
+                VizHostMsg::FrameTokenChanged(_, token, _) => {
                     let _ = token_tx.send(token);
-                });
-            tx.send(VizMsg::RegisterFrameSinkId(
-                tab,
-                ChildProcessId(1),
-                observer,
-            ))
-            .unwrap();
+                }
+                _ => {}
+            });
+            tx.send(VizMsg::RegisterFrameSinkId(tab, ChildProcessId(1), deaf()))
+                .unwrap();
         };
         register();
         submit(1);
@@ -1455,11 +1544,13 @@ mod tests {
             client_id: 4,
             sink_id: 1,
         };
+        let hearing = Hearing::default();
         let thread = spawn_viz_compositor_thread(
             rx,
             root,
             BeginFrameSource::new(),
             Default::default(),
+            hearing.host(),
             || Ok(Copying),
         )
         .unwrap();
@@ -1469,34 +1560,25 @@ mod tests {
         let (child_tok_tx, child_tokens) = unbounded();
         let (probe_tok_tx, probe_tokens) = unbounded();
 
-        tx.send(VizMsg::RegisterFrameSinkId(
-            parent,
-            ChildProcessId(1),
-            BeginFrameObserver::new(|_| {})
-                .with_first_frame(move || {
-                    let _ = parent_first_tx.send(());
-                })
-                .with_frame_token(move |t, lsid| {
-                    let _ = parent_tok_tx.send((t, lsid));
-                }),
-        ))
-        .unwrap();
-        tx.send(VizMsg::RegisterFrameSinkId(
-            child,
-            ChildProcessId(1),
-            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, lsid| {
-                let _ = child_tok_tx.send((t, lsid));
-            }),
-        ))
-        .unwrap();
-        tx.send(VizMsg::RegisterFrameSinkId(
-            probe,
-            ChildProcessId(1),
-            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, lsid| {
-                let _ = probe_tok_tx.send((t, lsid));
-            }),
-        ))
-        .unwrap();
+        hearing.on(parent, move |msg| match msg {
+            VizHostMsg::FirstSurfaceActivation(_) => {
+                let _ = parent_first_tx.send(());
+            }
+            VizHostMsg::FrameTokenChanged(_, t, lsid) => {
+                let _ = parent_tok_tx.send((t, lsid));
+            }
+            _ => {}
+        });
+        hearing.on_frame_token(child, move |t, lsid| {
+            let _ = child_tok_tx.send((t, lsid));
+        });
+        hearing.on_frame_token(probe, move |t, lsid| {
+            let _ = probe_tok_tx.send((t, lsid));
+        });
+        for sink in [parent, child, probe] {
+            tx.send(VizMsg::RegisterFrameSinkId(sink, ChildProcessId(1), deaf()))
+                .unwrap();
+        }
         tx.send(VizMsg::RegisterFrameSinkHierarchy { parent, child })
             .unwrap();
 
@@ -1658,24 +1740,23 @@ mod tests {
             drawn: Arc::clone(&drawn),
             block_first: true,
         };
+        let hearing = Hearing::default();
         let thread = spawn_viz_compositor_thread(
             rx,
             root,
             BeginFrameSource::new(),
             Default::default(),
+            hearing.host(),
             move || Ok(renderer),
         )
         .unwrap();
 
         let (tok_tx, tok_rx) = unbounded::<u64>();
-        tx.send(VizMsg::RegisterFrameSinkId(
-            root,
-            ChildProcessId(1),
-            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
-                let _ = tok_tx.send(t);
-            }),
-        ))
-        .unwrap();
+        hearing.on_frame_token(root, move |t, _| {
+            let _ = tok_tx.send(t);
+        });
+        tx.send(VizMsg::RegisterFrameSinkId(root, ChildProcessId(1), deaf()))
+            .unwrap();
 
         // 1. Frame 1 (RED) enters `CrGpuMain` and blocks inside `draw_frame`.
         let red = Color::rgb(255, 0, 0);
@@ -1806,13 +1887,14 @@ mod tests {
             root,
             BeginFrameSource::new(),
             Default::default(),
+            no_host(),
             move || Ok(renderer),
         )
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
             ChildProcessId::BROWSER,
-            BeginFrameObserver::new(|_| {}),
+            deaf(),
         ))
         .unwrap();
 
@@ -1982,6 +2064,7 @@ mod tests {
             root,
             BeginFrameSource::new(),
             Default::default(),
+            no_host(),
             move || Ok(renderer),
         )
         .unwrap();
@@ -2046,14 +2129,14 @@ mod tests {
             root,
             BeginFrameSource::new(),
             Default::default(),
-            None,
+            no_host(),
             Box::new(vsync),
             || Ok(Copying),
         )
         .unwrap();
 
         let (bf_tx, bf_rx) = unbounded();
-        let observer = BeginFrameObserver::new(move |args| {
+        let observer = begin_frames_to(move |args| {
             let _ = bf_tx.send(args);
         });
         tx.send(VizMsg::RegisterFrameSinkId(
@@ -2157,28 +2240,29 @@ mod tests {
             release_rx,
             block_first: true,
         };
-        let thread = spawn_viz_compositor_thread_with_hit_test(
+        let hearing = Hearing::default();
+        hearing.on_hit_test(move |msg| {
+            if let VizHostMsg::AggregatedHitTestRegionListUpdated(regions) = msg {
+                let w = regions.first().map_or(0.0, |r| r.rect.width);
+                let _ = hit_ev_tx.send(Event::HitTestWidth(w));
+            }
+        });
+        let thread = spawn_viz_compositor_thread(
             rx,
             root,
             BeginFrameSource::new(),
             Default::default(),
-            Some(Arc::new(move |regions| {
-                let w = regions.first().map_or(0.0, |r| r.rect.width);
-                let _ = hit_ev_tx.send(Event::HitTestWidth(w));
-            })),
+            hearing.host(),
             move || Ok(renderer),
         )
         .unwrap();
 
         let tok_ev_tx = ev_tx;
-        tx.send(VizMsg::RegisterFrameSinkId(
-            root,
-            ChildProcessId(1),
-            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
-                let _ = tok_ev_tx.send(Event::FrameToken(t));
-            }),
-        ))
-        .unwrap();
+        hearing.on_frame_token(root, move |t, _| {
+            let _ = tok_ev_tx.send(Event::FrameToken(t));
+        });
+        tx.send(VizMsg::RegisterFrameSinkId(root, ChildProcessId(1), deaf()))
+            .unwrap();
 
         let frame_with_hit_width = |token: u64, width: f32| {
             let mut frame = solid_frame(token, Color::WHITE);
@@ -2280,6 +2364,7 @@ mod tests {
             root,
             BeginFrameSource::new(),
             Default::default(),
+            no_host(),
             move || Ok(renderer),
         )
         .unwrap();
@@ -2341,12 +2426,13 @@ mod tests {
             release_rx,
             block_first: true,
         };
+        let hearing = Hearing::default();
         let thread = spawn_viz_compositor_thread_with_vsync(
             rx,
             root,
             BeginFrameSource::new(),
             Default::default(),
-            None,
+            hearing.host(),
             Box::new(vsync),
             move || Ok(renderer),
         )
@@ -2354,24 +2440,25 @@ mod tests {
 
         let (bf_tx, bf_rx) = unbounded::<protocol::viz::BeginFrameArgs>();
         let (tok_tx, tok_rx) = unbounded::<u64>();
+        hearing.on_frame_token(root, move |t, _| {
+            let _ = tok_tx.send(t);
+        });
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
             ChildProcessId(1),
-            BeginFrameObserver::new(move |args| {
+            begin_frames_to(move |args| {
                 let _ = bf_tx.send(args);
-            })
-            .with_frame_token(move |t, _| {
-                let _ = tok_tx.send(t);
             }),
         ))
         .unwrap();
         let (probe_tx, probe_rx) = unbounded::<u64>();
+        hearing.on_frame_token(probe, move |t, _| {
+            let _ = probe_tx.send(t);
+        });
         tx.send(VizMsg::RegisterFrameSinkId(
             probe,
             ChildProcessId(1),
-            BeginFrameObserver::new(|_| {}).with_frame_token(move |t, _| {
-                let _ = probe_tx.send(t);
-            }),
+            deaf(),
         ))
         .unwrap();
         tx.send(VizMsg::FrameSink(

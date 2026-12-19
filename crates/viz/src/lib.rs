@@ -64,7 +64,6 @@ pub use surface_aggregator::{
     ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, OwnedAggregatedFrame, Surface,
 };
 pub use thread::{
-    spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_hit_test,
-    spawn_viz_compositor_thread_with_vsync,
+    FrameSinkManagerClient, spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_vsync,
 };
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};

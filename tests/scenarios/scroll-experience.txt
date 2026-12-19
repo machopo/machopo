@@ -4,6 +4,8 @@
 # 2) Smooth programmatic scroll animation + scrollend on a scroll container.
 # 3) Cross-document Back navigation scroll position restoration.
 # 4) about:demo's scroll experience interactive demo section.
+# The points at x=795 are on the viewport's right-edge scrollbar: 800 wide.
+window size=800x600
 navigate-site a.test pages/scroll-experience-a.html
 wait-loaded
 capture initial

@@ -38,8 +38,8 @@ use protocol::renderer::{
 };
 use protocol::sandbox::SandboxFlags;
 use protocol::viz::{
-    BeginFrameObserver, CompositorFrame, CompositorFrameSinkMsg, FrameSinkId, LocalSurfaceId,
-    Mailbox, Material, VizMsg,
+    CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, FrameSinkClient,
+    FrameSinkId, LocalSurfaceId, Mailbox, Material, VizHostMsg, VizMsg,
 };
 use protocol::{DevToolsFrameToken, LocalFrameToken, PageToken, TabId};
 use serde_json::{Value, json};
@@ -108,8 +108,8 @@ struct MultiSinkViz {
     tx: Sender<VizMsg>,
     colors: Arc<Mutex<HashMap<FrameSinkId, [u8; 4]>>>,
     frame_counts: Arc<Mutex<HashMap<FrameSinkId, usize>>>,
-    /// Each sink's way to its client, to tell it what Viz would.
-    observers: Arc<Mutex<HashMap<FrameSinkId, BeginFrameObserver>>>,
+    /// Each sink's client's end, to tell it what Viz would.
+    clients: Arc<Mutex<HashMap<FrameSinkId, FrameSinkClient>>>,
     /// The shared images each sink's client has made and not destroyed.
     live: Arc<Mutex<HashMap<FrameSinkId, HashSet<Mailbox>>>>,
 }
@@ -119,11 +119,11 @@ impl MultiSinkViz {
         let (tx, rx) = unbounded::<VizMsg>();
         let colors: Arc<Mutex<HashMap<FrameSinkId, [u8; 4]>>> = Arc::default();
         let frame_counts: Arc<Mutex<HashMap<FrameSinkId, usize>>> = Arc::default();
-        let observers: Arc<Mutex<HashMap<FrameSinkId, BeginFrameObserver>>> = Arc::default();
+        let clients: Arc<Mutex<HashMap<FrameSinkId, FrameSinkClient>>> = Arc::default();
         let live: Arc<Mutex<HashMap<FrameSinkId, HashSet<Mailbox>>>> = Arc::default();
         let colors_bg = colors.clone();
         let counts_bg = frame_counts.clone();
-        let observers_bg = observers.clone();
+        let clients_bg = clients.clone();
         let live_bg = live.clone();
         std::thread::spawn(move || {
             let mut begin_frames = BeginFrameSource::new();
@@ -167,10 +167,14 @@ impl MultiSinkViz {
                         begin_frames.did_receive(sink, &msg);
                     }
                     Ok(VizMsg::InvalidateFrameSinkId(sink)) => begin_frames.remove_client(sink),
-                    Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
-                        observers_bg.lock().unwrap().insert(sink, observer.clone());
-                        begin_frames
-                            .add_client(sink, Box::new(move |args| observer.on_begin_frame(args)));
+                    Ok(VizMsg::RegisterFrameSinkId(sink, _, client)) => {
+                        clients_bg.lock().unwrap().insert(sink, client.clone());
+                        begin_frames.add_client(
+                            sink,
+                            Box::new(move |args| {
+                                client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args))
+                            }),
+                        );
                     }
                     Ok(_) => {}
                     Err(_) => break,
@@ -181,13 +185,13 @@ impl MultiSinkViz {
             tx,
             colors,
             frame_counts,
-            observers,
+            clients,
             live,
         }
     }
 
-    fn observer(&self, sink: FrameSinkId) -> BeginFrameObserver {
-        self.observers.lock().unwrap()[&sink].clone()
+    fn client(&self, sink: FrameSinkId) -> FrameSinkClient {
+        self.clients.lock().unwrap()[&sink].clone()
     }
 
     fn live(&self, sink: FrameSinkId) -> HashSet<Mailbox> {
@@ -264,11 +268,19 @@ impl SharedBrowser {
         let _ = self.viz.tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         contents.resize(size, 1.0);
         self.tabs.insert(tab, contents);
         tab
+    }
+
+    /// Viz tells the browser `msg`, which the embedder posts to its UI
+    /// thread (`browser::viz_host_event`).
+    fn viz_tells_the_browser(&self, msg: VizHostMsg) {
+        if let Some(event) = browser::viz_host_event(msg) {
+            let _ = self.events_tx.send(event);
+        }
     }
 
     fn tab(&self, tab: TabId) -> &WebContents {
@@ -586,7 +598,10 @@ fn run_viz_tells_the_renderer_process_of_images_not_made(launcher: RendererLaunc
     browser.wait_for(|b, _| sinks.iter().all(|&sink| !b.viz.live(sink).is_empty()));
     let before = sinks.map(|sink| browser.viz.live(sink));
 
-    browser.viz.observer(sinks[0]).on_context_lost();
+    browser
+        .viz
+        .client(sinks[0])
+        .send(CompositorFrameSinkClientMsg::ContextLost);
     browser.wait_for(|b, _| {
         sinks.iter().zip(&before).all(|(&sink, old)| {
             let now = b.viz.live(sink);
@@ -595,7 +610,7 @@ fn run_viz_tells_the_renderer_process_of_images_not_made(launcher: RendererLaunc
     });
     assert!(!browser.tab(tab_a).is_crashed());
 
-    browser.viz.observer(sinks[1]).on_bad_message();
+    browser.viz_tells_the_browser(VizHostMsg::BadMessage(sinks[1]));
     browser.wait_for(|b, _| b.tab(tab_a).is_crashed() && b.tab(tab_b).is_crashed());
     assert!(browser.close_tab(tab_a));
     assert!(browser.close_tab(tab_b));
@@ -946,11 +961,10 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
 
     // Register both FrameSinkIds with Viz so both receive BeginFrames.
     let register = |sink: FrameSinkId, handle: &browser::RendererHandle| {
-        let observer = protocol::viz::BeginFrameObserver::new(handle.begin_frame_sender());
         let _ = viz.tx.send(VizMsg::RegisterFrameSinkId(
             sink,
             handle.id().child_process_id(),
-            observer,
+            handle.frame_sink_client(),
         ));
     };
     register(sink_a, &handle_a);

@@ -10,11 +10,12 @@
 //!   child restoration without tab-fullscreen flicker, Browser-initiated
 //!   `exit_fullscreen()`, and child OOPIF crash recovery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
 use browser::{
     BadMessageReason, ContentsEvent, HostMappingRules, NetworkContextParams, NewWindowParams,
     Profile, RenderProcessHosts, RendererFlags, RendererLauncher, RendererProcess,
@@ -103,7 +104,7 @@ impl TabFactory for FullscreenTabs {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         Ok(contents)
     }
@@ -132,7 +133,7 @@ impl TabFactory for FullscreenTabs {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         Ok((contents, initial_loader))
     }
@@ -152,8 +153,9 @@ struct FullscreenHarness {
     viz_rx: Receiver<VizMsg>,
     host_rx: Receiver<(Option<TabId>, ContentsEvent)>,
     begin_frames: BeginFrameSource,
-    clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
-    first_frames: HashSet<FrameSinkId>,
+    clients: HashMap<FrameSinkId, protocol::viz::FrameSinkClient>,
+    /// Where what Viz tells the browser reaches the tabs\' events.
+    viz_host: Sender<(Option<TabId>, ContentsEvent)>,
     frame_time: f64,
     next_state_id: u64,
     fullscreen_events: Vec<bool>,
@@ -168,6 +170,7 @@ impl FullscreenHarness {
         );
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
         let (host_tx, host_rx) = unbounded();
+        let viz_host = host_tx.clone();
         let partition = StoragePartition::new(
             &Profile::in_memory(),
             NetworkContextParams {
@@ -212,7 +215,7 @@ impl FullscreenHarness {
             host_rx,
             begin_frames: BeginFrameSource::new(),
             clients: HashMap::new(),
-            first_frames: HashSet::new(),
+            viz_host,
             frame_time: 0.0,
             next_state_id: 1,
             fullscreen_events: Vec::new(),
@@ -228,35 +231,22 @@ impl FullscreenHarness {
                 VizMsg::RegisterFrameSinkId(sink, process, observer) => {
                     let bf = observer.clone();
                     self.display.add_frame_sink(sink, process);
-                    self.begin_frames
-                        .add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
+                    self.begin_frames.add_client(sink, begin_frames_to(bf));
                     self.clients.insert(sink, observer);
                 }
                 VizMsg::InvalidateFrameSinkId(sink) => {
                     self.begin_frames.remove_client(sink);
                     self.clients.remove(&sink);
-                    self.first_frames.remove(&sink);
-                    for item in self.display.remove_frame_sink(sink) {
-                        if let Some(client) = self.clients.get(&item.sink) {
-                            if self.first_frames.insert(item.sink) {
-                                client.on_first_frame();
-                            }
-                            client.on_frame_token(item.frame_token, item.local_surface_id);
-                        }
-                    }
+                    viz_tells_the_browser(&self.viz_host, self.display.remove_frame_sink(sink));
                 }
                 VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
                     self.display.register_frame_sink_hierarchy(parent, child);
                 }
                 VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                    for item in self.display.unregister_frame_sink_hierarchy(parent, child) {
-                        if let Some(client) = self.clients.get(&item.sink) {
-                            if self.first_frames.insert(item.sink) {
-                                client.on_first_frame();
-                            }
-                            client.on_frame_token(item.frame_token, item.local_surface_id);
-                        }
-                    }
+                    viz_tells_the_browser(
+                        &self.viz_host,
+                        self.display.unregister_frame_sink_hierarchy(parent, child),
+                    );
                 }
                 VizMsg::FrameSink(
                     sink,
@@ -271,7 +261,11 @@ impl FullscreenHarness {
                     self.display.flush_shared_images();
                     drop(pixels);
                     if let Some(client) = self.clients.get(&sink) {
-                        client.on_pixels_returned(mailbox);
+                        client.send(
+                            protocol::viz::CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
+                                mailbox,
+                            ),
+                        );
                     }
                 }
                 VizMsg::FrameSink(sink, CompositorFrameSinkMsg::DestroySharedImage { mailbox }) => {
@@ -284,17 +278,11 @@ impl FullscreenHarness {
                         frame,
                     },
                 ) => {
-                    for item in self
-                        .display
-                        .submit_compositor_frame(sink, local_surface_id, frame)
-                    {
-                        if let Some(client) = self.clients.get(&item.sink) {
-                            if self.first_frames.insert(item.sink) {
-                                client.on_first_frame();
-                            }
-                            client.on_frame_token(item.frame_token, item.local_surface_id);
-                        }
-                    }
+                    viz_tells_the_browser(
+                        &self.viz_host,
+                        self.display
+                            .submit_compositor_frame(sink, local_surface_id, frame),
+                    );
                 }
                 _ => {}
             }

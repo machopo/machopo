@@ -35,9 +35,9 @@ use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::message_name::Named;
 use protocol::renderer::{CursorType, PopupMenuResult, RendererHostMsg, WindowOpenDisposition};
 use protocol::viz::{
-    AggregatedHitTestRegion, ChildProcessId, CompositorFrameSinkSender,
-    DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkId, ParentLocalSurfaceIdAllocator,
-    SurfaceRange, VizMsg,
+    AggregatedHitTestRegion, ChildProcessId, CompositorFrameSinkClientMsg,
+    CompositorFrameSinkSender, DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkClient, FrameSinkId,
+    ParentLocalSurfaceIdAllocator, SurfaceRange, VizMsg,
 };
 use protocol::{LocalFrameToken, TabId};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -445,13 +445,16 @@ impl BrowserView {
         let shared_images = compositor::SharedImages::new(move |msg| sink.send(msg));
         let returned = Arc::downgrade(&shared_images);
         let pool = returned.clone();
-        let client = protocol::viz::BeginFrameObserver::new(move |_| {
-            on_begin_frame();
-        })
-        .with_pixels_returned(move |mailbox| {
-            if let Some(images) = returned.upgrade() {
-                images.pixels_returned(mailbox);
+        // A context lost goes unheard: the toolbar's tiles whose images
+        // Viz didn't make stay undrawn until it draws them again.
+        let client = FrameSinkClient::new(move |msg| match msg {
+            CompositorFrameSinkClientMsg::OnBeginFrame(_) => on_begin_frame(),
+            CompositorFrameSinkClientMsg::SharedImagePixelsReturned(mailbox) => {
+                if let Some(images) = returned.upgrade() {
+                    images.pixels_returned(mailbox);
+                }
             }
+            CompositorFrameSinkClientMsg::ContextLost => {}
         });
         let _ = viz.send(VizMsg::RegisterFrameSinkId(
             BROWSER_FRAME_SINK,

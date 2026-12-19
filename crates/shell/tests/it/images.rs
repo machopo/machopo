@@ -10,6 +10,8 @@ use net::test_server::Route;
 use shell::headless;
 
 use crate::automation_pipe::{Browser, script, server};
+use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
+use protocol::viz::VizHostMsg;
 
 /// A page with `html` in this test's scratch directory; its `file:` URL.
 fn page(name: &str, html: &str) -> String {
@@ -946,7 +948,7 @@ fn windowed_async_image_decoding_scrolls_and_animates_without_stalling() {
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
                 contents.frame_sink_process(),
-                contents.begin_frame_observer(),
+                contents.frame_sink_client(),
             ));
             Ok(contents)
         }
@@ -991,6 +993,7 @@ window.addEventListener("load", () => {
 
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
+    let viz_host = host_tx.clone();
     let partition = StoragePartition::new(
         &Profile::in_memory(),
         NetworkContextParams {
@@ -1034,14 +1037,14 @@ window.addEventListener("load", () => {
 
     let pump = |view: &mut BrowserView,
                 begin_frames: &mut BeginFrameSource,
-                clients: &mut HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+                clients: &mut HashMap<FrameSinkId, protocol::viz::FrameSinkClient>,
                 frames_submitted: &mut HashMap<FrameSinkId, usize>,
                 frame_time: &mut f64| {
         while let Ok(msg) = viz_rx.try_recv() {
             match msg {
                 VizMsg::RegisterFrameSinkId(sink, _, obs) => {
                     let o = obs.clone();
-                    begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
+                    begin_frames.add_client(sink, begin_frames_to(o));
                     clients.insert(sink, obs);
                     frames_submitted.entry(sink).or_insert(0);
                 }
@@ -1055,10 +1058,17 @@ window.addEventListener("load", () => {
                         local_surface_id,
                         frame,
                     } = &msg
-                        && let Some(c) = clients.get(&sink)
+                        && clients.contains_key(&sink)
                     {
                         *frames_submitted.entry(sink).or_insert(0) += 1;
-                        c.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                        viz_tells_the_browser(
+                            &viz_host,
+                            [VizHostMsg::FrameTokenChanged(
+                                sink,
+                                frame.metadata.frame_token,
+                                *local_surface_id,
+                            )],
+                        );
                     }
                     begin_frames.did_receive(sink, &msg);
                 }

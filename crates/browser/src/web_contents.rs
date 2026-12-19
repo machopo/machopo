@@ -23,9 +23,9 @@ use protocol::renderer::{
 };
 use protocol::request::{RequestFailure, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
-    AggregatedHitTestRegion, BeginFrameArgs, BeginFrameObserver, ChildProcessId, ContextProvider,
-    DisplayMsg, EmbedToken, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
-    SurfaceRange, VizMsg,
+    AggregatedHitTestRegion, ChildProcessId, ContextProvider, DisplayMsg, EmbedToken,
+    FrameSinkClient, FrameSinkId, LocalSurfaceId, ParentLocalSurfaceIdAllocator, SurfaceId,
+    SurfaceRange, VizHostMsg, VizMsg,
 };
 use protocol::{
     DevToolsFrameToken, FrameToken, LocalFrameToken, PageToken, RemoteFrameToken, TabId,
@@ -188,15 +188,21 @@ pub enum ContentsEvent {
         message: String,
     },
     /// Viz has the first frame of the tab's renderer's frame sink `sink`
-    /// (`DelegatedFrameHost::OnFirstSurfaceActivation`), from Viz's thread:
+    /// (`DelegatedFrameHost::OnFirstSurfaceActivation`; [`viz_host_event`]):
     /// the page before, shown in its place till then, may go.
     FirstFrame(FrameSinkId),
     /// Viz has activated a frame carrying `frame_token` at `local_surface_id`
-    /// from `sink` (`HostFrameSinkClient::OnFrameTokenChanged`), from Viz's
-    /// thread: visual-state waits know Viz has ingested that frame before
-    /// reading back, and interactive resize backpressure knows the in-flight
-    /// `LocalSurfaceId` has landed.
+    /// from `sink` (`HostFrameSinkClient::OnFrameTokenChanged`;
+    /// [`viz_host_event`]): visual-state waits know Viz has ingested that
+    /// frame before reading back, and interactive resize backpressure knows
+    /// the in-flight `LocalSurfaceId` has landed.
     FrameTokenChanged(FrameSinkId, u64, LocalSurfaceId),
+    /// Viz says the process of the tab's frame sink `sink` asked for more
+    /// shared images than it may have ([`viz_host_event`]): the tab posts
+    /// a [`BadMessage`](Self::BadMessage) of the renderer it has that sink
+    /// in, which ends it as one of its own would. One of a sink no longer
+    /// the tab's counts for nothing.
+    FrameSinkBadMessage(FrameSinkId),
     /// A [`WebContents::request_visual_state`] call has converged across every
     /// live unthrottled local root in the tab and Viz has accepted every
     /// participating frame (`FrameTokenMessageQueue`).
@@ -230,7 +236,7 @@ pub enum ContentsEvent {
     /// root's renderer let it go unanswered, or it wasn't sent.
     IdleFrameFailed,
     /// Viz published a fresh aggregated hit-test snapshot for the display tree
-    /// (`Display::set_hit_test_observer`).
+    /// ([`viz_host_event`]).
     HitTestRegions(Arc<[AggregatedHitTestRegion]>),
     /// Sequential focus traversal (`Tab` / `Shift+Tab`) ran past the last (or
     /// first, `reverse`) focusable element of the entire tab's frame tree:
@@ -283,6 +289,48 @@ struct NavigationClient {
 
 /// Posts an event to the UI thread, from any thread.
 type Poster = Arc<dyn Fn(ContentsEvent) + Send + Sync>;
+
+/// The frame sinks' client id of tab `tab`'s renderers: each tab's are its
+/// own, and client 0 is the browser's own (its UI's compositor).
+fn frame_sink_client_id(tab: TabId) -> u32 {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "tab ids count the tabs opened: far fewer than u32::MAX"
+    )]
+    let client_id = tab.0 + 1;
+    client_id
+}
+
+/// The tab whose renderer's frame sink `sink` is, if any.
+fn tab_of_frame_sink(sink: FrameSinkId) -> Option<TabId> {
+    sink.client_id.checked_sub(1).map(TabId)
+}
+
+/// What the embedder is to hear of `msg`, a message Viz tells the browser
+/// (`HostFrameSinkManager`, as `FrameSinkManagerClient`), and for which tab:
+/// the tab whose sink it names, which takes it on its UI thread as its own
+/// only if the sink is still one of its renderers' (Viz may tell of a sink
+/// the tab has let go). The browser's own sink has no one to hear of it.
+/// Called where Viz's way to the browser posts to the UI thread.
+pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)> {
+    match msg {
+        VizHostMsg::FirstSurfaceActivation(sink) => Some((
+            Some(tab_of_frame_sink(sink)?),
+            ContentsEvent::FirstFrame(sink),
+        )),
+        VizHostMsg::FrameTokenChanged(sink, token, local_surface_id) => Some((
+            Some(tab_of_frame_sink(sink)?),
+            ContentsEvent::FrameTokenChanged(sink, token, local_surface_id),
+        )),
+        VizHostMsg::AggregatedHitTestRegionListUpdated(regions) => {
+            Some((None, ContentsEvent::HitTestRegions(regions)))
+        }
+        VizHostMsg::BadMessage(sink) => Some((
+            Some(tab_of_frame_sink(sink)?),
+            ContentsEvent::FrameSinkBadMessage(sink),
+        )),
+    }
+}
 
 impl net::UrlLoaderClient for NavigationClient {
     fn on_receive_redirect(&mut self, redirect: RedirectInfo) {
@@ -1589,11 +1637,7 @@ impl WebContents {
         on_event: ContentsEventCallback,
     ) -> std::io::Result<Self> {
         // One frame sink per renderer instance (client 0 is the browser's own).
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "tab ids count the tabs opened: far fewer than u32::MAX"
-        )]
-        let client_id = tab.0 + 1;
+        let client_id = frame_sink_client_id(tab);
         let mut sink_ids = SequenceNumber::starting_at(1);
         let frame_sink_id = FrameSinkId {
             client_id,
@@ -2031,60 +2075,13 @@ impl WebContents {
             .collect()
     }
 
-    /// Where Viz sends this tab's renderer its `BeginFrame`s: register it
-    /// with the `BeginFrameSource` under [`frame_sink_id`](Self::frame_sink_id).
-    pub fn begin_frame_sender(&self) -> impl Fn(BeginFrameArgs) + Send + Sync + 'static {
-        self.main_handle().begin_frame_sender()
-    }
-
-    /// The same, for registering with Viz while it runs
-    /// (`VizMsg::RegisterFrameSinkId`).
-    pub fn begin_frame_observer(&self) -> BeginFrameObserver {
-        self.begin_frame_observer_for(self.main_handle(), self.main_frame_sink_id())
-    }
-
-    fn begin_frame_observer_for(
-        &self,
-        handle: &RendererHandle,
-        sink: FrameSinkId,
-    ) -> BeginFrameObserver {
-        let on_first = self.launch.on_event.clone();
-        let on_token = self.launch.on_event.clone();
-        let on_bad = self.launch.on_event.clone();
-        let tab = self.tab;
-        let renderer = handle.id();
-        BeginFrameObserver::new(handle.begin_frame_sender())
-            .with_pixels_returned(handle.pixels_returned_sender())
-            .with_context_lost(handle.context_lost_sender())
-            // As the IO thread tells of the messages it checks: Viz counts
-            // the process's shared images.
-            .with_bad_message(move || {
-                let on_event = on_bad.lock().unwrap_or_else(|e| e.into_inner());
-                on_event(
-                    Some(tab),
-                    ContentsEvent::BadMessage {
-                        renderer,
-                        reason: BadMessageReason::SharedImagesPastLimit,
-                    },
-                );
-            })
-            .with_first_frame(move || {
-                let on_event = on_first.lock().unwrap_or_else(|e| e.into_inner());
-                on_event(Some(tab), ContentsEvent::FirstFrame(sink));
-            })
-            .with_frame_token(move |token, local_surface_id| {
-                let on_event = on_token.lock().unwrap_or_else(|e| e.into_inner());
-                on_event(
-                    Some(tab),
-                    ContentsEvent::FrameTokenChanged(sink, token, local_surface_id),
-                );
-            })
-    }
-
-    /// Viz has done with the pixels of the tab's renderer's shared image
-    /// `mailbox`: for a Viz that isn't told through the observer.
-    pub fn shared_image_pixels_returned(&self, mailbox: protocol::viz::Mailbox) {
-        (self.main_handle().pixels_returned_sender())(mailbox);
+    /// The end Viz tells this tab's main renderer's compositor by
+    /// (`BeginFrame`s, pixels returned, a context lost), registered with
+    /// Viz under [`frame_sink_id`](Self::frame_sink_id)
+    /// (`VizMsg::RegisterFrameSinkId`). What Viz tells the browser of the
+    /// sink comes by Viz's own way ([`viz_host_event`]).
+    pub fn frame_sink_client(&self) -> FrameSinkClient {
+        self.main_handle().frame_sink_client()
     }
 
     /// The surface the tab's frames go to, for the embedder to show
@@ -4210,7 +4207,7 @@ impl WebContents {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             frame_sink_id,
             self.frame_sink_process(),
-            self.begin_frame_observer(),
+            self.frame_sink_client(),
         ));
         if let Some(host) = hosts.host(&new_instance) {
             let _ = host.create_local_root(init);
@@ -6286,7 +6283,7 @@ impl WebContents {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             frame_sink_id,
             handle.id().child_process_id(),
-            self.begin_frame_observer_for(&handle, frame_sink_id),
+            handle.frame_sink_client(),
         ));
         let handle = hosts
             .host(&target_instance)?
@@ -7090,6 +7087,7 @@ impl WebContents {
                 self.on_frame_token_changed(sink, token, local_surface_id);
             }
             ContentsEvent::HitTestRegions(regions) => self.set_hit_test_regions(regions),
+            ContentsEvent::FrameSinkBadMessage(sink) => self.frame_sink_bad_message(sink),
             ContentsEvent::VisualStateReady { .. }
             | ContentsEvent::VisualStateFailed { .. }
             | ContentsEvent::TestReportDelivered { .. }
@@ -7109,6 +7107,22 @@ impl WebContents {
             | ContentsEvent::NavigationRefused { .. }
             | ContentsEvent::NavigationAborted { .. }
             | ContentsEvent::CspViolation { .. } => {}
+        }
+    }
+
+    /// Viz says the process of frame sink `sink` asked for more shared
+    /// images than it may have (Chromium's `SharedImageStub` refusing, and
+    /// the GPU channel's host ending the renderer): if the sink is one of
+    /// the tab's renderers' (a local root's, current or speculative), that
+    /// renderer ends as for a bad message of its own, in every tab it is
+    /// in, which the embedder sees to. Posted, not handled here: the
+    /// embedder knows the other tabs.
+    fn frame_sink_bad_message(&self, sink: FrameSinkId) {
+        if let Some(renderer) = self.frame_tree.renderer_of_sink(sink) {
+            self.post(ContentsEvent::BadMessage {
+                renderer,
+                reason: BadMessageReason::SharedImagesPastLimit,
+            });
         }
     }
 
@@ -14142,7 +14156,7 @@ mod tests {
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             initial_sink,
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         contents.resize(Size::new(640, 480), 1.0);
 
@@ -17462,6 +17476,98 @@ mod tests {
                 .try_iter()
                 .any(|m| matches!(m, VizMsg::RegisterFrameSinkId(s, _, _) if s == next_sink))
         );
+        contents.shutdown(&mut hosts);
+    }
+
+    /// What Viz tells the browser of a sink goes to the tab whose sink it
+    /// is; of the browser's own sink, to no one; hit-test regions, to the
+    /// embedder.
+    #[test]
+    fn what_viz_tells_the_browser_goes_to_the_tab_whose_sink_it_names() {
+        let tab = TabId(7);
+        let sink = FrameSinkId {
+            client_id: frame_sink_client_id(tab),
+            sink_id: 3,
+        };
+        let id = LocalSurfaceId::default();
+        assert!(matches!(
+            viz_host_event(VizHostMsg::FirstSurfaceActivation(sink)),
+            Some((Some(t), ContentsEvent::FirstFrame(s))) if t == tab && s == sink
+        ));
+        assert!(matches!(
+            viz_host_event(VizHostMsg::FrameTokenChanged(sink, 5, id)),
+            Some((Some(t), ContentsEvent::FrameTokenChanged(s, 5, i)))
+                if t == tab && s == sink && i == id
+        ));
+        assert!(matches!(
+            viz_host_event(VizHostMsg::BadMessage(sink)),
+            Some((Some(t), ContentsEvent::FrameSinkBadMessage(s))) if t == tab && s == sink
+        ));
+        let regions: Arc<[AggregatedHitTestRegion]> = Arc::from([]);
+        assert!(matches!(
+            viz_host_event(VizHostMsg::AggregatedHitTestRegionListUpdated(regions)),
+            Some((None, ContentsEvent::HitTestRegions(_)))
+        ));
+        let browsers = FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        };
+        for msg in [
+            VizHostMsg::FirstSurfaceActivation(browsers),
+            VizHostMsg::FrameTokenChanged(browsers, 5, id),
+            VizHostMsg::BadMessage(browsers),
+        ] {
+            assert!(viz_host_event(msg).is_none());
+        }
+    }
+
+    /// Viz's bad message of a sink of the tab's ends the renderer it has
+    /// that sink in, a local root's, current or speculative; of a sink not
+    /// the tab's, nothing.
+    #[test]
+    fn a_frame_sinks_bad_message_ends_its_renderer() {
+        let (mut contents, mut hosts, events) = detached_tab(test_flags());
+        let (renderer, _, child, _) =
+            attach_same_renderer_child_local_root(&mut contents, &mut hosts);
+        let speculative = FrameSinkId {
+            client_id: 1,
+            sink_id: 3,
+        };
+        let child_root = local_frame_token();
+        let speculative_host = FrameHost::new_local_root(
+            Rc::clone(&contents.frame_tree.root_host().site_instance),
+            hosts.host_by_id(renderer).unwrap().handle_for(child_root),
+            child_root,
+            speculative,
+        );
+        let _ = contents
+            .frame_tree
+            .set_speculative_host(child, speculative_host);
+        let child_sink = FrameSinkId {
+            client_id: 1,
+            sink_id: 2,
+        };
+        let _ = events.try_iter().count();
+        for sink in [contents.main_frame_sink_id(), child_sink, speculative] {
+            contents.on_navigation_event(&mut hosts, ContentsEvent::FrameSinkBadMessage(sink));
+            let told: Vec<_> = events.try_iter().collect();
+            assert!(
+                matches!(
+                    told.as_slice(),
+                    [ContentsEvent::BadMessage {
+                        renderer: r,
+                        reason: BadMessageReason::SharedImagesPastLimit,
+                    }] if *r == renderer
+                ),
+                "{sink:?}"
+            );
+        }
+        let not_the_tabs = FrameSinkId {
+            client_id: 1,
+            sink_id: 9,
+        };
+        contents.on_navigation_event(&mut hosts, ContentsEvent::FrameSinkBadMessage(not_the_tabs));
+        assert_eq!(events.try_iter().count(), 0);
         contents.shutdown(&mut hosts);
     }
 

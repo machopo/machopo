@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
 use base::AtomicSequenceNumber;
 use browser::{ContentsEvent, NetworkContextParams, RenderProcessHosts, WebContents};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -17,6 +18,7 @@ use net::test_server::{Route, TestServer};
 use protocol::TabId;
 use protocol::input::{MouseButton, ScrollDelta};
 use protocol::renderer::{CursorType, RendererHostMsg};
+use protocol::viz::VizHostMsg;
 use protocol::viz::{
     CompositorFrameSinkMsg, CopyOutputRequest, CopyOutputResult, FrameSinkId, VizMsg,
 };
@@ -75,9 +77,8 @@ struct Window {
     frame_time: f64,
     display: Display<WgpuRenderer>,
     /// Each client, for what Viz tells it besides its `BeginFrame`s.
-    clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver>,
+    clients: HashMap<FrameSinkId, protocol::viz::FrameSinkClient>,
     /// The clients whose first frame has come, as Viz tells each once.
-    first_frames: std::collections::HashSet<FrameSinkId>,
     /// How many shared images the browser's own compositor made.
     toolbar_images: usize,
     /// Receives one signal each time Viz issues a `BeginFrame` for
@@ -129,7 +130,6 @@ impl Window {
                 BROWSER_FRAME_SINK,
             ),
             clients: HashMap::new(),
-            first_frames: std::collections::HashSet::new(),
             toolbar_images: 0,
             ui_begin_frames,
             clipboard,
@@ -306,30 +306,23 @@ impl Window {
                 self.begin_frames.remove_client(*sink);
                 self.display.remove_frame_sink(*sink);
                 self.clients.remove(sink);
-                self.first_frames.remove(sink);
             }
             VizMsg::RegisterFrameSinkId(sink, process, observer) => {
                 let observer = observer.clone();
                 self.clients.insert(*sink, observer.clone());
                 self.display.add_frame_sink(*sink, *process);
                 self.begin_frames
-                    .add_client(*sink, Box::new(move |args| observer.on_begin_frame(args)));
+                    .add_client(*sink, begin_frames_to(observer));
             }
             VizMsg::RegisterFrameSinkHierarchy { parent, child } => {
                 self.display.register_frame_sink_hierarchy(*parent, *child);
             }
             VizMsg::UnregisterFrameSinkHierarchy { parent, child } => {
-                for item in self
-                    .display
-                    .unregister_frame_sink_hierarchy(*parent, *child)
-                {
-                    if let Some(client) = self.clients.get(&item.sink) {
-                        if self.first_frames.insert(item.sink) {
-                            client.on_first_frame();
-                        }
-                        client.on_frame_token(item.frame_token, item.local_surface_id);
-                    }
-                }
+                viz_tells_the_browser(
+                    &self.host_tx,
+                    self.display
+                        .unregister_frame_sink_hierarchy(*parent, *child),
+                );
             }
             _ => {}
         }
@@ -427,7 +420,11 @@ impl Window {
                     self.toolbar_images += 1;
                 }
                 if let Some(client) = self.clients.get(&sink) {
-                    client.on_pixels_returned(mailbox);
+                    client.send(
+                        protocol::viz::CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
+                            mailbox,
+                        ),
+                    );
                 }
                 return None;
             }
@@ -450,14 +447,7 @@ impl Window {
         let activated = self
             .display
             .submit_compositor_frame(sink, local_surface_id, frame);
-        for item in activated {
-            if let Some(client) = self.clients.get(&item.sink) {
-                if self.first_frames.insert(item.sink) {
-                    client.on_first_frame();
-                }
-                client.on_frame_token(item.frame_token, item.local_surface_id);
-            }
-        }
+        viz_tells_the_browser(&self.host_tx, activated);
         Some(sink)
     }
 
@@ -612,7 +602,7 @@ impl TabFactory for TestTabs {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         Ok((contents, initial_loader))
     }
@@ -677,7 +667,7 @@ fn start_contents(
     let _ = viz.send(VizMsg::RegisterFrameSinkId(
         contents.frame_sink_id(),
         contents.frame_sink_process(),
-        contents.begin_frame_observer(),
+        contents.frame_sink_client(),
     ));
     contents
 }
@@ -3179,8 +3169,13 @@ fn top_level_resize_waits_for_tab_sync_and_fills_dark_gutter_on_deadline() {
         assert!(!window.display.draw_and_swap());
     }
     let expired = window.display.tick_deadlines();
-    assert_eq!(expired.len(), 1);
-    assert_eq!(expired[0].sink, BROWSER_FRAME_SINK);
+    assert!(
+        matches!(
+            expired.as_slice(),
+            [VizHostMsg::FrameTokenChanged(sink, ..)] if *sink == BROWSER_FRAME_SINK
+        ),
+        "{expired:?}"
+    );
     assert!(!window.display.has_pending_surfaces());
     // Read back without letting the tab frame through: right & bottom gutters are DARK!
     let copy = window.read_back();

@@ -10,9 +10,9 @@ use protocol::viz::{
     BeginFrameArgs, CompositorFrameSinkMsg, DEFAULT_BEGIN_FRAME_INTERVAL_MS, FrameSinkId,
 };
 
-/// Delivers a `BeginFrame` to one client: the browser wires it to the
-/// renderer's compositor thread (`WebContents::begin_frame_sender`), so
-/// Viz needs no renderer types.
+/// Delivers a `BeginFrame` to one client: Viz wires it to the client's end
+/// (`FrameSinkClient`, `OnBeginFrame`), which the browser made for the
+/// renderer's compositor thread, so Viz needs no renderer types.
 pub type BeginFrameClient = Box<dyn FnMut(BeginFrameArgs) + Send>;
 
 struct Client {

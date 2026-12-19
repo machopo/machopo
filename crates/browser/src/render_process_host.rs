@@ -28,8 +28,9 @@ use protocol::renderer::{
 };
 use protocol::request::{RequestIds, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
-    BeginFrameArgs, CompositorFrameSinkMsg, CompositorFrameSinkSender, ContextLostObserver,
-    ContextProvider, EmbedToken, FrameSinkId, InvalidFrameSinkMsg, ToSink, VizMsg,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender,
+    ContextLostObserver, ContextProvider, EmbedToken, FrameSinkClient, FrameSinkId,
+    InvalidFrameSinkMsg, ToSink, VizMsg,
 };
 use protocol::{
     DedicatedWorkerToken, DevToolsFrameToken, LocalFrameToken, PageToken, RemoteFrameToken,
@@ -660,49 +661,39 @@ impl RendererHandle {
         ok
     }
 
-    /// Delivers `BeginFrame`s to this local root's compositor.
-    pub fn begin_frame_sender(&self) -> impl Fn(BeginFrameArgs) + Send + Sync + 'static {
+    /// The end Viz tells this local root's compositor by, registered with
+    /// its frame sink (`VizMsg::RegisterFrameSinkId`): each message as the
+    /// compositor's own. A `BeginFrame` and pixels returned are this local
+    /// root's; a context lost is the process's, so all its local roots'
+    /// (Chromium's GPU channel, lost, is the process's).
+    pub fn frame_sink_client(&self) -> FrameSinkClient {
         let to_compositor = self.to_compositor.clone();
         let local_root = self.local_root;
-        move |args| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_compositor.send(Some(local_root), CompositorMsg::BeginFrame(args));
-        }
-    }
-
-    /// Tells the renderer's compositor, all its local roots, that Viz had
-    /// no memory for a shared image of the process's: their tiles' images
-    /// are the process's (Chromium's GPU channel, lost, is the process's).
-    pub(crate) fn context_lost_sender(&self) -> impl Fn() + Send + Sync + 'static {
-        let to_compositor = self.to_compositor.clone();
-        move || {
-            log_unsent(
-                to_compositor.send(None, CompositorMsg::ContextLost),
-                "context lost",
-            );
-        }
-    }
-
-    /// Tells this local root's compositor that Viz has done with the pixels
-    /// of its shared image `mailbox`.
-    pub(crate) fn pixels_returned_sender(
-        &self,
-    ) -> impl Fn(protocol::viz::Mailbox) + Send + Sync + 'static {
-        let to_compositor = self.to_compositor.clone();
-        let local_root = self.local_root;
-        move |mailbox| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "legacy unhandled send result"
-            )]
-            let _ = to_compositor.send(
-                Some(local_root),
-                CompositorMsg::SharedImagePixelsReturned { mailbox },
-            );
-        }
+        FrameSinkClient::new(move |msg| match msg {
+            CompositorFrameSinkClientMsg::OnBeginFrame(args) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
+                let _ = to_compositor.send(Some(local_root), CompositorMsg::BeginFrame(args));
+            }
+            CompositorFrameSinkClientMsg::SharedImagePixelsReturned(mailbox) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "legacy unhandled send result"
+                )]
+                let _ = to_compositor.send(
+                    Some(local_root),
+                    CompositorMsg::SharedImagePixelsReturned { mailbox },
+                );
+            }
+            CompositorFrameSinkClientMsg::ContextLost => {
+                log_unsent(
+                    to_compositor.send(None, CompositorMsg::ContextLost),
+                    "context lost",
+                );
+            }
+        })
     }
 
     pub(crate) fn set_file_access(&self, may: bool) {

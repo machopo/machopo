@@ -15,7 +15,7 @@
 //! - Special documents (`about:blank`, `about:srcdoc`, `data:`, sandboxed
 //!   iframes, `javascript:` URLs).
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use browser::{
@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::Size;
 use net::test_server::Route;
 use protocol::TabId;
-use protocol::viz::{CompositorFrameSinkMsg, FrameSinkId, VizMsg};
+use protocol::viz::{CompositorFrameSinkMsg, VizMsg};
 use serde_json::{Value, json};
 use viz::BeginFrameSource;
 
@@ -78,10 +78,11 @@ struct OacTab {
 impl OacTab {
     fn start(launcher: RendererLauncher) -> Self {
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+        let (events_tx, events_rx) = unbounded();
+        let viz_host = events_tx.clone();
         std::thread::spawn(move || {
             let mut begin_frames = BeginFrameSource::new();
-            let mut clients: HashMap<FrameSinkId, protocol::viz::BeginFrameObserver> =
-                HashMap::new();
+            let mut clients = HashSet::new();
             let mut frame_time = 0.0;
             loop {
                 if begin_frames.wants_begin_frame() {
@@ -95,16 +96,28 @@ impl OacTab {
                             local_surface_id,
                             frame,
                         } = msg
-                            && let Some(client) = clients.get(&sink)
+                            && clients.contains(&sink)
+                            && let Some(event) = browser::viz_host_event(
+                                protocol::viz::VizHostMsg::FrameTokenChanged(
+                                    sink,
+                                    frame.metadata.frame_token,
+                                    local_surface_id,
+                                ),
+                            )
                         {
-                            client.on_frame_token(frame.metadata.frame_token, local_surface_id);
+                            let _ = viz_host.send(event);
                         }
                     }
-                    Ok(VizMsg::RegisterFrameSinkId(sink, _, observer)) => {
-                        let bf = observer.clone();
-                        begin_frames
-                            .add_client(sink, Box::new(move |args| bf.on_begin_frame(args)));
-                        clients.insert(sink, observer);
+                    Ok(VizMsg::RegisterFrameSinkId(sink, _, client)) => {
+                        begin_frames.add_client(
+                            sink,
+                            Box::new(move |args| {
+                                client.send(
+                                    protocol::viz::CompositorFrameSinkClientMsg::OnBeginFrame(args),
+                                )
+                            }),
+                        );
+                        clients.insert(sink);
                     }
                     Ok(VizMsg::InvalidateFrameSinkId(sink)) => {
                         begin_frames.remove_client(sink);
@@ -115,7 +128,6 @@ impl OacTab {
                 }
             }
         });
-        let (events_tx, events_rx) = unbounded();
         let mut hosts = RenderProcessHosts::new();
         let mut contents = WebContents::new(
             TabId(0),
@@ -133,7 +145,7 @@ impl OacTab {
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         contents.resize(Size::new(640, 480), 1.0);
         contents.set_opens_windows(true);

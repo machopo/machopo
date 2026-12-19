@@ -109,5 +109,5 @@ pub use web_contents::{
     BlockedPopup, ContentsEvent, ContentsEventCallback, FrameTarget, InitiatedElsewhere,
     InitiatorState, MAX_BLOCKED_POPUPS, MAX_RESIZE_BACKPRESSURE_FRAMES, MAX_TITLE_CHARS,
     NavigationStarted, NewWindowParams, OpenUrlParams, Peers, StorageAccessPromptResponse,
-    WebContents,
+    WebContents, viz_host_event,
 };

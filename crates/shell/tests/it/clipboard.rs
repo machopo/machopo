@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use crate::site_per_process::begin_frames_to;
 use browser::{
     ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags, WebContents,
 };
@@ -18,7 +19,7 @@ use gfx::Size;
 use protocol::TabId;
 use protocol::input::{ClipboardToken, InputEvent, KeyboardEvent, Modifiers};
 use protocol::renderer::{ClipboardPayload, MAX_CLIPBOARD_INLINE_BYTES, RendererHostMsg};
-use protocol::viz::{BeginFrameObserver, CompositorFrameSinkMsg, FrameSinkId, VizMsg};
+use protocol::viz::{CompositorFrameSinkMsg, FrameSinkClient, FrameSinkId, VizMsg};
 use protocol::webdriver::{WebDriverCommand, WebDriverValue};
 use shell::browser_view::BrowserView;
 use ui::Clipboard;
@@ -73,7 +74,7 @@ struct ClipboardHarness {
     host: Receiver<(Option<TabId>, ContentsEvent)>,
     viz: Receiver<VizMsg>,
     begin_frames: BeginFrameSource,
-    clients: HashMap<FrameSinkId, BeginFrameObserver>,
+    clients: HashMap<FrameSinkId, FrameSinkClient>,
     clipboard: TrackedClipboard,
     next_wd_id: u64,
     frame_time: f64,
@@ -126,7 +127,7 @@ impl ClipboardHarness {
         let _ = viz_tx.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         let clipboard = TrackedClipboard::default();
         let mut view = BrowserView::new(contents, hosts, viz_tx, true, Box::new(clipboard.clone()));
@@ -152,8 +153,7 @@ impl ClipboardHarness {
                 VizMsg::RegisterFrameSinkId(sink, _, observer) => {
                     let obs = observer.clone();
                     self.clients.insert(sink, observer);
-                    self.begin_frames
-                        .add_client(sink, Box::new(move |args| obs.on_begin_frame(args)));
+                    self.begin_frames.add_client(sink, begin_frames_to(obs));
                 }
                 VizMsg::InvalidateFrameSinkId(sink) => {
                     self.begin_frames.remove_client(sink);
@@ -164,7 +164,11 @@ impl ClipboardHarness {
                     if let CompositorFrameSinkMsg::CreateSharedImage { mailbox, .. } = *sink_msg
                         && let Some(client) = self.clients.get(&sink)
                     {
-                        client.on_pixels_returned(mailbox);
+                        client.send(
+                            protocol::viz::CompositorFrameSinkClientMsg::SharedImagePixelsReturned(
+                                mailbox,
+                            ),
+                        );
                     }
                 }
                 _ => {}

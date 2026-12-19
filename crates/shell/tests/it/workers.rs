@@ -10,10 +10,12 @@
 //! module worker's graph its thread fetches, run once it is all there; a
 //! worker's `import()` too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
 use net::test_server::{Route, TestServer};
+use protocol::viz::VizHostMsg;
 use shell::headless;
 
 /// What the page `body` (a script, with `worker(source, options)` making a
@@ -1174,7 +1176,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
                 contents.frame_sink_process(),
-                contents.begin_frame_observer(),
+                contents.frame_sink_client(),
             ));
             Ok(contents)
         }
@@ -1203,7 +1205,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
                 contents.frame_sink_process(),
-                contents.begin_frame_observer(),
+                contents.frame_sink_client(),
             ));
             Ok((contents, initial_loader))
         }
@@ -1353,6 +1355,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
 
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
+    let viz_host = host_tx.clone();
     let partition = StoragePartition::new(
         &Profile::in_memory(),
         NetworkContextParams {
@@ -1389,49 +1392,65 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
     let mut view = BrowserView::new(first, hosts, viz_tx, true, Box::new(NoClip));
     view.set_tab_factory(Box::new(factory));
     view.resize(Size::new(640, 480), 1.0);
-    let mut begin_frames = BeginFrameSource::new();
-    let mut clients = HashMap::new();
-    let mut frame_time = 0.0;
+    /// Viz, faked: `BeginFrame`s to each registered sink, and each frame's
+    /// token told to the browser.
+    struct FakeViz {
+        rx: Receiver<VizMsg>,
+        host: Sender<(Option<TabId>, ContentsEvent)>,
+        begin_frames: BeginFrameSource,
+        sinks: HashSet<protocol::viz::FrameSinkId>,
+        frame_time: f64,
+    }
+    let mut viz = FakeViz {
+        rx: viz_rx,
+        host: viz_host,
+        begin_frames: BeginFrameSource::new(),
+        sinks: HashSet::new(),
+        frame_time: 0.0,
+    };
 
     fn pump_until(
         view: &mut BrowserView,
-        viz_rx: &Receiver<VizMsg>,
+        viz: &mut FakeViz,
         host_rx: &Receiver<(Option<TabId>, ContentsEvent)>,
-        begin_frames: &mut BeginFrameSource,
-        clients: &mut HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
-        frame_time: &mut f64,
         mut cond: impl FnMut(&BrowserView) -> bool,
     ) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !cond(view) {
-            while let Ok(msg) = viz_rx.try_recv() {
+            while let Ok(msg) = viz.rx.try_recv() {
                 match msg {
-                    VizMsg::RegisterFrameSinkId(sink, _, obs) => {
-                        let o = obs.clone();
-                        begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
-                        clients.insert(sink, obs);
+                    VizMsg::RegisterFrameSinkId(sink, _, client) => {
+                        viz.begin_frames.add_client(sink, begin_frames_to(client));
+                        viz.sinks.insert(sink);
                     }
                     VizMsg::InvalidateFrameSinkId(sink) => {
-                        begin_frames.remove_client(sink);
-                        clients.remove(&sink);
+                        viz.begin_frames.remove_client(sink);
+                        viz.sinks.remove(&sink);
                     }
                     VizMsg::FrameSink(sink, msg) => {
                         if let protocol::viz::CompositorFrameSinkMsg::SubmitCompositorFrame {
                             local_surface_id,
                             frame,
                         } = &msg
-                            && let Some(c) = clients.get(&sink)
+                            && viz.sinks.contains(&sink)
                         {
-                            c.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                            viz_tells_the_browser(
+                                &viz.host,
+                                [VizHostMsg::FrameTokenChanged(
+                                    sink,
+                                    frame.metadata.frame_token,
+                                    *local_surface_id,
+                                )],
+                            );
                         }
-                        begin_frames.did_receive(sink, &msg);
+                        viz.begin_frames.did_receive(sink, &msg);
                     }
                     _ => {}
                 }
             }
-            if begin_frames.wants_begin_frame() {
-                begin_frames.issue(*frame_time);
-                *frame_time += 1000.0 / 60.0;
+            if viz.begin_frames.wants_begin_frame() {
+                viz.begin_frames.issue(viz.frame_time);
+                viz.frame_time += 1000.0 / 60.0;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             assert!(
@@ -1448,15 +1467,9 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
 
     // Tab 1 launches TWO differently named SharedWorkers on origin A -> shares ONE worker-only host (1 tab + 1 worker = 2 hosts).
     view.navigate(&server_a.url("/tab1"));
-    pump_until(
-        &mut view,
-        &viz_rx,
-        &host_rx,
-        &mut begin_frames,
-        &mut clients,
-        &mut frame_time,
-        |v| v.contents(TabId(0)).map(WebContents::title) == Some("t1:relayed:sw2-ok"),
-    );
+    pump_until(&mut view, &mut viz, &host_rx, |v| {
+        v.contents(TabId(0)).map(WebContents::title) == Some("t1:relayed:sw2-ok")
+    });
     // Closing `w.port` in Tab 1 must NOT terminate the SharedWorker!
     assert_eq!(
         view.hosts().host_count(),
@@ -1466,15 +1479,9 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
 
     // Tab 2 on origin A connects to the same SharedWorker, increments count to 2, and receives relayed port messages in order.
     let tab2 = view.open_tab(&server_a.url("/tab2"), false).expect("tab 2");
-    pump_until(
-        &mut view,
-        &viz_rx,
-        &host_rx,
-        &mut begin_frames,
-        &mut clients,
-        &mut frame_time,
-        |v| v.contents(tab2).map(WebContents::title) == Some("t2:c=2:p1,p2,p3"),
-    );
+    pump_until(&mut view, &mut viz, &host_rx, |v| {
+        v.contents(tab2).map(WebContents::title) == Some("t2:c=2:p1,p2,p3")
+    });
     assert_eq!(
         view.hosts().host_count(),
         3,
@@ -1493,27 +1500,15 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
     let tab3 = view
         .open_tab(&server_a.url("/tab2-check"), false)
         .expect("tab 3");
-    pump_until(
-        &mut view,
-        &viz_rx,
-        &host_rx,
-        &mut begin_frames,
-        &mut clients,
-        &mut frame_time,
-        |v| v.contents(tab3).map(WebContents::title) == Some("t2b:c=3"),
-    );
+    pump_until(&mut view, &mut viz, &host_rx, |v| {
+        v.contents(tab3).map(WebContents::title) == Some("t2b:c=3")
+    });
 
     // Different origin B gets its own worker-only host.
     let tab_b = view.open_tab(&server_b.url("/page"), false).expect("tab b");
-    pump_until(
-        &mut view,
-        &viz_rx,
-        &host_rx,
-        &mut begin_frames,
-        &mut clients,
-        &mut frame_time,
-        |v| v.contents(tab_b).map(WebContents::title) == Some("tb:b-ok"),
-    );
+    pump_until(&mut view, &mut viz, &host_rx, |v| {
+        v.contents(tab_b).map(WebContents::title) == Some("tb:b-ok")
+    });
     assert_eq!(
         view.hosts().host_count(),
         5,
@@ -1524,15 +1519,9 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
     assert!(view.close(tab3));
     assert!(view.activate(tab2));
     view.navigate(&server_a.url("/blank"));
-    pump_until(
-        &mut view,
-        &viz_rx,
-        &host_rx,
-        &mut begin_frames,
-        &mut clients,
-        &mut frame_time,
-        |v| v.contents(tab2).map(WebContents::title) == Some("blank"),
-    );
+    pump_until(&mut view, &mut viz, &host_rx, |v| {
+        v.contents(tab2).map(WebContents::title) == Some("blank")
+    });
     assert_eq!(
         view.hosts().host_count(),
         3,
@@ -1543,15 +1532,9 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
     // tab report `crossOriginIsolated === true` and share ONE isolated
     // worker-only host, separate from an `unsafe-none` SharedWorker.
     view.navigate(&server_a.url("/tab-coi"));
-    pump_until(
-        &mut view,
-        &viz_rx,
-        &host_rx,
-        &mut begin_frames,
-        &mut clients,
-        &mut frame_time,
-        |v| v.contents(tab2).map(WebContents::title) == Some("coi1:true,coi2:true"),
-    );
+    pump_until(&mut view, &mut viz, &host_rx, |v| {
+        v.contents(tab2).map(WebContents::title) == Some("coi1:true,coi2:true")
+    });
     assert_eq!(
         view.hosts().host_count(),
         4,
@@ -2014,7 +1997,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
             let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
                 contents.frame_sink_id(),
                 contents.frame_sink_process(),
-                contents.begin_frame_observer(),
+                contents.frame_sink_client(),
             ));
             Ok(contents)
         }
@@ -2079,6 +2062,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
 
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
+    let viz_host = host_tx.clone();
     let partition = StoragePartition::new(
         &Profile::in_memory(),
         NetworkContextParams {
@@ -2124,7 +2108,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
     let pump_once =
         |view: &mut BrowserView,
          begin_frames: &mut BeginFrameSource,
-         clients: &mut HashMap<protocol::viz::FrameSinkId, protocol::viz::BeginFrameObserver>,
+         clients: &mut HashMap<protocol::viz::FrameSinkId, protocol::viz::FrameSinkClient>,
          sink_needs: &mut HashMap<protocol::viz::FrameSinkId, bool>,
          frame_time: &mut f64,
          wait: Duration| {
@@ -2132,7 +2116,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
                 match msg {
                     VizMsg::RegisterFrameSinkId(sink, _, obs) => {
                         let o = obs.clone();
-                        begin_frames.add_client(sink, Box::new(move |a| o.on_begin_frame(a)));
+                        begin_frames.add_client(sink, begin_frames_to(o));
                         clients.insert(sink, obs);
                         sink_needs.insert(sink, false);
                     }
@@ -2149,9 +2133,16 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
                             local_surface_id,
                             frame,
                         } = &msg
-                            && let Some(c) = clients.get(&sink)
+                            && clients.contains_key(&sink)
                         {
-                            c.on_frame_token(frame.metadata.frame_token, *local_surface_id);
+                            viz_tells_the_browser(
+                                &viz_host,
+                                [VizHostMsg::FrameTokenChanged(
+                                    sink,
+                                    frame.metadata.frame_token,
+                                    *local_surface_id,
+                                )],
+                            );
                         }
                         begin_frames.did_receive(sink, &msg);
                     }

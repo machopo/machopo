@@ -25,7 +25,10 @@ use protocol::renderer::{
     MAX_CLIPBOARD_INLINE_BYTES, MAX_CLIPBOARD_TOTAL_BYTES, OpenedStorageArea, RendererHostMsg,
     RendererMsg, Routed, TextInputState,
 };
-use protocol::viz::{BeginFrameArgs, CompositorFrameSinkMsg, FrameSinkId, ToSink, VizMsg};
+use protocol::viz::{
+    AggregatedHitTestRegion, BeginFrameArgs, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
+    FrameSinkId, HitTestFlags, LocalSurfaceId, Mailbox, ToSink, VizHostMsg, VizMsg,
+};
 use protocol::webdriver::WebDriverCommand;
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -66,8 +69,56 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     // Compositor -> Browser IO thread -> Viz.
     crosses_wire::<ToSink>();
     crosses_wire::<CompositorFrameSinkMsg>();
+    // Viz -> the client, by the client's end.
+    crosses_wire::<CompositorFrameSinkClientMsg>();
+    // Viz -> browser.
+    crosses::<VizHostMsg>();
     // In-process browser <-> Viz queue (holds `#[serde(skip)]` callbacks).
     crosses::<VizMsg>();
+}
+
+/// `value`, encoded as a message is and decoded again.
+fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {
+    let mut wire = Vec::new();
+    ipc::codec::encode(value, &mut ipc::codec::NoRegions, &mut wire).unwrap();
+    ipc::codec::decode(&wire, &mut ipc::codec::NoRegions).unwrap()
+}
+
+#[test]
+fn what_viz_tells_the_client_and_the_browser_round_trips() {
+    let sink = FrameSinkId {
+        client_id: 3,
+        sink_id: 7,
+    };
+    let local_surface_id = LocalSurfaceId::default();
+    for msg in [
+        CompositorFrameSinkClientMsg::OnBeginFrame(BeginFrameArgs {
+            sequence: 9,
+            frame_time: 16.5,
+            interval_ms: 8.25,
+        }),
+        CompositorFrameSinkClientMsg::SharedImagePixelsReturned(Mailbox(11)),
+        CompositorFrameSinkClientMsg::ContextLost,
+    ] {
+        assert_eq!(round_trip(&msg), msg);
+    }
+    let region = AggregatedHitTestRegion {
+        frame_sink_id: sink,
+        flags: HitTestFlags::MINE,
+        rect: gfx::RectF::new(1.0, 2.0, 30.0, 40.0),
+        child_count: 0,
+        transform: gfx::Transform::IDENTITY,
+        device_scale_factor: 2.0,
+        sorting_context_id: 0,
+    };
+    for msg in [
+        VizHostMsg::FirstSurfaceActivation(sink),
+        VizHostMsg::FrameTokenChanged(sink, 42, local_surface_id),
+        VizHostMsg::AggregatedHitTestRegionListUpdated(std::sync::Arc::from([region, region])),
+        VizHostMsg::BadMessage(sink),
+    ] {
+        assert_eq!(round_trip(&msg), msg);
+    }
 }
 
 #[test]

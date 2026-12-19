@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use browser::{
-    ContentsEvent, ContentsEventCallback, NetworkContextParams, RenderProcessHosts, RendererFlags,
+    ContentsEventCallback, NetworkContextParams, RenderProcessHosts, RendererFlags,
     StoragePartition, WebContents,
 };
 use crossbeam_channel::Sender;
@@ -169,17 +169,21 @@ impl BrowserWindow {
         // The browser's own frame is the root; it embeds the active tab's.
         // Each tab's renderer asks Viz for `BeginFrame`s; the browser's UI
         // subscribes to `BeginFrame`s while coalescing interactive resizes and
-        // submits immediately for other UI updates.
-        let on_hit_test = Arc::clone(&tabs.on_message);
+        // submits immediately for other UI updates. What Viz tells the
+        // browser goes to the UI thread, to the tab whose sink it names
+        // (`HostFrameSinkManager`, on Chromium's UI thread too).
+        let viz_host = Arc::clone(&tabs.on_message);
         let viz_thread = viz::spawn_viz_compositor_thread_with_vsync(
             viz_rx,
             BROWSER_FRAME_SINK,
             viz::BeginFrameSource::new(),
             shared_image_limits,
-            Some(Arc::new(move |regions| {
-                let on_message = on_hit_test.lock().unwrap_or_else(|e| e.into_inner());
-                on_message(None, ContentsEvent::HitTestRegions(regions));
-            })),
+            Arc::new(move |msg| {
+                if let Some((tab, event)) = browser::viz_host_event(msg) {
+                    let on_message = viz_host.lock().unwrap_or_else(|e| e.into_inner());
+                    on_message(tab, event);
+                }
+            }),
             vsync,
             make_renderer,
         )
@@ -462,7 +466,7 @@ impl TabFactory for WindowTabs {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         Ok(contents)
     }
@@ -496,7 +500,7 @@ impl TabFactory for WindowTabs {
         let _ = self.viz.send(VizMsg::RegisterFrameSinkId(
             contents.frame_sink_id(),
             contents.frame_sink_process(),
-            contents.begin_frame_observer(),
+            contents.frame_sink_client(),
         ));
         Ok((contents, initial_loader))
     }

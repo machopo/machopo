@@ -298,28 +298,18 @@ PROTOCOL_ALLOWED = {
     },
     "crates/protocol/src/viz.rs": {
         # Between the browser and Viz, which stays in the browser process.
-        "#[serde(skip)]": "`CopyOutputRequest`'s and `BeginFrameObserver`'s callbacks",
+        "#[serde(skip)]": "`CopyOutputRequest`'s callback and the client's end, `FrameSinkClient`",
         "fn add_context_lost_observer(&self, observer: Weak<dyn ContextLostObserver>);":
             "the browser's `ContextProvider`, which a renderer has none of",
         "callback: Option<Arc<dyn Fn(Option<CopyOutputResult>) + Send + Sync>>,": "browser and Viz",
         "pub fn new(callback: impl Fn(Option<CopyOutputResult>) + Send + Sync + 'static) -> Self {":
             "browser and Viz",
-        "send: Option<Arc<dyn Fn(BeginFrameArgs) + Send + Sync>>,": "browser and Viz",
-        "pub fn new(send: impl Fn(BeginFrameArgs) + Send + Sync + 'static) -> Self {":
-            "browser and Viz",
-        "pixels_returned: Option<Arc<dyn Fn(Mailbox) + Send + Sync>>,": "browser and Viz",
-        "returned: impl Fn(Mailbox) + Send + Sync + 'static,": "browser and Viz",
-        "first_frame: Option<Arc<dyn Fn() + Send + Sync>>,": "browser and Viz",
-        "pub fn with_first_frame(mut self, first: impl Fn() + Send + Sync + 'static) -> Self {":
-            "browser and Viz",
-        "frame_token: Option<Arc<dyn Fn(u64, LocalSurfaceId) + Send + Sync>>,": "browser and Viz",
-        "on_token: impl Fn(u64, LocalSurfaceId) + Send + Sync + 'static,": "browser and Viz",
-        "context_lost: Option<Arc<dyn Fn() + Send + Sync>>,": "browser and Viz",
-        "pub fn with_context_lost(mut self, lost: impl Fn() + Send + Sync + 'static) -> Self {":
-            "browser and Viz",
-        "bad_message: Option<Arc<dyn Fn() + Send + Sync>>,": "browser and Viz",
-        "pub fn with_bad_message(mut self, bad: impl Fn() + Send + Sync + 'static) -> Self {":
-            "browser and Viz",
+        # A client's end within the browser process; a channel's end once
+        # Viz is in a process of its own.
+        "send: Option<Arc<dyn Fn(CompositorFrameSinkClientMsg) + Send + Sync>>,":
+            "the client's end within the browser process",
+        "pub fn new(send: impl Fn(CompositorFrameSinkClientMsg) + Send + Sync + 'static) -> Self {":
+            "the client's end within the browser process",
     },
     "crates/protocol/src/prescan.rs": {
         "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":
@@ -492,7 +482,8 @@ PROTOCOL_NO_MAX_WIRE_LEN_ALLOWED = {
     "crates/protocol/src/viz.rs": {
         "DisplayMsg": "in-process browser -> Viz control messages",
         "CopyOutputRequest": "in-process browser -> Viz callback request",
-        "BeginFrameObserver": "in-process browser -> Viz observer callbacks",
+        "FrameSinkClient": "a client's end within the browser process, handed to Viz",
+        "VizHostMsg": "in-process Viz -> browser; bounded once it crosses a process",
         "CopyOutputResult": "in-process Viz -> browser screenshot pixels",
         "VizMsg": "in-process browser <-> Viz thread queue",
     },

@@ -145,11 +145,11 @@ Chromium 跨 process 只支援 RGBA；因為那一次複製很貴，Viz 那一�
 | thread 模式的成本 | 每則多查一次表（一把沒有人搶的鎖） | 和現在一樣 | 和現在一樣 |
 | GPU process 那一份 | 給 client 的那一類改走 renderer 的通道，照 sink 屬於哪個 process 選通道 | 端點跟著訊息走（RFC 0246 的那種值），renderer 重開時要重發 | 那時候才第一次知道哪裡過不了 process |
 
-2026-12-19 確認：A，連同下面兩點（`README.md` 的已決定的事項第 1 條）。machopo 的 `ipc` 是一對 process 一條通道、訊息帶目的地，A 和它同一個形狀；B 是把 Mojo 的「每個介面一條 pipe」搬過來，`ipc` 沒有這個東西。C 等於不做這一份。
+2026-12-19 確認：A，連同下面兩點（`README.md` 的已決定的事項第 1 條）。第 1 階段開始時改過：給 client 的那一類改成 B 的形狀（見下面「第 1 階段：host 的形狀」），A 留給給 Browser 的那一類。machopo 的 `ipc` 是一對 process 一條通道、訊息帶目的地，A 和它同一個形狀；B 是把 Mojo 的「每個介面一條 pipe」搬過來，`ipc` 沒有這個東西。C 等於不做這一份。
 
 A 裡面再分一件事：往外的訊息是一個 enum，還是照 Chromium 分成「給 host 的」和「給 client 的」兩個型別。分兩個（`README.md` 的「詳細設計」）：GPU process 那一份裡，給 client 的那一類會直接從 GPU process 到 renderer（RFC 0245 的已決定的事項第 3 條），不經過 Browser，現在就分開，那時候搬的是一整個型別。
 
-thread 模式下分送在哪條 thread 上做：在送的那條 thread 上（Viz 的兩條 thread 直接呼叫 host 的入口），和現在的 closure 一樣，`BeginFrame` 不多繞一條 thread。另一個做法是放進佇列、由 Browser 的 UI thread 或 IO thread 取：`BeginFrame` 會被那條 thread 正在做的事擋住，不選。
+thread 模式下分送在哪條 thread 上做：原本定在送的那條 thread 上（Viz 的兩條 thread 直接呼叫 host 的入口），和現在的 closure 一樣，`BeginFrame` 不多繞一條 thread；放進佇列、由 Browser 的 UI thread 或 IO thread 取，`BeginFrame` 會被那條 thread 正在做的事擋住，不選。第 1 階段開始時改了：在送的那條 thread 上查，表就要給三條 thread 共用、要一把鎖；改成給 client 的不查表（Viz 拿著端點），給 Browser 的在 UI thread 上查（見下面）。
 
 ### 2. `CopyOutput` 的像素
 
@@ -185,7 +185,7 @@ request 的號碼由 Browser 編；callback 留在 Browser 的表裡，Viz 只�
 | `vsync` 的物件 | GPU process 那一份 | 「VSync 的來源在哪一個 process」 |
 | `viz_platform` 的視窗函式 | 不用動 | 視窗是 Browser 的 |
 | headless 和測試自己跑的 `Display` | 跟著改介面，留在同一個 process | thread 模式一直留著（RFC 0245 的已決定的事項第 4 條）；headless 的 process 模式是那一份的範圍 |
-| automation 的 callback 在 Viz 的 thread 上編 PNG | 這一份不動 | 改成訊息之後它在 host 的入口被呼叫，thread 模式下還是 Viz 的 thread；過 process 之後是 Browser 的 IO thread，那一份要把它移開 |
+| automation 的 callback 在 Viz 的 thread 上編 PNG | 這一份不動 → 第 2 階段開始前定 | 原本的理由：改成訊息之後它在 host 的入口被呼叫，thread 模式下還是 Viz 的 thread。第 1 階段把給 Browser 的訊息改到 UI thread 上分送之後不再成立（見下面「第 1 階段：host 的形狀」最後） |
 
 ### 4. child 的種類放在哪裡
 
@@ -213,12 +213,37 @@ request 的號碼由 Browser 編；callback 留在 Browser 的表裡，Viz 只�
 
 B 比 A 多抓到的只有「有程式假設 Viz 說完、Browser 當場就處理了」；GPU process 做完之後預設的跑法就是真的過 process，每次執行都會碰到。
 
+## 第 1 階段：host 的形狀
+
+2026-12-19 確認：D（`README.md` 的已決定的事項第 6 條）。第 1 條原本的做法是 A。
+
+限制：給 client 的訊息在 Viz 的兩條 thread 上產生（`BeginFrame`、context lost 在 `VizCompositorThread`；像素還回來在 `CrGpuMain`，上傳完），登記和作廢在 UI thread 上。
+
+| | A：一張表，Browser 這一側共用 | B：兩張表 | C：Browser 的分送物件交給 Viz 的 thread | D：給 client 的端點交給 Viz，給 Browser 的在 UI thread 上查 |
+| --- | --- | --- | --- | --- |
+| 做法 | host 一張表（`RwLock`），Viz 的 thread 送的時候查，UI thread 登記和作廢時寫 | 給 Browser 的丟到 UI thread 在那裡查；給 client 的另一張表照 process 查，Viz 的 thread 讀 | Browser 的 host 整個由 `VizCompositorThread` 擁有，登記走另一條 Browser 自己的佇列 | `RegisterFrameSinkId` 帶 client 的端點，Viz 的表擁有它、`CrGpuMain` 在工作裡拿複製；給 Browser 的丟到 UI thread，表只在那裡 |
+| 鎖 | 一把，在每個 `BeginFrame` 的路上 | 給 client 的那張一把 | 沒有 | 沒有 |
+| 先後 | host 的方法保證 | 同 A | 另一條佇列和 `VizMsg` 的先後要另外保證 | 同一條佇列（和現在一樣） |
+| GPU process 那一份 | 表改由 IO thread 查，鎖還在 | 給 client 的那張拿掉 | 分送物件搬到 Browser 的 IO thread，登記的佇列跟著改 | 端點換成 channel end；UI thread 上的表不動 |
+| 能不能序列化 | 能 | 能 | 能（分送物件不在訊息裡） | 端點不能，`protocol::viz` 留一項例外 |
+
+- **A 不選**：鎖的成本很小（`progress.md` 的「做過的檢查」），但 `CLAUDE.md` 的約定是擁有權先設計好、執行時的檢查不放在熱路徑上，而現在的程式已經是不用鎖的擁有方式：`VizCompositorThread` 自己的 `clients` 表（`crates/viz/src/thread.rs`），`CrGpuMain` 在 `CreateSharedImage` 的工作裡拿那一筆的複製（`observer: clients.get(&sink).cloned()`）。
+- **C 的一條缺點寫錯過**：提出時寫的是「`CrGpuMain` 也要一份，得再一份表要同步或繞回 `VizCompositorThread`」。其實 C 也能照現在的做法在工作裡帶那一筆的複製，兩個問題都不會有；C 和 D 在這點上一樣。C 不選是因為表裡的另外三列。
+- **Chromium**（2026-12-19 的 main，寫 RFC 的人自己讀的）：`HostFrameSinkManager` 的標頭寫明「to be used from the UI thread」，`OnFirstSurfaceActivation`、`OnFrameTokenChanged` 查 `frame_sink_data_map_`，查不到就不理；`HostFrameSinkManager::CreateFrameSink` 把 renderer 給的 `PendingRemote<CompositorFrameSinkClient>` 原樣交給 Viz 的 `CreateCompositorFrameSink`；`CompositorFrameSinkImpl` 拿著 `Remote<CompositorFrameSinkClient>`，`CompositorFrameSinkSupport` 直接呼叫 `client_->OnBeginFrame`、`ReclaimResources`、`DidReceiveCompositorFrameAck`。每一則還是經過 mojo：ipcz 的 `Router` 在 `router.cc` 裡用了 36 次 `absl::MutexLock`，鎖在 pipe 裡面，不在表上。
+- **`CrGpuMain` 的複製**：現在每上傳一塊 tile 複製一次 `BeginFrameObserver`（六個 `Option<Arc<dyn Fn>>`），之後是一個端點：包著 `CompositorSender`（同一個 process 的是 crossbeam 的 `Sender`，自己一個 process 的是 `ChannelLink`，即 `Link(Arc<Inner>)`）。工作還在 `CrGpuMain` 上時 sink 被作廢，手上的複製照樣把像素還給 renderer，和現在一樣。
+
+**做的時候改的**（2026-12-20，`README.md` 的已決定的事項第 8 條）：D 的「給 Browser 的在 UI thread 上查表」裡，sink 的表沒有做：給 Browser 的訊息照 sink 的號碼（`client_id = 分頁的號碼 + 1`）算出分頁，分頁的 frame tree 本來就記著哪些 sink 是它的、屬於哪個 renderer。UI thread 上的表只剩第 2 階段的截圖的 callback、context lost 的 observer 和 `GpuInfo`。
+
+**跟著出現、第 2 階段開始前要定的**：截圖的結果是給 Browser 的訊息，改在 UI thread 上分送之後，automation 的 callback（`crates/shell/src/automation_session.rs` 的兩處：裁切、編 PNG、base64）會在 UI thread 上跑，現在是在 `CrGpuMain` 上。headless 的兩處（`crates/shell/src/headless.rs`）只把結果存起來。
+
+**第 2 件：「第一次 activation」由誰判斷**（2026-12-19 確認：`Display` 判斷，`README.md` 的已決定的事項第 7 條）。現在每個驅動 Viz 的地方各自留一個 `first_frames` 集合（`grep -rn first_frames crates`：`crates/viz/src/thread.rs`、`crates/shell/src/headless.rs`、`shell` 的三個測試檔）；這一份這些地方都要改，改成轉交 `Display` 回傳的訊息，比各自翻譯少一份重複。
+
 ## 行為上會不一樣的地方
 
 設計的目標是行為不變，下面這兩處照設計會有差別，都不該看得出來，實作時各寫一個測試：
 
-- **Browser 已經作廢的 sink**：現在 Viz 處理到 `InvalidateFrameSinkId` 之前還會呼叫那個 sink 的 closure（`BeginFrame` 寫給已經不要的 local root、`FirstFrame` 給 UI thread）。改成表之後，Browser 送出作廢時就拿掉那一筆，之後到的訊息在入口丟掉。
-- **不認得的號碼**：訊息裡的 `FrameSinkId` 或 request 的號碼表裡沒有時丟掉，不 panic。thread 模式下這只會是上面那種先後；GPU process 之後這是 Browser 不信任的輸入（RFC 0245 的已決定的事項第 5 條），入口現在就照那樣寫。
+- **Browser 已經作廢的 sink**：現在 Viz 處理到 `InvalidateFrameSinkId` 之前還會呼叫那個 sink 的 closure（`BeginFrame` 寫給已經不要的 local root、`FirstFrame` 給 UI thread）。原本的設計是改成表之後，Browser 送出作廢時就拿掉那一筆，之後到的給 Browser 的訊息在入口丟掉。sink 的表沒有做（第 8 條）：之後到的照舊到分頁，分頁照現在的檢查不理不是它的 sink 的，和現在一樣。給 client 的也照舊：Viz 處理到作廢之前還會經過端點送（第 1 階段的 D）。
+- **不認得的號碼**：訊息裡的 `FrameSinkId` 不是任何分頁的、或 request 的號碼表裡沒有時丟掉，不 panic。thread 模式下這只會是上面那種先後；GPU process 之後這是 Browser 不信任的輸入（RFC 0245 的已決定的事項第 5 條），入口現在就照那樣寫。
 
 ## 沒確認的
 
@@ -228,6 +253,6 @@ B 比 A 多抓到的只有「有程式假設 Viz 說完、Browser 當場就處�
 
 ## 參考資料
 
-- Chromium（main，2026-12-19）：`services/viz/public/mojom/compositing/copy_output_request.mojom`、`copy_output_result.mojom`、`bitmap_in_shared_memory.mojom`、`compositor_frame_sink.mojom`；`services/viz/public/cpp/compositing/copy_output_request_mojom_traits.cc`、`bitmap_in_shared_memory_mojom_traits.cc`；`services/viz/privileged/mojom/compositing/frame_sink_manager.mojom`、`display_private.mojom`；`services/viz/privileged/mojom/gl/gpu_service.mojom`；`components/viz/common/frame_sinks/copy_output_request.cc`；`components/viz/host/host_frame_sink_manager.cc`；`components/viz/service/hit_test/hit_test_aggregator.cc`；`mojo/public/cpp/bindings/README.md`；`content/browser/gpu/gpu_process_host.cc`、`gpu_main_thread_factory.cc`；`content/gpu/in_process_gpu_thread.cc`；`content/public/common/content_switches.cc`、`process_type.h`；`content/browser/child_process_launcher.h`、`child_process_launcher_helper.h`、`browser_child_process_host_impl.h`；`content/browser/worker_host/shared_worker_service_impl.cc`；`content/browser/renderer_host/debug_urls.cc`。
+- Chromium（main，2026-12-19）：`services/viz/public/mojom/compositing/copy_output_request.mojom`、`copy_output_result.mojom`、`bitmap_in_shared_memory.mojom`、`compositor_frame_sink.mojom`；`services/viz/public/cpp/compositing/copy_output_request_mojom_traits.cc`、`bitmap_in_shared_memory_mojom_traits.cc`；`services/viz/privileged/mojom/compositing/frame_sink_manager.mojom`、`display_private.mojom`；`services/viz/privileged/mojom/gl/gpu_service.mojom`；`components/viz/common/frame_sinks/copy_output_request.cc`；`components/viz/host/host_frame_sink_manager.h`、`host_frame_sink_manager.cc`；`components/viz/service/frame_sinks/compositor_frame_sink_impl.h`、`compositor_frame_sink_support.cc`；`third_party/ipcz/src/ipcz/router.cc`；`components/viz/service/hit_test/hit_test_aggregator.cc`；`mojo/public/cpp/bindings/README.md`；`content/browser/gpu/gpu_process_host.cc`、`gpu_main_thread_factory.cc`；`content/gpu/in_process_gpu_thread.cc`；`content/public/common/content_switches.cc`、`process_type.h`；`content/browser/child_process_launcher.h`、`child_process_launcher_helper.h`、`browser_child_process_host_impl.h`；`content/browser/worker_host/shared_worker_service_impl.cc`；`content/browser/renderer_host/debug_urls.cc`。
 - Firefox（main，2026-12-19）：`gfx/layers/ipc/PWebRenderBridge.ipdl`、`PCompositorBridge.ipdl`、`PCompositorBridgeTypes.ipdlh`、`PUiCompositorController.ipdl`；`gfx/layers/wr/WebRenderLayerManager.cpp`、`WebRenderBridgeParent.cpp`；`gfx/layers/BufferTexture.cpp`；`gfx/ipc/CompositorSession.h`、`InProcessCompositorSession.cpp`、`GPUProcessManager.cpp`、`GPUProcessHost.cpp`、`PGPU.ipdl`、`GPUParent.cpp`；`ipc/glue/MessageChannel.cpp`、`NodeController.cpp`、`GeckoChildProcessHost.h`、`GeckoChildProcessHost.cpp`；`xpcom/geckoprocesstypes_generator/geckoprocesstypes/__init__.py`；`dom/ipc/RemoteType.h`、`ContentParent.cpp`。
 - WebKit（main `40eb125f`）：`Source/WebKit/WebProcess/WebPage/WebPage.messages.in`、`WebPage.cpp`；`Source/WebKit/Shared/graphics/ImageBufferBackendHandle.h`；`Source/WebCore/platform/graphics/ShareableBitmap.cpp`；`Source/WebKit/GPUProcess/graphics/RemoteImageBuffer.messages.in`、`RemoteImageBuffer.cpp`；`Source/WebKit/UIProcess/Launcher/ProcessLauncher.h`、`glib/ProcessLauncherGLib.cpp`、`cocoa/ProcessLauncherCocoa.mm`；`Source/WebKit/UIProcess/AuxiliaryProcessProxy.h`、`AuxiliaryProcessProxy.cpp`、`WebProcessProxy.h`；`Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp`；`Source/WebKit/Shared/IPCTester.cpp`；`Source/WebKit/UIProcess/WebProcessPool.cpp`、`GPU/GPUProcessProxy.cpp`。
