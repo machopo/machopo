@@ -764,6 +764,8 @@ pub struct WindowOpen<'a> {
     /// Serialized `(content_type, body)` when an HTTP(S) `<form method="post">`
     /// opens a new window.
     pub post_data: Option<(&'a str, &'a dom::BodyData)>,
+    /// A form, `GET` or `POST`, opens it.
+    pub form_submission: bool,
 }
 
 /// What was made of a new window (`frame_ops::open_window`).
@@ -907,6 +909,7 @@ pub(crate) fn open<H: ScriptHost>(
         },
         entry_base_url,
         None,
+        false,
     )
     .map(crate::typed::DomWindowRoot::Local))
 }
@@ -939,6 +942,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
     referrer_policy: dom::ReferrerPolicy,
     creator_base_url: Option<url::Url>,
     post_data: Option<dom::FormPostData>,
+    form_submission: bool,
 ) -> Option<Persistent<dom::Window>> {
     let creator_base_url = creator_base_url.filter(|_| {
         url.as_ref().is_none_or(|url| {
@@ -967,6 +971,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
             post_data: post_data
                 .as_ref()
                 .map(|data| (data.content_type.as_str(), &data.body)),
+            form_submission,
         },
     );
     let new_document = match opened {
@@ -1004,6 +1009,7 @@ pub(crate) fn open_new_window<H: ScriptHost>(
                 None => dom::FrameNavigation::To {
                     url: url.into(),
                     replace: false,
+                    form_submission,
                 },
             };
             cx.request_navigation_with_referrer(

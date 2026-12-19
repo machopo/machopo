@@ -284,15 +284,14 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         }
     }
 
-    fn navigate_remote_post(
+    fn navigate_remote_form(
         &mut self,
         target: [u8; 16],
         initiator: &dom::NodeRoot,
         url: &str,
         replace: bool,
         referrer_policy: dom::ReferrerPolicy,
-        content_type: &str,
-        body: &dom::BodyData,
+        post: Option<(&str, &dom::BodyData)>,
     ) {
         let (state, _) = self.scope.state_mut();
         let (document, has_user_activation) = state.dom.read(|cx| {
@@ -321,15 +320,14 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
             .local_root_data_mut(local_root)
             .and_then(|data| data.client.as_mut())
         {
-            client.navigate_remote_post(
+            client.navigate_remote_form(
                 dom_api::RemoteFrameToken(target),
                 token,
                 url,
                 replace,
                 has_user_activation,
                 referrer_policy,
-                content_type,
-                body,
+                post,
             );
         }
     }

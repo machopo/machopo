@@ -2175,7 +2175,7 @@ impl AutomationSession {
                     }),
                 );
                 // Its response came: ready to commit (204/205 abort instead and
-                // finish via `ContentsEvent::NavigationAbortedNoContent`).
+                // finish via `ContentsEvent::NavigationAborted`).
                 if frame_id == main_frame_id && !matches!(head.status, 204 | 205) {
                     self.navigation_ready(tab, *navigation_id, None);
                 }
@@ -2216,7 +2216,7 @@ impl AutomationSession {
                     loading_failed(*navigation_id, error),
                 );
             }
-            ContentsEvent::NavigationAbortedNoContent {
+            ContentsEvent::NavigationAborted {
                 devtools_frame,
                 navigation_id,
                 ..

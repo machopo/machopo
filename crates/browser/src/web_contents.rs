@@ -7,6 +7,7 @@ use base::{AtomicSequenceNumber, SequenceNumber};
 use crossbeam_channel::Sender;
 use gfx::{PointF, RectF, Size, SizeF};
 use ipc::TimeTicks;
+use protocol::content_security_policy::WireCspViolation;
 use protocol::control_channel::SendError;
 use protocol::input::{ClipboardToken, InputEvent};
 use protocol::network::{
@@ -51,7 +52,8 @@ use crate::navigation_controller::{
     HistoryLoad, NavigationController, NavigationType, SavedHistoryState,
 };
 use crate::navigation_request::{
-    BeginSource, DocumentLoad, HeldCommit, Loading, NavigationRequest, NavigationResponse,
+    BeginSource, CspReporter, DocumentLoad, HeldCommit, Loading, NavigationCsp, NavigationRequest,
+    NavigationResponse,
 };
 use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::render_process_host::{
@@ -166,10 +168,12 @@ pub enum ContentsEvent {
         navigation_id: u64,
         error: NetError,
     },
-    /// Navigation `navigation_id` of `frame` received HTTP `204 No Content` or
-    /// `205 Reset Content` and was aborted without committing (HTML §7.4.2.2,
-    /// Chromium's `NavigationRequest::OnResponseStarted` -> `net::ERR_ABORTED`).
-    NavigationAbortedNoContent {
+    /// Navigation `navigation_id` of `frame` stopped without committing,
+    /// its frame keeping its document (Chromium's `net::ERR_ABORTED`): its
+    /// response was HTTP `204 No Content` or `205 Reset Content` (HTML
+    /// §7.4.2.2, `NavigationRequest::OnResponseStarted`), or it was a
+    /// form's its document's `form-action` refused.
+    NavigationAborted {
         frame: FrameTreeNodeId,
         devtools_frame: DevToolsFrameToken,
         navigation_id: u64,
@@ -814,6 +818,7 @@ struct NewWindowAsked<'a> {
     noreferrer: bool,
     referrer_policy: protocol::network::ReferrerPolicy,
     post_data: Option<&'a protocol::network::PostData>,
+    form_submission: bool,
 }
 
 /// What the browser has of a navigation's initiator, a frame of a tab
@@ -828,6 +833,9 @@ pub struct InitiatorState {
     /// (walking past `about:srcdoc`), `None` if suppressed (`noreferrer`) or
     /// unavailable.
     referrer: Option<String>,
+    /// What tells its document what the navigation's check of its
+    /// `form-action` finds: none if its frame has no host.
+    reporter: Option<CspReporter>,
 }
 
 /// A navigation of a frame of this tab's the renderer asked for, which a
@@ -906,6 +914,10 @@ struct Asked {
     referrer_policy: protocol::network::ReferrerPolicy,
     /// Optional HTTP(S) `POST` body from HTML form submission.
     post_data: Option<protocol::network::PostData>,
+    /// A form submitted it, `GET` or `POST` (Chromium's
+    /// `is_form_submission`): its initiator's `form-action` is asked of
+    /// it.
+    form_submission: bool,
 }
 
 impl Asked {
@@ -919,6 +931,20 @@ impl Asked {
             begin.dropped();
         }
     }
+}
+
+/// What a navigation's check of the policies it is asked of decided
+/// (`WebContents::check_navigation_csp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigationCspOutcome {
+    Allowed,
+    /// A child frame's parent's `frame-src` refused it: it fails as a
+    /// load the network refused (Chromium's `ERR_BLOCKED_BY_CSP`), its
+    /// error page committing.
+    FrameRefused,
+    /// Its initiator's `form-action` refused it: it stops, no document
+    /// committing (Chromium's `ERR_ABORTED`).
+    FormRefused,
 }
 
 /// Whether `url` is of a local scheme (Fetch's: `about:`, `blob:`,
@@ -1378,6 +1404,11 @@ pub struct OpenUrlParams {
     referrer_policy: protocol::network::ReferrerPolicy,
     /// Optional HTTP(S) `POST` body carried from `CreateNewWindow`.
     post_data: Option<protocol::network::PostData>,
+    /// A form opened it (`CreateNewWindow`'s), whose document's
+    /// `form-action` is asked of it, and what tells that document what
+    /// that finds.
+    form_submission: bool,
+    reporter: Option<CspReporter>,
 }
 
 /// A new window script asked for (`RendererHostMsg::CreateNewWindow`,
@@ -1421,6 +1452,10 @@ pub struct NewWindowParams {
     /// Optional HTTP(S) `POST` body when a `<form method="post">` targets a
     /// new window.
     post_data: Option<protocol::network::PostData>,
+    /// A form opened it, and what tells its document what the check of
+    /// its `form-action` finds (`OpenUrlParams`').
+    form_submission: bool,
+    reporter: Option<CspReporter>,
 }
 
 impl NewWindowParams {
@@ -1446,6 +1481,8 @@ impl NewWindowParams {
             } else {
                 self.post_data.clone()
             },
+            form_submission: self.form_submission && !self.url.is_empty(),
+            reporter: self.reporter,
         }
     }
 }
@@ -2200,10 +2237,12 @@ impl WebContents {
                     sandbox: protocol::sandbox::SandboxFlags::NONE,
                     policy_container: params.policy_container.clone(),
                     referrer: params.referrer.clone(),
+                    reporter: params.reporter,
                 }),
                 has_user_activation: params.has_user_activation,
                 referrer_policy: params.referrer_policy,
                 post_data: params.post_data.clone(),
+                form_submission: params.form_submission,
                 ..Asked::default()
             },
         );
@@ -2793,6 +2832,29 @@ impl WebContents {
             sandbox: self.frame_tree.sandbox(node),
             policy_container: self.frame_tree.policy_container(node),
             referrer: self.frame_tree.referrer_url(node),
+            reporter: self.csp_reporter_elsewhere(node),
+        })
+    }
+
+    /// What tells the document `frame` shows now what a navigation's check
+    /// of its policies finds, while it still shows it: none for a frame
+    /// not in the tree.
+    fn csp_reporter(&self, frame: FrameTreeNodeId) -> Option<CspReporter> {
+        let host = self.frame_tree.host(frame)?;
+        Some(CspReporter {
+            renderer: host.renderer_id(),
+            local_root: host.local_root,
+            frame: host.local_token,
+            document: Some((frame, self.frame_tree.document_sequence(frame)?)),
+        })
+    }
+
+    /// [`Self::csp_reporter`], for a navigation of another tab's, which
+    /// can't tell which document this tab's frame shows by then.
+    fn csp_reporter_elsewhere(&self, frame: FrameTreeNodeId) -> Option<CspReporter> {
+        Some(CspReporter {
+            document: None,
+            ..self.csp_reporter(frame)?
         })
     }
 
@@ -2872,9 +2934,13 @@ impl WebContents {
             Initiator::Here(initiator) => (Some(initiator), None),
             Initiator::Elsewhere(state) => (None, Some(state)),
         };
-        let post_data = match kind {
-            BeginNavigationKind::To { post_data, .. } => post_data.clone(),
-            BeginNavigationKind::Reload => None,
+        let (post_data, form_submission) = match kind {
+            BeginNavigationKind::To {
+                post_data,
+                form_submission,
+                ..
+            } => (post_data.clone(), *form_submission),
+            BeginNavigationKind::Reload => (None, false),
         };
         let mut asked = Asked {
             begin: Some(begin),
@@ -2889,6 +2955,7 @@ impl WebContents {
             has_user_activation,
             referrer_policy,
             post_data,
+            form_submission,
         };
         // A new child frame of a document back or forward loaded: what the
         // session history has for it in the entry its parent's document is
@@ -2906,6 +2973,7 @@ impl WebContents {
                 .map(|(index, item)| (index, item.url.clone()));
             if let Some((index, url)) = restored {
                 asked.post_data = None;
+                asked.form_submission = false;
                 return self.history_load(hosts, peers, frame, index, url, asked);
             }
         }
@@ -3107,6 +3175,8 @@ impl WebContents {
             referrer,
             referrer_policy,
             post_data: None,
+            form_submission: false,
+            reporter: None,
         });
     }
 
@@ -3294,6 +3364,8 @@ impl WebContents {
             referrer,
             referrer_policy,
             post_data,
+            form_submission: asked.form_submission,
+            reporter: self.csp_reporter_elsewhere(opener_node),
         });
     }
 
@@ -3339,6 +3411,8 @@ impl WebContents {
                 referrer,
                 referrer_policy,
                 post_data: None,
+                form_submission: false,
+                reporter: None,
             },
         });
     }
@@ -4270,6 +4344,16 @@ impl WebContents {
             );
             (url, page)
         };
+        // Its parent's `frame-src` and its form's `form-action`, asked as
+        // it loads and at each redirect (Chromium's `CheckCSPDirectives`
+        // as it begins); a page of the browser's own is asked of none,
+        // `about:blank` and `about:srcdoc` among them, the only `about:`
+        // URLs a page may navigate to (Chromium asks no `about:` URL).
+        let csp = if page.is_none() {
+            self.navigation_csp(frame, &asked)
+        } else {
+            Vec::new()
+        };
         self.post(ContentsEvent::NavigationStarted(NavigationStarted {
             frame: devtools_frame,
             main_frame,
@@ -4349,6 +4433,7 @@ impl WebContents {
                     post_initiator: None,
                     storage_access_inherit_origin: None,
                     current_url_credentials: None,
+                    csp: Vec::new(),
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(before);
@@ -4499,6 +4584,7 @@ impl WebContents {
         };
         let current_url_credentials =
             crate::render_process_host::EmbeddedCredentials::from_url_str(&url);
+        let csp_outcome = self.check_navigation_csp(hosts, &csp, &url, &url, false);
         let has_begin = asked.begin.is_some();
         let navigation = NavigationRequest {
             id: navigation_id,
@@ -4522,12 +4608,16 @@ impl WebContents {
             post_initiator,
             storage_access_inherit_origin,
             current_url_credentials,
+            csp,
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(before),
             Ok(None) => {}
             // Its frame went.
             Err(_) => return,
+        }
+        if csp_outcome == NavigationCspOutcome::FormRefused {
+            return self.abort_navigation(frame, navigation_id);
         }
         // A blob URL's document has the policy container of what made the
         // blob, as the blob is now.
@@ -4549,14 +4639,27 @@ impl WebContents {
             navigation_id,
             post: self.poster(),
         };
-        if broken_upload {
+        let failed = if csp_outcome == NavigationCspOutcome::FrameRefused {
+            Some(NetError::new(
+                NetErrorCode::BlockedByCsp,
+                format!(
+                    "{}: its parent's Content Security Policy refuses it",
+                    request.url
+                ),
+            ))
+        } else if broken_upload {
+            Some(NetError::new(
+                NetErrorCode::Failed,
+                format!("{}: blob upload is unreadable", request.url),
+            ))
+        } else {
+            None
+        };
+        if let Some(error) = failed {
             net::UrlLoaderClient::on_complete(
                 &mut client,
                 protocol::network::CompletionStatus {
-                    error: Some(protocol::network::NetError::new(
-                        protocol::network::NetErrorCode::Failed,
-                        format!("{}: blob upload is unreadable", request.url),
-                    )),
+                    error: Some(error),
                     encoded_body_length: 0,
                     completion_time: ipc::TimeTicks::now(),
                 },
@@ -6463,7 +6566,7 @@ impl WebContents {
                 navigation_id,
                 redirect,
                 ..
-            } => self.on_navigation_redirected(frame, navigation_id, &redirect),
+            } => self.on_navigation_redirected(hosts, frame, navigation_id, &redirect),
             ContentsEvent::NavigationResponseStarted {
                 frame,
                 navigation_id,
@@ -6522,7 +6625,7 @@ impl WebContents {
             | ContentsEvent::BadMessage { .. }
             | ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. }
-            | ContentsEvent::NavigationAbortedNoContent { .. }
+            | ContentsEvent::NavigationAborted { .. }
             | ContentsEvent::CspViolation { .. } => {}
         }
     }
@@ -6556,6 +6659,7 @@ impl WebContents {
     /// cancelled then), or its frame went.
     pub fn on_navigation_redirected(
         &mut self,
+        hosts: &RenderProcessHosts,
         frame: FrameTreeNodeId,
         navigation_id: u64,
         redirect: &RedirectInfo,
@@ -6612,8 +6716,36 @@ impl WebContents {
         }
         let error = match (refused, embedder_refusal) {
             (false, None) => {
-                navigation.load.follow_redirect();
-                return;
+                // Then its parent's `frame-src` and its form's
+                // `form-action`, of where it goes now (Chromium's
+                // `CheckContentSecurityPolicy` as it redirects).
+                let checks = std::mem::take(&mut navigation.csp);
+                let asked = navigation.url.clone();
+                let outcome =
+                    self.check_navigation_csp(hosts, &checks, &redirect.new_url, &asked, true);
+                let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
+                    return;
+                };
+                navigation.csp = checks;
+                match outcome {
+                    NavigationCspOutcome::Allowed => {
+                        navigation.load.follow_redirect();
+                        return;
+                    }
+                    NavigationCspOutcome::FormRefused => {
+                        return self.abort_navigation(frame, navigation_id);
+                    }
+                    NavigationCspOutcome::FrameRefused => {
+                        let error = NetError::new(
+                            NetErrorCode::BlockedByCsp,
+                            format!(
+                                "{}: its parent's Content Security Policy refuses it",
+                                redirect.new_url
+                            ),
+                        );
+                        return self.fail_at_redirect(frame, navigation_id, redirect, error);
+                    }
+                }
             }
             (true, _) => NetError::blocked_by_response(
                 BlockedByResponseReason::CoopSandboxedIframeCannotNavigateToCoopPage,
@@ -6630,9 +6762,6 @@ impl WebContents {
                 ),
             ),
         };
-        // It stops at the redirect and fails: its error page commits as a
-        // failed load's does, after its cancellation window.
-        tracing::warn!(url = %redirect.response.url, %error.detail, "a redirect refused");
         let devtools_frame = self
             .frame_tree
             .devtools_token(frame)
@@ -6642,6 +6771,24 @@ impl WebContents {
             navigation_id,
             error: error.clone(),
         });
+        self.fail_at_redirect(frame, navigation_id, redirect, error);
+    }
+
+    /// Navigation `navigation_id` of `frame` stops at `redirect` and fails
+    /// with `error`: its error page commits as a failed load's does, after
+    /// its cancellation window.
+    fn fail_at_redirect(
+        &self,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        redirect: &RedirectInfo,
+        error: NetError,
+    ) {
+        tracing::warn!(url = %redirect.response.url, %error.detail, "a redirect refused");
+        let devtools_frame = self
+            .frame_tree
+            .devtools_token(frame)
+            .unwrap_or_else(|| self.frame_tree.root_devtools_token());
         self.post(ContentsEvent::NavigationCompleted {
             frame,
             devtools_frame,
@@ -6672,23 +6819,8 @@ impl WebContents {
         // HTTP 204 (No Content) and 205 (Reset Content) abort navigation
         // without committing, preserving the current document and history.
         if matches!(head.status, 204 | 205) {
-            let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id) else {
-                return;
-            };
             drop(body);
-            self.controller.did_stop(navigation_id);
-            if let Some(begin) = navigation.begin {
-                begin.dropped();
-            }
-            self.sync_remote_frame_loading();
-            if let Some(devtools_frame) = self.frame_tree.devtools_token(frame) {
-                self.post(ContentsEvent::NavigationAbortedNoContent {
-                    frame,
-                    devtools_frame,
-                    navigation_id,
-                });
-            }
-            return;
+            return self.abort_navigation(frame, navigation_id);
         }
         let post = self.poster();
         let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
@@ -6708,6 +6840,27 @@ impl WebContents {
             done: false,
         });
         self.read_body_start(hosts, peers, frame, navigation_id);
+    }
+
+    /// Navigation `navigation_id` of `frame` stops, no document committing
+    /// and its frame keeping the one it has (Chromium's `ERR_ABORTED`): its
+    /// load cancelled, if still on its way.
+    fn abort_navigation(&mut self, frame: FrameTreeNodeId, navigation_id: u64) {
+        let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id) else {
+            return;
+        };
+        self.controller.did_stop(navigation_id);
+        if let Some(begin) = navigation.begin {
+            begin.dropped();
+        }
+        self.sync_remote_frame_loading();
+        if let Some(devtools_frame) = self.frame_tree.devtools_token(frame) {
+            self.post(ContentsEvent::NavigationAborted {
+                frame,
+                devtools_frame,
+                navigation_id,
+            });
+        }
     }
 
     /// More of the body of navigation `navigation_id` of `frame` may be
@@ -6856,6 +7009,158 @@ impl WebContents {
             }
         }
         (checked.refused, checked.deferred)
+    }
+
+    /// What navigation `asked`, of `frame`, is asked of as it starts and
+    /// at each redirect, of the policies the documents it concerns have
+    /// now, kept for its redirects (Chromium's
+    /// `NavigationRequest::CheckCSPDirectives`, of the parent's policies
+    /// `NavigationPolicyContainerBuilder` copies as it starts): a child
+    /// frame's, of its parent's `frame-src`; a form's, of its initiator's
+    /// `form-action`.
+    fn navigation_csp(&self, frame: FrameTreeNodeId, asked: &Asked) -> Vec<NavigationCsp> {
+        let mut checks = Vec::new();
+        if let Some(parent) = self.frame_tree.parent(frame)
+            && let Some(receiver) = self.frame_tree.origin(parent)
+        {
+            let policies = self
+                .frame_tree
+                .policy_container(parent)
+                .content_security_policies;
+            if !policies.is_empty() {
+                checks.push(NavigationCsp {
+                    check: site::csp::NavigationCheck::Frame,
+                    policies,
+                    receiver: receiver.clone(),
+                    reporter: self.csp_reporter(parent),
+                });
+            }
+        }
+        if asked.form_submission {
+            let initiator = match (asked.initiator, &asked.elsewhere) {
+                (Some(initiator), _) => self.frame_tree.origin(initiator).cloned().map(|origin| {
+                    (
+                        origin,
+                        self.frame_tree
+                            .policy_container(initiator)
+                            .content_security_policies,
+                        self.csp_reporter(initiator),
+                    )
+                }),
+                (None, Some(elsewhere)) => Some((
+                    elsewhere.origin.origin.clone(),
+                    elsewhere.policy_container.content_security_policies.clone(),
+                    elsewhere.reporter,
+                )),
+                (None, None) => None,
+            };
+            if let Some((receiver, policies, reporter)) = initiator
+                && !policies.is_empty()
+            {
+                checks.push(NavigationCsp {
+                    check: site::csp::NavigationCheck::FormSubmission,
+                    policies,
+                    receiver,
+                    reporter,
+                });
+            }
+        }
+        checks
+    }
+
+    /// Asks `checks` of a navigation now to `url`, first asked for as
+    /// `asked`, `redirected` past it: each violation is told to its
+    /// document, those of report-only policies first (Chromium asks them
+    /// before the enforced). What becomes of the navigation: one a
+    /// frame's check refuses fails, before one a form's refuses stops.
+    fn check_navigation_csp(
+        &self,
+        hosts: &RenderProcessHosts,
+        checks: &[NavigationCsp],
+        url: &str,
+        asked: &str,
+        redirected: bool,
+    ) -> NavigationCspOutcome {
+        if checks.is_empty() {
+            return NavigationCspOutcome::Allowed;
+        }
+        let (Ok(url), Ok(asked)) = (url::Url::parse(url), url::Url::parse(asked)) else {
+            return NavigationCspOutcome::Allowed;
+        };
+        let mut found: Vec<(&NavigationCsp, site::csp::Violation)> = checks
+            .iter()
+            .flat_map(|check| {
+                site::csp::violations_of_navigation(
+                    &check.policies,
+                    check.check,
+                    &url,
+                    &asked,
+                    redirected,
+                    &check.receiver,
+                )
+                .into_iter()
+                .map(move |violation| (check, violation))
+            })
+            .collect();
+        found
+            .sort_by_key(|(_, violation)| violation.disposition == site::csp::Disposition::Enforce);
+        let refused = |which| {
+            found
+                .iter()
+                .any(|(check, violation)| check.check == which && violation.blocks())
+        };
+        let outcome = if refused(site::csp::NavigationCheck::Frame) {
+            NavigationCspOutcome::FrameRefused
+        } else if refused(site::csp::NavigationCheck::FormSubmission) {
+            NavigationCspOutcome::FormRefused
+        } else {
+            NavigationCspOutcome::Allowed
+        };
+        // In order, as many to a message as one carries.
+        let mut told: Vec<(Option<CspReporter>, Vec<WireCspViolation>)> = Vec::new();
+        for (check, violation) in &found {
+            let Some(wire) = WireCspViolation::from_site(violation) else {
+                continue;
+            };
+            match told.last_mut() {
+                Some((reporter, batch))
+                    if *reporter == check.reporter && batch.len() < site::csp::MAX_POLICIES =>
+                {
+                    batch.push(wire);
+                }
+                _ => told.push((check.reporter, vec![wire])),
+            }
+        }
+        for (reporter, violations) in told {
+            if let Some(reporter) = reporter {
+                self.tell_csp_violations(hosts, reporter, violations);
+            }
+        }
+        outcome
+    }
+
+    /// Tells `reporter`'s document `violations`, unless its frame shows
+    /// another by now.
+    fn tell_csp_violations(
+        &self,
+        hosts: &RenderProcessHosts,
+        reporter: CspReporter,
+        violations: Vec<WireCspViolation>,
+    ) {
+        if let Some((frame, document)) = reporter.document
+            && self.frame_tree.document_sequence(frame) != Some(document)
+        {
+            return;
+        }
+        let Some(host) = hosts.host_by_id(reporter.renderer) else {
+            return;
+        };
+        host.handle_for(reporter.local_root).send(
+            RendererMsg::FrameContentSecurityPolicyViolations {
+                frame: reporter.frame,
+                violations: crate::render_process_host::wire_violations(violations),
+            },
+        );
     }
 
     /// The browser's `messages` for `frame`'s console, errors, after what
@@ -10657,6 +10962,7 @@ impl WebContents {
                 noreferrer,
                 referrer_policy,
                 post_data,
+                form_submission,
             } => self.create_new_window(
                 hosts,
                 renderer,
@@ -10670,6 +10976,7 @@ impl WebContents {
                     noreferrer: *noreferrer,
                     referrer_policy: *referrer_policy,
                     post_data: post_data.as_ref(),
+                    form_submission: *form_submission,
                 },
             ),
             RendererHostMsg::RequestClose => {
@@ -13435,6 +13742,7 @@ mod tests {
                     url: protocol::BoundedUrl::try_new("https://a.example/").unwrap(),
                     replace: false,
                     post_data: None,
+                    form_submission: false,
                 },
                 devtools_initiator: None,
                 history_in_new_child_frame: false,
@@ -13506,6 +13814,7 @@ mod tests {
                     url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
                     replace: false,
                     post_data: None,
+                    form_submission: false,
                 },
                 devtools_initiator: None,
                 history_in_new_child_frame: false,
@@ -13681,6 +13990,7 @@ mod tests {
                     url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
                     replace: false,
                     post_data: None,
+                    form_submission: false,
                 },
                 devtools_initiator: None,
                 history_in_new_child_frame: false,
@@ -13739,6 +14049,7 @@ mod tests {
                     url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
                     replace: false,
                     post_data: None,
+                    form_submission: false,
                 },
                 devtools_initiator: None,
                 history_in_new_child_frame: false,
@@ -15166,6 +15477,86 @@ mod tests {
             Some(BadMessageReason::UnknownLocalRoot)
         );
         contents.shutdown(&mut hosts);
+    }
+
+    /// What a navigation's check found of a frame's document goes to it,
+    /// through its local root, only while the frame shows the document it
+    /// showed as the navigation started; to a frame of another tab's,
+    /// whatever it shows.
+    #[test]
+    fn csp_violations_go_to_the_document_a_navigation_started_with() {
+        let (mut contents, mut hosts, _events) = detached_tab(test_flags());
+        let root = contents.frame_tree.root();
+        let (renderer, main_root) = {
+            let host = contents.frame_tree.host(root).unwrap();
+            (host.renderer_id(), host.local_root)
+        };
+        let commit = |contents: &mut WebContents, hosts: &mut RenderProcessHosts, id, url| {
+            contents.frame_tree.committing_on(
+                root,
+                main_root,
+                id,
+                url,
+                CommittedOrigin {
+                    origin: url::Url::parse(url).unwrap().origin(),
+                    local: false,
+                },
+                SandboxFlags::NONE,
+                net::policy_container::PolicyContainer::default(),
+            );
+            contents.on_renderer_message_for_root(
+                hosts,
+                renderer,
+                Some(main_root),
+                &RendererHostMsg::DidCommitNavigation {
+                    frame: main_root,
+                    navigation_id: id,
+                    url: protocol::BoundedUrl::try_new(url).unwrap(),
+                },
+            );
+        };
+        let told =
+            |hosts: &RenderProcessHosts| -> Vec<(Option<LocalFrameToken>, LocalFrameToken, usize)> {
+                hosts
+                    .host_by_id(renderer)
+                    .unwrap()
+                    .drain_detached_messages_for_testing()
+                    .into_iter()
+                    .filter_map(|(route, msg)| match msg {
+                        RendererMsg::FrameContentSecurityPolicyViolations { frame, violations } => {
+                            Some((route, frame, violations.len()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+        let violation = || {
+            vec![
+                WireCspViolation::from_site(&site::csp::Violation {
+                    effective_directive: site::csp::Directive::FrameSrc,
+                    original_policy: "frame-src 'none'".to_owned(),
+                    disposition: site::csp::Disposition::Enforce,
+                    blocked_url: url::Url::parse("https://b.example/").unwrap(),
+                    message: "Framing".to_owned(),
+                })
+                .unwrap(),
+            ]
+        };
+        commit(&mut contents, &mut hosts, 1, "https://a.example/one");
+        let here = contents.csp_reporter(root).unwrap();
+        let elsewhere = contents.csp_reporter_elsewhere(root).unwrap();
+        assert_eq!(elsewhere.document, None);
+        let _ = told(&hosts);
+
+        contents.tell_csp_violations(&hosts, here, violation());
+        assert_eq!(told(&hosts), [(Some(main_root), main_root, 1)]);
+
+        commit(&mut contents, &mut hosts, 2, "https://a.example/two");
+        let _ = told(&hosts);
+        contents.tell_csp_violations(&hosts, here, violation());
+        assert_eq!(told(&hosts), [], "it shows another document");
+        contents.tell_csp_violations(&hosts, elsewhere, violation());
+        assert_eq!(told(&hosts), [(Some(main_root), main_root, 1)]);
     }
 
     /// `SentTraversal` is bound to `(renderer, local_root, frame, local_token)`:

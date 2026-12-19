@@ -1353,6 +1353,248 @@ fn a_redirected_requests_violation_names_the_url_first_asked_for() {
     );
 }
 
+fn navigation_violations(
+    policies: &[Policy],
+    check: NavigationCheck,
+    target: &str,
+    asked: &str,
+    redirected: bool,
+) -> Vec<Violation> {
+    violations_of_navigation(
+        policies,
+        check,
+        &url(target),
+        &url(asked),
+        redirected,
+        &url("https://a.example/").origin(),
+    )
+}
+
+/// A frame's navigation is asked of `frame-src`, which falls back to
+/// `child-src` and then `default-src`; a form's of `form-action`, which
+/// falls back to nothing.
+#[test]
+fn a_frame_falls_back_to_child_src_and_a_form_to_nothing() {
+    let effective = |text: &str, check| {
+        navigation_violations(
+            &[policy(text)],
+            check,
+            "https://c.example/",
+            "https://c.example/",
+            false,
+        )
+        .iter()
+        .map(|violation| violation.effective_directive)
+        .collect::<Vec<_>>()
+    };
+    let frame = NavigationCheck::Frame;
+    let form = NavigationCheck::FormSubmission;
+    for text in [
+        "frame-src https://b.example",
+        "child-src 'none'",
+        "default-src 'self'",
+        "frame-src 'none'; child-src *",
+    ] {
+        assert_eq!(effective(text, frame), [Directive::FrameSrc], "{text}");
+    }
+    for text in [
+        "frame-src *",
+        "child-src *; default-src 'none'",
+        "script-src 'none'",
+        "form-action 'none'",
+    ] {
+        assert_eq!(effective(text, frame), [], "{text}");
+    }
+    assert_eq!(
+        effective("form-action 'self'", form),
+        [Directive::FormAction]
+    );
+    for text in ["default-src 'none'", "child-src 'none'", "frame-src 'none'"] {
+        assert_eq!(effective(text, form), [], "{text}");
+    }
+}
+
+/// What a violation names: a form's, the URL first asked for, whole; a
+/// frame's, where it is now, whole if of its parent's origin, else cut to
+/// its origin (an opaque one's to its scheme).
+#[test]
+fn a_frames_violation_names_its_origin_alone_to_another_origin() {
+    let blocked = |check, target: &str, asked: &str, redirected| {
+        let got = navigation_violations(
+            &[policy("default-src 'none'; form-action 'none'")],
+            check,
+            target,
+            asked,
+            redirected,
+        );
+        let [violation] = got.as_slice() else {
+            panic!("one violation: {got:?}");
+        };
+        violation.blocked_url.to_string()
+    };
+    let frame = NavigationCheck::Frame;
+    let form = NavigationCheck::FormSubmission;
+    assert_eq!(
+        blocked(
+            frame,
+            "https://a.example/p?q#f",
+            "https://a.example/p?q#f",
+            false
+        ),
+        "https://a.example/p?q#f"
+    );
+    assert_eq!(
+        blocked(
+            frame,
+            "https://b.example:8443/p?q",
+            "https://a.example/hop",
+            true
+        ),
+        "https://b.example:8443/"
+    );
+    assert_eq!(
+        blocked(
+            frame,
+            "data:text/html,secret",
+            "data:text/html,secret",
+            false
+        ),
+        "data:"
+    );
+    assert_eq!(
+        blocked(
+            form,
+            "https://b.example/led?k=v",
+            "https://c.example/asked?k=v",
+            true
+        ),
+        "https://c.example/asked?k=v"
+    );
+}
+
+/// A redirected navigation is matched without its path, as a redirected
+/// request is.
+#[test]
+fn a_redirected_navigation_is_matched_without_its_path() {
+    let policies = [policy(
+        "frame-src https://b.example/one/; form-action https://b.example/one/",
+    )];
+    for check in [NavigationCheck::Frame, NavigationCheck::FormSubmission] {
+        let of = |redirected| {
+            navigation_violations(
+                &policies,
+                check,
+                "https://b.example/two",
+                "https://b.example/one/",
+                redirected,
+            )
+            .len()
+        };
+        assert_eq!(of(true), 0, "{check:?}");
+        assert_eq!(of(false), 1, "{check:?}");
+    }
+}
+
+/// A navigation's violation is told in the words of Chromium's network
+/// service: what was refused, the directive that governed as Chromium
+/// serializes it, what was done, the notes of a fallback and of `*`, and
+/// a line's end.
+#[test]
+fn a_navigations_violation_is_told_as_chromiums_network_service_tells_it() {
+    let message = |policy: Policy, check, target: &str| {
+        let got = navigation_violations(&[policy], check, target, target, false);
+        let [violation] = got.as_slice() else {
+            panic!("one violation: {got:?}");
+        };
+        violation.message.clone()
+    };
+    assert_eq!(
+        message(
+            policy("frame-src 'self'  https://b.example"),
+            NavigationCheck::Frame,
+            "https://c.example/f"
+        ),
+        "Framing 'https://c.example/' violates the following Content Security Policy directive: \"frame-src 'self' https://b.example\". The request has been blocked.\n"
+    );
+    assert_eq!(
+        message(
+            report_only("form-action https://b.example"),
+            NavigationCheck::FormSubmission,
+            "https://c.example/f?k=v"
+        ),
+        "Sending form data to 'https://c.example/f?k=v' violates the following report-only Content Security Policy directive: \"form-action https://b.example\". The violation has been logged, but no further action has been taken.\n"
+    );
+    assert_eq!(
+        message(
+            policy("child-src *"),
+            NavigationCheck::Frame,
+            "data:text/html,x"
+        ),
+        "Framing 'data:' violates the following Content Security Policy directive: \"child-src *\". The request has been blocked. Note that 'frame-src' was not explicitly set, so 'child-src' is used as a fallback. Note that '*' matches only URLs with network schemes ('http', 'https', 'ws', 'wss'), or URLs whose scheme matches `self`'s scheme. The scheme 'data:' must be added explicitly.\n"
+    );
+}
+
+/// A form's `javascript:` action, which goes to no browser, is asked of
+/// `form-action` alone, and told in Blink's words.
+#[test]
+fn a_javascript_action_is_asked_of_form_action_in_blinks_words() {
+    let target = url("javascript:void(0)");
+    let got = violations_of_form_action(
+        &[policy("form-action 'self'"), policy("default-src 'none'")],
+        &target,
+    );
+    let [violation] = got.as_slice() else {
+        panic!("one violation: {got:?}");
+    };
+    assert_eq!(violation.effective_directive, Directive::FormAction);
+    assert_eq!(violation.blocked_url, target);
+    assert_eq!(
+        violation.message,
+        "Sending form data to 'javascript:void(0)' violates the following Content Security Policy directive: \"form-action 'self'\". The action has been blocked."
+    );
+}
+
+/// What a report tells a document of: a frame's or an object's URL of
+/// another origin than the document's (or of a document with none) cut to
+/// that origin, as Blink cuts it; others as any URL is stripped.
+#[test]
+fn a_report_tells_another_origins_frame_by_its_origin() {
+    let own = url("https://a.example/").origin();
+    let opaque = url::Origin::new_opaque();
+    let told = |target: &str, effective, origin| {
+        strip_blocked_url_for_report(&url(target), effective, origin)
+    };
+    let other = "https://u:p@b.example:8443/f?q#x";
+    assert_eq!(
+        told(other, Directive::FrameSrc, Some(&own)),
+        "https://b.example:8443"
+    );
+    assert_eq!(
+        told(other, Directive::ObjectSrc, Some(&own)),
+        "https://b.example:8443"
+    );
+    assert_eq!(
+        told(other, Directive::FrameSrc, Some(&opaque)),
+        "https://b.example:8443"
+    );
+    assert_eq!(
+        told(other, Directive::FrameSrc, None),
+        "https://b.example:8443"
+    );
+    assert_eq!(
+        told(other, Directive::ImgSrc, Some(&own)),
+        "https://b.example:8443/f?q"
+    );
+    assert_eq!(
+        told("https://u@a.example/f#x", Directive::FrameSrc, Some(&own)),
+        "https://a.example/f"
+    );
+    assert_eq!(
+        told("data:text/html,x", Directive::FrameSrc, Some(&own)),
+        "data"
+    );
+}
+
 /// The console's words are Chromium's: the directive that governed as
 /// the policy wrote it, a note of a fallback, a note of what `*` leaves
 /// out, and whether anything was blocked.

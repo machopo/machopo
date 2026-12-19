@@ -2893,6 +2893,7 @@ fn popup_blocker_indicator_bubble_reopen_permission_and_pixels() {
             noreferrer: false,
             referrer_policy: Default::default(),
             post_data: None,
+            form_submission: false,
         },
     );
     assert_eq!(window.view.tab_count(), 3);

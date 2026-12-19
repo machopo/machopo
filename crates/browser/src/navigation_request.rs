@@ -2,11 +2,13 @@
 //! load, and how its document commits once it is in. Its frame's node holds
 //! it (`FrameTreeNode::navigation_request_`), so it goes with the frame.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use ipc::data_pipe::Consumer;
 use net::LoadHandle;
-use protocol::FrameToken;
 use protocol::network::{CompletionStatus, NetError, NetErrorCode, ResponseHead};
+use protocol::{FrameToken, LocalFrameToken};
 
 use crate::cross_origin_opener_policy::CrossOriginOpenerPolicyStatus;
 use crate::origin_bound::RedirectChain;
@@ -14,7 +16,42 @@ use protocol::renderer::RendererMsg;
 use protocol::request::Responder;
 use renderer::RendererSender;
 
+use crate::frame_tree::FrameTreeNodeId;
 use crate::render_process_host::{CommitParams, LoadCompleter, RendererId};
+
+/// The document of a frame that is told what a navigation's check of its
+/// policies found (Chromium's `RenderFrameHostCSPContext`: the parent's
+/// for `frame-src`, the initiator's for `form-action`), through the local
+/// root it is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CspReporter {
+    pub(crate) renderer: RendererId,
+    pub(crate) local_root: LocalFrameToken,
+    pub(crate) frame: LocalFrameToken,
+    /// A frame of the navigating tab's: its node, and which document it
+    /// showed as the navigation started (`FrameTree::document_sequence`),
+    /// the one told, and only while it still shows it. None for one of
+    /// another tab's, told whatever it shows by then (Chromium finds the
+    /// initiator's document by its `DocumentToken`, and tells none once it
+    /// has gone).
+    pub(crate) document: Option<(FrameTreeNodeId, u64)>,
+}
+
+/// What a navigation is asked of as it starts and at each redirect
+/// (Chromium's `NavigationRequest::CheckCSPDirectives`): `check`, of the
+/// policies of the document `reporter` tells, as they were as it started.
+#[derive(Debug, Clone)]
+pub(crate) struct NavigationCsp {
+    pub(crate) check: site::csp::NavigationCheck,
+    pub(crate) policies: Arc<[site::csp::Policy]>,
+    /// The origin of the document told: what it may know of where a
+    /// redirect led (`violations_of_navigation`'s `receiver`).
+    pub(crate) receiver: url::Origin,
+    /// None if none could be found to tell: the check is still asked,
+    /// what it finds told to no one (Chromium's `RenderFrameHostCSPContext`
+    /// of a frame that has gone).
+    pub(crate) reporter: Option<CspReporter>,
+}
 
 /// Which renderer asked for a navigation (`BeginNavigation`), the token
 /// (`Local` or `Remote`) that renderer used for the target frame, its own
@@ -126,6 +163,9 @@ pub(crate) struct NavigationRequest {
     /// hop URL (updated on every redirect), tracked browser-side because
     /// `ResponseHead.url` strips credentials before committing.
     pub(crate) current_url_credentials: Option<crate::render_process_host::EmbeddedCredentials>,
+    /// What each of its redirects is asked of, as it was as it started (a
+    /// child frame's `frame-src`, a form's `form-action`).
+    pub(crate) csp: Vec<NavigationCsp>,
 }
 
 /// A navigation's commit, ready but held till its cancellation window

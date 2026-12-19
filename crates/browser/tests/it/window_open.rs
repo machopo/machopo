@@ -91,6 +91,7 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
         noreferrer: false,
         referrer_policy: Default::default(),
         post_data: None,
+        form_submission: false,
     };
 
     // With `opens_windows == false`, even a user-gesture open is blocked.
@@ -167,6 +168,7 @@ fn create_new_window_enforces_opens_windows_popup_blocker_and_automation() {
             noreferrer: false,
             referrer_policy: Default::default(),
             post_data: None,
+            form_submission: false,
         },
     );
     let [params] = <[_; 1]>::try_from(auto_tab.take_new_windows()).expect("automation allows");
@@ -195,6 +197,7 @@ fn a_window_whose_opener_went_is_told_unanswered() {
         noreferrer: false,
         referrer_policy: Default::default(),
         post_data: None,
+        form_submission: false,
     };
     tab.on_renderer_message(&ask(1));
     tab.on_renderer_message(&ask(2));
@@ -252,6 +255,7 @@ fn create_new_window_without_allow_popups_kills_renderer() {
         noreferrer: false,
         referrer_policy: Default::default(),
         post_data: None,
+        form_submission: false,
     });
     assert!(tab.is_crashed());
     assert!(tab.take_new_windows().is_empty());
@@ -315,6 +319,7 @@ fn a_cross_site_iframes_window_keeps_its_opener() {
             noreferrer: false,
             referrer_policy: Default::default(),
             post_data: None,
+            form_submission: false,
         },
     );
     let [params] = <[_; 1]>::try_from(tab.take_new_windows()).expect("one new window");
@@ -446,6 +451,7 @@ fn new_window_in_shares_host_sets_initial_loader_and_carries_name_across_swap() 
             noreferrer: false,
             referrer_policy: Default::default(),
             post_data: None,
+            form_submission: false,
         },
     );
     let [params] = <[_; 1]>::try_from(opener.take_new_windows()).expect("one new window");
@@ -545,6 +551,7 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
             url: protocol::BoundedUrl::try_new(server.url("/after")).unwrap(),
             replace: false,
             post_data: None,
+            form_submission: false,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,
@@ -569,6 +576,7 @@ fn initiated_elsewhere_parks_unknown_initiator_and_starts_or_drops() {
             url: protocol::BoundedUrl::try_new(server.url("/after")).unwrap(),
             replace: false,
             post_data: None,
+            form_submission: false,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,

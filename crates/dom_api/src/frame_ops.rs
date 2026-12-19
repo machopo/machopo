@@ -968,6 +968,7 @@ pub fn open_window<H: ScriptHost>(
             noreferrer: asked.noreferrer,
             referrer_policy: asked.referrer_policy,
             post_data: asked.post_data,
+            form_submission: asked.form_submission,
         });
         Some((frame, made))
     });

@@ -430,14 +430,15 @@ pub trait FrameClient {
         );
     }
 
-    /// Cross-process HTTP(S) `<form method="post">` navigation of remote frame
-    /// `target` (same contract as [`Self::navigate_remote`], carrying the
-    /// serialized `content_type` and `body`). Nothing by default.
+    /// A form's navigation of remote frame `target`, `GET` or an HTTP(S)
+    /// `POST` carrying `post` (`(content_type, body)`), as
+    /// [`Self::navigate_remote`]'s otherwise: the browser asks it of
+    /// `form-action`. Nothing by default.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors BeginNavigation fields for remote POST form submission"
+        reason = "mirrors BeginNavigation fields for a remote form submission"
     )]
-    fn navigate_remote_post(
+    fn navigate_remote_form(
         &mut self,
         target: crate::RemoteFrameToken,
         initiator: crate::LocalFrameToken,
@@ -445,8 +446,7 @@ pub trait FrameClient {
         replace: bool,
         has_user_activation: bool,
         referrer_policy: protocol::network::ReferrerPolicy,
-        content_type: &str,
-        body: &dom::BodyData,
+        post: Option<(&str, &dom::BodyData)>,
     ) {
         let _ = (
             target,
@@ -455,8 +455,7 @@ pub trait FrameClient {
             replace,
             has_user_activation,
             referrer_policy,
-            content_type,
-            body,
+            post,
         );
     }
 
@@ -558,6 +557,9 @@ pub struct NewWindowAsked<'a> {
     /// Serialized `(content_type, body)` when an HTTP(S) `<form method="post">`
     /// opens a new window.
     pub post_data: Option<(&'a str, &'a dom::BodyData)>,
+    /// A form submitted it (`GET` or `POST`): the browser asks the
+    /// navigation of the opener's `form-action`.
+    pub form_submission: bool,
 }
 
 /// What became of a new window script asked for.

@@ -193,6 +193,7 @@ fn about_blank_of_another_sites_origin_commits_in_that_sites_renderer() {
             url: protocol::BoundedUrl::try_new("about:blank").unwrap(),
             replace: false,
             post_data: None,
+            form_submission: false,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,

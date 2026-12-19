@@ -25,6 +25,7 @@ struct RecordedOpen {
     name: String,
     user_gesture: bool,
     noopener: bool,
+    form_submission: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +180,7 @@ impl FrameClient for WindowOpener {
             name: asked.name.to_owned(),
             user_gesture: asked.user_gesture,
             noopener: asked.noopener,
+            form_submission: asked.form_submission,
         });
         match self.mode.get() {
             OpenMode::Block => NewWindow::Blocked,
@@ -480,6 +482,7 @@ fn window_open_with_url_sends_navigation_initiated_by_opener() {
             navigation: FrameNavigation::To {
                 url: "https://example.test/dir/next.html".to_owned(),
                 replace: false,
+                form_submission: false,
             },
         }]
     );
@@ -508,6 +511,7 @@ fn document_open_with_three_arguments_is_window_open() {
     assert_eq!(opens[0].url, "https://example.test/dir/next.html");
     assert_eq!(opens[0].name, "popup_name");
     assert!(!opens[0].noopener);
+    assert!(!opens[0].form_submission, "script's, not a form's");
 
     let result = eval_in(
         &mut engine,

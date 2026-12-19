@@ -737,6 +737,14 @@ pub(crate) fn submit_form<H: ScriptHost>(
             ("data" | "file" | "about" | "blob" | "javascript" | "ftp", "get" | "post") => None,
             _ => return,
         };
+        // A `javascript:` action runs here, past the browser's check of a
+        // form's navigation: the form's document's `form-action` is asked
+        // of it now (Blink's `HTMLFormElement::ScheduleFormSubmission`).
+        if action_url.scheme() == "javascript"
+            && !cx.csp_allows_form_action(document, action_url.as_str())
+        {
+            return;
+        }
 
         let target_attr = sub_node
             .and_then(|sub| cx.attribute_value_by_id(sub, names::local::FORMTARGET))
@@ -823,13 +831,13 @@ pub(crate) fn run_planned_navigation<H: ScriptHost>(
     generation: u64,
 ) {
     enum Deferred {
-        RemotePost {
+        Remote {
             target: [u8; 16],
             source_doc: NodeRoot,
             url: String,
             replace: bool,
             referrer_policy: dom::ReferrerPolicy,
-            post: FormPostData,
+            post: Option<FormPostData>,
         },
         NewWindow {
             source_doc: NodeRoot,
@@ -891,45 +899,31 @@ pub(crate) fn run_planned_navigation<H: ScriptHost>(
                             by,
                             plan.referrer_policy,
                             plan.noreferrer,
+                            true,
                         );
                     }
                 }
                 None
             }
+            // `GET` or `POST`, as a form's, the browser asking it of
+            // `form-action` (a link's goes as script's navigations do).
             PlannedFormTarget::Remote => {
                 let remote = target_remote?;
-                match plan.post_data {
-                    Some(post) => {
-                        if url.scheme() == "javascript"
-                            || cx.remote_window_detached(remote)
-                            || !crate::frame::sandbox_allows_remote_navigation(
-                                cx, source_doc, remote,
-                            )
-                        {
-                            return None;
-                        }
-                        let target = cx.remote_window_token(remote)?;
-                        Some(Deferred::RemotePost {
-                            target,
-                            source_doc: cx.root(source_doc),
-                            url: url.into(),
-                            replace: plan.replace,
-                            referrer_policy: plan.referrer_policy,
-                            post,
-                        })
-                    }
-                    None => {
-                        crate::hyperlink::navigate_chosen_remote_with_referrer(
-                            cx,
-                            source_doc,
-                            remote,
-                            url,
-                            plan.replace,
-                            plan.referrer_policy,
-                        );
-                        None
-                    }
+                if url.scheme() == "javascript"
+                    || cx.remote_window_detached(remote)
+                    || !crate::frame::sandbox_allows_remote_navigation(cx, source_doc, remote)
+                {
+                    return None;
                 }
+                let target = cx.remote_window_token(remote)?;
+                Some(Deferred::Remote {
+                    target,
+                    source_doc: cx.root(source_doc),
+                    url: url.into(),
+                    replace: plan.replace,
+                    referrer_policy: plan.referrer_policy,
+                    post: plan.post_data,
+                })
             }
             PlannedFormTarget::NewWindow {
                 name,
@@ -950,7 +944,7 @@ pub(crate) fn run_planned_navigation<H: ScriptHost>(
         }
     });
     match deferred {
-        Some(Deferred::RemotePost {
+        Some(Deferred::Remote {
             target,
             source_doc,
             url,
@@ -958,14 +952,14 @@ pub(crate) fn run_planned_navigation<H: ScriptHost>(
             referrer_policy,
             post,
         }) => {
-            host.navigate_remote_post(
+            host.navigate_remote_form(
                 target,
                 &source_doc,
                 &url,
                 replace,
                 referrer_policy,
-                &post.content_type,
-                &post.body,
+                post.as_ref()
+                    .map(|post| (post.content_type.as_str(), &post.body)),
             );
         }
         Some(Deferred::NewWindow {
@@ -990,6 +984,7 @@ pub(crate) fn run_planned_navigation<H: ScriptHost>(
                 referrer_policy,
                 base_url.and_then(|raw| Url::parse(&raw).ok()),
                 post_data,
+                true,
             );
         }
         None => {}

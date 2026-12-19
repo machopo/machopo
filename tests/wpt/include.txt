@@ -1194,6 +1194,10 @@ content-security-policy/script-src-attr-elem/
 content-security-policy/style-src/
 content-security-policy/worker-src/
 content-security-policy/inside-worker/
+content-security-policy/frame-src/
+content-security-policy/child-src/
+content-security-policy/form-action/
+content-security-policy/navigation/
 
 # An iframe's `sandbox`: the flags its renderer parses and the browser
 # keeps and commits, the document's origin opaque without

@@ -53,6 +53,7 @@ fn process_level_and_refusal_messages() {
         noreferrer: false,
         referrer_policy: protocol::network::ReferrerPolicy::Default,
         post_data: None,
+        form_submission: false,
     };
     assert!(!create.is_process_level());
     assert!(matches!(

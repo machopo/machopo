@@ -966,6 +966,26 @@ pub fn strip_url_for_report(url: &Url) -> String {
     stripped.into()
 }
 
+/// `url`, which a violation of `effective` names, as its event and report
+/// tell a document of `origin` (none: one with no URL) of it:
+/// [`strip_url_for_report`], but a frame's or an object's of another
+/// origin cut to that origin (Blink's `StripURLForUseInReport`, which
+/// tells no more of where such a load went: crbug.com/633306).
+#[must_use]
+pub fn strip_blocked_url_for_report(
+    url: &Url,
+    effective: Directive,
+    origin: Option<&url::Origin>,
+) -> String {
+    if matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+        && matches!(effective, Directive::FrameSrc | Directive::ObjectSrc)
+        && origin.is_none_or(|origin| url.origin() != *origin)
+    {
+        return url.origin().ascii_serialization();
+    }
+    strip_url_for_report(url)
+}
+
 /// What a request is for, of the kinds a fetch directive governs (Fetch's
 /// request destination): `Empty` is the empty string, a `fetch()`'s, an
 /// XHR's, a beacon's, an `EventSource`'s and a `WebSocket`'s; `Worker` a
@@ -1063,6 +1083,149 @@ pub fn violations_of_request(
                 disposition: policy.disposition,
                 blocked_url: before_redirects.clone(),
                 message: url_violation_message(policy, effective, &refusal, note, url),
+            })
+        })
+        .collect()
+}
+
+/// What a navigation is asked of, of the two directives the browser asks
+/// one of (CSP3's "should navigation request of type be blocked by
+/// Content Security Policy?"): `Frame` a child frame's, of its parent's
+/// policies; `FormSubmission` a form's, of its initiator's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationCheck {
+    Frame,
+    FormSubmission,
+}
+
+impl NavigationCheck {
+    /// The directive it is asked of.
+    #[must_use]
+    pub const fn directive(self) -> Directive {
+        match self {
+            Self::Frame => Directive::FrameSrc,
+            Self::FormSubmission => Directive::FormAction,
+        }
+    }
+}
+
+/// The violations of `policies` by a navigation to `url`, as `check`
+/// asks, one for each policy that refuses it, to be told to a document of
+/// `receiver` (Chromium's `NavigationRequest::CheckCSPDirectives`, with
+/// the violations its network service makes). `before_redirects` and
+/// `redirected` are as in [`violations_of_request`]. What a violation
+/// names is told to that document's process, as Chromium's
+/// `ReportViolation` and `SanitizeDataForUseInCspViolation` have it: a
+/// form's, the URL first asked for, which its document had; a frame's,
+/// where the navigation is now, its origin alone unless that is
+/// `receiver`, its parent's, which may not know where a redirect led.
+/// The console is told the same URL.
+#[must_use]
+pub fn violations_of_navigation(
+    policies: &[Policy],
+    check: NavigationCheck,
+    url: &Url,
+    before_redirects: &Url,
+    redirected: bool,
+    receiver: &url::Origin,
+) -> Vec<Violation> {
+    let effective = check.directive();
+    let blocked_url = match check {
+        NavigationCheck::FormSubmission => before_redirects.clone(),
+        NavigationCheck::Frame if url.origin() == *receiver => url.clone(),
+        NavigationCheck::Frame => origin_as_url(url),
+    };
+    policies
+        .iter()
+        .filter_map(|policy| {
+            let refusal = policy.refuses_url(effective, url, redirected)?;
+            Some(Violation {
+                effective_directive: effective,
+                original_policy: policy.text.clone(),
+                disposition: policy.disposition,
+                message: navigation_violation_message(policy, effective, &refusal, &blocked_url),
+                blocked_url: blocked_url.clone(),
+            })
+        })
+        .collect()
+}
+
+/// `url` cut to its origin (Chromium's `GURL::DeprecatedGetOriginAsURL`):
+/// its scheme, host and port, and `/`. One of an opaque origin (`data:`,
+/// `blob:` of one) keeps its scheme alone, all a report tells of it
+/// anyway ([`strip_url_for_report`]).
+fn origin_as_url(url: &Url) -> Url {
+    let origin = url.origin();
+    let text = if origin.is_tuple() {
+        format!("{}/", origin.ascii_serialization())
+    } else {
+        format!("{}:", url.scheme())
+    };
+    // Both are URLs: a tuple origin's serialization is one's start, and a
+    // scheme with `:` alone parses. One that somehow doesn't is told as
+    // the whole URL rather than as nothing.
+    Url::parse(&text).unwrap_or_else(|_| url.clone())
+}
+
+/// What Chromium's network service tells the console of a navigation to
+/// `blocked_url` that `refusal`, the directive governing `effective` in
+/// `policy`, refused (`ReportViolation` with its `ErrorMessage`, the
+/// words of the browser's checks, not Blink's).
+fn navigation_violation_message(
+    policy: &Policy,
+    effective: Directive,
+    refusal: &Refusal<'_>,
+    blocked_url: &Url,
+) -> String {
+    let action = match effective {
+        Directive::FormAction => "Sending form data to '",
+        _ => "Framing '",
+    };
+    let (report_only, outcome) = match policy.disposition {
+        Disposition::Enforce => ("", "The request has been blocked."),
+        Disposition::Report => (
+            "report-only ",
+            "The violation has been logged, but no further action has been taken.",
+        ),
+    };
+    let mut message = format!(
+        "{action}{blocked_url}' violates the following {report_only}Content Security Policy directive: \"{} {}\". {outcome}",
+        refusal.directive.name(),
+        refusal.list,
+    );
+    if refusal.directive != effective {
+        message.push_str(&format!(
+            " Note that '{}' was not explicitly set, so '{}' is used as a fallback.",
+            effective.name(),
+            refusal.directive.name(),
+        ));
+    }
+    if refusal.list.allows_star() {
+        message.push_str(&format!(
+            " Note that '*' matches only URLs with network schemes ('http', 'https', 'ws', 'wss'), or URLs whose scheme matches `self`'s scheme. The scheme '{}:' must be added explicitly.",
+            blocked_url.scheme(),
+        ));
+    }
+    message.push('\n');
+    message
+}
+
+/// The violations of `policies` by a form whose action is `url`, which
+/// goes to no browser's check (a `javascript:` URL's): Blink's
+/// `ContentSecurityPolicy::AllowFormAction`, with Blink's words.
+#[must_use]
+pub fn violations_of_form_action(policies: &[Policy], url: &Url) -> Vec<Violation> {
+    let effective = Directive::FormAction;
+    policies
+        .iter()
+        .filter_map(|policy| {
+            let refusal = policy.refuses_url(effective, url, false)?;
+            Some(Violation {
+                effective_directive: effective,
+                original_policy: policy.text.clone(),
+                disposition: policy.disposition,
+                blocked_url: url.clone(),
+                message: url_violation_message(policy, effective, &refusal, None, url),
             })
         })
         .collect()

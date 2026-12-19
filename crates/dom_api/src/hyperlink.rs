@@ -577,6 +577,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
                     by,
                     referrer_policy,
                     noreferrer,
+                    false,
                 );
                 None
             }
@@ -627,6 +628,7 @@ pub(crate) fn follow_hyperlink<H: ScriptHost>(
             referrer_policy,
             base_url,
             None,
+            false,
         );
     }
 }

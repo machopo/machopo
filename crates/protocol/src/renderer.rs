@@ -1651,6 +1651,18 @@ pub enum RendererMsg {
         worker: Option<crate::WorkerToken>,
         violations: crate::content_security_policy::WireCspViolations,
     },
+    /// What the browser found of the Content Security Policy of local
+    /// frame `frame`'s document at a navigation it checks (Chromium's
+    /// `ReportCSPViolation` to that frame): a child frame's of its parent's
+    /// (`frame-src`), a form's of the document that submitted it
+    /// (`form-action`). The renderer tells them as of the frame's document;
+    /// the browser sends none once that document is not the one it asked
+    /// of, and drops them for a frame it no longer has.
+    /// @boundary size=bounded(69MiB); auth=browser->renderer
+    FrameContentSecurityPolicyViolations {
+        frame: crate::LocalFrameToken,
+        violations: crate::content_security_policy::WireCspViolations,
+    },
     /// The answer to a `FetchResource` (`URLLoaderClient::OnComplete`).
     /// @boundary size=legacy-unbounded; reply=for RendererHostMsg::FetchResource; auth=browser->renderer
     ResourceResponse {
@@ -2311,6 +2323,11 @@ pub enum BeginNavigationKind {
         /// Optional HTTP(S) `POST` body from HTML form submission.
         #[wire_len(legacy_unbounded)]
         post_data: Option<crate::network::PostData>,
+        /// A form submitted it, `GET` or `POST` (Chromium's
+        /// `BeginNavigationParams::is_form_submission`): the browser asks
+        /// it of its initiator's `form-action`. The renderer's say: one
+        /// that says no only spares its own document's policies.
+        form_submission: bool,
     },
     /// The frame's document loaded again (`location.reload()`), as the
     /// browser's own reload does.
@@ -2713,6 +2730,10 @@ pub enum RendererHostMsg {
         /// browser may force `noopener` on process-lock or COOP mismatch).
         #[wire_len(legacy_unbounded)]
         post_data: Option<crate::network::PostData>,
+        /// A form submitted it, as `BeginNavigationKind::To`'s (Chromium's
+        /// `CreateNewWindowParams::is_form_submission`): the browser asks
+        /// the navigation it makes of the opener's `form-action`.
+        form_submission: bool,
     },
     /// `LocalMainFrameHost::ClosePage`: script called `window.close()` on a
     /// script-closable top-level window. Routed by `local_root` to the tab

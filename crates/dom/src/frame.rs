@@ -196,8 +196,14 @@ pub enum NavigationInitiator<'gc> {
 pub enum FrameNavigation {
     /// To another document at `url` (resolved; HTML's navigate): the host
     /// loads it (the top-level frame's, the browser), its entry taking the
-    /// current one's place if `replace`.
-    To { url: String, replace: bool },
+    /// current one's place if `replace`. `form_submission`: a `GET` form
+    /// submitted it, which its initiator's `form-action` is asked of
+    /// (a `POST` form's is [`Self::Post`]).
+    To {
+        url: String,
+        replace: bool,
+        form_submission: bool,
+    },
     /// HTTP(S) `<form method="post">` navigation to `url` carrying its
     /// serialized `content_type` and `body` (separate from [`Self::To`] so
     /// non-form callers stay untouched).

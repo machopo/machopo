@@ -8,7 +8,7 @@
 
 | 頂層 Enum | 方向 | 變體數 | 非預設標註數 | 含舊無界欄位 |
 | --- | --- | ---: | ---: | ---: |
-| `RendererMsg` | Browser -> Renderer | 83 | 51 | 20 |
+| `RendererMsg` | Browser -> Renderer | 84 | 52 | 20 |
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 99 | 63 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
@@ -57,6 +57,7 @@
 | `SetHistoryOffsetAndLength` | `fixed` | — | — | — |
 | `ReceivedRedirect` | `legacy-unbounded` | RendererHostMsg::FollowRedirect | — | browser->renderer |
 | `ContentSecurityPolicyViolations` | `bounded(69MiB)` | part of RendererHostMsg::FetchResource/DedicatedWorkerCreated's | — | browser->renderer |
+| `FrameContentSecurityPolicyViolations` | `bounded(69MiB)` | — | — | browser->renderer |
 | `ResourceResponse` | `legacy-unbounded` | for RendererHostMsg::FetchResource | — | browser->renderer |
 | `ResourceResponseHead` | `legacy-unbounded+pipe` | for RendererHostMsg::FetchResource | — | browser->renderer |
 | `ResourceComplete` | `legacy-unbounded` | for RendererHostMsg::FetchResource/FetchResourceSync/DedicatedWorkerCreated and RendererMsg::CreateSharedWorker | — | browser->renderer |

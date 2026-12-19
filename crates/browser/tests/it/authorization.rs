@@ -355,7 +355,7 @@ impl DetachedWorld {
             }
             ContentsEvent::NavigationStarted(_)
             | ContentsEvent::NavigationRefused { .. }
-            | ContentsEvent::NavigationAbortedNoContent { .. }
+            | ContentsEvent::NavigationAborted { .. }
             | ContentsEvent::CspViolation { .. }
             | ContentsEvent::FullscreenChanged(_)
             | ContentsEvent::StorageAccessPrompt { .. }
@@ -541,6 +541,7 @@ impl DetachedWorld {
                     url: BoundedUrl::try_new(child_url).expect("valid child URL"),
                     replace: false,
                     post_data: None,
+                    form_submission: false,
                 },
                 devtools_initiator: None,
                 history_in_new_child_frame: false,
@@ -733,6 +734,7 @@ fn did_change_opener_ignores_non_root_and_cross_site_frames() {
             noreferrer: false,
             referrer_policy: ReferrerPolicy::NoReferrerWhenDowngrade,
             post_data: None,
+            form_submission: false,
         },
     );
     let params = world.tabs[tab1]
@@ -2108,6 +2110,7 @@ fn new_window_created_downgrades_to_ignored_when_opener_suppressed() {
             noreferrer: false,
             referrer_policy: ReferrerPolicy::NoReferrerWhenDowngrade,
             post_data: None,
+            form_submission: false,
         },
     );
     let params = world.tabs[tab]
@@ -2352,6 +2355,7 @@ fn sandboxed_frame_open_url_and_create_new_window_rejected() {
                 noreferrer: false,
                 referrer_policy: ReferrerPolicy::NoReferrerWhenDowngrade,
                 post_data: None,
+                form_submission: false,
             },
         );
         assert!(

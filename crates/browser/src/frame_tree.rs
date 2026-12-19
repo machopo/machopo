@@ -298,6 +298,11 @@ struct FrameTreeNode {
     /// Latest browser-assigned navigation id committed on this node (`None`
     /// before the first non-renderer commit).
     last_committed_navigation_id: Option<u64>,
+    /// Which of its documents it shows, one more at each commit, the
+    /// renderer's own too (Chromium tells a document by its
+    /// `DocumentToken`): what a navigation's checks found of a document as
+    /// it started goes to it only while it is still the one shown.
+    document_sequence: u64,
     /// The `(renderer, loader)` granted for this node's currently committed
     /// document (or initial `window.open` `about:blank`), used to release
     /// `SharedWorker` client ownership when replaced or detached.
@@ -428,6 +433,7 @@ impl FrameTreeNode {
             document_load: None,
             child_reported_geometry: None,
             last_committed_navigation_id: None,
+            document_sequence: 0,
             current_loader: None,
             finished_load: false,
             told_loading: None,
@@ -1642,6 +1648,12 @@ impl FrameTree {
             })
     }
 
+    /// Which of its documents `frame` shows (`document_sequence`): none for
+    /// a frame not in the tree.
+    pub(crate) fn document_sequence(&self, frame: FrameTreeNodeId) -> Option<u64> {
+        self.node(frame).map(|node| node.document_sequence)
+    }
+
     /// Whether `frame` committed a document not at `about:blank`: a frame
     /// not in the tree hasn't.
     pub fn has_committed_real_load(&self, frame: FrameTreeNodeId) -> bool {
@@ -2616,6 +2628,9 @@ impl FrameTree {
             node.committed_real_load |= crate::loader::about_path(url) != Some("blank");
             node.current_loader = committed_loader;
             node.has_storage_access = committed_storage_access;
+            // Only compared for equality: wrapping past 2^64 commits of a
+            // frame would need it to show that one again to matter.
+            node.document_sequence = node.document_sequence.wrapping_add(1);
             if navigation_id != protocol::renderer::RENDERER_COMMIT {
                 node.last_committed_navigation_id = Some(navigation_id);
                 node.finished_load = false;
@@ -3623,6 +3638,28 @@ mod tests {
         assert!(tree.origin(f1).is_some_and(|origin| !origin.is_tuple()));
     }
 
+    /// Which document a frame shows is one more at each commit, the
+    /// renderer's own too; not at a navigation within it, nor at a commit
+    /// refused. A frame not in the tree shows none.
+    #[test]
+    fn a_frames_document_sequence_counts_its_commits() {
+        let (mut tree, root) = tree();
+        let f1 = add(&mut tree, root, 1, "", false, SandboxFlags::NONE).unwrap();
+        assert_eq!(tree.document_sequence(f1), Some(0));
+        tree.did_commit(f1, protocol::renderer::RENDERER_COMMIT, "javascript:1")
+            .unwrap();
+        assert_eq!(tree.document_sequence(f1), Some(1), "the renderer's own");
+        commit(&mut tree, f1, 1, "https://a.test/");
+        assert_eq!(tree.document_sequence(f1), Some(2));
+        tree.did_commit_same_document(f1, "https://a.test/#x")
+            .unwrap();
+        assert_eq!(tree.document_sequence(f1), Some(2), "within it");
+        assert!(tree.did_commit(f1, 9, "https://a.test/").is_err());
+        assert_eq!(tree.document_sequence(f1), Some(2), "refused");
+        assert_eq!(tree.document_sequence(root), Some(0), "another frame's");
+        assert_eq!(tree.document_sequence(FrameTreeNodeId(999_999)), None);
+    }
+
     /// The browser sent `frame` navigation `id` to commit at `url`, of an
     /// opaque origin, and the renderer committed it.
     fn commit(tree: &mut FrameTree, frame: FrameTreeNodeId, id: u64, url: &str) {
@@ -3819,6 +3856,7 @@ mod tests {
             current_url_credentials: None,
             cancellation_window: false,
             held: None,
+            csp: Vec::new(),
         };
         assert!(tree.set_navigation(root, pending).is_ok());
         let child = tree
@@ -4325,6 +4363,7 @@ mod tests {
                 post_initiator: None,
                 storage_access_inherit_origin: None,
                 current_url_credentials: None,
+                csp: Vec::new(),
             };
         assert!(
             tree.set_navigation(root, make_nav(10, 1, local(0), 7))
@@ -4990,6 +5029,7 @@ mod tests {
             current_url_credentials: None,
             cancellation_window: false,
             held: None,
+            csp: Vec::new(),
         };
 
         tree.set_navigation(

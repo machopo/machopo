@@ -803,3 +803,82 @@ fn script_src_refuses_a_script_a_nonce_or_strict_dynamic_allows() {
     assert_eq!(sent(&sink), ["sent https://other.test/d.js"]);
     assert!(console(&mut dynamic).is_empty());
 }
+
+/// A form's `javascript:` action, which goes to no browser, is asked of
+/// its document's `form-action` as the form is submitted: one it refuses
+/// doesn't run and is told as Blink tells it; one it allows runs. An
+/// action of another scheme is the browser's to ask.
+#[test]
+fn form_action_refuses_a_javascript_action_before_it_runs() {
+    let (mut page, _) = page("https://example.test/page");
+    page.load();
+    page.eval(
+        "document.body.innerHTML = \
+           '<form id=f action=\"javascript:log.push(\\'ran\\')\"></form>' + \
+           '<form id=g action=\"https://other.test/x\"></form>'; \
+         document.getElementById('f').submit(); 0",
+    );
+    turn(&mut page);
+    assert_eq!(log(&mut page), "ran", "no policy: it runs");
+
+    page.eval("meta(\"form-action 'self'\"); document.getElementById('f').submit(); 0");
+    turn(&mut page);
+    assert_eq!(log(&mut page), "true javascript form-action enforce");
+    assert_eq!(
+        console(&mut page),
+        [(
+            dom::ConsoleLevel::Error,
+            "Sending form data to 'javascript:log.push('ran')' violates the following Content Security Policy directive: \"form-action 'self'\". The action has been blocked.".to_owned()
+        )]
+    );
+
+    page.eval("document.getElementById('g').submit(); 0");
+    turn(&mut page);
+    assert_eq!(log(&mut page), "", "the browser's to ask");
+    assert!(console(&mut page).is_empty());
+}
+
+/// What the browser found of a navigation of a child frame of the
+/// document is told as the document's own: the console has the
+/// browser's words, and the event names a frame of another origin by
+/// that origin alone (Blink's cut), one of the document's own whole.
+#[test]
+fn what_the_browser_found_of_a_frames_navigation_is_told_of_its_parent() {
+    let (mut page, _) = page("https://example.test/page");
+    let document = document(&mut page);
+    let found = |blocked: &str| Violation {
+        effective_directive: Directive::FrameSrc,
+        original_policy: "frame-src 'none'".to_owned(),
+        disposition: Disposition::Enforce,
+        blocked_url: url::Url::parse(blocked).unwrap(),
+        message: format!("Framing '{blocked}' violates the browser's.\n"),
+    };
+    page.engine.dom_mut().mutate(|cx| {
+        cx.report_csp_violations(
+            dom::CspContext::document(document.get(cx.gc)),
+            vec![
+                found("https://other.test/"),
+                found("https://example.test/child?q#f"),
+            ],
+        );
+    });
+    assert_eq!(
+        console(&mut page),
+        [
+            (
+                dom::ConsoleLevel::Error,
+                "Framing 'https://other.test/' violates the browser's.\n".to_owned()
+            ),
+            (
+                dom::ConsoleLevel::Error,
+                "Framing 'https://example.test/child?q#f' violates the browser's.\n".to_owned()
+            ),
+        ]
+    );
+    turn(&mut page);
+    assert_eq!(
+        log(&mut page),
+        "true https://other.test frame-src enforce|\
+         true https://example.test/child?q frame-src enforce"
+    );
+}

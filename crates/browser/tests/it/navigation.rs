@@ -50,6 +50,16 @@ impl TestTab {
         self.contents.navigate(&mut self.hosts, url);
     }
 
+    pub(crate) fn on_navigation_redirected(
+        &mut self,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        redirect: &protocol::network::RedirectInfo,
+    ) {
+        self.contents
+            .on_navigation_redirected(&self.hosts, frame, navigation_id, redirect);
+    }
+
     pub(crate) fn navigate_opened(&mut self, params: &OpenUrlParams) {
         self.contents.navigate_opened(&mut self.hosts, params);
     }
@@ -413,7 +423,7 @@ pub(crate) fn renderer_message(
         }
         ContentsEvent::NavigationStarted(_)
         | ContentsEvent::NavigationRefused { .. }
-        | ContentsEvent::NavigationAbortedNoContent { .. }
+        | ContentsEvent::NavigationAborted { .. }
         | ContentsEvent::CspViolation { .. } => None,
         event => {
             web_contents.on_navigation_event(event);
@@ -1699,6 +1709,7 @@ fn page_navigates(web_contents: &mut TestTab, url: &str) {
             url: protocol::BoundedUrl::try_new(url).unwrap(),
             replace: false,
             post_data: None,
+            form_submission: false,
         },
         devtools_initiator: None,
         history_in_new_child_frame: false,
@@ -1755,6 +1766,7 @@ fn invalid_post_data_kills_renderer() {
                     ct.to_owned(),
                     protocol::BigBuffer::copy_from_slice(b"k=v"),
                 )),
+                form_submission: false,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -1786,6 +1798,7 @@ fn invalid_post_data_kills_renderer() {
                 ct.to_owned(),
                 protocol::BigBuffer::copy_from_slice(b"k=v"),
             )),
+            form_submission: false,
         });
         assert!(web_contents.is_crashed(), "CreateNewWindow {url} {ct}");
         assert!(web_contents.take_new_windows().is_empty(), "{url} {ct}");
@@ -1810,6 +1823,7 @@ fn invalid_post_data_kills_renderer() {
         noreferrer: false,
         referrer_policy: Default::default(),
         post_data: Some(pd.clone()),
+        form_submission: false,
     });
     assert!(!web_contents.is_crashed());
     let opened = web_contents.take_new_windows();
@@ -2186,9 +2200,9 @@ mod links {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 let event = host_rx
                     .recv_timeout(remaining)
-                    .expect("expected NavigationAbortedNoContent before timeout");
+                    .expect("expected NavigationAborted before timeout");
                 match event {
-                    ContentsEvent::NavigationAbortedNoContent { navigation_id, .. } => {
+                    ContentsEvent::NavigationAborted { navigation_id, .. } => {
                         return navigation_id;
                     }
                     other => {
@@ -6343,6 +6357,7 @@ document.querySelector('base').setAttribute('href', '/later/');
                 noreferrer: false,
                 referrer_policy: Default::default(),
                 post_data: None,
+                form_submission: false,
             },
             |_, _| RendererHostMsg::DidChangeName {
                 frame: LocalFrameToken([0xEE; 16]),

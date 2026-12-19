@@ -111,6 +111,7 @@ pub(crate) fn to(url: &str, replace: bool) -> FrameNavigation {
     FrameNavigation::To {
         url: url.to_owned(),
         replace,
+        form_submission: false,
     }
 }
 

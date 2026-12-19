@@ -3215,31 +3215,19 @@ pub trait ScriptHost {
         let _ = (target, initiator, url, replace, referrer_policy);
     }
 
-    /// Like [`Self::navigate_remote`], for an HTTP(S) `<form method="post">`
-    /// submission carrying `(content_type, body)`. Nothing by default.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors BeginNavigation fields for remote POST form submission"
-    )]
-    fn navigate_remote_post(
+    /// Like [`Self::navigate_remote`], for a form's submission, `GET` or
+    /// an HTTP(S) `POST` carrying `post` (`(content_type, body)`): the
+    /// browser asks it of `form-action`. Nothing by default.
+    fn navigate_remote_form(
         &mut self,
         target: [u8; 16],
         initiator: &dom::NodeRoot,
         url: &str,
         replace: bool,
         referrer_policy: dom::ReferrerPolicy,
-        content_type: &str,
-        body: &dom::BodyData,
+        post: Option<(&str, &dom::BodyData)>,
     ) {
-        let _ = (
-            target,
-            initiator,
-            url,
-            replace,
-            referrer_policy,
-            content_type,
-            body,
-        );
+        let _ = (target, initiator, url, replace, referrer_policy, post);
     }
 
     /// `ask` of the top-level window of another process whose token is

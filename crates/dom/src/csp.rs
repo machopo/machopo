@@ -194,6 +194,26 @@ impl<'gc> Cx<'_, 'gc> {
         self.csp_check(at, &policies, destination, metadata, &url, &url, false)
     }
 
+    /// Whether `document`'s policies let a form of it send its data to
+    /// `url`, which goes to no browser's check (a `javascript:` URL's:
+    /// Blink's `HTMLFormElement::ScheduleFormSubmission`), each policy
+    /// that refuses it told as [`Self::csp_allows_request`] tells. A URL
+    /// that doesn't parse is let through: it navigates nowhere anyway.
+    pub fn csp_allows_form_action(&self, document: NodeRef<'gc>, url: &str) -> bool {
+        let at = CspContext::document(document);
+        let policies = self.csp_policies(at);
+        if policies.is_empty() {
+            return true;
+        }
+        let Ok(url) = Url::parse(url) else {
+            return true;
+        };
+        let violations = site::csp::violations_of_form_action(&policies, &url);
+        let allowed = !violations.iter().any(Violation::blocks);
+        self.report_csp_violations(at, violations);
+        allowed
+    }
+
     /// Whether `at`'s policies let its request for `asked`, a
     /// `destination`'s carrying `metadata`, follow a redirect to `url`
     /// (CSP3's "should response to request be blocked", which Blink asks
@@ -295,10 +315,18 @@ impl<'gc> Cx<'_, 'gc> {
     /// global, in a task of its own.
     fn report_csp_violation(&self, at: CspContext<'gc>, violation: Violation) {
         let directive = violation.effective_directive.name();
+        let origin = match at.0 {
+            CspHolder::Document(document) => self.document_origin(document),
+            CspHolder::Worker(global) => Some(self.worker_global_origin(global).clone()),
+        };
         let mut values = SecurityPolicyViolationEventValues {
             document_uri: String::new(),
             referrer: String::new(),
-            blocked_uri: site::csp::strip_url_for_report(&violation.blocked_url),
+            blocked_uri: site::csp::strip_blocked_url_for_report(
+                &violation.blocked_url,
+                violation.effective_directive,
+                origin.as_ref(),
+            ),
             effective_directive: directive.to_owned(),
             violated_directive: directive.to_owned(),
             original_policy: violation.original_policy,

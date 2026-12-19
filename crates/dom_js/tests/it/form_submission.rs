@@ -17,7 +17,17 @@ use gfx::{ElementBox, PointF, RectF, SizeF, Viewport};
 use protocol::network::ReferrerPolicy;
 use protocol::sandbox::SandboxFlags;
 
-use crate::history::{Page, to};
+use crate::history::Page;
+
+/// A form's navigation of its document's frame to `url`: the browser asks
+/// it of `form-action`.
+fn form_to(url: &str, replace: bool) -> FrameNavigation {
+    FrameNavigation::To {
+        url: url.to_owned(),
+        replace,
+        form_submission: true,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct RecordedNav {
@@ -35,6 +45,7 @@ struct RecordedOpen {
     noreferrer: bool,
     referrer_policy: ReferrerPolicy,
     post_data: Option<(String, Vec<u8>)>,
+    form_submission: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +55,9 @@ struct RecordedRemoteNav {
     replace: bool,
     referrer_policy: ReferrerPolicy,
     post_data: Option<(String, Vec<u8>)>,
+    /// A form's (`navigate_remote_form`), which the browser asks of
+    /// `form-action`.
+    form_submission: bool,
 }
 
 #[derive(Clone, Default)]
@@ -100,6 +114,7 @@ impl FrameClient for RecordingClient {
             post_data: asked
                 .post_data
                 .map(|(ct, body)| (ct.to_owned(), body.as_bytes().unwrap_or(&[]).to_vec())),
+            form_submission: asked.form_submission,
         });
         NewWindow::Ignored
     }
@@ -119,10 +134,11 @@ impl FrameClient for RecordingClient {
             replace,
             referrer_policy,
             post_data: None,
+            form_submission: false,
         });
     }
 
-    fn navigate_remote_post(
+    fn navigate_remote_form(
         &mut self,
         target: RemoteFrameToken,
         _: LocalFrameToken,
@@ -130,18 +146,20 @@ impl FrameClient for RecordingClient {
         replace: bool,
         _: bool,
         referrer_policy: ReferrerPolicy,
-        content_type: &str,
-        body: &dom::BodyData,
+        post: Option<(&str, &dom::BodyData)>,
     ) {
         self.remote_navs.borrow_mut().push(RecordedRemoteNav {
             target,
             url: url.to_owned(),
             replace,
             referrer_policy,
-            post_data: Some((
-                content_type.to_owned(),
-                body.as_bytes().unwrap_or(&[]).to_vec(),
-            )),
+            post_data: post.map(|(content_type, body)| {
+                (
+                    content_type.to_owned(),
+                    body.as_bytes().unwrap_or(&[]).to_vec(),
+                )
+            }),
+            form_submission: true,
         });
     }
 }
@@ -355,7 +373,7 @@ fn request_submit_validation_events_and_overrides() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/override?q=hi#h", false)]
+        [form_to("https://example.test/override?q=hi#h", false)]
     );
 }
 
@@ -386,11 +404,11 @@ fn submit_method_encoding_empty_query_and_reentrancy() {
     assert_eq!(
         page.navigations(),
         [
-            to(
+            form_to(
                 "https://example.test/go?k=%1B%24B%24%22%1B%28B&_charset_=ISO-2022-JP#sec",
                 false
             ),
-            to("https://example.test/empty?#h", false),
+            form_to("https://example.test/empty?#h", false),
         ]
     );
 
@@ -404,7 +422,7 @@ fn submit_method_encoding_empty_query_and_reentrancy() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to(
+        [form_to(
             "https://example.test/go?k=%E3%81%82&_charset_=UTF-8#sec",
             false
         )]
@@ -418,7 +436,7 @@ fn submit_method_encoding_empty_query_and_reentrancy() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to(
+        [form_to(
             "https://example.test/go?k=%80&_charset_=windows-1252#sec",
             false
         )]
@@ -453,14 +471,14 @@ fn submit_method_encoding_empty_query_and_reentrancy() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/outer?v=1", false)]
+        [form_to("https://example.test/outer?v=1", false)]
     );
 
     page.eval("mode = 'cancel'; r.requestSubmit(); 0");
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/inner?v=1", false)]
+        [form_to("https://example.test/inner?v=1", false)]
     );
 
     // Throwing listener still clears `firing submission events`.
@@ -471,7 +489,7 @@ fn submit_method_encoding_empty_query_and_reentrancy() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/outer?v=1", false)]
+        [form_to("https://example.test/outer?v=1", false)]
     );
 }
 
@@ -520,13 +538,13 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
         [
             RecordedNav {
                 frame: top_token,
-                navigation: to("https://example.test/middle?m=9", false),
+                navigation: form_to("https://example.test/middle?m=9", false),
                 referrer_policy: ReferrerPolicy::Default,
                 noreferrer: false,
             },
             RecordedNav {
                 frame: top_token,
-                navigation: to("https://example.test/second?a=1", false),
+                navigation: form_to("https://example.test/second?a=1", false),
                 referrer_policy: ReferrerPolicy::Default,
                 noreferrer: false,
             },
@@ -545,7 +563,7 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
         client.take_navs(),
         [RecordedNav {
             frame: top_token,
-            navigation: to("https://example.test/priv?x=2", false),
+            navigation: form_to("https://example.test/priv?x=2", false),
             referrer_policy: ReferrerPolicy::NoReferrer,
             noreferrer: true,
         }]
@@ -571,6 +589,7 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
                 noreferrer: false,
                 referrer_policy: ReferrerPolicy::Default,
                 post_data: None,
+                form_submission: true,
             },
             RecordedOpen {
                 url: "https://example.test/pop2?".to_owned(),
@@ -579,6 +598,7 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
                 noreferrer: false,
                 referrer_policy: ReferrerPolicy::Default,
                 post_data: None,
+                form_submission: true,
             },
         ]
     );
@@ -596,7 +616,10 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
     let navs = client.take_navs();
     assert_eq!(navs.len(), 1);
     assert!(navs[0].frame.is_some() && navs[0].frame != top_token);
-    assert_eq!(navs[0].navigation, to("https://example.test/child?", true));
+    assert_eq!(
+        navs[0].navigation,
+        form_to("https://example.test/child?", true)
+    );
 
     let child_frame = *crate::child_frames(&mut engine)
         .first()
@@ -615,7 +638,10 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
     engine.run_all_due_tasks();
     let navs = client.take_navs();
     assert_eq!(navs.len(), 1);
-    assert_eq!(navs[0].navigation, to("https://example.test/child?", false));
+    assert_eq!(
+        navs[0].navigation,
+        form_to("https://example.test/child?", false)
+    );
 
     // HTTP POST emits `FrameNavigation::Post`; `method=dialog` fires `submit`
     // and `formdata` events and queues no navigation; `data:` navigates without
@@ -656,7 +682,7 @@ fn planned_navigation_generation_targets_referrer_and_post_noop() {
             },
             RecordedNav {
                 frame: top_token,
-                navigation: to("data:text/plain,hello", false),
+                navigation: form_to("data:text/plain,hello", false),
                 referrer_policy: ReferrerPolicy::Default,
                 noreferrer: false,
             },
@@ -752,7 +778,7 @@ fn button_click_activation_and_image_coordinates() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/hit?pt.x=23&pt.y=46", false)]
+        [form_to("https://example.test/hit?pt.x=23&pt.y=46", false)]
     );
 
     // Simulated `.click()` always reports `(0, 0)`, even when the element's
@@ -769,7 +795,7 @@ fn button_click_activation_and_image_coordinates() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/hit?pt.x=0&pt.y=0", false)]
+        [form_to("https://example.test/hit?pt.x=0&pt.y=0", false)]
     );
 
     // Disabled button click and canceled click do not submit; enabled submit button does.
@@ -793,7 +819,7 @@ fn button_click_activation_and_image_coordinates() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/hit?s=ok", false)]
+        [form_to("https://example.test/hit?s=ok", false)]
     );
 }
 
@@ -829,7 +855,7 @@ fn enter_key_implicit_submission() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/def?a=1&b=2&btn=yes", false)]
+        [form_to("https://example.test/def?a=1&b=2&btn=yes", false)]
     );
 
     // 2. Disabled default button: Enter does nothing.
@@ -862,7 +888,10 @@ fn enter_key_implicit_submission() {
     page.engine.run_all_due_tasks();
     assert_eq!(
         page.navigations(),
-        [to("https://example.test/def?a=u%40example.test", false)]
+        [form_to(
+            "https://example.test/def?a=u%40example.test",
+            false
+        )]
     );
 }
 
@@ -901,6 +930,7 @@ fn remote_form_submission_respects_noreferrer() {
                 replace: false,
                 referrer_policy: ReferrerPolicy::NoReferrer,
                 post_data: None,
+                form_submission: true,
             },
             RecordedRemoteNav {
                 target: crate::remote_message::TOP,
@@ -908,11 +938,12 @@ fn remote_form_submission_respects_noreferrer() {
                 replace: false,
                 referrer_policy: ReferrerPolicy::Default,
                 post_data: None,
+                form_submission: true,
             },
         ]
     );
 
-    // Cross-process `POST` calls `navigate_remote_post` with body + policy.
+    // Cross-process `POST` calls `navigate_remote_form` with body + policy.
     crate::remote_message::eval(
         &mut engine,
         root,
@@ -934,6 +965,7 @@ fn remote_form_submission_respects_noreferrer() {
             replace: false,
             referrer_policy: ReferrerPolicy::NoReferrer,
             post_data: Some(("text/plain".to_owned(), b"a=hello\r\n".to_vec())),
+            form_submission: true,
         }]
     );
 }
@@ -989,6 +1021,7 @@ fn post_submission_enctypes_fragment_and_new_window() {
     assert_eq!(opens.len(), 1);
     assert_eq!(opens[0].url, "https://example.test/up");
     assert!(opens[0].noopener);
+    assert!(opens[0].form_submission);
     let (ct, body) = opens[0].post_data.as_ref().expect("multipart post_data");
     let boundary = ct
         .strip_prefix("multipart/form-data; boundary=")
@@ -1015,6 +1048,7 @@ fn post_submission_enctypes_fragment_and_new_window() {
         FrameNavigation::To {
             url: "https://example.test/page.html?".to_owned(),
             replace: false,
+            form_submission: true,
         }
     );
 }

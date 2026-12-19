@@ -527,6 +527,7 @@ const CASES: &[Case] = &[
                     "text/plain".to_owned(),
                     protocol::BigBuffer::copy_from_slice(b"body"),
                 )),
+                form_submission: false,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,

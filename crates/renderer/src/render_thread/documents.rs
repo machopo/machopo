@@ -1305,6 +1305,34 @@ impl ActiveRoot<'_> {
             ));
     }
 
+    /// What the browser found of the policies of the document of frame
+    /// `token` at a navigation it checked (a child frame's `frame-src`, a
+    /// form's `form-action`): told as that document's, nothing for a frame
+    /// gone.
+    pub(super) fn report_csp_violations(
+        &mut self,
+        token: LocalFrameToken,
+        violations: &[WireCspViolation],
+    ) {
+        let Some(document) = self
+            .frame_of_token(token)
+            .and_then(|frame| self.doc(frame))
+            .map(|doc| doc.document.clone())
+        else {
+            return;
+        };
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let violations = violations
+            .iter()
+            .filter_map(WireCspViolation::to_site)
+            .collect();
+        engine.dom_mut().mutate(|cx| {
+            cx.report_csp_violations(dom::CspContext::document(document.get(cx.gc)), violations);
+        });
+    }
+
     /// The child frame whose token is `token`, if the engine has it.
     pub(super) fn child_of_token(&mut self, token: LocalFrameToken) -> Option<FrameId> {
         let frame = self.engine.as_mut()?.frame_of_token(token)?;
@@ -6352,6 +6380,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                 url,
                 replace,
                 post_data: None,
+                form_submission: false,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -6364,7 +6393,7 @@ impl dom_api::FrameClient for RendererFrameClient {
         self.end_cancellation_window_after_task(id);
     }
 
-    fn navigate_remote_post(
+    fn navigate_remote_form(
         &mut self,
         target: protocol::RemoteFrameToken,
         initiator: LocalFrameToken,
@@ -6372,14 +6401,20 @@ impl dom_api::FrameClient for RendererFrameClient {
         replace: bool,
         has_user_activation: bool,
         referrer_policy: protocol::network::ReferrerPolicy,
-        content_type: &str,
-        body: &dom::BodyData,
+        post: Option<(&str, &dom::BodyData)>,
     ) {
         let Ok(url) = protocol::BoundedUrl::try_new(url) else {
             return;
         };
-        let Some(post_data) = crate::blob::to_post_data(content_type.to_owned(), body) else {
-            return;
+        let post_data = match post {
+            Some((content_type, body)) => {
+                let Some(post_data) = crate::blob::to_post_data(content_type.to_owned(), body)
+                else {
+                    return;
+                };
+                Some(post_data)
+            }
+            None => None,
         };
         let id = self.scheduler.next_request_id();
         #[expect(
@@ -6393,7 +6428,8 @@ impl dom_api::FrameClient for RendererFrameClient {
             kind: protocol::renderer::BeginNavigationKind::To {
                 url,
                 replace,
-                post_data: Some(post_data),
+                post_data,
+                form_submission: true,
             },
             devtools_initiator: None,
             history_in_new_child_frame: false,
@@ -6669,7 +6705,11 @@ impl dom_api::FrameClient for RendererFrameClient {
         use dom::FrameNavigation;
         use protocol::renderer::BeginNavigationKind;
         let kind = match asked.navigation {
-            FrameNavigation::To { url, replace } => {
+            FrameNavigation::To {
+                url,
+                replace,
+                form_submission,
+            } => {
                 let Ok(url) = protocol::BoundedUrl::try_new(url.clone()) else {
                     return None;
                 };
@@ -6677,6 +6717,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     url,
                     replace: *replace,
                     post_data: None,
+                    form_submission: *form_submission,
                 }
             }
             FrameNavigation::Post {
@@ -6693,6 +6734,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     url,
                     replace: *replace,
                     post_data: Some(post_data),
+                    form_submission: true,
                 }
             }
             FrameNavigation::Reload => BeginNavigationKind::Reload,
@@ -6991,6 +7033,7 @@ impl dom_api::FrameClient for RendererFrameClient {
                     noreferrer: asked.noreferrer,
                     referrer_policy: asked.referrer_policy,
                     post_data,
+                    form_submission: asked.form_submission,
                 })
             });
         // A call that failed opened nothing, as one the popup blocker
@@ -7085,6 +7128,7 @@ impl dom_api::FrameClient for RendererFrameClient {
             url,
             replace: false,
             post_data: None,
+            form_submission: false,
         };
         let (Some(frame), Some(initiator)) = (asked.frame, asked.parent) else {
             tracing::warn!(?kind, "a navigation of a frame the browser doesn't know");

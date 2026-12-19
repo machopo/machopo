@@ -20,7 +20,7 @@ use protocol::{LocalFrameToken, TabId};
 
 use crate::navigation::{SCRIPT_ENGINES, TIMEOUT, in_memory, server};
 
-type Events = Receiver<(Option<TabId>, ContentsEvent)>;
+pub(crate) type Events = Receiver<(Option<TabId>, ContentsEvent)>;
 
 fn flags() -> RendererFlags {
     RendererFlags {
@@ -59,14 +59,14 @@ fn top_origin(tab: &WebContents) -> url::Origin {
 }
 
 /// The next event, before the timeout.
-fn next(events: &Events, deadline: Instant) -> (Option<TabId>, ContentsEvent) {
+pub(crate) fn next(events: &Events, deadline: Instant) -> (Option<TabId>, ContentsEvent) {
     events
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .expect("an event before the timeout")
 }
 
 /// Hands `event` to its tab.
-fn hand_on(
+pub(crate) fn hand_on(
     tabs: &mut [&mut WebContents],
     hosts: &mut RenderProcessHosts,
     tab: Option<TabId>,
@@ -222,6 +222,7 @@ impl Tabs {
                 noreferrer: false,
                 referrer_policy: Default::default(),
                 post_data: None,
+                form_submission: false,
             },
         );
         let [params] = <[_; 1]>::try_from(opener.take_new_windows()).expect("one new window");
@@ -457,6 +458,7 @@ fn a_same_origin_pages_frames_of_another_origin_open_windows_with_no_opener() {
                     noreferrer: false,
                     referrer_policy: Default::default(),
                     post_data: None,
+                    form_submission: false,
                 },
             );
             let [params] = <[_; 1]>::try_from(tab.take_new_windows()).expect("one new window");

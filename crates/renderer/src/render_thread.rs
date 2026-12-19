@@ -2962,6 +2962,11 @@ impl RenderThread {
                     active.navigation_dropped(frame, id);
                 }
             }
+            RendererMsg::FrameContentSecurityPolicyViolations { frame, violations } => {
+                if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
+                    active.report_csp_violations(frame, &violations);
+                }
+            }
             RendererMsg::AddMessageToConsole { frame, level, text } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
                     active.add_message_to_console(frame, level, text);

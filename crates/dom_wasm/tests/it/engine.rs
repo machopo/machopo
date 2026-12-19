@@ -559,6 +559,7 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
             dom::FrameNavigation::To {
                 url: "https://page.test/next".into(),
                 replace: false,
+                form_submission: false,
             },
         );
     });
@@ -566,7 +567,8 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
     assert_eq!(
         *told.0.borrow(),
         [(
-            "To { url: \"https://page.test/next\", replace: false }".to_owned(),
+            "To { url: \"https://page.test/next\", replace: false, form_submission: false }"
+                .to_owned(),
             false
         )]
     );
@@ -600,6 +602,7 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
             dom::FrameNavigation::To {
                 url: "https://page.test/activated".into(),
                 replace: false,
+                form_submission: false,
             },
         );
     });
@@ -607,7 +610,8 @@ fn a_navigation_is_told_to_the_frame_client_as_it_is_asked() {
     assert_eq!(
         told.0.borrow().last().cloned(),
         Some((
-            "To { url: \"https://page.test/activated\", replace: false }".to_owned(),
+            "To { url: \"https://page.test/activated\", replace: false, form_submission: false }"
+                .to_owned(),
             true
         ))
     );

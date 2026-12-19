@@ -95,11 +95,17 @@ pub(crate) fn navigate<'gc>(
         initiator,
         dom::ReferrerPolicy::Default,
         false,
+        false,
     );
 }
 
 /// [`navigate`] carrying an explicit element-level referrer policy and
-/// `noreferrer` flag (for hyperlink activation).
+/// `noreferrer` flag (for hyperlink activation), and whether a `GET` form
+/// submitted it (`form_submission`: the host's to ask of `form-action`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "HTML's navigate's inputs, a form's among them"
+)]
 pub(crate) fn navigate_with_referrer<'gc>(
     cx: &ApiCx<'_, 'gc>,
     document: NodeRef<'gc>,
@@ -108,6 +114,7 @@ pub(crate) fn navigate_with_referrer<'gc>(
     initiator: dom::NavigationInitiator<'gc>,
     referrer_policy: dom::ReferrerPolicy,
     noreferrer: bool,
+    form_submission: bool,
 ) {
     // HTML's: a document unloading navigates nowhere (its unload counter;
     // Blink's `FrameNavigationDisabler` as its frame detaches).
@@ -163,6 +170,7 @@ pub(crate) fn navigate_with_referrer<'gc>(
         FrameNavigation::To {
             url: url.into(),
             replace,
+            form_submission,
         },
         referrer_policy,
         noreferrer,

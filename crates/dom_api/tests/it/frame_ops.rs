@@ -279,6 +279,7 @@ fn a_navigation_its_host_took_is_booked_on_its_frame() {
     let to = || dom::FrameNavigation::To {
         url: "https://a.test/next".to_owned(),
         replace: false,
+        form_submission: false,
     };
     frames.navigate(&mut dom, &tree.document, &tree.document, to());
     assert!(matches!(
@@ -1020,6 +1021,7 @@ fn open(dom: &crate::TestDom, tree: &Tree) -> dom_api::OpenedWindow {
                 noreferrer: false,
                 referrer_policy: protocol::network::ReferrerPolicy::Default,
                 post_data: None,
+                form_submission: false,
             },
         )
     })

@@ -736,3 +736,332 @@ fn a_metas_policies_of_another_frame_or_not_one_policy_each_are_bad_messages() {
         assert_eq!(delivered(&tab, tab.frame_tree().root()), [], "case {index}");
     }
 }
+
+/// A child frame's navigation is asked of its parent's `frame-src` (here
+/// `child-src`'s fallback too) as it starts and at each redirect, its
+/// report-only policies too: each violation goes to the parent, naming a
+/// frame of another origin by its origin alone, and one refused fails,
+/// its error page committing (the iframe's `load` still fires) without a
+/// request where it was refused. Only the enforced refuse.
+#[test]
+fn a_frames_navigation_is_asked_of_its_parents_frame_src_as_it_starts_and_redirects() {
+    let other = server(&[
+        ("/child", ServerRoute::ok("text/html", "<p>child</p>")),
+        ("/redirected", ServerRoute::ok("text/html", "<p>led</p>")),
+    ]);
+    let elsewhere = other.url_for_host("b.test", "");
+    let page = format!(
+        "<!DOCTYPE html><body><script>\
+           const log = [];\
+           let loads = 0;\
+           const done = () => {{\
+             if (loads === 3 && log.length === 7) document.title = 'DONE ' + log.sort().join(' | ');\
+           }};\
+           addEventListener('securitypolicyviolation', e => {{\
+             log.push(e.disposition + ' ' + e.effectiveDirective + ' ' + e.blockedURI);\
+             done();\
+           }});\
+           for (const src of ['/own', '{elsewhere}/child', '/hop']) {{\
+             const frame = document.createElement('iframe');\
+             frame.onload = () => {{ loads++; done(); }};\
+             frame.src = src;\
+             document.body.append(frame);\
+           }}\
+         </script></body>"
+    );
+    let server = server(&[
+        (
+            "/",
+            ServerRoute::ok("text/html", page)
+                .with_header(CSP, "child-src 'self'")
+                .with_header(REPORT_ONLY, "frame-src 'none'"),
+        ),
+        ("/own", ServerRoute::ok("text/html", "<p>own</p>")),
+        ("/hop", ServerRoute::redirect(302, "/hop2")),
+        (
+            "/hop2",
+            ServerRoute::redirect(302, &format!("{elsewhere}/redirected")),
+        ),
+    ]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    tabs.load(0, &mut [&mut tab], &server.url_for_host("a.test", "/"));
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title().starts_with("DONE")
+    });
+    let own = server.url_for_host("a.test", "");
+    let other_origin = elsewhere.trim_end_matches('/');
+    assert_eq!(
+        tab.title(),
+        format!(
+            "DONE enforce frame-src {other_origin} | enforce frame-src {other_origin} | \
+             report frame-src {own}/hop | report frame-src {own}/hop2 | \
+             report frame-src {own}/own | \
+             report frame-src {other_origin} | report frame-src {other_origin}"
+        )
+    );
+    assert!(other.requests().is_empty(), "{:?}", other.requests());
+    let asked: Vec<_> = server.requests().iter().map(|r| r.target.clone()).collect();
+    for target in ["/own", "/hop2"] {
+        assert!(asked.iter().any(|t| t == target), "{target}: {asked:?}");
+    }
+}
+
+/// The browser's events and its tabs' messages handed on till `until`
+/// says, counting the navigations that stopped without a document.
+fn pump_counting_aborted(
+    tabs: &mut [&mut browser::WebContents],
+    hosts: &mut browser::RenderProcessHosts,
+    events: &crate::cross_origin_opener_policy::Events,
+    until: &dyn Fn(&[&mut browser::WebContents]) -> bool,
+) -> usize {
+    let deadline = std::time::Instant::now() + crate::navigation::TIMEOUT;
+    let mut aborted = 0;
+    while !until(tabs) {
+        let (tab, event) = crate::cross_origin_opener_policy::next(events, deadline);
+        if matches!(event, browser::ContentsEvent::NavigationAborted { .. }) {
+            aborted += 1;
+        }
+        crate::cross_origin_opener_policy::hand_on(tabs, hosts, tab, event);
+    }
+    aborted
+}
+
+/// A form's navigation is asked of its document's `form-action` as it
+/// starts and at each redirect, the report-only policies first, `GET`'s
+/// and `POST`'s: what it refuses stops, no document committing and no
+/// request made where it was refused, and the form's document is told,
+/// of the URL the form asked for.
+#[test]
+fn a_forms_navigation_is_asked_of_its_documents_form_action_and_stops() {
+    let other = server(&[("/out", ServerRoute::ok("text/html", "<p>out</p>"))]);
+    let elsewhere = other.url_for_host("b.test", "");
+    let page = format!(
+        "<!DOCTYPE html><body>\
+         <form id=out action='{elsewhere}/out'></form>\
+         <form id=hop method=post action='/hop'></form>\
+         <script>\
+           const log = [];\
+           addEventListener('securitypolicyviolation', e => {{\
+             log.push(e.disposition + ' ' + e.effectiveDirective + ' ' + e.blockedURI);\
+             if (log.length === 2) document.getElementById('hop').submit();\
+             if (log.length === 5) document.title = 'DONE ' + log.join(' | ');\
+           }});\
+           onload = () => document.getElementById('out').submit();\
+         </script></body>"
+    );
+    let server = server(&[
+        (
+            "/",
+            ServerRoute::ok("text/html", page)
+                .with_header(CSP, "form-action 'self'")
+                .with_header(REPORT_ONLY, "form-action 'none'"),
+        ),
+        (
+            "/hop",
+            ServerRoute::redirect(302, &format!("{elsewhere}/out")),
+        ),
+    ]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let url = server.url_for_host("a.test", "/");
+    tabs.load(0, &mut [&mut tab], &url);
+    let aborted = pump_counting_aborted(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title().starts_with("DONE")
+    });
+    let out = format!("{elsewhere}/out?");
+    let hop = server.url_for_host("a.test", "/hop");
+    assert_eq!(
+        tab.title(),
+        format!(
+            "DONE report form-action {out} | enforce form-action {out} | \
+             report form-action {hop} | \
+             report form-action {hop} | enforce form-action {hop}"
+        )
+    );
+    // Each stopped as the browser refused it, before its document's told.
+    assert_eq!(aborted, 2);
+    assert_eq!(
+        crate::cross_origin_opener_policy::committed(&tab),
+        Some(url.as_str())
+    );
+    assert_eq!(tab.controller().entry_count(), 1);
+    assert!(other.requests().is_empty(), "{:?}", other.requests());
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.target == "/hop")
+    );
+}
+
+/// A form's navigation of another frame, here one of another site's, is
+/// asked of the form's document's `form-action`, and of the frame's
+/// parent's `frame-src`: both told the parent, in that order, and the
+/// frame's refusal wins, its error page committing.
+#[test]
+fn a_form_targeting_a_child_frame_is_asked_of_its_own_documents_form_action() {
+    let other = server(&[
+        (
+            "/child",
+            ServerRoute::ok("text/html", "<p>child</p>").with_header(CSP, "form-action *"),
+        ),
+        ("/x", ServerRoute::ok("text/html", "<p>x</p>")),
+    ]);
+    let elsewhere = other.url_for_host("b.test", "");
+    let third = other.url_for_host("c.test", "");
+    let page = format!(
+        "<!DOCTYPE html><body>\
+         <iframe name=target src='{elsewhere}/child'></iframe>\
+         <form id=f target=target action='{third}/x'></form>\
+         <script>\
+           const log = [];\
+           let loads = 0;\
+           const done = () => {{\
+             if (loads === 2 && log.length === 2) document.title = 'DONE ' + log.join(' | ');\
+           }};\
+           addEventListener('securitypolicyviolation', e => {{\
+             log.push(e.effectiveDirective + ' ' + e.blockedURI);\
+             done();\
+           }});\
+           const frame = document.querySelector('iframe');\
+           frame.onload = () => {{\
+             if (++loads === 1) document.getElementById('f').submit();\
+             done();\
+           }};\
+         </script></body>"
+    );
+    let server = server(&[(
+        "/",
+        ServerRoute::ok("text/html", page)
+            .with_header(CSP, &format!("form-action 'none'; frame-src {elsewhere}")),
+    )]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    tabs.load(0, &mut [&mut tab], &server.url_for_host("a.test", "/"));
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title().starts_with("DONE")
+    });
+    let third_origin = third.trim_end_matches('/');
+    assert_eq!(
+        tab.title(),
+        format!("DONE frame-src {third_origin} | form-action {third}/x?")
+    );
+    assert!(
+        !other
+            .requests()
+            .iter()
+            .any(|request| request.target == "/x?"),
+        "{:?}",
+        other.requests()
+    );
+}
+
+/// A form opening a tab of its own (`target=_blank`, no opener) has its
+/// navigation there asked of the form's document's `form-action`, which
+/// is told in the opener's tab; the new tab's stops at its initial
+/// document.
+#[test]
+fn a_form_opening_a_tab_is_asked_of_its_documents_form_action() {
+    let other = server(&[("/x", ServerRoute::ok("text/html", "<p>x</p>"))]);
+    let elsewhere = other.url_for_host("b.test", "");
+    let page = format!(
+        "<!DOCTYPE html><body>\
+         <form id=f target=_blank action='{elsewhere}/x'></form>\
+         <script>\
+           addEventListener('securitypolicyviolation', e => {{\
+             document.title = 'DONE ' + e.effectiveDirective + ' ' + e.blockedURI;\
+           }});\
+           onload = () => document.getElementById('f').submit();\
+         </script></body>"
+    );
+    let server = server(&[(
+        "/",
+        ServerRoute::ok("text/html", page).with_header(CSP, "form-action 'self'"),
+    )]);
+    let mut tabs = Tabs::new();
+    let partition = test_partition();
+    let mut opener = tabs.tab_in(0, partition.clone());
+    tabs.load(0, &mut [&mut opener], &server.url_for_host("a.test", "/"));
+    let deadline = std::time::Instant::now() + crate::navigation::TIMEOUT;
+    let params = loop {
+        let mut windows = opener.take_new_windows();
+        if let Some(params) = windows.pop() {
+            assert!(windows.is_empty(), "one new window");
+            break params;
+        }
+        let (tab, event) = crate::cross_origin_opener_policy::next(&tabs.events, deadline);
+        crate::cross_origin_opener_policy::hand_on(&mut [&mut opener], &mut tabs.hosts, tab, event);
+    };
+    assert!(params.noopener);
+    opener.window_ignored(&params).unwrap();
+    let mut opened = tabs.tab_in(1, partition);
+    opened.navigate_opened(&mut tabs.hosts, &params.open_url_params());
+    let aborted = pump_counting_aborted(
+        &mut [&mut opener, &mut opened],
+        &mut tabs.hosts,
+        &tabs.events,
+        &|tabs| tabs[0].title().starts_with("DONE"),
+    );
+    assert_eq!(opener.title(), format!("DONE form-action {elsewhere}/x?"));
+    assert_eq!(aborted, 1);
+    assert!(other.requests().is_empty(), "{:?}", other.requests());
+}
+
+/// A form's navigation of a frame of another tab's (`InitiatedElsewhere`,
+/// begun once the embedder found its initiator) is asked of the
+/// initiator's `form-action`, as the embedder has it, and stops; its
+/// violation goes to the initiator's document, through what the
+/// embedder found. Here the frame and the initiator are the same tab's,
+/// the initiator's token one the tab doesn't know, as another tab's is.
+#[test]
+fn a_form_of_another_tabs_is_asked_of_its_documents_form_action() {
+    let other = server(&[("/x", ServerRoute::ok("text/html", "<p>x</p>"))]);
+    let elsewhere = other.url_for_host("b.test", "/x");
+    let page = "<!DOCTYPE html><script>\
+           addEventListener('securitypolicyviolation', e => {\
+             document.title = 'DONE ' + e.effectiveDirective + ' ' + e.blockedURI;\
+           });\
+         </script>";
+    let server = server(&[(
+        "/",
+        ServerRoute::ok("text/html", page).with_header(CSP, "form-action 'self'"),
+    )]);
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    let url = server.url_for_host("a.test", "/");
+    tabs.load(0, &mut [&mut tab], &url);
+    let main = tab.frame_tree().root_local_token();
+    tab.on_renderer_message(
+        &mut tabs.hosts,
+        &protocol::renderer::RendererHostMsg::BeginNavigation {
+            frame: protocol::FrameToken::Local(main),
+            initiator: protocol::LocalFrameToken([0xAB; 16]),
+            id: 1,
+            kind: protocol::renderer::BeginNavigationKind::To {
+                url: protocol::BoundedUrl::try_new(elsewhere.clone()).unwrap(),
+                replace: false,
+                post_data: None,
+                form_submission: true,
+            },
+            devtools_initiator: None,
+            history_in_new_child_frame: false,
+            load_flags: Default::default(),
+            has_user_activation: true,
+            referrer_policy: Default::default(),
+        },
+    );
+    let [parked] = <[_; 1]>::try_from(tab.take_initiated_elsewhere()).expect("parked");
+    let state = tab.initiator_state(main).expect("the page's state");
+    tab.begin_initiated_elsewhere(&mut tabs.hosts, parked, Some(state));
+    let aborted = pump_counting_aborted(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        tabs[0].title().starts_with("DONE")
+    });
+    assert_eq!(tab.title(), format!("DONE form-action {elsewhere}"));
+    assert_eq!(aborted, 1);
+    assert_eq!(
+        crate::cross_origin_opener_policy::committed(&tab),
+        Some(url.as_str())
+    );
+    assert!(other.requests().is_empty(), "{:?}", other.requests());
+}
