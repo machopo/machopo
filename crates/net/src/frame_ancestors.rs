@@ -21,6 +21,25 @@ pub enum Refused {
     Conflict,
 }
 
+/// One `frame-ancestors` policy violation produced by [`check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameAncestorsViolation {
+    /// Index into the `ancestors` slice passed to [`check`] identifying the
+    /// disallowed ancestor frame.
+    pub ancestor_index: usize,
+    /// Console message formatted as Chromium's `AncestorThrottle` words it.
+    pub message: String,
+    /// Whether the triggering policy enforces or only reports violations.
+    pub disposition: Disposition,
+    /// Original serialized policy text (`originalPolicy`).
+    pub original_policy: String,
+    /// Parsed `report-to` endpoint name on the triggering policy, if any.
+    pub report_to: Option<String>,
+    /// Effective `report-uri` URI-references on the triggering policy (empty
+    /// when `report_to` is present per CSP3 §5.5.2).
+    pub report_uris: Vec<String>,
+}
+
 /// What the check found (Chromium's `AncestorThrottle::ProcessResponseImpl`
 /// and the console messages it leaves).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -31,10 +50,10 @@ pub struct Checked {
     /// its document): `X-Frame-Options`' (Chromium's
     /// `AddDeferredConsoleMessage`).
     pub deferred: Vec<String>,
-    /// `frame-ancestors`' violations: each one's message, for the console
-    /// of the ancestor (its index in the ancestors) that isn't allowed
-    /// (Chromium reports them through that ancestor's CSP context).
-    pub violations: Vec<(usize, String)>,
+    /// `frame-ancestors`' violations: each one's console message and reporting
+    /// targets for the ancestor (its index in the ancestors) that isn't
+    /// allowed (Chromium reports them through that ancestor's CSP context).
+    pub violations: Vec<FrameAncestorsViolation>,
 }
 
 /// What `X-Frame-Options` says (Chromium's `XFrameOptionsValue`).
@@ -162,9 +181,14 @@ pub fn check(
                 .as_ref()
                 .is_some_and(|ancestor| list.allows_url(ancestor, policy.self_source(), false));
             if !allowed {
-                checked
-                    .violations
-                    .push((at, violation(&origin, policy.disposition(), list)));
+                checked.violations.push(FrameAncestorsViolation {
+                    ancestor_index: at,
+                    message: violation(&origin, policy.disposition(), list),
+                    disposition: policy.disposition(),
+                    original_policy: policy.text().to_owned(),
+                    report_to: policy.report_to().map(str::to_owned),
+                    report_uris: policy.effective_report_uris().to_vec(),
+                });
                 blocked |= policy.disposition() == Disposition::Enforce;
             }
         }
@@ -481,19 +505,26 @@ mod tests {
                 "Framing 'https://a.example/' violates the following Content Security Policy directive: \"frame-ancestors {list}\". The request has been blocked.\n"
             )
         };
+        let pairs_of = |checked: &Checked| -> Vec<(usize, String)> {
+            checked
+                .violations
+                .iter()
+                .map(|v| (v.ancestor_index, v.message.clone()))
+                .collect()
+        };
         let checked_ = checked(
             &[(csp, "frame-ancestors 'none'")],
             &["https://a.example", "https://b.example"],
         );
         assert_eq!(checked_.refused, Some(Refused::FrameAncestors));
-        assert_eq!(checked_.violations, [(0, blocked("'none'"))]);
+        assert_eq!(pairs_of(&checked_), [(0, blocked("'none'"))]);
         assert!(checked_.deferred.is_empty());
         let checked_ = checked(
             &[(csp, "frame-ancestors 'self' HTTPS://C.example")],
             &["https://a.example", "https://b.example"],
         );
         assert_eq!(
-            checked_.violations,
+            pairs_of(&checked_),
             [(1, blocked("'self' https://c.example"))]
         );
         let checked_ = checked(
@@ -504,7 +535,7 @@ mod tests {
             &["https://b.example"],
         );
         assert_eq!(
-            checked_.violations,
+            pairs_of(&checked_),
             [(0, blocked("'none'")), (0, blocked("https://c.example"))]
         );
         let report = "Framing 'https://a.example/' violates the following report-only Content Security Policy directive: \"frame-ancestors 'self'\". The violation has been logged, but no further action has been taken.\n";
@@ -521,7 +552,7 @@ mod tests {
         );
         assert_eq!(checked_.refused, None);
         assert_eq!(
-            checked_.violations,
+            pairs_of(&checked_),
             [(0, report.to_owned()), (2, report.to_owned())]
         );
     }
@@ -536,8 +567,15 @@ mod tests {
             &[Origin::new_opaque()],
         );
         assert_eq!(
-            checked.violations,
-            [(0, "Framing 'https://a.example/' violates the following Content Security Policy directive: \"frame-ancestors *\". The request has been blocked. Note that '*' matches only URLs with network schemes ('http', 'https', 'ws', 'wss'), or URLs whose scheme matches `self`'s scheme. The scheme 'https:' must be added explicitly.\n".to_owned())]
+            checked
+                .violations
+                .iter()
+                .map(|v| (v.ancestor_index, v.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                0,
+                "Framing 'https://a.example/' violates the following Content Security Policy directive: \"frame-ancestors *\". The request has been blocked. Note that '*' matches only URLs with network schemes ('http', 'https', 'ws', 'wss'), or URLs whose scheme matches `self`'s scheme. The scheme 'https:' must be added explicitly.\n"
+            )]
         );
     }
 

@@ -212,6 +212,9 @@ pub struct WireCspViolation {
     pub blocked_url: BoundedUrl,
     /// What the console is told, cut at the bound.
     pub message: BoundedString<MAX_VIOLATION_MESSAGE_BYTES>,
+    /// Whether `report-uri` targets from `original_policy` are active (false
+    /// for `<meta>` policies or when `report-to` overrides `report-uri`).
+    pub allow_report_uri: bool,
 }
 
 impl WireCspViolation {
@@ -234,6 +237,7 @@ impl WireCspViolation {
                 MAX_VIOLATION_MESSAGE_BYTES,
             ))
             .ok()?,
+            allow_report_uri: !violation.report_uris.is_empty(),
         })
     }
 
@@ -241,16 +245,31 @@ impl WireCspViolation {
     /// which the browser's never does.
     #[must_use]
     pub fn to_site(&self) -> Option<Violation> {
+        let disposition = if self.report_only {
+            Disposition::Report
+        } else {
+            Disposition::Enforce
+        };
+        let parsed = Policy::parse(
+            self.original_policy.as_str(),
+            disposition,
+            Delivery::Header,
+            &SelfSource::new("", "", None),
+        );
+        let report_to = parsed.report_to().map(str::to_owned);
+        let report_uris = if self.allow_report_uri {
+            parsed.effective_report_uris().to_vec()
+        } else {
+            Vec::new()
+        };
         Some(Violation {
             effective_directive: Directive::from_name(self.effective_directive.as_str())?,
             original_policy: self.original_policy.as_str().to_owned(),
-            disposition: if self.report_only {
-                Disposition::Report
-            } else {
-                Disposition::Enforce
-            },
+            disposition,
             blocked_url: url::Url::parse(self.blocked_url.as_str()).ok()?,
             message: self.message.as_str().to_owned(),
+            report_to,
+            report_uris,
         })
     }
 }
@@ -552,6 +571,8 @@ mod tests {
             disposition: Disposition::Report,
             blocked_url: url::Url::parse(url).unwrap(),
             message: message.to_owned(),
+            report_to: None,
+            report_uris: Vec::new(),
         }
     }
 
@@ -620,6 +641,7 @@ mod tests {
             report_only: true,
             blocked_url: BoundedString::try_new("a".repeat(crate::MAX_URL_BYTES)).unwrap(),
             message: BoundedString::try_new("a".repeat(MAX_VIOLATION_MESSAGE_BYTES)).unwrap(),
+            allow_report_uri: true,
         };
         let mut bytes = Vec::new();
         ipc::codec::encode(&wire, &mut ipc::codec::NoRegions, &mut bytes).unwrap();

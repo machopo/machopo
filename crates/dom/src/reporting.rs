@@ -8,7 +8,8 @@
 //! `{ buffered: true }` observers see reports in exact cross-type generation
 //! order while enforcing per-type capacity limits.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 use elise::{Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member};
 
@@ -18,11 +19,36 @@ use crate::{Cx, DomString, ExecutionContext, sites};
 /// (W3C Reporting API §4 / Blink's `kMaxReportCount`).
 pub const MAX_BUFFERED_REPORTS_PER_TYPE: usize = 100;
 
+/// Maximum distinct CSP network-report deduplication keys retained per
+/// execution context (Blink's `ContentSecurityPolicy::violation_reports_sent_`,
+/// bounded to avoid unbounded growth on violation-heavy pages).
+pub const MAX_CSP_DEDUP_KEYS: usize = 512;
+
+/// Deduplication key for outgoing CSP network reports (`report-uri` and
+/// `report-to`) within an [`ExecutionContext`].
+///
+/// Deduplication applies only to network report dispatch; DOM
+/// `securitypolicyviolation` events and `ReportingObserver` notifications are
+/// never suppressed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CspDedupKey {
+    pub document_url: String,
+    pub blocked_url: String,
+    pub effective_directive: String,
+    pub original_policy: String,
+    pub report_only: bool,
+    pub source_file: Option<String>,
+    pub line_number: Option<u32>,
+    pub column_number: Option<u32>,
+}
+
 /// Typed payload of a [`ReportBody`] (extensible for CSP and COEP bodies).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportBodyKind {
     /// W3C Reporting API §6 WebDriver `generate_test_report` (`type: "test"`).
     Test { message: DomString },
+    /// W3C CSP3 `CSPViolationReportBody` (`type: "csp-violation"`).
+    CspViolation(Box<site::csp::CspViolationReportFields>),
 }
 
 /// A report's `body` object (Blink's `ReportBody` and its subtypes).
@@ -74,6 +100,9 @@ pub struct ReportingContext {
     active: Member<HeapVector<ReportingObserver>>,
     /// Whether a `REPORTING_OBSERVER` context task is already queued.
     task_queued: Cell<bool>,
+    /// Lazily allocated set of CSP violation tuples already sent over the
+    /// network from this execution context, capped at [`MAX_CSP_DEDUP_KEYS`].
+    csp_sent: LocalExternal<RefCell<Option<HashSet<CspDedupKey>>>>,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -90,10 +119,34 @@ impl<'gc> Cx<'_, 'gc> {
                 observers: None,
                 active: None,
                 task_queued: Cell::new(false),
+                csp_sent: LocalExternal::new(RefCell::new(None)),
             },
         );
         context.reporting_context.set(self.gc, Some(created));
         created
+    }
+
+    /// Records `key` in `context`'s bounded per-execution-context CSP network
+    /// report deduplication set (Blink's `ContentSecurityPolicy::ShouldSendViolationReport`).
+    ///
+    /// Returns `true` if `key` has not yet been recorded in this context (and
+    /// stores it while below [`MAX_CSP_DEDUP_KEYS`]), or `false` if it is a
+    /// duplicate that should not be re-sent over the network.
+    pub fn record_csp_network_report(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+        key: CspDedupKey,
+    ) -> bool {
+        let data = self.reporting_context(context);
+        let mut guard = data.csp_sent.borrow_mut();
+        let set = guard.get_or_insert_with(HashSet::new);
+        if set.contains(&key) {
+            return false;
+        }
+        if set.len() < MAX_CSP_DEDUP_KEYS {
+            set.insert(key);
+        }
+        true
     }
 
     /// Creates a new [`ReportingObserver`] owned by `context` with constructor

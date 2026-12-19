@@ -1065,3 +1065,267 @@ fn a_form_of_another_tabs_is_asked_of_its_documents_form_action() {
     );
     assert!(other.requests().is_empty(), "{:?}", other.requests());
 }
+
+/// End-to-end CSP reporting:
+/// 1) Enforced `frame-ancestors 'none'; report-to` delivers to the child's
+///    `Reporting-Endpoints` and never to the parent's.
+/// 2) Report-only `frame-ancestors 'none'; report-uri` commits the child
+///    document, delivers a `csp-violation` report to the child's
+///    `ReportingObserver({buffered: true})`, and sends `application/csp-report`.
+/// 3) Cross-origin `frame-ancestors 'none'; report-uri` pointing at the
+///    parent's origin omits the parent's cookies.
+/// 4) Renderer `<meta>` `img-src 'none'; report-to` delivers to the document's
+///    `Reporting-Endpoints` (overriding `report-uri`), while a separate
+///    `report-uri` policy sends `application/csp-report`.
+#[test]
+fn csp_reporting_end_to_end_for_frame_ancestors_and_renderer_violations() {
+    use std::time::{Duration, Instant};
+
+    let srv = server(&[
+        (
+            "/parent-cookie",
+            ServerRoute::ok("text/html", "<title>cookie</title>")
+                .with_header("Set-Cookie", "parent_secret=1; Path=/"),
+        ),
+        ("/collect-cross", ServerRoute::ok("text/plain", "ok")),
+    ]);
+
+    // b.localhost's frame-ancestors report-uri targets a.localhost directly (parent's origin).
+    let parent_origin = srv.url_for_host("a.localhost", "");
+    let srv2 = server(&[(
+        "/child-to-parent-uri",
+        ServerRoute::ok("text/html", "<p>never-shown</p>").with_header(
+            CSP,
+            &format!("frame-ancestors 'none'; report-uri {parent_origin}/collect-cross"),
+        ),
+    )]);
+    let cross_iframe_url = srv2.url_for_host("b.localhost", "/child-to-parent-uri");
+    let srv3 = server(&[
+        (
+            "/page",
+            ServerRoute::ok(
+                "text/html",
+                format!(
+                    "<head><meta http-equiv=\"Content-Security-Policy\" content=\"img-src 'none'; report-to img-ep; report-uri /collect-unused\"></head>\
+                     <body>\
+                       <iframe src=\"/child-report-to\"></iframe>\
+                       <iframe src=\"/child-report-only\"></iframe>\
+                       <iframe src=\"{cross_iframe_url}\"></iframe>\
+                       <img src=\"/blocked.png\">\
+                     </body>"
+                ),
+            )
+            .with_header(
+                "Reporting-Endpoints",
+                r#"parent-ep="/collect-parent", img-ep="/collect-img""#,
+            )
+            .with_header(REPORT_ONLY, "img-src 'none'; report-uri /collect-img-uri")
+            .with_header("Set-Cookie", "parent_secret=1; Path=/"),
+        ),
+        (
+            "/child-report-to",
+            ServerRoute::ok("text/html", "<p>never-shown</p>")
+                .with_header("Reporting-Endpoints", r#"child-ep="/collect-child""#)
+                .with_header(CSP, "frame-ancestors 'none'; report-to child-ep"),
+        ),
+        (
+            "/child-report-only",
+            ServerRoute::ok(
+                "text/html",
+                "<script>\
+                   new ReportingObserver(rs => {\
+                     const r = rs[0];\
+                     fetch('/ro-observed?dir=' + encodeURIComponent(r.body.effectiveDirective) + '&disp=' + encodeURIComponent(r.body.disposition));\
+                   }, { buffered: true }).observe();\
+                 </script>",
+            )
+            .with_header(
+                REPORT_ONLY,
+                "frame-ancestors 'none'; report-uri /collect-ro-uri",
+            ),
+        ),
+        ("/collect-parent", ServerRoute::ok("text/plain", "ok")),
+        ("/collect-child", ServerRoute::ok("text/plain", "ok")),
+        ("/collect-img", ServerRoute::ok("text/plain", "ok")),
+        ("/collect-img-uri", ServerRoute::ok("text/plain", "ok")),
+        ("/collect-ro-uri", ServerRoute::ok("text/plain", "ok")),
+        ("/ro-observed", ServerRoute::ok("text/plain", "ok")),
+        ("/collect-unused", ServerRoute::ok("text/plain", "ok")),
+        ("/blocked.png", ServerRoute::ok("image/png", "nope")),
+        (
+            "/standalone-img",
+            ServerRoute::ok("text/html", "<img src=\"/blocked.png\">")
+                .with_header(CSP, "img-src 'none'; report-uri /collect-standalone"),
+        ),
+        ("/collect-standalone", ServerRoute::ok("text/plain", "ok")),
+    ]);
+
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, test_partition());
+    // Seed parent cookie on srv's a.localhost so /collect-cross on srv would carry it if leaked.
+    let cookie_url = srv.url_for_host("a.localhost", "/parent-cookie");
+    tabs.load(0, &mut [&mut tab], &cookie_url);
+
+    let page_url = srv3.url_for_host("a.localhost", "/page");
+    tabs.load(0, &mut [&mut tab], &page_url);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok((tid, event)) = tabs.events.recv_timeout(Duration::from_millis(25)) {
+            crate::cross_origin_opener_policy::hand_on(
+                &mut [&mut tab],
+                &mut tabs.hosts,
+                tid,
+                event,
+            );
+        }
+        let reqs3 = srv3.requests();
+        let got_child = reqs3
+            .iter()
+            .any(|r| r.method == "POST" && r.target == "/collect-child");
+        let got_img = reqs3
+            .iter()
+            .any(|r| r.method == "POST" && r.target == "/collect-img");
+        let got_img_uri = reqs3
+            .iter()
+            .any(|r| r.method == "POST" && r.target == "/collect-img-uri");
+        let got_ro_uri = reqs3
+            .iter()
+            .any(|r| r.method == "POST" && r.target == "/collect-ro-uri");
+        let got_ro_obs = reqs3
+            .iter()
+            .any(|r| r.target == "/ro-observed?dir=frame-ancestors&disp=report");
+        let got_cross = srv
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.target == "/collect-cross");
+        if got_child && got_img && got_img_uri && got_ro_uri && got_ro_obs && got_cross {
+            break;
+        }
+    }
+
+    let reqs3 = srv3.requests();
+    assert!(
+        !reqs3.iter().any(|r| r.target == "/collect-parent"),
+        "child frame-ancestors report must not go to parent's Reporting-Endpoints: {reqs3:?}"
+    );
+    assert!(
+        !reqs3.iter().any(|r| r.target == "/collect-unused"),
+        "report-to must override report-uri: {reqs3:?}"
+    );
+    assert!(
+        !reqs3.iter().any(|r| r.target == "/blocked.png"),
+        "blocked image must not be fetched"
+    );
+
+    let child_post = reqs3
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/collect-child")
+        .expect("child frame-ancestors report-to POST");
+    assert_eq!(
+        child_post.header("content-type"),
+        Some("application/reports+json")
+    );
+    let child_body = std::str::from_utf8(&child_post.body).unwrap();
+    assert!(
+        child_body.contains(r#""type":"csp-violation""#),
+        "{child_body}"
+    );
+    assert!(
+        child_body.contains(r#""effectiveDirective":"frame-ancestors""#),
+        "{child_body}"
+    );
+
+    let img_post = reqs3
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/collect-img")
+        .expect("meta CSP img-src report-to POST");
+    assert_eq!(
+        img_post.header("content-type"),
+        Some("application/reports+json")
+    );
+    let img_body = std::str::from_utf8(&img_post.body).unwrap();
+    assert!(img_body.contains(r#""type":"csp-violation""#), "{img_body}");
+    assert!(
+        img_body.contains(r#""effectiveDirective":"img-src""#),
+        "{img_body}"
+    );
+
+    let img_uri_post = reqs3
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/collect-img-uri")
+        .expect("renderer report-uri POST");
+    assert_eq!(
+        img_uri_post.header("content-type"),
+        Some("application/csp-report")
+    );
+    let img_uri_body = std::str::from_utf8(&img_uri_post.body).unwrap();
+    assert!(
+        img_uri_body.contains(r#""effective-directive":"img-src""#),
+        "{img_uri_body}"
+    );
+
+    let ro_uri_post = reqs3
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/collect-ro-uri")
+        .expect("report-only frame-ancestors report-uri POST");
+    assert_eq!(
+        ro_uri_post.header("content-type"),
+        Some("application/csp-report")
+    );
+    assert!(
+        reqs3
+            .iter()
+            .any(|r| r.target == "/ro-observed?dir=frame-ancestors&disp=report"),
+        "report-only frame-ancestors must deliver CSPViolationReportBody to ReportingObserver: {reqs3:?}"
+    );
+
+    let cross_post = srv
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.target == "/collect-cross")
+        .expect("cross-origin frame-ancestors report-uri POST");
+    assert_eq!(
+        cross_post.header("content-type"),
+        Some("application/csp-report")
+    );
+    assert_eq!(
+        cross_post.header("cookie"),
+        None,
+        "cross-origin frame-ancestors report-uri targeting parent origin must not send parent cookies"
+    );
+    let cross_body = std::str::from_utf8(&cross_post.body).unwrap();
+    assert!(
+        cross_body.contains(r#""effective-directive":"frame-ancestors""#),
+        "{cross_body}"
+    );
+
+    // Load a standalone page with no subframes so only `RenderThread::after_task`
+    // (not a later child commit) flushes the blocked-image CSP report.
+    let standalone_url = srv3.url_for_host("a.localhost", "/standalone-img");
+    tabs.load(0, &mut [&mut tab], &standalone_url);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok((tid, event)) = tabs.events.recv_timeout(Duration::from_millis(25)) {
+            crate::cross_origin_opener_policy::hand_on(
+                &mut [&mut tab],
+                &mut tabs.hosts,
+                tid,
+                event,
+            );
+        }
+        if srv3
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.target == "/collect-standalone")
+        {
+            break;
+        }
+    }
+    assert!(
+        srv3.requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.target == "/collect-standalone"),
+        "standalone page img-src report-uri must flush in after_task"
+    );
+}

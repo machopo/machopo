@@ -574,6 +574,8 @@ fn found_at_a_redirect(asked: &str, disposition: Disposition) -> Violation {
         disposition,
         blocked_url: url::Url::parse(asked).unwrap(),
         message: "Connecting to 'https://other.test/x' violates the browser's.".to_owned(),
+        report_to: None,
+        report_uris: Vec::new(),
     }
 }
 
@@ -852,6 +854,8 @@ fn what_the_browser_found_of_a_frames_navigation_is_told_of_its_parent() {
         disposition: Disposition::Enforce,
         blocked_url: url::Url::parse(blocked).unwrap(),
         message: format!("Framing '{blocked}' violates the browser's.\n"),
+        report_to: None,
+        report_uris: Vec::new(),
     };
     page.engine.dom_mut().mutate(|cx| {
         cx.report_csp_violations(

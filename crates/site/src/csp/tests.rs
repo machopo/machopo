@@ -2096,3 +2096,156 @@ fn a_metas_policies_are_added_within_the_limit_or_everything_is_refused() {
     // Nothing given, nothing added, however full.
     assert_eq!(added_by_meta(&full, Vec::new(), &own), (Vec::new(), None));
 }
+
+#[test]
+fn report_to_and_report_uri_parsing_override_and_serializers() {
+    let base = Url::parse("https://example.test/page.html").unwrap();
+    let self_source = SelfSource::of_url(&base);
+
+    // report-to single token, multiple tokens (first wins + warning), empty (warning), invalid token.
+    let p_one = Policy::parse(
+        "img-src 'none'; report-to csp-group",
+        Disposition::Enforce,
+        Delivery::Header,
+        &self_source,
+    );
+    assert_eq!(p_one.report_to(), Some("csp-group"));
+    assert!(p_one.errors().is_empty());
+
+    let p_multi = Policy::parse(
+        "img-src 'none'; report-to first-ep second-ep",
+        Disposition::Enforce,
+        Delivery::Header,
+        &self_source,
+    );
+    assert_eq!(p_multi.report_to(), Some("first-ep"));
+    assert!(
+        p_multi
+            .errors()
+            .iter()
+            .any(|e| e.contains("more than one endpoint"))
+    );
+
+    let p_empty = Policy::parse(
+        "img-src 'none'; report-to   ",
+        Disposition::Enforce,
+        Delivery::Header,
+        &self_source,
+    );
+    assert_eq!(p_empty.report_to(), None);
+    assert!(
+        p_empty
+            .errors()
+            .iter()
+            .any(|e| e.contains("requires a single token"))
+    );
+
+    let p_bad_token = Policy::parse(
+        r#"img-src 'none'; report-to "quoted""#,
+        Disposition::Enforce,
+        Delivery::Header,
+        &self_source,
+    );
+    assert_eq!(p_bad_token.report_to(), None);
+
+    // report-to is allowed in <meta>, whereas report-uri is ignored in <meta>.
+    let p_meta = Policy::parse(
+        "img-src 'none'; report-to meta-ep; report-uri /ignored",
+        Disposition::Enforce,
+        Delivery::Meta,
+        &self_source,
+    );
+    assert_eq!(p_meta.report_to(), Some("meta-ep"));
+    assert!(p_meta.report_uris().is_empty());
+
+    // report-to overrides report-uri regardless of directive order.
+    let p_override_1 = Policy::parse(
+        "img-src 'none'; report-uri /a /b; report-to ep1",
+        Disposition::Enforce,
+        Delivery::Header,
+        &self_source,
+    );
+    assert_eq!(p_override_1.report_to(), Some("ep1"));
+    assert_eq!(p_override_1.report_uris(), ["/a", "/b"]);
+    assert!(p_override_1.effective_report_uris().is_empty());
+
+    let p_override_2 = Policy::parse(
+        "img-src 'none'; report-to ep1; report-uri /a",
+        Disposition::Enforce,
+        Delivery::Header,
+        &self_source,
+    );
+    assert_eq!(p_override_2.report_to(), Some("ep1"));
+    assert!(p_override_2.effective_report_uris().is_empty());
+
+    // report-uri without report-to preserves multiple URIs (capped at MAX_REPORT_URIS).
+    let many_uris = (0..(MAX_REPORT_URIS + 5))
+        .map(|i| format!("/r/{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let p_uris = Policy::parse(
+        &format!("img-src 'none'; report-uri {many_uris}"),
+        Disposition::Report,
+        Delivery::Header,
+        &self_source,
+    );
+    assert_eq!(p_uris.report_to(), None);
+    assert_eq!(p_uris.effective_report_uris().len(), MAX_REPORT_URIS);
+    assert_eq!(p_uris.effective_report_uris()[0], "/r/0");
+
+    // violations_of_request carries effective reporting targets.
+    let blocked = Url::parse("https://example.test/fail.png").unwrap();
+    let violations = violations_of_request(
+        &[p_override_1, p_uris],
+        RequestDestination::Image,
+        &blocked,
+        &blocked,
+        false,
+    );
+    assert_eq!(violations.len(), 2);
+    assert_eq!(violations[0].report_to.as_deref(), Some("ep1"));
+    assert!(violations[0].report_uris.is_empty());
+    assert_eq!(violations[1].report_to, None);
+    assert_eq!(violations[1].report_uris.len(), MAX_REPORT_URIS);
+
+    // JSON serializers: Reporting API camelCase & legacy csp-report kebab-case.
+    let fields = CspViolationReportFields {
+        document_url: "https://example.test/page".to_owned(),
+        referrer: String::new(),
+        blocked_url: "https://example.test/fail.png".to_owned(),
+        effective_directive: "img-src".to_owned(),
+        original_policy: "img-src 'none'; report-to \"ep\"".to_owned(),
+        source_file: None,
+        sample: String::new(),
+        disposition: Disposition::Enforce,
+        status_code: 200,
+        line_number: None,
+        column_number: None,
+    };
+    let api_json = fields.to_reporting_api_json();
+    assert_eq!(
+        api_json,
+        r#"{"documentURL":"https://example.test/page","referrer":"","blockedURL":"https://example.test/fail.png","effectiveDirective":"img-src","originalPolicy":"img-src 'none'; report-to \"ep\"","sourceFile":null,"sample":"","disposition":"enforce","statusCode":200,"lineNumber":null,"columnNumber":null}"#
+    );
+    let legacy_json = fields.to_legacy_csp_report_json();
+    assert_eq!(
+        legacy_json,
+        r#"{"csp-report":{"document-uri":"https://example.test/page","referrer":"","violated-directive":"img-src","effective-directive":"img-src","original-policy":"img-src 'none'; report-to \"ep\"","disposition":"enforce","blocked-uri":"https://example.test/fail.png","status-code":200,"script-sample":""}}"#
+    );
+
+    let with_loc = CspViolationReportFields {
+        source_file: Some("https://example.test/a.js".to_owned()),
+        disposition: Disposition::Report,
+        line_number: Some(12),
+        column_number: Some(4),
+        ..fields
+    };
+    let with_loc_api = with_loc.to_reporting_api_json();
+    assert!(with_loc_api.contains(r#""sourceFile":"https://example.test/a.js""#));
+    assert!(with_loc_api.contains(r#""disposition":"report""#));
+    assert!(with_loc_api.contains(r#""lineNumber":12,"columnNumber":4"#));
+    let with_loc_legacy = with_loc.to_legacy_csp_report_json();
+    assert!(with_loc_legacy.contains(r#""line-number":12,"column-number":4"#));
+    assert!(with_loc_legacy.contains(r#""source-file":"https://example.test/a.js""#));
+    assert!(with_loc_legacy.contains(r#""disposition":"report""#));
+}

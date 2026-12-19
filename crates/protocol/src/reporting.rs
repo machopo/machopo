@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::bounded::truncate_utf8_bytes;
 use crate::{BoundedString, MaxWireLen};
 
 /// Maximum UTF-8 byte length of a reporting endpoint name on the wire.
@@ -14,11 +15,17 @@ pub const MAX_REPORT_TYPE_BYTES: usize = site::reporting::MAX_REPORT_TYPE_BYTES;
 pub const MAX_REPORT_URL_BYTES: usize = site::reporting::MAX_REPORT_URL_BYTES;
 /// Maximum UTF-8 byte length of a serialized JSON report body on the wire.
 pub const MAX_REPORT_BODY_JSON_BYTES: usize = site::reporting::MAX_REPORT_BODY_JSON_BYTES;
+/// Maximum UTF-8 byte length of a serialized CSP policy text on the wire.
+pub const MAX_CSP_POLICY_BYTES: usize = site::csp::MAX_POLICY_TEXT_BYTES;
+/// Maximum UTF-8 byte length of a CSP violation script/style sample on the wire.
+pub const MAX_CSP_SAMPLE_BYTES: usize = 256;
 
 pub type BoundedEndpointName = BoundedString<MAX_ENDPOINT_NAME_BYTES>;
 pub type BoundedReportType = BoundedString<MAX_REPORT_TYPE_BYTES>;
 pub type BoundedReportUrl = BoundedString<MAX_REPORT_URL_BYTES>;
 pub type BoundedReportBodyJson = BoundedString<MAX_REPORT_BODY_JSON_BYTES>;
+pub type BoundedCspPolicy = BoundedString<MAX_CSP_POLICY_BYTES>;
+pub type BoundedCspSample = BoundedString<MAX_CSP_SAMPLE_BYTES>;
 
 /// Renderer-supplied report payload queued for delivery to a named reporting
 /// endpoint on the loader's reporting source.
@@ -42,12 +49,78 @@ pub enum ReportTarget {
     Worker(crate::WorkerToken),
 }
 
+/// Wire body of a browser-originated CSP violation report delivered to a
+/// renderer's `ReportingObserver`s (e.g., report-only `frame-ancestors`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct WireCspViolationBody {
+    pub document_url: BoundedReportUrl,
+    pub referrer: BoundedReportUrl,
+    pub blocked_url: BoundedReportUrl,
+    pub effective_directive: BoundedReportType,
+    pub original_policy: BoundedCspPolicy,
+    pub source_file: Option<BoundedReportUrl>,
+    pub sample: BoundedCspSample,
+    pub report_only: bool,
+    pub status_code: u16,
+    pub line_number: Option<u32>,
+    pub column_number: Option<u32>,
+}
+
+impl WireCspViolationBody {
+    /// Builds a wire body from structured CSP report fields, truncating any
+    /// over-limit UTF-8 fields on a char boundary so serialization cannot fail.
+    #[must_use]
+    pub fn from_fields(fields: &site::csp::CspViolationReportFields) -> Self {
+        Self {
+            document_url: bounded_truncated(&fields.document_url),
+            referrer: bounded_truncated(&fields.referrer),
+            blocked_url: bounded_truncated(&fields.blocked_url),
+            effective_directive: bounded_truncated(&fields.effective_directive),
+            original_policy: bounded_truncated(&fields.original_policy),
+            source_file: fields.source_file.as_deref().map(bounded_truncated),
+            sample: bounded_truncated(&fields.sample),
+            report_only: fields.disposition == site::csp::Disposition::Report,
+            status_code: fields.status_code,
+            line_number: fields.line_number,
+            column_number: fields.column_number,
+        }
+    }
+
+    /// Converts this wire body back into structured CSP report fields.
+    #[must_use]
+    pub fn to_fields(&self) -> site::csp::CspViolationReportFields {
+        site::csp::CspViolationReportFields {
+            document_url: self.document_url.as_str().to_owned(),
+            referrer: self.referrer.as_str().to_owned(),
+            blocked_url: self.blocked_url.as_str().to_owned(),
+            effective_directive: self.effective_directive.as_str().to_owned(),
+            original_policy: self.original_policy.as_str().to_owned(),
+            source_file: self.source_file.as_ref().map(|s| s.as_str().to_owned()),
+            sample: self.sample.as_str().to_owned(),
+            disposition: if self.report_only {
+                site::csp::Disposition::Report
+            } else {
+                site::csp::Disposition::Enforce
+            },
+            status_code: self.status_code,
+            line_number: self.line_number,
+            column_number: self.column_number,
+        }
+    }
+}
+
+fn bounded_truncated<const MAX: usize>(s: &str) -> BoundedString<MAX> {
+    BoundedString::try_new(truncate_utf8_bytes(s, MAX)).unwrap_or_default()
+}
+
 /// Typed body of a browser-originated report delivered to a renderer's
 /// `ReportingObserver`s (Chromium's `blink::ReportBody`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum WireReportBody {
     /// W3C Reporting API §6 WebDriver `generate_test_report` (`type: "test"`).
     Test { message: BoundedReportBodyJson },
+    /// W3C CSP3 `CSPViolationReportBody` (`type: "csp-violation"`).
+    CspViolation(Box<WireCspViolationBody>),
 }
 
 /// A browser-originated report delivered to a frame's or worker's
@@ -68,9 +141,25 @@ mod tests {
         const {
             assert!(WireQueuedReport::IS_FULLY_BOUNDED);
             assert!(WireDeliveredReport::IS_FULLY_BOUNDED);
+            assert!(WireCspViolationBody::IS_FULLY_BOUNDED);
             assert!(ReportTarget::IS_FULLY_BOUNDED);
             assert!(WireQueuedReport::MAX_WIRE_LEN <= crate::bounded::MAX_MESSAGE_WIRE_LEN);
             assert!(WireDeliveredReport::MAX_WIRE_LEN <= crate::bounded::MAX_MESSAGE_WIRE_LEN);
         }
+        let fields = site::csp::CspViolationReportFields {
+            document_url: "https://a.test/page".to_owned(),
+            referrer: String::new(),
+            blocked_url: "https://b.test/img.png".to_owned(),
+            effective_directive: "img-src".to_owned(),
+            original_policy: "img-src 'none'".to_owned(),
+            source_file: None,
+            sample: String::new(),
+            disposition: site::csp::Disposition::Report,
+            status_code: 200,
+            line_number: None,
+            column_number: None,
+        };
+        let wire = WireCspViolationBody::from_fields(&fields);
+        assert_eq!(wire.to_fields(), fields);
     }
 }

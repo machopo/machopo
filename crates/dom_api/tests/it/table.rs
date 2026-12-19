@@ -352,6 +352,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "ClipboardEvent",
             "ReportBody",
             "TestReportBody",
+            "CSPViolationReportBody",
             "Report",
             "ReportingObserver",
         ]
@@ -467,6 +468,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "PerformanceObserverEntryList"
                 | "ReportBody"
                 | "TestReportBody"
+                | "CSPViolationReportBody"
                 | "Report"
                 | "ReportingObserver"
                 | "PerformanceResourceTiming"
@@ -590,6 +592,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "AbortSignal",
             "Blob",
             "BroadcastChannel",
+            "CSPViolationReportBody",
             "CanvasGradient",
             "CanvasPattern",
             "CloseEvent",

@@ -8,7 +8,7 @@ use dom_api::{
     ClassicScript, EngineSettings, ScriptEngine, WorkerEngine, WorkerGlobalHost, WorkerGlobalParams,
 };
 use protocol::BoundedString;
-use protocol::reporting::{WireDeliveredReport, WireReportBody};
+use protocol::reporting::{WireCspViolationBody, WireDeliveredReport, WireReportBody};
 
 use crate::history::Page;
 
@@ -79,11 +79,12 @@ fn reporting_observer_exposure_and_no_interface_objects() {
              typeof Report, 'Report' in window, \
              typeof ReportBody, 'ReportBody' in window, \
              typeof TestReportBody, 'TestReportBody' in window, \
+             typeof CSPViolationReportBody, 'CSPViolationReportBody' in window, \
              (() => { try { new ReportingObserver(123); return 'ok'; } catch (e) { return e.name; } })(), \
              (() => { try { ReportingObserver(() => {}); return 'ok'; } catch (e) { return e.name; } })()\
              ].join(',')"
         ),
-        "function,true,undefined,false,undefined,false,undefined,false,TypeError,TypeError"
+        "function,true,undefined,false,undefined,false,undefined,false,undefined,false,TypeError,TypeError"
     );
 }
 
@@ -273,6 +274,129 @@ fn reporting_observer_works_in_dedicated_worker() {
         Some(
             "function,undefined,undefined|test:from-worker:{\"type\":\"test\",\"url\":\"https://example.test/worker.js\",\"body\":{\"message\":\"from-worker\"}}"
         )
+    );
+}
+
+#[test]
+fn csp_violation_delivers_report_body_without_observer_dedup_and_dedups_network_queue() {
+    let mut page = ReportingPage::new("https://example.test/doc.html#secret");
+    let doc_url = url::Url::parse("https://example.test/doc.html#secret").unwrap();
+    let policies = site::csp::parse(
+        "img-src 'none'; report-to csp-ep; report-uri /ignored",
+        site::csp::Disposition::Enforce,
+        site::csp::Delivery::Header,
+        &site::csp::SelfSource::of_url(&doc_url),
+    );
+    page.page.engine.dom_mut().mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        cx.set_document_content_security_policies(doc, std::sync::Arc::from(policies));
+    });
+
+    page.eval(
+        "var seen = []; \
+         var obs = new ReportingObserver(rs => { \
+             for (const r of rs) { \
+                 seen.push({ \
+                     type: r.type, \
+                     url: r.url, \
+                     documentURL: r.body.documentURL, \
+                     referrer: r.body.referrer, \
+                     blockedURL: r.body.blockedURL, \
+                     effectiveDirective: r.body.effectiveDirective, \
+                     originalPolicy: r.body.originalPolicy, \
+                     sourceFile: r.body.sourceFile, \
+                     sample: r.body.sample, \
+                     disposition: r.body.disposition, \
+                     statusCode: r.body.statusCode, \
+                     lineNumber: r.body.lineNumber, \
+                     columnNumber: r.body.columnNumber, \
+                     jsonEq: JSON.stringify(r) === JSON.stringify(r.toJSON()), \
+                     bodyJson: JSON.stringify(r.body), \
+                 }); \
+             } \
+         }, { types: ['csp-violation'] }); \
+         obs.observe(); 0",
+    );
+
+    // Trigger two identical blocked URLs and one distinct blocked URL.
+    page.page.engine.dom_mut().mutate(|cx| {
+        let doc = page.document.get(cx.gc);
+        assert!(!cx.csp_allows_request(
+            doc,
+            site::csp::RequestDestination::Image,
+            "https://evil.test/a.png#frag"
+        ));
+        assert!(!cx.csp_allows_request(
+            doc,
+            site::csp::RequestDestination::Image,
+            "https://evil.test/a.png#other"
+        ));
+        assert!(!cx.csp_allows_request(
+            doc,
+            site::csp::RequestDestination::Image,
+            "https://evil.test/b.png"
+        ));
+    });
+
+    // Network queue deduplicates identical (document_url, blocked_url, ...) tuples,
+    // keeping 2 distinct entries and honoring report-to precedence over report-uri.
+    let pending = page.page.engine.dom_mut().take_pending_csp_reports();
+    assert_eq!(pending.len(), 2, "duplicate blocked URL must be deduped");
+    assert_eq!(pending[0].report_to.as_deref(), Some("csp-ep"));
+    assert!(pending[0].report_uris.is_empty());
+    assert_eq!(pending[0].fields.blocked_url, "https://evil.test/a.png");
+    assert_eq!(pending[1].fields.blocked_url, "https://evil.test/b.png");
+
+    // ReportingObserver must NOT deduplicate: it receives all 3 violations.
+    page.run_all_due_tasks();
+    assert_eq!(page.eval("seen.length"), "3");
+    assert_eq!(
+        page.eval(
+            "[seen[0].type, seen[0].url, seen[0].documentURL, seen[0].referrer, \
+              seen[0].blockedURL, seen[0].effectiveDirective, seen[0].originalPolicy, \
+              seen[0].sourceFile === null, seen[0].sample, seen[0].disposition, \
+              seen[0].statusCode, seen[0].lineNumber === null, seen[0].columnNumber === null, \
+              seen[0].jsonEq].join('|')"
+        ),
+        "csp-violation|https://example.test/doc.html|https://example.test/doc.html||https://evil.test/a.png|img-src|img-src 'none'; report-to csp-ep; report-uri /ignored|true||enforce|0|true|true|true"
+    );
+    assert_eq!(
+        page.eval("seen[0].bodyJson"),
+        r#"{"documentURL":"https://example.test/doc.html","referrer":"","blockedURL":"https://evil.test/a.png","effectiveDirective":"img-src","originalPolicy":"img-src 'none'; report-to csp-ep; report-uri /ignored","sourceFile":null,"sample":"","disposition":"enforce","statusCode":0,"lineNumber":null,"columnNumber":null}"#
+    );
+
+    // Browser-originated WireReportBody::CspViolation also delivers cleanly.
+    let wire_fields = site::csp::CspViolationReportFields {
+        document_url: "https://example.test/doc.html".to_owned(),
+        referrer: String::new(),
+        blocked_url: "https://example.test/doc.html".to_owned(),
+        effective_directive: "frame-ancestors".to_owned(),
+        original_policy: "frame-ancestors 'none'".to_owned(),
+        source_file: None,
+        sample: String::new(),
+        disposition: site::csp::Disposition::Report,
+        status_code: 200,
+        line_number: None,
+        column_number: None,
+    };
+    let wire = WireDeliveredReport {
+        report_type: BoundedString::try_new("csp-violation").expect("bounded"),
+        url: BoundedString::try_new("https://example.test/doc.html").expect("bounded"),
+        body: WireReportBody::CspViolation(Box::new(WireCspViolationBody::from_fields(
+            &wire_fields,
+        ))),
+    };
+    page.page.engine.dom_mut().mutate(|cx| {
+        let window = cx.window_of(page.document.get(cx.gc)).expect("window");
+        let context = cx.window_context(window);
+        dom_api::reporting::deliver_report_to_context(cx, context, &wire);
+    });
+    page.run_all_due_tasks();
+    assert_eq!(
+        page.eval(
+            "[seen.length, seen[3].effectiveDirective, seen[3].disposition, seen[3].statusCode].join('|')"
+        ),
+        "4|frame-ancestors|report|200"
     );
 }
 

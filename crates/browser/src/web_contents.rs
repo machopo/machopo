@@ -7019,28 +7019,211 @@ impl WebContents {
         frame: FrameTreeNodeId,
         head: &ResponseHead,
         policies: &[site::csp::Policy],
-    ) -> (Option<net::frame_ancestors::Refused>, Vec<String>) {
+        sandbox_flags: SandboxFlags,
+    ) -> (
+        Option<net::frame_ancestors::Refused>,
+        Vec<String>,
+        Vec<site::csp::CspViolationReportFields>,
+    ) {
         if matches!(head.status, 204 | 205) {
-            return (None, Vec::new());
+            return (None, Vec::new(), Vec::new());
         }
         let Ok(url) = url::Url::parse(&head.url) else {
-            return (None, Vec::new());
+            return (None, Vec::new(), Vec::new());
         };
         let ancestors = self.frame_tree.ancestor_origins(frame);
         let origins: Vec<url::Origin> =
             ancestors.iter().map(|(_, origin)| origin.clone()).collect();
         let checked = net::frame_ancestors::check(&url, &head.headers, policies, &origins);
-        for (at, message) in checked.violations {
-            if let Some((ancestor, _)) = ancestors.get(at)
+        for violation in &checked.violations {
+            if let Some((ancestor, _)) = ancestors.get(violation.ancestor_index)
                 && let Some(host) = self.frame_tree.host(*ancestor)
                 && let Some(target) = self.frame_tree.devtools_token_of_local(host.local_root)
             {
-                let line = message.trim_end_matches('\n');
+                let line = violation.message.trim_end_matches('\n');
                 eprintln!("[console] {line}");
-                self.post(ContentsEvent::CspViolation { target, message });
+                self.post(ContentsEvent::CspViolation {
+                    target,
+                    message: violation.message.clone(),
+                });
             }
         }
-        (checked.refused, checked.deferred)
+        let observer_reports = if checked.violations.is_empty() {
+            Vec::new()
+        } else {
+            self.dispatch_frame_ancestors_reports(
+                frame,
+                &url,
+                head,
+                sandbox_flags,
+                checked.refused.is_none(),
+                checked.violations,
+            )
+        };
+        (checked.refused, checked.deferred, observer_reports)
+    }
+
+    /// Dispatches network CSP reports (`report-to` and `report-uri`) for
+    /// `frame-ancestors` violations using the framed response's own origin,
+    /// `StorageKey`, `TrustedParams`, and `Reporting-Endpoints` (never the
+    /// parent embedder's), and returns structured reports to deliver to the
+    /// committed document's `ReportingObserver`s when `will_commit` is true.
+    fn dispatch_frame_ancestors_reports(
+        &self,
+        frame: FrameTreeNodeId,
+        url: &url::Url,
+        head: &ResponseHead,
+        sandbox_flags: SandboxFlags,
+        will_commit: bool,
+        violations: Vec<net::frame_ancestors::FrameAncestorsViolation>,
+    ) -> Vec<site::csp::CspViolationReportFields> {
+        let framed_origin = if sandbox_flags.contains(SandboxFlags::ORIGIN) {
+            url::Origin::new_opaque()
+        } else {
+            url.origin()
+        };
+        let loader_params = self.frame_tree.loader_params(frame, &framed_origin);
+        let response_referrer_policy =
+            net::referrer::parse_header(&head.headers).unwrap_or_default();
+        let mut trusted = loader_params.trusted;
+        trusted.referrer_policy = response_referrer_policy;
+        trusted.referrer = framed_origin
+            .is_tuple()
+            .then(|| protocol::network::sanitize_referrer_url(&head.url))
+            .flatten();
+
+        let stripped_url = site::csp::strip_url_for_report(url);
+        let referrer = head.effective_referrer.clone().unwrap_or_default();
+        let network = self.partition.network();
+        let mut seen: Vec<(site::csp::Disposition, String)> = Vec::new();
+        let mut report_to_batch: Vec<(String, String)> = Vec::new();
+        let mut observer_reports: Vec<site::csp::CspViolationReportFields> = Vec::new();
+
+        for violation in violations {
+            if seen.iter().any(|(disp, policy)| {
+                *disp == violation.disposition && *policy == violation.original_policy
+            }) {
+                continue;
+            }
+            seen.push((violation.disposition, violation.original_policy.clone()));
+
+            let fields = site::csp::CspViolationReportFields {
+                document_url: stripped_url.clone(),
+                referrer: referrer.clone(),
+                blocked_url: stripped_url.clone(),
+                effective_directive: "frame-ancestors".to_owned(),
+                original_policy: violation.original_policy,
+                source_file: None,
+                sample: String::new(),
+                disposition: violation.disposition,
+                status_code: head.status,
+                line_number: None,
+                column_number: None,
+            };
+
+            if let Some(endpoint) = violation.report_to {
+                report_to_batch.push((endpoint, fields.to_reporting_api_json()));
+            } else if !violation.report_uris.is_empty() {
+                let payload = fields.to_legacy_csp_report_json();
+                for raw_uri in violation.report_uris {
+                    let Ok(target_url) = url.join(&raw_uri) else {
+                        continue;
+                    };
+                    if !matches!(target_url.scheme(), "http" | "https") {
+                        continue;
+                    }
+                    network.send_csp_report_uri(net::CspReportUriRequest {
+                        target_url,
+                        origin: framed_origin.clone(),
+                        trusted: trusted.clone(),
+                        referrer_policy: response_referrer_policy,
+                        payload: payload.clone(),
+                    });
+                }
+            }
+
+            if will_commit {
+                observer_reports.push(fields);
+            }
+        }
+
+        if !report_to_batch.is_empty() {
+            let values = head.headers.iter().filter_map(|(name, value)| {
+                name.eq_ignore_ascii_case("reporting-endpoints")
+                    .then_some(value.as_str())
+            });
+            let endpoints = site::reporting::parse_reporting_endpoints(url, values);
+            if !endpoints.is_empty() {
+                let source_id = network.allocate_reporting_source();
+                network.register_reporting_source(net::ReportingSourceRegistration {
+                    source_id,
+                    storage_key: loader_params.storage_key,
+                    origin: framed_origin,
+                    url: url.clone(),
+                    trusted,
+                    endpoints,
+                });
+                for (endpoint, body_json) in report_to_batch {
+                    network.queue_report(
+                        source_id,
+                        net::QueuedReport {
+                            endpoint,
+                            report_type: "csp-violation".to_owned(),
+                            url: stripped_url.clone(),
+                            body_json,
+                        },
+                    );
+                }
+                network.destroy_reporting_source(source_id);
+            }
+        }
+
+        observer_reports
+    }
+
+    /// Delivers browser-originated CSP violation reports (such as report-only
+    /// `frame-ancestors` violations) to `frame`'s committed renderer so
+    /// `ReportingObserver`s receive them.
+    fn deliver_csp_reports(
+        &self,
+        frame: FrameTreeNodeId,
+        reports: Vec<site::csp::CspViolationReportFields>,
+    ) {
+        if reports.is_empty() {
+            return;
+        }
+        let Some(host) = self
+            .frame_tree
+            .speculative_host(frame)
+            .or_else(|| self.frame_tree.host(frame))
+        else {
+            return;
+        };
+        let Ok(report_type) = protocol::reporting::BoundedReportType::try_new("csp-violation")
+        else {
+            return;
+        };
+        for fields in reports {
+            let url_str = protocol::bounded::truncate_utf8_bytes(
+                &fields.document_url,
+                protocol::reporting::MAX_REPORT_URL_BYTES,
+            );
+            let Ok(url) = protocol::reporting::BoundedReportUrl::try_new(url_str) else {
+                continue;
+            };
+            let body = protocol::reporting::WireReportBody::CspViolation(Box::new(
+                protocol::reporting::WireCspViolationBody::from_fields(&fields),
+            ));
+            host.handle.send(RendererMsg::DeliverReport {
+                request_id: None,
+                target: protocol::reporting::ReportTarget::Frame(host.local_token),
+                report: protocol::reporting::WireDeliveredReport {
+                    report_type: report_type.clone(),
+                    url,
+                    body,
+                },
+            });
+        }
     }
 
     /// What navigation `asked`, of `frame`, is asked of as it starts and
@@ -7350,7 +7533,8 @@ impl WebContents {
         };
         // A child frame's response its ancestors aren't allowed to show: its
         // error page commits in its place, the response's body let go.
-        let (refused, mut deferred) = self.check_ancestors(frame, &head, &policies);
+        let (refused, mut deferred, frame_ancestors_reports) =
+            self.check_ancestors(frame, &head, &policies, commit_params.sandbox_flags());
         deferred.extend(left_out);
         if let Some(refused) = refused {
             let error = NetError::new(
@@ -7558,6 +7742,7 @@ impl WebContents {
         );
         if completer.is_some() {
             self.add_messages_to_console(frame, deferred);
+            self.deliver_csp_reports(frame, frame_ancestors_reports);
         }
         if let Some(completer) = completer
             && !ended
@@ -15734,6 +15919,8 @@ mod tests {
                     disposition: site::csp::Disposition::Enforce,
                     blocked_url: url::Url::parse("https://b.example/").unwrap(),
                     message: "Framing".to_owned(),
+                    report_to: None,
+                    report_uris: Vec::new(),
                 })
                 .unwrap(),
             ]

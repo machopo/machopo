@@ -74,6 +74,18 @@ pub struct QueuedReport {
     pub body_json: String,
 }
 
+/// One-shot legacy CSP `report-uri` POST request dispatched directly from the
+/// browser process (for example, `frame-ancestors` violations where a blocked
+/// child document never commits in a renderer).
+#[derive(Debug, Clone)]
+pub struct CspReportUriRequest {
+    pub target_url: Url,
+    pub origin: Origin,
+    pub trusted: TrustedParams,
+    pub referrer_policy: ReferrerPolicy,
+    pub payload: String,
+}
+
 /// Commands sent from [`crate::NetworkContext`] callers to the
 /// `NetworkService` thread.
 pub(crate) enum ReportingCommand {
@@ -83,6 +95,7 @@ pub(crate) enum ReportingCommand {
         report: QueuedReport,
     },
     DestroySource(ReportingSourceId),
+    SendCspReportUri(Box<CspReportUriRequest>),
 }
 
 /// Internal notifications from spawned upload tasks and `Clear-Site-Data`
@@ -180,6 +193,7 @@ impl ReportingService {
                 self.queue_report(source_id, report, deps);
             }
             ReportingCommand::DestroySource(source_id) => self.destroy_source(source_id, deps),
+            ReportingCommand::SendCspReportUri(req) => spawn_csp_report_uri(*req, deps.clone()),
         }
     }
 
@@ -611,6 +625,52 @@ async fn send_batch_request(
     }
 }
 
+fn spawn_csp_report_uri(req: CspReportUriRequest, deps: UploadDeps) {
+    if !matches!(req.target_url.scheme(), "http" | "https") {
+        return;
+    }
+    let Ok(bounded_url) = protocol::BoundedUrl::try_new(req.target_url.as_str()) else {
+        return;
+    };
+    let origin_serialized = req.origin.ascii_serialization();
+    tokio::spawn(async move {
+        let mut request = ResourceRequest::new(bounded_url, RequestDestination::Report);
+        request.method = "POST".to_owned();
+        request.mode = RequestMode::NoCors;
+        request.credentials = CredentialsMode::SameOrigin;
+        request.redirect = RedirectMode::Error;
+        request.referrer_policy = req.referrer_policy;
+        request.load_flags.disable_cache = true;
+        request.initiator = Some(origin_serialized);
+        request.headers = vec![(
+            "content-type".to_owned(),
+            "application/csp-report".to_owned(),
+        )];
+        request.trusted = Some(req.trusted);
+
+        let upload_body =
+            UploadBody::from_parts(vec![UploadBodyPart::Bytes(Bytes::from(req.payload))]);
+        let client_hints = ClientHintContext::default();
+
+        if let Ok(mut response) = crate::url_loader::load(
+            &deps.transport,
+            &deps.cookies,
+            &deps.cache,
+            &deps.client_hints_config,
+            &deps.clear_site_data_delegate,
+            &deps.internal_tx,
+            &client_hints,
+            &request,
+            upload_body,
+            None,
+        )
+        .await
+        {
+            response.body.discard();
+        }
+    });
+}
+
 /// Classifies an HTTP response status per W3C Reporting API §3.5.3.
 #[must_use]
 pub(crate) fn classify_http_status(status: u16) -> UploadOutcome {
@@ -678,24 +738,7 @@ pub(crate) fn serialize_reports_batch(
 
 /// Writes a RFC 8259 JSON string literal into `out`.
 pub(crate) fn push_json_string(out: &mut String, text: &str) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str(r#"\""#),
-            '\\' => out.push_str(r#"\\"#),
-            '\x08' => out.push_str(r#"\b"#),
-            '\x0C' => out.push_str(r#"\f"#),
-            '\n' => out.push_str(r#"\n"#),
-            '\r' => out.push_str(r#"\r"#),
-            '\t' => out.push_str(r#"\t"#),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    site::reporting::push_json_string(out, text);
 }
 
 /// Basic structural guard that `body_json` is bounded and shaped as a JSON

@@ -8212,6 +8212,7 @@ pub(crate) mod tests {
             report_only: false,
             blocked_url: protocol::BoundedString::try_new("https://a.example/").unwrap(),
             message: protocol::BoundedString::default(),
+            allow_report_uri: false,
         };
         let most = site::csp::MAX_POLICIES;
         for count in [0, 1, most, most + 1, most * 2] {

@@ -41,6 +41,9 @@ pub const MAX_POLICY_TEXT_BYTES: usize = 64 * 1024;
 /// together.
 pub const MAX_POLICIES: usize = 32;
 
+/// Maximum number of `report-uri` targets retained per CSP policy.
+pub const MAX_REPORT_URIS: usize = 32;
+
 /// The most bytes of the scheme and of the host `'self'` is: a longer one
 /// is of no URL a response comes from, and `'self'` is then nothing.
 pub const MAX_SELF_SCHEME_BYTES: usize = 64;
@@ -610,6 +613,10 @@ pub struct Policy {
     /// In order, the first of a name; without the ones that don't count
     /// as it was delivered.
     directives: Vec<Entry>,
+    /// Parsed `report-to` endpoint name (first valid RFC 7230 token, if any).
+    report_to: Option<String>,
+    /// Parsed `report-uri` URI-references (up to [`MAX_REPORT_URIS`]).
+    report_uris: Vec<String>,
     errors: Vec<String>,
 }
 
@@ -645,6 +652,8 @@ impl Policy {
             delivery,
             self_source: self_source.clone(),
             directives: Vec::new(),
+            report_to: None,
+            report_uris: Vec::new(),
             errors: Vec::new(),
         };
         // A name seen counts as seen even when its directive is then left
@@ -707,6 +716,37 @@ impl Policy {
                     "The Content Security Policy directive '{name}' should be empty, but was delivered with a value of '{value}'. The directive has been applied, and the value ignored."
                 ));
             }
+            if directive == Directive::ReportTo {
+                let mut tokens = value.split(is_whitespace).filter(|t| !t.is_empty());
+                match (tokens.next(), tokens.next()) {
+                    (None, _) => {
+                        policy.errors.push(
+                            "The 'report-to' Content Security Policy directive requires a single token."
+                                .to_owned(),
+                        );
+                    }
+                    (Some(first), extra) => {
+                        if extra.is_some() {
+                            policy.errors.push(
+                                "The Content Security Policy directive 'report-to' contains more than one endpoint. Only the first one will be used."
+                                    .to_owned(),
+                            );
+                        }
+                        if first.len() <= crate::reporting::MAX_ENDPOINT_NAME_BYTES
+                            && first.bytes().all(is_http_token_byte)
+                        {
+                            policy.report_to = Some(first.to_owned());
+                        }
+                    }
+                }
+            } else if directive == Directive::ReportUri {
+                policy.report_uris = value
+                    .split(is_whitespace)
+                    .filter(|uri| !uri.is_empty())
+                    .take(MAX_REPORT_URIS)
+                    .map(str::to_owned)
+                    .collect();
+            }
             policy.directives.push(Entry {
                 directive,
                 value: value.to_owned(),
@@ -761,6 +801,31 @@ impl Policy {
             .iter()
             .find(|entry| entry.directive == directive)
             .map(|entry| entry.value.as_str())
+    }
+
+    /// The parsed `report-to` endpoint name, if this policy carries a valid
+    /// `report-to` directive.
+    #[must_use]
+    pub fn report_to(&self) -> Option<&str> {
+        self.report_to.as_deref()
+    }
+
+    /// The parsed `report-uri` URI-references declared on this policy (empty
+    /// for `<meta>` policies where `report-uri` is ignored).
+    #[must_use]
+    pub fn report_uris(&self) -> &[String] {
+        &self.report_uris
+    }
+
+    /// The effective `report-uri` targets for violation reporting per CSP3
+    /// §5.5.2: empty whenever `report-to` is present on the same policy.
+    #[must_use]
+    pub fn effective_report_uris(&self) -> &[String] {
+        if self.report_to.is_some() {
+            &[]
+        } else {
+            &self.report_uris
+        }
     }
 
     /// The directive that governs what `directive` is asked of (Chromium's
@@ -1047,6 +1112,130 @@ pub struct Violation {
     pub blocked_url: Url,
     /// What the console is told, as Chromium words it.
     pub message: String,
+    /// Parsed `report-to` endpoint name on the triggering policy, if any.
+    pub report_to: Option<String>,
+    /// Effective `report-uri` URI-references on the triggering policy (empty
+    /// when `report_to` is present per CSP3 §5.5.2).
+    pub report_uris: Vec<String>,
+}
+
+/// Structured CSP violation report fields shared by `CSPViolationReportBody`,
+/// Reporting API `report-to` (`application/reports+json` `body`), and legacy
+/// `report-uri` (`application/csp-report`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CspViolationReportFields {
+    pub document_url: String,
+    pub referrer: String,
+    pub blocked_url: String,
+    pub effective_directive: String,
+    pub original_policy: String,
+    pub source_file: Option<String>,
+    pub sample: String,
+    pub disposition: Disposition,
+    pub status_code: u16,
+    pub line_number: Option<u32>,
+    pub column_number: Option<u32>,
+}
+
+impl CspViolationReportFields {
+    /// Serializes the W3C CSP3 `CSPViolationReportBody` JSON object used as
+    /// the `body` member of a Reporting API `csp-violation` report (`report-to`).
+    #[must_use]
+    pub fn to_reporting_api_json(&self) -> String {
+        use std::fmt::Write as _;
+
+        use crate::reporting::push_json_string;
+
+        let mut out = String::with_capacity(256);
+        out.push_str(r#"{"documentURL":"#);
+        push_json_string(&mut out, &self.document_url);
+        out.push_str(r#","referrer":"#);
+        push_json_string(&mut out, &self.referrer);
+        out.push_str(r#","blockedURL":"#);
+        push_json_string(&mut out, &self.blocked_url);
+        out.push_str(r#","effectiveDirective":"#);
+        push_json_string(&mut out, &self.effective_directive);
+        out.push_str(r#","originalPolicy":"#);
+        push_json_string(&mut out, &self.original_policy);
+        out.push_str(r#","sourceFile":"#);
+        match &self.source_file {
+            Some(file) => push_json_string(&mut out, file),
+            None => out.push_str("null"),
+        }
+        out.push_str(r#","sample":"#);
+        push_json_string(&mut out, &self.sample);
+        out.push_str(r#","disposition":"#);
+        push_json_string(
+            &mut out,
+            match self.disposition {
+                Disposition::Enforce => "enforce",
+                Disposition::Report => "report",
+            },
+        );
+        let _ = write!(out, r#","statusCode":{}"#, self.status_code);
+        out.push_str(r#","lineNumber":"#);
+        match self.line_number {
+            Some(line) => {
+                let _ = write!(out, "{line}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(r#","columnNumber":"#);
+        match self.column_number {
+            Some(col) => {
+                let _ = write!(out, "{col}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        out
+    }
+
+    /// Serializes the legacy CSP `application/csp-report` JSON payload sent to
+    /// `report-uri` endpoints (`{"csp-report": {...}}`).
+    #[must_use]
+    pub fn to_legacy_csp_report_json(&self) -> String {
+        use std::fmt::Write as _;
+
+        use crate::reporting::push_json_string;
+
+        let mut out = String::with_capacity(256);
+        out.push_str(r#"{"csp-report":{"document-uri":"#);
+        push_json_string(&mut out, &self.document_url);
+        out.push_str(r#","referrer":"#);
+        push_json_string(&mut out, &self.referrer);
+        out.push_str(r#","violated-directive":"#);
+        push_json_string(&mut out, &self.effective_directive);
+        out.push_str(r#","effective-directive":"#);
+        push_json_string(&mut out, &self.effective_directive);
+        out.push_str(r#","original-policy":"#);
+        push_json_string(&mut out, &self.original_policy);
+        out.push_str(r#","disposition":"#);
+        push_json_string(
+            &mut out,
+            match self.disposition {
+                Disposition::Enforce => "enforce",
+                Disposition::Report => "report",
+            },
+        );
+        out.push_str(r#","blocked-uri":"#);
+        push_json_string(&mut out, &self.blocked_url);
+        if let Some(line) = self.line_number {
+            let _ = write!(out, r#","line-number":{line}"#);
+        }
+        if let Some(col) = self.column_number {
+            let _ = write!(out, r#","column-number":{col}"#);
+        }
+        if let Some(file) = &self.source_file {
+            out.push_str(r#","source-file":"#);
+            push_json_string(&mut out, file);
+        }
+        let _ = write!(out, r#","status-code":{}"#, self.status_code);
+        out.push_str(r#","script-sample":"#);
+        push_json_string(&mut out, &self.sample);
+        out.push_str("}}");
+        out
+    }
 }
 
 impl Violation {
@@ -1083,6 +1272,8 @@ pub fn violations_of_request(
                 disposition: policy.disposition,
                 blocked_url: before_redirects.clone(),
                 message: url_violation_message(policy, effective, &refusal, note, url),
+                report_to: policy.report_to().map(str::to_owned),
+                report_uris: policy.effective_report_uris().to_vec(),
             })
         })
         .collect()
@@ -1145,6 +1336,8 @@ pub fn violations_of_navigation(
                 disposition: policy.disposition,
                 message: navigation_violation_message(policy, effective, &refusal, &blocked_url),
                 blocked_url: blocked_url.clone(),
+                report_to: policy.report_to().map(str::to_owned),
+                report_uris: policy.effective_report_uris().to_vec(),
             })
         })
         .collect()
@@ -1226,6 +1419,8 @@ pub fn violations_of_form_action(policies: &[Policy], url: &Url) -> Vec<Violatio
                 disposition: policy.disposition,
                 blocked_url: url.clone(),
                 message: url_violation_message(policy, effective, &refusal, None, url),
+                report_to: policy.report_to().map(str::to_owned),
+                report_uris: policy.effective_report_uris().to_vec(),
             })
         })
         .collect()
@@ -1401,6 +1596,29 @@ fn unrecognized(name: &str) -> String {
 /// CSP's (and Infra's) ASCII whitespace.
 fn is_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r')
+}
+
+/// RFC 7230 HTTP token character (`tchar`), used to validate `report-to`
+/// endpoint group tokens.
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// `text` without `prefix` before it, any ASCII case.

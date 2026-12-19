@@ -702,6 +702,9 @@ struct ThreadState {
     /// Highest frame lifecycle retirement epoch already acknowledged via
     /// `RendererHostMsg::AckFrameLifecycleEpoch`.
     acked_frame_lifecycle_epoch: u64,
+    /// Per-document count of legacy CSP `report-uri` POST requests dispatched
+    /// so violation-heavy documents stay within a bounded report budget.
+    csp_report_uri_sent: std::collections::HashMap<dom::NodeId, usize>,
     /// FIFO of `DestroyLocalRoot` retirement epochs awaiting compositor
     /// `Shutdown` completion before `AckFrameLifecycleEpoch` may advance.
     compositor_barriers: std::collections::VecDeque<u64>,
@@ -709,6 +712,150 @@ struct ThreadState {
     /// Kept last so every `FrameWidget` drops (posting `Shutdown(token)`)
     /// before `CompositorHandle` posts `Exit` and joins.
     compositor_handle: Option<CompositorHandle>,
+}
+
+/// Maximum legacy CSP `report-uri` POST requests dispatched per document so
+/// violation-heavy pages stay within a bounded report budget independent of
+/// JS `sendBeacon` keepalive quota.
+const MAX_CSP_REPORT_URI_PER_DOCUMENT: usize = 100;
+/// Maximum document counters retained in [`ThreadState::csp_report_uri_sent`]
+/// before pruning stale entries.
+const MAX_TRACKED_CSP_REPORT_DOCS: usize = 256;
+
+impl ThreadState {
+    /// Drains queued network CSP violation reports (`report-to` and
+    /// `report-uri`) from `dom` and dispatches them to the browser process.
+    pub(super) fn flush_pending_csp_reports(&mut self, dom: &dom::Dom) {
+        use protocol::bounded::truncate_utf8_bytes;
+        use protocol::network::{
+            BoundedReferrerUrl, CredentialsMode, RedirectMode, RequestBody, RequestDestination,
+            RequestMode, ResourceRequest, Upload,
+        };
+        use protocol::reporting::{
+            BoundedEndpointName, BoundedReportBodyJson, BoundedReportType, BoundedReportUrl,
+            MAX_REPORT_URL_BYTES, WireQueuedReport,
+        };
+        use protocol::{BigBuffer, Unverified};
+
+        let pending = dom.take_pending_csp_reports();
+        if pending.is_empty() {
+            return;
+        }
+        for report in pending {
+            let Some(loader) = report.loader else {
+                continue;
+            };
+            if let Some(endpoint) = report.report_to {
+                let Ok(endpoint) = BoundedEndpointName::try_new(endpoint) else {
+                    continue;
+                };
+                let Ok(report_type) = BoundedReportType::try_new("csp-violation") else {
+                    continue;
+                };
+                let Ok(url) = BoundedReportUrl::try_new(truncate_utf8_bytes(
+                    &report.fields.document_url,
+                    MAX_REPORT_URL_BYTES,
+                )) else {
+                    continue;
+                };
+                let Ok(body_json) =
+                    BoundedReportBodyJson::try_new(report.fields.to_reporting_api_json())
+                else {
+                    continue;
+                };
+                match self.process_to_browser.send(RendererHostMsg::QueueReport {
+                    worker: None,
+                    loader,
+                    report: Unverified::new(WireQueuedReport {
+                        endpoint,
+                        report_type,
+                        url,
+                        body_json,
+                    }),
+                }) {
+                    Ok(()) | Err(_) => {}
+                }
+                continue;
+            }
+            if report.report_uris.is_empty() {
+                continue;
+            }
+            let Some(base_url) = report
+                .base_url
+                .as_deref()
+                .and_then(|u| url::Url::parse(u).ok())
+            else {
+                continue;
+            };
+            let payload = report.fields.to_legacy_csp_report_json();
+            let referrer = (report.origin != "null")
+                .then(|| url::Url::parse(&report.fields.document_url).ok())
+                .flatten()
+                .filter(|u| {
+                    matches!(u.scheme(), "http" | "https")
+                        && u.origin().is_tuple()
+                        && u.origin().ascii_serialization() == report.origin
+                })
+                .and_then(|u| BoundedReferrerUrl::try_new(u.as_str()).ok())
+                .map(Unverified::new);
+            for raw_uri in report.report_uris {
+                if let Some(doc_id) = report.document {
+                    if !self.csp_report_uri_sent.contains_key(&doc_id)
+                        && self.csp_report_uri_sent.len() >= MAX_TRACKED_CSP_REPORT_DOCS
+                    {
+                        self.csp_report_uri_sent.clear();
+                    }
+                    let count = self.csp_report_uri_sent.entry(doc_id).or_insert(0);
+                    if *count >= MAX_CSP_REPORT_URI_PER_DOCUMENT {
+                        break;
+                    }
+                    *count = count.saturating_add(1);
+                }
+                let Ok(target) = base_url.join(&raw_uri) else {
+                    continue;
+                };
+                if !matches!(target.scheme(), "http" | "https") {
+                    continue;
+                }
+                let Ok(mut request) =
+                    ResourceRequest::try_new(target.as_str(), RequestDestination::Report)
+                else {
+                    continue;
+                };
+                let Some(body) =
+                    RequestBody::of([Upload::Data(BigBuffer::from(payload.as_bytes().to_vec()))])
+                else {
+                    continue;
+                };
+                request.method = "POST".to_owned();
+                request.headers = vec![(
+                    "content-type".to_owned(),
+                    "application/csp-report".to_owned(),
+                )];
+                request.initiator = Some(report.origin.clone());
+                request.referrer = referrer.clone();
+                request.referrer_policy = report.referrer_policy;
+                request.mode = RequestMode::NoCors;
+                request.credentials = CredentialsMode::SameOrigin;
+                request.redirect = RedirectMode::Error;
+                request.keepalive = true;
+                request.stream_response = false;
+                request.load_flags.disable_cache = true;
+                request.body = Some(body);
+                let request_id = self.scheduler.next_request_id();
+                match self
+                    .process_to_browser
+                    .send(RendererHostMsg::FetchResource {
+                        request_id,
+                        worker: None,
+                        loader,
+                        request,
+                    }) {
+                    Ok(()) | Err(_) => {}
+                }
+            }
+        }
+    }
 }
 
 /// Per-local-root state (`blink::WebFrameWidgetImpl` + local root
@@ -1110,6 +1257,7 @@ impl RenderThread {
                 pending_frame_lifecycle_epoch: 0,
                 unblocked_frame_lifecycle_epoch: 0,
                 acked_frame_lifecycle_epoch: 0,
+                csp_report_uri_sent: std::collections::HashMap::new(),
                 compositor_barriers: std::collections::VecDeque::new(),
                 compositor_handle: None,
             },
@@ -1268,6 +1416,7 @@ impl RenderThread {
                 }
             }
         }
+        self.flush_pending_csp_reports();
         self.thread.websockets.borrow_mut().flush_retire_epoch();
         self.flush_frame_lifecycle_epoch();
         tracing::debug!("renderer main thread exiting");
@@ -1411,6 +1560,7 @@ impl RenderThread {
             active.tell_load();
         });
         self.drain_remaining_console_notes();
+        self.flush_pending_csp_reports();
         if let Some(engine) = &mut self.engine {
             // Discard DOM changes recorded for local roots whose `DOM` agent
             // is disabled (the shared `Dom` records changes whenever any root
@@ -1418,6 +1568,12 @@ impl RenderThread {
             let _ = engine.dom_mut().take_dom_changes();
         }
         self.clear_request_stacks();
+    }
+
+    fn flush_pending_csp_reports(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            self.thread.flush_pending_csp_reports(engine.dom_mut());
+        }
     }
 
     fn handle_all_popup_requests(&mut self) {
@@ -5732,6 +5888,8 @@ mod tests {
             disposition: site::csp::Disposition::Enforce,
             blocked_url: Url::parse("https://b.test/sw.js").unwrap(),
             message: String::new(),
+            report_to: None,
+            report_uris: Vec::new(),
         };
         let wire = WireCspViolations::try_new(
             std::iter::once(&violation)

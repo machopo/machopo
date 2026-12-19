@@ -94,6 +94,56 @@ fn body_dict_members(kind: &ReportBodyKind) -> Vec<(&'static str, DictValue)> {
         ReportBodyKind::Test { message } => {
             vec![("message", DictValue::String(message.to_str().into_owned()))]
         }
+        ReportBodyKind::CspViolation(fields) => vec![
+            (
+                "documentURL",
+                DictValue::String(fields.document_url.clone()),
+            ),
+            ("referrer", DictValue::String(fields.referrer.clone())),
+            ("blockedURL", DictValue::String(fields.blocked_url.clone())),
+            (
+                "effectiveDirective",
+                DictValue::String(fields.effective_directive.clone()),
+            ),
+            (
+                "originalPolicy",
+                DictValue::String(fields.original_policy.clone()),
+            ),
+            (
+                "sourceFile",
+                fields
+                    .source_file
+                    .as_ref()
+                    .map_or(DictValue::Null, |file| DictValue::String(file.clone())),
+            ),
+            ("sample", DictValue::String(fields.sample.clone())),
+            (
+                "disposition",
+                DictValue::String(
+                    match fields.disposition {
+                        site::csp::Disposition::Enforce => "enforce",
+                        site::csp::Disposition::Report => "report",
+                    }
+                    .to_owned(),
+                ),
+            ),
+            (
+                "statusCode",
+                DictValue::Number(f64::from(fields.status_code)),
+            ),
+            (
+                "lineNumber",
+                fields
+                    .line_number
+                    .map_or(DictValue::Null, |line| DictValue::Number(f64::from(line))),
+            ),
+            (
+                "columnNumber",
+                fields
+                    .column_number
+                    .map_or(DictValue::Null, |col| DictValue::Number(f64::from(col))),
+            ),
+        ],
     }
 }
 
@@ -134,7 +184,112 @@ pub(crate) fn test_report_body_message<'gc>(
 ) -> Result<DomString, ApiError> {
     match cx.report_body_kind(this) {
         ReportBodyKind::Test { message } => Ok(message.clone()),
+        ReportBodyKind::CspViolation(_) => Err(ApiError::Type("Illegal invocation".to_owned())),
     }
+}
+
+fn csp_fields<'a, 'gc: 'a>(
+    cx: &'a ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<&'a site::csp::CspViolationReportFields, ApiError> {
+    match cx.report_body_kind(this) {
+        ReportBodyKind::CspViolation(fields) => Ok(fields),
+        ReportBodyKind::Test { .. } => Err(ApiError::Type("Illegal invocation".to_owned())),
+    }
+}
+
+/// `CSPViolationReportBody.prototype.documentURL`.
+pub(crate) fn csp_document_url<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<DomString, ApiError> {
+    Ok(DomString::new(&csp_fields(cx, this)?.document_url))
+}
+
+/// `CSPViolationReportBody.prototype.referrer`.
+pub(crate) fn csp_referrer<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<Option<DomString>, ApiError> {
+    Ok(Some(DomString::new(&csp_fields(cx, this)?.referrer)))
+}
+
+/// `CSPViolationReportBody.prototype.blockedURL`.
+pub(crate) fn csp_blocked_url<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<Option<DomString>, ApiError> {
+    Ok(Some(DomString::new(&csp_fields(cx, this)?.blocked_url)))
+}
+
+/// `CSPViolationReportBody.prototype.effectiveDirective`.
+pub(crate) fn csp_effective_directive<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<DomString, ApiError> {
+    Ok(DomString::new(&csp_fields(cx, this)?.effective_directive))
+}
+
+/// `CSPViolationReportBody.prototype.originalPolicy`.
+pub(crate) fn csp_original_policy<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<DomString, ApiError> {
+    Ok(DomString::new(&csp_fields(cx, this)?.original_policy))
+}
+
+/// `CSPViolationReportBody.prototype.sourceFile`.
+pub(crate) fn csp_source_file<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<Option<DomString>, ApiError> {
+    Ok(csp_fields(cx, this)?
+        .source_file
+        .as_deref()
+        .map(DomString::new))
+}
+
+/// `CSPViolationReportBody.prototype.sample`.
+pub(crate) fn csp_sample<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<Option<DomString>, ApiError> {
+    Ok(Some(DomString::new(&csp_fields(cx, this)?.sample)))
+}
+
+/// `CSPViolationReportBody.prototype.disposition`.
+pub(crate) fn csp_disposition<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<DomString, ApiError> {
+    Ok(DomString::new(match csp_fields(cx, this)?.disposition {
+        site::csp::Disposition::Enforce => "enforce",
+        site::csp::Disposition::Report => "report",
+    }))
+}
+
+/// `CSPViolationReportBody.prototype.statusCode`.
+pub(crate) fn csp_status_code<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<u16, ApiError> {
+    Ok(csp_fields(cx, this)?.status_code)
+}
+
+/// `CSPViolationReportBody.prototype.lineNumber`.
+pub(crate) fn csp_line_number<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<Option<u32>, ApiError> {
+    Ok(csp_fields(cx, this)?.line_number)
+}
+
+/// `CSPViolationReportBody.prototype.columnNumber`.
+pub(crate) fn csp_column_number<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<Option<u32>, ApiError> {
+    Ok(csp_fields(cx, this)?.column_number)
 }
 
 /// Runs the coalesced `ElementTaskKind::ReportingObserver` delivery task on
@@ -172,6 +327,9 @@ pub fn deliver_report_to_context<'gc>(
         WireReportBody::Test { message } => ReportBodyKind::Test {
             message: DomString::new(message.as_str()),
         },
+        WireReportBody::CspViolation(body) => {
+            ReportBodyKind::CspViolation(Box::new(body.to_fields()))
+        }
     };
     let _ = cx.queue_report(
         context,

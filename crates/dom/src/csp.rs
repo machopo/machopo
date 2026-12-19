@@ -18,13 +18,15 @@ use std::sync::Arc;
 
 use elise::{Gc, GcObject, LocalExternal};
 use site::csp::{
-    Delivery, Disposition, FetchMetadata, Policy, RequestDestination, SelfSource, Violation,
+    CspViolationReportFields, Delivery, Disposition, FetchMetadata, Policy, RequestDestination,
+    SelfSource, Violation,
 };
 use url::Url;
 
 use crate::{
-    ConsoleLevel, ConsoleNote, ConsoleSource, Cx, Event, ExecutionContext, Microtasks, NodeId,
-    NodeRef, WorkerGlobalScope, names, sites,
+    ConsoleLevel, ConsoleNote, ConsoleSource, CspDedupKey, Cx, Dom, DomString, Event,
+    ExecutionContext, Microtasks, NodeId, NodeRef, ReferrerPolicy, ReportBodyKind,
+    WorkerGlobalScope, names, sites,
 };
 
 /// Whose policies a request is asked of, and where what they refuse is
@@ -70,11 +72,40 @@ pub struct AddedContentSecurityPolicies {
     pub and_deny_all: bool,
 }
 
+/// A pending network CSP violation report (`report-to` or `report-uri`)
+/// queued by DOM CSP enforcement for the renderer host to dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCspReport {
+    /// Document that generated the violation (for per-document rate limits).
+    pub document: Option<NodeId>,
+    /// Document loader handle identifying the reporting source and network
+    /// factory (`None` for documents without a host loader).
+    pub loader: Option<u64>,
+    /// URL against which relative `report-uri` targets resolve: the document's
+    /// own HTTP(S) URL (never `<base>`, preventing `<base>` hijacking), falling
+    /// back to the document base URL for `about:blank` / `about:srcdoc`.
+    pub base_url: Option<String>,
+    /// Serialized document origin (`"null"` for opaque origins), used as the
+    /// `ResourceRequest::initiator` for `report-uri` POST requests.
+    pub origin: String,
+    /// Document referrer policy applied to `report-uri` POST requests.
+    pub referrer_policy: ReferrerPolicy,
+    /// Parsed `report-to` endpoint name, if any (takes precedence over
+    /// `report_uris` per CSP3 §5.5.2).
+    pub report_to: Option<String>,
+    /// Effective `report-uri` URI-references (empty when `report_to` is set).
+    pub report_uris: Vec<String>,
+    /// Structured violation fields used to serialize the report payload.
+    pub fields: CspViolationReportFields,
+}
+
 /// What the host is yet to take. A `RefCell`: reached through `&Cx` as a
-/// `<meta>` connects, for the length of one push or take.
+/// `<meta>` connects or a CSP violation is reported, for the length of one
+/// push or take.
 #[derive(Default)]
 pub(crate) struct CspChanges {
     added: RefCell<Vec<AddedContentSecurityPolicies>>,
+    reports: RefCell<Vec<PendingCspReport>>,
 }
 
 /// A `SecurityPolicyViolationEvent`'s members.
@@ -345,7 +376,7 @@ impl<'gc> Cx<'_, 'gc> {
         } else {
             ConsoleLevel::Error
         };
-        match at.0 {
+        let (context, doc_id, loader, base_url, origin, referrer_policy) = match at.0 {
             CspHolder::Document(document) => {
                 values.document_uri = self.with_parsed_document_url(document, |url| {
                     url.map(site::csp::strip_url_for_report).unwrap_or_default()
@@ -374,7 +405,7 @@ impl<'gc> Cx<'_, 'gc> {
                 let Some(window) = self.window_of(document) else {
                     return;
                 };
-                self.queue_csp_violation(self.window_context(window), values);
+                let context = self.window_context(window);
                 self.push_element_task(
                     window,
                     document,
@@ -382,6 +413,27 @@ impl<'gc> Cx<'_, 'gc> {
                     crate::window::SECURITY_POLICY_VIOLATION,
                     0,
                 );
+                let base_url = self
+                    .with_parsed_document_url(document, |url| {
+                        url.filter(|u| matches!(u.scheme(), "http" | "https"))
+                            .map(|u| u.as_str().to_owned())
+                    })
+                    .or_else(|| {
+                        self.document_base_url(document)
+                            .map(|u| u.as_str().to_owned())
+                    });
+                let origin = self
+                    .document_origin(document)
+                    .map(|o| o.ascii_serialization())
+                    .unwrap_or_else(|| "null".to_owned());
+                (
+                    context,
+                    Some(self.node_id(document)),
+                    self.document_loader(document).map(|dl| dl.loader),
+                    base_url,
+                    origin,
+                    self.document_referrer_policy(document),
+                )
             }
             // Its URL, as a document's is; no referrer, and no status
             // (Blink's `ExecutionContextCSPDelegate` has a document's
@@ -398,8 +450,68 @@ impl<'gc> Cx<'_, 'gc> {
                     line: None,
                 });
                 let context = self.worker_global_context(global);
-                self.queue_csp_violation(context, values);
                 self.push_context_task(context, crate::window::SECURITY_POLICY_VIOLATION, 0);
+                let base_url = matches!(url.scheme(), "http" | "https").then(|| url.as_str().to_owned());
+                let origin = self.worker_global_origin(global).ascii_serialization();
+                (
+                    context,
+                    None,
+                    None,
+                    base_url,
+                    origin,
+                    self.worker_global_referrer_policy(global),
+                )
+            }
+        };
+        let fields = CspViolationReportFields {
+            document_url: values.document_uri.clone(),
+            referrer: values.referrer.clone(),
+            blocked_url: values.blocked_uri.clone(),
+            effective_directive: values.effective_directive.clone(),
+            original_policy: values.original_policy.clone(),
+            source_file: (!values.source_file.is_empty()).then(|| values.source_file.clone()),
+            sample: values.sample.clone(),
+            disposition: violation.disposition,
+            status_code: values.status_code,
+            line_number: (values.line_number != 0).then_some(values.line_number),
+            column_number: (values.column_number != 0).then_some(values.column_number),
+        };
+        self.queue_csp_violation(context, values);
+        // Deliver to ReportingObserver unconditionally (no network dedup).
+        let _ = self.queue_report(
+            context,
+            DomString::new("csp-violation"),
+            DomString::new(&fields.document_url),
+            ReportBodyKind::CspViolation(Box::new(fields.clone())),
+        );
+        // Queue network reporting (`report-to` or `report-uri`) if configured
+        // and not already sent for this violation tuple in this context.
+        if violation.report_to.is_some() || !violation.report_uris.is_empty() {
+            let dedup_key = CspDedupKey {
+                document_url: fields.document_url.clone(),
+                blocked_url: fields.blocked_url.clone(),
+                effective_directive: fields.effective_directive.clone(),
+                original_policy: fields.original_policy.clone(),
+                report_only: fields.disposition == Disposition::Report,
+                source_file: fields.source_file.clone(),
+                line_number: fields.line_number,
+                column_number: fields.column_number,
+            };
+            if self.record_csp_network_report(context, dedup_key) {
+                self.changes
+                    .csp
+                    .reports
+                    .borrow_mut()
+                    .push(PendingCspReport {
+                        document: doc_id,
+                        loader,
+                        base_url,
+                        origin,
+                        referrer_policy,
+                        report_to: violation.report_to,
+                        report_uris: violation.report_uris,
+                        fields,
+                    });
             }
         }
     }
@@ -585,5 +697,13 @@ impl<'gc> Cx<'_, 'gc> {
     /// order, taken.
     pub fn take_added_content_security_policies(&self) -> Vec<AddedContentSecurityPolicies> {
         std::mem::take(&mut *self.changes.csp.added.borrow_mut())
+    }
+}
+
+impl Dom {
+    /// Pending network CSP violation reports (`report-to` and `report-uri`)
+    /// queued since the last drain, in generation order.
+    pub fn take_pending_csp_reports(&self) -> Vec<PendingCspReport> {
+        std::mem::take(&mut *self.changes.csp.reports.borrow_mut())
     }
 }

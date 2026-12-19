@@ -4578,6 +4578,8 @@ mod tests {
             disposition: site::csp::Disposition::Enforce,
             blocked_url: url::Url::parse("https://a.example/w.js").unwrap(),
             message: String::new(),
+            report_to: None,
+            report_uris: Vec::new(),
         };
         let found = |request_id, count| {
             WorkerTask::Browser(Box::new(RendererMsg::ContentSecurityPolicyViolations {

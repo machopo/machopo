@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::unbounded;
 use net::test_server::{Route, TestServer};
 use net::{
-    HostMappingRules, NetworkContext, NetworkContextParams, QueuedReport,
+    CspReportUriRequest, HostMappingRules, NetworkContext, NetworkContextParams, QueuedReport,
     ReportingSourceRegistration, encode_test_report_body,
 };
 use protocol::network::{
-    CredentialsMode, LoadResult, RequestDestination, RequestMode, ResourceRequest, TrustedParams,
+    CredentialsMode, LoadResult, ReferrerPolicy, RequestDestination, RequestMode, ResourceRequest,
+    TrustedParams,
 };
 use site::StorageKey;
 use site::reporting::ReportingEndpoint;
@@ -22,7 +23,10 @@ use url::Url;
 fn network() -> NetworkContext {
     NetworkContext::start(NetworkContextParams {
         user_agent: "MachopoTest/1.0".to_owned(),
-        host_resolver_rules: HostMappingRules::parse("MAP *.localhost 127.0.0.1").unwrap(),
+        host_resolver_rules: HostMappingRules::parse(
+            "MAP *.localhost 127.0.0.1, MAP *.test 127.0.0.1",
+        )
+        .unwrap(),
         ..Default::default()
     })
     .unwrap()
@@ -468,4 +472,100 @@ fn clear_site_data_cookies_drops_queued_reports_for_matching_storage_key() {
     assert!(combined.contains("survives-b"), "{combined}");
     assert!(combined.contains("after-clear-a"), "{combined}");
     assert!(!combined.contains("cleared-a"), "{combined}");
+}
+
+#[test]
+fn csp_report_uri_same_origin_cookies_cross_origin_no_cookies_no_preflight_and_no_redirect() {
+    let srv = server(&[
+        (
+            "/set-cookie",
+            Route::ok("text/plain", "ok").with_header("Set-Cookie", "sid=secret; Path=/"),
+        ),
+        ("/collect", Route::ok("text/plain", "recorded")),
+        ("/redir", Route::redirect(302, "/after-redir")),
+        ("/after-redir", Route::ok("text/plain", "must-not-hit")),
+    ]);
+    let origin_a = srv.url_for_host("a.localhost", "");
+    let origin_b = srv.url_for_host("sub.a.localhost", "");
+    let parsed_a = Url::parse(&format!("{origin_a}/page")).unwrap();
+    let parsed_b = Url::parse(&format!("{origin_b}/page")).unwrap();
+    let net = network();
+
+    let site_a = site::Site::of(&parsed_a.origin()).serialize();
+    // Seed cookies on both same-site cross-origin hosts (a.localhost and
+    // sub.a.localhost) so a mutated CredentialsMode::Include would actually
+    // leak sub.a.localhost's same-site cookie across origins.
+    for origin in [&origin_a, &origin_b] {
+        let mut req =
+            ResourceRequest::try_new(format!("{origin}/set-cookie"), RequestDestination::Empty)
+                .unwrap();
+        req.mode = RequestMode::Cors;
+        req.credentials = CredentialsMode::SameOrigin;
+        req.initiator = Some(origin.clone());
+        req.trusted = Some(first_party_trusted(&site_a));
+        let _ = load_sync(&net, req).unwrap();
+    }
+
+    // 1) Same-origin report-uri: POST application/csp-report with cookies, no preflight.
+    net.send_csp_report_uri(CspReportUriRequest {
+        target_url: Url::parse(&format!("{origin_a}/collect?case=same")).unwrap(),
+        origin: parsed_a.origin(),
+        trusted: first_party_trusted(&site_a),
+        referrer_policy: ReferrerPolicy::Default,
+        payload: r#"{"csp-report":{"effective-directive":"img-src"}}"#.to_owned(),
+    });
+
+    // 2) Cross-origin (same-site) report-uri: POST application/csp-report with NO cookies and NO preflight.
+    net.send_csp_report_uri(CspReportUriRequest {
+        target_url: Url::parse(&format!("{origin_b}/collect?case=cross")).unwrap(),
+        origin: parsed_a.origin(),
+        trusted: first_party_trusted(&site_a),
+        referrer_policy: ReferrerPolicy::Default,
+        payload: r#"{"csp-report":{"effective-directive":"frame-ancestors"}}"#.to_owned(),
+    });
+
+    // 3) Redirecting report-uri: RedirectMode::Error must NOT follow 302.
+    net.send_csp_report_uri(CspReportUriRequest {
+        target_url: Url::parse(&format!("{origin_b}/redir")).unwrap(),
+        origin: parsed_b.origin(),
+        trusted: first_party_trusted(&site_a),
+        referrer_policy: ReferrerPolicy::Default,
+        payload: r#"{"csp-report":{"effective-directive":"img-src"}}"#.to_owned(),
+    });
+
+    // Expect: 2 set-cookie GETs + 2 /collect POSTs + 1 /redir POST = 5 requests.
+    wait_for_requests(&srv, 5, Duration::from_secs(3));
+    std::thread::sleep(Duration::from_millis(200));
+
+    let reqs = srv.requests();
+    assert!(
+        !reqs.iter().any(|r| r.method == "OPTIONS"),
+        "legacy report-uri uses no-cors and must never send CORS preflight: {reqs:?}"
+    );
+    assert!(
+        !reqs.iter().any(|r| r.target == "/after-redir"),
+        "report-uri must not follow redirects: {reqs:?}"
+    );
+
+    let same = reqs
+        .iter()
+        .find(|r| r.target == "/collect?case=same")
+        .expect("same-origin report");
+    assert_eq!(same.method, "POST");
+    assert_eq!(same.header("content-type"), Some("application/csp-report"));
+    assert_eq!(same.header("sec-fetch-dest"), Some("report"));
+    assert_eq!(same.header("cookie"), Some("sid=secret"));
+
+    let cross = reqs
+        .iter()
+        .find(|r| r.target == "/collect?case=cross")
+        .expect("cross-origin report");
+    assert_eq!(cross.method, "POST");
+    assert_eq!(cross.header("content-type"), Some("application/csp-report"));
+    assert_eq!(cross.header("sec-fetch-dest"), Some("report"));
+    assert_eq!(
+        cross.header("cookie"),
+        None,
+        "cross-origin report-uri must omit cookies"
+    );
 }

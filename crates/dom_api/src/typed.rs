@@ -10771,6 +10771,9 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::ReportBodyKind::Test { .. } => {
                 const { crate::declare::interface_index("TestReportBody") }
             }
+            dom::ReportBodyKind::CspViolation(_) => {
+                const { crate::declare::interface_index("CSPViolationReportBody") }
+            }
         },
         ObjectRef::UserActivation(_) => const { crate::declare::interface_index("UserActivation") },
         ObjectRef::HtmlCollection(collection) => {
@@ -13127,6 +13130,33 @@ impl ObjectType for TestReportBodyObject {
         debug_assert!(
             matches!(cx.report_body_kind(body), dom::ReportBodyKind::Test { .. }),
             "the front end's checks: `this` is a TestReportBody"
+        );
+        body
+    }
+
+    fn object<'gc>(body: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::ReportBody(body)
+    }
+}
+
+/// `CSPViolationReportBody`'s objects: [`dom::ReportBody`] instances whose
+/// payload is [`dom::ReportBodyKind::CspViolation`].
+pub struct CspViolationReportBodyObject;
+
+impl ObjectType for CspViolationReportBodyObject {
+    type Ref<'gc> = Gc<'gc, dom::ReportBody>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        let body = op
+            .this_as::<dom::ReportBody>(cx)
+            .expect("the front end's checks: `this` is a report body");
+        debug_assert!(
+            matches!(
+                cx.report_body_kind(body),
+                dom::ReportBodyKind::CspViolation(_)
+            ),
+            "the front end's checks: `this` is a CSPViolationReportBody"
         );
         body
     }

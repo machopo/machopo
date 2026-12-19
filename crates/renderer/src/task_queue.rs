@@ -2032,6 +2032,7 @@ mod tests {
             report_only: true,
             blocked_url: protocol::BoundedString::try_new("https://a.example/").unwrap(),
             message: protocol::BoundedString::try_new("Connecting to …").unwrap(),
+            allow_report_uri: false,
         };
         to_main
             .send(

@@ -121,7 +121,8 @@ pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
 pub use keepalive::{MAX_KEEPALIVE_LOADS, MAX_KEEPALIVE_LOADS_PER_TOP_FRAME, TopFrameId};
 pub use reporting::{
-    QueuedReport, ReportingSourceId, ReportingSourceRegistration, encode_test_report_body,
+    CspReportUriRequest, QueuedReport, ReportingSourceId, ReportingSourceRegistration,
+    encode_test_report_body,
 };
 #[doc(hidden)]
 pub use request_groups::GroupState;
@@ -1084,6 +1085,21 @@ impl NetworkContext {
             .is_err()
         {
             tracing::warn!("network service is gone; dropping reporting source teardown");
+        }
+    }
+
+    /// Fires a one-shot browser-originated legacy CSP `report-uri` POST
+    /// (`application/csp-report`, `no-cors`, `same-origin` credentials,
+    /// `RedirectMode::Error`).
+    pub fn send_csp_report_uri(&self, request: CspReportUriRequest) {
+        if self
+            .jobs
+            .send(Job::Reporting(
+                reporting::ReportingCommand::SendCspReportUri(Box::new(request)),
+            ))
+            .is_err()
+        {
+            tracing::warn!("network service is gone; dropping browser CSP report-uri request");
         }
     }
 

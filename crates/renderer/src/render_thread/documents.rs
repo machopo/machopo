@@ -722,6 +722,9 @@ impl ActiveRoot<'_> {
             },
         );
         self.request_main_frame();
+        if let Some(engine) = self.engine.as_mut() {
+            self.thread.flush_pending_csp_reports(engine.dom_mut());
+        }
         if let Some(frame) = self.root.render_frames.top_local_token() {
             let url = protocol::BoundedUrl::try_new(reported_url)
                 .unwrap_or_else(|_| protocol::blocked_url());
@@ -2099,6 +2102,9 @@ impl ActiveRoot<'_> {
         // as it made this one (`create_window`): what the renderer had of
         // them is let go of after the task (`forget_gone_frames`).
         self.request_main_frame();
+        if let Some(engine) = self.engine.as_mut() {
+            self.thread.flush_pending_csp_reports(engine.dom_mut());
+        }
         // The browser hears of it before of the frames it makes: the
         // answer to its commit.
         if let Some(navigation) = navigation {

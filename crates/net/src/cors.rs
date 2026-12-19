@@ -118,7 +118,9 @@ impl<'r> Cors<'r> {
                 )));
             }
             RequestMode::NoCors => {
-                if request.redirect != RedirectMode::Follow {
+                if request.redirect != RedirectMode::Follow
+                    && request.destination != RequestDestination::Report
+                {
                     return Err(blocked("a no-cors request must follow its redirects"));
                 }
                 self.tainting = ResponseTainting::Opaque;
@@ -312,10 +314,14 @@ impl<'r> Cors<'r> {
     }
 
     /// Drops the body of an allowed opaque `fetch()` (`RequestDestination::Empty`)
-    /// response so cross-origin bytes never leave the network service.
+    /// or `RequestDestination::Report` response so cross-origin bytes never
+    /// leave the network service.
     pub(crate) fn discard_opaque_fetch_body(&self, response: &mut Response) {
         if self.tainting == ResponseTainting::Opaque
-            && self.request.destination == RequestDestination::Empty
+            && matches!(
+                self.request.destination,
+                RequestDestination::Empty | RequestDestination::Report
+            )
         {
             response.body.discard();
         }

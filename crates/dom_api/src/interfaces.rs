@@ -23,17 +23,17 @@ use crate::typed::{
     ContainerConditions, CryptoAlgorithmName, CryptoCipherAlgorithm, CryptoDeriveAlgorithm,
     CryptoDerivedKeyAlgorithm, CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm,
     CryptoKeyDataArg, CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm,
-    CryptoWrapAlgorithm, CustomElementConstructor, CustomEventObject, DataTransferObject,
-    DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName, EmptyStringDefault,
-    EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject,
-    EventHandler, EventOrUndefined, EventSourceObject, FetchPromise, FetchRequestInit,
-    FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble, FocusEventObject,
-    FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg,
-    FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues, FormDataEventObject,
-    FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg,
-    HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember, Hidden,
-    IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue,
-    IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
+    CryptoWrapAlgorithm, CspViolationReportBodyObject, CustomElementConstructor, CustomEventObject,
+    DataTransferObject, DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName,
+    EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
+    ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
+    FetchRequestInit, FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble,
+    FocusEventObject, FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject,
+    FontFaceSourceArg, FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues,
+    FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings,
+    GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember,
+    Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput,
+    IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
     IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet,
     IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16,
     IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg, IdbRequestObject,
@@ -6877,6 +6877,22 @@ crate::declare! {
     #[exposed(Window, Worker)]
     interface TestReportBody : ReportBody [type = TestReportBodyObject] {
         attribute message: DomString, get = reporting::test_report_body_message;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface CSPViolationReportBody : ReportBody [type = CspViolationReportBodyObject] {
+        attribute documentURL: DomString, get = reporting::csp_document_url;
+        attribute referrer: Option<DomString>, get = reporting::csp_referrer;
+        attribute blockedURL: Option<DomString>, get = reporting::csp_blocked_url;
+        attribute effectiveDirective: DomString, get = reporting::csp_effective_directive;
+        attribute originalPolicy: DomString, get = reporting::csp_original_policy;
+        attribute sourceFile: Option<DomString>, get = reporting::csp_source_file;
+        attribute sample: Option<DomString>, get = reporting::csp_sample;
+        attribute disposition: DomString, get = reporting::csp_disposition;
+        attribute statusCode: u16, get = reporting::csp_status_code;
+        attribute lineNumber: NullableU32, get = reporting::csp_line_number;
+        attribute columnNumber: NullableU32, get = reporting::csp_column_number;
     }
 
     #[no_interface_object]

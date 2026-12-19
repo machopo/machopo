@@ -34,8 +34,10 @@ pub const MAX_ENDPOINT_URL_BYTES: usize = 2048;
 pub const MAX_REPORT_TYPE_BYTES: usize = 64;
 /// Maximum UTF-8 byte length of a report `url` string.
 pub const MAX_REPORT_URL_BYTES: usize = 4096;
-/// Maximum UTF-8 byte length of a serialized JSON report body object.
-pub const MAX_REPORT_BODY_JSON_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 byte length of a serialized JSON report body object
+/// (sized to accommodate a full `MAX_POLICY_TEXT_BYTES` CSP policy plus
+/// stripped report URLs and JSON escaping).
+pub const MAX_REPORT_BODY_JSON_BYTES: usize = 80 * 1024;
 
 /// A single parsed endpoint from a `Reporting-Endpoints` response header
 /// (W3C Reporting API §2.2, Chromium's `net::ReportingEndpoint`).
@@ -127,6 +129,28 @@ fn resolve_endpoint_url(response_url: &Url, raw: &str) -> Option<Url> {
     } else {
         Url::parse(raw).ok()
     }
+}
+
+/// Appends `text` as an RFC 8259 JSON string literal to `out`.
+pub fn push_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\x08' => out.push_str(r#"\b"#),
+            '\x0C' => out.push_str(r#"\f"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 #[cfg(test)]

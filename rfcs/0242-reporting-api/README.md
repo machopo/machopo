@@ -1,7 +1,7 @@
 # RFC 0242：Reporting API 與 CSP／COOP／COEP 回報
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 7 條）
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 9 條）
 - 路線圖：RFC 0237 的 R（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：`details.md`
 - 進度：`progress.md`
@@ -156,10 +156,12 @@
 5. **5A（分 3 階段推進並納管對應 WPT）**：依序執行第 1 階段（Reporting API 底座＋`ReportingObserver`＋`reporting/`）、第 2 階段（CSP `report-uri`／`report-to`＋`content-security-policy/reporting{,-api}/`）、第 3 階段（COEP＋COOP 導覽回報＋既有 COEP／COOP reporting WPT 與收尾）。不選 5B（第 1 階段過大）。
 6. **1-1A（`net` 端統一 `100 ms` 批次送出視窗）**：不另增 `--short-reporting-delay` 命令列旗標，統一採用 `100 ms` 批次視窗（單批滿 100 筆或文件／worker 銷毀時立即 flush，指數退避最多重試 2 次，`410 Gone` 移除端點），確保同一 task 連續違規合併成單一 `POST` 同時自然滿足 WPT 輪詢時序與零 CLI 擴張。不選 1-1B（多一套測試與生產分歧時序與 CLI 旗標）。
 7. **1-2A（擴充既有 `dom_api::typed::DictValue::Object` 支撐巢狀 `toJSON()`）**：在既有 `DictValue` 新增 `Object(Vec<(&'static str, DictValue)>)` 變體供 `Report.toJSON()`、`ReportBody.toJSON()`、`CSPViolationReportBody.toJSON()` 共用 `DictionaryOut` 管線，零新 `Front` 方法且 `dom_wasm` 零改動。不選 1-2B（每種巢狀 `toJSON()` 新增專用 `RetType` 與 `Front` stub）。
+8. **2-1A（`dom` 暫存 CSP 網路報告佇列並於 `renderer` 統一 flush，`report-uri` 獨立於頁面 64 KiB `sendBeacon` 配額）**：`dom::Cx::report_csp_violation` 同時派發 `securitypolicyviolation`、`ReportingObserver` 並將待送網路報告排入暫存佇列，由 `renderer` 統一將 `report-to` 轉送 `RendererHostMsg::QueueReport`、`report-uri` 走獨立 `keepalive` POST（`RequestDestination::Report`、`RequestMode::NoCors`、`CredentialsMode::SameOrigin`、`RedirectMode::Error`、`Content-Type: application/csp-report`，單文件上限 100 筆防風暴），對齊 Chromium `PingLoader::SendViolationReport` 且讓未來 P2 directive 零重複實作。不選 2-1B（與頁面 `sendBeacon` 64 KiB 配額混用會吃掉安全報告）。
+9. **2-2A（`ReportingObserver` 與 `securitypolicyviolation` 不去重；CSP 網路上報依文件維持上限 512 筆的有界去重集）**：對齊 CSP3 與 Chromium `ShouldSendViolationReport`，`ReportingObserver` 與事件保留每筆違規（支援連續 105 筆上限測試），網路上報（`report-uri`／`report-to`）以 `(document_url, blocked_url, effective_directive, original_policy, disposition, source_file, line, col)` 去重（懶配置，無違規零開銷）。不選 2-2B（重複違規會重複打端點且違反 `report-multiple-violations-02.html`）。
 
 ## 待決定
 
-- **第 2、3 階段細部確認**：進入各階段前再依當下實作狀態逐項列出。
+- **第 3 階段細部確認**：進入第 3 階段前再依當下實作狀態逐項列出。
 
 ## 之後的可能
 

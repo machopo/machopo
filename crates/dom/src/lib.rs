@@ -56,7 +56,7 @@ mod console;
 mod csp;
 pub use console::{ConsoleLevel, ConsoleNote, ConsoleSource};
 pub use csp::{
-    AddedContentSecurityPolicies, CspContext, SecurityPolicyViolationEventData,
+    AddedContentSecurityPolicies, CspContext, PendingCspReport, SecurityPolicyViolationEventData,
     SecurityPolicyViolationEventValues, SentRequest,
 };
 mod crypto;
@@ -287,8 +287,8 @@ pub use range::{BoundaryPoint, Range};
 pub use reactions::{Callback, CallbackArgs, CeReactionsScope, Reaction, ReactionRef};
 pub use remote_window::{DomWindow, RemoteWindow, RemoteWindowParent};
 pub use reporting::{
-    MAX_BUFFERED_REPORTS_PER_TYPE, Report, ReportBody, ReportBodyKind, ReportingContext,
-    ReportingObserver,
+    CspDedupKey, MAX_BUFFERED_REPORTS_PER_TYPE, MAX_CSP_DEDUP_KEYS, Report, ReportBody,
+    ReportBodyKind, ReportingContext, ReportingObserver,
 };
 pub use resize::{
     BoxSize, ResizeObservationState, ResizeObserver, ResizeObserverBox, ResizeObserverEntry,
