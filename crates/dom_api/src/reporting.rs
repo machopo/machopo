@@ -144,6 +144,22 @@ fn body_dict_members(kind: &ReportBodyKind) -> Vec<(&'static str, DictValue)> {
                     .map_or(DictValue::Null, |col| DictValue::Number(f64::from(col))),
             ),
         ],
+        ReportBodyKind::Coep(fields) => {
+            let mut members = Vec::with_capacity(4);
+            members.push((
+                "type",
+                DictValue::String(fields.report_type.as_str().to_owned()),
+            ));
+            members.push(("blockedURL", DictValue::String(fields.blocked_url.clone())));
+            if let Some(destination) = &fields.destination {
+                members.push(("destination", DictValue::String(destination.clone())));
+            }
+            members.push((
+                "disposition",
+                DictValue::String(fields.disposition.as_str().to_owned()),
+            ));
+            members
+        }
     }
 }
 
@@ -184,7 +200,9 @@ pub(crate) fn test_report_body_message<'gc>(
 ) -> Result<DomString, ApiError> {
     match cx.report_body_kind(this) {
         ReportBodyKind::Test { message } => Ok(message.clone()),
-        ReportBodyKind::CspViolation(_) => Err(ApiError::Type("Illegal invocation".to_owned())),
+        ReportBodyKind::CspViolation(_) | ReportBodyKind::Coep(_) => {
+            Err(ApiError::Type("Illegal invocation".to_owned()))
+        }
     }
 }
 
@@ -194,7 +212,21 @@ fn csp_fields<'a, 'gc: 'a>(
 ) -> Result<&'a site::csp::CspViolationReportFields, ApiError> {
     match cx.report_body_kind(this) {
         ReportBodyKind::CspViolation(fields) => Ok(fields),
-        ReportBodyKind::Test { .. } => Err(ApiError::Type("Illegal invocation".to_owned())),
+        ReportBodyKind::Test { .. } | ReportBodyKind::Coep(_) => {
+            Err(ApiError::Type("Illegal invocation".to_owned()))
+        }
+    }
+}
+
+fn coep_fields<'a, 'gc: 'a>(
+    cx: &'a ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<&'a site::reporting::CoepReportFields, ApiError> {
+    match cx.report_body_kind(this) {
+        ReportBodyKind::Coep(fields) => Ok(fields),
+        ReportBodyKind::Test { .. } | ReportBodyKind::CspViolation(_) => {
+            Err(ApiError::Type("Illegal invocation".to_owned()))
+        }
     }
 }
 
@@ -292,6 +324,41 @@ pub(crate) fn csp_column_number<'gc>(
     Ok(csp_fields(cx, this)?.column_number)
 }
 
+/// `COEPReportBody.prototype.type`.
+pub(crate) fn coep_type<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<DomString, ApiError> {
+    Ok(DomString::new(coep_fields(cx, this)?.report_type.as_str()))
+}
+
+/// `COEPReportBody.prototype.blockedURL`.
+pub(crate) fn coep_blocked_url<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<DomString, ApiError> {
+    Ok(DomString::new(&coep_fields(cx, this)?.blocked_url))
+}
+
+/// `COEPReportBody.prototype.destination`.
+pub(crate) fn coep_destination<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<Option<DomString>, ApiError> {
+    Ok(coep_fields(cx, this)?
+        .destination
+        .as_deref()
+        .map(DomString::new))
+}
+
+/// `COEPReportBody.prototype.disposition`.
+pub(crate) fn coep_disposition<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, ReportBody>,
+) -> Result<DomString, ApiError> {
+    Ok(DomString::new(coep_fields(cx, this)?.disposition.as_str()))
+}
+
 /// Runs the coalesced `ElementTaskKind::ReportingObserver` delivery task on
 /// `global`'s execution context (W3C Reporting API §4.3).
 pub(crate) fn notify<H: ScriptHost>(host: &mut H, global: &GlobalRoot) {
@@ -330,6 +397,7 @@ pub fn deliver_report_to_context<'gc>(
         WireReportBody::CspViolation(body) => {
             ReportBodyKind::CspViolation(Box::new(body.to_fields()))
         }
+        WireReportBody::Coep(body) => ReportBodyKind::Coep(Box::new(body.to_fields())),
     };
     let _ = cx.queue_report(
         context,

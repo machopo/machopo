@@ -1,6 +1,8 @@
 # RFC 0242 的進度：Reporting API 與 CSP／COOP／COEP 回報
 
 - 開始日期：2026-12-19
+- 完成日期：2026-12-19
+- 驗證平台：Windows 11（`rust-toolchain.toml` 釘住之 toolchain）
 
 ## 步驟
 
@@ -8,48 +10,30 @@
 | --- | --- | --- |
 | 第 1 階段：Reporting API 底座與 `ReportingObserver` | 完成 | 2026-12-19 |
 | 第 2 階段：CSP 回報（`report-uri` 與 `report-to`） | 完成 | 2026-12-19 |
-| 第 3 階段：COEP 與 COOP 導覽回報與收尾 | 待開始 | |
+| 第 3 階段：COEP 與 COOP 導覽回報與收尾 | 完成 | 2026-12-19 |
 
 ## 驗收
 
-| 項目 | 怎麼驗證 |
-| --- | --- |
-| 第 1 階段：`site::reporting` `Reporting-Endpoints` 解析、trustworthy origin／loopback 檢查、URL 去敏、重複覆寫與上限 | `cargo test -p site reporting`（6 passed） |
-| 第 1 階段：`protocol::reporting` bounded wire 型別（無 `legacy_unbounded`）與 `MESSAGES.md` 同步 | `cargo test -p protocol reporting`（1 passed）；`python3 scripts/protocol_overview.py --check` |
-| 第 1 階段：`net::reporting` 100 ms 批次投遞、同源 cookie／跨源 CORS preflight、410 移除、5xx 退避重試、source 銷毀立即 flush 與隔離、`Clear-Site-Data` 清空排隊報告 | `cargo test -p net reporting`（4 unit + 7 HTTP 整合測試全部通過） |
-| 第 1 階段：Browser 權威 source 生命週期、`verify_queued_report`、`QueueReport` IPC 邊界（`UnknownLoader`／`WorkerLoaderMismatch`／worker 不繼承 creator source）與 WebDriver `generate_test_report` 參數驗證 | `cargo test -p browser --lib verify_queued_report`、`cargo test -p browser --lib queue_report`、`cargo test -p driver --lib generate_test_report` |
-| 第 1 階段：`ReportingObserver`／`Report`／`ReportBody`／`TestReportBody`（`#[no_interface_object]`、`toJSON()`、每類 100 筆上限與跨類產生順序、`disconnect()` 保留已排隊報告、巢狀報告、Window 與 DedicatedWorker 暴露）與 `dom_wasm` WIT 零擴充 | `cargo test -p dom_api --test it`（271 passed）、`cargo test -p dom_wasm --test it`（83 passed）、`cargo test -p dom_js --test it reporting`（4 passed） |
-| 第 1 階段：WPT `reporting/` 納管與端對端 WebDriver `generate_test_report` + `Reporting-Endpoints` 驗證 | `python3 scripts/test.py wpt reporting/`（26 tests：9 全過、10 預期失敗、7 disabled、0 unexpected） |
-| 第 2 階段：`site::csp` `report-to`／`report-uri` 解析、`<meta>` 規則、`report-to` 覆寫 `report-uri` 與 `CspViolationReportFields` 雙格式 JSON 序列化 | `cargo test -p site report_to_and_report_uri`（1 passed） |
-| 第 2 階段：`protocol::reporting` `WireCspViolationBody` bounded 型別與 `MESSAGES.md` 同步 | `cargo test -p protocol reporting`（1 passed）；`python3 scripts/protocol_overview.py --check` |
-| 第 2 階段：`CSPViolationReportBody`（`#[no_interface_object]`、11 個屬性與 `toJSON()`）、`ReportingObserver` 不去重投遞、每 `ExecutionContext` 網路 CSP 報告有界去重（512 上限）與 `dom_wasm` WIT 零擴充 | `cargo test --workspace -- csp_violation_delivers_report_body interfaces_have_their_parents the_wit_is_the_tables a_guest_gets_the_plain_members` |
-| 第 2 階段：`net::cors` 放行 `RequestDestination::Report` 的 `NoCors` + `RedirectMode::Error` 與 `net::reporting::send_csp_report_uri`（同源帶 cookie、同站跨源不帶 cookie、無 CORS preflight、不跟 302 轉址） | `cargo test -p net --test it csp_report_uri`（1 passed） |
-| 第 2 階段：Renderer `after_task`／`DidCommitNavigation` 前／結束時排空 `PendingCspReport`（`report-to` 與 keepalive `report-uri`）與 Browser `frame-ancestors`（enforced／report-only、`Reporting-Endpoints` 臨時 source、跨源不帶父頁 cookie 與 report-only `ReportingObserver` 投遞） | `cargo test --workspace -- csp_reporting_end_to_end`（1 passed） |
-| 第 2 階段：WPT `reporting/`（由 9 全過升至 17 全過）、`content-security-policy/frame-ancestors/`（`report-blocked-frame`／`report-only-frame` 雙雙轉 PASS）、納管 `content-security-policy/reporting/` 與 `content-security-policy/reporting-api/` 並回歸檢查既有 CSP 目錄 | `python3 scripts/test.py wpt reporting/ content-security-policy/frame-ancestors/ content-security-policy/reporting/ content-security-policy/reporting-api/ content-security-policy/meta/ content-security-policy/securitypolicyviolation/`（424 checks / 142 tests，0 unexpected）與 `parsing/`、`img-src/`、`blob/`（71 checks / 23 tests，0 unexpected） |
-| 第 3 階段 | （待開始） |
+| 領域 | 測了什麼 | 怎麼驗證 |
+| --- | --- | --- |
+| Reporting API 底座與網路上傳 | `site::reporting` `Reporting-Endpoints` 解析、trustworthy origin／loopback 檢查、URL 去敏、COEP `blockedURL` 本地 scheme 保留、重複覆寫與上限；`protocol::reporting` 全有界 wire 型別（零 `legacy_unbounded`）與 `MESSAGES.md` 同步；`net::reporting` 100 ms 批次投遞、同源 cookie／跨源 CORS preflight、410 移除、5xx 退避重試、source 銷毀立即 flush 與隔離、`Clear-Site-Data` 清空排隊報告；Browser 權威 source 生命週期與 `QueueReport` `Unverified` 邊界驗權（`UnknownLoader`／`WorkerLoaderMismatch`／worker 不繼承 creator source） | `cargo test -p site reporting`、`cargo test -p protocol reporting`、`python3 scripts/protocol_overview.py --check`、`cargo test -p net reporting`、`cargo test --workspace -- verify_queued_report queue_report` |
+| `ReportingObserver` 與 WebDriver | `ReportingObserver`／`Report`／`ReportBody`／`TestReportBody`／`CSPViolationReportBody`／`COEPReportBody`（`#[no_interface_object]`、`toJSON()`、省略缺席 `destination`、每類 100 筆上限與跨類產生順序、`disconnect()` 保留已排隊報告、巢狀報告、Window／Worker 暴露）與 `dom_wasm` WIT 零擴充；WebDriver `POST /session/{id}/reporting/generate_test_report` 參數驗證與端對端投遞 | `cargo test --workspace -- reporting the_wit_is_the_tables a_guest_gets_the_plain_members interfaces_are_exposed_in_their_globals interfaces_have_their_parents generate_test_report` |
+| CSP 回報（`report-uri` 與 `report-to`） | `site::csp` `report-to`／`report-uri` 解析、`<meta>` 規則、`report-to` 覆寫 `report-uri` 與 `CspViolationReportFields` 雙格式 JSON；`net::cors` 放行 `RequestDestination::Report` 之 `NoCors`＋`RedirectMode::Error` 與 `send_csp_report_uri`（同源帶 cookie、同站跨源不帶 cookie、無 CORS preflight、不跟 302 轉址）；`ReportingObserver` 不去重與每 `ExecutionContext` 網路報告有界去重（512 上限）；Renderer `after_task`／`DidCommitNavigation` 前／結束時排空 `PendingCspReport`；Browser `frame-ancestors`（enforced／report-only、臨時 `Reporting-Endpoints` source、不帶父頁 cookie 與 report-only `ReportingObserver` 投遞） | `cargo test -p site report_to_and_report_uri`、`cargo test -p net --test it csp_report_uri`、`cargo test --workspace -- csp_violation_delivers_report_body csp_reporting_end_to_end` |
+| COEP 回報（`corp`／`navigation`／`worker initialization`） | `site::reporting` `CoepReportFields` JSON 序列化；`net::cross_origin_embedder_policy` `parse_full`／`of_response_full`（多標頭合併、`-Report-Only`、`report-to`、非安全環境阻擋）；行程內 `net::LoadOptions::coep_reporting`（`TrustedParams` 零擴充）之 `url_loader` 子資源 CORP（report-only 先於 enforce、轉址保留 `initial_url`、顯式 `CORP: same-origin` 不誤報、`RequestDestination::Report` 略過）；Browser 子頁導覽順序（CORP → CSP `frame-ancestors` → COEP adherence → `X-Frame-Options`）、本地 `about:blank`／`data:`／`blob:` 子頁 COEP adherence 與 Dedicated／Shared Worker 初始化及子資源回報（雙軌送 `Reporting-Endpoints` 與 `ReportingObserver`） | `cargo test -p net --lib cross_origin_embedder_policy`、`cargo test --workspace -- coep_report_body_exposes_attributes coep_subresource_navigation_and_worker_reports` |
+| COOP 導覽回報 | `site::reporting` `CoopNavigationReportFields` JSON 序列化；`net::cross_origin_opener_policy` `parse_full`／`of_response_full`（`unsafe-none` 保留 `report-to`、COEP-RO 升級 COOP-RO `same-origin` 為 `same-origin-plus-coep`）；`browser::cross_origin_opener_policy::CrossOriginOpenerPolicyStatus::on_response` 四向比較（抑制已相容端誤報）、同 `BrowsingInstance` 他視窗檢查、跨源 `previousResponseURL`／`nextResponseURL` 去敏、轉址中途 hop 與未 commit 回應之臨時 source、彈出視窗初始 `about:blank` 同源 opener 回報（僅進 `Reporting-Endpoints`） | `cargo test -p net --lib cross_origin_opener_policy`、`cargo test --workspace -- coop_reporting_four_reports coop_redirect_chain_emits coop_navigation_reports_deliver` |
+| WPT 覆蓋與回歸 | 納管 `reporting/`（26 tests：17 全過）、`content-security-policy/reporting/` 與 `content-security-policy/reporting-api/`；`content-security-policy/frame-ancestors/`（`report-blocked-frame`／`report-only-frame` 雙轉 PASS）；整合 `frame-src`/`style-src`/worker `connect-src` 後解鎖 `reporting-api-works-on-frame-src`、`report-only-cross-origin-frame`、`report-and-enforce`、`dedicated-worker-correct-url-in-report` 與 `generic/policy-inherited-correctly-by-plznavigate` 5 檔全過；`html/cross-origin-embedder-policy/` 刪除 7 份全過 `.ini`（含 `block-local-documents-inheriting-none`、`reporting-navigation` 30/30、`credentialless/reporting-navigation` 13/13、`reporting-to-document-reporting-endpoint`、`reporting-to-frame-owner`、`reporting-to-worker-owner`、`workers-coep-report`）並大幅收斂 `reporting-subresource-corp`（僅餘 10 支 Service Worker 子測）；`html/cross-origin-opener-policy/reporting/` 移除目錄級停用，全部 14 支 `navigation-reporting/` 與 3 支 `document-reporting/` 導覽測試全過（僅 `access-reporting/` 及 2 支純 access-reporting 檔維持停用） | `python3 scripts/test.py wpt --processes 8 content-security-policy/reporting/ content-security-policy/reporting-api/ content-security-policy/frame-ancestors/ reporting/ html/cross-origin-embedder-policy/ html/cross-origin-opener-policy/reporting/` 與完整 CSP 目錄回歸（0 unexpected） |
 
 ## 做過的檢查
 
-### 第 1 階段（2026-12-19，Windows 11）
-
-- **Mutation test**（`python3 scripts/test.py mutate rfcs/0242-reporting-api/mutants-stage1.toml`）：21 條全數抓到（21/21 caught），涵蓋 `site::reporting`（5 條）、`net::reporting`（5 條）、`browser::renderer_claim`（2 條）、`browser::render_process_host`（2 條）、`driver::http`（2 條）、`dom::reporting`（4 條）與 `dom_js::templates`（1 條）。過程抓出並補齊 4 個測試盲點：
-  1. `net::reporting` `Clear-Site-Data` 原本未在清除後再排新報告，導致只清 timer 未清 `source.queues` 的變異漏抓；補上清除後再排報告並驗證舊報告不外洩。
-  2. `net::reporting` `destroy_source` 原本只等 3 秒收報，未區分立即 flush 與 100 ms timer 自然到期；改以 FIFO 緊接 `Clear-Site-Data` 的因果斷言驗證立即排空送出。
-  3. `browser::render_process_host` 原本以 `data:` opaque worker 測 `reporting_source` 隔離，未命中 same-origin `owner.clone()` 路徑；改為 `https://a.example/worker.js` 同源 dedicated worker。
-  4. `dom_js::tests::it::reporting` 內 `\` 續行 JS 字串誤含 `//` 註解而註解掉第二次 `obs.observe()`；移除該行註解後成功抓到重複 replay 變異。
-- **Sanity 與靜態檢查**：
-  - `sanity.py boundary` 初次執行抓出 `crates/net/src/lib.rs` 新增了 1 條內部 unbounded channel，改為 `tokio::sync::mpsc::channel(1024)` 後 `deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs` 與 `protocol_overview.py --check` 全部通過。
-  - 階段總驗證（`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`）全數通過。
-- **不穩定測試調查**：
-  - 跑 `cargo test --workspace` 時，既有測試 `browser` `navigation::oversized_window_name_and_iframe_name_cap_at_64kib_and_preserve_local_read` 失敗一次（`name_updates` 為 `["init"]` 而非預期 `["init", ""]`），單獨重跑通過、30 次迴圈壓測首輪即重現。原因與本 RFC 無關：同一 `<script>` 連續指派 `window.name = 'init'` 與超長名稱（映射為 `""`）時，`IoThreadHost::names`（`crates/browser/src/render_process_host.rs`）會在 UI thread 尚未 `route` 第一筆 `DidChangeName("init")` 前將第二筆 `""` 合併進 `newer_name` 並直接套用至 `FrameTree`，使 `host_rx` 只收到一則 `DidChangeName("init")`（最終 `FrameTree` 名稱仍正確為 `""`），而該既有測試誤假設 UI thread 永遠先讀走第一筆訊息。
-
-### 第 2 階段（2026-12-19，Windows 11）
-
-- **Mutation test**（`python3 scripts/test.py mutate rfcs/0242-reporting-api/mutants-stage2.toml`）：16 條全數抓到（16/16 caught），涵蓋 `site::csp`（4 條）、`net::cors`（1 條）、`net::reporting`（3 條）、`dom::reporting`／`dom::csp`（3 條）、`dom_api::reporting`（1 條）、`renderer::render_thread`（1 條）與 `browser::web_contents`（3 條）。過程抓出並補齊 2 個測試盲點：
-  1. `net::tests::it::reporting` 跨源 `report-uri` 測試原本用跨站來源（`a.localhost` → `b.localhost`），即使錯誤改為 `CredentialsMode::Include` 仍被第三方 cookie 阻擋而漏抓變異；改用同站跨來源（`a.localhost` → `sub.a.localhost`）後成功抓到跨源 cookie 洩漏變異。
-  2. `browser::tests::it::content_security_policy` 的端對端測試原本僅在含子 iframe 的頁面觸發 `img-src` 違規，移除 `after_task` 排空時仍被子 iframe `DidCommitNavigation` 前的 flush 順帶送出而漏抓；補上無子 iframe 的獨立頁面驗證後成功抓到 `after_task` 漏排空變異。
-- **WPT 驗證**：
-  - `reporting/`（26 tests）：全過由 9 升至 17（`cross-origin-report-no-credentials`、`cross-origin-reports-isolated`、`cross-origin-same-site-credentials`、`same-origin-report-credentials`、`same-origin-same-site-credentials`、`reporting-isolated-across-navigations`、`reporting-api-honors-limits`、`reporting-api-orders-reports-buffered` 均轉 PASS）；其餘為 `crashReport`、deprecation／`Document-Policy` 與預設第三方 cookie 阻擋下的 `same-origin-cross-site-credentials`。
-  - `content-security-policy/frame-ancestors/`：`report-blocked-frame.sub.html` 與 `report-only-frame.sub.html` 雙雙轉 PASS。
-  - 新納管 `content-security-policy/reporting/` 與 `content-security-policy/reporting-api/`，連同 `reporting/`、`frame-ancestors/`、`meta/`、`securitypolicyviolation/`（424 checks / 142 tests，0 unexpected）與 `parsing/`、`img-src/`、`blob/`（71 checks / 23 tests，0 unexpected）全數通過。
-- **Sanity 與總驗證**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`scripts/protocol_overview.py --check`、7 項 `scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）、純 LF 檢查與 `cargo test --workspace -- --test-threads=4` 全數通過。
+- **Mutation test（總計 55/55 全數抓到，三份暫存 spec 已於收尾移除）**：
+  - 第 1 階段（21/21 caught）：涵蓋 `site::reporting`（5）、`net::reporting`（5）、`browser::renderer_claim`（2）、`browser::render_process_host`（2）、`driver::http`（2）、`dom::reporting`（4）、`dom_js::templates`（1）。過程中補齊 4 處測試盲點：`Clear-Site-Data` 清除後再排新報告驗證 `source.queues` 已清空、`destroy_source` 改以 FIFO 緊接 `Clear-Site-Data` 驗證立即 flush、同源 dedicated worker 測試 `reporting_source` 隔離、移除 `dom_js` JS 續行內誤註解掉第二次 `obs.observe()` 的行。
+  - 第 2 階段（16/16 caught）：涵蓋 `site::csp`（4）、`net::cors`（1）、`net::reporting`（3）、`dom::reporting`／`dom::csp`（3）、`dom_api::reporting`（1）、`renderer::render_thread`（1）、`browser::web_contents`（3）。過程中補齊 2 處測試盲點：跨源 `report-uri` 改用同站跨源（`a.localhost` → `sub.a.localhost`）避開第三方 cookie 遮蔽、`after_task` flush 改以無子 iframe 獨立頁面驗證避免被子 iframe commit 前 flush 順帶送出。
+  - 第 3 階段（18/18 caught，一次全抓）：涵蓋 `site::reporting`（3）、`net::cross_origin_embedder_policy`（2）、`net::cross_origin_opener_policy`（1）、`net::url_loader`（3）、`dom_api::reporting`（1）、`browser::web_contents`（3）、`browser::render_process_host`（1）、`browser::cross_origin_opener_policy`（4）。
+- **WPT 驗證與實作過程修補**：
+  - 第 3 階段全量回歸 `html/cross-origin-embedder-policy/` 時抓出 `block-local-documents-inheriting-none.https.html` 兩處缺口：`about:blank` 子頁本地導覽路徑（`commit_about_page`）原本未檢查父頁 COEP adherence，且 COEP `blockedURL` 誤將 `data:`／`blob:`／`about:blank` 截斷成純 scheme；補齊 `site::reporting::sanitize_coep_blocked_url`（保留非 HTTP(S) scheme，僅清 credentials 與 `#fragment`）與 `commit_about_page` COEP 檢查後該測試直接 100% 轉 PASS。
+  - 六組相關 WPT 套件（`html/cross-origin-embedder-policy/`、`html/cross-origin-opener-policy/reporting/`、`reporting/`、`content-security-policy/reporting/`、`content-security-policy/reporting-api/`、`content-security-policy/frame-ancestors/`）與整合 RFC 0239 後全部 14 個新增 CSP 目錄（`generic/`、`inheritance/`、`navigation/`、`frame-src/`、`form-action/`、`connect-src/`、`worker-src/`、`inside-worker/`、`default-src/`、`font-src/`、`script-src/`、`script-src-attr-elem/`、`style-src/`、`child-src/`）皆於 `--processes 8` 驗證全數 0 unexpected（預設 32 個平行行程在 Windows 11 debug build 下會使單執行緒 `wptserve` TLS 與 200 ms／500 ms 短逾時測試發生排程飢餓）。第 2 階段另已驗證 `content-security-policy/{meta,securitypolicyviolation,parsing,img-src,blob}/` 0 unexpected。
+- **靜態檢查與總驗證（2026-12-19，Windows 11）**：
+  - 第 1 階段 `sanity.py boundary` 初次抓出 `crates/net/src/lib.rs` 內部 unbounded channel，已改為 `tokio::sync::mpsc::channel(1024)`。
+  - 最終總檢查：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`python3 scripts/protocol_overview.py --check`、7 項 `python3 scripts/sanity.py`（`deps`、`spans`、`boundary`、`unsafe`、`tests`、`numerics`、`docs`）、純 LF 檢查與 `cargo test --workspace -- --test-threads=4` 全數通過。
+- **既有不穩定測試紀錄（與本 RFC 無關）**：
+  - 第 1 階段跑 `cargo test --workspace` 時既有測試 `browser` `navigation::oversized_window_name_and_iframe_name_cap_at_64kib_and_preserve_local_read` 曾偶發失敗一次（`name_updates` 為 `["init"]` 而非 `["init", ""]`）：同一 `<script>` 連續指派 `window.name = 'init'` 與超長名稱時，`IoThreadHost::names`（`crates/browser/src/render_process_host.rs`）會在 UI thread 尚未讀走前合併進 `newer_name` 並直接套用至 `FrameTree`，使 `host_rx` 只收到一則 `DidChangeName("init")`（最終狀態仍正確為 `""`）。

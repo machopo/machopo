@@ -54,6 +54,7 @@ fn fetch_with(
             client_hints,
             top_frame: None,
             redirect_check: None,
+            coep_reporting: None,
         },
         move |result| {
             let _ = tx.send(result);

@@ -177,13 +177,15 @@ html/browsers/origin/origin-keyed-agent-clusters/
 # `SharedWorker` keys; `basic-popup-and-iframe-tests.{,https.}html` are disabled
 # where their sequential runner waits on `<iframe src="javascript:...">`.
 secure-contexts/
-# `Cross-Origin-Opener-Policy`: the whole directory but for its reports
-# (`reporting/`, `disabled`: no Reporting API).
+# `Cross-Origin-Opener-Policy`: the whole directory including navigation
+# reporting (`reporting/navigation-reporting/`, `reporting/document-reporting/`);
+# cross-window access reporting (`reporting/access-reporting/`) is `disabled`.
 html/cross-origin-opener-policy/
 # `Cross-Origin-Embedder-Policy` and cross-origin isolation: the whole
-# directory, what needs what machopo doesn't have (reports, service and
-# shared workers, Cache Storage, `BroadcastChannel`, `<iframe
-# credentialless>`) expected to fail, or `disabled` where it would time out.
+# directory including COEP reporting (`corp`, `navigation`, `worker
+# initialization`); what needs what machopo doesn't have (service workers,
+# Cache Storage, `BroadcastChannel`, `<iframe credentialless>`) is expected
+# to fail, or `disabled` where it would time out.
 html/cross-origin-embedder-policy/
 # `Permissions-Policy` IDL and historical tests (other `permissions-policy/`
 # files hardcode unimplemented features such as `payment` or `accelerometer`;

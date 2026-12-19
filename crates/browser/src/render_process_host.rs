@@ -1035,6 +1035,14 @@ pub(crate) struct LoaderParams {
     /// Authoritative Reporting API v1 source registered in `NetworkContext`
     /// when this document or worker committed with `Reporting-Endpoints`.
     pub(crate) reporting_source: Option<net::ReportingSourceId>,
+    /// Stripped document or worker URL (`report.url`) for browser-generated
+    /// COEP reports.
+    pub(crate) document_url: String,
+    /// Target execution context in this renderer for `RendererMsg::DeliverReport`,
+    /// paired with its owning `local_root` when targeting a frame (`None` for
+    /// workers).
+    pub(crate) reporting_target:
+        Option<(Option<LocalFrameToken>, protocol::reporting::ReportTarget)>,
 }
 
 /// A renderer's loaders, by number, from 1. Kept while the renderer is:
@@ -1114,7 +1122,7 @@ struct Worker {
     /// comes, read here for each of the worker's requests after (it runs
     /// no script before): set once, so read without a lock. Chromium's
     /// `DedicatedWorkerHost` keeps it, on the UI thread.
-    embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
+    embedder_policy: Arc<OnceLock<net::cross_origin_embedder_policy::EmbedderPolicy>>,
     /// Set alongside `embedder_policy` when the main script response arrives.
     referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
     /// Its Content Security Policies, set alongside `embedder_policy`.
@@ -1122,10 +1130,13 @@ struct Worker {
     /// Its own Reporting API v1 source parsed from the worker main script's
     /// `Reporting-Endpoints` header (never inherited from its creator).
     reporting_source: Arc<OnceLock<Option<net::ReportingSourceId>>>,
+    /// Stripped URL of the worker's main script response (`report.url`).
+    script_url: Arc<OnceLock<String>>,
 }
 
 impl Worker {
     fn for_child(
+        token: WorkerToken,
         creator_loader: u64,
         owner: &LoaderParams,
         opaque: bool,
@@ -1156,6 +1167,8 @@ impl Worker {
                 top_level_credentials: None,
                 top_frame: owner.top_frame,
                 reporting_source: None,
+                document_url: String::new(),
+                reporting_target: Some((None, protocol::reporting::ReportTarget::Worker(token))),
                 origin,
                 trusted,
                 policy_container: owner.policy_container.clone(),
@@ -1164,8 +1177,10 @@ impl Worker {
         } else {
             owner.clone()
         };
-        // Workers never inherit their creator document's `Reporting-Endpoints`.
+        // Workers never inherit their creator document's `Reporting-Endpoints`
+        // and deliver their own observer reports to their own worker scope.
         params.reporting_source = None;
+        params.reporting_target = Some((None, protocol::reporting::ReportTarget::Worker(token)));
         Self {
             creator_loader,
             params,
@@ -1176,6 +1191,7 @@ impl Worker {
             referrer_policy: Arc::new(OnceLock::new()),
             content_security_policies: Arc::new(OnceLock::new()),
             reporting_source: Arc::new(OnceLock::new()),
+            script_url: Arc::new(OnceLock::new()),
         }
     }
 
@@ -1185,12 +1201,26 @@ impl Worker {
         outside_origin: url::Origin,
         opaque: bool,
     ) -> Self {
-        let embedder_policy = Arc::new(OnceLock::from(params.policy_container.embedder_policy));
+        let embedder_policy = Arc::new(OnceLock::from(
+            net::cross_origin_embedder_policy::EmbedderPolicy {
+                value: params.policy_container.embedder_policy,
+                reporting_endpoint: params
+                    .policy_container
+                    .embedder_policy_reporting_endpoint
+                    .clone(),
+                report_only_value: params.policy_container.embedder_policy_report_only,
+                report_only_reporting_endpoint: params
+                    .policy_container
+                    .embedder_policy_report_only_reporting_endpoint
+                    .clone(),
+            },
+        ));
         let referrer_policy = Arc::new(OnceLock::from(params.policy_container.referrer_policy));
         let content_security_policies = Arc::new(OnceLock::from(
             params.policy_container.content_security_policies.clone(),
         ));
         let reporting_source = Arc::new(OnceLock::from(params.reporting_source));
+        let script_url = Arc::new(OnceLock::from(params.document_url.clone()));
         Self {
             creator_loader: 0,
             params,
@@ -1201,6 +1231,7 @@ impl Worker {
             referrer_policy,
             content_security_policies,
             reporting_source,
+            script_url,
         }
     }
 
@@ -1209,12 +1240,32 @@ impl Worker {
     }
 
     fn effective_policy_container(&self) -> net::policy_container::PolicyContainer {
+        let coep = self.embedder_policy.get();
         net::policy_container::PolicyContainer {
-            embedder_policy: self
-                .embedder_policy
-                .get()
-                .copied()
+            embedder_policy: coep
+                .map(|p| p.value)
                 .unwrap_or(self.params.policy_container.embedder_policy),
+            embedder_policy_report_only: coep
+                .map(|p| p.report_only_value)
+                .unwrap_or(self.params.policy_container.embedder_policy_report_only),
+            embedder_policy_reporting_endpoint: coep.map_or_else(
+                || {
+                    self.params
+                        .policy_container
+                        .embedder_policy_reporting_endpoint
+                        .clone()
+                },
+                |p| p.reporting_endpoint.clone(),
+            ),
+            embedder_policy_report_only_reporting_endpoint: coep.map_or_else(
+                || {
+                    self.params
+                        .policy_container
+                        .embedder_policy_report_only_reporting_endpoint
+                        .clone()
+                },
+                |p| p.report_only_reporting_endpoint.clone(),
+            ),
             referrer_policy: self
                 .referrer_policy
                 .get()
@@ -1232,6 +1283,17 @@ impl Worker {
                 Arc::clone,
             ),
             opener_policy: self.params.policy_container.opener_policy,
+            opener_policy_report_only: self.params.policy_container.opener_policy_report_only,
+            opener_policy_reporting_endpoint: self
+                .params
+                .policy_container
+                .opener_policy_reporting_endpoint
+                .clone(),
+            opener_policy_report_only_reporting_endpoint: self
+                .params
+                .policy_container
+                .opener_policy_report_only_reporting_endpoint
+                .clone(),
             is_web_secure_context: self.params.policy_container.is_web_secure_context,
         }
     }
@@ -1239,6 +1301,12 @@ impl Worker {
     fn effective_params(&self) -> LoaderParams {
         LoaderParams {
             policy_container: self.effective_policy_container(),
+            reporting_source: self.reporting_source(),
+            document_url: self
+                .script_url
+                .get()
+                .cloned()
+                .unwrap_or_else(|| self.params.document_url.clone()),
             ..self.params.clone()
         }
     }
@@ -1260,6 +1328,72 @@ impl Worker {
     }
 }
 
+/// Strips credentials and fragment from a URL string for Reporting API
+/// `url` / `blockedURL` fields, preserving non-hierarchical URLs such as
+/// `about:blank`.
+pub(crate) fn strip_url_for_reporting_str(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(parsed) => site::reporting::strip_url_for_reporting(&parsed),
+        Err(_) => raw.split('#').next().unwrap_or(raw).to_owned(),
+    }
+}
+
+/// Builds a bounded [`protocol::reporting::WireDeliveredReport`] for a
+/// `type: "coep"` report ready to send over IPC to a renderer's
+/// `ReportingObserver`s.
+pub(crate) fn build_coep_delivered_report(
+    context_url: &str,
+    fields: &site::reporting::CoepReportFields,
+) -> Option<protocol::reporting::WireDeliveredReport> {
+    let report_type = protocol::reporting::BoundedReportType::try_new("coep").ok()?;
+    let url_str = protocol::bounded::truncate_utf8_bytes(
+        context_url,
+        protocol::reporting::MAX_REPORT_URL_BYTES,
+    );
+    let url = protocol::reporting::BoundedReportUrl::try_new(url_str).ok()?;
+    let body = protocol::reporting::WireReportBody::Coep(Box::new(
+        protocol::reporting::WireCoepReportBody::from_fields(fields),
+    ));
+    Some(protocol::reporting::WireDeliveredReport {
+        report_type,
+        url,
+        body,
+    })
+}
+
+fn send_coep_report_to_renderer(
+    to_renderer: &RendererSender,
+    target: (Option<LocalFrameToken>, protocol::reporting::ReportTarget),
+    context_url: &str,
+    fields: &site::reporting::CoepReportFields,
+) {
+    let Some(report) = build_coep_delivered_report(context_url, fields) else {
+        return;
+    };
+    let (local_root, report_target) = target;
+    log_unsent(
+        to_renderer.send(
+            local_root,
+            RendererMsg::DeliverReport {
+                request_id: None,
+                target: report_target,
+                report,
+            },
+        ),
+        "COEP report",
+    );
+}
+
+/// Reporting targets of a dedicated worker's creator (frame or parent worker)
+/// used to deliver `worker initialization` COEP mismatch reports.
+struct WorkerOwnerReporting {
+    network: NetworkContext,
+    reporting_source: Option<net::ReportingSourceId>,
+    context_url: String,
+    to_renderer: RendererSender,
+    target: Option<(Option<LocalFrameToken>, protocol::reporting::ReportTarget)>,
+}
+
 /// Reporting API source registration context attached to a dedicated worker
 /// main-script check.
 struct WorkerReportingRegistration {
@@ -1278,10 +1412,12 @@ struct WorkerReportingRegistration {
 struct WorkerScriptCheck {
     owner: net::policy_container::PolicyContainer,
     blob_maker: Option<net::policy_container::PolicyContainer>,
-    embedder_policy: Arc<OnceLock<protocol::network::CrossOriginEmbedderPolicy>>,
+    embedder_policy: Arc<OnceLock<net::cross_origin_embedder_policy::EmbedderPolicy>>,
     referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
     content_security_policies: Arc<OnceLock<Arc<[site::csp::Policy]>>>,
+    script_url: Arc<OnceLock<String>>,
     reporting: Option<WorkerReportingRegistration>,
+    owner_reporting: Option<WorkerOwnerReporting>,
 }
 
 /// Resolves a worker global scope's Content Security Policies from its main
@@ -1343,37 +1479,91 @@ pub(crate) fn resolve_worker_referrer_policy(
     }
 }
 
-/// Resolves a worker global scope's effective `CrossOriginEmbedderPolicy` from
-/// its main script response URL/headers, its creator's policy container, and
-/// (for `blob:` scripts) the blob creator's policy container (HTML's "create a
-/// policy container from a fetch response" / "run a worker").
-pub(crate) fn resolve_worker_embedder_policy(
+/// Resolves a worker global scope's full enforced and report-only
+/// [`net::cross_origin_embedder_policy::EmbedderPolicy`] (including `report-to`
+/// endpoints) from its main script response URL/headers, its creator's policy
+/// container, and (for `blob:` scripts) the blob creator's policy container
+/// (HTML's "create a policy container from a fetch response" / "run a worker").
+pub(crate) fn resolve_worker_embedder_policy_full(
     response_url: &str,
     headers: &[(String, String)],
     owner: &net::policy_container::PolicyContainer,
     blob_maker: Option<&net::policy_container::PolicyContainer>,
-) -> protocol::network::CrossOriginEmbedderPolicy {
-    use protocol::network::CrossOriginEmbedderPolicy;
+) -> net::cross_origin_embedder_policy::EmbedderPolicy {
+    let from_container = |pc: &net::policy_container::PolicyContainer| {
+        net::cross_origin_embedder_policy::EmbedderPolicy {
+            value: pc.embedder_policy,
+            reporting_endpoint: pc.embedder_policy_reporting_endpoint.clone(),
+            report_only_value: pc.embedder_policy_report_only,
+            report_only_reporting_endpoint: pc
+                .embedder_policy_report_only_reporting_endpoint
+                .clone(),
+        }
+    };
     let scheme = url::Url::parse(response_url).map(|url| url.scheme().to_owned());
     if scheme.as_deref() == Ok("blob") {
-        blob_maker.unwrap_or(owner).embedder_policy
+        from_container(blob_maker.unwrap_or(owner))
     } else if matches!(scheme.as_deref(), Ok("about" | "data")) {
-        owner.embedder_policy
+        from_container(owner)
     } else if owner.is_web_secure_context {
-        net::cross_origin_embedder_policy::parse(headers)
+        net::cross_origin_embedder_policy::parse_full(headers)
     } else {
-        CrossOriginEmbedderPolicy::UnsafeNone
+        net::cross_origin_embedder_policy::EmbedderPolicy::default()
     }
 }
 
 impl WorkerScriptCheck {
+    fn emit_owner_report(
+        &self,
+        blocked_url: &str,
+        disposition: site::reporting::ReportDisposition,
+    ) {
+        let Some(owner_reporting) = &self.owner_reporting else {
+            return;
+        };
+        let fields = site::reporting::CoepReportFields {
+            report_type: site::reporting::CoepReportType::WorkerInitialization,
+            blocked_url: site::reporting::sanitize_coep_blocked_url_str(blocked_url),
+            destination: None,
+            disposition,
+        };
+        let endpoint = match disposition {
+            site::reporting::ReportDisposition::Enforce => {
+                self.owner.embedder_policy_reporting_endpoint.as_ref()
+            }
+            site::reporting::ReportDisposition::Reporting => self
+                .owner
+                .embedder_policy_report_only_reporting_endpoint
+                .as_ref(),
+        };
+        if let (Some(source_id), Some(endpoint)) = (owner_reporting.reporting_source, endpoint) {
+            owner_reporting.network.queue_report(
+                source_id,
+                net::QueuedReport {
+                    endpoint: endpoint.clone(),
+                    report_type: "coep".to_owned(),
+                    url: owner_reporting.context_url.clone(),
+                    body_json: fields.to_reporting_api_json(),
+                },
+            );
+        }
+        if let Some(target) = owner_reporting.target {
+            send_coep_report_to_renderer(
+                &owner_reporting.to_renderer,
+                target,
+                &owner_reporting.context_url,
+                &fields,
+            );
+        }
+    }
+
     /// The main script's response, `head`, refused if the worker has no
     /// embedder policy compatible with cross-origin isolation where its
     /// owner has (HTML's "check a global object's embedder policy";
     /// Chromium's `DedicatedWorkerHost::CheckCOEP`, which fails the
     /// script's load as its head comes): else the worker's policy kept.
     fn check_head(&self, head: &ResponseHead) -> Result<(), NetError> {
-        let policy = resolve_worker_embedder_policy(
+        let policy = resolve_worker_embedder_policy_full(
             &head.url,
             &head.headers,
             &self.owner,
@@ -1381,10 +1571,19 @@ impl WorkerScriptCheck {
         );
         if self
             .owner
+            .embedder_policy_report_only
+            .compatible_with_cross_origin_isolation()
+            && !policy.value.compatible_with_cross_origin_isolation()
+        {
+            self.emit_owner_report(&head.url, site::reporting::ReportDisposition::Reporting);
+        }
+        if self
+            .owner
             .embedder_policy
             .compatible_with_cross_origin_isolation()
-            && !policy.compatible_with_cross_origin_isolation()
+            && !policy.value.compatible_with_cross_origin_isolation()
         {
+            self.emit_owner_report(&head.url, site::reporting::ReportDisposition::Enforce);
             return Err(NetError::blocked_by_response(
                 protocol::network::BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader,
                 format!(
@@ -1417,6 +1616,8 @@ impl WorkerScriptCheck {
         self.embedder_policy.get_or_init(|| policy);
         self.referrer_policy.get_or_init(|| referrer_policy);
         self.content_security_policies.get_or_init(|| policies);
+        self.script_url
+            .get_or_init(|| strip_url_for_reporting_str(&head.url));
         if let Some(reg) = &self.reporting {
             let source = if !reg.opaque
                 && !is_blob_url(&head.url)
@@ -1503,6 +1704,60 @@ struct CheckedRequest {
     /// made it, which the redirects the browser follows itself are asked
     /// of.
     content_security_policies: Arc<[Policy]>,
+    /// COEP reporting metadata when the requesting document or worker carries
+    /// enforced or report-only COEP (`None` on non-COEP contexts).
+    coep_reporting: Option<CheckedCoepReporting>,
+}
+
+/// Snapshot of a requesting document or worker's COEP reporting metadata
+/// extracted by [`check_request`] for [`net::LoadOptions::coep_reporting`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckedCoepReporting {
+    report_only_value: protocol::network::CrossOriginEmbedderPolicy,
+    reporting_source: Option<net::ReportingSourceId>,
+    enforce_endpoint: Option<String>,
+    report_only_endpoint: Option<String>,
+    context_url: String,
+    target: Option<(Option<LocalFrameToken>, protocol::reporting::ReportTarget)>,
+}
+
+impl CheckedCoepReporting {
+    fn from_loader(params: &LoaderParams) -> Option<Self> {
+        let pc = &params.policy_container;
+        if pc.embedder_policy == protocol::network::CrossOriginEmbedderPolicy::UnsafeNone
+            && pc.embedder_policy_report_only
+                == protocol::network::CrossOriginEmbedderPolicy::UnsafeNone
+        {
+            return None;
+        }
+        Some(Self {
+            report_only_value: pc.embedder_policy_report_only,
+            reporting_source: params.reporting_source,
+            enforce_endpoint: pc.embedder_policy_reporting_endpoint.clone(),
+            report_only_endpoint: pc.embedder_policy_report_only_reporting_endpoint.clone(),
+            context_url: params.document_url.clone(),
+            target: params.reporting_target,
+        })
+    }
+
+    fn into_net_context(self, to_renderer: &RendererSender) -> net::CoepReportingContext {
+        let context_url = self.context_url;
+        let on_report = self.target.map(|target| {
+            let to_renderer = to_renderer.clone();
+            let context_url = context_url.clone();
+            Arc::new(move |fields: site::reporting::CoepReportFields| {
+                send_coep_report_to_renderer(&to_renderer, target, &context_url, &fields);
+            }) as Arc<dyn Fn(site::reporting::CoepReportFields) + Send + Sync>
+        });
+        net::CoepReportingContext {
+            report_only_value: self.report_only_value,
+            reporting_source: self.reporting_source,
+            enforce_endpoint: self.enforce_endpoint,
+            report_only_endpoint: self.report_only_endpoint,
+            context_url,
+            on_report,
+        }
+    }
 }
 
 /// Validated metadata for creating a dedicated worker from either a document
@@ -1590,6 +1845,7 @@ fn check_request(
         }
         let referrer = sanitize_referrer(request, opaque, &lock)?;
         let client_hints = client_hints_for_loader(&params, opaque);
+        let coep_reporting = CheckedCoepReporting::from_loader(&params);
         let mut trusted = if opaque && params.origin.is_tuple() {
             opaque_context(&params.trusted)
         } else {
@@ -1610,6 +1866,7 @@ fn check_request(
             top_frame: params.top_frame,
             top_level_credentials: (!opaque).then_some(params.top_level_credentials).flatten(),
             content_security_policies: params.policy_container.content_security_policies,
+            coep_reporting,
         }));
     }
     let params = loaders
@@ -1643,6 +1900,7 @@ fn check_request(
         BlobPartition::StorageKey(params.storage_key.clone())
     };
     let client_hints = client_hints_for_loader(params, opaque);
+    let coep_reporting = CheckedCoepReporting::from_loader(params);
     Ok(Some(CheckedRequest {
         trusted,
         blob_partition,
@@ -1652,6 +1910,7 @@ fn check_request(
             .then(|| params.top_level_credentials.clone())
             .flatten(),
         content_security_policies: Arc::clone(&params.policy_container.content_security_policies),
+        coep_reporting,
     }))
 }
 
@@ -4496,6 +4755,7 @@ impl IoThreadHost {
                         // the bytes it holds in the renderer.
                         request.body = None;
                         let known = Worker::for_child(
+                            token,
                             loader,
                             &created.owner_params,
                             opaque,
@@ -4510,12 +4770,20 @@ impl IoThreadHost {
                             .insert(token, (child_partition, blob_opaque_owner));
                         let blob_maker = is_blob_url(&request.url)
                             .then(|| self.network.blob_url_policy_container(&request.url));
+                        let owner_reporting = Some(WorkerOwnerReporting {
+                            network: self.network.clone(),
+                            reporting_source: created.owner_params.reporting_source,
+                            context_url: created.owner_params.document_url.clone(),
+                            to_renderer: self.to_renderer.clone(),
+                            target: created.owner_params.reporting_target,
+                        });
                         let check = WorkerScriptCheck {
                             blob_maker,
                             owner: created.owner_params.policy_container.clone(),
                             embedder_policy: known.embedder_policy.clone(),
                             referrer_policy: known.referrer_policy.clone(),
                             content_security_policies: known.content_security_policies.clone(),
+                            script_url: known.script_url.clone(),
                             reporting: Some(WorkerReportingRegistration {
                                 network: self.network.clone(),
                                 storage_key: known.params.storage_key.clone(),
@@ -4524,6 +4792,7 @@ impl IoThreadHost {
                                 opaque: known.opaque,
                                 reporting_source: known.reporting_source.clone(),
                             }),
+                            owner_reporting,
                         };
                         self.workers.insert(token, known);
                         fetch_for_renderer(
@@ -4539,6 +4808,7 @@ impl IoThreadHost {
                                 client_hints: created.client_hints,
                                 top_frame: Some(created.owner_params.top_frame),
                                 redirect_check: None,
+                                coep_reporting: None,
                             },
                             Some(check),
                             Arc::clone(
@@ -5184,6 +5454,9 @@ impl IoThreadHost {
         };
         request.trusted = Some(checked.trusted);
         request.referrer = None;
+        let coep_reporting = checked
+            .coep_reporting
+            .map(|spec| Box::new(spec.into_net_context(&self.to_renderer)));
         self.fetch(
             load,
             &checked.blob_partition,
@@ -5193,6 +5466,7 @@ impl IoThreadHost {
                 client_hints: checked.client_hints,
                 top_frame: Some(checked.top_frame),
                 redirect_check: None,
+                coep_reporting,
             },
             checked.content_security_policies,
         );
@@ -5938,6 +6212,8 @@ pub(crate) mod tests {
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
                 reporting_source: None,
+                document_url: "https://a.example/".to_owned(),
+                reporting_target: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -5968,6 +6244,7 @@ pub(crate) mod tests {
                         )],
                     )
                     .into(),
+                    ..net::policy_container::PolicyContainer::default()
                 },
             },
         );
@@ -5976,6 +6253,8 @@ pub(crate) mod tests {
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
                 reporting_source: None,
+                document_url: "data:,".to_owned(),
+                reporting_target: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -6075,8 +6354,8 @@ pub(crate) mod tests {
         let w8 = worker_token(8);
         let w9 = worker_token(9);
         let workers = HashMap::from([
-            (w7, Worker::for_child(1, owner, false, false, None)),
-            (w9, Worker::for_child(1, owner, true, true, Some(w9))),
+            (w7, Worker::for_child(w7, 1, owner, false, false, None)),
+            (w9, Worker::for_child(w9, 1, owner, true, true, Some(w9))),
         ]);
         let ok = request(Some("https://a.example"));
         let embedding = |trusted: TrustedParams| TrustedParams {
@@ -6108,7 +6387,13 @@ pub(crate) mod tests {
             Ok(None)
         );
         let own = protocol::network::CrossOriginEmbedderPolicy::Credentialless;
-        let _ = workers[&w7].embedder_policy.set(own);
+        let _ =
+            workers[&w7]
+                .embedder_policy
+                .set(net::cross_origin_embedder_policy::EmbedderPolicy {
+                    value: own,
+                    ..Default::default()
+                });
         assert_eq!(
             check_request(7, &loaders, &workers, Some(w7), 1, &ok)
                 .map(|checked| checked.map(|checked| checked.trusted.embedder_policy)),
@@ -6129,11 +6414,11 @@ pub(crate) mod tests {
         let workers = HashMap::from([
             (
                 w7,
-                Worker::for_child(1, &loaders.params[&1], false, false, None),
+                Worker::for_child(w7, 1, &loaders.params[&1], false, false, None),
             ),
             (
                 w_data,
-                Worker::for_child(1, &loaders.params[&1], true, true, Some(w_data)),
+                Worker::for_child(w_data, 1, &loaders.params[&1], true, true, Some(w_data)),
             ),
         ]);
         let url = "blob:https://a.example/0f5c";
@@ -6149,7 +6434,13 @@ pub(crate) mod tests {
             Ok(Some((made.clone(), expected_part.clone()))),
             "a worker's, before its script has its own"
         );
-        let _ = workers[&w7].embedder_policy.set(Coep::Credentialless);
+        let _ =
+            workers[&w7]
+                .embedder_policy
+                .set(net::cross_origin_embedder_policy::EmbedderPolicy {
+                    value: Coep::Credentialless,
+                    ..Default::default()
+                });
         assert_eq!(
             check_blob_url(7, &loaders, &workers, Some(w7), 1, url),
             Ok(Some((
@@ -6244,12 +6535,14 @@ pub(crate) mod tests {
                 embedder_policy: Arc::new(OnceLock::new()),
                 referrer_policy: Arc::new(OnceLock::new()),
                 content_security_policies: Arc::new(OnceLock::new()),
+                script_url: Arc::new(OnceLock::new()),
                 reporting: None,
+                owner_reporting: None,
             };
             let head = response(url, coep).expect("a response").head;
             check
                 .check_head(&head)
-                .map(|()| *check.embedder_policy.get().expect("kept"))
+                .map(|()| check.embedder_policy.get().expect("kept").value)
                 .map_err(|error| error.blocked_by_response)
         };
         let checked = |owner, url: &str, coep| checked_by(owner, None, url, coep);
@@ -6680,7 +6973,9 @@ pub(crate) mod tests {
             embedder_policy: Arc::new(OnceLock::new()),
             referrer_policy: Arc::new(OnceLock::new()),
             content_security_policies: Arc::new(OnceLock::new()),
+            script_url: Arc::new(OnceLock::new()),
             reporting: None,
+            owner_reporting: None,
         };
         let kept = check();
         assert_eq!(kept.check_head(&head("script-src 'self'")), Ok(()));
@@ -7200,8 +7495,10 @@ pub(crate) mod tests {
         // reaches the main thread, where nothing waits for it.
         let owner = host.loaders.lock().unwrap().params[&1].clone();
         let known = WorkerToken::Dedicated(DedicatedWorkerToken([14; 16]));
-        host.workers
-            .insert(known, Worker::for_child(1, &owner, false, false, None));
+        host.workers.insert(
+            known,
+            Worker::for_child(known, 1, &owner, false, false, None),
+        );
         host.on_message(routed(RendererHostMsg::Blob(BlobHostRequest::Read {
             request_id: 14,
             worker: Some(known),
@@ -7817,6 +8114,8 @@ pub(crate) mod tests {
         let opaque_loader = LoaderParams {
             top_frame: net::TopFrameId::unique(),
             reporting_source: None,
+            document_url: String::new(),
+            reporting_target: None,
             permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                 None,
                 &[],
@@ -7840,14 +8139,14 @@ pub(crate) mod tests {
         // Non-data (`blob:`) child worker created by an opaque document
         // inherits the exact same `Origin::Opaque` and `StorageKey`.
         let w_blob = worker_token(80);
-        let blob_worker = Worker::for_child(50, &opaque_loader, true, false, None);
+        let blob_worker = Worker::for_child(w_blob, 50, &opaque_loader, true, false, None);
         assert_eq!(blob_worker.params.storage_key, opaque_loader.storage_key);
         assert_eq!(blob_worker.params.origin, opaque_loader.origin);
         assert!(blob_worker.opaque);
 
         // A `data:` child worker gets a fresh distinct `Origin::Opaque`.
         let w_data = worker_token(81);
-        let data_worker = Worker::for_child(50, &opaque_loader, true, true, Some(w_data));
+        let data_worker = Worker::for_child(w_data, 50, &opaque_loader, true, true, Some(w_data));
         assert_ne!(data_worker.params.storage_key, opaque_loader.storage_key);
         assert_ne!(data_worker.params.origin, opaque_loader.origin);
         assert!(data_worker.opaque);
@@ -7856,7 +8155,8 @@ pub(crate) mod tests {
         // sandboxed initial `about:blank` borrowing its parent's tuple loader)
         // must never inherit the tuple origin even when `fresh_opaque == false`.
         let tuple_owner = host.loaders.lock().unwrap().params[&1].clone();
-        let sandboxed_child = Worker::for_child(1, &tuple_owner, true, false, None);
+        let sandboxed_child =
+            Worker::for_child(worker_token(82), 1, &tuple_owner, true, false, None);
         assert!(!sandboxed_child.params.origin.is_tuple());
         assert_ne!(sandboxed_child.params.storage_key, tuple_owner.storage_key);
 
@@ -8301,6 +8601,9 @@ pub(crate) mod tests {
                 loader,
                 LoaderParams {
                     top_frame: net::TopFrameId::unique(),
+                    reporting_source: None,
+                    document_url: document.as_str().to_owned(),
+                    reporting_target: None,
                     isolation: None,
                     permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                         None,
@@ -8535,6 +8838,9 @@ pub(crate) mod tests {
             10,
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
+                reporting_source: None,
+                document_url: document.as_str().to_owned(),
+                reporting_target: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -9267,7 +9573,9 @@ pub(crate) mod tests {
                 embedder_policy: embedder_policy.clone(),
                 referrer_policy: referrer_policy.clone(),
                 content_security_policies: Arc::new(OnceLock::new()),
+                script_url: Arc::new(OnceLock::new()),
                 reporting: None,
+                owner_reporting: None,
             };
             fetch_for_renderer(
                 &host.network,
@@ -9310,7 +9618,10 @@ pub(crate) mod tests {
                 (Ok(response), Ok(body)) => {
                     assert_eq!(&*response.body, body, "{url}");
                     // The worker's policies, from its script's head.
-                    assert_eq!(embedder_policy.get(), Some(&Coep::UnsafeNone));
+                    assert_eq!(
+                        embedder_policy.get().map(|p| p.value),
+                        Some(Coep::UnsafeNone)
+                    );
                     assert!(referrer_policy.get().is_some());
                 }
                 (Err(error), Err(blocked)) => {
@@ -9992,6 +10303,8 @@ pub(crate) mod tests {
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
                 reporting_source: None,
+                document_url: server.url("/"),
+                reporting_target: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -10073,6 +10386,8 @@ pub(crate) mod tests {
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
                 reporting_source: None,
+                document_url: server.url("/"),
+                reporting_target: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,
@@ -10119,8 +10434,11 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(
-            host.workers[&parent_token].embedder_policy.get(),
-            Some(&Coep::RequireCorp)
+            host.workers[&parent_token]
+                .embedder_policy
+                .get()
+                .map(|p| p.value),
+            Some(Coep::RequireCorp)
         );
 
         // Nested child without COEP must be blocked by parent's RequireCorp
@@ -10376,6 +10694,8 @@ pub(crate) mod tests {
         LoaderParams {
             top_frame: net::TopFrameId::unique(),
             reporting_source: None,
+            document_url: String::new(),
+            reporting_target: None,
             isolation: None,
             permissions_policy: Arc::new(site::PermissionsPolicy::default_for_opaque()),
             top_level_origin: None,
@@ -10493,6 +10813,8 @@ pub(crate) mod tests {
             LoaderParams {
                 top_frame: net::TopFrameId::unique(),
                 reporting_source: None,
+                document_url: String::new(),
+                reporting_target: None,
                 isolation: None,
                 permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                     None,

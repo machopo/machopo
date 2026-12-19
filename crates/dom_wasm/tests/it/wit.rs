@@ -340,6 +340,7 @@ fn a_guest_gets_the_plain_members() {
             "ReportBody",
             "TestReportBody",
             "CSPViolationReportBody",
+            "COEPReportBody",
             "Report",
             "ReportingObserver",
         ]

@@ -1,7 +1,7 @@
 # RFC 0242：Reporting API 與 CSP／COOP／COEP 回報
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 9 條）
+- 狀態：✅ 已完成：2026-12-19（已決定的事項第 1 到 11 條，驗收與突變測試結果見 `progress.md`）
 - 路線圖：RFC 0237 的 R（`../0237-csp-and-web-security-roadmap/roadmap.md`）
 - 細節：`details.md`
 - 進度：`progress.md`
@@ -96,14 +96,18 @@
 
 ### 3. 第 3 階段：COEP 與 COOP 導覽回報與收尾
 
-- **COEP 解析與回報（`crates/net/src/cross_origin_embedder_policy.rs`、`crates/net/src/corp.rs`、`crates/net/src/policy_container.rs`、`crates/net/src/url_loader.rs`、`crates/browser/`）**：
-  - 擴充 `CrossOriginEmbedderPolicy`（或拆為 `EmbedderPolicyState`：`value`、`reporting_endpoint`、`report_only_value`、`report_only_reporting_endpoint`），使用 `sfv` 解析 `Cross-Origin-Embedder-Policy` 與 `Cross-Origin-Embedder-Policy-Report-Only` 及其 `report-to="..."` String 參數。
-  - `TrustedParams` 攜帶 report-only COEP 與對應端點／`reporting_source`：
-    - 子資源與導覽 CORP 檢查（`url_loader.rs` 與 `web_contents.rs`）同時評估 enforce 與 report-only，命中時產生 `type: "coep"`、`body: { type: "corp", blockedURL, destination, disposition }` 報告，分別送至對應 `report-to` 端點與宿主文件／worker 的 `ReportingObserver`（經 `RendererMsg::DeliverReport`）。
-    - 同源子 iframe 或 Dedicated／Shared Worker 缺少相容 COEP 時（`CoepFrameResourceNeedsCoepHeader`），產生 `type: "coep"`、`body: { type: "navigation" | "worker initialization", blockedURL, disposition }` 報告送至父文件／owner 的端點與 `ReportingObserver`。
-- **COOP 導覽回報（`crates/net/src/cross_origin_opener_policy.rs`、`crates/browser/src/cross_origin_opener_policy.rs`、`crates/browser/src/web_contents.rs`）**：
-  - 解析 `Cross-Origin-Opener-Policy` 與 `Cross-Origin-Opener-Policy-Report-Only` 及其 `report-to="..."` 參數。
-  - `CrossOriginOpenerPolicyStatus` 同步追蹤 enforced 與 report-only 狀態及對應 `reporting_source`／端點，於每次發生瀏覽上下文群組切換（或 report-only 模擬切換）時，依 HTML COOP reporting 規範分別向「舊文件端點」送出 `navigation-from-response` 與向「新文件端點」送出 `navigation-to-response`（`type: "coop"`，含 `disposition`、`effectivePolicy`、`previousResponseURL`/`nextResponseURL`［依同源／referrer 規則清理］、`referrer`、`initialPopupURL`）。
+- **COEP 解析、報告序列化與 `COEPReportBody`（`crates/site/src/reporting.rs`、`crates/net/src/cross_origin_embedder_policy.rs`、`crates/net/src/policy_container.rs`、`crates/protocol/src/reporting.rs`、`crates/dom/`、`crates/dom_api/`）**：
+  - `net::cross_origin_embedder_policy` 新增 `EmbedderPolicy`、`parse_full` 與 `of_response_full`（合併多同名標頭後以 `sfv::Item` 解析 `Cross-Origin-Embedder-Policy` 與 `Cross-Origin-Embedder-Policy-Report-Only` 及其 `report-to="..."` String 參數；非安全環境回傳預設值），並於 `PolicyContainer` 儲存四個 COEP 欄位（enforced／report-only 值與端點名稱）。
+  - `site::reporting` 新增 `ReportDisposition`（`"enforce"`／`"reporting"`）、`CoepReportType`（`"corp"`／`"navigation"`／`"worker initialization"`）、`CoepReportFields::to_reporting_api_json()`（`destination` 為 `None` 時省略該鍵）與 `sanitize_coep_blocked_url`（對應 Chromium `CrossOriginEmbedderPolicyReporter::SanitizeURLForReport`，僅清 credentials 與 `#fragment`、保留 `about:blank`／`data:`／`blob:` 本地 scheme）。
+  - `protocol::reporting` 新增有界 `WireCoepReportType`／`WireCoepReportBody`；`dom`／`dom_api` 新增 `#[no_interface_object] #[exposed(Window, Worker)]` 之 `COEPReportBody : ReportBody`（`type`、`blockedURL`、`destination`、`disposition`、`toJSON()`），零 `dom_wasm` WIT 擴充。
+- **COEP 子資源、導覽與 Worker 回報（`crates/net/src/{reporting,lib,url_loader}.rs`、`crates/browser/src/{frame_tree,render_process_host,shared_worker,web_contents}.rs`）**：
+  - 依決定 `3-1A`，維持 `protocol::network::TrustedParams` 精簡不新增 IPC 欄位，改於行程內 `net::LoadOptions` 傳入 `Option<CoepReportingContext>`（非 COEP 環境為 `None` 零配置）。`url_loader` 於子資源 CORP 檢查先評估 report-only 再評估 enforce（略過 `RequestDestination::Report`，僅對 COEP 預設 `same-origin` 所致的 `CorpNotSameOriginAfterDefaultedToSameOriginByCoep` 發報，並以去敏後的 `initial_url` 避免洩漏跨源轉址目標），直接經有界內部通道排入 `ReportingService` 並透過回呼發送 `RendererMsg::DeliverReport` 至目標 frame／worker 之 `ReportingObserver`。
+  - `web_contents` 實作子頁導覽之 `check_child_navigation_corp`（每跳轉址與最終回應，保留 `navigation.url` 為 `blockedURL`）與 `check_child_navigation_coep_adherence`，並將子頁檢查順序對齊規範：**CORP → CSP `frame-ancestors` → COEP adherence → `X-Frame-Options`**；同時於 `commit_about_page` 檢查本地 `about:blank` 子頁繼承自發起者的 COEP adherence（修復 `block-local-documents-inheriting-none.https.html`）。
+  - `render_process_host`（DedicatedWorker）與 `shared_worker`（SharedWorker）改用 `resolve_worker_embedder_policy_full` 解析完整 COEP 與端點；`WorkerScriptCheck` 於 dedicated worker 主腳本缺少相容 COEP 時向父文件或父 worker 同時送出 `worker initialization` 報告至端點與 `ReportingObserver`。
+- **COOP 導覽回報（`crates/site/src/reporting.rs`、`crates/net/src/cross_origin_opener_policy.rs`、`crates/browser/src/{site_instance,cross_origin_opener_policy,web_contents}.rs`）**：
+  - `net::cross_origin_opener_policy` 新增 `OpenerPolicy`、`parse_full` 與 `of_response_full`（`unsafe-none` 亦保留 `report-to` 參數；report-only `same-origin` 於 enforced 或 report-only COEP 具 COI 相容性時升級為 `same-origin-plus-coep`），並於 `PolicyContainer` 儲存四個 COOP 欄位。
+  - `site_instance::RenderProcessHosts::has_other_tabs_in_browsing_instance` 追蹤同 `BrowsingInstance` 是否存在其他頂層視窗；`CrossOriginOpenerPolicyStatus::on_response` 實作與 Chromium `EnforceCOOP` 一致之四向切換比對（`enforced_swap`、`both_ro_swap && prev_ro_vs_next_enforced_swap`、`both_ro_swap && prev_enforced_vs_next_ro_swap`）與跨源 `previousResponseURL`／`nextResponseURL` 去敏。
+  - `web_contents` 於每次頂層轉址跳與最終回應呼叫 `dispatch_coop_reports`（對轉址中途 hop 與未 commit 回應按需建立、flush 並銷毀臨時 `ReportingSourceId`；彈出視窗初始 `about:blank` 導覽以同源 opener 之 URL 與 `ReportingSourceId` 發出 `navigation-from-response`），依決定 `3-2A` 僅送往 `Reporting-Endpoints`（不進 `ReportingObserver`）。
 
 ### 測試
 
@@ -158,10 +162,12 @@
 7. **1-2A（擴充既有 `dom_api::typed::DictValue::Object` 支撐巢狀 `toJSON()`）**：在既有 `DictValue` 新增 `Object(Vec<(&'static str, DictValue)>)` 變體供 `Report.toJSON()`、`ReportBody.toJSON()`、`CSPViolationReportBody.toJSON()` 共用 `DictionaryOut` 管線，零新 `Front` 方法且 `dom_wasm` 零改動。不選 1-2B（每種巢狀 `toJSON()` 新增專用 `RetType` 與 `Front` stub）。
 8. **2-1A（`dom` 暫存 CSP 網路報告佇列並於 `renderer` 統一 flush，`report-uri` 獨立於頁面 64 KiB `sendBeacon` 配額）**：`dom::Cx::report_csp_violation` 同時派發 `securitypolicyviolation`、`ReportingObserver` 並將待送網路報告排入暫存佇列，由 `renderer` 統一將 `report-to` 轉送 `RendererHostMsg::QueueReport`、`report-uri` 走獨立 `keepalive` POST（`RequestDestination::Report`、`RequestMode::NoCors`、`CredentialsMode::SameOrigin`、`RedirectMode::Error`、`Content-Type: application/csp-report`，單文件上限 100 筆防風暴），對齊 Chromium `PingLoader::SendViolationReport` 且讓未來 P2 directive 零重複實作。不選 2-1B（與頁面 `sendBeacon` 64 KiB 配額混用會吃掉安全報告）。
 9. **2-2A（`ReportingObserver` 與 `securitypolicyviolation` 不去重；CSP 網路上報依文件維持上限 512 筆的有界去重集）**：對齊 CSP3 與 Chromium `ShouldSendViolationReport`，`ReportingObserver` 與事件保留每筆違規（支援連續 105 筆上限測試），網路上報（`report-uri`／`report-to`）以 `(document_url, blocked_url, effective_directive, original_policy, disposition, source_file, line, col)` 去重（懶配置，無違規零開銷）。不選 2-2B（重複違規會重複打端點且違反 `report-multiple-violations-02.html`）。
+10. **3-1A（COEP 子資源 CORP 回報改經行程內 `net::LoadOptions` 傳入 `Option<CoepReportingContext>`，不擴充 `protocol::network::TrustedParams`）**：非 COEP 文件為 `None`（零額外配置），`url_loader` 在 enforce／report-only CORP 違規（含 redirect hop）時直接排入同執行緒 `ReportingService` 並透過 `LoadOptions` 回呼通知 Browser 發送 `RendererMsg::DeliverReport` 給目標 frame／worker 的 `ReportingObserver`，對齊 Chromium `CrossOriginEmbedderPolicyReporter` 且不膨脹跨行程 `ResourceRequest` 線材上限。不選 3-1B（汙染 `TrustedParams` 並需在 `ResponseHead`／`NetError` 額外回傳中途報告）。
+11. **3-2A（COEP 新增 `#[no_interface_object]` `COEPReportBody` 同時進 `ReportingObserver` 與 `Reporting-Endpoints`；COOP 僅進 `Reporting-Endpoints`）**：依 HTML 規範與 Chromium，COEP 的 `corp`／`navigation`／`worker initialization` 報告（`disposition: "enforce" | "reporting"`）同時投遞端點與 `ReportingObserver`（零 `dom_wasm` WIT 擴充），COOP 的 `navigation-to-response`／`navigation-from-response` 報告僅投遞端點（不進 `ReportingObserver`）。不選 3-2B（COEP WPT 直接以 `ReportingObserver` 斷言且違背 3A）。
 
 ## 待決定
 
-- **第 3 階段細部確認**：進入第 3 階段前再依當下實作狀態逐項列出。
+- （無：全部階段設計已決定）
 
 ## 之後的可能
 

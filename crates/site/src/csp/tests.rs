@@ -2198,6 +2198,7 @@ fn report_to_and_report_uri_parsing_override_and_serializers() {
     let violations = violations_of_request(
         &[p_override_1, p_uris],
         RequestDestination::Image,
+        &FetchMetadata::default(),
         &blocked,
         &blocked,
         false,

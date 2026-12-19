@@ -5,20 +5,27 @@
 use protocol::network::CrossOriginEmbedderPolicy;
 use url::Url;
 
-/// The `Cross-Origin-Embedder-Policy` of a response with `headers` (names
-/// lowercase), as Chromium's `ParseCrossOriginEmbedderPolicy` reads it: a
-/// structured field item that is the token `require-corp` or
-/// `credentialless`, its parameters ignored (`report-to` among them: no
-/// reporting); any other is none (`unsafe-none`). Several headers are
-/// their values joined with `", "`, a list, not an item: none.
-/// `Cross-Origin-Embedder-Policy-Report-Only` isn't read.
-pub fn parse(headers: &[(String, String)]) -> CrossOriginEmbedderPolicy {
+/// Parsed `Cross-Origin-Embedder-Policy` and
+/// `Cross-Origin-Embedder-Policy-Report-Only` headers for one document or
+/// worker (Chromium's `network::CrossOriginEmbedderPolicy`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EmbedderPolicy {
+    pub value: CrossOriginEmbedderPolicy,
+    pub reporting_endpoint: Option<String>,
+    pub report_only_value: CrossOriginEmbedderPolicy,
+    pub report_only_reporting_endpoint: Option<String>,
+}
+
+fn parse_header_with_endpoint(
+    headers: &[(String, String)],
+    header_name: &str,
+) -> (CrossOriginEmbedderPolicy, Option<String>) {
     let mut values = headers
         .iter()
-        .filter(|(name, _)| name == "cross-origin-embedder-policy")
+        .filter(|(name, _)| name == header_name)
         .map(|(_, value)| value.as_str());
     let Some(first) = values.next() else {
-        return CrossOriginEmbedderPolicy::UnsafeNone;
+        return (CrossOriginEmbedderPolicy::UnsafeNone, None);
     };
     let joined;
     let value = match values.next() {
@@ -33,16 +40,58 @@ pub fn parse(headers: &[(String, String)]) -> CrossOriginEmbedderPolicy {
         }
     };
     let Ok(item) = sfv::Parser::new(value).parse::<sfv::Item>() else {
-        return CrossOriginEmbedderPolicy::UnsafeNone;
+        return (CrossOriginEmbedderPolicy::UnsafeNone, None);
     };
-    match item.bare_item.as_token().map(|token| token.as_str()) {
+    let policy = match item.bare_item.as_token().map(|token| token.as_str()) {
         Some("require-corp") => CrossOriginEmbedderPolicy::RequireCorp,
         Some("credentialless") => CrossOriginEmbedderPolicy::Credentialless,
-        _ => CrossOriginEmbedderPolicy::UnsafeNone,
+        _ => return (CrossOriginEmbedderPolicy::UnsafeNone, None),
+    };
+    let endpoint = item
+        .params
+        .get("report-to")
+        .and_then(|param| param.as_string())
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty() && s.len() <= site::reporting::MAX_ENDPOINT_NAME_BYTES)
+        .map(str::to_owned);
+    (policy, endpoint)
+}
+
+/// Parses both `Cross-Origin-Embedder-Policy` and
+/// `Cross-Origin-Embedder-Policy-Report-Only` (including their RFC 8941
+/// `report-to="..."` String parameters) from `headers` (names lowercase).
+#[must_use]
+pub fn parse_full(headers: &[(String, String)]) -> EmbedderPolicy {
+    let (value, reporting_endpoint) =
+        parse_header_with_endpoint(headers, "cross-origin-embedder-policy");
+    let (report_only_value, report_only_reporting_endpoint) =
+        parse_header_with_endpoint(headers, "cross-origin-embedder-policy-report-only");
+    EmbedderPolicy {
+        value,
+        reporting_endpoint,
+        report_only_value,
+        report_only_reporting_endpoint,
     }
 }
 
-/// The policy a document or worker from a response with `headers` has,
+/// The `Cross-Origin-Embedder-Policy` enforced value of a response with
+/// `headers` (names lowercase).
+pub fn parse(headers: &[(String, String)]) -> CrossOriginEmbedderPolicy {
+    parse_header_with_endpoint(headers, "cross-origin-embedder-policy").0
+}
+
+/// The full enforce and report-only embedder policy of a response with
+/// `headers` whose top-level creation URL is `top_level_url`. Returns default
+/// (`unsafe-none` with no endpoints) in non-secure contexts.
+#[must_use]
+pub fn of_response_full(top_level_url: &Url, headers: &[(String, String)]) -> EmbedderPolicy {
+    if !crate::cookies::is_potentially_trustworthy(top_level_url) {
+        return EmbedderPolicy::default();
+    }
+    parse_full(headers)
+}
+
+/// The enforced policy a document or worker from a response with `headers` has,
 /// whose top-level document is at `top_level_url` (HTML's top-level
 /// creation URL: the document's own for a top-level one): its header's if
 /// that is a secure context's (potentially trustworthy), else none (HTML's
@@ -50,10 +99,7 @@ pub fn parse(headers: &[(String, String)]) -> CrossOriginEmbedderPolicy {
 /// then return policy"; Chromium's
 /// `NavigationRequest::ComputeCrossOriginEmbedderPolicy`).
 pub fn of_response(top_level_url: &Url, headers: &[(String, String)]) -> CrossOriginEmbedderPolicy {
-    if !crate::cookies::is_potentially_trustworthy(top_level_url) {
-        return CrossOriginEmbedderPolicy::UnsafeNone;
-    }
-    parse(headers)
+    of_response_full(top_level_url, headers).value
 }
 
 #[cfg(test)]
@@ -144,6 +190,46 @@ mod tests {
         assert_eq!(
             of("http://a.example/"),
             CrossOriginEmbedderPolicy::UnsafeNone
+        );
+    }
+
+    #[test]
+    fn report_only_and_report_to_parameters_are_parsed() {
+        let headers = vec![
+            (
+                "cross-origin-embedder-policy".to_owned(),
+                r#"require-corp; report-to="ep""#.to_owned(),
+            ),
+            (
+                "cross-origin-embedder-policy-report-only".to_owned(),
+                r#"credentialless; report-to="ro-ep""#.to_owned(),
+            ),
+        ];
+        let parsed = parse_full(&headers);
+        assert_eq!(parsed.value, CrossOriginEmbedderPolicy::RequireCorp);
+        assert_eq!(parsed.reporting_endpoint.as_deref(), Some("ep"));
+        assert_eq!(
+            parsed.report_only_value,
+            CrossOriginEmbedderPolicy::Credentialless
+        );
+        assert_eq!(
+            parsed.report_only_reporting_endpoint.as_deref(),
+            Some("ro-ep")
+        );
+
+        // Non-string report-to parameters are ignored.
+        let token_param = vec![(
+            "cross-origin-embedder-policy".to_owned(),
+            "require-corp; report-to=not-a-string".to_owned(),
+        )];
+        let parsed = parse_full(&token_param);
+        assert_eq!(parsed.value, CrossOriginEmbedderPolicy::RequireCorp);
+        assert_eq!(parsed.reporting_endpoint, None);
+
+        // Non-secure contexts drop both enforce and report-only COEP.
+        assert_eq!(
+            of_response_full(&Url::parse("http://a.example/").unwrap(), &headers),
+            EmbedderPolicy::default()
         );
     }
 

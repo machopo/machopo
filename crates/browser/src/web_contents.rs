@@ -509,6 +509,11 @@ pub struct WebContents {
     /// script may close it whatever its session history's length, in
     /// whichever renderer its documents are, opener or none.
     opened_by_script: bool,
+    /// Outgoing COOP reporting identity (`(stripped_url, reporting_source)`)
+    /// inherited from a same-origin opener's top-level document for this
+    /// popup's initial `about:blank` navigation (ignored once a real load
+    /// commits).
+    initial_coop_reporter: Option<(String, Option<net::ReportingSourceId>)>,
     /// Script of another tab that opened this one called its window's
     /// `focus()` (`RendererHostMsg::FocusPage`): the embedder brings the
     /// tab to the front (`take_focus_requested`).
@@ -886,7 +891,7 @@ enum Initiator {
     /// A frame of this tab's.
     Here(FrameTreeNodeId),
     /// One of another tab's, as the browser has it.
-    Elsewhere(InitiatorState),
+    Elsewhere(Box<InitiatorState>),
 }
 
 /// What the renderer said of a navigation it asked for: its number for
@@ -1463,6 +1468,13 @@ pub struct NewWindowParams {
     /// its `form-action` finds (`OpenUrlParams`').
     form_submission: bool,
     reporter: Option<CspReporter>,
+    /// Stripped URL of a same-origin opener's top-level document for COOP
+    /// navigation reporting on the popup's initial `about:blank` navigation.
+    initial_coop_url: Option<String>,
+    /// Live reporting source of a same-origin opener's top-level document for
+    /// COOP `navigation-from-response` reports on the popup's initial
+    /// navigation.
+    initial_coop_reporting_source: Option<net::ReportingSourceId>,
 }
 
 impl NewWindowParams {
@@ -1663,6 +1675,7 @@ impl WebContents {
             renderer_replaced: false,
             opener: None,
             opened_by_script: false,
+            initial_coop_reporter: None,
             focus_requested: false,
             popup_root: None,
             popup_menu: None,
@@ -1770,6 +1783,11 @@ impl WebContents {
             // A top-level document, the new tab's.
             top_frame: net::TopFrameId::unique(),
             reporting_source: None,
+            document_url: "about:blank".to_owned(),
+            reporting_target: Some((
+                Some(local_root),
+                protocol::reporting::ReportTarget::Frame(local_root),
+            )),
             origin: initial_committed.origin.clone(),
             permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                 None,
@@ -1874,6 +1892,10 @@ impl WebContents {
             renderer_replaced: false,
             opener: Some(opened_by),
             opened_by_script: true,
+            initial_coop_reporter: params
+                .initial_coop_url
+                .clone()
+                .map(|url| (url, params.initial_coop_reporting_source)),
             focus_requested: false,
             popup_root: None,
             popup_menu: None,
@@ -2646,7 +2668,7 @@ impl WebContents {
                 hosts,
                 peers,
                 node,
-                Initiator::Elsewhere(state),
+                Initiator::Elsewhere(Box::new(state)),
                 begin,
                 kind,
                 devtools_initiator,
@@ -2905,7 +2927,7 @@ impl WebContents {
             hosts,
             peers,
             frame,
-            Initiator::Elsewhere(initiator),
+            Initiator::Elsewhere(Box::new(initiator)),
             begin,
             &kind,
             devtools_initiator.as_deref(),
@@ -2942,7 +2964,7 @@ impl WebContents {
         };
         let (initiator, elsewhere) = match initiator {
             Initiator::Here(initiator) => (Some(initiator), None),
-            Initiator::Elsewhere(state) => (None, Some(state)),
+            Initiator::Elsewhere(state) => (None, Some(*state)),
         };
         let (post_data, form_submission) = match kind {
             BeginNavigationKind::To {
@@ -3090,14 +3112,14 @@ impl WebContents {
                             begin: navigation.begin,
                             initiator_renderer: navigation.initiator_renderer,
                         };
-                        self.commit(
+                        self.commit_about_page(
                             hosts,
                             peers,
                             frame,
                             navigation_id,
                             navigation.commit_params,
                             *document,
-                            Some(origin),
+                            origin,
                             source,
                         );
                     }
@@ -3283,6 +3305,8 @@ impl WebContents {
         let suppressed = top.is_some_and(|(top_origin, top_policy)| {
             cross_origin_opener_policy::suppresses_opener(&origin.origin, top_origin, top_policy)
         });
+        let top_pc = self.frame_tree.policy_container(root);
+        let same_origin_with_top = top.is_some_and(|(top_origin, _)| origin.origin == *top_origin);
         let opener_policy = top.map_or(
             CrossOriginOpenerPolicy::UnsafeNone,
             |(top_origin, top_policy)| {
@@ -3295,6 +3319,21 @@ impl WebContents {
         );
         let policy_container = net::policy_container::PolicyContainer {
             opener_policy,
+            opener_policy_report_only: if same_origin_with_top {
+                top_pc.opener_policy_report_only
+            } else {
+                CrossOriginOpenerPolicy::UnsafeNone
+            },
+            opener_policy_reporting_endpoint: if same_origin_with_top {
+                top_pc.opener_policy_reporting_endpoint
+            } else {
+                None
+            },
+            opener_policy_report_only_reporting_endpoint: if same_origin_with_top {
+                top_pc.opener_policy_report_only_reporting_endpoint
+            } else {
+                None
+            },
             ..self.frame_tree.policy_container(opener_node)
         };
         let allows_unprompted = self
@@ -3376,6 +3415,18 @@ impl WebContents {
             post_data,
             form_submission: asked.form_submission,
             reporter: self.csp_reporter_elsewhere(opener_node),
+            initial_coop_url: if same_origin_with_top {
+                self.frame_tree
+                    .url(root)
+                    .map(crate::render_process_host::strip_url_for_reporting_str)
+            } else {
+                None
+            },
+            initial_coop_reporting_source: if same_origin_with_top {
+                self.frame_tree.reporting_source(root)
+            } else {
+                None
+            },
         });
     }
 
@@ -4453,14 +4504,14 @@ impl WebContents {
             if let Some(before) = self.frame_tree.take_any_navigation(frame) {
                 self.replaced(before);
             }
-            self.commit(
+            self.commit_about_page(
                 hosts,
                 peers,
                 frame,
                 navigation_id,
                 commit_params,
                 document,
-                Some(origin),
+                origin,
                 CommitSource {
                     begin: None,
                     initiator_renderer,
@@ -4592,6 +4643,17 @@ impl WebContents {
                 },
             }
         };
+        let nav_initiator_origin: Option<url::Origin> = asked
+            .initiator
+            .and_then(|initiator| self.frame_tree.origin(initiator).cloned())
+            .or_else(|| {
+                asked
+                    .elsewhere
+                    .as_ref()
+                    .map(|elsewhere| elsewhere.origin.origin.clone())
+            });
+        let opener_policy =
+            main_frame.then(|| self.opener_policy_status(hosts, peers, &url, nav_initiator_origin));
         let current_url_credentials =
             crate::render_process_host::EmbeddedCredentials::from_url_str(&url);
         let csp_outcome = self.check_navigation_csp(hosts, &csp, &url, &url, false);
@@ -4609,7 +4671,7 @@ impl WebContents {
             end: None,
             cancellation_window: has_begin,
             held: None,
-            opener_policy: main_frame.then(|| self.opener_policy_status()),
+            opener_policy,
             blob_policy_container: net::policy_container::PolicyContainer::default(),
             initiator_policy_container,
             request_referrer_policy: effective_nav_policy,
@@ -4690,6 +4752,7 @@ impl WebContents {
                     client_hints,
                     top_frame: None,
                     redirect_check: None,
+                    coep_reporting: None,
                 },
                 net::AtRedirects::Wait,
                 client,
@@ -4748,19 +4811,140 @@ impl WebContents {
             .then_some(BrowsingInstanceSwap::Security)
     }
 
-    /// The opener policy of a navigation of the main frame so far: from
-    /// the document it shows, its policy and origin, and whether it is the
-    /// frame's initial empty one (it hasn't committed a real load).
-    fn opener_policy_status(&self) -> CrossOriginOpenerPolicyStatus {
+    /// The opener policy and COOP navigation reporting state of a main-frame
+    /// navigation from the currently committed document (or a popup's initial
+    /// `about:blank` inherited from its opener).
+    fn opener_policy_status(
+        &self,
+        hosts: &RenderProcessHosts,
+        peers: &Peers<'_>,
+        initial_url: &str,
+        initiator_origin: Option<url::Origin>,
+    ) -> CrossOriginOpenerPolicyStatus {
         let root = self.frame_tree.root();
-        CrossOriginOpenerPolicyStatus::new(
-            self.frame_tree.opener_policy(root),
-            self.frame_tree
-                .origin(root)
-                .cloned()
-                .unwrap_or_else(url::Origin::new_opaque),
-            !self.frame_tree.has_committed_real_load(root),
+        let pc = self.frame_tree.policy_container(root);
+        let from_initial_empty = !self.frame_tree.has_committed_real_load(root);
+        let (url, reporting_source) = if from_initial_empty
+            && let Some((opener_url, opener_source)) = &self.initial_coop_reporter
+        {
+            (opener_url.clone(), *opener_source)
+        } else {
+            (
+                self.frame_tree
+                    .url(root)
+                    .map(crate::render_process_host::strip_url_for_reporting_str)
+                    .unwrap_or_default(),
+                self.frame_tree.reporting_source(root),
+            )
+        };
+        let bi = self.browsing_instance();
+        let has_other_windows_in_bcg = peers
+            .tabs
+            .iter()
+            .any(|other| other.tab != self.tab && other.browsing_instance() == bi)
+            || hosts.has_other_tabs_in_browsing_instance(bi, self.tab);
+        CrossOriginOpenerPolicyStatus::new_with_reporting(
+            cross_origin_opener_policy::CoopNavigationStart {
+                policy: net::cross_origin_opener_policy::OpenerPolicy {
+                    value: pc.opener_policy,
+                    reporting_endpoint: pc.opener_policy_reporting_endpoint,
+                    report_only_value: pc.opener_policy_report_only,
+                    report_only_reporting_endpoint: pc.opener_policy_report_only_reporting_endpoint,
+                },
+                origin: self
+                    .frame_tree
+                    .origin(root)
+                    .cloned()
+                    .unwrap_or_else(url::Origin::new_opaque),
+                url,
+                reporting_source,
+                from_initial_empty,
+                has_other_windows_in_bcg,
+                initial_url: crate::render_process_host::strip_url_for_reporting_str(initial_url),
+                initiator_origin,
+            },
         )
+    }
+
+    /// Parses `Reporting-Endpoints` for a top-level response only when its
+    /// COOP or COOP-Report-Only policy specifies a `report-to` endpoint.
+    fn coop_response_destination(
+        url: &str,
+        origin: &url::Origin,
+        headers: &[(String, String)],
+        policy: &net::cross_origin_opener_policy::OpenerPolicy,
+    ) -> Option<cross_origin_opener_policy::CoopReportDestination> {
+        if policy.reporting_endpoint.is_none() && policy.report_only_reporting_endpoint.is_none() {
+            return None;
+        }
+        let parsed = url::Url::parse(url).ok()?;
+        let values = headers.iter().filter_map(|(name, value)| {
+            name.eq_ignore_ascii_case("reporting-endpoints")
+                .then_some(value.as_str())
+        });
+        let endpoints = site::reporting::parse_reporting_endpoints(&parsed, values);
+        if endpoints.is_empty() {
+            return None;
+        }
+        Some(
+            cross_origin_opener_policy::CoopReportDestination::ResponseEndpoints {
+                origin: origin.clone(),
+                url: parsed,
+                endpoints,
+            },
+        )
+    }
+
+    /// Queues browser-originated COOP navigation breakage reports into
+    /// `ReportingService` (`type: "coop"`, never delivered to
+    /// `ReportingObserver`).
+    fn dispatch_coop_reports(&self, reports: Vec<cross_origin_opener_policy::CoopPendingReport>) {
+        if reports.is_empty() {
+            return;
+        }
+        let network = self.partition.network();
+        for report in reports {
+            let queued = net::QueuedReport {
+                endpoint: report.endpoint,
+                report_type: "coop".to_owned(),
+                url: report.url,
+                body_json: report.fields.to_reporting_api_json(),
+            };
+            match report.destination {
+                cross_origin_opener_policy::CoopReportDestination::LiveSource(source_id) => {
+                    network.queue_report(source_id, queued);
+                }
+                cross_origin_opener_policy::CoopReportDestination::ResponseEndpoints {
+                    origin,
+                    url,
+                    endpoints,
+                } => {
+                    if endpoints.is_empty() {
+                        continue;
+                    }
+                    let site = site::Site::of(&origin);
+                    let site_str = (!site.is_opaque()).then(|| site.serialize());
+                    let trusted = protocol::network::TrustedParams {
+                        site_for_cookies: site_str.clone(),
+                        top_frame_site: site_str.clone(),
+                        frame_site: site_str,
+                        initiator: Some(origin.ascii_serialization()),
+                        ..protocol::network::TrustedParams::default()
+                    };
+                    let source_id = network.allocate_reporting_source();
+                    network.register_reporting_source(net::ReportingSourceRegistration {
+                        source_id,
+                        storage_key: site::StorageKey::first_party(&origin),
+                        origin,
+                        url,
+                        trusted,
+                        endpoints,
+                    });
+                    network.queue_report(source_id, queued);
+                    network.destroy_reporting_source(source_id);
+                }
+            }
+        }
     }
 
     /// What posts an event to the UI thread, as the network's are.
@@ -4783,41 +4967,218 @@ impl WebContents {
     /// built-in pages, of no origin. `None` for any other URL.
     /// Why child frame `frame`'s navigation response at `url` with
     /// `headers` is refused by its parent's embedder policy, if it is: its
-    /// `Cross-Origin-Resource-Policy` doesn't allow the parent (at each step
-    /// of its redirects, Chromium's `EnforceCOEP`; not a local scheme's,
-    /// which has no response of another origin); or the document it
-    /// brings, of embedder policy `document` (at the last step), has none
-    /// compatible with cross-origin isolation where its parent has (HTML's
-    /// "check a navigation response's adherence to its embedder policy",
-    /// Chromium's `CheckResponseAdherenceToCoep`). None for the main
-    /// frame's.
-    fn embedder_policy_refuses(
+    /// Queues a COEP report into `parent`'s `Reporting-Endpoints` (when
+    /// configured) and delivers it to `parent`'s `ReportingObserver`s.
+    fn emit_parent_coep_report(
+        &self,
+        parent: FrameTreeNodeId,
+        fields: site::reporting::CoepReportFields,
+    ) {
+        let context_url = self
+            .frame_tree
+            .url(parent)
+            .map(site::reporting::sanitize_coep_blocked_url_str)
+            .unwrap_or_else(|| "about:blank".to_owned());
+        let parent_pc = self.frame_tree.policy_container(parent);
+        let endpoint = match fields.disposition {
+            site::reporting::ReportDisposition::Enforce => {
+                parent_pc.embedder_policy_reporting_endpoint
+            }
+            site::reporting::ReportDisposition::Reporting => {
+                parent_pc.embedder_policy_report_only_reporting_endpoint
+            }
+        };
+        if let (Some(source_id), Some(endpoint)) =
+            (self.frame_tree.reporting_source(parent), endpoint)
+        {
+            self.partition.network().queue_report(
+                source_id,
+                net::QueuedReport {
+                    endpoint,
+                    report_type: "coep".to_owned(),
+                    url: context_url.clone(),
+                    body_json: fields.to_reporting_api_json(),
+                },
+            );
+        }
+        if let Some(host) = self.frame_tree.host(parent)
+            && let Some(report) =
+                crate::render_process_host::build_coep_delivered_report(&context_url, &fields)
+        {
+            host.handle.send(RendererMsg::DeliverReport {
+                request_id: None,
+                target: protocol::reporting::ReportTarget::Frame(host.local_token),
+                report,
+            });
+        }
+    }
+
+    /// Checks a child frame navigation response's `Cross-Origin-Resource-Policy`
+    /// against its parent's report-only and enforced embedder policies (at each
+    /// redirect hop and the final response; HTML's "cross-origin resource
+    /// policy check" / Chromium's `NavigationRequest::EnforceCOEP`).
+    ///
+    /// Emits `corp` COEP reports when a missing CORP header is defaulted to
+    /// `same-origin` by the parent's report-only or enforced COEP, using the
+    /// stripped `initial_url` as `blockedURL` so cross-origin redirect targets
+    /// are never leaked.
+    fn check_child_navigation_corp(
         &self,
         frame: FrameTreeNodeId,
-        url: &str,
+        initial_url: &str,
+        response_url: &str,
         headers: &[(String, String)],
-        document: Option<protocol::network::CrossOriginEmbedderPolicy>,
     ) -> Option<BlockedByResponseReason> {
         let parent = self.frame_tree.parent(frame)?;
-        let parent_policy = self.frame_tree.policy_container(parent).embedder_policy;
-        if !is_local_scheme(url)
-            && let Ok(parsed) = url::Url::parse(url)
-            && let Some(origin) = self.frame_tree.origin(parent)
-            && let Some(reason) = net::blocks_navigation(
-                &crate::frame_tree::serialize_origin(origin),
+        if is_local_scheme(response_url) {
+            return None;
+        }
+        let Ok(parsed) = url::Url::parse(response_url) else {
+            return None;
+        };
+        let parent_origin = crate::frame_tree::serialize_origin(self.frame_tree.origin(parent)?);
+        let parent_pc = self.frame_tree.policy_container(parent);
+        if parent_pc.embedder_policy_report_only
+            != protocol::network::CrossOriginEmbedderPolicy::UnsafeNone
+            && net::blocks_navigation(
+                &parent_origin,
                 &parsed,
                 headers,
-                parent_policy,
-            )
+                parent_pc.embedder_policy_report_only,
+            ) == Some(BlockedByResponseReason::CorpNotSameOriginAfterDefaultedToSameOriginByCoep)
         {
+            self.emit_parent_coep_report(
+                parent,
+                site::reporting::CoepReportFields {
+                    report_type: site::reporting::CoepReportType::Corp,
+                    blocked_url: site::reporting::sanitize_coep_blocked_url_str(initial_url),
+                    destination: Some("iframe".to_owned()),
+                    disposition: site::reporting::ReportDisposition::Reporting,
+                },
+            );
+        }
+        if let Some(reason) =
+            net::blocks_navigation(&parent_origin, &parsed, headers, parent_pc.embedder_policy)
+        {
+            if reason == BlockedByResponseReason::CorpNotSameOriginAfterDefaultedToSameOriginByCoep
+            {
+                self.emit_parent_coep_report(
+                    parent,
+                    site::reporting::CoepReportFields {
+                        report_type: site::reporting::CoepReportType::Corp,
+                        blocked_url: site::reporting::sanitize_coep_blocked_url_str(initial_url),
+                        destination: Some("iframe".to_owned()),
+                        disposition: site::reporting::ReportDisposition::Enforce,
+                    },
+                );
+            }
             return Some(reason);
         }
-        document
-            .filter(|document| {
-                parent_policy.compatible_with_cross_origin_isolation()
-                    && !document.compatible_with_cross_origin_isolation()
-            })
-            .map(|_| BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader)
+        None
+    }
+
+    /// Checks a child frame navigation's final response embedder policy
+    /// (`document`) against its parent's report-only and enforced embedder
+    /// policies (HTML's "check a navigation response's adherence to its
+    /// embedder policy" / Chromium's `CheckResponseAdherenceToCoep`).
+    fn check_child_navigation_coep_adherence(
+        &self,
+        frame: FrameTreeNodeId,
+        response_url: &str,
+        document: protocol::network::CrossOriginEmbedderPolicy,
+    ) -> Option<BlockedByResponseReason> {
+        let parent = self.frame_tree.parent(frame)?;
+        let parent_pc = self.frame_tree.policy_container(parent);
+        if parent_pc
+            .embedder_policy_report_only
+            .compatible_with_cross_origin_isolation()
+            && !document.compatible_with_cross_origin_isolation()
+        {
+            self.emit_parent_coep_report(
+                parent,
+                site::reporting::CoepReportFields {
+                    report_type: site::reporting::CoepReportType::Navigation,
+                    blocked_url: site::reporting::sanitize_coep_blocked_url_str(response_url),
+                    destination: None,
+                    disposition: site::reporting::ReportDisposition::Reporting,
+                },
+            );
+        }
+        if parent_pc
+            .embedder_policy
+            .compatible_with_cross_origin_isolation()
+            && !document.compatible_with_cross_origin_isolation()
+        {
+            self.emit_parent_coep_report(
+                parent,
+                site::reporting::CoepReportFields {
+                    report_type: site::reporting::CoepReportType::Navigation,
+                    blocked_url: site::reporting::sanitize_coep_blocked_url_str(response_url),
+                    destination: None,
+                    disposition: site::reporting::ReportDisposition::Enforce,
+                },
+            );
+            return Some(BlockedByResponseReason::CoepFrameResourceNeedsCoepHeader);
+        }
+        None
+    }
+
+    /// Commits a local `about:` document after checking child-frame COEP
+    /// adherence (HTML's "check a navigation response's adherence to its
+    /// embedder policy" also applies when a local scheme inherits `COEP: none`
+    /// from its initiator inside a `COEP: require-corp` parent).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards the navigation commit fields to commit or commit_refused"
+    )]
+    fn commit_about_page(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        commit_params: CommitParams,
+        document: CommittedDocument,
+        origin: CommittedOrigin,
+        source: CommitSource,
+    ) {
+        if !document.error_page
+            && let Some(reason) = self.check_child_navigation_coep_adherence(
+                frame,
+                &document.url,
+                document.policy_container.embedder_policy,
+            )
+        {
+            let error = NetError::blocked_by_response(
+                reason,
+                format!(
+                    "{}: its parent's Cross-Origin-Embedder-Policy refuses it",
+                    document.url
+                ),
+            );
+            tracing::warn!(url = %document.url, ?reason, "a frame's response refused");
+            self.commit_refused(
+                hosts,
+                peers,
+                frame,
+                navigation_id,
+                commit_params,
+                source,
+                document.url,
+                error,
+            );
+            return;
+        }
+        self.commit(
+            hosts,
+            peers,
+            frame,
+            navigation_id,
+            commit_params,
+            document,
+            Some(origin),
+            source,
+        );
     }
 
     /// `frame`'s navigation `navigation_id` to `url` refused, as `error`
@@ -4859,18 +5220,19 @@ impl WebContents {
         );
     }
 
-    /// The embedder policy of a document of `frame` from a response at
-    /// `url` with `headers`: its header's, in a secure context, by the
-    /// top-level document's URL (`top_level_url`).
+    /// The full enforced and report-only embedder policy (including `report-to`
+    /// endpoints) of a document of `frame` from a response at `url` with
+    /// `headers`: its headers', in a secure context, by the top-level
+    /// document's URL (`top_level_url`).
     fn embedder_policy_of_response(
         &self,
         frame: FrameTreeNodeId,
         url: &str,
         headers: &[(String, String)],
-    ) -> protocol::network::CrossOriginEmbedderPolicy {
+    ) -> net::cross_origin_embedder_policy::EmbedderPolicy {
         self.top_level_url(frame, url)
             .map_or_else(Default::default, |top| {
-                net::cross_origin_embedder_policy::of_response(&top, headers)
+                net::cross_origin_embedder_policy::of_response_full(&top, headers)
             })
     }
 
@@ -6335,6 +6697,12 @@ impl WebContents {
             None
         };
         loader_params.reporting_source = reporting_source;
+        loader_params.document_url =
+            crate::render_process_host::strip_url_for_reporting_str(&document.url);
+        loader_params.reporting_target = Some((
+            Some(target_handle.local_root()),
+            protocol::reporting::ReportTarget::Frame(local_frame),
+        ));
         let requested_label = crate::frame_tree::serialize_origin(&loader_params.origin);
         let loader = match hosts
             .host(&target_site)
@@ -6375,6 +6743,7 @@ impl WebContents {
             navigation_id,
             target_handle.id(),
             loader,
+            reporting_source,
         );
         self.frame_tree.set_committing_storage_access(
             frame,
@@ -6696,13 +7065,20 @@ impl WebContents {
         navigation_id: u64,
         redirect: &RedirectInfo,
     ) {
+        let Some(initial_url) = self
+            .frame_tree
+            .navigation_mut(frame, navigation_id)
+            .map(|navigation| navigation.url.clone())
+        else {
+            return;
+        };
         // A child frame's redirect its parent's embedder policy refuses
         // (Chromium's `EnforceCOEP` as it redirects).
-        let embedder_refusal = self.embedder_policy_refuses(
+        let embedder_refusal = self.check_child_navigation_corp(
             frame,
+            &initial_url,
             &redirect.response.url,
             &redirect.response.headers,
-            None,
         );
         let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
             return;
@@ -6732,12 +7108,32 @@ impl WebContents {
         // sandboxed popup is refused a redirect with a policy as it is the
         // document (`SanitizeResponse` as it redirects).
         let mut refused = false;
+        let mut coop_reports = Vec::new();
         if let Some(status) = navigation.opener_policy.as_mut() {
-            let (policy, origin) = cross_origin_opener_policy::of_response(
+            let (full_policy, origin) = cross_origin_opener_policy::of_response_full(
                 &redirect.response.url,
                 &redirect.response.headers,
             );
-            status.response(policy, origin);
+            let policy = full_policy.value;
+            let destination = Self::coop_response_destination(
+                &redirect.response.url,
+                &origin,
+                &redirect.response.headers,
+                &full_policy,
+            );
+            coop_reports = status.on_response(cross_origin_opener_policy::CoopStepInput {
+                policy: full_policy,
+                origin,
+                url: crate::render_process_host::strip_url_for_reporting_str(
+                    &redirect.response.url,
+                ),
+                referrer: redirect
+                    .response
+                    .effective_referrer
+                    .clone()
+                    .unwrap_or_default(),
+                destination,
+            });
             refused = cross_origin_opener_policy::refuses_sandboxed(
                 navigation.commit_params.sandbox_flags(),
                 policy,
@@ -6753,6 +7149,7 @@ impl WebContents {
                 // `CheckContentSecurityPolicy` as it redirects).
                 let checks = std::mem::take(&mut navigation.csp);
                 let asked = navigation.url.clone();
+                self.dispatch_coop_reports(coop_reports);
                 let outcome =
                     self.check_navigation_csp(hosts, &checks, &redirect.new_url, &asked, true);
                 let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
@@ -6794,6 +7191,10 @@ impl WebContents {
                 ),
             ),
         };
+        self.dispatch_coop_reports(coop_reports);
+        // It stops at the redirect and fails: its error page commits as a
+        // failed load's does, after its cancellation window.
+        tracing::warn!(url = %redirect.response.url, %error.detail, "a redirect refused");
         let devtools_frame = self
             .frame_tree
             .devtools_token(frame)
@@ -7005,37 +7406,55 @@ impl WebContents {
         );
     }
 
-    /// Whether child frame `frame`'s response `head` is one its ancestors
-    /// may show (Chromium's `AncestorThrottle::WillProcessResponse`, for the
-    /// final response alone and one that is rendered: not a 204 or 205),
-    /// and the messages for the frame's console once it commits
-    /// (`X-Frame-Options`', deferred as Chromium's
-    /// `AddDeferredConsoleMessage`). `frame-ancestors` violations are emitted
-    /// straight from the browser (`ContentsEvent::CspViolation`) and logged to
-    /// stderr without sending cross-origin response metadata to any ancestor
-    /// renderer process.
-    fn check_ancestors(
+    /// Evaluates `frame-ancestors` and `X-Frame-Options` for child frame
+    /// `frame`'s final response `head` without emitting reports yet, so the
+    /// caller can order `frame-ancestors` refusal ahead of COEP navigation
+    /// adherence and COEP navigation adherence ahead of `X-Frame-Options`.
+    fn evaluate_ancestors(
         &self,
         frame: FrameTreeNodeId,
         head: &ResponseHead,
         policies: &[site::csp::Policy],
-        sandbox_flags: SandboxFlags,
     ) -> (
-        Option<net::frame_ancestors::Refused>,
-        Vec<String>,
-        Vec<site::csp::CspViolationReportFields>,
+        Option<url::Url>,
+        Vec<(FrameTreeNodeId, url::Origin)>,
+        net::frame_ancestors::Checked,
     ) {
         if matches!(head.status, 204 | 205) {
-            return (None, Vec::new(), Vec::new());
+            return (None, Vec::new(), net::frame_ancestors::Checked::default());
         }
         let Ok(url) = url::Url::parse(&head.url) else {
-            return (None, Vec::new(), Vec::new());
+            return (None, Vec::new(), net::frame_ancestors::Checked::default());
         };
         let ancestors = self.frame_tree.ancestor_origins(frame);
         let origins: Vec<url::Origin> =
             ancestors.iter().map(|(_, origin)| origin.clone()).collect();
         let checked = net::frame_ancestors::check(&url, &head.headers, policies, &origins);
-        for violation in &checked.violations {
+        (Some(url), ancestors, checked)
+    }
+
+    /// Emits console messages and Reporting API / `report-uri` reports for
+    /// `frame-ancestors` violations found by [`evaluate_ancestors`], returning
+    /// any reports to deliver to the committed document's `ReportingObserver`s
+    /// when `will_commit` is true.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards response metadata, ancestors, and frame-ancestors violations to console and reporting dispatch"
+    )]
+    fn emit_ancestor_violations(
+        &self,
+        frame: FrameTreeNodeId,
+        url: Option<&url::Url>,
+        head: &ResponseHead,
+        sandbox_flags: SandboxFlags,
+        ancestors: &[(FrameTreeNodeId, url::Origin)],
+        will_commit: bool,
+        violations: Vec<net::frame_ancestors::FrameAncestorsViolation>,
+    ) -> Vec<site::csp::CspViolationReportFields> {
+        if violations.is_empty() {
+            return Vec::new();
+        }
+        for violation in &violations {
             if let Some((ancestor, _)) = ancestors.get(violation.ancestor_index)
                 && let Some(host) = self.frame_tree.host(*ancestor)
                 && let Some(target) = self.frame_tree.devtools_token_of_local(host.local_root)
@@ -7048,19 +7467,17 @@ impl WebContents {
                 });
             }
         }
-        let observer_reports = if checked.violations.is_empty() {
-            Vec::new()
-        } else {
-            self.dispatch_frame_ancestors_reports(
-                frame,
-                &url,
-                head,
-                sandbox_flags,
-                checked.refused.is_none(),
-                checked.violations,
-            )
+        let Some(url) = url else {
+            return Vec::new();
         };
-        (checked.refused, checked.deferred, observer_reports)
+        self.dispatch_frame_ancestors_reports(
+            frame,
+            url,
+            head,
+            sandbox_flags,
+            will_commit,
+            violations,
+        )
     }
 
     /// Dispatches network CSP reports (`report-to` and `report-uri`) for
@@ -7418,6 +7835,7 @@ impl WebContents {
         };
         let NavigationRequest {
             begin,
+            url: initial_url,
             mut commit_params,
             redirects,
             initiator_renderer,
@@ -7449,30 +7867,11 @@ impl WebContents {
             done,
             ..
         } = response;
-        // A child frame's response its parent's embedder policy refuses,
-        // checked before what its ancestors allow (as Chromium's
-        // `NavigationRequest` does before its throttles): its error page
-        // commits in its place, the response's body let go.
-        // A local scheme's document (`data:`) has its initiator's policy
-        // container, or an empty one; a blob's, the policy container of the
-        // document that made it (Chromium's blob URL's); any other its
-        // response's, its embedder policy in a secure context alone.
-        let blob = crate::render_process_host::is_blob_url(&head.url);
-        let inherited_policy_container = if blob {
-            Some(blob_policy_container.clone())
-        } else {
-            is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default())
-        };
-        let document_embedder_policy = inherited_policy_container.as_ref().map_or_else(
-            || self.embedder_policy_of_response(frame, &head.url, &head.headers),
-            |inherited| inherited.embedder_policy,
-        );
-        if let Some(reason) = self.embedder_policy_refuses(
-            frame,
-            &head.url,
-            &head.headers,
-            Some(document_embedder_policy),
-        ) {
+        // Step 1: Child navigation CORP check (both report-only and enforced)
+        // runs first on the response before reading CSP or COEP headers.
+        if let Some(reason) =
+            self.check_child_navigation_corp(frame, &initial_url, &head.url, &head.headers)
+        {
             let error = NetError::blocked_by_response(
                 reason,
                 format!(
@@ -7494,7 +7893,7 @@ impl WebContents {
             );
             return;
         }
-        // The response's Content Security Policies, parsed once for the
+        // Step 2: Parse the response's Content Security Policies once for the
         // ancestors' check and the document's policy container. More than a
         // document carries refuses the response: leaving an enforced policy
         // out would allow what it refuses.
@@ -7531,12 +7930,128 @@ impl WebContents {
                 return;
             }
         };
-        // A child frame's response its ancestors aren't allowed to show: its
-        // error page commits in its place, the response's body let go.
-        let (refused, mut deferred, frame_ancestors_reports) =
-            self.check_ancestors(frame, &head, &policies, commit_params.sandbox_flags());
+        // Step 3: Evaluate CSP `frame-ancestors` before COEP navigation
+        // adherence so a `frame-ancestors` refusal does not emit a COEP
+        // navigation report; COEP navigation adherence runs before
+        // `X-Frame-Options` refusal.
+        let (ancestor_url, ancestors, checked_ancestors) =
+            self.evaluate_ancestors(frame, &head, &policies);
+        if checked_ancestors.refused == Some(net::frame_ancestors::Refused::FrameAncestors) {
+            let _ = self.emit_ancestor_violations(
+                frame,
+                ancestor_url.as_ref(),
+                &head,
+                commit_params.sandbox_flags(),
+                &ancestors,
+                false,
+                checked_ancestors.violations,
+            );
+            let mut deferred = checked_ancestors.deferred;
+            deferred.extend(left_out);
+            let refused = net::frame_ancestors::Refused::FrameAncestors;
+            let error = NetError::new(
+                NetErrorCode::BlockedByResponse,
+                format!("{}: refused to be framed ({refused:?})", head.url),
+            );
+            tracing::warn!(url = %head.url, ?refused, "a frame's response refused");
+            drop((body, load));
+            let devtools_frame = self
+                .frame_tree
+                .devtools_token(frame)
+                .unwrap_or_else(|| self.frame_tree.root_devtools_token());
+            self.post(ContentsEvent::NavigationRefused {
+                frame: devtools_frame,
+                navigation_id,
+                error: error.clone(),
+            });
+            let document =
+                CommittedDocument::error_page(head.url, crate::loader::error_page(&error));
+            if self
+                .commit(
+                    hosts,
+                    peers,
+                    frame,
+                    navigation_id,
+                    commit_params,
+                    document,
+                    None,
+                    source,
+                )
+                .is_some()
+            {
+                self.add_messages_to_console(frame, deferred);
+            }
+            return;
+        }
+        // Step 4: Resolve the document's embedder policy (inherited for local
+        // / `blob:` schemes, response headers in a secure context otherwise)
+        // and check child COEP navigation adherence before `X-Frame-Options`.
+        let blob = crate::render_process_host::is_blob_url(&head.url);
+        let inherited_policy_container = if blob {
+            Some(blob_policy_container.clone())
+        } else {
+            is_local_scheme(&head.url).then(|| initiator_policy_container.unwrap_or_default())
+        };
+        let document_embedder_policy = inherited_policy_container.as_ref().map_or_else(
+            || self.embedder_policy_of_response(frame, &head.url, &head.headers),
+            |inherited| net::cross_origin_embedder_policy::EmbedderPolicy {
+                value: inherited.embedder_policy,
+                reporting_endpoint: inherited.embedder_policy_reporting_endpoint.clone(),
+                report_only_value: inherited.embedder_policy_report_only,
+                report_only_reporting_endpoint: inherited
+                    .embedder_policy_report_only_reporting_endpoint
+                    .clone(),
+            },
+        );
+        if let Some(reason) = self.check_child_navigation_coep_adherence(
+            frame,
+            &head.url,
+            document_embedder_policy.value,
+        ) {
+            let _ = self.emit_ancestor_violations(
+                frame,
+                ancestor_url.as_ref(),
+                &head,
+                commit_params.sandbox_flags(),
+                &ancestors,
+                false,
+                checked_ancestors.violations,
+            );
+            let error = NetError::blocked_by_response(
+                reason,
+                format!(
+                    "{}: its parent's Cross-Origin-Embedder-Policy refuses it",
+                    head.url
+                ),
+            );
+            tracing::warn!(url = %head.url, ?reason, "a frame's response refused");
+            drop((body, load));
+            self.commit_refused(
+                hosts,
+                peers,
+                frame,
+                navigation_id,
+                commit_params,
+                source,
+                head.url,
+                error,
+            );
+            return;
+        }
+        // Step 5: Refuse on `X-Frame-Options` if disallowed; otherwise emit
+        // any report-only `frame-ancestors` reports for the committing frame.
+        let mut deferred = checked_ancestors.deferred;
         deferred.extend(left_out);
-        if let Some(refused) = refused {
+        let frame_ancestors_reports = self.emit_ancestor_violations(
+            frame,
+            ancestor_url.as_ref(),
+            &head,
+            commit_params.sandbox_flags(),
+            &ancestors,
+            checked_ancestors.refused.is_none(),
+            checked_ancestors.violations,
+        );
+        if let Some(refused) = checked_ancestors.refused {
             let error = NetError::new(
                 NetErrorCode::BlockedByResponse,
                 format!("{}: refused to be framed ({refused:?})", head.url),
@@ -7576,20 +8091,49 @@ impl WebContents {
         // refused a response with any, and swaps all the same. A blob's
         // document has its maker's, but its response has none: not refused
         // (Chromium's `SanitizeResponse` reads the response's headers).
-        let policy = match opener_policy.as_mut() {
+        let full_opener_policy = match opener_policy.as_mut() {
             Some(status) => {
-                let (policy, origin) = if blob {
+                let (full_policy, origin, destination) = if blob {
                     let origin = url::Url::parse(&head.url)
                         .map_or_else(|_| url::Origin::new_opaque(), |url| url.origin());
-                    (blob_policy_container.opener_policy, origin)
+                    (
+                        net::cross_origin_opener_policy::OpenerPolicy {
+                            value: blob_policy_container.opener_policy,
+                            reporting_endpoint: blob_policy_container
+                                .opener_policy_reporting_endpoint
+                                .clone(),
+                            report_only_value: blob_policy_container.opener_policy_report_only,
+                            report_only_reporting_endpoint: blob_policy_container
+                                .opener_policy_report_only_reporting_endpoint
+                                .clone(),
+                        },
+                        origin,
+                        None,
+                    )
                 } else {
-                    cross_origin_opener_policy::of_response(&head.url, &head.headers)
+                    let (full_policy, origin) =
+                        cross_origin_opener_policy::of_response_full(&head.url, &head.headers);
+                    let destination = Self::coop_response_destination(
+                        &head.url,
+                        &origin,
+                        &head.headers,
+                        &full_policy,
+                    );
+                    (full_policy, origin, destination)
                 };
-                status.response(policy, origin);
-                policy
+                let coop_reports = status.on_response(cross_origin_opener_policy::CoopStepInput {
+                    policy: full_policy.clone(),
+                    origin,
+                    url: crate::render_process_host::strip_url_for_reporting_str(&head.url),
+                    referrer: head.effective_referrer.clone().unwrap_or_default(),
+                    destination,
+                });
+                self.dispatch_coop_reports(coop_reports);
+                full_policy
             }
-            None => CrossOriginOpenerPolicy::UnsafeNone,
+            None => net::cross_origin_opener_policy::OpenerPolicy::default(),
         };
+        let policy = full_opener_policy.value;
         if let Some(status) = opener_policy.as_mut()
             && !blob
             && cross_origin_opener_policy::refuses_sandboxed(commit_params.sandbox_flags(), policy)
@@ -7652,13 +8196,25 @@ impl WebContents {
         let policy_container = match inherited_policy_container {
             // Its maker's opener policy is a top-level document's alone.
             Some(inherited) if blob => net::policy_container::PolicyContainer {
-                opener_policy: policy,
+                opener_policy: full_opener_policy.value,
+                opener_policy_report_only: full_opener_policy.report_only_value,
+                opener_policy_reporting_endpoint: full_opener_policy.reporting_endpoint,
+                opener_policy_report_only_reporting_endpoint: full_opener_policy
+                    .report_only_reporting_endpoint,
                 ..inherited
             },
             Some(inherited) => inherited,
             None => net::policy_container::PolicyContainer {
-                opener_policy: policy,
-                embedder_policy: document_embedder_policy,
+                opener_policy: full_opener_policy.value,
+                opener_policy_report_only: full_opener_policy.report_only_value,
+                opener_policy_reporting_endpoint: full_opener_policy.reporting_endpoint,
+                opener_policy_report_only_reporting_endpoint: full_opener_policy
+                    .report_only_reporting_endpoint,
+                embedder_policy: document_embedder_policy.value,
+                embedder_policy_report_only: document_embedder_policy.report_only_value,
+                embedder_policy_reporting_endpoint: document_embedder_policy.reporting_endpoint,
+                embedder_policy_report_only_reporting_endpoint: document_embedder_policy
+                    .report_only_reporting_endpoint,
                 referrer_policy: net::referrer::parse_header(&head.headers).unwrap_or_default(),
                 // What parsing said of them is the renderer's to tell,
                 // which parses them again.

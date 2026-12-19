@@ -629,6 +629,7 @@ mod tests {
             referrer_policy: protocol::network::ReferrerPolicy::Origin,
             is_web_secure_context: true,
             content_security_policies: site::csp::of_response(&url, &headers).into(),
+            ..PolicyContainer::default()
         }
     }
 

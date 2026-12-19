@@ -596,3 +596,200 @@ fn a_worker_has_its_own_embedder_policy() {
         web_contents.shutdown();
     }
 }
+
+/// End-to-end COEP reporting across subresource CORP (including fragment
+/// stripping, redirect initial-URL preservation, and explicit CORP suppression),
+/// child frame navigation (including `frame-ancestors` vs `X-Frame-Options`
+/// ordering), and dedicated worker initialization to both `ReportingObserver`
+/// and `Reporting-Endpoints`.
+#[test]
+fn coep_subresource_navigation_and_worker_reports_deliver_to_endpoints_and_observers() {
+    let other = server(&[
+        ("/plain.txt", ServerRoute::ok("text/plain", "hi")),
+        (
+            "/explicit-corp.txt",
+            ServerRoute::ok("text/plain", "hi")
+                .with_header("Cross-Origin-Resource-Policy", "same-origin"),
+        ),
+        (
+            "/child-no-coep",
+            ServerRoute::ok("text/html", "<p>child</p>")
+                .with_header("Cross-Origin-Resource-Policy", "cross-origin"),
+        ),
+        (
+            "/child-csp-fa",
+            ServerRoute::ok("text/html", "<p>fa</p>")
+                .with_header("Cross-Origin-Resource-Policy", "cross-origin")
+                .with_header("Content-Security-Policy", "frame-ancestors 'none'"),
+        ),
+        (
+            "/child-xfo",
+            ServerRoute::ok("text/html", "<p>xfo</p>")
+                .with_header("Cross-Origin-Resource-Policy", "cross-origin")
+                .with_header("X-Frame-Options", "DENY"),
+        ),
+    ]);
+    let other_plain = other.url("/plain.txt").replace("127.0.0.1", "localhost");
+    let other_explicit = other
+        .url("/explicit-corp.txt")
+        .replace("127.0.0.1", "localhost");
+    let other_child_no_coep = other
+        .url("/child-no-coep")
+        .replace("127.0.0.1", "localhost");
+    let other_child_csp_fa = other.url("/child-csp-fa").replace("127.0.0.1", "localhost");
+    let other_child_xfo = other.url("/child-xfo").replace("127.0.0.1", "localhost");
+
+    let page_html = format!(
+        r#"<!doctype html><script>
+const seen = [];
+const obs = new ReportingObserver(rs => {{
+  for (const r of rs) seen.push(r.toJSON());
+  if (seen.length >= 10) document.title = JSON.stringify(seen);
+}});
+obs.observe();
+(async () => {{
+  await fetch('{other_plain}#secret', {{mode: 'no-cors', cache: 'no-store'}}).catch(() => {{}});
+  await fetch('{other_explicit}', {{mode: 'no-cors', cache: 'no-store'}}).catch(() => {{}});
+  await fetch('/redir-to-other', {{mode: 'no-cors', cache: 'no-store'}}).catch(() => {{}});
+  for (const src of ['{other_child_no_coep}', '{other_child_csp_fa}', '{other_child_xfo}']) {{
+    const f = document.createElement('iframe');
+    f.src = src;
+    document.body.appendChild(f);
+  }}
+  const w = new Worker('/worker-no-coep.js');
+  w.onerror = () => {{}};
+}})();
+</script>"#
+    );
+
+    let main_server = server(&[
+        (
+            "/page",
+            ServerRoute::ok("text/html", page_html)
+                .with_header(
+                    "Cross-Origin-Embedder-Policy",
+                    r#"require-corp; report-to="enforce-ep""#,
+                )
+                .with_header(
+                    "Cross-Origin-Embedder-Policy-Report-Only",
+                    r#"require-corp; report-to="ro-ep""#,
+                )
+                .with_header(
+                    "Reporting-Endpoints",
+                    r#"enforce-ep="/report-enforce", ro-ep="/report-ro""#,
+                ),
+        ),
+        ("/redir-to-other", ServerRoute::redirect(302, &other_plain)),
+        (
+            "/worker-no-coep.js",
+            ServerRoute::ok("text/javascript", "postMessage('ok');"),
+        ),
+        ("/report-enforce", ServerRoute::ok("text/plain", "ok")),
+        ("/report-ro", ServerRoute::ok("text/plain", "ok")),
+    ]);
+
+    let (mut web_contents, host_rx) =
+        crate::navigation::tab_in(crate::dom_storage::partition(&browser::Profile::in_memory()));
+    let page_url = main_server.url("/page");
+    let redir_url = main_server.url("/redir-to-other");
+    let worker_url = main_server.url("/worker-no-coep.js");
+    web_contents.navigate(page_url.clone());
+
+    let title =
+        crate::dom_storage::titles_until(&mut web_contents, &host_rx, |t| t.starts_with('['));
+    let observed: Vec<serde_json::Value> = serde_json::from_str(&title).expect("valid JSON");
+    assert_eq!(observed.len(), 10, "observed reports: {observed:?}");
+
+    // Helper checking (body.type, body.blockedURL, body.destination, body.disposition).
+    let has_obs = |kind: &str, blocked: &str, dest: Option<&str>, disp: &str| {
+        observed.iter().any(|r| {
+            r["type"] == "coep"
+                && r["url"] == page_url
+                && r["body"]["type"] == kind
+                && r["body"]["blockedURL"] == blocked
+                && r["body"].get("destination").and_then(|v| v.as_str()) == dest
+                && r["body"]["disposition"] == disp
+        })
+    };
+    // Fragment stripped on subresource CORP, reporting ordered before enforce.
+    assert!(has_obs("corp", &other_plain, Some(""), "reporting"));
+    assert!(has_obs("corp", &other_plain, Some(""), "enforce"));
+    // Redirect preserves initial URL (never leaks cross-origin target).
+    assert!(has_obs("corp", &redir_url, Some(""), "reporting"));
+    assert!(has_obs("corp", &redir_url, Some(""), "enforce"));
+    // Explicit CORP: same-origin emitted no report.
+    assert!(
+        !observed
+            .iter()
+            .any(|r| r["body"]["blockedURL"] == other_explicit)
+    );
+    // Child navigation COEP mismatch (destination omitted!).
+    assert!(has_obs(
+        "navigation",
+        &other_child_no_coep,
+        None,
+        "reporting"
+    ));
+    assert!(has_obs("navigation", &other_child_no_coep, None, "enforce"));
+    // CSP frame-ancestors blocked BEFORE COEP mismatch -> zero reports for child-csp-fa.
+    assert!(
+        !observed
+            .iter()
+            .any(|r| r["body"]["blockedURL"] == other_child_csp_fa)
+    );
+    // COEP mismatch ran BEFORE X-Frame-Options -> reports emitted for child-xfo.
+    assert!(has_obs("navigation", &other_child_xfo, None, "reporting"));
+    assert!(has_obs("navigation", &other_child_xfo, None, "enforce"));
+    // Dedicated worker initialization mismatch.
+    assert!(has_obs(
+        "worker initialization",
+        &worker_url,
+        None,
+        "reporting"
+    ));
+    assert!(has_obs(
+        "worker initialization",
+        &worker_url,
+        None,
+        "enforce"
+    ));
+
+    // Wait for batched Reporting-Endpoints deliveries to both endpoints.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let collect_reports = |path: &str| -> Vec<serde_json::Value> {
+        main_server
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.target == path)
+            .flat_map(|r| {
+                serde_json::from_slice::<Vec<serde_json::Value>>(&r.body).unwrap_or_default()
+            })
+            .collect()
+    };
+    let (enforce_net, ro_net) = loop {
+        let e = collect_reports("/report-enforce");
+        let r = collect_reports("/report-ro");
+        if e.len() >= 5 && r.len() >= 5 {
+            break (e, r);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for COEP network reports: enforce={e:?}, ro={r:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    assert!(
+        enforce_net.iter().any(|r| r["type"] == "coep"
+            && r["body"]["type"] == "worker initialization"
+            && r["body"]["disposition"] == "enforce"),
+        "{enforce_net:?}"
+    );
+    assert!(
+        ro_net.iter().any(|r| r["type"] == "coep"
+            && r["body"]["type"] == "navigation"
+            && r["body"]["disposition"] == "reporting"),
+        "{ro_net:?}"
+    );
+
+    web_contents.shutdown();
+}

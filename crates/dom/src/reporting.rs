@@ -49,6 +49,8 @@ pub enum ReportBodyKind {
     Test { message: DomString },
     /// W3C CSP3 `CSPViolationReportBody` (`type: "csp-violation"`).
     CspViolation(Box<site::csp::CspViolationReportFields>),
+    /// HTML COEP violation `COEPReportBody` (`type: "coep"`).
+    Coep(Box<site::reporting::CoepReportFields>),
 }
 
 /// A report's `body` object (Blink's `ReportBody` and its subtypes).

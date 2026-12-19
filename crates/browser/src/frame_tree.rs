@@ -307,6 +307,9 @@ struct FrameTreeNode {
     /// document (or initial `window.open` `about:blank`), used to release
     /// `SharedWorker` client ownership when replaced or detached.
     current_loader: Option<(RendererId, u64)>,
+    /// Authoritative Reporting API v1 source registered in `NetworkContext`
+    /// for this node's currently committed document (if any).
+    reporting_source: Option<net::ReportingSourceId>,
     /// Whether `DidFinishLoad` has been observed for
     /// `last_committed_navigation_id`.
     finished_load: bool,
@@ -331,6 +334,7 @@ struct Committing {
     policy_container: PolicyContainer,
     permissions_policy: PermissionsPolicy,
     loader: Option<(RendererId, u64)>,
+    reporting_source: Option<net::ReportingSourceId>,
     has_storage_access: bool,
     /// The commit as the browser's request of the renderer it was sent to:
     /// its failure names it by this.
@@ -435,6 +439,7 @@ impl FrameTreeNode {
             last_committed_navigation_id: None,
             document_sequence: 0,
             current_loader: None,
+            reporting_source: None,
             finished_load: false,
             told_loading: None,
             has_storage_access: false,
@@ -1744,6 +1749,8 @@ impl FrameTree {
             // counts it under its top-level document's instead.
             top_frame: net::TopFrameId::unique(),
             reporting_source: None,
+            document_url: String::new(),
+            reporting_target: None,
             origin: origin.clone(),
             storage_key,
             trusted: protocol::network::TrustedParams {
@@ -2203,6 +2210,7 @@ impl FrameTree {
                 policy_container,
                 permissions_policy: default_policy,
                 loader: None,
+                reporting_source: None,
                 has_storage_access: false,
                 request: None,
                 begin: None,
@@ -2291,8 +2299,9 @@ impl FrameTree {
         }
     }
 
-    /// Associates a browser-registered `(renderer, loader)` with an already
-    /// recorded committing navigation entry on `frame`.
+    /// Associates a browser-registered `(renderer, loader)` and optional
+    /// reporting source with an already recorded committing navigation entry on
+    /// `frame`.
     pub(crate) fn set_committing_loader(
         &mut self,
         frame: FrameTreeNodeId,
@@ -2300,6 +2309,7 @@ impl FrameTree {
         navigation_id: u64,
         renderer: RendererId,
         loader: u64,
+        reporting_source: Option<net::ReportingSourceId>,
     ) {
         if let Some(node) = self.node_mut(frame)
             && let Some(entry) =
@@ -2308,7 +2318,17 @@ impl FrameTree {
                 })
         {
             entry.loader = Some((renderer, loader));
+            entry.reporting_source = reporting_source;
         }
+    }
+
+    /// Returns the Reporting API v1 source registered for `frame`'s currently
+    /// committed document, if any.
+    pub(crate) fn reporting_source(
+        &self,
+        frame: FrameTreeNodeId,
+    ) -> Option<net::ReportingSourceId> {
+        self.node(frame)?.reporting_source
     }
 
     /// Records the initial browser-registered loader for a script-opened
@@ -2518,6 +2538,7 @@ impl FrameTree {
             policy_container,
             permissions_policy,
             committed_loader,
+            committed_reporting_source,
             committed_storage_access,
             parent,
         ) = {
@@ -2530,6 +2551,7 @@ impl FrameTree {
                 policy_container,
                 permissions_policy,
                 committed_loader,
+                committed_reporting_source,
                 committed_storage_access,
             ) = if navigation_id == protocol::renderer::RENDERER_COMMIT {
                 let javascript = url
@@ -2546,6 +2568,7 @@ impl FrameTree {
                     node.sandbox,
                     node.policy_container.clone(),
                     node.permissions_policy.clone(),
+                    None,
                     None,
                     false,
                 )
@@ -2593,6 +2616,7 @@ impl FrameTree {
                     sent.policy_container,
                     sent.permissions_policy,
                     sent.loader,
+                    sent.reporting_source,
                     sent.has_storage_access,
                 )
             };
@@ -2602,6 +2626,7 @@ impl FrameTree {
                 policy_container,
                 permissions_policy,
                 committed_loader,
+                committed_reporting_source,
                 committed_storage_access,
                 node.parent,
             )
@@ -2628,6 +2653,7 @@ impl FrameTree {
             node.url = Some(url.to_owned());
             node.committed_real_load |= crate::loader::about_path(url) != Some("blank");
             node.current_loader = committed_loader;
+            node.reporting_source = committed_reporting_source;
             node.has_storage_access = committed_storage_access;
             // Only compared for equality: wrapping past 2^64 commits of a
             // frame would need it to show that one again to matter.

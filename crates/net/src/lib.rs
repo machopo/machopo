@@ -121,8 +121,8 @@ pub use file::{file_path, file_url};
 pub use host_mapping::{HostMapping, HostMappingRules};
 pub use keepalive::{MAX_KEEPALIVE_LOADS, MAX_KEEPALIVE_LOADS_PER_TOP_FRAME, TopFrameId};
 pub use reporting::{
-    CspReportUriRequest, QueuedReport, ReportingSourceId, ReportingSourceRegistration,
-    encode_test_report_body,
+    CoepReportingContext, CspReportUriRequest, QueuedReport, ReportingSourceId,
+    ReportingSourceRegistration, encode_test_report_body,
 };
 #[doc(hidden)]
 pub use request_groups::GroupState;
@@ -209,6 +209,9 @@ pub struct LoadOptions {
     pub top_frame: Option<TopFrameId>,
     /// Asked of each of its redirects.
     pub redirect_check: Option<RedirectCheck>,
+    /// Browser-internal COEP CORP reporting metadata for subresource loads
+    /// initiated by a document or worker with enforced or report-only COEP.
+    pub coep_reporting: Option<Box<CoepReportingContext>>,
 }
 
 struct Load {
@@ -217,6 +220,7 @@ struct Load {
     client_hints: ClientHintContext,
     top_frame: Option<TopFrameId>,
     redirect_check: Option<RedirectCheck>,
+    coep_reporting: Option<Box<CoepReportingContext>>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 }
@@ -243,6 +247,18 @@ struct Redirects<'a> {
     tell: Option<&'a mut (dyn FnMut(RedirectInfo) + Send)>,
     check: Option<RedirectCheck>,
     state: Arc<Mutex<LoadState>>,
+}
+
+impl Redirects<'static> {
+    /// Redirect handling for internal loads (`ReportingService` uploads) that
+    /// follow redirects without waiting on a client or custom redirect check.
+    pub(crate) fn follow() -> Self {
+        Self {
+            tell: None,
+            check: None,
+            state: Arc::new(Mutex::new(LoadState::default())),
+        }
+    }
 }
 
 impl Redirects<'_> {
@@ -652,7 +668,7 @@ impl NetworkContext {
                                 break;
                             }
                             LoopEvent::ReportingInternal(internal) => {
-                                reporting.handle_internal(internal);
+                                reporting.handle_internal(internal, &reporting_deps);
                                 continue;
                             }
                             LoopEvent::ReportingTimer => {
@@ -746,6 +762,7 @@ impl NetworkContext {
                             job.upload_body,
                             job.client_hints,
                             job.redirect_check,
+                            job.coep_reporting,
                             job.listener,
                             job.state.clone(),
                         );
@@ -880,6 +897,7 @@ impl NetworkContext {
                 client_hints: ClientHintContext::default(),
                 top_frame: None,
                 redirect_check: None,
+                coep_reporting: None,
             },
             at_redirects,
             client,
@@ -918,6 +936,7 @@ impl NetworkContext {
             client_hints: options.client_hints,
             top_frame: options.top_frame,
             redirect_check: options.redirect_check,
+            coep_reporting: options.coep_reporting,
             listener,
             state: state.clone(),
         });
@@ -1449,6 +1468,7 @@ async fn run(
     upload_body: Option<UploadBody>,
     client_hints: ClientHintContext,
     redirect_check: Option<RedirectCheck>,
+    coep_reporting: Option<Box<reporting::CoepReportingContext>>,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 ) {
@@ -1472,6 +1492,7 @@ async fn run(
             &clear_site_data_delegate,
             &reporting_internal,
             &client_hints,
+            coep_reporting.as_deref(),
             &request,
             upload_body,
             redirects,

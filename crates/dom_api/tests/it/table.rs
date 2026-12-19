@@ -353,6 +353,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "ReportBody",
             "TestReportBody",
             "CSPViolationReportBody",
+            "COEPReportBody",
             "Report",
             "ReportingObserver",
         ]
@@ -469,6 +470,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "ReportBody"
                 | "TestReportBody"
                 | "CSPViolationReportBody"
+                | "COEPReportBody"
                 | "Report"
                 | "ReportingObserver"
                 | "PerformanceResourceTiming"
@@ -592,6 +594,7 @@ fn interfaces_are_exposed_in_their_globals() {
             "AbortSignal",
             "Blob",
             "BroadcastChannel",
+            "COEPReportBody",
             "CSPViolationReportBody",
             "CanvasGradient",
             "CanvasPattern",

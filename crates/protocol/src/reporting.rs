@@ -113,6 +113,74 @@ fn bounded_truncated<const MAX: usize>(s: &str) -> BoundedString<MAX> {
     BoundedString::try_new(truncate_utf8_bytes(s, MAX)).unwrap_or_default()
 }
 
+/// Wire subtype of a COEP violation report (`corp`, `navigation`, or
+/// `worker initialization`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum WireCoepReportType {
+    Corp,
+    Navigation,
+    WorkerInitialization,
+}
+
+impl WireCoepReportType {
+    #[must_use]
+    pub const fn from_site(kind: site::reporting::CoepReportType) -> Self {
+        match kind {
+            site::reporting::CoepReportType::Corp => Self::Corp,
+            site::reporting::CoepReportType::Navigation => Self::Navigation,
+            site::reporting::CoepReportType::WorkerInitialization => Self::WorkerInitialization,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_site(self) -> site::reporting::CoepReportType {
+        match self {
+            Self::Corp => site::reporting::CoepReportType::Corp,
+            Self::Navigation => site::reporting::CoepReportType::Navigation,
+            Self::WorkerInitialization => site::reporting::CoepReportType::WorkerInitialization,
+        }
+    }
+}
+
+/// Wire body of a browser-originated COEP violation report delivered to a
+/// renderer's `ReportingObserver`s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct WireCoepReportBody {
+    pub report_type: WireCoepReportType,
+    pub blocked_url: BoundedReportUrl,
+    pub destination: Option<BoundedReportType>,
+    pub report_only: bool,
+}
+
+impl WireCoepReportBody {
+    /// Builds a wire body from structured COEP report fields, truncating any
+    /// over-limit UTF-8 fields on a char boundary so serialization cannot fail.
+    #[must_use]
+    pub fn from_fields(fields: &site::reporting::CoepReportFields) -> Self {
+        Self {
+            report_type: WireCoepReportType::from_site(fields.report_type),
+            blocked_url: bounded_truncated(&fields.blocked_url),
+            destination: fields.destination.as_deref().map(bounded_truncated),
+            report_only: fields.disposition == site::reporting::ReportDisposition::Reporting,
+        }
+    }
+
+    /// Converts this wire body back into structured COEP report fields.
+    #[must_use]
+    pub fn to_fields(&self) -> site::reporting::CoepReportFields {
+        site::reporting::CoepReportFields {
+            report_type: self.report_type.to_site(),
+            blocked_url: self.blocked_url.as_str().to_owned(),
+            destination: self.destination.as_ref().map(|d| d.as_str().to_owned()),
+            disposition: if self.report_only {
+                site::reporting::ReportDisposition::Reporting
+            } else {
+                site::reporting::ReportDisposition::Enforce
+            },
+        }
+    }
+}
+
 /// Typed body of a browser-originated report delivered to a renderer's
 /// `ReportingObserver`s (Chromium's `blink::ReportBody`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
@@ -121,6 +189,8 @@ pub enum WireReportBody {
     Test { message: BoundedReportBodyJson },
     /// W3C CSP3 `CSPViolationReportBody` (`type: "csp-violation"`).
     CspViolation(Box<WireCspViolationBody>),
+    /// HTML COEP violation `COEPReportBody` (`type: "coep"`).
+    Coep(Box<WireCoepReportBody>),
 }
 
 /// A browser-originated report delivered to a frame's or worker's
@@ -142,6 +212,8 @@ mod tests {
             assert!(WireQueuedReport::IS_FULLY_BOUNDED);
             assert!(WireDeliveredReport::IS_FULLY_BOUNDED);
             assert!(WireCspViolationBody::IS_FULLY_BOUNDED);
+            assert!(WireCoepReportType::IS_FULLY_BOUNDED);
+            assert!(WireCoepReportBody::IS_FULLY_BOUNDED);
             assert!(ReportTarget::IS_FULLY_BOUNDED);
             assert!(WireQueuedReport::MAX_WIRE_LEN <= crate::bounded::MAX_MESSAGE_WIRE_LEN);
             assert!(WireDeliveredReport::MAX_WIRE_LEN <= crate::bounded::MAX_MESSAGE_WIRE_LEN);
@@ -161,5 +233,14 @@ mod tests {
         };
         let wire = WireCspViolationBody::from_fields(&fields);
         assert_eq!(wire.to_fields(), fields);
+
+        let coep = site::reporting::CoepReportFields {
+            report_type: site::reporting::CoepReportType::Corp,
+            blocked_url: "https://b.test/sub.js".to_owned(),
+            destination: Some("script".to_owned()),
+            disposition: site::reporting::ReportDisposition::Reporting,
+        };
+        let wire_coep = WireCoepReportBody::from_fields(&coep);
+        assert_eq!(wire_coep.to_fields(), coep);
     }
 }

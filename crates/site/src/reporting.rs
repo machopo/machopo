@@ -113,6 +113,31 @@ pub fn strip_url_for_reporting(url: &Url) -> String {
     stripped.into()
 }
 
+/// Strips credentials (username, password) and fragment from `url` for COEP
+/// report `blockedURL` fields (HTML COEP reporting / Chromium's
+/// `CrossOriginEmbedderPolicyReporter::SanitizeURLForReport`), preserving
+/// non-HTTP(S) schemes such as `about:blank`, `data:`, and `blob:`.
+#[must_use]
+pub fn sanitize_coep_blocked_url(url: &Url) -> String {
+    let mut stripped = url.clone();
+    stripped.set_fragment(None);
+    if !stripped.cannot_be_a_base() && stripped.has_host() {
+        stripped.set_username("").ok();
+        stripped.set_password(None).ok();
+    }
+    stripped.into()
+}
+
+/// String wrapper around [`sanitize_coep_blocked_url`] that strips any
+/// `#fragment` fallback if `raw` does not parse as a URL.
+#[must_use]
+pub fn sanitize_coep_blocked_url_str(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(parsed) => sanitize_coep_blocked_url(&parsed),
+        Err(_) => raw.split('#').next().unwrap_or(raw).to_owned(),
+    }
+}
+
 /// Whether `url` is an HTTP(S) URL with a potentially trustworthy origin
 /// (`https:`, or `http:` on `localhost` / loopback).
 fn is_trustworthy_http_url(url: &Url) -> bool {
@@ -153,12 +178,200 @@ pub fn push_json_string(out: &mut String, text: &str) {
     out.push('"');
 }
 
+/// Report disposition shared by COEP and COOP reports (`"enforce"` or
+/// `"reporting"`, per HTML COEP/COOP reporting specifications).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportDisposition {
+    Enforce,
+    Reporting,
+}
+
+impl ReportDisposition {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enforce => "enforce",
+            Self::Reporting => "reporting",
+        }
+    }
+}
+
+/// Violation subtype inside a `type: "coep"` report body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoepReportType {
+    /// Cross-Origin-Resource-Policy check failure defaulted by COEP (`"corp"`).
+    Corp,
+    /// Child navigation response missing compatible COEP (`"navigation"`).
+    Navigation,
+    /// Dedicated worker script response missing compatible COEP (`"worker initialization"`).
+    WorkerInitialization,
+}
+
+impl CoepReportType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Corp => "corp",
+            Self::Navigation => "navigation",
+            Self::WorkerInitialization => "worker initialization",
+        }
+    }
+}
+
+/// Structured fields of a `type: "coep"` report body shared by
+/// `Reporting-Endpoints` delivery and `COEPReportBody` on `ReportingObserver`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoepReportFields {
+    pub report_type: CoepReportType,
+    pub blocked_url: String,
+    /// Fetch request destination string (`""`, `"iframe"`, `"script"`, etc.)
+    /// present on `corp` reports and absent (`None`) on `navigation` and
+    /// `worker initialization` reports.
+    pub destination: Option<String>,
+    pub disposition: ReportDisposition,
+}
+
+impl CoepReportFields {
+    /// Serializes this COEP report body as a JSON object for Reporting API
+    /// `application/reports+json` delivery.
+    #[must_use]
+    pub fn to_reporting_api_json(&self) -> String {
+        let mut out = String::with_capacity(128);
+        out.push_str(r#"{"type":"#);
+        push_json_string(&mut out, self.report_type.as_str());
+        out.push_str(r#","blockedURL":"#);
+        push_json_string(&mut out, &self.blocked_url);
+        if let Some(destination) = &self.destination {
+            out.push_str(r#","destination":"#);
+            push_json_string(&mut out, destination);
+        }
+        out.push_str(r#","disposition":"#);
+        push_json_string(&mut out, self.disposition.as_str());
+        out.push('}');
+        out
+    }
+}
+
+/// Navigation breakage report subtype inside a `type: "coop"` report body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoopReportType {
+    /// Sent to the outgoing document's COOP reporting endpoint.
+    NavigationFromResponse,
+    /// Sent to the incoming document's COOP reporting endpoint.
+    NavigationToResponse,
+}
+
+impl CoopReportType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NavigationFromResponse => "navigation-from-response",
+            Self::NavigationToResponse => "navigation-to-response",
+        }
+    }
+}
+
+/// Structured fields of a `type: "coop"` navigation report body (HTML COOP
+/// reporting / Chromium's `CrossOriginOpenerPolicyReporter`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoopNavigationReportFields {
+    pub report_type: CoopReportType,
+    pub disposition: ReportDisposition,
+    pub effective_policy: String,
+    /// Present (`Some`) on `navigation-from-response` reports.
+    pub next_response_url: Option<String>,
+    /// Present (`Some`) on `navigation-to-response` reports.
+    pub previous_response_url: Option<String>,
+    /// Present (`Some`) on `navigation-to-response` reports.
+    pub referrer: Option<String>,
+}
+
+impl CoopNavigationReportFields {
+    /// Serializes this COOP navigation report body as a JSON object for
+    /// Reporting API `application/reports+json` delivery.
+    #[must_use]
+    pub fn to_reporting_api_json(&self) -> String {
+        let mut out = String::with_capacity(160);
+        out.push_str(r#"{"disposition":"#);
+        push_json_string(&mut out, self.disposition.as_str());
+        out.push_str(r#","effectivePolicy":"#);
+        push_json_string(&mut out, &self.effective_policy);
+        if let Some(next_url) = &self.next_response_url {
+            out.push_str(r#","nextResponseURL":"#);
+            push_json_string(&mut out, next_url);
+        }
+        if let Some(prev_url) = &self.previous_response_url {
+            out.push_str(r#","previousResponseURL":"#);
+            push_json_string(&mut out, prev_url);
+        }
+        if let Some(referrer) = &self.referrer {
+            out.push_str(r#","referrer":"#);
+            push_json_string(&mut out, referrer);
+        }
+        out.push_str(r#","type":"#);
+        push_json_string(&mut out, self.report_type.as_str());
+        out.push('}');
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn https(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn serializes_coep_and_coop_report_bodies() {
+        let corp = CoepReportFields {
+            report_type: CoepReportType::Corp,
+            blocked_url: "https://other.test/a.js".to_owned(),
+            destination: Some("script".to_owned()),
+            disposition: ReportDisposition::Reporting,
+        };
+        assert_eq!(
+            corp.to_reporting_api_json(),
+            r#"{"type":"corp","blockedURL":"https://other.test/a.js","destination":"script","disposition":"reporting"}"#
+        );
+
+        let nav = CoepReportFields {
+            report_type: CoepReportType::Navigation,
+            blocked_url: "https://other.test/frame.html".to_owned(),
+            destination: None,
+            disposition: ReportDisposition::Enforce,
+        };
+        assert_eq!(
+            nav.to_reporting_api_json(),
+            r#"{"type":"navigation","blockedURL":"https://other.test/frame.html","disposition":"enforce"}"#
+        );
+
+        let coop_from = CoopNavigationReportFields {
+            report_type: CoopReportType::NavigationFromResponse,
+            disposition: ReportDisposition::Enforce,
+            effective_policy: "same-origin-allow-popups".to_owned(),
+            next_response_url: Some("https://next.test/p".to_owned()),
+            previous_response_url: None,
+            referrer: None,
+        };
+        assert_eq!(
+            coop_from.to_reporting_api_json(),
+            r#"{"disposition":"enforce","effectivePolicy":"same-origin-allow-popups","nextResponseURL":"https://next.test/p","type":"navigation-from-response"}"#
+        );
+
+        let coop_to = CoopNavigationReportFields {
+            report_type: CoopReportType::NavigationToResponse,
+            disposition: ReportDisposition::Reporting,
+            effective_policy: "same-origin-plus-coep".to_owned(),
+            next_response_url: None,
+            previous_response_url: Some(String::new()),
+            referrer: Some("https://opener.test/".to_owned()),
+        };
+        assert_eq!(
+            coop_to.to_reporting_api_json(),
+            r#"{"disposition":"reporting","effectivePolicy":"same-origin-plus-coep","previousResponseURL":"","referrer":"https://opener.test/","type":"navigation-to-response"}"#
+        );
     }
 
     #[test]
@@ -315,6 +528,24 @@ mod tests {
         assert_eq!(
             strip_url_for_reporting(&https("wss://example.test/socket")),
             "wss"
+        );
+        assert_eq!(
+            sanitize_coep_blocked_url(&https(
+                "https://user:pass@example.test:8443/path/page.html?a=1#frag"
+            )),
+            "https://example.test:8443/path/page.html?a=1"
+        );
+        assert_eq!(
+            sanitize_coep_blocked_url_str("about:blank#frag"),
+            "about:blank"
+        );
+        assert_eq!(
+            sanitize_coep_blocked_url_str("data:text/html,%3Cscript%3E#frag"),
+            "data:text/html,%3Cscript%3E"
+        );
+        assert_eq!(
+            sanitize_coep_blocked_url_str("blob:https://example.test/uuid#frag"),
+            "blob:https://example.test/uuid"
         );
     }
 }

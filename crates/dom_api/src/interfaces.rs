@@ -19,38 +19,39 @@ use crate::typed::{
     BodyPromiseArrayBuffer, BodyPromiseBlob, BodyPromiseFormData, BodyPromiseJson,
     BodyPromiseString, BodyPromiseUint8Array, BroadcastChannelObject, BroadcastMessage,
     BufferSource, ByteString, CanvasImageSource, CanvasStyleValue, ClipboardEventObject,
-    CloneValue, Cloned, CloseEventObject, CompositionEventObject, ConfidenceObject,
-    ContainerConditions, CryptoAlgorithmName, CryptoCipherAlgorithm, CryptoDeriveAlgorithm,
-    CryptoDerivedKeyAlgorithm, CryptoGenerateAlgorithm, CryptoImportAlgorithm, CryptoKeyAlgorithm,
-    CryptoKeyDataArg, CryptoKeyUsages, CryptoKeyUsagesArg, CryptoSignAlgorithm,
-    CryptoWrapAlgorithm, CspViolationReportBodyObject, CustomElementConstructor, CustomEventObject,
-    DataTransferObject, DictOrBool, DictionaryOut, Doubles, EffectOptions, ElementLocalName,
-    EmptyStringDefault, EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail,
-    ErrorEventObject, EventHandler, EventOrUndefined, EventSourceObject, FetchPromise,
-    FetchRequestInit, FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble,
-    FocusEventObject, FontFaceListArg, FontFaceSetLoadEventObject, FontFaceSetObject,
-    FontFaceSourceArg, FormControlsCollectionObject, FormDataEntryValue, FormDataEntryValues,
-    FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray, FrozenStrings,
-    GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs, HeadersMember,
-    Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource, IdbCursorUpdateInput,
-    IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject, IdbDatabasesPromise, IdbDomError,
-    IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet,
-    IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16,
-    IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg, IdbRequestObject,
-    IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject, IdbUtf16,
-    IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource, InputEventObject,
-    IntersectionObserverCallback, IntersectionObserverEntryInitArg, IntersectionObserverInitArg,
-    IsNull, JsonData, KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne,
-    LongDefaultOne, MeasureStart, MediaQueryListEventObject, MediaQueryListObject,
-    MessageEventObject, MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject,
-    MutationCallback, Names, NamespaceObject, NavigationTimingObject, NetworkInformationObject,
-    NewElement, NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
-    NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
-    NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
-    OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
-    OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
-    OptionalInterface, OptionalNullableU32, OptionalPath2dOrString, OptionalString,
-    OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
+    CloneValue, Cloned, CloseEventObject, CoepReportBodyObject, CompositionEventObject,
+    ConfidenceObject, ContainerConditions, CryptoAlgorithmName, CryptoCipherAlgorithm,
+    CryptoDeriveAlgorithm, CryptoDerivedKeyAlgorithm, CryptoGenerateAlgorithm,
+    CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg, CryptoKeyUsages,
+    CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm, CspViolationReportBodyObject,
+    CustomElementConstructor, CustomEventObject, DataTransferObject, DictOrBool, DictionaryOut,
+    Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32,
+    EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined,
+    EventSourceObject, FetchPromise, FetchRequestInit, FetchResponseInit, FileObject,
+    FileReaderObject, FilledView, FiniteDouble, FocusEventObject, FontFaceListArg,
+    FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject,
+    FormDataEntryValue, FormDataEntryValues, FormDataEventObject, FormDataObject,
+    FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement,
+    HashChangeEventObject, HeaderPairs, HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey,
+    IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject,
+    IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64,
+    IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject,
+    IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32,
+    IdbReqKeyPathArg, IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames,
+    IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback,
+    ImageBitmapSource, InputEventObject, IntersectionObserverCallback,
+    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
+    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
+    MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
+    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
+    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
+    NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
+    NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap, NullableNumber,
+    NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
+    OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
+    OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16, OptionalInterface,
+    OptionalNullableU32, OptionalPath2dOrString, OptionalString, OptionalTimingArg,
+    OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
     PendingOrResolvedUndefined, PendingPromise, PendingPromiseOfBool, PendingPromiseOfUndefined,
     PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
@@ -6893,6 +6894,15 @@ crate::declare! {
         attribute statusCode: u16, get = reporting::csp_status_code;
         attribute lineNumber: NullableU32, get = reporting::csp_line_number;
         attribute columnNumber: NullableU32, get = reporting::csp_column_number;
+    }
+
+    #[no_interface_object]
+    #[exposed(Window, Worker)]
+    interface COEPReportBody : ReportBody [type = CoepReportBodyObject] {
+        attribute r#type: DomString, get = reporting::coep_type;
+        attribute blockedURL: DomString, get = reporting::coep_blocked_url;
+        attribute destination: Option<DomString>, get = reporting::coep_destination;
+        attribute disposition: DomString, get = reporting::coep_disposition;
     }
 
     #[no_interface_object]

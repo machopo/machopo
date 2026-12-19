@@ -32,7 +32,8 @@ use crate::port_router::PortRouting;
 use crate::render_process_host::{
     LoaderParams, RedirectCsp, RenderProcessHost, RendererId, RendererLauncher, is_blob_url,
     opaque_context, origin_lock, resolve_worker_content_security_policies,
-    resolve_worker_embedder_policy, resolve_worker_referrer_policy, wire_violations,
+    resolve_worker_embedder_policy_full, resolve_worker_referrer_policy,
+    strip_url_for_reporting_str, wire_violations,
 };
 use crate::site_info::SiteInfo;
 use crate::site_instance::WorkerHostPool;
@@ -416,6 +417,7 @@ impl SharedWorkerService {
                     client_hints,
                     top_frame: None,
                     redirect_check,
+                    coep_reporting: None,
                 },
                 AtRedirects::Follow,
                 script_client,
@@ -495,12 +497,13 @@ impl SharedWorkerService {
             fail_all(self, pending);
             return;
         };
-        let embedder_policy = resolve_worker_embedder_policy(
+        let embedder_policy_full = resolve_worker_embedder_policy_full(
             &response.head.url,
             &response.head.headers,
             &owner_params.policy_container,
             blob_maker.as_ref(),
         );
+        let embedder_policy = embedder_policy_full.value;
         let referrer_policy = resolve_worker_referrer_policy(
             &response.head.url,
             &response.head.headers,
@@ -632,15 +635,25 @@ impl SharedWorkerService {
             // counted under its own (Chromium's worker factories make one).
             top_frame: net::TopFrameId::unique(),
             reporting_source,
+            document_url: strip_url_for_reporting_str(&response.head.url),
+            reporting_target: Some((
+                None,
+                protocol::reporting::ReportTarget::Worker(WorkerToken::Shared(token)),
+            )),
             origin: worker_origin.clone(),
             storage_key: worker_storage_key,
             trusted: worker_trusted,
             policy_container: net::policy_container::PolicyContainer {
                 embedder_policy,
+                embedder_policy_report_only: embedder_policy_full.report_only_value,
+                embedder_policy_reporting_endpoint: embedder_policy_full.reporting_endpoint,
+                embedder_policy_report_only_reporting_endpoint: embedder_policy_full
+                    .report_only_reporting_endpoint,
                 referrer_policy,
                 is_web_secure_context: worker_is_secure_context,
                 content_security_policies,
                 opener_policy: owner_params.policy_container.opener_policy,
+                ..Default::default()
             },
             isolation: worker_isolation,
         };
@@ -1431,6 +1444,8 @@ mod tests {
                 .register_loader(LoaderParams {
                     top_frame: net::TopFrameId::unique(),
                     reporting_source: None,
+                    document_url: String::new(),
+                    reporting_target: None,
                     permissions_policy: Arc::new(site::PermissionsPolicy::create_from_parent(
                         None,
                         &[],
@@ -1449,6 +1464,7 @@ mod tests {
                         referrer_policy: protocol::network::ReferrerPolicy::Default,
                         is_web_secure_context,
                         content_security_policies: Arc::default(),
+                        ..Default::default()
                     },
                     isolation,
                 })

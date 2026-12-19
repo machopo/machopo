@@ -16,8 +16,20 @@ pub struct PolicyContainer {
     /// Its `Cross-Origin-Opener-Policy`: a top-level document's (a child
     /// frame's document has none, whatever it says).
     pub opener_policy: CrossOriginOpenerPolicy,
+    /// Its `Cross-Origin-Opener-Policy-Report-Only`: a top-level document's.
+    pub opener_policy_report_only: CrossOriginOpenerPolicy,
+    /// Parsed `report-to` endpoint on `Cross-Origin-Opener-Policy`.
+    pub opener_policy_reporting_endpoint: Option<String>,
+    /// Parsed `report-to` endpoint on `Cross-Origin-Opener-Policy-Report-Only`.
+    pub opener_policy_report_only_reporting_endpoint: Option<String>,
     /// Its `Cross-Origin-Embedder-Policy`: a secure context's response's.
     pub embedder_policy: CrossOriginEmbedderPolicy,
+    /// Its `Cross-Origin-Embedder-Policy-Report-Only`: a secure context's response's.
+    pub embedder_policy_report_only: CrossOriginEmbedderPolicy,
+    /// Parsed `report-to` endpoint on `Cross-Origin-Embedder-Policy`.
+    pub embedder_policy_reporting_endpoint: Option<String>,
+    /// Parsed `report-to` endpoint on `Cross-Origin-Embedder-Policy-Report-Only`.
+    pub embedder_policy_report_only_reporting_endpoint: Option<String>,
     /// Its `Referrer-Policy` (Chromium's `PolicyContainerPolicies::
     /// referrer_policy`). [`ReferrerPolicy::Default`] resolves to
     /// `strict-origin-when-cross-origin` when computing a `Referer`.

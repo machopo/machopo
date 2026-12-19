@@ -107,6 +107,7 @@ impl SiteInstance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HostedLocalRoot {
     local_root: LocalFrameToken,
+    browsing_instance: BrowsingInstanceId,
     tab: TabId,
     node: FrameTreeNodeId,
 }
@@ -411,6 +412,7 @@ impl RenderProcessHosts {
                 site_instances: vec![Rc::downgrade(&instance)],
                 local_roots: vec![HostedLocalRoot {
                     local_root,
+                    browsing_instance,
                     tab,
                     node,
                 }],
@@ -922,6 +924,7 @@ impl RenderProcessHosts {
         }
         hosted.local_roots.push(HostedLocalRoot {
             local_root,
+            browsing_instance: instance.browsing_instance,
             tab,
             node,
         });
@@ -1122,6 +1125,22 @@ impl RenderProcessHosts {
         local_root: LocalFrameToken,
     ) -> Option<RenderProcessHost> {
         self.release_local_root_swapping(instance, local_root, None)
+    }
+
+    /// Whether `browsing_instance` currently hosts at least one active local
+    /// root belonging to a tab other than `tab` (HTML's browsing context
+    /// group size > 1 for COOP navigation reporting).
+    pub(crate) fn has_other_tabs_in_browsing_instance(
+        &self,
+        browsing_instance: BrowsingInstanceId,
+        tab: TabId,
+    ) -> bool {
+        self.hosts.values().any(|hosted| {
+            hosted
+                .local_roots
+                .iter()
+                .any(|entry| entry.browsing_instance == browsing_instance && entry.tab != tab)
+        })
     }
 
     /// Whether `instance`'s renderer hosts a local root other than

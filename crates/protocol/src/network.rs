@@ -41,6 +41,24 @@ impl RequestDestination {
     pub const fn allows_cross_origin_referrer(self) -> bool {
         matches!(self, Self::Style | Self::Image | Self::Font | Self::Script)
     }
+
+    /// Fetch request destination string for COEP `corp` reports (unlike
+    /// `Sec-Fetch-Dest`, Fetch's empty destination serializes as `""`).
+    #[must_use]
+    pub const fn as_report_str(self) -> &'static str {
+        match self {
+            Self::Document => "document",
+            Self::Iframe => "iframe",
+            Self::Style => "style",
+            Self::Image => "image",
+            Self::Font => "font",
+            Self::Script => "script",
+            Self::Worker => "worker",
+            Self::SharedWorker => "sharedworker",
+            Self::Report => "report",
+            Self::Empty => "",
+        }
+    }
 }
 
 /// What a redirect does to a request (`network::mojom::RedirectMode`,

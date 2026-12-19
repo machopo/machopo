@@ -8,7 +8,9 @@ use dom_api::{
     ClassicScript, EngineSettings, ScriptEngine, WorkerEngine, WorkerGlobalHost, WorkerGlobalParams,
 };
 use protocol::BoundedString;
-use protocol::reporting::{WireCspViolationBody, WireDeliveredReport, WireReportBody};
+use protocol::reporting::{
+    WireCoepReportBody, WireCspViolationBody, WireDeliveredReport, WireReportBody,
+};
 
 use crate::history::Page;
 
@@ -251,6 +253,8 @@ fn reporting_observer_works_in_dedicated_worker() {
         muted: false,
         use_credentials: false,
         referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
     });
     assert_eq!(outcome, dom_api::ScriptRunOutcome::Ran);
     worker.deliver_report(&WireDeliveredReport {
@@ -321,19 +325,24 @@ fn csp_violation_delivers_report_body_without_observer_dedup_and_dedups_network_
     // Trigger two identical blocked URLs and one distinct blocked URL.
     page.page.engine.dom_mut().mutate(|cx| {
         let doc = page.document.get(cx.gc);
+        let ctx = dom::CspContext::document(doc);
+        let meta = site::csp::FetchMetadata::default();
         assert!(!cx.csp_allows_request(
-            doc,
+            ctx,
             site::csp::RequestDestination::Image,
+            &meta,
             "https://evil.test/a.png#frag"
         ));
         assert!(!cx.csp_allows_request(
-            doc,
+            ctx,
             site::csp::RequestDestination::Image,
+            &meta,
             "https://evil.test/a.png#other"
         ));
         assert!(!cx.csp_allows_request(
-            doc,
+            ctx,
             site::csp::RequestDestination::Image,
+            &meta,
             "https://evil.test/b.png"
         ));
     });
@@ -400,14 +409,87 @@ fn csp_violation_delivers_report_body_without_observer_dedup_and_dedups_network_
     );
 }
 
+#[test]
+fn coep_report_body_exposes_attributes_omits_optional_destination_and_hides_constructor() {
+    let mut page = ReportingPage::new("https://example.test/coep.html");
+    assert_eq!(page.eval("typeof COEPReportBody"), "undefined");
+
+    page.eval(
+        "var seen = []; \
+         var obs = new ReportingObserver(rs => { \
+             for (const r of rs) { \
+                 seen.push({ \
+                     type: r.type, \
+                     url: r.url, \
+                     bodyType: r.body.type, \
+                     blockedURL: r.body.blockedURL, \
+                     destination: r.body.destination, \
+                     disposition: r.body.disposition, \
+                     json: JSON.stringify(r.toJSON()), \
+                     bodyJson: JSON.stringify(r.body), \
+                 }); \
+             } \
+         }, { types: ['coep'] }); \
+         obs.observe(); 0",
+    );
+
+    let corp = site::reporting::CoepReportFields {
+        report_type: site::reporting::CoepReportType::Corp,
+        blocked_url: "https://other.test/script.js".to_owned(),
+        destination: Some("script".to_owned()),
+        disposition: site::reporting::ReportDisposition::Reporting,
+    };
+    let nav = site::reporting::CoepReportFields {
+        report_type: site::reporting::CoepReportType::Navigation,
+        blocked_url: "https://other.test/child.html".to_owned(),
+        destination: None,
+        disposition: site::reporting::ReportDisposition::Enforce,
+    };
+    for fields in [&corp, &nav] {
+        let wire = WireDeliveredReport {
+            report_type: BoundedString::try_new("coep").expect("bounded"),
+            url: BoundedString::try_new("https://example.test/coep.html").expect("bounded"),
+            body: WireReportBody::Coep(Box::new(WireCoepReportBody::from_fields(fields))),
+        };
+        page.page.engine.dom_mut().mutate(|cx| {
+            let window = cx.window_of(page.document.get(cx.gc)).expect("window");
+            let context = cx.window_context(window);
+            dom_api::reporting::deliver_report_to_context(cx, context, &wire);
+        });
+    }
+    page.run_all_due_tasks();
+
+    assert_eq!(page.eval("seen.length"), "2");
+    assert_eq!(
+        page.eval(
+            "[seen[0].type, seen[0].url, seen[0].bodyType, seen[0].blockedURL, seen[0].destination, seen[0].disposition].join('|')"
+        ),
+        "coep|https://example.test/coep.html|corp|https://other.test/script.js|script|reporting"
+    );
+    assert_eq!(
+        page.eval("seen[0].bodyJson"),
+        r#"{"type":"corp","blockedURL":"https://other.test/script.js","destination":"script","disposition":"reporting"}"#
+    );
+    assert_eq!(
+        page.eval(
+            "[seen[1].type, seen[1].bodyType, seen[1].blockedURL, seen[1].destination === null, seen[1].disposition].join('|')"
+        ),
+        "coep|navigation|https://other.test/child.html|true|enforce"
+    );
+    assert_eq!(
+        page.eval("seen[1].bodyJson"),
+        r#"{"type":"navigation","blockedURL":"https://other.test/child.html","disposition":"enforce"}"#
+    );
+}
+
 struct NoopWorkerHost;
 
 impl WorkerGlobalHost for NoopWorkerHost {
     fn post_to_owner(&self, _message: dom::SerializedMessage) {}
     fn close(&self) {}
     fn report_error(&self, _error: dom_api::WorkerError) {}
-    fn fetch_script(&self, _url: &url::Url) -> Option<dom_api::ImportedScript> {
-        None
+    fn fetch_script(&self, _url: &url::Url) -> dom_api::FetchedScript {
+        None.into()
     }
     fn start_fetch(&self, _request: &dom::FetchRequest) {}
     fn cancel_fetch(&self, _id: u64) {}

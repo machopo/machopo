@@ -26,20 +26,41 @@ pub enum CrossOriginOpenerPolicy {
     NoopenerAllowPopups,
 }
 
-/// The `Cross-Origin-Opener-Policy` of a response with `headers` (names
-/// lowercase), as Chromium's `ParseCrossOriginOpenerPolicy` reads it: a
-/// structured field item that is one of the four tokens, its parameters
-/// ignored (`report-to` among them: no reporting); any other is none
-/// (`unsafe-none`). Several headers are their values joined with `", "`
-/// (as Chromium's `GetNormalizedHeader` has them), which is a list, not an
-/// item: none. `Cross-Origin-Opener-Policy-Report-Only` isn't read.
-pub fn parse(headers: &[(String, String)]) -> CrossOriginOpenerPolicy {
+impl CrossOriginOpenerPolicy {
+    /// Wire `effectivePolicy` string used in COOP Reporting API reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsafeNone => "unsafe-none",
+            Self::SameOriginAllowPopups => "same-origin-allow-popups",
+            Self::SameOrigin => "same-origin",
+            Self::SameOriginPlusCoep => "same-origin-plus-coep",
+            Self::NoopenerAllowPopups => "noopener-allow-popups",
+        }
+    }
+}
+
+/// Parsed `Cross-Origin-Opener-Policy` and
+/// `Cross-Origin-Opener-Policy-Report-Only` headers for one top-level response
+/// (Chromium's `network::CrossOriginOpenerPolicy`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpenerPolicy {
+    pub value: CrossOriginOpenerPolicy,
+    pub reporting_endpoint: Option<String>,
+    pub report_only_value: CrossOriginOpenerPolicy,
+    pub report_only_reporting_endpoint: Option<String>,
+}
+
+fn parse_header_with_endpoint(
+    headers: &[(String, String)],
+    header_name: &str,
+) -> (CrossOriginOpenerPolicy, Option<String>) {
     let mut values = headers
         .iter()
-        .filter(|(name, _)| name == "cross-origin-opener-policy")
+        .filter(|(name, _)| name == header_name)
         .map(|(_, value)| value.as_str());
     let Some(first) = values.next() else {
-        return CrossOriginOpenerPolicy::UnsafeNone;
+        return (CrossOriginOpenerPolicy::UnsafeNone, None);
     };
     let joined;
     let value = match values.next() {
@@ -54,39 +75,78 @@ pub fn parse(headers: &[(String, String)]) -> CrossOriginOpenerPolicy {
         }
     };
     let Ok(item) = sfv::Parser::new(value).parse::<sfv::Item>() else {
-        return CrossOriginOpenerPolicy::UnsafeNone;
+        return (CrossOriginOpenerPolicy::UnsafeNone, None);
     };
-    match item.bare_item.as_token().map(|token| token.as_str()) {
+    let policy = match item.bare_item.as_token().map(|token| token.as_str()) {
+        Some("unsafe-none") => CrossOriginOpenerPolicy::UnsafeNone,
         Some("same-origin") => CrossOriginOpenerPolicy::SameOrigin,
         Some("same-origin-allow-popups") => CrossOriginOpenerPolicy::SameOriginAllowPopups,
         Some("noopener-allow-popups") => CrossOriginOpenerPolicy::NoopenerAllowPopups,
-        _ => CrossOriginOpenerPolicy::UnsafeNone,
+        _ => return (CrossOriginOpenerPolicy::UnsafeNone, None),
+    };
+    let endpoint = item
+        .params
+        .get("report-to")
+        .and_then(|param| param.as_string())
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty() && s.len() <= site::reporting::MAX_ENDPOINT_NAME_BYTES)
+        .map(str::to_owned);
+    (policy, endpoint)
+}
+
+/// Parses both `Cross-Origin-Opener-Policy` and
+/// `Cross-Origin-Opener-Policy-Report-Only` (including their `report-to="..."`
+/// String parameters) from `headers` (names lowercase).
+#[must_use]
+pub fn parse_full(headers: &[(String, String)]) -> OpenerPolicy {
+    let (value, reporting_endpoint) =
+        parse_header_with_endpoint(headers, "cross-origin-opener-policy");
+    let (report_only_value, report_only_reporting_endpoint) =
+        parse_header_with_endpoint(headers, "cross-origin-opener-policy-report-only");
+    OpenerPolicy {
+        value,
+        reporting_endpoint,
+        report_only_value,
+        report_only_reporting_endpoint,
     }
 }
 
-/// The policy a top-level document from the response at `url` with
-/// `headers` has: its header's if `url` is a secure context's (potentially
-/// trustworthy), else none (HTML's "obtain an opener policy": "If
-/// reservedEnvironment is a non-secure context, then return
-/// "unsafe-none""; Chromium's `SanitizeCoopHeaders`); `same-origin` with
-/// the response's embedder policy compatible with cross-origin isolation
-/// is `same-origin-plus-COEP` (Chromium's `AugmentCoopWithCoep`, as the
-/// network service parses a response's headers, a redirect's too). A child
-/// frame's document has none whatever it says: that is its caller's to
-/// know.
-pub fn of_response(url: &Url, headers: &[(String, String)]) -> CrossOriginOpenerPolicy {
+/// The enforced `Cross-Origin-Opener-Policy` of a response with `headers`
+/// (names lowercase).
+pub fn parse(headers: &[(String, String)]) -> CrossOriginOpenerPolicy {
+    parse_header_with_endpoint(headers, "cross-origin-opener-policy").0
+}
+
+/// Full enforce and report-only opener policy of a top-level response at `url`
+/// with `headers` (Chromium's `SanitizeCoopHeaders` + `AugmentCoopWithCoep`):
+/// enforced `same-origin` upgrades to `same-origin-plus-coep` when enforced
+/// COEP is compatible with cross-origin isolation; report-only `same-origin`
+/// upgrades when either enforced or report-only COEP is compatible.
+#[must_use]
+pub fn of_response_full(url: &Url, headers: &[(String, String)]) -> OpenerPolicy {
     if !crate::cookies::is_potentially_trustworthy(url) {
-        return CrossOriginOpenerPolicy::UnsafeNone;
+        return OpenerPolicy::default();
     }
-    match parse(headers) {
-        CrossOriginOpenerPolicy::SameOrigin
-            if crate::cross_origin_embedder_policy::parse(headers)
-                .compatible_with_cross_origin_isolation() =>
-        {
-            CrossOriginOpenerPolicy::SameOriginPlusCoep
-        }
-        policy => policy,
+    let mut parsed = parse_full(headers);
+    let coep = crate::cross_origin_embedder_policy::parse_full(headers);
+    let enforce_coi = coep.value.compatible_with_cross_origin_isolation();
+    let report_only_coi = enforce_coi
+        || coep
+            .report_only_value
+            .compatible_with_cross_origin_isolation();
+    if parsed.value == CrossOriginOpenerPolicy::SameOrigin && enforce_coi {
+        parsed.value = CrossOriginOpenerPolicy::SameOriginPlusCoep;
     }
+    if parsed.report_only_value == CrossOriginOpenerPolicy::SameOrigin && report_only_coi {
+        parsed.report_only_value = CrossOriginOpenerPolicy::SameOriginPlusCoep;
+    }
+    parsed
+}
+
+/// The enforced policy a top-level document from the response at `url` with
+/// `headers` has.
+pub fn of_response(url: &Url, headers: &[(String, String)]) -> CrossOriginOpenerPolicy {
+    of_response_full(url, headers).value
 }
 
 #[cfg(test)]
@@ -247,5 +307,37 @@ mod tests {
                 "{insecure}"
             );
         }
+    }
+
+    #[test]
+    fn report_only_report_to_and_coep_report_only_augmentation() {
+        let secure = Url::parse("https://a.example/").unwrap();
+        let headers = vec![
+            (
+                "cross-origin-opener-policy".to_owned(),
+                r#"unsafe-none; report-to="ep""#.to_owned(),
+            ),
+            (
+                "cross-origin-opener-policy-report-only".to_owned(),
+                r#"same-origin; report-to="ro-ep""#.to_owned(),
+            ),
+            (
+                "cross-origin-embedder-policy-report-only".to_owned(),
+                "require-corp".to_owned(),
+            ),
+        ];
+        let parsed = of_response_full(&secure, &headers);
+        assert_eq!(parsed.value, CrossOriginOpenerPolicy::UnsafeNone);
+        assert_eq!(parsed.reporting_endpoint.as_deref(), Some("ep"));
+        assert_eq!(
+            parsed.report_only_value,
+            CrossOriginOpenerPolicy::SameOriginPlusCoep
+        );
+        assert_eq!(
+            parsed.report_only_reporting_endpoint.as_deref(),
+            Some("ro-ep")
+        );
+        assert_eq!(parsed.value.as_str(), "unsafe-none");
+        assert_eq!(parsed.report_only_value.as_str(), "same-origin-plus-coep");
     }
 }

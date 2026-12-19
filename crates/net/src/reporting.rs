@@ -74,6 +74,23 @@ pub struct QueuedReport {
     pub body_json: String,
 }
 
+/// Browser-internal COEP CORP reporting metadata attached to a subresource
+/// load via [`crate::LoadOptions`] (never serialized over IPC).
+///
+/// Only populated when the requesting document or worker carries a non-default
+/// enforced or report-only COEP policy; `None` on non-COEP pages.
+pub struct CoepReportingContext {
+    pub report_only_value: CrossOriginEmbedderPolicy,
+    pub reporting_source: Option<ReportingSourceId>,
+    pub enforce_endpoint: Option<String>,
+    pub report_only_endpoint: Option<String>,
+    /// Stripped document or worker URL (`report.url`).
+    pub context_url: String,
+    /// Optional callback invoked on the `NetworkService` thread to forward a
+    /// `COEPReportBody` to the requesting context's `ReportingObserver`s.
+    pub on_report: Option<Arc<dyn Fn(site::reporting::CoepReportFields) + Send + Sync>>,
+}
+
 /// One-shot legacy CSP `report-uri` POST request dispatched directly from the
 /// browser process (for example, `frame-ancestors` violations where a blocked
 /// child document never commits in a renderer).
@@ -107,6 +124,10 @@ pub(crate) enum ReportingInternalEvent {
         attempt: u8,
         reports: Vec<PendingReport>,
         outcome: UploadOutcome,
+    },
+    QueueReport {
+        source_id: ReportingSourceId,
+        report: QueuedReport,
     },
     ClearStorageKey(StorageKey),
 }
@@ -197,7 +218,7 @@ impl ReportingService {
         }
     }
 
-    pub(crate) fn handle_internal(&mut self, event: ReportingInternalEvent) {
+    pub(crate) fn handle_internal(&mut self, event: ReportingInternalEvent, deps: &UploadDeps) {
         match event {
             ReportingInternalEvent::UploadFinished {
                 source_id,
@@ -206,6 +227,9 @@ impl ReportingService {
                 reports,
                 outcome,
             } => self.on_upload_finished(source_id, &endpoint, attempt, reports, outcome),
+            ReportingInternalEvent::QueueReport { source_id, report } => {
+                self.queue_report(source_id, report, deps);
+            }
             ReportingInternalEvent::ClearStorageKey(storage_key) => {
                 self.clear_for_storage_key(&storage_key);
             }
@@ -610,9 +634,10 @@ async fn send_batch_request(
         &deps.clear_site_data_delegate,
         &deps.internal_tx,
         &client_hints,
+        None,
         &request,
         upload_body,
-        None,
+        crate::Redirects::follow(),
     )
     .await
     {
@@ -660,9 +685,10 @@ fn spawn_csp_report_uri(req: CspReportUriRequest, deps: UploadDeps) {
             &deps.clear_site_data_delegate,
             &deps.internal_tx,
             &client_hints,
+            None,
             &request,
             upload_body,
-            None,
+            crate::Redirects::follow(),
         )
         .await
         {

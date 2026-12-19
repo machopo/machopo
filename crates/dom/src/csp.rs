@@ -451,7 +451,8 @@ impl<'gc> Cx<'_, 'gc> {
                 });
                 let context = self.worker_global_context(global);
                 self.push_context_task(context, crate::window::SECURITY_POLICY_VIOLATION, 0);
-                let base_url = matches!(url.scheme(), "http" | "https").then(|| url.as_str().to_owned());
+                let base_url =
+                    matches!(url.scheme(), "http" | "https").then(|| url.as_str().to_owned());
                 let origin = self.worker_global_origin(global).ascii_serialization();
                 (
                     context,

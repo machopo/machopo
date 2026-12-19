@@ -695,3 +695,192 @@ fn a_navigation_the_browser_starts_to_another_site_swaps() {
 
     tab.shutdown(&mut tabs.hosts);
 }
+
+/// End-to-end COOP navigation reporting: verifies enforced + report-only
+/// four-report delivery (including COEP-RO augmentation of COOP-RO), redirect
+/// hop `navigation-to-response` + `navigation-from-response` delivery, and
+/// suppression when a browsing context group holds only a single window.
+#[test]
+fn coop_navigation_reports_deliver_for_enforce_report_only_and_redirect_hops() {
+    let other = server(&[
+        (
+            "/popup",
+            ServerRoute::ok("text/html", "<p>popup</p>")
+                .with_header(
+                    "Cross-Origin-Opener-Policy",
+                    r#"same-origin-allow-popups; report-to="pop-ep""#,
+                )
+                .with_header("Cross-Origin-Embedder-Policy", "require-corp")
+                .with_header(
+                    "Cross-Origin-Opener-Policy-Report-Only",
+                    r#"same-origin; report-to="pop-ro""#,
+                )
+                .with_header(
+                    "Reporting-Endpoints",
+                    r#"pop-ep="/pop-ep", pop-ro="/pop-ro""#,
+                ),
+        ),
+        ("/pop-ep", ServerRoute::ok("text/plain", "ok")),
+        ("/pop-ro", ServerRoute::ok("text/plain", "ok")),
+        ("/hop-ep", ServerRoute::ok("text/plain", "ok")),
+        ("/plain", ServerRoute::ok("text/html", "<p>plain</p>")),
+    ]);
+    let main_server = server(&[
+        (
+            "/opener",
+            ServerRoute::ok("text/html", "<p>opener</p>")
+                .with_header(
+                    "Cross-Origin-Opener-Policy",
+                    r#"same-origin-allow-popups; report-to="op-ep""#,
+                )
+                .with_header(
+                    "Cross-Origin-Opener-Policy-Report-Only",
+                    r#"same-origin; report-to="op-ro""#,
+                )
+                .with_header("Cross-Origin-Embedder-Policy-Report-Only", "require-corp")
+                .with_header("Referrer-Policy", "origin")
+                .with_header("Reporting-Endpoints", r#"op-ep="/op-ep", op-ro="/op-ro""#),
+        ),
+        ("/final", ServerRoute::ok("text/html", "<p>final</p>")),
+        (
+            "/alone",
+            ServerRoute::ok("text/html", "<p>alone</p>")
+                .with_header(
+                    "Cross-Origin-Opener-Policy",
+                    r#"same-origin; report-to="alone-ep""#,
+                )
+                .with_header("Reporting-Endpoints", r#"alone-ep="/alone-ep""#),
+        ),
+        ("/op-ep", ServerRoute::ok("text/plain", "ok")),
+        ("/op-ro", ServerRoute::ok("text/plain", "ok")),
+        ("/alone-ep", ServerRoute::ok("text/plain", "ok")),
+    ]);
+    let redir_target = main_server.url("/final");
+    let redirect_server = server(&[
+        (
+            "/hop",
+            ServerRoute::redirect(302, &redir_target)
+                .with_header(
+                    "Cross-Origin-Opener-Policy",
+                    r#"same-origin; report-to="hop-ep""#,
+                )
+                .with_header("Reporting-Endpoints", r#"hop-ep="/hop-ep""#),
+        ),
+        ("/hop-ep", ServerRoute::ok("text/plain", "ok")),
+    ]);
+
+    let partition = in_memory();
+    let mut tabs = Tabs::new();
+
+    // 1. Cross-origin popup with both enforced and report-only COOP -> 4 reports.
+    let mut opener = tabs.tab_in(0, partition.clone());
+    let opener_url = main_server.url("/opener");
+    tabs.load(0, &mut [&mut opener], &opener_url);
+    let root_token = opener.frame_tree().root_local_token();
+    let mut popup = tabs.popup(&mut opener, root_token, 1, "");
+    let popup_url = other.url("/popup").replace("127.0.0.1", "localhost");
+    tabs.load(1, &mut [&mut opener, &mut popup], &popup_url);
+
+    // 2. Redirect hop with COOP `same-origin` between `unsafe-none` opener and
+    //    `unsafe-none` final page -> hop receives both `to` and `from` reports.
+    let mut opener2 = tabs.tab_in(2, partition.clone());
+    let final_url = main_server.url("/final");
+    tabs.load(0, &mut [&mut opener2], &final_url);
+    let root2 = opener2.frame_tree().root_local_token();
+    let mut popup2 = tabs.popup(&mut opener2, root2, 3, "");
+    let hop_url = redirect_server
+        .url("/hop")
+        .replace("127.0.0.1", "localhost");
+    popup2.navigate(&mut tabs.hosts, hop_url);
+    pump_until(
+        &mut [&mut opener, &mut popup, &mut opener2, &mut popup2],
+        &mut tabs.hosts,
+        &tabs.events,
+        &|ts| committed(ts[3]) == Some(final_url.as_str()),
+    );
+
+    // 3. Single-tab BCG: navigating from COOP `same-origin` to cross-origin
+    //    `unsafe-none` emits zero reports because no other window is severed.
+    let mut alone = tabs.tab_in(4, partition);
+    tabs.load(0, &mut [&mut alone], &main_server.url("/alone"));
+    tabs.load(
+        0,
+        &mut [&mut alone],
+        &other.url("/plain").replace("127.0.0.1", "localhost"),
+    );
+
+    let collect = |srv: &net::test_server::TestServer, path: &str| -> Vec<serde_json::Value> {
+        srv.requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.target == path)
+            .flat_map(|r| {
+                serde_json::from_slice::<Vec<serde_json::Value>>(&r.body).unwrap_or_default()
+            })
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (op_ep, op_ro, pop_ep, pop_ro, hop_ep) = loop {
+        let a = collect(&main_server, "/op-ep");
+        let b = collect(&main_server, "/op-ro");
+        let c = collect(&other, "/pop-ep");
+        let d = collect(&other, "/pop-ro");
+        let e = collect(&redirect_server, "/hop-ep");
+        if !a.is_empty() && !b.is_empty() && !c.is_empty() && !d.is_empty() && e.len() >= 2 {
+            break (a, b, c, d, e);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for COOP reports: op_ep={a:?}, op_ro={b:?}, pop_ep={c:?}, pop_ro={d:?}, hop_ep={e:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    assert_eq!(op_ep[0]["type"], "coop");
+    assert_eq!(op_ep[0]["url"], opener_url);
+    assert_eq!(op_ep[0]["body"]["type"], "navigation-from-response");
+    assert_eq!(op_ep[0]["body"]["disposition"], "enforce");
+    assert_eq!(
+        op_ep[0]["body"]["effectivePolicy"],
+        "same-origin-allow-popups"
+    );
+
+    assert_eq!(op_ro[0]["body"]["type"], "navigation-from-response");
+    assert_eq!(op_ro[0]["body"]["disposition"], "reporting");
+    assert_eq!(op_ro[0]["body"]["effectivePolicy"], "same-origin-plus-coep");
+
+    assert_eq!(pop_ep[0]["url"], popup_url);
+    assert_eq!(pop_ep[0]["body"]["type"], "navigation-to-response");
+    assert_eq!(pop_ep[0]["body"]["disposition"], "enforce");
+    assert_eq!(
+        pop_ep[0]["body"]["effectivePolicy"],
+        "same-origin-allow-popups"
+    );
+    assert_eq!(pop_ep[0]["body"]["previousResponseURL"], "");
+
+    assert_eq!(pop_ro[0]["body"]["type"], "navigation-to-response");
+    assert_eq!(pop_ro[0]["body"]["disposition"], "reporting");
+    assert_eq!(
+        pop_ro[0]["body"]["effectivePolicy"],
+        "same-origin-plus-coep"
+    );
+
+    assert!(hop_ep.iter().any(|r| {
+        r["body"]["type"] == "navigation-to-response"
+            && r["body"]["disposition"] == "enforce"
+            && r["body"]["effectivePolicy"] == "same-origin"
+    }));
+    assert!(hop_ep.iter().any(|r| {
+        r["body"]["type"] == "navigation-from-response"
+            && r["body"]["disposition"] == "enforce"
+            && r["body"]["effectivePolicy"] == "same-origin"
+    }));
+
+    // Single-tab BCG must never emit COOP breakage reports.
+    assert!(collect(&main_server, "/alone-ep").is_empty());
+
+    alone.shutdown(&mut tabs.hosts);
+    popup2.shutdown(&mut tabs.hosts);
+    opener2.shutdown(&mut tabs.hosts);
+    popup.shutdown(&mut tabs.hosts);
+    opener.shutdown(&mut tabs.hosts);
+}

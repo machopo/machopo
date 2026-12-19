@@ -205,6 +205,7 @@ pub(crate) async fn load(
     >,
     reporting_internal: &tokio::sync::mpsc::Sender<crate::reporting::ReportingInternalEvent>,
     client_hints: &crate::client_hints::ClientHintContext,
+    coep_reporting: Option<&crate::reporting::CoepReportingContext>,
     request: &ResourceRequest,
     mut upload_body: Option<crate::blob_source::UploadBody>,
     mut redirects: Redirects<'_>,
@@ -297,6 +298,10 @@ pub(crate) async fn load(
     let mut headers = request.headers.clone();
     // Prior hops, for Fetch Metadata's `Sec-Fetch-Site` across redirects.
     let mut url_chain: Vec<Url> = Vec::new();
+    // Initial request URL before redirects, reported as `blockedURL` (stripped
+    // of credentials and fragment) if a redirect hop fails COEP CORP checks so
+    // cross-origin redirect targets are never leaked.
+    let initial_url = url.clone();
     // The client's, as the browser gave its loader: none for the browser's
     // own requests.
     let embedder = request
@@ -702,13 +707,51 @@ pub(crate) async fn load(
         // browser's own have none), each hop's response.
         if request.mode == protocol::network::RequestMode::NoCors
             && let Some(initiator) = request.initiator.as_deref()
-            && let Some(reason) =
-                crate::corp::blocks(initiator, &url, &raw.headers, embedder, credentials)
         {
-            return Err(NetError::blocked_by_response(
-                reason,
-                format!("{url}: its Cross-Origin-Resource-Policy isn't for {initiator}"),
-            ));
+            // Report-only COEP is evaluated before enforced COEP so observers
+            // receive the `reporting` report first when both policies match.
+            if let Some(ctx) = coep_reporting
+                && ctx.report_only_value != protocol::network::CrossOriginEmbedderPolicy::UnsafeNone
+                && crate::corp::blocks(
+                    initiator,
+                    &url,
+                    &raw.headers,
+                    ctx.report_only_value,
+                    credentials,
+                ) == Some(
+                    protocol::network::BlockedByResponseReason::CorpNotSameOriginAfterDefaultedToSameOriginByCoep,
+                )
+            {
+                emit_coep_corp_report(
+                    request,
+                    &initial_url,
+                    ctx,
+                    site::reporting::ReportDisposition::Reporting,
+                    reporting_internal,
+                )
+                .await;
+            }
+            if let Some(reason) =
+                crate::corp::blocks(initiator, &url, &raw.headers, embedder, credentials)
+            {
+                if reason
+                    == protocol::network::BlockedByResponseReason::CorpNotSameOriginAfterDefaultedToSameOriginByCoep
+                    && let Some(ctx) = coep_reporting
+                {
+                    emit_coep_corp_report(
+                        request,
+                        &initial_url,
+                        ctx,
+                        site::reporting::ReportDisposition::Enforce,
+                        reporting_internal,
+                    )
+                    .await;
+                }
+                return Err(NetError::blocked_by_response(
+                    reason,
+                    format!("{url}: its Cross-Origin-Resource-Policy isn't for {initiator}"),
+                ));
+            }
         }
         if is_redirect_status(raw.status) {
             match request.redirect {
@@ -997,6 +1040,52 @@ fn skip_quoted_string(bytes: &[u8], quote_start: usize) -> usize {
         }
     }
     i
+}
+
+/// Queues a COEP `corp` violation report into `ReportingService` (when an
+/// endpoint and source are configured) and notifies the browser observer
+/// callback (`COEPReportBody`) for a `no-cors` subresource blocked because of
+/// COEP defaulting a missing `Cross-Origin-Resource-Policy` header to
+/// `same-origin`.
+async fn emit_coep_corp_report(
+    request: &ResourceRequest,
+    initial_url: &Url,
+    ctx: &crate::reporting::CoepReportingContext,
+    disposition: site::reporting::ReportDisposition,
+    reporting_internal: &tokio::sync::mpsc::Sender<crate::reporting::ReportingInternalEvent>,
+) {
+    if request.destination == RequestDestination::Report {
+        return;
+    }
+    let fields = site::reporting::CoepReportFields {
+        report_type: site::reporting::CoepReportType::Corp,
+        blocked_url: site::reporting::sanitize_coep_blocked_url(initial_url),
+        destination: Some(request.destination.as_report_str().to_owned()),
+        disposition,
+    };
+    let endpoint = match disposition {
+        site::reporting::ReportDisposition::Enforce => ctx.enforce_endpoint.as_ref(),
+        site::reporting::ReportDisposition::Reporting => ctx.report_only_endpoint.as_ref(),
+    };
+    if let (Some(source_id), Some(endpoint)) = (ctx.reporting_source, endpoint)
+        && reporting_internal
+            .send(crate::reporting::ReportingInternalEvent::QueueReport {
+                source_id,
+                report: crate::reporting::QueuedReport {
+                    endpoint: endpoint.clone(),
+                    report_type: "coep".to_owned(),
+                    url: ctx.context_url.clone(),
+                    body_json: fields.to_reporting_api_json(),
+                },
+            })
+            .await
+            .is_err()
+    {
+        tracing::warn!("network service reporting channel closed; dropping COEP CORP report");
+    }
+    if let Some(on_report) = &ctx.on_report {
+        on_report(fields);
+    }
 }
 
 /// Fetch's "redirect-tainted origin": whether any redirect hop left an origin
