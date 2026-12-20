@@ -22,7 +22,7 @@
 完整盤點見 `details.md` 的「machopo 現況盤點」：
 
 1. **沒有 HSTS**：`crates/net/src/url_loader.rs` 完全不讀取 `Strict-Transport-Security` 回應標頭，也不記錄已宣告強制加密的網域。使用者再次造訪或頁面發起 `http://` 請求至曾宣告 HSTS 的網域時，machopo 仍會送出明文 HTTP 請求，暴露於降級與中間人攻擊。
-2. **CORS Preflight 每次都重送 `OPTIONS`**：`crates/net/src/cors.rs` 與 `crates/net/src/url_loader.rs` 目前完全未解析 `Access-Control-Max-Age`、無快取層。現代 SPA 呼叫跨源 API（帶 `Authorization`、`Content-Type: application/json`、自訂標頭或 `PUT`/`DELETE`/`PATCH`）時，**每一次**請求都多耗一趟 `OPTIONS` RTT；同時 `tests/wpt/metadata/fetch/api/cors/cors-preflight-cache.any.js.ini` 與 `tests/wpt/metadata/xhr/access-control-basic-allow-preflight-cache.any.js.ini` 仍掛著預期失敗。
+2. **CORS Preflight 每次都重送 `OPTIONS`**：`crates/net/src/cors.rs` 與 `crates/net/src/url_loader.rs` 目前完全未解析 `Access-Control-Max-Age`、無快取層。現代 SPA 呼叫跨源 API（帶 `Authorization`、`Content-Type: application/json`、自訂標頭或 `PUT`/`DELETE`/`PATCH`）時，**每一次**請求都多耗一趟 `OPTIONS` RTT；同時 `cors-preflight-cache.any.js.ini` 與 `access-control-basic-allow-preflight-cache.any.js.ini` 仍掛著預期失敗。
 
 ### 目標
 
@@ -135,7 +135,7 @@
     - HSTS：有效 HTTPS 寫入、`includeSubDomains` 匹配與子域繼承、`max-age=0` 清除、HTTP 回應忽略、快取回應（`from_cache`）不重複刷新／寫入、IP host 忽略、合成 `307 Internal Redirect` 保留 `POST` body 與 `Referer`、COEP `require-corp` 子框／子資源不被合成 307 誤擋、跨站第三方寫入與升級封鎖（依決策 3）、`ws:` → `wss:` 升級、SQLite 持久化重啟保留與 SHA-256 磁碟無明文網域驗證、`Clear-Site-Data` 不清 HSTS。
   - `browser` 與 `shell`：導覽 HSTS `307 Internal Redirect` 網址列更新、TLS 失敗錯誤頁顯示 `https://` URL、DevTools `Network.requestWillBeSent` 的 `redirectResponse`（`307` + `Non-Authoritative-Reason: HSTS`）與 `Network.clearBrowserCache` 清空 preflight cache。
 - **WPT**：
-  - 重跑整個 `fetch/api/cors/` 與 `xhr/`，移除 `tests/wpt/metadata/fetch/api/cors/cors-preflight-cache.any.js.ini` 與 `tests/wpt/metadata/xhr/access-control-basic-allow-preflight-cache.any.js.ini`。
+  - 重跑整個 `fetch/api/cors/` 與 `xhr/`，移除 `cors-preflight-cache.any.js.ini` 與 `access-control-basic-allow-preflight-cache.any.js.ini`。
   - 納管 `cors/preflight-cache.htm`、`cors/preflight-cache-partitioning.sub.window.js` 與 `hsts/third-party-subframe-hsts-upgrade.tentative.sub.html`（依決策 3）。
 - **Mutation test**：兩階段各寫對應 mutation spec，驗證每一條核心規則與邊界條件都由測試守住。
 

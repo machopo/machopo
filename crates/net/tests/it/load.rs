@@ -748,7 +748,7 @@ fn preflights() {
     assert_eq!(preflight.header("access-control-request-headers"), None);
     assert_eq!(preflight.header("origin"), Some(origin.as_str()));
     assert_eq!(preflight.header("accept"), Some("*/*"));
-    // Not cached: another preflight each time.
+    // Without `TrustedParams` (no network partition), preflights bypass the cache.
     load(&network, request("/put", "PUT", &[])).unwrap();
     assert_eq!(last_two()[0].method, "OPTIONS");
     let headers = [

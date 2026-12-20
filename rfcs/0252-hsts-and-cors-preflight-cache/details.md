@@ -116,8 +116,8 @@
 
 ### 既有已納管、將由預期失敗轉綠（刪除 `.ini`）
 
-- `fetch/api/cors/cors-preflight-cache.any.js`（移除 `tests/wpt/metadata/fetch/api/cors/cors-preflight-cache.any.js.ini`）
-- `xhr/access-control-basic-allow-preflight-cache.any.js`（移除 `tests/wpt/metadata/xhr/access-control-basic-allow-preflight-cache.any.js.ini`）
+- `fetch/api/cors/cors-preflight-cache.any.js`（已移除 `cors-preflight-cache.any.js.ini`）
+- `xhr/access-control-basic-allow-preflight-cache.any.js`（已移除 `access-control-basic-allow-preflight-cache.any.js.ini`）
 
 ### 既有已納管、啟用快取後必須維持全綠的迴歸目錄
 

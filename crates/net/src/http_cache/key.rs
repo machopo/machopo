@@ -23,7 +23,7 @@ use url::{Origin, Url};
 /// The network partition a cache entry belongs to: top-level site, frame site,
 /// and whether a cross-site ancestor sits between them (`A -> B -> A` double
 /// partitioning, encoded as `x_` in the cache key).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CachePartition {
     pub(crate) top_site: String,
     pub(crate) frame_site: String,

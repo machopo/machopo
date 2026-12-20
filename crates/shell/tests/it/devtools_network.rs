@@ -1505,3 +1505,86 @@ fn mixed_content_reports_mixed_content_blocked_reason_for_subframe_and_redirects
         );
     }
 }
+
+/// DevTools `Network.setCacheDisabled` bypasses the CORS preflight cache and
+/// `Network.clearBrowserCache` empties it.
+#[test]
+fn devtools_cache_controls_apply_to_cors_preflight_cache() {
+    let api = server(&[
+        (
+            "OPTIONS /item",
+            Route::ok("text/plain", "")
+                .with_header("Access-Control-Allow-Origin", "*")
+                .with_header("Access-Control-Allow-Methods", "PUT")
+                .with_header("Access-Control-Allow-Headers", "x-test")
+                .with_header("Access-Control-Max-Age", "600"),
+        ),
+        (
+            "PUT /item",
+            Route::ok("text/plain", "ok").with_header("Access-Control-Allow-Origin", "*"),
+        ),
+    ]);
+    let app = server(&[("/", Route::ok("text/html", "<!DOCTYPE html><p>app</p>"))]);
+    let machopo = Machopo::start();
+    let (mut page, _) = page(&machopo);
+    let ok = |page: &mut Client, method: &str, params: Value| {
+        let answer = page.call(None, method, params);
+        assert!(answer.get("result").is_some(), "{method}: {answer}");
+    };
+    ok(&mut page, "Network.enable", json!({}));
+    load(&mut page, &app.url("/"));
+    let _ = network_events(&mut page, 1);
+
+    let api_url = api.url("/item");
+    let fire_put = |page: &mut Client, value: &str| {
+        evaluate(
+            page,
+            &format!(
+                "fetch({api_url:?}, {{ method: 'PUT', headers: {{ 'x-test': {value:?} }} }}).then(r => r.text()); 0"
+            ),
+            None,
+        );
+        let events = network_events(page, 1);
+        let id = id_of(&events, "/item");
+        assert_eq!(
+            of(&events, "Network.responseReceived", &id)["response"]["status"],
+            200
+        );
+    };
+    let options_count = || {
+        api.requests()
+            .iter()
+            .filter(|r| r.method == "OPTIONS" && r.target == "/item")
+            .count()
+    };
+
+    fire_put(&mut page, "1");
+    assert_eq!(options_count(), 1);
+
+    // Cached: skips `OPTIONS`.
+    fire_put(&mut page, "2");
+    assert_eq!(options_count(), 1);
+
+    // `setCacheDisabled(true)` bypasses lookup and forces a fresh `OPTIONS`.
+    ok(
+        &mut page,
+        "Network.setCacheDisabled",
+        json!({ "cacheDisabled": true }),
+    );
+    fire_put(&mut page, "3");
+    assert_eq!(options_count(), 2);
+
+    // Re-enabling cache reuses the entry refreshed during bypass.
+    ok(
+        &mut page,
+        "Network.setCacheDisabled",
+        json!({ "cacheDisabled": false }),
+    );
+    fire_put(&mut page, "4");
+    assert_eq!(options_count(), 2);
+
+    // `clearBrowserCache` empties the preflight cache too.
+    ok(&mut page, "Network.clearBrowserCache", json!({}));
+    fire_put(&mut page, "5");
+    assert_eq!(options_count(), 3);
+}

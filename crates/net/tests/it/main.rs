@@ -18,6 +18,7 @@ mod content_encoding;
 mod cookie_loads;
 mod cookie_monster;
 mod cookies;
+mod cors_preflight_cache;
 mod embedder_policy;
 mod event_source;
 mod http_cache;

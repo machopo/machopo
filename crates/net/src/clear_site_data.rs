@@ -21,6 +21,7 @@ use crate::client_hints::ClientHintConfig;
 use crate::cookies::{
     CookieJar, is_potentially_trustworthy, site_for_cookies_at, top_frame_site_at,
 };
+use crate::cors_preflight_cache::CorsPreflightCache;
 use crate::http_cache::{HttpCache, key::partition_for};
 
 /// Browser-side hook invoked by [`crate::NetworkContext`] when a response
@@ -152,6 +153,7 @@ pub(crate) async fn apply(
     headers: &[(String, String)],
     cookies: &CookieJar,
     cache: &HttpCache,
+    preflight_cache: &CorsPreflightCache,
     client_hints_config: &ClientHintConfig,
     delegate: &OnceLock<Arc<dyn ClearSiteDataDelegate>>,
     reporting_internal: &tokio::sync::mpsc::Sender<crate::reporting::ReportingInternalEvent>,
@@ -203,6 +205,7 @@ pub(crate) async fn apply(
     }
     if types.cache {
         if let Some(partition) = partition_for(request, url) {
+            preflight_cache.clear_for_origin_and_partition(&origin, &partition);
             cache.wait_for_load().await;
             let (done_tx, done_rx) = oneshot::channel();
             cache.clear_for_origin_and_partition(&origin, &partition, move || {

@@ -1091,6 +1091,10 @@ html/user-activation/no-activation-thru-escape-key.html
 html/user-activation/propagation-sameorigin.html
 html/user-activation/user-activation-interface.html
 fetch/api/cors/
+# CORS preflight cache lifetime (`Access-Control-Max-Age`) and network
+# partition isolation.
+cors/preflight-cache.htm
+cors/preflight-cache-partitioning.sub.window.js
 
 # Cross-Origin-Resource-Policy, which the network service checks for a
 # no-cors request at each hop. machopo has no service worker (those variants

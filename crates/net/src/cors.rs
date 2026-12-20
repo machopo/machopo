@@ -5,8 +5,12 @@
 //! to keep another origin's data from script. Fetch's parts of "main
 //! fetch" (the response tainting, by the request's mode), "HTTP fetch"
 //! (the CORS check, and the preflight: Chromium's `PreflightController`,
-//! without its cache), "HTTP-redirect fetch" (credentials in a location,
-//! the tainted origin) and the CORS-filtered and opaque responses.
+//! backed by [`crate::cors_preflight_cache::CorsPreflightCache`]),
+//! "HTTP-redirect fetch" (credentials in a location, the tainted origin)
+//! and the CORS-filtered and opaque responses.
+
+use std::collections::HashSet;
+use std::time::Duration;
 
 use protocol::network::{
     CredentialsMode, NetError, RedirectMode, ReferrerPolicy, RequestDestination, RequestMode,
@@ -16,6 +20,16 @@ use url::Url;
 
 use crate::http::RawResponse;
 use crate::url_loader::Response;
+
+/// Validated CORS preflight allowances extracted from a `2xx` `OPTIONS`
+/// response for storage in [`crate::cors_preflight_cache::CorsPreflightCache`].
+pub(crate) struct ParsedPreflight {
+    pub(crate) methods: HashSet<String>,
+    pub(crate) allow_all_methods: bool,
+    pub(crate) headers: HashSet<String>,
+    pub(crate) allow_all_headers: bool,
+    pub(crate) max_age: Option<Duration>,
+}
 
 /// A request's CORS state across its redirects.
 pub(crate) struct Cors<'r> {
@@ -91,7 +105,7 @@ impl<'r> Cors<'r> {
     }
 
     /// The request's origin as `Origin` says it: `null` once tainted.
-    fn request_origin(&self) -> &str {
+    pub(crate) fn request_origin(&self) -> &str {
         if self.tainted { "null" } else { self.origin }
     }
 
@@ -216,7 +230,7 @@ impl<'r> Cors<'r> {
         raw: &RawResponse,
         method: &str,
         headers: &[(String, String)],
-    ) -> Result<(), NetError> {
+    ) -> Result<ParsedPreflight, NetError> {
         self.check(url, raw)?;
         if !(200..=299).contains(&raw.status) {
             return Err(blocked(format!("{url}: preflight status {}", raw.status)));
@@ -232,9 +246,10 @@ impl<'r> Cors<'r> {
             ))
         })?;
         let include = self.request.credentials == CredentialsMode::Include;
+        let allow_all_methods = !include && methods.iter().any(|allowed| allowed == "*");
         if !methods.iter().any(|allowed| allowed == method)
             && !is_cors_safelisted_method(method)
-            && (include || !methods.iter().any(|allowed| allowed == "*"))
+            && !allow_all_methods
         {
             return Err(blocked(format!("{url} doesn't allow {method}")));
         }
@@ -243,6 +258,7 @@ impl<'r> Cors<'r> {
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(name))
         };
+        let allow_all_headers = !include && named("*");
         if headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
@@ -251,11 +267,22 @@ impl<'r> Cors<'r> {
             return Err(blocked(format!("{url} doesn't allow Authorization")));
         }
         for name in cors_unsafe_request_header_names(headers) {
-            if !named(&name) && (include || !named("*")) {
+            if !named(&name) && (!allow_all_headers || name == "authorization") {
                 return Err(blocked(format!("{url} doesn't allow the header {name}")));
             }
         }
-        Ok(())
+        let max_age_raw = header(raw, "access-control-max-age");
+        let max_age = crate::cors_preflight_cache::parse_max_age(max_age_raw.as_deref());
+        Ok(ParsedPreflight {
+            methods: methods.into_iter().collect(),
+            allow_all_methods,
+            headers: names
+                .into_iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect(),
+            allow_all_headers,
+            max_age,
+        })
     }
 
     /// Fetch's "CORS check" of a CORS request's response (a redirect's

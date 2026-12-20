@@ -4,6 +4,8 @@
 //! It answers with the response's head; the body comes after, as it is
 //! read.
 
+use std::time::Instant;
+
 use bytes::{Bytes, BytesMut};
 use ipc::TimeTicks;
 use protocol::network::{
@@ -17,6 +19,7 @@ use crate::Redirects;
 use crate::blob::StreamingBlobBody;
 use crate::blob_source::BlobSourceBody;
 use crate::cors::Cors;
+use crate::cors_preflight_cache::{CorsPreflightCache, PreflightCacheKey};
 use crate::file::FileBody;
 use crate::http::{HttpBody, HttpTransport, RawResponse};
 use crate::{data, file, mime};
@@ -199,6 +202,7 @@ pub(crate) async fn load(
     transport: &HttpTransport,
     cookies: &crate::cookies::CookieJar,
     cache: &crate::http_cache::HttpCache,
+    preflight_cache: &CorsPreflightCache,
     client_hints_config: &crate::client_hints::ClientHintConfig,
     clear_site_data_delegate: &std::sync::OnceLock<
         std::sync::Arc<dyn crate::clear_site_data::ClearSiteDataDelegate>,
@@ -416,31 +420,63 @@ pub(crate) async fn load(
         }
         if let Some(cors) = &cors {
             cors.add_origin(&method, &wire_url, current_policy, &mut sent);
-            // Fetch's "CORS-preflight fetch", for each hop that needs one
-            // (no cache): the other origin has to allow the request first.
+            // Fetch's "CORS-preflight fetch" backed by `CorsPreflightCache`
+            // (Chromium's `PreflightController`): skip `OPTIONS` when an
+            // unexpired partitioned entry covers the method and unsafe headers
+            // and load flags do not bypass the cache.
             if let Some(mut preflight) = cors.preflight(&method, &headers) {
-                if let Some(referer) = &hop_referer {
-                    preflight.push(("referer".to_owned(), referer.clone()));
-                }
-                crate::sec_fetch::add_preflight_headers(
-                    request,
-                    &url_chain,
-                    &wire_url,
-                    &mut preflight,
-                );
-                // Its body isn't read (Chromium's isn't either): one that
-                // never ends mustn't stall the request.
-                let answer = transport
-                    .send(
-                        "OPTIONS",
+                let cache_key =
+                    PreflightCacheKey::for_request(request, &wire_url, cors.request_origin());
+                let cache_hit = !CorsPreflightCache::should_bypass_lookup(request)
+                    && cache_key.as_ref().is_some_and(|key| {
+                        preflight_cache.allows(key, &method, &headers, Instant::now())
+                    });
+                if !cache_hit {
+                    if let Some(referer) = &hop_referer {
+                        preflight.push(("referer".to_owned(), referer.clone()));
+                    }
+                    crate::sec_fetch::add_preflight_headers(
+                        request,
+                        &url_chain,
                         &wire_url,
-                        "*/*",
-                        &preflight,
-                        None,
-                        Some(crate::http::DEFAULT_READ_TIMEOUT),
-                    )
-                    .await?;
-                cors.check_preflight(&wire_url, &answer, &method, &headers)?;
+                        &mut preflight,
+                    );
+                    // Its body isn't read (Chromium's isn't either): one that
+                    // never ends mustn't stall the request.
+                    let answer = match transport
+                        .send(
+                            "OPTIONS",
+                            &wire_url,
+                            "*/*",
+                            &preflight,
+                            None,
+                            Some(crate::http::DEFAULT_READ_TIMEOUT),
+                        )
+                        .await
+                    {
+                        Ok(answer) => answer,
+                        Err(err) => {
+                            if let Some(key) = &cache_key {
+                                preflight_cache.remove(key);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let parsed = match cors.check_preflight(&wire_url, &answer, &method, &headers) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            if let Some(key) = &cache_key {
+                                preflight_cache.remove(key);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if !CorsPreflightCache::should_skip_store(request)
+                        && let Some(key) = cache_key
+                    {
+                        preflight_cache.insert(key, wire_url.origin(), parsed, Instant::now());
+                    }
+                }
             }
         } else if request.mode == protocol::network::RequestMode::Navigate
             && !matches!(method.as_str(), "GET" | "HEAD")
@@ -564,6 +600,7 @@ pub(crate) async fn load(
             &raw.headers,
             cookies,
             cache,
+            preflight_cache,
             client_hints_config,
             clear_site_data_delegate,
             reporting_internal,
@@ -644,6 +681,7 @@ pub(crate) async fn load(
                 &raw.headers,
                 cookies,
                 cache,
+                preflight_cache,
                 client_hints_config,
                 clear_site_data_delegate,
                 reporting_internal,
@@ -718,6 +756,7 @@ pub(crate) async fn load(
                 &raw.headers,
                 cookies,
                 cache,
+                preflight_cache,
                 client_hints_config,
                 clear_site_data_delegate,
                 reporting_internal,

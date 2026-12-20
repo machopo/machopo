@@ -68,6 +68,7 @@ mod content_encoding;
 pub mod cookies;
 mod corp;
 mod cors;
+mod cors_preflight_cache;
 pub mod cross_origin_embedder_policy;
 pub mod cross_origin_opener_policy;
 mod data;
@@ -639,6 +640,7 @@ impl NetworkContext {
                     let websockets =
                         websocket::WebSocketContext::new(&params, service_blocked_loopback);
                     let client_hints_config = client_hints::ClientHintConfig::new(&params);
+                    let preflight_cache = cors_preflight_cache::CorsPreflightCache::default();
                     // The context's cookies and HTTP cache, which its
                     // loads share.
                     let cookies = cookies::CookieJar::new(store, params.storage_access_policy);
@@ -649,6 +651,7 @@ impl NetworkContext {
                         transport: transport.clone(),
                         cookies: cookies.clone(),
                         cache: cache.clone(),
+                        preflight_cache: preflight_cache.clone(),
                         client_hints_config: client_hints_config.clone(),
                         clear_site_data_delegate: Arc::clone(&service_delegate),
                         internal_tx: reporting_internal_tx.clone(),
@@ -728,6 +731,7 @@ impl NetworkContext {
                             }
                             // The loads after it find nothing stored before.
                             Job::ClearHttpCache(done) => {
+                                preflight_cache.clear();
                                 cache.wait_for_load().await;
                                 cache.clear(done);
                                 continue;
@@ -736,6 +740,7 @@ impl NetworkContext {
                         let transport = transport.clone();
                         let cookies = cookies.clone();
                         let cache = cache.clone();
+                        let preflight_cache = preflight_cache.clone();
                         let client_hints_config = client_hints_config.clone();
                         let clear_site_data_delegate = Arc::clone(&service_delegate);
                         let reporting_internal = reporting_internal_tx.clone();
@@ -775,6 +780,7 @@ impl NetworkContext {
                             transport,
                             cookies,
                             cache,
+                            preflight_cache,
                             client_hints_config,
                             clear_site_data_delegate,
                             reporting_internal,
@@ -1484,6 +1490,7 @@ async fn run(
     transport: http::HttpTransport,
     cookies: cookies::CookieJar,
     cache: http_cache::HttpCache,
+    preflight_cache: cors_preflight_cache::CorsPreflightCache,
     client_hints_config: client_hints::ClientHintConfig,
     clear_site_data_delegate: Arc<OnceLock<Arc<dyn ClearSiteDataDelegate>>>,
     reporting_internal: mpsc::Sender<reporting::ReportingInternalEvent>,
@@ -1514,6 +1521,7 @@ async fn run(
             &transport,
             &cookies,
             &cache,
+            &preflight_cache,
             &client_hints_config,
             &clear_site_data_delegate,
             &reporting_internal,
