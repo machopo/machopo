@@ -333,6 +333,17 @@ fn an_inputs_steps_are_taken() {
             ..Outcome::default()
         }
     );
+    // Whether it wants the display's ticks, as often as it says it: the
+    // display's to start or stop (none here, which ticks it).
+    let ticks =
+        [true, true, false].map(|on| (to_browser::HOST, encoded(&VizHostMsg::NeedsVSync(on))));
+    assert_eq!(
+        run(&sends(&ticks)),
+        Outcome {
+            taken: 3,
+            ..Outcome::default()
+        }
+    );
     // Bytes that are no message: refused, which ends the GPU process, and
     // Viz with it; what it sends after is no one's.
     let outcome = run(&sends(&[

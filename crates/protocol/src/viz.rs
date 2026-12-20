@@ -1327,6 +1327,13 @@ pub enum VizHostMsg {
     /// it has made it. The browser hosts whatever is named; a number that
     /// names nothing shows nothing.
     CaLayerParams(CaContextId),
+    /// Whether Viz in a GPU process wants the ticks of the display the
+    /// browser has (`GpuInit::forwarded_vsync`; Chromium's
+    /// `ExternalBeginFrameSourceClient::OnNeedsBeginFrames`): as it starts
+    /// and stops needing `BeginFrame`s, not each frame. The browser starts
+    /// and stops the display's VSync so; with nothing to forward, it does
+    /// nothing.
+    NeedsVSync(bool),
 }
 
 /// The number of a Core Animation context (macOS's `CAContextID`,
@@ -1562,6 +1569,20 @@ impl VizSender {
             },
         );
         sent.ok().map(|()| renderer_end)
+    }
+
+    /// Sends Viz in a GPU process a tick of the browser's display
+    /// (`crate::gpu_channel::to_gpu::VSYNC`), from the thread the display
+    /// ticks on. Viz threads of the browser's have the display's VSync
+    /// themselves, and there is no such message: it is refused. Fails as
+    /// [`Self::send`] does once Viz has gone.
+    pub fn send_vsync(&self, tick: crate::gpu_channel::VSyncTick) -> Result<(), SendError> {
+        match &self.0 {
+            VizWay::Queue(_) => Err(SendError::Refused),
+            VizWay::Channel { link, .. } => {
+                send_over(link, crate::gpu_channel::to_gpu::VSYNC, &tick)
+            }
+        }
     }
 
     /// Sends `msg` to Viz. Fails once Viz has gone, or the way to it, or if

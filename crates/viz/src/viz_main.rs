@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use ipc::core::channel::Gone;
@@ -34,7 +35,12 @@ use protocol::viz::{
 use serde::Serialize;
 
 use crate::thread::FrameSinkManagerClient;
-use crate::{GpuSharedImages, SoftwareVSyncSource, WgpuRenderer};
+use crate::{GpuSharedImages, SoftwareVSyncSource, VSyncSource, VSyncTick, WgpuRenderer};
+
+/// How many of the browser's display's ticks wait for Viz: as many as the
+/// display link keeps for Viz in the browser's process. Viz takes only
+/// the latest; one that comes when they are full is dropped.
+const FORWARDED_TICKS: usize = 4;
 
 /// How a GPU process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +65,10 @@ struct GpuChannel<P: Platform> {
     /// Each renderer process's channel, till the browser lets go of the
     /// process.
     renderers: HashMap<ChildProcessId, Renderer<P>>,
+    /// Where the browser's display's ticks go (`to_gpu::VSYNC`), as Viz
+    /// takes a display link's: not by its queue, but by a source of its
+    /// VSync's own.
+    vsync: Option<Sender<VSyncTick>>,
 }
 
 /// A renderer process's channel, as the IO thread keeps it.
@@ -105,6 +115,18 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                 let RendererChannel { process, end } = message.decode::<RendererChannel<P>>()?;
                 let channel = end.into_channel().ok_or(BadMessage::Rejected)?;
                 self.connect(process, channel);
+            }
+            to_gpu::VSYNC => {
+                let tick = message.decode::<gpu_channel::VSyncTick>()?;
+                let tick = tick_here(tick, Instant::now(), ipc::TimeTicks::now());
+                // Full, Viz has the latest few still; gone, Viz isn't
+                // taken by the display's ticks (it ticks itself) or has
+                // ended.
+                if let Some(vsync) = &self.vsync
+                    && vsync.try_send(tick).is_err()
+                {
+                    tracing::trace!("a tick of the browser's display Viz doesn't take");
+                }
             }
             _ => return Err(BadMessage::Rejected),
         }
@@ -316,6 +338,7 @@ pub fn serve_gpu_channel<P: Platform>(
     link: Link<P>,
     init: Option<Sender<GpuInit>>,
     viz: Sender<VizMsg>,
+    vsync: Option<Sender<VSyncTick>>,
 ) {
     io.serve(
         endpoint,
@@ -325,8 +348,20 @@ pub fn serve_gpu_channel<P: Platform>(
             link,
             io: io.clone(),
             renderers: HashMap::new(),
+            vsync,
         },
     );
+}
+
+/// A tick of the browser's display, on this process's clock: as long ago
+/// as the clock every process reads (`now_ticks`, read with `now`) says
+/// it was. The interval is a display's, whatever the browser said.
+fn tick_here(tick: gpu_channel::VSyncTick, now: Instant, now_ticks: ipc::TimeTicks) -> VSyncTick {
+    let ago = now_ticks.saturating_since(tick.at);
+    VSyncTick {
+        timestamp: now.checked_sub(ago).unwrap_or(now),
+        interval: viz_platform::clamp_vsync_interval(tick.interval),
+    }
 }
 
 /// What Viz draws a browser's window with in the GPU process
@@ -382,7 +417,15 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
     let (to_viz, from_browser) = crossbeam_channel::unbounded();
     // The one first message.
     let (init, first) = crossbeam_channel::bounded(1);
-    serve_gpu_channel(&io_handle, endpoint, link.clone(), Some(init), to_viz);
+    let (ticks, forwarded) = crossbeam_channel::bounded(FORWARDED_TICKS);
+    serve_gpu_channel(
+        &io_handle,
+        endpoint,
+        link.clone(),
+        Some(init),
+        to_viz,
+        Some(ticks),
+    );
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
         .name("Chrome_ChildIOThread".into())
@@ -392,7 +435,11 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
     };
     tracing::info!("the GPU process has its channel");
     let exit = match first.recv() {
-        Ok(GpuInit { viz, output }) => {
+        Ok(GpuInit {
+            viz,
+            output,
+            forwarded_vsync,
+        }) => {
             let host_link = link.clone();
             let host: FrameSinkManagerClient = Arc::new(move |msg: VizHostMsg| {
                 send_on(
@@ -402,9 +449,20 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
                     "Viz's message to the browser after the channel",
                 );
             });
-            // Viz's own `BeginFrame`s, at 60 Hz: with no window there is no
-            // display here, and a window's display is the browser's.
-            let vsync = Box::new(SoftwareVSyncSource::default_60hz());
+            // There is no display here: a window's is the browser's, which
+            // starts and stops its ticks as Viz says. With none to forward
+            // (no window, or none whose display ticks), Viz's own
+            // `BeginFrame`s, at 60 Hz.
+            let vsync: Box<dyn VSyncSource> = if forwarded_vsync {
+                let told = Arc::clone(&host);
+                Box::new(viz_platform::ForwardedVSyncSource::new(
+                    forwarded,
+                    Box::new(move |on| told(VizHostMsg::NeedsVSync(on))),
+                ))
+            } else {
+                Box::new(SoftwareVSyncSource::default_60hz())
+            };
+            tracing::info!(forwarded_vsync, "Viz's VSync");
             let started = match output {
                 GpuOutput::Offscreen(size) => crate::spawn_viz_compositor_thread_with_vsync(
                     from_browser,
@@ -520,6 +578,11 @@ mod tests {
 
     impl Gpu {
         fn new() -> Self {
+            Self::ticked(None)
+        }
+
+        /// One that the browser's display's ticks go to `vsync` from.
+        fn ticked(vsync: Option<Sender<VSyncTick>>) -> Self {
             let (io, handle) = IoLoop::<Local>::new().unwrap();
             std::thread::spawn(move || io.run());
             let (browser_end, gpu_end) = local::pair(None);
@@ -528,7 +591,7 @@ mod tests {
             let (link, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
             let (to_viz, viz) = unbounded();
             let (told, heard) = unbounded();
-            serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz);
+            serve_gpu_channel(&handle, gpu_endpoint, link, None, to_viz, vsync);
             handle.serve(
                 browser_endpoint,
                 Hears {
@@ -787,6 +850,71 @@ mod tests {
                 Heard::Host(VizHostMsg::BadMessage(PROCESS, bad))
             );
         }
+    }
+
+    /// A tick of the browser's display is when it was on this process's
+    /// clock, however the two clocks are read: one the browser stamped
+    /// later than the GPU process reads (the reads aren't at once) is now.
+    /// An interval no display has is the nearest one does.
+    #[test]
+    fn a_tick_of_the_browsers_display_is_on_this_processs_clock() {
+        let (now, now_ticks) = (Instant::now(), ipc::TimeTicks::now());
+        let tick = |ago: Duration, interval| gpu_channel::VSyncTick {
+            at: now_ticks.checked_sub(ago).unwrap(),
+            interval,
+        };
+        let eight = Duration::from_micros(8_333);
+        let here = tick_here(tick(Duration::from_millis(3), eight), now, now_ticks);
+        assert_eq!(here.timestamp, now - Duration::from_millis(3));
+        assert_eq!(here.interval, eight);
+
+        let ahead = gpu_channel::VSyncTick {
+            at: now_ticks.checked_add(Duration::from_millis(3)).unwrap(),
+            interval: eight,
+        };
+        assert_eq!(tick_here(ahead, now, now_ticks).timestamp, now);
+        let ages_ago = tick(Duration::from_secs_f64(now_ticks.as_secs_f64()), eight);
+        let long_ago = tick_here(ages_ago, now, now_ticks).timestamp;
+        assert!(long_ago <= now - Duration::from_millis(3), "{long_ago:?}");
+
+        let at = |interval| tick_here(tick(Duration::ZERO, interval), now, now_ticks).interval;
+        assert_eq!(at(Duration::ZERO), viz_platform::MIN_VSYNC_INTERVAL);
+        assert_eq!(
+            at(Duration::from_secs(3600)),
+            viz_platform::MAX_HARDWARE_VSYNC_INTERVAL
+        );
+    }
+
+    /// The browser's display's ticks go by the IO thread to Viz's VSync,
+    /// not its queue; with no VSync that takes them (Viz ticks itself, or
+    /// is behind by a few), they are dropped, and the channel goes on.
+    #[test]
+    fn the_browsers_display_ticks_go_to_vizs_vsync() {
+        let (ticks, ticked) = crossbeam_channel::bounded(1);
+        let gpu = Gpu::ticked(Some(ticks));
+        let tick = |micros| gpu_channel::VSyncTick {
+            at: ipc::TimeTicks::now(),
+            interval: Duration::from_micros(micros),
+        };
+        gpu.browser.send(to_gpu::VSYNC, &tick(8_333)).unwrap();
+        let got = ticked.recv_timeout(TIMEOUT).expect("a tick");
+        assert_eq!(got.interval, Duration::from_micros(8_333));
+        assert!(got.timestamp <= Instant::now());
+        // Full: the next is dropped.
+        gpu.browser.send(to_gpu::VSYNC, &tick(16_667)).unwrap();
+        gpu.browser.send(to_gpu::VSYNC, &tick(6_944)).unwrap();
+        let _client = gpu.registered(SINK, PROCESS);
+        assert_eq!(
+            ticked.recv_timeout(TIMEOUT).map(|tick| tick.interval),
+            Ok(Duration::from_micros(16_667))
+        );
+        assert!(ticked.try_recv().is_err(), "the one that came full is gone");
+        assert!(gpu.viz.try_recv().is_err(), "a tick isn't Viz's queue's");
+
+        // Ticking itself, Viz takes none.
+        let gpu = Gpu::new();
+        gpu.browser.send(to_gpu::VSYNC, &tick(8_333)).unwrap();
+        let _client = gpu.registered(SINK, PROCESS);
     }
 
     /// A renderer that doesn't read what Viz tells it has its channel

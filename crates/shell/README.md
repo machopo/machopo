@@ -102,7 +102,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 
 `machopo --type=gpu` 是 Browser 啟動自己的 GPU process 用的（Chromium 的 `--type=gpu-process`），和 `--type=renderer` 一樣只在它是第一個參數時才算、不是給人下的：`shell::gpu_main` 用 `ipc::platform::inherited` 拿到 Browser 留給它的那一端，交給 `viz::run_gpu_process`，Viz 從通道的第一則訊息知道它的 root 的 sink、shared image 的上限和輸出的大小，之後和在 Browser 的 process 裡一樣跑。
 
-- Browser 什麼時候啟動它：`--gpu-process`（`shell::gpu_process_launcher`，用的是正在跑的這個執行檔），現在只有 `--remote-debugging-pipe --headless`；有平台視窗時加它，machopo 在 stderr 說明、以 2 結束。`--in-process-gpu` 是 Browser 的 process 裡的 thread，什麼都不給時照平台的預設（現在都是 thread；`--help` 標著哪個是預設）。`--single-process` 也是 thread，和 `--gpu-process` 一起給是錯誤，`--gpu-process` 和 `--in-process-gpu` 一起給也是。
+- Browser 什麼時候啟動它：`--gpu-process`（`shell::gpu_process_launcher`，用的是正在跑的這個執行檔）。macOS 的視窗可以（GPU process 畫進自己的 `CAContext`，Browser 的視窗顯示它；用到的私有 API 少了時 machopo 在 stderr 說明、以 2 結束），視窗的 display link 留在 Browser，每一拍送給 GPU process（`gpu_process_launcher` 的 `vsync`）；其他平台只有 `--remote-debugging-pipe --headless`，有平台視窗時加它，machopo 在 stderr 說明、以 2 結束。沒有平台視窗時 GPU process 自己用 60 Hz 的計時器。`--in-process-gpu` 是 Browser 的 process 裡的 thread，什麼都不給時照平台的預設（現在都是 thread；`--help` 標著哪個是預設）。`--single-process` 也是 thread，和 `--gpu-process` 一起給是錯誤，`--gpu-process` 和 `--in-process-gpu` 一起給也是。
 - 手動執行（沒有 Browser 留給它的一端）：在 stderr 說明、以 2 結束。
 - stdin 是 `/dev/null`，stdout、stderr 繼承 Browser 的。通道結束（Browser 關掉或不在了）時 Viz 畫完、放掉 device，process 以 0 結束；Viz 啟動不了是 3。
 - log 照 `RUST_LOG`；trace（`MACHOPO_TRACE`）的檔名後面加這個 process 的 pid，和 renderer process 一樣。

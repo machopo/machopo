@@ -7,10 +7,11 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use browser::{GpuHost, GpuHostEvent, GpuLauncher};
-use crossbeam_channel::{Receiver, unbounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::{Color, RectF, Size};
 use ipc::endpoint::{self, Handler, IoLoop, Received};
 use ipc::platform::Channel;
@@ -125,6 +126,16 @@ fn rogue(channel: Channel, act: impl FnOnce(&protocol::control_channel::ChannelL
 /// Starts this test binary again as what `role` says ([`child`]), drawing
 /// into `size`, writing how Viz ended to `ended` if it is given.
 fn launching(role: &'static str, size: Size, ended: Option<PathBuf>) -> GpuLauncher {
+    launching_ticked(role, size, ended, None)
+}
+
+/// [`launching`], ticked by `vsync`'s display, which stays in the browser.
+fn launching_ticked(
+    role: &'static str,
+    size: Size,
+    ended: Option<PathBuf>,
+    vsync: Option<Box<dyn viz::VSyncSource>>,
+) -> GpuLauncher {
     GpuLauncher::Process {
         start: Box::new(move || {
             let mut command = Command::new(std::env::current_exe().expect("the test's own path"));
@@ -142,6 +153,7 @@ fn launching(role: &'static str, size: Size, ended: Option<PathBuf>) -> GpuLaunc
             browser::ChildProcess::new(command)
         }),
         output: GpuOutput::Offscreen(size),
+        vsync,
     }
 }
 
@@ -163,9 +175,14 @@ fn launched_noting_its_end(
     size: Size,
     ended: Option<PathBuf>,
 ) -> (GpuHost, Receiver<VizHostMsg>) {
+    launched_by(launching(role, size, ended))
+}
+
+/// The GPU process `launcher` starts, and what its Viz tells the browser.
+fn launched_by(launcher: GpuLauncher) -> (GpuHost, Receiver<VizHostMsg>) {
     let (told, from_viz) = unbounded();
     let host = GpuHost::launch(
-        launching(role, size, ended),
+        launcher,
         VizInit {
             root_frame_sink: ROOT,
             shared_image_limits: Default::default(),
@@ -341,6 +358,169 @@ fn viz_in_a_gpu_process_draws_a_clients_frames() {
     );
 }
 
+/// A display of the test's: it hands the test where the host forwards its
+/// ticks, if it can forward them (`forwards`), and tells it as it is
+/// started and stopped, and gone.
+struct Display {
+    forwards: bool,
+    forwarded: Sender<viz::ForwardTicks>,
+    started: Sender<bool>,
+    gone: Arc<AtomicBool>,
+}
+
+/// What the test hears of a [`Display`].
+struct DisplaySeen {
+    forwarding: Receiver<viz::ForwardTicks>,
+    starts: Receiver<bool>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Display {
+    /// A display that can forward its ticks or not (`forwards`), and what
+    /// the test hears of it.
+    fn watched(forwards: bool) -> (Box<dyn viz::VSyncSource>, DisplaySeen) {
+        let (forwarded, forwarding) = unbounded();
+        let (started, starts) = unbounded();
+        let gone = Arc::new(AtomicBool::new(false));
+        let display = Self {
+            forwards,
+            forwarded,
+            started,
+            gone: Arc::clone(&gone),
+        };
+        let seen = DisplaySeen {
+            forwarding,
+            starts,
+            gone,
+        };
+        (Box::new(display), seen)
+    }
+}
+
+impl viz::VSyncSource for Display {
+    fn set_active(&mut self, active: bool) {
+        self.started.send(active).unwrap();
+    }
+    fn is_active(&self) -> bool {
+        false
+    }
+    fn interval(&self) -> Duration {
+        Duration::from_micros(8_333)
+    }
+    fn forward_ticks(&mut self, to: viz::ForwardTicks) -> bool {
+        self.forwards && self.forwarded.send(to).is_ok()
+    }
+}
+
+impl Drop for Display {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The display stays in the browser and Viz in the GPU process is ticked
+/// by it: Viz asks for its ticks as a client wants `BeginFrame`s and lets
+/// them go as none does, the browser starting and stopping the display so;
+/// a tick the browser forwards is a `BeginFrame` there, at the display's
+/// interval (not Viz's own 60 Hz). Shut down, the display is stopped,
+/// and what it forwards to is gone.
+#[test]
+fn a_gpu_process_is_ticked_by_the_browsers_display() {
+    let (display, seen) = Display::watched(true);
+    let (mut host, from_viz) = launched_by(launching_ticked(
+        "viz",
+        Size::new(4, 2),
+        None,
+        Some(display),
+    ));
+    let forward = seen
+        .forwarding
+        .try_recv()
+        .expect("the display's ticks go to the GPU process");
+
+    let (to_client, told_client) = unbounded();
+    let client = FrameSinkClient::new(move |msg| drop(to_client.send(msg)));
+    host.viz()
+        .send(VizMsg::RegisterFrameSinkId(
+            ROOT,
+            ChildProcessId::BROWSER,
+            client,
+        ))
+        .unwrap();
+    let sink = CompositorFrameSinkSender::new(ROOT, host.viz().clone());
+    let needs_vsync = |from_viz: &Receiver<VizHostMsg>| {
+        next(from_viz, |msg| match msg {
+            VizHostMsg::NeedsVSync(on) => Some(on),
+            _ => None,
+        })
+    };
+    sink.send(CompositorFrameSinkMsg::SetNeedsBeginFrame(true))
+        .unwrap();
+    assert!(needs_vsync(&from_viz));
+    assert_eq!(host.on_event(GpuHostEvent::NeedsVSync(true)), None);
+    assert_eq!(seen.starts.try_recv(), Ok(true));
+
+    let tick = viz::VSyncTick {
+        timestamp: Instant::now(),
+        interval: Duration::from_micros(8_333),
+    };
+    assert!(forward(tick));
+    let deadline = Instant::now() + TIMEOUT;
+    let args = loop {
+        match told_client.recv_deadline(deadline).expect("a BeginFrame") {
+            CompositorFrameSinkClientMsg::OnBeginFrame(args) => break args,
+            _ => continue,
+        }
+    };
+    assert!((args.interval_ms - 8.333).abs() < 0.01, "{args:?}");
+
+    sink.send(CompositorFrameSinkMsg::SetNeedsBeginFrame(false))
+        .unwrap();
+    assert!(!needs_vsync(&from_viz));
+    assert_eq!(host.on_event(GpuHostEvent::NeedsVSync(false)), None);
+    assert_eq!(seen.starts.try_recv(), Ok(false));
+
+    host.shutdown();
+    assert!(seen.gone.load(Ordering::SeqCst), "the display stopped");
+    assert!(!forward(tick), "the GPU process has gone");
+}
+
+/// A display whose ticks can't be forwarded (a timer's, which Viz polls)
+/// isn't kept: the GPU process ticks itself, at 60 Hz.
+#[test]
+fn a_gpu_process_ticks_itself_by_a_display_that_cant_forward() {
+    let (display, seen) = Display::watched(false);
+    let (host, _from_viz) = launched_by(launching_ticked(
+        "viz",
+        Size::new(4, 2),
+        None,
+        Some(display),
+    ));
+    assert!(seen.gone.load(Ordering::SeqCst), "the display isn't kept");
+
+    let (to_client, told_client) = unbounded();
+    let client = FrameSinkClient::new(move |msg| drop(to_client.send(msg)));
+    host.viz()
+        .send(VizMsg::RegisterFrameSinkId(
+            ROOT,
+            ChildProcessId::BROWSER,
+            client,
+        ))
+        .unwrap();
+    CompositorFrameSinkSender::new(ROOT, host.viz().clone())
+        .send(CompositorFrameSinkMsg::SetNeedsBeginFrame(true))
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let args = loop {
+        match told_client.recv_deadline(deadline).expect("a BeginFrame") {
+            CompositorFrameSinkClientMsg::OnBeginFrame(args) => break args,
+            _ => continue,
+        }
+    };
+    assert!((args.interval_ms - 16.667).abs() < 0.01, "{args:?}");
+    assert!(seen.starts.try_recv().is_err());
+}
+
 /// The browser keeps a sink's client's end while the sink is registered
 /// with a GPU process, and lets go of it as the sink is invalidated, or
 /// if it isn't registered after all (the GPU process has gone).
@@ -382,7 +562,8 @@ fn a_sinks_client_is_kept_while_it_is_registered() {
 }
 
 /// A GPU process that has gone, or sends what Viz never does, is Viz
-/// failing: the browser is told once, and ends the process as it is.
+/// failing: the browser is told once, and ends the process as it is, and
+/// stops the display that ticked it.
 #[test]
 fn a_gpu_process_gone_or_bad_is_viz_failing() {
     for (role, why) in [
@@ -393,7 +574,9 @@ fn a_gpu_process_gone_or_bad_is_viz_failing() {
             "the GPU process sent a bad message",
         ),
     ] {
-        let (mut host, from_viz) = launched(role, Size::new(1, 1));
+        let (display, seen) = Display::watched(true);
+        let (mut host, from_viz) =
+            launched_by(launching_ticked(role, Size::new(1, 1), None, Some(display)));
         let failed = next(&from_viz, |msg| match msg {
             VizHostMsg::GpuFailed(error) => Some(error.into_inner()),
             _ => None,
@@ -406,6 +589,7 @@ fn a_gpu_process_gone_or_bad_is_viz_failing() {
         );
         // Ended there and then, not waited for.
         assert!(!host.runs_viz(), "{role}");
+        assert!(seen.gone.load(Ordering::SeqCst), "{role}");
         assert!(started.elapsed() < Duration::from_secs(1), "{role}");
         assert!(
             host.viz()

@@ -351,6 +351,9 @@ pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)>
             None,
             ContentsEvent::Gpu(GpuHostEvent::CaLayerParams(context)),
         )),
+        VizHostMsg::NeedsVSync(on) => {
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::NeedsVSync(on))))
+        }
     }
 }
 
@@ -17946,6 +17949,12 @@ mod tests {
             viz_host_event(VizHostMsg::CaLayerParams(context)),
             Some((None, ContentsEvent::Gpu(GpuHostEvent::CaLayerParams(c)))) if c == context
         ));
+        for on in [true, false] {
+            assert!(matches!(
+                viz_host_event(VizHostMsg::NeedsVSync(on)),
+                Some((None, ContentsEvent::Gpu(GpuHostEvent::NeedsVSync(o)))) if o == on
+            ));
+        }
         let browsers = FrameSinkId {
             client_id: 0,
             sink_id: 1,

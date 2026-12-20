@@ -560,7 +560,9 @@ impl App {
             make_fallback_presenter(&window, &instance, self.proxy.clone())?
         };
         // Drawn in a GPU process, the window shows the layer it draws into,
-        // and the GPU process ticks itself for now.
+        // and the display link stays here, with the window's view: its
+        // ticks go to the GPU process. Without one (a timer in its place),
+        // the GPU process ticks itself.
         #[cfg(target_os = "macos")]
         let (gpu, remote_layer) = match self.gpu_process.clone() {
             Some(executable) => {
@@ -577,7 +579,7 @@ impl App {
                     readback: automation,
                 };
                 (
-                    shell::gpu_process_launcher(executable, output),
+                    shell::gpu_process_launcher(executable, output, Some(vsync)),
                     Some(remote_layer),
                 )
             }

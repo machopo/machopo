@@ -34,6 +34,9 @@ fn a_reading_moves_by_a_duration() {
     let ticks = TimeTicks::now();
     let later = ticks.checked_add(Duration::from_millis(7)).unwrap();
     assert_eq!(later.saturating_since(ticks), Duration::from_millis(7));
+    assert_eq!(later.checked_sub(Duration::from_millis(7)), Some(ticks));
+    let start = ticks.checked_sub(Duration::from_secs_f64(ticks.as_secs_f64()));
+    assert!(start.is_some_and(|start| start.checked_sub(Duration::from_secs(1)).is_none()));
 }
 
 #[test]

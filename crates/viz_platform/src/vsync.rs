@@ -221,6 +221,66 @@ pub trait VSyncSource: Send {
     fn poll_tick(&mut self, _now: Instant) -> Option<VSyncTick> {
         None
     }
+
+    /// Has every tick from now on go to `to` instead of
+    /// [`Self::external_receiver`], from the thread the source ticks on:
+    /// for a display whose ticks Viz in a GPU process takes, the source
+    /// staying in the browser's process with the display. False if it
+    /// can't: a timer-driven source ticks only as Viz polls it.
+    fn forward_ticks(&mut self, _to: ForwardTicks) -> bool {
+        false
+    }
+}
+
+/// Where a source's ticks go instead of its receiver
+/// ([`VSyncSource::forward_ticks`]), called on the thread the source ticks
+/// on: whether they are still taken, false once what they went to has
+/// gone.
+pub type ForwardTicks = Box<dyn Fn(VSyncTick) -> bool + Send + Sync>;
+
+/// A display's VSync whose ticks come from another process: Viz's in a GPU
+/// process, where the browser has the display and forwards its ticks
+/// (Chromium's `ExternalBeginFrameSource`). Turning it on or off is
+/// telling that process so, only when it changes: as Viz starts and stops
+/// needing `BeginFrame`s, not each frame.
+pub struct ForwardedVSyncSource {
+    ticks: Receiver<VSyncTick>,
+    active: bool,
+    tell: Box<dyn FnMut(bool) + Send>,
+}
+
+impl ForwardedVSyncSource {
+    /// Ticks as they come by `ticks`, which `tell` starts and stops: it is
+    /// told whether they are wanted.
+    pub fn new(ticks: Receiver<VSyncTick>, tell: Box<dyn FnMut(bool) + Send>) -> Self {
+        Self {
+            ticks,
+            active: false,
+            tell,
+        }
+    }
+}
+
+impl VSyncSource for ForwardedVSyncSource {
+    fn set_active(&mut self, active: bool) {
+        if active != self.active {
+            self.active = active;
+            (self.tell)(active);
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// A 60 Hz display's: each tick brings its own.
+    fn interval(&self) -> Duration {
+        DEFAULT_VSYNC_INTERVAL
+    }
+
+    fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
+        Some(&self.ticks)
+    }
 }
 
 /// Drift-free fixed-interval software VSync source used for headless runs,
@@ -318,6 +378,38 @@ impl VSyncSource for SoftwareVSyncSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Viz in a GPU process starts and stops the display's ticks by telling
+    /// the browser, once each time it changes, and takes them as they come.
+    #[test]
+    fn a_forwarded_source_tells_only_a_change_and_gives_the_ticks_it_is_sent() {
+        let (sent, ticks) = crossbeam_channel::unbounded();
+        let (told, heard) = crossbeam_channel::unbounded();
+        let mut src = ForwardedVSyncSource::new(ticks, Box::new(move |on| told.send(on).unwrap()));
+        assert!(!src.is_active());
+        src.set_active(false);
+        src.set_active(true);
+        src.set_active(true);
+        assert!(src.is_active());
+        src.set_active(false);
+        assert_eq!(heard.try_iter().collect::<Vec<_>>(), [true, false]);
+
+        let tick = VSyncTick {
+            timestamp: Instant::now(),
+            interval: Duration::from_micros(8_333),
+        };
+        sent.send(tick).unwrap();
+        let rx = src.external_receiver().expect("ticks come by a receiver");
+        assert_eq!(rx.try_recv(), Ok(tick));
+        assert_eq!(src.next_tick_at(), None);
+    }
+
+    /// A timer Viz polls has no thread of its own to forward from.
+    #[test]
+    fn a_software_source_forwards_nothing() {
+        let mut src = SoftwareVSyncSource::default_60hz();
+        assert!(!src.forward_ticks(Box::new(|_| true)));
+    }
 
     #[test]
     fn advance_interval_absorbs_overshoot_without_drifting_or_bursting() {

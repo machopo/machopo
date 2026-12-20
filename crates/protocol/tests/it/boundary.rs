@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use protocol::blob::{BlobClientEvent, BlobHostRequest};
 use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudgetError};
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
-use protocol::gpu_channel::{GpuInit, ToClient, ToGpu};
+use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
     BoundedIdbScope, IdbClientEvent, IdbHostRequest, IdbKeyPath, IdbKeyRange, IdbString,
@@ -84,6 +84,7 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     // Browser <-> a GPU process.
     crosses_wire::<GpuInit>();
     crosses_wire::<ToGpu>();
+    crosses_wire::<VSyncTick>();
     crosses_wire::<ToClient>();
     crosses_wire::<DisplayMsg>();
     // In-process browser <-> Viz queue (holds the clients' ends, which are

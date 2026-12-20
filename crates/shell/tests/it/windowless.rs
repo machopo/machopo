@@ -335,6 +335,7 @@ fn a_gpu_process_says_where_it_draws_the_window() {
             background: gfx::Color::WHITE,
             readback: true,
         },
+        None,
     );
     let mut window = BrowserWindow::start(
         browser_window::Options {

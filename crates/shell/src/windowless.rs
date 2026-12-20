@@ -98,6 +98,7 @@ pub fn start(
         Some(executable) => crate::gpu_process_launcher(
             executable,
             protocol::gpu_channel::GpuOutput::Offscreen(size),
+            None,
         ),
         None => browser::GpuLauncher::InProcess {
             make_renderer: Box::new(move || {

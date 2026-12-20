@@ -31,6 +31,11 @@ impl TimeTicks {
         self.0.checked_add(duration).map(Self)
     }
 
+    /// `duration` before this reading, if the clock goes back that far.
+    pub fn checked_sub(self, duration: Duration) -> Option<Self> {
+        self.0.checked_sub(duration).map(Self)
+    }
+
     /// The reading in seconds, as DevTools' `MonotonicTime`.
     pub fn as_secs_f64(self) -> f64 {
         self.0.as_secs_f64()

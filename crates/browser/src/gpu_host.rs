@@ -12,7 +12,7 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, Received};
 use ipc::platform::Channel;
-use protocol::control_channel::{ChannelLink, send_over};
+use protocol::control_channel::{ChannelLink, SendError, send_over};
 use protocol::gpu_channel::{self, GpuInit, GpuOutput, ToClient, to_browser, to_gpu};
 use protocol::viz::{
     CaContextId, CopyOutputRequestId, CopyOutputResult, DisplayMsg, FrameSinkClients, GpuInfo,
@@ -38,10 +38,15 @@ pub enum GpuLauncher {
     /// As a process of its own, which `start` gives the embedder's way to
     /// start (this executable again, as the GPU process), drawing into
     /// `output`: its messages are serialized, and what it sends is read on
-    /// the browser's IO thread, as a renderer's is.
+    /// the browser's IO thread, as a renderer's is. `vsync`, if there is
+    /// one, is the display's, which stays here with the window: its ticks
+    /// go to the GPU process from the thread they tick on, as Viz there
+    /// starts and stops them ([`GpuHostEvent::NeedsVSync`]). A source that
+    /// can't forward them (a timer), or none, and Viz ticks itself.
     Process {
         start: Box<dyn FnOnce() -> ChildProcess + Send>,
         output: GpuOutput,
+        vsync: Option<Box<dyn viz::VSyncSource>>,
     },
     /// A GPU process with nothing at the other end, for tests and fuzzing:
     /// what the browser sends Viz goes to `sent`, for the caller to read
@@ -75,6 +80,9 @@ pub enum GpuHostEvent {
     /// Where a GPU process draws the window's output, for the embedder to
     /// show in the window ([`GpuHost::ca_layer_params`]).
     CaLayerParams(CaContextId),
+    /// Whether Viz in a GPU process wants the display's ticks the host
+    /// forwards it: the display's VSync is started or stopped so.
+    NeedsVSync(bool),
 }
 
 /// The Viz a host started.
@@ -106,6 +114,9 @@ pub struct GpuHost {
     next_copy_request: SequenceNumber<u64>,
     gpu_info: Option<GpuInfo>,
     ca_layer_params: Option<CaContextId>,
+    /// The display whose ticks go to the GPU process, till Viz is shut
+    /// down.
+    vsync: Option<Box<dyn viz::VSyncSource>>,
 }
 
 impl GpuHost {
@@ -118,6 +129,7 @@ impl GpuHost {
             next_copy_request: SequenceNumber::starting_at(1),
             gpu_info: None,
             ca_layer_params: None,
+            vsync: None,
         }
     }
 
@@ -131,7 +143,7 @@ impl GpuHost {
         init: VizInit,
         client: viz::FrameSinkManagerClient,
     ) -> std::io::Result<Self> {
-        let (viz, running) = match launcher {
+        let (viz, running, vsync) = match launcher {
             GpuLauncher::InProcess {
                 make_renderer,
                 vsync,
@@ -146,11 +158,20 @@ impl GpuHost {
                     vsync,
                     make_renderer,
                 )?;
-                (VizSender::from(viz), Running::Thread(thread))
+                (VizSender::from(viz), Running::Thread(thread), None)
             }
-            GpuLauncher::Process { start, output } => {
-                let (viz, child, link) = launch_gpu_process(start(), init, output, client)?;
-                (viz, Running::Process { child, link })
+            GpuLauncher::Process {
+                start,
+                output,
+                vsync,
+            } => {
+                let LaunchedGpuProcess {
+                    viz,
+                    child,
+                    link,
+                    vsync,
+                } = launch_gpu_process(start(), init, output, vsync, client)?;
+                (viz, Running::Process { child, link }, vsync)
             }
             GpuLauncher::Detached { sent } => (
                 VizSender::from(sent),
@@ -158,10 +179,12 @@ impl GpuHost {
                     host: Some(client),
                     clients: FrameSinkClients::default(),
                 })),
+                None,
             ),
         };
         let mut host = Self::new(viz);
         host.running = Some(running);
+        host.vsync = vsync;
         Ok(host)
     }
 
@@ -269,6 +292,14 @@ impl GpuHost {
                 self.ca_layer_params = Some(context);
                 None
             }
+            // Without a display whose ticks go to it, Viz ticks itself, and
+            // what it says of them is nothing to do.
+            GpuHostEvent::NeedsVSync(on) => {
+                if let Some(vsync) = &mut self.vsync {
+                    vsync.set_active(on);
+                }
+                None
+            }
         }
     }
 
@@ -322,8 +353,10 @@ impl GpuHost {
     }
 
     /// Viz has gone: the copies still waiting get none, as they would
-    /// were their pipes closed.
+    /// were their pipes closed, and the display that ticked it stops (what
+    /// it sent before is told the GPU process has gone).
     fn viz_gone(&mut self) {
+        self.vsync = None;
         for (_, callback) in self.copy_requests.drain() {
             callback(None);
         }
@@ -341,34 +374,87 @@ impl Drop for GpuHost {
 /// and `LaunchGpuProcess`): its channel's first message is what Viz
 /// starts with, and drawing into `output`; what the process sends is read
 /// on the browser's IO thread, Viz's own messages to `client`, a sink's
-/// client's to the client's end the browser kept. Returns the way to its
-/// Viz, the process and this end of its channel.
+/// client's to the client's end the browser kept. `vsync`'s ticks go to
+/// it, if they can be forwarded.
 fn launch_gpu_process(
     process: ChildProcess,
     init: VizInit,
     output: GpuOutput,
+    vsync: Option<Box<dyn viz::VSyncSource>>,
     client: viz::FrameSinkManagerClient,
-) -> std::io::Result<(VizSender, ipc::platform::Child, ChannelLink)> {
+) -> std::io::Result<LaunchedGpuProcess> {
     let io = crate::render_process_host::io_thread()
         .ok_or_else(|| std::io::Error::other("the browser has no IO thread"))?;
     let (child, channel) = child_process_launcher::launch(process)?;
     let (link, endpoint) = endpoint::endpoint(channel, gpu_channel::config(true));
-    if send_over(&link, to_gpu::INIT, &GpuInit { viz: init, output }).is_err() {
+    let clients = FrameSinkClients::default();
+    let viz = VizSender::over(link.clone(), clients.clone());
+    // Paused till Viz asks for its ticks, which it can't before it has
+    // heard they come.
+    let vsync = vsync.and_then(|mut vsync| {
+        vsync
+            .forward_ticks(forward_to(viz.clone()))
+            .then_some(vsync)
+    });
+    let init = GpuInit {
+        viz: init,
+        output,
+        forwarded_vsync: vsync.is_some(),
+    };
+    if send_over(&link, to_gpu::INIT, &init).is_err() {
         link.close();
         end_gpu_process(child, None);
         return Err(std::io::Error::other(
             "the GPU process can't be told how to start",
         ));
     }
-    let clients = FrameSinkClients::default();
     io.serve(
         endpoint,
         GpuChannelHost {
             host: Some(client),
-            clients: clients.clone(),
+            clients,
         },
     );
-    Ok((VizSender::over(link.clone(), clients), child, link))
+    Ok(LaunchedGpuProcess {
+        viz,
+        child,
+        link,
+        vsync,
+    })
+}
+
+/// A GPU process started: the way to its Viz, the process, this end of
+/// its channel, and the display whose ticks go to it, if any.
+struct LaunchedGpuProcess {
+    viz: VizSender,
+    child: ipc::platform::Child,
+    link: ChannelLink,
+    vsync: Option<Box<dyn viz::VSyncSource>>,
+}
+
+/// Each tick of the browser's display, to Viz in the GPU process by `viz`,
+/// at its time on the clock every process reads alike: taken till the GPU
+/// process has gone.
+fn forward_to(viz: VizSender) -> viz::ForwardTicks {
+    Box::new(move |tick: viz::VSyncTick| {
+        let tick = on_the_shared_clock(tick, Instant::now(), ipc::TimeTicks::now());
+        !matches!(viz.send_vsync(tick), Err(SendError::Gone))
+    })
+}
+
+/// `tick` on the clock every process reads (`now_ticks`, read with
+/// `now`): as long before it as before `now`. One stamped after `now` (the
+/// reads aren't at once) is now.
+fn on_the_shared_clock(
+    tick: viz::VSyncTick,
+    now: Instant,
+    now_ticks: ipc::TimeTicks,
+) -> gpu_channel::VSyncTick {
+    let ago = now.saturating_duration_since(tick.timestamp);
+    gpu_channel::VSyncTick {
+        at: now_ticks.checked_sub(ago).unwrap_or(now_ticks),
+        interval: tick.interval,
+    }
 }
 
 /// Ends the GPU process: waits `wait` for it to exit by itself (its
@@ -685,6 +771,35 @@ mod tests {
                 .as_deref(),
             Some("lost")
         );
+    }
+
+    /// A tick of the display goes to the GPU process as long before the
+    /// shared clock's now as it was before this process's; one stamped
+    /// after the clock was read is now. Its interval is the display's.
+    #[test]
+    fn a_ticks_time_goes_on_the_clock_every_process_reads() {
+        let (now, now_ticks) = (Instant::now(), ipc::TimeTicks::now());
+        let interval = Duration::from_micros(8_333);
+        let tick = |timestamp| viz::VSyncTick {
+            timestamp,
+            interval,
+        };
+        let ago = Duration::from_millis(3);
+        let sent = on_the_shared_clock(tick(now - ago), now, now_ticks);
+        assert_eq!(sent.at, now_ticks.checked_sub(ago).unwrap());
+        assert_eq!(sent.interval, interval);
+        let ahead = on_the_shared_clock(tick(now + ago), now, now_ticks);
+        assert_eq!(ahead.at, now_ticks);
+    }
+
+    /// With no display whose ticks go to Viz (Viz ticks itself), what it
+    /// says of them is nothing to do.
+    #[test]
+    fn with_no_display_ticking_viz_its_vsync_is_nothing_to_do() {
+        let mut host = GpuHost::new(crossbeam_channel::unbounded().0);
+        for on in [true, false] {
+            assert_eq!(host.on_event(GpuHostEvent::NeedsVSync(on)), None);
+        }
     }
 
     /// Where the GPU process draws the window is where it last said.

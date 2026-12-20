@@ -1,0 +1,203 @@
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "vsync"]
+timeout = 900
+
+# --- viz_platform: Viz's VSync, forwarded ---
+
+[[mutant]]
+name = "a forwarded source tells each time it is set"
+file = "crates/viz_platform/src/vsync.rs"
+from = '''        if active != self.active {
+            self.active = active;
+            (self.tell)(active);
+        }'''
+to = '''        self.active = active;
+        (self.tell)(active);'''
+
+[[mutant]]
+name = "a forwarded source tells nothing"
+file = "crates/viz_platform/src/vsync.rs"
+from = '''            self.active = active;
+            (self.tell)(active);
+        }'''
+to = '''            self.active = active;
+        }'''
+
+[[mutant]]
+name = "a forwarded source has no receiver"
+file = "crates/viz_platform/src/vsync.rs"
+from = '''    fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
+        Some(&self.ticks)
+    }'''
+to = '''    fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
+        None
+    }'''
+
+[[mutant]]
+name = "a timer says it forwards"
+file = "crates/viz_platform/src/vsync.rs"
+from = '''    fn forward_ticks(&mut self, _to: ForwardTicks) -> bool {
+        false
+    }'''
+to = '''    fn forward_ticks(&mut self, _to: ForwardTicks) -> bool {
+        true
+    }'''
+
+# --- viz_platform: the display link's ticks ---
+
+[[mutant]]
+name = "a tick goes to Viz's channel though it is forwarded"
+file = "crates/viz_platform/src/macos/vsync.rs"
+from = '''    match shared.forward.get() {
+        Some(forward) => forward(tick),
+        None => !matches!(tick_tx.try_send(tick), Err(TrySendError::Disconnected(_))),
+    }'''
+to = '''    drop(shared.forward.get());
+    !matches!(tick_tx.try_send(tick), Err(TrySendError::Disconnected(_)))'''
+
+[[mutant]]
+name = "a forwarded tick goes to Viz's channel too"
+file = "crates/viz_platform/src/macos/vsync.rs"
+from = '''        Some(forward) => forward(tick),'''
+to = '''        Some(forward) => forward(tick) && tick_tx.try_send(tick).is_ok(),'''
+
+[[mutant]]
+name = "a full channel is taken as gone"
+file = "crates/viz_platform/src/macos/vsync.rs"
+from = '''        None => !matches!(tick_tx.try_send(tick), Err(TrySendError::Disconnected(_))),'''
+to = '''        None => tick_tx.try_send(tick).is_ok(),'''
+
+[[mutant]]
+name = "the display link keeps its ticks for Viz's channel"
+file = "crates/viz_platform/src/macos/vsync.rs"
+from = '''        self.shared.forward.set(to).is_ok()'''
+to = '''        drop(to);
+        true'''
+test = ["python3", "scripts/test.py", "scenarios", "--window", "--gpu-process", "backgrounds"]
+
+# --- ipc: the shared clock goes back ---
+
+[[mutant]]
+name = "going back on the shared clock goes forward"
+file = "crates/ipc/src/time_ticks.rs"
+from = '''        self.0.checked_sub(duration).map(Self)'''
+to = '''        self.0.checked_add(duration).map(Self)'''
+test = ["cargo", "test", "-q", "-p", "ipc", "--test", "it", "time_ticks"]
+
+# --- viz: the GPU process takes the browser's display's ticks ---
+
+[[mutant]]
+name = "the display's ticks go nowhere"
+file = "crates/viz/src/viz_main.rs"
+from = '''            renderers: HashMap::new(),
+            vsync,
+        },'''
+to = '''            renderers: HashMap::new(),
+            vsync: vsync.filter(|_| false),
+        },'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "viz_main::"]
+
+[[mutant]]
+name = "a tick is now on the GPU process's clock"
+file = "crates/viz/src/viz_main.rs"
+from = '''        timestamp: now.checked_sub(ago).unwrap_or(now),'''
+to = '''        timestamp: now,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "viz_main::"]
+
+[[mutant]]
+name = "a tick's interval is taken as it is"
+file = "crates/viz/src/viz_main.rs"
+from = '''        interval: viz_platform::clamp_vsync_interval(tick.interval),'''
+to = '''        interval: tick.interval,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "viz_main::"]
+
+[[mutant]]
+name = "Viz ticks itself though the browser forwards"
+file = "crates/viz/src/viz_main.rs"
+from = '''            let vsync: Box<dyn VSyncSource> = if forwarded_vsync {'''
+to = '''            let vsync: Box<dyn VSyncSource> = if forwarded_vsync && false {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_is_ticked_by_the_browsers_display"]
+
+[[mutant]]
+name = "Viz waits for ticks no one forwards"
+file = "crates/viz/src/viz_main.rs"
+from = '''            let vsync: Box<dyn VSyncSource> = if forwarded_vsync {'''
+to = '''            let vsync: Box<dyn VSyncSource> = if forwarded_vsync || true {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_ticks_itself_by_a_display_that_cant_forward"]
+
+[[mutant]]
+name = "Viz always says it wants the display's ticks"
+file = "crates/viz/src/viz_main.rs"
+from = '''                    Box::new(move |on| told(VizHostMsg::NeedsVSync(on))),'''
+to = '''                    Box::new(move |_| told(VizHostMsg::NeedsVSync(true))),'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_is_ticked_by_the_browsers_display"]
+
+# --- protocol: the way a tick goes ---
+
+[[mutant]]
+name = "a tick goes to Viz's queue's destination"
+file = "crates/protocol/src/viz.rs"
+from = '''                send_over(link, crate::gpu_channel::to_gpu::VSYNC, &tick)'''
+to = '''                send_over(link, crate::gpu_channel::to_gpu::VIZ, &tick)'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_is_ticked_by_the_browsers_display"]
+
+# --- browser: the display stays with the window ---
+
+[[mutant]]
+name = "the display isn't started or stopped as Viz says"
+file = "crates/browser/src/gpu_host.rs"
+from = '''                if let Some(vsync) = &mut self.vsync {
+                    vsync.set_active(on);
+                }'''
+to = '''                drop(on);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_is_ticked_by_the_browsers_display"]
+
+[[mutant]]
+name = "Viz gone, the display goes on"
+file = "crates/browser/src/gpu_host.rs"
+from = '''    fn viz_gone(&mut self) {
+        self.vsync = None;'''
+to = '''    fn viz_gone(&mut self) {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_gone_or_bad_is_viz_failing"]
+
+[[mutant]]
+name = "the GPU process is told no ticks come"
+file = "crates/browser/src/gpu_host.rs"
+from = '''        forwarded_vsync: vsync.is_some(),'''
+to = '''        forwarded_vsync: false,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_is_ticked_by_the_browsers_display"]
+
+[[mutant]]
+name = "a display that can't forward is kept as one that does"
+file = "crates/browser/src/gpu_host.rs"
+from = '''    let vsync = vsync.and_then(|mut vsync| {
+        vsync
+            .forward_ticks(forward_to(viz.clone()))
+            .then_some(vsync)
+    });'''
+to = '''    let vsync = vsync.map(|mut vsync| {
+        drop(vsync.forward_ticks(forward_to(viz.clone())));
+        vsync
+    });'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_ticks_itself_by_a_display_that_cant_forward"]
+
+[[mutant]]
+name = "ticks are taken after the GPU process has gone"
+file = "crates/browser/src/gpu_host.rs"
+from = '''        !matches!(viz.send_vsync(tick), Err(SendError::Gone))'''
+to = '''        drop(viz.send_vsync(tick));
+        true'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_process::a_gpu_process_is_ticked_by_the_browsers_display"]
+
+[[mutant]]
+name = "a tick goes at the shared clock's now"
+file = "crates/browser/src/gpu_host.rs"
+from = '''        at: now_ticks.checked_sub(ago).unwrap_or(now_ticks),'''
+to = '''        at: now_ticks,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "gpu_host::"]
+
+[[mutant]]
+name = "what Viz says of its ticks isn't the GPU host's"
+file = "crates/browser/src/web_contents.rs"
+from = '''            Some((None, ContentsEvent::Gpu(GpuHostEvent::NeedsVSync(on))))'''
+to = '''            Some((None, ContentsEvent::Gpu(GpuHostEvent::NeedsVSync(!on))))'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "what_viz_tells_the_browser"]

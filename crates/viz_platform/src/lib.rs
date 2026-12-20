@@ -53,9 +53,9 @@ pub use presenter::{
     swap_chain_alpha_mode, swap_chain_format,
 };
 pub use vsync::{
-    DEFAULT_VSYNC_INTERVAL, MAX_HARDWARE_VSYNC_INTERVAL, MIN_VSYNC_INTERVAL, SoftwareVSyncSource,
-    VSyncSource, VSyncTick, advance_interval, clamp_vsync_interval,
-    refresh_interval_from_display_link_timestamps, refresh_interval_from_dwm_timing,
-    refresh_interval_from_hz, refresh_interval_from_presentation_feedback,
-    smooth_measured_interval,
+    DEFAULT_VSYNC_INTERVAL, ForwardTicks, ForwardedVSyncSource, MAX_HARDWARE_VSYNC_INTERVAL,
+    MIN_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick, advance_interval,
+    clamp_vsync_interval, refresh_interval_from_display_link_timestamps,
+    refresh_interval_from_dwm_timing, refresh_interval_from_hz,
+    refresh_interval_from_presentation_feedback, smooth_measured_interval,
 };

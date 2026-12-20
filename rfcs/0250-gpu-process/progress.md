@@ -13,7 +13,7 @@
 | 2b renderer 直連 | ✅ | 2026-12-20 |
 | 2c 收尾：拿掉第 1 階段的複製、fuzzer、量測 | ✅ | 2026-12-20 |
 | 3a macOS 的視窗：交畫面（VSync 先用 GPU process 的計時器） | ✅ | 2026-12-20 |
-| 3b macOS 的視窗：VSync 轉送和收尾 | | |
+| 3b macOS 的視窗：VSync 轉送和收尾 | ✅ | 2026-12-20 |
 | 4 macOS 的 sandbox | | |
 | 5 當掉、卡住、重開；macOS 的預設換過來 | | |
 | 6 Linux | | |
@@ -28,6 +28,7 @@
 | 沒有平台視窗的瀏覽器用 GPU process（`machopo --type=gpu`）畫：點得到網頁的元素（hit test 從 GPU process 來）、截圖是畫出來的；給錯執行檔時啟動失敗；不給時沒有 GPU process | `cargo test -p shell --test it windowless::viz_in_a_gpu_process_draws_the_window` |
 | 開關：`--gpu-process`、`--in-process-gpu`、`--single-process` 的組合，互相衝突的是錯誤；有平台視窗時 `--gpu-process` 只在視窗顯示得出另一個 process 畫的時候行（macOS 查私有的 API），不行時以 2 結束、說少了什麼和 `--in-process-gpu` | `cargo test -p shell --bin machopo where_viz_runs` |
 | macOS 的視窗由 GPU process 畫（已決定的事項第 25 到 30 條）：沒有 `NSApplication` 的 thread 建得出 `CAContext`，layer 的大小（點）、`contentsScale`、gravity、底色對；新的大小和 scale 跟著那個大小的 frame 送出，每一種 layer 的改動都 flush；Browser 那一半換 `CALayerHost`、只認翻轉的 layer；GPU process 告訴 Browser context 的號碼，Browser 記著最後一個；`Resize` 帶視窗自己的 scale（不是 `--scale`），只有 scale 變了也送 | `cargo test -p viz_platform --lib macos::remote_layer::`、`cargo test -p viz --lib -- a_resize_reaches_the_renderer_with_the_windows_scale a_presenter_is_told_the_windows_scale_with_its_size`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p shell --test it -- windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size windowless::a_gpu_process_says_where_it_draws_the_window` |
+| macOS 的視窗的 VSync 留在 Browser、每一拍送給 GPU process（已決定的事項第 24、30 條）：Viz 開始和不再需要 `BeginFrame` 時告訴 Browser、Browser 照著開關 display link（只在改變時）；display link 的一拍設了轉送就只送到那裡；拍子在共用時鐘上的時間換成 GPU process 的、間隔夾到螢幕有的範圍；不能轉送的來源 Browser 不留、GPU process 自己用 60 Hz；Viz 不在了 Browser 放掉 display link | `cargo test -p viz_platform --lib vsync`、`cargo test -p viz --lib viz_main::`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p browser --test it gpu_process::`、`cargo test -p ipc --test it time_ticks` |
 | macOS 的真視窗用 GPU process 跑整套情境；內容真的上了螢幕靠人看（已決定的事項第 31 條） | `python3 scripts/test.py scenarios --window --gpu-process`；開 `machopo --gpu-process` 的視窗看（`docs/test-gaps.md` 的那一列寫了看什麼） |
 | Viz 告訴 Browser 的（hit test 4,096 個 region、字串 1 KiB、截圖 `MAX_COPY_OUTPUT_BYTES`）和 Browser 告訴 GPU process 的（shared image 一塊 tile）有上限，超過的建不出來也讀不出來；每個 variant 過得去 | `cargo test -p protocol --test it boundary::`、`cargo test -p protocol --lib bounded::` |
 | GPU process 送給 Browser 的任何訊息（照型別產生、名字大多是 Browser 告訴 Viz 的，或原樣的位元組）都不讓 Browser panic；Viz 失敗、壞訊息結束 GPU process，之後它送的沒有人收 | `cargo test -p browser --test it gpu_message_fuzz::`；`python3 scripts/test.py browser fuzz` |
@@ -263,3 +264,78 @@ present 之後即使 layer 沒改也有東西要送（比沒有改動時慢約 9
 p90 多的不到一格可能是 VSync 用 GPU process 自己的計時器、和螢幕的相位沒有對齊；3b 轉送螢幕的 VSync 之後，用腳本以同樣的速度改大小再比一次。換系統的深淺色時，快速拉大視窗露出的底色跟著換成新的工具列顏色（使用者看）。
 
 **檢查**：`cargo test -p viz_platform`（32 個）、`-p protocol`、`-p viz`、`-p browser`、`-p shell --lib`（128 個）、`-p shell --bin machopo where_viz_runs`、`-p shell --test it -- windowless:: browser_view::`（108 個），都通過；`cargo fmt --check`；這幾個 crate 的 `cargo clippy --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、tla、docs；`protocol_overview.py --check`。gravity 改了之後重跑 `cargo test -p viz_platform --lib macos::`、`viz_platform` 的 clippy 和 `cargo fmt --check`。整個 workspace 的測試和 clippy 在第 3 階段做完（3b）時跑。
+
+### 第 3b 段（2026-12-20，macOS 26、Apple M4、60 Hz 的螢幕）
+
+**新的測試**：`viz_platform` 的 `vsync::tests::a_forwarded_source_tells_only_a_change_and_gives_the_ticks_it_is_sent`（GPU process 那一端的來源：開關只在改變時告訴 Browser，拍子從 channel 來，沒有自己的計時）、`a_software_source_forwards_nothing`（計時器不能轉送）；`macos::vsync::tests::a_tick_goes_where_it_is_forwarded_once_it_is`（display link 的一拍：沒設轉送時進 Viz 讀的 channel、滿了丟掉照樣跑；設了之後只送到轉送的地方；兩邊都不收時告訴 display link 的 thread）。`ipc` 的 `time_ticks::a_reading_moves_by_a_duration` 多了往回減。`viz` 的 `viz_main::tests::a_tick_of_the_browsers_display_is_on_this_processs_clock`（共用時鐘上的時間換成 GPU process 的 `Instant`；比 GPU process 讀的時鐘晚的當成現在；間隔夾到螢幕有的範圍）、`the_browsers_display_ticks_go_to_vizs_vsync`（拍子由 IO thread 交給 Viz 的 VSync、不進 Viz 的佇列；滿了丟掉、通道照樣跑；Viz 自己計時時收到的也不算錯）。`browser` 的 `gpu_host::tests::a_ticks_time_goes_on_the_clock_every_process_reads`、`with_no_display_ticking_viz_its_vsync_is_nothing_to_do`；`gpu_process::a_gpu_process_is_ticked_by_the_browsers_display`（真的 GPU process、假的螢幕：client 要 `BeginFrame` 時 Viz 說要 tick、Browser 開螢幕的 VSync；轉送的一拍在 GPU process 裡是一個 `BeginFrame`、間隔是螢幕的 8.333 ms 不是 60 Hz；不要時說不要、Browser 關；結束時先停螢幕的 VSync，之後轉送說 GPU process 不在了）、`a_gpu_process_ticks_itself_by_a_display_that_cant_forward`（不能轉送的來源 Browser 不留，GPU process 用自己的 60 Hz）；`a_gpu_process_gone_or_bad_is_viz_failing` 多看了 Viz 失敗時螢幕的 VSync 停了。`web_contents` 的 `viz_host_event` 的測試和 `gpu_message_fuzz::an_inputs_steps_are_taken` 多了 `NeedsVSync`；`protocol` 的 `boundary::` 多了 `VSyncTick`。
+
+**做的時候定的細節**：
+- Browser 在 GPU process 的第一則訊息裡說它轉不轉送（`GpuInit::forwarded_vsync`），GPU process 照它選 VSync：轉送的（`viz_platform::ForwardedVSyncSource`）或自己的 60 Hz 計時器。沒有平台視窗、macOS 13 以下（display link 建不出來，是計時器）都是後者。
+- 轉送是 `VSyncSource` 的方法（`forward_ticks`）：有自己 thread 的來源（display link）設了之後每一拍都送到那裡，被遮住時每 0.1 秒的心跳也是；計時器的來源由 Viz 輪詢，不能轉送，Browser 不留它。轉送的地方在第一次開之前設好、之後不換，display link 的 thread 每拍讀它不用鎖（`OnceLock`）。
+- 寫進通道不等（`VizSender::send_vsync`，`Link` 任何 thread 都能送）；GPU process 的 IO thread 把拍子放進 4 格的 channel（和 display link 給 thread 模式的一樣），滿了丟掉（Viz 只拿最新的）。
+- Viz 要不要 tick（`VizHostMsg::NeedsVSync`）和 `CaLayerParams` 一樣由 Browser 的 UI thread 處理（`GpuHostEvent`）：只在 Viz 開始、不再需要 `BeginFrame` 時有一則，不是每個 frame。
+- Viz 不在了（結束、失敗）時 Browser 放掉螢幕的 VSync（等它的 thread 結束）；GPU process 正在結束的期間轉送到關掉的通道，只得到「不在了」。
+- `docs/architecture.md`、`docs/limitations.md`、`crates/viz_platform/README.md`、`crates/shell/README.md` 照現在的行為改了（`shell` 的 README 在 3a 漏改：還寫著有平台視窗時 `--gpu-process` 以 2 結束）。
+
+**mutation test**：23 條，都抓到（spec 在 `mutants-stage3b.toml`）。
+
+| 弄壞的 | 抓到的測試 |
+| --- | --- |
+| GPU process 那一端的來源每次設都告訴 Browser、什麼都不告訴、沒有 receiver；計時器說它能轉送 | `viz_platform` 的 `vsync::` |
+| display link 的一拍轉送了還進 Viz 的 channel（兩種寫法）；channel 滿了當成沒人收 | `viz_platform` 的 `macos::vsync::` |
+| display link 設了轉送也不轉送（拍子留在沒人讀的 channel） | `test.py scenarios --window --gpu-process backgrounds`（GPU process 沒有 tick、畫不出 frame，21 秒抓到） |
+| 共用時鐘往回減變成往前加 | `ipc` 的 `time_ticks::` |
+| GPU process 的 IO thread 不把拍子交給 Viz；拍子的時間當成現在；間隔不夾 | `viz` 的 `viz_main::` |
+| Browser 轉送時 GPU process 照樣自己計時；沒有轉送也等轉送；Viz 一直說要 tick；拍子送到 Viz 的佇列的目的地 | `browser` 的 `gpu_process::`（等 30 秒逾時的 36 到 50 秒抓到） |
+| Browser 不照 Viz 說的開關；Viz 不在了不停螢幕的 VSync；告訴 GPU process 不轉送；不能轉送的來源也留著；GPU process 不在了轉送還說收下 | `browser` 的 `gpu_process::` |
+| 拍子的時間當成共用時鐘的現在 | `browser` 的 `gpu_host::` |
+| `viz_host_event` 把開關反過來 | `browser` 的 `web_contents::` |
+
+- 第一輪漏了一條：`shutdown` 一開始先放掉螢幕的 VSync。拿掉也一樣：`shutdown` 最後的 `viz_gone` 也放掉它，中間轉送到關掉的通道只會得到「不在了」。改成只在 `viz_gone` 放，這條從 spec 拿掉，其他的用 `--only` 重跑。
+- 沒測的：`window.rs` 把視窗的 VSync 交給 `gpu_process_launcher`（不交時 GPU process 用自己的 60 Hz，在 60 Hz 的螢幕上一樣，`docs/test-gaps.md`）。
+
+**真視窗的情境**：`python3 scripts/test.py scenarios --window --gpu-process`（螢幕解鎖著）：116 個都過，pipe 的視窗測試也過。每個情境的 log 都有 `Viz's VSync forwarded_vsync=true` 和 Browser 的 `CADisplayLink` 的第一個 callback。螢幕鎖著時用 process 模式跑一個（`backgrounds`）也過：display link 不送，被遮住時的心跳（每 0.1 秒）照樣轉送；同一個用 thread 模式跑畫不出 frame（3a 記的，鎖著的螢幕上真視窗的情境本來就不準）。
+
+**量測**（都是 `ci` 的 build，60 Hz 的螢幕；thread 模式是 `--in-process-gpu`，process 模式是 `--gpu-process`；臨時加的 log 和原型的一樣，量完拿掉）：
+
+改大小（原型的 `prototype/drive_resize.py`：用 `Browser.setWindowBounds` 從 800×600 分 40 步拉到 1400×1000 再縮回來，每步隔 16 ms，3 輪、243 個大小；從視窗變成新的大小算起，ms；兩種模式輪流各跑 3 次）：
+
+| | thread 模式 | process 模式 |
+| --- | --- | --- |
+| 到 presenter 收到新的大小，p50 | 8.6、9.5、9.4 | 8.4、9.2、10.3 |
+| 到那個大小的 frame present，p50 | 24.5、25.3、25.2 | 24.2、25.0、26.1 |
+| 同上，p90 | 29.0、29.4、29.3 | 28.8、29.2、34.0 |
+| 同上，最大 | 37.9、35.1、37.3 | 35.0、37.9、47.1 |
+
+每個大小都畫出了那個大小的 frame（process 模式每次有 2 個沒有的，和原型一樣是啟動時的 2048×1536：GPU process 在視窗說它的大小之前就畫了）。用同樣的速度改大小，兩種模式除了 process 模式的第三次（p90 多一格）都在同一個範圍；3a 手拖時 p90 多的不到一格，這裡沒有一直多。
+
+VSync 的一拍從 display link 的 callback 到 Viz 的 thread（µs，每 60 拍一組；process 模式多經過一條 process 之間的通道和 GPU process 的 IO thread；動畫時的在下一個表）：
+
+| | thread 模式 | process 模式 |
+| --- | --- | --- |
+| 改大小時（3 次） | p50 24 到 31、p99 29 到 54、最大 99 | p50 41 到 69、p99 52 到 87、最大 121 |
+
+和原型量的一樣多約 20 到 40 µs（60 Hz 一個 frame 的 0.2%）。
+
+動畫（原型的 `prototype/anim.html` 跑 20 秒，另外每 0.25 秒讀一次 `ioreg` 的 `IOAccelerator` 的 `Device Utilization %`，是整台機器的 GPU；兩種模式輪流各 4 次：第 1、2 次的 CPU 數字沒存下來，第 3、4 次跑到一半螢幕鎖了、沒有畫，不算）：
+
+| | thread 模式 | process 模式 |
+| --- | --- | --- |
+| CPU（一個核心的 %，第 5、6 次） | Browser 23.1、23.1；renderer 7.5、7.5；共 30.6、30.6 | Browser 1.6、1.6；GPU process 21.2、21.1；renderer 7.2、7.1；共 30.1、29.8 |
+| GPU 的用量（平均；第 1、2、5、6 次） | 18.8%、19.6%、19.8%、19.7% | 18.9%、18.7%、19.1%、19.2% |
+| present 的間隔（每 120 個一組） | p50 16.66 到 16.73 ms；超過 25 ms 的 1 個（30.3 ms，第 2 次），其他最大 20.5 ms | p50 16.66 到 16.73 ms；超過 25 ms 的 2 個（90.2、29.1 ms，都在第 2 次），第 5、6 次最大 18.2 ms |
+| VSync 的一拍到 Viz（µs，同上的 4 次） | p50 20 到 25、p99 28 到 44、最大 213 | p50 43 到 57、p99 65 到 150、最大 3,227（一次） |
+
+CPU 的總量和 GPU 的用量兩種模式一樣（GPU 的用量原型沒量），畫圖用的 CPU 從 Browser 移到 GPU process。90 ms 的那一次只出現一次，原因沒查。
+
+沒量的：frame 從 present 到上螢幕多久（要錄螢幕）；120 Hz 的螢幕、視窗搬到 scale 不同的螢幕（這台只有一個 60 Hz 的螢幕）。
+
+螢幕鎖著時另外看到：同一個動畫，process 模式的 GPU process 還在畫（GPU process 3.6%、GPU 2%；20 多秒 present 不到 360 次，應該是被遮住時每 0.1 秒的心跳），thread 模式沒有 present（Browser 2.1%、GPU 0%）。鎖著時視窗還算看得見、`requestAnimationFrame` 照跑（`docs/limitations.md` 的被擋住的視窗）；thread 模式為什麼沒畫（應該是拿不到 drawable）、GPU process 為什麼畫得出來，沒查。
+
+**手動確認**（使用者看）：`machopo --gpu-process` 的視窗（`about:demo`）和原型的 `anim.html`：畫面、改大小、捲動和動畫、換深淺色都沒有問題（`docs/test-gaps.md` 的兩列寫了看什麼）。兩次的 log 都是 `forwarded_vsync=true`，載入頁面時 Browser 的 `CADisplayLink` 開始送；關掉時 renderer 和 GPU process 都以 0 結束、沒有被 kill。
+
+**不穩定的測試**（都是之前的 RFC 記過、只在整個 workspace 一起跑時出現的，原因都沒查）：
+- `ipc` 的 `inherited_pipe::children_started_at_once_each_have_their_own_ends_alone`：第一次的 `cargo test --workspace` 停在它（寫給 child 時 `BrokenPipe`，child 已經不在了；RFC 0162、0178、0186、0189 記過，也有過 child 以 9 結束，是它 60 秒的保險）。單獨重跑 20 次都過；這段的 `ipc` 只加了 `TimeTicks::checked_sub`。
+- `shell` 的 `webdriver::frames_of_another_site_are_worked_in`：`--no-fail-fast` 重跑時沒過（`element not interactable`、元素不在畫面裡；RFC 0193 等十份記過，跨 process 的 iframe 的時序）。單獨重跑 3 次過了 2 次；這些測試的 Viz 是 thread，這段沒改那條路。
+
+**檢查**：`cargo test --workspace --no-fail-fast`：71 個 suite，8,707 個過、1 個沒過（上面的 `webdriver::`），2 個 ignored；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`（測試裡的 `Display::new` 回傳的不是 `Self`，改名）；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、tla、docs；`protocol_overview.py --check`。改了 `shutdown` 之後重跑 `cargo test -p browser --test it gpu_process::` 和 `--lib gpu_host::`。`python3 scripts/test.py browser fuzz --side-by-side`（四個同時、各一個 process、各 5 分鐘，沒有失敗）：`renderer_message` 166,505 次、`compromised_renderer` 85,552 次、`gpu_message` 349,071 次（走到 6,146 條邊）、`renderer_to_gpu` 435,262 次。

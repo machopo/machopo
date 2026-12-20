@@ -98,11 +98,13 @@ pub fn gpu_main() -> u8 {
 }
 
 /// Viz as a GPU process of its own, `executable` started again as one
-/// ([`GPU_PROCESS_SWITCH`]), drawing into `output`. It has the browser's
-/// environment, and no sandbox.
+/// ([`GPU_PROCESS_SWITCH`]), drawing into `output`, ticked by `vsync`'s
+/// display if there is one (it stays here and forwards its ticks). It has
+/// the browser's environment, and no sandbox.
 pub fn gpu_process_launcher(
     executable: std::path::PathBuf,
     output: protocol::gpu_channel::GpuOutput,
+    vsync: Option<Box<dyn viz::VSyncSource>>,
 ) -> browser::GpuLauncher {
     browser::GpuLauncher::Process {
         start: Box::new(move || {
@@ -114,6 +116,7 @@ pub fn gpu_process_launcher(
             browser::ChildProcess::new(command)
         }),
         output,
+        vsync,
     }
 }
 

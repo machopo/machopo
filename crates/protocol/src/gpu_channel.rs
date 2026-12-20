@@ -34,8 +34,12 @@ pub mod to_gpu {
     /// [`super::RendererChannel`]: a renderer process's channel to the GPU
     /// process.
     pub const RENDERER: u32 = 2;
+    /// [`super::VSyncTick`]: the browser's display ticked, for Viz's
+    /// `BeginFrame`s, while Viz wants its ticks
+    /// (`crate::viz::VizHostMsg::NeedsVSync`).
+    pub const VSYNC: u32 = 3;
     /// How many there are.
-    pub const COUNT: u32 = 3;
+    pub const COUNT: u32 = 4;
 }
 
 /// The destinations at the browser's end: what the GPU process's messages
@@ -95,6 +99,22 @@ pub const fn config(browser: bool) -> Config {
 pub struct GpuInit {
     pub viz: VizInit,
     pub output: GpuOutput,
+    /// Whether the browser sends its display's VSync ticks
+    /// ([`to_gpu::VSYNC`]; Chromium's `ExternalBeginFrameSource`, as its
+    /// `kCADisplayLinkInBrowser` has it): the window's display, which the
+    /// browser has (macOS's display link is the window's view's).
+    /// Otherwise Viz ticks itself, at 60 Hz.
+    pub forwarded_vsync: bool,
+}
+
+/// Browser -> GPU process ([`to_gpu::VSYNC`]): the browser's display
+/// ticked (Chromium's `BeginFrameArgs`' `frame_time` and `interval`):
+/// `at` on the clock every process of the machine reads alike, so the GPU
+/// process has the time on its own; `interval` until the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct VSyncTick {
+    pub at: ipc::TimeTicks,
+    pub interval: std::time::Duration,
 }
 
 /// What a GPU process draws into.

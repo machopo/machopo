@@ -13,10 +13,15 @@
 //! worker invalidates the display link, stops cleanly, and joins without ever
 //! touching the UI main thread (avoiding deadlocks with
 //! `BrowserWindow::shutdown`).
+//!
+//! With Viz in a GPU process the display link stays here, with the
+//! window's view, and its ticks are forwarded from `VizVSyncMac` straight
+//! to the GPU process's channel (`VSyncSource::forward_ticks`), by no
+//! other thread.
 
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -36,8 +41,8 @@ use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use super::{borrow_ns_view, extract_ns_view_ptr};
 use crate::presenter::NativeWindowHandles;
 use crate::vsync::{
-    DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick, clamp_vsync_interval,
-    refresh_interval_from_display_link_timestamps, refresh_interval_from_hz,
+    DEFAULT_VSYNC_INTERVAL, ForwardTicks, SoftwareVSyncSource, VSyncSource, VSyncTick,
+    clamp_vsync_interval, refresh_interval_from_display_link_timestamps, refresh_interval_from_hz,
 };
 
 /// Bounded capacity for queued [`VSyncTick`]s; `VizCompositorThread` coalesces
@@ -93,6 +98,10 @@ struct SharedState {
     callback_fired: AtomicBool,
     first_callback_logged: AtomicBool,
     interval_ns: AtomicU64,
+    /// Where ticks go instead of the channel, once it is set: set on the
+    /// UI thread before the display link is first started, read on
+    /// `VizVSyncMac` with each tick, so set once and read without a lock.
+    forward: OnceLock<ForwardTicks>,
 }
 
 impl SharedState {
@@ -105,6 +114,7 @@ impl SharedState {
             callback_fired: AtomicBool::new(false),
             first_callback_logged: AtomicBool::new(false),
             interval_ns: AtomicU64::new(ns),
+            forward: OnceLock::new(),
         }
     }
 
@@ -124,6 +134,17 @@ impl SharedState {
 struct TargetIvars {
     shared: Arc<SharedState>,
     tick_tx: Sender<VSyncTick>,
+}
+
+/// Gives `tick` to where ticks are forwarded, once that is set, and
+/// otherwise to the channel Viz reads, where it is dropped if Viz hasn't
+/// taken the last few (it keeps only the latest anyway). False once
+/// neither takes ticks any more.
+fn deliver(shared: &SharedState, tick_tx: &Sender<VSyncTick>, tick: VSyncTick) -> bool {
+    match shared.forward.get() {
+        Some(forward) => forward(tick),
+        None => !matches!(tick_tx.try_send(tick), Err(TrySendError::Disconnected(_))),
+    }
 }
 
 define_class!(
@@ -179,7 +200,9 @@ define_class!(
                     timestamp: Instant::now(),
                     interval,
                 };
-                let _ = ivars.tick_tx.try_send(tick);
+                // One that isn't taken any more is ended by the loop's next
+                // heartbeat, or by the source's drop.
+                deliver(&ivars.shared, &ivars.tick_tx, tick);
             });
         }
     }
@@ -365,6 +388,10 @@ impl VSyncSource for MacOSVSyncSource {
     fn external_receiver(&self) -> Option<&Receiver<VSyncTick>> {
         Some(&self.tick_rx)
     }
+
+    fn forward_ticks(&mut self, to: ForwardTicks) -> bool {
+        self.shared.forward.set(to).is_ok()
+    }
 }
 
 impl Drop for MacOSVSyncSource {
@@ -479,9 +506,8 @@ fn run_vsync_worker(
                 timestamp: Instant::now(),
                 interval: shared.load_interval(),
             };
-            match tick_tx.try_send(tick) {
-                Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => break,
+            if !deliver(&shared, &tick_tx, tick) {
+                break;
             }
         }
     }
@@ -541,6 +567,49 @@ mod tests {
             preferred_frame_rate_range_values(Some(1000.0)),
             (60.0, 480.0, 480.0)
         );
+    }
+
+    /// Ticks go into the channel Viz reads until they are forwarded, then
+    /// only where they are forwarded; once neither takes them, the display
+    /// link's thread hears so.
+    #[test]
+    fn a_tick_goes_where_it_is_forwarded_once_it_is() {
+        let shared = SharedState::new(DEFAULT_VSYNC_INTERVAL);
+        let (tick_tx, tick_rx) = bounded(TICK_CHANNEL_CAPACITY);
+        let tick = VSyncTick {
+            timestamp: Instant::now(),
+            interval: Duration::from_micros(8_333),
+        };
+        assert!(deliver(&shared, &tick_tx, tick));
+        assert_eq!(tick_rx.try_recv(), Ok(tick));
+        // A full channel drops the tick, and goes on.
+        for _ in 0..=TICK_CHANNEL_CAPACITY {
+            assert!(deliver(&shared, &tick_tx, tick));
+        }
+        assert_eq!(tick_rx.try_iter().count(), TICK_CHANNEL_CAPACITY);
+
+        let (to_gpu, forwarded) = crossbeam_channel::unbounded();
+        let taken = Arc::new(AtomicBool::new(true));
+        let still = Arc::clone(&taken);
+        assert!(
+            shared
+                .forward
+                .set(Box::new(move |tick| {
+                    to_gpu.send(tick).unwrap();
+                    still.load(Ordering::SeqCst)
+                }))
+                .is_ok()
+        );
+        assert!(deliver(&shared, &tick_tx, tick));
+        assert_eq!(forwarded.try_recv(), Ok(tick));
+        assert!(tick_rx.is_empty(), "a forwarded tick isn't Viz's too");
+        taken.store(false, Ordering::SeqCst);
+        assert!(!deliver(&shared, &tick_tx, tick));
+
+        // Not forwarded, and no one reads the channel.
+        let alone = SharedState::new(DEFAULT_VSYNC_INTERVAL);
+        drop(tick_rx);
+        assert!(!deliver(&alone, &tick_tx, tick));
     }
 
     #[test]

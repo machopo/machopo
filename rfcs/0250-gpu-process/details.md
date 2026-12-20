@@ -160,7 +160,7 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 4. 沒有答：GPU process 還沒有 sandbox（第 4 階段）。至少要連 WindowServer（`CGSMainConnectionID`）。
 5. 照 Chromium 的宣告就行：`CGSMainConnectionID` 從 CoreGraphics 連得到；`CAContext`（`contextWithCGSConnection:options:`、`setLayer:`、`contextId`）和 `CALayerHost`（`setContextId:`）用 objc2 的 `AnyClass::get`、`msg_send!` 叫得到。建 context 要 34 到 39 ms，一個 GPU process 一次。
 
-兩個都量的：CPU 的總量一樣，畫圖用的從 Browser 移到 GPU process；動畫沒有掉 frame；VSync 的 tick 到 Viz 多約 50 µs（60 Hz 一個 frame 的 0.3%）。沒量的：從 present 到上螢幕多久、GPU 的用量、120 Hz 的螢幕、搬到 scale 不同的螢幕。
+兩個都量的：CPU 的總量一樣，畫圖用的從 Browser 移到 GPU process；動畫沒有掉 frame；VSync 的 tick 到 Viz 多約 50 µs（60 Hz 一個 frame 的 0.3%）。沒量的：從 present 到上螢幕多久、GPU 的用量、120 Hz 的螢幕、搬到 scale 不同的螢幕。3b 做完轉送之後量了 GPU 的用量（兩種模式一樣），也用同樣速度的腳本再比了改大小（兩種模式在同一個範圍）；其他三樣這台機器量不了（`progress.md` 的第 3b 段）。
 
 2026-12-20 的看法：第 22 條說的四種情形（remote context 裡建不出 surface 或畫不出來、`CALayerHost` 顯示不出來、私有 API 不在、resize 比 thread 模式差很多且 fence 補不了）都沒有發生，B 不用做（`README.md` 的已決定的事項第 25 條）；不用 fence（第 26 條）。
 
