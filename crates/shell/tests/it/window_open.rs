@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use crate::site_per_process::{begin_frames_to, viz_tells_the_browser};
 use browser::{
-    ContentsEvent, NetworkContextParams, NewWindowParams, Profile, RenderProcessHosts,
-    RendererFlags, RendererLauncher, RendererProcess, StoragePartition, WebContents,
+    ChildProcess, ContentsEvent, NetworkContextParams, NewWindowParams, Profile,
+    RenderProcessHosts, RendererFlags, RendererLauncher, StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::Size;
@@ -74,7 +74,7 @@ fn multi_process() -> RendererLauncher {
             command
                 .arg(shell::RENDERER_PROCESS_SWITCH)
                 .stdin(Stdio::null());
-            RendererProcess::new(command)
+            ChildProcess::new(command)
         }),
         wasm_engine: false,
     }

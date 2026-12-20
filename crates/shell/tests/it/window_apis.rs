@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use browser::{HostMappingRules, NetworkContextParams, RendererLauncher, RendererProcess};
+use browser::{ChildProcess, HostMappingRules, NetworkContextParams, RendererLauncher};
 use net::test_server::{Route, TestServer};
 use shell::automation::Context;
 use shell::headless;
@@ -29,7 +29,7 @@ fn multi_process_launcher() -> RendererLauncher {
             command
                 .arg(shell::RENDERER_PROCESS_SWITCH)
                 .stdin(Stdio::null());
-            RendererProcess::new(command)
+            ChildProcess::new(command)
         }),
         wasm_engine: false,
     }

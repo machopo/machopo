@@ -67,3 +67,5 @@ pub use thread::{
     FrameSinkManagerClient, spawn_viz_compositor_thread, spawn_viz_compositor_thread_with_vsync,
 };
 pub use wgpu_renderer::{GpuSharedImages, MakeSurface, WgpuRenderer};
+// What drives `VizCompositorThread`'s `BeginFrame`s, for whoever starts it.
+pub use viz_platform::{SoftwareVSyncSource, VSyncSource};

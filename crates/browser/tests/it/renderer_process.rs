@@ -324,7 +324,7 @@ fn launching_in(role: &'static str, sandbox: Option<ipc::platform::Sandbox>) -> 
                     "--test-threads=1",
                 ])
                 .env(RENDERER, role);
-            let mut process = browser::RendererProcess::new(command);
+            let mut process = browser::ChildProcess::new(command);
             process.sandbox.clone_from(&sandbox);
             process
         }),

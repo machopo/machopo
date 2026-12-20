@@ -16,6 +16,7 @@ use protocol::automation::{
     Method, Navigate, QueryElement, SetWindowBounds,
 };
 use protocol::renderer::RendererHostMsg;
+use protocol::viz::{DisplayMsg, VizMsg};
 use shell::automation::{Context, Failure};
 use shell::automation_session::{AutomationSession, ClientEvent, ClientId, Input, Outbox};
 use shell::browser_view::{self, UiFrameSinkEvent};
@@ -1189,6 +1190,20 @@ fn a_copy_waiting_at_shutdown_gets_none() {
     assert_eq!(answered.get(), None);
     browser.shutdown();
     assert_eq!(answered.get(), Some(true));
+}
+
+/// Shut down, the window's Viz has ended (what it drew is finished, its
+/// GPU device let go): nothing reads what is sent it.
+#[test]
+fn viz_has_ended_once_the_browser_is_shut_down() {
+    let (mut browser, _host_rx, _ui_frame_sink) = browser();
+    browser.shutdown();
+    assert!(
+        browser
+            .viz()
+            .send(VizMsg::Display(DisplayMsg::ForceRedraw))
+            .is_err()
+    );
 }
 
 /// A remote debugging client of a window a person uses (no driver): the

@@ -1,21 +1,24 @@
 # RFC 0247：Viz 的邊界能過 process
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 5 條）
+- 狀態：✅ 已完成：2026-12-20（驗收和做過的檢查在 [`progress.md`](progress.md)）
 - 細節：`details.md`
-- 進度和驗收：`progress.md`
 
 ## 摘要
 
-[RFC 0245](../0245-gpu-process-roadmap/README.md) 路線圖的 G1。Viz 還在 Browser 的 process 裡，行為不變；改的是 Browser 和 Viz 之間的介面：現在有七個 closure 放在訊息裡、一個共用的物件、一個 Browser 直接讀的 global，這些過不了 process。這份把它們改成資料：給 Browser 的是帶編號的訊息和回答，Browser 這一側的 host 在 UI thread 上照編號分送；給 client 的經過登記時交給 Viz 的端點送出，Browser 自己的 UI 的 compositor 和 renderer 的走同一條路；啟動 child 的型別不再是 renderer 專用；啟動 Viz 的地方變成一個「thread 或 process」的 launcher，先只有 thread。
+[RFC 0245](../0245-gpu-process-roadmap/README.md) 路線圖的 G1。Viz 還在 Browser 的 process 裡；改的是 Browser 和 Viz 之間的介面：原本有七個 closure 放在訊息裡、一個共用的物件、一個 Browser 直接讀的 global，這些過不了 process。這份把它們改成資料：
 
-做完之後，GPU process 那一份（G2）要做的是把同樣的訊息接到通道上，不用再找哪裡過不了。
+- 給 Browser 的是帶編號的訊息和回答（`VizHostMsg`），丟到 UI thread：帶 sink 的照號碼交給分頁，hit test 的資料給 embedder，其他的（截圖的回答、畫圖用的 GPU、畫不了）給 `browser::GpuHost`。
+- 給 client 的（`CompositorFrameSinkClientMsg`）經過登記時交給 Viz 的端點（`FrameSinkClient`）送出，Browser 自己的 UI 的 compositor 和 renderer 的走同一條路；device 換了新的、記憶體不夠時，Viz 經過端點直接告訴 client。
+- 啟動 child 的型別不再是 renderer 專用（`browser::ChildProcess`、`child_process_launcher`），child 照 `--type=` 在一處分派；Viz 由 `GpuHost` 照 launcher（`GpuLauncher`，先只有同一個 process 的 thread 一種）啟動和結束，能序列化的啟動參數是 `VizInit`。
 
-Viz 往外的訊息怎麼表示和分送、截圖的像素怎麼回來、哪些這一份做、child 的種類放在哪裡、thread 模式下訊息不序列化已確認（已決定的事項第 1 到 5 條）；第 1 階段開始時定了 host 的形狀（第 6 條，第 1 條和第 3 條跟著改）和「第一次 activation」由誰判斷（第 7 條），做的時候定了 sink 不另外放表（第 8 條，第 6 條跟著改）；第 2 階段開始時定了截圖的 callback 在 UI thread 上做完（第 9 條）、device 換了新的時 Viz 經過每個 sink 的端點直接告訴 client（第 10 條，第 1 條和第 3 條跟著改）。
+GPU process 那一份（G2）要做的是把同樣的訊息接到通道上、把 client 的端點換成 channel end，不用再找哪裡過不了。
+
+行為上只有邊緣的差別（`progress.md` 的「行為的改變」）：工具列的 shared image 因為記憶體不夠被拒絕時也會重新 raster；視窗一開始就建不起 renderer 時 machopo 收尾、以結束碼 1 結束，和 device 重建不了一樣；`--type=` 後面是 machopo 不啟動的種類時，說的是這件事（結束碼一樣是 2）。
 
 ## 動機
 
-現況（`details.md` 的「現在 Browser 和 Viz 之間有什麼」，從程式列出來的）：
+做之前（`details.md` 的「現在 Browser 和 Viz 之間有什麼」，從程式列出來的）：
 
 - `VizMsg::RegisterFrameSinkId` 帶一個 `BeginFrameObserver`，裡面是六個 closure（`BeginFrame`、像素還回來、context lost、壞訊息、第一個 frame、frame token）；`DisplayMsg::RequestCopyOfOutput` 帶一個 `CopyOutputRequest`，裡面是一個 closure。都標了 `serde(skip)`，理由寫的是 Viz 留在 Browser 的 process。
 - 啟動 Viz 時交進去一個 hit test 的 closure；`WgpuRenderer` 上另外掛一個「畫不了」的 closure。
@@ -40,111 +43,111 @@ Viz 往外的訊息怎麼表示和分送、截圖的像素怎麼回來、哪些�
 - renderer 直連 Viz：這一份裡 Viz 給 client 的訊息經過 Browser 給的端點，寫進 Browser 和 renderer 之間的通道。
 - headless 的 process 模式。
 
-要解決的 `docs/limitations.md` 裡的限制：無（行為不變）。
+要解決的 `docs/limitations.md` 裡的限制：無。做的時候順帶拿掉了一條：工具列的 shared image 因為記憶體不夠被拒絕時沒有人告訴它（已決定的事項第 10 條）。
 
 ## 設計概要
 
 給之後改這部分程式的人。
 
-- **Browser 給 Viz**：還是 `VizMsg`。登記一個 sink 給編號、它屬於哪個 process，和這個 sink 的 client 的端點；要截圖只給一個 request 的號碼。
-- **Viz 給外面**：分兩類，照 Chromium 的兩個介面。給送 frame 的 client 的（`BeginFrame`、像素還回來、context lost：device 換了新的，或那個 process 的記憶體不夠）是資料，經過那個 sink 的端點送出；給 Browser 的（第一個 frame、frame token、hit test 的資料、截圖的結果、壞訊息、畫不了、GPU 的資訊）是帶 `FrameSinkId` 或 request 的號碼的訊息，經過啟動時拿到的一條路送到 Browser 的 UI thread。
-- **client 的端點**：Viz 拿著，照現在的擁有方式：`VizCompositorThread` 的表裡一個 sink 一個，`CrGpuMain` 在工作裡拿一份複製。這一份裡它是同一個 process 的物件（包著 renderer 的 compositor 的 `CompositorSender`，或 Browser 自己的 UI 的 handler），GPU process 那一份換成通往 renderer 的 channel end。
-- **Browser 的 host**：在 UI thread 上，只有 UI thread 碰。給 Browser 的訊息照 sink 的號碼算出是哪個分頁的（分頁的 sink 照分頁的號碼配），交給分頁，分頁自己看那個 sink 還是不是它的；sink 不另外記一份（已決定的事項第 8 條）。要截圖時把 callback 留在表裡、拿到號碼，回答到了照號碼找到 callback（第 2 階段）。context lost 不經過這裡（第 10 條）。
-- **同一個 process 時**訊息照舊是搬的；給 client 的不分送，和現在的 closure 一樣在 Viz 的 thread 上直接寫進通道；給 Browser 的本來就丟到 UI thread，在那裡查表。沒有新的鎖、複製或 thread 的切換。
-- **啟動**：`shell` 給 Browser 一個 GPU 的 launcher（現在只有「同一個 process 的 thread」一種），就像它給 renderer 的 launcher。
+- **Browser 給 Viz**：還是 `VizMsg`。登記一個 sink 給編號、它屬於哪個 process，和這個 sink 的 client 的端點；要截圖只給一個 request 的號碼。啟動時給一個值 `VizInit`（root 的 sink、shared image 的上限）。
+- **Viz 給外面**：分兩類，照 Chromium 的兩個介面。給送 frame 的 client 的（`BeginFrame`、像素還回來、context lost：device 換了新的，或那個 process 的記憶體不夠）是資料，經過那個 sink 的端點送出；給 Browser 的（第一個 frame、frame token、hit test 的資料、截圖的結果、壞訊息、畫不了、GPU 的資訊）是帶 `FrameSinkId` 或 request 的號碼的訊息，經過啟動時拿到的一條路（`viz::FrameSinkManagerClient`）送到 Browser 的 UI thread。
+- **client 的端點**（`FrameSinkClient`）：Viz 拿著，照原本的擁有方式：`VizCompositorThread` 的表裡一個 sink 一個，`CrGpuMain` 在工作裡拿一份複製。這一份裡它是同一個 process 的物件（包著 renderer 的 compositor 的 `CompositorSender`，或 Browser 自己的 UI 的 handler），GPU process 那一份換成通往 renderer 的 channel end。
+- **Browser 這一側**：都在 UI thread 上，只有 UI thread 碰。給 Browser 的訊息經過 `browser::viz_host_event`，照 sink 的號碼算出是哪個分頁的（分頁的 sink 照分頁的號碼配），交給分頁，分頁自己看那個 sink 還是不是它的；sink 不另外記一份（已決定的事項第 8 條）。不是分頁的交給視窗的 `GpuHost`：要截圖時它把 callback 留在表裡、給號碼，回答到了照號碼找到 callback；它也記著 Viz 說的 GPU。context lost 不經過 Browser（第 10 條）。
+- **同一個 process 時**訊息照舊是搬的；給 client 的不分送，和原本的 closure 一樣在 Viz 的 thread 上直接寫進通道；給 Browser 的本來就丟到 UI thread，在那裡查表。沒有新的鎖、複製或 thread 的切換。
+- **啟動**：`shell` 給 Browser 一個 GPU 的 launcher（`GpuLauncher`，只有「同一個 process 的 thread」一種），就像它給 renderer 的 launcher；`GpuHost` 照它啟動 Viz、擁有往 Viz 的路，收尾時結束 Viz。child 的執行檔照第一個參數 `--type=<種類>` 分派。
 
-例子：分頁的 renderer 要 `BeginFrame`。現在是 Viz 呼叫登記時拿到的 closure，closure 把 `CompositorMsg::BeginFrame` 寫進那個 renderer 的通道。之後是 Viz 把 `OnBeginFrame(args)` 這個值交給那個 sink 的端點，端點寫進同一條通道。GPU process 做完之後，端點是 GPU process 和 renderer 之間的通道，這一則不經過 Browser。
+例子：分頁的 renderer 要 `BeginFrame`。原本是 Viz 呼叫登記時拿到的 closure，closure 把 `CompositorMsg::BeginFrame` 寫進那個 renderer 的通道。現在是 Viz 把 `OnBeginFrame(args)` 這個值交給那個 sink 的端點，端點寫進同一條通道。GPU process 做完之後，端點是 GPU process 和 renderer 之間的通道，這一則不經過 Browser。
 
 ## 詳細設計
 
-型別的名字是暫定的，實作時照周圍的程式定。
-
 ### 訊息（`protocol::viz`）
 
-- `VizMsg::RegisterFrameSinkId(FrameSinkId, ChildProcessId, client 的端點)`：端點取代 `BeginFrameObserver`，只有一個方法：送一則給 client 的訊息。
+- `VizMsg::RegisterFrameSinkId(FrameSinkId, ChildProcessId, FrameSinkClient)`：端點取代 `BeginFrameObserver`，只有一個方法：送一則給 client 的訊息。
 - `DisplayMsg::RequestCopyOfOutput(CopyOutputRequestId)`：`CopyOutputRequest` 剩一個號碼，Browser 編的。
-- 給 client 的（Chromium 的 `mojom::CompositorFrameSinkClient`）：`OnBeginFrame(BeginFrameArgs)`、`SharedImagePixelsReturned(Mailbox)`、`ContextLost`。
-- 給 Browser 的（Chromium 的 `mojom::FrameSinkManagerClient`、`CopyOutputResultSender`，加上 GPU 這一端的狀態）：
+- 給 client 的（`CompositorFrameSinkClientMsg`，Chromium 的 `mojom::CompositorFrameSinkClient`）：`OnBeginFrame(BeginFrameArgs)`、`SharedImagePixelsReturned(Mailbox)`、`ContextLost`。
+- 給 Browser 的（`VizHostMsg`，Chromium 的 `mojom::FrameSinkManagerClient`、`CopyOutputResultSender`，加上 GPU 這一端的狀態）：
   - `FirstSurfaceActivation(FrameSinkId)`、`FrameTokenChanged(FrameSinkId, u64, LocalSurfaceId)`。
   - `AggregatedHitTestRegionListUpdated(清單)`。
   - `CopyOutputResult(CopyOutputRequestId, Option<CopyOutputResult>)`；`CopyOutputResult` 的像素是 `BigBuffer`。
-  - `BadMessage(FrameSinkId)`、`GpuFailed(字串)`、`GpuInfo(…)`（`SystemInfo.getInfo` 要的那幾欄）。`BadMessage` 不帶原因：現在只有一種（那個 sink 的 process 要的 shared image 超過上限），多了再加。
-- `BeginFrameObserver`、`ContextProvider`、`ContextLostObserver` 從 `protocol` 拿掉；後兩個沒有東西再用（第 10 條）。
-- `scripts/sanity.py` 的 `boundary`：`crates/protocol/src/viz.rs` 的兩段例外只剩 client 的端點一項，理由寫「同一個 process 的端點，過 process 時換成 channel end」。
+  - `BadMessage(FrameSinkId)`、`GpuFailed(字串)`、`GpuInfo(GpuInfo)`（`SystemInfo.getInfo` 要的那幾欄）。`BadMessage` 不帶原因：只有一種（那個 sink 的 process 要的 shared image 超過上限），多了再加。
+- `VizInit { root_frame_sink, shared_image_limits }`：啟動 Viz 時的值（`SharedImageLimits` 跟著能序列化），之後就是 GPU process 的第一則訊息。
+- `BeginFrameObserver`、`ContextProvider`、`ContextLostObserver` 從 `protocol` 拿掉。
+- `scripts/sanity.py` 的 `boundary`：`crates/protocol/src/viz.rs` 的例外只剩 `FrameSinkClient`（「同一個 process 的端點，過 process 時換成 channel end」）；`Vec<u8>` 的例外拿掉。
 
 ### Viz（`viz`）
 
-- `clients` 表裡放 client 的端點，取代 observer；`CrGpuMain` 照舊在 `CreateSharedImage` 的工作裡拿那個 sink 的一份複製，上傳完經過它還像素。
-- 啟動時拿到一條給 Browser 的路（同一個 process 時是丟到 UI thread），取代 `hit_test_observer`、`on_failure` 和 observer 裡給 Browser 的三個 closure。`VizCompositorThread` 和 `CrGpuMain` 都從這條路送：`CrGpuMain` 送的是截圖的結果、畫不了、GPU 的資訊。
-- 先後不變：聚合出新的 hit test 資料一定先於同一次 activation 的 `FrameTokenChanged` 送出（現在靠「兩者都在 Browser 的同一條 FIFO 上」，之後是同一條給 Browser 的路）。
+- `clients` 表裡放 client 的端點；`CrGpuMain` 在 `CreateSharedImage` 的工作裡拿那個 sink 的一份複製，上傳完經過它還像素。
+- 啟動時拿到 `VizInit` 和一條給 Browser 的路（同一個 process 時是丟到 UI thread）。`VizCompositorThread` 和 `CrGpuMain` 都從這條路送：`CrGpuMain` 送的是截圖的結果、畫不了、GPU 的資訊（開始時和換了 device 時）。`BeginFrameSource` 在 Viz 的 thread 裡建。
+- 先後不變：聚合出新的 hit test 資料一定先於同一次 activation 的 `FrameTokenChanged` 送出（兩者走同一條給 Browser 的路）。
 - `GpuSharedImages` 不再是 Browser 手上的物件：它只留在 `WgpuRenderer` 這一側。
-- device 換了新的（`WgpuRenderer::recreate_context`，在 `CrGpuMain` 上）：`CrGpuMain` 告訴 `VizCompositorThread`，它經過每個登記的 sink 的端點送 `ContextLost`（第 10 條）；headless 和測試直接驅動的 `Display` 把「換了新的」交給驅動它的地方，由它告訴自己的 client。一個 process 的記憶體不夠時（`TellClient::ContextLost`），告訴那個 process 的每個 sink，不只是出錯的那一個：renderer 的端點把 `ContextLost` 送給自己那個 local root，整個 process 的 local root 都聽到一次，和現在一樣。
-- `viz::Display`（headless 和測試直接驅動的）自己記每個 sink 是不是第一次 activation，回傳給 Browser 的訊息（`FirstSurfaceActivation`、`FrameTokenChanged`），取代現在回傳的 `ActivatedSurface`；驅動它的地方（Viz 的 thread、`headless.rs`、測試）只轉交，不再各自留一個 `first_frames` 集合。每個 activation 都說，包括沒登記的 root 的（只有 root 不登記也能送 frame）：不是分頁的 sink 由 Browser 不理，回傳是空的就表示沒有 activation，Viz 的 thread 照這個決定要不要先更新 hit test，和現在一樣。
-- `viz::Display` 的截圖改成「給號碼、之後交出（號碼、結果）」，不收 closure。
+- device 換了新的（`WgpuRenderer::recreate_context`，在 `CrGpuMain` 上，`DirectRenderer::took_new_device`）：`CrGpuMain` 告訴 `VizCompositorThread`，它經過每個登記的 sink 的端點送 `ContextLost`（第 10 條）；headless 和測試直接驅動的 `Display` 把「換了新的」交給驅動它的地方，由它告訴自己的 client。一個 process 的記憶體不夠時（`TellClient::ContextLost`），告訴那個 process 的每個 sink：renderer 的端點把 `ContextLost` 送給自己那個 local root，整個 process 的 local root 都聽到一次。
+- `viz::Display`（headless 和測試直接驅動的）自己記每個 sink 是不是第一次 activation，回傳給 Browser 的訊息（`FirstSurfaceActivation`、`FrameTokenChanged`）；驅動它的地方（Viz 的 thread、`headless.rs`、測試）只轉交。每個 activation 都說，包括沒登記的 root 的：不是分頁的 sink 由 Browser 不理，回傳是空的就表示沒有 activation，Viz 的 thread 照這個決定要不要先更新 hit test。
+- `viz::Display` 的截圖是「給號碼、之後交出（號碼、結果）」（`take_copy_results`），不收 closure。
 
-### Browser 的 host（`browser`）
+### Browser 這一側（`browser`）
 
-對應 Chromium 的 `GpuProcessHost`（擁有 Viz 那一端：啟動、往 Viz 的路、結束）和 `HostFrameSinkManager`（sink 的表）。
+`GpuHost` 對應 Chromium 的 `GpuProcessHost`（擁有 Viz 那一端：啟動、往 Viz 的路、結束）和 `viz::GpuHostImpl`（截圖的回答、GPU 的資訊、畫不了）。Chromium 的 `HostFrameSinkManager` 的 sink 的表沒有做（已決定的事項第 8 條）。
 
-- 表（只在 UI thread 上，沒有鎖；第 2 階段）：`CopyOutputRequestId` → callback；最近一次的 `GpuInfo`。
-- sink 不在表裡（已決定的事項第 8 條）：分頁的 sink 照 `client_id = 分頁的號碼 + 1` 配（`client_id` 0 是 Browser 自己的 UI 的）。embedder 給 Viz 的那條路（`viz::FrameSinkManagerClient`）把每則經過 `browser::viz_host_event` 變成給那個分頁的 `ContentsEvent`（hit test 的給 embedder），丟到 UI thread；Browser 自己的 sink 的沒有人收，不叫醒 UI thread。
-- 分頁的檢查，和現在一樣：第一個 frame 只認 main sink，frame token 照舊記；壞訊息從 frame tree 找到用那個 sink 的 renderer（local root，現在的或 speculative 的），丟出現有的 `ContentsEvent::BadMessage`，embedder 照舊在每個有它的分頁結束它；sink 已經不是它的就不理。
-- client 的端點（Browser 給 renderer 的 sink 的那種，`RendererHandle::frame_sink_client`）**只轉送**：把給 client 的訊息寫成對應的 `CompositorMsg`、寫進那個 renderer 的通道，不做事。它在 Viz 的 thread 上被呼叫，和現在 observer 的約定一樣（「Called on Viz's thread, so it posts to the client's own」）。
-- 入口的檢查（第 2 階段）：表裡沒有的號碼丟掉；`CopyOutputResult` 的像素長度不是寬乘高乘 4 的當成沒有結果。
-- 登記的順序和現在一樣：端點和 sink 一起在 `RegisterFrameSinkId` 裡，Viz 那一側的先後由同一條佇列保證。
-- host 丟掉時，等著的截圖拿到「沒有結果」。
-- `WebContents` 和 `RenderProcessHost` 現在各拿一個 `Sender<VizMsg>` 和一個 `Option<Arc<dyn ContextProvider>>`：後者拿掉（第 10 條），`RenderProcessHost` 的 `ContextLostForwarder` 跟著拿掉。
-- 自己跑 Viz 的地方（`headless.rs` 和 14 個測試檔）：照舊從 `RegisterFrameSinkId` 拿 client 的端點、自己存一張表（它們現在就這樣存 observer）；`Display` 要告訴 Browser 的事經過 `browser::viz_host_event` 放進它們的事件佇列，和 embedder 一樣。
+- `GpuHost` 的表（只在 UI thread 上，沒有鎖）：`CopyOutputRequestId` → callback；最近一次的 `GpuInfo`。入口的檢查：表裡沒有的號碼丟掉；`CopyOutputResult` 的像素長度不是寬乘高乘 4 的當成沒有結果；`GpuFailed` 回給 embedder，machopo 照關掉視窗的方式結束。
+- `GpuHost::launch` 照 launcher 啟動 Viz；`GpuHost::shutdown` 送 `Shutdown`、等 Viz 的 thread 結束，等著的截圖拿到「沒有結果」；host 丟掉時也是。截圖送不出去（Viz 不在了）時 callback 當場拿到「沒有結果」。
+- sink：分頁的 sink 照 `client_id = 分頁的號碼 + 1` 配（`client_id` 0 是 Browser 自己的 UI 的）。embedder 給 Viz 的那條路（`viz::FrameSinkManagerClient`）把每則經過 `browser::viz_host_event` 變成給那個分頁的 `ContentsEvent`（hit test 的給 embedder，不是分頁的給 `GpuHost`，`ContentsEvent::Gpu`），丟到 UI thread；Browser 自己的 sink 的沒有人收，不叫醒 UI thread。
+- 分頁的檢查和原本一樣：第一個 frame 只認 main sink，frame token 照舊記；壞訊息從 frame tree 找到用那個 sink 的 renderer（local root，現在的或 speculative 的），丟出原有的 `ContentsEvent::BadMessage`，embedder 照舊在每個有它的分頁結束它；sink 已經不是它的就不理。
+- client 的端點（Browser 給 renderer 的 sink 的那種，`RendererHandle::frame_sink_client`）**只轉送**：把給 client 的訊息寫成對應的 `CompositorMsg`、寫進那個 renderer 的通道，`ContextLost` 送給自己那個 local root。它在 Viz 的 thread 上被呼叫。
+- 登記的順序和原本一樣：端點和 sink 一起在 `RegisterFrameSinkId` 裡，Viz 那一側的先後由同一條佇列保證。
+- `WebContents` 和 `RenderProcessHost` 只拿一個 `Sender<VizMsg>`；原本還有一個 `ContextProvider`，和 `RenderProcessHost` 的 `ContextLostForwarder` 一起拿掉（第 10 條）。
+- 自己跑 Viz 的地方（`headless.rs` 和 14 個測試檔）：從 `RegisterFrameSinkId` 拿 client 的端點、自己存一張表；`Display` 要告訴 Browser 的事經過 `browser::viz_host_event` 放進它們的事件佇列，和 embedder 一樣。
 
 ### Browser 自己的 UI（`shell`）
 
-`BrowserView` 把 `BROWSER_FRAME_SINK` 登記在 host，給的端點是它自己的 handler（`BeginFrame` 叫醒 UI thread、像素還給 `SharedImages` 的池）；工具列的 context lost 也從這個端點來（`window.rs` 的 `ToolbarContextLost`、`windowless.rs` 的 `SendContextLost` 拿掉，改成端點叫 embedder 給的 callback）。automation 的截圖和 `SystemInfo.getInfo` 問 host。`viz::gpu_context::adapter_info()` 不再被 `shell` 呼叫。
+`BrowserView` 把 `BROWSER_FRAME_SINK` 登記在 Viz，給的端點是它自己的 handler：`BeginFrame` 叫醒 UI thread、像素還給 `SharedImages` 的池、context lost 叫 embedder 給的 callback（`UiFrameSinkEvent`；原本視窗和沒有平台視窗的各有一個 observer）。automation 的截圖和 `SystemInfo.getInfo` 問 `BrowserWindow`，它問 `GpuHost`。
 
 ### child 的種類和 launcher
 
-- `RendererProcess` 改成通用的名字（內容不變：command、sandbox、檔案、環境變數、啟動之後的 callback）；`RenderProcessHost` 裡「照它啟動 process、拿到通道」那一段抽成共用的，之後 GPU 的 host 直接用。
-- child 怎麼知道自己是什麼是啟動它的人（embedder）的事，`browser` 照舊不知道：`shell` 用 `--type=<種類>`，`main` 把兩個 `if` 換成照種類分派的一處，不認得的種類是錯誤；測試把自己的執行檔再跑一次、用環境變數說角色，不變。
+- `browser::ChildProcess`（原本的 `RendererProcess`，內容不變：command、sandbox、檔案、環境變數、啟動之後的 callback）；啟動 process、拿到通道的那一段在 `browser::child_process_launcher`（Chromium 的 `ChildProcessLauncher`），`RenderProcessHost` 呼叫它，之後 GPU 的 host 也用。結束 child 的那一段（`end_child`）留在 `RenderProcessHost`：它等 renderer 送給別人、還沒被拿走的 bytes，是 renderer 才有的事。
+- child 怎麼知道自己是什麼是啟動它的人（embedder）的事，`browser` 不知道：`shell` 用第一個參數 `--type=<種類>`，`main` 在一處分派（`renderer`、測 sandbox 用的 `renderer-sandbox-probe`），不認得的種類印一行錯誤、以結束碼 2 結束，和打錯參數一樣；測試把自己的執行檔再跑一次、用環境變數說角色。
 - Browser 這一側不加種類的 enum：它知道種類靠的是哪一種 host 啟動的。
 - `ChildInit` 是 renderer 的第一則訊息，留在 `renderer`、名字不動；`worker_only` 留在裡面。
-- GPU 的 launcher（`RendererLauncher` 的對應）：一種，同一個 process 的 thread，帶著只有同一個 process 才有意義的東西（建 renderer 的 closure、VSync 的物件）；能序列化的啟動參數（root 的 sink、shared image 的上限）另外放一個值，之後就是 GPU process 的第一則訊息。
-- `BrowserWindow` 不再呼叫 `viz::spawn_viz_compositor_thread_with_vsync`，由 host 照 launcher 啟動。
+- GPU 的 launcher（`browser::GpuLauncher`，`RendererLauncher` 的對應，已決定的事項第 11 條）：一種，`InProcess { make_renderer, vsync }`，帶著只有同一個 process 才有意義的東西（回傳 `WgpuRenderer` 的 closure、VSync 的物件）；能序列化的另外放在 `VizInit`。`viz` 的兩個 spawn 收 `VizInit`。
+- `BrowserWindow` 不呼叫 `viz::spawn_viz_compositor_thread_with_vsync`，也不拿 Viz 的 thread：`BrowserWindow::start` 收 embedder 給的 `GpuLauncher`（視窗的帶平台的 VSync，沒有平台視窗的帶軟體的），由 `GpuHost` 啟動。
 
 ### 測試
 
-- **`protocol`**：往外的兩個型別加進 `boundary.rs`，和其他訊息一樣；`VizMsg` 除了 client 的端點都是值；每個 variant 一個 round trip（編碼、解碼、相等）。
-- **分送和端點**（`browser` 的測試）：給 Browser 的照 sink 的號碼交給分頁，Browser 自己的 sink 的沒有人收，hit test 的給 embedder；sink 的壞訊息結束用那個 sink 的 renderer（local root，現在的或 speculative 的），不是分頁的 sink 的不結束任何 renderer；renderer 的端點把三種給 client 的訊息寫成對應的 `CompositorMsg`。第 2 階段的：截圖的結果只回給要的那一個、只回一次；長度不對的結果是「沒有結果」；不認得的號碼不 panic；host 丟掉時等著的拿到「沒有結果」。
-- **Viz thread**（`viz` 現有的測試跟著改）：hit test 先於 frame token 的那個測試留著；像素還回來、第一個 frame、壞訊息各自從往外的路看得到；device 換了新的時每個登記的 sink 的端點各聽到一次 `ContextLost`，記憶體不夠時那個 process 的每個 sink 各聽到一次、別的 process 的沒有。
-- **過得了序列化**（已決定的事項第 5 條）：靠上面 `protocol` 的型別檢查、每個 variant 的 round trip，和 `sanity.py boundary` 只剩 client 的端點的例外清單（`protocol::viz` 裡再出現別的 closure、`serde(skip)`、trait object 就失敗）。thread 模式下不另外編碼。守不住的一種記進 `docs/test-gaps.md`：有沒有程式假設「Viz 說完，Browser 當場就處理了」，由 GPU process 那一份的 process 模式補上。
-- **行為不變**：`browser` 和 `shell` 現有的測試、情境（包括 `about:gpucrash`）、headless 的 reftest 照舊通過；動到視窗那一層（`browser_window.rs`、`windowless.rs`、Viz thread），階段驗收時跑真視窗的情境。
-- **量測工具的測試**：第 3 階段動到 renderer 的啟動，照規定跑量測工具的那五份測試。
+- **`protocol`**：往外的兩個型別和 `VizInit` 加進 `boundary.rs`，和其他訊息一樣；`VizMsg` 除了 client 的端點都是值；每個 variant 一個 round trip（編碼、解碼、相等）。
+- **分送和端點**（`browser` 的測試）：給 Browser 的照 sink 的號碼交給分頁，Browser 自己的 sink 的沒有人收，hit test 的給 embedder；sink 的壞訊息結束用那個 sink 的 renderer（local root，現在的或 speculative 的），不是分頁的 sink 的不結束任何 renderer；renderer 的端點把三種給 client 的訊息寫成對應的 `CompositorMsg`。截圖的結果只回給要的那一個、只回一次；長度不對的結果是「沒有結果」；不認得的號碼不 panic；host 丟掉時等著的拿到「沒有結果」。
+- **啟動和結束**：host 照 launcher 啟動 Viz、Viz 說的事到給 Browser 的路；收尾和丟掉時等 Viz 結束；`main` 不認得的種類。
+- **Viz thread**（`viz` 原有的測試跟著改）：hit test 先於 frame token 的那個測試留著；像素還回來、第一個 frame、壞訊息各自從往外的路看得到；device 換了新的時每個登記的 sink 的端點各聽到一次 `ContextLost`，記憶體不夠時那個 process 的每個 sink 各聽到一次、別的 process 的沒有。
+- **過得了序列化**（已決定的事項第 5 條）：靠上面 `protocol` 的型別檢查、每個 variant 的 round trip，和 `sanity.py boundary` 只剩 client 的端點的例外清單（`protocol::viz` 裡再出現別的 closure、`serde(skip)`、trait object 就失敗）。thread 模式下不另外編碼。守不住的一種記在 `docs/test-gaps.md`：有沒有程式假設「Viz 說完，Browser 當場就處理了」，由 GPU process 那一份的 process 模式補上。
+- **行為不變**：`browser` 和 `shell` 原有的測試、情境（包括 `about:gpucrash`）、headless 的 reftest 照舊通過；動到視窗那一層，每一階段驗收時跑真視窗的情境。
+- **量測工具的測試**：第 3 階段動到 renderer 的啟動，跑量測工具的那五份測試。
 - mutation test 照常；只靠審查的寫進 `docs/test-gaps.md`。
-- 不排效能量測：給 client 的和現在一樣是一次呼叫；給 Browser 的本來就丟到 UI thread，多的是在 UI thread 上查一次表；沒有新的鎖、複製和 thread 的切換。
+- 不排效能量測：給 client 的和原本一樣是一次呼叫；給 Browser 的本來就丟到 UI thread，多的是在 UI thread 上查一次表；沒有新的鎖、複製和 thread 的切換。
 
 ### 分階段
 
 每一階段做完行為都不變，可以各自 merge。
 
-1. **Viz 往外的訊息和 host**：兩個訊息型別、client 的端點、給 Browser 的訊息經過 `browser::viz_host_event` 交給分頁（sink 不另外放表，已決定的事項第 8 條）、Viz 的兩條 thread 改送訊息（`BeginFrameObserver` 的六個和 hit test）、Browser 的 UI 走 host、`headless.rs` 和測試跟著改。最大的一段。
+1. **Viz 往外的訊息和 host**：兩個訊息型別、client 的端點、給 Browser 的訊息經過 `browser::viz_host_event` 交給分頁（sink 不另外放表，已決定的事項第 8 條）、Viz 的兩條 thread 改送訊息（`BeginFrameObserver` 的六個和 hit test）、Browser 的 UI 走同一條路、`headless.rs` 和測試跟著改。最大的一段。
 2. **剩下的 closure 和共用的東西**：`CopyOutputRequest` 改成號碼加回答（像素是 `BigBuffer`）、device 換了新的時經過端點告訴 client（`ContextProvider` 和 observer 拿掉）、`on_failure`、`GpuInfo`；`sanity.py boundary` 的例外只剩 client 的端點。截圖的 callback 在 UI thread 上做完（已決定的事項第 9 條）。
-3. **child 的種類和 launcher**：通用的啟動型別、`--type=` 的分派、GPU 的 launcher、`BrowserWindow` 改由 host 啟動 Viz。
+3. **child 的種類和 launcher**：通用的啟動型別、`--type=` 的分派、GPU 的 launcher、`VizInit`、`BrowserWindow` 改由 host 啟動 Viz（已決定的事項第 11 條）。
 
-第 3 階段和前兩段動的地方不同，可以先做或交給別台機器。
+三段都做完了（`progress.md`）。
 
 ## 缺點
 
 - 多一層：以前一個 closure 做完的事，現在是一則訊息加一個 handler（給 Browser 的還要從 sink 的號碼算一次分頁）。讀程式的人要多跳一次。
-- 改的地方多而且分散（`RegisterFrameSinkId(` 出現 75 次，14 個測試檔自己跑 Viz），但做完之後使用者看不到任何差別；值不值得只看 GPU process 那一份會不會做。
+- 改的地方多而且分散（`RegisterFrameSinkId(` 出現 75 次，14 個測試檔自己跑 Viz），但做完之後使用者幾乎看不到差別；值不值得只看 GPU process 那一份會不會做。
 - client 的端點在這一份還不能序列化：`protocol::viz` 留一項例外，型別的檢查守不住它，GPU process 那一份換成 channel end 時才拿掉。
 - thread 模式下訊息不序列化，「過得了 process」靠型別的檢查和每個 variant 的 round trip 保證，不是每次執行都驗證（Chromium 和 Firefox 是每次都序列化）；假設同步的錯要到 GPU process 那一份才看得到。
+- `GpuLauncher` 帶的 closure 回傳的是 `WgpuRenderer`：不能經過 `BrowserWindow` 塞假的 renderer（已決定的事項第 11 條），假的 renderer 只能在直接驅動 `Display` 或 Viz 的 thread 的測試裡用。
 
 ## 理由和其他做法
 
-完整的比較在 `details.md` 的「選項的比較」。
+完整的比較在 `details.md` 的「選項的比較」和三個階段開始時的那幾節。
 
-- **給 Browser 的是帶編號的訊息、在 UI thread 上分送，給 client 的經過登記時交給 Viz 的端點**（Chromium 的形狀）：分送只在一條 thread 上、不用鎖；sink 由分頁自己查，不另存一份；給 client 的照現在的擁有方式，`BeginFrame` 不經過任何表。
+- **給 Browser 的是帶編號的訊息、在 UI thread 上分送，給 client 的經過登記時交給 Viz 的端點**（Chromium 的形狀）：分送只在一條 thread 上、不用鎖；sink 由分頁自己查，不另存一份；給 client 的照原本的擁有方式，`BeginFrame` 不經過任何表。
 - **往外的訊息分成給 client 的和給 Browser 的**：GPU process 那一份裡前一類會改成直接到 renderer，現在分開，那時候搬一整個型別。
+- **launcher 帶回傳 `WgpuRenderer` 的 closure，由 host 呼叫 `viz`**（第 11 條）：用 `BrowserWindow` 的兩個地方建的都是它；不加 trait 的轉送、不加型別參數，「誰啟動 Viz」只在 `browser`。
 - **這一份不直接做 GPU process**：把「介面過得了 process」和「真的過 process」分開，前者在一個 process 裡就能測、能分段 merge，後者才不會同時在除錯兩種問題（RFC 0245 的路線圖這樣切的理由）。
-- **不做會怎樣**：GPU process 那一份開始時先做這些，它已經是路線圖裡最大的一份。
 
 ## 先例
 
@@ -154,7 +157,7 @@ Viz 往外的訊息怎麼表示和分送、截圖的像素怎麼回來、哪些�
 - Chromium 的 Viz 拿著每個 client 的端點直接送（`CompositorFrameSinkImpl` 的 `Remote<CompositorFrameSinkClient>`，Browser 在 `CreateCompositorFrameSink` 裡轉交）；`HostFrameSinkManager` 的表只在 UI thread 上用。
 - Chromium 的截圖：callback 留在要的那個 process，結果的像素放共用記憶體、由送結果的一方配置，收的一方檢查大小，沒回答時 callback 照樣拿到空的結果。
 - Chromium 和 Firefox：child 的種類是命令列的一個字串，啟動的程式所有種類共用；只跑 worker 的還是同一種 process（WebKit 也是）。
-- Chromium 的 `GpuProcessHost`：同一個 process 和自己的 process 用同一份 Browser 這一側的程式，差別只在怎麼啟動。
+- Chromium 的 `GpuProcessHost`：同一個 process 和自己的 process 用同一份 Browser 這一側的程式，差別只在怎麼啟動；同一個 process 的 thread 也由它擁有。
 
 不照做的：
 
@@ -164,28 +167,29 @@ Viz 往外的訊息怎麼表示和分送、截圖的像素怎麼回來、哪些�
 - WebKit 每個種類一個執行檔；machopo 同一個執行檔再跑一次。
 - Chromium 的 `content::ProcessType` 和 Firefox 的 `GeckoProcessType`（Browser 這一側的 enum）：machopo 現在只有一種、沒有東西讀它，先不加。
 - Firefox 的 `GetSnapshot` 和 WebKit 的 `GetPixelBuffer` 是同步的、由要的一方給記憶體；machopo 的截圖本來就是非同步的。
+- 三家的 Browser 都不交 renderer 給 GPU 那一側，只交視窗；machopo 這一份還交一個建 `WgpuRenderer` 的 closure（已決定的事項第 11 條），視窗和 presenter 留給 GPU process 那一份。
+- Chromium 同一個 process 的 GPU thread 由 embedder 登記的 factory（`GpuMainThreadFactory`）建；machopo 的 host 直接呼叫 `viz`（第 11 條）。
 
 ## 已決定的事項
 
 編號和草稿時「待決定」的編號相同。
 
-1. **2026-12-19：Viz 往外說的事是資料，分成給 client 的和給 Browser 的兩個型別；給 Browser 的帶編號，由 Browser 這一側的表照編號分送。** 給送 frame 的 client 的（`BeginFrame`、像素還回來、context lost）經過那個 sink 的端點送出（第 6 條）；給 Browser 的（第一個 frame、frame token、hit test 的資料、截圖的結果、壞訊息、畫不了、GPU 的資訊）帶 `FrameSinkId` 或 request 的號碼，Browser 的 host 在 UI thread 上照號碼找到人。
-   - 2026-12-20 改過（第 2 階段開始時，第 10 條）：「device 沒了」原本是給 Browser 的，Browser 再告訴每個 observer；改成給 client 的，Viz 經過每個 sink 的端點直接送。
-   - 2026-12-19 改過（第 1 階段開始時，第 6 條）：原本是兩個型別都走同一條往外的路、都由 Browser 的表分送，thread 模式下分送在送的那條 thread 上做（Viz 的 thread 直接呼叫 host 的入口）。這樣表要給 Viz 的兩條 thread 和 UI thread 共用、要一把鎖，而且在每個 `BeginFrame` 都走的路上；給 client 的那一類改成照現在的擁有方式由 Viz 拿著端點之後，表只剩 UI thread 碰。原本這一條不選「每個 sink 一個端點的值」，理由是 `ipc` 是一對 process 一條通道、訊息帶目的地，每個 sink 一條要很多條通道或多一層端點的編號：這個理由在 GPU process 那一份還是成立，那時候的端點照「一對 process 一條通道」換（「之後的可能」）；這一份的端點是同一個 process 的物件，沒有這個問題。
+1. **2026-12-19：Viz 往外說的事是資料，分成給 client 的和給 Browser 的兩個型別。** 給送 frame 的 client 的（`BeginFrame`、像素還回來、context lost）經過那個 sink 的端點送出（第 6 條）；給 Browser 的（第一個 frame、frame token、hit test 的資料、截圖的結果、壞訊息、畫不了、GPU 的資訊）帶 `FrameSinkId` 或 request 的號碼，在 Browser 的 UI thread 上照號碼找到人（分頁照 sink 的號碼，第 8 條）。
+   - 做的時候改的：原本兩個型別都走同一條往外的路、都由 Browser 的一張表分送，thread 模式下在送的那條 thread 上分送。那張表要給 Viz 的兩條 thread 和 UI thread 共用、要一把鎖，而且在每個 `BeginFrame` 的路上；第 1 階段開始時改成給 client 的由 Viz 拿著端點直接送（第 6 條）。「device 沒了」原本是給 Browser 的、Browser 再告訴每個 observer，第 2 階段開始時改成給 client 的（第 10 條）。
+   - 原本不選「每個 sink 一個端點的值」，理由是 `ipc` 是一對 process 一條通道、訊息帶目的地，每個 sink 一條要很多條通道或多一層端點的編號。這個理由在 GPU process 那一份還成立，那時候的端點照「一對 process 一條通道」換（「之後的可能」）；這一份的端點是同一個 process 的物件，沒有這個問題。
    - 不選「closure 留著、GPU process 那一份再處理」：等於不做這一份。
-   - 不選「放進佇列、由 Browser 的 UI thread 或 IO thread 分送」給 client 的那一類：`BeginFrame` 會被那條 thread 正在做的事擋住；現在的 closure 也是在 Viz 的 thread 上直接寫進 renderer 的通道。給 Browser 的那一類現在就是丟到 UI thread 的，在那裡分送不多繞。
-   - 分成兩個型別的理由：GPU process 那一份裡，給 client 的那一類由 GPU process 直接寫進 renderer 的通道（RFC 0245 的已決定的事項第 3 條），不經過 Browser；現在分開，那時候換的是端點，訊息的型別不動。這一份裡它們經過 Browser 和 renderer 之間的通道，是因為 Viz 還在 Browser 的 process 裡、通往 renderer 的通道只有 Browser 的那一條，和現在的 closure 走的是同一條路。
+   - 不選「放進佇列、由 Browser 的 UI thread 或 IO thread 分送」給 client 的那一類：`BeginFrame` 會被那條 thread 正在做的事擋住；原本的 closure 也是在 Viz 的 thread 上直接寫進 renderer 的通道。給 Browser 的那一類原本就是丟到 UI thread 的，在那裡分送不多繞。
+   - 分成兩個型別的理由：GPU process 那一份裡，給 client 的那一類由 GPU process 直接寫進 renderer 的通道（RFC 0245 的已決定的事項第 3 條），不經過 Browser；現在分開，那時候換的是端點，訊息的型別不動。這一份裡它們經過 Browser 和 renderer 之間的通道，是因為 Viz 還在 Browser 的 process 裡、通往 renderer 的通道只有 Browser 的那一條，和原本的 closure 走的是同一條路。
 2. **2026-12-19：截圖的結果是一則回答的訊息，像素是 `BigBuffer`。** request 的號碼由 Browser 編，callback 留在 Browser 的表裡，Viz 只拿到號碼；Browser 的入口檢查像素的長度是不是寬乘高乘 4，不是的當成沒有結果；Viz 不在了時等著的截圖拿到「沒有結果」。
    - 選它的理由是做法一致，不是效能：`protocol` 裡訊息帶的位元組都是 `BigBuffer`（`scripts/sanity.py` 檢查），`CopyOutputResult` 的 `Vec<u8>` 是例外清單裡的一筆、理由是「還在同一個 process」，這樣那一筆就沒有了；送的一方不用知道通道和 region，收的一方拿到的是自己的、不會再變的位元組；GPU process 那一份對這個欄位不用再做什麼（過 process 時 codec 自己把大的放進 region）。
    - 不選「像素直接讀進通道的 region」（`SharedBuffer`、`RegionBuffer`）：過 process 時少一次複製、那次複製不在 Browser 的 IO thread 上，但截圖的效能不是要在意的；tile 用 `RegionBuffer` 是為了流量控制（不被信任的 renderer 每個 frame 都送像素，Viz 還沒收的不超過它給的 region），截圖沒有這個需要，選它會是 `protocol` 裡唯一一個為了別的理由用這種型別的欄位。
    - 不選「要的一方先給記憶體」（Firefox 的 `GetSnapshot`、WebKit 的 `GetPixelBuffer`）：輸出多大是畫的那一刻定的，而且要一種新的「指定用途的 region」。
 3. **2026-12-19：這一份做的是「Viz 告訴 Browser 一件事」的那些；和「畫面怎麼交給視窗」「VSync 在哪個 process」綁在一起的留給 GPU process 那一份。**
-   - 這一份做：`BeginFrameObserver` 的六個 closure、`CopyOutputRequest` 的 callback、啟動時交進去的 hit test closure、`ContextProvider` 和 context lost 的 observer、`WgpuRenderer` 的 `on_failure`、automation 讀的 `viz::gpu_context::adapter_info()`。都變成 Viz 往外的訊息，走第 1 條的兩條路。2026-12-20 改過（第 10 條）：`ContextProvider` 和 observer 不變成訊息，直接拿掉，device 換了新的走給 client 的那條路。
-   - 2026-12-19 改過（第 6 條）：`BeginFrameObserver` 裡給 client 的三個 closure 變成一個 client 的端點，訊息是資料，端點本身這一份還不能序列化：`sanity.py boundary` 的例外原本要清空，改成只剩它一項，GPU process 那一份換成 channel end 時拿掉。
+   - 這一份做了：`BeginFrameObserver` 的六個 closure 和啟動時交進去的 hit test closure 變成兩種訊息和 client 的端點（第 1、6 條）；`CopyOutputRequest` 的 callback、`WgpuRenderer` 的 `on_failure`、automation 讀的 `viz::gpu_context::adapter_info()` 變成給 Browser 的訊息；`ContextProvider` 和 context lost 的 observer 拿掉，device 換了新的走給 client 的那條路（第 10 條；原本也要變成給 Browser 的訊息）。`sanity.py boundary` 的例外原本要清空，留下 client 的端點一項（第 6 條），GPU process 那一份換成 channel end 時拿掉。
    - 留給那一份：presenter、視窗的 surface、`make_surface`、整個 process 的 wgpu instance；VSync 的物件；headless 的 process 模式。前兩組的形狀要等那一份每個平台各選一種交畫面的做法才定得了。
    - 不用動：主題的底色、`about:gpucrash`、記憶體的額度（已經是值）；`viz::HitTestQuery` 在 Browser 查（只是計算，Chromium 也在 host 查）；`viz_platform` 的視窗函式（視窗是 Browser 的）。
    - `headless.rs` 和 14 個測試檔自己驅動的 `viz::Display` 跟著改介面，留在同一個 process（thread 模式一直留著，RFC 0245 的已決定的事項第 4 條）。
-   - automation 的截圖在 callback 裡裁切和編 PNG：原本是這一份不動（thread 模式下還是在 Viz 的 thread 上）、過 process 之後再移開。2026-12-19 改過（第 6 條）：給 Browser 的訊息改在 UI thread 上分送之後，callback 照這樣會在 UI thread 上跑，PNG 也跟著到 UI thread；在哪條 thread 上跑由第 2 階段開始前定：2026-12-20 定了，在 UI thread 上做完（第 9 條）。
+   - automation 的截圖的裁切和編 PNG：原本是這一份不動（thread 模式下還在 Viz 的 thread 上）、過 process 之後再移開；給 Browser 的訊息改在 UI thread 上分送之後（第 6 條），callback 跟著到 UI thread，在那裡做完（第 9 條）。
 4. **2026-12-19：child 靠命令列的 `--type=<種類>` 知道自己是什麼；啟動的型別改成通用的。**
    - `shell` 的 `main` 在一個地方照種類分派；每個種類有自己的第一則訊息。怎麼告訴 child 是 embedder 的事（測試用環境變數），`browser` 不知道這個字串，照舊。
    - 不選「放在第一則訊息裡」：renderer 在讀通道之前、只有一條 thread 時就要進 sandbox，sandbox 照種類不同（`shell::start_renderer`），讀到訊息時已經太晚。
@@ -206,7 +210,7 @@ Viz 往外的訊息怎麼表示和分送、截圖的像素怎麼回來、哪些�
    - 不選「Browser 整個分送的物件交給 `VizCompositorThread` 擁有，登記另走一條佇列」：要另外保證那條佇列和 `VizMsg` 的先後；Browser 找分頁的事也放到 Viz 的 thread 上；GPU process 那一份要把它搬到 Browser 的 IO thread。
    - 不選「給 Browser 的丟到 UI thread，給 client 的另一張表、照 process 查」：給 client 的那張還是在 Viz 的 thread 上查、還是要鎖。
    - 代價：client 的端點這一份還不能序列化（第 1 條、第 3 條跟著改的地方）。
-   - 2026-12-20 改過（第 8 條）：host 的表裡 sink 的那部分沒有做，sink 由分頁自己查；UI thread 上的表只剩第 2 階段的截圖的 callback、context lost 的 observer 和 `GpuInfo`（observer 後來也拿掉了，第 10 條）。
+   - 2026-12-20 改過（第 8 條）：host 的表裡 sink 的那部分沒有做，sink 由分頁自己查；UI thread 上的表只剩截圖的 callback 和 `GpuInfo`（`GpuHost`）。
 7. **2026-12-19（第 1 階段開始時）：「這個 sink 是不是第一次 activation」由 `viz::Display` 判斷，它直接回傳給 Browser 的訊息。** `Display` 本來就知道有哪些 sink（`add_frame_sink`、`remove_frame_sink`），作廢時忘掉；回傳 `FirstSurfaceActivation` 和 `FrameTokenChanged`，取代 `ActivatedSurface`。驅動它的地方只轉交；headless 要的 root 的 frame token 從回傳的 `FrameTokenChanged` 裡找。
    - 照 Chromium：「第一次」是 Viz 那一側判斷的，host 只收到 `OnFirstSurfaceActivation`（`HostFrameSinkManager`）。
    - 不選「每個驅動的地方照舊留自己的 `first_frames`、把兩個呼叫換成兩則訊息」：同一個判斷現在有好幾份（`crates/viz/src/thread.rs`、`crates/shell/src/headless.rs`、`shell` 的 `browser_view.rs`、`fullscreen.rs`、`site_per_process.rs` 的幾個迴圈），這一份反正要改這些地方。
@@ -226,6 +230,13 @@ Viz 往外的訊息怎麼表示和分送、截圖的像素怎麼回來、哪些�
    - 選它的理由：第 6 條之後 Viz 本來就拿著每個 client 的端點，直接送是最短的路；Browser 這一側的共用物件、observer 和一路傳下去的 `gpu` 參數都不用了；GPU process 那一份端點換成 channel end，GPU process 直接告訴 renderer，這部分不用再改。照 Chromium（每個 command buffer 的 `CommandBufferClient::OnDestroyed` 直接到 client 的 `ContextProviderCommandBuffer::OnLostContext`）和 WebKit（GPU process 直接送 `RemoteGraphicsContextGLProxy::WasLost`）。
    - 不選「Viz 送一則給 Browser，Browser 告訴每個 observer」（原本第 1 條和第 3 條的做法，照 Firefox：GPU process 用 `PGPU::NotifyDeviceReset` 告訴 parent，`GPUProcessManager::OnRemoteProcessDeviceReset` 叫 listener，`PContent::ReinitRenderingForDeviceReset` 告訴每個 content process）：多經過 UI thread 一次（GPU process 之後是 IO thread 再到 UI thread），要在 Browser 留一份 observer 的清單。它的好處是 Browser 知道 device 換過、可以數（Firefox 太多次就重開 GPU process）；要那樣做時（GPU process 那一份）讓 Viz 另外說一則給 Browser，和告訴 client 的路無關。
    - 行為上的差別：記憶體不夠時工具列也會聽到並重畫（現在它的端點不理 `ContextLost`，`docs/limitations.md` 記著），那一條限制跟著沒有。
+11. **2026-12-20（第 3 階段開始時）：同一個 process 的 GPU launcher 帶一個回傳 `viz::WgpuRenderer` 的 closure 和 VSync 的物件，由 `GpuHost` 呼叫 `viz` 啟動 Viz 的 thread。**
+   - `browser::GpuLauncher::InProcess { make_renderer, vsync }`。`GpuHost` 擁有 Viz 那一端（Chromium 的 `GpuProcessHost` 也擁有同一個 process 的那條 thread）：啟動、往 Viz 的路、結束。
+   - 選它的理由：用 `BrowserWindow` 的兩個地方（視窗、沒有平台視窗的）建的都是 `WgpuRenderer`；不加 trait 的 impl，也不加型別參數。這個 closure 是「Viz 自己從視窗建 renderer」之前的替代品：三家的 Browser 都不交 renderer 給 GPU 那一側（Chromium 只交視窗的 handle，`RootCompositorFrameSinkParams.widget`，Viz 用 `OutputSurfaceProviderImpl` 自己建，同一個 process 時跑的也是 GPU process 那一份 `GpuChildThread`；Firefox 的 `InProcessCompositorSession` 也只交 widget；WebKit 沒有在 UI process 裡的 GPU thread），視窗和 presenter 留給 GPU process 那一份（第 3 條），它只要撐到那時。假的 renderer 照舊在 `viz` 的測試和 headless 直接驅動 `Display` 時換，Chromium 也在 Viz 那一層換。
+   - 不選「抹掉型別，`Box<dyn DirectRenderer>`」：`viz` 要加一個轉送每個方法的 impl，少轉一個有預設值的方法（例如 `took_new_device`）會安靜地用預設值，client 就聽不到 context lost，編譯器抓不到。好處是能經過 `BrowserWindow` 塞假的 renderer，現在沒有測試要這樣做；要的時候再換。
+   - 不選泛型（`GpuLauncher<F>`，`BrowserWindow::start<R, F>` 照舊）：之後 process 那一種用不到這個型別參數，enum 卻要一直帶著。
+   - 不選「embedder 給一個自己呼叫 `viz` 的 spawn 的 closure」（Chromium 的 `GpuMainThreadFactory`，`content_main_runner_impl.cc` 登記）：「誰啟動 Viz」又分到 `shell`，接收端、啟動參數、往 Browser 的路都要 embedder 接。Chromium 這樣做是因為 `content/browser` 照 DEPS 不能 include `content/gpu`；machopo 的 `browser` 本來就依賴 `viz`。
+   - 同時確認的（照「詳細設計」和第 4 條）：`RendererProcess` 改名 `ChildProcess`，啟動的那一段放在 `browser::child_process_launcher`，結束的那一段不搬；能序列化的啟動參數是 `protocol::viz::VizInit`（Chromium 的 `FrameSinkManagerParams` 和 GPU process 命令列上的 `--gpu-preferences`）；不認得的 `--type=` 以結束碼 2 結束（Chromium 是 debug build 的 `DCHECK`，Firefox 是 `MOZ_CRASH`：不 crash，因為那只是打錯的參數）。
 
 ## 待決定
 

@@ -459,7 +459,7 @@ pub mod windows {
     /// A renderer started in its sandbox is handed the files it writes:
     /// its trace's when `MACHOPO_TRACE` names one, and its census's when
     /// `MACHOPO_CENSUS` does and this build keeps one.
-    pub fn hand_files(process: &mut browser::RendererProcess) {
+    pub fn hand_files(process: &mut browser::ChildProcess) {
         let mut named: Vec<Box<dyn FnOnce(u32) + Send>> = Vec::new();
         let census = cfg!(feature = "census").then_some(("MACHOPO_CENSUS", CENSUS_FILE_SWITCH));
         for (variable, switch) in [Some(("MACHOPO_TRACE", TRACE_FILE_SWITCH)), census]

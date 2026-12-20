@@ -995,7 +995,8 @@ UNBOUNDED_CHANNEL_CALL = re.compile(
 # Known cross-process channel / endpoint creation sites outside `crates/ipc/`.
 # New cross-process channels must go through review and be registered here.
 CROSS_PROCESS_CHANNELS_ALLOWED = {
-    "crates/browser/src/render_process_host.rs": 4,
+    "crates/browser/src/child_process_launcher.rs": 2,
+    "crates/browser/src/render_process_host.rs": 2,
     "crates/renderer/src/child_process.rs": 2,
     "crates/shell/src/lib.rs": 1,
 }

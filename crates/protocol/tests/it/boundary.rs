@@ -28,7 +28,7 @@ use protocol::renderer::{
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
     CopyOutputRequestId, CopyOutputResult, FrameSinkId, GpuInfo, HitTestFlags, LocalSurfaceId,
-    Mailbox, ToSink, VizHostMsg, VizMsg,
+    Mailbox, SharedImageLimits, ToSink, VizHostMsg, VizInit, VizMsg,
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
@@ -75,6 +75,8 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     // Viz -> browser.
     crosses::<VizHostMsg>();
     crosses_wire::<CopyOutputRequestId>();
+    // Browser -> Viz, as it starts.
+    crosses_wire::<VizInit>();
     // In-process browser <-> Viz queue (holds the clients' ends, which are
     // `#[serde(skip)]`).
     crosses::<VizMsg>();
@@ -140,6 +142,22 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
     ] {
         assert_eq!(round_trip(&msg), msg);
     }
+}
+
+#[test]
+fn what_viz_starts_with_round_trips() {
+    let init = VizInit {
+        root_frame_sink: FrameSinkId {
+            client_id: 0,
+            sink_id: 1,
+        },
+        shared_image_limits: SharedImageLimits {
+            bytes_per_client: 1 << 30,
+            images_per_client: 512,
+            bytes: u64::MAX,
+        },
+    };
+    assert_eq!(round_trip(&init), init);
 }
 
 #[test]

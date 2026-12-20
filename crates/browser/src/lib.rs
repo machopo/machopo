@@ -36,6 +36,7 @@
 
 mod bad_message;
 mod broadcast_channel;
+mod child_process_launcher;
 mod content_settings;
 mod cookie_crypto;
 mod cross_origin_opener_policy;
@@ -73,6 +74,7 @@ mod webdriver_router;
 mod websocket;
 
 pub use bad_message::{BadMessageGuard, BadMessageReason};
+pub use child_process_launcher::ChildProcess;
 pub use content_settings::{
     ContentSettings, STORAGE_ACCESS_EXPLICIT_LIFETIME, StorageAccessDecision, StorageAccessEntry,
 };
@@ -81,7 +83,7 @@ pub use cookie_crypto::{
 };
 pub use dom_storage::{CommitOptions, DomStorageContext, DomStorageLimits, OpenAnswer, ToRenderer};
 pub use frame_tree::{FrameTree, FrameTreeNodeId, MAX_TAB_SRCDOC_BYTES};
-pub use gpu_host::{CopyOutputCallback, GpuHost, GpuHostEvent};
+pub use gpu_host::{CopyOutputCallback, GpuHost, GpuHostEvent, GpuLauncher};
 pub use gpu_memory::{shared_image_limits, tile_memory_limit};
 pub use hang_monitor::{HangTimeouts, Overdue};
 pub use navigation_controller::{
@@ -96,7 +98,7 @@ pub use profile::{
 };
 pub use render_process_host::{
     ChildProcessTerminationInfo, GaveUp, LocalRootInit, RenderProcessHost, RendererHandle,
-    RendererId, RendererLauncher, RendererProcess, RenderersEnding,
+    RendererId, RendererLauncher, RenderersEnding,
 };
 pub use renderer::{
     ChildExit, ChildInit, NEW_CONTENT_RENDERING_DELAY, ParserBudget, QUEUE_FULL_EXIT,

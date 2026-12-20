@@ -230,6 +230,24 @@ fn the_switch_is_one_only_as_the_first_argument() {
     assert!(!said.contains("no browser to render for"), "{said}");
 }
 
+#[test]
+fn a_kind_of_process_machopo_doesnt_start_is_a_mistake() {
+    // As a switch the browser doesn't know is: nothing starts, and the
+    // child it would be is named.
+    let out = Command::new(MACHOPO)
+        .args(["--type=gpu-process", "about:blank"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("machopo runs");
+    assert_eq!(out.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("--type=gpu-process isn't a kind of process machopo starts"),
+        "{said}"
+    );
+    assert!(out.stdout.is_empty());
+}
+
 /// The renderer processes the machopo `browser` has started and that are
 /// still there.
 #[cfg(unix)]

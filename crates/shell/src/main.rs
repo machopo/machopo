@@ -804,67 +804,81 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
     }
 }
 
-fn main() -> ExitCode {
-    // A renderer process: nothing of the browser's is read or started.
-    // Its trace is a file of its own, the browser's with this process's
-    // id after it: a trace is one process's, and two writing one file
-    // would spoil it. The two are on one clock, the machine's.
-    if std::env::args().nth(1).as_deref() == Some(shell::renderer_sandbox::PROBE_SWITCH) {
-        shell::renderer_sandbox::probe(std::env::args_os().skip(2));
+/// Is a renderer process until it ends. Its trace is a file of its own,
+/// the browser's with this process's id after it: a trace is one
+/// process's, and two writing one file would spoil it. The two are on one
+/// clock, the machine's.
+fn renderer_process() -> ExitCode {
+    // What it writes is opened first, while it has the file system:
+    // its census's file, a file of its own as its trace is, and its
+    // trace's. On Windows it is in its sandbox already, and takes the
+    // files its browser opened for it; with no sandbox it opens them
+    // as elsewhere.
+    #[cfg(windows)]
+    let handed = shell::renderer_sandbox::windows::HandedFiles::parse(std::env::args_os().skip(2));
+    #[cfg(windows)]
+    let census = handed.census.and_then(ipc::platform::inherited_file);
+    #[cfg(not(windows))]
+    let census: Option<std::fs::File> = None;
+    match census {
+        Some(census) => base::census::own_file_from(census),
+        None => base::census::own_file(),
     }
-    if std::env::args().nth(1).as_deref() == Some(shell::RENDERER_PROCESS_SWITCH) {
-        // What it writes is opened first, while it has the file system:
-        // its census's file, a file of its own as its trace is, and its
-        // trace's. On Windows it is in its sandbox already, and takes the
-        // files its browser opened for it; with no sandbox it opens them
-        // as elsewhere.
-        #[cfg(windows)]
-        let handed =
-            shell::renderer_sandbox::windows::HandedFiles::parse(std::env::args_os().skip(2));
-        #[cfg(windows)]
-        let census = handed.census.and_then(ipc::platform::inherited_file);
-        #[cfg(not(windows))]
-        let census: Option<std::fs::File> = None;
-        match census {
-            Some(census) => base::census::own_file_from(census),
-            None => base::census::own_file(),
+    let file = std::env::var_os("MACHOPO_TRACE").map(|file| {
+        let mut file = file;
+        file.push(format!(".{}", std::process::id()));
+        std::path::PathBuf::from(file)
+    });
+    #[cfg(windows)]
+    let trace = handed.trace.and_then(ipc::platform::inherited_file);
+    #[cfg(not(windows))]
+    let trace: Option<std::fs::File> = None;
+    let opened = match (trace, file.as_deref()) {
+        (Some(trace), Some(file)) => Some((trace, file)),
+        (_, file) => file.and_then(open_trace),
+    };
+    // Then into its sandbox, before the log and the trace: the trace
+    // starts a thread, and the process enters while it is one.
+    let start = match shell::start_renderer() {
+        Ok(start) => start,
+        Err(code) => return ExitCode::from(code),
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into());
+    let log_records = filter
+        .max_level_hint()
+        .unwrap_or(LevelFilter::TRACE)
+        .as_log();
+    // Ended, and its last events written, as the process ends.
+    let (trace, trace_end) = start_trace_into(opened);
+    tracing_subscriber::registry()
+        .with(log_layer(filter))
+        .with(trace)
+        .init();
+    // As the browser's: only as many of the `log` crate's records as the
+    // log takes, not every one the trace's layer would let through
+    // (html5ever's for each token, made only to be dropped).
+    tracing_log::log::set_max_level(log_records);
+    end(shell::renderer_main(start), trace_end);
+}
+
+fn main() -> ExitCode {
+    // A child process, of the kind its first argument says (Chromium's
+    // `--type=`, which `ContentMainRunnerImpl` dispatches on): it knows
+    // what it is before it reads anything else, and nothing of the
+    // browser's is read or started. A kind machopo doesn't start is a
+    // mistake on the command line, as a switch it doesn't know is.
+    let first = std::env::args_os().nth(1);
+    match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(shell::RENDERER_PROCESS_SWITCH) => return renderer_process(),
+        Some(shell::renderer_sandbox::PROBE_SWITCH) => {
+            shell::renderer_sandbox::probe(std::env::args_os().skip(2))
         }
-        let file = std::env::var_os("MACHOPO_TRACE").map(|file| {
-            let mut file = file;
-            file.push(format!(".{}", std::process::id()));
-            std::path::PathBuf::from(file)
-        });
-        #[cfg(windows)]
-        let trace = handed.trace.and_then(ipc::platform::inherited_file);
-        #[cfg(not(windows))]
-        let trace: Option<std::fs::File> = None;
-        let opened = match (trace, file.as_deref()) {
-            (Some(trace), Some(file)) => Some((trace, file)),
-            (_, file) => file.and_then(open_trace),
-        };
-        // Then into its sandbox, before the log and the trace: the trace
-        // starts a thread, and the process enters while it is one.
-        let start = match shell::start_renderer() {
-            Ok(start) => start,
-            Err(code) => return ExitCode::from(code),
-        };
-        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into());
-        let log_records = filter
-            .max_level_hint()
-            .unwrap_or(LevelFilter::TRACE)
-            .as_log();
-        // Ended, and its last events written, as the process ends.
-        let (trace, trace_end) = start_trace_into(opened);
-        tracing_subscriber::registry()
-            .with(log_layer(filter))
-            .with(trace)
-            .init();
-        // As the browser's: only as many of the `log` crate's records as the
-        // log takes, not every one the trace's layer would let through
-        // (html5ever's for each token, made only to be dropped).
-        tracing_log::log::set_max_level(log_records);
-        end(shell::renderer_main(start), trace_end);
+        Some(kind) if kind.starts_with(shell::PROCESS_TYPE_SWITCH) => {
+            eprintln!("machopo: {kind} isn't a kind of process machopo starts");
+            return ExitCode::from(2);
+        }
+        _ => {}
     }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(Command::Run(args)) => *args,

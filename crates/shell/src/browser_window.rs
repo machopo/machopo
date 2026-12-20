@@ -6,19 +6,16 @@
 //! and Viz's own `BeginFrame`s included.
 
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use browser::{
-    ContentsEvent, ContentsEventCallback, GpuHost, NetworkContextParams, RenderProcessHosts,
-    RendererFlags, StoragePartition, WebContents,
+    ContentsEvent, ContentsEventCallback, GpuHost, GpuLauncher, NetworkContextParams,
+    RenderProcessHosts, RendererFlags, StoragePartition, WebContents,
 };
 use crossbeam_channel::Sender;
 use gfx::{Color, Size};
 use protocol::TabId;
 use protocol::renderer::RendererHostMsg;
-use protocol::viz::{CopyOutputResult, DisplayMsg, GpuInfo, VizMsg};
-use viz::DirectRenderer;
-use viz_platform::{SoftwareVSyncSource, VSyncSource};
+use protocol::viz::{CopyOutputResult, DisplayMsg, GpuInfo, VizInit, VizMsg};
 
 use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use crate::omnibox::Clipboard;
@@ -59,66 +56,31 @@ pub struct Options {
 
 pub struct BrowserWindow {
     view: BrowserView,
-    viz: Sender<VizMsg>,
-    /// The copies the window asks Viz for, and its GPU.
+    /// Viz, which it starts and ends; the copies the window asks it for,
+    /// and its GPU.
     gpu_host: GpuHost,
-    viz_thread: Option<JoinHandle<()>>,
     /// The profile's storage, as the tabs' is: closed as the window shuts
     /// down, once they have.
     partition: StoragePartition,
 }
 
 impl BrowserWindow {
-    /// Starts the first tab's renderer and the Viz thread, drawing with
-    /// what `make_renderer` makes there, into an output `size` physical px
-    /// at `scale`. Every tab's renderer's messages go to `on_message`, on
-    /// the IO thread, and what Viz tells the browser, on Viz's; what Viz
-    /// tells `BROWSER_FRAME_SINK` goes to `on_ui_frame_sink`, on Viz's
-    /// thread. The embedder hands each to the window on the UI thread
-    /// ([`Self::on_contents_event`], [`Self::on_ui_begin_frame`],
-    /// [`BrowserView::did_lose_context`]).
-    pub fn start<R, F>(
+    /// Starts the first tab's renderer and Viz, run as `gpu` says, into an
+    /// output `size` physical px at `scale`. Every tab's renderer's
+    /// messages go to `on_message`, on the IO thread, and what Viz tells
+    /// the browser, on Viz's; what Viz tells `BROWSER_FRAME_SINK` goes to
+    /// `on_ui_frame_sink`, on Viz's thread. The embedder hands each to the
+    /// window on the UI thread ([`Self::on_contents_event`],
+    /// [`Self::on_ui_begin_frame`], [`BrowserView::did_lose_context`]).
+    pub fn start(
         options: Options,
         size: Size,
         scale: f32,
-        make_renderer: F,
+        gpu: GpuLauncher,
         clipboard: Box<dyn Clipboard>,
         on_message: ContentsEventCallback,
         on_ui_frame_sink: Box<dyn Fn(UiFrameSinkEvent) + Send + Sync>,
-    ) -> Result<Self, String>
-    where
-        R: DirectRenderer + 'static,
-        F: FnOnce() -> Result<R, String> + Send + 'static,
-    {
-        Self::start_with_vsync(
-            options,
-            size,
-            scale,
-            Box::new(SoftwareVSyncSource::default_60hz()),
-            make_renderer,
-            clipboard,
-            on_message,
-            on_ui_frame_sink,
-        )
-    }
-
-    /// Like [`Self::start`], driving `VizCompositorThread` with `vsync`
-    /// (native platform display VSync or a software/test VSync source).
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_with_vsync<R, F>(
-        options: Options,
-        size: Size,
-        scale: f32,
-        vsync: Box<dyn VSyncSource>,
-        make_renderer: F,
-        clipboard: Box<dyn Clipboard>,
-        on_message: ContentsEventCallback,
-        on_ui_frame_sink: Box<dyn Fn(UiFrameSinkEvent) + Send + Sync>,
-    ) -> Result<Self, String>
-    where
-        R: DirectRenderer + 'static,
-        F: FnOnce() -> Result<R, String> + Send + 'static,
-    {
+    ) -> Result<Self, String> {
         let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
         // The one user agent: requests send it, and pages read it.
         let user_agent = browser::user_agent();
@@ -172,21 +134,22 @@ impl BrowserWindow {
         // browser goes to the UI thread, to the tab whose sink it names
         // (`HostFrameSinkManager`, on Chromium's UI thread too).
         let viz_host = Arc::clone(&tabs.on_message);
-        let viz_thread = viz::spawn_viz_compositor_thread_with_vsync(
+        let gpu_host = GpuHost::launch(
+            gpu,
+            viz_tx.clone(),
             viz_rx,
-            BROWSER_FRAME_SINK,
-            viz::BeginFrameSource::new(),
-            shared_image_limits,
+            VizInit {
+                root_frame_sink: BROWSER_FRAME_SINK,
+                shared_image_limits,
+            },
             Arc::new(move |msg| {
                 if let Some((tab, event)) = browser::viz_host_event(msg) {
                     let on_message = viz_host.lock().unwrap_or_else(|e| e.into_inner());
                     on_message(tab, event);
                 }
             }),
-            vsync,
-            make_renderer,
         )
-        .map_err(|e| format!("spawn viz thread: {e}"))?;
+        .map_err(|e| format!("start Viz: {e}"))?;
 
         let mut view = BrowserView::new_with_ui_frame_sink(
             web_contents,
@@ -200,9 +163,7 @@ impl BrowserWindow {
         view.resize(size, scale);
         Ok(Self {
             view,
-            gpu_host: GpuHost::new(viz_tx.clone()),
-            viz: viz_tx,
-            viz_thread: Some(viz_thread),
+            gpu_host,
             partition,
         })
     }
@@ -217,7 +178,7 @@ impl BrowserWindow {
 
     /// Viz's end, for what the window asks of the display.
     pub fn viz(&self) -> &Sender<VizMsg> {
-        &self.viz
+        self.gpu_host.viz()
     }
 
     /// What a tab's renderer, its navigation or Viz told the browser,
@@ -259,7 +220,7 @@ impl BrowserWindow {
         // Viz channel so `Display::draw_and_swap` sees the matching pending
         // root frame and defers drawing the stale root onto the resized output.
         self.view.resize(size, scale);
-        let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
+        let _ = self.viz().send(VizMsg::Display(DisplayMsg::Resize(size)));
     }
 
     /// Schedules an interactive output resize to flush on the next Viz
@@ -278,7 +239,7 @@ impl BrowserWindow {
     /// resized root frame is submitted.
     pub fn on_ui_begin_frame(&mut self) {
         if let Some(size) = self.view.on_ui_begin_frame() {
-            let _ = self.viz.send(VizMsg::Display(DisplayMsg::Resize(size)));
+            let _ = self.viz().send(VizMsg::Display(DisplayMsg::Resize(size)));
         }
     }
 
@@ -286,7 +247,7 @@ impl BrowserWindow {
     /// swapchain (used by native OS compositor presenters during resize).
     pub fn set_background_color(&self, color: Color) {
         let _ = self
-            .viz
+            .viz()
             .send(VizMsg::Display(DisplayMsg::SetBackgroundColor(color)));
     }
 
@@ -302,23 +263,19 @@ impl BrowserWindow {
     /// end at once, its destructors not run.
     pub fn shutdown(&mut self) {
         self.view.shutdown();
-        let _ = self.viz.send(VizMsg::Display(DisplayMsg::Shutdown));
-        if let Some(t) = self.viz_thread.take() {
-            let _ = t.join();
-        }
-        self.gpu_host.viz_gone();
+        self.gpu_host.shutdown();
         self.partition.close();
     }
 }
 
 /// One that goes without `shutdown` (a start that failed part way, an
 /// early return) is shut down all the same, as Chromium's
-/// `BrowserMainRunnerImpl` is as it goes: else Viz may still be making its
-/// GPU device as the process exits, and the drivers' destructors run while
-/// it does.
+/// `BrowserMainRunnerImpl` is as it goes: its tabs' renderers end before
+/// the profile closes. Viz would be ended either way, as the `GpuHost`
+/// goes.
 impl Drop for BrowserWindow {
     fn drop(&mut self) {
-        if self.viz_thread.is_some() {
+        if self.gpu_host.runs_viz() {
             self.shutdown();
         }
     }

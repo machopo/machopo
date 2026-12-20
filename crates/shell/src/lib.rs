@@ -55,9 +55,14 @@ pub const SCRIPT_ENGINES: browser::ScriptEngineFactory = browser::ScriptEngineFa
     message_codec: Some(dom_js::message_codec),
 };
 
+/// What tells the executable which kind of child process it is to be
+/// (Chromium's `--type=`): its first argument is this and the kind, so
+/// that it knows what it is before it reads anything else. Without one,
+/// it is the browser.
+pub const PROCESS_TYPE_SWITCH: &str = "--type=";
+
 /// What tells the executable it is to be a renderer process (Chromium's
-/// `--type=renderer`): its first argument, so that it knows what it is
-/// before it reads anything else.
+/// `--type=renderer`): [`PROCESS_TYPE_SWITCH`] and the kind.
 pub const RENDERER_PROCESS_SWITCH: &str = "--type=renderer";
 
 /// What the executable exits with as a renderer process that had no
@@ -137,7 +142,7 @@ pub fn renderer_launcher(process_per_tab: bool, test_fonts: bool) -> browser::Re
             // close-on-exec (not inheritable on Windows), so a client hears the
             // pipe end as the browser does, not once the last renderer has.
             command.stdin(std::process::Stdio::null());
-            let mut process = browser::RendererProcess::new(command);
+            let mut process = browser::ChildProcess::new(command);
             // What `limit_environment` cleared, where the process isn't the
             // standard library's to start.
             #[cfg(windows)]

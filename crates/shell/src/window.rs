@@ -592,7 +592,7 @@ impl App {
         let clipboard = arboard::Clipboard::new()
             .map_err(|err| tracing::warn!(%err, "no clipboard"))
             .ok();
-        let mut browser = BrowserWindow::start_with_vsync(
+        let mut browser = BrowserWindow::start(
             browser_window::Options {
                 test_fonts: self.test_fonts,
                 automation,
@@ -613,10 +613,14 @@ impl App {
             },
             size,
             scale,
-            vsync,
-            // Tiles go straight onto the GPU Viz draws with once its device
-            // is up (Chromium's shared images).
-            move || viz::WgpuRenderer::with_presenter(presenter, viz::GpuSharedImages::new()),
+            browser::GpuLauncher::InProcess {
+                // Tiles go straight onto the GPU Viz draws with once its
+                // device is up (Chromium's shared images).
+                make_renderer: Box::new(move || {
+                    viz::WgpuRenderer::with_presenter(presenter, viz::GpuSharedImages::new())
+                }),
+                vsync,
+            },
             Box::new(SystemClipboard(clipboard)),
             Box::new(move |tab, msg| {
                 let _ = proxy.send_event(ShellEvent::FromContents(tab, Box::new(msg)));

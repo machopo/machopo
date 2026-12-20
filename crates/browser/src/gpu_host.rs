@@ -1,11 +1,27 @@
 //! The browser's side of Viz on the UI thread, for what isn't a tab's:
-//! the copies it asks Viz for, and the GPU Viz draws with.
+//! starting and ending Viz, the copies it asks Viz for, and the GPU Viz
+//! draws with.
 
 use std::collections::HashMap;
+use std::thread::JoinHandle;
 
 use base::SequenceNumber;
-use crossbeam_channel::Sender;
-use protocol::viz::{CopyOutputRequestId, CopyOutputResult, DisplayMsg, GpuInfo, VizMsg};
+use crossbeam_channel::{Receiver, Sender};
+use protocol::viz::{CopyOutputRequestId, CopyOutputResult, DisplayMsg, GpuInfo, VizInit, VizMsg};
+
+/// How Viz is run (Chromium's `GpuProcessHost`, whose GPU side is a thread
+/// of the browser's with `--in-process-gpu`, or a process of its own).
+pub enum GpuLauncher {
+    /// As threads of this process (`VizCompositorThread` and `CrGpuMain`):
+    /// its messages are moved, not serialized. `make_renderer` runs on
+    /// `CrGpuMain` and makes what Viz draws with, into the window it has
+    /// taken (Chromium's Viz makes its own from the window's handle);
+    /// `vsync` drives its `BeginFrame`s.
+    InProcess {
+        make_renderer: Box<dyn FnOnce() -> Result<viz::WgpuRenderer, String> + Send>,
+        vsync: Box<dyn viz::VSyncSource>,
+    },
+}
 
 /// What gets a copy Viz was asked for, on the UI thread: the copy, or
 /// `None` if there is none (the output can't be read back, the answer
@@ -27,27 +43,82 @@ pub enum GpuHostEvent {
 }
 
 /// The browser's side of Viz on the UI thread (Chromium's
-/// `viz::GpuHostImpl`, which hears the GPU process's `DidInitialize` and
-/// `DidFailInitialize`, with the copy requests that Chromium sends with a
-/// pipe for each result): it numbers the copies it asks Viz for and gives
-/// each answer to its callback, once; and keeps what Viz last said of its
-/// GPU. The UI thread's alone, so no lock.
+/// `GpuProcessHost`, which starts Viz and ends it, and `viz::GpuHostImpl`,
+/// which hears the GPU process's `DidInitialize` and `DidFailInitialize`,
+/// with the copy requests that Chromium sends with a pipe for each
+/// result): it numbers the copies it asks Viz for and gives each answer to
+/// its callback, once; and keeps what Viz last said of its GPU. The UI
+/// thread's alone, so no lock.
 pub struct GpuHost {
     viz: Sender<VizMsg>,
+    /// The Viz it started, till it is shut down.
+    viz_thread: Option<JoinHandle<()>>,
     copy_requests: HashMap<CopyOutputRequestId, CopyOutputCallback>,
     next_copy_request: SequenceNumber<u64>,
     gpu_info: Option<GpuInfo>,
 }
 
 impl GpuHost {
-    /// Asks Viz by `viz`.
+    /// Asks Viz by `viz`, a Viz it didn't start.
     pub fn new(viz: Sender<VizMsg>) -> Self {
         Self {
             viz,
+            viz_thread: None,
             copy_requests: HashMap::new(),
             next_copy_request: SequenceNumber::starting_at(1),
             gpu_info: None,
         }
+    }
+
+    /// Starts Viz as `launcher` says, with `init` (Chromium's
+    /// `GpuProcessHost::Init`), and asks it by `viz`: Viz reads what is
+    /// sent by it from `from_browser`, its other end, so what was sent
+    /// before waits for it. What Viz tells the browser goes to `client`.
+    pub fn launch(
+        launcher: GpuLauncher,
+        viz: Sender<VizMsg>,
+        from_browser: Receiver<VizMsg>,
+        init: VizInit,
+        client: viz::FrameSinkManagerClient,
+    ) -> std::io::Result<Self> {
+        let viz_thread = match launcher {
+            GpuLauncher::InProcess {
+                make_renderer,
+                vsync,
+            } => viz::spawn_viz_compositor_thread_with_vsync(
+                from_browser,
+                init,
+                client,
+                vsync,
+                make_renderer,
+            )?,
+        };
+        let mut host = Self::new(viz);
+        host.viz_thread = Some(viz_thread);
+        Ok(host)
+    }
+
+    /// The way to Viz.
+    pub fn viz(&self) -> &Sender<VizMsg> {
+        &self.viz
+    }
+
+    /// Whether the Viz it started still runs: it hasn't shut it down.
+    pub fn runs_viz(&self) -> bool {
+        self.viz_thread.is_some()
+    }
+
+    /// Ends the Viz it started, if it still runs, and is back once Viz has
+    /// ended (what it drew is finished, its GPU device let go); the copies
+    /// still waiting get none.
+    pub fn shutdown(&mut self) {
+        if let Some(viz_thread) = self.viz_thread.take() {
+            // Viz that has gone already has nothing to be told, and one
+            // that panicked has ended all the same.
+            drop(self.viz.send(VizMsg::Display(DisplayMsg::Shutdown)));
+            drop(viz_thread.join());
+        }
+        self.viz_gone();
     }
 
     /// Asks Viz for a copy of the next frame it draws, which goes to
@@ -97,17 +168,17 @@ impl GpuHost {
 
     /// Viz has gone: the copies still waiting get none, as they would
     /// were their pipes closed.
-    pub fn viz_gone(&mut self) {
+    fn viz_gone(&mut self) {
         for (_, callback) in self.copy_requests.drain() {
             callback(None);
         }
     }
 }
 
-/// Viz is gone with the host.
+/// Viz is gone with the host: the one it started is ended.
 impl Drop for GpuHost {
     fn drop(&mut self) {
-        self.viz_gone();
+        self.shutdown();
     }
 }
 
@@ -127,6 +198,7 @@ mod tests {
     use std::rc::Rc;
 
     use gfx::Size;
+    use protocol::viz::{FrameSinkId, VizHostMsg};
 
     use super::*;
 
@@ -216,6 +288,82 @@ mod tests {
         assert_eq!(answers.borrow()[1], ("after Viz", None));
         drop(host);
         assert_eq!(answers.borrow()[2], ("with the host", None));
+    }
+
+    /// Viz starts as the launcher says, and tells the client (here, that
+    /// its renderer wasn't made); shut down, it has ended, and nothing
+    /// reads what is sent it.
+    #[test]
+    fn the_host_starts_viz_as_the_launcher_says_and_ends_it() {
+        let (viz_tx, from_browser) = crossbeam_channel::unbounded();
+        let (to_test, told) = crossbeam_channel::unbounded();
+        let mut host = GpuHost::launch(
+            GpuLauncher::InProcess {
+                make_renderer: Box::new(|| Err("no adapter".into())),
+                vsync: Box::new(viz::SoftwareVSyncSource::default_60hz()),
+            },
+            viz_tx,
+            from_browser,
+            VizInit {
+                root_frame_sink: FrameSinkId {
+                    client_id: 0,
+                    sink_id: 1,
+                },
+                shared_image_limits: Default::default(),
+            },
+            std::sync::Arc::new(move |msg| drop(to_test.send(msg))),
+        )
+        .unwrap();
+        assert!(host.runs_viz());
+        assert!(matches!(told.recv(), Ok(VizHostMsg::GpuFailed(error)) if error == "no adapter"));
+        host.shutdown();
+        assert!(!host.runs_viz());
+        assert!(
+            host.viz()
+                .send(VizMsg::Display(DisplayMsg::ForceRedraw))
+                .is_err()
+        );
+    }
+
+    /// A host dropped ends the Viz it started, and is back only once Viz
+    /// has: what Viz said before it ended has been said. Its renderer is
+    /// let be made a while after the drop has begun; that the host waited
+    /// doesn't hang on the while, which only gives one that didn't wait the
+    /// time to be back first.
+    #[test]
+    fn a_host_dropped_waits_for_its_viz_to_end() {
+        let (viz_tx, from_browser) = crossbeam_channel::unbounded();
+        let (to_test, told) = crossbeam_channel::unbounded();
+        let (open, gate) = crossbeam_channel::bounded::<()>(0);
+        let host = GpuHost::launch(
+            GpuLauncher::InProcess {
+                make_renderer: Box::new(move || {
+                    // Either way it may go on: the gate opened, or the
+                    // opener gone.
+                    let _ = gate.recv();
+                    Err("no adapter".into())
+                }),
+                vsync: Box::new(viz::SoftwareVSyncSource::default_60hz()),
+            },
+            viz_tx,
+            from_browser,
+            VizInit {
+                root_frame_sink: FrameSinkId {
+                    client_id: 0,
+                    sink_id: 1,
+                },
+                shared_image_limits: Default::default(),
+            },
+            std::sync::Arc::new(move |msg| drop(to_test.send(msg))),
+        )
+        .unwrap();
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(open);
+        });
+        drop(host);
+        assert!(matches!(told.try_recv(), Ok(VizHostMsg::GpuFailed(_))));
+        opener.join().unwrap();
     }
 
     /// The GPU is as Viz last said; its failure is the embedder's.

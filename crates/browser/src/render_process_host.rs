@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -43,46 +42,13 @@ use site::csp::{Policy, Violation};
 
 use crate::StoragePartition;
 use crate::bad_message::BadMessageReason;
+use crate::child_process_launcher::{self, ChildProcess};
 use crate::font_data_service::{FontDataService, FontRequest, SERVES_SYSTEM_FONTS};
 use crate::hang_monitor::Responsiveness;
 use crate::navigation_controller::SavedHistoryState;
 use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::renderer_budget::RendererBudget;
 use crate::site_info::SiteInfo;
-
-/// A renderer process to start: its command, and what its starter gives
-/// it beside the command where the operating system has the starter give
-/// it (Windows): the sandbox it is started in, and files it is to write
-/// and couldn't open inside one (each told to it on the command, by its
-/// handle's value). Elsewhere a renderer enters its own sandbox and opens
-/// its own files before, and both are left empty.
-pub struct RendererProcess {
-    pub command: Command,
-    pub sandbox: Option<ipc::platform::Sandbox>,
-    pub files: Vec<std::fs::File>,
-    /// The process has only the variables `command` sets, none of the
-    /// browser's: `command`'s `env_clear`, which the standard library
-    /// doesn't let be read back, and the process isn't started by it on
-    /// Windows. Elsewhere `env_clear` is followed as it is.
-    #[cfg(windows)]
-    pub clear_environment: bool,
-    /// Called with the process's id once it has started.
-    pub started: Option<Box<dyn FnOnce(u32) + Send>>,
-}
-
-impl RendererProcess {
-    /// `command`, with no sandbox of its starter's and no files.
-    pub fn new(command: Command) -> Self {
-        Self {
-            command,
-            sandbox: None,
-            files: Vec::new(),
-            #[cfg(windows)]
-            clear_environment: false,
-            started: None,
-        }
-    }
-}
 
 /// How a renderer is run (Chromium's `--single-process`, or not).
 #[derive(Clone)]
@@ -96,7 +62,7 @@ pub enum RendererLauncher {
     /// with the engines it picks itself). `wasm_engine` tells the browser
     /// whether the child process includes a wasm script engine.
     Process {
-        start: Arc<dyn Fn() -> RendererProcess + Send + Sync>,
+        start: Arc<dyn Fn() -> ChildProcess + Send + Sync>,
         wasm_engine: bool,
     },
     /// With nothing at the other end, for tests and fuzzing: what the
@@ -2305,22 +2271,7 @@ impl RenderProcessHost {
                 RendererLauncher::Process { start, .. } => {
                     let io = io_thread()
                         .ok_or_else(|| std::io::Error::other("the browser has no IO thread"))?;
-                    let mut process = start();
-                    #[cfg(windows)]
-                    let (child, channel) = ipc::platform::spawn_handing(
-                        &mut process.command,
-                        process.sandbox.as_ref(),
-                        &process.files,
-                        process.clear_environment,
-                    )?;
-                    #[cfg(not(windows))]
-                    let (child, channel) =
-                        ipc::platform::spawn_in(&mut process.command, process.sandbox.as_ref())?;
-                    // The child has its own; these were the browser's.
-                    drop(std::mem::take(&mut process.files));
-                    if let Some(started) = process.started.take() {
-                        started(child.id());
-                    }
+                    let (child, channel) = child_process_launcher::launch(start())?;
                     let (link, endpoint) =
                         endpoint::endpoint(channel, control_channel::config(true));
                     // What the renderer starts with, before anything else is

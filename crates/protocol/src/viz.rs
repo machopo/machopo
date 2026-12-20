@@ -726,7 +726,7 @@ const _: () = assert!(TILE_IMAGES_PER_PROCESS.saturating_mul(2) <= SHARED_IMAGES
 /// Chromium a GPU process out of memory ends, and the browser starts
 /// another; here the GPU is the browser's). A `CreateSharedImage` past one
 /// isn't made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedImageLimits {
     /// The bytes of a client process's images, all its frame sinks'.
     pub bytes_per_client: u64,
@@ -746,6 +746,19 @@ impl Default for SharedImageLimits {
             bytes: u64::MAX,
         }
     }
+}
+
+/// What Viz starts with that a process could be sent: the GPU process's
+/// first message, once Viz is one (Chromium's `FrameSinkManagerParams`,
+/// and the `--gpu-preferences` on a GPU process's command line). What
+/// only this process has (how it makes its renderer, its VSync) is the
+/// browser's `GpuLauncher`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct VizInit {
+    /// The browser's own frame, which embeds the tabs': what Viz draws.
+    pub root_frame_sink: FrameSinkId,
+    /// How much of the GPU's memory the clients' shared images may take.
+    pub shared_image_limits: SharedImageLimits,
 }
 
 /// The most render passes a frame may have (Viz draws the last).

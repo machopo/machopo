@@ -1829,7 +1829,7 @@ fn shared_worker_multi_tab_and_process_reuse_multi_process() {
             command
                 .arg(shell::RENDERER_PROCESS_SWITCH)
                 .stdin(Stdio::null());
-            browser::RendererProcess::new(command)
+            browser::ChildProcess::new(command)
         }),
         wasm_engine: false,
     });

@@ -12,9 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use browser::{
-    ContentsEvent, HostMappingRules, NetworkContextParams, NewWindowParams, Profile,
-    RenderProcessHosts, RendererFlags, RendererLauncher, RendererProcess, StoragePartition,
-    WebContents,
+    ChildProcess, ContentsEvent, HostMappingRules, NetworkContextParams, NewWindowParams, Profile,
+    RenderProcessHosts, RendererFlags, RendererLauncher, StoragePartition, WebContents,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gfx::Size;
@@ -74,7 +73,7 @@ fn multi_process() -> RendererLauncher {
             command
                 .arg(shell::RENDERER_PROCESS_SWITCH)
                 .stdin(Stdio::null());
-            RendererProcess::new(command)
+            ChildProcess::new(command)
         }),
         wasm_engine: false,
     }

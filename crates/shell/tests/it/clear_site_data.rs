@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use browser::{NetworkContextParams, Profile, RendererLauncher, RendererProcess};
+use browser::{ChildProcess, NetworkContextParams, Profile, RendererLauncher};
 use net::test_server::{Route, TestServer};
 use shell::headless;
 
@@ -27,7 +27,7 @@ fn multi_process() -> RendererLauncher {
             command
                 .arg(shell::RENDERER_PROCESS_SWITCH)
                 .stdin(Stdio::null());
-            RendererProcess::new(command)
+            ChildProcess::new(command)
         }),
         wasm_engine: false,
     }

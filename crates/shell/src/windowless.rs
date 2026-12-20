@@ -91,7 +91,12 @@ pub fn start(
         options,
         size,
         scale,
-        move || viz::WgpuRenderer::offscreen(size, viz::GpuSharedImages::new()),
+        browser::GpuLauncher::InProcess {
+            make_renderer: Box::new(move || {
+                viz::WgpuRenderer::offscreen(size, viz::GpuSharedImages::new())
+            }),
+            vsync: Box::new(viz::SoftwareVSyncSource::default_60hz()),
+        },
         clipboard,
         on_message,
         Box::new(move |event| {

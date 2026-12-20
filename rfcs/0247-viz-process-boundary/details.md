@@ -238,6 +238,31 @@ B 比 A 多抓到的只有「有程式假設 Viz 說完、Browser 當場就處�
 
 **第 2 件：「第一次 activation」由誰判斷**（2026-12-19 確認：`Display` 判斷，`README.md` 的已決定的事項第 7 條）。現在每個驅動 Viz 的地方各自留一個 `first_frames` 集合（`grep -rn first_frames crates`：`crates/viz/src/thread.rs`、`crates/shell/src/headless.rs`、`shell` 的三個測試檔）；這一份這些地方都要改，改成轉交 `Display` 回傳的訊息，比各自翻譯少一份重複。
 
+## 第 3 階段：同一個 process 的 GPU launcher 帶什麼
+
+2026-12-20 確認：A（`README.md` 的已決定的事項第 11 條）。
+
+限制：用 `BrowserWindow` 的只有兩個地方（`crates/shell/src/window.rs` 的視窗、`crates/shell/src/windowless.rs`），建的都是 `WgpuRenderer`；`browser` 本來就依賴 `viz`（hit test 的查詢），`viz` 本來就依賴 `wgpu`。`DirectRenderer` 有九個帶預設值的方法。
+
+| | A：closure 回傳 `WgpuRenderer` | B：`Box<dyn DirectRenderer>` | C：泛型 `GpuLauncher<F>` | D：embedder 的 factory |
+| --- | --- | --- | --- | --- |
+| 做法 | `GpuLauncher::InProcess { make_renderer, vsync }`，host 呼叫 `viz` 的 spawn | 同 A，closure 回傳抹掉型別的 renderer | 同 A，型別參數一路到 `BrowserWindow::start<R, F>` | `shell` 給一個自己呼叫 `viz` 的 spawn 的 closure，host 只叫它 |
+| 加的 | 無 | `viz` 裡轉送每個方法的 impl | enum 的型別參數 | 接收端、啟動參數、往 Browser 的路都經過 embedder |
+| 問題 | 不能經過 `BrowserWindow` 塞假的 renderer（現在沒有人要） | 少轉一個有預設值的方法會安靜地用預設值 | process 那一種用不到型別參數 | 「誰啟動 Viz」分到兩個 crate |
+| 對照 | — | — | — | Chromium 的 `GpuMainThreadFactory` |
+
+三家（main，2026-12-20，讀的檔案在「參考資料」）：
+
+- **Chromium**：`GpuProcessHost` 的建構子在 `--single-process` 或 `--in-process-gpu` 時設 `in_process_`，兩種都建 `BrowserChildProcessHostImpl`；`Init()` 在同一個 process 時用 `GetGpuMainThreadFactory()` 建 `in_process_gpu_thread_`、經過 `process_->GetInProcessMojoInvitation()` 接上，否則 `LaunchGpuProcess()`，之後兩種一樣綁 `VizMain`。factory 由 `content_main_runner_impl.cc` 的 `RegisterMainThreadFactories()` 登記（`CreateInProcessGpuThread`）；標頭沒寫理由，是 `content/DEPS` 的 `"-content"` 讓 `content/browser` 不能 include `content/gpu`。`InProcessGpuThread::Init` 建的是 GPU process 那一份 `GpuChildThread`，差別只在 `GpuInit::InitializeInProcess`。Browser 給 Viz 的只有視窗的 handle（`viz_process_transport_factory.cc` 的 `root_params->widget = compositor->widget()`）；`RootCompositorFrameSinkImpl::Create` 呼叫 `OutputSurfaceProvider::CreateOutputSurface(params->widget, ...)`，`Display` 自己建 `SkiaRenderer`。
+- **Firefox**：`GPUProcessManager::CreateTopLevelCompositor` 有 GPU process 時 `CreateRemoteSession`，否則 `InProcessCompositorSession::Create`；後者交的是 widget（`CompositorWidget::CreateLocal`），renderer 由 render thread 自己建（`WebRenderAPI` 的 `RenderCompositor::Create(std::move(aWidget), ...)`、`RendererOGL`），和 GPU process 裡同一段。
+- **WebKit**：`GPUProcessProxy::getOrCreate` 一定啟動另一個 process（`ProcessLauncher::ProcessType::GPU`）；GPU process 關掉的那幾種畫，由 WebContent process 自己畫（`WebProcess::shouldUseRemoteRenderingFor`），不是在 UI process 裡的 thread。
+
+同時確認的三件（「詳細設計」和第 4 條已經寫了，開始前列出來）：
+
+- **不認得的 `--type=`**：Chromium 的 `RunOtherNamedProcessTypeMain` 交給 embedder 的 `RunProcess`，沒人認的在 debug build 是 `DCHECK` 失敗，沒有訊息；Firefox 的 `SetGeckoProcessType` 是 `MOZ_CRASH("aProcessTypeString is not valid.")`；WebKit 每個種類一個執行檔，種類是編譯時的型別參數（`AuxiliaryProcessMain.h`），沒有這種情況。machopo 印一行錯誤、以結束碼 2 結束（`shell` 打錯參數的結束碼）。
+- **啟動參數的值**：Chromium 的 GPU process 在命令列上拿 `--gpu-preferences`（`GpuPreferences` 序列化再 base64），`FrameSinkManagerParams`（`viz_main.mojom`：`restart_id`、activation 的 deadline、兩端的 pipe、debug 的設定）是之後的 mojo 呼叫。machopo 的 `VizInit` 是 root 的 sink 和 shared image 的上限，`viz` 的 spawn 收它。
+- **共用的啟動程式**：Chromium 的 `ChildProcessLauncher` 收 command line、sandbox 的 delegate 和要交的檔案。machopo 搬的是 `RenderProcessHost::launch_inner` 裡從 `start()` 到 `started(child.id())` 的那一段；`end_child` 不搬（它等 renderer 送給別人、還沒被拿走的 bytes）。
+
 ## 行為上會不一樣的地方
 
 設計的目標是行為不變，下面這兩處照設計會有差別，都不該看得出來，實作時各寫一個測試：
@@ -257,3 +282,4 @@ B 比 A 多抓到的只有「有程式假設 Viz 說完、Browser 當場就處�
 - Firefox（main，2026-12-19）：`gfx/layers/ipc/PWebRenderBridge.ipdl`、`PCompositorBridge.ipdl`、`PCompositorBridgeTypes.ipdlh`、`PUiCompositorController.ipdl`；`gfx/layers/wr/WebRenderLayerManager.cpp`、`WebRenderBridgeParent.cpp`；`gfx/layers/BufferTexture.cpp`；`gfx/ipc/CompositorSession.h`、`InProcessCompositorSession.cpp`、`GPUProcessManager.cpp`、`GPUProcessHost.cpp`、`PGPU.ipdl`、`GPUParent.cpp`；`ipc/glue/MessageChannel.cpp`、`NodeController.cpp`、`GeckoChildProcessHost.h`、`GeckoChildProcessHost.cpp`；`xpcom/geckoprocesstypes_generator/geckoprocesstypes/__init__.py`；`dom/ipc/RemoteType.h`、`ContentParent.cpp`。
 - WebKit（main `40eb125f`）：`Source/WebKit/WebProcess/WebPage/WebPage.messages.in`、`WebPage.cpp`；`Source/WebKit/Shared/graphics/ImageBufferBackendHandle.h`；`Source/WebCore/platform/graphics/ShareableBitmap.cpp`；`Source/WebKit/GPUProcess/graphics/RemoteImageBuffer.messages.in`、`RemoteImageBuffer.cpp`；`Source/WebKit/UIProcess/Launcher/ProcessLauncher.h`、`glib/ProcessLauncherGLib.cpp`、`cocoa/ProcessLauncherCocoa.mm`；`Source/WebKit/UIProcess/AuxiliaryProcessProxy.h`、`AuxiliaryProcessProxy.cpp`、`WebProcessProxy.h`；`Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp`；`Source/WebKit/Shared/IPCTester.cpp`；`Source/WebKit/UIProcess/WebProcessPool.cpp`、`GPU/GPUProcessProxy.cpp`。
 - 第 2 階段開始時讀的（main，2026-12-20；已決定的事項第 9、10 條）：Chromium 的 `content/browser/devtools/protocol/page_handler.cc`（`PageHandler::ScreenshotCaptured`，原文）、`content/browser/renderer_host/delegated_frame_host.cc`、`services/viz/public/cpp/gpu/context_provider_command_buffer.cc`、`gpu/ipc/client/command_buffer_proxy_impl.cc`、`gpu/ipc/common/gpu_channel.mojom`；Firefox 的 `remote/shared/Capture.sys.mjs`、`remote/webdriver-bidi/modules/root/browsingContext.sys.mjs`、`remote/marionette/actors/MarionetteCommandsParent.sys.mjs`、`gfx/ipc/GPUProcessManager.cpp`、`gfx/ipc/PGPU.ipdl`、`dom/ipc/PContent.ipdl`；WebKit 的 `Source/WebKit/UIProcess/Automation/WebAutomationSession.cpp`、`cocoa/WebAutomationSessionCocoa.mm`、`skia/WebAutomationSessionSkia.cpp`、`cairo/WebAutomationSessionCairo.cpp`、`Source/WebKit/GPUProcess/graphics/RemoteGraphicsContextGL.cpp`、`Source/WebKit/WebProcess/GPU/graphics/RemoteGraphicsContextGLProxy.messages.in`、`Source/WebKit/WebProcess/GPU/GPUProcessConnection.cpp`。截圖那一部分有的是讀的 agent 看到的摘要，不是原文：Firefox 的 `WindowGlobalParent::DrawSnapshot`、WebKit 的 `WebAutomationSessionProxy::takeScreenshot`。
+- 第 3 階段開始時讀的（main，2026-12-20；已決定的事項第 11 條）：Chromium 的 `content/browser/gpu/gpu_process_host.cc`、`gpu_main_thread_factory.h`、`content/app/content_main_runner_impl.cc`、`content/DEPS`、`content/gpu/in_process_gpu_thread.cc`、`gpu_main.cc`、`content/browser/compositor/viz_process_transport_factory.cc`、`components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc`、`components/viz/service/display_embedder/output_surface_provider_impl.cc`、`services/viz/privileged/mojom/compositing/frame_sink_manager.mojom`、`services/viz/privileged/mojom/viz_main.mojom`、`gpu/config/gpu_switches.cc`；Firefox 的 `gfx/ipc/GPUProcessManager.cpp`、`InProcessCompositorSession.cpp`、`gfx/layers/ipc/CompositorManagerParent.cpp`、`gfx/webrender_bindings/WebRenderAPI.cpp`、`ipc/app/MozillaRuntimeMain.cpp`、`mozglue/misc/ProcessType.cpp`、`toolkit/xre/nsEmbedFunctions.cpp`；WebKit 的 `Source/WebKit/UIProcess/GPU/GPUProcessProxy.cpp`、`Source/WebKit/WebProcess/WebProcess.cpp`、`Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp`、`Source/WebKit/Shared/glib/ProcessExecutablePathGLib.cpp`、`Source/WebKit/Shared/AuxiliaryProcessMain.h`、`Source/WebKit/UIProcess/Launcher/cocoa/ProcessLauncherCocoa.mm`。

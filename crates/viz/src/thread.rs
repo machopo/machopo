@@ -5,7 +5,7 @@
 //! `SurfaceAggregator`, `HitTestAggregator`, `BeginFrameSource`,
 //! [`DisplayScheduler`], and the [`VSyncSource`] connection. It never calls
 //! blocking GPU driver operations, so `BeginFrame` dispatch and
-//! `on_frame_token` resize-backpressure release remain responsive even while
+//! `FrameTokenChanged` resize-backpressure release remain responsive even while
 //! `CrGpuMain` is blocked inside `surface.configure()`,
 //! `get_current_texture()`, or `present()`.
 //!
@@ -29,7 +29,8 @@ use protocol::SharedBuffer;
 use protocol::message_name::Named;
 use protocol::viz::{
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, DisplayMsg,
-    FrameSinkClient, FrameSinkId, Mailbox, ResourceId, TransferableResource, VizHostMsg, VizMsg,
+    FrameSinkClient, FrameSinkId, Mailbox, ResourceId, TransferableResource, VizHostMsg, VizInit,
+    VizMsg,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
@@ -354,15 +355,15 @@ fn run_gpu_main<R: DirectRenderer>(
 }
 
 /// Spawns `VizCompositorThread` paired with `CrGpuMain` using the default
-/// 60 Hz software VSync source. `make_renderer` runs on `CrGpuMain`, so GPU
-/// device creation and every draw happen there without blocking scheduling.
+/// 60 Hz software VSync source, drawing `init`'s root frame sink and
+/// keeping clients to its limits. `make_renderer` runs on `CrGpuMain`, so
+/// GPU device creation and every draw happen there without blocking
+/// scheduling.
 /// What Viz tells the browser goes to `host`; what it tells a client, to
 /// the client's end, which comes with its sink.
 pub fn spawn_viz_compositor_thread<R, F>(
     rx: Receiver<VizMsg>,
-    root_frame_sink: FrameSinkId,
-    begin_frames: BeginFrameSource,
-    shared_image_limits: protocol::viz::SharedImageLimits,
+    init: VizInit,
     host: FrameSinkManagerClient,
     make_renderer: F,
 ) -> std::io::Result<JoinHandle<()>>
@@ -372,9 +373,7 @@ where
 {
     spawn_viz_compositor_thread_with_vsync(
         rx,
-        root_frame_sink,
-        begin_frames,
-        shared_image_limits,
+        init,
         host,
         Box::new(SoftwareVSyncSource::default_60hz()),
         make_renderer,
@@ -385,9 +384,7 @@ where
 /// platform display VSync or software/test VSync source).
 pub fn spawn_viz_compositor_thread_with_vsync<R, F>(
     rx: Receiver<VizMsg>,
-    root_frame_sink: FrameSinkId,
-    mut begin_frames: BeginFrameSource,
-    shared_image_limits: protocol::viz::SharedImageLimits,
+    init: VizInit,
     host: FrameSinkManagerClient,
     mut vsync: Box<dyn VSyncSource>,
     make_renderer: F,
@@ -431,13 +428,14 @@ where
                 return;
             }
 
-            let mut core = DisplayCore::new(root_frame_sink);
-            core.set_shared_image_limits(shared_image_limits);
+            let mut core = DisplayCore::new(init.root_frame_sink);
+            core.set_shared_image_limits(init.shared_image_limits);
             let hit_test_host = Arc::clone(&host);
             core.set_hit_test_observer(Arc::new(move |regions| {
                 hit_test_host(VizHostMsg::AggregatedHitTestRegionListUpdated(regions));
             }));
             let mut scheduler = DisplayScheduler::new();
+            let mut begin_frames = BeginFrameSource::new();
             let mut next_shared_image_id: SequenceNumber<u64> = SequenceNumber::starting_at(1);
 
             // The clients' ends, for what Viz tells each besides its
@@ -455,7 +453,7 @@ where
                     return;
                 }
                 // Publish aggregated hit-test regions strictly BEFORE
-                // reporting `on_frame_token`, even while `CrGpuMain` has a
+                // telling `FrameTokenChanged`, even while `CrGpuMain` has a
                 // swap in flight: both travel over the browser's FIFO event
                 // channel, so input triggered by `FrameTokenChanged` /
                 // `VisualStateReady` always sees the newly activated surface's
@@ -1116,9 +1114,10 @@ mod tests {
         };
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            limits,
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: limits,
+            },
             no_host(),
             move || Ok(renderer),
         )
@@ -1242,9 +1241,10 @@ mod tests {
         let hearing = Hearing::default();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            limits,
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: limits,
+            },
             hearing.host(),
             move || Ok(renderer),
         )
@@ -1386,9 +1386,10 @@ mod tests {
         let (host, news) = gpu_news();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             host,
             || Ok(NewDevice::default()),
         )
@@ -1438,9 +1439,10 @@ mod tests {
         let (host, news) = gpu_news();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             host,
             || {
                 Ok(NewDevice {
@@ -1474,9 +1476,10 @@ mod tests {
         let (host, news) = gpu_news();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             host,
             || Err::<NewDevice, _>("no adapter".into()),
         )
@@ -1503,9 +1506,10 @@ mod tests {
             let renderer = ShutDown(shut_down.clone());
             let thread = spawn_viz_compositor_thread(
                 rx,
-                root,
-                BeginFrameSource::new(),
-                Default::default(),
+                VizInit {
+                    root_frame_sink: root,
+                    shared_image_limits: Default::default(),
+                },
                 no_host(),
                 move || Ok(renderer),
             )
@@ -1531,9 +1535,10 @@ mod tests {
         };
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             no_host(),
             move || Ok(renderer),
         )
@@ -1555,9 +1560,10 @@ mod tests {
         };
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             no_host(),
             || Ok(Copying),
         )
@@ -1614,9 +1620,10 @@ mod tests {
         };
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             no_host(),
             || Ok(Copying),
         )
@@ -1678,9 +1685,10 @@ mod tests {
         let (host, copies) = copies();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             host,
             || Ok(Copying),
         )
@@ -1714,9 +1722,10 @@ mod tests {
         let copies = hearing.copies();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             hearing.host(),
             || Ok(Copying),
         )
@@ -1792,7 +1801,7 @@ mod tests {
         thread.join().unwrap();
     }
 
-    /// Pending frames defer `on_first_frame` / `on_frame_token` until
+    /// Pending frames defer `FirstSurfaceActivation` / `FrameTokenChanged` until
     /// activation, unblock immediately when dependencies arrive, and still
     /// advance their activation deadlines when zero clients request
     /// `BeginFrame`.
@@ -1820,9 +1829,10 @@ mod tests {
         let hearing = Hearing::default();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             hearing.host(),
             || Ok(Copying),
         )
@@ -1893,7 +1903,7 @@ mod tests {
             .unwrap();
         };
 
-        // 1. Pending frame must NOT fire on_first_frame/on_frame_token at submit time.
+        // 1. Pending frame must NOT tell FirstSurfaceActivation/FrameTokenChanged at submit time.
         let child_v1 = SurfaceId {
             frame_sink_id: child,
             local_surface_id: lsid(1, 0x22),
@@ -1974,7 +1984,7 @@ mod tests {
     /// Blocking inside `CrGpuMain::draw_frame` (simulating a 25 ms DXGI
     /// `ResizeBuffers` / `AutoVsync` stall) must NOT block
     /// `VizCompositorThread` from activating incoming frames, reporting
-    /// `on_frame_token`, or coalescing stale intermediate frames until
+    /// `FrameTokenChanged`, or coalescing stale intermediate frames until
     /// `SwapAck` returns.
     #[test]
     fn blocked_gpu_main_does_not_block_activation_and_coalesces_pending_swaps() {
@@ -2016,9 +2026,10 @@ mod tests {
         let hearing = Hearing::default();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             hearing.host(),
             move || Ok(renderer),
         )
@@ -2047,7 +2058,7 @@ mod tests {
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(10)), Ok(red));
 
         // 2. While `CrGpuMain` is STILL blocked on RED, frames 2 (GREEN) and 3
-        //    (BLUE) must still activate and report `on_frame_token` right away.
+        //    (BLUE) must still activate and tell `FrameTokenChanged` right away.
         tx.send(VizMsg::FrameSink(
             root,
             CompositorFrameSinkMsg::SubmitCompositorFrame {
@@ -2158,9 +2169,10 @@ mod tests {
         let (host, copies) = copies();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             host,
             move || Ok(renderer),
         )
@@ -2300,9 +2312,10 @@ mod tests {
         let (host, copies) = copies();
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             host,
             move || Ok(renderer),
         )
@@ -2362,9 +2375,10 @@ mod tests {
         };
         let thread = spawn_viz_compositor_thread_with_vsync(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             no_host(),
             Box::new(vsync),
             || Ok(Copying),
@@ -2430,7 +2444,7 @@ mod tests {
     }
 
     /// Hit-test aggregation must publish the new snapshot strictly BEFORE
-    /// `on_frame_token` fires, even while `CrGpuMain` is still blocked on an
+    /// `FrameTokenChanged` is told, even while `CrGpuMain` is still blocked on an
     /// in-flight swap (`pending_swaps == 1`). Otherwise input triggered by
     /// `FrameTokenChanged` / `VisualStateReady` (e.g. after scrolling an OOPIF
     /// into view) routes against the stale pre-scroll hit-test tree.
@@ -2485,9 +2499,10 @@ mod tests {
         });
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             hearing.host(),
             move || Ok(renderer),
         )
@@ -2597,9 +2612,10 @@ mod tests {
         };
         let thread = spawn_viz_compositor_thread(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             no_host(),
             move || Ok(renderer),
         )
@@ -2665,9 +2681,10 @@ mod tests {
         let hearing = Hearing::default();
         let thread = spawn_viz_compositor_thread_with_vsync(
             rx,
-            root,
-            BeginFrameSource::new(),
-            Default::default(),
+            VizInit {
+                root_frame_sink: root,
+                shared_image_limits: Default::default(),
+            },
             hearing.host(),
             Box::new(vsync),
             move || Ok(renderer),
