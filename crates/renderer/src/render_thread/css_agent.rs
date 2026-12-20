@@ -418,12 +418,18 @@ impl CssAgent {
     /// A rule an element matches, as DevTools' `CSS.CSSRule`: with where it
     /// is in its sheet (one of `sheets`), and the group rules it is in.
     fn rule_json(&self, matched: &style::ExplainedRule, sheets: &[SheetInfo]) -> Value {
-        let selectors: Vec<Value> = matched
-            .rule
-            .selectors_for_inspector()
-            .into_iter()
-            .map(|(text, [a, b, c])| json!({ "text": text, "specificity": { "a": a, "b": b, "c": c } }))
-            .collect();
+        let selectors: Vec<Value> = matched.rule.as_deref().map_or_else(
+            || vec![json!({ "text": ":where(:scope)", "specificity": { "a": 0, "b": 0, "c": 0 } })],
+            |style| {
+                style
+                    .selectors_for_inspector()
+                    .into_iter()
+                    .map(|(text, [a, b, c])| {
+                        json!({ "text": text, "specificity": { "a": a, "b": b, "c": c } })
+                    })
+                    .collect()
+            },
+        );
         let origin = match matched.origin {
             css::stylesheet::Origin::UserAgent => "user-agent",
             css::stylesheet::Origin::Author => "regular",
@@ -431,11 +437,12 @@ impl CssAgent {
         let style_block = matched
             .nested_declarations
             .as_deref()
-            .map_or_else(|| matched.rule.style(), css::NestedDeclarationsRule::style);
+            .map(css::NestedDeclarationsRule::style)
+            .or_else(|| matched.rule.as_deref().map(css::StyleRule::style));
         let mut rule = json!({
-            "selectorList": { "selectors": selectors, "text": matched.rule.selector_text() },
+            "selectorList": { "selectors": selectors, "text": matched.selector_text() },
             "origin": origin,
-            "style": style_json(style_block),
+            "style": style_block.map_or_else(|| json!({ "cssProperties": [], "shorthandEntries": [] }), style_json),
         });
         // The sheet it is of: none for the UA's.
         let Some(sheet) = matched.sheet else {
@@ -492,6 +499,9 @@ impl CssAgent {
                     rules = &group.rules;
                 }
                 CssRule::Container(group) => {
+                    rules = &group.rules;
+                }
+                CssRule::Scope(group) => {
                     rules = &group.rules;
                 }
                 CssRule::LayerBlock(group) => {
@@ -1497,7 +1507,11 @@ fn rule_path(rules: &[CssRule], target: &style::ExplainedRule) -> Option<Vec<usi
                 return Some(vec![at]);
             }
             CssRule::Style(style)
-                if target.nested_declarations.is_none() && Arc::ptr_eq(style, &target.rule) =>
+                if target.nested_declarations.is_none()
+                    && target
+                        .rule
+                        .as_ref()
+                        .is_some_and(|want| Arc::ptr_eq(style, want)) =>
             {
                 return Some(vec![at]);
             }
@@ -1505,6 +1519,7 @@ fn rule_path(rules: &[CssRule], target: &style::ExplainedRule) -> Option<Vec<usi
             CssRule::Media(group) => &group.rules,
             CssRule::Supports(group) => &group.rules,
             CssRule::Container(group) => &group.rules,
+            CssRule::Scope(group) => &group.rules,
             CssRule::LayerBlock(group) => &group.rules,
             _ => continue,
         };
@@ -1526,6 +1541,7 @@ fn keyframes_path(rules: &[CssRule], target: &Arc<css::KeyframesRule>) -> Option
             CssRule::Media(group) => &group.rules,
             CssRule::Supports(group) => &group.rules,
             CssRule::Container(group) => &group.rules,
+            CssRule::Scope(group) => &group.rules,
             CssRule::LayerBlock(group) => &group.rules,
             _ => continue,
         };

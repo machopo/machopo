@@ -73,6 +73,7 @@ mod pool;
 mod query;
 mod rule_index;
 mod rule_set_invalidation;
+mod scope;
 mod selector;
 mod shadow_sheets;
 mod sheets;
@@ -112,7 +113,9 @@ use style_resolver::cascade::{
 
 use crate::bloom::StyleBloom;
 use crate::invalidation::{Invalidated, InvalidationFeatures, SiblingInvalidation};
-use crate::matcher::{MatchCaches, MatchContext, MatchMode, MatchSink, NoopSink, match_compiled};
+use crate::matcher::{
+    MatchCaches, MatchContext, MatchElement, MatchMode, MatchSink, NoopSink, match_compiled,
+};
 use crate::rule_index::{
     BucketProbe, ElementKeys, Features, HotEntry, PinnedRuleIndex, RuleIndex, attr_bloom_bits,
     attr_key_bit,
@@ -120,6 +123,7 @@ use crate::rule_index::{
 use crate::rule_set_invalidation::{
     Found, RuleSetInvalidation, ScopeSheetRules, SheetsChange, changed_rules,
 };
+use crate::scope::{ImplicitScopeRoot, ScopeFrame};
 use crate::selector::{DomMatchElement, DomSink, StyleElement};
 use crate::shadow_sheets::ShadowScopes;
 
@@ -154,10 +158,12 @@ pub struct Explained {
 /// A rule an element matches, and how.
 pub struct ExplainedRule {
     /// The style rule providing the selector list (itself, or the nearest
-    /// enclosing style rule when [`Self::nested_declarations`] is `Some`).
-    pub rule: Arc<css::StyleRule>,
+    /// enclosing style rule when [`Self::nested_declarations`] is `Some`;
+    /// `None` for bare `CSSNestedDeclarations` directly inside `@scope`, which
+    /// match `:where(:scope)`).
+    pub rule: Option<Arc<css::StyleRule>>,
     /// Set when the matched declaration block is a `CSSNestedDeclarations` rule
-    /// nested inside [`Self::rule`].
+    /// nested inside [`Self::rule`] or directly inside an `@scope` rule.
     pub nested_declarations: Option<Arc<css::NestedDeclarationsRule>>,
     pub origin: Origin,
     /// The id of the sheet it is of (`dom::Cx::style_sheet_id`); none for
@@ -165,6 +171,17 @@ pub struct ExplainedRule {
     pub sheet: Option<u64>,
     /// The indexes of its selectors the element matches.
     pub matching_selectors: Vec<usize>,
+}
+
+impl ExplainedRule {
+    /// Serialized selector list for display (`":where(:scope)"` for bare
+    /// declarations directly inside `@scope`).
+    pub fn selector_text(&self) -> String {
+        self.rule.as_deref().map_or_else(
+            || String::from(":where(:scope)"),
+            css::StyleRule::selector_text,
+        )
+    }
 }
 
 /// Sentinel `Environment::font_generation` used while a document has no
@@ -204,11 +221,14 @@ pub struct StyleEngine {
     /// each recalc avoids allocating and zeroing its 4 KiB counting array.
     bloom: Option<StyleBloom>,
     /// Reusable scratch buffer for merging multi-selector rules that match the
-    /// same element within one `RuleIndex` (`(target_index, rule, specificity)`).
-    matched_multi: Vec<(u8, u32, u32)>,
+    /// same element within one `RuleIndex` (`(target_index, rule, specificity, proximity)`).
+    matched_multi: Vec<(u8, u32, u32, u16)>,
     /// Reusable per-recalc `:nth-*` and `:has()` caches for the bytecode matcher
     /// (cleared at the end of each recalc; allocates nothing when unused).
     match_caches: MatchCaches<usize>,
+    /// Reusable per-recalc `@scope` activation cache (cleared at the end of
+    /// each recalc; allocates nothing when sheets have no `@scope`).
+    scope_frame: ScopeFrame<usize>,
     /// SVG presentation attributes' declarations by attribute and value
     /// (`hints`): moved into each recalc's walk and back.
     presentation_attributes: style_resolver::PresentationAttributeCache<dom::NameId>,
@@ -363,6 +383,9 @@ pub(crate) struct ScopedIndex {
     pub(crate) index: PinnedRuleIndex,
     pub(crate) first: usize,
     pub(crate) layer_map: Option<Arc<[u16]>>,
+    /// Per-sheet implicit `@scope` root table indexed by `ScopeNode::sheet`,
+    /// populated only when `index.set.has_implicit_scope()` is true.
+    pub(crate) implicit_roots: Option<Arc<[ImplicitScopeRoot<NodeId>]>>,
 }
 
 /// The document's `<style>` sheets as last collected, in runs (`SheetGroup`)
@@ -402,6 +425,7 @@ fn is_large_rule_list(rules: &[css::CssRule], limit: usize) -> bool {
                 css::CssRule::Media(r) => &r.rules[..],
                 css::CssRule::Supports(r) => &r.rules[..],
                 css::CssRule::Container(r) => &r.rules[..],
+                css::CssRule::Scope(r) => &r.rules[..],
                 css::CssRule::LayerBlock(r) => &r.rules[..],
                 _ => continue,
             };
@@ -462,17 +486,38 @@ struct Sheet {
     /// A sheet that is disabled: kept (it may be enabled, and its scope
     /// collected again then), its rules none.
     disabled: bool,
+    /// Implicit `@scope` scoping root for this sheet (CSS Cascade 6 § 2.5.1),
+    /// kept outside `RuleIndex` so identical sheets share one compiled index.
+    implicit_scope_root: ImplicitScopeRoot<NodeId>,
 }
 
 impl Sheet {
-    /// What style keeps of `sheet`, an element's.
-    fn of_owner<'gc>(cx: &Cx<'_, 'gc>, sheet: elise::Gc<'gc, dom::CssStyleSheet>) -> Self {
+    /// What style keeps of `sheet`, owned by `<style>` or `<link>` `owner`.
+    fn of_owner<'gc>(
+        cx: &Cx<'_, 'gc>,
+        owner: NodeRef<'gc>,
+        sheet: elise::Gc<'gc, dom::CssStyleSheet>,
+    ) -> Self {
+        let implicit_scope_root = match cx.parent(owner) {
+            Some(parent) => match cx.kind(parent) {
+                NodeKind::Element => ImplicitScopeRoot::Node(cx.node_id(parent)),
+                NodeKind::Document => ImplicitScopeRoot::DocumentRoot,
+                _ if cx.is_shadow_root(parent) => cx
+                    .shadow_host(parent)
+                    .map_or(ImplicitScopeRoot::None, |host| {
+                        ImplicitScopeRoot::Node(cx.node_id(host))
+                    }),
+                _ => ImplicitScopeRoot::None,
+            },
+            None => ImplicitScopeRoot::None,
+        };
         Self {
             contents: cx.style_sheet_contents(sheet).clone(),
             media: cx.style_sheet_media(sheet).1.clone(),
             id: cx.style_sheet_id(sheet),
             adopted: None,
             disabled: cx.style_sheet_disabled(sheet),
+            implicit_scope_root,
         }
     }
 
@@ -492,18 +537,30 @@ impl Sheet {
     /// `scope`'s (a document's or a shadow root's) adopted sheets, after
     /// its own (CSSOM's order).
     fn adopted<'gc>(cx: &Cx<'_, 'gc>, scope: NodeRef<'gc>) -> impl Iterator<Item = Self> {
+        let implicit_scope_root = if cx.is_shadow_root(scope) {
+            cx.shadow_host(scope)
+                .map_or(ImplicitScopeRoot::None, |host| {
+                    ImplicitScopeRoot::Node(cx.node_id(host))
+                })
+        } else {
+            ImplicitScopeRoot::DocumentRoot
+        };
         cx.adopted_style_sheets(scope)
             .into_iter()
             .map(move |sheet| Self {
+                contents: cx.style_sheet_contents(sheet).clone(),
+                media: cx.style_sheet_media(sheet).1.clone(),
+                id: cx.style_sheet_id(sheet),
                 adopted: Some(cx.style_sheet_id(sheet)),
-                ..Self::of_owner(cx, sheet)
+                disabled: cx.style_sheet_disabled(sheet),
+                implicit_scope_root,
             })
     }
 }
 
 const MAX_RETAINED_MATCHED_MULTI: usize = 256;
 
-fn return_matched_multi(mut buf: Vec<(u8, u32, u32)>) -> Vec<(u8, u32, u32)> {
+fn return_matched_multi(mut buf: Vec<(u8, u32, u32, u16)>) -> Vec<(u8, u32, u32, u16)> {
     buf.clear();
     if buf.capacity() > MAX_RETAINED_MATCHED_MULTI {
         buf.shrink_to(MAX_RETAINED_MATCHED_MULTI);
@@ -579,6 +636,7 @@ impl StyleEngine {
             bloom: None,
             matched_multi: Vec::new(),
             match_caches: MatchCaches::default(),
+            scope_frame: ScopeFrame::default(),
             presentation_attributes: style_resolver::PresentationAttributeCache::default(),
             whole_presentation: hints::WholeElementPresentationCache::default(),
             background_image_urls: Vec::new(),
@@ -1206,6 +1264,8 @@ impl StyleEngine {
         let matched_multi = std::mem::take(&mut self.matched_multi);
         let mut match_caches = std::mem::take(&mut self.match_caches);
         match_caches.clear();
+        let mut scope_frame = std::mem::take(&mut self.scope_frame);
+        scope_frame.clear();
         let flat_arena = std::mem::take(&mut self.flat_arena);
         let mut walk = Walk {
             cx,
@@ -1245,6 +1305,7 @@ impl StyleEngine {
             ],
             bloom,
             match_caches,
+            scope_frame,
             fallback_caches: None,
             initial,
             initial_root_font,
@@ -1464,6 +1525,9 @@ impl StyleEngine {
         self.matched_multi = return_matched_multi(walk.matched_multi);
         walk.match_caches.clear();
         self.match_caches = walk.match_caches;
+        walk.scope_frame.clear();
+        walk.scope_frame.shrink_if_large();
+        self.scope_frame = walk.scope_frame;
         self.matched_properties = walk.cache;
         if !was_font_metrics_used && (self.font_metrics_used || self.root_font_metrics_used) {
             self.matched_properties
@@ -1755,6 +1819,8 @@ impl StyleEngine {
         let matched_multi = std::mem::take(&mut self.matched_multi);
         let mut match_caches = std::mem::take(&mut self.match_caches);
         match_caches.clear();
+        let mut scope_frame = std::mem::take(&mut self.scope_frame);
+        scope_frame.clear();
         let flat_arena = std::mem::take(&mut self.flat_arena);
         let shadow_changes = rustc_hash::FxHashMap::default();
         let mut walk = Walk {
@@ -1795,6 +1861,7 @@ impl StyleEngine {
             ],
             bloom,
             match_caches,
+            scope_frame,
             fallback_caches: None,
             initial,
             initial_root_font,
@@ -1931,6 +1998,9 @@ impl StyleEngine {
         self.matched_multi = return_matched_multi(walk.matched_multi);
         walk.match_caches.clear();
         self.match_caches = walk.match_caches;
+        walk.scope_frame.clear();
+        walk.scope_frame.shrink_if_large();
+        self.scope_frame = walk.scope_frame;
         self.matched_properties = walk.cache;
         if !was_font_metrics_used && (self.font_metrics_used || self.root_font_metrics_used) {
             self.matched_properties
@@ -2051,6 +2121,7 @@ impl StyleEngine {
             ],
             bloom,
             match_caches: MatchCaches::default(),
+            scope_frame: ScopeFrame::default(),
             fallback_caches: None,
             initial,
             initial_root_font,
@@ -2186,9 +2257,12 @@ impl StyleEngine {
                         .iter()
                         .find(|from| from.tree == priority.tree && from.order == priority.order)?;
                     let (rule, nested_declarations) = match from.index.set.rule_origin(from.rule) {
-                        ActiveRuleOrigin::Style(style) => (Arc::clone(style), None),
+                        ActiveRuleOrigin::Style(style) => (Some(Arc::clone(style)), None),
                         ActiveRuleOrigin::NestedDeclarations { rule, owner } => {
-                            (Arc::clone(owner), Some(Arc::clone(rule)))
+                            (Some(Arc::clone(owner)), Some(Arc::clone(rule)))
+                        }
+                        ActiveRuleOrigin::ScopedDeclarations { rule } => {
+                            (None, Some(Arc::clone(rule)))
                         }
                     };
                     let sheet = self.sheet_of(from);
@@ -2322,6 +2396,7 @@ impl StyleEngine {
             ],
             bloom,
             match_caches: MatchCaches::default(),
+            scope_frame: ScopeFrame::default(),
             fallback_caches: None,
             initial,
             initial_root_font,
@@ -2759,7 +2834,7 @@ impl StyleEngine {
             let Some(sheet) = cx.owner_sheet(owner) else {
                 continue;
             };
-            sheets.push(Sheet::of_owner(cx, sheet));
+            sheets.push(Sheet::of_owner(cx, owner, sheet));
         }
         sheets.extend(Sheet::adopted(cx, document));
         let initial_font = if sheets.iter().any(Sheet::uses_font_metric_media) {
@@ -2775,6 +2850,7 @@ impl StyleEngine {
                     Arc::ptr_eq(&a.contents, &b.contents)
                         && Arc::ptr_eq(&a.media, &b.media)
                         && a.disabled == b.disabled
+                        && a.implicit_scope_root == b.implicit_scope_root
                 })
                 && !old.media_changed(&environment)
         });
@@ -2796,20 +2872,32 @@ impl StyleEngine {
         let mut raw_indexes = Vec::new();
         let mut features = rule_index::Features::default();
         let mut first = 0usize;
-        for index in groups.iter().filter_map(|group| group.index.as_ref()) {
+        for group in &groups {
+            let Some(index) = group.index.as_ref() else {
+                continue;
+            };
             features.add_flags(&index.features);
-            raw_indexes.push((index.clone(), first));
+            let implicit_roots = index.set.has_implicit_scope().then(|| {
+                Arc::from(
+                    sheets[group.sheets.clone()]
+                        .iter()
+                        .map(|sheet| sheet.implicit_scope_root)
+                        .collect::<Vec<_>>(),
+                )
+            });
+            raw_indexes.push((index.clone(), first, implicit_roots));
             first = first.saturating_add(index.set.rules().len());
         }
         let layers =
-            CascadeLayerMap::build(raw_indexes.iter().map(|(index, _)| index.set.layers()));
+            CascadeLayerMap::build(raw_indexes.iter().map(|(index, _, _)| index.set.layers()));
         let indexes: Vec<ScopedIndex> = raw_indexes
             .into_iter()
             .enumerate()
-            .map(|(pos, (index, first))| ScopedIndex {
+            .map(|(pos, (index, first, implicit_roots))| ScopedIndex {
                 index,
                 first,
                 layer_map: layers.map_for(pos),
+                implicit_roots,
             })
             .collect();
         let layers_changed = old.as_ref().is_some_and(|old| old.layers != layers);
@@ -2950,6 +3038,7 @@ fn sheets_change(old: &[Sheet], new: &[Sheet], environment: &MediaEnvironment) -
                     && Arc::ptr_eq(&old[at].contents, &sheet.contents)
                     && Arc::ptr_eq(&old[at].media, &sheet.media)
                     && old[at].disabled == sheet.disabled
+                    && old[at].implicit_scope_root == sheet.implicit_scope_root
             });
             if let Some(at) = found {
                 taken[at] = true;
@@ -2972,6 +3061,7 @@ fn sheets_change(old: &[Sheet], new: &[Sheet], environment: &MediaEnvironment) -
             .map(|(sheet, &kept)| ScopeSheetRules {
                 rules: sheet.applies(environment).then(|| sheet.contents.rules()),
                 kept,
+                scope_root: sheet.implicit_scope_root,
             })
             .collect()
     }
@@ -3342,9 +3432,14 @@ struct Source<'s, 'gc> {
     index: &'s RuleIndex,
     which: Which,
     host: Option<NodeRef<'gc>>,
+    /// Assigned `<slot>` element in the shadow tree for `Which::Slotted`
+    /// (`None` for other `Which` variants), used as the `@scope` evaluation
+    /// starting element at 1 hop.
+    slot: Option<NodeRef<'gc>>,
     tree_order: u32,
     first: usize,
     layer_map: Option<&'s [u16]>,
+    implicit_roots: Option<&'s [ImplicitScopeRoot<NodeId>]>,
     /// The shadow root whose sheets the index is of (none: the document's,
     /// or the UA's), which `StyleEngine::explain` finds a rule's sheet in.
     scope: Option<gfx::NodeId>,
@@ -3474,14 +3569,15 @@ struct Walk<'s, 'a, 'gc> {
     parallel_elements: usize,
     cache: MatchedPropertiesCache,
     /// Reusable buffer for merging matched multi-selector rules within one
-    /// `RuleIndex` (`(target_index, rule, specificity)`).
-    matched_multi: Vec<(u8, u32, u32)>,
+    /// `RuleIndex` (`(target_index, rule, specificity, proximity)`).
+    matched_multi: Vec<(u8, u32, u32, u16)>,
     /// Matched rule blocks per target (`TARGETS` order), reused across every
     /// element in this walk so cascading avoids moving `[Blocks; 6]` by value
     /// on the stack.
     matched_rules: [Vec<Block<'s>>; 6],
     bloom: StyleBloom,
     match_caches: MatchCaches<usize>,
+    scope_frame: ScopeFrame<usize>,
     /// Lazily allocated `selectors` caches used only in linear testing mode or
     /// if a selector overflows bytecode compilation.
     fallback_caches: Option<(SelectorCaches, SelectorCaches)>,
@@ -4414,10 +4510,57 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         }
         arena.prepare_scratches(num_threads, &self.env);
         let name_snapshot = names::snapshot();
+        let flat_implicit_roots: smallvec::SmallVec<[Option<Vec<ImplicitScopeRoot<u32>>>; 8]> =
+            if self
+                .author
+                .iter()
+                .any(|entry| entry.implicit_roots.is_some())
+            {
+                let id_to_flat: rustc_hash::FxHashMap<NodeId, u32> = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &node)| {
+                        (
+                            self.cx.node_id(node),
+                            u32::try_from(i).expect("FlatTree under 2^32 nodes"),
+                        )
+                    })
+                    .collect();
+                self.author
+                    .iter()
+                    .map(|entry| {
+                        entry.implicit_roots.as_deref().map(|roots| {
+                            roots
+                                .iter()
+                                .map(|&root| match root {
+                                    ImplicitScopeRoot::Node(id) => id_to_flat
+                                        .get(&id)
+                                        .copied()
+                                        .map_or(ImplicitScopeRoot::None, ImplicitScopeRoot::Node),
+                                    ImplicitScopeRoot::DocumentRoot => {
+                                        ImplicitScopeRoot::DocumentRoot
+                                    }
+                                    ImplicitScopeRoot::None => ImplicitScopeRoot::None,
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect()
+            } else {
+                smallvec::smallvec![None; self.author.len()]
+            };
         let author_refs: smallvec::SmallVec<[parallel::ParallelAuthorIndex<'_>; 8]> = self
             .author
             .iter()
-            .map(|entry| (&*entry.index, entry.first, entry.layer_map.as_deref()))
+            .zip(&flat_implicit_roots)
+            .map(|(entry, roots)| {
+                (
+                    &*entry.index,
+                    entry.first,
+                    entry.layer_map.as_deref(),
+                    roots.as_deref(),
+                )
+            })
             .collect();
         let shared = parallel::ParallelShared {
             ua: self.ua,
@@ -6629,9 +6772,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     index,
                     which,
                     host,
+                    slot,
                     tree_order,
                     first,
                     layer_map,
+                    implicit_roots,
                     scope,
                 } = source;
                 let origin = if std::ptr::eq(index, self.ua) {
@@ -6650,13 +6795,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     index,
                     which,
                     host,
+                    slot,
+                    implicit_roots,
                     include_marker,
                     include_backdrop,
                     direct_parent,
                     pseudo_self_style,
                     token,
                     &mut sink,
-                    |target, order, specificity, active| {
+                    |target, order, specificity, proximity, active| {
                         let target_blocks = &mut matched_rules[target_index(target)];
                         let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
                         push_block(
@@ -6666,6 +6813,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             false,
                             layer_order,
                             specificity,
+                            proximity,
                             first.saturating_add(order),
                             &active.block,
                             BlockSource::Rule(&active.block),
@@ -6690,9 +6838,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     index,
                     which,
                     host,
+                    slot,
                     tree_order,
                     first,
                     layer_map,
+                    implicit_roots,
                     scope,
                 } = source;
                 let origin = if std::ptr::eq(index, self.ua) {
@@ -6711,13 +6861,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     index,
                     which,
                     host,
+                    slot,
+                    implicit_roots,
                     include_marker,
                     include_backdrop,
                     direct_parent,
                     pseudo_self_style,
                     token,
                     &mut sink,
-                    |target, order, specificity, active| {
+                    |target, order, specificity, proximity, active| {
                         let target_blocks = &mut matched_rules[target_index(target)];
                         let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
                         push_block(
@@ -6727,6 +6879,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             false,
                             layer_order,
                             specificity,
+                            proximity,
                             first.saturating_add(order),
                             &active.block,
                             BlockSource::Rule(&active.block),
@@ -6788,13 +6941,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     source.index,
                     Which::MarkerOnly,
                     source.host,
+                    source.slot,
+                    source.implicit_roots,
                     true,
                     false,
                     None,
                     pseudo_self_style,
                     token,
                     &mut sink,
-                    |_target, order, specificity, active| {
+                    |_target, order, specificity, proximity, active| {
                         let layer_order =
                             CascadeLayerMap::map_layer(source.layer_map, active.local_layer);
                         push_block(
@@ -6804,6 +6959,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             false,
                             layer_order,
                             specificity,
+                            proximity,
                             first.saturating_add(order),
                             &active.block,
                             BlockSource::Rule(&active.block),
@@ -6834,13 +6990,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     source.index,
                     Which::MarkerOnly,
                     source.host,
+                    source.slot,
+                    source.implicit_roots,
                     true,
                     false,
                     None,
                     pseudo_self_style,
                     token,
                     &mut sink,
-                    |_target, order, specificity, active| {
+                    |_target, order, specificity, proximity, active| {
                         let layer_order =
                             CascadeLayerMap::map_layer(source.layer_map, active.local_layer);
                         push_block(
@@ -6850,6 +7008,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             false,
                             layer_order,
                             specificity,
+                            proximity,
                             first.saturating_add(order),
                             &active.block,
                             BlockSource::Rule(&active.block),
@@ -6924,6 +7083,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     true,
                     CascadePriority::UNLAYERED_LAYER,
                     0,
+                    CascadePriority::UNSCOPED_PROXIMITY,
                     0,
                     inline,
                     BlockSource::Own,
@@ -7301,25 +7461,31 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             index: self.ua,
             which: Which::Tree,
             host: None,
+            slot: None,
             tree_order: 0,
             first: 0,
             layer_map: None,
+            implicit_roots: None,
             scope: None,
         }];
         let tree = |index: &'s RuleIndex,
                     first,
                     layer_map: Option<&'s [u16]>,
+                    implicit_roots: Option<&'s [ImplicitScopeRoot<NodeId>]>,
                     which,
                     host,
+                    slot,
                     tree_order,
                     root: Option<NodeRef<'gc>>| {
             Source {
                 index,
                 which,
                 host,
+                slot,
                 tree_order,
                 first,
                 layer_map,
+                implicit_roots,
                 scope: root.map(|root| cx.node_id(root)),
             }
         };
@@ -7333,7 +7499,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     &entry.index,
                     entry.first,
                     entry.layer_map.as_deref(),
+                    entry.implicit_roots.as_deref(),
                     Which::Tree,
+                    None,
                     None,
                     0,
                     None,
@@ -7346,8 +7514,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         &entry.index,
                         entry.first,
                         entry.layer_map.as_deref(),
+                        entry.implicit_roots.as_deref(),
                         Which::Tree,
                         host,
+                        None,
                         0,
                         Some(root),
                     )
@@ -7356,14 +7526,26 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 // it, the UA's and the author's (css-scoping: the host's
                 // tree's context, before its own).
                 if let Some(control) = host.filter(|_| cx.shadow_pseudo_id(element).is_some()) {
-                    sources.push(tree(self.ua, 0, None, Which::Part, None, 0, None));
+                    sources.push(tree(
+                        self.ua,
+                        0,
+                        None,
+                        None,
+                        Which::Part,
+                        None,
+                        None,
+                        0,
+                        None,
+                    ));
                     match cx.containing_shadow_root(control) {
                         None => sources.extend(self.author.iter().map(|entry| {
                             tree(
                                 &entry.index,
                                 entry.first,
                                 entry.layer_map.as_deref(),
+                                entry.implicit_roots.as_deref(),
                                 Which::Part,
+                                None,
                                 None,
                                 0,
                                 None,
@@ -7376,8 +7558,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                     &entry.index,
                                     entry.first,
                                     entry.layer_map.as_deref(),
+                                    entry.implicit_roots.as_deref(),
                                     Which::Part,
                                     outer_host,
+                                    None,
                                     0,
                                     Some(outer),
                                 )
@@ -7397,8 +7581,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         &entry.index,
                         entry.first,
                         entry.layer_map.as_deref(),
+                        entry.implicit_roots.as_deref(),
                         Which::Slotted,
                         host,
+                        Some(slot),
                         tree_order,
                         Some(root),
                     )
@@ -7413,8 +7599,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     &entry.index,
                     entry.first,
                     entry.layer_map.as_deref(),
+                    entry.implicit_roots.as_deref(),
                     Which::Host,
                     Some(element),
+                    None,
                     tree_order,
                     Some(root),
                 )
@@ -7447,7 +7635,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     /// that of the shadow tree whose rules they are.
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal collector threads element keys, source metadata, and generic MatchSink"
+        reason = "internal collector threads element keys, source metadata, scope roots, and generic MatchSink"
     )]
     fn matching_with_sink<S: MatchSink<DomMatchElement<'a, 'gc>>>(
         &mut self,
@@ -7456,13 +7644,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         index: &'s RuleIndex,
         which: Which,
         host: Option<NodeRef<'gc>>,
+        slot: Option<NodeRef<'gc>>,
+        implicit_roots: Option<&'s [ImplicitScopeRoot<NodeId>]>,
         include_marker: bool,
         include_backdrop: bool,
         direct_parent: Option<(NodeId, &ComputedStyle)>,
         pseudo_self_style: Option<(NodeId, &ComputedStyle)>,
         token: Option<&LocalToken>,
         sink: &mut S,
-        mut found: impl FnMut(Target, usize, u32, &'s ActiveRule),
+        mut found: impl FnMut(Target, usize, u32, u16, &'s ActiveRule),
     ) {
         let is_quirks = self.quirks;
         let quirks = if is_quirks {
@@ -7472,44 +7662,104 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         };
         let current_host = host.map(|host| selectors::OpaqueElement::new(host.into_ref()));
         let rules = index.set.rules();
+        let implicit_key = implicit_roots.map_or(0, |r| r.as_ptr().addr());
 
         // Linear testing mode: evaluate every selector of every rule in full.
         if which == Which::Tree && self.linear {
+            let cx = self.cx;
+            let serial = self.serial;
+            let host_id = host.map(DomMatchElement::node_id_addr);
+            let dom_elem = DomMatchElement::new(cx, element);
+            let resolve_implicit = |sheet_idx: u32| -> ImplicitScopeRoot<usize> {
+                resolve_dom_implicit_root(cx, implicit_roots, sheet_idx)
+            };
             let matched = StyleElement {
-                cx: self.cx,
+                cx,
                 node: element,
-                serial: self.serial,
+                serial,
                 shadow_pseudo: false,
                 selection: false,
                 #[cfg(debug_assertions)]
                 verify_only: false,
             };
-            let (caches, pseudo_caches) = self
-                .fallback_caches
-                .get_or_insert_with(|| (SelectorCaches::default(), SelectorCaches::default()));
-            let mut context = MatchingContext::new(
-                MatchingMode::Normal,
-                None,
-                caches,
-                quirks,
-                self.selector_flags,
-                MatchingForInvalidation::No,
-            );
-            let mut pseudo_context = MatchingContext::new(
-                MatchingMode::ForStatelessPseudoElement,
-                None,
-                pseudo_caches,
-                quirks,
-                self.selector_flags,
-                MatchingForInvalidation::No,
-            );
-            for context in [&mut context, &mut pseudo_context] {
-                context.current_host = current_host;
-                context.featureless = false;
-            }
             for (rule_index, active) in rules.iter().enumerate() {
+                let scope_id = index.set.rule_scope_id(rule_index);
+                let scope_acts: smallvec::SmallVec<[scope::ScopeActivation<usize>; 4]> =
+                    if scope_id != 0 {
+                        let mut scope_match_ctx = MatchContext {
+                            is_html_document: self.is_html_document,
+                            is_quirks,
+                            has_forced_pseudo_classes: self.has_forced_pseudo_classes,
+                            mode: MatchMode::Normal,
+                            current_host: host_id,
+                            featureless: false,
+                            scope_element: None,
+                            in_scope_prelude: false,
+                            relative_anchor: None,
+                            nesting_level: 0,
+                            subject_id: Some(DomMatchElement::node_id_addr(element)),
+                            subject_keys: Some(keys),
+                            caches: &mut self.match_caches,
+                        };
+                        let selector_flags = self.selector_flags;
+                        let fallback_caches = &mut self.fallback_caches;
+                        let acts = self.scope_frame.activations(
+                            dom_elem,
+                            0,
+                            false,
+                            index,
+                            scope_id,
+                            implicit_key,
+                            &resolve_implicit,
+                            &mut scope_match_ctx,
+                            sink,
+                            |list, cand_elem, s_id, feat| {
+                                fallback_match_prelude(
+                                    cx,
+                                    serial,
+                                    quirks,
+                                    selector_flags,
+                                    current_host,
+                                    fallback_caches,
+                                    list,
+                                    cand_elem.node,
+                                    s_id,
+                                    feat,
+                                )
+                            },
+                        );
+                        if acts.is_empty() {
+                            continue;
+                        }
+                        acts.iter().copied().collect()
+                    } else {
+                        smallvec::SmallVec::new()
+                    };
+                let (caches, pseudo_caches) = self
+                    .fallback_caches
+                    .get_or_insert_with(|| (SelectorCaches::default(), SelectorCaches::default()));
+                let mut context = MatchingContext::new(
+                    MatchingMode::Normal,
+                    None,
+                    caches,
+                    quirks,
+                    self.selector_flags,
+                    MatchingForInvalidation::No,
+                );
+                let mut pseudo_context = MatchingContext::new(
+                    MatchingMode::ForStatelessPseudoElement,
+                    None,
+                    pseudo_caches,
+                    quirks,
+                    self.selector_flags,
+                    MatchingForInvalidation::No,
+                );
+                for context in [&mut context, &mut pseudo_context] {
+                    context.current_host = current_host;
+                    context.featureless = false;
+                }
                 let query_id = index.set.container_query_id(rule_index);
-                let mut specificity: [Option<u32>; 6] = [None; 6];
+                let mut best: [Option<(u32, u16)>; 6] = [None; 6];
                 let mut pending_sels: smallvec::SmallVec<[(usize, usize); 4]> =
                     smallvec::SmallVec::new();
                 for (at, selector) in index
@@ -7539,17 +7789,34 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         ),
                         Target::Pseudo(_) => (&mut pseudo_context, matched),
                     };
-                    self.matched = self.matched.wrapping_add(1);
-                    if matches_selector(selector, 0, None, &matched_as, ctx) {
-                        let slot = &mut specificity[target_index(target)];
-                        *slot = (*slot).max(Some(selector.specificity()));
+                    let matched_prox = if scope_id == 0 {
+                        ctx.scope_element = None;
+                        self.matched = self.matched.wrapping_add(1);
+                        matches_selector(selector, 0, None, &matched_as, ctx)
+                            .then_some(CascadePriority::UNSCOPED_PROXIMITY)
+                    } else {
+                        let mut found_prox = None;
+                        for act in &scope_acts {
+                            ctx.scope_element = opaque_in_chain(cx, element, act.root);
+                            self.matched = self.matched.wrapping_add(1);
+                            if matches_selector(selector, 0, None, &matched_as, ctx) {
+                                found_prox = Some(CascadePriority::proximity(act.hops));
+                                break;
+                            }
+                        }
+                        ctx.scope_element = None;
+                        found_prox
+                    };
+                    if let Some(proximity) = matched_prox {
+                        let slot_best = &mut best[target_index(target)];
+                        *slot_best = (*slot_best).max(Some((selector.specificity(), proximity)));
                         if self.matched_selectors.is_some() {
                             pending_sels.push((at, target_index(target)));
                         }
                     }
                 }
-                for (target, specificity) in TARGETS.into_iter().zip(specificity) {
-                    if let Some(specificity) = specificity {
+                for (target, entry) in TARGETS.into_iter().zip(best) {
+                    if let Some((specificity, proximity)) = entry {
                         let container_ok = match query_id {
                             None => true,
                             Some(qid) => {
@@ -7591,7 +7858,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                     }
                                 }
                             }
-                            found(target, rule_index, specificity, active);
+                            found(target, rule_index, specificity, proximity, active);
                         }
                     }
                 }
@@ -7601,7 +7868,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
         // Split borrows so the bucket visitor can read `bloom` and update
         // `matched_count`, `fallback_count`, `matched_selectors`,
-        // `matched_multi`, and `match_ctx` without copying candidates.
+        // `matched_multi`, `scope_frame`, and `match_ctx` without copying
+        // candidates.
         let cx = self.cx;
         let serial = self.serial;
         let bloom = &self.bloom;
@@ -7624,9 +7892,19 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         let mut root_font_metrics_used = self.root_font_metrics_used;
         let containers = &mut *self.containers;
         let anon_style_cache = &mut self.anon_style_cache;
+        let scope_frame = &mut self.scope_frame;
 
         let dom_elem = DomMatchElement::new(cx, element);
         let host_id = host.map(DomMatchElement::node_id_addr);
+        let scope_start: Option<(DomMatchElement<'a, 'gc>, u32, bool)> = match which {
+            Which::Tree | Which::MarkerOnly => Some((dom_elem, 0, false)),
+            Which::Host => Some((dom_elem, 0, true)),
+            Which::Slotted => slot.map(|s| (DomMatchElement::new(cx, s), 1, false)),
+            Which::Part => dom_elem.containing_shadow_host().map(|h| (h, 0, false)),
+        };
+        let resolve_implicit = |sheet_idx: u32| -> ImplicitScopeRoot<usize> {
+            resolve_dom_implicit_root(cx, implicit_roots, sheet_idx)
+        };
         let mut match_ctx = MatchContext {
             is_html_document: self.is_html_document,
             is_quirks,
@@ -7635,6 +7913,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             current_host: host_id,
             featureless: which == Which::Host,
             scope_element: None,
+            in_scope_prelude: false,
             relative_anchor: None,
             nesting_level: 0,
             subject_id: Some(DomMatchElement::node_id_addr(element)),
@@ -7653,6 +7932,51 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             verify_only: false,
         };
 
+        // Whole-index early rejection: when every rule in `index` lives under
+        // one common outermost `@scope`, skip all bucket lookups if this
+        // element is outside that scope (Blink's `StyleScopeFrame` fast reject).
+        if let Some(outer_scope_id) = index.set.single_outer_scope() {
+            let active = scope_start.is_some_and(|(start_el, init_hops, init_feat)| {
+                !scope_frame
+                    .activations(
+                        start_el,
+                        init_hops,
+                        init_feat,
+                        index,
+                        outer_scope_id,
+                        implicit_key,
+                        &resolve_implicit,
+                        &mut match_ctx,
+                        sink,
+                        |list, cand_elem, s_id, feat| {
+                            fallback_match_prelude(
+                                cx,
+                                serial,
+                                quirks,
+                                selector_flags,
+                                current_host,
+                                fallback_caches,
+                                list,
+                                cand_elem.node,
+                                s_id,
+                                feat,
+                            )
+                        },
+                    )
+                    .is_empty()
+            });
+            if !active {
+                self.matched = matched_count;
+                self.fallback_matched = fallback_count;
+                self.matched_selectors = matched_selectors;
+                self.matched_multi = matched_multi;
+                self.viewport_used = viewport_used;
+                self.font_metrics_used = font_metrics_used;
+                self.root_font_metrics_used = root_font_metrics_used;
+                return;
+            }
+        }
+
         let missing_bloom = !keys.element_bloom;
         let mut offer_bucket = |entries: &[HotEntry], probe: BucketProbe| {
             for &hot in entries {
@@ -7663,6 +7987,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         let selector = &index.set.rule_selectors(cold.rule as usize).slice()
                             [cold.selector as usize];
                         let target = TARGETS[usize::from(cold.target)];
+                        let dbg_scope = (index.set.rule_scope_id(cold.rule as usize) != 0)
+                            .then(|| selectors::OpaqueElement::new(element.into_ref()));
                         debug_assert!(
                             !debug_matches_selector(
                                 style_elem,
@@ -7671,6 +7997,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                 quirks,
                                 current_host,
                                 which == Which::Host,
+                                dbg_scope,
                             ),
                             "subject_bloom falsely rejected a matching selector"
                         );
@@ -7684,6 +8011,8 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         let selector = &index.set.rule_selectors(cold.rule as usize).slice()
                             [cold.selector as usize];
                         let target = TARGETS[usize::from(cold.target)];
+                        let dbg_scope = (index.set.rule_scope_id(cold.rule as usize) != 0)
+                            .then(|| selectors::OpaqueElement::new(element.into_ref()));
                         debug_assert!(
                             !debug_matches_selector(
                                 style_elem,
@@ -7692,6 +8021,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                                 quirks,
                                 current_host,
                                 false,
+                                dbg_scope,
                             ),
                             "HotEntry namespace check falsely rejected a matching selector"
                         );
@@ -7706,143 +8036,284 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }
                 let cold = index.cold(hot);
                 let target = TARGETS[usize::from(cold.target)];
-                let did_match = if is_tree_or_marker
-                    && let Some(covered_match) =
-                        cold.eval_covered(keys, is_quirks, probe, |str_idx| {
-                            let expected = &index.bytecode.strings[str_idx as usize].text;
-                            cx.attribute_value_by_id(element, names::ID)
-                                .is_some_and(|v| v.borrow().to_str().eq_ignore_ascii_case(expected))
-                        }) {
-                    #[cfg(debug_assertions)]
-                    {
+                let scope_id = index.set.rule_scope_id(cold.rule as usize);
+                let matched_proximity: Option<u16> = if scope_id == 0 {
+                    let did_match = if is_tree_or_marker
+                        && let Some(covered_match) =
+                            cold.eval_covered(keys, is_quirks, probe, |str_idx| {
+                                let expected = &index.bytecode.strings[str_idx as usize].text;
+                                cx.attribute_value_by_id(element, names::ID)
+                                    .is_some_and(|v| {
+                                        v.borrow().to_str().eq_ignore_ascii_case(expected)
+                                    })
+                            }) {
+                        #[cfg(debug_assertions)]
+                        {
+                            let selector = &index.set.rule_selectors(cold.rule as usize).slice()
+                                [cold.selector as usize];
+                            debug_assert_eq!(
+                                covered_match,
+                                debug_matches_selector(
+                                    style_elem,
+                                    selector,
+                                    target,
+                                    quirks,
+                                    current_host,
+                                    false,
+                                    None,
+                                ),
+                                "covered shortcut diverged from matches_selector"
+                            );
+                        }
+                        covered_match
+                    } else if cold.has_bytecode() {
+                        let (start, end) = cold.bytecode_range();
+                        let skip_first =
+                            which == Which::Tree && cold.can_skip_first_op(probe, is_quirks);
+                        match_ctx.mode = if which == Which::Part {
+                            MatchMode::ShadowPart
+                        } else {
+                            match target {
+                                Target::Element => MatchMode::Normal,
+                                Target::Selection => MatchMode::Selection,
+                                Target::Pseudo(_) => MatchMode::ForStatelessPseudoElement,
+                            }
+                        };
+                        match_ctx.featureless = which == Which::Host;
+                        match_ctx.scope_element = None;
+                        matched_count = matched_count.wrapping_add(1);
+                        let bytecode_matched = match_compiled(
+                            &index.bytecode,
+                            start,
+                            end,
+                            skip_first,
+                            dom_elem,
+                            &mut match_ctx,
+                            sink,
+                        );
+                        #[cfg(debug_assertions)]
+                        {
+                            let selector = &index.set.rule_selectors(cold.rule as usize).slice()
+                                [cold.selector as usize];
+                            debug_assert_eq!(
+                                bytecode_matched,
+                                debug_matches_selector(
+                                    style_elem,
+                                    selector,
+                                    target,
+                                    quirks,
+                                    current_host,
+                                    which == Which::Host,
+                                    None,
+                                ),
+                                "bytecode matcher diverged from matches_selector"
+                            );
+                        }
+                        bytecode_matched
+                    } else {
+                        // Cold fallback (e.g. a selector exceeding u16 bytecode length).
+                        fallback_count = fallback_count.wrapping_add(1);
+                        matched_count = matched_count.wrapping_add(1);
+                        let (caches, pseudo_caches) = fallback_caches.get_or_insert_with(|| {
+                            (SelectorCaches::default(), SelectorCaches::default())
+                        });
                         let selector = &index.set.rule_selectors(cold.rule as usize).slice()
                             [cold.selector as usize];
-                        debug_assert_eq!(
-                            covered_match,
-                            debug_matches_selector(
-                                style_elem,
-                                selector,
-                                target,
-                                quirks,
-                                current_host,
-                                false,
+                        let (mode, sel_caches, matched_as) = match target {
+                            Target::Element => (MatchingMode::Normal, caches, style_elem),
+                            Target::Selection => (
+                                MatchingMode::Normal,
+                                caches,
+                                StyleElement {
+                                    selection: true,
+                                    ..style_elem
+                                },
                             ),
-                            "covered shortcut diverged from matches_selector"
+                            Target::Pseudo(_) => (
+                                MatchingMode::ForStatelessPseudoElement,
+                                pseudo_caches,
+                                style_elem,
+                            ),
+                        };
+                        let mut ctx = MatchingContext::new(
+                            mode,
+                            None,
+                            sel_caches,
+                            quirks,
+                            selector_flags,
+                            MatchingForInvalidation::No,
                         );
-                    }
-                    covered_match
-                } else if cold.has_bytecode() {
-                    let (start, end) = cold.bytecode_range();
-                    let skip_first =
-                        which == Which::Tree && cold.can_skip_first_op(probe, is_quirks);
-                    match_ctx.mode = if which == Which::Part {
-                        MatchMode::ShadowPart
-                    } else {
-                        match target {
-                            Target::Element => MatchMode::Normal,
-                            Target::Selection => MatchMode::Selection,
-                            Target::Pseudo(_) => MatchMode::ForStatelessPseudoElement,
-                        }
+                        ctx.current_host = current_host;
+                        ctx.featureless = which == Which::Host;
+                        matches_selector(selector, 0, None, &matched_as, &mut ctx)
                     };
-                    match_ctx.featureless = which == Which::Host;
-                    matched_count = matched_count.wrapping_add(1);
-                    let bytecode_matched = match_compiled(
-                        &index.bytecode,
-                        start,
-                        end,
-                        skip_first,
-                        dom_elem,
+                    did_match.then_some(CascadePriority::UNSCOPED_PROXIMITY)
+                } else {
+                    // Scoped rule: evaluate active scoping roots closest-first
+                    // and stop at the first activation where the selector matches.
+                    let Some((start_el, init_hops, init_feat)) = scope_start else {
+                        continue;
+                    };
+                    let acts = scope_frame.activations(
+                        start_el,
+                        init_hops,
+                        init_feat,
+                        index,
+                        scope_id,
+                        implicit_key,
+                        &resolve_implicit,
                         &mut match_ctx,
                         sink,
+                        |list, cand_elem, s_id, feat| {
+                            fallback_match_prelude(
+                                cx,
+                                serial,
+                                quirks,
+                                selector_flags,
+                                current_host,
+                                fallback_caches,
+                                list,
+                                cand_elem.node,
+                                s_id,
+                                feat,
+                            )
+                        },
                     );
-                    #[cfg(debug_assertions)]
-                    {
+                    if acts.is_empty() {
+                        continue;
+                    }
+                    let mut found_prox = None;
+                    if cold.has_bytecode() {
+                        let (start, end) = cold.bytecode_range();
+                        let skip_first =
+                            which == Which::Tree && cold.can_skip_first_op(probe, is_quirks);
+                        match_ctx.mode = if which == Which::Part {
+                            MatchMode::ShadowPart
+                        } else {
+                            match target {
+                                Target::Element => MatchMode::Normal,
+                                Target::Selection => MatchMode::Selection,
+                                Target::Pseudo(_) => MatchMode::ForStatelessPseudoElement,
+                            }
+                        };
+                        match_ctx.featureless = which == Which::Host;
+                        for act in acts {
+                            match_ctx.scope_element = Some(act.root);
+                            matched_count = matched_count.wrapping_add(1);
+                            let bytecode_matched = match_compiled(
+                                &index.bytecode,
+                                start,
+                                end,
+                                skip_first,
+                                dom_elem,
+                                &mut match_ctx,
+                                sink,
+                            );
+                            #[cfg(debug_assertions)]
+                            {
+                                let selector =
+                                    &index.set.rule_selectors(cold.rule as usize).slice()
+                                        [cold.selector as usize];
+                                let dbg_scope = opaque_in_chain(cx, start_el.node, act.root);
+                                debug_assert_eq!(
+                                    bytecode_matched,
+                                    debug_matches_selector(
+                                        style_elem,
+                                        selector,
+                                        target,
+                                        quirks,
+                                        current_host,
+                                        which == Which::Host,
+                                        dbg_scope,
+                                    ),
+                                    "scoped bytecode matcher diverged from matches_selector"
+                                );
+                            }
+                            if bytecode_matched {
+                                found_prox = Some(CascadePriority::proximity(act.hops));
+                                break;
+                            }
+                        }
+                        match_ctx.scope_element = None;
+                    } else {
+                        let (caches, pseudo_caches) = fallback_caches.get_or_insert_with(|| {
+                            (SelectorCaches::default(), SelectorCaches::default())
+                        });
                         let selector = &index.set.rule_selectors(cold.rule as usize).slice()
                             [cold.selector as usize];
-                        debug_assert_eq!(
-                            bytecode_matched,
-                            debug_matches_selector(
-                                style_elem,
-                                selector,
-                                target,
-                                quirks,
-                                current_host,
-                                which == Which::Host,
+                        let (mode, sel_caches, matched_as) = match target {
+                            Target::Element => (MatchingMode::Normal, caches, style_elem),
+                            Target::Selection => (
+                                MatchingMode::Normal,
+                                caches,
+                                StyleElement {
+                                    selection: true,
+                                    ..style_elem
+                                },
                             ),
-                            "bytecode matcher diverged from matches_selector"
+                            Target::Pseudo(_) => (
+                                MatchingMode::ForStatelessPseudoElement,
+                                pseudo_caches,
+                                style_elem,
+                            ),
+                        };
+                        let mut ctx = MatchingContext::new(
+                            mode,
+                            None,
+                            sel_caches,
+                            quirks,
+                            selector_flags,
+                            MatchingForInvalidation::No,
                         );
+                        ctx.current_host = current_host;
+                        ctx.featureless = which == Which::Host;
+                        for act in acts {
+                            fallback_count = fallback_count.wrapping_add(1);
+                            matched_count = matched_count.wrapping_add(1);
+                            ctx.scope_element = opaque_in_chain(cx, start_el.node, act.root);
+                            if matches_selector(selector, 0, None, &matched_as, &mut ctx) {
+                                found_prox = Some(CascadePriority::proximity(act.hops));
+                                break;
+                            }
+                        }
                     }
-                    bytecode_matched
-                } else {
-                    // Cold fallback (e.g. a selector exceeding u16 bytecode length).
-                    fallback_count = fallback_count.wrapping_add(1);
-                    matched_count = matched_count.wrapping_add(1);
-                    let (caches, pseudo_caches) = fallback_caches.get_or_insert_with(|| {
-                        (SelectorCaches::default(), SelectorCaches::default())
-                    });
-                    let selector = &index.set.rule_selectors(cold.rule as usize).slice()
-                        [cold.selector as usize];
-                    let (mode, sel_caches, matched_as) = match target {
-                        Target::Element => (MatchingMode::Normal, caches, style_elem),
-                        Target::Selection => (
-                            MatchingMode::Normal,
-                            caches,
-                            StyleElement {
-                                selection: true,
-                                ..style_elem
-                            },
-                        ),
-                        Target::Pseudo(_) => (
-                            MatchingMode::ForStatelessPseudoElement,
-                            pseudo_caches,
-                            style_elem,
-                        ),
-                    };
-                    let mut ctx = MatchingContext::new(
-                        mode,
-                        None,
-                        sel_caches,
-                        quirks,
-                        selector_flags,
-                        MatchingForInvalidation::No,
-                    );
-                    ctx.current_host = current_host;
-                    ctx.featureless = which == Which::Host;
-                    matches_selector(selector, 0, None, &matched_as, &mut ctx)
+                    found_prox
                 };
-                let container_ok = if !did_match {
-                    false
-                } else if let Some(qid) = index.set.container_query_id(cold.rule as usize) {
-                    let (self_c, direct_style) = if target == Target::Element {
-                        (None, direct_parent)
+                let Some(proximity) = matched_proximity else {
+                    continue;
+                };
+                let container_ok =
+                    if let Some(qid) = index.set.container_query_id(cold.rule as usize) {
+                        let (self_c, direct_style) = if target == Target::Element {
+                            (None, direct_parent)
+                        } else {
+                            (pseudo_self_container, pseudo_self_style)
+                        };
+                        let mut eval_cx = container::EvalContext {
+                            cx,
+                            token,
+                            env: eval_env,
+                            font_metrics: eval_font_metrics,
+                            root_style: eval_root_style,
+                            property_registry: eval_property_registry,
+                            viewport_used: &mut viewport_used,
+                            font_metrics_used: &mut font_metrics_used,
+                            root_font_metrics_used: &mut root_font_metrics_used,
+                        };
+                        container::evaluate_container_chain(
+                            &index.set,
+                            qid,
+                            active_containers,
+                            self_c,
+                            direct_style,
+                            containers,
+                            anon_style_cache,
+                            record_container_cache,
+                            &mut eval_cx,
+                        )
                     } else {
-                        (pseudo_self_container, pseudo_self_style)
+                        true
                     };
-                    let mut eval_cx = container::EvalContext {
-                        cx,
-                        token,
-                        env: eval_env,
-                        font_metrics: eval_font_metrics,
-                        root_style: eval_root_style,
-                        property_registry: eval_property_registry,
-                        viewport_used: &mut viewport_used,
-                        font_metrics_used: &mut font_metrics_used,
-                        root_font_metrics_used: &mut root_font_metrics_used,
-                    };
-                    container::evaluate_container_chain(
-                        &index.set,
-                        qid,
-                        active_containers,
-                        self_c,
-                        direct_style,
-                        containers,
-                        anon_style_cache,
-                        record_container_cache,
-                        &mut eval_cx,
-                    )
-                } else {
-                    true
-                };
                 if container_ok {
                     if let Some(found_sels) = &mut matched_selectors {
                         found_sels.push((
@@ -7857,22 +8328,31 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                             target,
                             cold.rule as usize,
                             cold.specificity,
+                            proximity,
                             &rules[cold.rule as usize],
                         );
                     } else if !needs_merge {
                         if let Some(existing) = matched_multi
                             .iter_mut()
-                            .find(|(t, r, _)| *t == cold.target && *r == cold.rule)
+                            .find(|(t, r, _, _)| *t == cold.target && *r == cold.rule)
                         {
-                            existing.2 = existing.2.max(cold.specificity);
+                            if (cold.specificity, proximity) > (existing.2, existing.3) {
+                                existing.2 = cold.specificity;
+                                existing.3 = proximity;
+                            }
                         } else {
-                            matched_multi.push((cold.target, cold.rule, cold.specificity));
+                            matched_multi.push((
+                                cold.target,
+                                cold.rule,
+                                cold.specificity,
+                                proximity,
+                            ));
                             if matched_multi.len() > 16 {
                                 needs_merge = true;
                             }
                         }
                     } else {
-                        matched_multi.push((cold.target, cold.rule, cold.specificity));
+                        matched_multi.push((cold.target, cold.rule, cold.specificity, proximity));
                     }
                 }
             }
@@ -7911,7 +8391,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
         if !matched_multi.is_empty() {
             if needs_merge {
-                matched_multi.sort_unstable_by_key(|&(t, r, _)| (r, t));
+                matched_multi.sort_unstable_by_key(|&(t, r, _, _)| (r, t));
                 let mut write = 0usize;
                 for read in 0..matched_multi.len() {
                     let item = matched_multi[read];
@@ -7919,7 +8399,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         && matched_multi[prev_idx].0 == item.0
                         && matched_multi[prev_idx].1 == item.1
                     {
-                        matched_multi[prev_idx].2 = matched_multi[prev_idx].2.max(item.2);
+                        if (item.2, item.3) > (matched_multi[prev_idx].2, matched_multi[prev_idx].3)
+                        {
+                            matched_multi[prev_idx].2 = item.2;
+                            matched_multi[prev_idx].3 = item.3;
+                        }
                     } else {
                         matched_multi[write] = item;
                         write = write.saturating_add(1);
@@ -7927,11 +8411,12 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 }
                 matched_multi.truncate(write);
             }
-            for &(target_idx, rule_idx, specificity) in &matched_multi {
+            for &(target_idx, rule_idx, specificity, proximity) in &matched_multi {
                 found(
                     TARGETS[usize::from(target_idx)],
                     rule_idx as usize,
                     specificity,
+                    proximity,
                     &rules[rule_idx as usize],
                 );
             }
@@ -7947,6 +8432,101 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
     }
 }
 
+/// Maps `ScopedIndex::implicit_roots[sheet_idx]` (`NodeId`) to a DOM address
+/// (`usize`) matching [`DomMatchElement::id`].
+fn resolve_dom_implicit_root<'gc>(
+    cx: &Cx<'_, 'gc>,
+    implicit_roots: Option<&[ImplicitScopeRoot<NodeId>]>,
+    sheet_idx: u32,
+) -> ImplicitScopeRoot<usize> {
+    let Some(roots) = implicit_roots else {
+        return ImplicitScopeRoot::None;
+    };
+    match roots.get(sheet_idx as usize).copied() {
+        Some(ImplicitScopeRoot::Node(id)) => {
+            cx.node_by_id(id).map_or(ImplicitScopeRoot::None, |node| {
+                ImplicitScopeRoot::Node(DomMatchElement::node_id_addr(node))
+            })
+        }
+        Some(ImplicitScopeRoot::DocumentRoot) => ImplicitScopeRoot::DocumentRoot,
+        Some(ImplicitScopeRoot::None) | None => ImplicitScopeRoot::None,
+    }
+}
+
+/// Resolves an element address `target_addr` along `start`'s DOM TreeScope
+/// ancestor chain (up to and including its shadow host) back to an
+/// [`selectors::OpaqueElement`] without unsafe pointer casts.
+fn opaque_in_chain<'gc>(
+    cx: &Cx<'_, 'gc>,
+    start: NodeRef<'gc>,
+    target_addr: usize,
+) -> Option<selectors::OpaqueElement> {
+    let mut cur = start;
+    loop {
+        if DomMatchElement::node_id_addr(cur) == target_addr {
+            return Some(selectors::OpaqueElement::new(cur.into_ref()));
+        }
+        if let Some(parent) = cx.parent(cur) {
+            if cx.kind(parent) == NodeKind::Element {
+                cur = parent;
+                continue;
+            }
+            if cx.is_shadow_root(parent)
+                && let Some(host) = cx.shadow_host(parent)
+                && DomMatchElement::node_id_addr(host) == target_addr
+            {
+                return Some(selectors::OpaqueElement::new(host.into_ref()));
+            }
+        }
+        return None;
+    }
+}
+
+/// Cold `selectors::matching` fallback for `@scope` prelude selector lists
+/// whose bytecode exceeded `u16` length.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold fallback helper threads DOM context, quirks, caches, and scope metadata"
+)]
+fn fallback_match_prelude<'gc>(
+    cx: &Cx<'_, 'gc>,
+    serial: u32,
+    quirks: SelectorsQuirksMode,
+    selector_flags: NeedsSelectorFlags,
+    current_host: Option<selectors::OpaqueElement>,
+    fallback_caches: &mut Option<(SelectorCaches, SelectorCaches)>,
+    list: &selectors::SelectorList<css::selector::Impl>,
+    cand_node: NodeRef<'gc>,
+    scope_id: Option<usize>,
+    featureless: bool,
+) -> bool {
+    let (caches, _) = fallback_caches
+        .get_or_insert_with(|| (SelectorCaches::default(), SelectorCaches::default()));
+    let mut ctx = MatchingContext::new(
+        MatchingMode::Normal,
+        None,
+        caches,
+        quirks,
+        selector_flags,
+        MatchingForInvalidation::No,
+    );
+    ctx.current_host = current_host;
+    ctx.featureless = featureless;
+    ctx.scope_element = scope_id.and_then(|id| opaque_in_chain(cx, cand_node, id));
+    let matched = StyleElement {
+        cx,
+        node: cand_node,
+        serial,
+        shadow_pseudo: false,
+        selection: false,
+        #[cfg(debug_assertions)]
+        verify_only: false,
+    };
+    list.slice()
+        .iter()
+        .any(|sel| matches_selector(sel, 0, None, &matched, &mut ctx))
+}
+
 /// Pure debug-only cross-check against `selectors::matching::matches_selector`
 /// (records no selector flags or state dependencies).
 #[cfg(debug_assertions)]
@@ -7957,6 +8537,7 @@ fn debug_matches_selector<'gc>(
     quirks: SelectorsQuirksMode,
     current_host: Option<selectors::OpaqueElement>,
     featureless: bool,
+    scope_element: Option<selectors::OpaqueElement>,
 ) -> bool {
     let mut check_caches = SelectorCaches::default();
     let mut check_ctx = MatchingContext::new(
@@ -7972,6 +8553,7 @@ fn debug_matches_selector<'gc>(
     );
     check_ctx.current_host = current_host;
     check_ctx.featureless = featureless;
+    check_ctx.scope_element = scope_element;
     let check_elem = StyleElement {
         selection: target == Target::Selection,
         verify_only: true,

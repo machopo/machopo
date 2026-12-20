@@ -74,6 +74,11 @@ pub struct CascadePriority {
     /// `!order` so earlier layers beat later layers and unlayered (`0`).
     pub layer: u16,
     pub specificity: u32,
+    /// Inverted `@scope` proximity (CSS Cascade 6 § 6.1): `0` for unscoped
+    /// rules (`UNSCOPED_PROXIMITY`), `u16::MAX` for 0 hops (scoping root
+    /// itself), and `u16::MAX - hops.min(65534)` for deeper descendants. Not
+    /// inverted by `!important`.
+    pub proximity: u16,
     /// Index of the rule in cascade order.
     pub order: usize,
 }
@@ -93,6 +98,29 @@ impl CascadePriority {
     /// declarations (and below every explicit `@layer` for `!important` via
     /// bitwise inversion).
     pub const UNLAYERED_LAYER: u16 = u16::MAX;
+
+    /// Proximity value for rules outside any `@scope` (loses to every scoped
+    /// rule of equal specificity, regardless of hop distance).
+    pub const UNSCOPED_PROXIMITY: u16 = 0;
+
+    /// Encoded `proximity` for an `@scope` match `hops` DOM tree edges below
+    /// its scoping root (`0` = scoping root itself -> `u16::MAX`; clamped so
+    /// even `hops >= 65535` yields `1 > UNSCOPED_PROXIMITY`). Not inverted by
+    /// `!important`.
+    #[inline]
+    pub const fn proximity(hops: u32) -> u16 {
+        const MAX_HOPS: u32 = (u16::MAX - 1) as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to MAX_HOPS == u16::MAX - 1"
+        )]
+        let clamped = if hops > MAX_HOPS {
+            MAX_HOPS as u16
+        } else {
+            hops as u16
+        };
+        u16::MAX.saturating_sub(clamped)
+    }
 
     /// The `tree` of a declaration of the element's `tree_order`th tree
     /// (see `RuleSource`).
@@ -136,6 +164,7 @@ impl CascadePriority {
         style_attribute: false,
         layer: 0,
         specificity: 0,
+        proximity: Self::UNSCOPED_PROXIMITY,
         order: 0,
     };
 
@@ -146,6 +175,7 @@ impl CascadePriority {
         style_attribute: false,
         layer: 0,
         specificity: 0,
+        proximity: Self::UNSCOPED_PROXIMITY,
         order: 0,
     };
 
@@ -157,6 +187,7 @@ impl CascadePriority {
         style_attribute: false,
         layer: 0,
         specificity: 0,
+        proximity: Self::UNSCOPED_PROXIMITY,
         order: 0,
     };
 }
@@ -2345,6 +2376,7 @@ pub fn push_block<'a>(
     style_attribute: bool,
     layer_order: u16,
     specificity: u32,
+    proximity: u16,
     order: usize,
     block: &'a CssPropertyValueSet,
     source: BlockSource<'a>,
@@ -2359,6 +2391,7 @@ pub fn push_block<'a>(
             style_attribute,
             layer: CascadePriority::layer(layer_order, important),
             specificity,
+            proximity,
             order,
         };
         push((priority, block, important, source));
@@ -3662,6 +3695,7 @@ mod tests {
                 style_attribute: false,
                 layer: CascadePriority::layer(CascadePriority::UNLAYERED_LAYER, important),
                 specificity: 0,
+                proximity: 0,
                 order,
             },
             set,
@@ -3839,6 +3873,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::layer(CascadePriority::UNLAYERED_LAYER, important),
                     specificity,
+                    proximity: 0,
                     order,
                 },
                 rule.block.as_ref(),
@@ -3939,6 +3974,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::layer(CascadePriority::UNLAYERED_LAYER, important),
                     specificity: 10,
+                    proximity: 0,
                     order,
                 },
                 rule.block.as_ref(),
@@ -4291,6 +4327,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::UNLAYERED_LAYER,
                     specificity: 10,
+                    proximity: 0,
                     order: 1,
                 },
                 &rule.block,
@@ -4481,6 +4518,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::UNLAYERED_LAYER,
                     specificity: 10,
+                    proximity: 0,
                     order: 1,
                 },
                 &rule.block,
@@ -4655,6 +4693,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::UNLAYERED_LAYER,
                     specificity: 10,
+                    proximity: 0,
                     order: 1,
                 },
                 &rule.block,
@@ -4800,6 +4839,7 @@ mod tests {
                     style_attribute,
                     layer: CascadePriority::layer(layer_order, important),
                     specificity: 0,
+                    proximity: 0,
                     order,
                 },
                 set,
@@ -5164,6 +5204,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::layer(layer_order, false),
                     specificity: 0,
+                    proximity: 0,
                     order,
                 },
                 set,
@@ -5324,6 +5365,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::layer(layer_order, false),
                     specificity: 10,
+                    proximity: 0,
                     order,
                 },
                 &rule.block,
@@ -5540,6 +5582,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::UNLAYERED_LAYER,
                     specificity: 1,
+                    proximity: 0,
                     order,
                 },
                 block.as_ref(),
@@ -5686,6 +5729,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::layer(layer, false),
                     specificity: 10,
+                    proximity: 0,
                     order,
                 },
                 &rule.block,
@@ -6020,6 +6064,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::layer(layer, false),
                     specificity: 10,
+                    proximity: 0,
                     order,
                 },
                 &rule.block,
@@ -6209,6 +6254,7 @@ mod tests {
                     style_attribute: false,
                     layer: CascadePriority::layer(layer, false),
                     specificity: 10,
+                    proximity: 0,
                     order,
                 },
                 &rule.block,
@@ -6643,5 +6689,105 @@ mod tests {
         let enumerated = css::custom_property_names_with_registry(&s_col.style, &registry);
         assert!(enumerated.iter().any(|n| n == "--color"));
         assert!(enumerated.iter().any(|n| n == "--non-inh"));
+    }
+
+    #[test]
+    fn cascade_priority_proximity_ordering_and_importance() {
+        assert_eq!(std::mem::size_of::<CascadePriority>(), 24);
+        assert_eq!(CascadePriority::UNSCOPED_PROXIMITY, 0);
+        assert_eq!(CascadePriority::proximity(0), u16::MAX);
+        assert_eq!(CascadePriority::proximity(1), u16::MAX - 1);
+        assert_eq!(CascadePriority::proximity(u32::MAX), 1);
+        assert!(CascadePriority::proximity(0) > CascadePriority::proximity(1));
+        assert!(CascadePriority::proximity(1) > CascadePriority::proximity(10));
+        assert!(CascadePriority::proximity(u32::MAX) > CascadePriority::UNSCOPED_PROXIMITY);
+
+        let make = |important: bool, layer: u16, specificity: u32, proximity: u16, order: usize| {
+            CascadePriority {
+                level: CascadePriority::level(Origin::Author, important),
+                tree: CascadePriority::tree(0, important),
+                style_attribute: false,
+                layer: CascadePriority::layer(layer, important),
+                specificity,
+                proximity,
+                order,
+            }
+        };
+
+        // Closer proximity beats source order for both normal and `!important` declarations.
+        for important in [false, true] {
+            let closer_earlier = make(
+                important,
+                CascadePriority::UNLAYERED_LAYER,
+                10,
+                CascadePriority::proximity(1),
+                0,
+            );
+            let farther_later = make(
+                important,
+                CascadePriority::UNLAYERED_LAYER,
+                10,
+                CascadePriority::proximity(2),
+                99,
+            );
+            let unscoped_later = make(
+                important,
+                CascadePriority::UNLAYERED_LAYER,
+                10,
+                CascadePriority::UNSCOPED_PROXIMITY,
+                999,
+            );
+            assert!(closer_earlier > farther_later);
+            assert!(farther_later > unscoped_later);
+
+            // Higher specificity beats closer proximity.
+            let higher_spec_farther = make(
+                important,
+                CascadePriority::UNLAYERED_LAYER,
+                11,
+                CascadePriority::UNSCOPED_PROXIMITY,
+                0,
+            );
+            assert!(higher_spec_farther > closer_earlier);
+        }
+
+        // Cascade layer beats proximity (normal: higher layer wins; `!important`: earlier layer wins).
+        let outer_layer_closer = make(false, 1, 10, CascadePriority::proximity(0), 99);
+        let unlayered_unscoped = make(
+            false,
+            CascadePriority::UNLAYERED_LAYER,
+            10,
+            CascadePriority::UNSCOPED_PROXIMITY,
+            0,
+        );
+        assert!(unlayered_unscoped > outer_layer_closer);
+        let imp_layer1_unscoped = make(true, 1, 10, CascadePriority::UNSCOPED_PROXIMITY, 0);
+        let imp_unlayered_closer = make(
+            true,
+            CascadePriority::UNLAYERED_LAYER,
+            10,
+            CascadePriority::proximity(0),
+            99,
+        );
+        assert!(imp_layer1_unscoped > imp_unlayered_closer);
+
+        // `push_block` preserves `proximity` uninverted on both normal and `!important` blocks.
+        let set = CssPropertyValueSet::parse("color: red; background-color: green !important;");
+        let mut pushed = Vec::new();
+        push_block(
+            |b| pushed.push(b),
+            Origin::Author,
+            0,
+            false,
+            CascadePriority::UNLAYERED_LAYER,
+            10,
+            CascadePriority::proximity(2),
+            5,
+            &set,
+            BlockSource::Own,
+        );
+        assert_eq!(pushed.len(), 2);
+        assert_eq!(pushed[0].0.proximity, CascadePriority::proximity(2));
+        assert_eq!(pushed[1].0.proximity, CascadePriority::proximity(2));
     }
 }

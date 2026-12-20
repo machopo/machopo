@@ -1,7 +1,7 @@
 # RFC 0255：CSS `@scope`（CSS Cascading and Inheritance Level 6）
 
 - 開始日期：2026-12-20
-- 狀態：🚧 已排程：2026-12-20（確認決定 `1A`–`6A`，分三階段；進度與驗收見 `progress.md`）
+- 狀態：✅ 已完成：2026-12-20（確認決定 `1A`–`6A`，三階段全數完成於 Windows 11；驗收、WPT、情境與 33/33 突變測試結果見 `progress.md`）
 - 細節：無（主要設計比較、結構版面與與 Chromium／Firefox 對照均收錄於本檔）
 - 進度和驗收：`progress.md`
 
@@ -28,7 +28,7 @@
 - 支援隱含無 prelude `@scope`（HTML／SVG `<style>`、`<link rel="stylesheet">`、constructed／`adoptedStyleSheets`），同時維持 `SheetTextCache` 與 `PinnedRuleIndex` 跨元件共享。
 - 支援完整 CSS Nesting 交互（CSSWG #9740 與 #10196）：`&` 在 `@scope` 內行為等價 `:where(:scope)`（0 specificity）、裸宣告包裝為 `CSSNestedDeclarations`（`:where(:scope)` 0 specificity）、相對選擇器 `> .foo` 序列化與 `selectorText`／`insertRule` 上下文區分，以及頂層 `@scope` 內 `@layer` statement／`@keyframes`／`@font-face`／`@property` 正常運作。
 - 僅對 JS 暴露 `CSSScopeRule : CSSGroupingRule`（`start`、`end`、`type == 0`、`cssRules`、`insertRule`、`deleteRule`、`cssText`），零新增 `GcObject` 與 `dom_wasm` WIT 擴張。
-- 實作泛型 `ScopeFrame<E::Id>` 惰性活化快取、`RuleSet::single_scope()` 整表早退、`CascadePriority::proximity` 層疊優先序、Shadow DOM（DOM tree 邊界、`:host`／`::slotted()`、`host` 桶補錄）與 DevTools `explain()`／`inspector`／`css_agent` 下鑽。
+- 實作泛型 `ScopeFrame<E::Id>` 惰性活化快取、`RuleSet::single_outer_scope()` 整表早退、`CascadePriority::proximity` 層疊優先序、Shadow DOM（DOM tree 邊界、`:host`／`::slotted()`／UA shadow parts、`host` 桶補錄）與 DevTools `explain()`／`inspector`／`css_agent` 下鑽。
 - 實作完整精細 Style Invalidation（`StyleNames`、`Features`、`FeatureSets`、`ElementSelectorFlags`、`state_dependencies`、`RuleSetInvalidation`）與 `StylePool` 多核平行重算（附 4 執行緒平行一致性與 debug `verify_parallel_styled` 交叉驗證）。
 - 納管 `css/css-cascade/` 的核心 `@scope` WPT 測試、清除受阻既有 `.ini` 項目，並補齊 `about:demo` 與自動化情境測試。
 
@@ -107,35 +107,35 @@
   - `CachedBlock`（16 B）與 `MatchedPropertiesCache` 鍵值零變動，scoped 規則直接參與 full＋partial hit。
   - 單執行緒 `Walk` 與平行 `WorkerScratch` 的 `matched_multi` 同步攜帶 `proximity: u16`，合併同規則多選擇器時取 `(specificity, proximity)` 最大者。
 - **`RuleSet` 與 `RuleIndex`（`ActiveRule == 16 B`、`HotEntry == 24 B`、`ColdEntry == 20 B`）**（[crates/css/src/rule_set.rs](../../crates/css/src/rule_set.rs)、[crates/style/src/rule_index.rs](../../crates/style/src/rule_index.rs)）：
-  - `ActiveRule` 維持 16 B 不擴張；於 `RuleSet` 新增 `scopes: Vec<ScopeNode>` 鏈結樹（`parent: u32`、`start: Option<Arc<SelectorList<Impl>>>`、`end: Option<Arc<SelectorList<Impl>>>`、`sheet: u32`［或由 `ActiveRule::sheet` 對應］）與 `rule_scopes: Vec<u32>`（無 `@scope` 時空 `Vec` 零配置；有 `@scope` 時以 `rule_idx` O(1) 陣列索引），並提供 O(1) `has_scopes()` 與 `single_scope() -> Option<u32>`（當整份 `RuleSet` 所有規則屬於同一個 `@scope` 時供掃桶前整表早退）。
-  - `RuleIndex::build` 將每個 `ScopeNode` 的 `<scope-start>` 與 `<scope-end>` 編譯進既有 `BytecodeStore`（零 GC 依賴，維持 `RuleIndex: Send + Sync`）。
-  - 若 scoped 規則的 subject compound 含 `:scope`／`&`／`ImplicitScope`（含位於 `:is()`/`:where()` 內）且所屬 `@scope` 的 `<scope-start>` 可配 `:host` 或為隱含 `@scope`，同步登記進 `RuleIndex::host` 桶，使 Shadow DOM 的 `@scope (:host) { :scope {} }` 與隱含 `@scope { :scope {} }` 正確作用於 shadow host。
+  - `ActiveRule` 維持 16 B 不擴張；於 `RuleSet` 新增 `scopes: Vec<ScopeNode>` 鏈結樹（`parent: u32`、`start: Option<Arc<SelectorList<Impl>>>`、`end: Option<Arc<SelectorList<Impl>>>`、`sheet: u32`）、惰性 `rule_scopes: Vec<u32>`（無 `@scope` 時空 `Vec` 零配置；有 `@scope` 時以 `rule_idx` O(1) 陣列索引）與惰性 `implicit_scope_selectors: Option<SelectorList<Impl>>`（避免跨 renderer 共用靜態狀態，守住 `sanity.py boundary`），並提供 O(1) `has_scopes()` 與 `single_outer_scope() -> Option<u32>`（當整份 `RuleSet` 所有規則共用單一最外層 `@scope` 時供掃桶前整表早退）。
+  - `RuleIndex::build` 將每個 `ScopeNode` 的 `<scope-start>` 與 `<scope-end>` 編譯進既有 `BytecodeStore`（`CompiledScope`，零 GC 依賴，維持 `RuleIndex: Send + Sync`；超過 `u16` 指令長度時標記 `fallback` 與 `has_fallback_selectors`）。
+  - 若 scoped 規則的 subject compound 含 `:scope`／`&`／`ImplicitScope`（含位於 `:is()`/`:where()` 內）且所屬 `@scope` 鏈可配 `:host` 或為隱含 `@scope`，同步登記進 `RuleIndex::host` 桶，使 Shadow DOM 的 `@scope (:host) { :scope {} }` 與隱含 `@scope { :scope {} }` 正確作用於 shadow host。
 - **隱含 `@scope` 宿主與共享快取不變式**（[crates/style/src/lib.rs](../../crates/style/src/lib.rs)、[crates/style/src/shadow_sheets.rs](../../crates/style/src/shadow_sheets.rs)）：
-  - 定義明確型別 `ImplicitScopeRoot<Id> { Node(Id), None }`（`None` 不匹配任何元素），絕不將 `NodeId` 寫入 `StyleSheetContents`、`RuleSet` 或 `PinnedRuleIndex`。
-  - 依 CSS Cascade 6 §2.5.1 於收集樣式表時解析 `implicit_scope_root`：有 `ownerNode`（HTML／SVG `<style>` 或 `<link rel="stylesheet">`）者取其父元素（父為 `ShadowRoot` 取 `shadow_host`、父為 `Document` 取 `documentElement`）；無 `ownerNode` 之 constructed／`adoptedStyleSheets` 於 `ShadowRoot` 取 `shadow_host`、於 `Document` 取 `documentElement`（無根元素則 `None`）。
-  - `style::Sheet` 新增 `implicit_scope_root: ImplicitScopeRoot<NodeId>` 並納入 `same` 比對（防止相同文字 `<style>` 搬移父元素時命中 `SheetTextCache` 同 `Arc` 卻誤判 `Unchanged`）；`ScopedIndex` 攜帶輕量 `implicit_roots: Option<Arc<[ImplicitScopeRoot<NodeId>]>>`（無隱含 `@scope` 時為 `None` 零配置），比對期以 `ActiveRule::sheet` 查表取得。
+  - 定義明確型別 `ImplicitScopeRoot<Id> { Node(Id), DocumentRoot, None }`（`DocumentRoot` 依 `element.is_root()` 匹配文件根元素、`None` 不匹配任何元素），絕不將 `NodeId` 寫入 `StyleSheetContents`、`RuleSet` 或 `PinnedRuleIndex`。
+  - 依 CSS Cascade 6 §2.5.1 於收集樣式表時解析 `implicit_scope_root`：有 `ownerNode`（HTML／SVG `<style>` 或 `<link rel="stylesheet">`）者取其父元素（父為 `ShadowRoot` 取 `shadow_host`、父為 `Document` 取 `DocumentRoot`）；無 `ownerNode` 之 constructed／`adoptedStyleSheets` 於 `ShadowRoot` 取 `shadow_host`、於 `Document` 取 `DocumentRoot`。
+  - `style::Sheet` 新增 `implicit_scope_root: ImplicitScopeRoot<NodeId>` 並納入 `same` 與 `changed_rules` 的 `(address, scope_root)` 鍵值比對（實作期間由搬移 `<style>` 整合測試抓出同 `Arc` 規則在 `changed_rules` 誤抵銷的邊界 bug，改以 `(address, scope_root)` 徹底修復）；`ScopedIndex` 攜帶輕量 `implicit_roots: Option<Arc<[ImplicitScopeRoot<NodeId>]>>`（無隱含 `@scope` 時為 `None` 零配置），比對期以 `ScopeNode::sheet` 查表取得。
 
 ### 3. 泛型惰性 `ScopeFrame` 求值、Shadow DOM 與多核 `StylePool`（`crates/style/`）
 
-- **泛型 `ScopeFrame<Id>`（對 `E: MatchElement` 泛型）**：
-  - 單執行緒 `Walk`（`DomMatchElement` / `NodeId`）與平行 `WorkerScratch`（`FlatMatchElement` / `u32`）共用同一份求值核心。
-  - 無 `@scope` 規則的 TreeScope 零配置、零檢查；有 `@scope` 且 `RuleSet::single_scope()` 存在時，掃桶前先檢該 scope 是否活躍，未活躍即整表早退。
-  - 規則經桶／`subject_bloom`／`StyleBloom` 過濾命中後，若 `rule_scope_id != 0`，才向 `ScopeFrame` 按需查詢 `(element, scope_id)` 的活化清單 `SmallVec<[(Id, u16); 4]>`（由近到遠按 `hops` 升冪排序）：
-    - 沿 **DOM TreeScope 父鏈**（不跨 `<slot>`；ShadowRoot 樣式表往上跨出 ShadowRoot 止於 `shadow_host`，以 `featureless = true` 匹配 `:host`／`:host()`）惰性向父層計算並快取，每個祖先對同一 `scope_id` 至多求值一次。
-    - 巢狀 `@scope` 沿 `ScopeNode::parent` 鏈以**迭代（外→內）**方式計算，避免深層遞迴（無痛支援 `scope-deep.html` 深層巢狀）：內層 `@scope` 僅在外層有活躍活化時才求值 `<scope-start>`，且任一外層 `<scope-end>` 命中即連帶中止內層活化；對每個活躍 root 獨立檢核 `<scope-end>`（limit 元素本身及其後代皆排除出該活化）。
-    - 比對 `<scope-start>`／`<scope-end>` 時將 `match_ctx.subject_id` 與 `subject_keys` 設為 `None`（避免誤用目標元素之 `ElementKeys`），並傳入 `sink` 記錄 flags 與 state 依賴。
-    - 逐個活化由近到遠設定 `match_ctx.scope_element = Some(scope_root)` 呼叫 `match_compiled`（修正 [crates/style/src/matcher.rs](../../crates/style/src/matcher.rs) 使 featureless host 僅在 `scope_element == current_host` 時才允許 `Op::Scope` 匹配），第一個命中者即為最小 `hops`（最大反轉 `proximity`）並立即早退。
-  - `Which::Slotted` 比對 `::slotted()` 規則時，沿該 `<slot>` 所在的 shadow tree 往上檢核該 shadow tree 的 `@scope`。
+- **泛型 `ScopeFrame<Id>`（對 `E: MatchElement` 泛型，[crates/style/src/scope.rs](../../crates/style/src/scope.rs)）**：
+  - 單執行緒 `Walk`（`DomMatchElement` / `usize`）與平行 `WorkerScratch`（`FlatMatchElement` / `u32`）共用同一份求值核心。
+  - 無 `@scope` 規則的 TreeScope 零配置、零檢查；有 `@scope` 且 `RuleSet::single_outer_scope()` 存在時，掃桶前先檢該外層 scope 是否活躍，未活躍即整表早退。
+  - 規則經桶／`subject_bloom`／`StyleBloom` 過濾命中後，若 `rule_scope_id != 0`，才向 `ScopeFrame` 按需查詢 `(start_elem, index_addr, implicit_key, current_host, initial_hops, initial_featureless)` 的活化清單 `SmallVec<[ScopeActivation<Id>; 4]>`（`implicit_key` 區分共享同一 `RuleIndex` 但不同 `implicit_roots` 的樣式表；活化清單由近到遠按 `hops` 升冪排序），並以 per-recalc `start_cache`／`end_cache`（僅在 `S::NEEDS_FLAGS` 時啟用）跨兄弟元素重用祖先求值結果：
+    - 沿 **DOM TreeScope 父鏈**（不跨 `<slot>`；ShadowRoot 樣式表往上跨出 ShadowRoot 止於 `shadow_host`，以 `featureless = true` 匹配 `:host`／`:host()`）收集祖先鏈。
+    - 巢狀 `@scope` 沿 `ScopeNode::parent` 鏈以**迭代（外→內）**方式計算，避免深層遞迴（無痛支援 `scope-deep.html` 90 層深層巢狀）：內層 `@scope` 僅在外層有活躍活化且候選位於外層活化內（含同根 `ci <= outer_ci`）時才求值 `<scope-start>`，並由上而下獨立檢核 `<scope-end>`（limit 元素本身及其後代皆排除出該活化）。
+    - 比對 `<scope-start>`／`<scope-end>` 時將 `match_ctx.subject_id` 與 `subject_keys` 設為 `None`、`in_scope_prelude = true`（使 `:has()` 記為非主題 anchor），並傳入 `sink` 記錄 flags 與 state 依賴；同時在 `matcher.rs` 將 `nth_of_index` 與 `has_results` 快取限定於 `scope_element.is_none()` 以防跨不同 scoping root 誤命中。
+    - 逐個活化由近到遠設定 `match_ctx.scope_element = Some(act.root)` 呼叫 `match_compiled`（並於 [crates/style/src/matcher.rs](../../crates/style/src/matcher.rs) 的 `compound_matches_featureless` 對齊 `selectors 0.40.0` 放行 `Op::Scope`，由 `Op::Scope` 本身比對 `ctx.scope_element` 與 `RuleIndex::host` 分桶共同守衛；實作期間由 mutation test 與 debug `debug_assert_eq!` 驗證與 `selectors 0.40.0` 逐筆一致），第一個命中者即為最小 `hops`（最大反轉 `proximity`）並立即早退。
+  - `Which::Slotted` 比對 `::slotted()` 規則時，沿該 `<slot>` 所在的 shadow tree 往上檢核該 shadow tree 的 `@scope`（起算 `initial_hops = 1`）；`Which::Part` 比對 UA shadow parts（如 `input::placeholder`）時自 `containing_shadow_host()` 起算 `initial_hops = 0`。
 - **多核平行 `StylePool` 整合**（[crates/style/src/parallel.rs](../../crates/style/src/parallel.rs)）：
-  - Phase 1（`flatten_for_parallel`）：若任一 author `ScopedIndex` 具 `implicit_roots`，將各 `ImplicitScopeRoot<NodeId>` 映為 `ImplicitScopeRoot<u32>`（位於本次局部 `FlatTree` 之外的 `<style>` 父節點安全映為 `ImplicitScopeRoot::None`）。
-  - Phase 2（`WorkerScratch`）：持有與 `bloom_path` 同步 LCA 截斷／彈出的 `ScopeFrame<u32>`（零鎖、記憶體有界），於 `match_flat_index` 與 `match_flat_marker_index` 呼叫同一泛型求值函式並將 `(specificity, proximity)` 寫入 `CascadePriority`。
+  - Phase 1（`flatten_for_parallel`）：若任一 author `ScopedIndex` 具 `implicit_roots`，將各 `ImplicitScopeRoot<NodeId>` 映為 `ImplicitScopeRoot<u32>`（位於本次局部 `FlatTree` 之外的 `<style>` 父節點安全映為 `ImplicitScopeRoot::None`，`DocumentRoot` 原樣保留）。
+  - Phase 2（`WorkerScratch`）：持有獨立 `ScopeFrame<u32>`（`reset_after_merge` 清空並依上限回收，零鎖、記憶體有界），於 `match_flat_index` 與 `match_flat_marker_index` 呼叫同一泛型求值函式並將 `(specificity, proximity)` 寫入 `CascadePriority`。
   - Debug build 透過既有 `verify_parallel_styled` 自動逐筆核對平行與單執行緒結果完全一致。
 
 ### 4. Style Invalidation（`crates/style/src/invalidation.rs`、`rule_index.rs`、`rule_set_invalidation.rs`）
 
-- **`StyleNames` 與 `Features`**：`RuleIndex::build` 將全部 `<scope-start>` 與 `<scope-end>` 選擇器納入 `RuleIndex::names`（確保 DOM 記錄相關屬性／class／id／state 變更）與 `RuleIndex::features`（涵蓋 `:has()`、`sibling_reach`、`sibling_then_descendant`、`window_inactive`）；**因 `<scope-start>`／`<scope-end>` 匹配目標元素的祖先，其最右 compound 內的兄弟 combinator（`+`/`~`）與位置偽類（`:nth-child`、`:first-child` 等）亦同步置位 `ancestor_positional`／`ancestor_sibling_or_type` 與 `sibling_then_descendant`**，確保 `FlatTree` Phase 1 拍平祖先兄弟與 Pass 1 兄弟傳播完整不漏。
-- **精細 `FeatureSets`**：為每個 `ScopeNode` 預計算其包含規則的 subject `InvalidationFeatures` 聯集（含 `*`、`:scope` 主題、無特徵規則或巢狀 `@scope` 則標 `any = true`），並將 `<scope-start>` 與 `<scope-end>` 各 compound 特徵加入 `FeatureSets` 的 descendant／sibling invalidation sets，指向上述 subject 聯集（或 `any`）；比對 `<scope-start>`／`<scope-end>` 時經 `DomSink`／`FlatSink` 寫入 `ElementSelectorFlags` 與 `state_dependencies`。
-- **`RuleSetInvalidation`**：增刪 `@scope` 內部規則時萃取受影響規則 subject 特徵（`:scope`／`&` 主題退取 `<scope-start>` 特徵，無特徵退回整樹）；若隱含 `<style>` 移動父元素、或整個 `@scope` prelude 變動，保守退回 `SheetsChange::Everything`。
+- **`StyleNames` 與 `Features`**：`RuleIndex::build` 將全部 `<scope-start>` 與 `<scope-end>` 選擇器納入 `RuleIndex::names`（確保 DOM 記錄相關屬性／class／id／state 變更）與 `RuleIndex::features`（透過 `Features::add_with_depth(sel, true, true)` 與 `SiblingReach::of(sel)` 涵蓋 `:has()`、`sibling_reach`、`sibling_then_descendant`、`window_inactive`；最右 compound 內的兄弟 combinator 與位置偽類同步置位 `ancestor_positional`、`ancestor_sibling_or_type` 與 `sibling_then_descendant`，確保 `FlatTree` Phase 1 拍平祖先兄弟與 Pass 1 兄弟子樹傳播完整不漏）。
+- **精細 `FeatureSets`**：為每個 `ScopeNode` 預計算其包含規則（含巢狀子 `@scope`）的 subject `InvalidationFeatures` 聯集（含 `*`、`:scope` 主題、無特徵規則或 `::slotted()` 則標 `any = true`；實作期間發現原本對 UA shadow part 額外設的 `force_any` 屬冗餘——因重算 `<input>` 本身即自動重算其 UA shadow tree——移除後精準度更佳），並透過 `FeatureSets::add_scope_selector` 將 `<scope-start>` 與 `<scope-end>` 各 compound 特徵加入 descendant／sibling invalidation sets，指向上述 subject 聯集（或 `any`）；比對 `<scope-start>`／`<scope-end>` 時經 `DomSink`／`FlatSink` 寫入 `ElementSelectorFlags` 與 `state_dependencies`。
+- **`RuleSetInvalidation`**：透過 `(address, scope_root)` 鍵值防止搬移隱含 `<style>` 時誤抵銷，並於 `CssRule::Scope` 遞迴萃取受影響規則 subject 特徵（`:scope`／`&` 主題或裸 `CSSNestedDeclarations` 退取顯式 `<scope-start>` 子樹特徵，無特徵、含 `:has()` 或隱含無具體 subject 才保守退回整樹）。
 - Debug build 維持 `check_passed_over` 與 `verify_nodes` 全量交叉檢查，守住零漏失效。
 
 ### 5. CSSOM 與 DevTools（`crates/dom/`、`crates/dom_api/`、`crates/dom_wasm/`、`crates/css/src/inspector.rs`、`crates/renderer/`）

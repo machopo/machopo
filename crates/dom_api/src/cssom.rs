@@ -94,6 +94,7 @@ pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Res
         RuleKind::Keyframe => 8,
         RuleKind::Supports => 12,
         RuleKind::Container
+        | RuleKind::Scope
         | RuleKind::LayerBlock
         | RuleKind::LayerStatement
         | RuleKind::NestedDeclarations
@@ -101,22 +102,80 @@ pub(crate) fn rule_type<'gc>(cx: &ApiCx<'_, 'gc>, this: Gc<'gc, CssRule>) -> Res
     })
 }
 
-/// Whether `rule` sits inside a CSS nesting context (an ancestor along its
-/// `parentRule` chain is a `CSSStyleRule`).
-fn has_style_ancestor<'gc>(cx: &ApiCx<'_, 'gc>, mut rule: Gc<'gc, CssRule>) -> bool {
+/// Closest enclosing `StyleRule` or `@scope` ancestor of `rule` (excluding
+/// `rule` itself), for parsing `CSSStyleRule.selectorText`.
+fn ancestor_scope_context<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    mut rule: Gc<'gc, CssRule>,
+) -> css::ScopeContext {
     while let Some(parent) = cx.css_rule_parent(rule) {
-        if cx.css_rule_kind(parent) == RuleKind::Style {
-            return true;
+        match cx.css_rule_kind(parent) {
+            RuleKind::Style => return css::ScopeContext::StyleRule,
+            RuleKind::Scope => return css::ScopeContext::Scope,
+            _ => rule = parent,
         }
-        rule = parent;
     }
-    false
+    css::ScopeContext::None
 }
 
-/// Whether rules inserted into `group` are parsed in CSS nesting context
-/// (`group` itself is a `CSSStyleRule`, or has one as an ancestor).
-fn is_nesting_container<'gc>(cx: &ApiCx<'_, 'gc>, group: Gc<'gc, CssRule>) -> bool {
-    cx.css_rule_kind(group) == RuleKind::Style || has_style_ancestor(cx, group)
+/// Dual-axis nesting context for rules inserted directly into grouping rule
+/// `group` (walking `group` and all of its ancestors).
+fn container_nesting_context<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    group: Gc<'gc, CssRule>,
+) -> css::NestingContext {
+    let mut scope = css::ScopeContext::None;
+    let mut in_style_rule = false;
+    let mut current = Some(group);
+    while let Some(rule) = current {
+        match cx.css_rule_kind(rule) {
+            RuleKind::Style => {
+                if scope == css::ScopeContext::None {
+                    scope = css::ScopeContext::StyleRule;
+                }
+                in_style_rule = true;
+            }
+            RuleKind::Scope if scope == css::ScopeContext::None => {
+                scope = css::ScopeContext::Scope;
+            }
+            _ => {}
+        }
+        current = cx.css_rule_parent(rule);
+    }
+    css::NestingContext {
+        scope,
+        in_style_rule,
+    }
+}
+
+/// `CSSScopeRule.start`: serialized `<scope-start>` selector list, or `null`
+/// for an implicit (prelude-less) `@scope` rule.
+pub(crate) fn scope_start<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<Option<DomStr<'gc>>, ApiError> {
+    let start = cx
+        .css_rule(this)
+        .as_scope()
+        .expect("a scope rule's member on a scope rule")
+        .start_text()
+        .map(DomStr::fresh);
+    Ok(start)
+}
+
+/// `CSSScopeRule.end`: serialized `<scope-end>` selector list, or `null` when
+/// omitted.
+pub(crate) fn scope_end<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: Gc<'gc, CssRule>,
+) -> Result<Option<DomStr<'gc>>, ApiError> {
+    let end = cx
+        .css_rule(this)
+        .as_scope()
+        .expect("a scope rule's member on a scope rule")
+        .end_text()
+        .map(DomStr::fresh);
+    Ok(end)
 }
 
 /// `CSSLayerBlockRule.name`: the serialized layer name, or `""` for an
@@ -267,14 +326,15 @@ pub(crate) fn selector_text<'gc>(
 
 /// Setting `selectorText`: the rule takes the selectors if they parse,
 /// and nothing changes if they don't (CSSOM). Nested style rules parse under
-/// `ParseRelative::ForNesting`.
+/// `ParseRelative::ForNesting`, and rules directly inside `@scope` parse under
+/// `ParseRelative::ForScope`.
 pub(crate) fn set_selector_text<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: Gc<'gc, CssRule>,
     value: &str,
 ) -> Result<(), ApiError> {
-    let nested = has_style_ancestor(cx, this);
-    if let Some(changed) = style_rule(cx, this).with_selector_text_in_context(value, nested) {
+    let context = ancestor_scope_context(cx, this);
+    if let Some(changed) = style_rule(cx, this).with_selector_text_in_context(value, context) {
         cx.set_css_rule(this, Rule::Style(Arc::new(changed)));
     }
     Ok(())
@@ -316,12 +376,12 @@ pub(crate) fn insert_rule<'gc>(
 ) -> Result<u32, ApiError> {
     let group = cx.css_rule(this);
     let len = group.child_rules().map_or(0, <[Rule]>::len);
-    let nested = is_nesting_container(cx, this);
+    let context = container_nesting_context(cx, this);
     let url_context = cx
         .css_rule_sheet(this)
         .and_then(|sheet| cx.style_sheet_contents(sheet).url_context().cloned());
     let inserted = group
-        .insert_rule_in_context(rule, index_of(index), nested, url_context.as_ref())
+        .insert_rule_in_context(rule, index_of(index), context, url_context.as_ref())
         .map_err(|error| insert_rule_error(error, rule, index, len))?;
     cx.css_rule_inserted(
         RuleParent::Rule(this),

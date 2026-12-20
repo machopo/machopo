@@ -188,6 +188,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "CSSMediaRule",
             "CSSSupportsRule",
             "CSSContainerRule",
+            "CSSScopeRule",
             "CSSLayerBlockRule",
             "CSSLayerStatementRule",
             "CSSKeyframesRule",
@@ -518,6 +519,7 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSMediaRule"
                 | "CSSSupportsRule"
                 | "CSSContainerRule"
+                | "CSSScopeRule"
                 | "CSSLayerBlockRule"
                 | "CSSLayerStatementRule"
                 | "CSSKeyframesRule"

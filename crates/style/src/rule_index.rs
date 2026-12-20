@@ -28,6 +28,7 @@ use selectors::matching::QuirksMode as SelectorsQuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
 use crate::matcher::{BucketKeyHint, BytecodeStore, SkipKey};
+use crate::scope::CompiledScope;
 
 /// Sentinel `ColdEntry::target` for a selector that cannot match in its
 /// bucket (e.g. a shadow part pseudo-element placed on `:host` or `::slotted`,
@@ -418,6 +419,9 @@ pub(crate) struct RuleIndex {
     cold: Vec<ColdEntry>,
     /// Unified compiled selector bytecode for this index (`Send + Sync`).
     pub(crate) bytecode: BytecodeStore,
+    /// Compiled `<scope-start>` / `<scope-end>` bytecode ranges parallel to
+    /// `RuleSet::scopes()` (empty when `!set.has_scopes()`).
+    pub(crate) scopes: Vec<CompiledScope>,
     /// By the address of the id's string in the values table.
     ids: FxHashMap<usize, Vec<HotEntry>>,
     /// By the class's name ASCII lowercase (a quirks mode document matches
@@ -609,6 +613,7 @@ impl Features {
                         .extend(crate::invalidation::pseudo_class_attributes(class));
                 }
                 Component::Nth(data) if descended => {
+                    self.sibling_then_descendant = true;
                     self.ancestor_positional = true;
                     if data.ty.is_of_type() {
                         self.ancestor_sibling_or_type = true;
@@ -620,7 +625,10 @@ impl Features {
                     }
                 }
                 Component::NthOf(data) => {
+                    self.sibling = true;
+                    self.later_siblings = true;
                     if descended {
+                        self.sibling_then_descendant = true;
                         self.ancestor_positional = true;
                         self.ancestor_sibling_or_type = true;
                     }
@@ -703,6 +711,35 @@ fn add_names(names: &mut dom::StyleNames, selector: &Selector<Impl>) {
             Component::Has(_) => names.everything = true,
             _ => {}
         }
+    }
+}
+
+/// Records `selector`'s subject invalidation features onto `scope_id` and
+/// every enclosing `ScopeNode` in `set` so changes to any outer `<scope-start>`
+/// or `<scope-end>` only restyle descendants matching inner rules' subjects.
+fn record_scope_subject_targets(
+    set: &RuleSet,
+    scope_id: u32,
+    selector: &Selector<Impl>,
+    scope_targets: &mut [crate::invalidation::InvalidationFeatures],
+) {
+    let mut subject: smallvec::SmallVec<[&Component<Impl>; 8]> = smallvec::SmallVec::new();
+    for component in selector.iter_raw_match_order() {
+        match component {
+            Component::Combinator(Combinator::PseudoElement) => {}
+            Component::Combinator(_) => break,
+            component => subject.push(component),
+        }
+    }
+    let features = crate::invalidation::InvalidationFeatures::of_compound(&subject);
+    let mut cur = scope_id;
+    while cur != 0 {
+        let idx = cur.saturating_sub(1) as usize;
+        match &features {
+            Some(feats) => scope_targets[idx].add(feats),
+            None => scope_targets[idx].any = true,
+        }
+        cur = set.scope_node(cur).parent;
     }
 }
 
@@ -802,6 +839,7 @@ impl RuleIndex {
             set,
             cold: Vec::new(),
             bytecode: BytecodeStore::default(),
+            scopes: Vec::new(),
             ids: FxHashMap::default(),
             classes: FxHashMap::default(),
             tags: FxHashMap::default(),
@@ -824,8 +862,84 @@ impl RuleIndex {
             sets: crate::invalidation::FeatureSets::default(),
             names: dom::StyleNames::default(),
         };
+        let mut scope_host_eligible: Vec<bool> = Vec::new();
+        let mut scope_targets: Vec<crate::invalidation::InvalidationFeatures> = Vec::new();
+        if index.set.has_scopes() {
+            let scope_count = index.set.scopes().len();
+            index.scopes.reserve(scope_count);
+            scope_host_eligible.reserve(scope_count);
+            scope_targets.resize_with(scope_count, Default::default);
+            let mut intern = |text: &str| pin_value(&mut pinned_values, text);
+            for sid in 1..=scope_count {
+                let node = index.set.scope_node(sid as u32);
+                let mut fallback = false;
+                let start = match node.start.as_deref() {
+                    Some(list) => {
+                        for sel in list.slice() {
+                            number_names(sel, serial);
+                        }
+                        match index.bytecode.compile_scope_selector_list(
+                            list.slice(),
+                            serial,
+                            &mut intern,
+                        ) {
+                            Some(range) => Some(range),
+                            None => {
+                                fallback = true;
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let end = match node.end.as_deref() {
+                    Some(list) => {
+                        for sel in list.slice() {
+                            number_names(sel, serial);
+                        }
+                        match index.bytecode.compile_scope_selector_list(
+                            list.slice(),
+                            serial,
+                            &mut intern,
+                        ) {
+                            Some(range) => Some(range),
+                            None => {
+                                fallback = true;
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                if fallback {
+                    index.has_fallback_selectors = true;
+                }
+                index.scopes.push(CompiledScope {
+                    start,
+                    end,
+                    fallback,
+                });
+                let parent_ok =
+                    node.parent == 0 || scope_host_eligible[node.parent.saturating_sub(1) as usize];
+                let own_ok = match node.start.as_deref() {
+                    None => true,
+                    Some(list) => list.slice().iter().any(|sel| {
+                        css::rule_set::subject_has_host(sel)
+                            || (node.parent != 0 && subject_can_match_scope(sel))
+                    }),
+                };
+                scope_host_eligible.push(parent_ok && own_ok);
+            }
+        }
         let mut found = Vec::new();
         for rule in 0..index.set.rules().len() {
+            let scope_id = index.set.rule_scope_id(rule);
+            let is_scoped = scope_id != 0;
+            let scope_host = is_scoped
+                && scope_host_eligible
+                    .get(scope_id.saturating_sub(1) as usize)
+                    .copied()
+                    .unwrap_or(false);
             let selectors = index.set.rule_selectors(rule).slice();
             let mut analyzed = smallvec::SmallVec::<[Analyzed; 4]>::with_capacity(selectors.len());
             for selector in selectors {
@@ -837,7 +951,22 @@ impl RuleIndex {
                 }
                 index.sets.add_selector(selector);
                 add_names(&mut index.names, selector);
-                let info = analyze(selector, serial, &mut pinned_values, &mut index.bytecode);
+                if is_scoped {
+                    record_scope_subject_targets(
+                        &index.set,
+                        scope_id,
+                        selector,
+                        &mut scope_targets,
+                    );
+                }
+                let info = analyze(
+                    selector,
+                    serial,
+                    is_scoped,
+                    scope_host,
+                    &mut pinned_values,
+                    &mut index.bytecode,
+                );
                 index.has_attr_selectors |= info.has_subject_attr;
                 analyzed.push(info);
             }
@@ -944,6 +1073,29 @@ impl RuleIndex {
                 }
                 Bucket::Fullscreen => index.fullscreen.push(entry),
                 Bucket::Other => index.other.push(entry),
+            }
+        }
+        if index.set.has_scopes() {
+            for sid in 1..=index.set.scopes().len() {
+                let targets = &scope_targets[sid.saturating_sub(1)];
+                if targets.is_empty() {
+                    continue;
+                }
+                let node = index.set.scope_node(sid as u32);
+                for list in [node.start.as_deref(), node.end.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    for sel in list.slice() {
+                        index.features.add_with_depth(sel, true, true);
+                        match crate::invalidation::SiblingReach::of(sel).0 {
+                            Some(run) => index.features.reach = index.features.reach.max(run),
+                            None => index.features.reach_any = true,
+                        }
+                        index.sets.add_scope_selector(sel, targets);
+                        add_names(&mut index.names, sel);
+                    }
+                }
             }
         }
         (index, pinned_values)
@@ -1257,6 +1409,32 @@ fn extract_single_is_keys<'a>(
     }
 }
 
+/// Whether `selector`'s subject element compound contains `:scope`, `&`, or
+/// `ImplicitScope` (directly or inside a subject `:is()` / `:where()`), so a
+/// rule inside `@scope (:host)` or an implicit shadow-root `@scope` must also
+/// be indexed in [`RuleIndex::host`].
+fn subject_can_match_scope(selector: &Selector<Impl>) -> bool {
+    let mut iter = selector.iter();
+    loop {
+        for component in &mut iter {
+            match component {
+                Component::Scope | Component::ImplicitScope | Component::ParentSelector => {
+                    return true;
+                }
+                Component::Is(list) | Component::Where(list)
+                    if list.slice().iter().any(subject_can_match_scope) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if iter.next_sequence() != Some(Combinator::PseudoElement) {
+            return false;
+        }
+    }
+}
+
 /// Static analysis of one selector at index-build time: chooses its narrowest
 /// bucket, computes its 64-bit `subject_bloom`, detects unreachable top-level
 /// `:visited`, determines whether hitting its bucket proves the entire
@@ -1264,6 +1442,8 @@ fn extract_single_is_keys<'a>(
 fn analyze(
     selector: &Selector<Impl>,
     serial: u32,
+    is_scoped: bool,
+    scope_can_match_host: bool,
     pinned_values: &mut Vec<DomString>,
     bytecode: &mut BytecodeStore,
 ) -> Analyzed {
@@ -1281,7 +1461,7 @@ fn analyze(
     let (mut id_count, mut class_count, mut tag_count) = (0u32, 0u32, 0u32);
     let (mut host, mut slotted, mut part) = (false, false, false);
     let mut pseudo_has_extra = false;
-    let mut subject_has_extra = false;
+    let mut subject_has_extra = is_scoped;
     let mut requires_html_ns = false;
     let mut requires_svg_ns = false;
     let mut subject_ns: Option<NameId> = None;
@@ -1503,7 +1683,11 @@ fn analyze(
     } else {
         Bucket::Other
     };
-    let also_host = has_nested_host && !only_host && !slotted && !part;
+    let also_host = (has_nested_host
+        || (scope_can_match_host && subject_can_match_scope(selector)))
+        && !only_host
+        && !slotted
+        && !part;
 
     let is_part_bucket = matches!(bucket, Bucket::ShadowPart);
     let mut target = selector_target(selector, is_part_bucket);

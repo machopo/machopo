@@ -33,6 +33,7 @@ use selectors::SelectorList;
 use selectors::parser::{Combinator, Component, Selector};
 
 use crate::invalidation::{InvalidationFeatures, SiblingInvalidation, nests};
+use crate::scope::ImplicitScopeRoot;
 
 /// What a change of the document's sheets styles again.
 #[expect(
@@ -171,7 +172,7 @@ impl RuleSetInvalidation {
     }
 
     fn add_rule(&mut self, rule: &CssRule, environment: &MediaEnvironment) -> bool {
-        self.add_rule_in_context(rule, environment, None)
+        self.add_rule_in_context(rule, environment, None, None, false)
     }
 
     fn add_rule_in_context(
@@ -179,6 +180,8 @@ impl RuleSetInvalidation {
         rule: &CssRule,
         environment: &MediaEnvironment,
         parent: Option<&SelectorList<Impl>>,
+        scope_start: Option<&SelectorList<Impl>>,
+        in_scope: bool,
     ) -> bool {
         match rule {
             CssRule::Style(rule) => {
@@ -187,36 +190,72 @@ impl RuleSetInvalidation {
                 selectors
                     .slice()
                     .iter()
-                    .all(|selector| self.add_selector(selector))
-                    && rule
-                        .rules
-                        .iter()
-                        .all(|child| self.add_rule_in_context(child, environment, Some(selectors)))
+                    .all(|selector| self.add_selector_in_scope(selector, scope_start, in_scope))
+                    && rule.rules.iter().all(|child| {
+                        self.add_rule_in_context(
+                            child,
+                            environment,
+                            Some(selectors),
+                            scope_start,
+                            in_scope,
+                        )
+                    })
             }
-            CssRule::NestedDeclarations(_) => parent.is_none_or(|parent| {
-                parent
+            CssRule::NestedDeclarations(_) => match parent {
+                Some(parent) => parent
                     .slice()
                     .iter()
-                    .all(|selector| self.add_selector(selector))
-            }),
+                    .all(|selector| self.add_selector_in_scope(selector, scope_start, in_scope)),
+                None if in_scope => {
+                    // Bare declarations directly inside `@scope` match `:where(:scope)`:
+                    // invalidate via `<scope-start>` when explicit, or fall back to
+                    // full recalc for implicit `@scope`.
+                    let Some(start) = scope_start else {
+                        return false;
+                    };
+                    start
+                        .slice()
+                        .iter()
+                        .all(|sel| self.add_selector_inner(sel, false))
+                }
+                None => true,
+            },
             CssRule::Media(rule) => {
                 !rule.media.matches(environment)
-                    || rule
-                        .rules
-                        .iter()
-                        .all(|rule| self.add_rule_in_context(rule, environment, parent))
+                    || rule.rules.iter().all(|rule| {
+                        self.add_rule_in_context(rule, environment, parent, scope_start, in_scope)
+                    })
             }
             CssRule::Supports(rule) => {
                 !rule.supported
-                    || rule
-                        .rules
-                        .iter()
-                        .all(|rule| self.add_rule_in_context(rule, environment, parent))
+                    || rule.rules.iter().all(|rule| {
+                        self.add_rule_in_context(rule, environment, parent, scope_start, in_scope)
+                    })
             }
-            CssRule::Container(rule) => rule
-                .rules
-                .iter()
-                .all(|rule| self.add_rule_in_context(rule, environment, parent)),
+            CssRule::Container(rule) => rule.rules.iter().all(|rule| {
+                self.add_rule_in_context(rule, environment, parent, scope_start, in_scope)
+            }),
+            CssRule::Scope(scope) => {
+                let has_has = |list: &SelectorList<Impl>| {
+                    list.slice().iter().any(|sel| {
+                        sel.iter_raw_match_order()
+                            .any(|c| nests(c, |x| matches!(x, Component::Has(_))))
+                    })
+                };
+                if scope.start.as_ref().is_some_and(has_has)
+                    || scope.end.as_ref().is_some_and(has_has)
+                {
+                    return false;
+                }
+                let expanded_start = scope.start.as_ref().map(|start| match parent {
+                    Some(parent) => start.replace_parent_selector(parent),
+                    None => start.clone(),
+                });
+                let child_start = expanded_start.as_ref().or(scope_start);
+                scope.rules.iter().all(|child| {
+                    self.add_rule_in_context(child, environment, None, child_start, true)
+                })
+            }
             // Anonymous `@layer { ... }` blocks and `@layer a, b;` statements
             // may shift the cascade order of unchanged rules in other sheets:
             // conservatively style everything again. Named `@layer foo { ... }`
@@ -224,10 +263,9 @@ impl RuleSetInvalidation {
             // changes are caught separately by `CascadeLayerMap` comparison).
             CssRule::LayerBlock(rule) => {
                 rule.name.is_some()
-                    && rule
-                        .rules
-                        .iter()
-                        .all(|rule| self.add_rule_in_context(rule, environment, parent))
+                    && rule.rules.iter().all(|rule| {
+                        self.add_rule_in_context(rule, environment, parent, scope_start, in_scope)
+                    })
             }
             CssRule::LayerStatement(_) => false,
             // What an animation-name, font-family, or registered custom
@@ -239,8 +277,71 @@ impl RuleSetInvalidation {
         }
     }
 
+    /// Adds a selector that may live inside `@scope`: tries subject/ancestor
+    /// extraction first, and if the selector has no own features (e.g. `:scope`
+    /// or `*`), falls back to invalidating `<scope-start>` subtrees.
+    fn add_selector_in_scope(
+        &mut self,
+        selector: &Selector<Impl>,
+        scope_start: Option<&SelectorList<Impl>>,
+        in_scope: bool,
+    ) -> bool {
+        if self.add_selector_inner(selector, !in_scope) {
+            return true;
+        }
+        if !in_scope {
+            return false;
+        }
+        let Some(start) = scope_start else {
+            return false;
+        };
+        start
+            .slice()
+            .iter()
+            .all(|start_sel| self.add_scope_start_subtree(start_sel))
+    }
+
+    /// Invalidates the subtrees rooted at elements matching `start_sel` (used
+    /// when a scoped rule's own selector is universal or `:scope`-only).
+    fn add_scope_start_subtree(&mut self, start_sel: &Selector<Impl>) -> bool {
+        if css::rule_set::subject_has_host(start_sel) {
+            self.host = true;
+            // Descendants inside a `:host`-rooted scope can be any element in
+            // the shadow tree, so conservatively restyle the tree scope.
+            return false;
+        }
+        let mut compounds: Vec<Vec<&Component<Impl>>> = vec![Vec::new()];
+        let mut combinators = Vec::new();
+        for component in start_sel.iter_raw_match_order() {
+            match component {
+                Component::Combinator(Combinator::PseudoElement) => {}
+                Component::Combinator(combinator) => {
+                    combinators.push(*combinator);
+                    compounds.push(Vec::new());
+                }
+                component => compounds.last_mut().expect("one").push(component),
+            }
+        }
+        if !combinators.iter().all(|combinator| {
+            matches!(
+                combinator,
+                Combinator::Descendant
+                    | Combinator::Child
+                    | Combinator::NextSibling
+                    | Combinator::LaterSibling
+            )
+        }) {
+            return false;
+        }
+        if let Some(features) = InvalidationFeatures::of_compound(&compounds[0]) {
+            self.subtree.add(&features);
+            return true;
+        }
+        false
+    }
+
     /// Adds what finds the elements `selector` may match; false if any may.
-    fn add_selector(&mut self, selector: &Selector<Impl>) -> bool {
+    fn add_selector_inner(&mut self, selector: &Selector<Impl>, record_debug: bool) -> bool {
         // What matches it depends on its elements' descendants or later
         // siblings, which no set here says.
         if selector
@@ -273,7 +374,11 @@ impl RuleSetInvalidation {
             self.host = true;
         }
         #[cfg(debug_assertions)]
-        self.selectors.push(selector.clone());
+        if record_debug {
+            self.selectors.push(selector.clone());
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = record_debug;
         // Its compounds in match order (the subject's first, `::before`'s
         // with its element's), and the combinator right of each other.
         let mut compounds: Vec<Vec<&Component<Impl>>> = vec![Vec::new()];
@@ -436,11 +541,13 @@ impl RuleSetInvalidation {
 }
 
 /// One of the document's sheets, old or new, as a change compares them:
-/// its rules if its condition holds (`None` if not), and whether it is one
-/// of those both have.
+/// its rules if its condition holds (`None` if not), whether it is one
+/// of those both have, and its implicit `@scope` scoping root so moving a
+/// `<style>` with an identical `Arc<StyleSheetContents>` does not cancel out.
 pub(crate) struct ScopeSheetRules<'a> {
     pub(crate) rules: Option<&'a [CssRule]>,
     pub(crate) kept: bool,
+    pub(crate) scope_root: ImplicitScopeRoot<dom::NodeId>,
 }
 
 /// The address of `rule`'s own `Arc`: the same rule in two sheets' rules
@@ -452,6 +559,7 @@ fn address(rule: &CssRule) -> *const () {
         CssRule::Media(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Supports(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Container(rule) => Arc::as_ptr(rule).cast(),
+        CssRule::Scope(rule) => Arc::as_ptr(rule).cast(),
         CssRule::LayerBlock(rule) => Arc::as_ptr(rule).cast(),
         CssRule::LayerStatement(rule) => Arc::as_ptr(rule).cast(),
         CssRule::Keyframes(rule) => Arc::as_ptr(rule).cast(),
@@ -471,9 +579,12 @@ pub(crate) fn changed_rules<'a>(
     old: &[ScopeSheetRules<'a>],
     new: &[ScopeSheetRules<'a>],
 ) -> Option<Vec<&'a CssRule>> {
+    type RuleKey = (*const (), ImplicitScopeRoot<dom::NodeId>);
     // Each side's rules of the sheets that went or came, with how many kept
-    // sheets come before theirs.
-    fn changed<'a>(sheets: &[ScopeSheetRules<'a>]) -> Vec<(usize, &'a CssRule)> {
+    // sheets come before theirs and their implicit scoping root.
+    fn changed<'a>(
+        sheets: &[ScopeSheetRules<'a>],
+    ) -> Vec<(usize, ImplicitScopeRoot<dom::NodeId>, &'a CssRule)> {
         let mut kept = 0;
         let mut rules = Vec::new();
         for sheet in sheets {
@@ -483,34 +594,36 @@ pub(crate) fn changed_rules<'a>(
                     kept += 1;
                 }
             } else if let Some(sheet_rules) = sheet.rules {
-                rules.extend(sheet_rules.iter().map(|rule| (kept, rule)));
+                let root = sheet.scope_root;
+                rules.extend(sheet_rules.iter().map(|rule| (kept, root, rule)));
             }
         }
         rules
     }
     let (went, came) = (changed(old), changed(new));
-    // Each address once on a side: one twice isn't taken as the same rule.
-    let once = |rules: &[(usize, &'a CssRule)]| {
-        let mut count: FxHashMap<*const (), (usize, usize)> = FxHashMap::default();
-        for (index, (place, rule)) in rules.iter().enumerate() {
+    // Each `(address, scope_root)` once on a side: one twice isn't taken as the
+    // same rule, and a rule whose implicit scoping root moved never cancels out.
+    let once = |rules: &[(usize, ImplicitScopeRoot<dom::NodeId>, &'a CssRule)]| {
+        let mut count: FxHashMap<RuleKey, (usize, usize)> = FxHashMap::default();
+        for (index, (place, root, rule)) in rules.iter().enumerate() {
             count
-                .entry(address(rule))
+                .entry((address(rule), *root))
                 .and_modify(|entry| entry.1 = usize::MAX)
                 .or_insert((*place, index));
         }
         count
     };
     let (old_rules, new_rules) = (once(&went), once(&came));
-    let both = |address: *const ()| {
-        let (old_place, old_index) = *old_rules.get(&address)?;
-        let (new_place, new_index) = *new_rules.get(&address)?;
+    let both = |key: RuleKey| {
+        let (old_place, old_index) = *old_rules.get(&key)?;
+        let (new_place, new_index) = *new_rules.get(&key)?;
         (old_index != usize::MAX && new_index != usize::MAX)
             .then_some((old_place, old_index, new_place))
     };
     // In the same place, and the same order, as before.
     let mut last = None;
-    for (_, rule) in &came {
-        if let Some((old_place, old_index, new_place)) = both(address(rule)) {
+    for (_, root, rule) in &came {
+        if let Some((old_place, old_index, new_place)) = both((address(rule), *root)) {
             if old_place != new_place || last.is_some_and(|last| last > old_index) {
                 return None;
             }
@@ -520,8 +633,8 @@ pub(crate) fn changed_rules<'a>(
     Some(
         went.iter()
             .chain(&came)
-            .filter(|(_, rule)| both(address(rule)).is_none())
-            .map(|(_, rule)| *rule)
+            .filter(|(_, root, rule)| both((address(rule), *root)).is_none())
+            .map(|(_, _, rule)| *rule)
             .collect(),
     )
 }
@@ -539,6 +652,7 @@ mod tests {
         ScopeSheetRules {
             rules: Some(rules),
             kept,
+            scope_root: ImplicitScopeRoot::None,
         }
     }
 
@@ -596,11 +710,28 @@ mod tests {
             names(changed_rules(
                 &[ScopeSheetRules {
                     rules: None,
-                    kept: false
+                    kept: false,
+                    scope_root: ImplicitScopeRoot::None,
                 }],
                 &[sheet(&a, false)],
             )),
             Some(vec!["a".to_owned()])
+        );
+        // Same rule Arc with a moved implicit scoping root does not cancel out.
+        assert_eq!(
+            names(changed_rules(
+                &[ScopeSheetRules {
+                    rules: Some(&a),
+                    kept: false,
+                    scope_root: ImplicitScopeRoot::Node(dom::NodeId::from_raw(1)),
+                }],
+                &[ScopeSheetRules {
+                    rules: Some(&a),
+                    kept: false,
+                    scope_root: ImplicitScopeRoot::Node(dom::NodeId::from_raw(2)),
+                }],
+            )),
+            Some(vec!["a".to_owned(), "a".to_owned()])
         );
     }
 

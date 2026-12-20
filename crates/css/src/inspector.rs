@@ -35,6 +35,7 @@ pub enum SourceRuleKind {
     Media,
     Supports,
     Container,
+    Scope,
     LayerBlock,
     LayerStatement,
     Keyframes,
@@ -194,7 +195,7 @@ pub fn declarations_for_inspector(text: &str, block: Range<usize>) -> Vec<Source
             break;
         };
         let range = start..after;
-        // Skip dropped nested rules / unsupported at-rules (e.g. `@scope {}`)
+        // Skip dropped nested rules / unsupported at-rules (e.g. `@unknown {}`)
         // that landed inside a style rule's leading declaration slice so they
         // aren't misreported as malformed property declarations. Valid custom
         // properties containing `{}` (e.g. `--x: { a };`) have `result.is_ok()`.
@@ -480,5 +481,39 @@ mod tests {
         assert_eq!(media_decls.len(), 1, "{media_decls:?}");
         assert_eq!(media_decls[0].name, "z-index");
         assert_eq!(media_decls[0].value, "2");
+    }
+
+    #[test]
+    fn scope_rules_keep_index_parity_and_ranges() {
+        let text = "@scope (.a) to (.b) { color: red; .c { opacity: 0.5; } @layer x, y; @scope { z-index: 2; } }";
+        let rules = rules_for_inspector(text);
+        let contents = crate::StyleSheetContents::parse(text, None);
+        assert_eq!(rules.len(), 1);
+        let scope = &rules[0];
+        assert_eq!(scope.kind, SourceRuleKind::Scope);
+        assert_eq!(at(text, &scope.prelude), "(.a) to (.b)");
+        let ast_children = contents.rules()[0].child_rules().unwrap();
+        assert_eq!(scope.rules.len(), ast_children.len());
+        assert_eq!(
+            scope.rules.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            [
+                SourceRuleKind::NestedDeclarations,
+                SourceRuleKind::Style,
+                SourceRuleKind::LayerStatement,
+                SourceRuleKind::Scope,
+            ]
+        );
+        let decls = declarations_for_inspector(text, scope.rules[0].block.clone());
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0].name, "color");
+        assert_eq!(decls[0].value, "red");
+        assert_eq!(at(text, &scope.rules[1].prelude), ".c");
+        assert_eq!(at(text, &scope.rules[2].prelude), "x, y");
+        assert_eq!(at(text, &scope.rules[3].prelude), "");
+        assert_eq!(scope.rules[3].rules.len(), 1);
+        assert_eq!(
+            scope.rules[3].rules[0].kind,
+            SourceRuleKind::NestedDeclarations
+        );
     }
 }

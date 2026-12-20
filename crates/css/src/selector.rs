@@ -698,6 +698,13 @@ pub fn parse_nested_selector_list(text: &str) -> Option<SelectorList<Impl>> {
     parse_selector_list_relative(text, ParseRelative::ForNesting)
 }
 
+/// A selector list as a style rule directly inside `@scope` takes it: accepts
+/// relative selectors and prepends an implicit `:scope` descendant combinator
+/// where absent (`ParseRelative::ForScope`, CSSWG #10196).
+pub fn parse_scoped_selector_list(text: &str) -> Option<SelectorList<Impl>> {
+    parse_selector_list_relative(text, ParseRelative::ForScope)
+}
+
 fn parse_selector_list_relative(text: &str, relative: ParseRelative) -> Option<SelectorList<Impl>> {
     let mut input = ParserInput::new(text);
     let mut parser = Parser::new(&mut input);
@@ -716,7 +723,8 @@ pub fn parse_list<'i>(
 }
 
 /// A selector list parsed under `relative` (`ParseRelative::No` at top level,
-/// `ParseRelative::ForNesting` inside a style rule) and [`check_list`]ed.
+/// `ParseRelative::ForNesting` inside a style rule, `ParseRelative::ForScope`
+/// inside `@scope`) and [`check_list`]ed.
 pub fn parse_list_relative<'i>(
     parser: &SelectorParser,
     input: &mut Parser<'i, '_>,
@@ -728,6 +736,41 @@ pub fn parse_list_relative<'i>(
         return Err(location.new_custom_error(SelectorParseErrorKind::InvalidState));
     }
     Ok(list)
+}
+
+/// Parses an unforgiving `<scope-start>` or `<scope-end>` selector list
+/// (CSSWG #10042), rejecting empty lists and any pseudo-elements (`::before`,
+/// `::slotted()`, etc.).
+pub fn parse_scope_prelude_list<'i>(
+    parser: &SelectorParser,
+    input: &mut Parser<'i, '_>,
+    relative: ParseRelative,
+) -> Result<SelectorList<Impl>, cssparser::ParseError<'i, SelectorParseErrorKind<'i>>> {
+    let location = input.current_source_location();
+    let list = parse_list_relative(parser, input, relative)?;
+    if list_has_pseudo_element(&list) {
+        return Err(location.new_custom_error(SelectorParseErrorKind::InvalidState));
+    }
+    Ok(list)
+}
+
+/// Whether any selector in `list` contains a pseudo-element or `::slotted()`,
+/// which are forbidden in `@scope` `<scope-start>` and `<scope-end>` preludes.
+fn list_has_pseudo_element(list: &SelectorList<Impl>) -> bool {
+    list.slice().iter().any(selector_has_pseudo_element)
+}
+
+fn selector_has_pseudo_element(selector: &selectors::parser::Selector<Impl>) -> bool {
+    selector
+        .iter_raw_match_order()
+        .any(|component| match component {
+            Component::PseudoElement(_) | Component::Slotted(_) | Component::Part(_) => true,
+            Component::Is(inner) | Component::Where(inner) | Component::Negation(inner) => {
+                list_has_pseudo_element(inner)
+            }
+            Component::Host(Some(inner)) => selector_has_pseudo_element(inner),
+            _ => false,
+        })
 }
 
 /// What `selectors` takes but Chrome doesn't: a pseudo-class after

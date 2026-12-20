@@ -1072,3 +1072,107 @@ fn at_property_web_animations_keyframe_names_and_commit_styles() {
         "2|10px|30px|1000",
     )]);
 }
+
+#[test]
+fn css_scope_rule_cssom_and_nesting_contexts() {
+    let mut env = Page::new();
+    env.check(&[
+        (
+            "var sheet = new CSSStyleSheet(); \
+             sheet.replaceSync(\
+               '@scope {} \
+                @scope (.a) {} \
+                @scope (.a) to (.b) { div { display: block; } } \
+                @scope to (.b) {}'\
+             ); \
+             var r0 = sheet.cssRules[0]; \
+             var r1 = sheet.cssRules[1]; \
+             var r2 = sheet.cssRules[2]; \
+             var r3 = sheet.cssRules[3]; \
+             [String(r0), r0 instanceof CSSScopeRule, r0 instanceof CSSGroupingRule, \
+              r0 instanceof CSSConditionRule, r0 instanceof CSSRule, r0.type, \
+              Object.getPrototypeOf(CSSScopeRule.prototype) === CSSGroupingRule.prototype].join('|')",
+            "[object CSSScopeRule]|true|true|false|true|0|true",
+        ),
+        (
+            "[r0.start === null, r0.end === null, r0.cssText, \
+              r1.start, r1.end === null, r1.cssText, \
+              r2.start, r2.end, r2.cssText, \
+              r3.start === null, r3.end, r3.cssText].join('|')",
+            "true|true|@scope {\n}|.a|true|@scope (.a) {\n}|.a|.b|@scope (.a) to (.b) {\n  div { display: block; }\n}|true|.b|@scope to (.b) {\n}",
+        ),
+        // `at-scope-relative-syntax.html` combinations via `insertRule` and `selectorText`.
+        (
+            "function errName(fn) { try { fn(); return 'OK'; } catch (e) { return e.name; } } \
+             function chainInsert(prelude, inner) { \
+               var s = new CSSStyleSheet(); \
+               var cur = s; \
+               for (var i = 0; i < prelude.length; i++) { \
+                 var idx = cur.insertRule(prelude[i] + ' {}', 0); \
+                 cur = cur.cssRules[idx]; \
+               } \
+               cur.insertRule(inner + ' {}', 0); \
+               return cur.cssRules[0]; \
+             } \
+             var c1 = chainInsert(['@scope', '.nest'], '> .foo'); \
+             var c2 = chainInsert(['.nest', '@scope'], '> .foo'); \
+             var c3 = chainInsert(['@scope', '.nest', '@media screen'], '> .foo'); \
+             var c4 = chainInsert(['.nest', '@scope', '@media screen'], '> .foo'); \
+             c1.selectorText = '> .bar'; \
+             c2.selectorText = '> .bar'; \
+             [c1.selectorText, c2.selectorText, c3.selectorText, c4.selectorText].join('|')",
+            "& > .bar|> .bar|& > .foo|> .foo",
+        ),
+        // Top-level `@scope` allows declarations, `@layer a, b;`, `@keyframes`, `@font-face`, `@property`,
+        // while style-rule-nested `@scope` rejects statement `@layer` and name-defining at-rules.
+        (
+            "var topS = new CSSStyleSheet(); \
+             topS.replaceSync('@scope (.a) {} .outer { @scope (.b) {} }'); \
+             var topScope = topS.cssRules[0]; \
+             var nestedScope = topS.cssRules[1].cssRules[0]; \
+             topScope.insertRule('color: green', 0); \
+             topScope.insertRule('@layer base, theme;', 1); \
+             topScope.insertRule('@keyframes k { from { opacity: 0; } }', 2); \
+             topScope.insertRule('@font-face { font-family: F; src: url(f.woff2); }', 3); \
+             topScope.insertRule('@property --p { syntax: \"*\"; inherits: false; }', 4); \
+             nestedScope.insertRule('color: blue', 0); \
+             [topScope.cssRules[0] instanceof CSSNestedDeclarations, \
+              topScope.cssRules[1] instanceof CSSLayerStatementRule, \
+              topScope.cssRules[2] instanceof CSSKeyframesRule, \
+              topScope.cssRules[3] instanceof CSSFontFaceRule, \
+              topScope.cssRules[4] instanceof CSSPropertyRule, \
+              topScope.cssRules[0].parentRule === topScope, \
+              nestedScope.cssRules[0] instanceof CSSNestedDeclarations, \
+              errName(() => topScope.insertRule('@import url(\"a.css\");', 0)), \
+              errName(() => nestedScope.insertRule('@layer a, b;', 0)), \
+              errName(() => nestedScope.insertRule('@keyframes k {}', 0)), \
+              errName(() => nestedScope.insertRule('@font-face {}', 0)), \
+              errName(() => nestedScope.insertRule('@property --x { syntax: \"*\"; inherits: false; }', 0))].join('|')",
+            "true|true|true|true|true|true|true|HierarchyRequestError|HierarchyRequestError|HierarchyRequestError|HierarchyRequestError|HierarchyRequestError",
+        ),
+        (
+            "topScope.deleteRule(4); topScope.cssRules.length",
+            "4",
+        ),
+    ]);
+
+    // `CSSScopeRule` JS wrapper survives GC with expandos intact.
+    let mut gc_env = Env::window("about:blank");
+    gc_env.eval(
+        "var sheet = new CSSStyleSheet(); \
+         sheet.replaceSync('@scope (.a) to (.b) { .c { color: red; } }'); \
+         var rule = sheet.cssRules[0]; \
+         rule.mark = 'kept'; \
+         rule.cssRules[0].mark = 'child'; 0",
+    );
+    gc_env.full_gc();
+    gc_env.full_gc();
+    check(
+        &mut gc_env,
+        &[(
+            "[sheet.cssRules[0].mark, sheet.cssRules[0].start, sheet.cssRules[0].end, \
+              sheet.cssRules[0].cssRules[0].mark].join('|')",
+            "kept|.a|.b|child",
+        )],
+    );
+}

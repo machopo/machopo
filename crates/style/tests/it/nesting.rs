@@ -148,7 +148,7 @@ fn nesting_invalidation_selector_text_large_sheet_and_explain() {
             .css_rule(outer_rule)
             .as_style()
             .unwrap()
-            .with_selector_text_in_context(".b", false)
+            .with_selector_text_in_context(".b", css::ScopeContext::None)
             .unwrap();
         cx.set_css_rule(outer_rule, css::CssRule::Style(Arc::new(renamed)));
     });
@@ -171,7 +171,7 @@ fn nesting_invalidation_selector_text_large_sheet_and_explain() {
             .css_rule(child_rule)
             .as_style()
             .unwrap()
-            .with_selector_text_in_context("span", true)
+            .with_selector_text_in_context("span", css::ScopeContext::StyleRule)
             .unwrap();
         assert_eq!(renamed.selector_text(), "& span");
         cx.set_css_rule(child_rule, css::CssRule::Style(Arc::new(renamed)));
@@ -198,10 +198,10 @@ fn nesting_invalidation_selector_text_large_sheet_and_explain() {
         .collect();
     assert_eq!(author.len(), 2);
     assert!(author[0].nested_declarations.is_none());
-    assert_eq!(author[0].rule.selector_text(), ".b");
+    assert_eq!(author[0].selector_text(), ".b");
     assert_eq!(author[0].matching_selectors, vec![0]);
     assert!(author[1].nested_declarations.is_some());
-    assert_eq!(author[1].rule.selector_text(), ".b");
+    assert_eq!(author[1].selector_text(), ".b");
     assert_eq!(author[1].matching_selectors, vec![0]);
     drop(page);
 

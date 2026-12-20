@@ -424,3 +424,132 @@ fn urls_set_resolve_against_the_document() {
         "10px"
     );
 }
+
+#[test]
+fn css_scope_rule_cssom_nesting_contexts() {
+    let mut dom = TestDom::new();
+    let sheet = Rc::new(dom.mutate(|cx| {
+        let doc = cx.create_document(true);
+        let sheet = cx.create_style_sheet(
+            doc,
+            std::sync::Arc::new(css::StyleSheetContents::parse("", None)),
+            "",
+            false,
+        );
+        cx.root_object(dom::ObjectRef::CssStyleSheet(sheet))
+    }));
+    call_on(
+        &mut dom,
+        This::Object(sheet.clone()),
+        "CSSStyleSheet",
+        "replaceSync",
+        MemberKind::Method,
+        &[Arg::Str(
+            "@scope (.a) to (.b) { .x {} } .outer { @scope (.c) { .y {} } }",
+        )],
+    )
+    .0
+    .unwrap();
+    let (top_scope, top_child, nested_scope, nested_child) = dom.mutate(|cx| {
+        let dom::ObjectRef::CssStyleSheet(s) = sheet.get(cx.gc) else {
+            unreachable!();
+        };
+        let ts = cx.rule_at(dom::RuleParent::Sheet(s), 0).unwrap();
+        let tc = cx.rule_at(dom::RuleParent::Rule(ts), 0).unwrap();
+        let outer = cx.rule_at(dom::RuleParent::Sheet(s), 1).unwrap();
+        let ns = cx.rule_at(dom::RuleParent::Rule(outer), 0).unwrap();
+        let nc = cx.rule_at(dom::RuleParent::Rule(ns), 0).unwrap();
+        (
+            Rc::new(cx.root_object(dom::ObjectRef::CssRule(ts))),
+            Rc::new(cx.root_object(dom::ObjectRef::CssRule(tc))),
+            Rc::new(cx.root_object(dom::ObjectRef::CssRule(ns))),
+            Rc::new(cx.root_object(dom::ObjectRef::CssRule(nc))),
+        )
+    });
+
+    // `CSSScopeRule.start` / `end` getters.
+    assert_eq!(
+        call_on(
+            &mut dom,
+            This::Object(top_scope.clone()),
+            "CSSScopeRule",
+            "start",
+            MemberKind::Getter,
+            &[],
+        )
+        .0
+        .unwrap()
+        .string()
+        .to_string(),
+        ".a"
+    );
+    assert_eq!(
+        call_on(
+            &mut dom,
+            This::Object(top_scope.clone()),
+            "CSSScopeRule",
+            "end",
+            MemberKind::Getter,
+            &[],
+        )
+        .0
+        .unwrap()
+        .string()
+        .to_string(),
+        ".b"
+    );
+
+    // `CSSStyleRule.selectorText` inside `@scope` parses under `ScopeContext::Scope` (no `&` prepended).
+    for child in [&top_child, &nested_child] {
+        call_on(
+            &mut dom,
+            This::Object(child.clone()),
+            "CSSStyleRule",
+            "selectorText",
+            MemberKind::Setter,
+            &[Arg::Str("> .bar")],
+        )
+        .0
+        .unwrap();
+        let text = call_on(
+            &mut dom,
+            This::Object(child.clone()),
+            "CSSStyleRule",
+            "selectorText",
+            MemberKind::Getter,
+            &[],
+        )
+        .0
+        .unwrap()
+        .string()
+        .to_string();
+        assert_eq!(text, "> .bar");
+    }
+
+    // `insertRule('@layer a, b;')` succeeds in top-level `@scope`, fails with
+    // `HierarchyRequestError` in style-rule-nested `@scope`.
+    call_on(
+        &mut dom,
+        This::Object(top_scope.clone()),
+        "CSSGroupingRule",
+        "insertRule",
+        MemberKind::Method,
+        &[Arg::Str("@layer a, b;"), Arg::Number(0.0)],
+    )
+    .0
+    .unwrap();
+    let nested_err = call_on(
+        &mut dom,
+        This::Object(nested_scope.clone()),
+        "CSSGroupingRule",
+        "insertRule",
+        MemberKind::Method,
+        &[Arg::Str("@layer a, b;"), Arg::Number(0.0)],
+    )
+    .0
+    .unwrap_err();
+    assert!(
+        format!("{nested_err:?}").contains("HierarchyRequest"),
+        "expected HierarchyRequestError, got {nested_err:?}"
+    );
+}

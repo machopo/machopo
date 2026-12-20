@@ -574,6 +574,7 @@ impl SelectorQuery {
             current_host: None,
             featureless: false,
             scope_element: scope.map(DomMatchElement::node_id_addr),
+            in_scope_prelude: false,
             relative_anchor: None,
             nesting_level: 0,
             subject_id: None,

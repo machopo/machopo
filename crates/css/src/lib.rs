@@ -104,8 +104,8 @@ pub use crate::property_set::{
 };
 pub use crate::stylesheet::{
     ContainerRule, CssRule, InsertRuleError, KeyframeRule, KeyframesRule, LayerBlockRule,
-    LayerName, LayerStatementRule, MediaRule, NestedDeclarationsRule, StyleRule,
-    StyleSheetContents, SupportsRule, parse_key_text,
+    LayerName, LayerStatementRule, MediaRule, NestedDeclarationsRule, NestingContext, ScopeContext,
+    ScopeRule, StyleRule, StyleSheetContents, SupportsRule, parse_key_text,
 };
 pub use crate::svg::{parse_d_attribute, path_from_string};
 pub use crate::values::{

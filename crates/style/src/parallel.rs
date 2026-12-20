@@ -37,6 +37,7 @@ use crate::matcher::{
 use crate::rule_index::{
     BucketProbe, ElementKeys, HotEntry, RuleIndex, attr_bloom_bits, attr_key_bit,
 };
+use crate::scope::{ImplicitScopeRoot, ScopeFrame};
 use crate::{Mode, ScopedIndex, TARGETS, Target, form_control, target_index};
 
 /// Default minimum dirty-element count under a light-DOM container required to
@@ -197,8 +198,9 @@ struct WorkerScratch {
     mpc_l1: MatchedPropertiesCache,
     pres_l1: style_resolver::PresentationAttributeCache<NameId>,
     whole_l1: WholeElementPresentationCache,
-    matched_multi: Vec<(u8, u32, u32)>,
+    matched_multi: Vec<(u8, u32, u32, u16)>,
     match_caches: MatchCaches<u32>,
+    scope_frame: ScopeFrame<u32>,
     matched: usize,
     touched: bool,
 }
@@ -213,6 +215,7 @@ impl WorkerScratch {
             whole_l1: WholeElementPresentationCache::with_sets(L1_WHOLE_SETS),
             matched_multi: Vec::new(),
             match_caches: MatchCaches::default(),
+            scope_frame: ScopeFrame::default(),
             matched: 0,
             touched: false,
         }
@@ -261,6 +264,8 @@ impl WorkerScratch {
                 self.matched_multi.shrink_to(MAX_RETAINED_MATCHED_MULTI);
             }
             self.match_caches.clear();
+            self.scope_frame.clear();
+            self.scope_frame.shrink_if_large();
             self.matched = 0;
             self.touched = false;
         }
@@ -1904,9 +1909,15 @@ fn push_node_record<'gc>(
 }
 
 /// One borrowed author rule index passed to rayon workers: its immutable
-/// `RuleIndex`, first rule cascade order offset, and optional TreeScope cascade
-/// layer map (`None` when the index declares no `@layer` rules).
-pub(crate) type ParallelAuthorIndex<'s> = (&'s RuleIndex, usize, Option<&'s [u16]>);
+/// `RuleIndex`, first rule cascade order offset, optional TreeScope cascade
+/// layer map (`None` when the index declares no `@layer` rules), and optional
+/// per-sheet implicit `@scope` root indices mapped into `FlatTree` space.
+pub(crate) type ParallelAuthorIndex<'s> = (
+    &'s RuleIndex,
+    usize,
+    Option<&'s [u16]>,
+    Option<&'s [ImplicitScopeRoot<u32>]>,
+);
 
 /// Immutable shared inputs read concurrently by all rayon style workers.
 pub(crate) struct ParallelShared<'s> {
@@ -2744,6 +2755,7 @@ fn style_single_node<'s>(
                     true,
                     CascadePriority::UNLAYERED_LAYER,
                     0,
+                    CascadePriority::UNSCOPED_PROXIMITY,
                     0,
                     inline_set,
                     BlockSource::Own,
@@ -3160,12 +3172,13 @@ fn collect_flat_rule_blocks<'t, 's>(
         Origin::UserAgent,
         0,
         None,
+        None,
         false,
         include_backdrop,
         &mut sink,
         matched_rules,
     );
-    for (index, first, layer_map) in shared.author {
+    for (index, first, layer_map, implicit_roots) in shared.author {
         match_flat_index(
             tree,
             shared,
@@ -3176,6 +3189,7 @@ fn collect_flat_rule_blocks<'t, 's>(
             Origin::Author,
             ua_rules.saturating_add(*first),
             *layer_map,
+            *implicit_roots,
             false,
             include_backdrop,
             &mut sink,
@@ -3213,11 +3227,12 @@ fn collect_flat_marker_blocks<'t, 's>(
             Origin::UserAgent,
             0,
             None,
+            None,
             &mut sink,
             marker_blocks,
         );
     }
-    for (index, first, layer_map) in shared.author {
+    for (index, first, layer_map, implicit_roots) in shared.author {
         if !index.marker.is_empty() {
             match_flat_marker_index(
                 tree,
@@ -3229,6 +3244,7 @@ fn collect_flat_marker_blocks<'t, 's>(
                 Origin::Author,
                 ua_rules.saturating_add(*first),
                 *layer_map,
+                *implicit_roots,
                 &mut sink,
                 marker_blocks,
             );
@@ -3242,7 +3258,7 @@ fn collect_flat_marker_blocks<'t, 's>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "parallel bucket matching threads index, keys, sink, and matched_rules buffers"
+    reason = "parallel bucket matching threads index, keys, scope roots, sink, and matched_rules buffers"
 )]
 fn match_flat_index<'t, 's>(
     tree: &'t FlatTree,
@@ -3254,6 +3270,7 @@ fn match_flat_index<'t, 's>(
     origin: Origin,
     first: usize,
     layer_map: Option<&'s [u16]>,
+    implicit_roots: Option<&'s [ImplicitScopeRoot<u32>]>,
     include_marker: bool,
     include_backdrop: bool,
     sink: &mut FlatSink<'t>,
@@ -3262,6 +3279,12 @@ fn match_flat_index<'t, 's>(
     let rules = index.set.rules();
     let is_quirks = shared.quirks;
     let flat_elem = FlatMatchElement::new(tree, idx);
+    let implicit_key = implicit_roots.map_or(0, |r| r.as_ptr().addr());
+    let resolve_implicit = |sheet_idx: u32| -> ImplicitScopeRoot<u32> {
+        implicit_roots
+            .and_then(|roots| roots.get(sheet_idx as usize).copied())
+            .unwrap_or(ImplicitScopeRoot::None)
+    };
     let mut match_ctx = MatchContext {
         is_html_document: shared.is_html_document,
         is_quirks,
@@ -3270,12 +3293,34 @@ fn match_flat_index<'t, 's>(
         current_host: None,
         featureless: false,
         scope_element: None,
+        in_scope_prelude: false,
         relative_anchor: None,
         nesting_level: 0,
         subject_id: Some(idx),
         subject_keys: Some(keys),
         caches: &mut scratch.match_caches,
     };
+
+    let scope_frame = &mut scratch.scope_frame;
+    if let Some(outer_scope_id) = index.set.single_outer_scope() {
+        let active = !scope_frame
+            .activations(
+                flat_elem,
+                0,
+                false,
+                index,
+                outer_scope_id,
+                implicit_key,
+                &resolve_implicit,
+                &mut match_ctx,
+                sink,
+                |_, _, _, _| unreachable!("parallel FlatTree requires compiled scope preludes"),
+            )
+            .is_empty();
+        if !active {
+            return;
+        }
+    }
 
     let bloom = &scratch.bloom;
     let matched_multi = &mut scratch.matched_multi;
@@ -3297,17 +3342,59 @@ fn match_flat_index<'t, 's>(
             }
             let cold = index.cold(hot);
             let target = TARGETS[usize::from(cold.target)];
-            let did_match = if let Some(covered_match) =
-                cold.eval_covered(keys, is_quirks, probe, |str_idx| {
-                    let expected = &index.bytecode.strings[str_idx as usize].text;
-                    tree.id_str(idx)
-                        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-                }) {
-                covered_match
+            let scope_id = index.set.rule_scope_id(cold.rule as usize);
+            let matched_proximity: Option<u16> = if scope_id == 0 {
+                let did_match = if let Some(covered_match) =
+                    cold.eval_covered(keys, is_quirks, probe, |str_idx| {
+                        let expected = &index.bytecode.strings[str_idx as usize].text;
+                        tree.id_str(idx)
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                    }) {
+                    covered_match
+                } else {
+                    debug_assert!(
+                        cold.has_bytecode(),
+                        "parallel FlatTree requires all selectors compiled to bytecode"
+                    );
+                    let (start, end) = cold.bytecode_range();
+                    let skip_first = cold.can_skip_first_op(probe, is_quirks);
+                    match_ctx.mode = match target {
+                        Target::Element => MatchMode::Normal,
+                        Target::Selection => MatchMode::Selection,
+                        Target::Pseudo(_) => MatchMode::ForStatelessPseudoElement,
+                    };
+                    match_ctx.scope_element = None;
+                    matched_count = matched_count.wrapping_add(1);
+                    match_compiled(
+                        &index.bytecode,
+                        start,
+                        end,
+                        skip_first,
+                        flat_elem,
+                        &mut match_ctx,
+                        sink,
+                    )
+                };
+                did_match.then_some(CascadePriority::UNSCOPED_PROXIMITY)
             } else {
+                let acts = scope_frame.activations(
+                    flat_elem,
+                    0,
+                    false,
+                    index,
+                    scope_id,
+                    implicit_key,
+                    &resolve_implicit,
+                    &mut match_ctx,
+                    sink,
+                    |_, _, _, _| unreachable!("parallel FlatTree requires compiled scope preludes"),
+                );
+                if acts.is_empty() {
+                    continue;
+                }
                 debug_assert!(
                     cold.has_bytecode(),
-                    "parallel FlatTree requires all selectors compiled to bytecode"
+                    "parallel FlatTree requires all scoped selectors compiled to bytecode"
                 );
                 let (start, end) = cold.bytecode_range();
                 let skip_first = cold.can_skip_first_op(probe, is_quirks);
@@ -3316,18 +3403,29 @@ fn match_flat_index<'t, 's>(
                     Target::Selection => MatchMode::Selection,
                     Target::Pseudo(_) => MatchMode::ForStatelessPseudoElement,
                 };
-                matched_count = matched_count.wrapping_add(1);
-                match_compiled(
-                    &index.bytecode,
-                    start,
-                    end,
-                    skip_first,
-                    flat_elem,
-                    &mut match_ctx,
-                    sink,
-                )
+                let mut found_prox = None;
+                for act in acts {
+                    match_ctx.scope_element = Some(act.root);
+                    matched_count = matched_count.wrapping_add(1);
+                    if match_compiled(
+                        &index.bytecode,
+                        start,
+                        end,
+                        skip_first,
+                        flat_elem,
+                        &mut match_ctx,
+                        sink,
+                    ) {
+                        found_prox = Some(CascadePriority::proximity(act.hops));
+                        break;
+                    }
+                }
+                match_ctx.scope_element = None;
+                found_prox
             };
-            if did_match && rules[cold.rule as usize].container_query == 0 {
+            if let Some(proximity) = matched_proximity
+                && rules[cold.rule as usize].container_query == 0
+            {
                 if !cold.is_multi_selector() {
                     let active = &rules[cold.rule as usize];
                     let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
@@ -3339,6 +3437,7 @@ fn match_flat_index<'t, 's>(
                         false,
                         layer_order,
                         cold.specificity,
+                        proximity,
                         first.saturating_add(cold.rule as usize),
                         &active.block,
                         BlockSource::Rule(&active.block),
@@ -3346,17 +3445,20 @@ fn match_flat_index<'t, 's>(
                 } else if !needs_merge {
                     if let Some(existing) = matched_multi
                         .iter_mut()
-                        .find(|(t, r, _)| *t == cold.target && *r == cold.rule)
+                        .find(|(t, r, _, _)| *t == cold.target && *r == cold.rule)
                     {
-                        existing.2 = existing.2.max(cold.specificity);
+                        if (cold.specificity, proximity) > (existing.2, existing.3) {
+                            existing.2 = cold.specificity;
+                            existing.3 = proximity;
+                        }
                     } else {
-                        matched_multi.push((cold.target, cold.rule, cold.specificity));
+                        matched_multi.push((cold.target, cold.rule, cold.specificity, proximity));
                         if matched_multi.len() > 16 {
                             needs_merge = true;
                         }
                     }
                 } else {
-                    matched_multi.push((cold.target, cold.rule, cold.specificity));
+                    matched_multi.push((cold.target, cold.rule, cold.specificity, proximity));
                 }
             }
         }
@@ -3388,7 +3490,7 @@ fn match_flat_index<'t, 's>(
 
     if !matched_multi.is_empty() {
         if needs_merge {
-            matched_multi.sort_unstable_by_key(|&(t, r, _)| (r, t));
+            matched_multi.sort_unstable_by_key(|&(t, r, _, _)| (r, t));
             let mut write = 0usize;
             for read in 0..matched_multi.len() {
                 let item = matched_multi[read];
@@ -3396,7 +3498,10 @@ fn match_flat_index<'t, 's>(
                     && matched_multi[prev_idx].0 == item.0
                     && matched_multi[prev_idx].1 == item.1
                 {
-                    matched_multi[prev_idx].2 = matched_multi[prev_idx].2.max(item.2);
+                    if (item.2, item.3) > (matched_multi[prev_idx].2, matched_multi[prev_idx].3) {
+                        matched_multi[prev_idx].2 = item.2;
+                        matched_multi[prev_idx].3 = item.3;
+                    }
                 } else {
                     matched_multi[write] = item;
                     write = write.saturating_add(1);
@@ -3404,7 +3509,7 @@ fn match_flat_index<'t, 's>(
             }
             matched_multi.truncate(write);
         }
-        for &(target_idx, rule_idx, specificity) in matched_multi.iter() {
+        for &(target_idx, rule_idx, specificity, proximity) in matched_multi.iter() {
             let target = TARGETS[usize::from(target_idx)];
             let active = &rules[rule_idx as usize];
             let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
@@ -3416,6 +3521,7 @@ fn match_flat_index<'t, 's>(
                 false,
                 layer_order,
                 specificity,
+                proximity,
                 first.saturating_add(rule_idx as usize),
                 &active.block,
                 BlockSource::Rule(&active.block),
@@ -3439,12 +3545,19 @@ fn match_flat_marker_index<'t, 's>(
     origin: Origin,
     first: usize,
     layer_map: Option<&'s [u16]>,
+    implicit_roots: Option<&'s [ImplicitScopeRoot<u32>]>,
     sink: &mut FlatSink<'t>,
     marker_blocks: &mut Vec<Block<'s>>,
 ) {
     let rules = index.set.rules();
     let is_quirks = shared.quirks;
     let flat_elem = FlatMatchElement::new(tree, idx);
+    let implicit_key = implicit_roots.map_or(0, |r| r.as_ptr().addr());
+    let resolve_implicit = |sheet_idx: u32| -> ImplicitScopeRoot<u32> {
+        implicit_roots
+            .and_then(|roots| roots.get(sheet_idx as usize).copied())
+            .unwrap_or(ImplicitScopeRoot::None)
+    };
     let mut match_ctx = MatchContext {
         is_html_document: shared.is_html_document,
         is_quirks,
@@ -3453,12 +3566,34 @@ fn match_flat_marker_index<'t, 's>(
         current_host: None,
         featureless: false,
         scope_element: None,
+        in_scope_prelude: false,
         relative_anchor: None,
         nesting_level: 0,
         subject_id: Some(idx),
         subject_keys: Some(keys),
         caches: &mut scratch.match_caches,
     };
+
+    let scope_frame = &mut scratch.scope_frame;
+    if let Some(outer_scope_id) = index.set.single_outer_scope() {
+        let active = !scope_frame
+            .activations(
+                flat_elem,
+                0,
+                false,
+                index,
+                outer_scope_id,
+                implicit_key,
+                &resolve_implicit,
+                &mut match_ctx,
+                sink,
+                |_, _, _, _| unreachable!("parallel FlatTree requires compiled scope preludes"),
+            )
+            .is_empty();
+        if !active {
+            return;
+        }
+    }
 
     let bloom = &scratch.bloom;
     let matched_multi = &mut scratch.matched_multi;
@@ -3478,31 +3613,78 @@ fn match_flat_marker_index<'t, 's>(
             continue;
         }
         let cold = index.cold(hot);
-        let did_match = if let Some(covered_match) =
-            cold.eval_covered(keys, is_quirks, BucketProbe::Other, |str_idx| {
-                let expected = &index.bytecode.strings[str_idx as usize].text;
-                tree.id_str(idx)
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-            }) {
-            covered_match
+        let scope_id = index.set.rule_scope_id(cold.rule as usize);
+        let matched_proximity: Option<u16> = if scope_id == 0 {
+            let did_match = if let Some(covered_match) =
+                cold.eval_covered(keys, is_quirks, BucketProbe::Other, |str_idx| {
+                    let expected = &index.bytecode.strings[str_idx as usize].text;
+                    tree.id_str(idx)
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                }) {
+                covered_match
+            } else {
+                debug_assert!(
+                    cold.has_bytecode(),
+                    "parallel FlatTree requires all marker selectors compiled to bytecode"
+                );
+                let (start, end) = cold.bytecode_range();
+                match_ctx.scope_element = None;
+                matched_count = matched_count.wrapping_add(1);
+                match_compiled(
+                    &index.bytecode,
+                    start,
+                    end,
+                    false,
+                    flat_elem,
+                    &mut match_ctx,
+                    sink,
+                )
+            };
+            did_match.then_some(CascadePriority::UNSCOPED_PROXIMITY)
         } else {
-            debug_assert!(
-                cold.has_bytecode(),
-                "parallel FlatTree requires all marker selectors compiled to bytecode"
-            );
-            let (start, end) = cold.bytecode_range();
-            matched_count = matched_count.wrapping_add(1);
-            match_compiled(
-                &index.bytecode,
-                start,
-                end,
-                false,
+            let acts = scope_frame.activations(
                 flat_elem,
+                0,
+                false,
+                index,
+                scope_id,
+                implicit_key,
+                &resolve_implicit,
                 &mut match_ctx,
                 sink,
-            )
+                |_, _, _, _| unreachable!("parallel FlatTree requires compiled scope preludes"),
+            );
+            if acts.is_empty() {
+                continue;
+            }
+            debug_assert!(
+                cold.has_bytecode(),
+                "parallel FlatTree requires all scoped marker selectors compiled to bytecode"
+            );
+            let (start, end) = cold.bytecode_range();
+            let mut found_prox = None;
+            for act in acts {
+                match_ctx.scope_element = Some(act.root);
+                matched_count = matched_count.wrapping_add(1);
+                if match_compiled(
+                    &index.bytecode,
+                    start,
+                    end,
+                    false,
+                    flat_elem,
+                    &mut match_ctx,
+                    sink,
+                ) {
+                    found_prox = Some(CascadePriority::proximity(act.hops));
+                    break;
+                }
+            }
+            match_ctx.scope_element = None;
+            found_prox
         };
-        if did_match && rules[cold.rule as usize].container_query == 0 {
+        if let Some(proximity) = matched_proximity
+            && rules[cold.rule as usize].container_query == 0
+        {
             if !cold.is_multi_selector() {
                 let active = &rules[cold.rule as usize];
                 let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
@@ -3513,6 +3695,7 @@ fn match_flat_marker_index<'t, 's>(
                     false,
                     layer_order,
                     cold.specificity,
+                    proximity,
                     first.saturating_add(cold.rule as usize),
                     &active.block,
                     BlockSource::Rule(&active.block),
@@ -3520,24 +3703,27 @@ fn match_flat_marker_index<'t, 's>(
             } else if !needs_merge {
                 if let Some(existing) = matched_multi
                     .iter_mut()
-                    .find(|(t, r, _)| *t == cold.target && *r == cold.rule)
+                    .find(|(t, r, _, _)| *t == cold.target && *r == cold.rule)
                 {
-                    existing.2 = existing.2.max(cold.specificity);
+                    if (cold.specificity, proximity) > (existing.2, existing.3) {
+                        existing.2 = cold.specificity;
+                        existing.3 = proximity;
+                    }
                 } else {
-                    matched_multi.push((cold.target, cold.rule, cold.specificity));
+                    matched_multi.push((cold.target, cold.rule, cold.specificity, proximity));
                     if matched_multi.len() > 16 {
                         needs_merge = true;
                     }
                 }
             } else {
-                matched_multi.push((cold.target, cold.rule, cold.specificity));
+                matched_multi.push((cold.target, cold.rule, cold.specificity, proximity));
             }
         }
     }
 
     if !matched_multi.is_empty() {
         if needs_merge {
-            matched_multi.sort_unstable_by_key(|&(t, r, _)| (r, t));
+            matched_multi.sort_unstable_by_key(|&(t, r, _, _)| (r, t));
             let mut write = 0usize;
             for read in 0..matched_multi.len() {
                 let item = matched_multi[read];
@@ -3545,7 +3731,10 @@ fn match_flat_marker_index<'t, 's>(
                     && matched_multi[prev_idx].0 == item.0
                     && matched_multi[prev_idx].1 == item.1
                 {
-                    matched_multi[prev_idx].2 = matched_multi[prev_idx].2.max(item.2);
+                    if (item.2, item.3) > (matched_multi[prev_idx].2, matched_multi[prev_idx].3) {
+                        matched_multi[prev_idx].2 = item.2;
+                        matched_multi[prev_idx].3 = item.3;
+                    }
                 } else {
                     matched_multi[write] = item;
                     write = write.saturating_add(1);
@@ -3553,7 +3742,7 @@ fn match_flat_marker_index<'t, 's>(
             }
             matched_multi.truncate(write);
         }
-        for &(_, rule_idx, specificity) in matched_multi.iter() {
+        for &(_, rule_idx, specificity, proximity) in matched_multi.iter() {
             let active = &rules[rule_idx as usize];
             let layer_order = CascadeLayerMap::map_layer(layer_map, active.local_layer);
             push_block(
@@ -3563,6 +3752,7 @@ fn match_flat_marker_index<'t, 's>(
                 false,
                 layer_order,
                 specificity,
+                proximity,
                 first.saturating_add(rule_idx as usize),
                 &active.block,
                 BlockSource::Rule(&active.block),

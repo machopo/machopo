@@ -1968,7 +1968,12 @@ mod tests {
         let style_sheet = StyleSheetContents::parse(".a {}", None);
         assert_eq!(
             style_sheet.rules()[0]
-                .insert_rule_in_context("@font-face { font-family: N; }", 0, true, None)
+                .insert_rule_in_context(
+                    "@font-face { font-family: N; }",
+                    0,
+                    crate::NestingContext::STYLE_RULE,
+                    None
+                )
                 .err(),
             Some(InsertRuleError::HierarchyRequest)
         );

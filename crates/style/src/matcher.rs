@@ -270,6 +270,10 @@ pub(crate) struct MatchContext<'a, 'gc, Id: Copy + Eq + std::hash::Hash> {
     pub(crate) current_host: Option<Id>,
     pub(crate) featureless: bool,
     pub(crate) scope_element: Option<Id>,
+    /// True while evaluating an `@scope` `<scope-start>` or `<scope-end>`
+    /// prelude selector: marks `:has()` anchors as non-subject so subtree
+    /// invalidation runs when the `:has()` target changes.
+    pub(crate) in_scope_prelude: bool,
     pub(crate) relative_anchor: Option<Id>,
     pub(crate) nesting_level: u32,
     /// Optional subject element precomputed keys (avoiding re-reading subject
@@ -696,6 +700,27 @@ impl BytecodeStore {
         list_idx
     }
 
+    /// Compiles an `@scope` `<scope-start>` or `<scope-end>` selector list
+    /// into a contiguous slice of `sub_selectors`, returning `None` if any
+    /// selector overflows the `u16` bytecode length (signaling fallback to
+    /// `selectors::matching`).
+    pub(crate) fn compile_scope_selector_list(
+        &mut self,
+        selectors: &[Selector<Impl>],
+        serial: u32,
+        intern: &mut impl FnMut(&str) -> usize,
+    ) -> Option<(u32, u16)> {
+        let mut ranges = smallvec::SmallVec::<[(u32, u16); 4]>::with_capacity(selectors.len());
+        for sel in selectors {
+            let range = self.compile_selector(sel, serial, false, BucketKeyHint::None, intern)?;
+            ranges.push((range.start, range.len));
+        }
+        let sub_start = u32::try_from(self.sub_selectors.len()).ok()?;
+        let sub_len = u16::try_from(ranges.len()).ok()?;
+        self.sub_selectors.extend_from_slice(&ranges);
+        Some((sub_start, sub_len))
+    }
+
     fn compile_component(
         &mut self,
         component: &Component<Impl>,
@@ -994,6 +1019,29 @@ pub(crate) fn match_compiled<E: MatchElement, S: MatchSink<E>>(
         start
     };
     match_complex(store, pos, end, element, ctx, sink, true) == ComplexResult::Matched
+}
+
+/// Evaluates a compiled selector list stored at
+/// `store.sub_selectors[sub_start..sub_start + sub_len]` against `element`.
+#[inline]
+pub(crate) fn match_compiled_list<E: MatchElement, S: MatchSink<E>>(
+    store: &BytecodeStore,
+    sub_start: u32,
+    sub_len: u16,
+    element: E,
+    ctx: &mut MatchContext<'_, '_, E::Id>,
+    sink: &mut S,
+) -> bool {
+    for offset in 0..usize::from(sub_len) {
+        let (s_start, s_len) = store.sub_selectors[(sub_start as usize).saturating_add(offset)];
+        let s_end = (s_start as usize).saturating_add(usize::from(s_len));
+        if match_complex(store, s_start as usize, s_end, element, ctx, sink, true)
+            == ComplexResult::Matched
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Core right-to-left complex selector evaluator over `store.ops[pos..end]`.
@@ -1845,11 +1893,27 @@ fn match_nth_inner<E: MatchElement, S: MatchSink<E>>(
 
     let store_addr = std::ptr::from_ref(store).addr();
     let index = if has_selectors {
-        let key = (element.id(), store_addr, selectors_list, is_from_end);
-        if let Some(&cached) = ctx.caches.nth_of_index.get(&key) {
-            cached
+        if ctx.scope_element.is_none() {
+            let key = (element.id(), store_addr, selectors_list, is_from_end);
+            if let Some(&cached) = ctx.caches.nth_of_index.get(&key) {
+                cached
+            } else {
+                let computed = nth_child_index(
+                    store,
+                    store_addr,
+                    element,
+                    selectors_list,
+                    false,
+                    is_from_end,
+                    ctx,
+                    sink,
+                    rightmost,
+                );
+                ctx.caches.nth_of_index.insert(key, computed);
+                computed
+            }
         } else {
-            let computed = nth_child_index(
+            nth_child_index(
                 store,
                 store_addr,
                 element,
@@ -1859,9 +1923,7 @@ fn match_nth_inner<E: MatchElement, S: MatchSink<E>>(
                 ctx,
                 sink,
                 rightmost,
-            );
-            ctx.caches.nth_of_index.insert(key, computed);
-            computed
+            )
         }
     } else {
         let kind_bits = u8::from(is_from_end) | (u8::from(is_of_type) << 1);
@@ -1910,7 +1972,7 @@ fn nth_child_index<E: MatchElement, S: MatchSink<E>>(
     // earlier sibling already in the cache (mirrors Gecko / `selectors`).
     if is_from_end {
         let cache_non_empty = if has_selectors {
-            !ctx.caches.nth_of_index.is_empty()
+            ctx.scope_element.is_none() && !ctx.caches.nth_of_index.is_empty()
         } else {
             !ctx.caches.nth_index.is_empty()
         };
@@ -1969,10 +2031,15 @@ fn nth_child_index<E: MatchElement, S: MatchSink<E>>(
         }
         if !is_from_end {
             let cached = if has_selectors {
-                ctx.caches
-                    .nth_of_index
-                    .get(&(curr.id(), store_addr, selectors_list, false))
-                    .copied()
+                ctx.scope_element
+                    .is_none()
+                    .then(|| {
+                        ctx.caches
+                            .nth_of_index
+                            .get(&(curr.id(), store_addr, selectors_list, false))
+                            .copied()
+                    })
+                    .flatten()
             } else {
                 ctx.caches.nth_index.get(&(curr.id(), kind_bits)).copied()
             };
@@ -1997,7 +2064,7 @@ fn match_has<E: MatchElement, S: MatchSink<E>>(
         return false;
     }
     if S::NEEDS_FLAGS {
-        let flag = if rightmost {
+        let flag = if rightmost && !ctx.in_scope_prelude {
             ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
         } else {
             ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT
@@ -2010,10 +2077,11 @@ fn match_has<E: MatchElement, S: MatchSink<E>>(
     ctx.relative_anchor = Some(element.id());
     ctx.nesting_level = ctx.nesting_level.saturating_add(1);
     let mut matched_any = false;
+    let can_cache = ctx.scope_element.is_none();
     for offset in 0..usize::from(rel_len) {
         let rel_idx = rel_start.saturating_add(u32::try_from(offset).unwrap_or(0));
         let cache_key = (element.id(), store_addr, rel_idx);
-        if let Some(&cached) = ctx.caches.has_results.get(&cache_key) {
+        if can_cache && let Some(&cached) = ctx.caches.has_results.get(&cache_key) {
             if cached {
                 matched_any = true;
                 break;
@@ -2022,7 +2090,9 @@ fn match_has<E: MatchElement, S: MatchSink<E>>(
         }
         let rel = store.has_relatives[rel_idx as usize];
         let matched = match_relative_selector(store, rel, element, ctx, sink, rightmost);
-        ctx.caches.has_results.insert(cache_key, matched);
+        if can_cache {
+            ctx.caches.has_results.insert(cache_key, matched);
+        }
         if matched {
             matched_any = true;
             break;

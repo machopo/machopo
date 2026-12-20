@@ -808,6 +808,155 @@ impl FeatureSets {
         self.all_ancestors.merge(&ancestors);
     }
 
+    /// Adds invalidation entries for one `@scope` `<scope-start>` or
+    /// `<scope-end>` prelude selector, where every compound acts as an
+    /// ancestor (or sibling of an ancestor) of elements matching `targets`
+    /// (the union of subject features of all rules inside the `@scope`).
+    pub(crate) fn add_scope_selector(
+        &mut self,
+        selector: &Selector<Impl>,
+        targets: &InvalidationFeatures,
+    ) {
+        #[cfg(debug_assertions)]
+        if SiblingReach::of(selector) != SiblingReach::default() {
+            self.all_siblings.add_selector(selector, true);
+        }
+        let mut compounds: Vec<Vec<&Component<Impl>>> = vec![Vec::new()];
+        let mut combinators = Vec::new();
+        for component in selector.iter_raw_match_order() {
+            match component {
+                Component::Combinator(Combinator::PseudoElement) => {}
+                Component::Combinator(combinator) => {
+                    combinators.push(*combinator);
+                    compounds.push(Vec::new());
+                }
+                component => compounds.last_mut().expect("one").push(component),
+            }
+        }
+        let plain = combinators.iter().all(|combinator| {
+            matches!(
+                combinator,
+                Combinator::Descendant
+                    | Combinator::Child
+                    | Combinator::NextSibling
+                    | Combinator::LaterSibling
+            )
+        }) && !compounds
+            .iter()
+            .flatten()
+            .any(|component| matches!(component, Component::Host(_) | Component::Slotted(_)));
+        if !plain {
+            self.any.add_selector(selector, true);
+            #[cfg(debug_assertions)]
+            self.all_ancestors.add_selector(selector, true);
+            if SiblingReach::of(selector) != SiblingReach::default() {
+                self.sibling_fallback.add_selector(selector, true);
+            }
+            return;
+        }
+
+        // Ancestors to the left of `compounds[0]` (e.g. `.p` in `@scope (.p .a)`)
+        // can also flip whether a descendant `.a` matches `:scope` or a limit.
+        let mut left_targets = targets.clone();
+        if !left_targets.any {
+            match InvalidationFeatures::of_compound(&compounds[0]) {
+                Some(root_feats) => left_targets.add(&root_feats),
+                None => left_targets.any = true,
+            }
+        }
+
+        let mut self_ancestors = AncestorFeatures::default();
+        let mut left_ancestors = AncestorFeatures::default();
+
+        for (index, compound) in compounds.iter().enumerate() {
+            for component in compound {
+                let nested_siblings = match component {
+                    Component::NthOf(_) => true,
+                    Component::Is(list) | Component::Where(list) | Component::Negation(list) => {
+                        list.slice()
+                            .iter()
+                            .any(|selector| SiblingReach::of(selector) != SiblingReach::default())
+                    }
+                    Component::Host(Some(inner)) | Component::Slotted(inner) => {
+                        SiblingReach::of(inner) != SiblingReach::default()
+                    }
+                    _ => false,
+                };
+                if nested_siblings {
+                    self.sibling_fallback.add_nested(component, true);
+                    if let Component::NthOf(data) = component
+                        && data.nth_data().ty.is_from_end()
+                    {
+                        self.earlier_fallback.add_nested(component, true);
+                    }
+                    if nests(component, |c| matches!(c, Component::Empty)) {
+                        let every = InvalidationFeatures {
+                            any: true,
+                            ..InvalidationFeatures::default()
+                        };
+                        let set = SiblingInvalidation {
+                            reach: None,
+                            siblings: every.clone(),
+                            restyle: true,
+                            descendants: every,
+                        };
+                        self.siblings.add(&Component::Empty, &set);
+                    }
+                }
+            }
+            if index == 0 {
+                for component in compound {
+                    self_ancestors.add_component(component);
+                }
+                continue;
+            }
+            #[expect(clippy::arithmetic_side_effects, reason = "index > 0 here")]
+            let left = index - 1;
+            if !combinators[left].is_sibling() {
+                for component in compound {
+                    left_ancestors.add_component(component);
+                }
+                continue;
+            }
+            let mut target = left;
+            while let Some(before) = target.checked_sub(1)
+                && combinators[before].is_sibling()
+            {
+                target = before;
+            }
+            let run = &combinators[target..index];
+            let set = SiblingInvalidation {
+                reach: run
+                    .iter()
+                    .all(|combinator| *combinator == Combinator::NextSibling)
+                    .then(|| u8::try_from(run.len()).unwrap_or(u8::MAX)),
+                siblings: InvalidationFeatures::of(&compounds[target]),
+                restyle: target == 0,
+                descendants: if target == 0 {
+                    targets.clone()
+                } else {
+                    left_targets.clone()
+                },
+            };
+            for component in compound {
+                if !self.siblings.add(component, &set) {
+                    left_ancestors.add_nested(component, false);
+                    self.sibling_fallback.add_component(component);
+                    if nests(component, |c| matches!(c, Component::Empty)) {
+                        self.siblings.add(&Component::Empty, &set);
+                    }
+                }
+            }
+        }
+        self.descendants.add(&self_ancestors, targets);
+        self.descendants.add(&left_ancestors, &left_targets);
+        #[cfg(debug_assertions)]
+        {
+            self.all_ancestors.merge(&self_ancestors);
+            self.all_ancestors.merge(&left_ancestors);
+        }
+    }
+
     /// What `changes` (an element's) style again of other elements.
     pub(crate) fn invalidated<'s>(&'s self, changes: &AttributeChanges, out: &mut Invalidated<'s>) {
         out.subtree |=

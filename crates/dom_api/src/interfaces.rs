@@ -4567,6 +4567,11 @@ crate::declare! {
         attribute conditions: ContainerConditions, get = cssom::container_conditions;
     }
 
+    interface CSSScopeRule : CSSGroupingRule [type = dom::CssRule] {
+        attribute start: Option<DomString>, get = cssom::scope_start;
+        attribute end: Option<DomString>, get = cssom::scope_end;
+    }
+
     interface CSSLayerBlockRule : CSSGroupingRule [type = dom::CssRule] {
         attribute name: DomString, get = cssom::layer_block_name;
     }

@@ -650,10 +650,11 @@ fn multi_selector_rules_merge_max_specificity_over_threshold() {
         .collect();
     // 25 multi-selector rules + 1 competing `div.c24.c23` rule = 26 author rules total.
     assert_eq!(author_rules.len(), 26);
-    for rule in author_rules
-        .iter()
-        .filter(|r| r.rule.selectors.slice().len() == 2)
-    {
+    for rule in author_rules.iter().filter(|r| {
+        r.rule
+            .as_ref()
+            .is_some_and(|s| s.selectors.slice().len() == 2)
+    }) {
         assert_eq!(rule.matching_selectors, vec![0, 1]);
     }
 }

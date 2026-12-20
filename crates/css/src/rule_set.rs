@@ -303,6 +303,23 @@ pub struct ContainerQueryNode {
     pub query: Arc<crate::container::ContainerQueryList>,
 }
 
+/// One node in a linked `@scope` ancestor chain stored on [`RuleSet`].
+/// Nested `@scope` blocks share outer prefixes via `parent` (`0` = root).
+#[derive(Clone)]
+pub struct ScopeNode {
+    /// 1-based index of the enclosing `@scope` node, or `0` if outermost.
+    pub parent: u32,
+    /// Index of the sheet in this [`RuleSet`] that owns this `@scope` rule,
+    /// used to look up the sheet's implicit scoping root when `start` is `None`.
+    pub sheet: u32,
+    /// `<scope-start>` selector list (with any enclosing `StyleRule`'s `&`
+    /// already expanded), or `None` for an implicit (prelude-less) `@scope`.
+    pub start: Option<Arc<SelectorList<Impl>>>,
+    /// `<scope-end>` selector list (parsed under `ParseRelative::ForScope`),
+    /// or `None` when omitted.
+    pub end: Option<Arc<SelectorList<Impl>>>,
+}
+
 /// Which stylesheet rule produced an [`ActiveRule`], for `explain()` and
 /// DevTools (`CSS.getMatchedStylesForNode`). Kept parallel to `RuleSet::rules`
 /// so [`ActiveRule`] stays 16 bytes on the matching hot path.
@@ -310,22 +327,27 @@ pub struct ContainerQueryNode {
 pub enum ActiveRuleOrigin {
     /// A style rule's own leading declaration block (top-level or nested).
     Style(Arc<StyleRule>),
-    /// A `CSSNestedDeclarations` rule, paired with its nearest enclosing
-    /// [`StyleRule`] whose expanded selector list it inherits directly
-    /// (without wrapping in `:is()`).
+    /// A `CSSNestedDeclarations` rule nested inside a [`StyleRule`], paired
+    /// with its nearest enclosing [`StyleRule`] whose expanded selector list
+    /// it inherits directly (without wrapping in `:is()`).
     NestedDeclarations {
         rule: Arc<NestedDeclarationsRule>,
         owner: Arc<StyleRule>,
     },
+    /// A `CSSNestedDeclarations` rule whose nearest enclosing style/scope
+    /// ancestor is an `@scope` rule: matched against `:where(:scope)` (zero
+    /// specificity) on the `@scope` root.
+    ScopedDeclarations { rule: Arc<NestedDeclarationsRule> },
 }
 
 impl ActiveRuleOrigin {
-    /// The style rule providing the selector list (itself for [`Self::Style`],
-    /// or its enclosing style rule for [`Self::NestedDeclarations`]).
-    pub fn style_rule(&self) -> &Arc<StyleRule> {
+    /// The style rule providing the selector list, or `None` for bare
+    /// declarations directly inside `@scope` (which match `:where(:scope)`).
+    pub fn style_rule(&self) -> Option<&Arc<StyleRule>> {
         match self {
-            Self::Style(rule) => rule,
-            Self::NestedDeclarations { owner, .. } => owner,
+            Self::Style(rule) => Some(rule),
+            Self::NestedDeclarations { owner, .. } => Some(owner),
+            Self::ScopedDeclarations { .. } => None,
         }
     }
 }
@@ -474,6 +496,21 @@ pub struct RuleSet {
     /// Whether any `style(...)` query in this set uses `inherit` or `unset`
     /// keywords (which depend on the queried container's parent element).
     has_style_inherit_queries: bool,
+    /// Linked `@scope` ancestor chains referenced by `rule_scopes`.
+    /// Empty (zero allocation) for stylesheets without `@scope` rules.
+    scopes: Vec<ScopeNode>,
+    /// Per-rule 1-based index into `scopes` (`0` = unscoped), parallel to
+    /// `rules`. Lazily allocated only when `scopes` is non-empty so sheets
+    /// without `@scope` pay zero allocation and [`ActiveRule`] stays 16 bytes.
+    rule_scopes: Vec<u32>,
+    /// Common outermost `@scope` ID (`parent == 0`) shared by every active rule
+    /// in this set: `0` when no rules added yet, `1..u32::MAX` when all rules
+    /// live under that single outermost scope, `u32::MAX` if mixed or unscoped.
+    common_outer_scope: u32,
+    /// Lazily instantiated `:where(:scope)` (`Component::ImplicitScope`, zero
+    /// specificity) selector list shared by bare `CSSNestedDeclarations` rules
+    /// directly inside `@scope` within this [`RuleSet`].
+    implicit_scope_selectors: Option<SelectorList<Impl>>,
 }
 
 impl RuleSet {
@@ -481,7 +518,7 @@ impl RuleSet {
     pub fn new<'a>(rules: impl IntoIterator<Item = &'a Arc<StyleRule>>) -> Self {
         let mut set = Self::default();
         for rule in rules {
-            set.add_style_rule(rule, 0, 0, 0, None);
+            set.add_style_rule(rule, 0, 0, 0, 0, 0, None);
         }
         set
     }
@@ -490,9 +527,13 @@ impl RuleSet {
     /// declaration runs, and those of the group rules whose conditions hold in
     /// `environment` (Blink's `RuleSet::AddChildRules`).
     pub fn add_rules(&mut self, rules: &[CssRule], environment: &MediaEnvironment, sheet: u32) {
-        self.add_rules_in_layer(rules, environment, sheet, 0, 0, None);
+        self.add_rules_in_layer(rules, environment, sheet, 0, 0, 0, 0, None);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive RuleSet builder threads active layer, container, scope, and nesting parent state"
+    )]
     fn add_rules_in_layer(
         &mut self,
         rules: &[CssRule],
@@ -500,13 +541,22 @@ impl RuleSet {
         sheet: u32,
         current_layer: u16,
         current_container: u32,
+        current_scope: u32,
+        outer_scope: u32,
         parent: Option<&NestingParent<'_>>,
     ) {
         for rule in rules {
             match rule {
                 CssRule::Style(rule) => {
-                    let expanded =
-                        self.add_style_rule(rule, sheet, current_layer, current_container, parent);
+                    let expanded = self.add_style_rule(
+                        rule,
+                        sheet,
+                        current_layer,
+                        current_container,
+                        current_scope,
+                        outer_scope,
+                        parent,
+                    );
                     if !rule.rules.is_empty() {
                         let child_parent = NestingParent {
                             owner: rule,
@@ -518,6 +568,8 @@ impl RuleSet {
                             sheet,
                             current_layer,
                             current_container,
+                            current_scope,
+                            outer_scope,
                             Some(&child_parent),
                         );
                     }
@@ -529,7 +581,18 @@ impl RuleSet {
                             sheet,
                             current_layer,
                             current_container,
+                            current_scope,
+                            outer_scope,
                             parent,
+                        );
+                    } else if current_scope != 0 {
+                        self.add_scoped_declarations(
+                            decl,
+                            sheet,
+                            current_layer,
+                            current_container,
+                            current_scope,
+                            outer_scope,
                         );
                     }
                 }
@@ -541,6 +604,8 @@ impl RuleSet {
                             sheet,
                             current_layer,
                             current_container,
+                            current_scope,
+                            outer_scope,
                             parent,
                         );
                     }
@@ -553,6 +618,8 @@ impl RuleSet {
                             sheet,
                             current_layer,
                             current_container,
+                            current_scope,
+                            outer_scope,
                             parent,
                         );
                     }
@@ -576,7 +643,48 @@ impl RuleSet {
                         sheet,
                         current_layer,
                         sub_container,
+                        current_scope,
+                        outer_scope,
                         parent,
+                    );
+                }
+                CssRule::Scope(scope) => {
+                    let start = scope.start.as_ref().map(|start| match parent {
+                        Some(parent) => {
+                            let parent_list = parent
+                                .expanded
+                                .as_deref()
+                                .unwrap_or(&parent.owner.selectors);
+                            Arc::new(start.replace_parent_selector(parent_list))
+                        }
+                        None => Arc::new(start.clone()),
+                    });
+                    let end = scope.end.as_ref().map(|end| Arc::new(end.clone()));
+                    self.scopes.push(ScopeNode {
+                        parent: current_scope,
+                        sheet,
+                        start,
+                        end,
+                    });
+                    let sub_scope = u32::try_from(self.scopes.len()).unwrap_or(u32::MAX);
+                    let sub_outer = if outer_scope == 0 {
+                        sub_scope
+                    } else {
+                        outer_scope
+                    };
+                    // Inside `@scope`, the nearest style/scope ancestor is this
+                    // `@scope`, so `parent` resets to `None`: direct child
+                    // style rules keep `&` as `:where(:scope)` and bare
+                    // declarations become `ScopedDeclarations`.
+                    self.add_rules_in_layer(
+                        &scope.rules,
+                        environment,
+                        sheet,
+                        current_layer,
+                        current_container,
+                        sub_scope,
+                        sub_outer,
+                        None,
                     );
                 }
                 CssRule::LayerStatement(statement) => {
@@ -595,6 +703,8 @@ impl RuleSet {
                         sheet,
                         sub_layer,
                         current_container,
+                        current_scope,
+                        outer_scope,
                         parent,
                     );
                 }
@@ -694,7 +804,13 @@ impl RuleSet {
         {
             return expanded;
         }
-        &self.origins[rule_index].style_rule().selectors
+        match self.origins[rule_index].style_rule() {
+            Some(style) => &style.selectors,
+            None => self
+                .implicit_scope_selectors
+                .as_ref()
+                .expect("ScopedDeclarations initializes implicit_scope_selectors"),
+        }
     }
 
     /// The active `@keyframes` rules named `name` (case-sensitively), one per
@@ -768,6 +884,67 @@ impl RuleSet {
         &self.container_queries[id.saturating_sub(1) as usize]
     }
 
+    /// Whether any active `@scope` rule was encountered while building this set.
+    #[inline]
+    pub fn has_scopes(&self) -> bool {
+        !self.scopes.is_empty()
+    }
+
+    /// Whether any active `@scope` rule in this set omits `<scope-start>`
+    /// (implicit scoping root).
+    #[inline]
+    pub fn has_implicit_scope(&self) -> bool {
+        self.scopes.iter().any(|scope| scope.start.is_none())
+    }
+
+    /// All [`ScopeNode`] entries (1-based indexing in `rule_scopes` and
+    /// `ScopeNode::parent`).
+    #[inline]
+    pub fn scopes(&self) -> &[ScopeNode] {
+        &self.scopes
+    }
+
+    /// Returns the [`ScopeNode`] for 1-based `id`.
+    #[inline]
+    pub fn scope_node(&self, id: u32) -> &ScopeNode {
+        &self.scopes[id.saturating_sub(1) as usize]
+    }
+
+    /// Returns the 1-based [`ScopeNode`] index for `rule_index`, or `0` if that
+    /// rule is not enclosed in any `@scope`.
+    #[inline]
+    pub fn rule_scope_id(&self, rule_index: usize) -> u32 {
+        self.rule_scopes.get(rule_index).copied().unwrap_or(0)
+    }
+
+    /// If every active rule in this set lies under one outermost `@scope`
+    /// (`parent == 0`), returns its 1-based ID for whole-index early rejection
+    /// (generalizing Blink's `RuleSet::SingleScope()`).
+    #[inline]
+    pub fn single_outer_scope(&self) -> Option<u32> {
+        (!self.rules.is_empty()
+            && self.common_outer_scope != 0
+            && self.common_outer_scope != u32::MAX)
+            .then_some(self.common_outer_scope)
+    }
+
+    fn record_rule_scope(&mut self, rule_index: u32, current_scope: u32, outer_scope: u32) {
+        if !self.scopes.is_empty() {
+            let target = rule_index as usize;
+            if self.rule_scopes.len() < target {
+                self.rule_scopes.resize(target, 0);
+            }
+            self.rule_scopes.push(current_scope);
+        }
+        if outer_scope == 0 {
+            self.common_outer_scope = u32::MAX;
+        } else if self.common_outer_scope == 0 {
+            self.common_outer_scope = outer_scope;
+        } else if self.common_outer_scope != outer_scope {
+            self.common_outer_scope = u32::MAX;
+        }
+    }
+
     /// Encodes a 1-based `container_id` (`0` = none) into `ActiveRule::container_query`,
     /// spilling into `container_query_overflow` if `container_id >= u16::MAX`.
     fn encode_container_query(&mut self, rule_index: u32, container_id: u32) -> u16 {
@@ -790,6 +967,7 @@ impl RuleSet {
 
     #[expect(
         clippy::cast_possible_truncation,
+        clippy::too_many_arguments,
         reason = "rules and a rule's selectors are parsed from text in memory: fewer than \
                   2^32 of either"
     )]
@@ -799,6 +977,8 @@ impl RuleSet {
         sheet: u32,
         local_layer: u16,
         current_container: u32,
+        current_scope: u32,
+        outer_scope: u32,
         parent: Option<&NestingParent<'_>>,
     ) -> Option<Arc<SelectorList<Impl>>> {
         if cfg!(debug_assertions) {
@@ -825,11 +1005,13 @@ impl RuleSet {
             container_query,
         });
         self.origins.push(ActiveRuleOrigin::Style(rule.clone()));
+        self.record_rule_scope(rule_index, current_scope, outer_scope);
         expanded
     }
 
     #[expect(
         clippy::cast_possible_truncation,
+        clippy::too_many_arguments,
         reason = "rules and a rule's selectors are parsed from text in memory: fewer than \
                   2^32 of either"
     )]
@@ -839,6 +1021,8 @@ impl RuleSet {
         sheet: u32,
         local_layer: u16,
         current_container: u32,
+        current_scope: u32,
+        outer_scope: u32,
         parent: &NestingParent<'_>,
     ) {
         if cfg!(debug_assertions) {
@@ -864,6 +1048,41 @@ impl RuleSet {
             rule: decl.clone(),
             owner: parent.owner.clone(),
         });
+        self.record_rule_scope(rule_index, current_scope, outer_scope);
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rules are parsed from text in memory: fewer than 2^32"
+    )]
+    fn add_scoped_declarations(
+        &mut self,
+        decl: &Arc<NestedDeclarationsRule>,
+        sheet: u32,
+        local_layer: u16,
+        current_container: u32,
+        current_scope: u32,
+        outer_scope: u32,
+    ) {
+        if cfg!(debug_assertions) {
+            RULES_ADDED.set(RULES_ADDED.get().wrapping_add(1));
+        }
+        let rule_index = self.rules.len() as u32;
+        let selectors = self
+            .implicit_scope_selectors
+            .get_or_insert_with(SelectorList::implicit_scope)
+            .clone();
+        self.index_selectors(rule_index, &selectors);
+        let container_query = self.encode_container_query(rule_index, current_container);
+        self.rules.push(ActiveRule {
+            block: decl.block.clone(),
+            sheet,
+            local_layer,
+            container_query,
+        });
+        self.origins
+            .push(ActiveRuleOrigin::ScopedDeclarations { rule: decl.clone() });
+        self.record_rule_scope(rule_index, current_scope, outer_scope);
     }
 
     #[expect(
@@ -1214,5 +1433,113 @@ mod layer_tests {
         assert!(host_set.host_rules().iter().any(|d| d.rule == 1));
         assert!(host_set.host_rules().iter().any(|d| d.rule == 3));
         assert!(!host_set.host_rules().iter().any(|d| d.rule == 5));
+    }
+
+    #[test]
+    fn at_scope_rule_set_nodes_single_outer_and_scoped_declarations() {
+        // Non-scoped stylesheet keeps `scopes` and `rule_scopes` empty (zero overhead).
+        let plain = set_of(".a { color: red; }", 800.0);
+        assert!(!plain.has_scopes());
+        assert!(!plain.has_implicit_scope());
+        assert!(plain.rule_scopes.is_empty());
+        assert_eq!(plain.rule_scope_id(0), 0);
+        assert_eq!(plain.single_outer_scope(), None);
+
+        // Single outermost `@scope` with nested `@scope` sets `single_outer_scope() == Some(1)`.
+        let single = set_of(
+            "@scope (.card) to (.slot) {\n\
+               color: red;\n\
+               .title { color: blue; }\n\
+               @scope (.inner) {\n\
+                 > .leaf { color: green; }\n\
+               }\n\
+               @keyframes k { from { opacity: 0; } to { opacity: 1; } }\n\
+               @font-face { font-family: Scoped; src: url(s.woff2); }\n\
+               @property --p { syntax: '<length>'; inherits: false; initial-value: 1px; }\n\
+             }",
+            800.0,
+        );
+        assert!(single.has_scopes());
+        assert!(!single.has_implicit_scope());
+        assert_eq!(single.scopes().len(), 2);
+        assert_eq!(single.scope_node(1).parent, 0);
+        assert!(single.scope_node(1).start.is_some());
+        assert!(single.scope_node(1).end.is_some());
+        assert_eq!(single.scope_node(2).parent, 1);
+        assert_eq!(single.single_outer_scope(), Some(1));
+        assert_eq!(single.rules().len(), 3);
+        assert_eq!(single.rule_scope_id(0), 1);
+        assert_eq!(single.rule_scope_id(1), 1);
+        assert_eq!(single.rule_scope_id(2), 2);
+        // Bare declaration directly inside `@scope` uses `ScopedDeclarations` with zero specificity.
+        assert!(matches!(
+            single.rule_origin(0),
+            ActiveRuleOrigin::ScopedDeclarations { .. }
+        ));
+        assert!(single.rule_origin(0).style_rule().is_none());
+        assert_eq!(single.rule_selectors(0).slice().len(), 1);
+        assert_eq!(single.rule_selectors(0).slice()[0].specificity(), 0);
+        // Global name-defining rules inside `@scope` still register on `RuleSet`.
+        assert_eq!(single.keyframes_for("k").len(), 1);
+        assert_eq!(single.font_faces().len(), 1);
+        assert_eq!(single.properties().len(), 1);
+
+        // Two distinct outermost `@scope` rules disable `single_outer_scope()`.
+        let two_scopes = set_of(
+            "@scope (.a) { .x { color: red; } } @scope (.b) { .y { color: blue; } }",
+            800.0,
+        );
+        assert_eq!(two_scopes.single_outer_scope(), None);
+        assert_eq!(two_scopes.rule_scope_id(0), 1);
+        assert_eq!(two_scopes.rule_scope_id(1), 2);
+
+        // Mixed unscoped + scoped rules disable `single_outer_scope()`, and lazy `rule_scopes`
+        // backfills `0` for earlier unscoped rules.
+        let mixed = set_of(
+            ".unscoped { color: black; } @scope { .scoped { color: green; } }",
+            800.0,
+        );
+        assert!(mixed.has_implicit_scope());
+        assert_eq!(mixed.single_outer_scope(), None);
+        assert_eq!(mixed.rule_scope_id(0), 0);
+        assert_eq!(mixed.rule_scope_id(1), 1);
+
+        // Style rule nesting an `@scope`: `<scope-start>` expands `&` against `.a`, while
+        // inner rules reset nesting parent so `&` stays `:where(:scope)` (0 specificity) and
+        // bare declarations become `ScopedDeclarations` (not `NestedDeclarations` inheriting `.a`).
+        let nested_in_style = set_of(
+            ".a {\n\
+               @scope (.b) {\n\
+                 z-index: 1;\n\
+                 &.c { z-index: 2; }\n\
+               }\n\
+             }",
+            800.0,
+        );
+        assert_eq!(nested_in_style.scopes().len(), 1);
+        assert_eq!(
+            cssparser::ToCss::to_css_string(
+                nested_in_style.scope_node(1).start.as_deref().unwrap()
+            ),
+            ":is(.a) .b"
+        );
+        // Rule 0 is `.a` (unscoped), rule 1 is `z-index: 1` (`ScopedDeclarations`), rule 2 is `&.c`.
+        assert_eq!(nested_in_style.rules().len(), 3);
+        assert_eq!(nested_in_style.rule_scope_id(0), 0);
+        assert_eq!(nested_in_style.rule_scope_id(1), 1);
+        assert_eq!(nested_in_style.rule_scope_id(2), 1);
+        assert!(matches!(
+            nested_in_style.rule_origin(1),
+            ActiveRuleOrigin::ScopedDeclarations { .. }
+        ));
+        assert_eq!(
+            nested_in_style.rule_selectors(1).slice()[0].specificity(),
+            0
+        );
+        // `&.c` keeps `&` unexpanded (zero specificity) + `.c` (`1 << 10`).
+        assert_eq!(
+            nested_in_style.rule_selectors(2).slice()[0].specificity(),
+            1 << 10
+        );
     }
 }

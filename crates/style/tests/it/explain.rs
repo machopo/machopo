@@ -35,7 +35,7 @@ fn author_rules(explained: &Explained) -> Vec<(String, Vec<usize>)> {
         .rules
         .iter()
         .filter(|rule| rule.origin == Origin::Author)
-        .map(|rule| (rule.rule.selector_text(), rule.matching_selectors.clone()))
+        .map(|rule| (rule.selector_text(), rule.matching_selectors.clone()))
         .collect()
 }
 
@@ -85,7 +85,7 @@ fn rules_come_in_cascade_order() {
     assert!(
         explained.rules[..first_author]
             .iter()
-            .any(|rule| rule.rule.selector_text().contains("div"))
+            .any(|rule| rule.selector_text().contains("div"))
     );
     assert_eq!(
         explained
@@ -226,7 +226,7 @@ fn author_sheets(explained: &Explained) -> Vec<(String, Option<u64>)> {
         .rules
         .iter()
         .filter(|rule| rule.origin == Origin::Author)
-        .map(|rule| (rule.rule.selector_text(), rule.sheet))
+        .map(|rule| (rule.selector_text(), rule.sheet))
         .collect()
 }
 
@@ -421,7 +421,7 @@ fn pseudo_elements_rules_are_apart() {
             .filter(|rule| rule.origin == Origin::Author)
             .map(|rule| {
                 (
-                    rule.rule.selector_text(),
+                    rule.selector_text(),
                     rule.matching_selectors.clone(),
                     rule.sheet.is_some(),
                 )

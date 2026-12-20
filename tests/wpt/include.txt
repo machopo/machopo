@@ -6927,10 +6927,12 @@ html/webappapis/atob/
 # the request's `Cache-Control` and `fetch()`'s `cache`.
 fetch/http-cache/
 
-# CSS Cascade (`@layer`, `revert`, `revert-layer`, presentational hints, and
-# the `all` shorthand). Tests depending on `@import`, `@property`,
-# `@counter-style`, `@font-face`, `@scope`, or `revert-rule` are omitted until
-# those features exist.
+# CSS Cascade (`@layer`, `@scope`, `revert`, `revert-layer`, presentational
+# hints, and the `all` shorthand). Tests depending on `@import` (including
+# `scope-import-*` and `scope-implicit-external.html`), `@counter-style`,
+# `revert-rule`, Declarative Shadow DOM (`scope-shadow.html`), `::part()`,
+# `@starting-style`, `:visited` paint history, or paged/print media are omitted
+# until those features exist.
 css/css-cascade/all-prop-001.html
 css/css-cascade/all-prop-002.html
 css/css-cascade/all-prop-inherit-color.html
@@ -6940,6 +6942,8 @@ css/css-cascade/all-prop-revert-layer-noop.html
 css/css-cascade/all-prop-revert-layer.html
 css/css-cascade/all-prop-revert-noop.html
 css/css-cascade/all-prop-unset-color.html
+css/css-cascade/at-scope-parsing.html
+css/css-cascade/at-scope-relative-syntax.html
 css/css-cascade/idlharness.html
 css/css-cascade/layer-basic.html
 css/css-cascade/layer-cssom-order-reverse.html
@@ -6986,10 +6990,39 @@ css/css-cascade/revert-val-008.html
 css/css-cascade/revert-val-009.html
 css/css-cascade/revert-val-010.html
 css/css-cascade/revert-val-011.html
+css/css-cascade/scope-container.html
+css/css-cascade/scope-cssom.html
+css/css-cascade/scope-declaration-list-crash.html
+css/css-cascade/scope-declarations.html
+css/css-cascade/scope-deep.html
+css/css-cascade/scope-evaluation.html
+css/css-cascade/scope-featureless.html
+css/css-cascade/scope-focus.html
+css/css-cascade/scope-has-crash.html
+css/css-cascade/scope-hover.html
+css/css-cascade/scope-implicit-remove-sheet.html
+css/css-cascade/scope-implicit.html
+css/css-cascade/scope-inner-pseudo-scope-crash.html
+css/css-cascade/scope-invalidation.html
+css/css-cascade/scope-layer.html
+css/css-cascade/scope-media.html
+css/css-cascade/scope-name-defining-rules.html
+css/css-cascade/scope-nesting.html
+css/css-cascade/scope-overlapping-has.html
+css/css-cascade/scope-proximity.html
+css/css-cascade/scope-pseudo-element.html
+css/css-cascade/scope-rule-attr-with-colons.html
+css/css-cascade/scope-shadow-sharing.html
+css/css-cascade/scope-specificity.html
+css/css-cascade/scope-style-sharing-001.html
+css/css-cascade/scope-style-sharing-002.html
+css/css-cascade/scope-supports.html
+css/css-cascade/scope-ua-shadow-host.html
+css/css-cascade/scope-visited-cssom.html
 
 # CSS Nesting 1 (including `CSSNestedDeclarations` and
-# `CSSStyleRule : CSSGroupingRule`). Two metadata files cover subtests that
-# need `@scope` or `revert-rule`.
+# `CSSStyleRule : CSSGroupingRule`). One metadata file covers subtests that
+# need `revert-rule`.
 css/css-nesting/
 
 # Encoding: TextEncoder / TextDecoder, HTML URL query encoding overrides, and

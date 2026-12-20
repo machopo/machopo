@@ -1,0 +1,15 @@
+# about:demo's CSS `@scope` section: donut scoping (`@scope (.sc-card) to (.sc-limit)`),
+# scoping proximity overriding later source order, implicit prelude-less `@scope`,
+# live invalidation on class toggles, and `CSSScopeRule` CSSOM inspection.
+navigate about:demo
+wait-loaded
+scroll-to #at-scope-demo
+wait-text #sc-note "donut=rgb(24, 128, 56), limited=rgb(226, 232, 240), prox=rgb(26, 115, 232), implicit=rgb(147, 52, 230)/rgb(226, 232, 240), cssom=ok."
+screenshot at-scope-initial
+capture initial
+click #sc-toggle
+wait-text #sc-note "donut=rgb(24, 128, 56), limited=rgb(24, 128, 56), prox=rgb(217, 48, 37), implicit=rgb(147, 52, 230)/rgb(226, 232, 240), cssom=ok."
+expect-differs initial #at-scope-demo
+screenshot at-scope-toggled
+click #sc-toggle
+wait-text #sc-note "donut=rgb(24, 128, 56), limited=rgb(226, 232, 240), prox=rgb(26, 115, 232), implicit=rgb(147, 52, 230)/rgb(226, 232, 240), cssom=ok."

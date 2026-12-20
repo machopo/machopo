@@ -2572,6 +2572,95 @@
         applyState();
       })();
     </script>
+    <div class="script" id="at-scope-demo">
+      <p>CSS Scoping (<code>@scope</code> &amp; <code>CSSScopeRule</code>):
+         donut scoping <code>@scope (.sc-card) to (.sc-limit)</code> isolates nested slots,
+         scoping proximity lets the closer <code>.sc-inner</code> root beat a later
+         <code>.sc-outer</code> rule, and prelude-less implicit <code>@scope</code> styles
+         only its own container.</p>
+      <style id="sc-demo-style">
+        #sc-box { display: flex; flex-direction: column; gap: 8px; padding: 10px;
+                  border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; }
+        .sc-row { display: flex; gap: 8px; align-items: center; }
+        .sc-badge, .sc-prox-chip, .sc-pill {
+          padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: 700;
+          background: rgb(226, 232, 240); color: #0f172a;
+        }
+        @scope (.sc-card) to (.sc-limit) {
+          .sc-badge { background: rgb(24, 128, 56); color: #fff; }
+        }
+        @scope (.sc-inner) {
+          .sc-prox-chip { background: rgb(26, 115, 232); color: #fff; }
+        }
+        @scope (.sc-outer) {
+          .sc-prox-chip { background: rgb(217, 48, 37); color: #fff; }
+        }
+      </style>
+      <div id="sc-box">
+        <div class="sc-row sc-card">
+          <span id="sc-donut-in" class="sc-badge">In scope</span>
+          <div id="sc-limit-box" class="sc-limit">
+            <span id="sc-donut-out" class="sc-badge">Donut limit</span>
+          </div>
+        </div>
+        <div class="sc-row sc-outer">
+          <div id="sc-prox-inner" class="sc-inner">
+            <span id="sc-prox" class="sc-prox-chip">Proximity winner</span>
+          </div>
+        </div>
+        <div class="sc-row">
+          <div id="sc-implicit-box">
+            <style>@scope { .sc-pill { background: rgb(147, 52, 230); color: #fff; } }</style>
+            <span id="sc-imp-in" class="sc-pill">Implicit scoped</span>
+          </div>
+          <span id="sc-imp-out" class="sc-pill">Outside implicit</span>
+        </div>
+      </div>
+      <p>
+        <button id="sc-toggle" type="button">Toggle @scope limit &amp; proximity</button>
+        <span id="sc-note">Measuring...</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        const donutIn = document.getElementById("sc-donut-in");
+        const donutOut = document.getElementById("sc-donut-out");
+        const limitBox = document.getElementById("sc-limit-box");
+        const proxInner = document.getElementById("sc-prox-inner");
+        const prox = document.getElementById("sc-prox");
+        const impIn = document.getElementById("sc-imp-in");
+        const impOut = document.getElementById("sc-imp-out");
+        const note = document.getElementById("sc-note");
+        const styleEl = document.getElementById("sc-demo-style");
+        const cssomOk = (() => {
+          const rules = styleEl && styleEl.sheet ? Array.from(styleEl.sheet.cssRules) : [];
+          const sr = rules.find((r) => typeof CSSScopeRule === "function" && r instanceof CSSScopeRule);
+          return Boolean(
+            sr &&
+            sr.start === ".sc-card" &&
+            sr.end === ".sc-limit" &&
+            sr.type === 0 &&
+            sr instanceof CSSGroupingRule
+          );
+        })();
+        let toggled = false;
+        const applyState = () => {
+          limitBox.classList.toggle("sc-limit", !toggled);
+          proxInner.classList.toggle("sc-inner", !toggled);
+          const dIn = getComputedStyle(donutIn).backgroundColor;
+          const dOut = getComputedStyle(donutOut).backgroundColor;
+          const pBg = getComputedStyle(prox).backgroundColor;
+          const iIn = getComputedStyle(impIn).backgroundColor;
+          const iOut = getComputedStyle(impOut).backgroundColor;
+          note.textContent = `donut=${dIn}, limited=${dOut}, prox=${pBg}, implicit=${iIn}/${iOut}, cssom=${cssomOk ? "ok" : "bad"}.`;
+        };
+        document.getElementById("sc-toggle").addEventListener("click", () => {
+          toggled = !toggled;
+          applyState();
+        });
+        applyState();
+      })();
+    </script>
   </div>
   <div class="footer"></div>
 <!-- A module script: it runs once the page is parsed, and imports from a

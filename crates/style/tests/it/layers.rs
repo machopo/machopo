@@ -409,7 +409,7 @@ fn cascade_layers_media_query_reordering_and_explain_order() {
         .rules
         .iter()
         .filter(|r| r.origin == css::stylesheet::Origin::Author)
-        .map(|r| r.rule.selector_text())
+        .map(|r| r.selector_text())
         .collect();
     assert_eq!(narrow_sels, [".c", "#t"]);
 
@@ -426,7 +426,7 @@ fn cascade_layers_media_query_reordering_and_explain_order() {
         .rules
         .iter()
         .filter(|r| r.origin == css::stylesheet::Origin::Author)
-        .map(|r| r.rule.selector_text())
+        .map(|r| r.selector_text())
         .collect();
     assert_eq!(wide_sels, ["#t", ".c"]);
 }

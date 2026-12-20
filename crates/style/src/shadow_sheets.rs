@@ -157,7 +157,7 @@ impl ShadowScopes {
                 continue;
             }
             if let Some(sheet) = cx.owner_sheet(owner) {
-                sheets.push(Sheet::of_owner(cx, sheet));
+                sheets.push(Sheet::of_owner(cx, owner, sheet));
             }
         }
         sheets.extend(Sheet::adopted(cx, root));
@@ -173,18 +173,23 @@ impl ShadowScopes {
         for sheet in sheets.iter().filter(|sheet| sheet.applies(environment)) {
             let index = self.index(&sheet.contents, environment, serial);
             let rules = index.set.rules().len();
-            raw_indexes.push((index, first));
+            let implicit_roots = index
+                .set
+                .has_implicit_scope()
+                .then(|| Arc::from([sheet.implicit_scope_root]));
+            raw_indexes.push((index, first, implicit_roots));
             first = first.saturating_add(rules);
         }
         let layers =
-            CascadeLayerMap::build(raw_indexes.iter().map(|(index, _)| index.set.layers()));
+            CascadeLayerMap::build(raw_indexes.iter().map(|(index, _, _)| index.set.layers()));
         let indexes: Vec<ScopedIndex> = raw_indexes
             .into_iter()
             .enumerate()
-            .map(|(pos, (index, first))| ScopedIndex {
+            .map(|(pos, (index, first, implicit_roots))| ScopedIndex {
                 index,
                 first,
                 layer_map: layers.map_for(pos),
+                implicit_roots,
             })
             .collect();
         // Other sheets, or other indexes (a sheet's media coming to match or
@@ -203,6 +208,7 @@ impl ShadowScopes {
                     !Arc::ptr_eq(&a.contents, &b.contents)
                         || !Arc::ptr_eq(&a.media, &b.media)
                         || a.disabled != b.disabled
+                        || a.implicit_scope_root != b.implicit_scope_root
                 }) =>
             {
                 Some(match sheets_change(old_sheets, &sheets, environment) {

@@ -10979,6 +10979,7 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
             dom::RuleKind::Container => {
                 const { crate::declare::interface_index("CSSContainerRule") }
             }
+            dom::RuleKind::Scope => const { crate::declare::interface_index("CSSScopeRule") },
             dom::RuleKind::LayerBlock => {
                 const { crate::declare::interface_index("CSSLayerBlockRule") }
             }
