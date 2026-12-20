@@ -168,7 +168,9 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
 3. **macOS 的視窗**，分兩段（已決定的事項第 32 條）：
    - **3a 交畫面**：GPU process 把 wgpu 的 `CAMetalLayer` 放進 `CAContext`、Browser 用 `CALayerHost` 掛上（第 25 條），改完 layer 自己 flush（第 29 條），`Resize` 帶 scale（第 30 條），thread 模式的 presenter 不動（第 28 條），找不到私有的 API 時啟動失敗（第 27 條）；VSync 先用 GPU process 的計時器。
    - **3b VSync 轉送和收尾**：Browser 的 display link 每個 tick 送給 GPU process（第 24、30 條）；真視窗的情境用 process 模式跑整套、量測（第 31 條）。
-4. **macOS 的 sandbox**。
+4. **macOS 的 sandbox**，分兩段（已決定的事項第 39 條）：
+   - **4a `sunaba` 的 IOKit probe**：`sunaba` 的 probe 加 `iokit CLASS`、發新版（第 38 條）；machopo 升級，renderer 打不開任何 IOKit 有測試守。
+   - **4b GPU process 的 sandbox**：一開始就進（第 33 條）；profile 從全部禁止開始，照這台量到的、寫法照 Chromium，加上 Chromium 為其他硬體放行的（第 34 條）；Metal 的 shader 快取（第 35 條）；環境只給清單（第 36 條）；GPU 的 probe 的種類和測試。
 5. **當掉、卡住、重開、退回 thread 模式**；`about:gpucrash`；macOS 的預設換成 GPU process（第 2 階段做完才換：第 8 條）。在這之前，GPU process 不在了或送了壞訊息時 Browser 結束它，machopo 照「GPU 畫不了」的路結束。
 
 之後各自的機器上做，開始時再排細的：
@@ -266,6 +268,13 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 30. **scale 跟著 `Resize` 一起送，tick 的時間用 `ipc::TimeTicks`**（2026-12-20，第 3 階段）：`DisplayMsg::Resize` 帶像素的大小和 scale 兩個值，視窗搬到 scale 不同的螢幕時一起到；process 模式的 presenter 用它算 layer 的大小（點）和 `contentsScale`，thread 模式不看（它的 layer 用 KVO 跟著視窗）。這個 scale 是視窗的（一個點幾個實體像素，`NSWindow` 的 backing scale），不是排版用的 device scale factor：`--scale` 只改後者，真視窗的情境用 `--scale 1` 跑，Retina 上兩者不同，用錯時內容放大成兩倍（2026-12-20 實作 3a 時補上：原本沒有分這兩個；Browser 另外記著視窗的 scale，只有它變了、像素的大小沒變時也送一次 `Resize`）。Chromium 的 `CALayerTreeCoordinator::Resize(pixel_size, scale_factor)` 也是一起給。不選另加一則 scale 的訊息：兩則之間有一段大小和 scale 對不上。不選用 Browser 的 UI 的 frame 帶的 `device_scale_factor`：要等新的 frame 到才知道，layer 的大小先變、scale 後到。VSync 的 tick（第 24 條）帶 `TimeTicks`（系統的單調時鐘，每個 process 讀到的可以比，Chromium 的 `base::TimeTicks`）和間隔，GPU process 收到時換回自己的 `Instant`，Viz 裡用 `Instant` 的地方不改；原型用的牆上的時鐘會被調整，不留。代價：`Resize` 的形狀變了，thread 模式多帶一個不用的值；GPU process 每個 tick 多讀一次時鐘。
 31. **內容有沒有真的上螢幕靠人看，其他自動測**（2026-12-20，第 3 階段）：自動的有真視窗的情境用 process 模式跑整套（`test.py scenarios --window --gpu-process`，macOS 上放行；畫圖、改大小、輸入，VSync 沒送到就沒有 frame）、`viz_platform` 的單元測試（沒有 `NSApplication` 的 thread 建得出 context、`Resize` 之後 layer 的大小和 scale、私有 API 的檢查、Browser 那一半掛得上 `CALayerHost`）、VSync 轉送用假的來源測（不要時不送、時間的換算）、新訊息的長度上限和邊界、GPU process 給 Browser 的 fuzzer。情境的截圖是 GPU 畫完讀回來的，不是螢幕上的（thread 模式也是）：`CALayerHost` 有沒有把內容顯示出來（例如忘了 flush，第 29 條）自動測試看不到，每一段做完請人開一次視窗看，看什麼寫在 `progress.md`，缺口記進 `docs/test-gaps.md`。Chromium 怎麼測這個沒有查。不選用螢幕擷取抓視窗的畫面比像素：跑測試的程式要有螢幕錄製的權限、螢幕要亮著、視窗不能被遮住，本機也常跑不了，多一套只有 macOS 用的擷取和比對。代價：之後有人改壞了顯示（內容沒上螢幕）而截圖還對，沒有測試會失敗。這些都不在 CI 上（CI 沒有 macOS），和現在真視窗的情境一樣只在開發機跑。
 32. **第 3 階段分兩段**（2026-12-20，第 3 階段）：**3a 交畫面**（視窗的大小和 scale、context 的號碼、`Resize` 帶 scale 的訊息；GPU process 的 presenter 和 Browser 的 `CALayerHost`；私有 API 的檢查；macOS 上放行 `--gpu-process` 開視窗），VSync 先用 GPU process 現有的 60 Hz 計時器（沒有平台視窗的執行現在用的），做完請人開視窗看一次。**3b VSync 轉送和收尾**（Browser 的 display link 的 tick 送給 GPU process、Viz 不要時停；真視窗的情境用 process 模式跑整套；量原型沒量到的；更新 `docs/`；整個階段的檢查）。理由：交畫面和 VSync 各自有測試和 mutation test，分開審核；3a 用計時器就畫得出來。不選不分段：一次審核的改動最大。不選分三段（收尾另一段）：收尾的量小，不像第 2 階段有要拿掉的程式和新的 fuzzer。代價：3a 和 3b 之間 process 模式的視窗用計時器，和螢幕的頻率不同步。
+33. **GPU process 一開始就進 sandbox**（2026-12-20，第 4 階段）：進 sandbox 是 GPU process 的 `main` 做的第一件事，在拿通道、建 device 和 `CAContext` 之前；只有 trace 的檔案照 renderer 的做法先打開。和 machopo 的 renderer 一樣；Chromium 在 macOS 上也是（helper 的 `main` 在載入 framework 之前就套用 Browser 編好、經過 `--seatbelt-client` 交給它的 profile，所以在 `GpuMain` 之前；2026-12-20 讀 `content/shell/app/shell_main_mac.cc`、`content/browser/child_process_launcher_helper_mac.cc`、`sandbox/mac/seatbelt_exec.cc`）。不選建好 device 之後才進（Chromium 在 Linux 預設這樣，GL 初始化之後）：省下的只有載入驅動那一刻要的（讀幾個系統的檔、查 IOKit 的登錄），之後每次建 drawable 的 IOSurface、編譯 shader 的服務和 IOAccelerator 本身進了 sandbox 一樣要放行，那些才是 GPU sandbox 主要的攻擊面；第 5 階段若在同一個 process 裡重建 device 也要放行；兩種 child 進 sandbox 的時機也會不一樣。代價：建 device 要的都要放行。效能兩種一樣，進 sandbox 只在啟動時一次。
+34. **GPU process 的 profile 從全部禁止開始，放行在這台機器上量到的，寫法照 Chromium；Chromium 為了其他硬體放行的也加上**（2026-12-20，第 4 階段）：讓 GPU process 在 sandbox 裡跑，照系統 log 裡被擋下的一條一條加，每一條對照 Chromium 的 `sandbox/policy/mac/gpu.sb` 和 `common.sb`（2026-12-20 讀的）有沒有放行、寫法照它（IOKit 寫 `IOAccelerator` 這種各家 GPU 都涵蓋的，不寫 M4 的 class）；Chromium 為了這台量不到的硬體放行的（Intel、AMD 的 IOKit class、虛擬機的 GPU）照它的寫法加上，註明沒在這台量過。有視窗和沒有視窗的 GPU process 同一份（Chromium 也是）。renderer 的 profile 也是這樣來的（Chromium 的裡面它要的部分）。不選照抄 Chromium 再拿掉 machopo 沒有的功能：很多條這台用不到、說不出理由。不選只放這台量到的：Intel 的 Mac、AMD 的 GPU、虛擬機上很可能起不來。代價：只在一台 M4、macOS 26 上量過；別的 Mac 上缺了什麼，GPU process 啟動失敗（第 5 階段之前 machopo 照「GPU 畫不了」的路結束）；為其他硬體加上的規則沒有測試守。
+35. **GPU process 能讀寫 Metal 自己的 shader 快取**（2026-12-20，第 4 階段）：profile 放行 Metal 放快取的目錄（使用者的快取目錄 `DARWIN_USER_CACHE_DIR` 底下 `com.apple.metal` 這一類，實作時照量到的寫）。Chromium 也放行（`common.sb` 的 Metal 快取那幾條，`gpu.sb` 套用，`--disable-metal-shader-cache` 時不放；2026-12-20 讀的），但它是 app bundle，快取在它自己的 bundle id 底下、只放行自己的；machopo 不是 bundle，Metal 把它的快取放在使用者所有不在 bundle 裡的程式共用的那一份。理由：擋掉時 GPU process 每次啟動都重編 Viz 的 shader（量的在 `progress.md` 的第 4 階段），之後 GPU raster、WebGPU、WebGL 的 shader 會多很多，代價跟著變大。不選擋掉：上面的代價。不選只放行讀：GPU process 自己編的寫不回去，只用 process 模式的人一直沒有快取。代價：被攻破的 GPU process 能改寫共用的快取裡其他程式（用 Metal 的命令列工具、PyTorch 的 MPS 這類）的 shader。
+36. **GPU process 只拿到 Browser 的環境裡清單上的變數**（2026-12-20，第 4 階段）：用 renderer 的那份允許清單（RFC 0119），加上 Metal 的除錯開關（`MTL_`、`METAL_` 開頭的，例如 `MTL_DEBUG_LAYER`、`MTL_SHADER_VALIDATION`、`MTL_HUD_ENABLED`）；實作時量 GPU process 讀了哪些，有缺的再補。語系、時區、ICU 那幾個 GPU process 用不到，但不是秘密，同一份清單少維護一份。理由和 renderer 的一樣：使用者環境裡的 token、key、socket 的路徑傳進去就在它的記憶體裡，sandbox 擋不住被攻破的 process 讀自己的記憶體；GPU process 處理 renderer 給的東西（之後還有網頁的 shader），被攻破的機會不比 renderer 低多少。Chromium 在 macOS 上不清空（child 照 Browser 給的環境啟動，有 sandbox 時加 `OS_ACTIVITY_MODE=disable`；RFC 0119 在 2026-11-27 讀的），Windows 上是允許清單。不選照舊給全部：上面的理由。代價：清單要維護；有人要用別的變數調 Metal 或驅動時先加進清單。
+37. **不加只關 GPU 的 sandbox 的開關**（2026-12-20，第 4 階段）：別的 Mac 上 profile 少放行了什麼、GPU process 起不來時，暫時繞過用 `--in-process-gpu`（GPU 回到沒有 sandbox 的 Browser，現在的預設），查是不是 sandbox 造成的用 `--no-sandbox`（GPU process 和 renderer 的一起關）；第 5 階段短時間當掉太多次退回 thread 模式，進不了 sandbox 的 GPU process 一啟動就結束，也會走到那裡。Chromium 有 `--disable-gpu-sandbox`（只關 GPU process 的，`content/browser/gpu/gpu_process_host.cc`，2026-12-20 讀的）。不選加上：三條退路已經涵蓋暫時繞過和查原因，多一個開關要傳給 GPU process、寫說明、加測試。代價：用 `--in-process-gpu` 繞過時連 GPU 和 Browser 分開的好處也沒了。
+38. **`sunaba` 的 probe 加一種 `iokit CLASS`，GPU process 和 renderer 能碰的 IOKit 有測試守**（2026-12-20，第 4 階段）：probe 進了 sandbox 之後試著打開那個 class 的服務的 user client，印出結果，和現有的試法一樣。machopo 的測試確認 GPU process 打得開它要的、打不開別的（例如 HID 的），renderer 一個都打不開。理由：IOKit 是 GPU 的 sandbox 主要放行的範圍，放寬了（例如整個放行）不會讓任何測試失敗、mutation test 也抓不到；該放行的那一半已經由真的 GPU process 在 sandbox 裡畫出來守著。renderer 現在整個擋掉 IOKit，同樣沒有測試守。不選只靠審查 profile 的文字（記進 `docs/test-gaps.md`）：放寬時沒有測試會失敗。Chromium 怎麼測這個沒有查。代價：`sunaba` 的 repo 要改、跑三個平台的 CI、發一個新版到 crates.io，machopo 跟著升級。
+39. **第 4 階段分兩段**（2026-12-20，第 4 階段）：**4a `sunaba` 的 IOKit probe**（在 `sunaba` 的 repo 加 `iokit CLASS`、跑它的測試和三個平台的 CI、發新版；machopo 升級，加 renderer 打不開任何 IOKit 的測試；push `sunaba` 和發版前先問使用者）。**4b GPU process 的 sandbox**（一開始就進、profile 照第 34 條、Metal 的快取、環境的清單、GPU 的 probe 的種類和測試、更新 `docs/`、整個階段的檢查，做完請人開視窗看）。理由：兩個 repo 分開審；4b 的測試用新版的 `sunaba`，先發版的話 machopo 的 commit 不帶指向本地的 `[patch]`（那樣的 `Cargo.lock` 不能 commit）；4a 本身也讓 renderer 的 IOKit 有測試守。不選不分段：一次審的最大，`sunaba` 等 machopo 整個做完才發，中間 machopo 不能 commit。代價：4a 和 4b 之間的 renderer 的測試先用到新版的 `sunaba`，GPU process 還沒有 sandbox。
 
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
@@ -279,9 +288,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 3 階段（macOS 的視窗）**：都定了（已決定的事項第 22 到 32 條；原型在 `prototype/`）。
 
-**第 4 階段（macOS 的 sandbox）**
-
-- 放行哪些 IOKit client 和 mach service；什麼時候進；`sunaba` 要不要加東西。
+**第 4 階段（macOS 的 sandbox）**：都定了（已決定的事項第 33 到 39 條）。
 
 **第 5 階段**
 
@@ -294,6 +301,8 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 ## 之後的可能
 
+- 只關 GPU process 的 sandbox 的開關（Chromium 的 `--disable-gpu-sandbox`；已決定的事項第 37 條不加）：有人在別的 Mac 上要繞過 GPU 的 sandbox、又要留著 renderer 的 sandbox 和 GPU process 的獨立時。
+- GPU process 的 shader 快取不放在共用的地方（已決定的事項第 35 條）：照 Chromium 的 GPU disk cache 經過 Browser 存（GPU process 把編好的交給 Browser，`StoreBlobToDisk`；Browser 存在自己的目錄，啟動時交回，`LoadedBlob`；GPU process 不碰檔案；2026-12-20 讀 `services/viz/privileged/mojom/gl/gpu_host.mojom` 和 `gpu_service.mojom`），或 machopo 有了自己的 bundle id 時只放行它自己的 Metal 快取。前者要 wgpu 在 Metal 上存得出 pipeline（wgpu-hal 30.0.1 的 Metal 的 `PipelineCache` 什麼都不存）；後者改變 macOS 怎麼認這個程式（鑰匙圈也是）。GPU raster 或 WebGPU 讓 shader 多起來時再看。
 - 路線圖的 L：OS buffer 的 shared image、多層的 OS layer、overlay。
 - macOS 上找不到私有的 API 時退回 thread 模式（Viz 在自己的 thread 上、用公開的 API 的 presenter），而不是啟動失敗：process 模式是預設之後需要（已決定的事項第 27 條）。
 - GPU raster、WebGPU、WebGL、video：在 GPU process 裡執行 renderer 送來的指令（RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 的「路線圖之後的功能」）。

@@ -1,0 +1,50 @@
+test = ["cargo", "test", "-q", "--manifest-path", "../third_party/sunaba/Cargo.toml", "--test", "it", "macos::an_iokit"]
+timeout = 900
+
+# --- sunaba: the probe opens an IOKit user client ---
+
+[[mutant]]
+name = "the type isn't handed to the service"
+file = "../third_party/sunaba/src/macos/probe.rs"
+from = '''        ["iokit", class, kind] => open_user_client(class, kind.parse().map_err(|_| invalid())?),'''
+to = '''        ["iokit", class, _kind] => open_user_client(class, 0),'''
+
+[[mutant]]
+name = "a refused open is said to have opened"
+file = "../third_party/sunaba/src/macos/probe.rs"
+from = '''    mach(opened)
+}'''
+to = '''    mach(opened & 0)
+}'''
+
+[[mutant]]
+name = "a class with no service is said to have opened"
+file = "../third_party/sunaba/src/macos/probe.rs"
+from = '''    if service == 0 {
+        return mach(IO_RETURN_NOT_FOUND);
+    }'''
+to = '''    if service == 0 {
+        return mach(0);
+    }'''
+
+[[mutant]]
+name = "a class with no service is said to be refused"
+file = "../third_party/sunaba/src/macos/probe.rs"
+from = '''const IO_RETURN_NOT_FOUND: c_int = c_int::from_ne_bytes(0xe000_02f0_u32.to_ne_bytes());'''
+to = '''const IO_RETURN_NOT_FOUND: c_int = c_int::from_ne_bytes(0xe000_02e2_u32.to_ne_bytes());'''
+
+# --- machopo: the renderer opens no IOKit user client ---
+
+[[mutant]]
+name = "the renderer's profile lets IOKit be opened"
+file = "crates/shell/src/renderer_sandbox.rs"
+from = '''; Its threads' names, for whoever looks at the process from outside.'''
+to = '''(allow iokit-open) ; Its threads' names, for whoever looks at the process from outside.'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "renderer_sandbox_macos::a_renderer_opens_no_iokit_user_client"]
+
+[[mutant]]
+name = "the renderer's profile lets an input device be opened"
+file = "crates/shell/src/renderer_sandbox.rs"
+from = '''; Its threads' names, for whoever looks at the process from outside.'''
+to = '''(allow iokit-open (iokit-user-client-class "IOHIDLibUserClient")) ; Its threads' names, for whoever looks at the process from outside.'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "renderer_sandbox_macos::a_renderer_opens_no_iokit_user_client"]

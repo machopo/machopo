@@ -14,7 +14,8 @@
 | 2c 收尾：拿掉第 1 階段的複製、fuzzer、量測 | ✅ | 2026-12-20 |
 | 3a macOS 的視窗：交畫面（VSync 先用 GPU process 的計時器） | ✅ | 2026-12-20 |
 | 3b macOS 的視窗：VSync 轉送和收尾 | ✅ | 2026-12-20 |
-| 4 macOS 的 sandbox | | |
+| 4a `sunaba` 的 IOKit probe | ✅ | 2026-12-20 |
+| 4b macOS 的 GPU process 的 sandbox | | |
 | 5 當掉、卡住、重開；macOS 的預設換過來 | | |
 | 6 Linux | | |
 | 7 Windows | | |
@@ -30,6 +31,7 @@
 | macOS 的視窗由 GPU process 畫（已決定的事項第 25 到 30 條）：沒有 `NSApplication` 的 thread 建得出 `CAContext`，layer 的大小（點）、`contentsScale`、gravity、底色對；新的大小和 scale 跟著那個大小的 frame 送出，每一種 layer 的改動都 flush；Browser 那一半換 `CALayerHost`、只認翻轉的 layer；GPU process 告訴 Browser context 的號碼，Browser 記著最後一個；`Resize` 帶視窗自己的 scale（不是 `--scale`），只有 scale 變了也送 | `cargo test -p viz_platform --lib macos::remote_layer::`、`cargo test -p viz --lib -- a_resize_reaches_the_renderer_with_the_windows_scale a_presenter_is_told_the_windows_scale_with_its_size`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p shell --test it -- windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size windowless::a_gpu_process_says_where_it_draws_the_window` |
 | macOS 的視窗的 VSync 留在 Browser、每一拍送給 GPU process（已決定的事項第 24、30 條）：Viz 開始和不再需要 `BeginFrame` 時告訴 Browser、Browser 照著開關 display link（只在改變時）；display link 的一拍設了轉送就只送到那裡；拍子在共用時鐘上的時間換成 GPU process 的、間隔夾到螢幕有的範圍；不能轉送的來源 Browser 不留、GPU process 自己用 60 Hz；Viz 不在了 Browser 放掉 display link | `cargo test -p viz_platform --lib vsync`、`cargo test -p viz --lib viz_main::`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p browser --test it gpu_process::`、`cargo test -p ipc --test it time_ticks` |
 | macOS 的真視窗用 GPU process 跑整套情境；內容真的上了螢幕靠人看（已決定的事項第 31 條） | `python3 scripts/test.py scenarios --window --gpu-process`；開 `machopo --gpu-process` 的視窗看（`docs/test-gaps.md` 的那一列寫了看什麼） |
+| macOS 的 renderer 打不開任何 IOKit 的 user client：GPU 的 surface、輸入裝置、電源管理的都不行（`sunaba` 的 probe 會試 IOKit，已決定的事項第 38 條） | `cargo test -p shell --test it renderer_sandbox_macos::a_renderer_opens_no_iokit_user_client`；`sunaba` 的 `macos::an_iokit_user_client_is_opened_only_of_a_class_the_profile_allows` |
 | Viz 告訴 Browser 的（hit test 4,096 個 region、字串 1 KiB、截圖 `MAX_COPY_OUTPUT_BYTES`）和 Browser 告訴 GPU process 的（shared image 一塊 tile）有上限，超過的建不出來也讀不出來；每個 variant 過得去 | `cargo test -p protocol --test it boundary::`、`cargo test -p protocol --lib bounded::` |
 | GPU process 送給 Browser 的任何訊息（照型別產生、名字大多是 Browser 告訴 Viz 的，或原樣的位元組）都不讓 Browser panic；Viz 失敗、壞訊息結束 GPU process，之後它送的沒有人收 | `cargo test -p browser --test it gpu_message_fuzz::`；`python3 scripts/test.py browser fuzz` |
 | 情境、reftest、WPT 用 `--gpu-process` 跑，結果和 thread 一樣 | `python3 scripts/test.py scenarios --gpu-process`、`python3 scripts/test.py reftest --gpu-process`、`python3 scripts/test.py wpt --gpu-process <目錄>` |
@@ -339,3 +341,37 @@ CPU 的總量和 GPU 的用量兩種模式一樣（GPU 的用量原型沒量）�
 - `shell` 的 `webdriver::frames_of_another_site_are_worked_in`：`--no-fail-fast` 重跑時沒過（`element not interactable`、元素不在畫面裡；RFC 0193 等十份記過，跨 process 的 iframe 的時序）。單獨重跑 3 次過了 2 次；這些測試的 Viz 是 thread，這段沒改那條路。
 
 **檢查**：`cargo test --workspace --no-fail-fast`：71 個 suite，8,707 個過、1 個沒過（上面的 `webdriver::`），2 個 ignored；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`（測試裡的 `Display::new` 回傳的不是 `Self`，改名）；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、tla、docs；`protocol_overview.py --check`。改了 `shutdown` 之後重跑 `cargo test -p browser --test it gpu_process::` 和 `--lib gpu_host::`。`python3 scripts/test.py browser fuzz --side-by-side`（四個同時、各一個 process、各 5 分鐘，沒有失敗）：`renderer_message` 166,505 次、`compromised_renderer` 85,552 次、`gpu_message` 349,071 次（走到 6,146 條邊）、`renderer_to_gpu` 435,262 次。
+
+### 第 4 階段（2026-12-20，macOS 26、Apple M4）
+
+**定這個階段的事時量的**：
+
+- **Metal 的 shader 快取**（`README.md` 的已決定的事項第 35 條）：machopo 不是 app bundle，Metal 把它的快取寫在 `DARWIN_USER_CACHE_DIR` 的 `com.apple.metal/` 底下，使用者所有不在 bundle 裡的程式共用（跑一次 `cargo test -p browser --test it gpu_process::` 之後那裡的 `functions.list`、`libraries.list` 改了）。`gpu_process::viz_in_a_gpu_process_draws_a_clients_frames`（debug build，GPU process 啟動、建 device、畫出 client 的 frame）用 `sandbox-exec` 擋掉 `com.apple.metal` 和 `com.apple.metalfe` 的讀寫：2.55、2.57、2.57、2.57、2.59、2.58、2.59、2.59、2.59 秒；不擋 2.42、2.43、2.43、2.44、2.44 秒；只擋一個不相干的目錄（`sandbox-exec` 本身的對照）2.41、2.44、2.44、2.45 秒。擋掉時每次 GPU process 啟動多約 150 ms，現在編的是 Viz 自己的 shader（畫 quad 的一個、filter 的兩個，pipeline 照格式和混色各一）。開視窗時會不會延後第一個畫面沒量。
+
+### 第 4a 段（2026-12-20，macOS 26、Apple M4）
+
+**`sunaba`**（`603211c`，0.1.2，2026-12-20 發的）：probe 加 `iokit CLASS [TYPE]`，打開那個 class 的第一個服務的 user client（沒給 type 是 0）、馬上關掉，印出 `ok 0` 或 IOKit 的回傳碼。版本升到 0.1.2（也帶上 0.1.1 之後還沒發的 `c1e77cb`，Linux 的）。README、`docs/soundness.md`（`macos/probe.rs` 那一列、測試檢查什麼）、`docs/testing.md`（沒有試法的那一列拿掉 IOKit）跟著改。
+
+**新的測試**：
+
+- `sunaba` 的 `macos::an_iokit_user_client_is_opened_only_of_a_class_the_profile_allows`：沒有 sandbox 時 `IOSurfaceRoot` 和 `IOPMrootDomain` 都開得了；`(deny default)` 時被拒；放行 `IOSurfaceRootUserClient` 時只開得了它；type 交到了服務（type 1 是 unsupported）；沒有那個 class 的服務在 sandbox 裡外都是找不到。
+- machopo 的 `renderer_sandbox_macos::a_renderer_opens_no_iokit_user_client`：系統字型和內建字型的 renderer 開 `IOSurfaceRoot`、`IOHIDDevice`、`IOPMrootDomain` 都被拒。
+
+**做的時候定的細節**：
+
+- 回傳碼照 probe 現有的格式印成 `error N`，`IOReturn` 當有號數（被 sandbox 拒的 `kIOReturnNotPermitted` 是 -536870174）。找不到服務是 `kIOReturnNotFound`，在 sandbox 裡外一樣：照 class 找服務不受 `(deny default)` 擋。
+- type 可以給：同一個服務的不同 type 是不同的 user client（這台的 GPU 加速器 `IOAccelerator` 開得了的是 5 和 7，0 是 unsupported）。sandbox 在服務決定了 user client 的 class 之後才問：type 不對的連 sandbox 都不問（`(deny default)` 下開 `IOAccelerator` 的 0 回的也是 unsupported），所以測試要用開得了的 type。
+- `IOHIDSystem` 在這台不在（找不到），輸入裝置用 `IOHIDDevice`（`IOHIDLibUserClient`），沒有 sandbox 時開得了。
+
+**Mutation test**（`mutants-stage4a.toml`，6 個，`test.py mutate --keep-going`）：
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| type 沒交給服務 | `sunaba` 的 `macos::an_iokit_` |
+| 被拒的說成開了 | 同上 |
+| 沒有服務的說成開了 | 同上 |
+| 沒有服務的說成被拒 | 同上 |
+| renderer 的 profile 放行 IOKit | `renderer_sandbox_macos::a_renderer_opens_no_iokit_user_client` |
+| renderer 的 profile 放行輸入裝置的 user client | 同上 |
+
+**檢查**：`sunaba` 在 macOS 上：`cargo test`、`cargo test --no-default-features`、clippy（帶和不帶預設的 feature，`-D warnings`）、`cargo fmt --check`、`sanity.py` 的 unsafe、tests、numerics；push 之後它的 CI 在 Linux、macOS、Windows 上都過（GitHub 的 macOS runner 上新的測試也過）；`cargo publish --dry-run`。發版之前 machopo 用上一層的 `.cargo/config.toml` 的 `[patch.crates-io]` 指到 checkout 試；發版之後拿掉，`Cargo.lock` 只改 `sunaba` 那一筆（`cargo update -p sunaba` 會順帶換掉幾個 crate 的 `windows-sys`，和這次無關，所以手改、`cargo metadata --locked` 確認），fuzz 的 lockfile 照上次升版的做法不動：`cargo test --locked -p shell --test it renderer_sandbox` 13 個、`cargo test --locked -p ipc` 全過，`cargo clippy -p shell -p ipc --all-targets -- -D warnings`、`cargo fmt --check`。

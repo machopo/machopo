@@ -330,6 +330,21 @@ fn a_renderer_looks_up_its_browsers_rendezvous_and_no_other_service() {
     }
 }
 
+/// IOKit's refusal of a user client (`kIOReturnNotPermitted`).
+const IO_NOT_PERMITTED: Outcome = Outcome::Errno(i32::from_ne_bytes(0xe000_02e2_u32.to_ne_bytes()));
+
+/// A renderer opens no IOKit user client: not the GPU's surfaces', an
+/// input device's or power management's, which any process outside a
+/// sandbox may open. Everything it draws goes to Viz as a frame.
+#[test]
+fn a_renderer_opens_no_iokit_user_client() {
+    for probe in [probe, probe_with_test_fonts] {
+        for class in ["IOSurfaceRoot", "IOHIDDevice", "IOPMrootDomain"] {
+            assert_eq!(probe(&["iokit", class]), IO_NOT_PERMITTED, "{class}");
+        }
+    }
+}
+
 /// A renderer process, in its sandbox or out of it, is given only the
 /// listed part of its browser's environment: not a secret the browser
 /// has, but machopo's switches, the locale, the time zone and the user's
