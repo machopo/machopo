@@ -5289,7 +5289,7 @@ impl ActiveRoot<'_> {
     }
 
     /// An image the DOM's list of available images fetched.
-    fn image_loaded(&mut self, key: &dom::ImageCacheKey, result: &LoadResult) -> bool {
+    pub(super) fn image_loaded(&mut self, key: &dom::ImageCacheKey, result: &LoadResult) -> bool {
         if self.engine.is_none() {
             return true;
         }
@@ -5300,7 +5300,8 @@ impl ActiveRoot<'_> {
                     SvgImage::new(dom, token, response.head.charset.as_deref(), &response.body)
                 })?;
                 let natural = image.natural();
-                return Some(dom::Image::Svg(frame.svg_images.add(image), natural));
+                let image = frame.shared.with_svg_images(|images| images.add(image));
+                return Some(dom::Image::Svg(image, natural));
             }
             let size = raster::image_size(&response.body)?;
             Some(dom::Image::Raster(

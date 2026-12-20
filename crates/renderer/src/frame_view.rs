@@ -391,24 +391,52 @@ fn selection_changes(
         .collect()
 }
 
-/// The SVG images the page's DOM made of what it fetched
-/// (`svg_image::SvgImage`), by the numbers the DOM's images and layout
-/// know them by: the frame's, kept as it shows another document, as the
-/// DOM's list of available images is.
+/// The SVG images the DOM made of what it fetched (`svg_image::SvgImage`),
+/// by the numbers the DOM's images, layout and paint know them by: the
+/// thread's, as the DOM's list of available images is (a local root's
+/// document may take from the list an image another's fetched). Each is
+/// kept while something of the DOM holds it (`dom::SvgImageRef`: the list,
+/// an `<img>`'s request, a view's backgrounds), as Blink's
+/// `ImageResourceContent` keeps its `SVGImage`, and let go as the next
+/// image is made or document shown after none does: its document is then
+/// the GC's.
 #[derive(Default)]
 pub(crate) struct SvgImages {
-    images: HashMap<u64, SvgImage>,
+    images: HashMap<u64, HeldSvgImage>,
     next: u64,
 }
 
+struct HeldSvgImage {
+    held: dom::SvgImageWatch,
+    image: SvgImage,
+}
+
 impl SvgImages {
-    /// `image` kept: its number.
-    pub(crate) fn add(&mut self, image: SvgImage) -> u64 {
+    /// `image` kept while what this gives is held (or a clone of it).
+    pub(crate) fn add(&mut self, image: SvgImage) -> dom::SvgImageRef {
+        self.release_unheld();
         let id = self.next;
         // One per SVG image the DOM fetches: fewer than u64::MAX.
         self.next = self.next.saturating_add(1);
-        self.images.insert(id, image);
-        id
+        let held = dom::SvgImageRef::new(id);
+        self.images.insert(
+            id,
+            HeldSvgImage {
+                held: held.watch(),
+                image,
+            },
+        );
+        held
+    }
+
+    /// The image numbered `id`, if it is kept.
+    pub(crate) fn get(&self, id: u64) -> Option<&SvgImage> {
+        self.images.get(&id).map(|held| &held.image)
+    }
+
+    /// The images nothing of the DOM holds any more let go.
+    pub(crate) fn release_unheld(&mut self) {
+        self.images.retain(|_, image| image.held.is_held());
     }
 }
 
@@ -454,7 +482,7 @@ impl paint::BackgroundImages for FrameImages<'_> {
 
     fn svg_url(&self, url: &str) -> Option<(u64, layout::SvgNaturalSize)> {
         match self.images.iter().find_map(|images| images.get(url))? {
-            dom::Image::Svg(image, natural) => Some((*image, *natural)),
+            dom::Image::Svg(image, natural) => Some((image.id(), *natural)),
             dom::Image::Raster(..) => None,
         }
     }
@@ -467,11 +495,7 @@ impl paint::BackgroundImages for FrameImages<'_> {
         size: SizeF,
         client: Option<NodeId>,
     ) -> Option<(Arc<compositor_paint::DisplayItemList>, SizeF)> {
-        let record = self
-            .svg
-            .images
-            .get(&image)?
-            .record(size, self.device_scale_factor);
+        let record = self.svg.get(image)?.record(size, self.device_scale_factor);
         if record.is_none() {
             self.missing.borrow_mut().push((image, size, client));
         }
@@ -2998,7 +3022,7 @@ impl FrameView {
             let mut clients = Vec::new();
             dom.read(|cx| {
                 for (image, size, client) in missing {
-                    if let Some(image) = svg.images.get(&image) {
+                    if let Some(image) = svg.get(image) {
                         image.prepare(cx, token, text, size, self.device_scale_factor);
                     }
                     clients.extend(client);
@@ -4367,8 +4391,8 @@ fn focused_caret<'gc>(
 }
 
 /// The renderer main thread's single `LocalToken` (style writes with it, all
-/// else reads) and `TextContext` (the font and shaping cache), shared by every
-/// local root's [`Frame`] on the thread.
+/// else reads), `TextContext` (the font and shaping cache) and SVG images,
+/// shared by every local root's [`Frame`] on the thread.
 ///
 /// `Rc<ThreadShared>` with `Cell<Option<...>>` (rather than `RefCell`): each
 /// operation moves the value out for one non-reentrant call and puts it back on
@@ -4385,6 +4409,7 @@ enum LazyText {
 pub(crate) struct ThreadShared {
     token: Cell<Option<LocalToken>>,
     text: Cell<Option<LazyText>>,
+    svg_images: Cell<Option<SvgImages>>,
 }
 
 impl ThreadShared {
@@ -4393,6 +4418,7 @@ impl ThreadShared {
         Self {
             token: Cell::new(Some(token)),
             text: Cell::new(Some(LazyText::Ready(Box::new(text)))),
+            svg_images: Cell::new(Some(SvgImages::default())),
         }
     }
 
@@ -4403,6 +4429,7 @@ impl ThreadShared {
         Self {
             token: Cell::new(Some(token)),
             text: Cell::new(Some(LazyText::Uninit(Box::new(init)))),
+            svg_images: Cell::new(Some(SvgImages::default())),
         }
     }
 
@@ -4440,6 +4467,21 @@ impl ThreadShared {
     pub(crate) fn with_both<R>(&self, f: impl FnOnce(&mut LocalToken, &mut TextContext) -> R) -> R {
         self.with_token(|token| self.with_text(|text| f(token, text)))
     }
+
+    /// The thread's SVG images, lent for one call.
+    pub(crate) fn with_svg_images<R>(&self, f: impl FnOnce(&mut SvgImages) -> R) -> R {
+        struct PutBack<'a>(&'a Cell<Option<SvgImages>>, Option<SvgImages>);
+        impl Drop for PutBack<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1.take());
+            }
+        }
+        let mut guard = PutBack(
+            &self.svg_images,
+            Some(self.svg_images.take().expect("SvgImages already borrowed")),
+        );
+        f(guard.1.as_mut().expect("just set"))
+    }
 }
 
 /// The frame's layout as the engine holds it (`dom_api::FrameLayout`):
@@ -4465,7 +4507,6 @@ pub(crate) struct Frame {
     /// Where its canvases' bitmaps are drawn off the main thread
     /// (`canvas_raster`), its own.
     pub(crate) canvas_raster: crate::canvas_raster::CanvasRaster,
-    pub(crate) svg_images: SvgImages,
     /// The document whose frame the queries are of (`shows`).
     selected: NodeId,
     /// The frame's widget (the local root's until the first frame takes it).
@@ -4495,7 +4536,6 @@ impl Frame {
             screen_info: None,
             last_screen_portrait: None,
             canvas_raster: crate::canvas_raster::CanvasRaster::default(),
-            svg_images: SvgImages::default(),
             selected: document,
         }
     }
@@ -4610,6 +4650,8 @@ impl Frame {
         self.view = view;
         self.document = document;
         self.selected = document;
+        // The SVG images the document it showed held may be held no more.
+        self.shared.with_svg_images(SvgImages::release_unheld);
     }
 
     /// The viewport and device scale factor layout is at from now on
@@ -4722,21 +4764,22 @@ impl Frame {
         let Self {
             view,
             shared,
-            svg_images,
             viewport,
             device_scale_factor,
             ..
         } = self;
         shared.with_both(|token, text| {
-            view.update_all_lifecycle_phases(
-                dom,
-                token,
-                text,
-                svg_images,
-                *viewport,
-                *device_scale_factor,
-                sync_remote_visuals,
-            )
+            shared.with_svg_images(|svg_images| {
+                view.update_all_lifecycle_phases(
+                    dom,
+                    token,
+                    text,
+                    svg_images,
+                    *viewport,
+                    *device_scale_factor,
+                    sync_remote_visuals,
+                )
+            })
         })
     }
 }
@@ -6847,11 +6890,12 @@ mod tests {
             }
         );
         let natural = image.natural();
-        let id = page.svg.add(image);
+        let held = page.svg.add(image);
+        let id = held.id();
         page.dom.mutate(|cx| {
             cx.image_fetched(
                 "https://example.test/a.svg",
-                Some(dom::Image::Svg(id, natural)),
+                Some(dom::Image::Svg(held, natural)),
                 true,
             )
         });
@@ -6859,23 +6903,63 @@ mod tests {
         page.update(SIZE, 1.0);
         assert_eq!(svg_images_drawn(&page), 1, "painted, then drawn");
         assert!(
-            page.svg.images[&id]
+            page.svg
+                .get(id)
+                .unwrap()
                 .record(SizeF::new(4.0, 2.0), 1.0)
                 .is_some()
         );
         assert!(
-            page.svg.images[&id]
+            page.svg
+                .get(id)
+                .unwrap()
                 .record(SizeF::new(4.0, 2.0), 2.0)
                 .is_none()
         );
         page.update(SIZE, 2.0);
         assert_eq!(svg_images_drawn(&page), 1);
         assert!(
-            page.svg.images[&id]
+            page.svg
+                .get(id)
+                .unwrap()
                 .record(SizeF::new(4.0, 2.0), 2.0)
                 .is_some(),
             "at the new scale"
         );
+    }
+
+    /// An SVG image nothing holds any more is let go as the next is made;
+    /// those held stay.
+    #[test]
+    fn an_svg_image_held_no_more_goes_as_the_next_is_made() {
+        let mut page = Page::new("<!doctype html>");
+        let make = |page: &mut Page| {
+            SvgImage::new(
+                &mut page.dom,
+                &mut page.token,
+                None,
+                b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'/>",
+            )
+            .expect("an image")
+        };
+        let image = make(&mut page);
+        let first = page.svg.add(image);
+        let image = make(&mut page);
+        let held = page.svg.add(image);
+        let id = first.id();
+        let clone = first.clone();
+        drop(first);
+        let image = make(&mut page);
+        let next = page.svg.add(image);
+        assert!(page.svg.get(id).is_some(), "its clone holds it");
+        drop(clone);
+        assert!(page.svg.get(id).is_some(), "till the next is made");
+        let image = make(&mut page);
+        let last = page.svg.add(image);
+        assert!(page.svg.get(id).is_none());
+        for image in [held, next, last] {
+            assert!(page.svg.get(image.id()).is_some());
+        }
     }
 
     /// An SVG image's `<use>`s draw their copies: its one style update
@@ -6901,17 +6985,21 @@ mod tests {
         )
         .expect("an image");
         let natural = image.natural();
-        let id = page.svg.add(image);
+        let held = page.svg.add(image);
+        let id = held.id();
         page.dom.mutate(|cx| {
             cx.image_fetched(
                 "https://example.test/a.svg",
-                Some(dom::Image::Svg(id, natural)),
+                Some(dom::Image::Svg(held, natural)),
                 true,
             )
         });
         page.view.images_changed();
         page.update(SIZE, 1.0);
-        let (list, _) = page.svg.images[&id]
+        let (list, _) = page
+            .svg
+            .get(id)
+            .unwrap()
             .record(SizeF::new(4.0, 2.0), 1.0)
             .expect("painted");
         assert!(

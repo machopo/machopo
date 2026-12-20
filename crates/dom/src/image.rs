@@ -66,12 +66,50 @@ pub enum ImageRequestState {
 }
 
 /// An image the DOM has: a file the host decodes and its natural size, or
-/// an SVG image the host made of one (Blink's `SVGImage`), by its number,
-/// which layout and paint ask the host for, with its natural dimensions.
+/// an SVG image the host made of one (Blink's `SVGImage`), held, with its
+/// natural dimensions.
 #[derive(Debug, Clone)]
 pub enum Image {
     Raster(gfx::ImageData, gfx::Size),
-    Svg(u64, gfx::svg::SvgNaturalSize),
+    Svg(SvgImageRef, gfx::svg::SvgNaturalSize),
+}
+
+/// An SVG image the host made (`Image::Svg`), by the number layout and
+/// paint ask the host for it by, held: the host keeps the image while one
+/// of these (or a clone) is, as Blink's `ImageResourceContent` keeps its
+/// `SVGImage` while the memory cache's users, an `<img>`'s loader or a
+/// style's image hold it. An `Arc`: an `<img>`'s requests are an
+/// `External`, which the GC's sweeping worker drops; the count changes
+/// only as a holder takes the image or lets it go.
+#[derive(Debug, Clone)]
+pub struct SvgImageRef(Arc<u64>);
+
+impl SvgImageRef {
+    /// The image the host numbered `id`, held.
+    pub fn new(id: u64) -> Self {
+        Self(Arc::new(id))
+    }
+
+    /// Its number.
+    pub fn id(&self) -> u64 {
+        *self.0
+    }
+
+    /// What tells the host whether the image is held still, itself
+    /// holding nothing.
+    pub fn watch(&self) -> SvgImageWatch {
+        SvgImageWatch(Arc::downgrade(&self.0))
+    }
+}
+
+/// Whether an SVG image is held still (`SvgImageRef::watch`).
+#[derive(Debug)]
+pub struct SvgImageWatch(std::sync::Weak<u64>);
+
+impl SvgImageWatch {
+    pub fn is_held(&self) -> bool {
+        self.0.strong_count() > 0
+    }
 }
 
 impl Image {
@@ -1964,7 +2002,7 @@ impl<'gc> Cx<'_, 'gc> {
                             base::numerics::f32_from_f64(f64::from(length) / current.density)
                         };
                         ImageState::Loaded(Image::Svg(
-                            *image,
+                            image.clone(),
                             gfx::svg::SvgNaturalSize {
                                 width: natural.width.map(corrected),
                                 height: natural.height.map(corrected),

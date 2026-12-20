@@ -610,8 +610,8 @@ impl OpenedRootFactory {
 /// Process / main-thread state shared across all pages and local roots
 /// (`content::RenderThreadImpl` / `blink::ThreadState`).
 struct ThreadState {
-    /// The thread's single `LocalToken` and `TextContext`, shared by every
-    /// local root's `Frame`.
+    /// The thread's single `LocalToken`, `TextContext` and SVG images,
+    /// shared by every local root's `Frame`.
     shared: Rc<crate::frame_view::ThreadShared>,
     /// The thread the DOM's `toBlob` files are encoded on, once one is.
     canvas_encoder: Arc<CanvasEncoder>,
@@ -1000,7 +1000,8 @@ pub(super) struct PendingRemoteFrame {
 /// 3. `engine`: drops V8 isolate, committed `Frame`s (posting
 ///    `CompositorTask::Shutdown(token)`), and the DOM heap.
 /// 4. `thread`: drops `CompositorHandle` (posting `CompositorTask::Exit` and
-///    joining the compositor thread) and `ThreadShared`.
+///    joining the compositor thread) and `ThreadShared` (its SVG images,
+///    whose documents are the DOM heap's, cleared by `drop` before).
 struct RenderThread {
     local_roots: Vec<LocalRootWidget>,
     pages: Vec<PageState>,
@@ -1024,6 +1025,11 @@ impl Drop for RenderThread {
             root.css_agent.dom_gone();
             root.overlay_agent.dom_gone();
         }
+        // The SVG images' documents are the DOM's, which goes with the
+        // engine, before the thread's shared state.
+        self.thread
+            .shared
+            .with_svg_images(|images| *images = crate::frame_view::SvgImages::default());
     }
 }
 
@@ -5370,7 +5376,12 @@ mod tests {
         fn run_ready_script(&mut self, _: &dom::NodeRoot) {}
         fn perform_microtask_checkpoint(&mut self) {}
         fn document_ready(&mut self, _: dom_api::FrameId, _: dom_api::DocumentReadiness) {}
-        fn unload_document(&mut self, _: dom_api::FrameId) -> Option<(Instant, Instant)> {
+        fn unload_document(&mut self, frame: dom_api::FrameId) -> Option<(Instant, Instant)> {
+            // It shuts down, as an engine's does: the images it used go,
+            // but those others use.
+            let document = self.roots.get(&frame)?.document.clone()?;
+            self.dom
+                .mutate(|cx| cx.release_document_images(document.get(cx.gc)));
             None
         }
         fn fire_event(&mut self, _: &dom::NodeRoot, _: dom::NameId) {}
@@ -7353,6 +7364,169 @@ mod tests {
                 retire_epoch: 0,
             },
         ));
+        shutdown_test_thread(thread);
+    }
+
+    /// A main frame's local root at `https://a.test/`, of a page of its own
+    /// (`page`, also its frame sink's number).
+    fn create_committed_root(
+        thread: &mut RenderThread,
+        root: LocalFrameToken,
+        devtools_frame_token: DevToolsFrameToken,
+        page: u32,
+    ) {
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::CreateLocalRoot {
+                local_root: root,
+                devtools_frame_token,
+                page: PageToken(u64::from(page)),
+                is_main_frame: true,
+                parent: None,
+                replication: FrameReplicationState::default(),
+                frame_sink_id: FrameSinkId {
+                    client_id: 1,
+                    sink_id: page,
+                },
+                visual_properties: VisualProperties::default(),
+                hidden: false,
+                focused: true,
+                is_focused_frame: true,
+                replaces: None,
+                opener: None,
+                permitted_sandboxed_navigator: None,
+                opened_by_script: false,
+            },
+        ));
+        assert!(thread.handle_message(Some(root), commit_msg(root, 1, "https://a.test/")));
+    }
+
+    fn destroy_root(thread: &mut RenderThread, root: LocalFrameToken) {
+        assert!(thread.handle_message(
+            None,
+            RendererMsg::DestroyLocalRoot {
+                local_root: root,
+                swap: None,
+                retire_epoch: 0,
+            },
+        ));
+    }
+
+    const SVG_URL: &str = "https://a.test/a.svg";
+
+    /// What the list of available images gives a background of `root`'s
+    /// document asking for [`SVG_URL`], and the image's key.
+    fn ask_for_svg(
+        thread: &mut RenderThread,
+        root: LocalFrameToken,
+    ) -> (Option<dom::Image>, dom::ImageCacheKey) {
+        let active = thread.active_root(root).unwrap();
+        let document = active
+            .root
+            .render_frames
+            .top_document()
+            .unwrap()
+            .node()
+            .clone();
+        active.engine.as_mut().unwrap().dom_mut().mutate(|cx| {
+            let document = document.get(cx.gc);
+            let image = cx
+                .background_image_with_policy(
+                    SVG_URL,
+                    cx.node_id(document),
+                    None,
+                    dom::ReferrerPolicy::Default,
+                )
+                .unwrap();
+            (
+                image,
+                cx.image_cache_key(document, SVG_URL.to_owned(), None),
+            )
+        })
+    }
+
+    /// [`SVG_URL`]'s image, which `root`'s document fetched, come.
+    fn svg_comes(thread: &mut RenderThread, root: LocalFrameToken, key: &dom::ImageCacheKey) {
+        let mut head = *crate::body_collector::tests::head(&[]);
+        head.url = SVG_URL.to_owned();
+        head.mime_type = "image/svg+xml".to_owned();
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'/>";
+        let response = protocol::network::ResourceResponse {
+            head,
+            encoded_body_length: 0,
+            body: protocol::BigBuffer::from(svg.to_vec()),
+        };
+        assert!(
+            thread
+                .active_root(root)
+                .unwrap()
+                .image_loaded(key, &Ok(response))
+        );
+    }
+
+    /// Whether the thread has the SVG image numbered `id` to paint.
+    fn svg_kept(thread: &RenderThread, id: u64) -> bool {
+        thread
+            .thread
+            .shared
+            .with_svg_images(|images| images.get(id).is_some())
+    }
+
+    /// An SVG image a local root's document fetched, a document of the
+    /// same origin of another local root on the thread takes from the
+    /// DOM's list of available images: the other's frame paints it, from
+    /// the thread's SVG images. They keep it while a document holds it,
+    /// and let it go as the next document shows after none does.
+    #[test]
+    fn an_svg_image_is_the_threads_while_a_document_holds_it() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let roots = [LocalFrameToken([0xD1; 16]), LocalFrameToken([0xD3; 16])];
+        create_committed_root(&mut thread, roots[0], DevToolsFrameToken([0xD2; 16]), 21);
+        create_committed_root(&mut thread, roots[1], DevToolsFrameToken([0xD4; 16]), 22);
+        let (image, key) = ask_for_svg(&mut thread, roots[0]);
+        assert!(image.is_none(), "fetched");
+        svg_comes(&mut thread, roots[0], &key);
+        let (Some(dom::Image::Svg(image, _)), _) = ask_for_svg(&mut thread, roots[1]) else {
+            panic!("the list's SVG image");
+        };
+        let id = image.id();
+        drop(image);
+        // The other root's frame paints it.
+        let active = thread.active_root(roots[1]).unwrap();
+        let (_, frame) = documents::engine_frame(active.engine, active.root.root_frame).unwrap();
+        assert!(
+            frame
+                .shared
+                .with_svg_images(|images| images.get(id).is_some())
+        );
+        // The first root's document goes: the other's holds it still.
+        assert!(thread.handle_message(
+            Some(roots[0]),
+            commit_msg(roots[0], 2, "https://a.test/next")
+        ));
+        assert!(svg_kept(&thread, id));
+        assert!(thread.handle_message(
+            Some(roots[1]),
+            commit_msg(roots[1], 2, "https://a.test/next")
+        ));
+        assert!(!svg_kept(&thread, id), "held no more");
+        for root in roots {
+            destroy_root(&mut thread, root);
+        }
+        shutdown_test_thread(thread);
+    }
+
+    /// The SVG images kept as the renderer ends go before the DOM, whose
+    /// documents they hold.
+    #[test]
+    fn the_svg_images_go_before_the_dom() {
+        let (mut thread, _from_renderer, _viz_rx) = make_test_thread();
+        let root = LocalFrameToken([0xD5; 16]);
+        create_committed_root(&mut thread, root, DevToolsFrameToken([0xD6; 16]), 23);
+        let (_, key) = ask_for_svg(&mut thread, root);
+        svg_comes(&mut thread, root, &key);
+        destroy_root(&mut thread, root);
+        assert!(svg_kept(&thread, 0), "nothing let it go since");
         shutdown_test_thread(thread);
     }
 

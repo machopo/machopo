@@ -390,7 +390,7 @@ fn an_svg_image_that_arrives_is_painted() {
     );
     let id = page.id("i");
     let image = dom::Image::Svg(
-        1,
+        dom::SvgImageRef::new(1),
         SvgNaturalSize {
             width: Some(20.0),
             height: Some(20.0),

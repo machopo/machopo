@@ -3130,7 +3130,10 @@ fn an_image_is_replaced_and_built_again_as_its_image_comes() {
         height: None,
         ratio: Some(4.0),
     };
-    page.image_fetched("b.svg", Some(dom::Image::Svg(3, natural)));
+    page.image_fetched(
+        "b.svg",
+        Some(dom::Image::Svg(dom::SvgImageRef::new(3), natural)),
+    );
     assert_eq!(
         border_box(&mut page, "i"),
         gfx::RectF::new(0.0, 0.0, 40.0, 10.0)

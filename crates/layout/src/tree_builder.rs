@@ -103,9 +103,10 @@ fn image_replaced<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>) -> Replaced {
         dom::ImageState::Loaded(dom::Image::Raster(data, size)) => {
             ImageState::Loaded { data, size }
         }
-        dom::ImageState::Loaded(dom::Image::Svg(image, natural)) => {
-            ImageState::Svg { image, natural }
-        }
+        dom::ImageState::Loaded(dom::Image::Svg(image, natural)) => ImageState::Svg {
+            image: image.id(),
+            natural,
+        },
         dom::ImageState::Failed => ImageState::Failed,
     }))
 }

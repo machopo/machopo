@@ -243,7 +243,8 @@ pub use idle::{IdleCallback, IdleDeadline};
 pub use ids::{WindowNamed, id_table_changes_for_testing, id_walks};
 pub use image::{
     Image, ImageCacheKey, ImageDecode, ImageEvent, ImageFetch, ImageForCanvas, ImageLoader,
-    ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction, RefusedByPolicy,
+    ImageOriginKey, ImageRequestState, ImageState, ImageTaskAction, RefusedByPolicy, SvgImageRef,
+    SvgImageWatch,
 };
 pub use indexed_db::{
     DomStringList, IdbContextData, IdbCursor, IdbCursorDir, IdbCursorState, IdbFactory, IdbIndex,

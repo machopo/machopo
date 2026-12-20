@@ -638,7 +638,7 @@ fn an_svg_images_natural_size() {
         };
         cx.image_fetched(
             "https://example.test/a.svg",
-            Some(dom::Image::Svg(7, natural)),
+            Some(dom::Image::Svg(dom::SvgImageRef::new(7), natural)),
             true,
         );
         let none = gfx::svg::SvgNaturalSize {
@@ -648,7 +648,7 @@ fn an_svg_images_natural_size() {
         };
         cx.image_fetched(
             "https://example.test/b.svg",
-            Some(dom::Image::Svg(8, none)),
+            Some(dom::Image::Svg(dom::SvgImageRef::new(8), none)),
             true,
         );
         let width_alone = gfx::svg::SvgNaturalSize {
@@ -658,7 +658,7 @@ fn an_svg_images_natural_size() {
         };
         cx.image_fetched(
             "https://example.test/c.svg",
-            Some(dom::Image::Svg(9, width_alone)),
+            Some(dom::Image::Svg(dom::SvgImageRef::new(9), width_alone)),
             true,
         );
         assert_eq!(cx.image_natural_size(element), gfx::Size::new(10, 5));
@@ -669,14 +669,16 @@ fn an_svg_images_natural_size() {
         );
         assert_eq!(cx.image_natural_size(wide), gfx::Size::new(10, 150));
         match cx.image_state(element) {
-            Some(ImageState::Loaded(dom::Image::Svg(7, shown))) => assert_eq!(
-                shown,
-                gfx::svg::SvgNaturalSize {
-                    width: Some(10.0),
-                    height: None,
-                    ratio: Some(2.0)
-                }
-            ),
+            Some(ImageState::Loaded(dom::Image::Svg(image, shown))) if image.id() == 7 => {
+                assert_eq!(
+                    shown,
+                    gfx::svg::SvgNaturalSize {
+                        width: Some(10.0),
+                        height: None,
+                        ratio: Some(2.0)
+                    }
+                )
+            }
             _ => panic!("the SVG image"),
         }
         assert!(matches!(
