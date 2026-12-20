@@ -13,6 +13,7 @@ use ipc::platform::Channel;
 use net::{AtRedirects, BlobPartition, LoadHandle, NetworkContext, UrlLoaderClient};
 use protocol::content_security_policy::{WireCspViolation, WireCspViolations};
 use protocol::control_channel::{self, ChannelLink, SendError, send_over, to_browser, to_renderer};
+use protocol::frame_sink_channel::{FromBrowser, TILE_REGION_LEN, TILE_REGIONS};
 use protocol::input::InputEvent;
 use protocol::message_name::Named;
 use protocol::network::{
@@ -153,32 +154,61 @@ impl GrantedEmbeds {
 /// What the browser let a renderer process's sinks do (`Process` mode),
 /// which Viz checks the process's messages for its sinks by
 /// ([`SinkGrant`]): each change is told Viz as it is made, before the
-/// renderer is told what it allows, by the way the renderer's messages
-/// take to Viz, so Viz has it first. Kept here, on the UI thread, are only
-/// what the changes are made from: the sink each local root draws into,
-/// to retire it with the local root, and what each sink may embed, to
-/// number the revocations.
+/// renderer is told what it allows. With Viz threads of the browser's, by
+/// the way the renderer's messages take to Viz, so Viz has it first; with
+/// Viz in a GPU process, the renderer's messages go by a channel of their
+/// own, so the changes are numbered and the renderer is told how many
+/// there are before what they allow, and waits for the GPU process to have
+/// as many (`protocol::frame_sink_channel`). Kept here, on the UI thread,
+/// are only what the changes are made from: the sink each local root draws
+/// into, to retire it with the local root, and what each sink may embed,
+/// to number the revocations.
 struct GrantedSinks {
     viz: VizSender,
     process: ChildProcessId,
+    /// The renderer's channel, when its messages to Viz go by a channel of
+    /// their own: what the numbers are told by.
+    numbered_for: Option<ChannelLink>,
+    /// How many of the changes that allow the renderer something Viz has
+    /// been told ([`SinkGrant::is_numbered`]), as the GPU process counts
+    /// them.
+    told: u64,
     local_root_sinks: HashMap<LocalFrameToken, FrameSinkId>,
     embeds: HashMap<FrameSinkId, GrantedEmbeds>,
 }
 
 impl GrantedSinks {
-    fn new(viz: VizSender, process: ChildProcessId) -> Self {
+    fn new(viz: VizSender, process: ChildProcessId, numbered_for: Option<ChannelLink>) -> Self {
         Self {
             viz,
             process,
+            numbered_for,
+            told: 0,
             local_root_sinks: HashMap::new(),
             embeds: HashMap::new(),
         }
     }
 
-    fn tell(&self, grant: SinkGrant) {
+    fn tell(&mut self, grant: SinkGrant) {
         // Viz gone: the browser is ending, and hears it from Viz's host.
         if let Err(error) = self.viz.send(VizMsg::Grant(self.process, grant)) {
             tracing::debug!(?error, ?grant, "a grant for Viz after it went");
+        }
+        if !grant.is_numbered() {
+            return;
+        }
+        // One a grant: never near the end of a `u64`.
+        self.told = self.told.saturating_add(1);
+        // Gone: the renderer is ending, and the browser hears it by its
+        // channel.
+        if let Some(renderer) = &self.numbered_for
+            && let Err(error) = send_over(
+                renderer,
+                to_renderer::VIZ,
+                &FromBrowser::GrantsUpTo(self.told),
+            )
+        {
+            tracing::debug!(?error, "the grants' number after the renderer's channel");
         }
     }
 
@@ -297,6 +327,9 @@ struct ChannelHost {
     host: Option<IoThreadHost>,
     process: ChildProcessId,
     viz: VizSender,
+    /// Its messages to Viz go by a channel of their own (with Viz in a GPU
+    /// process), whose end tells Viz it is over: this one carries none.
+    to_viz_direct: bool,
 }
 
 impl Handler<Channel> for ChannelHost {
@@ -329,6 +362,14 @@ impl Handler<Channel> for ChannelHost {
                     }
                 }
             }
+            to_browser::ACK_RETIRED => {
+                let epoch = message.decode::<u64>()?;
+                // Viz gone: the browser is ending, and hears it from Viz's
+                // host.
+                if let Err(error) = self.viz.send(VizMsg::RetiredAckFrom(self.process, epoch)) {
+                    tracing::debug!(?error, "a renderer's ack for Viz after it went");
+                }
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())
@@ -338,9 +379,10 @@ impl Handler<Channel> for ChannelHost {
         tracing::debug!(?gone, "a renderer's channel is over");
         if let Some(host) = self.host.take() {
             // After the last of its messages for Viz, on the same way.
-            if let Err(error) = self
-                .viz
-                .send(VizMsg::Grant(self.process, SinkGrant::ChannelGone))
+            if !self.to_viz_direct
+                && let Err(error) = self
+                    .viz
+                    .send(VizMsg::Grant(self.process, SinkGrant::ChannelGone))
             {
                 tracing::debug!(?error, "a renderer's channel over after Viz went");
             }
@@ -2320,24 +2362,46 @@ impl RenderProcessHost {
                     let (child, channel) = child_process_launcher::launch(start())?;
                     let (link, endpoint) =
                         endpoint::endpoint(channel, control_channel::config(true));
+                    let process = RendererId(renderer_id).child_process_id();
+                    // With Viz in a GPU process, the renderer's own channel
+                    // there, which what it sends its sinks goes by; a
+                    // worker-only renderer draws nothing. None made, the
+                    // GPU process had gone (the browser hears it from its
+                    // host), and the renderer's frames go by the browser.
+                    let gpu_process = viz.is_process();
+                    let to_viz = (gpu_process && !worker_only)
+                        .then(|| viz.connect_renderer(process, &link))
+                        .flatten();
                     // What the renderer starts with, before anything else is
                     // sent it: its own first message.
                     let init = ChildInit {
                         flags,
                         fonts: fonts.map(|fonts| fonts.names().clone()),
                         worker_only,
+                        gpu_process: to_viz.is_some(),
                     };
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "legacy unhandled send result"
                     )]
                     let _ = send_over(&link, to_renderer::MAIN, &init);
+                    // Not sent, the renderer has gone; its end of the
+                    // channel is dropped, and the GPU process hears it.
+                    let to_viz_direct = to_viz.is_some_and(|end| {
+                        send_over(&link, to_renderer::VIZ, &FromBrowser::Channel(end)).is_ok()
+                    });
                     // Shared memory for the tiles it draws, so their pixels
                     // cross without being copied: enough for a frame's worth
                     // of new tiles; with none free, it asks for more, and
-                    // past its limit waits for Viz to let go of one.
-                    for _ in 0..TILE_REGIONS {
-                        link.grant_to_peer(TILE_REGION_LEN);
+                    // past its limit waits for Viz to let go of one. With
+                    // Viz in a GPU process its tiles go by its channel
+                    // there, which the GPU process gives regions for: none
+                    // is kept here for them (one that draws by this channel
+                    // all the same asks).
+                    if !gpu_process {
+                        for _ in 0..TILE_REGIONS {
+                            link.grant_to_peer(TILE_REGION_LEN);
+                        }
                     }
                     let to_renderer = RendererSender::over(link.clone());
                     // What other renderers' messages bring it that no
@@ -2353,14 +2417,18 @@ impl RenderProcessHost {
                     );
                     let pender_set = link.set_pender(pender);
                     debug_assert!(pender_set, "a new channel has no pender");
-                    let process = RendererId(renderer_id).child_process_id();
-                    granted_sinks = Some(GrantedSinks::new(viz.clone(), process));
+                    granted_sinks = Some(GrantedSinks::new(
+                        viz.clone(),
+                        process,
+                        to_viz_direct.then(|| link.clone()),
+                    ));
                     io.serve(
                         endpoint,
                         ChannelHost {
                             host: Some(host(to_renderer.clone())),
                             process,
                             viz,
+                            to_viz_direct,
                         },
                     );
                     let to_compositor = CompositorSender::over(link.clone());
@@ -2462,7 +2530,8 @@ impl RenderProcessHost {
 
     /// Retires the `FrameSinkId` owned by `local_root`: Viz drops what the
     /// renderer sent for it before it heard, till the renderer acknowledges
-    /// `epoch` (`AckFrameLifecycleEpoch`), and takes nothing more for it.
+    /// `epoch` (`AckFrameLifecycleEpoch`, which it sends Viz too, after what
+    /// it sent the sink), and takes nothing more for it.
     pub(crate) fn retire_local_root_sink(
         &mut self,
         local_root: LocalFrameToken,
@@ -2470,15 +2539,6 @@ impl RenderProcessHost {
     ) {
         if let Some(granted) = &mut self.granted_sinks {
             granted.retire_local_root_sink(local_root, epoch);
-        }
-    }
-
-    /// Lets Viz forget the sinks retired at or before `epoch`, once the
-    /// renderer has acknowledged `DestroyLocalRoot` after shutting down
-    /// its compositor.
-    pub(crate) fn ack_retired_sinks(&self, epoch: u64) {
-        if let Some(granted) = &self.granted_sinks {
-            granted.tell(SinkGrant::AckRetired(epoch));
         }
     }
 
@@ -3326,11 +3386,6 @@ const CHILD_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a renderer process told to crash is given to have done it.
 const CRASH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The shared memory a renderer process starts with for the tiles it
-/// draws: how many regions, each as long as a tile's pixels can be.
-const TILE_REGIONS: usize = 16;
-const TILE_REGION_LEN: usize = protocol::viz::MAX_SHARED_IMAGE_BYTES;
 
 /// How long a renderer process whose channel is over is given to have
 /// exited by itself (the channel of one that crashed is over a moment
@@ -11434,12 +11489,14 @@ pub(crate) mod tests {
     /// after another for each sink, as Viz takes them: another token of a
     /// child's, the child's taken away, or all of them; letting a sink
     /// embed what it may already numbers nothing, nor does taking away
-    /// what it may not. A sink retired goes with what it could embed.
+    /// what it may not. A sink retired goes with what it could embed. Each
+    /// change that allows something is counted, as the GPU process counts
+    /// them, for the renderer to wait for.
     #[test]
     fn the_browser_numbers_what_it_tells_viz_a_process_s_sinks_may_embed() {
         let process = ChildProcessId(4);
         let (viz, told) = crossbeam_channel::unbounded();
-        let mut granted = GrantedSinks::new(VizSender::from(viz), process);
+        let mut granted = GrantedSinks::new(VizSender::from(viz), process, None);
         let told = || -> Vec<SinkGrant> {
             told.try_iter()
                 .map(|msg| match msg {
@@ -11464,6 +11521,10 @@ pub(crate) mod tests {
         let (a, b) = (EmbedToken([0xAA; 16]), EmbedToken([0xBB; 16]));
         granted.add_local_root_sink(root, parent);
         assert_eq!(told(), [SinkGrant::Own(parent)]);
+        assert_eq!(
+            granted.told, 1,
+            "each grant counted, as the GPU process counts them"
+        );
 
         assert_eq!(granted.grant_embed(parent, child, a), Ok(0));
         assert_eq!(granted.grant_embed(parent, child, a), Ok(0), "again");
@@ -11512,6 +11573,11 @@ pub(crate) mod tests {
         assert_eq!(granted.revoke_all_embeds(parent), Ok(()), "none left");
         assert_eq!(granted.revoke_all_embeds(other), Ok(()), "no such parent");
         assert_eq!(told(), [SinkGrant::RevokeAllEmbeds { parent, epoch: 3 }]);
+        assert_eq!(granted.told, 7);
+        // Nothing allowed more: not counted.
+        granted.tell(SinkGrant::ChannelGone);
+        assert_eq!(told(), [SinkGrant::ChannelGone]);
+        assert_eq!(granted.told, 7);
         assert_eq!(granted.grant_embed(parent, child, a), Ok(3));
         let _ = told();
 

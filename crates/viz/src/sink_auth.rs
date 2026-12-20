@@ -93,7 +93,6 @@ impl SinkAuth {
                 self.owned.insert(sink);
             }
             SinkGrant::Retire { sink, epoch } => self.retire_owned(sink, epoch),
-            SinkGrant::AckRetired(epoch) => self.ack_retired_owned(epoch),
             SinkGrant::Embed {
                 parent,
                 child,
@@ -294,6 +293,16 @@ impl SinkGrants {
                     _ => Checked::Drop,
                 }
             }
+            // Nothing was retired of a process granted nothing: nothing is
+            // let go.
+            VizMsg::RetiredAckFrom(process, epoch) => {
+                if let Some(auth) = self.processes.get_mut(&process)
+                    && !auth.refused
+                {
+                    auth.ack_retired_owned(epoch);
+                }
+                Checked::Drop
+            }
             VizMsg::FrameSinkFrom(process, sink, msg) => {
                 // A process the browser granted nothing: none of what it
                 // sends is its own.
@@ -451,6 +460,14 @@ mod tests {
             Checked::Drop => Done::Dropped,
             Checked::Refuse(VizHostMsg::BadMessage(process, bad)) => Done::Refused(process, bad),
             Checked::Refuse(msg) => panic!("told the browser {msg:?}"),
+        }
+    }
+
+    /// The process's `AckFrameLifecycleEpoch` again, after what it sent.
+    fn ack(grants: &mut SinkGrants, process: ChildProcessId, epoch: u64) -> Done {
+        match grants.check(VizMsg::RetiredAckFrom(process, epoch)) {
+            Checked::Drop => Done::Dropped,
+            checked => panic!("an ack is kept, and nothing more: {checked:?}"),
         }
     }
 
@@ -673,18 +690,12 @@ mod tests {
             send(&mut grants, PROCESS, sink_b, begin_frame()),
             Done::Taken
         );
-        assert_eq!(
-            grant(&mut grants, PROCESS, SinkGrant::AckRetired(1)),
-            Done::Dropped
-        );
+        assert_eq!(ack(&mut grants, PROCESS, 1), Done::Dropped);
         assert_eq!(
             grant(&mut grants, PROCESS, retire(sink_b, None)),
             Done::Dropped
         );
-        assert_eq!(
-            grant(&mut grants, PROCESS, SinkGrant::AckRetired(2)),
-            Done::Dropped
-        );
+        assert_eq!(ack(&mut grants, PROCESS, 2), Done::Dropped);
         assert_eq!(
             send(&mut grants, PROCESS, sink_b, begin_frame()),
             Done::Dropped,

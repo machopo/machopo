@@ -381,6 +381,12 @@ impl ProxyImpl {
         self.update_needs_begin_frame();
     }
 
+    /// The sink in Viz its frames go to, if Viz's messages for it come
+    /// naming it ([`crate::LayerTreeFrameSink::frame_sink_id`]).
+    pub(crate) fn frame_sink_id(&mut self) -> Option<protocol::viz::FrameSinkId> {
+        self.host_impl.frame_sink().frame_sink_id()
+    }
+
     /// Viz has done with the pixels of the shared image `mailbox`: their
     /// buffer is the pool's again.
     pub(crate) fn shared_image_pixels_returned(&mut self, mailbox: protocol::viz::Mailbox) {

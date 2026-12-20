@@ -273,12 +273,35 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
         let (wire, client) = ToGpu::from_viz_msg(msg).unwrap();
         let read: ToGpu = round_trip(&wire);
         let mut made_for = None;
-        let msg = read.into_viz_msg(|sink| {
-            made_for = Some(sink);
+        let msg = read.into_viz_msg(|sink, process| {
+            made_for = Some((sink, process));
             FrameSinkClient::new(|_| {})
         });
-        (msg, client.map(|(sink, _)| sink), made_for)
+        (
+            msg,
+            client.map(|(sink, _)| sink),
+            made_for.map(|(sink, _)| sink),
+        )
     };
+    // The client's end is made in the GPU process for the sink's process,
+    // whose own channel there it may be told by.
+    let process = protocol::viz::ChildProcessId(6);
+    let read: ToGpu = round_trip(
+        &ToGpu::from_viz_msg(VizMsg::RegisterFrameSinkId(
+            sink,
+            process,
+            FrameSinkClient::new(|_| {}),
+        ))
+        .unwrap()
+        .0,
+    );
+    let mut made_for = None;
+    let msg = read.into_viz_msg(|sink, process| {
+        made_for = Some((sink, process));
+        FrameSinkClient::new(|_| {})
+    });
+    assert!(matches!(msg, VizMsg::RegisterFrameSinkId(s, p, _) if s == sink && p == process));
+    assert_eq!(made_for, Some((sink, process)));
     let (msg, kept, made) = across(VizMsg::RegisterFrameSinkId(
         sink,
         protocol::viz::ChildProcessId::BROWSER,
@@ -303,7 +326,6 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
     ));
     assert_eq!((kept, made), (None, None));
     // A renderer process's, its pixels as bytes too, and still its.
-    let process = protocol::viz::ChildProcessId(6);
     let (msg, kept, made) = across(VizMsg::FrameSinkFrom(
         process,
         sink,
@@ -329,7 +351,6 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
             epoch: Some(3),
         },
         protocol::viz::SinkGrant::Retire { sink, epoch: None },
-        protocol::viz::SinkGrant::AckRetired(3),
         protocol::viz::SinkGrant::Embed {
             parent: sink,
             child: other,
@@ -369,6 +390,7 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
             ),
             "FrameSinkFrom",
         ),
+        (VizMsg::RetiredAckFrom(process, 3), "RetiredAckFrom"),
         (
             VizMsg::Display(DisplayMsg::RequestCopyOfOutput(CopyOutputRequestId(3))),
             "Display",

@@ -1,7 +1,8 @@
 //! A renderer in a process of its own (Chromium's `RendererMain` and the
 //! `ChildProcess` it makes): the process's one IO thread reads the
-//! channel to the browser and posts what comes to the renderer's threads,
-//! which send by the channel themselves.
+//! channel to the browser, and with Viz in a GPU process the channel
+//! there, and posts what comes to the renderer's threads, which send by
+//! the channels themselves.
 //!
 //! The renderer's threads are the same as in the browser's process: they
 //! know nothing of which they are in.
@@ -11,9 +12,11 @@ use std::sync::mpsc;
 use compositor::CompositorSender;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
-use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
+use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Platform, Received};
 use ipc::platform::Channel;
 use protocol::control_channel::{self, BrowserSender, to_renderer};
+use protocol::frame_sink_channel::{self, FromBrowser, VizChannel};
+use protocol::gpu_channel::ToClient;
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
 use protocol::viz::CompositorFrameSinkSender;
@@ -38,6 +41,13 @@ pub struct ChildInit {
     /// never falls back to local font discovery inside the sandbox when the
     /// browser supplied no `FontDataService` names (`fonts: None`).
     pub worker_only: bool,
+    /// Viz is in a GPU process, and the renderer's channel there comes
+    /// next ([`FromBrowser::Channel`]): what its compositors send their
+    /// sinks goes by it. False with Viz threads of the browser's, for a
+    /// worker-only renderer (which draws nothing), and if the GPU process
+    /// had gone as the renderer started: it goes by the channel to the
+    /// browser then.
+    pub gpu_process: bool,
 }
 
 /// What a renderer process exits with when what it sends the browser
@@ -68,6 +78,9 @@ struct ChildHandler {
     to_main: RendererSender,
     to_compositor: CompositorSender,
     io: LoopHandle<Channel>,
+    /// The way to Viz in a GPU process, for its channel when it comes and
+    /// what the browser says it lets the renderer do.
+    viz: VizChannel<Channel>,
 }
 
 impl Handler<Channel> for ChildHandler {
@@ -106,6 +119,22 @@ impl Handler<Channel> for ChildHandler {
                 )]
                 let _ = self.to_compositor.deliver(routed.local_root, routed.msg);
             }
+            to_renderer::VIZ => match message.decode::<FromBrowser>()? {
+                FromBrowser::Channel(end) => {
+                    let channel = end.into_channel().ok_or(BadMessage::Rejected)?;
+                    let (link, endpoint) =
+                        endpoint::endpoint(channel, frame_sink_channel::config(false));
+                    self.io.serve(
+                        endpoint,
+                        FromGpu {
+                            viz: self.viz.clone(),
+                            to_compositor: self.to_compositor.clone(),
+                        },
+                    );
+                    self.viz.connect(link);
+                }
+                FromBrowser::GrantsUpTo(n) => self.viz.grants_up_to(n),
+            },
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())
@@ -131,6 +160,41 @@ impl Handler<Channel> for ChildHandler {
         )]
         let _ = self.to_main.send(None, RendererMsg::Shutdown);
         self.io.stop();
+    }
+}
+
+/// The IO thread's side of the channel to the GPU process: what Viz tells
+/// a sink's client goes to the compositor thread, which finds the local
+/// root whose sink it is, and the GPU process saying how many of the
+/// browser's grants Viz has lets what waits for them go.
+struct FromGpu<P: Platform> {
+    viz: VizChannel<P>,
+    to_compositor: CompositorSender,
+}
+
+impl<P: Platform> Handler<P> for FromGpu<P> {
+    fn message(&mut self, mut message: Received<'_, P>) -> Result<(), BadMessage> {
+        match message.destination() {
+            frame_sink_channel::to_renderer::CLIENT => {
+                let ToClient { frame_sink_id, msg } = message.decode::<ToClient>()?;
+                // The compositor thread gone: the renderer is ending.
+                if let Err(error) = self.to_compositor.deliver_to_sink(frame_sink_id, msg) {
+                    tracing::debug!(?error, "Viz's message after the compositor thread");
+                }
+            }
+            frame_sink_channel::to_renderer::GRANTED => {
+                self.viz.granted(message.decode::<u64>()?);
+            }
+            _ => return Err(BadMessage::Rejected),
+        }
+        Ok(())
+    }
+
+    fn gone(&mut self, gone: Gone) {
+        // The GPU process went, or this one is ending: nothing sent Viz
+        // gets there from now on, and nothing waits to be.
+        tracing::debug!(?gone, "the channel to the GPU process is over");
+        self.viz.gone();
     }
 }
 
@@ -199,6 +263,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
         script_engine,
     );
     let (init, first) = mpsc::channel();
+    let viz = VizChannel::new();
     io_handle.serve(
         endpoint,
         ChildHandler {
@@ -206,6 +271,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             to_main,
             to_compositor,
             io: io_handle.clone(),
+            viz: viz.clone(),
         },
     );
     // Chromium's `Chrome_ChildIOThread`.
@@ -226,11 +292,16 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             flags,
             fonts,
             worker_only,
+            gpu_process,
         }) => {
             let endpoints = RendererEndpoints {
                 from_browser,
                 to_browser: BrowserSender::over(link.clone()),
-                viz: CompositorFrameSinkSender::over(link.clone()),
+                viz: if gpu_process {
+                    CompositorFrameSinkSender::direct(viz)
+                } else {
+                    CompositorFrameSinkSender::over(link.clone())
+                },
             };
             // A process of its own is killed if it doesn't end: nothing
             // stops its script from another thread.

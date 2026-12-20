@@ -254,6 +254,11 @@ impl_fixed_wire_len! {
     ipc::shared_buffer::RegionBuffer => 1 + 5 + 5,
 }
 
+/// Which of the message's handles it is, and how many: `u32`s, varints.
+impl<P: ipc::endpoint::Platform> MaxWireLen for ipc::channel_end::ChannelEnd<P> {
+    const MAX_WIRE_LEN: usize = 5 + 5;
+}
+
 impl<T: MaxWireLen> MaxWireLen for Option<T> {
     const MAX_WIRE_LEN: usize = checked_add(1, T::MAX_WIRE_LEN);
     const IS_FULLY_BOUNDED: bool = T::IS_FULLY_BOUNDED;

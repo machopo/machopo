@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::bounded::{checked_add, checked_mul, varint_max_len};
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
+use crate::frame_sink_channel::VizChannel;
 use crate::message_name::Named;
 use crate::{BigBuffer, MaxWireLen};
 use base::numerics::saturated_cast;
@@ -1333,6 +1334,13 @@ pub enum FrameSinkBadMessage {
     /// More shared images than it may have, which its compositor, keeping
     /// to its own tile memory, never asks for.
     SharedImagesPastLimit,
+    /// What it wrote to its channel to the GPU process isn't a message of
+    /// that channel's: one that doesn't decode, or for no destination.
+    Channel,
+    /// It doesn't read what Viz tells it: more than its channel to the
+    /// GPU process keeps for it waits
+    /// (`crate::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT`).
+    NotReading,
 }
 
 /// `viz::CopyOutputResult`: the output as drawn, in physical pixels.
@@ -1380,9 +1388,12 @@ pub struct GpuInfo {
 /// sink has a pipe of its own, which the browser hands Viz, and a surface
 /// is embedded by an unguessable token alone).
 ///
-/// The browser sends one before it tells the renderer what it allows, by
-/// the way the renderer's messages take to Viz, so Viz has it first. The
-/// epochs are the browser's: a frame that says it was drawn before one
+/// The browser sends one before it tells the renderer what it allows: by
+/// the way the renderer's messages take to Viz while Viz is threads of the
+/// browser's, so Viz has it first; with Viz in a GPU process, by the
+/// browser's channel to it, numbered, and the renderer waits for the GPU
+/// process to say it has them (`crate::frame_sink_channel`). The epochs are
+/// the browser's: a frame that says it was drawn before one
 /// (`CompositorFrameMetadata::embed_epoch`) may still embed what that
 /// revoked, as it may have been on its way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
@@ -1397,9 +1408,6 @@ pub enum SinkGrant {
         sink: FrameSinkId,
         epoch: Option<u64>,
     },
-    /// The process acknowledged the local roots gone up to this lifecycle
-    /// epoch: their sinks are let go.
-    AckRetired(u64),
     /// `parent`'s frames may embed `child`'s surfaces of `token`; what
     /// `parent` could embed of `child` under another token it may no more
     /// as of `epoch`.
@@ -1420,9 +1428,22 @@ pub enum SinkGrant {
     RevokeAllEmbeds { parent: FrameSinkId, epoch: u64 },
     /// The browser let go of the process: it grants nothing more.
     HostGone,
-    /// The process's channel to the browser is over: nothing more it sent
-    /// the browser comes. With [`Self::HostGone`], what it was let do goes.
+    /// The channel the process's messages to Viz came by is over (its
+    /// channel to the browser, or with Viz in a GPU process, its channel
+    /// to it): nothing more of the process's comes. With
+    /// [`Self::HostGone`], what it was let do goes.
     ChannelGone,
+}
+
+impl SinkGrant {
+    /// Whether it allows the renderer what it is told next, which it may
+    /// act on at once: with Viz in a GPU process, the browser numbers
+    /// these for each process, and what the renderer sends Viz waits till
+    /// the GPU process has given Viz as many (`crate::frame_sink_channel`).
+    /// The two that end the process's grants allow nothing.
+    pub const fn is_numbered(&self) -> bool {
+        !matches!(self, Self::HostGone | Self::ChannelGone)
+    }
 }
 
 /// Everything the Viz thread receives. In Chromium these arrive on separate
@@ -1433,11 +1454,15 @@ pub enum VizMsg {
     /// A client's message to its sink, from a client the browser trusts:
     /// its own compositor, or a renderer in its process.
     FrameSink(FrameSinkId, CompositorFrameSinkMsg),
-    /// A renderer process's message to one of its sinks, which the
-    /// browser checked can be right (`CompositorFrameSinkMsg::check`):
-    /// Viz takes it as the sink's if the browser let the process have the
-    /// sink and embed what it embeds ([`SinkGrant`]).
+    /// A renderer process's message to one of its sinks, checked can be
+    /// right (`CompositorFrameSinkMsg::check`) as it was read: Viz takes it
+    /// as the sink's if the browser let the process have the sink and
+    /// embed what it embeds ([`SinkGrant`]).
     FrameSinkFrom(ChildProcessId, FrameSinkId, CompositorFrameSinkMsg),
+    /// A renderer process's `AckFrameLifecycleEpoch` again, after what it
+    /// sent its sinks, by the same way: its local roots gone up to that
+    /// epoch send nothing more, and their sinks are let go.
+    RetiredAckFrom(ChildProcessId, u64),
     /// What the browser lets a renderer process do, or no longer.
     Grant(ChildProcessId, SinkGrant),
     Display(DisplayMsg),
@@ -1489,6 +1514,38 @@ impl VizSender {
     /// ends it is sent go to `clients`.
     pub fn over(link: ChannelLink, clients: FrameSinkClients) -> Self {
         Self(VizWay::Channel { link, clients })
+    }
+
+    /// Whether Viz is a GPU process of its own.
+    pub fn is_process(&self) -> bool {
+        matches!(self.0, VizWay::Channel { .. })
+    }
+
+    /// With Viz in a GPU process: a renderer process's channel to it
+    /// (`crate::frame_sink_channel`), made between the GPU process and the
+    /// renderer whose channel `renderer` is (both the browser's to attach
+    /// handles to), the GPU process sent its end with the process it is
+    /// for. The renderer's end is what is returned, for the browser to
+    /// give it. `None` with Viz threads of the browser's, or if the GPU
+    /// process's end wasn't sent (it has gone, and the browser hears so).
+    pub fn connect_renderer(
+        &self,
+        process: ChildProcessId,
+        renderer: &ChannelLink,
+    ) -> Option<ipc::channel_end::ChannelEnd<ipc::platform::Channel>> {
+        let VizWay::Channel { link, .. } = &self.0 else {
+            return None;
+        };
+        let (gpu_end, renderer_end) = link.channel_ends(renderer)?;
+        let sent = send_over(
+            link,
+            crate::gpu_channel::to_gpu::RENDERER,
+            &crate::gpu_channel::RendererChannel {
+                process,
+                end: gpu_end,
+            },
+        );
+        sent.ok().map(|()| renderer_end)
     }
 
     /// Sends `msg` to Viz. Fails once Viz has gone, or the way to it, or if
@@ -1591,8 +1648,8 @@ impl FrameSinkClients {
 /// `FrameSinkManager` binds to the client's `FrameSinkId`): the browser
 /// makes it for the client's sink, and the client can't change which, so
 /// it speaks for no other. A renderer in a process of its own names its
-/// local root's sink ([`ToSink`]), which the browser's IO thread checks is
-/// one it gave that renderer.
+/// local root's sink ([`ToSink`]), which Viz checks is one the browser gave
+/// that process.
 #[derive(Clone)]
 pub struct CompositorFrameSinkSender(Way);
 
@@ -1605,9 +1662,14 @@ enum Way {
         frame_sink_id: Option<FrameSinkId>,
         viz: VizSender,
     },
-    /// A renderer in a process of its own: the message is written to its
-    /// channel in a [`ToSink`] envelope once [`for_sink`] binds a sink.
+    /// A renderer in a process of its own, with Viz threads of the
+    /// browser's: the message is written to its channel to the browser in a
+    /// [`ToSink`] envelope once [`for_sink`] binds a sink.
     Channel(ChannelLink, Option<FrameSinkId>),
+    /// A renderer in a process of its own, with Viz in a GPU process: the
+    /// message goes in a [`ToSink`] envelope by its channel to the GPU
+    /// process, once it may, once [`for_sink`] binds a sink.
+    Direct(VizChannel<ipc::platform::Channel>, Option<FrameSinkId>),
 }
 
 /// Why [`CompositorFrameSinkSender::wait_region`] gave no region.
@@ -1649,10 +1711,18 @@ impl CompositorFrameSinkSender {
         })
     }
 
-    /// For a renderer in a process of its own, whose channel `link` is:
-    /// unbound until [`for_sink`](Self::for_sink) binds a local root's sink.
+    /// For a renderer in a process of its own, whose channel to the
+    /// browser `link` is, with Viz threads of the browser's: unbound until
+    /// [`for_sink`](Self::for_sink) binds a local root's sink.
     pub fn over(link: ChannelLink) -> Self {
         Self(Way::Channel(link, None))
+    }
+
+    /// For a renderer in a process of its own, with Viz in a GPU process,
+    /// whose way there `channel` is: unbound until
+    /// [`for_sink`](Self::for_sink) binds a local root's sink.
+    pub fn direct(channel: VizChannel<ipc::platform::Channel>) -> Self {
+        Self(Way::Direct(channel, None))
     }
 
     /// The same way, bound to `frame_sink_id` (the sink the browser gave a
@@ -1665,20 +1735,33 @@ impl CompositorFrameSinkSender {
                 viz: viz.clone(),
             },
             Way::Channel(link, _) => Way::Channel(link.clone(), Some(frame_sink_id)),
+            Way::Direct(channel, _) => Way::Direct(channel.clone(), Some(frame_sink_id)),
         })
+    }
+
+    /// The sink this sender is bound to, if it is: what Viz tells that
+    /// sink's client is the sender's compositor's.
+    pub fn frame_sink_id(&self) -> Option<FrameSinkId> {
+        match &self.0 {
+            Way::Local { frame_sink_id, .. } => *frame_sink_id,
+            Way::Channel(_, frame_sink_id) | Way::Direct(_, frame_sink_id) => *frame_sink_id,
+        }
     }
 
     /// A region of the channel's to draw `len` bytes of pixels in, for a
     /// `CreateSharedImage` sent by this sender: the pixels cross without
-    /// being copied. With none free it waits for one: the browser is
-    /// asked for one more, up to what it gives a renderer, and past that
-    /// it is Viz letting go of one. So a Viz that is behind slows whoever
-    /// draws, and the pixels on their way to it are never more than the
-    /// regions. Not on the channel's IO thread, which frees them.
+    /// being copied. With none free it waits for one: the end that makes
+    /// them (the browser, or the GPU process) is asked for one more, up to
+    /// what it gives a renderer, and past that it is Viz letting go of one;
+    /// with Viz in a GPU process, it waits for the channel there first. So
+    /// a Viz that is behind slows whoever draws, and the pixels on their
+    /// way to it are never more than the regions. Not on the channel's IO
+    /// thread, which frees them.
     pub fn wait_region(&self, len: usize) -> Result<crate::SharedBufferWriter, NoRegion> {
         match &self.0 {
             Way::Local { .. } => Err(NoRegion::WithinAProcess),
             Way::Channel(link, _) => link.wait_region(len).ok_or(NoRegion::Gone),
+            Way::Direct(channel, _) => channel.wait_region(len).ok_or(NoRegion::Gone),
         }
     }
 
@@ -1699,11 +1782,29 @@ impl CompositorFrameSinkSender {
                 };
                 send_over(link, to_browser::FRAME_SINK, &to_sink)
             }
+            Way::Direct(channel, Some(frame_sink_id)) => channel.send_sink(ToSink {
+                frame_sink_id: *frame_sink_id,
+                msg,
+            }),
             Way::Local {
                 frame_sink_id: None,
                 ..
             }
-            | Way::Channel(_, None) => Err(SendError::Gone),
+            | Way::Channel(_, None)
+            | Way::Direct(_, None) => Err(SendError::Gone),
+        }
+    }
+
+    /// `AckFrameLifecycleEpoch` again, for Viz, by the way this sender's
+    /// messages go and after them: Viz lets go of the process's sinks
+    /// retired up to `epoch` once it has what came for them. A renderer in
+    /// the browser's process has nothing checked by them, and nothing to
+    /// say.
+    pub fn ack_retired(&self, epoch: u64) -> Result<(), SendError> {
+        match &self.0 {
+            Way::Local { .. } => Ok(()),
+            Way::Channel(link, _) => send_over(link, to_browser::ACK_RETIRED, &epoch),
+            Way::Direct(channel, _) => channel.ack_retired(epoch),
         }
     }
 }
@@ -1717,6 +1818,10 @@ impl std::fmt::Debug for CompositorFrameSinkSender {
                 .finish(),
             Way::Channel(_, frame_sink_id) => f
                 .debug_tuple("CompositorFrameSinkSender(channel)")
+                .field(frame_sink_id)
+                .finish(),
+            Way::Direct(_, frame_sink_id) => f
+                .debug_tuple("CompositorFrameSinkSender(direct)")
                 .field(frame_sink_id)
                 .finish(),
         }

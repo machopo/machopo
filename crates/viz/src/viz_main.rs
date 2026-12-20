@@ -1,23 +1,35 @@
 //! Viz in a process of its own, the GPU process (Chromium's `VizMainImpl`,
 //! with the `GpuServiceImpl` and `FrameSinkManagerImpl` it starts): the
-//! process's one IO thread reads the channel to the browser and posts what
-//! comes to Viz's queue; Viz's threads are the same as in the browser's
-//! process, and send the browser what they tell it by the channel
-//! themselves.
+//! process's one IO thread reads the channel to the browser and each
+//! renderer process's channel (`protocol::frame_sink_channel`), and posts
+//! what comes to Viz's queue; Viz's threads are the same as in the
+//! browser's process, and send the browser and the sinks' clients what
+//! they tell them by the channels themselves.
 //!
-//! What the browser sends is trusted here: the browser checked what its
-//! renderers sent before it sent it on.
+//! What the browser sends is trusted here. What a renderer sends is not:
+//! the IO thread checks it can be right as it reads it, as the browser's
+//! does with Viz threads of its own, and Viz checks the rest by what the
+//! browser let the process do (`SinkGrants`). What a renderer got wrong
+//! is told the browser, which ends it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
-use ipc::endpoint::{self, Handler, IoLoop, Received};
+use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Platform, Received};
 use ipc::platform::Channel;
-use protocol::control_channel::{ChannelLink, send_over};
-use protocol::gpu_channel::{self, GpuInit, GpuOutput, ToClient, ToGpu, to_browser, to_gpu};
-use protocol::viz::{DisplayMsg, FrameSinkClient, VizHostMsg, VizMsg};
+use protocol::frame_sink_channel::{self, TILE_REGION_LEN, TILE_REGIONS};
+use protocol::gpu_channel::{
+    self, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
+};
+use protocol::message_name::Named;
+use protocol::viz::{
+    ChildProcessId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient, FrameSinkId, SinkGrant,
+    ToSink, VizHostMsg, VizMsg,
+};
+use serde::Serialize;
 
 use crate::thread::FrameSinkManagerClient;
 use crate::{GpuSharedImages, SoftwareVSyncSource, WgpuRenderer};
@@ -31,18 +43,32 @@ pub enum GpuExit {
     NotStarted,
 }
 
-/// The IO thread's side of the channel: what the browser says Viz starts
-/// with, then each message to Viz.
-struct GpuChannel {
+/// The IO thread's side of the channel to the browser: what the browser
+/// says Viz starts with, then each message to Viz, and the renderers'
+/// channels.
+struct GpuChannel<P: Platform> {
     /// Where the first message goes; none once it came.
     init: Option<Sender<GpuInit>>,
     /// Viz's queue; none once the channel is over.
     viz: Option<Sender<VizMsg>>,
-    link: ChannelLink,
+    link: Link<P>,
+    /// What serves the renderers' channels as they come.
+    io: LoopHandle<P>,
+    /// Each renderer process's channel, till the browser lets go of the
+    /// process.
+    renderers: HashMap<ChildProcessId, Renderer<P>>,
 }
 
-impl Handler<Channel> for GpuChannel {
-    fn message(&mut self, mut message: Received<'_, Channel>) -> Result<(), BadMessage> {
+/// A renderer process's channel, as the IO thread keeps it.
+struct Renderer<P: Platform> {
+    link: Link<P>,
+    /// How many of what the browser lets it do Viz has been given
+    /// ([`SinkGrant::is_numbered`]).
+    granted: u64,
+}
+
+impl<P: Platform> Handler<P> for GpuChannel<P> {
+    fn message(&mut self, mut message: Received<'_, P>) -> Result<(), BadMessage> {
         match message.destination() {
             to_gpu::INIT => {
                 // Once: Viz starts with what it was told first.
@@ -55,15 +81,28 @@ impl Handler<Channel> for GpuChannel {
             to_gpu::VIZ => {
                 let msg = message.decode::<ToGpu>()?;
                 let _span = trace_event::trace_event!("GpuChannel::OnMessage");
-                let link = &self.link;
+                let granted = match &msg {
+                    ToGpu::Grant(process, grant) => Some((*process, *grant)),
+                    _ => None,
+                };
                 let msg =
-                    msg.into_viz_msg(|frame_sink_id| client_over(link.clone(), frame_sink_id));
-                // Viz gone: the process is ending.
-                if let Some(viz) = &self.viz
-                    && viz.send(msg).is_err()
-                {
-                    tracing::debug!("a message for Viz after it ended");
+                    msg.into_viz_msg(
+                        |frame_sink_id, process| match self.renderers.get(&process) {
+                            Some(renderer) => {
+                                client_of_renderer(renderer.link.clone(), frame_sink_id)
+                            }
+                            None => client_over(self.link.clone(), frame_sink_id),
+                        },
+                    );
+                self.to_viz(msg);
+                if let Some((process, grant)) = granted {
+                    self.granted(process, grant);
                 }
+            }
+            to_gpu::RENDERER => {
+                let RendererChannel { process, end } = message.decode::<RendererChannel<P>>()?;
+                let channel = end.into_channel().ok_or(BadMessage::Rejected)?;
+                self.connect(process, channel);
             }
             _ => return Err(BadMessage::Rejected),
         }
@@ -85,17 +124,182 @@ impl Handler<Channel> for GpuChannel {
     }
 }
 
-/// A sink's client as the GPU process has it: what Viz tells it goes to
-/// the browser, with the sink's number, for the client's end there.
-fn client_over(link: ChannelLink, frame_sink_id: protocol::viz::FrameSinkId) -> FrameSinkClient {
+impl<P: Platform> GpuChannel<P> {
+    fn to_viz(&self, msg: VizMsg) {
+        // Viz gone: the process is ending.
+        if let Some(viz) = &self.viz
+            && viz.send(msg).is_err()
+        {
+            tracing::debug!("a message for Viz after it ended");
+        }
+    }
+
+    /// `process`'s channel came: what comes by it goes to Viz as the
+    /// process's, and its sinks' clients are told by it. It starts with
+    /// regions for a frame's worth of new tiles, as a renderer's channel
+    /// to the browser does with Viz threads of the browser's.
+    fn connect(&mut self, process: ChildProcessId, channel: P) {
+        let (link, endpoint) = endpoint::endpoint(channel, frame_sink_channel::config(true));
+        let Some(viz) = self.viz.clone() else {
+            // Viz has ended: the channel goes, and the renderer hears it.
+            return;
+        };
+        for _ in 0..TILE_REGIONS {
+            link.grant_to_peer(TILE_REGION_LEN);
+        }
+        self.io.serve(
+            endpoint,
+            FromRenderer {
+                process,
+                viz,
+                browser: self.link.clone(),
+                refused: None,
+            },
+        );
+        let renderer = Renderer { link, granted: 0 };
+        if self.renderers.insert(process, renderer).is_some() {
+            tracing::warn!(?process, "a renderer process's second channel");
+        }
+    }
+
+    /// Viz was given `grant` for `process`: the renderer is told how many
+    /// it has, after the grant is on Viz's queue, so what it sends once it
+    /// hears comes to Viz after the grant. Once the browser has let go of
+    /// the process it grants nothing more.
+    fn granted(&mut self, process: ChildProcessId, grant: SinkGrant) {
+        if grant == SinkGrant::HostGone {
+            self.renderers.remove(&process);
+            return;
+        }
+        if !grant.is_numbered() {
+            return;
+        }
+        let Some(renderer) = self.renderers.get_mut(&process) else {
+            return;
+        };
+        // One a grant: never near the end of a `u64`.
+        renderer.granted = renderer.granted.saturating_add(1);
+        send_on(
+            &renderer.link,
+            frame_sink_channel::to_renderer::GRANTED,
+            &renderer.granted,
+            "the number of grants after the renderer's channel",
+        );
+    }
+}
+
+/// Sends `msg` on `link`: one that isn't sent is `what`, logged. Each is a
+/// message to someone who is gone (the channel is over) or this end's own
+/// mistake (which the channel logs as it refuses it); nothing waits for
+/// it.
+fn send_on<P: Platform, T: Serialize + ?Sized>(
+    link: &Link<P>,
+    destination: u32,
+    msg: &T,
+    what: &'static str,
+) {
+    if let Err(error) = link.send(destination, msg) {
+        tracing::debug!(?error, what);
+    }
+}
+
+/// A sink's client as the GPU process has it, when the browser keeps its
+/// end: what Viz tells it goes to the browser, with the sink's number.
+fn client_over<P: Platform>(link: Link<P>, frame_sink_id: FrameSinkId) -> FrameSinkClient {
     FrameSinkClient::new(move |msg| {
-        if send_over(&link, to_browser::CLIENT, &ToClient { frame_sink_id, msg }).is_err() {
-            tracing::debug!(
-                ?frame_sink_id,
-                "a sink's client's message after the channel"
+        send_on(
+            &link,
+            to_browser::CLIENT,
+            &ToClient { frame_sink_id, msg },
+            "a sink's client's message after the channel",
+        );
+    })
+}
+
+/// A sink's client of a renderer process's with a channel to the GPU
+/// process: what Viz tells it goes by that channel, with the sink's
+/// number.
+fn client_of_renderer<P: Platform>(link: Link<P>, frame_sink_id: FrameSinkId) -> FrameSinkClient {
+    FrameSinkClient::new(move |msg| {
+        send_on(
+            &link,
+            frame_sink_channel::to_renderer::CLIENT,
+            &ToClient { frame_sink_id, msg },
+            "a renderer's sink's client's message after its channel",
+        );
+    })
+}
+
+/// The IO thread's side of a renderer process's channel: what it sends
+/// its sinks is checked can be right as it is read (as the browser's IO
+/// thread does with Viz threads of the browser's) and goes on to Viz as
+/// the process's, which checks it by what the browser let the process do.
+/// What it got wrong here, and its not reading what Viz tells it, the
+/// browser is told; the channel is then over.
+struct FromRenderer<P: Platform> {
+    process: ChildProcessId,
+    viz: Sender<VizMsg>,
+    /// The channel to the browser, to tell it what the process got wrong.
+    browser: Link<P>,
+    /// What the message the channel was ended for got wrong, if it was
+    /// read.
+    refused: Option<FrameSinkBadMessage>,
+}
+
+impl<P: Platform> Handler<P> for FromRenderer<P> {
+    fn message(&mut self, mut message: Received<'_, P>) -> Result<(), BadMessage> {
+        // What the browser's IO thread spent on a renderer's frames with
+        // Viz threads of its own is spent here.
+        let _span = trace_event::trace_event!("FrameSinkChannel::OnMessage");
+        let msg = match message.destination() {
+            frame_sink_channel::to_gpu::FRAME_SINK => {
+                let ToSink { frame_sink_id, msg } = message.decode::<ToSink>()?;
+                let _span = trace_event::trace_event!("Receive", message = %Named(&msg));
+                if let Err(invalid) = msg.check(true) {
+                    self.refused = Some(FrameSinkBadMessage::Invalid(invalid));
+                    return Err(BadMessage::Rejected);
+                }
+                VizMsg::FrameSinkFrom(self.process, frame_sink_id, msg)
+            }
+            frame_sink_channel::to_gpu::ACK_RETIRED => {
+                VizMsg::RetiredAckFrom(self.process, message.decode::<u64>()?)
+            }
+            _ => return Err(BadMessage::Rejected),
+        };
+        if self.viz.send(msg).is_err() {
+            tracing::debug!("a renderer's message for Viz after it ended");
+        }
+        Ok(())
+    }
+
+    fn gone(&mut self, gone: Gone) {
+        tracing::debug!(?gone, process = ?self.process, "a renderer's channel is over");
+        // After the last of its messages, on the same way.
+        if self
+            .viz
+            .send(VizMsg::Grant(self.process, SinkGrant::ChannelGone))
+            .is_err()
+        {
+            tracing::debug!("a renderer's channel over after Viz ended");
+        }
+        let bad = match gone {
+            Gone::BadMessage(_) => {
+                Some(self.refused.take().unwrap_or(FrameSinkBadMessage::Channel))
+            }
+            Gone::QueueFull => Some(FrameSinkBadMessage::NotReading),
+            // The renderer ended, or the GPU process is ending.
+            Gone::PeerClosed | Gone::Closed => None,
+        };
+        if let Some(bad) = bad {
+            tracing::warn!(process = ?self.process, ?bad, "a renderer's channel to Viz refused");
+            send_on(
+                &self.browser,
+                to_browser::HOST,
+                &VizHostMsg::BadMessage(self.process, bad),
+                "a renderer's bad message after the channel to the browser",
             );
         }
-    })
+    }
 }
 
 /// Runs Viz in this process until its channel is over: `channel` is the
@@ -108,7 +312,8 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
         return GpuExit::NotStarted;
     };
     // Viz's queue, as in the browser's process: what comes is the
-    // browser's, which has checked it, and is read as it comes.
+    // browser's, and the renderers' checked as it was read, and is read as
+    // it comes.
     let (to_viz, from_browser) = crossbeam_channel::unbounded();
     // The one first message.
     let (init, first) = crossbeam_channel::bounded(1);
@@ -118,6 +323,8 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
             init: Some(init),
             viz: Some(to_viz),
             link: link.clone(),
+            io: io_handle.clone(),
+            renderers: HashMap::new(),
         },
     );
     // Chromium's `Chrome_ChildIOThread`.
@@ -132,9 +339,12 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
         Ok(GpuInit { viz, output }) => {
             let host_link = link.clone();
             let host: FrameSinkManagerClient = Arc::new(move |msg: VizHostMsg| {
-                if send_over(&host_link, to_browser::HOST, &msg).is_err() {
-                    tracing::debug!("Viz's message to the browser after the channel");
-                }
+                send_on(
+                    &host_link,
+                    to_browser::HOST,
+                    &msg,
+                    "Viz's message to the browser after the channel",
+                );
             });
             let GpuOutput::Offscreen(size) = output;
             // Viz's own `BeginFrame`s, at 60 Hz: there is no display here.
@@ -162,4 +372,379 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
     io_handle.stop();
     drop(io_thread.join());
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crossbeam_channel::{Receiver, unbounded};
+    use ipc::channel_end::ChannelEnd;
+    use ipc::core::frame::HEADER_LEN;
+    use ipc::local::{self, Local};
+    use protocol::frame_sink_channel::TO_RENDERER_QUEUE_LIMIT;
+    use protocol::viz::{
+        BeginFrameArgs, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
+        InvalidFrameSinkMsg, LocalSurfaceId,
+    };
+
+    use super::*;
+
+    /// Longer than anything here takes on a machine as busy as it gets.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    const PROCESS: ChildProcessId = ChildProcessId(7);
+
+    const SINK: FrameSinkId = FrameSinkId {
+        client_id: 7,
+        sink_id: 1,
+    };
+
+    /// What an end that stands in for the browser, or for a renderer,
+    /// hears from the GPU process.
+    #[derive(Debug, PartialEq)]
+    enum Heard {
+        Host(VizHostMsg),
+        Client(ToClient),
+        Granted(u64),
+    }
+
+    struct Hears {
+        renderer: bool,
+        told: Sender<Heard>,
+    }
+
+    impl Handler<Local> for Hears {
+        fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+            let heard = match (self.renderer, message.destination()) {
+                (false, to_browser::HOST) => Heard::Host(message.decode()?),
+                (false, to_browser::CLIENT) | (true, frame_sink_channel::to_renderer::CLIENT) => {
+                    Heard::Client(message.decode()?)
+                }
+                (true, frame_sink_channel::to_renderer::GRANTED) => {
+                    Heard::Granted(message.decode()?)
+                }
+                _ => return Err(BadMessage::Rejected),
+            };
+            drop(self.told.send(heard));
+            Ok(())
+        }
+
+        fn gone(&mut self, _: Gone) {}
+    }
+
+    /// The GPU process's IO thread, as a browser's end and Viz's queue
+    /// see it.
+    struct Gpu {
+        browser: Link<Local>,
+        /// What the browser hears.
+        heard: Receiver<Heard>,
+        viz: Receiver<VizMsg>,
+        io: LoopHandle<Local>,
+    }
+
+    impl Gpu {
+        fn new() -> Self {
+            let (io, handle) = IoLoop::<Local>::new().unwrap();
+            std::thread::spawn(move || io.run());
+            let (browser_end, gpu_end) = local::pair(None);
+            let (browser, browser_endpoint) =
+                endpoint::endpoint(browser_end, gpu_channel::config(true));
+            let (link, gpu_endpoint) = endpoint::endpoint(gpu_end, gpu_channel::config(false));
+            let (to_viz, viz) = unbounded();
+            let (told, heard) = unbounded();
+            handle.serve(
+                gpu_endpoint,
+                GpuChannel {
+                    init: None,
+                    viz: Some(to_viz),
+                    link,
+                    io: handle.clone(),
+                    renderers: HashMap::new(),
+                },
+            );
+            handle.serve(
+                browser_endpoint,
+                Hears {
+                    renderer: false,
+                    told,
+                },
+            );
+            Self {
+                browser,
+                heard,
+                viz,
+                io: handle,
+            }
+        }
+
+        /// A channel between `process` and the GPU process, its end given
+        /// the GPU process by the browser; the renderer's end is served,
+        /// what it hears going to the receiver, if it reads (`reads`),
+        /// and is otherwise left unread, `room` bytes of it at most.
+        fn renderer(
+            &self,
+            process: ChildProcessId,
+            reads: bool,
+            room: Option<usize>,
+        ) -> (Link<Local>, Receiver<Heard>) {
+            let (gpu_end, renderer_end) = local::pair(room);
+            self.browser
+                .send(
+                    to_gpu::RENDERER,
+                    &RendererChannel {
+                        process,
+                        end: ChannelEnd::<Local>::new(gpu_end),
+                    },
+                )
+                .unwrap();
+            let (link, endpoint) =
+                endpoint::endpoint(renderer_end, frame_sink_channel::config(false));
+            let (told, heard) = unbounded();
+            if reads {
+                self.io.serve(
+                    endpoint,
+                    Hears {
+                        renderer: true,
+                        told,
+                    },
+                );
+            } else {
+                std::mem::forget(endpoint);
+            }
+            (link, heard)
+        }
+
+        fn to_viz(&self, msg: ToGpu) {
+            self.browser.send(to_gpu::VIZ, &msg).unwrap();
+        }
+
+        fn next_for_viz(&self) -> VizMsg {
+            self.viz
+                .recv_timeout(TIMEOUT)
+                .expect("Viz is given it in time")
+        }
+
+        /// The next sink registered, its client.
+        fn registered(&self, sink: FrameSinkId, process: ChildProcessId) -> FrameSinkClient {
+            self.to_viz(ToGpu::RegisterFrameSinkId(sink, process));
+            match self.next_for_viz() {
+                VizMsg::RegisterFrameSinkId(registered, of, client)
+                    if registered == sink && of == process =>
+                {
+                    client
+                }
+                msg => panic!("not the sink registered: {msg:?}"),
+            }
+        }
+    }
+
+    fn next(heard: &Receiver<Heard>) -> Heard {
+        heard.recv_timeout(TIMEOUT).expect("heard in time")
+    }
+
+    fn begin_frame(sequence: u64) -> CompositorFrameSinkClientMsg {
+        CompositorFrameSinkClientMsg::OnBeginFrame(BeginFrameArgs {
+            sequence,
+            frame_time: 0.0,
+            interval_ms: 16.0,
+        })
+    }
+
+    /// What a renderer sends its sinks goes to Viz as its process's, its
+    /// ack too, and once its channel is over Viz is told so, after them;
+    /// a renderer that ended has done nothing wrong.
+    #[test]
+    fn a_renderer_s_messages_go_to_viz_as_its_process_s() {
+        let gpu = Gpu::new();
+        let (renderer, _heard) = gpu.renderer(PROCESS, true, None);
+        let to_sink = ToSink {
+            frame_sink_id: SINK,
+            msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+        };
+        renderer
+            .send(frame_sink_channel::to_gpu::FRAME_SINK, &to_sink)
+            .unwrap();
+        renderer
+            .send(frame_sink_channel::to_gpu::ACK_RETIRED, &3_u64)
+            .unwrap();
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::FrameSinkFrom(
+                PROCESS,
+                SINK,
+                CompositorFrameSinkMsg::SetNeedsBeginFrame(true)
+            )
+        ));
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::RetiredAckFrom(PROCESS, 3)
+        ));
+        renderer.close();
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::Grant(PROCESS, SinkGrant::ChannelGone)
+        ));
+        // The browser hears nothing of it: what it hears next is what comes
+        // after.
+        gpu.registered(SINK, ChildProcessId::BROWSER)
+            .send(begin_frame(1));
+        assert_eq!(
+            next(&gpu.heard),
+            Heard::Client(ToClient {
+                frame_sink_id: SINK,
+                msg: begin_frame(1),
+            })
+        );
+    }
+
+    /// Each grant that allows a renderer something is counted to it once
+    /// Viz has it; the browser letting go of the process ends the count,
+    /// and the channel's use for its clients.
+    #[test]
+    fn what_the_browser_grants_is_counted_to_the_renderer_once_viz_has_it() {
+        let gpu = Gpu::new();
+        let (_renderer, heard) = gpu.renderer(PROCESS, true, None);
+        gpu.to_viz(ToGpu::Grant(PROCESS, SinkGrant::Own(SINK)));
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::Grant(PROCESS, SinkGrant::Own(SINK))
+        ));
+        assert_eq!(next(&heard), Heard::Granted(1));
+        // Of another process, or allowing nothing: not counted to it.
+        gpu.to_viz(ToGpu::Grant(ChildProcessId(8), SinkGrant::Own(SINK)));
+        gpu.to_viz(ToGpu::Grant(PROCESS, SinkGrant::ChannelGone));
+        let retire = SinkGrant::Retire {
+            sink: SINK,
+            epoch: Some(1),
+        };
+        gpu.to_viz(ToGpu::Grant(PROCESS, retire));
+        assert_eq!(next(&heard), Heard::Granted(2));
+        gpu.to_viz(ToGpu::Grant(PROCESS, SinkGrant::HostGone));
+        gpu.to_viz(ToGpu::Grant(PROCESS, SinkGrant::Own(SINK)));
+        for _ in 0..5 {
+            assert!(matches!(gpu.next_for_viz(), VizMsg::Grant(..)));
+        }
+        // Its sinks' clients are the browser's to tell from now on, and
+        // what the renderer hears next comes after.
+        gpu.registered(SINK, PROCESS).send(begin_frame(2));
+        assert_eq!(
+            next(&gpu.heard),
+            Heard::Client(ToClient {
+                frame_sink_id: SINK,
+                msg: begin_frame(2),
+            })
+        );
+        assert!(heard.try_recv().is_err(), "the last grant not counted");
+    }
+
+    /// What Viz tells a renderer process's sink's client goes by its
+    /// channel; a client of a process with none, by the browser's.
+    #[test]
+    fn a_renderer_s_sinks_clients_are_told_by_its_channel() {
+        let gpu = Gpu::new();
+        let (_renderer, heard) = gpu.renderer(PROCESS, true, None);
+        gpu.registered(SINK, PROCESS).send(begin_frame(1));
+        assert_eq!(
+            next(&heard),
+            Heard::Client(ToClient {
+                frame_sink_id: SINK,
+                msg: begin_frame(1),
+            })
+        );
+        let other = FrameSinkId {
+            client_id: 8,
+            sink_id: 1,
+        };
+        gpu.registered(other, ChildProcessId(8))
+            .send(begin_frame(2));
+        assert_eq!(
+            next(&gpu.heard),
+            Heard::Client(ToClient {
+                frame_sink_id: other,
+                msg: begin_frame(2),
+            })
+        );
+    }
+
+    /// What a renderer writes that isn't a message of its channel's, or
+    /// is one that can't be right, the browser is told, with the process;
+    /// Viz has nothing of it but that the channel is over.
+    #[test]
+    fn what_a_renderer_gets_wrong_on_its_channel_is_told_the_browser() {
+        let no_pass = ToSink {
+            frame_sink_id: SINK,
+            msg: CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: CompositorFrame {
+                    metadata: Default::default(),
+                    resource_list: Vec::new(),
+                    render_pass_list: Vec::new(),
+                    hit_test: None,
+                },
+            },
+        };
+        type Send = fn(&Link<Local>, &ToSink);
+        let cases: [(Send, FrameSinkBadMessage); 3] = [
+            (
+                |link, _| {
+                    link.send(frame_sink_channel::to_gpu::FRAME_SINK, "no sink's message")
+                        .unwrap();
+                },
+                FrameSinkBadMessage::Channel,
+            ),
+            (
+                |link, _| {
+                    link.send(frame_sink_channel::to_gpu::ACK_RETIRED, "no epoch")
+                        .unwrap();
+                },
+                FrameSinkBadMessage::Channel,
+            ),
+            (
+                |link, no_pass| {
+                    link.send(frame_sink_channel::to_gpu::FRAME_SINK, no_pass)
+                        .unwrap();
+                },
+                FrameSinkBadMessage::Invalid(InvalidFrameSinkMsg::NoRenderPass),
+            ),
+        ];
+        for (send, bad) in cases {
+            let gpu = Gpu::new();
+            let (renderer, _heard) = gpu.renderer(PROCESS, true, None);
+            send(&renderer, &no_pass);
+            assert!(matches!(
+                gpu.next_for_viz(),
+                VizMsg::Grant(PROCESS, SinkGrant::ChannelGone)
+            ));
+            assert_eq!(
+                next(&gpu.heard),
+                Heard::Host(VizHostMsg::BadMessage(PROCESS, bad))
+            );
+        }
+    }
+
+    /// A renderer that doesn't read what Viz tells it has its channel
+    /// ended once a bounded lot waits, and the browser is told.
+    #[test]
+    fn a_renderer_that_doesnt_read_is_told_the_browser() {
+        let gpu = Gpu::new();
+        let (_renderer, _heard) = gpu.renderer(PROCESS, false, Some(1024));
+        let client = gpu.registered(SINK, PROCESS);
+        // Past the limit even at the least a message may be.
+        let past = TO_RENDERER_QUEUE_LIMIT / HEADER_LEN + 1;
+        for sequence in 0..past {
+            client.send(begin_frame(sequence as u64));
+        }
+        assert!(matches!(
+            gpu.next_for_viz(),
+            VizMsg::Grant(PROCESS, SinkGrant::ChannelGone)
+        ));
+        assert_eq!(
+            next(&gpu.heard),
+            Heard::Host(VizHostMsg::BadMessage(
+                PROCESS,
+                FrameSinkBadMessage::NotReading
+            ))
+        );
+    }
 }

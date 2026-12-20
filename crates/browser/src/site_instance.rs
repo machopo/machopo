@@ -1253,7 +1253,6 @@ impl RenderProcessHosts {
             && epoch <= hosted.frame_lifecycle_epoch
         {
             let _ = hosted.retired_roots.ack_up_to(epoch);
-            hosted.host.ack_retired_sinks(epoch);
         }
     }
 

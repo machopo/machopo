@@ -1,0 +1,560 @@
+//! A renderer process's channel to Viz in the GPU process (Chromium's
+//! `CompositorFrameSink` and `CompositorFrameSinkClient` pipes, a pair for
+//! each sink there; here one channel for the process, as between any two
+//! processes): its local roots' messages to their sinks go straight to the
+//! GPU process, and what Viz tells their clients comes back the same way.
+//! The browser makes it (`Link::channel_ends`) as the renderer starts, and
+//! gives the GPU process the end that attaches handles: it makes the
+//! regions the renderer draws its tiles into, and the renderer trusts it as
+//! a child does its host.
+//!
+//! Viz takes a renderer's messages as the browser let the process
+//! ([`SinkGrant`](crate::viz::SinkGrant)), which the browser tells the GPU
+//! process on a channel of its own, and the renderer what they allow on
+//! another: nothing orders the two. So the browser numbers what it tells
+//! Viz a process may do
+//! ([`SinkGrant::is_numbered`](crate::viz::SinkGrant::is_numbered)) and
+//! tells the renderer how many there are before what they allow
+//! ([`FromBrowser::GrantsUpTo`]); the GPU process tells the renderer how
+//! many it has given Viz ([`to_renderer::GRANTED`]); and while the renderer
+//! knows of more than that, what it sends Viz waits in the renderer
+//! ([`VizChannel`]). Viz takes what would come early as the renderer's bad
+//! message, so one that doesn't wait is refused.
+//!
+//! With Viz threads of the browser's process there is no such channel: a
+//! renderer process's messages to its sinks go by its channel to the
+//! browser, and the grants to Viz's queue before them.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use ipc::channel_end::ChannelEnd;
+use ipc::core::channel::MAX_QUEUED_BYTES;
+use ipc::core::frame::HEADER_LEN;
+use ipc::endpoint::{Config, Link, Platform};
+use ipc::platform::Channel;
+use serde::{Deserialize, Serialize};
+
+use crate::MaxWireLen;
+use crate::control_channel::{SendError, told};
+use crate::gpu_channel::ToClient;
+use crate::viz::{MAX_SHARED_IMAGE_BYTES, ToSink};
+
+/// The destinations at the GPU process's end: what a renderer's messages
+/// are for.
+pub mod to_gpu {
+    /// [`crate::viz::ToSink`]: a local root's message to its sink.
+    pub const FRAME_SINK: u32 = 0;
+    /// `u64`: `AckFrameLifecycleEpoch` again, for Viz, after what the
+    /// renderer sent its sinks: its local roots gone up to that epoch
+    /// send nothing more, and their sinks are let go.
+    pub const ACK_RETIRED: u32 = 1;
+    /// How many there are.
+    pub const COUNT: u32 = 2;
+}
+
+/// The destinations at a renderer's end: what the GPU process's messages
+/// are for.
+pub mod to_renderer {
+    /// [`crate::gpu_channel::ToClient`]: what Viz tells a sink's client.
+    pub const CLIENT: u32 = 0;
+    /// `u64`: how many of what the browser lets the process do (the
+    /// numbered [`crate::viz::SinkGrant`]s) the GPU process has given Viz,
+    /// before whatever the renderer sends after it reads this.
+    pub const GRANTED: u32 = 1;
+    /// How many there are.
+    pub const COUNT: u32 = 2;
+}
+
+/// The most bytes of shared memory a renderer's tiles are drawn into for
+/// Viz, whichever channel takes them: past it, it waits for Viz to let go
+/// of one.
+const REGION_LIMIT: usize = 64 << 20;
+
+/// How many regions a renderer's tiles are drawn into the channel that
+/// takes them to Viz starts with: enough for a frame's worth of new tiles,
+/// so their pixels cross without being copied; with none free it asks for
+/// more.
+pub const TILE_REGIONS: usize = 16;
+
+/// How long each is: a tile.
+pub const TILE_REGION_LEN: usize = MAX_SHARED_IMAGE_BYTES;
+
+/// The most of the GPU process's messages that wait for a renderer to read
+/// them: past it, the renderer isn't reading, and is ended. A renderer's IO
+/// thread reads them as they come whatever its other threads do, so only
+/// one that has stopped falls this far behind; Viz sends a sink 60
+/// `BeginFrame`s a second, so this is a quarter of an hour of one sink's.
+const MAX_WAITING_FOR_RENDERER: usize = 1 << 16;
+
+/// The longest of the GPU process's messages to a renderer.
+const MAX_TO_RENDERER_LEN: usize = if ToClient::MAX_WIRE_LEN > u64::MAX_WIRE_LEN {
+    ToClient::MAX_WIRE_LEN
+} else {
+    u64::MAX_WIRE_LEN
+};
+
+/// The most bytes that wait at the GPU process's end for a renderer: its
+/// messages are small, and a renderer that doesn't read them isn't the GPU
+/// process's to keep them for, as a channel's ends do by default
+/// ([`MAX_QUEUED_BYTES`]).
+pub const TO_RENDERER_QUEUE_LIMIT: usize =
+    MAX_WAITING_FOR_RENDERER * (HEADER_LEN + MAX_TO_RENDERER_LEN);
+
+/// How the GPU process's end of a renderer's channel is made (`gpu`), and
+/// the renderer's. Only the GPU process attaches handles, so it makes the
+/// regions the renderer draws its tiles into; what it sends a renderer is
+/// small, and goes in the message. Neither opens pipes to the other.
+pub const fn config(gpu: bool) -> Config {
+    Config {
+        destinations: if gpu {
+            to_gpu::COUNT
+        } else {
+            to_renderer::COUNT
+        },
+        may_attach: gpu,
+        peer_may_attach: !gpu,
+        peer_may_open_pipes: false,
+        region_limit: if gpu { 0 } else { REGION_LIMIT },
+        ring_limit: 0,
+        ring_spare: 0,
+        pulled_ring_limit: 0,
+        pulled_ring_spare: 0,
+        peer_region_limit: if gpu { REGION_LIMIT } else { 0 },
+        queue_limit: if gpu {
+            TO_RENDERER_QUEUE_LIMIT
+        } else {
+            MAX_QUEUED_BYTES
+        },
+    }
+}
+
+/// Browser -> a renderer process's IO thread
+/// (`control_channel::to_renderer::VIZ`), with Viz in a GPU process: its
+/// way to Viz.
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
+pub enum FromBrowser {
+    /// Its end of its channel to the GPU process, which it is given once,
+    /// as it starts.
+    /// @boundary size=fixed; auth=browser->renderer
+    Channel(ChannelEnd<Channel>),
+    /// The browser has told Viz this many of what it lets the process do
+    /// (the numbered `SinkGrant`s): what it tells the renderer next may
+    /// rely on them all.
+    GrantsUpTo(u64),
+}
+
+/// A renderer process's way to Viz in the GPU process, which its threads
+/// send its local roots' messages to their sinks by (through
+/// `CompositorFrameSinkSender`): what is sent waits here while the channel
+/// hasn't come, or while the renderer knows of grants the GPU process
+/// hasn't given Viz, and goes in order once it may. Its IO thread tells it
+/// the channel came ([`connect`](Self::connect)), how many grants the
+/// browser told Viz ([`grants_up_to`](Self::grants_up_to)) and how many
+/// the GPU process gave it ([`granted`](Self::granted)).
+// Shared by the threads that send (the compositor thread its sinks'
+// messages, the main thread its acks, the raster threads for regions) and
+// the IO thread that lets what waits go. In a lock, taken once a message,
+// which sends what may go while it is held, so nothing sent after
+// overtakes what waited; a send queues on the channel and doesn't wait,
+// so neither does whoever waits for the lock.
+pub struct VizChannel<P: Platform>(Arc<Shared<P>>);
+
+impl<P: Platform> Clone for VizChannel<P> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+struct Shared<P: Platform> {
+    state: Mutex<State<P>>,
+    /// Told when the channel comes, or never will: who waits for a region
+    /// waits for the channel first.
+    connected: Condvar,
+}
+
+struct State<P: Platform> {
+    way: Way<P>,
+    /// How many grants the browser told the renderer it told Viz.
+    known: u64,
+    /// How many the GPU process told the renderer it gave Viz.
+    granted: u64,
+    /// What was sent while it couldn't go, in order. Only this renderer's
+    /// own memory, and only till the GPU process answers: what Viz drew
+    /// asks for more frames.
+    waiting: VecDeque<Waiting>,
+    /// How many times a region was waited for while the channel was
+    /// coming: a test knows from it that one waits.
+    #[cfg(test)]
+    waited_for_channel: usize,
+}
+
+enum Way<P: Platform> {
+    /// The channel hasn't come.
+    Coming,
+    Open(Link<P>),
+    /// It is over, or never comes.
+    Gone,
+}
+
+/// What waits to be sent, as it will be.
+enum Waiting {
+    Sink(ToSink),
+    AckRetired(u64),
+}
+
+impl<P: Platform> Default for VizChannel<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: Platform> VizChannel<P> {
+    /// With no channel yet: what is sent waits for it.
+    pub fn new() -> Self {
+        Self(Arc::new(Shared {
+            state: Mutex::new(State {
+                way: Way::Coming,
+                known: 0,
+                granted: 0,
+                waiting: VecDeque::new(),
+                #[cfg(test)]
+                waited_for_channel: 0,
+            }),
+            connected: Condvar::new(),
+        }))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State<P>> {
+        // A thread that panicked holding it left the state whole: each
+        // change is one assignment, or a message sent and taken off.
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends a local root's message to its sink, or keeps it till it may
+    /// go. Fails once the channel is over; a message the channel refuses
+    /// is dropped, and so told if it went at once.
+    pub fn send_sink(&self, to_sink: ToSink) -> Result<(), SendError> {
+        self.send(Waiting::Sink(to_sink))
+    }
+
+    /// Sends `AckFrameLifecycleEpoch` again, for Viz, after what was sent
+    /// before it.
+    pub fn ack_retired(&self, epoch: u64) -> Result<(), SendError> {
+        self.send(Waiting::AckRetired(epoch))
+    }
+
+    fn send(&self, msg: Waiting) -> Result<(), SendError> {
+        let mut state = self.state();
+        match &state.way {
+            Way::Gone => Err(SendError::Gone),
+            // Nothing waits while it may go: what waited went as soon as
+            // it could.
+            Way::Open(link) if state.granted >= state.known => {
+                debug_assert!(state.waiting.is_empty(), "what waited went first");
+                let sent = msg.send_on(link);
+                if sent == Err(SendError::Gone) {
+                    state.way = Way::Gone;
+                }
+                sent
+            }
+            Way::Open(_) | Way::Coming => {
+                state.waiting.push_back(msg);
+                Ok(())
+            }
+        }
+    }
+
+    /// A region of the channel's to draw `len` bytes of pixels in, for a
+    /// shared image's message: [`Link::wait_region`], once the channel has
+    /// come. `None` once it is over. Not on the IO thread, which brings the
+    /// channel and frees the regions.
+    pub fn wait_region(&self, len: usize) -> Option<ipc::shared_buffer::Writer> {
+        let link = {
+            let mut state = self.state();
+            loop {
+                match &state.way {
+                    Way::Open(link) => break link.clone(),
+                    Way::Gone => return None,
+                    Way::Coming => {
+                        #[cfg(test)]
+                        {
+                            state.waited_for_channel = state.waited_for_channel.saturating_add(1);
+                        }
+                        state = self
+                            .0
+                            .connected
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+            }
+        };
+        link.wait_region(len)
+    }
+
+    /// The channel came (on the IO thread): what waited goes, as far as
+    /// the grants let it. The browser gives one; another is dropped, and
+    /// its other end hears it gone.
+    pub fn connect(&self, link: Link<P>) {
+        let mut state = self.state();
+        if !matches!(state.way, Way::Coming) {
+            tracing::warn!("a second channel to Viz dropped");
+            return;
+        }
+        state.way = Way::Open(link);
+        self.0.connected.notify_all();
+        state.let_go();
+    }
+
+    /// The browser has told Viz `count` grants (on the IO thread, before
+    /// it posts what they allow): what is sent from now on waits till the
+    /// GPU process has given Viz as many.
+    pub fn grants_up_to(&self, count: u64) {
+        let mut state = self.state();
+        state.known = state.known.max(count);
+    }
+
+    /// The GPU process has given Viz `count` grants (on the IO thread):
+    /// what waited for them goes.
+    pub fn granted(&self, count: u64) {
+        let mut state = self.state();
+        state.granted = state.granted.max(count);
+        state.let_go();
+    }
+
+    /// The channel is over, or won't come: what waits is dropped, and
+    /// whoever waits for a region is told there is none.
+    pub fn gone(&self) {
+        let mut state = self.state();
+        state.way = Way::Gone;
+        state.waiting.clear();
+        self.0.connected.notify_all();
+    }
+}
+
+impl<P: Platform> State<P> {
+    /// Sends what waits, in order, while the channel is open and the GPU
+    /// process has given Viz every grant the renderer knows of. A message
+    /// the channel refuses is dropped (`told` says so), and the rest go
+    /// on; once the channel is over, nothing waits any more.
+    fn let_go(&mut self) {
+        let Way::Open(link) = &self.way else {
+            return;
+        };
+        while self.granted >= self.known
+            && let Some(msg) = self.waiting.pop_front()
+        {
+            if msg.send_on(link) == Err(SendError::Gone) {
+                self.way = Way::Gone;
+                self.waiting.clear();
+                return;
+            }
+        }
+    }
+}
+
+impl Waiting {
+    fn send_on<P: Platform>(&self, link: &Link<P>) -> Result<(), SendError> {
+        match self {
+            Self::Sink(to_sink) => {
+                told::<ToSink>(link.send(to_gpu::FRAME_SINK, to_sink), to_gpu::FRAME_SINK)
+            }
+            Self::AckRetired(epoch) => {
+                told::<u64>(link.send(to_gpu::ACK_RETIRED, epoch), to_gpu::ACK_RETIRED)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl<P: Platform> VizChannel<P> {
+    /// How many messages wait to be sent.
+    fn waiting(&self) -> usize {
+        self.state().waiting.len()
+    }
+
+    /// Returns once a thread waits for a region till the channel comes.
+    fn until_one_waits_for_the_channel(&self) {
+        let start = std::time::Instant::now();
+        while self.state().waited_for_channel == 0 {
+            assert!(start.elapsed() < tests::TIMEOUT, "no one waits");
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use ipc::core::channel::Gone;
+    use ipc::core::frame::BadMessage;
+    use ipc::endpoint::{self, Handler, IoLoop, Received};
+    use ipc::local::{self, Local};
+
+    use super::*;
+    use crate::viz::{CompositorFrameSinkMsg, FrameSinkId};
+
+    /// Longer than anything here takes on a machine as busy as it gets.
+    pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    const SINK: FrameSinkId = FrameSinkId {
+        client_id: 1,
+        sink_id: 1,
+    };
+
+    /// What the GPU process's end reads, as it reads it.
+    #[derive(Debug, PartialEq)]
+    enum Read {
+        Sink(bool),
+        AckRetired(u64),
+    }
+
+    struct GpuEnd(mpsc::Sender<Read>);
+
+    impl Handler<Local> for GpuEnd {
+        fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
+            let read = match message.destination() {
+                to_gpu::FRAME_SINK => match message.decode::<ToSink>()?.msg {
+                    CompositorFrameSinkMsg::SetNeedsBeginFrame(needs) => Read::Sink(needs),
+                    _ => return Err(BadMessage::Rejected),
+                },
+                to_gpu::ACK_RETIRED => Read::AckRetired(message.decode()?),
+                _ => return Err(BadMessage::Rejected),
+            };
+            drop(self.0.send(read));
+            Ok(())
+        }
+
+        fn gone(&mut self, _: Gone) {}
+    }
+
+    struct RendererEnd;
+
+    impl Handler<Local> for RendererEnd {
+        fn message(&mut self, _: Received<'_, Local>) -> Result<(), BadMessage> {
+            Ok(())
+        }
+
+        fn gone(&mut self, _: Gone) {}
+    }
+
+    /// A renderer's way to Viz not yet connected, its end of a channel to
+    /// what stands in for the GPU process, which reads what comes to
+    /// `read`, and that end's link.
+    fn channel() -> (
+        VizChannel<Local>,
+        Link<Local>,
+        mpsc::Receiver<Read>,
+        Link<Local>,
+    ) {
+        let (io, handle) = IoLoop::<Local>::new().unwrap();
+        std::thread::spawn(move || io.run());
+        let (gpu, renderer) = local::pair(None);
+        let (gpu_link, gpu_endpoint) = endpoint::endpoint(gpu, config(true));
+        let (renderer_link, renderer_endpoint) = endpoint::endpoint(renderer, config(false));
+        let (told, read) = mpsc::channel();
+        handle.serve(gpu_endpoint, GpuEnd(told));
+        handle.serve(renderer_endpoint, RendererEnd);
+        (VizChannel::new(), renderer_link, read, gpu_link)
+    }
+
+    fn sink(needs: bool) -> ToSink {
+        ToSink {
+            frame_sink_id: SINK,
+            msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(needs),
+        }
+    }
+
+    fn next(read: &mpsc::Receiver<Read>) -> Read {
+        read.recv_timeout(TIMEOUT)
+            .expect("the GPU process reads it in time")
+    }
+
+    /// Whether `viz` gives a region, asked on a thread of its own, which
+    /// waits for the channel by the time this returns: the answer comes on
+    /// the receiver returned.
+    fn asked_for_a_region(viz: &VizChannel<Local>) -> mpsc::Receiver<bool> {
+        let (answer, answered) = mpsc::channel();
+        let waiting = viz.clone();
+        std::thread::spawn(move || answer.send(waiting.wait_region(TILE_REGION_LEN).is_some()));
+        viz.until_one_waits_for_the_channel();
+        answered
+    }
+
+    fn answer(answered: &mpsc::Receiver<bool>) -> bool {
+        answered
+            .recv_timeout(TIMEOUT)
+            .expect("the one waiting for a region is answered in time")
+    }
+
+    #[test]
+    fn what_is_sent_before_the_channel_comes_waits_for_it() {
+        let (viz, link, read, _gpu) = channel();
+        viz.send_sink(sink(true)).unwrap();
+        viz.ack_retired(3).unwrap();
+        assert_eq!(viz.waiting(), 2);
+        viz.connect(link);
+        assert_eq!(viz.waiting(), 0);
+        viz.send_sink(sink(false)).unwrap();
+        assert_eq!(viz.waiting(), 0, "nothing waits: it goes");
+        assert_eq!(next(&read), Read::Sink(true));
+        assert_eq!(next(&read), Read::AckRetired(3));
+        assert_eq!(next(&read), Read::Sink(false));
+    }
+
+    #[test]
+    fn what_is_sent_waits_till_the_gpu_process_has_the_grants_the_renderer_knows_of() {
+        let (viz, link, read, _gpu) = channel();
+        viz.connect(link);
+        viz.grants_up_to(2);
+        viz.send_sink(sink(true)).unwrap();
+        viz.granted(1);
+        viz.ack_retired(1).unwrap();
+        assert_eq!(viz.waiting(), 2, "one of two grants isn't enough");
+        // Told of fewer than it knows: what it knows stands.
+        viz.grants_up_to(1);
+        viz.granted(1);
+        assert_eq!(viz.waiting(), 2);
+        viz.granted(2);
+        assert_eq!(viz.waiting(), 0);
+        viz.send_sink(sink(false)).unwrap();
+        assert_eq!(viz.waiting(), 0);
+        // The GPU process may have them before the renderer is told; told
+        // of fewer, what it has stands too.
+        viz.granted(4);
+        viz.granted(3);
+        viz.grants_up_to(4);
+        viz.ack_retired(2).unwrap();
+        assert_eq!(viz.waiting(), 0);
+        assert_eq!(next(&read), Read::Sink(true));
+        assert_eq!(next(&read), Read::AckRetired(1));
+        assert_eq!(next(&read), Read::Sink(false));
+        assert_eq!(next(&read), Read::AckRetired(2));
+    }
+
+    #[test]
+    fn a_region_is_waited_for_till_the_channel_comes() {
+        let (viz, link, _read, gpu) = channel();
+        gpu.grant_to_peer(TILE_REGION_LEN);
+        let answered = asked_for_a_region(&viz);
+        viz.connect(link);
+        assert!(answer(&answered), "a region of the channel that came");
+    }
+
+    #[test]
+    fn once_the_channel_is_over_nothing_waits() {
+        let (viz, link, _read, _gpu) = channel();
+        viz.grants_up_to(1);
+        viz.send_sink(sink(true)).unwrap();
+        let answered = asked_for_a_region(&viz);
+        viz.gone();
+        assert!(!answer(&answered), "no region: the channel never comes");
+        assert_eq!(viz.waiting(), 0, "what waited is dropped");
+        assert_eq!(viz.send_sink(sink(false)), Err(SendError::Gone));
+        assert_eq!(viz.ack_retired(1), Err(SendError::Gone));
+        viz.connect(link);
+        assert_eq!(viz.send_sink(sink(false)), Err(SendError::Gone));
+    }
+}

@@ -21,6 +21,8 @@ gfx.workspace = true
 # The GPU process's channel to the browser.
 ipc.workspace = true
 protocol.workspace = true
+# What the GPU process's IO thread writes to its channels.
+serde.workspace = true
 viz_platform.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true

@@ -12,6 +12,7 @@
 //! | [`automation`] | the DevTools protocol (`browser_protocol.pdl`), between the browser and what drives it |
 //! | [`blob`] | `third_party/blink/public/mojom/blob/` shared blob handle IDs, part descriptors, and errors |
 //! | [`broadcast_channel`] | `third_party/blink/public/mojom/broadcastchannel/` same-storage-key channel registration and message delivery |
+//! | [`frame_sink_channel`] | the `CompositorFrameSink` and `CompositorFrameSinkClient` pipes between a renderer and the GPU process |
 //! | [`prescan`] | HTML `<meta>` prescan for charset and script engine kind |
 //! | [`renderer`] | `content/common/{widget,frame}.mojom`, `blink.mojom.Widget` |
 //! | [`request`] | (Firefox's IPDL resolvers) what makes a request that waits for an answer end in one result |
@@ -60,6 +61,7 @@ pub mod content_security_policy;
 pub mod control_channel;
 pub mod devtools_network;
 pub mod font;
+pub mod frame_sink_channel;
 pub mod gpu_channel;
 pub mod header_list;
 pub mod indexed_db;

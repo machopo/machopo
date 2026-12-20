@@ -1,4 +1,4 @@
-use protocol::viz::{CompositorFrame, LocalSurfaceId};
+use protocol::viz::{CompositorFrame, FrameSinkId, LocalSurfaceId};
 
 /// `cc::LayerTreeFrameSink`: where the impl side sends finished frames.
 ///
@@ -22,6 +22,15 @@ pub trait LayerTreeFrameSink: Send {
 
     /// Answers a `BeginFrame` that produced no frame.
     fn did_not_produce_frame(&mut self) {}
+
+    /// The sink in Viz this one sends to, where Viz's messages for it
+    /// come by a way that names it (a renderer's channel to a GPU
+    /// process): the compositor thread finds the local root they are for
+    /// by it. `None` for one whose client the browser names by its local
+    /// root, or that has no client.
+    fn frame_sink_id(&self) -> Option<FrameSinkId> {
+        None
+    }
 }
 
 impl<F: FnMut(LocalSurfaceId, CompositorFrame) + Send> LayerTreeFrameSink for F {

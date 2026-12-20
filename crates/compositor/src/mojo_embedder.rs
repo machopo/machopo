@@ -3,7 +3,7 @@
 
 use protocol::control_channel::SendError;
 use protocol::viz::{
-    CompositorFrame, CompositorFrameSinkMsg, CompositorFrameSinkSender, LocalSurfaceId,
+    CompositorFrame, CompositorFrameSinkMsg, CompositorFrameSinkSender, FrameSinkId, LocalSurfaceId,
 };
 
 use crate::LayerTreeFrameSink;
@@ -57,11 +57,15 @@ impl LayerTreeFrameSink for ChannelLayerTreeFrameSink {
         )]
         let _ = self.sink.send(CompositorFrameSinkMsg::DidNotProduceFrame);
     }
+
+    fn frame_sink_id(&self) -> Option<FrameSinkId> {
+        self.sink.frame_sink_id()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use protocol::viz::{CompositorFrameMetadata, FrameSinkId};
+    use protocol::viz::CompositorFrameMetadata;
 
     use super::*;
 

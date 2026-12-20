@@ -17894,6 +17894,15 @@ mod tests {
                 FrameSinkBadMessage::SharedImagesPastLimit,
                 BadMessageReason::SharedImagesPastLimit,
             ),
+            // What the GPU process read on the renderer's channel there.
+            (
+                FrameSinkBadMessage::Channel,
+                BadMessageReason::FrameSinkChannel,
+            ),
+            (
+                FrameSinkBadMessage::NotReading,
+                BadMessageReason::NotReadingViz,
+            ),
         ] {
             assert!(
                 matches!(

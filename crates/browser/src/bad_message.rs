@@ -161,6 +161,14 @@ pub enum BadMessageReason {
     /// more bytes (Chromium's GPU process stops the client's channel at a
     /// shared image it can't make): Viz, which counts them, tells.
     SharedImagesPastLimit,
+    /// What it wrote to its channel to the GPU process isn't a message of
+    /// that channel's (as [`Self::Channel`] is of its channel to the
+    /// browser): the GPU process, which reads it, tells.
+    FrameSinkChannel,
+    /// It didn't read what Viz told it, past what its channel to the GPU
+    /// process keeps for it: the GPU process, which ends the channel,
+    /// tells.
+    NotReadingViz,
     /// A message from a renderer bound to a local root not hosted by that
     /// renderer (or unbound for a local-root-level message).
     UnknownLocalRoot,
@@ -252,6 +260,8 @@ impl BadMessageReason {
             FrameSinkBadMessage::UnknownFrameSink => Self::UnknownFrameSink,
             FrameSinkBadMessage::Invalid(invalid) => Self::FrameSink(invalid),
             FrameSinkBadMessage::SharedImagesPastLimit => Self::SharedImagesPastLimit,
+            FrameSinkBadMessage::Channel => Self::FrameSinkChannel,
+            FrameSinkBadMessage::NotReading => Self::NotReadingViz,
         }
     }
 
@@ -425,6 +435,14 @@ impl BadMessageReason {
                 check: "the process's compositor gives its local roots' tiles images and bytes up to TILE_IMAGES_PER_PROCESS and its tile memory, half of Viz's limits; the visible tiles of one take the room of another's prepainted ones till it lets them go, and the active tree's tiles go before the pending tree's are rastered",
                 test: "crates/compositor/src/layer_tree_host_impl.rs; crates/compositor/src/proxy_main.rs",
             },
+            Self::FrameSinkChannel => BadMessageGuard::SenderChecked {
+                check: "the renderer writes its channel to the GPU process only through VizChannel (protocol::frame_sink_channel), which sends ToSink and the retired ack, each to its destination, serialized by the channel's codec",
+                test: "crates/protocol/src/frame_sink_channel.rs; crates/viz/src/viz_main.rs",
+            },
+            Self::NotReadingViz => BadMessageGuard::SenderChecked {
+                check: "the renderer's IO thread reads its channel to the GPU process as it does its channel to the browser, whatever its other threads do, and posts each message on; TO_RENDERER_QUEUE_LIMIT holds 65536 of the GPU process's longest message to it, eighteen minutes of one sink's BeginFrames at 60 Hz",
+                test: "crates/viz/src/viz_main.rs; crates/protocol/src/frame_sink_channel.rs",
+            },
             Self::UnknownFrameSink => BadMessageGuard::SenderChecked {
                 check: "the browser tells Viz SinkGrant::Own of each FrameSinkId before CreateLocalRoot/NewWindowCreated, on the way the renderer's messages to Viz take after it, and SinkGrant::Retire on local-root release (Viz silently drops in-flight messages for it) until AckFrameLifecycleEpoch after CompositorTask::Shutdown reclaims it",
                 test: "crates/renderer/src/render_thread.rs; crates/compositor/src/proxy_main.rs; crates/viz/src/sink_auth.rs; crates/browser/tests/it/renderer_process.rs",
@@ -531,6 +549,8 @@ impl BadMessageReason {
             Self::FrameSink(_) => "FrameSink",
             Self::UnknownFrameSink => "UnknownFrameSink",
             Self::SharedImagesPastLimit => "SharedImagesPastLimit",
+            Self::FrameSinkChannel => "FrameSinkChannel",
+            Self::NotReadingViz => "NotReadingViz",
             Self::UnknownLocalRoot => "UnknownLocalRoot",
             Self::ProcessLockMismatch => "ProcessLockMismatch",
             Self::PostMessageInvalidSourceOrigin => "PostMessageInvalidSourceOrigin",
@@ -600,6 +620,8 @@ mod tests {
         BadMessageReason::FrameSink(protocol::viz::InvalidFrameSinkMsg::NoRenderPass),
         BadMessageReason::UnknownFrameSink,
         BadMessageReason::SharedImagesPastLimit,
+        BadMessageReason::FrameSinkChannel,
+        BadMessageReason::NotReadingViz,
         BadMessageReason::UnknownLocalRoot,
         BadMessageReason::ProcessLockMismatch,
         BadMessageReason::PostMessageInvalidSourceOrigin,

@@ -131,6 +131,11 @@ fn child() {
                 );
             })
         }
+        // Its main thread's acknowledgement of the local roots it shut
+        // down, for Viz, as it sends it after what its compositors sent.
+        Some("an ack for Viz") => rogue(|link| {
+            let _ = link.send(to_browser::ACK_RETIRED, &5_u64);
+        }),
         // Takes its end of the channel and never reads it: what the
         // browser sends it waits.
         Some("a renderer that doesn't read") => {
@@ -1043,6 +1048,46 @@ fn what_viz_is_sent_that_cant_be_right_ends_its_renderer() {
     assert_eq!(from, sink);
     assert!(!web_contents.is_crashed());
     web_contents.shutdown();
+}
+
+/// With Viz threads of the browser's, what a renderer process acknowledges
+/// for Viz of the sinks it shut down comes by its channel to the browser,
+/// and the browser's IO thread passes it on as the process's, by the way
+/// what it sent the sinks went: Viz lets go of them by it.
+#[test]
+fn a_renderers_ack_for_viz_goes_on_as_its_processs() {
+    let (viz_tx, viz_rx) = crossbeam_channel::unbounded();
+    let host = browser::RenderProcessHost::launch_worker_only(
+        browser::RendererFlags {
+            test_fonts: false,
+            web_tests: false,
+            hide_scrollbars: false,
+            wait_for_all_pipeline_stages_before_draw: false,
+            automation: false,
+            user_agent: browser::user_agent(),
+            system_colors: gfx::SystemColors::DEFAULT,
+            num_raster_threads: None,
+            num_style_threads: None,
+            num_image_decode_threads: None,
+            tile_memory_limit: None,
+            caret_blink_interval: None,
+            parser_budget: Default::default(),
+            new_content_rendering_delay: browser::NEW_CONTENT_RENDERING_DELAY,
+        },
+        &launching("an ack for Viz"),
+        viz_tx,
+        in_memory(),
+        Box::new(|_, _| {}),
+    )
+    .expect("the renderer starts");
+    let mut hosts = browser::RenderProcessHosts::new();
+    let process = hosts.add_worker_host(host).child_process_id();
+    match viz_rx.recv_timeout(TIMEOUT).expect("Viz hears") {
+        VizMsg::RetiredAckFrom(p, 5) if p == process => {}
+        msg => panic!("Viz was sent {msg:?}"),
+    }
+    // The rogue renderer is ended as the browser lets go of it.
+    drop(hosts);
 }
 
 /// A renderer process sending a Viz frame on a `FrameSinkId` that was not

@@ -6390,6 +6390,7 @@ dependencies = [
  "pollster",
  "protocol",
  "raster",
+ "serde",
  "trace_event",
  "tracing",
  "vello_common",

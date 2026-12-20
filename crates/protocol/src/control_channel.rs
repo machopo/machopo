@@ -28,8 +28,11 @@ pub mod to_renderer {
     /// [`crate::renderer::CompositorMsg`], in its envelope ([`Routed`]),
     /// for the compositor thread.
     pub const COMPOSITOR: u32 = 1;
+    /// [`crate::frame_sink_channel::FromBrowser`], for the IO thread: with
+    /// Viz in a GPU process, the renderer's way to it.
+    pub const VIZ: u32 = 2;
     /// How many there are.
-    pub const COUNT: u32 = 2;
+    pub const COUNT: u32 = 3;
 }
 
 /// The destinations at the browser's end: what a renderer's messages are
@@ -38,11 +41,15 @@ pub mod to_browser {
     /// [`crate::renderer::RendererHostMsg`], in its envelope ([`Routed`]).
     pub const HOST: u32 = 0;
     /// [`crate::viz::ToSink`], for Viz: names the frame sink of the local
-    /// root it is from, which the browser's IO thread checks it gave the
-    /// renderer.
+    /// root it is from, which the browser's IO thread checks can be right
+    /// and Viz that the browser gave the process.
     pub const FRAME_SINK: u32 = 1;
+    /// `u64`: `AckFrameLifecycleEpoch` again, for Viz, after what the
+    /// renderer sent its sinks (as `crate::frame_sink_channel::to_gpu::ACK_RETIRED`
+    /// is, by this channel while Viz is threads of the browser's).
+    pub const ACK_RETIRED: u32 = 2;
     /// How many there are.
-    pub const COUNT: u32 = 2;
+    pub const COUNT: u32 = 3;
 }
 
 /// The most bytes of shared memory one end of a channel writes large
@@ -247,7 +254,7 @@ pub fn send_over_in_lane<T: serde::Serialize>(
 
 /// What the sender of a `T` to `destination` is told the channel did with
 /// it. A refusal is logged here, where the message's type is known.
-fn told<T>(sent: Result<(), LinkError>, destination: u32) -> Result<(), SendError> {
+pub(crate) fn told<T>(sent: Result<(), LinkError>, destination: u32) -> Result<(), SendError> {
     match sent {
         Ok(()) => Ok(()),
         Err(LinkError::Gone(_)) => Err(SendError::Gone),

@@ -73,6 +73,9 @@ struct VizLog {
     needs_begin_frame: HashMap<FrameSinkId, bool>,
     /// The process each sink was registered as in.
     processes: HashMap<FrameSinkId, ChildProcessId>,
+    /// The last epoch each process told Viz it acknowledged, which lets
+    /// Viz forget the sinks retired up to it.
+    retired_acks: HashMap<ChildProcessId, u64>,
 }
 
 /// Multi-sink Viz pump + single-tab harness for frames in renderers of their own,
@@ -107,8 +110,24 @@ impl OopifTab {
         let (events_tx, events_rx) = unbounded();
         let viz_host = events_tx.clone();
         let viz_rx = {
+            // What Viz takes and keeps no trace of the test sees on the
+            // way in.
+            let (to_check, checked) = unbounded();
+            let ack_log = Arc::clone(&viz_log);
+            std::thread::spawn(move || {
+                for msg in viz_sent {
+                    if let VizMsg::RetiredAckFrom(process, epoch) = msg {
+                        let mut log = ack_log.lock().unwrap();
+                        let acked = log.retired_acks.entry(process).or_default();
+                        *acked = (*acked).max(epoch);
+                    }
+                    if to_check.send(msg).is_err() {
+                        break;
+                    }
+                }
+            });
             let viz_host = viz_host.clone();
-            crate::navigation::checked_by_viz(viz_sent, move |msg| {
+            crate::navigation::checked_by_viz(checked, move |msg| {
                 if let Some(event) = browser::viz_host_event(msg) {
                     let _ = viz_host.send(event);
                 }
@@ -826,6 +845,63 @@ fn run_nested_a_b_a_reuses_outer_process(launcher: RendererLauncher, multi_proce
         assert_ne!(pid_outer, pid_mid);
         assert_eq!(pid_outer, pid_inner);
     }
+    tab.shutdown();
+}
+
+/// A renderer process that let go of a local root (`A -> B -> A`, the
+/// iframe in A removed: A keeps its main frame and loses the inner one)
+/// tells Viz the epoch it acknowledged, by the way its frames go, as it
+/// tells the browser: Viz forgets the sinks retired up to it only then. A
+/// renderer in the browser's process has nothing Viz checks, and says
+/// nothing.
+#[test]
+fn a_renderer_process_tells_viz_the_epoch_it_acknowledged() {
+    let inner_srv = server(&[("/inner", Route::ok("text/html", "<p>inner-a</p>"))]);
+    let inner_a_url = inner_srv.url_for_host("a.test", "/inner");
+    let mid_srv = server(&[(
+        "/mid",
+        Route::ok(
+            "text/html",
+            format!("<iframe src=\"{inner_a_url}\"></iframe>"),
+        ),
+    )]);
+    let mid_b_url = mid_srv.url_for_host("b.test", "/mid");
+    let top_srv = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            format!("<title>outer-a</title><iframe id=\"f\" src=\"{mid_b_url}\"></iframe>"),
+        ),
+    )]);
+
+    let mut tab = OopifTab::start(as_a_process());
+    tab.navigate(top_srv.url_for_host("a.test", "/"));
+    tab.wait_for(|tab| {
+        let tree = tab.contents.frame_tree();
+        let Some(&mid) = tree.children(tree.root()).first() else {
+            return false;
+        };
+        tree.children(mid).first().is_some_and(|&inner| {
+            tree.url(inner) == Some(inner_a_url.as_str()) && !tree.has_speculative(inner)
+        })
+    });
+    let r_a = tab
+        .contents
+        .frame_tree()
+        .renderer_id(tab.contents.frame_tree().root())
+        .unwrap();
+    let process = r_a.child_process_id();
+    let told_viz =
+        |tab: &OopifTab| tab.viz(|log| log.retired_acks.get(&process).copied().unwrap_or(0));
+    let acked = tab.acked_lifecycle_epoch(r_a);
+
+    tab.eval_main("document.getElementById('f').remove(); 0");
+    tab.wait_for(|tab| tab.contents.frame_tree().len() == 1);
+    tab.wait_for(|tab| {
+        let told_browser = tab.acked_lifecycle_epoch(r_a);
+        told_browser > acked && told_viz(tab) == told_browser
+    });
+    assert_eq!(tab.hosts.len(), 1);
     tab.shutdown();
 }
 

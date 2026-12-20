@@ -13,6 +13,7 @@ use protocol::LocalFrameToken;
 use protocol::control_channel::{BrowserSender, ChannelLink, SendError, send_over, to_renderer};
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, Routed};
+use protocol::viz::{CompositorFrameSinkClientMsg, FrameSinkId};
 
 use crate::begin_frame_observers::{BeginFrameRegistrar, ObserverOp};
 use crate::layer_tree_host_impl::{CommitState, TileMemory};
@@ -24,6 +25,9 @@ use crate::{LayerTreeFrameSink, LayerTreeHost, LayerTreeSettings, RasterPool, Sw
 pub(crate) enum CompositorTask {
     /// From Viz or the browser.
     External(Routed<CompositorMsg>),
+    /// From Viz in a GPU process, by the renderer's channel there: for the
+    /// local root whose frames go to the sink.
+    FromViz(FrameSinkId, CompositorFrameSinkClientMsg),
     /// `ProxyImpl::InitializeImplOnImpl`: a local root's impl side, made on
     /// the main thread with its frame sink and handed over.
     Initialize(LocalFrameToken, Box<ProxyImpl>),
@@ -115,6 +119,23 @@ impl CompositorSender {
                 .send(CompositorTask::External(routed))
                 .map_err(|_| SendError::Gone),
             Way::Channel(link) => send_over(link, to_renderer::COMPOSITOR, &routed),
+        }
+    }
+
+    /// For the renderer's IO thread: what Viz in a GPU process told the
+    /// client of `sink`, to the compositor thread, which finds the local
+    /// root whose frames go there. Only within the renderer's process:
+    /// the browser names a local root ([`deliver`](Self::deliver)).
+    pub fn deliver_to_sink(
+        &self,
+        sink: FrameSinkId,
+        msg: CompositorFrameSinkClientMsg,
+    ) -> Result<(), SendError> {
+        match &self.0 {
+            Way::Local(queue) => queue
+                .send(CompositorTask::FromViz(sink, msg))
+                .map_err(|_| SendError::Gone),
+            Way::Channel(_) => Err(SendError::Refused),
         }
     }
 }
@@ -306,6 +327,11 @@ impl CompositorRunner {
         // Local roots already shut down: late external messages for them are
         // silently dropped rather than buffered in `early`.
         let mut retired: HashSet<LocalFrameToken> = HashSet::new();
+        // The local roots whose frames go to sinks Viz names, as they are
+        // initialized. Viz has nothing to tell a sink before: it answers
+        // what the sink sent, which it sends once it is here, and a context
+        // lost has no images of a sink's yet to make again.
+        let mut sinks: HashMap<FrameSinkId, LocalFrameToken> = HashMap::new();
 
         loop {
             // What the last task left each local root's tiles holding: the
@@ -385,6 +411,9 @@ impl CompositorRunner {
                 CompositorTask::External(routed) => {
                     trace_event::trace_event!("Receive", message = %Named(&routed.msg))
                 }
+                CompositorTask::FromViz(_, msg) => {
+                    trace_event::trace_event!("Receive", message = %Named(msg))
+                }
                 _ => None,
             };
             match task {
@@ -394,6 +423,9 @@ impl CompositorRunner {
                         "LocalFrameToken must never be reused"
                     );
                     let proxy = proxies.entry(token).or_insert(*impl_side);
+                    if let Some(sink) = proxy.frame_sink_id() {
+                        sinks.insert(sink, token);
+                    }
                     if let Some(ops) = early_observers.remove(&token) {
                         for op in ops {
                             proxy.observer_op(op);
@@ -406,6 +438,9 @@ impl CompositorRunner {
                     }
                 }
                 CompositorTask::Shutdown(token) => {
+                    // Viz's messages for its sink, from now on, are for no
+                    // one.
+                    sinks.retain(|_, of| *of != token);
                     proxies.remove(&token);
                     early.remove(&token);
                     early_observers.remove(&token);
@@ -429,6 +464,12 @@ impl CompositorRunner {
                         dispatch_external(proxy, msg);
                     } else if !retired.contains(&token) {
                         early.entry(token).or_default().push(msg);
+                    }
+                }
+                CompositorTask::FromViz(sink, msg) => {
+                    match sinks.get(&sink).and_then(|token| proxies.get_mut(token)) {
+                        Some(proxy) => dispatch_external(proxy, CompositorMsg::from(msg)),
+                        None => tracing::debug!(?sink, "Viz's message for no local root's sink"),
                     }
                 }
                 CompositorTask::Commit(token, state) => {
@@ -739,6 +780,7 @@ mod tests {
         rx.try_iter()
             .map(|task| match task {
                 CompositorTask::External(_) => "External",
+                CompositorTask::FromViz(_, _) => "FromViz",
                 CompositorTask::Initialize(_, _) => "Initialize",
                 CompositorTask::Commit(_, _) => "Commit",
                 CompositorTask::BeginMainFrameAborted(_) => "BeginMainFrameAborted",
@@ -1208,6 +1250,75 @@ mod tests {
         assert!(matches!(viz_b.recv_timeout(TIMEOUT), Ok(ToViz::Frame(_))));
 
         drop(host_b);
+        assert!(handle.shutdown());
+    }
+
+    /// A sink whose client Viz names by its number.
+    struct NamedSink(Sender<ToViz>, FrameSinkId);
+
+    impl LayerTreeFrameSink for NamedSink {
+        fn submit_compositor_frame(&mut self, _: LocalSurfaceId, frame: CompositorFrame) -> bool {
+            let _ = self.0.send(ToViz::Frame(frame.metadata.frame_token));
+            true
+        }
+        fn set_needs_begin_frame(&mut self, needs: bool) {
+            let _ = self.0.send(ToViz::NeedsBeginFrame(needs));
+        }
+        fn frame_sink_id(&self) -> Option<FrameSinkId> {
+            Some(self.1)
+        }
+    }
+
+    /// What Viz tells a sink's client by the sink's number goes to the
+    /// local root whose frames go there, and to no other; for a sink no
+    /// local root's frames go to, to none.
+    #[test]
+    fn what_viz_tells_a_sink_goes_to_the_local_root_that_draws_into_it() {
+        let (viz_a_tx, viz_a) = unbounded();
+        let (viz_b_tx, viz_b) = unbounded();
+        let (viz_sender, compositor) = channel();
+        let handle = CompositorHandle::spawn(compositor, 1, 0).unwrap();
+        let sink = |sink_id| FrameSinkId {
+            client_id: 3,
+            sink_id,
+        };
+        let hosts = [
+            (token(10), viz_a_tx, sink(1)),
+            (token(20), viz_b_tx, sink(2)),
+        ]
+        .map(|(root, viz, sink)| {
+            LayerTreeHost::new_threaded(
+                root,
+                LayerTreeSettings::default(),
+                Box::new(NamedSink(viz, sink)),
+                &handle,
+                |_| {},
+                unbounded().0.into(),
+            )
+        });
+        // A context lost: the local root draws again, and asks for a frame.
+        viz_sender
+            .deliver_to_sink(sink(2), CompositorFrameSinkClientMsg::ContextLost)
+            .unwrap();
+        viz_sender
+            .deliver_to_sink(sink(3), CompositorFrameSinkClientMsg::ContextLost)
+            .unwrap();
+        assert_eq!(
+            viz_b.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        // After the others, on the one queue: had they reached root A, it
+        // would have asked first.
+        viz_sender
+            .deliver_to_sink(sink(1), CompositorFrameSinkClientMsg::ContextLost)
+            .unwrap();
+        assert_eq!(
+            viz_a.recv_timeout(TIMEOUT),
+            Ok(ToViz::NeedsBeginFrame(true))
+        );
+        assert!(viz_a.try_recv().is_err(), "once");
+        assert!(viz_b.try_recv().is_err(), "once");
+        drop(hosts);
         assert!(handle.shutdown());
     }
 

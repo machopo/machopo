@@ -13,7 +13,8 @@
 | `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `VizHostMsg` | Viz -> Browser | 7 | 4 | 0 |
-| `ToGpu` | Browser -> GPU process | 9 | 3 | 0 |
+| `ToGpu` | Browser -> GPU process | 10 | 3 | 0 |
+| `FromBrowser` | Browser -> Renderer (Viz's way) | 2 | 1 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
@@ -275,7 +276,17 @@
 | `InvalidateFrameSinkId` | `fixed` | — | — | — |
 | `RegisterFrameSinkHierarchy` | `fixed` | — | — | — |
 | `UnregisterFrameSinkHierarchy` | `fixed` | — | — | — |
+| `RetiredAckFrom` | `fixed` | — | — | — |
 | `Grant` | `fixed` | — | — | — |
+
+## `FromBrowser`（Browser -> Renderer (Viz's way)）
+
+定義於 `crates/protocol/src/frame_sink_channel.rs`。
+
+| 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
+| --- | --- | --- | --- | --- |
+| `Channel` | `fixed` | — | — | browser->renderer |
+| `GrantsUpTo` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）
 

@@ -718,8 +718,11 @@ where
                         }
                         VizMsg::Display(DisplayMsg::Shutdown) => break 'run,
                         // Checked as they were taken: a renderer process's
-                        // message is taken as its sink's, a grant kept.
-                        VizMsg::FrameSinkFrom(..) | VizMsg::Grant(..) => {}
+                        // message is taken as its sink's, a grant or an ack
+                        // kept.
+                        VizMsg::FrameSinkFrom(..)
+                        | VizMsg::RetiredAckFrom(..)
+                        | VizMsg::Grant(..) => {}
                         VizMsg::RegisterFrameSinkId(sink, process, client) => {
                             core.add_frame_sink(sink, process);
                             clients.insert(sink, client.clone());

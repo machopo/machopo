@@ -1998,6 +1998,91 @@ fn waits_end_with_the_frame_that_shows_them() {
     assert!(browser.end().success());
 }
 
+/// With Viz in a GPU process, each renderer process sends what it draws
+/// there by a channel of its own, as far as the browser lets it: the page
+/// is drawn, and a frame of another site's in it (that renderer's sink,
+/// which the browser let the page's embed); so is the page of another site
+/// that takes the tab's place in a renderer of its own.
+#[test]
+fn renderers_draw_by_their_own_channels_to_a_gpu_process() {
+    let server = server(&[
+        (
+            "/",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><style>html, body { margin: 0; background: blue } \
+                 iframe { display: block; border: 0; width: 100px; height: 40px }</style>\
+                 <iframe id=f></iframe>\
+                 <script>f.src = 'http://localhost:' + location.port + '/child'</script>",
+            ),
+        ),
+        (
+            "/child",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><style>html { background: lime }</style>",
+            ),
+        ),
+        (
+            "/b",
+            Route::ok(
+                "text/html",
+                "<!DOCTYPE html><style>body { margin: 0 }</style>\
+                 <div id=d style='width: 100px; height: 40px; background: yellow'></div>",
+            ),
+        ),
+    ]);
+    let mut browser = Browser::start_with(&["--gpu-process"]);
+    // What is drawn at `(x, y)` in the window, once it is `color`: the
+    // frame of another site's shows when its renderer has drawn it, which
+    // no load waits for.
+    let drawn = |browser: &mut Browser, (x, y): (f64, f64), color: [u8; 3]| {
+        let start = Instant::now();
+        let (x, y) = (x as usize, y as usize);
+        loop {
+            let ((width, _), pixels) = browser.capture();
+            let i = (y * width as usize + x) * 4;
+            if pixels[i..i + 3] == color {
+                return;
+            }
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "{:?} at {x}, {y}, not {color:?}",
+                &pixels[i..i + 3]
+            );
+        }
+    };
+    browser
+        .call(
+            None,
+            "Machopo.navigateFromAddressBar",
+            json!({ "url": server.url("/") }),
+        )
+        .unwrap();
+    browser
+        .call(None, "Machopo.waitForLoad", json!({}))
+        .unwrap();
+    let (x, y) = browser.center("#f");
+    drawn(&mut browser, (x + 100.0, y), [0, 0, 255]);
+    drawn(&mut browser, (x, y), [0, 255, 0]);
+    let pids = renderer_pids(&mut browser);
+    assert_eq!(pids.len(), 2, "the page's and its frame's: {pids:?}");
+
+    browser
+        .call(
+            None,
+            "Machopo.navigateFromAddressBar",
+            json!({ "url": other_site(&server, "/b") }),
+        )
+        .unwrap();
+    browser
+        .call(None, "Machopo.waitForLoad", json!({}))
+        .unwrap();
+    let at = browser.center("#d");
+    drawn(&mut browser, at, [255, 255, 0]);
+    assert!(browser.end().success());
+}
+
 /// Without `--headless`: the same, in the real window. It needs a display
 /// (and a GPU), so it runs only with `MACHOPO_WINDOW_TESTS` (`test.py
 /// scenarios --window`).

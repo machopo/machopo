@@ -2460,8 +2460,22 @@ pub enum CompositorMsg {
     /// was lost and Viz has a new one: every shared image made before is
     /// gone, and the compositor makes new ones (cc's
     /// `DidLoseLayerTreeFrameSink`, as the GPU channel reports it to the
-    /// renderer). The browser hears it from Viz and passes it on.
+    /// renderer). Viz tells it as it tells the sink's client anything.
     ContextLost,
+}
+
+/// What Viz told a sink's client, as the sink's compositor takes it.
+impl From<crate::viz::CompositorFrameSinkClientMsg> for CompositorMsg {
+    fn from(msg: crate::viz::CompositorFrameSinkClientMsg) -> Self {
+        use crate::viz::CompositorFrameSinkClientMsg as Client;
+        match msg {
+            Client::OnBeginFrame(args) => Self::BeginFrame(args),
+            Client::SharedImagePixelsReturned(mailbox) => {
+                Self::SharedImagePixelsReturned { mailbox }
+            }
+            Client::ContextLost => Self::ContextLost,
+        }
+    }
 }
 
 /// `ui::mojom::CursorType`: what the pointer looks like, as CSS `cursor`

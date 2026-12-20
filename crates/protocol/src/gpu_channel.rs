@@ -12,8 +12,10 @@
 //! Viz as threads of the browser's process has no such channel: its
 //! messages are moved, not serialized ([`crate::viz::VizSender`]).
 
+use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::MAX_QUEUED_BYTES;
-use ipc::endpoint::Config;
+use ipc::endpoint::{Config, Platform};
+use ipc::platform::Channel;
 use serde::{Deserialize, Serialize};
 
 use crate::viz::{
@@ -29,8 +31,11 @@ pub mod to_gpu {
     pub const INIT: u32 = 0;
     /// [`super::ToGpu`], for Viz.
     pub const VIZ: u32 = 1;
+    /// [`super::RendererChannel`]: a renderer process's channel to the GPU
+    /// process.
+    pub const RENDERER: u32 = 2;
     /// How many there are.
-    pub const COUNT: u32 = 2;
+    pub const COUNT: u32 = 3;
 }
 
 /// The destinations at the browser's end: what the GPU process's messages
@@ -138,6 +143,8 @@ pub enum ToGpu {
         parent: FrameSinkId,
         child: FrameSinkId,
     },
+    /// `VizMsg::RetiredAckFrom`.
+    RetiredAckFrom(ChildProcessId, u64),
     /// `VizMsg::Grant`: what the browser lets a renderer process do.
     Grant(ChildProcessId, SinkGrant),
 }
@@ -182,6 +189,7 @@ impl ToGpu {
             ),
             VizMsg::FrameSink(sink, msg) => (Self::FrameSink(sink, msg), None),
             VizMsg::FrameSinkFrom(from, sink, msg) => (Self::FrameSinkFrom(from, sink, msg), None),
+            VizMsg::RetiredAckFrom(from, epoch) => (Self::RetiredAckFrom(from, epoch), None),
             VizMsg::Grant(process, grant) => (Self::Grant(process, grant), None),
             VizMsg::Display(msg) => (Self::Display(msg), None),
             VizMsg::RegisterFrameSinkId(sink, process, client) => (
@@ -199,9 +207,12 @@ impl ToGpu {
     }
 
     /// The [`VizMsg`] the GPU process's Viz takes this as, a registered
-    /// sink's client being `client`'s for it (what writes to the channel
-    /// back).
-    pub fn into_viz_msg(self, client: impl FnOnce(FrameSinkId) -> FrameSinkClient) -> VizMsg {
+    /// sink's client being `client`'s for it and the process it is of
+    /// (what writes to the channel back).
+    pub fn into_viz_msg(
+        self,
+        client: impl FnOnce(FrameSinkId, ChildProcessId) -> FrameSinkClient,
+    ) -> VizMsg {
         match self {
             Self::FrameSink(sink, msg) => VizMsg::FrameSink(sink, msg),
             Self::FrameSinkFrom(from, sink, msg) => VizMsg::FrameSinkFrom(from, sink, msg),
@@ -222,10 +233,11 @@ impl ToGpu {
                     None => VizMsg::FrameSink(frame_sink_id, msg),
                 }
             }
+            Self::RetiredAckFrom(from, epoch) => VizMsg::RetiredAckFrom(from, epoch),
             Self::Grant(process, grant) => VizMsg::Grant(process, grant),
             Self::Display(msg) => VizMsg::Display(msg),
             Self::RegisterFrameSinkId(sink, process) => {
-                VizMsg::RegisterFrameSinkId(sink, process, client(sink))
+                VizMsg::RegisterFrameSinkId(sink, process, client(sink, process))
             }
             Self::InvalidateFrameSinkId(sink) => VizMsg::InvalidateFrameSinkId(sink),
             Self::RegisterFrameSinkHierarchy { parent, child } => {
@@ -236,6 +248,17 @@ impl ToGpu {
             }
         }
     }
+}
+
+/// Browser -> GPU process (`to_gpu::RENDERER`): the GPU process's end of a
+/// renderer process's channel to it (`crate::frame_sink_channel`), which
+/// the browser makes as the renderer starts, before it tells Viz anything
+/// of the process's; what comes by it is `process`'s.
+#[derive(Debug, Serialize, Deserialize, MaxWireLen)]
+#[serde(bound = "")]
+pub struct RendererChannel<P: Platform = Channel> {
+    pub process: ChildProcessId,
+    pub end: ChannelEnd<P>,
 }
 
 /// GPU process -> browser: what Viz tells a sink's client

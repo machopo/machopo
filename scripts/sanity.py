@@ -307,9 +307,9 @@ PROTOCOL_ALLOWED = {
             "the client's end within the process Viz is in",
     },
     "crates/protocol/src/gpu_channel.rs": {
-        "pub fn into_viz_msg(self, client: impl FnOnce(FrameSinkId) -> FrameSinkClient) -> VizMsg {":
-            "the GPU process makes a registered sink's client's end as it reads the message: a "
-            "function's argument, not a message",
+        "client: impl FnOnce(FrameSinkId, ChildProcessId) -> FrameSinkClient,":
+            "the GPU process makes a registered sink's client's end as it reads the message, by "
+            "the channel of the sink's process: a function's argument, not a message",
     },
     "crates/protocol/src/prescan.rs": {
         "mut found: impl FnMut(&[(Vec<u8>, Vec<u8>)]) -> Option<T>,":
@@ -1007,11 +1007,14 @@ CROSS_PROCESS_CHANNELS_ALLOWED = {
     # The GPU process's channel, served by the browser's IO thread.
     "crates/browser/src/gpu_host.rs": 1,
     "crates/browser/src/render_process_host.rs": 2,
-    "crates/renderer/src/child_process.rs": 2,
+    # The channel to the browser and its IO thread, and with Viz in a GPU
+    # process the channel there, which the browser makes and hands it.
+    "crates/renderer/src/child_process.rs": 3,
     # The renderer's and the GPU process's ends.
     "crates/shell/src/lib.rs": 2,
-    # The GPU process's end, and its IO thread.
-    "crates/viz/src/viz_main.rs": 2,
+    # The GPU process's end and its IO thread, and each renderer process's
+    # channel, which the browser makes and hands it.
+    "crates/viz/src/viz_main.rs": 3,
 }
 
 CROSS_PROCESS_CHANNEL_CALL = re.compile(
@@ -1140,6 +1143,7 @@ PROTOCOL_ROOT_MESSAGE_ENUMS = (
     ("crates/protocol/src/viz.rs", "CompositorFrameSinkMsg", "Compositor -> Viz"),
     ("crates/protocol/src/viz.rs", "VizHostMsg", "Viz -> Browser"),
     ("crates/protocol/src/gpu_channel.rs", "ToGpu", "Browser -> GPU process"),
+    ("crates/protocol/src/frame_sink_channel.rs", "FromBrowser", "Browser -> Renderer (Viz's way)"),
     ("crates/protocol/src/indexed_db.rs", "IdbHostRequest", "Renderer -> Browser (IndexedDB)"),
     ("crates/protocol/src/indexed_db.rs", "IdbClientEvent", "Browser -> Renderer (IndexedDB)"),
     ("crates/protocol/src/blob.rs", "BlobHostRequest", "Renderer -> Browser (Blob)"),

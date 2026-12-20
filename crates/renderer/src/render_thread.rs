@@ -1376,6 +1376,12 @@ impl RenderThread {
         {
             Ok(()) | Err(_) => {}
         }
+        // And Viz, by the way the local roots' compositors sent their sinks
+        // what they did, after it: they were shut down first, so all that
+        // came for a sink retired by then has come.
+        if let Err(error) = self.thread.viz.ack_retired(epoch) {
+            tracing::debug!(?error, "the retired ack after the way to Viz");
+        }
     }
 
     pub(super) fn active_root(&mut self, token: LocalFrameToken) -> Option<ActiveRoot<'_>> {
