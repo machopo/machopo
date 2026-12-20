@@ -218,10 +218,15 @@ struct BlobUrlState {
     live: HashMap<String, (FrameId, u64)>,
     /// Revoked since the browser last heard, in order (`(loader, url)`).
     revoked: Vec<(u64, BoundedUrl)>,
-    /// Every `(loader, url)` already queued or sent for revocation so repeated
-    /// revokes from the same loader emit a single IPC and an opaque-origin
-    /// loader cannot poison another loader's local check.
-    sent_revokes: HashSet<(u64, String)>,
+    /// Every `(loader, url)` revoked in the current task, so repeated revokes
+    /// from the same loader emit a single IPC, a load the same task asks for
+    /// fails before the browser hears, and an opaque-origin loader cannot
+    /// poison another loader's local check. Cleared on `flush_revoked()`:
+    /// from then on the browser's registry, which handles the revoke before
+    /// any load sent after it, is the only record (as Blink's `BlobURLStore`
+    /// is), so a page that makes and revokes URLs all along keeps nothing
+    /// here.
+    revoked_in_task: HashSet<(u64, String)>,
     /// Tuple-origin blob URLs revoked in the current task before
     /// `flush_revoked()`, so a same-origin frame's synchronous fetch in the
     /// same turn fails before IPC catches up. Cleared on `flush_revoked()` so
@@ -287,7 +292,7 @@ impl BlobUrls {
         {
             state.live.remove(url);
         }
-        if state.sent_revokes.insert((loader, url.to_owned())) {
+        if state.revoked_in_task.insert((loader, url.to_owned())) {
             if url::Url::parse(url).is_ok_and(|parsed| parsed.origin().is_tuple()) {
                 state.pending_tuple.insert(url.to_owned());
             }
@@ -296,8 +301,8 @@ impl BlobUrls {
     }
 
     /// Whether `url` (without its fragment) was revoked by `loader`, or is a
-    /// tuple-origin blob URL revoked earlier in the same task before the
-    /// browser heard.
+    /// tuple-origin blob URL revoked, earlier in the same task before the
+    /// browser heard; a revoke the browser heard is its to apply.
     pub(crate) fn is_revoked(&self, loader: u64, url: &url::Url) -> bool {
         let is_tuple = url.origin().is_tuple();
         let mut stripped = url.clone();
@@ -305,7 +310,7 @@ impl BlobUrls {
         let key = stripped.as_str();
         let state = self.state.borrow();
         (is_tuple && state.pending_tuple.contains(key))
-            || state.sent_revokes.contains(&(loader, key.to_owned()))
+            || state.revoked_in_task.contains(&(loader, key.to_owned()))
     }
 
     /// Revokes the URLs the DOM's `frame`'s realm made: its document
@@ -363,6 +368,7 @@ impl BlobUrls {
         let revoked = {
             let mut state = self.state.borrow_mut();
             state.pending_tuple.clear();
+            state.revoked_in_task.clear();
             std::mem::take(&mut state.revoked)
         };
         for (loader, url) in revoked {
@@ -792,13 +798,6 @@ mod tests {
         );
     }
 
-    /// A blob URL is registered with the browser at once, with the blob's
-    /// type and bytes; a revoke is the renderer's at once (`is_revoked`,
-    /// its fragment aside) and the browser's only once flushed; a URL not
-    /// registered locally (e.g. a worker's) is still forwarded so the browser
-    /// can revoke within the shared partition, while duplicate revokes from
-    /// the same loader and loader 0 are suppressed; a frame's URLs are
-    /// revoked when its document goes, the other frames' kept.
     /// A URL whose registration wasn't sent (the browser is gone) isn't
     /// live: its document going revokes nothing.
     #[test]
@@ -811,6 +810,14 @@ mod tests {
         assert!(urls.state.borrow().live.is_empty());
     }
 
+    /// A blob URL is registered with the browser at once, with the blob's
+    /// type and bytes; a revoke is the renderer's at once (`is_revoked`,
+    /// its fragment aside) and the browser's only once flushed, the
+    /// renderer forgetting it then; a URL not registered locally (e.g. a
+    /// worker's) is still forwarded so the browser can revoke within the
+    /// shared partition, while duplicate revokes from the same loader in a
+    /// task and loader 0 are suppressed; a frame's URLs are revoked when its
+    /// document goes, the other frames' kept.
     #[test]
     fn blob_urls_are_registered_and_revoked() {
         let (to_browser, from_renderer) = crossbeam_channel::unbounded();
@@ -873,7 +880,10 @@ mod tests {
             !urls.is_revoked(4, &worker_blob),
             "after flush, other loaders defer to browser partition checks"
         );
-        assert!(urls.is_revoked(3, &worker_blob));
+        assert!(
+            !urls.is_revoked(3, &worker_blob) && !urls.is_revoked(3, &first),
+            "after flush, the revoking loader defers to the browser too"
+        );
         let revoked = |rx: &crossbeam_channel::Receiver<
             protocol::renderer::Routed<RendererHostMsg>,
         >|
@@ -913,8 +923,18 @@ mod tests {
             [(5, "blob:null/4".into())],
             "that frame's only"
         );
-        assert!(urls.is_revoked(5, &"blob:null/4".parse().unwrap()));
         assert!(!urls.is_revoked(4, &"blob:null/2".parse().unwrap()));
+        // A revoke in a later task is sent again: the browser, which has
+        // forgotten the URL, does nothing with it.
+        urls.revoke(3, "blob:null/1");
+        assert!(urls.is_revoked(3, &first));
+        urls.flush_revoked();
+        assert_eq!(revoked(&from_renderer), [(3, "blob:null/1".into())]);
+        let state = urls.state.borrow();
+        assert!(
+            state.revoked_in_task.is_empty() && state.revoked.is_empty(),
+            "nothing kept once the browser heard"
+        );
     }
 
     #[test]
