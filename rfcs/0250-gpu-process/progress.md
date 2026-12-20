@@ -16,7 +16,10 @@
 | 3b macOS 的視窗：VSync 轉送和收尾 | ✅ | 2026-12-20 |
 | 4a `sunaba` 的 IOKit probe | ✅ | 2026-12-20 |
 | 4b macOS 的 GPU process 的 sandbox | ✅ | 2026-12-21 |
-| 5 當掉、卡住、重開；macOS 的預設換過來 | | |
+| 5a 重開 | | |
+| 5b 卡住：watchdog | | |
+| 5c 退回 thread 模式 | | |
+| 5d macOS 的預設換過來 | | |
 | 6 Linux | | |
 | 7 Windows | | |
 
