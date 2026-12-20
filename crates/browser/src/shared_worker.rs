@@ -1655,28 +1655,63 @@ mod tests {
         /// The start a worker's renderer is handed once its script, loaded
         /// by `net` on its own thread, has come and ended.
         fn started_worker(&mut self) -> SharedWorkerInit {
-            let event = self
-                .events
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
-            let ContentsEvent::SharedWorkerScriptFetched {
-                worker,
-                result,
-                body_pipe,
-            } = event
-            else {
-                panic!("expected the script's head, got {event:?}");
+            self.started_worker_matching(None)
+        }
+
+        /// Like [`Self::started_worker`], but waits specifically for
+        /// `expected`, skipping late `net` script events from earlier workers
+        /// whose script responses were injected manually.
+        fn started_worker_for(&mut self, expected: SharedWorkerToken) -> SharedWorkerInit {
+            self.started_worker_matching(Some(expected))
+        }
+
+        fn started_worker_matching(
+            &mut self,
+            expected: Option<SharedWorkerToken>,
+        ) -> SharedWorkerInit {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let worker = loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let event = self.events.recv_timeout(remaining).unwrap();
+                match event {
+                    ContentsEvent::SharedWorkerScriptFetched {
+                        worker,
+                        result,
+                        body_pipe,
+                    } if expected.is_none_or(|want| want == worker) => {
+                        self.hosts
+                            .on_shared_worker_script_fetched(worker, *result, body_pipe);
+                        break worker;
+                    }
+                    ContentsEvent::SharedWorkerScriptFetched { .. }
+                    | ContentsEvent::SharedWorkerScriptEnded { .. }
+                        if expected.is_some() =>
+                    {
+                        continue;
+                    }
+                    other => panic!("expected the script's head, got {other:?}"),
+                }
             };
-            self.hosts
-                .on_shared_worker_script_fetched(worker, *result, body_pipe);
-            let event = self
-                .events
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
-            let ContentsEvent::SharedWorkerScriptEnded { status, .. } = event else {
-                panic!("expected the script's end, got {event:?}");
-            };
-            self.hosts.on_shared_worker_script_ended(worker, status);
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let event = self.events.recv_timeout(remaining).unwrap();
+                match event {
+                    ContentsEvent::SharedWorkerScriptEnded {
+                        worker: ended,
+                        status,
+                    } if ended == worker => {
+                        self.hosts.on_shared_worker_script_ended(worker, status);
+                        break;
+                    }
+                    ContentsEvent::SharedWorkerScriptFetched { .. }
+                    | ContentsEvent::SharedWorkerScriptEnded { .. }
+                        if expected.is_some() =>
+                    {
+                        continue;
+                    }
+                    other => panic!("expected the script's end, got {other:?}"),
+                }
+            }
             let renderer = self
                 .hosts
                 .shared_worker_renderer_for_testing(worker)
@@ -3713,7 +3748,12 @@ mod tests {
             p5,
         )
         .unwrap();
-        assert!(!f.started_worker().is_secure_context);
+        let t3 = f
+            .worker_tokens()
+            .into_iter()
+            .find(|t| *t != t1 && *t != t2)
+            .unwrap();
+        assert!(!f.started_worker_for(t3).is_secure_context);
 
         let sec_blob = "blob:https://a.test/33333333-3333-3333-3333-333333333333";
         p.network()
@@ -3744,7 +3784,12 @@ mod tests {
             p6,
         )
         .unwrap();
-        assert!(f.started_worker().is_secure_context);
+        let t4 = f
+            .worker_tokens()
+            .into_iter()
+            .find(|t| *t != t1 && *t != t2 && *t != t3)
+            .unwrap();
+        assert!(f.started_worker_for(t4).is_secure_context);
 
         p.close();
     }

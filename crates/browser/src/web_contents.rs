@@ -9780,6 +9780,14 @@ impl WebContents {
         self.input_router.on_all_local_roots_gone(&mut host);
     }
 
+    /// Whether `frame` (the main frame if `None`) currently lives in a
+    /// non-main local root (an out-of-process subframe whose viewport size and
+    /// Viz hit-test regions are synchronized asynchronously from its embedder).
+    pub fn is_subframe_local_root_for_webdriver(&self, frame: Option<&str>) -> bool {
+        webdriver_router::target(&self.frame_tree, frame)
+            .is_ok_and(|target| target.root != self.frame_tree.root_local_token())
+    }
+
     /// Hands WebDriver's `command` to the renderer the document of the
     /// frame `frame` is in (the frame's id, as `take_webdriver_replies`
     /// gives one; the main frame if none); only with

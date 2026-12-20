@@ -1304,7 +1304,12 @@ fn room_for_a_blob_still_to_come_is_charged_before_it_comes() {
         b"hello"
     );
     drop(lease);
-    assert_eq!(charged(&share), (0, 0));
+    // `drain_stream` observes pipe EOF before the spawned pump task drops its
+    // `ActiveTaskGuard` (and cloned `BlobLease`), so wait for that drop to
+    // release the budget charge.
+    assert!(wait_until(Duration::from_secs(10), || {
+        charged(&share) == (0, 0)
+    }));
 
     // Fewer bytes, or more, than were reserved: given back.
     for given in [&b"hell"[..], b"hello!"] {

@@ -474,6 +474,29 @@ struct PageCapture {
     clip: Option<RectF>,
 }
 
+/// How a WebDriver command parked on a subframe local root's visual state is
+/// dispatched once `VisualStateReady` arrives.
+enum PendingWebDriverKind {
+    /// Standard `Machopo` WebDriver method (optionally an element screenshot).
+    WebDriver { element_capture: bool },
+    /// `Machopo.queryElement`: a gone frame answers with `element: None`.
+    Probe,
+    /// `Machopo.scrollIntoViewIfNeeded`: waits for a follow-up visual state
+    /// after scrolling.
+    Scroll,
+}
+
+/// A geometry-dependent WebDriver command targeting a non-main local root,
+/// parked until `WebContents::request_visual_state` converges so the subframe
+/// has its embedder-driven viewport size and Viz has updated hit-test regions.
+struct PendingWebDriverVisual {
+    tab: TabId,
+    frame: Option<String>,
+    request: WebDriverCommand,
+    kind: PendingWebDriverKind,
+    reply: Reply,
+}
+
 /// What a command comes to.
 enum Dispatched {
     Now(Result<Value, Error>),
@@ -543,6 +566,9 @@ pub struct AutomationSession {
     element_captures: HashSet<u64>,
     /// `Machopo.scrollIntoViewIfNeeded`s waiting for theirs.
     scrolls: HashMap<u64, (TabId, Reply)>,
+    /// Geometry-dependent WebDriver commands targeting a non-main local root,
+    /// waiting for a converging visual state before dispatch.
+    webdriver_visuals: HashMap<u64, PendingWebDriverVisual>,
     /// The input commands' answers (`Input.dispatchKeyEvent`,
     /// `Input.dispatchMouseEvent`, `Machopo.waitForInputHandled`), by tab.
     input_handled: Vec<InputWait>,
@@ -881,6 +907,7 @@ impl AutomationSession {
             page_captures: HashMap::new(),
             element_captures: HashSet::new(),
             scrolls: HashMap::new(),
+            webdriver_visuals: HashMap::new(),
             input_handled: Vec::new(),
             direct_key_tabs: HashSet::new(),
             webdriver_ids: SequenceNumber::starting_at(1),
@@ -1746,6 +1773,15 @@ impl AutomationSession {
                     copy_output(browser, reply);
                 } else if let Some((_, reply)) = self.scrolls.remove(request_id) {
                     reply.done();
+                } else if let Some(pending) = self.webdriver_visuals.remove(request_id) {
+                    self.send_webdriver_now(
+                        browser,
+                        pending.tab,
+                        pending.frame,
+                        pending.request,
+                        pending.kind,
+                        pending.reply,
+                    );
                 }
             }
             RendererHostMsg::DevToolsMessage { session, message } => {
@@ -1839,6 +1875,15 @@ impl AutomationSession {
             .into_iter()
             .partition(|(_, (of, _))| *of == tab);
         self.scrolls = kept;
+        let (webdriver_visuals, kept): (HashMap<_, _>, _) =
+            std::mem::take(&mut self.webdriver_visuals)
+                .into_iter()
+                .partition(|(_, pending)| pending.tab == tab);
+        self.webdriver_visuals = kept;
+        let webdriver_visuals = webdriver_visuals
+            .into_iter()
+            .map(|(id, pending)| (id, (pending.tab, pending.reply)))
+            .collect();
         let (captures, kept): (HashMap<_, _>, _) = std::mem::take(&mut self.page_captures)
             .into_iter()
             .partition(|(_, capture)| capture.tab == tab);
@@ -1866,11 +1911,18 @@ impl AutomationSession {
                 .reply
                 .answer(Err(Error::new(SERVER_ERROR, forwarded_error)));
         }
-        let gone_by_id: Vec<Reply> = [copies, captures, scrolls, webdriver, test_reports]
-            .into_iter()
-            .flat_map(|map: HashMap<u64, (TabId, Reply)>| map.into_values())
-            .map(|(_, reply)| reply)
-            .collect();
+        let gone_by_id: Vec<Reply> = [
+            copies,
+            captures,
+            scrolls,
+            webdriver_visuals,
+            webdriver,
+            test_reports,
+        ]
+        .into_iter()
+        .flat_map(|map: HashMap<u64, (TabId, Reply)>| map.into_values())
+        .map(|(_, reply)| reply)
+        .collect();
         let (loads, kept) = std::mem::take(&mut self.loads)
             .into_iter()
             .partition(|(of, id, _)| *of == tab && Some(*id) != keep_navigation);
@@ -2062,6 +2114,8 @@ impl AutomationSession {
                     reply.answer(failed());
                 } else if let Some((_, reply)) = self.scrolls.remove(request_id) {
                     reply.answer(failed());
+                } else if let Some(pending) = self.webdriver_visuals.remove(request_id) {
+                    pending.reply.answer(failed());
                 }
             }
             ContentsEvent::TestReportDelivered { request_id, ok } => {
@@ -3639,34 +3693,20 @@ impl AutomationSession {
                 } else {
                     WebDriverCommand::Probe { selector }
                 };
-                let Some(contents) = browser.view_mut().contents_mut(tab) else {
-                    return Dispatched::Now(Err(no_target()));
-                };
-                let id = self.webdriver_ids.get_next();
-                // The frame has gone: nothing was sent, and a query finds
-                // no element in it.
-                if let Err(e) = contents.webdriver(id, params.frame.as_deref(), request.clone()) {
-                    if scroll {
-                        return Dispatched::Now(Err(e.into()));
-                    }
-                    let view = browser.view();
-                    let nothing = QueryResult {
-                        element: None,
-                        page: view.web_view_bounds(tab).map(rect),
-                        scale: view.scale(),
-                    };
-                    return Dispatched::Now(Ok(
-                        serde_json::to_value(nothing).unwrap_or_else(|_| json!({}))
-                    ));
-                }
-                self.webdriver
-                    .insert(id, (tab, self.reply(client, command)));
-                if scroll {
-                    self.scrolling.insert(id);
+                let kind = if scroll {
+                    PendingWebDriverKind::Scroll
                 } else {
-                    self.probes.insert(id);
-                }
-                self.sent_to(contents, id, params.frame.clone(), request);
+                    PendingWebDriverKind::Probe
+                };
+                let reply = self.reply(client, command);
+                self.send_or_wait_webdriver(
+                    browser,
+                    tab,
+                    params.frame.clone(),
+                    request,
+                    kind,
+                    reply,
+                );
                 Dispatched::Later
             }
             Method::MachopoCaptureWindow(params) if params.now => {
@@ -3862,30 +3902,111 @@ impl AutomationSession {
                 )));
             }
         };
-        let Some(contents) = browser.view_mut().contents_mut(tab) else {
+        if browser.view().contents(tab).is_none() {
             return Dispatched::Now(Err(no_target()));
-        };
+        }
         let request = webdriver.and_then(|request| request.command(&self.target(tab)));
         let request = match request {
             Ok(request) => request,
             Err(e) => return Dispatched::Now(Err(e.into())),
         };
-        let request_id = self.webdriver_ids.get_next();
         let frame = webdriver_frame(&command.method);
-        // The frame has gone: nothing was sent.
-        if let Err(e) = contents.webdriver(request_id, frame.as_deref(), request.clone()) {
-            return Dispatched::Now(Err(e.into()));
-        }
-        if matches!(request, WebDriverCommand::ElementSendKeys { .. }) {
-            self.direct_key_tabs.insert(tab);
-        }
-        self.webdriver
-            .insert(request_id, (tab, self.reply(client, command)));
-        if matches!(command.method, Method::MachopoCaptureElementScreenshot(_)) {
-            self.element_captures.insert(request_id);
-        }
-        self.sent_to(contents, request_id, frame, request);
+        let element_capture = matches!(command.method, Method::MachopoCaptureElementScreenshot(_));
+        let reply = self.reply(client, command);
+        self.send_or_wait_webdriver(
+            browser,
+            tab,
+            frame,
+            request,
+            PendingWebDriverKind::WebDriver { element_capture },
+            reply,
+        );
         Dispatched::Later
+    }
+
+    /// Dispatches `request` to `tab`'s `frame` immediately, or parks it behind
+    /// `request_visual_state` when `frame` is a visible non-main local root
+    /// whose viewport size and Viz hit-test regions settle asynchronously from
+    /// its embedder's layout.
+    fn send_or_wait_webdriver(
+        &mut self,
+        browser: &mut BrowserWindow,
+        tab: TabId,
+        frame: Option<String>,
+        request: WebDriverCommand,
+        kind: PendingWebDriverKind,
+        reply: Reply,
+    ) {
+        let needs_visual = webdriver_needs_subframe_visual_state(&request)
+            && browser.view().web_view_bounds(tab).is_some()
+            && browser.view().contents(tab).is_some_and(|contents| {
+                contents.is_visible()
+                    && !contents.is_crashed()
+                    && contents.is_subframe_local_root_for_webdriver(frame.as_deref())
+            });
+        if needs_visual && let Some(contents) = browser.view_mut().contents_mut(tab) {
+            let state = self.visual_states.get_next();
+            contents.request_visual_state(state);
+            self.webdriver_visuals.insert(
+                state,
+                PendingWebDriverVisual {
+                    tab,
+                    frame,
+                    request,
+                    kind,
+                    reply,
+                },
+            );
+            return;
+        }
+        self.send_webdriver_now(browser, tab, frame, request, kind, reply);
+    }
+
+    fn send_webdriver_now(
+        &mut self,
+        browser: &mut BrowserWindow,
+        tab: TabId,
+        frame: Option<String>,
+        request: WebDriverCommand,
+        kind: PendingWebDriverKind,
+        reply: Reply,
+    ) {
+        let Some(contents) = browser.view_mut().contents_mut(tab) else {
+            return reply.answer(Err(no_target()));
+        };
+        let id = self.webdriver_ids.get_next();
+        if let Err(e) = contents.webdriver(id, frame.as_deref(), request.clone()) {
+            if matches!(kind, PendingWebDriverKind::Probe) {
+                let view = browser.view();
+                let nothing = QueryResult {
+                    element: None,
+                    page: view.web_view_bounds(tab).map(rect),
+                    scale: view.scale(),
+                };
+                return reply.answer(Ok(
+                    serde_json::to_value(nothing).unwrap_or_else(|_| json!({}))
+                ));
+            }
+            return reply.answer(Err(e.into()));
+        }
+        match kind {
+            PendingWebDriverKind::WebDriver { element_capture } => {
+                if matches!(request, WebDriverCommand::ElementSendKeys { .. }) {
+                    self.direct_key_tabs.insert(tab);
+                }
+                if element_capture {
+                    self.element_captures.insert(id);
+                }
+            }
+            PendingWebDriverKind::Probe => {
+                self.probes.insert(id);
+            }
+            PendingWebDriverKind::Scroll => {
+                self.scrolling.insert(id);
+            }
+        }
+        self.webdriver.insert(id, (tab, reply));
+        self.sent_to(contents, id, frame, request);
     }
 
     /// A page's: through its session.
@@ -4020,6 +4141,23 @@ impl WebDriverRequest {
             WebDriverRequest::Ready(command) => command,
         })
     }
+}
+
+/// Whether `command` depends on a subframe local root's embedder-driven
+/// viewport size or prepares coordinates for tab-level pointer input (which
+/// needs Viz's aggregated hit-test regions).
+fn webdriver_needs_subframe_visual_state(command: &WebDriverCommand) -> bool {
+    matches!(
+        command,
+        WebDriverCommand::ElementClickPoint { .. }
+            | WebDriverCommand::FrameViewport
+            | WebDriverCommand::ElementScreenshotRect { .. }
+            | WebDriverCommand::ElementSendKeys { .. }
+            | WebDriverCommand::ElementClear { .. }
+            | WebDriverCommand::ElementRect { .. }
+            | WebDriverCommand::Probe { .. }
+            | WebDriverCommand::ScrollIntoViewIfNeeded { .. }
+    )
 }
 
 /// The frame a `Machopo` WebDriver method is for (the top-level one if none).

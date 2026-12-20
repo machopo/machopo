@@ -813,11 +813,11 @@ fn pump_counting_aborted(
     tabs: &mut [&mut browser::WebContents],
     hosts: &mut browser::RenderProcessHosts,
     events: &crate::cross_origin_opener_policy::Events,
-    until: &dyn Fn(&[&mut browser::WebContents]) -> bool,
+    until: &dyn Fn(&[&mut browser::WebContents], usize) -> bool,
 ) -> usize {
     let deadline = std::time::Instant::now() + crate::navigation::TIMEOUT;
     let mut aborted = 0;
-    while !until(tabs) {
+    while !until(tabs, aborted) {
         let (tab, event) = crate::cross_origin_opener_policy::next(events, deadline);
         if matches!(event, browser::ContentsEvent::NavigationAborted { .. }) {
             aborted += 1;
@@ -866,9 +866,16 @@ fn a_forms_navigation_is_asked_of_its_documents_form_action_and_stops() {
     let mut tab = tabs.tab_in(0, test_partition());
     let url = server.url_for_host("a.test", "/");
     tabs.load(0, &mut [&mut tab], &url);
-    let aborted = pump_counting_aborted(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
-        tabs[0].title().starts_with("DONE")
-    });
+    // Wait for both the violation-driven title and the two `NavigationAborted`
+    // events: `check_navigation_csp` notifies the renderer before
+    // `abort_navigation` posts `NavigationAborted`, so the renderer's
+    // `DidChangeTitle` can overtake `NavigationAborted` on the shared channel.
+    let aborted = pump_counting_aborted(
+        &mut [&mut tab],
+        &mut tabs.hosts,
+        &tabs.events,
+        &|tabs, aborted| tabs[0].title().starts_with("DONE") && aborted >= 2,
+    );
     let out = format!("{elsewhere}/out?");
     let hop = server.url_for_host("a.test", "/hop");
     assert_eq!(
@@ -1001,7 +1008,7 @@ fn a_form_opening_a_tab_is_asked_of_its_documents_form_action() {
         &mut [&mut opener, &mut opened],
         &mut tabs.hosts,
         &tabs.events,
-        &|tabs| tabs[0].title().starts_with("DONE"),
+        &|tabs, aborted| tabs[0].title().starts_with("DONE") && aborted >= 1,
     );
     assert_eq!(opener.title(), format!("DONE form-action {elsewhere}/x?"));
     assert_eq!(aborted, 1);
@@ -1054,9 +1061,12 @@ fn a_form_of_another_tabs_is_asked_of_its_documents_form_action() {
     let [parked] = <[_; 1]>::try_from(tab.take_initiated_elsewhere()).expect("parked");
     let state = tab.initiator_state(main).expect("the page's state");
     tab.begin_initiated_elsewhere(&mut tabs.hosts, parked, Some(state));
-    let aborted = pump_counting_aborted(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
-        tabs[0].title().starts_with("DONE")
-    });
+    let aborted = pump_counting_aborted(
+        &mut [&mut tab],
+        &mut tabs.hosts,
+        &tabs.events,
+        &|tabs, aborted| tabs[0].title().starts_with("DONE") && aborted >= 1,
+    );
     assert_eq!(tab.title(), format!("DONE form-action {elsewhere}"));
     assert_eq!(aborted, 1);
     assert_eq!(

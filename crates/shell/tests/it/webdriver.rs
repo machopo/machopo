@@ -877,6 +877,58 @@ fn frames_of_another_site_are_worked_in() {
     session.delete();
 }
 
+/// A cross-site iframe whose size is still zero settles cleanly without
+/// hanging (reporting `element not interactable`), and as soon as the parent
+/// grows it, a WebDriver click in the child observes both the new viewport
+/// size and the updated Viz hit-test regions immediately.
+#[test]
+fn a_cross_site_frame_grown_from_zero_is_clickable_right_away() {
+    let child_server = server(&[(
+        "/child",
+        Route::ok(
+            "text/html",
+            "<!DOCTYPE html><body style='margin:0'>\
+             <button id=b style='width:100px;height:40px' \
+             onclick='this.textContent = \"clicked\"'>b</button>",
+        ),
+    )]);
+    let child = child_server.url_for_host("b.localhost", "/child");
+    let server = server(&[(
+        "/top",
+        Route::ok(
+            "text/html",
+            format!(
+                "<!DOCTYPE html><body style='margin:0'>\
+                 <iframe id=f src='{child}' style='border:0;width:0;height:0'></iframe>"
+            ),
+        ),
+    )]);
+    let addr = driver_with(&["--host-resolver-rules", "MAP *.localhost 127.0.0.1"]);
+    let (session, _) = Session::new(addr, json!({}));
+    ok(session.navigate(&server.url_for_host("a.localhost", "/top")));
+    ok(session.post("/frame", json!({ "id": 0 })));
+    let button = element(&ok(session.find("#b")));
+    // Still 0x0: settling visual state must not hang, and click must report
+    // not interactable.
+    assert_eq!(
+        error(session.call("POST", &format!("/element/{button}/click"), None)),
+        (400, "element not interactable".into())
+    );
+    // Grow the iframe in the parent and click in the child immediately with no
+    // sleep or rAF barrier.
+    ok(session.post("/frame", json!({ "id": null })));
+    ok(session.execute(
+        "const f = document.getElementById('f'); f.style.width = '300px'; f.style.height = '200px';",
+    ));
+    ok(session.post("/frame", json!({ "id": 0 })));
+    ok(session.call("POST", &format!("/element/{button}/click"), None));
+    assert_eq!(
+        ok(session.execute("return document.getElementById('b').textContent")),
+        "clicked"
+    );
+    session.delete();
+}
+
 /// Frames script inserted are documents of their own at once: a reference
 /// to an element of one isn't another's (no such element there, not a
 /// stale reference to one the frame showed).

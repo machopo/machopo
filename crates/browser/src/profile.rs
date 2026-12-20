@@ -32,9 +32,25 @@ impl Default for Profile {
 #[derive(Debug)]
 struct ProfileDir {
     path: PathBuf,
-    /// The lock, the operating system's on the open file: let go as the
-    /// file closes, a process that crashed included.
+    /// The lock, the operating system's on the open file: released explicitly
+    /// on drop (and by the OS if the process crashes).
     _lock: File,
+}
+
+impl Drop for ProfileDir {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing so a lock
+        // fd momentarily inherited across a concurrent `fork()` (before
+        // `exec()` closes `O_CLOEXEC` fds) cannot keep the profile locked
+        // after `Profile` drops.
+        if let Err(error) = self._lock.unlock() {
+            tracing::debug!(
+                path = %self.path.display(),
+                %error,
+                "failed to unlock profile lock on drop"
+            );
+        }
+    }
 }
 
 /// Why a profile's folder couldn't be opened.
@@ -244,4 +260,22 @@ pub fn user_cache_dir_on(
         (relative != Path::new("")).then(|| cache.join(relative))
     });
     under.unwrap_or_else(|| profile_dir.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_profile_unlocks_even_with_a_duplicated_lock_descriptor() {
+        let dir = base::ScopedTempDir::new("browser-profile-unlock").unwrap();
+        let profile = Profile::open(dir.path()).unwrap();
+        // Simulate a sibling thread's concurrent `fork()` inheriting the lock
+        // fd (same open file description) right before `Profile` drops.
+        let inherited = profile.dir.as_ref().unwrap()._lock.try_clone().unwrap();
+        drop(profile);
+        let reopened = Profile::open(dir.path()).unwrap();
+        drop(inherited);
+        assert_eq!(reopened.dir(), Some(dir.path()));
+    }
 }
