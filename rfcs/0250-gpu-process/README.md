@@ -165,7 +165,9 @@ macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只�
    - **2a 授權變成訊息**：`SinkAuth` 搬到 Viz（兩種模式，第 9 條），授權的改動是 Browser 送給 Viz 的訊息；frame 照舊經過 Browser（thread 模式進 Viz 的佇列，process 模式是第 1 階段的轉送），所以還沒有兩條通道的先後。
    - **2b 直連**：channel end、tile 的 region 由 GPU process 給、Viz 給 client 的訊息走直連、兩條通道的先後。
    - **2c 收尾**：**拿掉第 1 階段的複製**，GPU 是 process 時 renderer 再從控制通道送 frame 給 Browser 是壞訊息（第 8 條）；GPU process 收 renderer 訊息的那一層的 fuzzer；process 模式的整輪量一次。
-3. **macOS 的視窗**：交畫面（A，原型做過：已決定的事項第 25 條）和 VSync。
+3. **macOS 的視窗**，分兩段（已決定的事項第 32 條）：
+   - **3a 交畫面**：GPU process 把 wgpu 的 `CAMetalLayer` 放進 `CAContext`、Browser 用 `CALayerHost` 掛上（第 25 條），改完 layer 自己 flush（第 29 條），`Resize` 帶 scale（第 30 條），thread 模式的 presenter 不動（第 28 條），找不到私有的 API 時啟動失敗（第 27 條）；VSync 先用 GPU process 的計時器。
+   - **3b VSync 轉送和收尾**：Browser 的 display link 每個 tick 送給 GPU process（第 24、30 條）；真視窗的情境用 process 模式跑整套、量測（第 31 條）。
 4. **macOS 的 sandbox**。
 5. **當掉、卡住、重開、退回 thread 模式**；`about:gpucrash`；macOS 的預設換成 GPU process（第 2 階段做完才換：第 8 條）。在這之前，GPU process 不在了或送了壞訊息時 Browser 結束它，machopo 照「GPU 畫不了」的路結束。
 
@@ -257,6 +259,13 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 23. **原型直接改 machopo，做完留成 patch**（2026-12-20，第 3 階段）：在從 `0250` 開的本地 branch（`0250-prototype`）上改 GPU process 的 presenter 和 Browser 的視窗；答完之後 diff 存成這個資料夾的 `prototype/prototype.patch`，結果寫進 `prototype/README.md` 和 `details.md`，branch 刪掉（RFC 0153 的做法）。原型的程式不照規則（不寫測試、不跑 mutation test），正式做時照規則重寫，不從 patch 合併。理由：五題都在真的環境答：GPU process 就是沒有 `NSApplication` 的 child，拖視窗改大小可以拿同一頁和 thread 模式比（包含 renderer 重新排版、frame 晚到），sandbox 那題用現有的 `sunaba`；不用另寫啟動 child、視窗和 wgpu 的設定。不選 RFC 資料夾裡的獨立小程式（RFC 0004、0082 的做法）：那些都要另寫，改大小只能和它自己的 thread 版比，看不到 machopo 實際的樣子。
 24. **macOS 的視窗的 VSync 留在 Browser，每個 tick 送一則給 GPU process**（2026-12-20，第 3 階段；`details.md` 的「VSync」）：現有的 `CADisplayLink`（UI thread 上從 `NSView` 建、在自己的 `VizVSyncMac` thread 上跑）不動，tick 從那條 thread 直接寫進往 GPU process 的通道，不經過 UI thread；Viz 不要 BeginFrame 時告訴 Browser 停、要時再開（現在的 `set_active` 變成訊息）。Firefox 和 WebKit 是同一種（VSync 在 Browser 建，Firefox 每個 tick 送給 GPU process，WebKit 送給要畫的 web process），Chromium 的實驗 `kCADisplayLinkInBrowser`（`ExternalDisplayLinkMac`，預設關著）也是。理由：只用公開的 API；換螢幕、ProMotion 改頻率由 AppKit 跟著；thread 模式和 process 模式是同一個來源；Browser 的 UI thread 忙時不影響 tick。不選 GPU process 用 `CVDisplayLink` 從螢幕編號建（Chromium 的預設）：macOS 15 起 deprecated，兩種模式變成兩套 VSync，視窗換螢幕時 Browser 要告訴 GPU process。不選 GPU process 用私有的 `SLSGetDisplayLink` 建 `CADisplayLink`（Chromium 的另一個實驗，預設關著）：私有的 API，而且要 GPU process 裡有 WindowServer 的事件在跑，不然會停。代價：畫面在動時每秒多 60 到 120 則小訊息、每則多一次 process 的切換（不畫時 display link 暫停，一則都不送；動畫時一個 frame 本來就有至少 5 則跨 process 的訊息，每個 renderer 一份，tick 多 1 則；量過的一則小訊息來回約 4.2 µs，120 Hz 時每秒合計不到 1 ms，是拿延遲粗估的，不是 CPU 的實測），tick 到 Viz 多一段延遲和抖動，A 的原型量（和 thread 模式比）；抖動差太多時改成 GPU process 用 `CVDisplayLink` 自己建。原型量了：多約 50 µs，60 Hz 一個 frame 的 0.3%，沒有掉 frame（第 25 條）。
 25. **macOS 的視窗走 A，不做 B 的原型**（2026-12-20，第 3 階段的原型做完之後；第 22 條）：GPU process 把 wgpu 的 `CAMetalLayer` 放進私有的 `CAContext`，Browser 用 `CALayerHost` 掛上。原型（`prototype/`，結論在 `details.md` 的「macOS 的交畫面」）答了 A 的五題裡的四題：remote context 裡的 `CAMetalLayer` 畫得出來，條件是 GPU process 每次改 layer 和 present 之後自己 `CATransaction::flush()`（它的 thread 沒有 run loop 送出隱含的 transaction）；`CALayerHost` 顯示得出來，方向和 scale 對；拖視窗改大小時兩種模式看不出差別，從 pipe 一步一步改大小也一樣跟得上，沒用 fence；私有的 API 照 Chromium 的宣告在 macOS 26 上都在。sandbox 那一題留到第 4 階段。CPU 的總量一樣，動畫沒有掉 frame。理由：第 22 條說要做 B 的四種情形都沒有發生。不選還是做 B 的原型來比：工作多很多（wgpu-hal 從 IOSurface 建 texture、IOSurface 過 process），而 A 沒有要補的地方。代價：靠私有的 API，哪一版 macOS 拿掉了就畫不出來（Chromium 這時退回 B，machopo 沒有 B 可以退）；沒有 B 的數字可以比；原型沒量到的（從 present 到上螢幕多久、改大小時有沒有哪一個 frame 視窗和內容的大小不一樣、120 Hz 的螢幕、搬到 scale 不同的螢幕）在第 3 階段實作時量。
+26. **改大小時不用 fence**（2026-12-20，第 3 階段）：視窗的大小由 Browser commit、內容的 layer 由 GPU process commit，兩邊各自上畫面，照原型。現在的 thread 模式也不和視窗同一次 commit（`presentsWithTransaction` 關著）；原型量到兩種模式從視窗變大小到畫出那個大小的 frame 最多都是兩個 frame 左右，用滑鼠拖看不出差別（第 25 條）。Chromium 用 fence（`kCAContextFenceOnResize` 預設開著），Browser 改大小時等 GPU process 的 frame。不選 fence：它要 Browser 的 UI thread 停下來等另一個 process 才有用（要逾時，GPU process 慢時拖視窗會頓），fence 的 Mach port 要從 GPU process 交給 Browser（`ipc` 的 child 往 host 交 handle，現在沒有，留到 Linux 的階段）；沒有要補的退步，改善 resize 是兩種模式一起的事。代價：process 模式改大小時新露出的地方可能有一兩個 frame 是底色，和 thread 模式一樣，寫進限制；有沒有哪一個 frame 兩邊的大小不一樣原型沒有錄螢幕看，實作時量。
+27. **macOS 上找不到私有的 API 時，`--gpu-process` 開視窗是啟動失敗**（2026-12-20，第 3 階段）：Browser 開視窗前查 `CAContext`、`CALayerHost`（類別和用到的方法）和 `CGSMainConnectionID` 在不在，少一個就印出原因（說可以用 `--in-process-gpu`）、以 2 結束，和現在 `--gpu-process` 開視窗的錯誤同一條路。三個都在執行時查找，`CGSMainConnectionID` 不在連結時綁定：不然符號不在時連 thread 模式和沒有平台視窗的執行都啟動不了。Browser 查一次就夠（GPU process 是同一個執行檔、同一個系統）；查得到但 GPU process 建 context 失敗是 Viz 失敗，走現有的路。Chromium 也在啟動時查（`RemoteLayerAPISupported`），不在時退回把 IOSurface 交給 Browser。不選退回 thread 模式：要求了 `--gpu-process` 卻安靜地跑成另一種模式，測試和量測會以為跑的是 process 模式；這個階段 `--gpu-process` 是自己要求的，失敗講清楚比較好。不選做 IOSurface 的備用路：第 25 條沒選的那一條，工作很多，平常走不到。代價：第 5 階段把 process 模式變成預設時，少了私有 API 的 macOS 上 machopo 會開不起來，那時要定退到哪裡（待決定的第 5 階段；退回 thread 模式記在「之後的可能」）。
+28. **macOS 上 thread 模式的 presenter 不動，兩條路並存**（2026-12-20，第 3 階段）：thread 模式照舊把 `CAMetalLayer` 掛在視窗的根 layer 底下（公開的 API，KVO 跟著視窗的大小和 scale）；process 模式用新的 presenter（`CAContext` 裡的 `CAMetalLayer`）和 Browser 的 `CALayerHost`。兩邊一樣的 layer 設定（格式、gravity、scale、底色）抽成共用的。Chromium 的 thread 模式走哪一條沒有查。不選 thread 模式也走 `CAContext`：兩種模式都靠私有的 API，第 27 條的錯誤訊息叫人用的 `--in-process-gpu` 和第 5 階段可以退的地方就沒了；thread 模式是現在的預設、每天的測試跑的，這個階段動它，出問題時分不出是哪一邊。代價：macOS 上兩個 presenter 要維護、各自要測，改 layer 的設定時兩邊都要看。
+29. **GPU process 改完 layer 自己送出 Core Animation 的 transaction**（2026-12-20，第 3 階段）：process 模式的 presenter 每次改 layer（掛進 context、大小、scale、底色）之後 `CATransaction::flush()`；畫圖的 thread 沒有 run loop，隱含的 transaction 不會自己送出去（原型第一次整片是底色的原因，第 25 條）。改 layer 的地方都在 presenter 的幾個方法裡，flush 寫在同一處，用測試守（改了大小之後讀得到新的大小）。Chromium 的 GPU process 畫圖的 thread 跑 `NSRunLoop`（`ca_display_link_mac.mm` 的註解：沒有 run loop 收不到 display link 的回呼）；它另外有沒有自己 flush 沒有查。不選讓那條 thread 跑 run loop：Viz 的 thread 現在是等 channel 的迴圈，三個平台、兩種模式共用，要多一條只有 macOS 的 GPU process 走的分支；VSync 留在 Browser（第 24 條），現在沒有別的東西要 run loop。代價：新加一種 layer 的改動而忘了 flush 時畫面不更新、沒有錯誤；之後做多層的 OS layer 或 video、要系統的回呼時，可能還是要加 run loop。原型在每次 present 之後也 flush，present 本身要不要，實作時量，不用就拿掉。實作時（2026-12-20，3a）量了：present 之後一定有東西要送（那次 flush 比沒有改動時的慢約 9 倍，數字在 `progress.md`），所以留著，每個 frame 約 1 µs；大小和 scale 也改成不在收到 `Resize` 時送，而是畫好那個大小的 frame、present 之後和它一起送（layer 比它顯示的 frame 大時，舊的 frame 會照 gravity 擺在一角一兩個 frame）。建 context、換底色、拿下 layer 還是當場送。
+30. **scale 跟著 `Resize` 一起送，tick 的時間用 `ipc::TimeTicks`**（2026-12-20，第 3 階段）：`DisplayMsg::Resize` 帶像素的大小和 scale 兩個值，視窗搬到 scale 不同的螢幕時一起到；process 模式的 presenter 用它算 layer 的大小（點）和 `contentsScale`，thread 模式不看（它的 layer 用 KVO 跟著視窗）。這個 scale 是視窗的（一個點幾個實體像素，`NSWindow` 的 backing scale），不是排版用的 device scale factor：`--scale` 只改後者，真視窗的情境用 `--scale 1` 跑，Retina 上兩者不同，用錯時內容放大成兩倍（2026-12-20 實作 3a 時補上：原本沒有分這兩個；Browser 另外記著視窗的 scale，只有它變了、像素的大小沒變時也送一次 `Resize`）。Chromium 的 `CALayerTreeCoordinator::Resize(pixel_size, scale_factor)` 也是一起給。不選另加一則 scale 的訊息：兩則之間有一段大小和 scale 對不上。不選用 Browser 的 UI 的 frame 帶的 `device_scale_factor`：要等新的 frame 到才知道，layer 的大小先變、scale 後到。VSync 的 tick（第 24 條）帶 `TimeTicks`（系統的單調時鐘，每個 process 讀到的可以比，Chromium 的 `base::TimeTicks`）和間隔，GPU process 收到時換回自己的 `Instant`，Viz 裡用 `Instant` 的地方不改；原型用的牆上的時鐘會被調整，不留。代價：`Resize` 的形狀變了，thread 模式多帶一個不用的值；GPU process 每個 tick 多讀一次時鐘。
+31. **內容有沒有真的上螢幕靠人看，其他自動測**（2026-12-20，第 3 階段）：自動的有真視窗的情境用 process 模式跑整套（`test.py scenarios --window --gpu-process`，macOS 上放行；畫圖、改大小、輸入，VSync 沒送到就沒有 frame）、`viz_platform` 的單元測試（沒有 `NSApplication` 的 thread 建得出 context、`Resize` 之後 layer 的大小和 scale、私有 API 的檢查、Browser 那一半掛得上 `CALayerHost`）、VSync 轉送用假的來源測（不要時不送、時間的換算）、新訊息的長度上限和邊界、GPU process 給 Browser 的 fuzzer。情境的截圖是 GPU 畫完讀回來的，不是螢幕上的（thread 模式也是）：`CALayerHost` 有沒有把內容顯示出來（例如忘了 flush，第 29 條）自動測試看不到，每一段做完請人開一次視窗看，看什麼寫在 `progress.md`，缺口記進 `docs/test-gaps.md`。Chromium 怎麼測這個沒有查。不選用螢幕擷取抓視窗的畫面比像素：跑測試的程式要有螢幕錄製的權限、螢幕要亮著、視窗不能被遮住，本機也常跑不了，多一套只有 macOS 用的擷取和比對。代價：之後有人改壞了顯示（內容沒上螢幕）而截圖還對，沒有測試會失敗。這些都不在 CI 上（CI 沒有 macOS），和現在真視窗的情境一樣只在開發機跑。
+32. **第 3 階段分兩段**（2026-12-20，第 3 階段）：**3a 交畫面**（視窗的大小和 scale、context 的號碼、`Resize` 帶 scale 的訊息；GPU process 的 presenter 和 Browser 的 `CALayerHost`；私有 API 的檢查；macOS 上放行 `--gpu-process` 開視窗），VSync 先用 GPU process 現有的 60 Hz 計時器（沒有平台視窗的執行現在用的），做完請人開視窗看一次。**3b VSync 轉送和收尾**（Browser 的 display link 的 tick 送給 GPU process、Viz 不要時停；真視窗的情境用 process 模式跑整套；量原型沒量到的；更新 `docs/`；整個階段的檢查）。理由：交畫面和 VSync 各自有測試和 mutation test，分開審核；3a 用計時器就畫得出來。不選不分段：一次審核的改動最大。不選分三段（收尾另一段）：收尾的量小，不像第 2 階段有要拿掉的程式和新的 fuzzer。代價：3a 和 3b 之間 process 模式的視窗用計時器，和螢幕的頻率不同步。
 
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
@@ -268,12 +277,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 2 階段**：都定了（已決定的事項第 9 到 21 條）。
 
-**第 3 階段（macOS 的視窗）**
-
-- 交畫面：A（已決定的事項第 22、23、25 條；原型在 `prototype/`）。
-- VSync 的來源：留在 Browser（已決定的事項第 24 條）。
-- 改大小時要不要用 fence，讓新大小的 frame 和視窗的改變在同一次 commit 上畫面（原型沒用也跟得上；用的話 fence 的 Mach port 要從 GPU process 交給 Browser，動到 `ipc`）。
-- 執行時找不到 `CAContext` 或 `CALayerHost` 時怎麼辦（Chromium 退回 B）。
+**第 3 階段（macOS 的視窗）**：都定了（已決定的事項第 22 到 32 條；原型在 `prototype/`）。
 
 **第 4 階段（macOS 的 sandbox）**
 
@@ -284,12 +288,14 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 - 重開幾次、多久算穩定、退到哪裡；卡住怎麼偵測；`about:gpucrash` 的第二種。
 - 重開之後，拿著往舊的 GPU process 的送端的人怎麼換新的（已決定的事項第 5 條）。
 - CI 每天跑的要不要兩種模式都跑（預設換過來時）。
+- macOS 的預設換過來時，找不到私有的 API 的系統退到哪裡（已決定的事項第 27 條：現在是啟動失敗）。
 
 **Linux 和 Windows 的階段**：各自的交畫面、VSync、sandbox（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。
 
 ## 之後的可能
 
 - 路線圖的 L：OS buffer 的 shared image、多層的 OS layer、overlay。
+- macOS 上找不到私有的 API 時退回 thread 模式（Viz 在自己的 thread 上、用公開的 API 的 presenter），而不是啟動失敗：process 模式是預設之後需要（已決定的事項第 27 條）。
 - GPU raster、WebGPU、WebGL、video：在 GPU process 裡執行 renderer 送來的指令（RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 的「路線圖之後的功能」）。
 - thread 模式也每次序列化（照 Chromium 和 Firefox）：三個平台的預設都是 GPU process 之後，thread 模式不再是每個 frame 都走的路（已決定的事項第 6 條）。
 - 截圖的像素只走 region（GPU process 直接讀回到 Browser 給的 region，不複製，上限可以到畫面最大的 256 MiB）：量測看得到截圖的複製、或要比 8K 大的截圖時（已決定的事項第 4 條）。

@@ -12,7 +12,8 @@
 | 2a 授權變成訊息，檢查搬到 Viz（frame 照舊經過 Browser） | ✅ | 2026-12-20 |
 | 2b renderer 直連 | ✅ | 2026-12-20 |
 | 2c 收尾：拿掉第 1 階段的複製、fuzzer、量測 | ✅ | 2026-12-20 |
-| 3 macOS 的視窗：交畫面和 VSync | | |
+| 3a macOS 的視窗：交畫面（VSync 先用 GPU process 的計時器） | ✅ | 2026-12-20 |
+| 3b macOS 的視窗：VSync 轉送和收尾 | | |
 | 4 macOS 的 sandbox | | |
 | 5 當掉、卡住、重開；macOS 的預設換過來 | | |
 | 6 Linux | | |
@@ -25,7 +26,9 @@
 | Browser 啟動真的 GPU process（測試把自己的執行檔再跑一次）：登記 sink、送 frame 和 shared image（像素放進通道的 region）、讀回截圖看像素；client 收到 Viz 對它說的（`BeginFrame`、像素還回來）；sink 的 client 的一端註冊時留著、invalidate 和沒送出去時放掉；machopo 結束時 GPU process 自己結束、不算失敗 | `cargo test -p browser --test it gpu_process::` |
 | GPU process 不在了、送了不是 Viz 的訊息、hit test 超過上限時是 Viz 畫不了（`GpuFailed` 一次），GPU process 當場 kill、不等 | 同上的 `a_gpu_process_gone_or_bad_is_viz_failing` |
 | 沒有平台視窗的瀏覽器用 GPU process（`machopo --type=gpu`）畫：點得到網頁的元素（hit test 從 GPU process 來）、截圖是畫出來的；給錯執行檔時啟動失敗；不給時沒有 GPU process | `cargo test -p shell --test it windowless::viz_in_a_gpu_process_draws_the_window` |
-| 開關：`--gpu-process`、`--in-process-gpu`、`--single-process` 的組合，互相衝突的是錯誤；有平台視窗時 `--gpu-process` 以 2 結束 | `cargo test -p shell --bin machopo where_viz_runs` |
+| 開關：`--gpu-process`、`--in-process-gpu`、`--single-process` 的組合，互相衝突的是錯誤；有平台視窗時 `--gpu-process` 只在視窗顯示得出另一個 process 畫的時候行（macOS 查私有的 API），不行時以 2 結束、說少了什麼和 `--in-process-gpu` | `cargo test -p shell --bin machopo where_viz_runs` |
+| macOS 的視窗由 GPU process 畫（已決定的事項第 25 到 30 條）：沒有 `NSApplication` 的 thread 建得出 `CAContext`，layer 的大小（點）、`contentsScale`、gravity、底色對；新的大小和 scale 跟著那個大小的 frame 送出，每一種 layer 的改動都 flush；Browser 那一半換 `CALayerHost`、只認翻轉的 layer；GPU process 告訴 Browser context 的號碼，Browser 記著最後一個；`Resize` 帶視窗自己的 scale（不是 `--scale`），只有 scale 變了也送 | `cargo test -p viz_platform --lib macos::remote_layer::`、`cargo test -p viz --lib -- a_resize_reaches_the_renderer_with_the_windows_scale a_presenter_is_told_the_windows_scale_with_its_size`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p shell --test it -- windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size windowless::a_gpu_process_says_where_it_draws_the_window` |
+| macOS 的真視窗用 GPU process 跑整套情境；內容真的上了螢幕靠人看（已決定的事項第 31 條） | `python3 scripts/test.py scenarios --window --gpu-process`；開 `machopo --gpu-process` 的視窗看（`docs/test-gaps.md` 的那一列寫了看什麼） |
 | Viz 告訴 Browser 的（hit test 4,096 個 region、字串 1 KiB、截圖 `MAX_COPY_OUTPUT_BYTES`）和 Browser 告訴 GPU process 的（shared image 一塊 tile）有上限，超過的建不出來也讀不出來；每個 variant 過得去 | `cargo test -p protocol --test it boundary::`、`cargo test -p protocol --lib bounded::` |
 | GPU process 送給 Browser 的任何訊息（照型別產生、名字大多是 Browser 告訴 Viz 的，或原樣的位元組）都不讓 Browser panic；Viz 失敗、壞訊息結束 GPU process，之後它送的沒有人收 | `cargo test -p browser --test it gpu_message_fuzz::`；`python3 scripts/test.py browser fuzz` |
 | 情境、reftest、WPT 用 `--gpu-process` 跑，結果和 thread 一樣 | `python3 scripts/test.py scenarios --gpu-process`、`python3 scripts/test.py reftest --gpu-process`、`python3 scripts/test.py wpt --gpu-process <目錄>` |
@@ -209,3 +212,54 @@ process 模式沒有比較慢（情境和 reftest 少一到三秒），沒有只
 | present 的間隔（每 120 個一組） | p50 16.64 到 16.67 ms、最大 18.3 ms、超過 25 ms 的 0 個 | p50 16.65 到 16.68 ms、最大 18.3 ms、超過 25 ms 的 0 個 |
 
 **沒量的**：frame 從 present 到上螢幕多久（要錄螢幕）；GPU 的用量；120 Hz 的螢幕；視窗搬到 scale 不同的螢幕（原型不處理 scale 的改變）；sandbox 裡要放行什麼（第 4 階段）。
+
+### 第 3a 段（2026-12-20，macOS 26、Apple M4）
+
+**新的測試**：`viz_platform` 的 `macos::remote_layer::` 5 個（在測試的 thread 上，沒有 `NSApplication`、不是主執行緒）：`this_macos_has_the_private_api`；`a_context_shows_a_layer_set_up_for_the_window_and_lets_go_of_it`（context 的號碼不是 0、context 顯示的是這個 layer、大小是像素除以 scale、`contentsScale`、gravity、actions、底色；換底色和拿下 layer 當場 flush，新的大小不當場 flush）；`the_layer_takes_a_new_size_and_scale_with_the_frame_drawn_at_them`（真的 Metal device：`resize` 之後 layer 不變，畫出那個大小的 frame 之後才變；只換 scale 也重設；不是 scale 的值不收；每個 frame flush 一次；底色只送一次）；`the_window_hosts_the_context_last_named`（翻轉的 layer 才行；同一個號碼不換 `CALayerHost`、新的號碼換掉舊的、結束時拿掉）；`the_window_half_needs_an_appkit_view_on_the_main_thread`。`flush()` 在測試時數次數，測試照它看每一種改動有沒有送出。`viz` 的 `thread::tests::a_resize_reaches_the_renderer_with_the_windows_scale`、`drawing_tests::a_presenter_is_told_the_windows_scale_with_its_size`。`browser` 的 `gpu_host::tests::the_window_is_drawn_where_viz_last_said`；`web_contents` 的 `viz_host_event` 的測試和 `gpu_message_fuzz::an_inputs_steps_are_taken` 多了 `CaLayerParams`（任何號碼都收下）。`shell` 的 `windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size`（Browser 送給 Viz 的 `Resize` 帶視窗的 scale，不是排版的；只換視窗的 scale 時下一個 `BeginFrame` 送一次，之後不再送）、`windowless::a_gpu_process_says_where_it_draws_the_window`（只在 macOS：真的 GPU process 拿 `GpuOutput::Window`，Browser 收到不是 0 的號碼）；`where_viz_runs` 改成查得到私有的 API 時有平台視窗也行。
+
+**做的時候改的設計**：`Resize` 帶的 scale 是視窗的（一個點幾個像素），不是排版的 device scale factor，原本的第 30 條沒有分（真視窗的情境用 `--scale 1`，Retina 上會放大兩倍）；GPU process 的 log 看得到情境的視窗是 `size=2048×1536 scale=2.0`。layer 的大小和 scale 跟著那個大小的 frame 在 present 之後送，不在收到 `Resize` 時（第 29 條改了，理由寫在那裡）；設定 swapchain 之後也不另外 flush，和第一個 frame 一起送。
+
+**flush 要多久**（第 29 條要量的；1600×1200、scale 2，臨時的測試、量完拿掉，跑 3 次）：
+
+| | p50 | p90 | 最大 |
+| --- | --- | --- | --- |
+| 沒有改動時（2,000 次） | 0.13 µs | 0.17 µs | 0.25 到 0.54 µs |
+| present 之後、layer 沒改（300 個 frame） | 1.1 到 1.2 µs | 1.5 到 1.6 µs | 2.3 到 3.1 µs |
+| 換了大小的 frame（100 個） | 18.8 到 19.0 µs | 20.5 到 21.9 µs | 31 到 32 µs |
+
+present 之後即使 layer 沒改也有東西要送（比沒有改動時慢約 9 倍），所以 present 之後的 flush 留著。
+
+**mutation test**：28 條，都抓到（spec 在 `mutants-stage3a.toml`）。
+
+| 弄壞的 | 抓到的測試 |
+| --- | --- |
+| layer 的點是像素乘 scale；新的大小不改 `contentsScale`；gravity 當成翻轉的宿主的（下面找到的 bug）；context 留著 layer | `viz_platform` 的 `macos::remote_layer::` |
+| 建 context、換底色、拿下 layer、present 之後不 flush（四條各一）；沒有改的底色也送 | 同上（數 `flush()`） |
+| 收到新的大小當場改 layer；永遠不改；只換 scale 不重設；任何 scale 都收 | 同上 |
+| Browser 那一半：沒翻轉的 layer 也收；同一個號碼再換一次；舊的 `CALayerHost` 不拿掉；結束時不拿掉；指向別的號碼 | 同上 |
+| `WgpuRenderer` 給 presenter 它原來的 scale；Viz 的 thread 丟掉 scale | `viz` 的兩個新測試 |
+| GPU process 不告訴 Browser 號碼 | `shell` 的 `windowless::a_gpu_process_says_where_it_draws_the_window`（等 30 秒逾時，41 秒抓到） |
+| Browser 不記號碼；`viz_host_event` 不轉 | `browser` 的 `gpu_host::`、`web_contents::` |
+| Browser 送排版的 scale；只換視窗的 scale 時不送；一直重送 | `shell` 的 `windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size` |
+| 有平台視窗、私有的 API 不在也起 GPU process；不查私有的 API | `shell` 的 `where_viz_runs` |
+
+- 沒測的：`flush()` 裡真的呼叫 `CATransaction::flush()`（拿掉時測試數到的次數一樣，視窗只剩底色），和 `window.rs` 收到號碼掛上 `CALayerHost`、換底色：都是畫面有沒有上螢幕，靠人看（`docs/test-gaps.md`）。私有的 API 少了一個時的錯誤：這台 macOS 都有，做不出來，只測了「查不到時」那條路（`gpu_executable` 的參數）。
+
+**真視窗的情境**：`python3 scripts/test.py scenarios --window --gpu-process`：116 個，103 個過、13 個沒過（`caret-editing-host`、`caret-inactive`、`demo-input`、`focus-ring`、`form-validation`、`fullscreen`、`mouse`、`oopif-focus-and-tab`、`selection`、`svg`、`text-editing`、`todomvc-app-js`、`todomvc-app-wasm`），都是等 focus 等不到；pipe 的視窗測試過。跑的時候螢幕是鎖著的（`CGSSessionScreenIsLocked`），視窗當不了 key window：`focus-ring` 用 thread 模式跑也一樣沒過，不是 process 模式的問題。螢幕解鎖後用 process 模式重跑這 13 個（篩選字多帶到 `page-selection-and-contenteditable`）：14 個都過。
+
+**手動確認**（使用者看）：`machopo --gpu-process` 的視窗畫得出瀏覽器的 UI 和網頁的內容，貼齊左上角，Retina 上不糊。用滑鼠拖右下角改大小，使用者覺得 process 模式比 thread 模式「陡」。兩種模式各錄了一段（60 fps，手拖），一格一格量放大時網頁內容的右緣落後視窗的右緣多少（縮小時內容被視窗裁掉，看不出落後）：
+
+| | thread 模式 | process 模式 |
+| --- | --- | --- |
+| 視窗在長的格數 | 62 | 38 |
+| 那一格視窗長了多少，p50、p90 | 26、40 px | 40、82 px |
+| 內容落後的像素，p50、p90、最大 | 42、82、110 px | 82、152、254 px |
+| 落後幾格（落後的像素除以那一格視窗長的），p50、p90 | 2.1、3.3 | 2.2、4.0 |
+
+落後的格數差不多，process 那段拖得快，所以落後的像素多。這兩段裡內容離視窗左上角的距離每一格都一樣，但只是剛好：
+
+**找到的 bug**：使用者再錄的兩段（同一個視窗、手拖、60 fps）裡 process 模式的內容在改大小時明顯上下抖。一格一格量網頁頂端的藍色帶子離視窗上緣多遠：process 模式 414 格有 60 格不在原位，往上最多 80 px、往下最多 22 px，左緣每一格都不動；thread 模式 438 格全在原位。原因是 layer 的 gravity：Core Animation 照 layer 自己那棵樹決定 gravity 的上下，GPU process 的 layer 是 context 的根、沒有翻轉，Browser 那邊宿主的翻轉不算；實作時當成翻轉的、用了 `kCAGravityBottomLeft`，實際貼在左下。drawable 和 transaction 分開到 window server，layer 的大小和畫好的 frame 沒有同時上螢幕的那一兩格，舊的 frame 就被貼到 layer 的下緣：放大時往下、縮小時往上。原型照 layer 自己的 `contentsAreFlipped()` 取，沒有這個問題。改成和原型、thread 模式一樣讀 `contentsAreFlipped()`，測試改成看 `kCAGravityTopLeft`，mutation 改成「gravity 當成翻轉的宿主的」，抓到。改了之後使用者再拖：不抖了。單元測試和情境的截圖都看不出來，只有螢幕上看得到（`docs/test-gaps.md` 的那一列加了「內容的上緣不上下跳」）。
+
+p90 多的不到一格可能是 VSync 用 GPU process 自己的計時器、和螢幕的相位沒有對齊；3b 轉送螢幕的 VSync 之後，用腳本以同樣的速度改大小再比一次。換系統的深淺色時，快速拉大視窗露出的底色跟著換成新的工具列顏色（使用者看）。
+
+**檢查**：`cargo test -p viz_platform`（32 個）、`-p protocol`、`-p viz`、`-p browser`、`-p shell --lib`（128 個）、`-p shell --bin machopo where_viz_runs`、`-p shell --test it -- windowless:: browser_view::`（108 個），都通過；`cargo fmt --check`；這幾個 crate 的 `cargo clippy --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、tla、docs；`protocol_overview.py --check`。gravity 改了之後重跑 `cargo test -p viz_platform --lib macos::`、`viz_platform` 的 clippy 和 `cargo fmt --check`。整個 workspace 的測試和 clippy 在第 3 階段做完（3b）時跑。

@@ -19,7 +19,6 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use gfx::{Color, Size};
 use objc2::rc::{Retained, Weak};
@@ -38,12 +37,12 @@ use objc2_quartz_core::{
 };
 
 use super::{
-    borrow_ns_view, cg_color_from_srgb, extract_ns_view_ptr, ns_color_from_srgb,
-    with_disabled_actions,
+    acquire_metal_texture, borrow_ns_view, cg_color_from_srgb, extract_ns_view_ptr,
+    ns_color_from_srgb, with_disabled_actions,
 };
 use crate::presenter::{
-    FrameTarget, NativeWindowHandles, PlatformPresenter, PresentError, SurfaceAcquireOutcome,
-    acquire_surface_with_retry, apply_surface_resize, build_surface_config, sanitize_scale,
+    FrameTarget, NativeWindowHandles, PlatformPresenter, PresentError, apply_surface_resize,
+    build_surface_config, sanitize_scale,
 };
 
 /// Returns the Core Animation `contentsGravity` constant that anchors stale
@@ -72,7 +71,8 @@ pub fn visual_top_left_gravity(contents_are_flipped: bool) -> &'static CALayerCo
 /// Builds an `actions` dictionary mapping every layer property touched during
 /// resize, display moves, or theme switches to `NSNull` so Core Animation
 /// never triggers implicit 0.25 s interpolation animations.
-fn disabled_layer_actions() -> Retained<NSDictionary<NSString, ProtocolObject<dyn CAAction>>> {
+pub(crate) fn disabled_layer_actions()
+-> Retained<NSDictionary<NSString, ProtocolObject<dyn CAAction>>> {
     let null = NSNull::null();
     let action: &ProtocolObject<dyn CAAction> = ProtocolObject::from_ref(&*null);
     let keys = [
@@ -517,48 +517,14 @@ impl PlatformPresenter for MacOSCoreAnimationPresenter {
         let (Some(surface), Some(config)) = (&self.surface, &self.config) else {
             return Err(PresentError::SkipFrame);
         };
-        let result = acquire_surface_with_retry(
+        acquire_metal_texture(
+            surface,
+            config,
+            device,
+            submit_lock,
             &mut self.needs_reconfigure,
-            || {
-                let _no_submits = submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-                surface.configure(device, config);
-            },
-            || {
-                let asked = Instant::now();
-                let current = surface.get_current_texture();
-                let waited = asked.elapsed();
-                if waited > Duration::from_millis(100) {
-                    tracing::debug!(
-                        ?waited,
-                        "viz_platform: waited for next Core Animation surface texture"
-                    );
-                }
-                SurfaceAcquireOutcome::from(current)
-            },
-        );
-        match result {
-            Ok(texture) => {
-                if self.skipped > 0 {
-                    tracing::info!(skipped = self.skipped, "viz_platform: drawing again");
-                    self.skipped = 0;
-                }
-                Ok(FrameTarget::Surface(texture))
-            }
-            Err(status) => {
-                if self.skipped == 0 {
-                    tracing::info!(
-                        status,
-                        "viz_platform: can't draw, skipping frames until it can"
-                    );
-                }
-                self.skipped = self.skipped.saturating_add(1);
-                if status == "lost" {
-                    Err(PresentError::Lost)
-                } else {
-                    Err(PresentError::SkipFrame)
-                }
-            }
-        }
+            &mut self.skipped,
+        )
     }
 
     fn present(&mut self, queue: &wgpu::Queue, target: FrameTarget) {

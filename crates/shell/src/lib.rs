@@ -76,7 +76,8 @@ pub const NO_CHANNEL_EXIT: u8 = 2;
 /// Whether Viz is a GPU process of its own when neither `--gpu-process`
 /// nor `--in-process-gpu` says (Chromium's is everywhere but Android
 /// WebView): threads of the browser's process on every platform for now,
-/// where a window's GPU process can't show what it draws yet.
+/// where only macOS's window can show what a GPU process draws, and its
+/// frames don't follow the display yet.
 pub const GPU_PROCESS_BY_DEFAULT: bool = false;
 
 /// Is the GPU process until it ends (Chromium's `GpuMain`): the end of

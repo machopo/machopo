@@ -14,7 +14,9 @@ use browser::{
 use gfx::{Color, Size};
 use protocol::TabId;
 use protocol::renderer::RendererHostMsg;
-use protocol::viz::{CopyOutputResult, DisplayMsg, GpuInfo, VizInit, VizMsg, VizSender};
+use protocol::viz::{
+    CaContextId, CopyOutputResult, DisplayMsg, GpuInfo, VizInit, VizMsg, VizSender,
+};
 
 use crate::browser_view::{BROWSER_FRAME_SINK, BrowserView, TabFactory, UiFrameSinkEvent};
 use crate::omnibox::Clipboard;
@@ -61,6 +63,11 @@ pub struct BrowserWindow {
     /// The profile's storage, as the tabs' is: closed as the window shuts
     /// down, once they have.
     partition: StoragePartition,
+    /// The output's scale for Viz: physical px a point of the platform's
+    /// window, which `--scale` doesn't change ([`Self::set_output_scale`]);
+    /// and the one Viz was last told.
+    output_scale: f32,
+    output_scale_sent: f32,
 }
 
 impl BrowserWindow {
@@ -163,6 +170,8 @@ impl BrowserWindow {
             view,
             gpu_host,
             partition,
+            output_scale: scale,
+            output_scale_sent: scale,
         })
     }
 
@@ -195,6 +204,28 @@ impl BrowserWindow {
         }
     }
 
+    /// Where the GPU process draws the window's output, as it last said:
+    /// for the embedder to show in the window.
+    pub fn ca_layer_params(&self) -> Option<CaContextId> {
+        self.gpu_host.ca_layer_params()
+    }
+
+    /// The platform's window is `scale` physical px a point now, whatever
+    /// the device scale factor the view lays out at (`--scale`): what a
+    /// layer Viz draws into in another process is sized by. Goes with the
+    /// output's next resize ([`Self::schedule_resize`] follows, as the
+    /// window's pixels change with its scale), or the next `BeginFrame`.
+    pub fn set_output_scale(&mut self, scale: f32) {
+        self.output_scale = scale;
+    }
+
+    fn resize_output(&mut self, size: Size) {
+        self.output_scale_sent = self.output_scale;
+        let _ = self
+            .viz()
+            .send(VizMsg::Display(DisplayMsg::Resize(size, self.output_scale)));
+    }
+
     /// Asks Viz for a copy of the next frame it draws, physical px, which
     /// goes to `callback` on the UI thread (as [`Self::on_contents_event`]
     /// takes Viz's answer); `None` if it can't be read back.
@@ -223,7 +254,7 @@ impl BrowserWindow {
         // Viz channel so `Display::draw_and_swap` sees the matching pending
         // root frame and defers drawing the stale root onto the resized output.
         self.view.resize(size, scale);
-        let _ = self.viz().send(VizMsg::Display(DisplayMsg::Resize(size)));
+        self.resize_output(size);
     }
 
     /// Schedules an interactive output resize to flush on the next Viz
@@ -241,8 +272,12 @@ impl BrowserWindow {
     /// `DisplayMsg::Resize` on the same FIFO Viz channel immediately after a
     /// resized root frame is submitted.
     pub fn on_ui_begin_frame(&mut self) {
-        if let Some(size) = self.view.on_ui_begin_frame() {
-            let _ = self.viz().send(VizMsg::Display(DisplayMsg::Resize(size)));
+        let resized = self.view.on_ui_begin_frame();
+        // A window's scale changes with its size but for one whose size in
+        // points changed too, just so: the same pixels, shown at another.
+        let rescaled = self.output_scale != self.output_scale_sent;
+        if let Some(size) = resized.or_else(|| rescaled.then(|| self.view.size())) {
+            self.resize_output(size);
         }
     }
 

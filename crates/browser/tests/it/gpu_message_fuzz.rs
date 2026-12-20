@@ -323,6 +323,16 @@ fn an_inputs_steps_are_taken() {
             ..Outcome::default()
         }
     );
+    // Where it draws the window, any number: the window's to show (a
+    // number that names no context shows nothing).
+    let layer = VizHostMsg::CaLayerParams(protocol::viz::CaContextId(u32::MAX));
+    assert_eq!(
+        run(&sends(&[(to_browser::HOST, encoded(&layer))])),
+        Outcome {
+            taken: 1,
+            ..Outcome::default()
+        }
+    );
     // Bytes that are no message: refused, which ends the GPU process, and
     // Viz with it; what it sends after is no one's.
     let outcome = run(&sends(&[

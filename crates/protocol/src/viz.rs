@@ -1115,8 +1115,12 @@ pub struct BeginFrameArgs {
 /// Browser -> Viz (`viz.mojom.DisplayPrivate`).
 #[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub enum DisplayMsg {
-    /// The output surface (window) changed size, in physical pixels.
-    Resize(Size),
+    /// The output surface (window) changed size, in physical pixels, or
+    /// its device scale factor: both as they are now, so a window moved
+    /// to a screen of another scale has the two change together
+    /// (Chromium's `CALayerTreeCoordinator::Resize`). Viz in the browser's
+    /// process has the window, and takes its scale from that.
+    Resize(Size, f32),
     /// Updates the theme-matched OS window backdrop color behind the primary
     /// swapchain (used by native OS compositor presenters during resize).
     SetBackgroundColor(Color),
@@ -1317,7 +1321,19 @@ pub enum VizHostMsg {
     /// takes a new one (Chromium's `GpuHostImpl::DidInitialize`).
     /// @boundary size=bounded(5KiB); retain=none; auth=gpu-process
     GpuInfo(GpuInfo),
+    /// Where a GPU process draws a window's output
+    /// (`GpuOutput::Window`), for the browser to show in the window
+    /// (Chromium's `DisplayClient::OnDisplayReceivedCALayerParams`): once
+    /// it has made it. The browser hosts whatever is named; a number that
+    /// names nothing shows nothing.
+    CaLayerParams(CaContextId),
 }
+
+/// The number of a Core Animation context (macOS's `CAContextID`,
+/// Chromium's `gfx::CALayerParams::ca_context_id`): what a process that
+/// draws a layer gives the process that shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct CaContextId(pub u32);
 
 /// Why Viz refused a renderer process's message
 /// ([`VizHostMsg::BadMessage`]), as the browser's reasons for ending a

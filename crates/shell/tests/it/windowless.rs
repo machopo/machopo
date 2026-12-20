@@ -275,6 +275,95 @@ fn viz_in_a_gpu_process_draws_the_window() {
     window.shutdown();
 }
 
+/// Viz is told the platform window's own scale with the output's size,
+/// whatever the scale the UI is laid out at (`--scale`): a layer Viz draws
+/// into in another process is that many pixels a point. A change of the
+/// window's scale alone is told at the next `BeginFrame`.
+#[test]
+fn viz_is_told_the_windows_own_scale_with_the_outputs_size() {
+    let (sent, to_viz) = unbounded();
+    let mut window = BrowserWindow::start(
+        browser_window::Options {
+            test_fonts: true,
+            automation: true,
+            ..Default::default()
+        },
+        Size::new(400, 300),
+        1.0,
+        browser::GpuLauncher::Detached { sent },
+        Box::new(NoClipboard),
+        Box::new(|_, _| {}),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let resizes = || {
+        to_viz
+            .try_iter()
+            .filter_map(|msg| match msg {
+                VizMsg::Display(DisplayMsg::Resize(size, scale)) => Some((size, scale)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(resizes(), []);
+    window.set_output_scale(2.0);
+    window.resize(Size::new(800, 600), 1.0);
+    assert_eq!(resizes(), [(Size::new(800, 600), 2.0)]);
+    window.on_ui_begin_frame();
+    assert_eq!(resizes(), []);
+    window.set_output_scale(1.0);
+    window.on_ui_begin_frame();
+    assert_eq!(resizes(), [(Size::new(800, 600), 1.0)]);
+    window.on_ui_begin_frame();
+    assert_eq!(resizes(), []);
+    window.shutdown();
+}
+
+/// A GPU process given macOS's window draws into a layer of its own, with
+/// nothing of the window in its process, and tells the browser which, for
+/// the window to show.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_gpu_process_says_where_it_draws_the_window() {
+    let size = Size::new(400, 300);
+    let (host_tx, host_rx) = unbounded();
+    let gpu = shell::gpu_process_launcher(
+        PathBuf::from(env!("CARGO_BIN_EXE_machopo")),
+        protocol::gpu_channel::GpuOutput::Window {
+            size,
+            scale: 2.0,
+            background: gfx::Color::WHITE,
+            readback: true,
+        },
+    );
+    let mut window = BrowserWindow::start(
+        browser_window::Options {
+            test_fonts: true,
+            automation: true,
+            ..Default::default()
+        },
+        size,
+        1.0,
+        gpu,
+        Box::new(NoClipboard),
+        Box::new(move |tab, msg| {
+            let _ = host_tx.send((tab, msg));
+        }),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    assert!(window.gpu_process_id().is_some());
+    let context = loop {
+        if let Some(context) = window.ca_layer_params() {
+            break context;
+        }
+        let (tab, event) = host_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        window.on_contents_event(tab, event).unwrap();
+    };
+    assert_ne!(context.0, 0);
+    window.shutdown();
+}
+
 /// A `wait-change` right after input compares with the element before the
 /// input, which has changed it by the time the page is looked at (`platform`
 /// lines between them don't count); any other compares with when it began.

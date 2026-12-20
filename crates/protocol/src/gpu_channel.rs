@@ -91,18 +91,32 @@ pub const fn config(browser: bool) -> Config {
 /// What the GPU process starts with (Chromium's `VizMain`'s
 /// `CreateGpuService` and `CreateFrameSinkManager` parameters): Viz's own,
 /// and what it draws into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub struct GpuInit {
     pub viz: VizInit,
     pub output: GpuOutput,
 }
 
 /// What a GPU process draws into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, MaxWireLen)]
 pub enum GpuOutput {
     /// A texture of its own, this many physical pixels, which copies of
     /// the output are read back from: there is no platform window.
     Offscreen(gfx::Size),
+    /// The browser's window, which stays in the browser's process: `size`
+    /// physical pixels, `scale` of them a point of the platform's window
+    /// (whatever `--scale` says), `background` where nothing is drawn yet.
+    /// The GPU process draws into a layer of its own and tells the browser
+    /// how to show it in the window
+    /// ([`crate::viz::VizHostMsg::CaLayerParams`]); only macOS's can.
+    /// `readback` is whether copies of the output are wanted (they cost
+    /// the driver's framebuffer-only path).
+    Window {
+        size: gfx::Size,
+        scale: f32,
+        background: gfx::Color,
+        readback: bool,
+    },
 }
 
 /// Browser -> GPU process: a [`VizMsg`] as it crosses. A client's end

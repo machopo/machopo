@@ -854,7 +854,8 @@ def cmd_scenarios(args: argparse.Namespace) -> int:
 
     With `--gpu-process`, Viz is a process of its own (machopo's, started
     again), with `--in-process-gpu` threads of the browser's; by default the
-    platform's. A real window has no GPU process yet: machopo refuses it."""
+    platform's. A real window's GPU process is macOS's only: elsewhere
+    machopo refuses it."""
     env = gpu_process_env(args.gpu_process)
     if not args.window:
         if args.single_process:

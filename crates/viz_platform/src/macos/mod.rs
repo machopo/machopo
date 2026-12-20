@@ -1,13 +1,17 @@
 //! macOS presentation (Core Animation `CAMetalLayer` sublayer with
-//! non-stretching top-left gravity and native theme backdrop) and native
+//! non-stretching top-left gravity and native theme backdrop; or, drawn by
+//! a GPU process, in a `CAContext` the browser's window hosts) and native
 //! display VSync (macOS 14+ `CADisplayLink` on a dedicated `VizVSyncMac`
 //! `CFRunLoop` thread).
 
 pub mod ca;
+pub mod remote_layer;
 pub mod vsync;
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use gfx::Color;
 use objc2::rc::{Retained, autoreleasepool};
@@ -19,9 +23,13 @@ use objc2_foundation::NSObjectProtocol as _;
 use objc2_quartz_core::CATransaction;
 use raw_window_handle::RawWindowHandle;
 
-use crate::presenter::NativeWindowHandles;
+use crate::presenter::{
+    FrameTarget, NativeWindowHandles, PresentError, SurfaceAcquireOutcome,
+    acquire_surface_with_retry,
+};
 
 pub use ca::{MacOSCoreAnimationPresenter, create_ca_presenter, visual_top_left_gravity};
+pub use remote_layer::{RemoteLayerHost, RemoteLayerPresenter, remote_layer_api_supported};
 pub use vsync::{MacOSVSyncSource, create_macos_vsync_source, preferred_frame_rate_range_values};
 
 /// Normalizes an sRGB [`Color`] into `[0.0, 1.0]` `f64` channels for
@@ -59,6 +67,62 @@ pub(crate) fn with_disabled_actions<R>(f: impl FnOnce() -> R) -> R {
         CATransaction::commit();
         result
     })
+}
+
+/// The next drawable of a `CAMetalLayer`'s `surface`, configured again
+/// first if `needs_reconfigure` says so and once more if it is outdated.
+/// `skipped` counts the frames that got none, for one line when that
+/// starts and one when it ends.
+pub(crate) fn acquire_metal_texture(
+    surface: &wgpu::Surface<'static>,
+    config: &wgpu::SurfaceConfiguration,
+    device: &wgpu::Device,
+    submit_lock: &Mutex<()>,
+    needs_reconfigure: &mut bool,
+    skipped: &mut u64,
+) -> Result<FrameTarget, PresentError> {
+    let result = acquire_surface_with_retry(
+        needs_reconfigure,
+        || {
+            let _no_submits = submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            surface.configure(device, config);
+        },
+        || {
+            let asked = Instant::now();
+            let current = surface.get_current_texture();
+            let waited = asked.elapsed();
+            if waited > Duration::from_millis(100) {
+                tracing::debug!(
+                    ?waited,
+                    "viz_platform: waited for next Core Animation surface texture"
+                );
+            }
+            SurfaceAcquireOutcome::from(current)
+        },
+    );
+    match result {
+        Ok(texture) => {
+            if *skipped > 0 {
+                tracing::info!(skipped = *skipped, "viz_platform: drawing again");
+                *skipped = 0;
+            }
+            Ok(FrameTarget::Surface(texture))
+        }
+        Err(status) => {
+            if *skipped == 0 {
+                tracing::info!(
+                    status,
+                    "viz_platform: can't draw, skipping frames until it can"
+                );
+            }
+            *skipped = skipped.saturating_add(1);
+            if status == "lost" {
+                Err(PresentError::Lost)
+            } else {
+                Err(PresentError::SkipFrame)
+            }
+        }
+    }
 }
 
 /// Extracts the raw `NSView*` pointer from an AppKit [`NativeWindowHandles`],

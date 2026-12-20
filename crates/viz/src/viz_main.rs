@@ -25,6 +25,8 @@ use protocol::gpu_channel::{
     self, GpuInit, GpuOutput, RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
 };
 use protocol::message_name::Named;
+#[cfg(target_os = "macos")]
+use protocol::viz::CaContextId;
 use protocol::viz::{
     ChildProcessId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient, FrameSinkId, SinkGrant,
     ToSink, VizHostMsg, VizMsg,
@@ -327,6 +329,44 @@ pub fn serve_gpu_channel<P: Platform>(
     );
 }
 
+/// What Viz draws a browser's window with in the GPU process
+/// (`GpuOutput::Window`; Chromium's `ImageTransportSurfaceOverlayMac`): on
+/// `CrGpuMain`, a layer in a context of this process's, whose number the
+/// browser hears (`VizHostMsg::CaLayerParams`) to show it in the window.
+#[cfg(target_os = "macos")]
+fn window_renderer(
+    size: gfx::Size,
+    scale: f32,
+    background: gfx::Color,
+    readback: bool,
+    host: &FrameSinkManagerClient,
+) -> Result<WgpuRenderer, String> {
+    let presenter = viz_platform::macos::RemoteLayerPresenter::new(
+        &crate::gpu_context::instance(),
+        size,
+        scale,
+        background,
+        readback,
+    )?;
+    host(VizHostMsg::CaLayerParams(CaContextId(
+        presenter.context_id(),
+    )));
+    WgpuRenderer::with_presenter(Box::new(presenter), GpuSharedImages::new())
+}
+
+/// Elsewhere a window's output stays in the browser's process: a browser
+/// that asks for it here is told Viz can't draw.
+#[cfg(not(target_os = "macos"))]
+fn window_renderer(
+    _: gfx::Size,
+    _: f32,
+    _: gfx::Color,
+    _: bool,
+    _: &FrameSinkManagerClient,
+) -> Result<WgpuRenderer, String> {
+    Err("a GPU process draws a browser's window only on macOS".to_owned())
+}
+
 /// Runs Viz in this process until its channel is over: `channel` is the
 /// process's end of the channel to its browser
 /// (`ipc::platform::inherited`). Returns on the thread it was called on,
@@ -362,15 +402,34 @@ pub fn run_gpu_process(channel: Channel) -> GpuExit {
                     "Viz's message to the browser after the channel",
                 );
             });
-            let GpuOutput::Offscreen(size) = output;
-            // Viz's own `BeginFrame`s, at 60 Hz: there is no display here.
-            match crate::spawn_viz_compositor_thread_with_vsync(
-                from_browser,
-                viz,
-                host,
-                Box::new(SoftwareVSyncSource::default_60hz()),
-                move || WgpuRenderer::offscreen(size, GpuSharedImages::new()),
-            ) {
+            // Viz's own `BeginFrame`s, at 60 Hz: with no window there is no
+            // display here, and a window's display is the browser's.
+            let vsync = Box::new(SoftwareVSyncSource::default_60hz());
+            let started = match output {
+                GpuOutput::Offscreen(size) => crate::spawn_viz_compositor_thread_with_vsync(
+                    from_browser,
+                    viz,
+                    host,
+                    vsync,
+                    move || WgpuRenderer::offscreen(size, GpuSharedImages::new()),
+                ),
+                GpuOutput::Window {
+                    size,
+                    scale,
+                    background,
+                    readback,
+                } => {
+                    let told = Arc::clone(&host);
+                    crate::spawn_viz_compositor_thread_with_vsync(
+                        from_browser,
+                        viz,
+                        host,
+                        vsync,
+                        move || window_renderer(size, scale, background, readback, &told),
+                    )
+                }
+            };
+            match started {
                 Ok(viz_thread) => {
                     tracing::info!("Viz has started in the GPU process");
                     // Viz that panicked has ended all the same.

@@ -1,0 +1,264 @@
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "macos::remote_layer::"]
+timeout = 900
+
+# --- viz_platform: the GPU process's layer ---
+
+[[mutant]]
+name = "the layer's points are its pixels times the scale"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''            f64::from(size.width) / scale,'''
+to = '''            f64::from(size.width) * scale,'''
+
+[[mutant]]
+name = "a new size leaves the layer's scale"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''        with_disabled_actions(|| {
+            self.layer.setContentsScale(f64::from(scale));
+            self.layer.setBounds(bounds_in_points(size, scale));
+        });'''
+to = '''        with_disabled_actions(|| {
+            self.layer.setBounds(bounds_in_points(size, scale));
+        });'''
+
+[[mutant]]
+name = "the layer's gravity is taken as the flipped host's"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''            layer.setContentsGravity(visual_top_left_gravity(layer.contentsAreFlipped()));'''
+to = '''            layer.setContentsGravity(visual_top_left_gravity(true));'''
+
+[[mutant]]
+name = "making the context isn't sent"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''            return Err("the CAContext has no number to be shown by".to_owned());
+        }
+        flush();'''
+to = '''            return Err("the CAContext has no number to be shown by".to_owned());
+        }'''
+
+[[mutant]]
+name = "a new background isn't sent"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''            self.layer.setBackgroundColor(Some(&bg));
+        });
+        flush();'''
+to = '''            self.layer.setBackgroundColor(Some(&bg));
+        });'''
+
+[[mutant]]
+name = "taking the layer out of the context isn't sent"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''                let _: () = msg_send![&*self.context, setLayer: None::<&CALayer>];
+            }
+        });
+        flush();'''
+to = '''                let _: () = msg_send![&*self.context, setLayer: None::<&CALayer>];
+            }
+        });'''
+
+[[mutant]]
+name = "the context keeps the layer"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''                let _: () = msg_send![&*self.context, setLayer: None::<&CALayer>];'''
+to = '''                let _: () = msg_send![&*self.context, setLayer: Some(&*self.layer)];'''
+
+[[mutant]]
+name = "a frame isn't sent with what changed of the layer"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''        // What configuring the swapchain and a new size changed of the
+        // layer goes with the frame.
+        flush();'''
+to = '''        // What configuring the swapchain and a new size changed of the
+        // layer goes with the frame.'''
+
+[[mutant]]
+name = "a new size is taken before its frame"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''        self.requested_size = size;
+        if let Some(config) = &mut self.config {
+            apply_surface_resize(config, &mut self.needs_reconfigure, size);
+        }
+    }
+
+    fn set_background_color(&mut self, color: Color) {
+        if color != self.background_color {
+            self.background_color = color;
+            self.bg_dirty = true;
+        }
+    }
+
+    fn flush_background('''
+to = '''        self.requested_size = size;
+        if let Some(config) = &mut self.config {
+            apply_surface_resize(config, &mut self.needs_reconfigure, size);
+        }
+        self.sync_layer_geometry();
+    }
+
+    fn set_background_color(&mut self, color: Color) {
+        if color != self.background_color {
+            self.background_color = color;
+            self.bg_dirty = true;
+        }
+    }
+
+    fn flush_background('''
+
+[[mutant]]
+name = "the layer never takes a new size"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''        if self.needs_reconfigure {
+            self.sync_layer_geometry();
+        }'''
+to = '''        if false {
+            self.sync_layer_geometry();
+        }'''
+
+[[mutant]]
+name = "a new scale alone reconfigures nothing"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''            // The layer's size in points changes with it.
+            self.needs_reconfigure = true;'''
+to = '''            // The layer's size in points changes with it.'''
+
+[[mutant]]
+name = "any scale is taken"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''        if scale.is_finite() && scale > 0.0 && scale != self.scale {'''
+to = '''        if scale != self.scale {'''
+
+[[mutant]]
+name = "a background is sent though nothing changed"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''    ) {
+        if std::mem::take(&mut self.bg_dirty) {
+            self.remote.set_background_color(self.background_color);
+        }
+    }'''
+to = '''    ) {
+        self.remote.set_background_color(self.background_color);
+    }'''
+
+# --- viz_platform: the browser's half ---
+
+[[mutant]]
+name = "an unflipped window's layer hosts the context"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''        if !root_layer.contentsAreFlipped() {'''
+to = '''        if false {'''
+
+[[mutant]]
+name = "the context shown is hosted again"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''            .is_some_and(|(_, shown)| *shown == context_id)'''
+to = '''            .is_some_and(|(_, shown)| *shown == context_id && false)'''
+
+[[mutant]]
+name = "the host of the context shown before stays"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''            if let Some((old, _)) = self.host.replace((host, context_id)) {
+                old.removeFromSuperlayer();
+            }'''
+to = '''            self.host.replace((host, context_id));'''
+
+[[mutant]]
+name = "the host stays in the window after it"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''            with_disabled_actions(|| host.removeFromSuperlayer());'''
+to = '''            drop(host);'''
+
+[[mutant]]
+name = "the host's context is another"
+file = "crates/viz_platform/src/macos/remote_layer.rs"
+from = '''                let _: () = msg_send![&*host, setContextId: context_id];'''
+to = '''                let _: () = msg_send![&*host, setContextId: context_id.wrapping_add(1)];'''
+
+# --- viz: the window's scale to the presenter ---
+
+[[mutant]]
+name = "the presenter keeps its scale"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''            Output::Surface { presenter } => presenter.resize(size, scale),'''
+to = '''            Output::Surface { presenter } => presenter.resize(size, presenter.scale()),'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "a_presenter_is_told_the_windows_scale_with_its_size"]
+
+[[mutant]]
+name = "Viz's thread drops the scale"
+file = "crates/viz/src/thread.rs"
+from = '''                            if to_gpu.send(VizToGpu::Resize(size, scale)).is_err() {'''
+to = '''                            if to_gpu.send(VizToGpu::Resize(size, 1.0)).is_err() {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::tests::a_resize_reaches_the_renderer_with_the_windows_scale"]
+
+# --- viz: the GPU process says where it draws ---
+
+[[mutant]]
+name = "the GPU process doesn't say where it draws the window"
+file = "crates/viz/src/viz_main.rs"
+from = '''    host(VizHostMsg::CaLayerParams(CaContextId(
+        presenter.context_id(),
+    )));'''
+to = '''    let _ = presenter.context_id();'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "windowless::a_gpu_process_says_where_it_draws_the_window"]
+
+# --- browser: where Viz draws reaches the window ---
+
+[[mutant]]
+name = "the browser forgets where Viz draws"
+file = "crates/browser/src/gpu_host.rs"
+from = '''                self.ca_layer_params = Some(context);'''
+to = '''                let _ = context;'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "gpu_host::"]
+
+[[mutant]]
+name = "where Viz draws goes to no one"
+file = "crates/browser/src/web_contents.rs"
+from = '''        VizHostMsg::CaLayerParams(context) => Some((
+            None,
+            ContentsEvent::Gpu(GpuHostEvent::CaLayerParams(context)),
+        )),'''
+to = '''        VizHostMsg::CaLayerParams(_) => None,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "web_contents::"]
+
+# --- shell: the window's own scale ---
+
+[[mutant]]
+name = "Viz is told the UI's scale"
+file = "crates/shell/src/browser_window.rs"
+from = '''        self.view.resize(size, scale);
+        self.resize_output(size);'''
+to = '''        self.view.resize(size, scale);
+        self.output_scale = scale;
+        self.resize_output(size);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size"]
+
+[[mutant]]
+name = "a new window scale alone isn't told"
+file = "crates/shell/src/browser_window.rs"
+from = '''        let rescaled = self.output_scale != self.output_scale_sent;'''
+to = '''        let rescaled = false;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size"]
+
+[[mutant]]
+name = "the window's scale is told again and again"
+file = "crates/shell/src/browser_window.rs"
+from = '''        self.output_scale_sent = self.output_scale;
+        let _ = self'''
+to = '''        let _ = self'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "windowless::viz_is_told_the_windows_own_scale_with_the_outputs_size"]
+
+# --- shell: --gpu-process with the platform's window ---
+
+[[mutant]]
+name = "a window that can't show it starts a GPU process"
+file = "crates/shell/src/main.rs"
+from = '''    if !headless {
+        window_shows().map_err(|e| {'''
+to = '''    if false {
+        window_shows().map_err(|e| {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--bin", "machopo", "where_viz_runs"]
+
+[[mutant]]
+name = "the private API isn't looked for"
+file = "crates/shell/src/main.rs"
+from = '''    return viz_platform::macos::remote_layer_api_supported();'''
+to = '''    return Err("not looked for".to_owned());'''
+test = ["cargo", "test", "-q", "-p", "shell", "--bin", "machopo", "where_viz_runs"]

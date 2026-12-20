@@ -80,8 +80,9 @@ use crate::surface_aggregator::{
 
 /// `viz::DirectRenderer`: draws an aggregated frame to some output.
 pub trait DirectRenderer {
-    /// The output surface changed size (physical pixels).
-    fn resize(&mut self, size: Size);
+    /// The output surface changed size (physical pixels), or the window's
+    /// scale (physical pixels a point of the platform's window).
+    fn resize(&mut self, size: Size, scale: f32);
     /// Updates the theme-matched OS window backdrop color used by native
     /// compositor presenters behind the primary surface during resize.
     fn set_background_color(&mut self, _color: gfx::Color) {}
@@ -913,9 +914,9 @@ impl<R: DirectRenderer> Display<R> {
         self.core.shared_image_count(sink)
     }
 
-    pub fn resize(&mut self, size: Size) {
+    pub fn resize(&mut self, size: Size, scale: f32) {
         self.core.set_output_size(size);
-        self.renderer.resize(size);
+        self.renderer.resize(size, scale);
     }
 
     pub fn set_background_color(&mut self, color: gfx::Color) {
@@ -1116,7 +1117,7 @@ mod tests {
     }
 
     impl DirectRenderer for Renderer {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
             self.drawn += 1;
         }
@@ -1131,7 +1132,7 @@ mod tests {
     struct Copying;
 
     impl DirectRenderer for Copying {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
         fn draw_frame_and_copy(
             &mut self,
@@ -1333,7 +1334,7 @@ mod tests {
             shown: bool,
         }
         impl DirectRenderer for Hidden {
-            fn resize(&mut self, _: Size) {}
+            fn resize(&mut self, _: Size, _: f32) {}
             fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
             fn draw_frame_and_copy(
                 &mut self,
@@ -1484,7 +1485,7 @@ mod tests {
     }
 
     impl DirectRenderer for Images {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, frame: &AggregatedFrame<'_>) {
             let mut held: Vec<u32> = frame
                 .images
@@ -2056,12 +2057,12 @@ mod tests {
         display.register_frame_sink_hierarchy(ROOT, tab);
 
         // Initial 2x1 draw establishes active root size 2x1.
-        display.resize(Size::new(2, 1));
+        display.resize(Size::new(2, 1), 1.0);
         display.submit_compositor_frame(ROOT, lsid(1, 1), sized(2.0, 1.0, Color::WHITE, None, 0));
         assert!(display.draw_and_swap());
 
         // Resize to 4x2: new root frame is pending on tab(seq=1).
-        display.resize(Size::new(4, 2));
+        display.resize(Size::new(4, 2), 1.0);
         let dep1 = SurfaceId {
             frame_sink_id: tab,
             local_surface_id: lsid(1, 2),
@@ -2100,7 +2101,7 @@ mod tests {
         );
 
         // Second resize to 6x3 with deadline=2: stays deferred through 1 tick, draws on tick 2.
-        display.resize(Size::new(6, 3));
+        display.resize(Size::new(6, 3), 1.0);
         let dep2 = SurfaceId {
             frame_sink_id: tab,
             local_surface_id: lsid(2, 2),

@@ -12,7 +12,7 @@
 | `CompositorMsg` | Browser/Viz -> Compositor | 4 | 1 | 1 |
 | `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
-| `VizHostMsg` | Viz -> Browser | 7 | 4 | 0 |
+| `VizHostMsg` | Viz -> Browser | 8 | 4 | 0 |
 | `ToGpu` | Browser -> GPU process | 8 | 2 | 0 |
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 2 | 1 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
@@ -261,6 +261,7 @@
 | `CopyOutputResult` | `bounded(128MiB)` | — | none | gpu-process |
 | `GpuFailed` | `bounded(1KiB)` | — | none | gpu-process |
 | `GpuInfo` | `bounded(5KiB)` | — | none | gpu-process |
+| `CaLayerParams` | `fixed` | — | — | — |
 
 ## `ToGpu`（Browser -> GPU process）
 

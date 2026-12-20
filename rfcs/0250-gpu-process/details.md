@@ -162,7 +162,7 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 
 兩個都量的：CPU 的總量一樣，畫圖用的從 Browser 移到 GPU process；動畫沒有掉 frame；VSync 的 tick 到 Viz 多約 50 µs（60 Hz 一個 frame 的 0.3%）。沒量的：從 present 到上螢幕多久、GPU 的用量、120 Hz 的螢幕、搬到 scale 不同的螢幕。
 
-2026-12-20 的看法：第 22 條說的四種情形（remote context 裡建不出 surface 或畫不出來、`CALayerHost` 顯示不出來、私有 API 不在、resize 比 thread 模式差很多且 fence 補不了）都沒有發生，B 不用做。要不要加 fence 在第 3 階段實作時定。
+2026-12-20 的看法：第 22 條說的四種情形（remote context 裡建不出 surface 或畫不出來、`CALayerHost` 顯示不出來、私有 API 不在、resize 比 thread 模式差很多且 fence 補不了）都沒有發生，B 不用做（`README.md` 的已決定的事項第 25 條）；不用 fence（第 26 條）。
 
 ### 另外三種現在就看得到的問題
 
@@ -210,8 +210,8 @@ RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的「每一份開始時�
 | 路線圖的項目 | 階段 |
 | --- | --- |
 | 畫面交給視窗，每個平台各選一種 | 3（macOS）；Linux、Windows 各自的階段 |
-| thread 模式交畫面走哪一條 | 3 |
-| GPU process 往 Browser 交 OS 的 handle | Linux 的階段（macOS 走 A：`README.md` 的已決定的事項第 25 條；第 3 階段用 fence 的話提前） |
+| thread 模式交畫面走哪一條 | 3（macOS：照舊，`README.md` 的已決定的事項第 28 條） |
+| GPU process 往 Browser 交 OS 的 handle | Linux 的階段（macOS 走 A、不用 fence：`README.md` 的已決定的事項第 25、26 條） |
 | wgpu-hal 用在哪裡、`unsafe` 放哪個 crate | Linux 的階段（macOS 走 A） |
 | VSync | 3；Linux、Windows 各自的階段 |
 | sandbox | 4（macOS）；Linux、Windows 各自的階段 |

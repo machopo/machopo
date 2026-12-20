@@ -15,8 +15,8 @@ use ipc::platform::Channel;
 use protocol::control_channel::{ChannelLink, send_over};
 use protocol::gpu_channel::{self, GpuInit, GpuOutput, ToClient, to_browser, to_gpu};
 use protocol::viz::{
-    CopyOutputRequestId, CopyOutputResult, DisplayMsg, FrameSinkClients, GpuInfo, VizHostMsg,
-    VizInit, VizMsg, VizSender, gpu_text,
+    CaContextId, CopyOutputRequestId, CopyOutputResult, DisplayMsg, FrameSinkClients, GpuInfo,
+    VizHostMsg, VizInit, VizMsg, VizSender, gpu_text,
 };
 
 use serde::de::DeserializeOwned;
@@ -72,6 +72,9 @@ pub enum GpuHostEvent {
     GpuFailed(String),
     /// The GPU Viz draws with now.
     GpuInfo(GpuInfo),
+    /// Where a GPU process draws the window's output, for the embedder to
+    /// show in the window ([`GpuHost::ca_layer_params`]).
+    CaLayerParams(CaContextId),
 }
 
 /// The Viz a host started.
@@ -102,6 +105,7 @@ pub struct GpuHost {
     copy_requests: HashMap<CopyOutputRequestId, CopyOutputCallback>,
     next_copy_request: SequenceNumber<u64>,
     gpu_info: Option<GpuInfo>,
+    ca_layer_params: Option<CaContextId>,
 }
 
 impl GpuHost {
@@ -113,6 +117,7 @@ impl GpuHost {
             copy_requests: HashMap::new(),
             next_copy_request: SequenceNumber::starting_at(1),
             gpu_info: None,
+            ca_layer_params: None,
         }
     }
 
@@ -260,7 +265,21 @@ impl GpuHost {
                 self.gpu_info = Some(info);
                 None
             }
+            GpuHostEvent::CaLayerParams(context) => {
+                self.ca_layer_params = Some(context);
+                None
+            }
         }
+    }
+
+    /// Where the GPU process draws the window's output, as it last said
+    /// (Chromium's `DisplayClient::OnDisplayReceivedCALayerParams`): what
+    /// the embedder shows in the window. `None` till it has said, and with
+    /// Viz in this process, which draws into the window itself. Whatever
+    /// it names is shown: the GPU process draws the window's every pixel
+    /// anyway.
+    pub fn ca_layer_params(&self) -> Option<CaContextId> {
+        self.ca_layer_params
     }
 
     /// The GPU Viz draws with, as it last said; `None` till it has said.
@@ -666,5 +685,19 @@ mod tests {
                 .as_deref(),
             Some("lost")
         );
+    }
+
+    /// Where the GPU process draws the window is where it last said.
+    #[test]
+    fn the_window_is_drawn_where_viz_last_said() {
+        let mut host = GpuHost::new(crossbeam_channel::unbounded().0);
+        assert_eq!(host.ca_layer_params(), None);
+        for id in [3, 4] {
+            assert_eq!(
+                host.on_event(GpuHostEvent::CaLayerParams(CaContextId(id))),
+                None
+            );
+            assert_eq!(host.ca_layer_params(), Some(CaContextId(id)));
+        }
     }
 }

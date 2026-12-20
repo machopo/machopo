@@ -840,7 +840,7 @@ fn a_new_scale_factor_paints_the_page_on_its_device_pixels() {
     // 20.5 to 61.5 device px at 2x: 21 to 62.
     let size = Size::new(800, 600);
     window.view.resize(size, 2.0);
-    window.display.resize(size);
+    window.display.resize(size, 1.0);
     let tab = window.view.web_contents().frame_sink_id();
     window.until_frame_from(tab);
     assert_ne!(window.pixel(20, y(2.0)), GREEN, "snapped at 1x");
@@ -881,7 +881,7 @@ fn a_new_scale_factor_shows_an_image_sets_image_for_it() {
     assert!(shows(&mut window, 1.0, (40, 30)), "a.png at 1x");
     let size = Size::new(800, 600);
     window.view.resize(size, 2.0);
-    window.display.resize(size);
+    window.display.resize(size, 1.0);
     let sink = tab(&window);
     window.until_frame_from(sink);
     // b.png, 20×40 at 2x: 10×20 CSS px.
@@ -893,7 +893,7 @@ fn a_new_scale_factor_shows_an_image_sets_image_for_it() {
     }
     let size = Size::new(400, 300);
     window.view.resize(size, 1.0);
-    window.display.resize(size);
+    window.display.resize(size, 1.0);
     let sink = tab(&window);
     window.until_frame_from(sink);
     assert!(shows(&mut window, 1.0, (40, 30)), "a.png again at 1x");
@@ -3140,7 +3140,7 @@ fn top_level_resize_waits_for_tab_sync_and_fills_dark_gutter_on_deadline() {
     let size_500 = Size::new(500, 400);
     window.view.resize(size_500, 1.0);
     let deferred_500 = drain_browser_only(&mut window);
-    window.display.resize(size_500);
+    window.display.resize(size_500, 1.0);
     assert!(
         window.display.has_pending_surfaces(),
         "root frame waits for tab's resized LocalSurfaceId"
@@ -3169,7 +3169,7 @@ fn top_level_resize_waits_for_tab_sync_and_fills_dark_gutter_on_deadline() {
     let size_600 = Size::new(600, 500);
     window.view.resize(size_600, 1.0);
     let _held_tab_msgs = drain_browser_only(&mut window);
-    window.display.resize(size_600);
+    window.display.resize(size_600, 1.0);
     assert!(window.display.has_pending_surfaces());
     for tick in 1..=3 {
         assert!(
@@ -3341,7 +3341,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         vec![protocol::viz::DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES],
         "exactly one root frame with 4-frame sync deadline must be submitted"
     );
-    window.display.resize(Size::new(600, 450));
+    window.display.resize(Size::new(600, 450), 1.0);
     assert!(window.display.has_pending_surfaces());
 
     // 2. While the tab's `seq_after_first` has not yet activated in Viz,
@@ -3386,7 +3386,7 @@ fn interactive_resize_coalesces_until_begin_frame_and_backpressures_tab() {
         vec![protocol::viz::DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES],
         "bounds change during resize backpressure must preserve 4-frame sync deadline"
     );
-    window.display.resize(Size::new(680, 480));
+    window.display.resize(Size::new(680, 480), 1.0);
 
     // 3. A pure chrome redraw (typing in omnibox) while backpressure is pending
     //    must still use deadline 0 so UI never stalls behind a slow tab.

@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     impl viz::DirectRenderer for CopyingRenderer {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn took_new_device(&mut self) -> bool {
             std::mem::take(&mut self.new_device)
         }

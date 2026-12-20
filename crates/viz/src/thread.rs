@@ -90,7 +90,7 @@ enum VizToGpu {
     },
     FlushSharedImages,
     ReleaseSharedImage(SharedImageId),
-    Resize(Size),
+    Resize(Size, f32),
     SetBackgroundColor(gfx::Color),
     LoseContext,
     DrawFrame {
@@ -293,8 +293,8 @@ fn run_gpu_main<R: DirectRenderer>(
             VizToGpu::ReleaseSharedImage(id) => {
                 gpu_images.remove(&id);
             }
-            VizToGpu::Resize(size) => {
-                renderer.resize(size);
+            VizToGpu::Resize(size, scale) => {
+                renderer.resize(size, scale);
             }
             VizToGpu::SetBackgroundColor(color) => {
                 renderer.set_background_color(color);
@@ -695,9 +695,9 @@ where
                         ) => {
                             core.destroy_shared_image(sink, mailbox);
                         }
-                        VizMsg::Display(DisplayMsg::Resize(size)) => {
+                        VizMsg::Display(DisplayMsg::Resize(size, scale)) => {
                             core.set_output_size(size);
-                            if to_gpu.send(VizToGpu::Resize(size)).is_err() {
+                            if to_gpu.send(VizToGpu::Resize(size, scale)).is_err() {
                                 break 'run;
                             }
                         }
@@ -972,7 +972,8 @@ mod tests {
                     }
                     VizHostMsg::CopyOutputResult(_, _)
                     | VizHostMsg::GpuFailed(_)
-                    | VizHostMsg::GpuInfo(_) => hearing.others.lock().unwrap().clone(),
+                    | VizHostMsg::GpuInfo(_)
+                    | VizHostMsg::CaLayerParams(_) => hearing.others.lock().unwrap().clone(),
                 };
                 if let Some(listener) = listener {
                     listener(msg);
@@ -1026,7 +1027,7 @@ mod tests {
     struct Renderer(Arc<AtomicU32>);
 
     impl DirectRenderer for Renderer {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
         fn lose_context(&mut self) {
             #[expect(
@@ -1042,7 +1043,7 @@ mod tests {
     struct Copying;
 
     impl DirectRenderer for Copying {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
         fn draw_frame_and_copy(
             &mut self,
@@ -1060,7 +1061,7 @@ mod tests {
     struct ShutDown(Arc<AtomicU32>);
 
     impl DirectRenderer for ShutDown {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
         fn shutdown(&mut self) {
             #[expect(
@@ -1071,11 +1072,21 @@ mod tests {
         }
     }
 
+    /// What it was resized to: the output's size and the window's scale.
+    struct Resized(Sender<(Size, f32)>);
+
+    impl DirectRenderer for Resized {
+        fn resize(&mut self, size: Size, scale: f32) {
+            self.0.send((size, scale)).unwrap();
+        }
+        fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
+    }
+
     /// Counts the shared images it makes.
     struct Making(Arc<AtomicU32>);
 
     impl DirectRenderer for Making {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
         fn create_shared_image(
             &mut self,
@@ -1291,7 +1302,7 @@ mod tests {
     }
 
     impl DirectRenderer for FirstOutOfMemory {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
         fn create_shared_image(
             &mut self,
@@ -1453,7 +1464,7 @@ mod tests {
     }
 
     impl DirectRenderer for NewDevice {
-        fn resize(&mut self, _: Size) {}
+        fn resize(&mut self, _: Size, _: f32) {}
         fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
             if std::mem::take(&mut self.lost) {
                 if self.failing {
@@ -1666,6 +1677,38 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(shut_down.load(Ordering::Relaxed), 2);
+    }
+
+    /// The window's scale reaches the renderer with the output's size, on
+    /// `CrGpuMain`.
+    #[test]
+    fn a_resize_reaches_the_renderer_with_the_windows_scale() {
+        let (resized_tx, resized) = unbounded();
+        let (tx, rx) = unbounded();
+        let thread = spawn_viz_compositor_thread(
+            rx,
+            VizInit {
+                root_frame_sink: FrameSinkId {
+                    client_id: 0,
+                    sink_id: 1,
+                },
+                shared_image_limits: Default::default(),
+            },
+            no_host(),
+            move || Ok(Resized(resized_tx)),
+        )
+        .unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::Resize(
+            Size::new(800, 600),
+            2.0,
+        )))
+        .unwrap();
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+        assert_eq!(
+            resized.try_iter().collect::<Vec<_>>(),
+            [(Size::new(800, 600), 2.0)]
+        );
     }
 
     #[test]
@@ -2144,7 +2187,7 @@ mod tests {
         }
 
         impl DirectRenderer for BlockingRenderer {
-            fn resize(&mut self, _: Size) {}
+            fn resize(&mut self, _: Size, _: f32) {}
             fn draw_frame(&mut self, frame: &AggregatedFrame<'_>) {
                 let color = frame.background_color;
                 self.drawn.lock().unwrap().push(color);
@@ -2261,7 +2304,7 @@ mod tests {
         }
 
         impl DirectRenderer for RecordingImages {
-            fn resize(&mut self, _: Size) {}
+            fn resize(&mut self, _: Size, _: f32) {}
             fn create_shared_image(
                 &mut self,
                 _: Size,
@@ -2421,7 +2464,7 @@ mod tests {
         }
 
         impl DirectRenderer for ToggleRenderer {
-            fn resize(&mut self, _: Size) {}
+            fn resize(&mut self, _: Size, _: f32) {}
             fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
                 self.drew.store(true, Ordering::Relaxed);
             }
@@ -2604,7 +2647,7 @@ mod tests {
         }
 
         impl DirectRenderer for BlockingRenderer {
-            fn resize(&mut self, _: Size) {}
+            fn resize(&mut self, _: Size, _: f32) {}
             fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
                 let _ = self.entered_tx.send(());
                 if self.block_first {
@@ -2728,7 +2771,7 @@ mod tests {
         }
 
         impl DirectRenderer for BgRenderer {
-            fn resize(&mut self, _: Size) {}
+            fn resize(&mut self, _: Size, _: f32) {}
             fn set_background_color(&mut self, color: Color) {
                 self.colors.lock().unwrap().push(color);
                 let _ = self.done_tx.send(color);
@@ -2794,7 +2837,7 @@ mod tests {
         }
 
         impl DirectRenderer for SlowRenderer {
-            fn resize(&mut self, _: Size) {}
+            fn resize(&mut self, _: Size, _: f32) {}
             fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
                 let _ = self.entered_tx.send(());
                 if self.block_first {

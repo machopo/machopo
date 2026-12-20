@@ -347,6 +347,10 @@ pub fn viz_host_event(msg: VizHostMsg) -> Option<(Option<TabId>, ContentsEvent)>
             ContentsEvent::Gpu(GpuHostEvent::GpuFailed(error.into_inner())),
         )),
         VizHostMsg::GpuInfo(info) => Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuInfo(info)))),
+        VizHostMsg::CaLayerParams(context) => Some((
+            None,
+            ContentsEvent::Gpu(GpuHostEvent::CaLayerParams(context)),
+        )),
     }
 }
 
@@ -17936,6 +17940,11 @@ mod tests {
         assert!(matches!(
             viz_host_event(VizHostMsg::GpuInfo(info.clone())),
             Some((None, ContentsEvent::Gpu(GpuHostEvent::GpuInfo(i)))) if i == info
+        ));
+        let context = protocol::viz::CaContextId(7);
+        assert!(matches!(
+            viz_host_event(VizHostMsg::CaLayerParams(context)),
+            Some((None, ContentsEvent::Gpu(GpuHostEvent::CaLayerParams(c)))) if c == context
         ));
         let browsers = FrameSinkId {
             client_id: 0,

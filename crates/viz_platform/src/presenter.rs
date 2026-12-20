@@ -294,7 +294,9 @@ pub trait PlatformPresenter: Send {
         Ok(())
     }
 
-    /// Updates the desired physical pixel size and device scale factor.
+    /// Updates the desired physical pixel size and the window's scale
+    /// (physical pixels a point of the platform's window, whatever
+    /// `--scale` says).
     /// Reconfiguration is deferred until [`Self::acquire_target`] so resize
     /// bursts coalesce into a single swapchain configure.
     fn resize(&mut self, size: Size, scale: f32);

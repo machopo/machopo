@@ -1945,7 +1945,7 @@ impl WgpuRenderer {
 }
 
 impl DirectRenderer for WgpuRenderer {
-    fn resize(&mut self, size: Size) {
+    fn resize(&mut self, size: Size, scale: f32) {
         if size.is_empty() || self.failed {
             return; // minimised; keep the old configuration
         }
@@ -1955,7 +1955,7 @@ impl DirectRenderer for WgpuRenderer {
         )]
         let output = self.output.as_mut().expect("an output");
         match output {
-            Output::Surface { presenter } => presenter.resize(size, presenter.scale()),
+            Output::Surface { presenter } => presenter.resize(size, scale),
             Output::Offscreen { texture } => {
                 if Size::new(texture.width(), texture.height()) != size {
                     self.output = Some(Output::offscreen(&self.context, size));
@@ -3663,6 +3663,61 @@ mod drawing_tests {
         }
     }
 
+    /// A window's presenter is told the window's scale with its size: a
+    /// layer drawn into in another process is sized by it.
+    #[test]
+    fn a_presenter_is_told_the_windows_scale_with_its_size() {
+        struct Told(Arc<Mutex<Vec<(Size, f32)>>>);
+        impl PlatformPresenter for Told {
+            fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>> {
+                None
+            }
+            fn configure_for_device(
+                &mut self,
+                _: &wgpu::Adapter,
+                _: &wgpu::Device,
+                _: &wgpu::Queue,
+                _: &Mutex<()>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize(&mut self, size: Size, scale: f32) {
+                self.0.lock().unwrap().push((size, scale));
+            }
+            fn set_background_color(&mut self, _: Color) {}
+            fn size(&self) -> Size {
+                Size::new(1, 1)
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+            fn format(&self) -> wgpu::TextureFormat {
+                wgpu::TextureFormat::Bgra8Unorm
+            }
+            fn supports_readback(&self) -> bool {
+                false
+            }
+            fn acquire_target(
+                &mut self,
+                _: &wgpu::Device,
+                _: &wgpu::Queue,
+                _: &Mutex<()>,
+            ) -> Result<FrameTarget, viz_platform::PresentError> {
+                Err(viz_platform::PresentError::SkipFrame)
+            }
+            fn present(&mut self, _: &wgpu::Queue, _: FrameTarget) {}
+        }
+        let _gpu = gpu();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let mut renderer =
+            WgpuRenderer::with_presenter(Box::new(Told(Arc::clone(&told))), GpuSharedImages::new())
+                .expect("an adapter");
+        renderer.resize(Size::new(800, 600), 2.0);
+        // Minimized: nothing changes.
+        renderer.resize(Size::new(0, 0), 3.0);
+        assert_eq!(*told.lock().unwrap(), [(Size::new(800, 600), 2.0)]);
+    }
+
     fn display(size: Size) -> Display<WgpuRenderer> {
         let renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).expect("an adapter");
         let mut display = Display::new(renderer, SINK);
@@ -3742,7 +3797,7 @@ mod drawing_tests {
         // As a failed configuration leaves it.
         display.renderer_mut().output = None;
         assert_eq!(display.renderer().size(), Size::default());
-        display.resize(Size::new(8, 8));
+        display.resize(Size::new(8, 8), 1.0);
         display.submit_compositor_frame(SINK, LocalSurfaceId::default(), f);
         display.request_copy_of_output(CopyOutputRequestId(1));
         display.draw_and_swap();
@@ -4395,7 +4450,7 @@ mod drawing_tests {
             LocalSurfaceId::default(),
             frame(Size::new(6, 2), SharedQuadState::default(), vec![]),
         );
-        display.resize(Size::new(6, 2));
+        display.resize(Size::new(6, 2), 1.0);
         let copy = draw(&mut display);
         assert_eq!(copy.size, Size::new(6, 2));
         assert_eq!(copy.pixels.len(), 6 * 2 * 4);

@@ -114,9 +114,9 @@ Options:
                       another's memory. Viz is threads of it too.
   --gpu-process       Viz, which draws what the tabs and the UI show, is a
                       process of its own (machopo started again with
-                      --type=gpu). Only with --remote-debugging-pipe
-                      --headless for now: a window's can't show what it
-                      draws yet.
+                      --type=gpu). On macOS; elsewhere only with
+                      --remote-debugging-pipe --headless for now: a
+                      window's can't show what it draws yet.
   --in-process-gpu    Viz is threads of machopo's own process, as
                       Chromium's switch. The default.
   --no-sandbox        A renderer process isn't put in the operating
@@ -952,12 +952,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Viz as a GPU process of its own: this executable again. A window's
-    // can't show what it draws yet, which is said rather than drawn
+    // Viz as a GPU process of its own: this executable again. Where a
+    // window can't show what it draws, that is said rather than drawn
     // another way.
     let gpu_process = match gpu_executable(
         args.gpu_process.unwrap_or(shell::GPU_PROCESS_BY_DEFAULT),
         args.pipe.as_ref().is_some_and(|pipe| pipe.headless),
+        window_shows_gpu_process,
     ) {
         Ok(gpu_process) => gpu_process,
         Err(e) => {
@@ -1041,6 +1042,7 @@ fn main() -> ExitCode {
             remote_debugging: args.remote_debugging,
             profile,
             scale: args.window_scale,
+            gpu_process,
         }),
         (Some(args_pipe), Some(pipe)) => devtools_pipe_handler::run(
             pipe,
@@ -1079,6 +1081,7 @@ fn main() -> ExitCode {
             remote_debugging: args.remote_debugging,
             profile,
             scale: args.window_scale,
+            gpu_process,
         }),
     };
     let code = match result {
@@ -1092,22 +1095,38 @@ fn main() -> ExitCode {
 }
 
 /// The executable a GPU process is started from, when Viz is one
-/// (`gpu_process`): this one, as it was started. Only a window without the
-/// platform's (`headless`) has one for now.
-fn gpu_executable(gpu_process: bool, headless: bool) -> Result<Option<PathBuf>, String> {
+/// (`gpu_process`): this one, as it was started. A window without the
+/// platform's (`headless`) always has one; the platform's, where it can
+/// show what another process draws (`window_shows`, the reason it can't).
+fn gpu_executable(
+    gpu_process: bool,
+    headless: bool,
+    window_shows: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
     if !gpu_process {
         return Ok(None);
     }
     if !headless {
-        return Err(
-            "--gpu-process: a window's GPU process can't show what it draws on this platform \
-             yet; --remote-debugging-pipe --headless runs one"
-                .into(),
-        );
+        window_shows().map_err(|e| {
+            format!(
+                "--gpu-process: {e}, so the window can't show what a GPU process draws; \
+                 --in-process-gpu draws it in machopo's own process"
+            )
+        })?;
     }
     std::env::current_exe()
         .map(Some)
         .map_err(|e| format!("--gpu-process: this executable's path: {e}"))
+}
+
+/// Whether the platform's window can show what a GPU process draws, and
+/// if not, why: macOS's, by an API of its own it may not have (Chromium's
+/// `ui::RemoteLayerAPISupported`).
+fn window_shows_gpu_process() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return viz_platform::macos::remote_layer_api_supported();
+    #[cfg(not(target_os = "macos"))]
+    Err("this platform's window can't show another process's drawing yet".to_owned())
 }
 
 /// The pipe this process was started with, for `--remote-debugging-pipe`
@@ -1305,12 +1324,22 @@ mod tests {
         assert!(help().contains("--gpu-process"));
         assert!(help().contains("--in-process-gpu"));
 
-        assert_eq!(gpu_executable(false, false), Ok(None));
-        assert_eq!(gpu_executable(false, true), Ok(None));
-        assert!(gpu_executable(true, false).is_err());
+        let shows = || Ok(());
+        let cant = || Err("no CALayerHost".to_owned());
+        let exe = Ok(Some(std::env::current_exe().unwrap()));
+        assert_eq!(gpu_executable(false, false, shows), Ok(None));
+        assert_eq!(gpu_executable(false, false, cant), Ok(None));
+        assert_eq!(gpu_executable(false, true, shows), Ok(None));
+        assert_eq!(gpu_executable(true, false, shows), exe);
+        let refused = gpu_executable(true, false, cant).unwrap_err();
+        assert!(refused.contains("no CALayerHost"), "{refused}");
+        assert!(refused.contains("--in-process-gpu"), "{refused}");
+        // Without the platform's window nothing has to show it.
+        assert_eq!(gpu_executable(true, true, cant), exe);
+        // macOS's shows it, through its private API: this one has it.
         assert_eq!(
-            gpu_executable(true, true),
-            Ok(Some(std::env::current_exe().unwrap()))
+            window_shows_gpu_process().is_ok(),
+            cfg!(target_os = "macos")
         );
     }
 
