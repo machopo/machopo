@@ -3938,6 +3938,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
     fn invalidate_children_direct(&mut self, parent: NodeRef<'gc>, down: Down<'_>) {
         let cx = self.cx;
+        let chosen_mode = if down.chosen.is_some() {
+            self.sibling_mode()
+        } else {
+            Mode::Element
+        };
         let mut siblings = Siblings::default();
         let mut next = cx.first_child(parent);
         while let Some(node) = next {
@@ -3950,7 +3955,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 .chosen
                 .is_some_and(|chosen| chosen.contains(&cx.node_id(node)))
             {
-                down.mode.max(Mode::Element)
+                down.mode.max(chosen_mode)
             } else {
                 down.mode
             };
@@ -3989,6 +3994,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                 cx.clear_style_flags(root);
                 chosen
             });
+        let chosen_mode = if down.chosen.is_some() || root_chosen.is_some() {
+            self.sibling_mode()
+        } else {
+            Mode::Element
+        };
         let mut siblings = Siblings::default();
         let mut in_flat_tree = true;
         for (node, assigned_to_none) in cx
@@ -4014,7 +4024,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         .is_none_or(|chosen| chosen.contains(&cx.node_id(node)))
                 });
             let mode = if chosen || by_root {
-                down.mode.max(Mode::Element)
+                down.mode.max(chosen_mode)
             } else {
                 down.mode
             };
@@ -4099,12 +4109,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
 
         let below_mode = if subtree {
             Mode::Subtree
-        } else if (invalidation.structural && chosen.is_none())
-            || (own
-                && self.cx.is_slot(element)
-                && self
-                    .element_indexes(element)
-                    .any(|index| !index.slotted.is_empty()))
+        } else if invalidation.structural && chosen.is_none() {
+            self.sibling_mode()
+        } else if own
+            && self.cx.is_slot(element)
+            && self
+                .element_indexes(element)
+                .any(|index| !index.slotted.is_empty())
         {
             // A `<slot>` invalidated in a shadow tree that has `::slotted()`
             // rules (e.g. `.x ~ slot::slotted(span)`) can change what

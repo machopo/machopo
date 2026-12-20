@@ -846,6 +846,58 @@ fn scope_fine_grained_invalidation_descendant_sibling_has_nth_and_rule_set() {
     });
     assert_eq!(read_ph(&mut part_page), GREEN);
     assert!(!restyled.contains(&"skip-form".to_owned()), "{restyled:?}");
+    drop(part_page);
+
+    // 6. Positional `@scope (:nth-child(2n))` still invalidates descendants
+    //    when siblings are inserted, while ordinary non-`@scope` descended
+    //    `:first-child` rules do NOT promote unrelated sibling mutations to
+    //    whole-subtree restyles.
+    let mut scope_nth_page = Page::new(
+        r#"<!DOCTYPE html>
+        <style>@scope (.row:nth-child(2n)) { .deep { z-index: 25; } }</style>
+        <div id=wrap>
+            <div class=row><span id=s0 class=deep></span></div>
+            <div class=row><span id=s1 class=deep></span></div>
+        </div>"#,
+    );
+    assert_eq!(z_index(&mut scope_nth_page, "s0"), None);
+    assert_eq!(z_index(&mut scope_nth_page, "s1"), Some(25));
+    scope_nth_page.change(|cx, document| {
+        let wrap = find(cx, document, "wrap").unwrap();
+        let first = cx.first_child(wrap).unwrap();
+        let added = cx.create_element(document, dom::QualName::html("div"));
+        cx.set_attribute(added, "class", "row");
+        cx.insert(wrap, added, Some(first));
+    });
+    assert_eq!(z_index(&mut scope_nth_page, "s0"), Some(25));
+    assert_eq!(z_index(&mut scope_nth_page, "s1"), None);
+    drop(scope_nth_page);
+
+    let mut non_scope_page = Page::new(
+        r#"<!DOCTYPE html>
+        <style>
+            nav li:first-child a { z-index: 1; }
+            .list > li:last-child { z-index: 2; }
+        </style>
+        <nav><ul><li><a id=nav-a></a></li></ul></nav>
+        <ul id=ul class=list>
+            <li id=item1><span id=keep-child></span></li>
+        </ul>"#,
+    );
+    assert_eq!(z_index(&mut non_scope_page, "item1"), Some(2));
+    let restyled = non_scope_page.change(|cx, document| {
+        let ul = find(cx, document, "ul").unwrap();
+        let added = cx.create_element(document, dom::QualName::html("li"));
+        cx.set_attribute(added, "id", "item2");
+        let _ = cx.append_child(ul, added);
+    });
+    assert_eq!(z_index(&mut non_scope_page, "item1"), None);
+    assert_eq!(z_index(&mut non_scope_page, "item2"), Some(2));
+    assert!(restyled.contains(&"item1".to_owned()), "{restyled:?}");
+    assert!(
+        !restyled.contains(&"keep-child".to_owned()),
+        "non-@scope descended :first-child must not upgrade sibling invalidation to Mode::Subtree: {restyled:?}"
+    );
 }
 
 #[test]

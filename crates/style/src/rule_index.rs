@@ -560,10 +560,16 @@ impl Features {
     /// of them, a selector inside another's pseudo-class), and its
     /// combinators.
     fn add(&mut self, selector: &Selector<Impl>, outer: bool) {
-        self.add_with_depth(selector, outer, false);
+        self.add_with_depth(selector, outer, false, false);
     }
 
-    fn add_with_depth(&mut self, selector: &Selector<Impl>, outer: bool, outer_descended: bool) {
+    fn add_with_depth(
+        &mut self,
+        selector: &Selector<Impl>,
+        outer: bool,
+        outer_descended: bool,
+        in_scope_prelude: bool,
+    ) {
         let mut left = outer;
         let mut descended = outer_descended;
         for component in selector.iter_raw_match_order() {
@@ -613,7 +619,9 @@ impl Features {
                         .extend(crate::invalidation::pseudo_class_attributes(class));
                 }
                 Component::Nth(data) if descended => {
-                    self.sibling_then_descendant = true;
+                    if in_scope_prelude {
+                        self.sibling_then_descendant = true;
+                    }
                     self.ancestor_positional = true;
                     if data.ty.is_of_type() {
                         self.ancestor_sibling_or_type = true;
@@ -621,19 +629,21 @@ impl Features {
                 }
                 Component::Negation(list) | Component::Is(list) | Component::Where(list) => {
                     for selector in list.slice() {
-                        self.add_with_depth(selector, true, descended);
+                        self.add_with_depth(selector, true, descended, in_scope_prelude);
                     }
                 }
                 Component::NthOf(data) => {
-                    self.sibling = true;
-                    self.later_siblings = true;
-                    if descended {
+                    if in_scope_prelude {
+                        self.sibling = true;
+                        self.later_siblings = true;
                         self.sibling_then_descendant = true;
+                    }
+                    if descended {
                         self.ancestor_positional = true;
                         self.ancestor_sibling_or_type = true;
                     }
                     for selector in data.selectors() {
-                        self.add_with_depth(selector, true, descended);
+                        self.add_with_depth(selector, true, descended, in_scope_prelude);
                     }
                 }
                 Component::Has(_) => self.has = true,
@@ -1087,7 +1097,7 @@ impl RuleIndex {
                     .flatten()
                 {
                     for sel in list.slice() {
-                        index.features.add_with_depth(sel, true, true);
+                        index.features.add_with_depth(sel, true, true, true);
                         match crate::invalidation::SiblingReach::of(sel).0 {
                             Some(run) => index.features.reach = index.features.reach.max(run),
                             None => index.features.reach_any = true,
