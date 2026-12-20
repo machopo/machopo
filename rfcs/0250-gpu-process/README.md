@@ -1,0 +1,263 @@
+# RFC 0250：GPU process
+
+- 開始日期：2026-12-20
+- 狀態：🚧 已排程：2026-12-20（已決定的事項第 1 到 7 條）
+- 路線圖：RFC 0245 的 G2（`../0245-gpu-process-roadmap/roadmap.md`）
+- 細節：`details.md`
+- 進度和驗收：`progress.md`
+
+## 摘要
+
+[RFC 0245](../0245-gpu-process-roadmap/README.md) 路線圖的 G2。Viz 的兩條 thread（`VizCompositorThread`、`CrGpuMain`）搬進自己的 process：Browser 啟動它（`--type=gpu`）、經過一條特權的通道跟它講話，每個 renderer 經過 Browser 牽的一條通道直接把 frame 交給它（[RFC 0246](../0246-channels-between-children/README.md) 的 channel end）。GPU 的驅動當掉或卡住時結束的是 GPU process，Browser 和分頁都活著，重開之後畫面回來。
+
+兩份前置都做完了：[RFC 0247](../0247-viz-process-boundary/README.md)（G1）把 Browser 和 Viz 之間的東西都變成能序列化的訊息，只剩 client 的端點；RFC 0246（C）讓 host 把一條通道的兩端交給它的兩個 child。這份把訊息接到通道上，加上只有真的拆了 process 才有的事：畫面怎麼交給視窗、VSync 在哪個 process、sandbox、當掉和卡住。
+
+**先在 macOS 上整條做完，Linux 和 Windows 之後各自分段**（已決定的事項第 1 條）：thread 模式一直留著（RFC 0245 第 4 條），還沒做的平台照舊用它。三個平台都做完才是路線圖的 M1。
+
+## 動機
+
+現況（`details.md` 的「現在的樣子」）：
+
+- Viz 是 Browser 的 process 裡的兩條 thread，由 `browser::GpuHost` 照 `GpuLauncher` 啟動；launcher 只有 `InProcess` 一種，帶一個建 `WgpuRenderer` 的 closure 和一個 VSync 的物件。
+- Browser 給 Viz 的（`VizMsg`）、Viz 給 Browser 的（`VizHostMsg`）、Viz 給 client 的（`CompositorFrameSinkClientMsg`）都是能序列化的值；`RegisterFrameSinkId` 帶的 client 的端點（`FrameSinkClient`）還是同一個 process 的物件。
+- renderer 的 frame（`CompositorFrameSinkMsg`）寫進它和 Browser 的控制通道，Browser 的 IO thread 照 `SinkAuth` 檢查之後搬進 Viz 的佇列。tile 的像素寫在 Browser 給的共用記憶體裡。
+- 驅動當掉（segfault）、或 GPU 的記憶體用完而驅動不回報時，Browser 跟著結束。
+
+目標：
+
+1. Viz 和 GPU 跑在自己的 process 裡，功能和 thread 模式一樣（同樣的情境、reftest、WPT 都過）。
+2. renderer 的 frame 和 `BeginFrame` 不經過 Browser：renderer 和 GPU process 之間有一條直連的通道，GPU process 是能附 handle 的一端。
+3. GPU process 當掉或卡住時 Browser 和分頁都活著，重開之後畫面回來；短時間當掉太多次時退回 thread 模式。
+4. Browser 不信任 GPU process 送來的位元組（RFC 0245 第 5 條）：收它訊息的程式檢查、有上限、不 panic。
+5. GPU process 在 sandbox 裡（比 renderer 鬆：它要跟驅動講話）。
+6. 三種執行的組合都留著（RFC 0245 第 4 條）：全 thread（`--single-process`）、renderer 是 process 而 GPU 是 thread、兩者都是 process。
+
+**不在範圍內**：
+
+- OS buffer 的 shared image、多層的 OS layer、overlay（路線圖的 L）。這份的每個平台還是一層內容；交畫面要用到 OS 的 buffer 時（`details.md` 的「畫面交給視窗」），只做交那一張畫面要的，不做成 shared image 的一種。
+- GPU raster、WebGPU、WebGL、video（RFC 0245 第 2 條）。
+- 「renderer 是 thread、GPU 是 process」的組合（RFC 0245 第 4 條）。
+- Linux 和 Windows 的交畫面和 sandbox 的實作：這份寫下每個平台打算怎麼做，實作在它們各自的階段，開始時再定（已決定的事項第 1 條）。
+
+要解決的 `docs/limitations.md` 裡的限制（做完的平台上）：
+
+- 「renderer 還能讓 Browser 結束的地方」裡 Viz 和 GPU 在 Browser 的 process 裡的那一段：驅動自己當掉、記憶體用完時不回報，Browser 跟著結束。
+- 一個 client 的 render pass 的面積上限、shared image 合計滿了時的行為，理由寫的是「machopo 的 GPU 在 Browser 裡」的兩條：做完之後重看要不要放寬，不在這份改。
+
+## 設計概要
+
+給使用 machopo 的人：
+
+- 做完的平台上，`machopo` 啟動時多一個 process（`machopo --type=gpu`）。畫面、截圖、DevTools 看到的都和現在一樣。
+- GPU process 當掉時視窗還在，內容空白一下、重畫回來。連續當掉太多次時 machopo 改在自己的 process 裡畫（現在的 thread 模式），不再重開。
+- 兩個開關並存、互斥（已決定的事項第 2 條）：`--gpu-process` 啟動 GPU process，`--in-process-gpu`（Chromium 的名字）把 GPU 留在 Browser 的 process 裡；都沒給時是那個平台的預設，`--help` 標哪一個是預設。
+- `--single-process` 照舊是全部在一個 process 裡，GPU 也是；它和 `--gpu-process` 一起給是錯誤。
+- 做的期間預設不變（thread 模式）；一個平台的最後一段做完才把那個平台的預設換成 GPU process。還沒做完的平台上開真的視窗又給 `--gpu-process` 時，machopo 印一行說這個平台還沒有、以 2 結束。
+
+給之後改這部分程式的人：
+
+```
+Browser ──（特權的通道，Browser 是 host）──► GPU process
+   │  VizMsg：登記 sink、它屬於誰、可以嵌誰、截圖、視窗的大小……
+   │  Browser 自己的 UI 的 frame
+   ◄── VizHostMsg：第一個 frame、hit test、截圖的結果、壞訊息、GPU 的資訊
+   │
+   └─ 牽線：channel end 各一端
+        renderer ──（直連，GPU process 能附 handle）──► GPU process
+           CompositorFrameSinkMsg：frame、shared image（像素在 GPU process 給的 region 裡）
+           ◄── CompositorFrameSinkClientMsg：BeginFrame、像素還回來、context lost
+```
+
+- `GpuLauncher` 多一種「自己的 process」。`GpuHost` 照它啟動 child、拿到通道，之後往 Viz 的那條路寫進通道而不是佇列；用它的地方（分頁、`BrowserWindow`、automation）不用知道是哪一種。
+- client 的端點（`FrameSinkClient`）在 process 模式下不是物件：GPU process 照 sink 屬於哪個 process，把給 client 的訊息寫進它和那個 process 的通道（renderer 的直連通道，或 Browser 自己的 UI 用的特權通道）。
+- frame 的檢查（現在 Browser 的 `SinkAuth`）搬到 GPU process：Browser 告訴它每個 sink 屬於哪個 process、可以嵌誰，GPU process 照這些檢查 renderer 直接送來的 frame，不合的告訴 Browser（`VizHostMsg::BadMessage`），Browser 結束那個 renderer。
+- GPU process 結束時（通道說對方不在了），`GpuHost` 重開一個、重新登記每個 sink、給每個 renderer 新的 channel end；renderer 那一側走現有的 context lost（忘掉所有 shared image、重畫、重送）。
+
+## 詳細設計
+
+大意在這裡，依據的事實和選項的比較在 `details.md`。標「看法」的還沒確認，是那個階段開始時要定的（「待決定」）。
+
+### process 和啟動
+
+- `shell` 的 `main` 多認一種 `--type=gpu`（現在在一處分派 `renderer` 和測 sandbox 用的那一種），進 `shell::gpu_main`（Chromium 的 `GpuMain`）：進 sandbox、拿通道、收第一則訊息 `VizInit`、開 Viz 的兩條 thread 和一條 IO thread。
+- 啟動 child 用 G1 做好的 `browser::child_process_launcher` 和 `ChildProcess`（command、sandbox、環境變數）。
+- GPU process 裡收訊息、把它們交給 Viz 的那一層放在 `viz` 的新模組（Chromium 的 `VizMainImpl`，也在 viz 自己的目錄裡），`shell::gpu_main` 只拿繼承來的通道、呼叫它、把結果變成結束碼，和 `shell::renderer_main` 呼叫 `renderer` 的 `run_child_process` 同一種放法；通道上哪個目的地收哪種訊息定在 `protocol` 的新模組（已決定的事項第 3 條）。
+- GPU process 裡的 thread：一條 IO thread 讀通道、解碼、檢查、丟進 Viz 的佇列；`VizCompositorThread` 和 `CrGpuMain` 照現在，要說的自己直接寫進通道（`ipc` 的 `Link` 任何 thread 都能送，傳輸收得下就當場寫）。
+- thread 模式不變：訊息照舊是搬的、不序列化（RFC 0247 的做法）。
+
+### Browser 和 GPU process 之間（特權的通道）
+
+- Browser 是 host、能附 handle 的一端；GPU process 是不能附的一端，它送的每個位元組被當成惡意的（`ipc` 現在對 renderer 的做法，RFC 0245 第 5 條）。
+- Browser 送：`VizInit`（第一則）、`VizMsg`（含 `DisplayMsg`）、Browser 自己的 UI 的 `CompositorFrameSinkMsg`。它的 tile 的像素放在 Browser 建的 region 裡（建的一端寫、對方只能讀的那一種，現在就有）。
+- **往 Viz 的路是一個型別**（已決定的事項第 5 條）：現在 `browser` 和 `shell` 直接拿著佇列的送端（`Sender<VizMsg>`）；改成 `protocol` 裡的一個型別，裡面是佇列（thread 模式）或通道（process 模式），和 `CompositorFrameSinkSender` 同一種寫法。送的 thread 直接寫，不經過轉送的 thread。
+- GPU process 送：`VizHostMsg`、給 Browser 自己的 UI 的 `CompositorFrameSinkClientMsg`。先到 Browser 的 IO thread，在那裡解碼、檢查長度，再呼叫 thread 模式下 Viz 用的同一條路（丟到 UI thread 交給現有的 `browser::viz_host_event`）；`GpuHost` 和分頁的表照舊只在 UI thread 上用，要查表才知道的（sink 還在不在、截圖的號碼有沒有人等）在 UI thread 上照現在的規則：不認得的丟掉。
+- **往 Browser 的訊息都有編譯時的長度上限**（`MaxWireLen`；已決定的事項第 4 條）：hit test 的清單用 Viz 現有的上限、字串改成有上限的（GPU process 送之前截短）、截圖的像素是有上限的 `BigBuffer`，上限是一則訊息放得下的（約 128 MiB）。Browser 給 GPU process 寫的 region 額度是 128 MiB，所以截圖平常寫在 region 裡，沒有空的才放在訊息裡。比上限大的畫面回「沒有結果」，兩種模式都是。
+- Browser 收 GPU process 訊息的程式在 `browser`，本來就開著「不 panic」的 lint；`browser` 的 fuzzer 多一個入口。
+
+### renderer 和 GPU process 之間（直連）
+
+- Browser 對兩個 child 的通道都能附 handle，用 `Link::channel_ends` 建一對：能附的一端給 GPU process，另一端給 renderer。一個 renderer process 一條，訊息帶 sink 的號碼當目的地（RFC 0247 已決定的事項第 1 條的理由：一對 process 一條通道）。
+- renderer 的 IO thread 多服務一條通道（`IoLoop` 本來就能服務很多條）。`CompositorFrameSinkMsg` 改寫進這一條；`BeginFrame`、像素還回來、context lost 從這一條來。
+- tile 的像素：GPU process 是這條通道上建 region 的一端，給 renderer 寫（和現在 Browser 給的一樣，只是換了誰給）。
+- **sink 屬於誰由 Browser 說**：Browser 經過特權的通道告訴 GPU process 每個 sink 屬於哪個 process、可以嵌誰、什麼時候退休（現在 `SinkAuth` 記的那些）。GPU process 照它檢查；不合的是壞訊息，告訴 Browser，由 Browser 結束那個 renderer（GPU process 自己不能結束別的 process）。
+- **兩條通道之間沒有先後**（RFC 0246 的「缺點」）：Browser 先告訴 GPU process「這個 sink 是那個 renderer 的」、再告訴 renderer，但 GPU process 的 IO thread 可能先讀到 renderer 的 frame。規則是第 2 階段要定的（看法：GPU process 每次醒來先讀完 Browser 的通道、再讀 renderer 的；`details.md` 的「兩條通道的先後」）。
+- 拿到那條通道的時機：renderer 啟動時 Browser 就牽好，還是跟著第一個 sink。第 2 階段定。
+
+### 畫面交給視窗
+
+現在 Browser 在 UI thread 上從視窗建 presenter，交給 Viz 的 thread。GPU process 沒有視窗。每個平台打算走的路（Linux 和 Windows 的在它們的階段再確認）：
+
+| 平台 | 打算怎麼做 | 誰這樣做 |
+| --- | --- | --- |
+| macOS | 第 3 階段開始時用原型定，兩條路：(A) GPU process 自己建 `CAMetalLayer`，放進遠端的 `CAContext`，把號碼交給 Browser，Browser 用 `CALayerHost` 掛上（私有 API）；(B) GPU process 畫進 IOSurface，交給 Browser，Browser 設成 layer 的內容（公開的 API，要 wgpu-hal，IOSurface 要過 process） | A：Chromium、WebKit；B：Firefox |
+| Windows | GPU process 擁有一個子視窗和 DirectComposition 的樹，Browser 把子視窗改掛到自己的視窗下 | Chromium、Firefox |
+| Wayland | 只有 Browser 連 compositor；GPU process 畫進 dmabuf，交給 Browser，Browser 掛到 subsurface | Chromium、Firefox |
+| X11 | GPU process 自己連 X server，拿 Browser 給的視窗編號建 surface | Chromium、Firefox |
+
+- macOS 的 B 和 Wayland 都要「GPU process 往 Browser 交 OS 的 handle」，這是 RFC 0246 沒做的方向（它的已決定的事項第 2 條）：`ipc` 要再改一次，動到 I4。macOS 選 A 的話這件事留到 Linux 的階段。
+- macOS 的兩條路的比較和原型要回答的問題在 `details.md` 的「macOS 的交畫面」。
+- thread 模式交畫面照現在的路（直接用視窗的 surface）；process 模式和它是不是同一條，跟著上面的選擇（A 是同一種 layer、換了放的地方；B 是兩條路並存，Firefox 就是這樣）。
+- 沒有平台視窗的模式（情境、WPT、headless）不交畫面：GPU process 畫進自己的 texture，截圖經過 `CopyOutput` 回來。這條路不分平台，第 1、2 階段靠它。
+
+### VSync
+
+- 沒有平台視窗時是軟體的計時器，在 GPU process 裡建。
+- 視窗的 VSync 現在從視窗建（macOS 是 UI thread 上從 `NSView` 建的 `CADisplayLink`，交給自己的 thread）。process 模式下兩條路：留在 Browser、每個 tick 送一則給 GPU process；或 GPU process 自己從螢幕的編號建，Browser 告訴它視窗在哪個螢幕。每個平台在它交畫面的那個階段定。
+
+### sandbox
+
+- GPU process 的 sandbox 是 `shell` 裡另一份清單（`renderer_sandbox` 的對應），機制照舊是 `sunaba` 的。比 renderer 鬆：要放行驅動要的東西。
+- macOS：Metal 要的 IOKit client 和編譯 shader 的服務；交畫面選 A 的話加上 render server。清單用 probe 一項一項試出來（現在 renderer 的 sandbox 就是這樣測的）。
+- 什麼時候進 sandbox（建 device 之前或之後）、`sunaba` 要不要加東西，是 sandbox 那個階段要定的。
+- `--no-sandbox` 對 GPU process 也有作用。
+
+### 當掉、卡住、重開
+
+- 偵測：通道說對方不在了，或 child 結束。卡住用期限（Browser 等一則回答等太久）或 GPU process 自己的 watchdog thread，選哪一種是那個階段要定的。
+- 重開：`GpuHost` 啟動新的 GPU process、送 `VizInit`、重新登記每個 sink（Browser 知道每個分頁的 sink）、給每個 renderer 新的 channel end。renderer 和 Browser 自己的 UI 走現有的 context lost。等著的截圖拿到「沒有結果」（現在 Viz 不在時就是這樣）。
+- 次數和退路：短時間當掉太多次時退回 thread 模式，這次啟動不再開 GPU process。次數和「多久算穩定」參考三家（`details.md`），那個階段定。
+- 現在 device lost 時 `CrGpuMain` 在原地重建三次、都失敗時 machopo 以 1 結束；process 模式下「重建不了」改成結束 GPU process、照上面的規則重開。
+- `about:gpucrash` 現在是 device lost；多一個真的結束 GPU process 的（看法：加，測試要用）。
+
+### 記憶體的額度
+
+- shared image 的上限照舊由 Browser 算、放在 `VizInit` 裡（`browser::gpu_memory`）；GPU process 照它擋。
+- GPU process 用完記憶體而當掉時就是「當掉」的那條路。現在因為「GPU 在 Browser 裡」而設的上限（`docs/limitations.md` 的兩條）不在這份改。
+
+### 測試
+
+- **不分平台的**（沒有平台視窗的模式）：
+  - `browser` 的整合測試：啟動真的 GPU process（測試把自己的執行檔再跑一次），登記 sink、送 frame、`CopyOutput` 看像素；GPU process 被 kill 之後重開、畫面回來；壞訊息的每一種（GPU process 送給 Browser 的、renderer 送給 GPU process 的）。
+  - 現有的情境、reftest、WPT 在 process 模式下再跑（`test.py` 的 `--gpu-process`，它設 `MACHOPO_GPU_PROCESS`）：結果要和 thread 模式一樣。這一輪就是「每則訊息都真的序列化」的那一輪，thread 模式不另外加序列化的開關（已決定的事項第 6 條）。CI 每天跑的要不要兩種模式都跑，是預設換過來時要定的。
+  - 每個 Browser 一個 GPU process，測試也是（已決定的事項第 7 條）：`cargo test` 裡在測試的 process 內開 browser 的測試照舊是 thread 模式、共用那個 process 的 device；只有專門測 GPU process 的和設了 `MACHOPO_GPU_PROCESS=1` 的整輪才啟動。
+  - `sanity.py boundary`：`protocol::viz` 剩下的那一項例外（`FrameSinkClient`）在 process 模式不用之後怎麼寫。
+  - `browser` 的 fuzzer 加上 GPU process 給 Browser 的訊息；GPU process 收 renderer 訊息的那一層也要有（`viz` 本來就開著「不 panic」的 lint）。
+- **每個平台的**：真視窗的情境（`test.py scenarios --window`）在 process 模式下跑；sandbox 的 probe；resize 時畫面跟不跟得上只能看（`docs/test-gaps.md` 的「只做過手動確認」）。
+- **mutation test**：每個階段新的檢查。
+- **量測**：`bench.py` 裡和 frame 有關的（`docs/hot-paths.md` 的「畫面」那條路：幾則訊息、經過哪幾條 thread）在兩種模式下比；process 模式下每個 frame 少經過 Browser 的 IO thread 一次、多一次序列化。
+
+### 分階段
+
+macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只定那一階段的事。做的期間預設是 thread 模式，所以每個階段做完可以先 merge。
+
+1. **GPU process 起得來**（不分平台的程式，沒有平台視窗）：`--type=gpu`、`GpuLauncher` 的第二種、特權的通道接上 `VizInit`、`VizMsg`、`VizHostMsg`；client 只有 Browser 這一側的（Browser 自己的 UI、測試的 client）。renderer 是自己的 process 時還不能用。
+2. **renderer 直連**（不分平台的程式）：channel end、`SinkAuth` 搬到 GPU process、tile 的 region 由 GPU process 給、兩條通道的先後。做完之後沒有平台視窗的模式在 process 模式下整個能用：情境和 WPT 可以用開關跑。
+3. **macOS 的視窗**：交畫面（先做原型、定 A 或 B）和 VSync。
+4. **macOS 的 sandbox**。
+5. **當掉、卡住、重開、退回 thread 模式**；`about:gpucrash`；macOS 的預設換成 GPU process。
+
+之後各自的機器上做，開始時再排細的：
+
+6. **Linux**：第 1、2、5 階段的程式在 Linux 上跑過；Wayland 和 X11 的交畫面（Wayland 要 `ipc` 的 child 往 host 交 handle，如果 macOS 沒有先做）、VSync、sandbox；預設換過來。
+7. **Windows**：同上，交畫面是子視窗。
+
+第 3 到 5 階段的順序可以在第 2 階段做完時重排（例如重開先於 sandbox）。
+
+## 缺點
+
+- **多一個 process、每個 frame 多一次序列化**：thread 模式下訊息是搬的。
+- **兩條路一直維護**（RFC 0245 第 4 條已經接受）：thread 模式不序列化，「過得了 process」的錯只在 process 模式看得到；測試要兩種都跑才守得住。
+- **一個 renderer 有兩條通道，之間沒有先後**：sink 的登記和 frame、分頁的大小和 frame 這些原本靠同一條通道的順序的，要逐一看。
+- **macOS 先做，介面只對著一個平台驗證**：Windows 的子視窗、Wayland 的 dmabuf、X11 的直連和 macOS 都不同，交畫面的介面到了那個平台可能要回頭改。用「先在紙上定每個平台的做法」降低，不能消除。
+- **平台各自預設不同的一段時間**：macOS 是 GPU process、另外兩個平台是 thread 模式，行為（當掉時怎麼樣）不一樣，`docs/limitations.md` 要照平台寫。
+- **macOS 的交畫面兩條路各有代價**：私有 API，或 wgpu-hal 的 `unsafe` 加上 `ipc` 再改一次。
+- **比一則訊息大的畫面截不了圖**（約 3,350 萬像素以上，比 8K 的螢幕大），thread 模式也跟著有這個上限（已決定的事項第 4 條）。
+- **process 模式的測試整輪比較慢**：每個 browser 多啟動一個 process、多建一個 device（約 180 ms）。
+
+## 理由和其他做法
+
+- **三個平台一起做**（每個階段三個平台都做完才往下）。不選（已決定的事項第 1 條）：每個階段都要等另外兩台機器，最大的一份 RFC 會拖很久；thread 模式留著，沒做的平台不會壞。
+- **不分平台的部分先在三個平台都做完，再做每個平台的視窗**。不選：macOS 上要等到最後才看得到真的視窗，交畫面是風險最大的一段，應該早一點碰到。折衷是 Linux 和 Windows 開始時先跑第 1、2、5 階段的測試。
+- **第 1 階段就讓 renderer 的 frame 經過 Browser 轉送給 GPU process**（先不直連）。不選：tile 的像素在 renderer 和 Browser 之間的 region 裡，轉送要多一條 renderer 寫、GPU process 讀的通道（lane），第 2 階段就丟掉。
+- **frame 的檢查留在 Browser、GPU process 只收檢查過的**：等於不直連，RFC 0245 第 3 條已經不選。
+- **不做**：驅動的問題照樣帶走 Browser；WebGL、WebGPU、GPU raster 做的時候 renderer 送來的指令直接在 Browser 的 process 裡執行。
+
+## 先例
+
+RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼（2026-12-19），這裡只列和這份的選擇有關的；這份照做的那幾條，各階段開始時再讀一次。
+
+- **Chromium**：`GpuProcessHost` 啟動 GPU process，`--in-process-gpu` 和 `--single-process` 時同一份程式跑成 thread、不進 sandbox、不能重開。renderer 向 Browser 要通道（`EstablishGpuChannel`），frame sink 由 Browser 經過特權的介面替 renderer 建，`FrameSinkId` 由 Browser 決定。重開最多 3 次、每 5 分鐘寬恕一次；卡住由 GPU process 自己的 watchdog thread 結束。照做：Browser 牽線、sink 由 Browser 說、thread 和 process 同一份程式。
+- **Firefox**：UI process 替每個 content process 建 endpoint、一端送給 GPU process；in-process 時直接拿視窗的 surface，GPU process 時走遠端的 layer，兩條交畫面的路並存。重開 6 次，畫過 10 個 frame 而且活過 30 秒才算穩定；最後的退路是關掉 GPU process、改在 parent 裡跑。照做：退回同一個 process 的退路。
+- **WebKit**：GPU process 的壞訊息由 UI process 結束它；client 等 15 秒沒回答就請 UI process 結束 GPU process。
+
+## 已決定的事項
+
+2026-12-20 確認：
+
+1. **先在 macOS 上整條做完，Linux 和 Windows 之後各自分段**：macOS 上依序做不分平台的部分（啟動、特權的通道、renderer 直連、重開）和 macOS 自己的（交畫面、VSync、sandbox），做完時 macOS 的預設是 GPU process；Linux 和 Windows 各自在那個平台的機器上做，開始時先跑不分平台的部分的測試，再做它自己的交畫面和 sandbox。thread 模式一直留著（RFC 0245 第 4 條），沒做的平台照舊用它。每個平台打算怎麼交畫面先寫在這份裡（「畫面交給視窗」的表），實作時再確認。不選三個平台一起做：每個階段都要等另外兩台機器。不選先在三個平台做完不分平台的部分：macOS 上最晚才碰到風險最大的交畫面。代價：交畫面的介面只對著 macOS 驗證過，之後可能回頭改；CI 只跑 Linux，不分平台的部分在 macOS 上寫完、merge 之前要有人在 Linux 上拉 branch 跑一次；有一段時間三個平台的預設不同。
+
+2. **兩個開關並存、互斥：`--gpu-process` 和 `--in-process-gpu`**，照 renderer 的 `--process-per-tab` 和 `--single-process` 的寫法；都沒給時是那個平台的預設（做的期間是 thread 模式，一個平台的最後一段做完換成 GPU process），`--help` 標哪一個是預設。`--single-process` 時 GPU 一定是 thread（RFC 0245 第 4 條不做「renderer 是 thread、GPU 是 process」），和 `--gpu-process` 一起給是錯誤。還沒做完的平台上開真的視窗又給 `--gpu-process` 時印一行、以 2 結束，不安靜地退回 thread 模式。測試：`test.py` 加同名的兩個選項，設環境變數 `MACHOPO_GPU_PROCESS`（`1` 或 `0`），沒設照那個平台的預設。不選「做的期間只有 `--gpu-process`、預設換過來時改成 `--in-process-gpu`」：換的那天用到開關的測試和文件都要改。不選 `--gpu=process|thread`：和 Chromium、和 renderer 的開關都不同。代價：`--gpu-process` 是 Chromium 沒有的開關（像現在的 `--process-per-tab`）。
+
+3. **GPU process 裡收訊息的那一層放在 `viz` 的新模組**（Chromium 的 `VizMainImpl`），`shell::gpu_main`（Chromium 的 `GpuMain`）只拿通道、呼叫它；通道的目的地定在 `protocol` 的新模組。和 renderer 同一種放法（`renderer` 的 `run_child_process`、`shell::renderer_main`、`protocol::control_channel`）；`viz` 本來就開著「不 panic」的 lint，第 2 階段收 renderer 的 frame 的程式直接受它管；`browser` 和 GPU process 都依賴 `viz`，frame 的檢查之後放在兩種模式都用得到的地方。不選放在 `shell`：邏輯在 embedder 裡，`shell` 的「不 panic」只開在四個檔案，它的測試 binary 最重。不選新的 crate：多一個 crate 和它與 `viz` 之間的一層介面，現在還不知道介面長什麼樣。代價：`viz` 多依賴 `ipc`，而且再變大；新模組長大到值得拆時再拆成 crate。
+
+4. **GPU process 給 Browser 的訊息都有編譯時的長度上限；截圖的像素是有上限的 `BigBuffer`，放不下一則訊息的回「沒有結果」**。`VizHostMsg` 和 `VizInit`、`VizMsg` 都 derive `MaxWireLen`：hit test 的清單用 Viz 現有的上限（4,096 項）當型別的上限，`GpuFailed` 和 `GpuInfo` 的字串改成有上限的字串、GPU process 送之前截短，Browser 收到超過的是壞訊息。截圖的上限是一則訊息放得下的（約 128 MiB，3,350 萬像素；8K 的螢幕 7680×4320 放得下，畫面最大的 8192×8192 放不下）；Browser 給 GPU process 寫的 region 額度設 128 MiB，所以平常寫在 region 裡，沒有空的才放在訊息裡。超過的在 Viz 做截圖的地方就回「沒有結果」，thread 模式也是：兩種模式行為一樣。不選只走 region（`RegionBuffer`，不複製、可以到 256 MiB）：沒有空的 region 時要等或失敗，Browser 要在要求截圖時先備好一塊，多一段流程；量測看得到截圖的複製時再考慮（「之後的可能」）。不選 Browser 用 getter 拉：結果變成一條要收集的管道，`GpuHost` 多一個等的狀態。代價：比 8K 大的視窗截不了圖，thread 模式也是，記進 `docs/limitations.md`。
+
+5. **Browser 這一側：進來的在 IO thread 解碼、檢查長度，再丟到 UI thread；出去的包成一個型別，送的 thread 直接寫進通道**。進來的呼叫 thread 模式下 Viz 用的同一條路（丟到 UI thread、`browser::viz_host_event` 分給分頁或 `GpuHost`），表照舊只在 UI thread 上用、不加鎖；要查表的檢查留在 UI thread，不認得的 sink 或號碼丟掉、不算壞訊息（sink 可能剛被收掉）。出去的：`Sender<VizMsg>` 換成 `protocol` 裡的一個型別（佇列或通道），和 `CompositorFrameSinkSender` 同一種寫法，`browser` 和 `shell` 用到的地方（寫這份時 45 處）換型別。不選「佇列不動、Browser 多一條從佇列讀、寫進通道的 thread」：每則訊息多一次 thread 的切換（Browser 自己的 UI 的每個 frame 都是）；中間多一個沒有上限的佇列，一個不讀訊息的 GPU process 被它藏住（通道自己的佇列有上限，滿了就算對方不讀）。代價：GPU process 重開之後拿著舊的送端的人要換新的，怎麼換是第 5 階段要定的。
+
+6. **thread 模式不加測試用的序列化開關**（RFC 0247 已決定的事項第 5 條不變）：要驗證序列化就用 `--gpu-process` 跑，那一輪每則訊息都真的過 process。不選加開關：它是重複的一條只有測試走的路，多抓到的只有「還沒做完的平台上真視窗的情境」，而那些情境在做完的平台上會用 process 模式跑到；它也抓不到真的拆開才有的錯（兩條通道之間沒有先後）。不選 thread 模式一律序列化：thread 模式在還沒做完的平台上是每個 frame 都走的路；三個平台的預設都是 GPU process 之後再看（「之後的可能」）。代價：第 1 階段做完時 renderer 的 frame 還沒有一條會序列化的路（等第 2 階段的直連），這段用 `browser` 的整合測試補（測試的 client 送真的 frame 給真的 GPU process、截圖看像素）。
+
+7. **每個 Browser 一個 GPU process，測試也是；`cargo test` 裡在測試的 process 內開 browser 的測試照舊是 thread 模式**。只有專門測 GPU process 的測試（把測試自己的執行檔再跑一次當 GPU process，`browser` 測 renderer process 現在的做法）和設了 `MACHOPO_GPU_PROCESS=1` 的整輪才啟動。測到的就是正式的結構；`about:gpucrash` 這類測試只影響自己的 GPU process。WPT 和 reftest 在 process 模式下同時跑的數目照現有的規則（只有 CPU 的 adapter 時降）。不選測試的 process 裡共用一個 GPU process：它要同時服務好幾個 Browser，正式執行沒有這種結構，一個測試讓它當掉其他的一起受影響。不選現在就加同時啟動數的上限：還不知道需不需要，第 2 階段做完、整輪跑得起來時量一次，太慢或不穩再加。代價：process 模式的整輪比較慢（每個 browser 多一次啟動和約 180 ms 的 device），同時跑的 process 數大約加倍；差多少量了記進 `progress.md`。
+
+繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
+
+## 待決定
+
+每個階段開始時定那一階段的。先記下來的（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 和 RFC 0247 的 `../0247-viz-process-boundary/README.md` 的「之後的可能」列的，加上寫這份時看到的）：
+
+**第 1 階段**：都定了（已決定的事項第 2 到 7 條）。
+
+**第 2 階段**
+
+- 兩條通道的先後：sink 的登記和 frame（看法在「renderer 和 GPU process 之間」）；還有哪些訊息因此要帶號碼或等回答。
+- renderer 什麼時候拿到那條通道。
+- `BadMessage` 由 GPU process 說、Browser 就結束那個 renderer，和「Browser 不信任 GPU process 的位元組」怎麼一起成立（被攻破的 GPU process 能讓任何分頁被關掉，RFC 0245 第 5 條已經接受；要定的是 Browser 這一側檢查什麼）。
+- Browser 還要不要看 renderer 給 GPU process 的東西（看法：不看，那就是直連的意思）。
+- process 模式的整輪（情境、reftest、WPT）跑多久、穩不穩：量一次，要不要加同時啟動幾個 GPU process 的上限（已決定的事項第 7 條）。
+
+**第 3 階段（macOS 的視窗）**
+
+- 交畫面走 A 或 B：先做原型（`details.md` 的「macOS 的交畫面」列了每個原型要回答的問題）。
+- VSync 的來源在哪個 process。
+- wgpu-hal 的 `unsafe` 放哪個 crate（選 B 時；`viz_platform` 現在可以有 `unsafe`）。
+
+**第 4 階段（macOS 的 sandbox）**
+
+- 放行哪些 IOKit client 和 mach service；什麼時候進；`sunaba` 要不要加東西。
+
+**第 5 階段**
+
+- 重開幾次、多久算穩定、退到哪裡；卡住怎麼偵測；`about:gpucrash` 的第二種。
+- 重開之後，拿著往舊的 GPU process 的送端的人怎麼換新的（已決定的事項第 5 條）。
+- CI 每天跑的要不要兩種模式都跑（預設換過來時）。
+
+**Linux 和 Windows 的階段**：各自的交畫面、VSync、sandbox（RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的 G2 那幾條）。
+
+## 之後的可能
+
+- 路線圖的 L：OS buffer 的 shared image、多層的 OS layer、overlay。
+- GPU raster、WebGPU、WebGL、video：在 GPU process 裡執行 renderer 送來的指令（RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 的「路線圖之後的功能」）。
+- thread 模式也每次序列化（照 Chromium 和 Firefox）：三個平台的預設都是 GPU process 之後，thread 模式不再是每個 frame 都走的路（已決定的事項第 6 條）。
+- 截圖的像素只走 region（GPU process 直接讀回到 Browser 給的 region，不複製，上限可以到畫面最大的 256 MiB）：量測看得到截圖的複製、或要比 8K 大的截圖時（已決定的事項第 4 條）。
+- 收訊息的那一層從 `viz` 拆成自己的 crate：它長大、介面穩定之後（已決定的事項第 3 條）。
+- 現在因為「GPU 在 Browser 裡」而設的上限（render pass 的面積、shared image 的合計）重看。
+- GPU process 回報 GPU 真的有多少記憶體，讓 Browser 算額度時用。
