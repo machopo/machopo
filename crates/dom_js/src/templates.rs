@@ -2214,8 +2214,12 @@ fn define_secure_accessor(
 
 /// The global's other names of interface objects, and theirs: Blink's
 /// IDL gives `MutationObserver` `[LegacyWindowAlias=WebKitMutationObserver]`
-/// (the DOM's doesn't), which pages written for old WebKit still look for.
-const LEGACY_WINDOW_ALIASES: [(&str, &str); 1] = [("WebKitMutationObserver", "MutationObserver")];
+/// (the DOM's doesn't) and Geometry gives `DOMMatrix`
+/// `[LegacyWindowAlias=WebKitCSSMatrix]`.
+const LEGACY_WINDOW_ALIASES: [(&str, &str); 2] = [
+    ("WebKitMutationObserver", "MutationObserver"),
+    ("WebKitCSSMatrix", "DOMMatrix"),
+];
 
 /// A legacy factory function's lazy property's data: its interface's and
 /// member's indices.

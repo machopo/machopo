@@ -9,7 +9,7 @@
 
 use std::cell::Cell;
 
-use elise::{Gc, GcObject, HeapVector, JsEdge, Member};
+use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member};
 use gfx::RectF;
 
 use crate::{Cx, NameId, Node, NodeRef, names, sites};
@@ -140,6 +140,39 @@ pub struct DomRect {
     width: Cell<f64>,
     height: Cell<f64>,
     /// A `DOMRectReadOnly`, whose values script can't set.
+    read_only: bool,
+    wrapper: JsEdge,
+}
+
+/// Geometry Interfaces' `DOMPointReadOnly` / `DOMPoint` (Blink's `DOMPointReadOnly`
+/// / `DOMPoint`).
+#[derive(GcObject)]
+pub struct DomPoint {
+    values: External<Cell<[f64; 4]>>,
+    /// A `DOMPointReadOnly`, whose coordinates script can't set.
+    read_only: bool,
+    wrapper: JsEdge,
+}
+
+/// Geometry Interfaces' `DOMQuad` (Blink's `DOMQuad`): four `[SameObject]`
+/// mutable `DOMPoint` corners.
+#[derive(GcObject)]
+pub struct DomQuad {
+    p1: Member<DomPoint>,
+    p2: Member<DomPoint>,
+    p3: Member<DomPoint>,
+    p4: Member<DomPoint>,
+    wrapper: JsEdge,
+}
+
+/// Geometry Interfaces' `DOMMatrixReadOnly` / `DOMMatrix` (Blink's
+/// `DOMMatrixReadOnly` / `DOMMatrix`): column-major 4×4 matrix (`m11..m44`)
+/// plus monotonic `is_2d` latch.
+#[derive(GcObject)]
+pub struct DomMatrix {
+    entries: External<Cell<[f64; 16]>>,
+    is_2d: Cell<bool>,
+    /// A `DOMMatrixReadOnly`, whose entries script can't mutate.
     read_only: bool,
     wrapper: JsEdge,
 }
@@ -623,6 +656,111 @@ impl<'gc> Cx<'_, 'gc> {
 
     pub(crate) fn rect_wrapper_edge(&self, rect: Gc<'gc, DomRect>) -> &'gc JsEdge {
         &rect.into_ref().wrapper
+    }
+
+    /// A new `DOMPoint` or `DOMPointReadOnly` of `[x, y, z, w]`.
+    pub fn new_point_of(&self, values: [f64; 4], read_only: bool) -> Gc<'gc, DomPoint> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            DomPointInit {
+                values: External::new(Cell::new(values)),
+                read_only,
+                wrapper: (),
+            },
+        )
+    }
+
+    /// Whether `point` is a `DOMPointReadOnly`.
+    pub fn is_read_only_point(&self, point: Gc<'gc, DomPoint>) -> bool {
+        point.read_only
+    }
+
+    /// `point`'s `[x, y, z, w]`.
+    pub fn point(&self, point: Gc<'gc, DomPoint>) -> [f64; 4] {
+        point.into_ref().values.get().get()
+    }
+
+    /// Sets `point`'s coordinate at `index` (0..4).
+    pub fn set_point_value(&self, point: Gc<'gc, DomPoint>, index: usize, value: f64) {
+        let mut values = point.into_ref().values.get().get();
+        if let Some(slot) = values.get_mut(index) {
+            *slot = value;
+        }
+        point.into_ref().values.get().set(values);
+    }
+
+    pub(crate) fn point_wrapper_edge(&self, point: Gc<'gc, DomPoint>) -> &'gc JsEdge {
+        &point.into_ref().wrapper
+    }
+
+    /// A new `DOMQuad` with four fresh mutable `DOMPoint` corners.
+    pub fn new_quad(&self, corners: [[f64; 4]; 4]) -> Gc<'gc, DomQuad> {
+        let p1 = self.new_point_of(corners[0], false);
+        let p2 = self.new_point_of(corners[1], false);
+        let p3 = self.new_point_of(corners[2], false);
+        let p4 = self.new_point_of(corners[3], false);
+        self.gc.alloc_in(
+            &sites::OTHER,
+            DomQuadInit {
+                p1: Some(p1),
+                p2: Some(p2),
+                p3: Some(p3),
+                p4: Some(p4),
+                wrapper: (),
+            },
+        )
+    }
+
+    /// `quad`'s four `[SameObject]` `DOMPoint` corners.
+    pub fn quad_points(&self, quad: Gc<'gc, DomQuad>) -> [Gc<'gc, DomPoint>; 4] {
+        [
+            quad.p1.get(self.gc).expect("a quad has p1"),
+            quad.p2.get(self.gc).expect("a quad has p2"),
+            quad.p3.get(self.gc).expect("a quad has p3"),
+            quad.p4.get(self.gc).expect("a quad has p4"),
+        ]
+    }
+
+    pub(crate) fn quad_wrapper_edge(&self, quad: Gc<'gc, DomQuad>) -> &'gc JsEdge {
+        &quad.into_ref().wrapper
+    }
+
+    /// A new `DOMMatrix` or `DOMMatrixReadOnly` of column-major `entries` and `is_2d`.
+    pub fn new_matrix_of(
+        &self,
+        entries: [f64; 16],
+        is_2d: bool,
+        read_only: bool,
+    ) -> Gc<'gc, DomMatrix> {
+        self.gc.alloc_in(
+            &sites::OTHER,
+            DomMatrixInit {
+                entries: External::new(Cell::new(entries)),
+                is_2d: Cell::new(is_2d),
+                read_only,
+                wrapper: (),
+            },
+        )
+    }
+
+    /// Whether `matrix` is a `DOMMatrixReadOnly`.
+    pub fn is_read_only_matrix(&self, matrix: Gc<'gc, DomMatrix>) -> bool {
+        matrix.read_only
+    }
+
+    /// `matrix`'s column-major 4×4 entries and `is_2d` flag.
+    pub fn matrix(&self, matrix: Gc<'gc, DomMatrix>) -> ([f64; 16], bool) {
+        (matrix.into_ref().entries.get().get(), matrix.is_2d.get())
+    }
+
+    /// Replaces `matrix`'s column-major 4×4 entries and `is_2d` flag.
+    pub fn set_matrix(&self, matrix: Gc<'gc, DomMatrix>, entries: [f64; 16], is_2d: bool) {
+        matrix.into_ref().entries.get().set(entries);
+        matrix.is_2d.set(is_2d);
+    }
+
+    pub(crate) fn matrix_wrapper_edge(&self, matrix: Gc<'gc, DomMatrix>) -> &'gc JsEdge {
+        &matrix.into_ref().wrapper
     }
 
     pub(crate) fn rect_list_wrapper_edge(&self, list: Gc<'gc, DomRectList>) -> &'gc JsEdge {

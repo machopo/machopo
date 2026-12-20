@@ -1,7 +1,7 @@
 # RFC 0256：W3C Geometry Interfaces Level 1（`DOMPoint`、`DOMQuad`、`DOMMatrix`、Structured Clone 與 Canvas `getTransform`）
 
 - 開始日期：2026-12-20
-- 狀態：🚧 已排程：2026-12-20（確認決定 `1A`–`5A`，見「已決定的事項」；進度見 `progress.md`）
+- 狀態：✅ 已完成：2026-12-20（全部 3 階段於 Linux x86_64 完成，確認決定 `1A`–`5A`，見「已決定的事項」；驗收、WPT 與 20/20 mutation test 結果見 `progress.md`）
 - 進度和驗收：`progress.md`
 
 ## 摘要

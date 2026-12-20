@@ -966,12 +966,10 @@ css/css-conditional/js/CSS-supports-L3.html
 css/css-conditional/js/CSS-supports-L4.html
 css/css-conditional/js/CSS-supports-L5.html
 
-# CSSOM View's geometry: the `css/geometry/` files that test `DOMRect` and
-# its kin; `css/cssom-view/` is included whole, below.
-css/geometry/DOMRect-001.html
-css/geometry/DOMRect-002.html
-css/geometry/DOMRect-nan.html
-css/geometry/DOMRectList.html
+# Geometry Interfaces Level 1 (`DOMPoint*`, `DOMRect*`, `DOMQuad`,
+# `DOMMatrix*`, `WebKitCSSMatrix`): the whole `css/geometry/` directory.
+# `css/cssom-view/` is included whole, below.
+css/geometry/
 
 # `URL` and `URLSearchParams`, with the files that read their data with
 # `fetch`.

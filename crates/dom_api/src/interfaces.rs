@@ -25,33 +25,34 @@ use crate::typed::{
     CryptoImportAlgorithm, CryptoKeyAlgorithm, CryptoKeyDataArg, CryptoKeyUsages,
     CryptoKeyUsagesArg, CryptoSignAlgorithm, CryptoWrapAlgorithm, CspViolationReportBodyObject,
     CustomElementConstructor, CustomEventObject, DataTransferObject, DictOrBool, DictionaryOut,
-    Doubles, EffectOptions, ElementLocalName, EmptyStringDefault, EncodeIntoWritten, EnforcedI32,
-    EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject, EventHandler, EventOrUndefined,
-    EventSourceObject, FetchPromise, FetchRequestInit, FetchResponseInit, FileObject,
-    FileReaderObject, FilledView, FiniteDouble, FocusEventObject, FontFaceListArg,
-    FontFaceSetLoadEventObject, FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject,
-    FormDataEntryValue, FormDataEntryValues, FormDataEventObject, FormDataObject,
-    FrameRequestCallback, FrozenArray, FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement,
-    HashChangeEventObject, HeaderPairs, HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey,
-    IdbCursorSource, IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject,
-    IdbDatabaseObject, IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64,
-    IdbKeyArg, IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject,
-    IdbOptKeyArg, IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32,
-    IdbReqKeyPathArg, IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames,
-    IdbTransactionObject, IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback,
-    ImageBitmapSource, InputEventObject, IntersectionObserverCallback,
-    IntersectionObserverEntryInitArg, IntersectionObserverInitArg, IsNull, JsonData,
-    KeyboardEventObject, Keyframes, LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne,
-    MeasureStart, MediaQueryListEventObject, MediaQueryListObject, MessageEventObject,
-    MessageEventSource, MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names,
-    NamespaceObject, NavigationTimingObject, NetworkInformationObject, NewElement, NewHtmlElement,
-    NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject, NoPositionObject,
-    NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap, NullableNumber,
-    NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray, OffscreenCanvasObject,
-    OffscreenContextOptions, OffscreenRenderingContext, OffscreenRenderingContextId,
-    OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16, OptionalInterface,
-    OptionalNullableU32, OptionalPath2dOrString, OptionalString, OptionalTimingArg,
-    OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
+    DomMatrixInitArg, Doubles, EffectOptions, ElementLocalName, EmptyStringDefault,
+    EncodeIntoWritten, EnforcedI32, EnforcedU32, EnforcedU64, EntryDetail, ErrorEventObject,
+    EventHandler, EventOrUndefined, EventSourceObject, FetchPromise, FetchRequestInit,
+    FetchResponseInit, FileObject, FileReaderObject, FilledView, FiniteDouble, Float32ArrayArg,
+    Float64ArrayArg, FocusEventObject, FontFaceListArg, FontFaceSetLoadEventObject,
+    FontFaceSetObject, FontFaceSourceArg, FormControlsCollectionObject, FormDataEntryValue,
+    FormDataEntryValues, FormDataEventObject, FormDataObject, FrameRequestCallback, FrozenArray,
+    FrozenStrings, GetHtmlOptionsArg, HTMLCollectionOrElement, HashChangeEventObject, HeaderPairs,
+    HeadersMember, Hidden, IdbCursorKey, IdbCursorPrimaryKey, IdbCursorSource,
+    IdbCursorUpdateInput, IdbCursorValue, IdbCursorWithValueObject, IdbDatabaseObject,
+    IdbDatabasesPromise, IdbDomError, IdbEnforceRangeU32, IdbEnforceRangeU64, IdbKeyArg,
+    IdbKeyPathMember, IdbKeyPathRet, IdbKeyRangeBound, IdbOpenDbRequestObject, IdbOptKeyArg,
+    IdbOptQueryArg, IdbOptUtf16, IdbPutInput, IdbQueryArg, IdbReqEnforceRangeU32, IdbReqKeyPathArg,
+    IdbRequestObject, IdbRequestResult, IdbRequestSource, IdbStoreNames, IdbTransactionObject,
+    IdbUtf16, IdbVersionChangeEventObject, IdleRequestCallback, ImageBitmapSource,
+    InputEventObject, IntersectionObserverCallback, IntersectionObserverEntryInitArg,
+    IntersectionObserverInitArg, IsNull, JsonData, KeyboardEventObject, Keyframes,
+    LegacyNullToEmptyString, LongDefaultMinusOne, LongDefaultOne, MeasureStart,
+    MediaQueryListEventObject, MediaQueryListObject, MessageEventObject, MessageEventSource,
+    MessagePortObject, MessagePorts, MouseEventObject, MutationCallback, Names, NamespaceObject,
+    NavigationTimingObject, NetworkInformationObject, NewElement, NewFloat32Array, NewFloat64Array,
+    NewHtmlElement, NewImageData, NewNodeLikeThis, NewObject, NewUint8Array, NoObject,
+    NoPositionObject, NodesOrStrings, NullableBody, NullableElementOrLong, NullableImageBitmap,
+    NullableNumber, NullableU32, NullableXhrBody, NumberIfNumber, Numbers, ObservableArray,
+    OffscreenCanvasObject, OffscreenContextOptions, OffscreenRenderingContext,
+    OffscreenRenderingContextId, OptionOrOptGroup, OptionalClampedI64, OptionalClampedU16,
+    OptionalInterface, OptionalNullableU32, OptionalPath2dOrString, OptionalString,
+    OptionalTimingArg, OptionalUnrestrictedDouble, OptionsCollectionObject, PendingCryptoPromise,
     PendingOrResolvedUndefined, PendingPromise, PendingPromiseOfBool, PendingPromiseOfUndefined,
     PerformanceEntryObject, PerformanceMarkObject, PerformanceMeasureObject,
     PerformanceNavigationObject, PerformanceObject, PerformanceObserverCallback,
@@ -59,9 +60,9 @@ use crate::typed::{
     PopStateEventObject, PopoverSourceObject, PositionCallback, PositionErrorCallback,
     PresentString, ProgressEventObject, Promise, PromiseEdge, PromiseOfAnimation, PromiseOfAny,
     PromiseOfFontFace, PromiseOfFontFaceSet, PromiseOfFontFaces, PromiseOfUndefined,
-    PromiseRejectionEventObject, RadioNodeListObject, RadioNodeListOrElement, ReaderError,
-    ReaderResult, Records, RelatedTarget, RenderingContext, ReportingObserverCallback, RequestInfo,
-    ResizeObserverCallback, Rest, RoundRectRadii, ScreenOrientationObject,
+    PromiseRejectionEventObject, QuadJson, RadioNodeListObject, RadioNodeListOrElement,
+    ReaderError, ReaderResult, Records, RelatedTarget, RenderingContext, ReportingObserverCallback,
+    RequestInfo, ResizeObserverCallback, Rest, RoundRectRadii, ScreenOrientationObject,
     SecurityPolicyViolationEventObject, Sequence, Serialized, ShadowRootListArg,
     SharedWorkerObject, SharedWorkerOptionsArg, ShowPopoverOptionsArg, SignalMember, SignalObject,
     Slottables, StaticRangeInitArg, StaticRangeListArg, StorageAreaObject, StorageEventObject,
@@ -81,13 +82,14 @@ use crate::{
     css_namespace, css_style, css_style_sheet, cssom, custom_elements, dataset, dialog, document,
     document_loader, document_type, dom_implementation, effect, element, event, event_target,
     eventsource, fetch, file_reader, focus, font_loading, form_data, forms, frame, frame_ops,
-    fullscreen, geolocation, geometry, handlers, headers, history, html, hyperlink, idle, image,
-    indexed_db, inner_text, intersection_observer, location, markup, media_query_list, menu_list,
-    message, mutation_observer, navigator, node, parent_node, performance, permissions_policy,
-    popover, query, range, reflect, reporting, request, resize_observer, response, screen, script,
-    scroll, select, selection, shadow_root, slot, storage, storage_access, svg, svg_geometry,
-    table, text_control, text_encoding, timer, token_list, traversal, ui_event, url, validity,
-    wake_lock, websocket, window, window_or_worker_global_scope, worker, xhr,
+    fullscreen, geolocation, geometry, geometry_interfaces, handlers, headers, history, html,
+    hyperlink, idle, image, indexed_db, inner_text, intersection_observer, location, markup,
+    media_query_list, menu_list, message, mutation_observer, navigator, node, parent_node,
+    performance, permissions_policy, popover, query, range, reflect, reporting, request,
+    resize_observer, response, screen, script, scroll, select, selection, shadow_root, slot,
+    storage, storage_access, svg, svg_geometry, table, text_control, text_encoding, timer,
+    token_list, traversal, ui_event, url, validity, wake_lock, websocket, window,
+    window_or_worker_global_scope, worker, xhr,
 };
 
 crate::declare! {
@@ -4894,6 +4896,7 @@ crate::declare! {
             e: UnrestrictedDouble,
             f: UnrestrictedDouble,
         ) = canvas::transform;
+        method getTransform() -> DOMMatrix = canvas::get_transform;
         method setTransform(
             a: UnrestrictedDouble,
             b: UnrestrictedDouble,
@@ -5134,6 +5137,7 @@ crate::declare! {
             e: UnrestrictedDouble,
             f: UnrestrictedDouble,
         ) = canvas::transform;
+        method getTransform() -> DOMMatrix = canvas::get_transform;
         method setTransform(
             a: UnrestrictedDouble,
             b: UnrestrictedDouble,
@@ -6005,6 +6009,257 @@ crate::declare! {
         m22: Option<f64> = None,
         m41: Option<f64> = None,
         m42: Option<f64> = None,
+    }
+
+    // `DOMMatrix2DInit`'s members, then `DOMMatrixInit`'s own in lexical order.
+    #[expect(non_snake_case, reason = "WebIDL's member names")]
+    dictionary DOMMatrixInit {
+        a: Option<f64> = None,
+        b: Option<f64> = None,
+        c: Option<f64> = None,
+        d: Option<f64> = None,
+        e: Option<f64> = None,
+        f: Option<f64> = None,
+        m11: Option<f64> = None,
+        m12: Option<f64> = None,
+        m21: Option<f64> = None,
+        m22: Option<f64> = None,
+        m41: Option<f64> = None,
+        m42: Option<f64> = None,
+        is2D: Option<bool> = None,
+        m13: Option<f64> = None,
+        m14: Option<f64> = None,
+        m23: Option<f64> = None,
+        m24: Option<f64> = None,
+        m31: Option<f64> = None,
+        m32: Option<f64> = None,
+        m33: Option<f64> = None,
+        m34: Option<f64> = None,
+        m43: Option<f64> = None,
+        m44: Option<f64> = None,
+    }
+
+    dictionary DOMQuadInit {
+        p1: Option<DOMPointInit> = None,
+        p2: Option<DOMPointInit> = None,
+        p3: Option<DOMPointInit> = None,
+        p4: Option<DOMPointInit> = None,
+    }
+
+    // Geometry Interfaces Level 1: `DOMPointReadOnly`, `DOMPoint`, `DOMQuad`,
+    // `DOMMatrixReadOnly`, `DOMMatrix` (JS-only; `DOMMatrix` also carries
+    // `[LegacyWindowAlias=WebKitCSSMatrix]` in `dom_js`).
+    #[exposed(Window, Worker)]
+    interface DOMPointReadOnly [type = dom::DomPoint] {
+        constructor(
+            x?: OptionalUnrestrictedDouble,
+            y?: OptionalUnrestrictedDouble,
+            z?: OptionalUnrestrictedDouble,
+            w?: OptionalUnrestrictedDouble,
+        ) = geometry_interfaces::construct_read_only_point;
+        #[static_method]
+        method fromPoint(other?: DOMPointInit) -> DOMPointReadOnly = geometry_interfaces::read_only_point_from_point;
+        attribute x: UnrestrictedDouble, get = geometry_interfaces::point_x;
+        attribute y: UnrestrictedDouble, get = geometry_interfaces::point_y;
+        attribute z: UnrestrictedDouble, get = geometry_interfaces::point_z;
+        attribute w: UnrestrictedDouble, get = geometry_interfaces::point_w;
+        method matrixTransform(matrix?: DOMMatrixInit) -> DOMPoint = geometry_interfaces::point_matrix_transform;
+        method toJSON() -> DictionaryOut = geometry_interfaces::point_to_json;
+    }
+
+    #[exposed(Window, Worker)]
+    interface DOMPoint : DOMPointReadOnly [type = dom::DomPoint] {
+        constructor(
+            x?: OptionalUnrestrictedDouble,
+            y?: OptionalUnrestrictedDouble,
+            z?: OptionalUnrestrictedDouble,
+            w?: OptionalUnrestrictedDouble,
+        ) = geometry_interfaces::construct_point;
+        #[static_method]
+        method fromPoint(other?: DOMPointInit) -> DOMPoint = geometry_interfaces::point_from_point;
+        attribute x: UnrestrictedDouble, get = geometry_interfaces::point_x, set = geometry_interfaces::set_point_x;
+        attribute y: UnrestrictedDouble, get = geometry_interfaces::point_y, set = geometry_interfaces::set_point_y;
+        attribute z: UnrestrictedDouble, get = geometry_interfaces::point_z, set = geometry_interfaces::set_point_z;
+        attribute w: UnrestrictedDouble, get = geometry_interfaces::point_w, set = geometry_interfaces::set_point_w;
+    }
+
+    #[exposed(Window, Worker)]
+    interface DOMQuad [type = dom::DomQuad] {
+        constructor(
+            p1?: DOMPointInit,
+            p2?: DOMPointInit,
+            p3?: DOMPointInit,
+            p4?: DOMPointInit,
+        ) = geometry_interfaces::construct_quad;
+        #[static_method]
+        method fromRect(other?: DOMRectInit) -> DOMQuad = geometry_interfaces::quad_from_rect;
+        #[static_method]
+        method fromQuad(other?: DOMQuadInit) -> DOMQuad = geometry_interfaces::quad_from_quad;
+        attribute p1: DOMPoint, get = geometry_interfaces::quad_p1;
+        attribute p2: DOMPoint, get = geometry_interfaces::quad_p2;
+        attribute p3: DOMPoint, get = geometry_interfaces::quad_p3;
+        attribute p4: DOMPoint, get = geometry_interfaces::quad_p4;
+        method getBounds() -> DOMRect = geometry_interfaces::quad_get_bounds;
+        method toJSON() -> QuadJson = geometry_interfaces::quad_to_json;
+    }
+
+    #[exposed(Window, Worker)]
+    interface DOMMatrixReadOnly [type = dom::DomMatrix] {
+        constructor(init?: DomMatrixInitArg) = geometry_interfaces::construct_read_only_matrix;
+        #[static_method]
+        method fromMatrix(other?: DOMMatrixInit) -> DOMMatrixReadOnly = geometry_interfaces::read_only_matrix_from_matrix;
+        #[static_method]
+        method fromFloat32Array(array32: Float32ArrayArg) -> DOMMatrixReadOnly = geometry_interfaces::read_only_matrix_from_float32_array;
+        #[static_method]
+        method fromFloat64Array(array64: Float64ArrayArg) -> DOMMatrixReadOnly = geometry_interfaces::read_only_matrix_from_float64_array;
+        attribute a: UnrestrictedDouble, get = geometry_interfaces::matrix_m11;
+        attribute b: UnrestrictedDouble, get = geometry_interfaces::matrix_m12;
+        attribute c: UnrestrictedDouble, get = geometry_interfaces::matrix_m21;
+        attribute d: UnrestrictedDouble, get = geometry_interfaces::matrix_m22;
+        attribute e: UnrestrictedDouble, get = geometry_interfaces::matrix_m41;
+        attribute f: UnrestrictedDouble, get = geometry_interfaces::matrix_m42;
+        attribute m11: UnrestrictedDouble, get = geometry_interfaces::matrix_m11;
+        attribute m12: UnrestrictedDouble, get = geometry_interfaces::matrix_m12;
+        attribute m13: UnrestrictedDouble, get = geometry_interfaces::matrix_m13;
+        attribute m14: UnrestrictedDouble, get = geometry_interfaces::matrix_m14;
+        attribute m21: UnrestrictedDouble, get = geometry_interfaces::matrix_m21;
+        attribute m22: UnrestrictedDouble, get = geometry_interfaces::matrix_m22;
+        attribute m23: UnrestrictedDouble, get = geometry_interfaces::matrix_m23;
+        attribute m24: UnrestrictedDouble, get = geometry_interfaces::matrix_m24;
+        attribute m31: UnrestrictedDouble, get = geometry_interfaces::matrix_m31;
+        attribute m32: UnrestrictedDouble, get = geometry_interfaces::matrix_m32;
+        attribute m33: UnrestrictedDouble, get = geometry_interfaces::matrix_m33;
+        attribute m34: UnrestrictedDouble, get = geometry_interfaces::matrix_m34;
+        attribute m41: UnrestrictedDouble, get = geometry_interfaces::matrix_m41;
+        attribute m42: UnrestrictedDouble, get = geometry_interfaces::matrix_m42;
+        attribute m43: UnrestrictedDouble, get = geometry_interfaces::matrix_m43;
+        attribute m44: UnrestrictedDouble, get = geometry_interfaces::matrix_m44;
+        attribute is2D: bool, get = geometry_interfaces::matrix_is_2d;
+        attribute isIdentity: bool, get = geometry_interfaces::matrix_is_identity;
+        method translate(
+            tx?: OptionalUnrestrictedDouble,
+            ty?: OptionalUnrestrictedDouble,
+            tz?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_translate;
+        method scale(
+            scaleX?: OptionalUnrestrictedDouble,
+            scaleY?: OptionalUnrestrictedDouble,
+            scaleZ?: OptionalUnrestrictedDouble,
+            originX?: OptionalUnrestrictedDouble,
+            originY?: OptionalUnrestrictedDouble,
+            originZ?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_scale;
+        method scaleNonUniform(
+            scaleX?: OptionalUnrestrictedDouble,
+            scaleY?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_scale_non_uniform;
+        method scale3d(
+            scale?: OptionalUnrestrictedDouble,
+            originX?: OptionalUnrestrictedDouble,
+            originY?: OptionalUnrestrictedDouble,
+            originZ?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_scale_3d;
+        method rotate(
+            rotX?: OptionalUnrestrictedDouble,
+            rotY?: OptionalUnrestrictedDouble,
+            rotZ?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_rotate;
+        method rotateFromVector(
+            x?: OptionalUnrestrictedDouble,
+            y?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_rotate_from_vector;
+        method rotateAxisAngle(
+            x?: OptionalUnrestrictedDouble,
+            y?: OptionalUnrestrictedDouble,
+            z?: OptionalUnrestrictedDouble,
+            angle?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_rotate_axis_angle;
+        method skewX(sx?: OptionalUnrestrictedDouble) -> DOMMatrix = geometry_interfaces::matrix_skew_x;
+        method skewY(sy?: OptionalUnrestrictedDouble) -> DOMMatrix = geometry_interfaces::matrix_skew_y;
+        method multiply(other?: DOMMatrixInit) -> DOMMatrix = geometry_interfaces::matrix_multiply;
+        method flipX() -> DOMMatrix = geometry_interfaces::matrix_flip_x;
+        method flipY() -> DOMMatrix = geometry_interfaces::matrix_flip_y;
+        method inverse() -> DOMMatrix = geometry_interfaces::matrix_inverse;
+        method transformPoint(point?: DOMPointInit) -> DOMPoint = geometry_interfaces::matrix_transform_point;
+        method toFloat32Array() -> NewFloat32Array = geometry_interfaces::matrix_to_float32_array;
+        method toFloat64Array() -> NewFloat64Array = geometry_interfaces::matrix_to_float64_array;
+        #[exposed(Window)]
+        method toString() -> DomString = geometry_interfaces::matrix_to_string;
+        method toJSON() -> DictionaryOut = geometry_interfaces::matrix_to_json;
+    }
+
+    #[exposed(Window, Worker)]
+    interface DOMMatrix : DOMMatrixReadOnly [type = dom::DomMatrix] {
+        constructor(init?: DomMatrixInitArg) = geometry_interfaces::construct_matrix;
+        #[static_method]
+        method fromMatrix(other?: DOMMatrixInit) -> DOMMatrix = geometry_interfaces::matrix_from_matrix;
+        #[static_method]
+        method fromFloat32Array(array32: Float32ArrayArg) -> DOMMatrix = geometry_interfaces::matrix_from_float32_array;
+        #[static_method]
+        method fromFloat64Array(array64: Float64ArrayArg) -> DOMMatrix = geometry_interfaces::matrix_from_float64_array;
+        attribute a: UnrestrictedDouble, get = geometry_interfaces::matrix_m11, set = geometry_interfaces::set_matrix_m11;
+        attribute b: UnrestrictedDouble, get = geometry_interfaces::matrix_m12, set = geometry_interfaces::set_matrix_m12;
+        attribute c: UnrestrictedDouble, get = geometry_interfaces::matrix_m21, set = geometry_interfaces::set_matrix_m21;
+        attribute d: UnrestrictedDouble, get = geometry_interfaces::matrix_m22, set = geometry_interfaces::set_matrix_m22;
+        attribute e: UnrestrictedDouble, get = geometry_interfaces::matrix_m41, set = geometry_interfaces::set_matrix_m41;
+        attribute f: UnrestrictedDouble, get = geometry_interfaces::matrix_m42, set = geometry_interfaces::set_matrix_m42;
+        attribute m11: UnrestrictedDouble, get = geometry_interfaces::matrix_m11, set = geometry_interfaces::set_matrix_m11;
+        attribute m12: UnrestrictedDouble, get = geometry_interfaces::matrix_m12, set = geometry_interfaces::set_matrix_m12;
+        attribute m13: UnrestrictedDouble, get = geometry_interfaces::matrix_m13, set = geometry_interfaces::set_matrix_m13;
+        attribute m14: UnrestrictedDouble, get = geometry_interfaces::matrix_m14, set = geometry_interfaces::set_matrix_m14;
+        attribute m21: UnrestrictedDouble, get = geometry_interfaces::matrix_m21, set = geometry_interfaces::set_matrix_m21;
+        attribute m22: UnrestrictedDouble, get = geometry_interfaces::matrix_m22, set = geometry_interfaces::set_matrix_m22;
+        attribute m23: UnrestrictedDouble, get = geometry_interfaces::matrix_m23, set = geometry_interfaces::set_matrix_m23;
+        attribute m24: UnrestrictedDouble, get = geometry_interfaces::matrix_m24, set = geometry_interfaces::set_matrix_m24;
+        attribute m31: UnrestrictedDouble, get = geometry_interfaces::matrix_m31, set = geometry_interfaces::set_matrix_m31;
+        attribute m32: UnrestrictedDouble, get = geometry_interfaces::matrix_m32, set = geometry_interfaces::set_matrix_m32;
+        attribute m33: UnrestrictedDouble, get = geometry_interfaces::matrix_m33, set = geometry_interfaces::set_matrix_m33;
+        attribute m34: UnrestrictedDouble, get = geometry_interfaces::matrix_m34, set = geometry_interfaces::set_matrix_m34;
+        attribute m41: UnrestrictedDouble, get = geometry_interfaces::matrix_m41, set = geometry_interfaces::set_matrix_m41;
+        attribute m42: UnrestrictedDouble, get = geometry_interfaces::matrix_m42, set = geometry_interfaces::set_matrix_m42;
+        attribute m43: UnrestrictedDouble, get = geometry_interfaces::matrix_m43, set = geometry_interfaces::set_matrix_m43;
+        attribute m44: UnrestrictedDouble, get = geometry_interfaces::matrix_m44, set = geometry_interfaces::set_matrix_m44;
+        method multiplySelf(other?: DOMMatrixInit) -> DOMMatrix = geometry_interfaces::matrix_multiply_self;
+        method preMultiplySelf(other?: DOMMatrixInit) -> DOMMatrix = geometry_interfaces::matrix_pre_multiply_self;
+        method translateSelf(
+            tx?: OptionalUnrestrictedDouble,
+            ty?: OptionalUnrestrictedDouble,
+            tz?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_translate_self;
+        method scaleSelf(
+            scaleX?: OptionalUnrestrictedDouble,
+            scaleY?: OptionalUnrestrictedDouble,
+            scaleZ?: OptionalUnrestrictedDouble,
+            originX?: OptionalUnrestrictedDouble,
+            originY?: OptionalUnrestrictedDouble,
+            originZ?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_scale_self;
+        method scale3dSelf(
+            scale?: OptionalUnrestrictedDouble,
+            originX?: OptionalUnrestrictedDouble,
+            originY?: OptionalUnrestrictedDouble,
+            originZ?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_scale_3d_self;
+        method rotateSelf(
+            rotX?: OptionalUnrestrictedDouble,
+            rotY?: OptionalUnrestrictedDouble,
+            rotZ?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_rotate_self;
+        method rotateFromVectorSelf(
+            x?: OptionalUnrestrictedDouble,
+            y?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_rotate_from_vector_self;
+        method rotateAxisAngleSelf(
+            x?: OptionalUnrestrictedDouble,
+            y?: OptionalUnrestrictedDouble,
+            z?: OptionalUnrestrictedDouble,
+            angle?: OptionalUnrestrictedDouble,
+        ) -> DOMMatrix = geometry_interfaces::matrix_rotate_axis_angle_self;
+        method skewXSelf(sx?: OptionalUnrestrictedDouble) -> DOMMatrix = geometry_interfaces::matrix_skew_x_self;
+        method skewYSelf(sy?: OptionalUnrestrictedDouble) -> DOMMatrix = geometry_interfaces::matrix_skew_y_self;
+        method invertSelf() -> DOMMatrix = geometry_interfaces::matrix_invert_self;
+        #[exposed(Window)]
+        method setMatrixValue(transformList: DomString) -> DOMMatrix = geometry_interfaces::matrix_set_matrix_value;
     }
 
     // Geometry's rects: what the layout gives script. No constructors or

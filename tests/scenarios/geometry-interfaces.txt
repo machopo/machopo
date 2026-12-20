@@ -1,0 +1,10 @@
+# about:demo's inline W3C Geometry Interfaces Level 1 panel: DOMMatrix CSS
+# <transform-list> parsing, WebKitCSSMatrix alias, DOMPoint.matrixTransform(),
+# DOMQuad.getBounds(), structuredClone() of geometry objects, and Canvas 2D
+# getTransform() + roundRect() with DOMPoint radii.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #geometry-demo
+click #geo-btn
+wait-text #geo-note "alias=true pt=(30,16) bounds=8,5,52x40 clone=matrix(2, 0, 0, 2, 20, 8):DOMPointReadOnly:60 ctm=2,20,8"

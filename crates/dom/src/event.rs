@@ -16,10 +16,11 @@ use std::cell::{Cell, RefCell};
 use elise::{Erased, Gc, GcObject, HeapVector, JsEdge, LocalExternal, Member, Persistent};
 
 use crate::{
-    CharacterData, CssStyleDeclaration, Cx, DoctypeData, DocumentData, DomImplementation, DomRect,
-    DomRectList, DomString, DomStringMap, DomTokenList, ElementData, HAS_LISTENERS, HtmlCollection,
-    Location, MutationObserver, MutationRecord, NameId, Node, NodeKind, NodeList, NodeRareData,
-    NodeRareDataInit, NodeRef, NodeRoot, Window, names, sites,
+    CharacterData, CssStyleDeclaration, Cx, DoctypeData, DocumentData, DomImplementation,
+    DomMatrix, DomPoint, DomQuad, DomRect, DomRectList, DomString, DomStringMap, DomTokenList,
+    ElementData, HAS_LISTENERS, HtmlCollection, Location, MutationObserver, MutationRecord, NameId,
+    Node, NodeKind, NodeList, NodeRareData, NodeRareDataInit, NodeRef, NodeRoot, Window, names,
+    sites,
 };
 
 /// An event: its type, its flags, when it was made, and what a dispatch
@@ -412,6 +413,9 @@ pub enum ObjectRef<'gc> {
     SvgMatrix(Gc<'gc, crate::SvgMatrix>),
     SvgPoint(Gc<'gc, crate::SvgPoint>),
     SvgRect(Gc<'gc, crate::SvgRect>),
+    DomPoint(Gc<'gc, DomPoint>),
+    DomQuad(Gc<'gc, DomQuad>),
+    DomMatrix(Gc<'gc, DomMatrix>),
     DomRect(Gc<'gc, DomRect>),
     DomRectList(Gc<'gc, DomRectList>),
     DomImplementation(Gc<'gc, DomImplementation>),
@@ -515,6 +519,9 @@ impl<'gc> ObjectRef<'gc> {
             Self::SvgMatrix(object) => object.erase(),
             Self::SvgPoint(object) => object.erase(),
             Self::SvgRect(object) => object.erase(),
+            Self::DomPoint(object) => object.erase(),
+            Self::DomQuad(object) => object.erase(),
+            Self::DomMatrix(object) => object.erase(),
             Self::DomRect(object) => object.erase(),
             Self::DomRectList(object) => object.erase(),
             Self::DomImplementation(object) => object.erase(),
@@ -842,6 +849,24 @@ impl<'gc> From<Gc<'gc, NodeList>> for ObjectRef<'gc> {
 impl<'gc> From<Gc<'gc, DomTokenList>> for ObjectRef<'gc> {
     fn from(list: Gc<'gc, DomTokenList>) -> Self {
         Self::DomTokenList(list)
+    }
+}
+
+impl<'gc> From<Gc<'gc, DomPoint>> for ObjectRef<'gc> {
+    fn from(point: Gc<'gc, DomPoint>) -> Self {
+        Self::DomPoint(point)
+    }
+}
+
+impl<'gc> From<Gc<'gc, DomQuad>> for ObjectRef<'gc> {
+    fn from(quad: Gc<'gc, DomQuad>) -> Self {
+        Self::DomQuad(quad)
+    }
+}
+
+impl<'gc> From<Gc<'gc, DomMatrix>> for ObjectRef<'gc> {
+    fn from(matrix: Gc<'gc, DomMatrix>) -> Self {
+        Self::DomMatrix(matrix)
     }
 }
 
@@ -1203,6 +1228,9 @@ pub enum ObjectRoot {
     SvgMatrix(Persistent<crate::SvgMatrix>),
     SvgPoint(Persistent<crate::SvgPoint>),
     SvgRect(Persistent<crate::SvgRect>),
+    DomPoint(Persistent<DomPoint>),
+    DomQuad(Persistent<DomQuad>),
+    DomMatrix(Persistent<DomMatrix>),
     DomRect(Persistent<DomRect>),
     DomRectList(Persistent<DomRectList>),
     DomImplementation(Persistent<DomImplementation>),
@@ -1317,6 +1345,9 @@ impl ObjectRoot {
             Self::SvgMatrix(root) => ObjectRef::SvgMatrix(root.get(cx)),
             Self::SvgPoint(root) => ObjectRef::SvgPoint(root.get(cx)),
             Self::SvgRect(root) => ObjectRef::SvgRect(root.get(cx)),
+            Self::DomPoint(root) => ObjectRef::DomPoint(root.get(cx)),
+            Self::DomQuad(root) => ObjectRef::DomQuad(root.get(cx)),
+            Self::DomMatrix(root) => ObjectRef::DomMatrix(root.get(cx)),
             Self::DomRect(root) => ObjectRef::DomRect(root.get(cx)),
             Self::DomRectList(root) => ObjectRef::DomRectList(root.get(cx)),
             Self::DomImplementation(root) => ObjectRef::DomImplementation(root.get(cx)),
@@ -2675,6 +2706,9 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::SvgMatrix(matrix) => self.svg_matrix_wrapper_edge(matrix),
             ObjectRef::SvgPoint(point) => self.svg_point_wrapper_edge(point),
             ObjectRef::SvgRect(rect) => self.svg_rect_wrapper_edge(rect),
+            ObjectRef::DomPoint(point) => self.point_wrapper_edge(point),
+            ObjectRef::DomQuad(quad) => self.quad_wrapper_edge(quad),
+            ObjectRef::DomMatrix(matrix) => self.matrix_wrapper_edge(matrix),
             ObjectRef::DomRect(rect) => self.rect_wrapper_edge(rect),
             ObjectRef::DomRectList(list) => self.rect_list_wrapper_edge(list),
             ObjectRef::DomImplementation(implementation) => {
@@ -2892,6 +2926,9 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::SvgMatrix(matrix) => ObjectRoot::SvgMatrix(Persistent::new(self.gc, matrix)),
             ObjectRef::SvgPoint(point) => ObjectRoot::SvgPoint(Persistent::new(self.gc, point)),
             ObjectRef::SvgRect(rect) => ObjectRoot::SvgRect(Persistent::new(self.gc, rect)),
+            ObjectRef::DomPoint(point) => ObjectRoot::DomPoint(Persistent::new(self.gc, point)),
+            ObjectRef::DomQuad(quad) => ObjectRoot::DomQuad(Persistent::new(self.gc, quad)),
+            ObjectRef::DomMatrix(matrix) => ObjectRoot::DomMatrix(Persistent::new(self.gc, matrix)),
             ObjectRef::DomRect(rect) => ObjectRoot::DomRect(Persistent::new(self.gc, rect)),
             ObjectRef::DomRectList(list) => ObjectRoot::DomRectList(Persistent::new(self.gc, list)),
             ObjectRef::DomImplementation(implementation) => {

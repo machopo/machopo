@@ -443,7 +443,9 @@ fn a_worker_s_realm_has_only_the_members_exposed_there() {
         assert_eq!(
             result(
                 &mut engine,
-                &format!("'{member}' in {interface}.prototype || '{member}' in {interface}")
+                &format!(
+                    "Object.hasOwn({interface}.prototype, '{member}') || Object.hasOwn({interface}, '{member}')"
+                )
             ),
             "false",
             "{interface}.{member}"

@@ -856,7 +856,7 @@ pub(crate) const DESCENDANT_WORDS: usize = crate::interfaces::INTERFACES.len().d
 /// Each interface's descendants and itself, a bit each by index (in
 /// `DESCENDANT_WORDS` words), for the interfaces whose objects a node's
 /// kind doesn't tell (`BY_NAME`).
-pub(crate) const DESCENDANTS: [[u128; DESCENDANT_WORDS]; crate::interfaces::INTERFACES.len()] = {
+pub(crate) static DESCENDANTS: [[u128; DESCENDANT_WORDS]; crate::interfaces::INTERFACES.len()] = {
     let interfaces = crate::interfaces::INTERFACES;
     let mut table = [[0; DESCENDANT_WORDS]; crate::interfaces::INTERFACES.len()];
     let mut ancestor = 0;

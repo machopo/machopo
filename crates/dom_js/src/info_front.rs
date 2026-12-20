@@ -1148,6 +1148,14 @@ impl<'s, K: InfoKind<'s>> DictFront for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.dict_any(dict, member))
     }
 
+    fn dict_dictionary(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<v8::Local<'s, v8::Object>>> {
+        self.with_scoped(|scoped| scoped.dict_dictionary(dict, member))
+    }
+
     fn dict_objects<T: elise::HeapType>(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
@@ -2381,6 +2389,18 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
         self.with_scoped(|scoped| scoped.uint8_array_arg(index, flags))
     }
 
+    fn dom_matrix_init_arg(&mut self, index: usize) -> Option<dom_api::typed::DomMatrixInitValue> {
+        self.with_scoped(|scoped| scoped.dom_matrix_init_arg(index))
+    }
+
+    fn float32_array_arg(&mut self, index: usize) -> Option<Vec<f64>> {
+        self.with_scoped(|scoped| scoped.float32_array_arg(index))
+    }
+
+    fn float64_array_arg(&mut self, index: usize) -> Option<Vec<f64>> {
+        self.with_scoped(|scoped| scoped.float64_array_arg(index))
+    }
+
     fn objects_arg<T: elise::HeapType>(
         &mut self,
         index: usize,
@@ -2427,6 +2447,18 @@ impl<'s, K: InfoKind<'s>> Front for InfoFront<'s, K> {
 
     fn finish_new_uint8_array(&mut self, bytes: Vec<u8>) {
         self.with_scoped(|scoped| scoped.finish_new_uint8_array(bytes));
+    }
+
+    fn finish_new_float32_array(&mut self, values: [f32; 16]) {
+        self.with_scoped(|scoped| scoped.finish_new_float32_array(values));
+    }
+
+    fn finish_new_float64_array(&mut self, values: [f64; 16]) {
+        self.with_scoped(|scoped| scoped.finish_new_float64_array(values));
+    }
+
+    fn finish_quad_json(&mut self, points: [dom::ObjectRoot; 4]) {
+        self.with_scoped(|scoped| scoped.finish_quad_json(points));
     }
 
     fn finish_form_data_value(&mut self, value: Option<dom_api::typed::PendingFormDataValue>) {

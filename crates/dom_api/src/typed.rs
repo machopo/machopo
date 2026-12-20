@@ -441,6 +441,19 @@ pub trait DictFront: FrontTypes {
         unreachable!("a front end binding a member with a dictionary of `any`s reads them")
     }
 
+    /// `dict`'s member `member` as a nested WebIDL dictionary: `Some(None)` if
+    /// missing, `undefined`, or `null`; `Some(Some(sub))` if an object; `None`
+    /// if reading it threw or it was a non-object primitive (`TypeError`).
+    fn dict_dictionary(
+        &mut self,
+        dict: &Self::Dict,
+        member: MemberName,
+    ) -> Option<Option<Self::Dict>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (dict, member);
+        unreachable!("a front end binding a member with a nested dictionary reads it")
+    }
+
     /// The error the call throws, after the operation.
     fn throw(&mut self, error: ApiError);
 }
@@ -1063,6 +1076,31 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = (index, flags);
         unreachable!("a front end binding `encodeInto` validates its Uint8Array")
+    }
+
+    /// Argument `index` as Geometry's `optional (DOMString or sequence<unrestricted double>)`
+    /// for `DOMMatrix` / `DOMMatrixReadOnly` constructors. Throws `TypeError`
+    /// when a string is passed in a Worker realm.
+    fn dom_matrix_init_arg(&mut self, index: usize) -> Option<DomMatrixInitValue> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `DOMMatrix` parses its constructor argument")
+    }
+
+    /// Argument `index` as WebIDL `Float32Array` (unshared, non-resizable),
+    /// copied to `Vec<f64>` (`DOMMatrix.fromFloat32Array`).
+    fn float32_array_arg(&mut self, index: usize) -> Option<Vec<f64>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `DOMMatrix.fromFloat32Array` reads a Float32Array")
+    }
+
+    /// Argument `index` as WebIDL `Float64Array` (unshared, non-resizable),
+    /// copied to `Vec<f64>` (`DOMMatrix.fromFloat64Array`).
+    fn float64_array_arg(&mut self, index: usize) -> Option<Vec<f64>> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = index;
+        unreachable!("a front end binding `DOMMatrix.fromFloat64Array` reads a Float64Array")
     }
 
     /// Argument `index`, any value, serialized for `structuredClone` (HTML's
@@ -1847,6 +1885,29 @@ pub trait Front: DictFront {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
         let _ = bytes;
         unreachable!("a front end binding `TextEncoder.encode` returns a Uint8Array")
+    }
+    /// A brand-new 16-element `Float32Array` (`DOMMatrixReadOnly.toFloat32Array`).
+    fn finish_new_float32_array(&mut self, values: [f32; 16]) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = values;
+        unreachable!(
+            "a front end binding `DOMMatrixReadOnly.toFloat32Array` returns a Float32Array"
+        )
+    }
+    /// A brand-new 16-element `Float64Array` (`DOMMatrixReadOnly.toFloat64Array`).
+    fn finish_new_float64_array(&mut self, values: [f64; 16]) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = values;
+        unreachable!(
+            "a front end binding `DOMMatrixReadOnly.toFloat64Array` returns a Float64Array"
+        )
+    }
+    /// A plain `{ p1, p2, p3, p4 }` object whose values are the `[SameObject]`
+    /// `DOMPoint` wrappers (`DOMQuad.toJSON`).
+    fn finish_quad_json(&mut self, points: [ObjectRoot; 4]) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = points;
+        unreachable!("a front end binding `DOMQuad.toJSON` returns a plain quad object")
     }
     /// A nullable `FormDataEntryValue` (`File`, `USVString`, or `null`).
     fn finish_form_data_value(&mut self, value: Option<PendingFormDataValue>) {
@@ -9026,6 +9087,48 @@ impl ObjectType for dom::MutationRecord {
     }
 }
 
+impl ObjectType for dom::DomPoint {
+    type Ref<'gc> = Gc<'gc, dom::DomPoint>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::DomPoint>(cx)
+            .expect("the front end's checks: `this` is a point")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::DomPoint(object)
+    }
+}
+
+impl ObjectType for dom::DomQuad {
+    type Ref<'gc> = Gc<'gc, dom::DomQuad>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::DomQuad>(cx)
+            .expect("the front end's checks: `this` is a quad")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::DomQuad(object)
+    }
+}
+
+impl ObjectType for dom::DomMatrix {
+    type Ref<'gc> = Gc<'gc, dom::DomMatrix>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::DomMatrix>(cx)
+            .expect("the front end's checks: `this` is a matrix")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::DomMatrix(object)
+    }
+}
+
 impl ObjectType for dom::DomRect {
     type Ref<'gc> = Gc<'gc, dom::DomRect>;
 
@@ -10960,6 +11063,15 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         ObjectRef::SvgMatrix(_) => const { crate::declare::interface_index("SVGMatrix") },
         ObjectRef::SvgPoint(_) => const { crate::declare::interface_index("SVGPoint") },
         ObjectRef::SvgRect(_) => const { crate::declare::interface_index("SVGRect") },
+        ObjectRef::DomPoint(point) if cx.is_read_only_point(point) => {
+            const { crate::declare::interface_index("DOMPointReadOnly") }
+        }
+        ObjectRef::DomPoint(_) => const { crate::declare::interface_index("DOMPoint") },
+        ObjectRef::DomQuad(_) => const { crate::declare::interface_index("DOMQuad") },
+        ObjectRef::DomMatrix(matrix) if cx.is_read_only_matrix(matrix) => {
+            const { crate::declare::interface_index("DOMMatrixReadOnly") }
+        }
+        ObjectRef::DomMatrix(_) => const { crate::declare::interface_index("DOMMatrix") },
         ObjectRef::DomRect(rect) if cx.is_read_only_rect(rect) => {
             const { crate::declare::interface_index("DOMRectReadOnly") }
         }
@@ -12167,6 +12279,166 @@ impl RetType for NewUint8Array {
     #[inline(always)]
     fn finish<F: Front>(front: &mut F, bytes: Vec<u8>) {
         front.finish_new_uint8_array(bytes);
+    }
+}
+
+/// Nested `DOMPointInit` dictionary member (`DOMQuadInit.p1..p4`), reading
+/// `w`, `x`, `y`, `z` in WebIDL lexical order.
+impl DictMember for Option<crate::interfaces::DOMPointInit> {
+    fn read<F: DictFront>(
+        front: &mut F,
+        dict: &F::Dict,
+        member: MemberName,
+    ) -> Option<Option<Self>> {
+        match front.dict_dictionary(dict, member)? {
+            Some(sub) => {
+                let w = front.dict_number(&sub, const { MemberName::of("w") })?;
+                let x = front.dict_number(&sub, const { MemberName::of("x") })?;
+                let y = front.dict_number(&sub, const { MemberName::of("y") })?;
+                let z = front.dict_number(&sub, const { MemberName::of("z") })?;
+                Some(Some(Some(crate::interfaces::DOMPointInit { w, x, y, z })))
+            }
+            None => Some(None),
+        }
+    }
+}
+
+/// Decoded constructor argument for `DOMMatrix` / `DOMMatrixReadOnly`:
+/// `optional (DOMString or sequence<unrestricted double>) init`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DomMatrixInitValue {
+    Default,
+    Sequence(Vec<f64>),
+    String(String),
+}
+
+/// `optional (DOMString or sequence<unrestricted double>) init` argument.
+pub struct DomMatrixInitArg;
+
+impl ArgType for DomMatrixInitArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = DomMatrixInitValue;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a DomMatrixInitValue;
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<DomMatrixInitValue> {
+        front.dom_matrix_init_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a DomMatrixInitValue,
+        _: usize,
+    ) -> Result<&'a DomMatrixInitValue, ApiError> {
+        Ok(taken)
+    }
+}
+
+/// WebIDL `Float32Array` argument (`DOMMatrix.fromFloat32Array`), widened to `f64`.
+pub struct Float32ArrayArg;
+
+impl ArgType for Float32ArrayArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Taken<T: FrontTypes> = Vec<f64>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [f64];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<f64>> {
+        front.float32_array_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<f64>,
+        _: usize,
+    ) -> Result<&'a [f64], ApiError> {
+        Ok(taken)
+    }
+}
+
+/// WebIDL `Float64Array` argument (`DOMMatrix.fromFloat64Array`).
+pub struct Float64ArrayArg;
+
+impl ArgType for Float64ArrayArg {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Taken<T: FrontTypes> = Vec<f64>;
+    type Param<'a, 'gc, T: FrontTypes + 'a> = &'a [f64];
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<Vec<f64>> {
+        front.float64_array_arg(index)
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        taken: &'a Vec<f64>,
+        _: usize,
+    ) -> Result<&'a [f64], ApiError> {
+        Ok(taken)
+    }
+}
+
+/// `[NewObject] Float32Array` return value (`DOMMatrixReadOnly.toFloat32Array`).
+pub struct NewFloat32Array;
+
+impl RetType for NewFloat32Array {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = [f32; 16];
+    no_prepared!();
+    type Pending<F: FrontTypes> = [f32; 16];
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, values: [f32; 16]) -> [f32; 16] {
+        values
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, values: [f32; 16]) {
+        front.finish_new_float32_array(values);
+    }
+}
+
+/// `[NewObject] Float64Array` return value (`DOMMatrixReadOnly.toFloat64Array`).
+pub struct NewFloat64Array;
+
+impl RetType for NewFloat64Array {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = [f64; 16];
+    no_prepared!();
+    type Pending<F: FrontTypes> = [f64; 16];
+
+    #[inline(always)]
+    fn give<'gc, O: OpFront>(_: &mut O, _: &ApiCx<'_, 'gc>, values: [f64; 16]) -> [f64; 16] {
+        values
+    }
+
+    #[inline(always)]
+    fn finish<F: Front>(front: &mut F, values: [f64; 16]) {
+        front.finish_new_float64_array(values);
+    }
+}
+
+/// `[Default] object toJSON()` return value for `DOMQuad`, preserving the
+/// four `[SameObject]` `DOMPoint` wrappers under `p1..p4`.
+pub struct QuadJson;
+
+impl RetType for QuadJson {
+    const DESC: TypeDesc = TypeDesc::Any;
+    type Ret<'gc> = [Gc<'gc, dom::DomPoint>; 4];
+    no_prepared!();
+    type Pending<F: FrontTypes> = [ObjectRoot; 4];
+
+    fn give<'gc, O: OpFront>(
+        _: &mut O,
+        cx: &ApiCx<'_, 'gc>,
+        points: [Gc<'gc, dom::DomPoint>; 4],
+    ) -> [ObjectRoot; 4] {
+        points.map(|point| cx.root_object(ObjectRef::DomPoint(point)))
+    }
+
+    fn finish<F: Front>(front: &mut F, points: [ObjectRoot; 4]) {
+        front.finish_quad_json(points);
     }
 }
 

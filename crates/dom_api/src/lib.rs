@@ -102,6 +102,7 @@ mod frames;
 pub mod fullscreen;
 mod geolocation;
 mod geometry;
+mod geometry_interfaces;
 mod handlers;
 mod headers;
 mod history;

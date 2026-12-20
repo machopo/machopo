@@ -88,6 +88,7 @@ pub use crate::container::{
 };
 pub use crate::css_namespace::{escape_identifier, supports_condition, supports_declaration};
 pub use crate::css_url_data::UrlContext;
+pub use crate::effects::parse_dom_matrix_transform;
 pub use crate::font_face::{
     FontDisplay, FontFaceRule, FontFaceSource, FontFaceStretch, FontFaceStyle, FontFaceWeight,
     FontFaceWeightValue, FontFormat, FontFormatKeyword, FontTech, UnicodeRange,

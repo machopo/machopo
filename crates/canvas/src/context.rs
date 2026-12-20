@@ -105,11 +105,8 @@ pub fn transform_by(data: &mut CanvasData, matrix: [f64; 6]) {
 /// `resetTransform`).
 pub fn reset_transform_of(data: &mut CanvasData) {
     let current = data.state().transform;
-    if current == IDENTITY {
-        return;
-    }
     data.state_mut().transform = IDENTITY;
-    if invertible(current) {
+    if current != IDENTITY && invertible(current) {
         data.path.transform(&to_gfx(current));
     }
 }
@@ -500,7 +497,12 @@ pub fn translate(data: &mut CanvasData, x: f64, y: f64) {
 pub fn set_transform(data: &mut CanvasData, matrix: [f64; 6]) {
     if matrix.iter().all(|n| n.is_finite()) {
         reset_transform_of(data);
-        transform_by(data, matrix);
+        data.state_mut().transform = matrix;
+        if matrix != IDENTITY
+            && let Some(inv) = inverse(matrix)
+        {
+            data.path.transform(&to_gfx(inv));
+        }
     }
 }
 

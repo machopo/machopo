@@ -1193,3 +1193,222 @@ pub(crate) fn transform_box_name(value: computed_style::TransformBox) -> &'stati
         TransformBox::ViewBox => "view-box",
     }
 }
+
+/// Absolute CSS length unit factor in `f64` px for `DOMMatrix` CSS string
+/// parsing (Geometry Interfaces §4.1: relative units and percentages are
+/// rejected because no element or layout context exists).
+fn dom_matrix_absolute_px_f64(unit: crate::values::LengthUnit) -> Option<f64> {
+    use crate::values::LengthUnit;
+    Some(match unit {
+        LengthUnit::Px | LengthUnit::Number => 1.0,
+        LengthUnit::In => 96.0,
+        LengthUnit::Cm => 96.0 / 2.54,
+        LengthUnit::Mm => 96.0 / 25.4,
+        LengthUnit::Q => 96.0 / 101.6,
+        LengthUnit::Pt => 96.0 / 72.0,
+        LengthUnit::Pc => 16.0,
+        _ => return None,
+    })
+}
+
+/// `<number>` (or absolute math function of numbers) preserving IEEE-754 `f64`
+/// precision for plain numeric tokens (so `new DOMMatrix(m.toString())`
+/// round-trips `f64` entries accurately).
+fn parse_dom_matrix_number_f64<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, f64> {
+    input.skip_whitespace();
+    let start = input.position();
+    if let Ok(value) = input.try_parse(|i| i.expect_number()) {
+        let slice = input.slice_from(start).trim();
+        return Ok(slice.parse::<f64>().unwrap_or_else(|_| f64::from(value)));
+    }
+    crate::calc::parse_number(input).map(f64::from)
+}
+
+/// `<number> | <percentage>` for `scale*()` inside `DOMMatrix` transform lists.
+fn parse_dom_matrix_scale_factor_f64<'i>(input: &mut Parser<'i, '_>) -> ParseResult<'i, f64> {
+    if let Ok(value) = input.try_parse(parse_dom_matrix_number_f64) {
+        return Ok(value);
+    }
+    if let Ok(percent) = input.try_parse(crate::calc::parse_percentage) {
+        return Ok(f64::from(percent) / 100.0);
+    }
+    let location = input.current_source_location();
+    match *input.next()? {
+        Token::Percentage { unit_value, .. } => Ok(f64::from(unit_value)),
+        _ => Err(location.new_custom_error(())),
+    }
+}
+
+/// An absolute-only `<length>` (rejecting percentages, font-relative,
+/// viewport-relative, and container-relative units, including inside `calc()`
+/// such as `calc(10px * sign(1em - 10px))`).
+fn parse_dom_matrix_length_px<'i>(
+    input: &mut Parser<'i, '_>,
+    negative: bool,
+) -> ParseResult<'i, f64> {
+    let length = Length::parse(input, negative)?;
+    if length.any_unit(|u| u.absolute_px().is_none()) {
+        return Err(input.new_custom_error(()));
+    }
+    match length {
+        Length::Dimension { value, unit } => {
+            let factor =
+                dom_matrix_absolute_px_f64(unit).ok_or_else(|| input.new_custom_error(()))?;
+            Ok(f64::from(value) * factor)
+        }
+        Length::Calc(calc) => {
+            let cx = ComputeContext::plain(0.0);
+            let px = f64::from(calc.compute(&cx).px);
+            Ok(if negative { px } else { px.max(0.0) })
+        }
+    }
+}
+
+/// Parses one `<transform-function>` for `DOMMatrix` / `DOMMatrixReadOnly`
+/// string initialization, returning `(matrix, is_3d)`.
+fn parse_dom_matrix_function<'i>(
+    input: &mut Parser<'i, '_>,
+) -> ParseResult<'i, (gfx::Transform, bool)> {
+    use gfx::Transform;
+    let location = input.current_source_location();
+    let name = match input.next()? {
+        Token::Function(name) => name.clone(),
+        _ => return Err(location.new_custom_error(())),
+    };
+    input.parse_nested_block(|input| {
+        let len = |i: &mut Parser<'i, '_>| parse_dom_matrix_length_px(i, true);
+        let comma_then = |i: &mut Parser<'i, '_>| i.try_parse(|i| i.expect_comma()).is_ok();
+        match_ignore_ascii_case! { &name,
+            "translate" => {
+                let x = len(input)?;
+                let y = if comma_then(input) { len(input)? } else { 0.0 };
+                Ok((Transform::translate(x, y), false))
+            },
+            "translatex" => Ok((Transform::translate(len(input)?, 0.0), false)),
+            "translatey" => Ok((Transform::translate(0.0, len(input)?), false)),
+            "translatez" => Ok((Transform::translate_3d(0.0, 0.0, len(input)?), true)),
+            "translate3d" => {
+                let x = len(input)?;
+                input.expect_comma()?;
+                let y = len(input)?;
+                input.expect_comma()?;
+                let z = len(input)?;
+                Ok((Transform::translate_3d(x, y, z), true))
+            },
+            "scale" => {
+                let x = parse_dom_matrix_scale_factor_f64(input)?;
+                let y = if comma_then(input) {
+                    parse_dom_matrix_scale_factor_f64(input)?
+                } else {
+                    x
+                };
+                Ok((Transform::scale(x, y), false))
+            },
+            "scalex" => Ok((Transform::scale(parse_dom_matrix_scale_factor_f64(input)?, 1.0), false)),
+            "scaley" => Ok((Transform::scale(1.0, parse_dom_matrix_scale_factor_f64(input)?), false)),
+            "scalez" => Ok((Transform::scale_3d(1.0, 1.0, parse_dom_matrix_scale_factor_f64(input)?), true)),
+            "scale3d" => {
+                let x = parse_dom_matrix_scale_factor_f64(input)?;
+                input.expect_comma()?;
+                let y = parse_dom_matrix_scale_factor_f64(input)?;
+                input.expect_comma()?;
+                let z = parse_dom_matrix_scale_factor_f64(input)?;
+                Ok((Transform::scale_3d(x, y, z), true))
+            },
+            "rotate" => Ok((Transform::rotate_z(f64::from(Angle::parse_or_zero(input)?.degrees())), false)),
+            "rotatez" => Ok((Transform::rotate_z(f64::from(Angle::parse_or_zero(input)?.degrees())), true)),
+            "rotatex" => Ok((Transform::rotate_x(f64::from(Angle::parse_or_zero(input)?.degrees())), true)),
+            "rotatey" => Ok((Transform::rotate_y(f64::from(Angle::parse_or_zero(input)?.degrees())), true)),
+            "rotate3d" => {
+                let x = parse_dom_matrix_number_f64(input)?;
+                input.expect_comma()?;
+                let y = parse_dom_matrix_number_f64(input)?;
+                input.expect_comma()?;
+                let z = parse_dom_matrix_number_f64(input)?;
+                input.expect_comma()?;
+                let angle = f64::from(Angle::parse_or_zero(input)?.degrees());
+                Ok((Transform::rotate_3d(x, y, z, angle), true))
+            },
+            "skew" => {
+                let x = f64::from(Angle::parse_or_zero(input)?.degrees());
+                let y = if comma_then(input) {
+                    f64::from(Angle::parse_or_zero(input)?.degrees())
+                } else {
+                    0.0
+                };
+                Ok((Transform::skew(x, y), false))
+            },
+            "skewx" => Ok((Transform::skew(f64::from(Angle::parse_or_zero(input)?.degrees()), 0.0), false)),
+            "skewy" => Ok((Transform::skew(0.0, f64::from(Angle::parse_or_zero(input)?.degrees())), false)),
+            "perspective" => {
+                if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+                    Ok((Transform::IDENTITY, true))
+                } else {
+                    let d = parse_dom_matrix_length_px(input, false)?;
+                    Ok((Transform::perspective(d.max(1.0)), true))
+                }
+            },
+            "matrix" => {
+                let mut m = [0.0_f64; 6];
+                for (i, value) in m.iter_mut().enumerate() {
+                    if i > 0 {
+                        input.expect_comma()?;
+                    }
+                    *value = parse_dom_matrix_number_f64(input)?;
+                }
+                Ok((Transform::from_2d_f64(m[0], m[1], m[2], m[3], m[4], m[5]), false))
+            },
+            "matrix3d" => {
+                let mut m = [0.0_f64; 16];
+                for (i, value) in m.iter_mut().enumerate() {
+                    if i > 0 {
+                        input.expect_comma()?;
+                    }
+                    *value = parse_dom_matrix_number_f64(input)?;
+                }
+                Ok((Transform(m), true))
+            },
+            _ => Err(input.new_custom_error(())),
+        }
+    })
+}
+
+/// Parses a CSS `<transform-list>` string for `DOMMatrix` /
+/// `DOMMatrixReadOnly` constructors and `DOMMatrix.setMatrixValue`
+/// (W3C Geometry Interfaces §4.1, Blink's `DOMMatrixReadOnly::ParseString`):
+///
+/// - Only the exact empty string `""` and CSS `none` (with optional leading /
+///   trailing whitespace or comments) yield the 2D identity matrix.
+/// - Whitespace-only strings, comment-only strings, CSS-wide keywords
+///   (`inherit`, `initial`, `unset`, `revert`, `revert-layer`), percentages,
+///   relative length units (`em`, `rem`, `vw`, `cq*`, ...), and trailing tokens
+///   all return `None` (the caller throws `SyntaxError`).
+/// - Returns `(matrix, is_2d)`, where `is_2d` is `true` iff every parsed
+///   transform function is a 2D transform function.
+pub fn parse_dom_matrix_transform(input: &str) -> Option<(gfx::Transform, bool)> {
+    if input.is_empty() {
+        return Some((gfx::Transform::IDENTITY, true));
+    }
+    let mut parser_input = cssparser::ParserInput::new(input);
+    let mut parser = Parser::new(&mut parser_input);
+    if parser
+        .try_parse(|i| {
+            i.expect_ident_matching("none")?;
+            i.expect_exhausted()?;
+            Ok::<_, cssparser::ParseError<'_, ()>>(())
+        })
+        .is_ok()
+    {
+        return Some((gfx::Transform::IDENTITY, true));
+    }
+    let (mut matrix, first_3d) = parse_dom_matrix_function(&mut parser).ok()?;
+    let mut is_2d = !first_3d;
+    while !parser.is_exhausted() {
+        let (next, next_3d) = parse_dom_matrix_function(&mut parser).ok()?;
+        if next_3d {
+            is_2d = false;
+        }
+        matrix = matrix.then(&next);
+    }
+    Some((matrix, is_2d))
+}

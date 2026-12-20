@@ -265,8 +265,8 @@ pub use intersection::{
 };
 pub use link_sheet::SentSheet;
 pub use lists::{
-    CssStyleDeclaration, DeclarationOwner, DomImplementation, DomRect, DomRectList, DomStringMap,
-    DomTokenList, NodeList, StyleTarget,
+    CssStyleDeclaration, DeclarationOwner, DomImplementation, DomMatrix, DomPoint, DomQuad,
+    DomRect, DomRectList, DomStringMap, DomTokenList, NodeList, StyleTarget,
 };
 pub use message::{
     ForwardedMessage, MessageChannel, MessageEventData, MessageEventInit, MessagePort,

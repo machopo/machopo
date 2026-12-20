@@ -29,9 +29,10 @@ use crate::streams::common::Brand;
 
 /// The tags host objects are written after: a transferred port, a transferred
 /// `ReadableStream`, `WritableStream`, or `TransformStream`, a `DOMException`,
-/// a `QuotaExceededError`, an inline serialized `CryptoKey`, a serialized
-/// `Blob` or `File` (indexed into the out-of-band side table), a serialized or
-/// transferred `ImageBitmap`, and a transferred `OffscreenCanvas`.
+/// a `QuotaExceededError`, an inline serialized `CryptoKey`, inline serialized
+/// Geometry Interfaces (`DOMPoint*`, `DOMRect*`, `DOMQuad`, `DOMMatrix*`), a
+/// serialized `Blob` or `File` (indexed into the out-of-band side table), a
+/// serialized or transferred `ImageBitmap`, and a transferred `OffscreenCanvas`.
 const PORT_TAG: u32 = b'M' as u32;
 const READABLE_STREAM_TAG: u32 = b'r' as u32;
 const WRITABLE_STREAM_TAG: u32 = b'w' as u32;
@@ -39,6 +40,10 @@ const TRANSFORM_STREAM_TAG: u32 = b't' as u32;
 const DOM_EXCEPTION_TAG: u32 = b'x' as u32;
 const QUOTA_EXCEEDED_ERROR_TAG: u32 = b'q' as u32;
 const CRYPTO_KEY_TAG: u32 = b'K' as u32;
+const DOM_POINT_TAG: u32 = b'P' as u32;
+const DOM_RECT_TAG: u32 = b'R' as u32;
+const DOM_QUAD_TAG: u32 = b'Q' as u32;
+const DOM_MATRIX_TAG: u32 = b'X' as u32;
 const BLOB_INDEX_TAG: u32 = b'b' as u32;
 const IMAGE_BITMAP_TAG: u32 = b'B' as u32;
 const OFFSCREEN_CANVAS_TAG: u32 = b'O' as u32;
@@ -214,6 +219,215 @@ fn read_crypto_key<'s>(
         &mut scope,
         std::sync::Arc::new(data),
     ))
+}
+
+/// Writes `object` if it is one of the 7 `[Serializable]` Geometry Interfaces
+/// (`DOMPointReadOnly`, `DOMPoint`, `DOMRectReadOnly`, `DOMRect`, `DOMQuad`,
+/// `DOMMatrixReadOnly`, `DOMMatrix`), reading internal DOM slots directly so
+/// JS property getters are never invoked (W3C Geometry §5).
+fn write_geometry_object(
+    scope: &mut v8::PinScope<'_, '_>,
+    object: v8::Local<'_, v8::Object>,
+    out: &dyn ValueSerializerHelper,
+) -> bool {
+    if bindings::is_wrapper::<dom::DomPoint>(scope, object.into()) {
+        let Some((values, read_only)) = state::scope(scope).and_then(|mut dom_scope| {
+            let (state, mut no_gc) = dom_scope.state();
+            state.dom.read(|cx| {
+                let point = no_gc.unwrap::<dom::DomPoint>(cx.gc, object)?;
+                Some((cx.point(point), cx.is_read_only_point(point)))
+            })
+        }) else {
+            return false;
+        };
+        out.write_uint32(DOM_POINT_TAG);
+        out.write_uint32(u32::from(read_only));
+        for v in values {
+            out.write_double(v);
+        }
+        return true;
+    }
+    if bindings::is_wrapper::<dom::DomRect>(scope, object.into()) {
+        let Some((values, read_only)) = state::scope(scope).and_then(|mut dom_scope| {
+            let (state, mut no_gc) = dom_scope.state();
+            state.dom.read(|cx| {
+                let rect = no_gc.unwrap::<dom::DomRect>(cx.gc, object)?;
+                Some((cx.rect(rect), cx.is_read_only_rect(rect)))
+            })
+        }) else {
+            return false;
+        };
+        out.write_uint32(DOM_RECT_TAG);
+        out.write_uint32(u32::from(read_only));
+        for v in values {
+            out.write_double(v);
+        }
+        return true;
+    }
+    if bindings::is_wrapper::<dom::DomQuad>(scope, object.into()) {
+        let Some(points) = state::scope(scope).and_then(|mut dom_scope| {
+            let (state, mut no_gc) = dom_scope.state();
+            state.dom.read(|cx| {
+                let quad = no_gc.unwrap::<dom::DomQuad>(cx.gc, object)?;
+                Some(cx.quad_points(quad).map(|p| cx.point(p)))
+            })
+        }) else {
+            return false;
+        };
+        out.write_uint32(DOM_QUAD_TAG);
+        for p in points {
+            for v in p {
+                out.write_double(v);
+            }
+        }
+        return true;
+    }
+    if bindings::is_wrapper::<dom::DomMatrix>(scope, object.into()) {
+        let Some((entries, is_2d, read_only)) = state::scope(scope).and_then(|mut dom_scope| {
+            let (state, mut no_gc) = dom_scope.state();
+            state.dom.read(|cx| {
+                let matrix = no_gc.unwrap::<dom::DomMatrix>(cx.gc, object)?;
+                let (entries, is_2d) = cx.matrix(matrix);
+                Some((entries, is_2d, cx.is_read_only_matrix(matrix)))
+            })
+        }) else {
+            return false;
+        };
+        out.write_uint32(DOM_MATRIX_TAG);
+        out.write_uint32(u32::from(read_only));
+        out.write_uint32(u32::from(is_2d));
+        if is_2d {
+            // Geometry §5: serialize only the 6 2D components so deserializing
+            // restores canonical +0.0 / 1.0 for 3D entries.
+            for v in [
+                entries[0],
+                entries[1],
+                entries[4],
+                entries[5],
+                entries[12],
+                entries[13],
+            ] {
+                out.write_double(v);
+            }
+        } else {
+            for v in entries {
+                out.write_double(v);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn read_doubles<const N: usize>(input: &dyn ValueDeserializerHelper) -> Option<[f64; N]> {
+    let mut out = [0.0; N];
+    for slot in &mut out {
+        if !input.read_double(slot) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn read_bool_flag(input: &dyn ValueDeserializerHelper) -> Option<bool> {
+    let mut flag = 0;
+    if !input.read_uint32(&mut flag) {
+        return None;
+    }
+    match flag {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Reads an inline serialized Geometry Interface object into the current realm.
+fn read_geometry_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    tag: u32,
+    input: &dyn ValueDeserializerHelper,
+) -> Option<v8::Local<'s, v8::Object>> {
+    match tag {
+        DOM_POINT_TAG => {
+            let read_only = read_bool_flag(input)?;
+            let values = read_doubles::<4>(input)?;
+            let mut scope = state::scope(scope)?;
+            let (root, interface) = {
+                let (state, _) = scope.state_mut();
+                state.dom.mutate(|cx| {
+                    let point = cx.new_point_of(values, read_only);
+                    let obj = dom::ObjectRef::DomPoint(point);
+                    (
+                        cx.root_object(obj),
+                        dom_api::interface_of(&dom_api::ApiCx::new(cx), obj),
+                    )
+                })
+            };
+            Some(crate::front::wrapper_of(&mut scope, &root, interface))
+        }
+        DOM_RECT_TAG => {
+            let read_only = read_bool_flag(input)?;
+            let values = read_doubles::<4>(input)?;
+            let mut scope = state::scope(scope)?;
+            let (root, interface) = {
+                let (state, _) = scope.state_mut();
+                state.dom.mutate(|cx| {
+                    let rect = cx.new_rect_of(values, read_only);
+                    let obj = dom::ObjectRef::DomRect(rect);
+                    (
+                        cx.root_object(obj),
+                        dom_api::interface_of(&dom_api::ApiCx::new(cx), obj),
+                    )
+                })
+            };
+            Some(crate::front::wrapper_of(&mut scope, &root, interface))
+        }
+        DOM_QUAD_TAG => {
+            let p1 = read_doubles::<4>(input)?;
+            let p2 = read_doubles::<4>(input)?;
+            let p3 = read_doubles::<4>(input)?;
+            let p4 = read_doubles::<4>(input)?;
+            let mut scope = state::scope(scope)?;
+            let (root, interface) = {
+                let (state, _) = scope.state_mut();
+                state.dom.mutate(|cx| {
+                    let quad = cx.new_quad([p1, p2, p3, p4]);
+                    let obj = dom::ObjectRef::DomQuad(quad);
+                    (
+                        cx.root_object(obj),
+                        dom_api::interface_of(&dom_api::ApiCx::new(cx), obj),
+                    )
+                })
+            };
+            Some(crate::front::wrapper_of(&mut scope, &root, interface))
+        }
+        DOM_MATRIX_TAG => {
+            let read_only = read_bool_flag(input)?;
+            let is_2d = read_bool_flag(input)?;
+            let entries = if is_2d {
+                let [a, b, c, d, e, f] = read_doubles::<6>(input)?;
+                [
+                    a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0,
+                ]
+            } else {
+                read_doubles::<16>(input)?
+            };
+            let mut scope = state::scope(scope)?;
+            let (root, interface) = {
+                let (state, _) = scope.state_mut();
+                state.dom.mutate(|cx| {
+                    let matrix = cx.new_matrix_of(entries, is_2d, read_only);
+                    let obj = dom::ObjectRef::DomMatrix(matrix);
+                    (
+                        cx.root_object(obj),
+                        dom_api::interface_of(&dom_api::ApiCx::new(cx), obj),
+                    )
+                })
+            };
+            Some(crate::front::wrapper_of(&mut scope, &root, interface))
+        }
+        _ => None,
+    }
 }
 
 /// One transferred `ArrayBuffer` held inside a [`SerializedMessage`]:
@@ -629,6 +843,9 @@ impl v8::ValueSerializerImpl for ForMessage<'_> {
         if write_crypto_key(scope, object, value_serializer)? {
             return Some(true);
         }
+        if write_geometry_object(scope, object, value_serializer) {
+            return Some(true);
+        }
         let place = self
             .ports
             .iter()
@@ -951,6 +1168,12 @@ impl v8::ValueDeserializerImpl for FromMessage<'_> {
         }
         if tag == CRYPTO_KEY_TAG {
             return read_crypto_key(scope, value_deserializer);
+        }
+        if matches!(
+            tag,
+            DOM_POINT_TAG | DOM_RECT_TAG | DOM_QUAD_TAG | DOM_MATRIX_TAG
+        ) {
+            return read_geometry_object(scope, tag, value_deserializer);
         }
         if !value_deserializer.read_uint32(&mut place) {
             return None;

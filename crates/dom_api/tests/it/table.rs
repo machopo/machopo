@@ -306,6 +306,11 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "XMLHttpRequestUpload",
             "XMLHttpRequest",
             "ImageData",
+            "DOMPointReadOnly",
+            "DOMPoint",
+            "DOMQuad",
+            "DOMMatrixReadOnly",
+            "DOMMatrix",
             "DOMRectReadOnly",
             "DOMRect",
             "DOMRectList",
@@ -434,6 +439,11 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "Path2D"
                 | "Blob"
                 | "ImageData"
+                | "DOMPointReadOnly"
+                | "DOMPoint"
+                | "DOMQuad"
+                | "DOMMatrixReadOnly"
+                | "DOMMatrix"
                 | "DOMRectReadOnly"
                 | "DOMRect"
                 | "DOMRectList"
@@ -606,6 +616,11 @@ fn interfaces_are_exposed_in_their_globals() {
             "Crypto",
             "CryptoKey",
             "CustomEvent",
+            "DOMMatrix",
+            "DOMMatrixReadOnly",
+            "DOMPoint",
+            "DOMPointReadOnly",
+            "DOMQuad",
             "DOMRect",
             "DOMRectReadOnly",
             "DOMStringList",
@@ -749,6 +764,8 @@ fn members_are_exposed_in_their_interface_s_globals_or_fewer() {
             "Performance.timing",
             "Performance.navigation",
             "XMLHttpRequest.responseXML",
+            "DOMMatrixReadOnly.toString",
+            "DOMMatrix.setMatrixValue",
         ]
     );
     assert_eq!(

@@ -1444,6 +1444,20 @@ pub(crate) fn transform<'gc>(
     Ok(())
 }
 
+/// `getTransform()`: HTML's current transformation matrix as a fresh 2D
+/// `DOMMatrix` (mutating the returned matrix does not affect the context).
+pub(crate) fn get_transform<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    this: impl CanvasContext<'gc>,
+) -> Result<Gc<'gc, dom::DomMatrix>, ApiError> {
+    let [a, b, c, d, e, f] = with_data(cx, this, |data| data.state().transform);
+    Ok(cx.new_matrix_of(
+        crate::geometry_interfaces::matrix_2d_entries(a, b, c, d, e, f),
+        true,
+        false,
+    ))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "WebIDL's `setTransform(a, b, c, d, e, f)`"

@@ -1597,6 +1597,43 @@
         });
       })();
     </script>
+    <div class="script" id="geometry-demo">
+      <p>W3C Geometry Interfaces Level 1 (<code>DOMPoint</code>, <code>DOMQuad</code>,
+         <code>DOMMatrix</code>, <code>WebKitCSSMatrix</code>, Structured Clone, and
+         <code>CanvasRenderingContext2D.getTransform()</code>): click to parse a CSS
+         <code>&lt;transform-list&gt;</code>, transform points and quads, structured-clone
+         geometry objects, and draw a transformed <code>DOMPoint</code>-radius rounded box.</p>
+      <canvas id="geo-canvas" width="220" height="64" style="border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; vertical-align: middle;"></canvas>
+      <p>
+        <button id="geo-btn" type="button">Run Geometry Demo</button>
+      </p>
+      <p id="geo-note">Geometry demo not run yet.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("geo-note");
+        const canvas = document.getElementById("geo-canvas");
+        document.getElementById("geo-btn").addEventListener("click", () => {
+          const m = new DOMMatrix("translate(20px, 8px) scale(2)");
+          const alias = WebKitCSSMatrix === DOMMatrix;
+          const pt = new DOMPoint(5, 4).matrixTransform(m);
+          const quad = new DOMQuad({ x: 10, y: 5 }, { x: 60, y: 12 }, { x: 55, y: 45 }, { x: 8, y: 38 });
+          const bounds = quad.getBounds();
+          const cloned = structuredClone({ m, p: new DOMPointReadOnly(3, 4), q: quad });
+          const ctx = canvas.getContext("2d");
+          ctx.resetTransform();
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.setTransform(m);
+          const got = ctx.getTransform();
+          ctx.fillStyle = "#1a73e8";
+          ctx.beginPath();
+          ctx.roundRect(4, 2, 70, 20, [new DOMPoint(6, 6)]);
+          ctx.fill();
+          note.textContent =
+            `alias=${alias} pt=(${pt.x},${pt.y}) bounds=${bounds.x},${bounds.y},${bounds.width}x${bounds.height} clone=${cloned.m.toString()}:${cloned.p.constructor.name}:${cloned.q.p2.x} ctm=${got.a},${got.e},${got.f}`;
+        });
+      })();
+    </script>
     <div class="script" id="websocket-demo">
       <p>WebSocket API (<code>WebSocket</code> and <code>CloseEvent</code>): click to verify the
          constructors, readyState constants, synchronous URL fragment and duplicate subprotocol

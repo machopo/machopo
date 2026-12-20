@@ -395,6 +395,25 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
     }
 
     #[cold]
+    pub(crate) fn dict_dictionary(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<v8::Local<'s, v8::Object>>> {
+        let key = member_key(&mut self.scope, member);
+        let scope = self.scope.scope();
+        let value = dict.get(scope, key.into())?;
+        if value.is_null_or_undefined() {
+            return Some(None);
+        }
+        if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
+            return Some(Some(obj));
+        }
+        self.throw_type_error("The provided value is not of type 'Object'.");
+        None
+    }
+
+    #[cold]
     pub(crate) fn dict_nullable_number(
         &mut self,
         dict: &v8::Local<'s, v8::Object>,
@@ -619,6 +638,155 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         };
         check_view(self.scope.scope(), &view, flags, "Uint8Array")?;
         Some(view.byte_length())
+    }
+
+    pub(crate) fn dom_matrix_init_arg(
+        &mut self,
+        index: usize,
+    ) -> Option<dom_api::typed::DomMatrixInitValue> {
+        use dom_api::typed::DomMatrixInitValue;
+
+        let value = arg(self.args, index);
+        if value.is_undefined() {
+            return Some(DomMatrixInitValue::Default);
+        }
+        let scope = self.scope.scope();
+        if let Ok(object) = v8::Local::<v8::Object>::try_from(value) {
+            let symbol = v8::Symbol::get_iterator(scope);
+            let method = object.get(scope, symbol.into())?;
+            if !method.is_null_or_undefined() {
+                let Ok(method) = v8::Local::<v8::Function>::try_from(method) else {
+                    crate::throw_type_error(
+                        scope,
+                        "The provided value cannot be converted to a sequence.",
+                    );
+                    return None;
+                };
+                let iterator = method.call(scope, object.into(), &[])?;
+                let Ok(iterator) = v8::Local::<v8::Object>::try_from(iterator) else {
+                    crate::throw_type_error(scope, "The iterator is not an object.");
+                    return None;
+                };
+                let next_key = templates::string(scope, "next");
+                let next = iterator.get(scope, next_key.into())?;
+                let Ok(next) = v8::Local::<v8::Function>::try_from(next) else {
+                    crate::throw_type_error(scope, "The iterator's next is not a function.");
+                    return None;
+                };
+                let done_key = templates::string(scope, "done");
+                let value_key = templates::string(scope, "value");
+                let mut numbers = Vec::new();
+                loop {
+                    let result = next.call(scope, iterator.into(), &[])?;
+                    let Ok(result) = v8::Local::<v8::Object>::try_from(result) else {
+                        crate::throw_type_error(scope, "Iterator result is not an object.");
+                        return None;
+                    };
+                    if result.get(scope, done_key.into())?.boolean_value(scope) {
+                        break;
+                    }
+                    let item = result.get(scope, value_key.into())?;
+                    numbers.push(item.number_value(scope)?);
+                }
+                return Some(DomMatrixInitValue::Sequence(numbers));
+            }
+        }
+        let string = value.to_string(scope)?;
+        let global = scope.get_current_context().global(scope);
+        if !bindings::is_wrapper::<dom::Window>(scope, global.into()) {
+            crate::throw_type_error(
+                scope,
+                "Failed to construct 'DOMMatrix': String argument is not supported in workers.",
+            );
+            return None;
+        }
+        Some(DomMatrixInitValue::String(
+            string.to_rust_string_lossy(scope),
+        ))
+    }
+
+    pub(crate) fn float32_array_arg(&mut self, index: usize) -> Option<Vec<f64>> {
+        let value = arg(self.args, index);
+        if !value.is_float32_array() {
+            self.throw_type_error(&format!(
+                "parameter {} is not of type 'Float32Array'.",
+                index.saturating_add(1)
+            ));
+            return None;
+        }
+        let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
+            self.throw_type_error(&format!(
+                "parameter {} is not of type 'Float32Array'.",
+                index.saturating_add(1)
+            ));
+            return None;
+        };
+        check_view(
+            self.scope.scope(),
+            &view,
+            dom_api::typed::BufferFlags::DEFAULT,
+            "Float32Array",
+        )?;
+        let byte_len = view.byte_length();
+        if byte_len != 24 && byte_len != 64 {
+            self.throw_type_error(&format!(
+                "Failed to execute 'fromFloat32Array': The Float32Array must contain 6 or 16 elements (got {}).",
+                byte_len.checked_div(4).unwrap_or(0)
+            ));
+            return None;
+        }
+        let mut bytes = vec![0u8; byte_len];
+        view.copy_contents(&mut bytes);
+        Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f64::from(f32::from_ne_bytes(*c)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn float64_array_arg(&mut self, index: usize) -> Option<Vec<f64>> {
+        let value = arg(self.args, index);
+        if !value.is_float64_array() {
+            self.throw_type_error(&format!(
+                "parameter {} is not of type 'Float64Array'.",
+                index.saturating_add(1)
+            ));
+            return None;
+        }
+        let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(value) else {
+            self.throw_type_error(&format!(
+                "parameter {} is not of type 'Float64Array'.",
+                index.saturating_add(1)
+            ));
+            return None;
+        };
+        check_view(
+            self.scope.scope(),
+            &view,
+            dom_api::typed::BufferFlags::DEFAULT,
+            "Float64Array",
+        )?;
+        let byte_len = view.byte_length();
+        if byte_len != 48 && byte_len != 128 {
+            self.throw_type_error(&format!(
+                "Failed to execute 'fromFloat64Array': The Float64Array must contain 6 or 16 elements (got {}).",
+                byte_len.checked_div(8).unwrap_or(0)
+            ));
+            return None;
+        }
+        let mut bytes = vec![0u8; byte_len];
+        view.copy_contents(&mut bytes);
+        Some(
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| f64::from_ne_bytes(*c))
+                .collect(),
+        )
     }
 
     pub(crate) fn array_view_arg(&mut self, index: usize) -> Option<dom_api::typed::ArrayViewArg> {
@@ -2179,6 +2347,44 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> Scoped<'a, 's, 'i, 'r, A> {
         let array = v8::Uint8Array::new(scope, buffer, 0, len)
             .expect("a Uint8Array of its backing buffer's length");
         self.rv().set(array.into());
+    }
+
+    pub(crate) fn finish_new_float32_array(&mut self, values: [f32; 16]) {
+        let mut bytes = Vec::with_capacity(64);
+        for v in values {
+            bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+        let scope = self.scope.scope();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let array = v8::Float32Array::new(scope, buffer, 0, 16)
+            .expect("a Float32Array of its backing buffer's length");
+        self.rv().set(array.into());
+    }
+
+    pub(crate) fn finish_new_float64_array(&mut self, values: [f64; 16]) {
+        let mut bytes = Vec::with_capacity(128);
+        for v in values {
+            bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+        let scope = self.scope.scope();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let array = v8::Float64Array::new(scope, buffer, 0, 16)
+            .expect("a Float64Array of its backing buffer's length");
+        self.rv().set(array.into());
+    }
+
+    pub(crate) fn finish_quad_json(&mut self, points: [ObjectRoot; 4]) {
+        let point_iface = const { dom_api::declare::interface_index("DOMPoint") };
+        let wrappers = points.map(|pt| wrapper_of(&mut self.scope, &pt, point_iface));
+        let scope = self.scope.scope();
+        let object = v8::Object::new(scope);
+        for (name, wrapper) in ["p1", "p2", "p3", "p4"].into_iter().zip(wrappers) {
+            let key = templates::string(scope, name);
+            let _ = object.create_data_property(scope, key.into(), wrapper.into());
+        }
+        self.rv().set(object.into());
     }
 
     pub(crate) fn finish_form_data_value(
@@ -4134,6 +4340,9 @@ pub(crate) fn wrap_new_object<'gc, 's, N: WrapsNew<'s>>(
         ObjectRef::SvgMatrix(matrix) => no_gc.wrap(cx.gc, wrapper, matrix),
         ObjectRef::SvgPoint(point) => no_gc.wrap(cx.gc, wrapper, point),
         ObjectRef::SvgRect(rect) => no_gc.wrap(cx.gc, wrapper, rect),
+        ObjectRef::DomPoint(point) => no_gc.wrap(cx.gc, wrapper, point),
+        ObjectRef::DomQuad(quad) => no_gc.wrap(cx.gc, wrapper, quad),
+        ObjectRef::DomMatrix(matrix) => no_gc.wrap(cx.gc, wrapper, matrix),
         ObjectRef::DomRect(rect) => no_gc.wrap(cx.gc, wrapper, rect),
         ObjectRef::DomRectList(list) => no_gc.wrap(cx.gc, wrapper, list),
         ObjectRef::DomImplementation(implementation) => no_gc.wrap(cx.gc, wrapper, implementation),
@@ -4302,6 +4511,15 @@ impl<'a, 's, 'i, 'r, A: CallArgs<'s>> DictFront for Scoped<'a, 's, 'i, 'r, A> {
         member: dom_api::typed::MemberName,
     ) -> Option<Option<f64>> {
         Scoped::dict_number(self, dict, member)
+    }
+
+    #[cold]
+    fn dict_dictionary(
+        &mut self,
+        dict: &v8::Local<'s, v8::Object>,
+        member: dom_api::typed::MemberName,
+    ) -> Option<Option<v8::Local<'s, v8::Object>>> {
+        Scoped::dict_dictionary(self, dict, member)
     }
 
     #[cold]
