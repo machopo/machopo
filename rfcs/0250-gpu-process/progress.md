@@ -174,3 +174,38 @@ process 模式沒有比較慢（情境和 reftest 少一到三秒），沒有只
 **不穩定的測試**：`shell` 的 `webdriver::frames_of_another_site_are_worked_in` 在 `cargo test --workspace` 裡又失敗一次（同樣的 `element not interactable`），單獨跑通過。
 
 **檢查**：`cargo test --workspace --no-fail-fast`：71 組、8,688 個通過，只有上面那個不穩的失敗（改到的 crate：`protocol` 119 + 25 + 8 個（doctest）、`viz` 196 個、`compositor` 244 個、`renderer` 357 個、`browser` 348 + 462 個、`shell` 128 + 17 + 1,123 個）；`cargo fmt --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、tla、docs；`protocol_overview.py --check`；`scripts/fuzz_runner_test.py`、`scripts/boundary/boundary_test.py`；`python3 scripts/test.py boundary --explore 20`：20 個新的 seed，0 非預期；`--gpu-process` 的情境、reftest、WPT 和整套 `boundary` 是上面量測的那幾輪。
+
+### 第 3 階段的原型 A（2026-12-20，macOS 26、Apple M4、60 Hz 的螢幕）
+
+原型的程式和怎麼重跑在 `prototype/README.md`，結論在 `details.md` 的「macOS 的交畫面」。都是 `ci` 的 build；thread 模式是 `--in-process-gpu`，process 模式是 `--gpu-process`。
+
+**建起來**：GPU process 建 `CAContext` 34 到 39 ms（每次啟動一次，在第一個 frame 之前）；Browser 建 `CALayerHost`、掛上 95 到 146 µs。
+
+**手動確認**（使用者看）：process 模式的視窗畫面對：瀏覽器的 UI、網頁的內容、方向、Retina 的 scale，顏色看起來和 thread 模式一樣（沒有逐像素比）。用滑鼠拖視窗的右下角改大小，兩種模式看不出差別。第一次的 build 整片是 Browser 的 view 的底色：GPU process 的 thread 沒有 run loop，Core Animation 的隱含 transaction 一直沒送出去；每次改 layer 和 present 之後 `CATransaction::flush()` 就好了。
+
+**VSync 的 tick 到 Viz**（µs，每 60 個 tick 一組；process 模式多兩次 thread 的喚醒和兩次 process 的切換）：
+
+| | thread 模式 | process 模式 |
+| --- | --- | --- |
+| 螢幕亮著（60 Hz；使用者開的視窗，thread 模式 2 次、process 模式 4 次） | p50 12 到 25、p99 23 到 65；最大 117，啟動時有一次 1,413 | p50 42 到 97、p99 56 到 142、最大 331 |
+| 螢幕關著（只有每秒 10 次的心跳） | p50 19 到 21、p99 32 到 40、最大 43 | p50 64 到 73、p99 98 到 113、最大 140 |
+
+**改大小**（`prototype/drive_resize.py`：從 automation pipe 用 `Browser.setWindowBounds` 把視窗從 800×600 分 40 步拉到 1400×1000 再縮回來，每步隔 16 ms，3 輪、243 個大小；從視窗變成新的大小算起，ms；兩種模式各跑 3 次）：
+
+| | thread 模式 | process 模式 |
+| --- | --- | --- |
+| 到 presenter 收到新的大小，p50 | 2.9、2.4、8.5 | 3.3、9.6、10.1 |
+| 到那個大小的 frame present，p50 | 13.5、13.0、24.4 | 19.5、25.3、26.1 |
+| 同上，p90 | 24.9、28.1、28.8 | 32.3、29.4、30.1 |
+| 同上，最大 | 35.3、35.0、35.0 | 40.4、34.8、35.0 |
+
+每個大小都畫出了那個大小的 frame（process 模式每次有 2 個沒有的是啟動時的第一個大小：GPU process 在視窗說它的大小之前就畫了）。p50 隨每步和 VSync 的相位漂移，兩種模式的範圍重疊；最大都是兩個 frame 左右。沒有用 fence。
+
+**動畫**（`prototype/anim_cpu.py`：`prototype/anim.html` 的 `requestAnimationFrame` 動畫跑 20 秒，兩種模式各 2 次）：
+
+| | thread 模式 | process 模式 |
+| --- | --- | --- |
+| CPU（一個核心的 %） | Browser 34.7、30.4；renderer 11.2、10.8；共 45.9、41.2 | Browser 2.3、2.3；GPU process 31.3、31.4；renderer 10.4、10.4；共 44.0、44.1 |
+| present 的間隔（每 120 個一組） | p50 16.64 到 16.67 ms、最大 18.3 ms、超過 25 ms 的 0 個 | p50 16.65 到 16.68 ms、最大 18.3 ms、超過 25 ms 的 0 個 |
+
+**沒量的**：frame 從 present 到上螢幕多久（要錄螢幕）；GPU 的用量；120 Hz 的螢幕；視窗搬到 scale 不同的螢幕（原型不處理 scale 的改變）；sandbox 裡要放行什麼（第 4 階段）。

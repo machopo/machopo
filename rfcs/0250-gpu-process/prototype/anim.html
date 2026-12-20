@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>prototype</title>
+<style>
+  body { margin: 0; font: 20px sans-serif; background: #f4f4f4; }
+  #box { position: absolute; top: 80px; left: 0; width: 120px; height: 120px; background: #d33; }
+  #corner { position: absolute; top: 0; left: 0; width: 40px; height: 40px; background: #36c; }
+  #edge { position: fixed; right: 0; bottom: 0; width: 60px; height: 60px; background: #3a3; }
+  p { position: absolute; top: 220px; left: 20px; }
+</style>
+<div id="corner"></div>
+<div id="box"></div>
+<div id="edge"></div>
+<p>Blue: top-left. Green: bottom-right of the window. Red moves.</p>
+<script>
+  const box = document.getElementById('box');
+  function step(t) {
+    box.style.transform = `translateX(${(t / 4) % 600}px)`;
+    requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+</script>

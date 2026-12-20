@@ -119,7 +119,7 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 | --- | --- | --- |
 | 做法 | GPU process 建 `CAMetalLayer`、放進一個 `CAContext`，把 context 的號碼（一個整數）經過通道給 Browser；Browser 在視窗的 layer 底下加一個 `CALayerHost`、設那個號碼 | GPU process 配置幾張 IOSurface、把它們包成 Metal 的 texture 畫進去，畫好的那一張交給 Browser；Browser 把它設成視窗的 layer 的 `contents` |
 | 誰這樣做 | Chromium、WebKit | Firefox |
-| API | `CAContext`、`CALayerHost` 是私有的【沒查證：照記憶】；objc2 沒有它們的 binding，要自己宣告 | IOSurface、`CALayer.contents` 是公開的 |
+| API | `CAContext`、`CALayerHost` 是私有的，`CGSMainConnectionID` 也是；objc2 沒有它們的 binding，要自己宣告（Chromium 也是自己宣告，執行時確認類別和方法在不在） | IOSurface、`CALayer.contents` 是公開的 |
 | wgpu | 照現在：surface 建在 `CAMetalLayer` 上，swapchain 是系統的 | 要 wgpu-hal：從 IOSurface 建 texture（wgpu 的公開 API 沒有，RFC 0245 的「machopo 自己會碰到的」第 1 條）；幾張 buffer 輪流、哪一張還在畫面上，都自己管 |
 | `ipc` | 不用改（號碼是訊息裡的整數） | IOSurface 是 Mach port，要從 GPU process 交給 Browser：child 往 host 附 handle，RFC 0246 沒做，動到 I4 |
 | 現有的 presenter | 大部分照搬進 GPU process（layer 的設定、scale）；掛在 `NSView` 底下的那一半留在 Browser | process 模式另寫一條；thread 模式照舊，兩條路並存（Firefox 也是） |
@@ -128,9 +128,16 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 | 之後的 L（多層的 OS layer） | GPU process 自己建 layer 的樹，video 的 layer 直接加進去（Chromium 的做法） | 每一層一張 IOSurface 交給 Browser，Browser 擁有 layer 的樹（Firefox 的做法）；wgpu-hal 的那一段是 L 本來就要的 |
 | Linux 的階段 | 幫不上：Wayland 還是要 dmabuf 過 process | `ipc` 的那一段（child 往 host 附 handle）Wayland 也要，做一次兩邊用 |
 
+**Chromium 實際的做法**（2026-12-20 讀 main 的 `ui/base/cocoa/remote_layer_api.h`、`ui/accelerated_widget_mac/ca_layer_tree_coordinator.mm`、`display_ca_layer_tree.mm`、`ui/base/ui_base_features.cc`）：
+
+- GPU process 用 `[CAContext contextWithCGSConnection:CGSMainConnectionID() options:@{}]` 建 context，把根的 `CALayer` 設成它的 `layer`，交給 Browser 的是 `contextId`（一個 `uint32_t`）；Browser 建 `CALayerHost`、設 `contextId`，加到視窗的 layer 底下。
+- 放進 context 的**不是 `CAMetalLayer`**：是一棵 `CALayer` 的樹，每一層的 `contents` 是一張 IOSurface（`CARendererLayerTree`，畫進 IOSurface 是 Chromium 自己管的）。上表的 A 把 wgpu 的 `CAMetalLayer` 放進 context，沒有查到誰這樣做：原型的第 1 題就是問這個。
+- 改大小時用 fence（`createFencePort`、`setFencePort`，`kCAContextFenceOnResize` 預設開著）：fence 的 Mach port 交給 Browser，新大小的 frame 和視窗的改變在同一次 commit 上畫面。A 的 resize 那一題要用到它，port 要從 GPU process 交給 Browser，是 B 的 `ipc` 那一段同一個方向。
+- 執行時找不到 `CAContext` 或 `CALayerHost` 時退回 B：把 IOSurface 的 Mach port 交給 Browser，Browser 設成 layer 的 `contents`。
+
 還有一種沒有人這樣做的【沒查證】：**C：Browser 配置 IOSurface、交給 GPU process**。IOSurface 不用 GPU 的 device 就配置得出來，Browser 配置幾張、把 Mach port 交給 GPU process（host 往 child 附 handle，`ipc` 現在就有這個方向，但 codec 要多認一種值），GPU process 畫好了只說「第幾張好了」。不用動 I4；wgpu-hal 照樣要；Wayland 用不上（Browser 配置不了 dmabuf）。
 
-第 3 階段開始時先做原型（放在這個資料夾，不合併），每個要回答：
+第 3 階段開始時先做原型（先做 A，A 不行才做 B；改 machopo，做完留成 `prototype/` 裡的 patch，不合併：`README.md` 的已決定的事項第 22、23 條），每個要回答：
 
 - **A**：
   1. 沒有視窗、沒有 `NSApplication` 的 child 裡，wgpu 在一個放進 `CAContext` 的 `CAMetalLayer` 上建得出 surface、畫得出 frame 嗎？
@@ -145,7 +152,17 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
   4. 和 A 的第 3 題同樣的 resize 比較。
 - 兩個都量：一個 frame 從畫完到上畫面多久、CPU 和 GPU 的用量，和現在的 thread 模式比。
 
-2026-12-20 的看法：沒有。A 的工作少、和 Chromium 一樣，但靠私有 API，resize 的行為不知道；B 都是公開的 API、它的兩段工作（wgpu-hal、`ipc`）之後的 L 和 Linux 的階段都要，但 G2 在 macOS 上的工作多很多。原型做完再定。
+**原型 A 的結果**（2026-12-20，macOS 26、Apple M4、60 Hz 的螢幕；程式和重跑的方法在 `prototype/README.md`，數字在 `progress.md` 的做過的檢查裡第 3 階段的原型那一段）：
+
+1. 可以，但 GPU process 要自己送出 Core Animation 的 transaction：它的 thread 沒有 run loop，隱含的 transaction 不會在一輪結束時送出去（Chromium 的 GPU process 的 main thread 跑 `NSRunLoop`）。每次改 layer 和 present 之後 `CATransaction::flush()`；沒有 flush 時 surface 建得出來、frame 也 present 了，畫面上只有 Browser 的 view 的底色。
+2. 顯示得出來：方向、Retina 的 scale 對，顏色看起來和 thread 模式一樣（沒有逐像素比）。
+3. 跟得上，沒有用 fence：用滑鼠拖，兩種模式看不出差別；從 automation pipe 一步一步改大小，每個大小都畫出來了，從視窗變大小到畫出那個大小的 frame，兩種模式的範圍重疊、最多都是兩個 frame 左右。沒看到的：process 模式裡視窗和內容的 layer 各自 commit，有沒有哪一個 frame 兩邊的大小不一樣（新露出的地方是底色），要錄螢幕才看得到。
+4. 沒有答：GPU process 還沒有 sandbox（第 4 階段）。至少要連 WindowServer（`CGSMainConnectionID`）。
+5. 照 Chromium 的宣告就行：`CGSMainConnectionID` 從 CoreGraphics 連得到；`CAContext`（`contextWithCGSConnection:options:`、`setLayer:`、`contextId`）和 `CALayerHost`（`setContextId:`）用 objc2 的 `AnyClass::get`、`msg_send!` 叫得到。建 context 要 34 到 39 ms，一個 GPU process 一次。
+
+兩個都量的：CPU 的總量一樣，畫圖用的從 Browser 移到 GPU process；動畫沒有掉 frame；VSync 的 tick 到 Viz 多約 50 µs（60 Hz 一個 frame 的 0.3%）。沒量的：從 present 到上螢幕多久、GPU 的用量、120 Hz 的螢幕、搬到 scale 不同的螢幕。
+
+2026-12-20 的看法：第 22 條說的四種情形（remote context 裡建不出 surface 或畫不出來、`CALayerHost` 顯示不出來、私有 API 不在、resize 比 thread 模式差很多且 fence 補不了）都沒有發生，B 不用做。要不要加 fence 在第 3 階段實作時定。
 
 ### 另外三種現在就看得到的問題
 
@@ -158,10 +175,17 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 | | 留在 Browser | GPU process 自己建 |
 | --- | --- | --- |
 | 做法 | Browser 照現在從視窗建，每個 tick 寫一則給 GPU process（VSync 的 thread 可以直接送，`Link` 任何 thread 都能送） | Browser 告訴 GPU process 視窗在哪個螢幕，GPU process 從螢幕的編號建 |
-| macOS | 現有的 `CADisplayLink`（從 `NSView` 建）不動 | 沒有 `NSView`：要另一種 API 從螢幕的編號建【沒查證：有哪些、哪個版本還能用】 |
+| macOS | 現有的 `CADisplayLink`（從 `NSView` 建）不動 | 沒有 `NSView`：公開的只有 `CVDisplayLink`（macOS 15 起 deprecated）；`CADisplayLink` 要私有的 `SLSGetDisplayLink`；`NSScreen` 的 `displayLinkWithTarget:selector:`（macOS 14）在沒有 `NSApplication` 的 process 裡能不能用沒查 |
 | 代價 | 每個 frame 多一則訊息、多一次 process 的切換，tick 的時間多一段抖動；`BeginFrame` 不要時要告訴 Browser 停 | 視窗換螢幕時 Browser 要說；兩個 process 都要知道螢幕 |
 
-Chromium 現在怎麼做沒有讀【沒查證】，第 3 階段開始時讀。沒有平台視窗的模式是軟體的計時器，直接在 GPU process 裡建，第 1 階段就這樣。
+Chromium（2026-12-20 讀 main 的 `ui/display/mac/display_link_mac.mm`、`ca_display_link_mac.mm`、`ui/display/display_features.cc`）：VSync 在 GPU process 裡，Viz 的 `ExternalBeginFrameSourceMac` 用 Browser 給的螢幕編號（`CGDirectDisplayID`）建，預設是 `CVDisplayLink`。兩個實驗預設都關著：`kCADisplayLinkInGpu`（GPU process 用 SkyLight 私有的 `SLSGetDisplayLink` 從螢幕編號建 `CADisplayLink`，註解說這樣不用 `NSApplication`、`NSScreen`、`NSView`；要 WindowServer 的事件在跑，不然退回計時器；預設要 macOS 15 以上）和 `kCADisplayLinkInBrowser`（`ExternalDisplayLinkMac`：Browser 的 `CADisplayLink` 每個 tick 送給 GPU process，就是上表的「留在 Browser」）。
+
+另外兩家（2026-12-20 讀 main）都是留在 Browser、每個 tick 送一則（Browser 是擁有視窗、處理輸入的那個 process：Firefox 叫 parent process，WebKit 叫 UI process）：
+
+- **Firefox**（`gfx/thebes/gfxPlatformMac.cpp`、`gfx/ipc/VsyncBridgeChild.cpp`、`modules/libpref/init/StaticPrefList.yaml`）：macOS 上預設開 GPU process（`layers.gpu-process.enabled`）。VSync 是 parent process 的 `CVDisplayLink`（`CVDisplayLinkCreateWithActiveCGDisplays`），VSync 的 thread 把每個 tick 丟到 VSync 的 IO thread，經過 `PVsyncBridge` 送 `NotifyVsync` 給 GPU process，每個視窗一份。
+- **WebKit**（`Source/WebKit/UIProcess/mac/DisplayLinkMac.cpp`、`UIProcess/DisplayLink.cpp`、`UIProcess/DisplayLinkProcessProxyClient.cpp`）：UI process（Safari 的 app 本身）每個螢幕一個 `CVDisplayLink`（`CVDisplayLinkCreateWithCGDisplay`），每個 tick 送 `DisplayDidRefresh` 給有人要的 web process（WebKit 的 web process 自己畫 layer），沒人要時不送。
+
+三家的預設都是 `CVDisplayLink`。三家都在沒有東西要畫時停：machopo 現在也是（Viz 沒有 client 要 BeginFrame、也沒有等著的 surface 時 `set_active(false)`，display link 暫停）。量過的一則小訊息：控制通道上來回約 4.2 µs（RFC 0004），到 renderer 單程約 2.7 µs（RFC 0247）。沒有平台視窗的模式是軟體的計時器，直接在 GPU process 裡建，第 1 階段就這樣。
 
 ## 當掉和卡住
 
@@ -187,8 +211,8 @@ RFC 0245 的 `../0245-gpu-process-roadmap/roadmap.md` 的「每一份開始時�
 | --- | --- |
 | 畫面交給視窗，每個平台各選一種 | 3（macOS）；Linux、Windows 各自的階段 |
 | thread 模式交畫面走哪一條 | 3 |
-| GPU process 往 Browser 交 OS 的 handle | 3（macOS 選 B 時），不然是 Linux 的階段 |
-| wgpu-hal 用在哪裡、`unsafe` 放哪個 crate | 3（選 B 時），不然是 Linux 的階段 |
+| GPU process 往 Browser 交 OS 的 handle | Linux 的階段（macOS 走 A：`README.md` 的已決定的事項第 25 條；第 3 階段用 fence 的話提前） |
+| wgpu-hal 用在哪裡、`unsafe` 放哪個 crate | Linux 的階段（macOS 走 A） |
 | VSync | 3；Linux、Windows 各自的階段 |
 | sandbox | 4（macOS）；Linux、Windows 各自的階段 |
 | 重開的規則、卡住怎麼偵測 | 5 |
