@@ -84,6 +84,8 @@ mod history;
 mod idle;
 mod ids;
 mod image;
+mod import_map;
+pub use import_map::{ImportMap, ResolvedSpecifier, ScopeMap, SpecifierMap};
 mod indexed_db;
 mod initiator;
 mod input;

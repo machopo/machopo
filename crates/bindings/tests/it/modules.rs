@@ -359,3 +359,76 @@ fn import_meta_url_is_the_base_url() {
     assert_eq!(modules.run("inline"), "Error: x");
     assert_eq!(modules.eval("meta"), "https://a.test/base/");
 }
+
+#[test]
+fn import_meta_resolve_has_spec_properties_and_is_not_a_constructor() {
+    fn resolve(
+        _: &mut v8::PinScope<'_, '_>,
+        base_url: &str,
+        specifier: &str,
+    ) -> Result<String, String> {
+        if specifier == "bad" {
+            return Err("cannot resolve".to_owned());
+        }
+        Ok(format!("{base_url}::{specifier}"))
+    }
+
+    let mut data = V8PerIsolateData::new();
+    let state = ScriptState::new(&mut data);
+    let mut records = {
+        let isolate = data.isolate();
+        v8::scope_with_context!(let scope, isolate, state.context());
+        ModuleRecords::with_resolve(scope, Some(resolve))
+    };
+    let module = {
+        let isolate = data.isolate();
+        v8::scope_with_context!(let scope, isolate, state.context());
+        let location = ScriptLocation {
+            url: "https://a.test/mod.mjs",
+            line: 1,
+            base_url: None,
+        };
+        records
+            .compile(
+                scope,
+                "const r = import.meta.resolve;
+                 let ctorThrew = false;
+                 try { new r('ok'); } catch (e) { ctorThrew = e instanceof TypeError; }
+                 let errThrew = false;
+                 try { r('bad'); } catch (e) { errThrew = e instanceof TypeError; }
+                 globalThis.out = [
+                     typeof r,
+                     r.name,
+                     r.length,
+                     'prototype' in r,
+                     ctorThrew,
+                     r('ok'),
+                     errThrew,
+                 ].join('|');",
+                location,
+                "https://a.test/mod.mjs",
+            )
+            .module
+    };
+    records.set_requests(module, Vec::new());
+    {
+        let isolate = data.isolate();
+        v8::scope_with_context!(let scope, isolate, state.context());
+        records.link(scope, module, None);
+    }
+    let evaluation = records.evaluation(module);
+    let out = {
+        let isolate = data.isolate();
+        v8::scope_with_context!(let scope, isolate, state.context());
+        let promise = evaluation.evaluate(scope).unwrap();
+        scope.perform_microtask_checkpoint();
+        assert_eq!(promise.state(), v8::PromiseState::Fulfilled);
+        let code = v8::String::new(scope, "out").unwrap();
+        let script = v8::Script::compile(scope, code, None).unwrap();
+        script.run(scope).unwrap().to_rust_string_lossy(scope)
+    };
+    assert_eq!(
+        out,
+        "function|resolve|1|false|true|https://a.test/mod.mjs::ok|true"
+    );
+}

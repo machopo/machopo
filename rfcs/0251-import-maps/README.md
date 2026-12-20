@@ -1,15 +1,16 @@
 # RFC 0251：Import Maps（`<script type="importmap">`、Multiple Import Maps、`integrity` 與 `import.meta.resolve()`）
 
 - 開始日期：2026-12-20
-- 狀態：🚧 已排程：2026-12-20（已決定的事項第 1 到 5 條）
+- 完成日期：2026-12-20
+- 狀態：✅ 已完成：2026-12-20（三個階段全數完成於 Linux x86_64；已決定的事項第 1 到 5 條，其中第 4 條依 WPT 校正為僅套用於 module 相關抓取與省略屬性回退）
 - 細節：[`details.md`](details.md)
 - 進度：[`progress.md`](progress.md)
 
 ## 摘要
 
-實作 WHATWG HTML §8.1.6.5 Import Maps：支援 `<script type="importmap">`（含 `imports`、`scopes` 與 `integrity` 頂層欄位）、現行標準的 Multiple Import Maps 合併規則（`resolved module set` 與增量合併）、`HTMLScriptElement.supports("importmap")`，以及將靜態 `import`、動態 `import()`、`import.meta.resolve()`、`<link rel="modulepreload">` 與外部 `<script>`（classic／module）的 SRI 查詢全面接上 Import Map。同時修正既有 `import.meta.resolve` 缺少函式 `.name` 與誤為 constructor 的缺口。
+實作 WHATWG HTML §8.1.6.5 Import Maps：支援 `<script type="importmap">`（含 `imports`、`scopes` 與 `integrity` 頂層欄位）、現行標準的 Multiple Import Maps 合併規則（`resolved module set` 與增量合併）、`HTMLScriptElement.supports("importmap")`，以及將靜態 `import`、動態 `import()`、`import.meta.resolve()`、`<link rel="modulepreload">` 與外部 module `<script>` 的 SRI 查詢全面接上 Import Map。同時修正既有 `import.meta.resolve` 缺少函式 `.name` 與誤為 constructor 的缺口。
 
-已決定的架構（已決定的事項第 1 到 5 條：`1A`、`2A`、`3A`、`4A`、`5A`）：全數變更落在 renderer 的 `dom`、`dom_api`、`dom_js`、`bindings` 內，**不碰 `viz`、`viz_platform`、`ipc`、`protocol`、`browser`、`net`、`shell`（零跨行程 IPC、零新外部 crate、零新增 `unsafe`、零新增 `GcObject` 型別、`dom_wasm` WIT 零擴張）**，可與 [RFC 0250（GPU process）](../0250-gpu-process/README.md) 完全零衝突並行。由 `dom::Window` 以惰性 `LocalExternal<RefCell<Option<Box<dom::ImportMap>>>>` 持有狀態（無 import map 頁面零配置），JSON 解析與演算法置於引擎無關的 `dom_api::import_map`（複用 workspace 既有的 `serde_json` 搭輕量有序 `Deserialize` Visitor），分三階段推進。
+已決定的架構（已決定的事項第 1 到 5 條：`1A`、`2A`、`3A`、`4A`［依 WPT 校正］、`5A`）：全數程式碼變更落在 renderer 的 `dom`、`dom_api`、`dom_js`、`bindings` 內，**不碰 `viz`、`viz_platform`、`ipc`、`protocol`、`browser`、`net`、`shell`（零跨行程 IPC、零新外部 crate、零新增 `unsafe`、零新增 `GcObject` 型別、`dom_wasm` WIT 零擴張）**，與 [RFC 0250（GPU process）](../0250-gpu-process/README.md) 完全零衝突並行。由 `dom::Window` 以惰性 `LocalExternal<RefCell<Option<Box<dom::ImportMap>>>>` 持有狀態（無 import map 頁面零配置），JSON 解析與演算法置於引擎無關的 `dom_api::import_map`（複用 workspace 既有的 `serde_json` 搭輕量有序 `Deserialize` Visitor），分三階段完成。
 
 ## 動機
 
@@ -27,7 +28,7 @@
 2. 支援現行標準的 **Multiple Import Maps**（`merge existing and new import maps`）：同一份文件（含 parser 插入、動態 DOM 插入與 `document.write()`）可註冊多份 `<script type="importmap">`，先註冊的規則優先、與已解析模組衝突的新規則略過並輸出 console warning。
 3. 落實 `<script type="importmap">` 的 prepare／execute 生命週期：僅限 inline（設 `src` 時派發 `error` 事件、不抓取）、受 CSP inline `script-src-elem` 約束（nonce／hash／`'unsafe-inline'`）、不受 render-blocking stylesheet 阻擋、JSON 語法錯誤回報 `SyntaxError`、頂層結構錯誤回報 `TypeError`（走 `report an exception` 到 `window`）、次要條目錯誤忽略並印出 `ConsoleLevel::Warning`。
 4. 實作 `HTMLScriptElement.supports("importmap") === true`（大小寫敏感）。
-5. 全面接通 `integrity` 欄位（`resolve a module integrity metadata`）：module 靜態 `import` 後代、無 `integrity` 屬性之 module／classic 外部 `<script>`、動態 `import()` 與 `<link rel="modulepreload">`，並自動連動既有的 SRI 驗證與 CSP 外部 script SRI hash 放行。
+5. 全面接通 `integrity` 欄位（`resolve a module integrity metadata`）：module 靜態 `import` 後代、省略 `integrity` 屬性之外部 module `<script>`、動態 `import()` 與 `<link rel="modulepreload">`，並自動連動既有的 SRI 驗證與 CSP 外部 script SRI hash 放行（依 HTML §4.12.1.1／§8.1.6.4，classic `<script src>` 與顯式空屬性 `integrity=""` 不回退至 import map `integrity`）。
 6. 讓 `import.meta.resolve(specifier)` 查詢該 `Window` 的 Import Map 並更新 `resolved module set`，同時修正 `import.meta.resolve` 的 `.name`（`"resolve"`）與 non-constructor 行為（Worker realm 無 Import Map，仍照 URL-like 解析並受惠於屬性修正）。
 7. 納管 WPT `import-maps/` 測試並收斂既有的 `import-meta-resolve*.ini`。
 
@@ -76,7 +77,7 @@
 
 - 靜態 `import`、動態 `import("lodash")` 與 `import.meta.resolve("lodash")` 都會依 `scopes`（最長符合前綴優先）→ `imports` 順序解析 bare specifier 與可重映射的 URL-like specifier；映射為 `null` 的項目會顯式阻擋解析並丟出 `TypeError`。
 - 頁面可在不同位置或由 script 動態插入多份 `<script type="importmap">`；先註冊的規則優先，已解析過的模組路徑不會被後來的 import map 改寫（衝突條目於 console 顯示警告）。
-- `integrity` 欄位的雜湊會自動套用於 module graph 後代、無 `integrity` 屬性的外部 `<script>`（classic／module）、動態 `import()` 與 `<link rel="modulepreload">`，同時能配合 CSP `script-src` hash 放行。
+- `integrity` 欄位的雜湊會自動套用於 module graph 後代、省略 `integrity` 屬性的外部 module `<script>`、動態 `import()` 與 `<link rel="modulepreload">`，同時能配合 CSP `script-src` hash 放行（classic `<script src>` 與顯式空屬性 `integrity=""` 則依規範不回退）。
 - `<script type="importmap" src="...">` 不抓取外部檔案並於元素上觸發 `error` 事件；inline 內容不合法 JSON 或頂層非物件時在 `window` 上觸發 `ErrorEvent`（`SyntaxError` 或 `TypeError`）；CSP 未放行 inline script 時遭阻擋並回報違規。
 - `HTMLScriptElement.supports("importmap")` 回傳 `true`。
 
@@ -146,15 +147,13 @@
     - `resolve_specifier(&mut self, base_url: &Url, specifier: &str) -> Result<Url, String>`（預設走 URL-like `resolve_module_specifier`；`dom_js` 對 `Realm::Document` 委派給 `Window.import_map` 的 `resolve_module_specifier_with_map`，`Realm::Worker` 維持 URL-like）。
     - `resolve_integrity(&mut self, url: &Url) -> Option<String>`（預設 `None`；`dom_js` 對 `Realm::Document` 查詢 `Window.import_map.resolve_integrity(url)`）。
   - `Modulator::create` 呼叫 `host.resolve_specifier(base_url, &request.specifier)` 取代靜態 `resolve_module_specifier`。
-  - `Modulator::fetch_single`：若傳入的 `integrity` 為空字串，自動呼叫 `host.resolve_integrity(&url)` 補上；後續既有邏輯會把該 `integrity` 同時放進 `FetchMetadata`（供 CSP 外部 script SRI hash 放行）與 `ScriptRequest::integrity`（供 `subresource::module_loaded` 驗證 SRI）。
-    - 如此一來，**外部 module 根模組、靜態 `import` 後代、動態 `import()` 與 `<link rel="modulepreload">` 一次全部打通 Import Map `integrity`**！
-- **Classic `<script src>` 的 `integrity` 查表**：
-  - 在 `dom_api/src/script.rs::prepare_with` 準備外部 classic script 時，若 `<script>` 的 `integrity` 屬性為空，直接向 `cx.window_of(document)` 查詢 `import_map.resolve_integrity(&url)` 填入 `ScriptRequest::integrity` 與 `FetchMetadata::integrity`。
+  - `Modulator::fetch_single`：接收 `integrity: Option<&str>`；當傳入 `None`（外部 module `<script>`／`<link rel="modulepreload">` 省略 `integrity` 屬性，或靜態 `import` 後代／動態 `import()`）時呼叫 `host.resolve_integrity(&url)` 回退查詢；當傳入 `Some(val)`（含顯式空屬性 `Some("")`）時直接使用 `val` 而不回退。後續既有邏輯會把該有效 `integrity` 同時放進 `FetchMetadata`（供 CSP 外部 script SRI hash 放行）與 `ScriptRequest::integrity`（供 `subresource::module_loaded` 驗證 SRI）。
+    - 如此一來，**外部 module 根模組、靜態 `import` 後代、動態 `import()` 與 `<link rel="modulepreload">` 一次全部打通 Import Map `integrity`**，同時嚴格對齊 HTML §4.12.1.1 與 §8.1.6.4（classic `<script src>` 不查詢 import map `integrity`）。
 - **動態 `import()`（`crates/dom_js/src/modules.rs::import_dynamically`）**：
   - 對 `Realm::Document(document)` 改以 `Window.import_map` 執行 `resolve_dynamic_request_with_map`（更新 `resolved_module_set`）；`Realm::Worker` 維持 URL-like 解析。
 - **`import.meta.resolve()`（`crates/bindings/src/module_record.rs` 與 `crates/dom_js/src/modules.rs`）**：
   - 將 `bindings::ResolveSpecifier` 改為 `fn(scope: &mut v8::PinScope<'_, '_>, base_url: &str, specifier: &str) -> Result<String, String>`。
-  - 在 `initialize_import_meta` 改用 `v8::FunctionTemplate::builder(import_meta_resolve).data(url.into()).length(1).constructor_behavior(v8::ConstructorBehavior::Throw)`，呼叫 `remove_prototype()`，取得 `Function` 後設定 `set_name("resolve")`（確保 `import.meta.resolve.name === "resolve"`、`length === 1`、`new import.meta.resolve("x")` 拋 `TypeError`）。
+  - 在 `initialize_import_meta` 改用 `v8::FunctionTemplate::builder(import_meta_resolve).data(url.into()).length(1).constructor_behavior(v8::ConstructorBehavior::Throw)`（在 V8 中 `ConstructorBehavior::Throw` 本身即同時移除 `.prototype` 並拒絕 `new`），取得 `Function` 後設定 `set_name("resolve")`（確保 `import.meta.resolve.name === "resolve"`、`length === 1`、`!("prototype" in import.meta.resolve)`、`new import.meta.resolve("x")` 拋 `TypeError`）。
   - 在 `import_meta_resolve` 先執行 `args.get(0).to_string(scope)`（保留使用者 `toString()` 副作用時序，例如在 `toString()` 中動態註冊新 import map），再呼叫 `resolve(scope, &base_url, &specifier)`；`dom_js` 的實作透過 `crate::state::scope(scope)` 查出 `realm_of_context`，對 `Realm::Document` 呼叫 `Window.import_map` 解析並記入 `resolved_module_set`，對 `Realm::Worker` 走 URL-like 解析。
   - **安全性（`crates/bindings/soundness.md`）**：不新增任何 `unsafe` 區塊；`import_meta_resolve` 是 V8 從 JS 呼叫的安全 `FunctionCallback`（與 `import_dynamically` 相同前提，不在 DOM operation 內），開 `StateScope` 僅讀寫 `Window.import_map` 且不重入 JS。
 
@@ -209,16 +208,12 @@
 1. **`1A` — 實作現行 WHATWG HTML §8.1.6.5 Multiple Import Maps**：每個 `Window` 維護 `ImportMap`（含 `imports`、`scopes`、`integrity`）與 `resolved_module_set`，多份 `<script type="importmap">` 依 `merge existing and new import maps` 增量合併（先註冊規則優先，與已解析模組衝突的新規則略過並輸出 console warning）。不選 `1B`（舊版單一 Import Map）：現行三家瀏覽器與上游 WPT `import-maps/` 皆已切換為 Multiple Import Maps，合併演算法僅約 80 行純 Rust。
 2. **`2A` — `dom::Window` 惰性持有純資料 `dom::ImportMap`，解析與演算法置於引擎無關的 `dom_api::import_map`**：`dom` 新增純資料型別 `dom::ImportMap`（零 `serde_json` 依賴、零新 `GcObject` 型別），由 `dom::Window` 以 `LocalExternal<RefCell<Option<Box<dom::ImportMap>>>>` 惰性持有（無 import map 頁面為 `None`、零配置，且 initial `about:blank` 沿用 window 時自動保留）。不選 `2B`（放在 `dom_js` `Modulator`）：`dom_api::script::prepare_script` 拿不到 `dom_js::RealmModules`，放 `Window` 讓 classic `<script>`、module `<script>`、CSP `FetchMetadata`、`Modulator` 與 `import.meta.resolve()` 共享單一來源且零跨層回呼。
 3. **`3A` — `dom_api` 使用 workspace 既有 `serde_json` 搭配輕量有序 `Deserialize` Visitor（`OrderedJsonValue`）**：保留重複鍵後蓋前語意並按 ECMAScript `OwnPropertyKeys` 順序（array index 升序在前、其餘依插入序）迭代，零新外部 crate 且維持 100% 引擎無關。不選 `3B`（預設 `BTreeMap` 會破壞正規化鍵碰撞順序、`preserve_order` 仍不處理 array index 序且多拉依賴）；不選 `3C`（V8 `v8::json::parse` 將解析綁死於 V8）。
-4. **`4A` — `integrity` 欄位全面覆蓋外部 classic `<script>`、外部 module `<script>`、靜態 `import` 後代、動態 `import()` 與 `<link rel="modulepreload">`，並連動 CSP 外部 script SRI hash 放行**：凡元素／請求未指定非空 `integrity` 屬性時回退查詢 `import_map.resolve_integrity(&url)`。不選 `4B`（僅限 module）：搭配 `2A` 補查 classic `<script>` 僅數行程式即可符合 HTML §8.1.6.4。
+4. **`4A`（2026-12-20 依 WPT `import-maps/nonimport-integrity.html` 校正）— `integrity` 欄位覆蓋所有 module 相關抓取（外部 module `<script>`、靜態 `import` 後代、動態 `import()` 與 `<link rel="modulepreload">`），並連動 CSP 外部 script SRI hash 放行**：`Modulator::fetch_single` 以 `Option<&str>` 嚴格區分省略屬性（`None` → 回退 `resolve_integrity`）與顯式空屬性 `integrity=""`（`Some("")` → 抑制回退）；實測 WPT 確認 WHATWG HTML §8.1.6.4 的 classic `<script src>` 不應查詢 import map `integrity`，已移除初版對 classic script 的回退。
 5. **`5A` — 同步修正 `import.meta.resolve()` 函式屬性（`.name = "resolve"` 與 non-constructor）並分 3 階段推進**：擴充 `bindings::ResolveSpecifier` 接收 `&mut v8::PinScope`（零新增 `unsafe`，維持 `ToString` 先於查表）、改以 `FunctionTemplate` 建構 `import.meta.resolve`，分 3 階段推進（第 1 階段演算法與資料模型、第 2 階段管線與接線、第 3 階段 WPT 納管與收尾）。不選 `5B`（併為 2 階段審查與突變測試粒度過大）。範圍聚焦 Import Maps，JSON／CSS Module Scripts 與 Speculation Rules 明確不在範圍內。
 
 ## 待決定
 
-開始實作前的大設計選擇皆已確認（已決定的事項第 1 到 5 條）。
-
-實作階段中視上游 WPT `import-maps/` 實測核對的細部事項：
-
-- 第 1／3 階段：若上游 WPT `import-maps/` 包含孤立 UTF-16 surrogate JSON escape（如 `"\uD800"`）測試，決定是否在 `OrderedJsonValue` 入口加入輕量 UTF-16 escape 預處理轉為 U+FFFD。
+全部事項皆已於 2026-12-20 實作與 WPT 實測後收斂完成（WPT `import-maps/` 全數測試包含 `data-driven/` 皆以現行 `OrderedJsonValue` 100% 通過，無需額外孤立 UTF-16 surrogate 預處理）。
 
 ## 之後的可能
 

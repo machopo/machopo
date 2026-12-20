@@ -109,6 +109,7 @@ mod html;
 mod hyperlink;
 mod idle;
 mod image;
+pub mod import_map;
 mod inner_text;
 mod input;
 mod intersection_observer;

@@ -1460,6 +1460,52 @@
         });
       })();
     </script>
+    <div class="script" id="import-maps-demo">
+      <p>Import Maps (<code>&lt;script type="importmap"&gt;</code>, Multiple Import Maps,
+         <code>HTMLScriptElement.supports("importmap")</code>, and
+         <code>import.meta.resolve()</code>): click to resolve and import bare specifiers mapped
+         to <code>data:</code> ES modules.</p>
+      <p>
+        <button id="import-maps-btn" type="button">Check Import Maps</button>
+      </p>
+      <p id="import-maps-note">Import Maps not checked yet.</p>
+    </div>
+    <script type="importmap">
+      {
+        "imports": {
+          "demo-greeting": "data:text/javascript,export%20const%20label%20%3D%20%22hello%20importmap%22%3B"
+        }
+      }
+    </script>
+    <script type="module">
+      window.__demoImportMapResolve = import.meta.resolve;
+    </script>
+    <script>
+      (() => {
+        const note = document.getElementById("import-maps-note");
+        let secondAdded = false;
+        document.getElementById("import-maps-btn").addEventListener("click", async () => {
+          const supported = HTMLScriptElement.supports("importmap");
+          if (!secondAdded) {
+            secondAdded = true;
+            const m = document.createElement("script");
+            m.type = "importmap";
+            m.text = JSON.stringify({
+              imports: {
+                "demo-greeting": "data:text/javascript,export%20const%20label%20%3D%20%22overridden%22%3B",
+                "demo-extra": "data:text/javascript,export%20const%20tag%20%3D%20%22multi%22%3B"
+              }
+            });
+            document.head.appendChild(m);
+          }
+          const g = await import("demo-greeting");
+          const e = await import("demo-extra");
+          const resolved = window.__demoImportMapResolve("demo-greeting");
+          note.textContent =
+            `supports=${supported} bare=${g.label} extra=${e.tag} resolve=${resolved.startsWith("data:")}`;
+        });
+      })();
+    </script>
     <div class="script" id="websocket-demo">
       <p>WebSocket API (<code>WebSocket</code> and <code>CloseEvent</code>): click to verify the
          constructors, readyState constants, synchronous URL fragment and duplicate subprotocol

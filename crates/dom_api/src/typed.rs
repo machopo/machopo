@@ -717,6 +717,19 @@ pub trait ScriptFront: Front {
         unreachable!("a front end binding `document.write` fetches the modules written")
     }
 
+    /// `ScriptHost::register_import_map`, for an `<script type="importmap">`
+    /// `document.write()` wrote or script dynamically inserted.
+    fn register_import_map(
+        &mut self,
+        document: &dom::NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (document, source, base_url);
+        unreachable!("a front end binding `document.write` registers import maps")
+    }
+
     /// `ScriptHost::send_sheet_fetches`, for the `<link>`s
     /// `document.write()` wrote.
     fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {
@@ -3140,6 +3153,17 @@ pub trait ScriptHost {
         let _ = (document, start);
     }
 
+    /// HTML's "register an import map" for an inline `<script type="importmap">`
+    /// prepared in `document`. Nothing by default (a host with no JS modules).
+    fn register_import_map(
+        &mut self,
+        document: &dom::NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        let _ = (document, source, base_url);
+    }
+
     /// The sheets of the `<link>`s of `document`'s local root's frames not
     /// asked for yet, asked for now (`ScriptEngine`'s
     /// `local_root_send_sheet_fetches`, as a parser's run does before each
@@ -3911,6 +3935,15 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
 
     fn start_module_graph(&mut self, document: &dom::NodeRoot, start: crate::ModuleStart) {
         self.0.start_module_graph(document, start);
+    }
+
+    fn register_import_map(
+        &mut self,
+        document: &dom::NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        self.0.register_import_map(document, source, base_url);
     }
 
     fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {

@@ -1242,6 +1242,22 @@ impl ScriptEngine for V8Engine {
         });
     }
 
+    fn register_import_map(
+        &mut self,
+        document: &dom::NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        let Some(context) = self.context_of_node(document) else {
+            return;
+        };
+        self.in_context(&context, |scope| {
+            if let Some(mut scope) = state::scope(scope) {
+                crate::modules::register_import_map(&mut scope, document, source, base_url);
+            }
+        });
+    }
+
     fn module_fetched(
         &mut self,
         key: u64,

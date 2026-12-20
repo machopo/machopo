@@ -71,8 +71,10 @@ pub trait ModuleHost {
     /// settings, as its root is). `importer`: the module whose `import` it
     /// is, `None` for a graph's root. `metadata`: what its document's
     /// Content Security Policy asks of besides its URL, the graph's root's
-    /// (with parsed SRI hashes on a root fetch only). `integrity`: raw SRI
-    /// metadata for a root fetch (empty for descendants and `import()`).
+    /// (with parsed SRI hashes from the element's `integrity` attribute or the
+    /// import map's `integrity` section). `integrity`: raw SRI metadata for
+    /// the fetch (the element's `integrity` attribute when present — even if
+    /// empty — otherwise the import map's entry for `url`, if any).
     #[expect(
         clippy::too_many_arguments,
         reason = "HTML's fetch-a-single-module-script options"
@@ -110,6 +112,22 @@ pub trait ModuleHost {
     fn set_requests(&mut self, module: ModuleScriptId, resolved: Vec<ModuleScriptId>);
     /// `ScriptEngine::link_module`.
     fn link(&mut self, root: ModuleScriptId, parse_error: Option<ModuleScriptId>);
+    /// HTML's "resolve a module specifier" in this realm (including the
+    /// `Window`'s import map and `resolved_module_set` updates). Defaults to
+    /// URL-like resolution without import maps (used by Workers and unit tests).
+    fn resolve_specifier(&mut self, base_url: &Url, specifier: &str) -> Result<Url, String> {
+        resolve_module_specifier(base_url, specifier).ok_or_else(|| {
+            format!(
+                "Failed to resolve module specifier \"{specifier}\". Relative references must start with either \"/\", \"./\", or \"../\"."
+            )
+        })
+    }
+    /// HTML's "resolve a module integrity metadata" for `url` from the
+    /// `Window`'s import map (none for Workers or realms without an entry).
+    fn resolve_integrity(&mut self, url: &Url) -> Option<String> {
+        let _ = url;
+        None
+    }
 }
 
 /// A module's response, fetched and checked (an ok status, a JavaScript
@@ -253,7 +271,7 @@ impl Modulator {
             None,
             dom::ReferrerPolicy::Default,
             FetchMetadata::default(),
-            "",
+            None,
         )
     }
 
@@ -261,8 +279,10 @@ impl Modulator {
     /// URL (for dynamic `import()`), fetch options' `referrer_policy` (from
     /// `<script referrerpolicy>`, `<link rel=modulepreload referrerpolicy>`, or
     /// the referencing script's fetch options), `metadata` (the element's, or
-    /// the referencing script's), and `integrity` (applied to the root module
-    /// fetch alone, never inherited by static `import` descendants).
+    /// the referencing script's), and `integrity` (`Some(val)` when the root
+    /// element explicitly carries an `integrity` attribute, including `Some("")`
+    /// which suppresses import map fallback; `None` when absent or for
+    /// dynamic `import()`, falling back to `ModuleHost::resolve_integrity`).
     #[expect(clippy::too_many_arguments, reason = "HTML's own: each is the graph's")]
     pub fn fetch_tree_with_referrer(
         &mut self,
@@ -273,7 +293,7 @@ impl Modulator {
         importer: Option<&Url>,
         referrer_policy: dom::ReferrerPolicy,
         metadata: FetchMetadata,
-        integrity: &str,
+        integrity: Option<&str>,
     ) -> Vec<Finished> {
         let linker = self.new_linker(target, credentials, metadata);
         let entry = self.linkers.get_mut(&linker).expect("just made");
@@ -462,7 +482,7 @@ impl Modulator {
         linker: u64,
         importer: Option<&Url>,
         referrer_policy: dom::ReferrerPolicy,
-        integrity: &str,
+        integrity: Option<&str>,
     ) {
         match self.map.get_mut(&url) {
             Some(Entry::Fetching(waiting)) => waiting.push(linker),
@@ -470,31 +490,41 @@ impl Modulator {
             None => {
                 let entry = &self.linkers[&linker];
                 let delays_load = matches!(entry.target, GraphFor::Script(_) | GraphFor::Worker);
-                let fetch_metadata = if integrity.is_empty() {
-                    entry.metadata.clone()
+                let credentials = entry.credentials;
+                let base_metadata = entry.metadata.clone();
+                let mapped_integrity;
+                let effective_integrity = match integrity {
+                    Some(value) => value,
+                    None => {
+                        mapped_integrity = host.resolve_integrity(&url);
+                        mapped_integrity.as_deref().unwrap_or("")
+                    }
+                };
+                let fetch_metadata = if effective_integrity.is_empty() {
+                    base_metadata.clone()
                 } else {
                     FetchMetadata {
-                        nonce: entry.metadata.nonce.clone(),
-                        parser_inserted: entry.metadata.parser_inserted,
-                        integrity: site::sri::parse_metadata(integrity),
+                        nonce: base_metadata.nonce.clone(),
+                        parser_inserted: base_metadata.parser_inserted,
+                        integrity: site::sri::parse_metadata(effective_integrity),
                     }
                 };
                 let request_id = host.fetch(
                     &url,
                     delays_load,
-                    entry.credentials,
+                    credentials,
                     importer,
                     referrer_policy,
                     &fetch_metadata,
-                    integrity,
+                    effective_integrity,
                 );
                 self.fetches.insert(
                     request_id,
                     PendingFetch {
                         url: url.clone(),
-                        credentials: entry.credentials,
+                        credentials,
                         referrer_policy,
-                        metadata: entry.metadata.clone(),
+                        metadata: base_metadata,
                     },
                 );
                 self.map.insert(url, Entry::Fetching(vec![linker]));
@@ -531,7 +561,14 @@ impl Modulator {
         let children = compiled.requests.and_then(|requests| {
             let resolved = requests
                 .iter()
-                .map(|request| resolve_request(base_url, &request.specifier, &request.attributes))
+                .map(|request| {
+                    resolve_request_with(
+                        base_url,
+                        &request.specifier,
+                        &request.attributes,
+                        |base, spec| host.resolve_specifier(base, spec),
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>();
             match resolved {
                 Ok(children) => Some(children),
@@ -622,7 +659,7 @@ impl Modulator {
                 {
                     entry.incomplete += 1;
                 }
-                self.fetch_single(host, child, linker, Some(&importer), policy, "");
+                self.fetch_single(host, child, linker, Some(&importer), policy, None);
             }
         }
     }
@@ -704,23 +741,21 @@ impl Modulator {
 }
 
 /// The URL a module's request is for, or the parse error it gives: HTML
-/// "create a JavaScript module script"'s checks of each request, and
-/// "resolve a module specifier" (without import maps).
-pub fn resolve_request(
+/// "create a JavaScript module script"'s checks of each request, resolving the
+/// specifier with `resolve` (which consults the `Window`'s import map when one
+/// is present).
+pub fn resolve_request_with(
     base_url: &Url,
     specifier: &str,
     attributes: &[(String, String)],
+    resolve: impl FnOnce(&Url, &str) -> Result<Url, String>,
 ) -> Result<Url, ModuleParseError> {
     if let Some((key, _)) = attributes.iter().find(|(key, _)| key != "type") {
         return Err(ModuleParseError::Syntax(format!(
             "Import attribute \"{key}\" is not supported"
         )));
     }
-    let url = resolve_module_specifier(base_url, specifier).ok_or_else(|| {
-        ModuleParseError::Type(format!(
-            "Failed to resolve module specifier \"{specifier}\". Relative references must start with either \"/\", \"./\", or \"../\"."
-        ))
-    })?;
+    let url = resolve(base_url, specifier).map_err(ModuleParseError::Type)?;
     // Only JavaScript modules: `type` asks for another (JSON, CSS), which
     // HTML would fetch as such. (`javascript` itself isn't a type to ask
     // for.)
@@ -732,9 +767,38 @@ pub fn resolve_request(
     Ok(url)
 }
 
-/// [`resolve_request`] for an `import()`: an attribute other than `type`
+/// [`resolve_request_with`] without import maps (URL-like resolution only).
+pub fn resolve_request(
+    base_url: &Url,
+    specifier: &str,
+    attributes: &[(String, String)],
+) -> Result<Url, ModuleParseError> {
+    resolve_request_with(base_url, specifier, attributes, |base, spec| {
+        resolve_module_specifier(base, spec).ok_or_else(|| {
+            format!(
+                "Failed to resolve module specifier \"{spec}\". Relative references must start with either \"/\", \"./\", or \"../\"."
+            )
+        })
+    })
+}
+
+/// [`resolve_request_with`] for an `import()`: an attribute other than `type`
 /// is a `TypeError` there (ECMAScript's `EvaluateImportCall`), not the
 /// `SyntaxError` of a static import's.
+pub fn resolve_dynamic_request_with(
+    base_url: &Url,
+    specifier: &str,
+    attributes: &[(String, String)],
+    resolve: impl FnOnce(&Url, &str) -> Result<Url, String>,
+) -> Result<Url, ModuleParseError> {
+    resolve_request_with(base_url, specifier, attributes, resolve).map_err(|error| match error {
+        ModuleParseError::Syntax(message) => ModuleParseError::Type(message),
+        error => error,
+    })
+}
+
+/// [`resolve_dynamic_request_with`] without import maps (URL-like resolution
+/// only, e.g. in Workers).
 pub fn resolve_dynamic_request(
     base_url: &Url,
     specifier: &str,
@@ -750,10 +814,7 @@ pub fn resolve_dynamic_request(
 /// `/`, `./` or `../`; anything else must be an absolute URL (a bare
 /// specifier, `lodash`, needs an import map).
 pub fn resolve_module_specifier(base_url: &Url, specifier: &str) -> Option<Url> {
-    if ["/", "./", "../"].iter().any(|p| specifier.starts_with(p)) {
-        return base_url.join(specifier).ok();
-    }
-    Url::parse(specifier).ok()
+    crate::import_map::resolve_url_like(base_url, specifier)
 }
 
 #[cfg(test)]
@@ -790,6 +851,8 @@ mod tests {
         requests: Vec<(u32, Vec<u32>)>,
         links: Vec<(u32, Option<u32>)>,
         next_module: u32,
+        specifiers: HashMap<String, Result<Url, String>>,
+        import_map_integrity: HashMap<Url, String>,
     }
 
     impl ModuleHost for Host {
@@ -864,6 +927,21 @@ mod tests {
         fn link(&mut self, root: ModuleScriptId, parse_error: Option<ModuleScriptId>) {
             self.links
                 .push((root.index(), parse_error.map(ModuleScriptId::index)));
+        }
+
+        fn resolve_specifier(&mut self, base_url: &Url, specifier: &str) -> Result<Url, String> {
+            if let Some(mapped) = self.specifiers.get(specifier) {
+                return mapped.clone();
+            }
+            resolve_module_specifier(base_url, specifier).ok_or_else(|| {
+                format!(
+                    "Failed to resolve module specifier \"{specifier}\". Relative references must start with either \"/\", \"./\", or \"../\"."
+                )
+            })
+        }
+
+        fn resolve_integrity(&mut self, url: &Url) -> Option<String> {
+            self.import_map_integrity.get(url).cloned()
         }
     }
 
@@ -1418,7 +1496,7 @@ mod tests {
             None,
             ReferrerPolicy::Origin,
             FetchMetadata::default(),
-            "",
+            None,
         );
         assert_eq!(host.importers, [None]);
         assert_eq!(host.referrer_policies, [ReferrerPolicy::Origin]);
@@ -1491,7 +1569,7 @@ mod tests {
             Some(&url("caller.mjs")),
             ReferrerPolicy::UnsafeUrl,
             FetchMetadata::default(),
-            "",
+            None,
         );
         assert_eq!(host.fetched[4], url("dyn.mjs"));
         assert_eq!(host.importers[4], Some(url("caller.mjs")));
@@ -1544,7 +1622,7 @@ mod tests {
             None,
             dom::ReferrerPolicy::Default,
             parsers.clone(),
-            root_sri,
+            Some(root_sri),
         );
         answer(&mut modulator, &mut host, "root.mjs", Some("./a.mjs"));
         answer(&mut modulator, &mut host, "a.mjs", Some(""));
@@ -1594,5 +1672,152 @@ mod tests {
         );
         assert_eq!(host.metadata[3..], [FetchMetadata::default()]);
         assert_eq!(host.compiled_metadata[4..], [FetchMetadata::default()]);
+    }
+
+    /// `ModuleHost::resolve_specifier` and `ModuleHost::resolve_integrity`:
+    /// bare specifiers resolve through the host, explicit root integrity
+    /// overrides the import map, and empty integrity falls back to the import
+    /// map for roots, static descendants, dynamic `import()`, and preloads
+    /// (feeding both `integrity` and `FetchMetadata::integrity`).
+    #[test]
+    fn host_specifier_and_integrity_resolution_integrate_with_modulator() {
+        let mut modulator = Modulator::default();
+        let mut host = Host::default();
+        let root_explicit = "sha256-L7/UQ9VWpyG7C9RDEC4ctS5hI3Zcw+ta+haPGlByG9c=";
+        let root_map = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let dep_map = "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let dyn_map = "sha256-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=";
+        let preload_map = "sha256-DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=";
+
+        host.specifiers.insert("pkg".to_owned(), Ok(url("dep.mjs")));
+        host.specifiers
+            .insert("blocked".to_owned(), Err("blocked by map".to_owned()));
+        host.import_map_integrity
+            .insert(url("root.mjs"), root_map.to_owned());
+        host.import_map_integrity
+            .insert(url("root-fallback.mjs"), root_map.to_owned());
+        host.import_map_integrity
+            .insert(url("root-empty-attr.mjs"), root_map.to_owned());
+        host.import_map_integrity
+            .insert(url("dep.mjs"), dep_map.to_owned());
+        host.import_map_integrity
+            .insert(url("dyn.mjs"), dyn_map.to_owned());
+        host.import_map_integrity
+            .insert(url("preload.mjs"), preload_map.to_owned());
+
+        // Explicit element integrity beats the import map entry.
+        modulator.fetch_tree_with_referrer(
+            &mut host,
+            url("root.mjs"),
+            GraphFor::Script(1),
+            SAME,
+            None,
+            dom::ReferrerPolicy::Default,
+            FetchMetadata::default(),
+            Some(root_explicit),
+        );
+        assert_eq!(host.integrities[0], root_explicit);
+        assert_eq!(
+            host.metadata[0].integrity,
+            site::sri::parse_metadata(root_explicit)
+        );
+
+        // Descendant bare specifier resolves through `resolve_specifier` and
+        // picks up the import map's integrity for both SRI and CSP metadata.
+        answer(&mut modulator, &mut host, "root.mjs", Some("pkg"));
+        assert_eq!(host.fetched[1], url("dep.mjs"));
+        assert_eq!(host.integrities[1], dep_map);
+        assert_eq!(
+            host.metadata[1].integrity,
+            site::sri::parse_metadata(dep_map)
+        );
+        assert_eq!(
+            answer(&mut modulator, &mut host, "dep.mjs", Some("")),
+            [done(1, 0)]
+        );
+
+        // Root with absent element integrity (`None`) falls back to import map
+        // integrity; a blocked bare specifier produces a TypeError parse error.
+        modulator.fetch_tree_with_referrer(
+            &mut host,
+            url("root-fallback.mjs"),
+            GraphFor::Script(2),
+            SAME,
+            None,
+            dom::ReferrerPolicy::Default,
+            FetchMetadata::default(),
+            None,
+        );
+        assert_eq!(host.integrities[2], root_map);
+        assert_eq!(
+            host.metadata[2].integrity,
+            site::sri::parse_metadata(root_map)
+        );
+        let blocked = answer(
+            &mut modulator,
+            &mut host,
+            "root-fallback.mjs",
+            Some("blocked"),
+        );
+        assert_eq!(
+            blocked,
+            [Finished {
+                parse_error: Some(ModuleScriptId::new(2)),
+                ..done(2, 2)
+            }]
+        );
+        assert_eq!(
+            host.parse_errors,
+            [(2, ModuleParseError::Type("blocked by map".to_owned()))]
+        );
+
+        // Root with explicit empty `integrity=""` (`Some("")`) suppresses the
+        // import map's integrity fallback (HTML §4.12.1.1).
+        modulator.fetch_tree_with_referrer(
+            &mut host,
+            url("root-empty-attr.mjs"),
+            GraphFor::Script(5),
+            SAME,
+            None,
+            dom::ReferrerPolicy::Default,
+            FetchMetadata::default(),
+            Some(""),
+        );
+        assert_eq!(host.integrities[3], "");
+        assert!(host.metadata[3].integrity.is_empty());
+
+        // Dynamic `import()` and `<link rel="modulepreload">` without an
+        // `integrity` attribute both fall back to the import map's integrity.
+        modulator.fetch_tree_with_referrer(
+            &mut host,
+            url("dyn.mjs"),
+            GraphFor::Import(3),
+            SAME,
+            Some(&url("root.mjs")),
+            dom::ReferrerPolicy::Default,
+            FetchMetadata::default(),
+            None,
+        );
+        assert_eq!(host.integrities[4], dyn_map);
+        assert_eq!(
+            host.metadata[4].integrity,
+            site::sri::parse_metadata(dyn_map)
+        );
+
+        modulator.fetch_tree_with_referrer(
+            &mut host,
+            url("preload.mjs"),
+            GraphFor::Preload(4),
+            SAME,
+            None,
+            dom::ReferrerPolicy::Default,
+            FetchMetadata::default(),
+            None,
+        );
+        assert_eq!(host.integrities[5], preload_map);
+        assert_eq!(
+            host.metadata[5].integrity,
+            site::sri::parse_metadata(preload_map)
+        );
     }
 }

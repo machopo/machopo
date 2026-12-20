@@ -256,6 +256,33 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
         self.records
             .link(scope, index(root), parse_error.map(index));
     }
+
+    fn resolve_specifier(&mut self, base_url: &Url, specifier: &str) -> Result<Url, String> {
+        let Realm::Document(document) = self.realm else {
+            return dom_api::import_map::resolve_specifier_with_map(
+                None, base_url, specifier, false,
+            );
+        };
+        let (state, _) = self.scope.state();
+        state.dom.read(|cx| {
+            let Some(window) = cx.window_of(document.get(cx.gc)) else {
+                return dom_api::import_map::resolve_specifier_with_map(
+                    None, base_url, specifier, false,
+                );
+            };
+            dom_api::import_map::resolve_specifier_for_window(cx, window, base_url, specifier)
+        })
+    }
+
+    fn resolve_integrity(&mut self, url: &Url) -> Option<String> {
+        let Realm::Document(document) = self.realm else {
+            return None;
+        };
+        let (state, _) = self.scope.state();
+        state
+            .dom
+            .read(|cx| cx.resolve_document_import_map_integrity(document.get(cx.gc), url.as_str()))
+    }
 }
 
 /// A credentials mode as script options carry it ([`bindings::script_options`]).
@@ -281,17 +308,134 @@ fn new_error<'s>(
 }
 
 /// `import.meta.resolve`'s: HTML's "resolve a module specifier" against
-/// the module's base URL (no import maps).
-fn resolve_specifier(base_url: &str, specifier: &str) -> Result<String, String> {
+/// the module's base URL, consulting the active realm's `Window` import map
+/// (and recording the resolution in `resolved_module_set`) when invoked in a
+/// `Window` realm, or falling back to URL-like resolution in Workers.
+fn resolve_specifier(
+    scope: &mut v8::PinScope<'_, '_>,
+    base_url: &str,
+    specifier: &str,
+) -> Result<String, String> {
     let failed = || {
         format!(
             "Failed to resolve module specifier \"{specifier}\". Relative references must start with either \"/\", \"./\", or \"../\"."
         )
     };
     let base = Url::parse(base_url).map_err(|_| failed())?;
+    let global = scope.get_current_context().global(scope);
+    if let Some(mut state_scope) = crate::state::scope(scope) {
+        let (state, mut no_gc) = state_scope.state();
+        let resolved = state.dom.read(|cx| {
+            no_gc.unwrap::<dom::Window>(cx.gc, global).map(|window| {
+                dom_api::import_map::resolve_specifier_for_window(cx, window, &base, specifier)
+            })
+        });
+        if let Some(result) = resolved {
+            return result.map(String::from);
+        }
+    }
     dom_api::module::resolve_module_specifier(&base, specifier)
         .map(String::from)
         .ok_or_else(failed)
+}
+
+/// HTML's "register an import map" for an inline `<script type="importmap">`
+/// prepared in `document`: parses `source` against `base_url`, logs non-fatal
+/// warnings to the console, reports fatal `SyntaxError`/`TypeError` at the
+/// document's window, or merges the parsed map into the window's import map.
+pub(crate) fn register_import_map(
+    scope: &mut Scope<'_, '_, '_>,
+    document: &NodeRoot,
+    source: &str,
+    base_url: Option<&Url>,
+) {
+    let fallback_base = Url::parse("about:blank").expect("valid fallback base URL");
+    let base = base_url.unwrap_or(&fallback_base);
+    let parsed = dom_api::import_map::parse_import_map_string(source, base);
+
+    let (doc_id, doc_url) = {
+        let (state, _) = scope.state();
+        state.dom.read(|cx| {
+            let doc = document.get(cx.gc);
+            (
+                cx.node_id(doc),
+                cx.document_url(doc)
+                    .map(|url| url.to_string())
+                    .unwrap_or_default(),
+            )
+        })
+    };
+
+    if !parsed.warnings.is_empty() {
+        let (state, _) = scope.state_mut();
+        state.dom.mutate(|cx| {
+            for text in parsed.warnings {
+                cx.add_console_note(dom::ConsoleNote {
+                    document: Some(doc_id),
+                    source: dom::ConsoleSource::JavaScript,
+                    level: dom::ConsoleLevel::Warning,
+                    text,
+                    url: doc_url.clone(),
+                    line: None,
+                });
+            }
+        });
+    }
+
+    if let Some(error) = parsed.error {
+        let context = {
+            let (state, _) = scope.state();
+            state
+                .frames
+                .of_document(&state.dom, doc_id)
+                .map(|frame| frame.engine.context.clone())
+        };
+        if let Some(context) = context {
+            let v8_scope = scope.scope();
+            let local = v8::Local::new(v8_scope, &context);
+            let v8_scope = &mut v8::ContextScope::new(v8_scope, local);
+            let global = local.global(v8_scope);
+            let value = match error {
+                dom_api::import_map::ImportMapError::Syntax(message) => {
+                    let msg = v8::String::new(v8_scope, &message)
+                        .unwrap_or_else(|| v8::String::empty(v8_scope));
+                    v8::Exception::syntax_error(v8_scope, msg)
+                }
+                dom_api::import_map::ImportMapError::Type(message) => {
+                    let msg = v8::String::new(v8_scope, &message)
+                        .unwrap_or_else(|| v8::String::empty(v8_scope));
+                    v8::Exception::type_error(v8_scope, msg)
+                }
+            };
+            crate::listeners::report_value(v8_scope, global, value);
+        }
+        crate::state::report(scope);
+        return;
+    }
+
+    if let Some(import_map) = parsed.import_map {
+        let (state, _) = scope.state_mut();
+        state.dom.mutate(|cx| {
+            let doc = document.get(cx.gc);
+            let Some(window) = cx.window_of(doc) else {
+                return;
+            };
+            let merge_warnings = cx.with_window_import_map_mut(window, |existing| {
+                dom_api::import_map::merge_existing_and_new_import_maps(existing, import_map)
+            });
+            for text in merge_warnings {
+                cx.add_console_note(dom::ConsoleNote {
+                    document: Some(doc_id),
+                    source: dom::ConsoleSource::JavaScript,
+                    level: dom::ConsoleLevel::Warning,
+                    text,
+                    url: doc_url.clone(),
+                    line: None,
+                });
+            }
+        });
+    }
+    crate::state::report(scope);
 }
 
 /// `realm`'s context, and its modules taken out (made at the first; put
@@ -665,7 +809,31 @@ pub(crate) fn import_dynamically<'s>(
                 "Failed to fetch dynamically imported module: {specifier}"
             ))
         })
-        .and_then(|base| dom_api::module::resolve_dynamic_request(&base, &specifier, &attributes));
+        .and_then(|base| match &realm {
+            Realm::Document(document) => {
+                let (state, _) = state_scope.state();
+                state.dom.read(|cx| {
+                    dom_api::module::resolve_dynamic_request_with(
+                        &base,
+                        &specifier,
+                        &attributes,
+                        |base_url, spec| {
+                            let Some(window) = cx.window_of(document.get(cx.gc)) else {
+                                return dom_api::import_map::resolve_specifier_with_map(
+                                    None, base_url, spec, false,
+                                );
+                            };
+                            dom_api::import_map::resolve_specifier_for_window(
+                                cx, window, base_url, spec,
+                            )
+                        },
+                    )
+                })
+            }
+            Realm::Worker => {
+                dom_api::module::resolve_dynamic_request(&base, &specifier, &attributes)
+            }
+        });
     // Script asked for its graph, as it runs: its stack, if DevTools wants
     // it.
     let wanted = state_scope.state().0.dom.request_stacks_wanted();
@@ -689,7 +857,7 @@ pub(crate) fn import_dynamically<'s>(
                     importer.as_ref(),
                     referrer_policy,
                     metadata,
-                    "",
+                    None,
                 )
             },
         ),
@@ -755,7 +923,7 @@ pub(crate) fn start_graph(scope: &mut Scope<'_, '_, '_>, document: &NodeRoot, st
                         None,
                         start.referrer_policy,
                         start.metadata,
-                        &start.integrity,
+                        start.integrity.as_deref(),
                     ),
                     Err(_) => Vec::new(),
                 },
@@ -816,7 +984,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
                 _ => ScriptCors::Anonymous,
             };
             let referrer_policy = dom_api::element_referrer_policy(cx, element);
-            let integrity = attr(names::local::INTEGRITY).unwrap_or_default();
+            let integrity = attr(names::local::INTEGRITY);
             // HTML's "modulepreload": the link's nonce, not the parser's;
             // `Modulator` attaches `integrity` to the root fetch's CSP metadata.
             let metadata = site::csp::FetchMetadata {
@@ -858,7 +1026,7 @@ pub(crate) fn preload(scope: &mut Scope<'_, '_, '_>, link: &NodeRoot) {
                 None,
                 referrer_policy,
                 metadata,
-                &integrity,
+                integrity.as_deref(),
             )
         },
     );

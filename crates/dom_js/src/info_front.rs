@@ -2939,6 +2939,23 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
         });
     }
 
+    fn register_import_map(
+        &mut self,
+        document: &dom::NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        self.info.with_scope(|mut scope, _| {
+            crate::state::report_before_script(&mut scope);
+            dom_api::ScriptHost::register_import_map(
+                &mut crate::listeners::Host { scope: &mut scope },
+                document,
+                source,
+                base_url,
+            );
+        });
+    }
+
     fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {
         self.info.with_scope(|mut scope, _| {
             dom_api::ScriptHost::send_sheet_fetches(

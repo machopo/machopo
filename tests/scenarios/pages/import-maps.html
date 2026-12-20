@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Import Maps Scenario</title>
+<p id="result">pending</p>
+<script type="importmap">
+{
+  "imports": {
+    "pkg": "./import-maps-pkg.js",
+    "bad-sri": "./import-maps-bad.js"
+  },
+  "integrity": {
+    "./import-maps-pkg.js": "sha256-3Vx2ooScSB7ja5O+JtL+2S/DH2kDqUxz9LmMWQvF3no=",
+    "./import-maps-bad.js": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+  }
+}
+</script>
+<script type="importmap">
+{
+  "imports": {
+    "pkg": "./import-maps-bad.js",
+    "extra": "./import-maps-extra.js"
+  }
+}
+</script>
+<script type="module">
+  import { pkg } from "pkg";
+
+  (async () => {
+    const supported = HTMLScriptElement.supports("importmap");
+    const extraMod = await import("extra");
+    let badSri = "unexpected";
+    try {
+      await import("bad-sri");
+    } catch (e) {
+      badSri = e.name;
+    }
+    const resolved = import.meta.resolve("pkg");
+    const resolveName = import.meta.resolve.name;
+    let ctorThrew = false;
+    try {
+      new import.meta.resolve("pkg");
+    } catch (e) {
+      ctorThrew = e instanceof TypeError;
+    }
+    document.getElementById("result").textContent =
+      `supports=${supported} pkg=${pkg} extra=${extraMod.extra} badSri=${badSri} resolve=${resolved.endsWith("/import-maps-pkg.js")}:${resolveName}:${ctorThrew}`;
+  })().catch((err) => {
+    document.getElementById("result").textContent = `ERR:${err.name}:${err.message}`;
+  });
+</script>

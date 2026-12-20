@@ -47,8 +47,11 @@ struct Linkage {
 }
 
 /// What resolves a module specifier against a base URL: the URL, or the
-/// `TypeError`'s message.
-pub type ResolveSpecifier = fn(base_url: &str, specifier: &str) -> Result<String, String>;
+/// `TypeError`'s message. Receives the active V8 callback `scope` so the
+/// embedder can look up the realm's import map and update its resolved module
+/// set without holding extra state in V8's context slot.
+pub type ResolveSpecifier =
+    fn(scope: &mut v8::PinScope<'_, '_>, base_url: &str, specifier: &str) -> Result<String, String>;
 
 struct Linked {
     record: Option<v8::Weak<v8::Module>>,
@@ -637,15 +640,19 @@ pub(crate) unsafe extern "C" fn initialize_import_meta(
     };
     meta.create_data_property(scope, key.into(), url.into());
     // HTML's `import.meta.resolve(specifier)`, against the module's base
-    // URL (Blink's `ImportMetaResolve`): a function of the module's.
-    if resolves
-        && let Some(resolve) = v8::Function::builder(import_meta_resolve)
+    // URL (Blink's `ImportMetaResolve`): a non-constructor function of the
+    // module's with `name === "resolve"` and `length === 1`.
+    if resolves {
+        let template = v8::FunctionTemplate::builder(import_meta_resolve)
             .data(url.into())
             .length(1)
-            .build(scope)
-    {
-        let key = v8::String::new(scope, "resolve").expect("a short string");
-        meta.create_data_property(scope, key.into(), resolve.into());
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope);
+        if let Some(resolve) = template.get_function(scope) {
+            let key = v8::String::new(scope, "resolve").expect("a short string");
+            resolve.set_name(key);
+            meta.create_data_property(scope, key.into(), resolve.into());
+        }
     }
 }
 
@@ -668,7 +675,7 @@ fn import_meta_resolve(
     let Some(resolve) = resolve else {
         return;
     };
-    match resolve(&base_url, &specifier) {
+    match resolve(scope, &base_url, &specifier) {
         Ok(url) => {
             if let Some(url) = v8::String::new(scope, &url) {
                 rv.set(url.into());

@@ -44,6 +44,9 @@ style.workspace = true
 protocol.workspace = true
 # Public suffix checks for `document.domain` setter (`site::registrable_domain`).
 site.workspace = true
+# Import maps JSON parsing (`import_map`).
+serde.workspace = true
+serde_json.workspace = true
 # Intersection observers' margins, parsed and serialized.
 style_resolver.workspace = true
 url.workspace = true

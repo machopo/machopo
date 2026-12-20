@@ -704,4 +704,13 @@ impl<H: ScriptHost> ParserScripts for Writing<'_, H> {
     fn start_module_graph(&mut self, document: &NodeRoot, start: crate::ModuleStart) {
         self.0.start_module_graph(document, start);
     }
+
+    fn register_import_map(
+        &mut self,
+        document: &NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        self.0.register_import_map(document, source, base_url);
+    }
 }

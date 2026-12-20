@@ -1824,6 +1824,21 @@ pub trait ScriptEngine: ParserHost {
     /// (`ScriptHost::start_module_graph`).
     fn start_module_graph(&mut self, document: &dom::NodeRoot, start: crate::ModuleStart);
 
+    /// HTML's "register an import map" for an inline `<script type="importmap">`
+    /// prepared in `document` (`Prepared::ImportMap`): parses `source` against
+    /// `base_url`, logs non-fatal warnings to the console, reports fatal
+    /// `SyntaxError`/`TypeError` at the document's window, or merges the
+    /// parsed import map into the window's existing import map. No-op by
+    /// default (engines without JS modules, such as wasm documents).
+    fn register_import_map(
+        &mut self,
+        document: &dom::NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        let _ = (document, source, base_url);
+    }
+
     /// Runs a wasm script in `frame`'s document: instantiated, its `start`
     /// called with the document, done at its first wait. An engine that
     /// runs no wasm (a JS document's) runs none.

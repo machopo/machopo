@@ -796,6 +796,14 @@ trait ParserScripts {
 
     /// `ScriptEngine::start_module_graph`.
     fn start_module_graph(&mut self, document: &NodeRoot, start: crate::ModuleStart);
+
+    /// `ScriptEngine::register_import_map`.
+    fn register_import_map(
+        &mut self,
+        document: &NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    );
 }
 
 impl ParserScripts for dyn ScriptEngine + '_ {
@@ -819,6 +827,15 @@ impl ParserScripts for dyn ScriptEngine + '_ {
 
     fn start_module_graph(&mut self, document: &NodeRoot, start: crate::ModuleStart) {
         ScriptEngine::start_module_graph(self, document, start);
+    }
+
+    fn register_import_map(
+        &mut self,
+        document: &NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        ScriptEngine::register_import_map(self, document, source, base_url);
     }
 }
 
@@ -902,6 +919,20 @@ fn stopped_at_script<P: ParserScripts + ?Sized>(
                 return;
             }
             pending(PendingKind::Module)
+        }
+        Prepared::ImportMap { source, base_url } => {
+            // HTML §4.12.1.1 step 33: an importmap script executes
+            // synchronously without waiting for stylesheets. Increment
+            // `script_nesting` while registering in case a parse error fires a
+            // synchronous `window.onerror` that calls `document.write()`.
+            by.with_loader(frame, |loader| {
+                loader.script_nesting = loader.script_nesting.saturating_add(1);
+            });
+            by.register_import_map(document, &source, base_url.as_ref());
+            by.with_loader(frame, |loader| {
+                loader.script_nesting = loader.script_nesting.saturating_sub(1);
+            });
+            return;
         }
     };
     by.with_loader(frame, |loader| loader.deferred.push_back(script));

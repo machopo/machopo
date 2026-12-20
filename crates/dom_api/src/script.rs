@@ -46,6 +46,13 @@ pub enum Prepared {
     /// A module script, queued in the DOM (`Cx::queue_module_script`):
     /// its graph for the engine to fetch (`ScriptHost::start_module_graph`).
     Module(ModuleStart),
+    /// An inline `<script type="importmap">` (HTML §8.1.6.5): parsed and
+    /// registered synchronously during preparation without waiting for
+    /// stylesheets (`ScriptHost::register_import_map`).
+    ImportMap {
+        source: String,
+        base_url: Option<url::Url>,
+    },
     /// A wasm document's parser's wasm script (`prepare_wasm_script`): a
     /// component to fetch, run after parsing in document order, as a
     /// deferred script is.
@@ -64,10 +71,13 @@ pub struct ModuleStart {
     /// Its element's nonce and parser metadata, which its graph's fetches
     /// carry (without the root element's `integrity`).
     pub metadata: FetchMetadata,
-    /// Snapshotted Subresource Integrity metadata for an external root
-    /// module (`<script type=module src integrity>`): empty for inline
-    /// module scripts and never inherited by static `import` descendants.
-    pub integrity: String,
+    /// Snapshotted Subresource Integrity attribute for an external root
+    /// module (`<script type=module src integrity>`): `Some(value)` when the
+    /// attribute is present (including `Some("")`, which suppresses import
+    /// map `integrity` fallback per HTML §4.12.1.1), `None` when absent or
+    /// for inline module scripts. Never inherited by static `import`
+    /// descendants.
+    pub integrity: Option<String>,
     pub deferred: bool,
 }
 
@@ -176,13 +186,18 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         return Prepared::Nothing;
     }
     let type_attr = attr(names::local::TYPE);
-    let module = !is_classic(
+    let kind = if is_classic(
         type_attr.as_deref(),
         attr(names::local::LANGUAGE).as_deref(),
-    );
-    if module && !type_attr.as_deref().is_some_and(is_module_type) {
+    ) {
+        ScriptKind::Classic
+    } else if type_attr.as_deref().is_some_and(is_module_type) {
+        ScriptKind::Module
+    } else if type_attr.as_deref().is_some_and(is_importmap_type) {
+        ScriptKind::ImportMap
+    } else {
         return Prepared::Nothing;
-    }
+    };
     if parser_inserted {
         flags.parser_inserted = true;
         flags.non_blocking = false;
@@ -197,7 +212,24 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     }
     // A browser that runs modules leaves the fallback for those that
     // don't.
-    if !module && attr(names::local::NOMODULE).is_some() {
+    if kind == ScriptKind::Classic && attr(names::local::NOMODULE).is_some() {
+        return Prepared::Nothing;
+    }
+    // External import maps are not supported (HTML §4.12.1.1 step 28):
+    // queue an `error` event on the element without fetching.
+    if kind == ScriptKind::ImportMap && src.is_some() {
+        cx.add_console_note(dom::ConsoleNote {
+            document: Some(cx.node_id(document)),
+            source: dom::ConsoleSource::JavaScript,
+            level: dom::ConsoleLevel::Error,
+            text: "External import maps are not yet supported.".to_owned(),
+            url: cx
+                .document_url(document)
+                .map(|url| url.to_string())
+                .unwrap_or_default(),
+            line: None,
+        });
+        cx.queue_element_task(script, names::event::ERROR);
         return Prepared::Nothing;
     }
     // Inline content its document's policies refuse runs nothing more (no
@@ -213,7 +245,7 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         return Prepared::Nothing;
     }
     // The old way of running a classic script only for `window`'s `load`.
-    if !module
+    if kind == ScriptKind::Classic
         && let (Some(event), Some(target)) = (attr(names::local::EVENT), attr(names::local::FOR))
     {
         let trim = |value: &str| {
@@ -232,30 +264,36 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
     // CORS settings.
     let cors = attr(names::local::CROSSORIGIN).map(|value| ScriptCors::from_attribute(&value));
     let Some(src) = src else {
-        if !module {
-            return Prepared::Inline {
+        return match kind {
+            ScriptKind::Classic => Prepared::Inline {
                 source: source.to_string(),
                 base_url: cx.document_base_url(document).map(String::from),
-            };
-        }
-        let url = cx
-            .document_url(document)
-            .map(|url| url.to_string())
-            .unwrap_or_default();
-        return queue_module(
-            cx,
-            script,
-            flags,
-            is_async,
-            ModuleSource::Inline {
-                source: source.to_string(),
-                url,
-                line: 1,
             },
-            cors.unwrap_or(ScriptCors::Anonymous),
-            crate::image::element_referrer_policy(cx, script),
-            String::new(),
-        );
+            ScriptKind::ImportMap => Prepared::ImportMap {
+                source: source.to_string(),
+                base_url: cx.document_base_url(document),
+            },
+            ScriptKind::Module => {
+                let url = cx
+                    .document_url(document)
+                    .map(|url| url.to_string())
+                    .unwrap_or_default();
+                queue_module(
+                    cx,
+                    script,
+                    flags,
+                    is_async,
+                    ModuleSource::Inline {
+                        source: source.to_string(),
+                        url,
+                        line: 1,
+                    },
+                    cors.unwrap_or(ScriptCors::Anonymous),
+                    crate::image::element_referrer_policy(cx, script),
+                    None,
+                )
+            }
+        };
     };
     // HTML queues an `error` event for an empty `src` (stripped of ASCII
     // whitespace first, as Blink's `ScriptLoader::PrepareScript` does), or
@@ -268,8 +306,8 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
         cx.queue_element_task(script, names::event::ERROR);
         return Prepared::Nothing;
     };
-    let integrity = attr(names::local::INTEGRITY).unwrap_or_default();
-    if module {
+    let integrity_attr = attr(names::local::INTEGRITY);
+    if kind == ScriptKind::Module {
         return queue_module(
             cx,
             script,
@@ -278,9 +316,12 @@ fn prepare_with<'gc>(cx: &Cx<'_, 'gc>, script: NodeRef<'gc>, flags: &mut ScriptF
             ModuleSource::External(url.into()),
             cors.unwrap_or(ScriptCors::Anonymous),
             crate::image::element_referrer_policy(cx, script),
-            integrity,
+            integrity_attr,
         );
     }
+    // HTML §8.1.6.4 "fetch a classic script" uses only the element's own
+    // `integrity` attribute (never the window's import map `integrity`).
+    let integrity = integrity_attr.unwrap_or_default();
     let referrer_policy = crate::image::element_referrer_policy(cx, script)
         .or_fallback(cx.document_referrer_policy(document))
         .effective();
@@ -359,7 +400,7 @@ fn queue_module<'gc>(
     source: ModuleSource,
     credentials: ScriptCors,
     referrer_policy: dom::ReferrerPolicy,
-    integrity: String,
+    integrity: Option<String>,
 ) -> Prepared {
     let external = matches!(source, ModuleSource::External(_));
     let deferred = flags.parser_inserted && !is_async;
@@ -378,12 +419,27 @@ fn queue_module<'gc>(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+}
+
 /// A module script's type: `module`, ASCII case-insensitively, without
 /// surrounding whitespace.
 fn is_module_type(type_attr: &str) -> bool {
     type_attr
         .trim_matches(|c: char| c.is_ascii_whitespace())
         .eq_ignore_ascii_case("module")
+}
+
+/// An import map's type: `importmap`, ASCII case-insensitively, without
+/// surrounding whitespace.
+fn is_importmap_type(type_attr: &str) -> bool {
+    type_attr
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .eq_ignore_ascii_case("importmap")
 }
 
 /// The script's type is a classic script's: HTML's "the script block's
@@ -412,41 +468,86 @@ pub use site::mime::is_javascript_mime_type;
 /// `currentScript` it meanwhile unless it is in a shadow tree, what it
 /// throws reported there). An external one was queued in the DOM.
 pub(crate) fn update_script<H: ScriptHost>(host: &mut H, script: NodeId) {
-    let ran = host.mutate(|cx| {
+    enum UpdateAction {
+        Inline {
+            document: NodeRoot,
+            before: Option<NodeRoot>,
+            source: String,
+            url: String,
+            base_url: Option<String>,
+            use_credentials: bool,
+            referrer_policy: dom::ReferrerPolicy,
+            metadata: FetchMetadata,
+        },
+        Module(NodeRoot, ModuleStart),
+        ImportMap(NodeRoot, String, Option<url::Url>),
+    }
+
+    let action = host.mutate(|cx| {
         let script = cx.node_by_id(script)?;
-        let (source, base_url) = match prepare_script(cx, script) {
-            Prepared::Inline { source, base_url } => (source, base_url),
-            Prepared::Module(start) => return Some(Err((cx.root(cx.document_of(script)), start))),
-            _ => return None,
-        };
-        let document = cx.document_of(script);
-        let url = cx
-            .document_url(document)
-            .map(|url| url.to_string())
-            .unwrap_or_default();
-        let current = cx
-            .containing_shadow_root(script)
-            .is_none()
-            .then_some(script);
-        let before = cx
-            .set_current_script(document, current)
-            .map(|before| cx.root(before));
-        Some(Ok((
-            cx.root(document),
-            before,
-            source,
-            url,
-            base_url,
-            uses_credentials(cx, script),
-            crate::element_referrer_policy(cx, script),
-            script_fetch_metadata(cx, script),
-        )))
+        match prepare_script(cx, script) {
+            Prepared::Inline { source, base_url } => {
+                let document = cx.document_of(script);
+                let url = cx
+                    .document_url(document)
+                    .map(|url| url.to_string())
+                    .unwrap_or_default();
+                let current = cx
+                    .containing_shadow_root(script)
+                    .is_none()
+                    .then_some(script);
+                let before = cx
+                    .set_current_script(document, current)
+                    .map(|before| cx.root(before));
+                Some(UpdateAction::Inline {
+                    document: cx.root(document),
+                    before,
+                    source,
+                    url,
+                    base_url,
+                    use_credentials: uses_credentials(cx, script),
+                    referrer_policy: crate::element_referrer_policy(cx, script),
+                    metadata: script_fetch_metadata(cx, script),
+                })
+            }
+            Prepared::Module(start) => {
+                Some(UpdateAction::Module(cx.root(cx.document_of(script)), start))
+            }
+            Prepared::ImportMap { source, base_url } => Some(UpdateAction::ImportMap(
+                cx.root(cx.document_of(script)),
+                source,
+                base_url,
+            )),
+            _ => None,
+        }
     });
     let (document, before, source, url, base_url, use_credentials, referrer_policy, metadata) =
-        match ran {
-            Some(Ok(inline)) => inline,
-            Some(Err((document, start))) => {
+        match action {
+            Some(UpdateAction::Inline {
+                document,
+                before,
+                source,
+                url,
+                base_url,
+                use_credentials,
+                referrer_policy,
+                metadata,
+            }) => (
+                document,
+                before,
+                source,
+                url,
+                base_url,
+                use_credentials,
+                referrer_policy,
+                metadata,
+            ),
+            Some(UpdateAction::Module(document, start)) => {
                 host.start_module_graph(&document, start);
+                return;
+            }
+            Some(UpdateAction::ImportMap(document, source, base_url)) => {
+                host.register_import_map(&document, &source, base_url.as_ref());
                 return;
             }
             None => return,
@@ -663,10 +764,11 @@ pub(crate) fn set_script_text<'gc>(
     Ok(())
 }
 
-/// `HTMLScriptElement.supports()`: the script types that run (classic and
-/// module scripts; no import maps, nor speculation rules).
+/// `HTMLScriptElement.supports()`: the script types that run (classic,
+/// module, and importmap; no speculation rules). Case-sensitive per HTML
+/// §4.12.1.2.
 pub(crate) fn script_supports(_: &ApiCx<'_, '_>, kind: &str) -> Result<bool, ApiError> {
-    Ok(kind == "classic" || kind == "module")
+    Ok(matches!(kind, "classic" | "module" | "importmap"))
 }
 
 /// The scripts the DOM queued to fetch (`Dom::take_script_fetches`) sent

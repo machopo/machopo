@@ -48,6 +48,9 @@ pub struct Window {
     pub(crate) session_storage: Member<crate::Storage>,
     pub(crate) storage_events: LocalExternal<Cell<Vec<crate::StorageEventInfo>>>,
     pub(crate) navigation_timing: LocalExternal<Cell<Option<Box<crate::NavigationTiming>>>>,
+    /// Its import map and resolved module set (HTML §8.1.6.5), allocated lazily
+    /// on first import map registration or module specifier resolution.
+    pub(crate) import_map: LocalExternal<RefCell<Option<Box<crate::ImportMap>>>>,
     /// The `hashchange`s queued, their URLs before and after, in order
     /// (`history`'s `queue_hash_change`); taken and put back.
     pub(crate) hash_changes: LocalExternal<Cell<HashChanges>>,
@@ -401,6 +404,7 @@ impl<'gc> Cx<'_, 'gc> {
                 session_storage: None,
                 storage_events: LocalExternal::new(Cell::new(Vec::new())),
                 navigation_timing: LocalExternal::new(Cell::new(None)),
+                import_map: LocalExternal::new(RefCell::new(None)),
                 hash_changes: LocalExternal::new(Cell::new(Vec::new())),
                 listeners: None,
                 intersection_observers: None,

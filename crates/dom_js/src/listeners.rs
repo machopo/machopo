@@ -560,6 +560,15 @@ impl<'s> ScriptHost for Host<'_, '_, 's, '_> {
         crate::modules::start_graph(self.scope, document, start);
     }
 
+    fn register_import_map(
+        &mut self,
+        document: &dom::NodeRoot,
+        source: &str,
+        base_url: Option<&url::Url>,
+    ) {
+        crate::modules::register_import_map(self.scope, document, source, base_url);
+    }
+
     fn send_sheet_fetches(&mut self, document: &dom::NodeRoot) {
         let state = self.scope.state_mut().0;
         let id = state.dom.read(|cx| cx.node_id(document.get(cx.gc)));

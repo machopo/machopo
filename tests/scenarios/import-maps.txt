@@ -1,0 +1,14 @@
+# about:demo's inline Import Maps panel (bare specifiers, Multiple Import Maps,
+# HTMLScriptElement.supports("importmap"), and import.meta.resolve() over data:
+# modules) plus a loopback HTTP page exercising static/dynamic bare specifiers,
+# Multiple Import Maps precedence, import map integrity verification, and
+# import.meta.resolve() spec properties.
+window size=800x1000
+navigate about:demo
+wait-loaded
+scroll-to #import-maps-demo
+click #import-maps-btn
+wait-text #import-maps-note "supports=true bare=hello importmap extra=multi resolve=true"
+navigate-site a.test pages/import-maps.html
+wait-loaded
+wait-text #result "supports=true pkg=pkg-v1 extra=extra-v2 badSri=TypeError resolve=true:resolve:true"

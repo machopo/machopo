@@ -517,9 +517,14 @@ preload/reflected-as-value.html
 # the document's base URL.
 html/semantics/document-metadata/the-base-element/
 
+# Import Maps (`<script type="importmap">`, Multiple Import Maps, `integrity`,
+# `HTMLScriptElement.supports("importmap")`, and `import.meta.resolve()`):
+# the whole directory, passing with no `.ini` expectations.
+import-maps/
+
 # `<link rel=modulepreload>`, the files of `preload/` that test it. Most fail
-# for APIs machopo doesn't have yet (`URL`, import maps) and module types it
-# doesn't (JSON, CSS, text).
+# for missing Resource Timing (`performance.getEntriesByName`) and module types
+# machopo doesn't support yet (JSON, CSS, text).
 preload/avoid-delaying-onload-link-modulepreload-exec.html
 preload/avoid-delaying-onload-link-modulepreload.html
 preload/link-header-modulepreload.html

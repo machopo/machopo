@@ -54,6 +54,7 @@ mod html_elements;
 mod idle;
 mod images;
 mod ime;
+mod import_maps;
 mod indexed_db_failures;
 mod indexed_query;
 mod info_front;
