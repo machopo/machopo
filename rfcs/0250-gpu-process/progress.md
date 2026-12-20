@@ -15,7 +15,7 @@
 | 3a macOS 的視窗：交畫面（VSync 先用 GPU process 的計時器） | ✅ | 2026-12-20 |
 | 3b macOS 的視窗：VSync 轉送和收尾 | ✅ | 2026-12-20 |
 | 4a `sunaba` 的 IOKit probe | ✅ | 2026-12-20 |
-| 4b macOS 的 GPU process 的 sandbox | | |
+| 4b macOS 的 GPU process 的 sandbox | ✅ | 2026-12-21 |
 | 5 當掉、卡住、重開；macOS 的預設換過來 | | |
 | 6 Linux | | |
 | 7 Windows | | |
@@ -32,6 +32,8 @@
 | macOS 的視窗的 VSync 留在 Browser、每一拍送給 GPU process（已決定的事項第 24、30 條）：Viz 開始和不再需要 `BeginFrame` 時告訴 Browser、Browser 照著開關 display link（只在改變時）；display link 的一拍設了轉送就只送到那裡；拍子在共用時鐘上的時間換成 GPU process 的、間隔夾到螢幕有的範圍；不能轉送的來源 Browser 不留、GPU process 自己用 60 Hz；Viz 不在了 Browser 放掉 display link | `cargo test -p viz_platform --lib vsync`、`cargo test -p viz --lib viz_main::`、`cargo test -p browser --lib -- gpu_host:: web_contents::`、`cargo test -p browser --test it gpu_process::`、`cargo test -p ipc --test it time_ticks` |
 | macOS 的真視窗用 GPU process 跑整套情境；內容真的上了螢幕靠人看（已決定的事項第 31 條） | `python3 scripts/test.py scenarios --window --gpu-process`；開 `machopo --gpu-process` 的視窗看（`docs/test-gaps.md` 的那一列寫了看什麼） |
 | macOS 的 renderer 打不開任何 IOKit 的 user client：GPU 的 surface、輸入裝置、電源管理的都不行（`sunaba` 的 probe 會試 IOKit，已決定的事項第 38 條） | `cargo test -p shell --test it renderer_sandbox_macos::a_renderer_opens_no_iokit_user_client`；`sunaba` 的 `macos::an_iokit_user_client_is_opened_only_of_a_class_the_profile_allows` |
+| macOS 的 GPU process 在 sandbox 裡（`main` 一開始就進，`--no-sandbox` 時不進），畫出來的和不在 sandbox 裡的一樣；打得開 GPU 和 IOSurface 的 IOKit user client，打不開輸入裝置、電源管理、keychain 的；找得到 Core Animation 和 window server，找不到偏好設定、pasteboard、字型、通知、keychain、analytics、隱私的服務；讀得到全域的偏好設定和執行檔，讀不到使用者的檔案和執行檔的目錄裡的其他東西；只寫得了 Metal 的快取裡 Metal 取的名字的檔案；碰不到網路、別的 process、共用記憶體；讀得到 Metal 問的 sysctl，讀不到認得出機器的；環境只有清單上的（已決定的事項第 33 到 37 條） | `cargo test -p shell --test it gpu_sandbox_macos::`、`cargo test -p shell --lib gpu_sandbox`、`cargo test -p viz_platform --lib the_user_cache` |
+| `SystemInfo.getProcessInfo` 列出 GPU process（`GPU`，Chrome 的寫法） | `cargo test -p shell --test it automation_pipe::the_process_info_tells_the_gpu_process` |
 | Viz 告訴 Browser 的（hit test 4,096 個 region、字串 1 KiB、截圖 `MAX_COPY_OUTPUT_BYTES`）和 Browser 告訴 GPU process 的（shared image 一塊 tile）有上限，超過的建不出來也讀不出來；每個 variant 過得去 | `cargo test -p protocol --test it boundary::`、`cargo test -p protocol --lib bounded::` |
 | GPU process 送給 Browser 的任何訊息（照型別產生、名字大多是 Browser 告訴 Viz 的，或原樣的位元組）都不讓 Browser panic；Viz 失敗、壞訊息結束 GPU process，之後它送的沒有人收 | `cargo test -p browser --test it gpu_message_fuzz::`；`python3 scripts/test.py browser fuzz` |
 | 情境、reftest、WPT 用 `--gpu-process` 跑，結果和 thread 一樣 | `python3 scripts/test.py scenarios --gpu-process`、`python3 scripts/test.py reftest --gpu-process`、`python3 scripts/test.py wpt --gpu-process <目錄>` |
@@ -375,3 +377,77 @@ CPU 的總量和 GPU 的用量兩種模式一樣（GPU 的用量原型沒量）�
 | renderer 的 profile 放行輸入裝置的 user client | 同上 |
 
 **檢查**：`sunaba` 在 macOS 上：`cargo test`、`cargo test --no-default-features`、clippy（帶和不帶預設的 feature，`-D warnings`）、`cargo fmt --check`、`sanity.py` 的 unsafe、tests、numerics；push 之後它的 CI 在 Linux、macOS、Windows 上都過（GitHub 的 macOS runner 上新的測試也過）；`cargo publish --dry-run`。發版之前 machopo 用上一層的 `.cargo/config.toml` 的 `[patch.crates-io]` 指到 checkout 試；發版之後拿掉，`Cargo.lock` 只改 `sunaba` 那一筆（`cargo update -p sunaba` 會順帶換掉幾個 crate 的 `windows-sys`，和這次無關，所以手改、`cargo metadata --locked` 確認），fuzz 的 lockfile 照上次升版的做法不動：`cargo test --locked -p shell --test it renderer_sandbox` 13 個、`cargo test --locked -p ipc` 全過，`cargo clippy -p shell -p ipc --all-targets -- -D warnings`、`cargo fmt --check`。
+
+### 第 4b 段（2026-12-21，macOS 26、Apple M4）
+
+**量 profile 要放行的**：先用 `(allow (with report) default)` 讓 GPU process 照常跑，系統的 log 記下它用到的每一項（`/usr/bin/log stream` 的 `sender == "Sandbox"`，只算 GPU process 的 pid：renderer 的拒絕也記在 `machopo` 的名下）：`shell` 的三個 GPU process 的測試、`test.py scenarios --gpu-process`（153 個都過）和 `--window --gpu-process`（螢幕鎖著，要焦點的 13 個照常失敗，其餘都過），共 273 個 GPU process。再換成 `(deny default)`，照被擋下的一條一條加，每一條對照 Chromium 的 `gpu.sb`、`common.sb`（report 模式漏報 XPC 的服務，例如 `MTLCompilerService`，只有擋下時看得到）。
+
+用到、放行的：
+
+- IOKit：`AGXDeviceUserClient`（寫成 `(iokit-connection "IOAccelerator")`，各家 GPU 的驅動都在這一族；這台開的是 type 5 和 7）、`IOSurfaceRootUserClient`。
+- Mach 服務：Core Animation 的 render server 和 `windowserver.active`（開視窗的才用）、`MTLCompilerService`（XPC，快取裡沒有的 shader 才用；擋掉時建 device 失敗，「Parent device is lost」）、`opendirectoryd.libinfo`（CoreFoundation 找 home 目錄）、`bsd.dirhelper`（使用者的目錄）、`coreservicesd` 和 `launchservicesd`（CoreFoundation 問 main bundle）、自己的 Browser 的 rendezvous。
+- 檔案：任何路徑的 metadata（`common.sb` 也放行；擋掉時多出 DiskArbitration 的查詢和發 sandbox extension 的嘗試）；執行檔和它的目錄本身（IOSurface 連線時 CoreFoundation 要 main bundle，不在 bundle 裡的程式的是執行檔的目錄：擋掉時 GPU process 在 `__CFCheckCFInfoPACSignature` 裡 SIGSEGV）；`/System/Library/Extensions`（GPU 的驅動 `AGXMetalG16G_B0.bundle`）和 `/System/Library/PrivateFrameworks`（`AGXCompilerCore`、`IOGPU`）；`SystemVersion`；`/usr/share/icu`、`/private/var/db/timezone`；全域的偏好設定（`/Library/Preferences/.GlobalPreferences.plist`，home 的 `.GlobalPreferences.plist`、`_m.plist` 和 `ByHost` 的那一份：找不到 `cfprefsd` 時 CoreFoundation 自己讀）；Metal 的快取（每次啟動都重寫 `com.apple.metal/<id>/{functions,libraries}N.{data,list}`：建 `.tmp`、改名、刪、設 xattr）。
+- sysctl：`hw.memsize`、`kern.hv_vmm_present`、`kern.osproductversion`、`hw.perflevel` 開頭的；自己的 process 的 `pidinfo`、`rusage` 和 `setcontrol`（thread 的名字）。
+
+擋掉之後照樣畫得出來的（Chromium 也不放行，或明寫擋掉）：`kern.bootargs`、`kern.willshutdown`、`analyticsd`、`tccd.system`、unified log 的設定（`com.apple.diagnosticd.filter.plist`，開著 `log stream` 時才讀）、`diagnosticd`、`cfprefsd` 的 daemon 和 agent 與它們的共用記憶體（Chromium 明寫擋掉 daemon）、`opendirectoryd.membership`、發給 `MTLCompilerService` 的、執行檔的目錄的 sandbox extension。
+
+Chromium 放行、這台用不到所以沒放的：`cvmsServ`、`gpumemd`、`SecurityServer`、`PowerManagement`、`tsm.uiserver` 這些 Mach 服務；`IOHIDParamUserClient`、`RootDomainUserClient`、`IOSurfaceSendRight` 這些 IOKit class；`/Library/GPUBundles`、`user-preference-read`、`ipc-posix-shm`。給虛擬機的那幾條見已決定的事項第 34 條。
+
+**另外試的**：
+
+- Metal 的快取沒有時：profile 不給快取的目錄（每次都編 Viz 的 shader）時三個 GPU process 的測試照樣過；多擋下的只有讀快取（`functions.list` 這類）和發給 `com.apple.metalfe`、`com.apple.gpuarchiver` 的 sandbox extension（給 `MTLCompilerService`）。
+- 擋掉 IOKit 的屬性（`(deny iokit-get-properties)`，renderer 的 profile 有）：GPU process 找不到 adapter，畫的兩個測試失敗（被擋的是 `AppleARMIODevice` 的 `supports-apt`）。所以 GPU process 的 profile 不擋。
+
+**環境**（已決定的事項第 36 條）：用 RFC 0119 的 `getenv` logger（`DYLD_INSERT_LIBRARIES`，改成認得 `--type=gpu`）跑 GPU process 的五個測試：GPU process 問了 507 個名字，有值的只有清單上的（`__CF_USER_TEXT_ENCODING`、測試給的 `MTL_HUD_ENABLED`）。除了 renderer 也讀的系統的那些（`OS_ACTIVITY_`、`NS`、`CF`、`LIBDISPATCH_` 開頭的、`RUST_` 開頭的、`TZ`、`HOME`、`TMPDIR`、`USER`……），只有 GPU process 讀的是 Metal 的（`MTL_`、`METAL_`）、Apple 的 GPU 驅動和它的 shader 編譯器的（`AGX_`、`AGC_`）、Core Animation 的（`CA_`，約 280 個）、`FRAMEPACING_` 開頭的三個（Metal 的 frame pacing 的 signpost）和 wgpu 的 `WGPU_DX12_PRESENTATION_SYSTEM`（只有 Windows 有作用）。`AGX_`、`AGC_`、`CA_` 加進清單，後兩種沒加。`HOME` 不在清單上：CoreFoundation 沒有它時照使用者的紀錄找。
+
+**做的時候定的細節**：
+
+- profile 的參數是 Browser 的 pid、執行檔和它的目錄、home、使用者的快取目錄（`viz_platform::macos::darwin_user_cache_dir`），都是 sandbox 認得的路徑（連結走到底：`/var` 是 `/private/var`）。拿不到的不給，用到它的規則包在 `(when (string? (param …)))` 裡、整條不放行：少一個參數時 `string-append` 會讓 profile 編不過。
+- 進 sandbox 在 `shell::start_gpu`：`main` 開了 trace 的檔案之後、log 和 trace 開始之前；進不了時印一行、以 5 結束，和 renderer 的一樣。
+- `SystemInfo.getProcessInfo` 列出 GPU process：測試要它的 pid（問它在不在 sandbox 裡、讀它的環境）；Chrome 也列（type `GPU`）。測試在 GPU process 畫過之後才問它在不在 sandbox 裡：Browser 啟動它時就有 pid，那時它可能還沒進。
+
+**新的測試**：
+
+- `gpu_sandbox_macos::`（`shell` 的整合測試，10 個）：GPU process 在 sandbox 裡、`--no-sandbox` 時不在，畫出來的像素一樣（漸層、圓角、blur、字、透明度）；probe 進得去，`--no-sandbox` 時沒有東西可以試、以 2 結束；IOKit（`IOSurfaceRoot` 開得了，`IOAccelerator` 的 type 0 到 15 有開得了的、沒有被拒的，`IOHIDDevice`、`IOPMrootDomain`、`AppleKeyStore` 被拒）；Mach 服務（Core Animation 和 window server 找得到，自己的 rendezvous 找得到或不在、別的 pid 的找不到，十個不需要的被拒）；讀檔（全域的偏好設定讀得到；別的 app 的偏好設定、文件、`/etc/passwd`、home 和根目錄的列表、執行檔的目錄底下的 `deps` 被拒；文件的 metadata 讀得到，這是要知道的限制；執行檔和它的目錄的列表讀得到）；Metal 的快取（快取的目錄和 `com.apple.metal` 底下測試建的目錄列得出來，`functions.data`、`libraries1.list.tmp` 寫得了、讀得到、刪得掉，同一個目錄的 `other.data` 和快取的目錄本身底下的檔案寫不了、也沒有建出來）；改不了別的檔案（偏好設定、文件的寫、刪、`chmod`，`/tmp`）；碰不到 process 外面（listen、connect、syslog 的 socket、fork、執行程式、共用記憶體、對 Browser 送 signal 和問它、問 pid 1）；sysctl（`hw.memsize`、`kern.osproductversion` 讀得到，`kern.hostname`、`kern.bootargs` 被拒）；環境（在 sandbox 裡外都只有清單上的，`MTL_` 和 `MACHOPO_` 開頭的給了，token 和 `HOME` 沒有）。
+- `shell` 的 `gpu_sandbox::tests`（2 個）：哪些名字給 GPU process；`--no-sandbox` 只算 `--` 之前的。
+- `viz_platform` 的 `the_user_cache_directory_is_darwins`：和 `getconf DARWIN_USER_CACHE_DIR` 一樣、是目錄。
+- `automation_pipe::the_process_info_tells_the_gpu_process`：`--gpu-process` 時第二個是 `{"type": "GPU", "id": <pid>}`。
+
+**Mutation test**（`mutants-stage4b.toml`，25 個，`test.py mutate --keep-going`）：
+
+| 弄壞的地方 | 抓到的測試 |
+| --- | --- |
+| profile 放行所有的 IOKit user client | `gpu_sandbox_macos::a_gpu_process_opens_the_gpus_user_clients_and_no_others` |
+| profile 不放行 GPU（`IOAccelerator`） | 同上 |
+| profile 不放行 Core Animation 的 render server | `gpu_sandbox_macos::a_gpu_process_looks_up_core_animation_and_no_service_it_does_without` |
+| profile 放行所有的 Mach 服務 | 同上 |
+| profile 放行讀所有的檔案 | `gpu_sandbox_macos::a_gpu_process_reads_the_global_preferences_and_no_file_of_the_users` |
+| profile 不放行任何 metadata | 同上 |
+| 執行檔和它的目錄讀不到 | 同上 |
+| 執行檔的目錄裡的東西都讀得到 | 同上 |
+| home 的全域偏好設定讀不到 | 同上 |
+| profile 不知道 home | 同上 |
+| Metal 的快取裡什麼名字都寫得了 | `gpu_sandbox_macos::a_gpu_process_writes_only_metals_shader_cache` |
+| Metal 的快取不放行 | 同上 |
+| profile 不知道快取的目錄 | 同上 |
+| 問得了別的 process | `gpu_sandbox_macos::a_gpu_process_reaches_nothing_outside_its_process` |
+| 問自己的那幾種也問得了別人 | 同上 |
+| sysctl 全部讀得到 | `gpu_sandbox_macos::a_gpu_process_reads_what_metal_asks_of_the_machine_and_not_what_names_it` |
+| GPU process 不進 sandbox | `gpu_sandbox_macos::a_sandboxed_gpu_process_draws_as_one_outside_does` |
+| GPU process 沒被告訴 `--no-sandbox` | 同上 |
+| GPU process 拿到 Browser 的整個環境 | `gpu_sandbox_macos::a_gpu_process_has_only_the_listed_part_of_its_browsers_environment` |
+| 繪圖的開關沒給 GPU process | 同上 |
+| `--` 之後的 `--no-sandbox` 也算 | `gpu_sandbox::tests::no_sandbox_is_a_switch_before_the_attempt` |
+| `getProcessInfo` 沒列 GPU process | `automation_pipe::the_process_info_tells_the_gpu_process` |
+| 快取的目錄拿成暫存的目錄 | `viz_platform` 的 `the_user_cache_directory_is_darwins` |
+| 快取的目錄留著 NUL | 同上 |
+| 截斷的快取的目錄也拿 | 同上 |
+
+**檢查**（第 4 階段做完，跑一次）：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs，`protocol_overview.py --check` 都過。`cargo test --workspace --no-fail-fast`：71 個 target，8,721 個通過、2 個失敗、2 個 ignored。失敗的兩個都和這一段無關：
+
+- `shell` 的 `webdriver::frames_of_another_site_are_worked_in`（「the element isn't in view」）：之前幾份 RFC 記過的負載下的不穩定，單獨跑三次都過。
+- `net` 的 `websocket::tests::wss_handshake_uses_additional_trust_anchor_host_mapping_and_sec_fetch_headers`：等 server 收到握手的 5 秒逾時。單獨跑 13 次失敗 1 次（逾時，也是 5 秒），其他的 0.8 到 1.9 秒；`net` 的 lib 整個跑一次 236 個都過。`net` 這一段沒動。原因沒查到：這個測試的 TLS 驗證走 macOS 的 Security（`rustls_platform_verifier`），推測是那裡偶爾慢。
+
+`test.py scenarios --gpu-process`：153 個都過。`test.py scenarios --window --gpu-process`（螢幕鎖著）：116 個，要焦點的 13 個照常失敗，其餘都過。Browser 收 renderer 訊息的程式沒動，`test.py browser fuzz` 沒跑。
+
+**視窗裡的手動確認**（2026-12-21，使用者）：`cargo run -- --gpu-process` 的視窗，畫面、改大小、動畫和 GPU process 沒有 sandbox 時一樣；log 沒有 sandbox 的錯誤，GPU process 在 sandbox 裡找到 adapter、建了 `CAContext`、收到轉送的 VSync，關掉時它和 renderer 都以 0 結束。

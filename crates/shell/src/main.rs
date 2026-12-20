@@ -120,14 +120,14 @@ Options:
   --in-process-gpu    Viz is threads of machopo's own process, as
                       Chromium's switch. The default.
   --no-sandbox        A renderer process isn't put in the operating
-                      system's sandbox, as Chromium's switch: a page that
-                      takes over its renderer then has what machopo has.
-                      For finding out whether the sandbox is what breaks
-                      something. (The sandbox is Linux's, Landlock and
-                      seccomp, macOS's, a Seatbelt profile, and Windows's,
-                      an app container, a job and the process's
-                      mitigations; a renderer process doesn't start
-                      without it.)
+                      system's sandbox, nor on macOS the GPU process, as
+                      Chromium's switch: a page that takes over its
+                      renderer then has what machopo has. For finding out
+                      whether the sandbox is what breaks something. (The
+                      sandbox is Linux's, Landlock and seccomp, macOS's,
+                      a Seatbelt profile, and Windows's, an app
+                      container, a job and the process's mitigations; a
+                      process doesn't start without it.)
   --allow-third-party-modules
                       On Windows, a renderer process may load DLLs that
                       Microsoft didn't sign, as Chromium's switch: for a
@@ -313,7 +313,8 @@ struct Args {
     /// `--gpu-process` (`true`), `--in-process-gpu` or `--single-process`
     /// (`false`); `None`: the platform's default.
     gpu_process: Option<bool>,
-    /// `--no-sandbox`: the renderer processes aren't put in a sandbox.
+    /// `--no-sandbox`: the renderer processes aren't put in a sandbox,
+    /// nor the GPU process.
     no_sandbox: bool,
     /// `--allow-third-party-modules`: a renderer process may load DLLs
     /// that Microsoft didn't sign.
@@ -830,8 +831,8 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
         )
     } else if no_sandbox {
         Some(
-            "--no-sandbox: the renderer processes run outside the operating system's \
-             sandbox. Only for pages you trust.",
+            "--no-sandbox: the renderer processes (and on macOS the GPU process) run \
+             outside the operating system's sandbox. Only for pages you trust.",
         )
     } else {
         None
@@ -851,7 +852,13 @@ fn gpu_process() -> ExitCode {
         file.push(format!(".{}", std::process::id()));
         std::path::PathBuf::from(file)
     });
+    // Its trace's file is opened first, while it has the file system; then
+    // into its sandbox, before the log and the trace, as a renderer.
     let opened = file.as_deref().and_then(open_trace);
+    let start = match shell::start_gpu() {
+        Ok(start) => start,
+        Err(code) => return ExitCode::from(code),
+    };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into());
     let log_records = filter
@@ -865,7 +872,7 @@ fn gpu_process() -> ExitCode {
         .with(trace)
         .init();
     tracing_log::log::set_max_level(log_records);
-    end(shell::gpu_main(), trace_end);
+    end(shell::gpu_main(start), trace_end);
 }
 
 fn renderer_process() -> ExitCode {
@@ -934,6 +941,9 @@ fn main() -> ExitCode {
         Some(shell::GPU_PROCESS_SWITCH) => return gpu_process(),
         Some(shell::renderer_sandbox::PROBE_SWITCH) => {
             shell::renderer_sandbox::probe(std::env::args_os().skip(2))
+        }
+        Some(shell::gpu_sandbox::PROBE_SWITCH) => {
+            shell::gpu_sandbox::probe(std::env::args_os().skip(2))
         }
         Some(kind) if kind.starts_with(shell::PROCESS_TYPE_SWITCH) => {
             eprintln!("machopo: {kind} isn't a kind of process machopo starts");

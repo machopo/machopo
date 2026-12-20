@@ -24,6 +24,7 @@ pub mod devtools_http_handler;
 pub mod devtools_pipe_handler;
 pub mod fd_limit;
 pub mod fullscreen_bubble;
+pub mod gpu_sandbox;
 pub mod headless;
 pub mod keyboard;
 pub mod mouse;
@@ -80,10 +81,32 @@ pub const NO_CHANNEL_EXIT: u8 = 2;
 /// frames don't follow the display yet.
 pub const GPU_PROCESS_BY_DEFAULT: bool = false;
 
+/// The GPU process as it has started, before it is anything else: in its
+/// sandbox.
+pub struct GpuStart(());
+
+/// The first thing the GPU process does, before it has a second thread
+/// (a log, a trace) or a device: it enters its sandbox, as its arguments
+/// after [`GPU_PROCESS_SWITCH`] say. An error is what the process exits
+/// with, the reason said on standard error.
+pub fn start_gpu() -> Result<GpuStart, u8> {
+    match gpu_sandbox::enter(std::env::args_os().skip(2)) {
+        Ok(()) => Ok(GpuStart(())),
+        Err(error) => {
+            eprintln!(
+                "machopo: the GPU process isn't started: it couldn't enter its sandbox: \
+                 {error}. ({} runs it without one.)",
+                renderer_sandbox::NO_SANDBOX_SWITCH
+            );
+            Err(renderer_sandbox::NO_SANDBOX_EXIT)
+        }
+    }
+}
+
 /// Is the GPU process until it ends (Chromium's `GpuMain`): the end of
 /// the channel its browser started it with, and Viz run on it. What the
 /// process exits with.
-pub fn gpu_main() -> u8 {
+pub fn gpu_main(_: GpuStart) -> u8 {
     let Some(channel) = ipc::platform::inherited() else {
         eprintln!(
             "machopo: {GPU_PROCESS_SWITCH} is how machopo starts its own GPU process: there is \
@@ -99,8 +122,9 @@ pub fn gpu_main() -> u8 {
 
 /// Viz as a GPU process of its own, `executable` started again as one
 /// ([`GPU_PROCESS_SWITCH`]), drawing into `output`, ticked by `vsync`'s
-/// display if there is one (it stays here and forwards its ticks). It has
-/// the browser's environment, and no sandbox.
+/// display if there is one (it stays here and forwards its ticks). It
+/// enters its sandbox (unless the browser was told `--no-sandbox`), and
+/// has only the listed part of the browser's environment.
 pub fn gpu_process_launcher(
     executable: std::path::PathBuf,
     output: protocol::gpu_channel::GpuOutput,
@@ -110,6 +134,8 @@ pub fn gpu_process_launcher(
         start: Box::new(move || {
             let mut command = std::process::Command::new(executable);
             command.arg(GPU_PROCESS_SWITCH);
+            gpu_sandbox::append_switches(&mut command);
+            gpu_sandbox::limit_environment(&mut command);
             // Its input is nothing, its output and errors the browser's,
             // as a renderer process's.
             command.stdin(std::process::Stdio::null());

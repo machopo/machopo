@@ -90,7 +90,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 `machopo --type=renderer` 是 Browser 啟動自己的 renderer 用的（Chromium 的 `--type=renderer`），不是給人下的：只在它是第一個參數時才算，這樣 process 在讀別的東西之前就知道自己是什麼。這時不解析其他參數、不開視窗、不讀 profile：`shell::renderer_main` 用 `ipc::platform::inherited` 拿到 Browser 留給它的那一端，交給 `browser::run_child_process`（`renderer` 的），script engine 是這個執行檔的 `SCRIPT_ENGINES`。其餘的設定都從通道的第一則訊息來。
 
 - 手動執行（沒有 Browser 留給它的一端）：在 stderr 說明、以 2 結束。
-- 第一個參數是 `--type=` 加上 machopo 不啟動的種類（`renderer`、`gpu` 和測 sandbox 用的 `renderer-sandbox-probe` 以外的）：在 stderr 說明、以 2 結束，和打錯參數一樣。`main` 在一個地方照種類分派。
+- 第一個參數是 `--type=` 加上 machopo 不啟動的種類（`renderer`、`gpu` 和測 sandbox 用的 `renderer-sandbox-probe`、`gpu-sandbox-probe` 以外的）：在 stderr 說明、以 2 結束，和打錯參數一樣。`main` 在一個地方照種類分派。
 - stdin 是 `/dev/null`、stdout 是 Browser 的 stderr、stderr 繼承（`shell::renderer_launcher`）：automation pipe 只在 Browser 手上。照 Browser 說的結束時停自己的 thread、寫完 trace；它送給別的 renderer、Browser 還沒拉完的內容，IO thread 照樣讓 Browser 拉，等到拉完（最多 5 秒），然後直接結束（不跑解構子，和 Browser 一樣，`docs/architecture.md` 的「machopo 怎麼結束」）；Browser 關掉分頁時等它 5 秒（被要求卸載的等 500 毫秒，手上還有它送的、還沒拉完的內容時延長到 5 秒），machopo 結束時所有的 renderer 合計等 2 秒（這時沒拉完的就不等了），到了 kill 掉。
 - 結束的代碼：0 是照 Browser 說的結束，或 Browser 不在了（main thread 卡住的也是：macOS 和 Linux 上由它的 IO thread 當場結束 process，Windows 上由 Browser 的 job 結束）；3 是啟動不了；4 是 renderer 的 main thread panic。
 - namespace 和 chroot：Linux 上機器允許時（Browser 第一次啟動 renderer 之前試一次，`renderer_sandbox::linux::namespaces`），renderer process 在它自己的 user 和 network namespace 裡啟動（只有 loopback、和 Browser 同一個使用者，只帶著 chroot 的權限），進 sandbox 時 chroot 到一個已經不在的目錄、丟掉全部的權限；時區由 Browser 給名字（`TZ`），找不到名字的機器不 chroot。不允許時照只有 Landlock 加 seccomp 啟動，Browser 在 stderr 說一次。`--no-sandbox` 的不給。
@@ -104,7 +104,9 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 
 - Browser 什麼時候啟動它：`--gpu-process`（`shell::gpu_process_launcher`，用的是正在跑的這個執行檔）。macOS 的視窗可以（GPU process 畫進自己的 `CAContext`，Browser 的視窗顯示它；用到的私有 API 少了時 machopo 在 stderr 說明、以 2 結束），視窗的 display link 留在 Browser，每一拍送給 GPU process（`gpu_process_launcher` 的 `vsync`）；其他平台只有 `--remote-debugging-pipe --headless`，有平台視窗時加它，machopo 在 stderr 說明、以 2 結束。沒有平台視窗時 GPU process 自己用 60 Hz 的計時器。`--in-process-gpu` 是 Browser 的 process 裡的 thread，什麼都不給時照平台的預設（現在都是 thread；`--help` 標著哪個是預設）。`--single-process` 也是 thread，和 `--gpu-process` 一起給是錯誤，`--gpu-process` 和 `--in-process-gpu` 一起給也是。
 - 手動執行（沒有 Browser 留給它的一端）：在 stderr 說明、以 2 結束。
-- stdin 是 `/dev/null`，stdout、stderr 繼承 Browser 的。通道結束（Browser 關掉或不在了）時 Viz 畫完、放掉 device，process 以 0 結束；Viz 啟動不了是 3。
+- stdin 是 `/dev/null`，stdout、stderr 繼承 Browser 的。通道結束（Browser 關掉或不在了）時 Viz 畫完、放掉 device，process 以 0 結束；Viz 啟動不了是 3，進不了 sandbox 是 5。
+- sandbox：macOS 上 `main` 開了 trace 的檔案之後第一件事就進（`gpu_sandbox::enter`，Seatbelt 的 profile 是 `gpu_sandbox::macos::SOURCE`），在拿通道、建 device 之前；Browser 有 `--no-sandbox` 時傳給它，它就不進。Linux 和 Windows 上沒有。`--type=gpu-sandbox-probe` 是測試用的：照 GPU process 的樣子進 sandbox，試 `--` 後面的一件事（`sunaba::macos::probe`），以結果結束（`tests/it/gpu_sandbox_macos.rs`）。
+- 環境：macOS 上只有 Browser 的環境裡清單上的那幾個（`gpu_sandbox::passes_to_gpu`：renderer 的那份，加上 `MTL_`、`METAL_`、`AGX_`、`AGC_`、`CA_` 開頭的，也就是 Metal、Apple 的 GPU 驅動和它的 shader 編譯器、Core Animation 的開關），`--no-sandbox` 的也是；其他平台給全部。GPU process 要讀一個新的、不是這些開頭的變數時，要加進清單。
 - log 照 `RUST_LOG`；trace（`MACHOPO_TRACE`）的檔名後面加這個 process 的 pid，和 renderer process 一樣。
 
 ## 自動化的 pipe
@@ -121,7 +123,7 @@ UI 的深淺色跟著系統，系統切換時跟著換；`--ui-theme=light` 或 
 | --- | --- |
 | `Browser.getVersion` | `product`（真的視窗是 `machopo/版本`，沒有平台視窗時是 `Headlessmachopo/版本`，照 Chrome 的 headless 模式的 `HeadlessChrome/…`）、`userAgent`（網頁的，兩種都一樣） |
 | `SystemInfo.getInfo` | 畫圖用的 GPU，照 Chrome 的格式：`gpu.devices` 列裝置的名稱和驅動，machopo 的 adapter 類型（`Cpu` 是 CPU adapter）和 backend 在 `gpu.auxAttributes`；Viz 說之前（建好 renderer 時說，換了 device 再說一次）`devices` 是空的 |
-| `SystemInfo.getProcessInfo` | machopo 的 process，照 Chrome 的 `{processInfo: [{type, id}]}`：先是 Browser 的（`browser`），再來是每個活著的 renderer process（`renderer`，包含主框架與跨行程子 frame，pid 由小到大且去重；renderer 在 Browser 的 process 裡的不列）。量測工具用它找 renderer 的 process。沒有 Chrome 的 `cpuTime`：讀別的 process 的 CPU 時間要平台的呼叫，machopo 只在 `ipc` 裡做那種事 |
+| `SystemInfo.getProcessInfo` | machopo 的 process，照 Chrome 的 `{processInfo: [{type, id}]}`：先是 Browser 的（`browser`），GPU process 是自己的 process 時接著是它（`GPU`，Chrome 的寫法），再來是每個活著的 renderer process（`renderer`，包含主框架與跨行程子 frame，pid 由小到大且去重；renderer 在 Browser 的 process 裡的不列）。量測工具用它找 renderer 的 process。沒有 Chrome 的 `cpuTime`：讀別的 process 的 CPU 時間要平台的呼叫，machopo 只在 `ipc` 裡做那種事 |
 | `Browser.close` | 回答之後結束 |
 | `Target.getTargets`、`Target.getTargetInfo` | 分頁的 `TargetInfo`（標題、網址、有沒有 session）；`getTargets` 也列出文件在自己的 renderer 裡的 frame（`type: "iframe"`，`targetId` 是 frame 的 id，`parentFrameId` 是它的上一層 frame） |
 | `Target.attachToTarget` | 分頁的 session，或 `iframe` target 的（指令送到那個 frame 的 renderer 的 agent；Browser 自己回答的分頁的方法在它上面是 `method not found`） |

@@ -32,6 +32,34 @@ pub use ca::{MacOSCoreAnimationPresenter, create_ca_presenter, visual_top_left_g
 pub use remote_layer::{RemoteLayerHost, RemoteLayerPresenter, remote_layer_api_supported};
 pub use vsync::{MacOSVSyncSource, create_macos_vsync_source, preferred_frame_rate_range_values};
 
+/// The user's cache directory as Darwin keeps it (`confstr`'s
+/// `_CS_DARWIN_USER_CACHE_DIR`, under `/var/folders`), where Metal keeps
+/// its shader cache for a program that isn't in an app bundle: the GPU
+/// process's sandbox lets it use that cache (Chromium's
+/// `DARWIN_USER_CACHE_DIR` sandbox parameter). `None` where the system
+/// doesn't say.
+pub fn darwin_user_cache_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    // `PATH_MAX`: no path the system gives is longer.
+    let mut buffer = vec![0_u8; 1024];
+    // SAFETY: `buffer` is writable for the length passed; `confstr` writes
+    // at most that many bytes, a NUL last, and returns the length the
+    // whole value needs with its NUL (0 on an error).
+    let needed = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_CACHE_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    // 0 is an error, and longer than the buffer a value cut short.
+    if needed > buffer.len() {
+        return None;
+    }
+    buffer.truncate(needed.checked_sub(1)?);
+    Some(std::ffi::OsString::from_vec(buffer).into())
+}
+
 /// Normalizes an sRGB [`Color`] into `[0.0, 1.0]` `f64` channels for
 /// `CGColor::new_srgb` and `NSColor::colorWithSRGBRed_green_blue_alpha`.
 pub(crate) fn srgb_components(color: Color) -> (f64, f64, f64, f64) {
@@ -187,6 +215,18 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn the_user_cache_directory_is_darwins() {
+        let dir = darwin_user_cache_dir().unwrap();
+        let said = std::process::Command::new("/usr/bin/getconf")
+            .arg("DARWIN_USER_CACHE_DIR")
+            .output()
+            .unwrap();
+        let said = String::from_utf8(said.stdout).unwrap();
+        assert_eq!(dir, std::path::Path::new(said.trim_end()));
+        assert!(dir.is_dir());
+    }
 
     #[test]
     fn srgb_components_normalize_channels_accurately() {

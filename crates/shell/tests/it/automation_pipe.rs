@@ -343,7 +343,7 @@ impl Browser {
     }
 
     /// The window's next frame: its size, and its pixels.
-    fn capture(&mut self) -> ((u64, u64), Vec<u8>) {
+    pub(crate) fn capture(&mut self) -> ((u64, u64), Vec<u8>) {
         let frame = self.call(None, "Machopo.captureWindow", json!({})).unwrap();
         let pixels = base64::engine::general_purpose::STANDARD
             .decode(frame["data"].as_str().unwrap())
@@ -1634,6 +1634,21 @@ fn the_process_info_of_a_single_process() {
         info["processInfo"],
         json!([{ "type": "browser", "id": browser.child.id() }])
     );
+    assert!(browser.end().success());
+}
+
+/// With Viz in a GPU process, that process is told after the browser's,
+/// as Chrome's `GPU`.
+#[test]
+fn the_process_info_tells_the_gpu_process() {
+    let mut browser = Browser::start_with(&["--gpu-process"]);
+    let gpu = gpu_pid(&mut browser);
+    assert_ne!(gpu, u64::from(browser.child.id()));
+    let info = browser
+        .call(None, "SystemInfo.getProcessInfo", json!({}))
+        .unwrap();
+    assert_eq!(info["processInfo"][0]["type"], "browser");
+    assert_eq!(info["processInfo"][1], json!({ "type": "GPU", "id": gpu }));
     assert!(browser.end().success());
 }
 
@@ -4421,6 +4436,27 @@ pub(crate) fn renderer_pids(browser: &mut Browser) -> Vec<u64> {
         .filter(|process| process["type"] == "renderer")
         .map(|process| process["id"].as_u64().unwrap())
         .collect()
+}
+
+/// The GPU process's id, once Viz has started in it.
+pub(crate) fn gpu_pid(browser: &mut Browser) -> u64 {
+    let start = Instant::now();
+    loop {
+        let info = browser
+            .call(None, "SystemInfo.getProcessInfo", json!({}))
+            .unwrap();
+        let gpu = info["processInfo"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|process| process["type"] == "GPU")
+            .map(|process| process["id"].as_u64().unwrap());
+        if let Some(gpu) = gpu {
+            return gpu;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{info}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A renderer process doesn't have machopo's automation pipe: its standard

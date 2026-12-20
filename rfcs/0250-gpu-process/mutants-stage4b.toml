@@ -1,0 +1,180 @@
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "gpu_sandbox_macos::"]
+timeout = 900
+
+# --- shell: the GPU process's profile ---
+
+[[mutant]]
+name = "the profile lets any IOKit user client be opened"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(allow iokit-open
+  (iokit-connection "IOAccelerator")'''
+to = '''(allow iokit-open) (allow iokit-open
+  (iokit-connection "IOAccelerator")'''
+
+[[mutant]]
+name = "the profile doesn't let the GPU be opened"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''  (iokit-connection "IOAccelerator")
+  (iokit-user-client-class "IOSurfaceRootUserClient"))'''
+to = '''  (iokit-user-client-class "IOSurfaceRootUserClient"))'''
+
+[[mutant]]
+name = "the profile doesn't let Core Animation's render server be looked up"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''  (global-name "com.apple.CARenderServer")
+  (global-name "com.apple.windowserver.active"))'''
+to = '''  (global-name "com.apple.windowserver.active"))'''
+
+[[mutant]]
+name = "the profile lets every service be looked up"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))'''
+to = '''(allow mach-lookup)'''
+
+[[mutant]]
+name = "the profile lets every file be read"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(allow file-read-metadata (subpath "/"))'''
+to = '''(allow file-read* (subpath "/"))'''
+
+[[mutant]]
+name = "the profile lets no file's metadata be read"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(allow file-read-metadata (subpath "/"))'''
+to = ''''''
+
+[[mutant]]
+name = "the executable and its directory can't be read"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''    (literal (param "EXECUTABLE_PATH"))
+    (literal (param "BUNDLE_PATH"))))'''
+to = '''    (literal "/nowhere")))'''
+
+[[mutant]]
+name = "what is in the executable's directory can be read"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''    (literal (param "BUNDLE_PATH"))))'''
+to = '''    (subpath (param "BUNDLE_PATH"))))'''
+
+[[mutant]]
+name = "the user's global preferences can't be read"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''    (literal (string-append (param "HOME") "/Library/Preferences/.GlobalPreferences.plist"))'''
+to = ''''''
+
+[[mutant]]
+name = "every file in Metal's cache can be written"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''          #"(functions|libraries)[0-9]*\.(data|list)(\.tmp)?$"))))))'''
+to = '''          #".*$"))))))'''
+
+[[mutant]]
+name = "Metal's cache isn't allowed"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''  (allow-metal-shader-cache-in (param "DARWIN_USER_CACHE_DIR")))'''
+to = '''  #t)'''
+
+[[mutant]]
+name = "the profile lets other processes be asked about"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(deny process-info* nvram*)'''
+to = '''(deny nvram*)'''
+
+[[mutant]]
+name = "what the process may ask of itself it may ask of any"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''(allow process-info-setcontrol process-info-pidinfo process-info-rusage (target self))'''
+to = '''(allow process-info-setcontrol process-info-pidinfo process-info-rusage)'''
+
+[[mutant]]
+name = "every sysctl can be read"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''  (sysctl-name-prefix "hw.perflevel"))'''
+to = '''  (sysctl-name-prefix ""))'''
+
+# --- shell: the profile's parameters ---
+
+[[mutant]]
+name = "the profile isn't told the cache directory"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''            profile.parameter("DARWIN_USER_CACHE_DIR", cache);'''
+to = '''            let _ = cache;'''
+
+[[mutant]]
+name = "the profile isn't told the home directory"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''            profile.parameter("HOME", home);'''
+to = '''            let _ = home;'''
+
+# --- shell: starting the GPU process ---
+
+[[mutant]]
+name = "the GPU process doesn't enter its sandbox"
+file = "crates/shell/src/lib.rs"
+from = '''    match gpu_sandbox::enter(std::env::args_os().skip(2)) {'''
+to = '''    match Ok::<(), String>(()) {'''
+
+[[mutant]]
+name = "the GPU process isn't told --no-sandbox"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''    if renderer_sandbox::disabled() {
+        command.arg(renderer_sandbox::NO_SANDBOX_SWITCH);
+    }'''
+to = '''    let _ = command;'''
+
+[[mutant]]
+name = "the GPU process has the browser's whole environment"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''    if !LIMITS_ENVIRONMENT {
+        return;
+    }
+    command.env_clear();'''
+to = '''    if LIMITS_ENVIRONMENT {
+        return;
+    }
+    command.env_clear();'''
+
+[[mutant]]
+name = "the GPU process isn't given the graphics stack's switches"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''const GPU_PREFIXES: &[&str] = &["MTL_", "METAL_", "AGX_", "AGC_", "CA_"];'''
+to = '''const GPU_PREFIXES: &[&str] = &[];'''
+
+[[mutant]]
+name = "--no-sandbox after -- is taken for the GPU process's"
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''        .take_while(|argument| argument != "--")
+        .any(|argument| argument == renderer_sandbox::NO_SANDBOX_SWITCH)'''
+to = '''        .any(|argument| argument == renderer_sandbox::NO_SANDBOX_SWITCH)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "gpu_sandbox"]
+
+[[mutant]]
+name = "the process info doesn't tell the GPU process"
+file = "crates/shell/src/automation_session.rs"
+from = '''                        .map(|pid| json!({ "type": "GPU", "id": pid })),'''
+to = '''                        .map(|pid| json!({ "type": "GPU", "id": pid }))
+                        .filter(|_| false),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "automation_pipe::the_process_info_tells_the_gpu_process"]
+
+# --- viz_platform: the user's cache directory ---
+
+[[mutant]]
+name = "the user's temporary directory is taken for the cache"
+file = "crates/viz_platform/src/macos/mod.rs"
+from = '''            libc::_CS_DARWIN_USER_CACHE_DIR,'''
+to = '''            libc::_CS_DARWIN_USER_TEMP_DIR,'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "the_user_cache"]
+
+[[mutant]]
+name = "the cache directory keeps its NUL"
+file = "crates/viz_platform/src/macos/mod.rs"
+from = '''    buffer.truncate(needed.checked_sub(1)?);'''
+to = '''    buffer.truncate(needed);'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "the_user_cache"]
+
+[[mutant]]
+name = "a cache directory cut short is taken"
+file = "crates/viz_platform/src/macos/mod.rs"
+from = '''    let mut buffer = vec![0_u8; 1024];'''
+to = '''    let mut buffer = vec![0_u8; 16];'''
+test = ["cargo", "test", "-q", "-p", "viz_platform", "--lib", "the_user_cache"]

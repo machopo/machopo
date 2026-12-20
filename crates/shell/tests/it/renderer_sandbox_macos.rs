@@ -61,26 +61,38 @@ fn a_sandboxed_renderer_shows_a_page_as_one_outside_does() {
 /// What the probe did: its line (`ok N`, `error ERRNO`) or the signal that
 /// ended it.
 #[derive(Debug, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     Ok(u64),
     Errno(i32),
     Signal(i32),
 }
 
 /// What the sandbox fails a call with.
-const REFUSED: Outcome = Outcome::Errno(libc::EPERM);
+pub(crate) const REFUSED: Outcome = Outcome::Errno(libc::EPERM);
 /// launchd's answers: a service the sandbox doesn't let be looked up, and
 /// one that it does and that isn't there.
-const NOT_PRIVILEGED: Outcome = Outcome::Errno(1100);
-const UNKNOWN_SERVICE: Outcome = Outcome::Errno(1102);
+pub(crate) const NOT_PRIVILEGED: Outcome = Outcome::Errno(1100);
+pub(crate) const UNKNOWN_SERVICE: Outcome = Outcome::Errno(1102);
 
 fn probe_in(home: Option<&str>, switches: &[&str], attempt: &[&str]) -> Outcome {
+    probe_as(
+        shell::renderer_sandbox::PROBE_SWITCH,
+        home,
+        switches,
+        attempt,
+    )
+}
+
+/// The executable started as the probe of the kind `probe` says, with
+/// `switches` and with `home` its home if one is given, making `attempt`.
+pub(crate) fn probe_as(
+    probe: &str,
+    home: Option<&str>,
+    switches: &[&str],
+    attempt: &[&str],
+) -> Outcome {
     let mut command = Command::new(MACHOPO);
-    command
-        .arg(shell::renderer_sandbox::PROBE_SWITCH)
-        .args(switches)
-        .arg("--")
-        .args(attempt);
+    command.arg(probe).args(switches).arg("--").args(attempt);
     if let Some(home) = home {
         command.env("HOME", home);
     }
@@ -331,7 +343,8 @@ fn a_renderer_looks_up_its_browsers_rendezvous_and_no_other_service() {
 }
 
 /// IOKit's refusal of a user client (`kIOReturnNotPermitted`).
-const IO_NOT_PERMITTED: Outcome = Outcome::Errno(i32::from_ne_bytes(0xe000_02e2_u32.to_ne_bytes()));
+pub(crate) const IO_NOT_PERMITTED: Outcome =
+    Outcome::Errno(i32::from_ne_bytes(0xe000_02e2_u32.to_ne_bytes()));
 
 /// A renderer opens no IOKit user client: not the GPU's surfaces', an
 /// input device's or power management's, which any process outside a

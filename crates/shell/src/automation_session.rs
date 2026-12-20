@@ -2987,11 +2987,12 @@ impl AutomationSession {
             }
             Method::SystemInfoGetProcessInfo => {
                 // Chrome's `SystemInfoHandler::GetProcessInfo`: the
-                // browser's process, then each live renderer process across
-                // every tab (main frames and out-of-process subframes; a
-                // renderer running in-process has none). No `cpuTime`:
-                // reading another process's needs the platform's calls,
-                // which machopo makes only in `ipc`.
+                // browser's process, the GPU process if Viz is one (Chrome's
+                // `GPU`), then each live renderer process across every tab
+                // (main frames and out-of-process subframes; a renderer
+                // running in-process has none). No `cpuTime`: reading
+                // another process's needs the platform's calls, which
+                // machopo makes only in `ipc`.
                 let hosts = browser.view().hosts();
                 let mut renderers: Vec<u32> = browser
                     .view()
@@ -3004,6 +3005,11 @@ impl AutomationSession {
                     "type": "browser",
                     "id": std::process::id(),
                 }))
+                .chain(
+                    browser
+                        .gpu_process_id()
+                        .map(|pid| json!({ "type": "GPU", "id": pid })),
+                )
                 .chain(
                     renderers
                         .into_iter()
