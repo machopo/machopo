@@ -174,6 +174,9 @@ impl Browser {
                         self.outcome.failed = true;
                     }
                 }
+                // A renderer's bad message: the tab's, if it is the
+                // tab's renderer (the embedder asks each tab it is in).
+                (None, event @ ContentsEvent::BadMessage { .. }) => self.tab.take(event),
                 (None, _) => {}
             }
         }
@@ -379,9 +382,10 @@ fn an_inputs_steps_are_taken() {
 }
 
 #[test]
-fn made_messages_name_the_tabs_sink() {
-    // Viz's bad message of a sink, made from what the browser told Viz:
-    // the tab's sink, most of the time, whose renderer is ended for it.
+fn made_messages_name_the_tabs_renderer() {
+    // Viz's bad message of a renderer process, made from what the browser
+    // told Viz: the tab's renderer's, most of the time, which is ended
+    // for it.
     let variant = crate::message_generator::variants::<VizHostMsg>()
         .iter()
         .position(|variant| *variant == "BadMessage")
@@ -391,13 +395,13 @@ fn made_messages_name_the_tabs_sink() {
         let mut input = vec![0, 16, 0];
         input.extend(crate::message_generator::bytes(seed, 16));
         input[3] = u8::try_from(variant).expect("fewer than 256 variants");
-        if run(&input).renderer_refused == [BadMessageReason::SharedImagesPastLimit] {
+        if let [_] = run(&input).renderer_refused.as_slice() {
             ended += 1;
         }
     }
-    // The client's number and the sink's are each the browser's three
-    // times in four: 59 of these 100.
-    assert!(ended >= 30, "{ended}");
+    // The process's number is the browser's three times in four: 75 of
+    // these 100.
+    assert!(ended >= 50, "{ended}");
 }
 
 #[test]

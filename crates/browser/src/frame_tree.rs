@@ -1108,18 +1108,6 @@ impl FrameTree {
         })
     }
 
-    /// The renderer whose local root submits frames to `sink`, the current
-    /// host's or a speculative one's: what Viz's bad message of that sink
-    /// ends (a frame that isn't a local root has no sink of its own).
-    pub(crate) fn renderer_of_sink(&self, sink: FrameSinkId) -> Option<RendererId> {
-        self.all_nodes().find_map(|(_, node)| {
-            std::iter::once(&node.current)
-                .chain(node.speculative.as_ref())
-                .find(|host| host.frame_sink_id == Some(sink))
-                .map(FrameHost::renderer_id)
-        })
-    }
-
     /// Returns the live parent local root embedding `child_root`, used to
     /// bubble unconsumed wheel scroll deltas up the frame tree (`C -> B -> A`,
     /// or `B -> A` when embedded inside a same-origin child of `A`). Returns

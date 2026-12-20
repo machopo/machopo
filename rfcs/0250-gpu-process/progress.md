@@ -9,7 +9,9 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1 GPU process 起得來（沒有平台視窗；renderer 的 frame 經過 Browser） | ✅ | 2026-12-20 |
-| 2 renderer 直連 | | |
+| 2a 授權變成訊息，檢查搬到 Viz（frame 照舊經過 Browser） | ✅ | 2026-12-20 |
+| 2b renderer 直連 | | |
+| 2c 收尾：拿掉第 1 階段的複製、fuzzer、量測 | | |
 | 3 macOS 的視窗：交畫面和 VSync | | |
 | 4 macOS 的 sandbox | | |
 | 5 當掉、卡住、重開；macOS 的預設換過來 | | |
@@ -27,6 +29,7 @@
 | Viz 告訴 Browser 的（hit test 4,096 個 region、字串 1 KiB、截圖 `MAX_COPY_OUTPUT_BYTES`）和 Browser 告訴 GPU process 的（shared image 一塊 tile）有上限，超過的建不出來也讀不出來；每個 variant 過得去 | `cargo test -p protocol --test it boundary::`、`cargo test -p protocol --lib bounded::` |
 | GPU process 送給 Browser 的任何訊息（照型別產生、名字大多是 Browser 告訴 Viz 的，或原樣的位元組）都不讓 Browser panic；Viz 失敗、壞訊息結束 GPU process，之後它送的沒有人收 | `cargo test -p browser --test it gpu_message_fuzz::`；`python3 scripts/test.py browser fuzz` |
 | 情境、reftest、WPT 用 `--gpu-process` 跑，結果和 thread 一樣 | `python3 scripts/test.py scenarios --gpu-process`、`python3 scripts/test.py reftest --gpu-process`、`python3 scripts/test.py wpt --gpu-process <目錄>` |
+| renderer process 送給 Viz 的照 Browser 告訴 Viz 的授權查（兩種模式都是）：sink 是那個 process 的才收；嵌的 surface（quad、hit test、等著的）要是給過的 token，撤銷之後還在路上的照收、frame 說聽到了才放掉；退休的 sink 的訊息丟掉，process 回 ack 之後再送的是壞訊息；Viz 查到的告訴 Browser、Browser 結束那個 renderer、Viz 之後丟掉它送的；process 的兩端都結束了 Viz 才忘掉它的授權 | `cargo test -p viz --lib -- sink_auth:: thread::`、`cargo test -p browser --test it renderer_process::`、`cargo test -p browser --lib -- render_process_host:: web_contents::` |
 | GPU 是 process 時 renderer 的 frame 不經過 Browser 的 IO thread：第 1 階段的複製拿掉了，renderer 從控制通道送 frame 給 Browser 是壞訊息（已決定的事項第 8 條） | 第 2 階段 |
 
 ## 做過的檢查
@@ -67,3 +70,38 @@
 **process 的邊界**：`python3 scripts/test.py boundary`（`ci`）84 個，1 個非預期：`canvases-past-the-regions-every-frame` 的 Browser 長了 141 MiB（預期 64 MiB 以內）。上一個 commit（`7398dde5`，這個階段之前）在 `../machopo-against` 編 `ci`、輪流各跑 3 次：上一個 commit 長 153、388、147 MiB，這個 branch 150、156、384 MiB，一樣失敗，不是這個階段造成的（引入它的這一份的量測是 28 到 34 MiB，之後的哪一個改動還沒找）。`python3 scripts/test.py browser fuzz`（各 5 分鐘，加了 `gpu_message` 之後）：`renderer_message` 162,271 次、`compromised_renderer` 127,339 次、`gpu_message` 380,321 次，沒有找到東西。
 
 **檢查**：`cargo test --workspace` 8,667 個通過、0 失敗、2 個略過；`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、docs、tla；`protocol_overview.py --check`；`sanity_boundary_test.py`。
+
+### 第 2a 段（2026-12-20，macOS 26、Apple M4）
+
+**新的測試**：`viz` 的 `sink_auth::`（7 個：sink 是 process 的才收；嵌入照 token 和撤銷的號碼，quad、hit test、等著的 surface 都查；退休的 sink 丟到 process 回 ack、ack 之後是壞訊息、epoch 0 不能放；process 的兩端都結束了才忘掉；退休的 sink 的嵌入跟著放掉、沒有的 sink 的嵌入不記；已撤銷的清單滿時給回來的 token 讓出位置；超過上限是壞訊息、只說一次）；`viz` 的 `thread::the_thread_takes_a_renderer_process_s_messages_as_it_was_let`（叫醒 thread 的那則和排在後面的都查）；`browser` 的 `render_process_host::tests::what_cant_be_right_is_refused_as_it_is_read`（IO thread 只做第一層）、`the_browser_numbers_what_it_tells_viz_a_process_s_sinks_may_embed`（Browser 編號、號碼用完時）；`renderer_process::` 的 worker-only 的測試加上 Viz 聽到 process 的兩端、別的都沒有；`gpu_message_fuzz::made_messages_name_the_tabs_renderer`（改名：Viz 的回報帶 process，100 個 seed 有 75 個結束了分頁的 renderer）；`protocol` 的 `boundary::` 加上三種理由、`FrameSinkFrom`、每種 `SinkGrant` 的來回。測試裡的假 Viz 也照 Viz 查：`browser` 的測試用 `checked_by_viz`（假的 Viz 本來就是自己的 thread，和 Viz 一樣），`shell` 的測試用 `CheckedByViz`（harness 自己 pump Viz，取訊息時同步查：多一條 thread 時 viz 和 host 兩條 channel 之間原本的先後變了，in-process 的兩個測試失敗）。
+
+**mutation test**：49 條，第一輪沒抓到 3 條，補了測試之後都抓到（spec 在 `mutants-stage2a.toml`；最後 26 條用 `--keep-going` 一次跑完）。
+
+| 弄壞的 | 抓到的測試 |
+| --- | --- |
+| Viz 的 sink：給的不記、退休時拒絕而不是丟、ack 別的時忘掉退休到底的、ack 之後還留著、epoch 0 照樣放、退休時留著它的嵌入、沒有的 sink 的嵌入也記 | `sink_auth::` |
+| Viz 的嵌入：換 token 不撤銷舊的、給回來的還留在撤銷的清單、撤銷不留給路上的（一個、全部）、號碼不記（一個、全部）、frame 可以說聽到沒發生的撤銷、聽到了還放撤銷的、沒有嵌入的 sink 說聽到、任何 token 都放、撤銷的不放、hit test 和等著的 surface 不查、超過上限放行（一個、全部、之後的 frame） | `sink_auth::` |
+| Viz 的拒絕：再說一次、之後還收、超過上限的授權再說一次；process 的兩端只等一則、永遠不忘 | `sink_auth::` |
+| Viz 的 thread：叫醒的那則、排在後面的不查；拒絕不告訴 Browser；shared image 超過上限的回報帶 Browser 自己的 process | `thread::`、`viz` 的 `--lib` |
+| Browser：local root 的 sink 不告訴 Viz；退休時自己還留著嵌入；號碼（換 token 不編、給回來也編、撤銷沒給的也編、全撤銷沒有的也編、號碼繞回）；不送 `HostGone`；renderer 的訊息當成 Browser 信任的轉給 Viz；說不通的也轉 | `render_process_host::` |
+| Browser 的 IO thread 不送 `ChannelGone` | `renderer_process::`（worker-only 的那個） |
+| Viz 的回報：Browser 自己的 process 也結束 renderer、理由換成別的；fuzzer 的 harness 丟掉 Viz 的回報 | `web_contents::tests::what_viz_tells…`、`gpu_message_fuzz::` |
+| GPU process 的通道：renderer 的 shared image 當成 Browser 信任的寫出去、讀進來 | `protocol` 的 `boundary::` |
+| headless（reftest、testharness 的 driver）不查 | `shell` 的 `site_per_process::`（87 秒） |
+
+- 第一輪沒抓到的三條：
+  - Viz 退休 sink 時不放掉它的嵌入：ack 時另外整理一次表，看不出來（舊的 `SinkAuth` 退休時是撤銷嵌入、ack 時整理；現在退休的 sink 的訊息在看嵌入之前就丟掉，整理變成重複的）。改成 Viz 只為 process 現有的 sink 記嵌入、拿掉 ack 時的整理，補 `what_a_sink_may_embed_goes_with_the_sink`（看表），多一條「沒有的 sink 的嵌入也記」。
+  - 給回來的 token 不從撤銷的清單拿掉：`RetiredSet` 對同一個 key 再撤銷時換成新的號碼，所以只差在它佔著一格直到 ack，清單滿時守規矩的 process 會被當成超過上限；補 `a_token_let_again_gives_up_its_place_among_the_revoked`。
+  - 被拒絕過的 process 超過上限的授權再告訴 Browser 一次：`past_the_revocations_kept_the_process_is_refused` 加上「只說一次」。
+
+**用 `--gpu-process` 跑**（`debug`）：
+
+| 跑什麼 | 結果 |
+| --- | --- |
+| `python3 scripts/test.py scenarios --gpu-process` | 153 次，0 失敗 |
+| `python3 scripts/test.py reftest --gpu-process` | 168 個，都和預期一樣 |
+| `python3 scripts/test.py wpt --gpu-process css/css-transforms uievents pointerevents html/semantics/embedded-content/the-iframe-element` | 1,047 個測試、7,389 項；17 項非預期，都在 `the-iframe-element` 的 sandbox 的彈出視窗和下載（15 項非預期的通過、2 項逾時），和第 1 階段記的是同一批 |
+
+**不穩定的測試**：`shell` 的 `webdriver::frames_of_another_site_are_worked_in` 在整個 `webdriver::` 平行跑時失敗（點跨網站 iframe 裡的按鈕時回 `element not interactable`，「the element isn't in view」），連跑三次都是；單獨跑、`--test-threads=1` 都過，整個 `cargo test -p shell` 的三次兩次失敗。第 1 階段的 commit（`4053774d`）和這份 RFC 之前（`7398dde5`）用同樣的方式跑也失敗：不是這份 RFC 造成的，原因還沒查。比對時在另一個 worktree 共用這裡的 `target/` 編舊的 commit，回來之後這棵樹的 workspace 的 crate 被當成已經編好（path 的 crate 的 metadata 不含 checkout 的路徑，fingerprint 看修改時間），`touch` 原始碼重編才對；要比對舊的 commit 時用自己的 target 目錄（第 1 階段的 `../machopo-against` 就是）。
+
+**檢查**：`cargo test -p protocol -p viz -p browser -p shell`：`protocol` 115 + 25 + 8 個（doctest）、`viz` 191 個、`browser` 348 + 455 個、`shell` 128 + 17 + 1,122 個，都通過，但上面那個不穩的 `webdriver::` 在最後一次失敗（1,121 個通過）；`cargo fmt --check`；`cargo clippy -p protocol -p viz -p browser -p shell --all-targets -- -D warnings`；`sanity.py` 的 deps、spans、boundary、unsafe、tests、numerics、tla、docs；`protocol_overview.py --check`。整個 workspace 的檢查在 2c 做完時跑。

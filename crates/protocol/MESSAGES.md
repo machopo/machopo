@@ -13,7 +13,7 @@
 | `RendererHostMsg` | Renderer -> Browser | 101 | 65 | 18 |
 | `CompositorFrameSinkMsg` | Compositor -> Viz | 5 | 2 | 0 |
 | `VizHostMsg` | Viz -> Browser | 7 | 4 | 0 |
-| `ToGpu` | Browser -> GPU process | 7 | 2 | 0 |
+| `ToGpu` | Browser -> GPU process | 9 | 3 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
 | `BlobHostRequest` | Renderer -> Browser (Blob) | 4 | 3 | 2 |
@@ -241,10 +241,10 @@
 
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
-| `SubmitCompositorFrame` | `bounded(89MiB)` | — | viz-surface | view-sinks |
+| `SubmitCompositorFrame` | `bounded(89MiB)` | — | viz-surface | sink-grants |
 | `SetNeedsBeginFrame` | `fixed` | — | — | — |
 | `DidNotProduceFrame` | `fixed` | — | — | — |
-| `CreateSharedImage` | `region(256KiB)` | — | viz-surface | view-sinks |
+| `CreateSharedImage` | `region(256KiB)` | — | viz-surface | sink-grants |
 | `DestroySharedImage` | `fixed` | — | — | — |
 
 ## `VizHostMsg`（Viz -> Browser）
@@ -268,12 +268,14 @@
 | 訊息 | 大小 | 回答配對 | 留存狀態 | 授權來源 |
 | --- | --- | --- | --- | --- |
 | `FrameSink` | `bounded(89MiB)` | — | viz-surface | browser |
+| `FrameSinkFrom` | `bounded(89MiB)` | — | viz-surface | browser |
 | `CreateSharedImage` | `bounded(256KiB)` | — | viz-surface | browser |
 | `Display` | `fixed` | — | — | — |
 | `RegisterFrameSinkId` | `fixed` | — | — | — |
 | `InvalidateFrameSinkId` | `fixed` | — | — | — |
 | `RegisterFrameSinkHierarchy` | `fixed` | — | — | — |
 | `UnregisterFrameSinkHierarchy` | `fixed` | — | — | — |
+| `Grant` | `fixed` | — | — | — |
 
 ## `IdbHostRequest`（Renderer -> Browser (IndexedDB)）
 

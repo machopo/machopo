@@ -1,7 +1,7 @@
 # RFC 0250：GPU process
 
 - 開始日期：2026-12-20
-- 狀態：🚧 已排程：2026-12-20（已決定的事項第 1 到 8 條）
+- 狀態：🚧 已排程：2026-12-20（已決定的事項第 1 到 17 條）
 - 路線圖：RFC 0245 的 G2（`../0245-gpu-process-roadmap/roadmap.md`）
 - 細節：`details.md`
 - 進度和驗收：`progress.md`
@@ -70,7 +70,7 @@ Browser ──（特權的通道，Browser 是 host）──► GPU process
 
 - `GpuLauncher` 多一種「自己的 process」。`GpuHost` 照它啟動 child、拿到通道，之後往 Viz 的那條路寫進通道而不是佇列；用它的地方（分頁、`BrowserWindow`、automation）不用知道是哪一種。
 - client 的端點（`FrameSinkClient`）在 process 模式下不是物件：GPU process 照 sink 屬於哪個 process，把給 client 的訊息寫進它和那個 process 的通道（renderer 的直連通道，或 Browser 自己的 UI 用的特權通道）。
-- frame 的檢查（現在 Browser 的 `SinkAuth`）搬到 GPU process：Browser 告訴它每個 sink 屬於哪個 process、可以嵌誰，GPU process 照這些檢查 renderer 直接送來的 frame，不合的告訴 Browser（`VizHostMsg::BadMessage`），Browser 結束那個 renderer。
+- frame 的授權檢查（現在 Browser 的 `SinkAuth`）搬到 Viz，兩種模式都是（已決定的事項第 9 條）：Browser 告訴它每個 sink 屬於哪個 process、可以嵌誰，Viz 照這些檢查 client 送來的 frame，不合的告訴 Browser（`VizHostMsg::BadMessage`），Browser 結束那個 renderer。
 - GPU process 結束時（通道說對方不在了），`GpuHost` 重開一個、重新登記每個 sink、給每個 renderer 新的 channel end；renderer 那一側走現有的 context lost（忘掉所有 shared image、重畫、重送）。
 
 ## 詳細設計
@@ -99,8 +99,8 @@ Browser ──（特權的通道，Browser 是 host）──► GPU process
 - Browser 對兩個 child 的通道都能附 handle，用 `Link::channel_ends` 建一對：能附的一端給 GPU process，另一端給 renderer。一個 renderer process 一條，訊息帶 sink 的號碼當目的地（RFC 0247 已決定的事項第 1 條的理由：一對 process 一條通道）。
 - renderer 的 IO thread 多服務一條通道（`IoLoop` 本來就能服務很多條）。`CompositorFrameSinkMsg` 改寫進這一條；`BeginFrame`、像素還回來、context lost 從這一條來。
 - tile 的像素：GPU process 是這條通道上建 region 的一端，給 renderer 寫（和現在 Browser 給的一樣，只是換了誰給）。
-- **sink 屬於誰由 Browser 說**：Browser 經過特權的通道告訴 GPU process 每個 sink 屬於哪個 process、可以嵌誰、什麼時候退休（現在 `SinkAuth` 記的那些）。GPU process 照它檢查；不合的是壞訊息，告訴 Browser，由 Browser 結束那個 renderer（GPU process 自己不能結束別的 process）。
-- **兩條通道之間沒有先後**（RFC 0246 的「缺點」）：Browser 先告訴 GPU process「這個 sink 是那個 renderer 的」、再告訴 renderer，但 GPU process 的 IO thread 可能先讀到 renderer 的 frame。規則是第 2 階段要定的（看法：GPU process 每次醒來先讀完 Browser 的通道、再讀 renderer 的；`details.md` 的「兩條通道的先後」）。
+- **sink 屬於誰由 Browser 說**（thread 模式也是，那時走 Viz 的佇列；已決定的事項第 9 條）：Browser 經過特權的通道告訴 GPU process 每個 sink 屬於哪個 process、可以嵌誰、什麼時候退休（現在 `SinkAuth` 記的那些）。GPU process 照它檢查；不合的是壞訊息，告訴 Browser，由 Browser 結束那個 renderer（GPU process 自己不能結束別的 process）。
+- **兩條通道之間沒有先後**（RFC 0246 的「缺點」）：Browser 先告訴 GPU process 授權的改動（給 sink、給嵌入、撤銷嵌入、退休 sink）、再告訴 renderer，但 GPU process 的 IO thread 可能先讀到 renderer 用到它的訊息。規則是 renderer 等 GPU process 說「套用了」才送（已決定的事項第 11 條；`details.md` 的「兩條通道的先後」）。
 - 拿到那條通道的時機：renderer 啟動時 Browser 就牽好，還是跟著第一個 sink。第 2 階段定。
 
 ### 畫面交給視窗
@@ -161,7 +161,10 @@ Browser ──（特權的通道，Browser 是 host）──► GPU process
 macOS 上依序做（已決定的事項第 1 條）；每個階段開始前只定那一階段的事。做的期間預設是 thread 模式，所以每個階段做完可以先 merge。
 
 1. **GPU process 起得來**（不分平台的程式，沒有平台視窗）：`--type=gpu`、`GpuLauncher` 的第二種、特權的通道接上 `VizInit`、`VizMsg`、`VizHostMsg`，給 client 的訊息帶著 sink 的號碼經過它回到 Browser；兩個開關和 `test.py` 的選項。renderer 的 frame 照舊先到 Browser 的 IO thread，經過特權的通道轉給 GPU process，新的 tile 的像素在那裡複製一次（已決定的事項第 8 條）。做完之後沒有平台視窗的模式在 process 模式下整個能用：情境、reftest 和 WPT 可以用 `--gpu-process` 跑。
-2. **renderer 直連**（不分平台的程式）：channel end、`SinkAuth` 搬到 GPU process、tile 的 region 由 GPU process 給、兩條通道的先後；**拿掉第 1 階段的複製**，GPU 是 process 時 renderer 再從控制通道送 frame 給 Browser 是壞訊息（第 8 條）。
+2. **renderer 直連**（不分平台的程式），分三段（已決定的事項第 10 條）：
+   - **2a 授權變成訊息**：`SinkAuth` 搬到 Viz（兩種模式，第 9 條），授權的改動是 Browser 送給 Viz 的訊息；frame 照舊經過 Browser（thread 模式進 Viz 的佇列，process 模式是第 1 階段的轉送），所以還沒有兩條通道的先後。
+   - **2b 直連**：channel end、tile 的 region 由 GPU process 給、Viz 給 client 的訊息走直連、兩條通道的先後。
+   - **2c 收尾**：**拿掉第 1 階段的複製**，GPU 是 process 時 renderer 再從控制通道送 frame 給 Browser 是壞訊息（第 8 條）；GPU process 收 renderer 訊息的那一層的 fuzzer；process 模式的整輪量一次。
 3. **macOS 的視窗**：交畫面（先做原型、定 A 或 B）和 VSync。
 4. **macOS 的 sandbox**。
 5. **當掉、卡住、重開、退回 thread 模式**；`about:gpucrash`；macOS 的預設換成 GPU process（第 2 階段做完才換：第 8 條）。在這之前，GPU process 不在了或送了壞訊息時 Browser 結束它，machopo 照「GPU 畫不了」的路結束。
@@ -221,6 +224,29 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 8. **第 1 階段就開放 `--gpu-process`；renderer 的 frame 經過 Browser 轉給 GPU process，新的 tile 的像素在 Browser 的 IO thread 上複製一次，第 2 階段直連時拿掉。** 第 1 階段 renderer 的 frame 照舊先到 Browser 的 IO thread（照舊照 `SinkAuth` 檢查），再經過特權的通道轉給 GPU process。tile 的像素是 renderer 寫在 Browser 給它的 region 裡的 `RegionBuffer`，`ipc` 不讓別人寫的這種 buffer 再送上另一條通道（讀的一端拿著的永遠不超過它自己給的 region），所以 Browser 從 GPU 通道拿一塊自己的 region、把像素複製進去再送（256 KiB 的 tile 約 5 µs，只在 process 模式）。這樣第 1 階段就能用 `--gpu-process` 跑情境、reftest、WPT，Browser 和 GPU process 之間的整條路被整套測試守住，第 2 階段的改動只剩直連。**拿掉複製不會被忘掉**：`progress.md` 的驗收先寫「GPU 是 process 時 renderer 的 frame 不經過 Browser 的 IO thread」，標第 2 階段，沒驗證過 RFC 不能收尾；第 2 階段起 GPU 是 process 時 renderer 從控制通道送 frame 給 Browser 是壞訊息，複製的路不會再有人走；暫時的程式集中在一個函式，註解寫明拿掉的時機；預設換成 GPU process（第 5 階段）以第 2 階段做完為前提。GPU 是 thread 時 renderer 的 frame 照舊經過 Browser，那條路本來就要留。不選第 1 階段不開放開關、只用整合測試：第 1 階段改到的東西（往 Viz 的路、client 的表、截圖、hit test、GPU 的資訊）只有整合測試守，第 2 階段出錯時分不出是直連還是第 1 階段的問題。不選用 lane 轉送：多一套 lane 的管理，第 2 階段就丟掉。不選開放開關但不轉 tile：頁面只畫得出純色，會誤導。Chromium 沒有這種中間狀態。代價：每個新的 tile 在 Browser 的 IO thread 上多一次複製；一段第 2 階段會刪掉的程式。
 
+9. **frame 的授權檢查兩種模式都在 Viz**（2026-12-20，第 2 階段）。檢查有兩層：frame 本身對不對（`CompositorFrameSinkMsg::check`，不用狀態）留在讀訊息的地方；sink 是不是它的、嵌入有沒有授權（現在 `browser` 的 `SinkAuth`，在一把鎖裡、UI thread 直接改）搬進 `viz`，由 Viz 自己擁有、不用鎖。授權的改動（給 sink、給嵌入、撤銷嵌入、退休 sink、收回退休的）一律是 Browser 送給 Viz 的訊息，thread 模式也是；thread 模式下 Browser 的 IO thread 只做第一層，再帶著是哪個 process 送的交給 Viz。不合的由 Viz 回報、Browser 結束那個 renderer。Chromium 的 frame 檢查在 Viz 裡（`CompositorFrameSinkSupport::MaybeSubmitCompositorFrame`，2026-12-20 讀的；它沒有嵌入的授權檢查，`details.md` 的「兩條通道的先後」），`--in-process-gpu` 時同一份程式跑成 thread。不選「只有 process 模式搬、thread 模式照舊在 Browser 的 IO thread」：「授權是訊息」那條路只有 `--gpu-process` 的幾輪跑得到（不在 CI 上），兩處用法要一直對齊，兩種模式的差異變大。代價：thread 模式（現在的預設）的行為也變，壞的 frame 多走一步才被發現（還是不會被畫）；`browser` 裡 `check_frame_sink` 的測試搬到 `viz`；改動比較大。
+
+10. **第 2 階段分三段：2a 授權變成訊息、2b 直連、2c 收尾**（2026-12-20；內容在「分階段」）。2a 做的時候 frame 還經過 Browser，授權和 frame 走同一條路、照順序，可以用現有的整套測試在兩種模式下驗證，做完就 commit；2b 才第一次有兩條通道。每段做完跑改到的 crate 的測試、sanity、mutation test，2a 和 2b 做完各用 `--gpu-process` 跑一次情境、reftest 和相關的 WPT；整個階段的檢查在 2c 做完時跑一次。不選分兩段（直連和收尾合併）：直連和「拿掉轉送」一起改，出錯時要分是哪一邊。不選不分：一個很大的 commit，出錯時分不出是檢查搬家還是直連。代價：三輪檢查；2b 做完到 2c 之間直連和轉送兩條路同時存在。
+
+11. **兩條通道的先後：renderer 等 GPU process 說「套用了」才送**（2026-12-20，第 2 階段；`details.md` 的「兩條通道的先後」的 F）。Browser 給每個 renderer process 的授權改動（給 sink、給嵌入、撤銷嵌入、退休 sink）編號，每送一個給 GPU process 就在控制通道告訴那個 renderer「授權到第 N 號」，排在用到它的訊息（`CreateLocalRoot`、`NewWindowCreated`、`SetRemoteFrameSurface`、`DestroyLocalRoot`）前面；GPU process 套用第 N 號之後在直連的通道告訴 renderer「套用到 N」；兩個號碼對不上的期間，renderer 要送到直連通道的訊息留在它自己這邊，之後照順序送。GPU process 的檢查照舊嚴格：不等就送的 renderer 對不上，是壞訊息。「收回退休的 sink」另外處理：renderer 的 ack 多走一份和 frame 同一條路的（thread 模式是控制通道的 frame sink 那個目的地，process 模式是直連的通道），Viz 照它收回，所以一定排在那些 frame 後面。thread 模式不送號碼（授權和 frame 進同一個佇列）。Chromium 靠每個 sink 一條管道、管道在 Viz 綁好之前等著，嵌入不檢查授權（2026-12-20 讀的）；這個做法給的是同一個保證（收的一端準備好之前訊息等著），等在送的一端。不選：先讀完 Browser 的通道（擋不住：授權可能還在 Browser 的送出佇列）；GPU process 留著等（暫存在收不可信輸入的一側，要定上限和滿了怎麼辦）；Browser 等回答（導覽、`window.open`、嵌 iframe 多等一趟，GPU process 卡住時導覽跟著卡）；對不上的先留著或照 Chromium 放寬（分不出還沒到和永遠不會到；拿掉現有的檢查，丟掉的不會重送）；每個 sink 一條通道（推翻 RFC 0247 的「一對 process 一條通道」，嵌入還要另一個辦法）。代價：renderer 的送端多一個閘門和佇列；每次授權的改動 GPU process 多送一則小訊息、Browser 多送一則。
+
+12. **renderer 啟動時用一則自己的訊息拿到直連的那一端**（2026-12-20，第 2 階段的 2b）。renderer 的第一則訊息（`ChildInit`）只說 GPU 是不是 process（它一開始就要知道 frame 走哪條路：先走控制通道、之後才換的話，換之前送的在 2c 是壞訊息）；Browser 接著建一對（`Link::channel_ends`），一端連同是哪個 renderer process 送給 GPU process，另一端用控制通道的一個新目的地送給 renderer，renderer 的 IO thread 收到就服務那條通道，不經過 main thread。拿到之前 renderer 要送的留在送端的佇列（第 11 條的那一個）。worker-only 的 renderer process 沒有 local root、沒有 sink，不給。第 5 階段重開 GPU process 時用同一則訊息再給一次。Chromium 的 frame sink 管道每個 sink 交一次（2026-12-20 讀的），GPU 的通道是 renderer 需要時向 Browser 要、GPU process 重開後再要一次（RFC 0245 讀的）。不選放在 `ChildInit` 裡：第 5 階段要另外寫重給的路，到時才第一次被測。不選第一個 sink 時才給：Browser 要記每個 process 給過沒有、並保證排在第一個授權前面，省下的只有沒有 sink 的 process 的一條閒置的通道。代價：送端要處理「還沒有通道」（用第 11 條的佇列）。
+
+13. **直連通道的設定**（2026-12-20，第 2 階段的 2b）：
+    - **GPU process 那一端是能附 handle 的一端**：它建 region、給 renderer 寫 tile 的像素，自己只讀；renderer 信任它，像 child 信任 host。反過來（renderer 建）不行，renderer 最不可信。代價：Windows 上能附的一端拿著對方 process 的 handle（只有複製 handle 的權限），GPU process 會有每個 renderer 的；和 GPU process 的 sandbox 合不合到 Windows 的階段確認。
+    - **tile 的 region 照現在的數字**：一開始 16 塊、每塊一個 tile（256 KiB）、上限 64 MiB，改由 GPU process 給；沒有空的時 renderer 等 Viz 放掉一塊（現在的行為）。GPU process 往 renderer 的方向不用 region、不開管道（訊息都很小）。
+    - **GPU process 往 renderer 的送出佇列上限設小**：`ipc` 預設的 256 MiB 是放得下兩則最大的訊息；這個方向的訊息都很小，不讀的 renderer 不該讓 GPU process 替它積那麼多。上限是最大那則訊息的若干倍，實作時算出來寫在這裡。超過就關掉那條通道、回報 Browser。renderer 往 GPU process 的方向照預設（frame 最大 89 MiB）。
+    - **GPU 是 process 時，控制通道啟動時不再預先給 16 塊**：tile 不走那裡了；renderer 的其他大資料（`postMessage` 的內容）照現有的機制，第一筆放在訊息裡、同時要一塊，之後有 region。thread 模式照舊給。不選照舊給：每個 renderer 4 MiB 沒人用的保留，「給 tile 的」名不副實。代價：第一筆大資料多複製一次，兩種模式在這裡有一點差別。
+
+14. **Viz 回報 client 的問題帶 process 和理由；Browser 只檢查這兩樣，一律結束那個 renderer**（2026-12-20，第 2 階段；2a 起）。
+    - **形狀**：`VizHostMsg::BadMessage` 從只帶 sink 改成帶是哪個 process 和理由（「不認得的 sink」不屬於任何人，從 sink 找不到 renderer）。理由是有限的列舉：frame 不合（現有的細項）、不認得的 sink、shared image 超過上限；2b 加直連通道本身的壞訊息（解不開、目的地不對）和 renderer 不讀（往它的佇列滿了）。GPU process 回報之後關掉那個 renderer 的直連通道，不再處理它後面的訊息。renderer 自己結束（通道斷了）不回報；Browser 告訴 GPU process「這個 renderer 不在了」，它丟掉那個 process 的授權和通道。2a 做的時候改成兩則（`SinkGrant::HostGone`、`ChannelGone`），兩則都到了 Viz 才丟掉：Browser 放掉那個 process 時 UI thread 送一則，它的通道上最後一則 frame 轉過去之後 IO thread 送一則（排在那些 frame 後面）。只等 UI thread 的那一則的話，IO thread 還在轉的 frame 會在授權丟掉之後到，被當成不認得的 process 回報；只等 IO thread 的那一則，Browser 之後收拾時送的授權（退休 sink）會再建一份表，不會再丟。
+    - **Browser 檢查什麼**：那個 process 是它現在有的 renderer（不是它自己；不認得的號碼安靜地忽略，那個 renderer 可能剛結束）；理由解得開。之後走 IO thread 自己發現壞訊息時的那條路。不重新驗證理由（它沒看到那則訊息）；被攻破的 GPU process 能讓任何分頁被關掉，RFC 0245 第 5 條已經接受。
+    - **不合的一律結束 renderer**，和現在一樣：這個階段只搬檢查，不改行為。Chromium 分兩種（2026-12-20 讀的，`details.md` 的「兩條通道的先後」）：frame 的內容不合只關那個 sink 的管道，介面用錯（`mojo::ReportBadMessage`）才由 Browser 結束 renderer。不選照它分：行為改變，超出這份 RFC；machopo 的 sink 沒有自己的管道，「關掉一個 sink」之後 renderer 怎麼知道、怎麼重建要新設計；守規矩的 compositor 不送不合的 frame，寬鬆只對被攻破的 renderer 有差別。代價：比 Chromium 嚴，一個 local root 的錯帶走同一個 process 的其他分頁（現在就是）。
+
+15. **Browser 不看 renderer 直接給 GPU process 的東西**（2026-12-20，第 2 階段）。要看就得另外送一份，等於不直連（RFC 0245 第 3 條已經不選）。Browser 現在轉送 frame 的那一段除了檢查和轉送沒有別的作用，它沒有從 frame 取出自己要用的東西；少掉的只有 Browser 的 IO thread 上那幾個 trace 的 span，process 模式下改在 GPU process 收訊息的地方記（2b）。
+16. **GPU process 收 renderer 訊息的那一層的 fuzzer 是 `crates/browser/fuzz` 的第四個 target**（2026-12-20，第 2 階段的 2c），harness 放在 `browser` 的測試裡（它已經依賴 `viz`）：renderer 從直連的通道送任意的位元組、和 Browser 的授權訊息交錯，GPU process 不 panic、只回報送的那個 process；不等「套用了」就送的被回報。不選 `viz` 自己的 fuzz（新的目錄、lockfile、toolchain 的釘選、`test.py` 的指令、CI 的 job）：多一套設定要維護。代價：測 `viz` 的測試放在 `browser` 裡；每天的 CI 上四個 target 分同一台機器的時間，每個跑到的次數變少。
+17. **同時啟動幾個 GPU process 的上限現在不定，2c 做完時量了再定**（2026-12-20）。量法：情境、reftest、相關的 WPT 目錄、process 邊界的壓力測試，thread 模式和 process 模式各跑三次，記總時間和只在 process 模式出現的失敗，數字寫進 `progress.md`。不先訂門檻：第 1 階段的數字包含多出來的那次複製，不能代表直連之後。
+
 繼承 RFC 0245 的：切法照 Chromium（第 1 條）、renderer 直連而 GPU process 是能附 handle 的一端（第 3 條）、三種執行的組合（第 4 條）、Browser 不信任 GPU process 的位元組（第 5 條）。
 
 ## 待決定
@@ -229,13 +255,7 @@ RFC 0245 的 `../0245-gpu-process-roadmap/details.md` 讀了三家的原始碼�
 
 **第 1 階段**：都定了（已決定的事項第 2 到 8 條）。
 
-**第 2 階段**
-
-- 兩條通道的先後：sink 的登記和 frame（看法在「renderer 和 GPU process 之間」）；還有哪些訊息因此要帶號碼或等回答。
-- renderer 什麼時候拿到那條通道。
-- `BadMessage` 由 GPU process 說、Browser 就結束那個 renderer，和「Browser 不信任 GPU process 的位元組」怎麼一起成立（被攻破的 GPU process 能讓任何分頁被關掉，RFC 0245 第 5 條已經接受；要定的是 Browser 這一側檢查什麼）。
-- Browser 還要不要看 renderer 給 GPU process 的東西（看法：不看，那就是直連的意思）。
-- process 模式的整輪（情境、reftest、WPT）跑多久、穩不穩：量一次，要不要加同時啟動幾個 GPU process 的上限（已決定的事項第 7 條）。
+**第 2 階段**：都定了（已決定的事項第 9 到 17 條）；同時啟動幾個 GPU process 的上限在 2c 量了之後定（第 17 條）。
 
 **第 3 階段（macOS 的視窗）**
 

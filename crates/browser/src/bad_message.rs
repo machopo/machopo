@@ -151,10 +151,11 @@ pub enum BadMessageReason {
     /// A message to Viz that can't be right whatever Viz holds (Chromium's
     /// mojo traits' checks as they read a `CompositorFrame`, and
     /// `SharedImageStub`'s of a shared image's pixels): it doesn't go on
-    /// to Viz.
+    /// to Viz. Or one that Viz, which checks it, finds embeds a surface the
+    /// browser didn't let its sink embed.
     FrameSink(protocol::viz::InvalidFrameSinkMsg),
     /// A message to Viz naming a `FrameSinkId` that the browser did not grant
-    /// to this renderer.
+    /// to this renderer: Viz, which checks it, tells.
     UnknownFrameSink,
     /// More shared images than Viz takes from one renderer process, or of
     /// more bytes (Chromium's GPU process stops the client's channel at a
@@ -244,6 +245,16 @@ pub enum BadMessageGuard {
 }
 
 impl BadMessageReason {
+    /// Why Viz refused what a renderer process sent it.
+    pub(crate) const fn from_viz(bad: protocol::viz::FrameSinkBadMessage) -> Self {
+        use protocol::viz::FrameSinkBadMessage;
+        match bad {
+            FrameSinkBadMessage::UnknownFrameSink => Self::UnknownFrameSink,
+            FrameSinkBadMessage::Invalid(invalid) => Self::FrameSink(invalid),
+            FrameSinkBadMessage::SharedImagesPastLimit => Self::SharedImagesPastLimit,
+        }
+    }
+
     /// Compile-time exhaustive registry recording how each bad-message reason
     /// is guarded on the sending side. Adding a new [`BadMessageReason`]
     /// variant without classifying it here fails to compile.
@@ -407,16 +418,16 @@ impl BadMessageReason {
                 test: "crates/browser/tests/it/bad_messages.rs; crates/renderer/src/font_data.rs",
             },
             Self::FrameSink(_) => BadMessageGuard::SenderChecked {
-                check: "compositor culls off-screen groups and flattens overflow passes to stay within MAX_RENDER_PASSES; a frame's resources are its tiles with pixels, no more than TILE_IMAGES_PER_PROCESS, which is no more than MAX_RESOURCES (asserted at compile time); SinkAuth retains revoked embed grants in RetiredSet until CompositorFrameMetadata.embed_epoch acknowledges revocation",
-                test: "crates/compositor/src/layer_tree_host_impl.rs; crates/browser/src/render_process_host.rs; crates/protocol/tla/Retirement.tla",
+                check: "compositor culls off-screen groups and flattens overflow passes to stay within MAX_RENDER_PASSES; a frame's resources are its tiles with pixels, no more than TILE_IMAGES_PER_PROCESS, which is no more than MAX_RESOURCES (asserted at compile time); Viz's SinkGrants retain revoked embed grants, numbered by the browser, until CompositorFrameMetadata.embed_epoch acknowledges revocation",
+                test: "crates/compositor/src/layer_tree_host_impl.rs; crates/viz/src/sink_auth.rs; crates/protocol/tla/Retirement.tla",
             },
             Self::SharedImagesPastLimit => BadMessageGuard::SenderChecked {
                 check: "the process's compositor gives its local roots' tiles images and bytes up to TILE_IMAGES_PER_PROCESS and its tile memory, half of Viz's limits; the visible tiles of one take the room of another's prepainted ones till it lets them go, and the active tree's tiles go before the pending tree's are rastered",
                 test: "crates/compositor/src/layer_tree_host_impl.rs; crates/compositor/src/proxy_main.rs",
             },
             Self::UnknownFrameSink => BadMessageGuard::SenderChecked {
-                check: "SinkAuth::owned grants each FrameSinkId before CreateLocalRoot/NewWindowCreated and moves it to retired_owned on local-root release (silently dropping in-flight ToSink messages) until AckFrameLifecycleEpoch after CompositorTask::Shutdown reclaims it",
-                test: "crates/renderer/src/render_thread.rs; crates/compositor/src/proxy_main.rs; crates/browser/src/render_process_host.rs",
+                check: "the browser tells Viz SinkGrant::Own of each FrameSinkId before CreateLocalRoot/NewWindowCreated, on the way the renderer's messages to Viz take after it, and SinkGrant::Retire on local-root release (Viz silently drops in-flight messages for it) until AckFrameLifecycleEpoch after CompositorTask::Shutdown reclaims it",
+                test: "crates/renderer/src/render_thread.rs; crates/compositor/src/proxy_main.rs; crates/viz/src/sink_auth.rs; crates/browser/tests/it/renderer_process.rs",
             },
             Self::UnknownLocalRoot => BadMessageGuard::SenderChecked {
                 check: "DestroyLocalRoot holds AckFrameLifecycleEpoch behind a compositor FIFO barrier after CompositorTask::Shutdown so compositor InputEventAck/VisualStateReady/IdleFrameReady always precede retired_roots reclamation",

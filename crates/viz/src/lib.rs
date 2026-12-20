@@ -52,6 +52,7 @@ mod filters;
 pub mod gpu_context;
 pub mod hit_test;
 mod rounded_corner;
+mod sink_auth;
 pub mod surface_aggregator;
 mod thread;
 mod viz_main;
@@ -63,6 +64,7 @@ pub use display::{
 };
 pub use display_scheduler::{DEFAULT_MAX_PENDING_SWAPS, DisplayScheduler};
 pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
+pub use sink_auth::{Checked, SinkGrants};
 pub use surface_aggregator::{
     ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, OwnedAggregatedFrame, Surface,
 };

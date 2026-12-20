@@ -1130,6 +1130,27 @@ fn a_worker_only_renderer_process_starts_handles_bad_message_and_shuts_down() {
     assert!(hosts.is_empty());
     #[cfg(unix)]
     assert_eq!(state_of(_pid), None, "worker-only process exited cleanly");
+    // Viz lets go of what it let the process do once the browser let go
+    // of it and its channel is over: it hears both, and nothing else.
+    let process = renderer.child_process_id();
+    let mut ends = Vec::new();
+    while ends.len() < 2 {
+        match viz_rx
+            .recv_timeout(TIMEOUT)
+            .expect("Viz hears the process's ends")
+        {
+            VizMsg::Grant(p, grant) if p == process => ends.push(grant),
+            msg => panic!("Viz was sent {msg:?}"),
+        }
+    }
+    ends.sort_by_key(|grant| format!("{grant:?}"));
+    assert_eq!(
+        ends,
+        [
+            protocol::viz::SinkGrant::ChannelGone,
+            protocol::viz::SinkGrant::HostGone
+        ]
+    );
     partition.close();
 
     // 2. Rogue tabless worker-only process sending a bad message is killed.

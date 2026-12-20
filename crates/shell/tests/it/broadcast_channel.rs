@@ -499,7 +499,7 @@ impl TabFactory for TestTabs {
 struct MultiTabHarness {
     view: BrowserView,
     host: Receiver<(Option<TabId>, ContentsEvent)>,
-    viz: Receiver<VizMsg>,
+    viz: crate::site_per_process::CheckedByViz,
     begin_frames: BeginFrameSource,
     clients: HashMap<protocol::viz::FrameSinkId, protocol::viz::FrameSinkClient>,
     /// Where what Viz tells the browser reaches the tabs\' events.
@@ -512,6 +512,7 @@ impl MultiTabHarness {
         let (viz_tx, viz) = unbounded::<VizMsg>();
         let (host_tx, host) = unbounded();
         let viz_host = host_tx.clone();
+        let viz = crate::site_per_process::CheckedByViz::new(viz, viz_host.clone());
         let partition = StoragePartition::new(
             &Profile::in_memory(),
             NetworkContextParams {

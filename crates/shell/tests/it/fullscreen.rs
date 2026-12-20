@@ -147,7 +147,7 @@ impl TabFactory for FullscreenTabs {
 struct FullscreenHarness {
     view: BrowserView,
     display: Display<WgpuRenderer>,
-    viz_rx: Receiver<VizMsg>,
+    viz_rx: crate::site_per_process::CheckedByViz,
     host_rx: Receiver<(Option<TabId>, ContentsEvent)>,
     begin_frames: BeginFrameSource,
     clients: HashMap<FrameSinkId, protocol::viz::FrameSinkClient>,
@@ -168,6 +168,7 @@ impl FullscreenHarness {
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
         let (host_tx, host_rx) = unbounded();
         let viz_host = host_tx.clone();
+        let viz_rx = crate::site_per_process::CheckedByViz::new(viz_rx, viz_host.clone());
         let partition = StoragePartition::new(
             &Profile::in_memory(),
             NetworkContextParams {

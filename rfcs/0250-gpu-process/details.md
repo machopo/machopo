@@ -62,22 +62,52 @@ renderer 的 frame 少經過 Browser 的 IO thread 一次；Browser 自己的 UI
 
 ## 兩條通道的先後
 
-GPU process 的 IO thread 同時等 Browser 的通道和每個 renderer 的通道，哪一條先被讀到不一定。會出問題的先後：
+2026-12-20 第 2 階段開始前重讀程式（`crates/browser/src/render_process_host.rs` 的 `SinkAuth` 和 `ChannelHost`、`crates/ipc/README.md` 的 `core::channel` 和 `channel_end`、`crates/renderer/src/child_process.rs`、`crates/compositor/src/proxy_main.rs`）之後改寫。
 
-- **登記和 frame**：Browser 先寫「這個 sink 是那個 renderer 的」給 GPU process，再告訴 renderer 它有這個 sink。renderer 讀到才送得出 frame，所以 frame 的位元組到 GPU process 時，登記的位元組一定已經在 Browser 的通道裡等著讀；但 IO thread 在同一次醒來可能先讀 renderer 的。
-- **退休和 frame**：現在 `SinkAuth` 有「退休了、還在等確認」的 sink，那段期間的訊息安靜地丟掉。這件事搬到 GPU process 之後，退休的通知和還在路上的 frame 也是兩條通道。
-- **可以嵌誰和 frame**：parent 的 frame 嵌一個 child 的 surface，授權是 Browser 給的。
+**現在為什麼沒有這個問題**：`SinkAuth` 在一把鎖裡，UI thread 改它（給 sink、給嵌入、撤銷嵌入、退休 sink、收回退休的），改完才送訊息告訴 renderer；renderer 的 frame 到 Browser 的 IO thread 時照同一把鎖檢查。授權的改動是當場生效的，不是訊息。直連之後檢查在 GPU process，授權的改動變成 Browser 經過特權的通道送的訊息，renderer 的 frame 走另一條通道。
+
+**先後會出錯的有五種**（不只登記）：
+
+| Browser 做的 | 告訴 renderer 的 | renderer 之後送的 | GPU process 還沒讀到授權時 |
+| --- | --- | --- | --- |
+| 給 sink | `CreateLocalRoot`、`CreateNewWindow` 的回答 | 那個 sink 的訊息 | 不認得的 sink：壞訊息 |
+| 給嵌入（連同 `RegisterFrameSinkHierarchy`） | `SetRemoteFrameSurface`（有 surface） | 嵌那個 surface 的 frame | 沒授權的嵌入：壞訊息 |
+| 撤銷嵌入（號碼加一） | `SetRemoteFrameSurface`（沒有 surface，帶號碼） | `embed_epoch` 是新號碼的 frame | 號碼比知道的大：壞訊息 |
+| 退休 sink（帶 epoch） | `DestroyLocalRoot` | compositor 停了之後的 `AckFrameLifecycleEpoch` | 見下一條 |
+| 收回退休的 sink | （renderer 的 ack 引起的） | ack 之前送的 frame 還在直連的通道上 | ack 現在走控制通道到 Browser；Browser 轉給 GPU process 的「收回」可能比那些 frame 先到，frame 的 sink 既不是它的也不在退休的清單：壞訊息 |
+
+- 都是把守規矩的 renderer 當成送了壞訊息。最後一種要 ack 改走和 frame 同一條路（frame sink 的那條：thread 模式是控制通道的 `FRAME_SINK`，process 模式是直連的通道），這樣它一定排在那些 frame 後面。
+- 退休期間還在路上的 frame（安靜地丟掉）、撤銷之後還在路上的嵌入（放行，Viz 不畫）照舊由 `SinkAuth` 的兩個清單容忍，這兩個清單留著。
+
+**「先讀完 Browser 的通道」（A）擋不住**：`Link::send` 在傳輸收不下時把訊息排進送的一端自己的佇列（上限 256 MiB；macOS 的 port 佇列是 1024 則），之後由 IO thread 寫出去。Browser 送授權時 GPU process 那一端滿了的話，授權還在 Browser 的佇列裡，給 renderer 的訊息卻已經寫出去；GPU process 把特權的通道讀到空，還是先看到 frame。另外 `IoLoop` 沒有「這條先讀」的次序（`run` 照 waiter 給的順序推每條通道一步），三個平台的 waiter 都要改。
+
+**Chromium 怎麼做**（2026-12-20 讀 main `6360c9e3` 的 `services/viz/privileged/mojom/compositing/frame_sink_manager.mojom`、`components/viz/service/frame_sinks/` 的 `frame_sink_manager_impl.cc`、`compositor_frame_sink_impl.cc`、`compositor_frame_sink_support.cc`、`components/viz/host/host_frame_sink_manager.cc`、`content/browser/renderer_host/render_widget_host_impl.cc` 的 `CreateFrameSink`；只讀了相關的函式）：
+
+- **每個 sink 一條 mojo 管道，Viz 的那一端由 Browser 經過特權的管道交過去**：renderer 自己建一對、把 Viz 要拿的那一端交給 Browser（`RenderWidgetHostImpl::CreateFrameSink`），Browser 用 `FrameSinkManager::CreateCompositorFrameSink(frame_sink_id, receiver, client)` 送給 Viz。mojom 寫明 `RegisterFrameSinkId` 要在它之前呼叫，兩則在同一條管道上、照順序。renderer 在 Viz 綁好之前寫的訊息在管道裡等。所以「給 sink」的先後是結構保證的；mojom 的註解在另一個方法上明說靠的就是這個（「Both messages travel on this pipe, which preserves ordering」）。
+- **嵌入沒有授權的檢查**：`CompositorFrameSinkSupport::MaybeSubmitCompositorFrame` 拒絕的理由是 frame 不合、display transform、`BeginFrameAck`、不准的 copy request、surface id 倒退、surface 是別的 client 的（指它自己要交的那個 surface）、hit test 資料、大小不合；沒有一項是「這個 client 可不可以嵌那個 surface」。`RegisterFrameSinkHierarchy` 在 mojom 裡寫的是 BeginFrame 的關係。嵌入靠的是 `SurfaceId` 裡猜不到的 `embed_token`。所以 Chromium 沒有「給嵌入」「撤銷嵌入」的先後問題，是因為它不檢查。
+- **不合的 frame 不結束 renderer**：`CompositorFrameSinkImpl::SubmitCompositorFrame` 在不是 `ACCEPTED` 時把那個 sink 的管道關掉並附上理由（`ResetWithReason`），Viz 這一側接著把那個 sink 拆掉（`OnClientConnectionLost`）。這幾個檔案裡沒有因為 frame 而結束 renderer process 的路【Browser 那一側收到之後做什麼沒有讀】。
+- **mojo 層的壞訊息會結束 renderer**（同一天讀 `mojo/core/core_ipcz.cc`、`mojo/core/ipcz_driver/driver.cc` 和 `transport.cc`、`content/browser/renderer_host/render_process_host_impl.cc` 的 `OnMojoError`）：`mojo::ReportBadMessage` 把那則訊息退回（`Reject`），driver 對它來的那條 transport 回報（`ReportBadActivity`），transport 的 error handler 是送邀請的一方裝的；Browser 對 renderer 裝的是 `RenderProcessHostImpl::OnMojoError`，它結束那個 renderer（`RPH_MOJO_PROCESS_ERROR`）。Viz 裡用到 `ReportBadMessage` 的例子：`SetParams` 呼叫得不對。【GPU process 裡對 renderer 直接送來的訊息回報時，怎麼到 Browser 的那一段（ipcz 裡面）沒有讀】
+- 所以 Chromium 分兩種：frame 的內容不合，只關那個 sink 的管道；介面用錯，結束 renderer。
+- machopo 現在比它嚴：不認得的 sink、沒授權的嵌入、號碼不對都是壞訊息，結束 renderer（`BadMessageReason::UnknownFrameSink`、`FrameSink(EmbedsSurface)`）；表裡後四種先後的問題是這些檢查帶來的。
 
 做法（第 2 階段定）：
 
 | 做法 | 怎麼做 | 代價 |
 | --- | --- | --- |
-| A：先讀完 Browser 的 | IO thread 每次醒來先把特權的通道讀到沒有東西，再讀其他的 | `IoLoop` 要有「這條先」的次序（現在沒有【沒查證】）；Browser 一直送時 renderer 的要等（Browser 送的不多） |
-| B：不認得的先留著 | 不認得的 sink 的 frame 留在一個有上限的佇列，登記到了再放；一直沒到的丟掉 | 多一個佇列和上限；「不認得」和「壞訊息」分不出來，要定多久之後算壞 |
-| C：登記跟著 renderer 的通道走 | Browser 把授權放進一個 GPU process 驗得了的值，由 renderer 轉交 | 要一種偽造不了的值，比另外兩個都重 |
-| D：Browser 等 GPU process 回答才告訴 renderer | 登記之後等一則回答 | 每個 sink 多一趟來回；Browser 的程式多一個等的狀態 |
+| A：先讀完 Browser 的 | IO thread 每次醒來先把特權的通道讀到沒有東西，再讀其他的 | 擋不住（上面）；三個平台的 waiter 都要改 |
+| B：不認得的先留著 | 對不上授權的訊息留在一個有上限的佇列，授權到了再放 | 「授權還沒到」和「永遠不會到」分不出來，只能靠上限或時間：惡意的 renderer 不被回報，守規矩的在積壓時可能碰到上限 |
+| C：柵欄，GPU process 等 | Browser 給每個 renderer process 的授權改動編號；告訴 renderer 之前先在控制通道送一則「授權到第 N 號」；renderer 的 IO thread 收到就在直連的通道送「柵欄 N」；GPU process 讀到柵欄而第 N 號還沒到時，把那條通道之後的訊息留著 | GPU process 裡多一塊有上限的暫存，上限滿了要定怎麼辦（柵欄的號碼是 renderer 給的，亂給的要靠上限擋）；暫存在收不可信輸入的那一側 |
+| D：Browser 等 GPU process 回答才告訴 renderer | 每次授權來回一趟 | 導覽的 `CreateLocalRoot`、`window.open` 的同步回答、嵌 iframe 都要等；給那個 renderer 的後續訊息要排在後面；GPU process 卡住時導覽跟著卡 |
+| E：每個 sink 一條通道（Chromium 的做法） | sink 的一端跟著登記走，登記到之前寫的在通道裡等 | 推翻 RFC 0247 的「一對 process 一條通道」；嵌入的授權不是 sink 的通道管得到的，還要另一個辦法 |
+| G：照 Chromium 放寬，對不上的不算壞訊息 | 不認得的 sink 的訊息丟掉、沒授權的嵌入不畫、號碼不看 | 拿掉現在的三種壞訊息的檢查；丟掉的不會重送：新 sink 的第一則 `SetNeedsBeginFrame` 被丟掉的話那個 sink 之後收不到 BeginFrame、不再畫（Chromium 沒有這個問題是因為管道會等），所以「給 sink」還是要另一個辦法 |
+| F：renderer 等 GPU process 說「套用了」 | 編號和控制通道的那一則同 C；GPU process 套用第 N 號之後在直連的通道告訴 renderer「套用到 N」；renderer 知道有第 N 號而 GPU process 還沒說套用到 N 的期間，要送到直連通道的訊息留在 renderer 自己這邊，照順序，之後一起送 | renderer 的送端多一個閘門和佇列；每次授權的改動 GPU process 多送一則小訊息。GPU process 這一側不用暫存、沒有上限要定，檢查照舊嚴格：不等就送的 renderer 是壞訊息 |
 
-2026-12-20 的看法：A。frame 到的時候登記一定已經在特權的通道裡，先讀完那一條就夠，不用多的佇列和狀態；退休和授權也是同一個論證（Browser 都是先告訴 GPU process）。要先確認 `IoLoop` 做得到。
+- C 和 F 的時間一樣（都是 GPU process 讀到授權的那一刻放行），差在等的東西放在哪個 process。
+- 原本的「授權放進 GPU process 驗得了的值、由 renderer 轉交」（要偽造不了的值，撤銷還是要狀態）不再列。
+- thread 模式（renderer 的 frame 經過 Browser 到 Viz 的佇列）沒有這個問題：授權和 frame 進同一個佇列，授權先進。
+- F 對 machopo 這邊的前提（2026-12-20 讀程式確認）：renderer 只從 Browser 的訊息知道 sink（`CreateLocalRoot` 和 `CreateNewWindow` 的回答 `NewWindowCreated` 都帶 `frame_sink_id`）和嵌入（`SetRemoteFrameSurface`），所以每一個授權的改動 renderer 都有一則控制通道的訊息可以帶號碼；號碼比知道的大是壞訊息（`RetiredSet::ack`）；renderer 送 frame sink 訊息的地方只有 `CompositorFrameSinkSender`（compositor thread 送，raster 的 thread 等 region），閘門放在它裡面。
+
+2026-12-20 定了 F（`README.md` 已決定的事項第 11 條）。
 
 ## 畫面交給視窗
 

@@ -77,9 +77,17 @@ struct OacTab {
 
 impl OacTab {
     fn start(launcher: RendererLauncher) -> Self {
-        let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+        let (viz_tx, viz_sent) = unbounded::<VizMsg>();
         let (events_tx, events_rx) = unbounded();
         let viz_host = events_tx.clone();
+        let viz_rx = {
+            let viz_host = viz_host.clone();
+            crate::navigation::checked_by_viz(viz_sent, move |msg| {
+                if let Some(event) = browser::viz_host_event(msg) {
+                    let _ = viz_host.send(event);
+                }
+            })
+        };
         std::thread::spawn(move || {
             let mut begin_frames = BeginFrameSource::new();
             let mut clients = HashSet::new();

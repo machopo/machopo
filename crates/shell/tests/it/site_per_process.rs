@@ -38,6 +38,44 @@ pub(crate) fn viz_tells_the_browser(
     }
 }
 
+/// What the browser sends Viz, as Viz takes it: a renderer process's
+/// messages are checked against what the browser let it do, and what Viz
+/// refuses reaches the tabs' events at `host`. Checked as the test takes
+/// each, on its own thread, so what the browser sent Viz before it told a
+/// tab anything is there to take when the tab is told, as for Viz.
+pub(crate) struct CheckedByViz {
+    sent: Receiver<VizMsg>,
+    /// Borrowed as each message is taken, which is by `&self` as for a
+    /// `Receiver`: the harnesses' closures share it so.
+    grants: std::cell::RefCell<viz::SinkGrants>,
+    host: Sender<(Option<TabId>, ContentsEvent)>,
+}
+
+impl CheckedByViz {
+    pub(crate) fn new(
+        sent: Receiver<VizMsg>,
+        host: Sender<(Option<TabId>, ContentsEvent)>,
+    ) -> Self {
+        Self {
+            sent,
+            grants: Default::default(),
+            host,
+        }
+    }
+
+    /// The next message Viz takes, without waiting.
+    pub(crate) fn try_recv(&self) -> Result<VizMsg, crossbeam_channel::TryRecvError> {
+        loop {
+            let checked = self.grants.borrow_mut().check(self.sent.try_recv()?);
+            match checked {
+                viz::Checked::Take(msg) => return Ok(msg),
+                viz::Checked::Drop => {}
+                viz::Checked::Refuse(told) => viz_tells_the_browser(&self.host, [told]),
+            }
+        }
+    }
+}
+
 /// `client`'s `BeginFrame`s, as a `BeginFrameSource` sends them.
 pub(crate) fn begin_frames_to(client: FrameSinkClient) -> viz::BeginFrameClient {
     Box::new(move |args| client.send(CompositorFrameSinkClientMsg::OnBeginFrame(args)))
@@ -155,7 +193,7 @@ impl TabFactory for OopifTabs {
 struct Harness {
     view: BrowserView,
     host: Receiver<(Option<TabId>, ContentsEvent)>,
-    viz: Receiver<VizMsg>,
+    viz: CheckedByViz,
     begin_frames: BeginFrameSource,
     clients: HashMap<protocol::viz::FrameSinkId, protocol::viz::FrameSinkClient>,
     /// Where what Viz tells the browser reaches the tabs\' events.
@@ -171,6 +209,7 @@ impl Harness {
         let (viz_tx, viz) = unbounded::<VizMsg>();
         let (host_tx, host) = unbounded();
         let viz_host = host_tx.clone();
+        let viz = CheckedByViz::new(viz, viz_host.clone());
         let partition = StoragePartition::new(
             &Profile::in_memory(),
             NetworkContextParams {
@@ -1217,6 +1256,7 @@ fn oopif_pixel_three_level_browser_view_sad_frame_and_recovery_multi_process() {
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
     let viz_host = host_tx.clone();
+    let viz_rx = CheckedByViz::new(viz_rx, viz_host.clone());
     let partition = StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
     let mut hosts = RenderProcessHosts::new();
     let mut factory = OopifTabs {
@@ -2202,6 +2242,7 @@ fn oopif_browser_view_cursor_manager_a_b_a_and_a1_b_a2_multi_process() {
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
     let viz_host = host_tx.clone();
+    let viz_rx = CheckedByViz::new(viz_rx, viz_host.clone());
     let partition = StoragePartition::new(&Profile::in_memory(), site_network()).unwrap();
     let flags = RendererFlags {
         test_fonts: true,
@@ -3250,7 +3291,7 @@ fn oopif_click_navigates_sibling_while_swap_in_flight_multi_process() {
 struct OopifDisplayHarness {
     view: BrowserView,
     display: viz::Display<viz::WgpuRenderer>,
-    viz_rx: Receiver<VizMsg>,
+    viz_rx: CheckedByViz,
     host_rx: Receiver<(Option<TabId>, ContentsEvent)>,
     begin_frames: BeginFrameSource,
     clients: HashMap<protocol::viz::FrameSinkId, protocol::viz::FrameSinkClient>,
@@ -3275,6 +3316,7 @@ impl OopifDisplayHarness {
         let (viz_tx, viz_rx) = unbounded::<VizMsg>();
         let (host_tx, host_rx) = unbounded();
         let viz_host = host_tx.clone();
+        let viz_rx = CheckedByViz::new(viz_rx, viz_host.clone());
         let partition =
             StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
         let mut hosts = RenderProcessHosts::new();
@@ -7722,6 +7764,7 @@ fn run_oopif_resize_sync_grow_shrink_rapid_and_gutter_timeout(launcher: Renderer
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
     let viz_host = host_tx.clone();
+    let viz_rx = CheckedByViz::new(viz_rx, viz_host.clone());
     let partition = StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
     let mut hosts = RenderProcessHosts::new();
     let mut factory = OopifTabs {
@@ -8468,6 +8511,7 @@ fn run_oopif_nested_aba_resize_and_crash_early_unblock(launcher: RendererLaunche
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
     let viz_host = host_tx.clone();
+    let viz_rx = CheckedByViz::new(viz_rx, viz_host.clone());
     let partition = StoragePartition::new(&Profile::in_memory(), site_network()).expect("storage");
     let mut hosts = RenderProcessHosts::new();
     let mut factory = OopifTabs {

@@ -28,7 +28,7 @@ use protocol::{LocalFrameToken, SharedWorkerToken, TabId};
 use crate::bad_message::BadMessageReason;
 use crate::frame_tree::FrameTreeNodeId;
 use crate::hang_monitor::{HangTimeouts, Overdue};
-use crate::render_process_host::{LoaderParams, RenderProcessHost, RendererId};
+use crate::render_process_host::{EpochsExhausted, LoaderParams, RenderProcessHost, RendererId};
 use crate::renderer_budget::{RendererBudgetReading, RendererBudgets};
 use crate::shared_worker::{ConnectRequest, SharedWorkerService};
 use crate::site_info::SiteInfo;
@@ -1077,13 +1077,13 @@ impl RenderProcessHosts {
     /// Authorizes `parent` sink inside `renderer` to embed `child` with `token`,
     /// returning the parent sink's latest `embed_epoch` barrier.
     pub(crate) fn grant_embed(
-        &self,
+        &mut self,
         renderer: RendererId,
         parent: FrameSinkId,
         child: FrameSinkId,
         token: EmbedToken,
-    ) -> Result<u64, protocol::retirement::RetiredOverflow> {
-        match self.host_by_id(renderer) {
+    ) -> Result<u64, EpochsExhausted> {
+        match self.host_by_id_mut(renderer) {
             Some(host) => host.grant_embed(parent, child, token),
             None => Ok(0),
         }
@@ -1092,22 +1092,28 @@ impl RenderProcessHosts {
     /// Revokes `parent` sink's authorization inside `renderer` to embed `child`,
     /// returning the new `embed_epoch` barrier if an active grant was revoked.
     pub(crate) fn revoke_embed(
-        &self,
+        &mut self,
         renderer: RendererId,
         parent: FrameSinkId,
         child: FrameSinkId,
-    ) -> Result<Option<u64>, protocol::retirement::RetiredOverflow> {
-        match self.host_by_id(renderer) {
+    ) -> Result<Option<u64>, EpochsExhausted> {
+        match self.host_by_id_mut(renderer) {
             Some(host) => host.revoke_embed(parent, child),
             None => Ok(None),
         }
     }
 
     /// Revokes every active child surface authorization held by `parent` inside
-    /// `renderer`.
-    pub(crate) fn revoke_all_embeds(&self, renderer: RendererId, parent: FrameSinkId) {
-        if let Some(host) = self.host_by_id(renderer) {
-            host.revoke_all_embeds(parent);
+    /// `renderer`. Its revocations' numbers run out after `u64::MAX` of them,
+    /// which it can't be let go on after: it is ended, as for a frame that
+    /// embeds what it can't, and its tabs hear it gone.
+    pub(crate) fn revoke_all_embeds(&mut self, renderer: RendererId, parent: FrameSinkId) {
+        if let Some(host) = self.host_by_id_mut(renderer)
+            && let Err(EpochsExhausted) = host.revoke_all_embeds(parent)
+        {
+            host.kill_for_bad_message(BadMessageReason::FrameSink(
+                protocol::viz::InvalidFrameSinkMsg::EmbedsSurface,
+            ));
         }
     }
 
@@ -1202,11 +1208,11 @@ impl RenderProcessHosts {
             }
             return None;
         }
-        let host = self
+        let mut host = self
             .hosts
             .remove(&instance.renderer)
             .map(|hosted| hosted.host);
-        if removed && let Some(ref host) = host {
+        if removed && let Some(ref mut host) = host {
             host.retire_local_root_sink(local_root, None);
         }
         self.prune_origin_agent_clusters();

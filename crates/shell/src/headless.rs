@@ -430,7 +430,18 @@ fn drive_with_partition(
         std::thread::Builder::new()
             .name("HeadlessViz".into())
             .spawn(move || {
+                // What renderer processes send their sinks is checked as
+                // Viz's thread checks it, in the order it is sent.
+                let mut grants = viz::SinkGrants::default();
                 for msg in viz_rx {
+                    let msg = match grants.check(msg) {
+                        viz::Checked::Take(msg) => msg,
+                        viz::Checked::Drop => continue,
+                        viz::Checked::Refuse(told) => {
+                            tell_the_browser(&events_tx, [told]);
+                            continue;
+                        }
+                    };
                     if events_tx.send(Event::Viz(msg)).is_err() {
                         break;
                     }
@@ -843,6 +854,9 @@ fn drive_with_partition(
                 );
             }
             Ok(Event::Viz(VizMsg::Display(_))) => {}
+            // Checked as they were taken: a renderer process's message is
+            // taken as its sink's, a grant kept.
+            Ok(Event::Viz(VizMsg::FrameSinkFrom(..) | VizMsg::Grant(..))) => {}
             Ok(Event::Navigation(event)) => web_contents.on_navigation_event(&mut hosts, *event),
             Ok(Event::VisualStateReady {
                 request_id,
@@ -1104,10 +1118,7 @@ fn create_shared_image<R: viz::DirectRenderer>(
         ));
     }
     let process = display.sinks_in_process_of(sink);
-    tell_the_browser(
-        viz_host,
-        tell.tell(sink, process.filter_map(|s| clients.get(&s))),
-    );
+    tell_the_browser(viz_host, tell.tell(process.filter_map(|s| clients.get(&s))));
 }
 
 /// The copy of the first frame that shows the page drawn, as it is drawn.
@@ -1125,9 +1136,14 @@ fn begin_frames_to(client: FrameSinkClient) -> viz::BeginFrameClient {
 /// own thread.
 fn tell_the_browser(viz_host: &Sender<Event>, told: impl IntoIterator<Item = VizHostMsg>) {
     for msg in told {
-        if let Some((_, event)) = browser::viz_host_event(msg) {
-            let _ = viz_host.send(Event::Navigation(Box::new(event)));
-        }
+        let event = match browser::viz_host_event(msg) {
+            Some((_, ContentsEvent::BadMessage { renderer, reason })) => {
+                Event::Bad(renderer, reason)
+            }
+            Some((_, event)) => Event::Navigation(Box::new(event)),
+            None => continue,
+        };
+        let _ = viz_host.send(event);
     }
 }
 
@@ -1241,12 +1257,13 @@ mod tests {
         RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
     };
 
-    /// What the tab heard Viz tell the browser of a sink.
+    /// What the tab heard Viz tell the browser of a sink, or of a
+    /// renderer (by its number).
     #[derive(Debug, PartialEq)]
     enum Heard {
         First(FrameSinkId),
         Token(FrameSinkId, u64),
-        Bad(FrameSinkId),
+        Bad(u64, browser::BadMessageReason),
     }
 
     /// What has reached the tab of what Viz told the browser.
@@ -1259,9 +1276,9 @@ mod tests {
                     ContentsEvent::FrameTokenChanged(sink, token, _) => {
                         Some(Heard::Token(sink, token))
                     }
-                    ContentsEvent::FrameSinkBadMessage(sink) => Some(Heard::Bad(sink)),
                     _ => None,
                 },
+                Event::Bad(renderer, reason) => Some(Heard::Bad(renderer.number(), reason)),
                 _ => None,
             })
             .collect()
@@ -1359,7 +1376,13 @@ mod tests {
             one,
             pixel(),
         );
-        assert_eq!(heard(&host), [Heard::Bad(root)]);
+        assert_eq!(
+            heard(&host),
+            [Heard::Bad(
+                1,
+                browser::BadMessageReason::SharedImagesPastLimit
+            )]
+        );
         create_shared_image(
             &mut display,
             &clients,

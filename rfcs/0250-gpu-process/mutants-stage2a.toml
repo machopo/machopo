@@ -1,0 +1,375 @@
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "sink_auth::"]
+timeout = 900
+
+# --- viz: what Viz checks a renderer process's messages by ---
+
+[[mutant]]
+name = "a sink the browser let a process have isn't kept"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            SinkGrant::Own(sink) => {
+                self.owned.insert(sink);'''
+to = '''            SinkGrant::Own(sink) => {
+                drop(sink);'''
+
+[[mutant]]
+name = "a sink retired as its process ends is refused, not dropped"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            self.retired_for_good.insert(sink);'''
+to = '''            drop(sink);'''
+
+[[mutant]]
+name = "a sink retired as its process ends is forgotten when the process hears of another's"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            if self.retired_owned.contains(&frame_sink_id)
+                || self.retired_for_good.contains(&frame_sink_id)'''
+to = '''            if self.retired_owned.contains(&frame_sink_id)'''
+
+[[mutant]]
+name = "a retired sink is kept after its process heard"
+file = "crates/viz/src/sink_auth.rs"
+from = '''        let _ = self.retired_owned.ack_up_to(epoch);'''
+to = '''        let _ = epoch;'''
+
+[[mutant]]
+name = "a sink retired at an epoch no one acknowledges is let go on"
+file = "crates/viz/src/sink_auth.rs"
+from = '''        if epoch == 0
+            || self'''
+to = '''        if self'''
+
+[[mutant]]
+name = "a retired sink keeps what it could embed"
+file = "crates/viz/src/sink_auth.rs"
+from = '''        self.embeds.remove(&sink);
+        let Some(epoch) = epoch else {'''
+to = '''        let Some(epoch) = epoch else {'''
+
+[[mutant]]
+name = "what a sink the process doesn't have may embed is kept"
+file = "crates/viz/src/sink_auth.rs"
+from = '''        if !self.owned.contains(&parent) {
+            return Ok(());
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "another token of a child's doesn't revoke the old one's"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            entry.revoke(epoch, child, old)?;'''
+to = '''            drop((epoch, old));'''
+
+[[mutant]]
+name = "a token let again stays revoked too"
+file = "crates/viz/src/sink_auth.rs"
+from = '''        let _ = entry.revoked.remove(&(child, token));'''
+to = '''        let _ = token;'''
+
+[[mutant]]
+name = "a child taken away isn't kept for frames on their way"
+file = "crates/viz/src/sink_auth.rs"
+from = '''        let Some(old) = entry.active.remove(&child) else {
+            return Ok(());
+        };
+        entry.revoke(epoch, child, old)'''
+to = '''        let Some(old) = entry.active.remove(&child) else {
+            return Ok(());
+        };
+        drop((epoch, old));
+        Ok(())'''
+
+[[mutant]]
+name = "all taken away isn't kept for frames on their way"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            let drained: Vec<_> = entry.active.drain().map(|pair| (pair, ())).collect();'''
+to = '''            let drained: Vec<_> = Vec::new();
+            entry.active.clear();'''
+
+[[mutant]]
+name = "a revocation's number isn't kept"
+file = "crates/viz/src/sink_auth.rs"
+from = '''        self.epoch = self.epoch.max(epoch);
+        if self'''
+to = '''        if self'''
+
+[[mutant]]
+name = "all taken away keeps no number"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            entry.epoch = entry.epoch.max(epoch);
+            let drained'''
+to = '''            let drained'''
+
+[[mutant]]
+name = "a frame may say it heard of a revocation never made"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                if entry.overflowed || embed_epoch > entry.epoch {'''
+to = '''                if entry.overflowed {'''
+
+[[mutant]]
+name = "a frame that heard of a revocation still embeds what it revoked"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                let _ = entry.revoked.ack_up_to(embed_epoch);'''
+to = '''                let _ = embed_epoch;'''
+
+[[mutant]]
+name = "a frame of a sink with no embeds may say it heard of one"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            } else if embed_epoch != 0 {'''
+to = '''            } else if embed_epoch == u64::MAX {'''
+
+[[mutant]]
+name = "any token of a child let embed is embedded"
+file = "crates/viz/src/sink_auth.rs"
+from = '''e.active.get(&child) == Some(&token)'''
+to = '''e.active.contains_key(&child)'''
+
+[[mutant]]
+name = "what was revoked isn't embedded on its way"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                let revoked_ok = entry.is_some_and(|e| e.revoked.contains(&(child, token)));'''
+to = '''                let revoked_ok = entry.is_some_and(|e| e.revoked.len() == usize::MAX);'''
+
+[[mutant]]
+name = "a hit-test region's surface isn't checked"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                .chain(frame.hit_test_surfaces())
+                .chain'''
+to = '''                .chain'''
+
+[[mutant]]
+name = "a surface waited for isn't checked"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                .chain(frame.activation_dependency_surfaces())'''
+to = ''''''
+
+[[mutant]]
+name = "a process refused is told of again"
+file = "crates/viz/src/sink_auth.rs"
+from = '''    auth.refused = true;'''
+to = '''    drop(auth);'''
+
+[[mutant]]
+name = "a process refused has its messages taken"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                let auth = self.processes.entry(process).or_default();
+                if auth.refused {
+                    return Checked::Drop;
+                }'''
+to = '''                let auth = self.processes.entry(process).or_default();'''
+
+[[mutant]]
+name = "a refused process's grant past the limit is told again"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                    Err(bad) if !refused => refuse(auth, process, bad),'''
+to = '''                    Err(bad) => refuse(auth, process, bad),'''
+
+[[mutant]]
+name = "what a process was let do goes at its first end"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                if auth.host_gone && auth.channel_gone {'''
+to = '''                if auth.host_gone || auth.channel_gone {'''
+
+[[mutant]]
+name = "what a process was let do never goes"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                    self.processes.remove(&process);
+                    return Checked::Drop;'''
+to = '''                    return Checked::Drop;'''
+
+[[mutant]]
+name = "a grant past the revocations kept is let go on"
+file = "crates/viz/src/sink_auth.rs"
+from = '''            self.overflowed = true;
+            return Err(());'''
+to = '''            self.overflowed = true;
+            return Ok(());'''
+
+[[mutant]]
+name = "all taken away past the revocations kept is let go on"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                .try_retire_batch_at_with(epoch, drained)
+                .is_err()
+            {
+                entry.overflowed = true;'''
+to = '''                .try_retire_batch_at_with(epoch, drained)
+                .is_err()
+            {'''
+
+[[mutant]]
+name = "a sink past the revocations kept still embeds"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                if entry.overflowed || embed_epoch > entry.epoch {'''
+to = '''                if embed_epoch > entry.epoch {'''
+
+[[mutant]]
+name = "a message that wakes Viz isn't checked"
+file = "crates/viz/src/thread.rs"
+from = '''                    WakeEvent::Viz(msg) => first_viz = take(&mut grants, msg, &host),'''
+to = '''                    WakeEvent::Viz(msg) => first_viz = Some(msg),'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "a message behind another isn't checked"
+file = "crates/viz/src/thread.rs"
+from = '''                if let Some(msg) = take(grants, msg, host) {
+                    return Ok(Some(msg));
+                }'''
+to = '''                drop((&grants, host));
+                return Ok(Some(msg));'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "Viz's refusal isn't told the browser"
+file = "crates/viz/src/thread.rs"
+from = '''        Checked::Refuse(told) => {
+            host(told);
+            None
+        }'''
+to = '''        Checked::Refuse(told) => {
+            drop(told);
+            None
+        }'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+
+[[mutant]]
+name = "a shared image's refusal names no process the browser has"
+file = "crates/viz/src/display.rs"
+from = '''                    TellClient::BadMessage(process)
+                } else {'''
+to = '''                    TellClient::BadMessage(ChildProcessId::BROWSER)
+                } else {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+# --- browser: what the browser tells Viz, and what it hears ---
+
+[[mutant]]
+name = "a local root's sink isn't told Viz"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        self.local_root_sinks.insert(local_root, sink);
+        self.tell(SinkGrant::Own(sink));'''
+to = '''        self.local_root_sinks.insert(local_root, sink);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "a retired local root's sink keeps what it could embed in the browser"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            self.embeds.remove(&sink);
+            self.tell(SinkGrant::Retire { sink, epoch });'''
+to = '''            self.tell(SinkGrant::Retire { sink, epoch });'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "another token numbers no revocation"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            Some(old) if *old != token => entry.next_epoch()?,'''
+to = '''            Some(old) if *old != token => entry.epoch,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "letting embed again numbers a revocation"
+file = "crates/browser/src/render_process_host.rs"
+from = '''            Some(old) if *old != token => entry.next_epoch()?,'''
+to = '''            Some(_) => entry.next_epoch()?,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "taking away what wasn't let numbers a revocation"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        if entry.active.remove(&child).is_none() {
+            return Ok(None);
+        }'''
+to = '''        let _ = entry.active.remove(&child);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "taking all away from a sink with none numbers a revocation"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        if entry.active.is_empty() {
+            return Ok(());
+        }'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "the revocations' numbers wrap"
+file = "crates/browser/src/render_process_host.rs"
+from = '''        self.epoch = self.epoch.checked_add(1).ok_or(EpochsExhausted)?;'''
+to = '''        self.epoch = self.epoch.wrapping_add(1);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "Viz isn't told the browser let go of a process"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    fn drop(&mut self) {
+        self.tell(SinkGrant::HostGone);
+    }'''
+to = '''    fn drop(&mut self) {}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "Viz isn't told a renderer's channel is over"
+file = "crates/browser/src/render_process_host.rs"
+from = '''                .send(VizMsg::Grant(self.process, SinkGrant::ChannelGone))'''
+to = '''                .send(VizMsg::Display(protocol::viz::DisplayMsg::LoseContext))'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::"]
+
+[[mutant]]
+name = "a renderer process's message goes to Viz as one the browser trusts"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    if let Err(error) = viz.send(VizMsg::FrameSinkFrom(process, frame_sink_id, msg)) {'''
+to = '''    if let Err(error) = viz.send(VizMsg::FrameSink(frame_sink_id, msg)) {
+        drop(process);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "renderer_process::"]
+
+[[mutant]]
+name = "what can't be right goes on to Viz"
+file = "crates/browser/src/render_process_host.rs"
+from = '''    to_sink.msg.check(true).map_err(BadMessageReason::FrameSink)'''
+to = '''    to_sink.msg.check(true).map_err(BadMessageReason::FrameSink).or(Ok(()))'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "render_process_host::"]
+
+[[mutant]]
+name = "Viz's report of the browser's own process ends a renderer"
+file = "crates/browser/src/web_contents.rs"
+from = '''(process != ChildProcessId::BROWSER).then(|| {'''
+to = '''(process != ChildProcessId(u64::MAX)).then(|| {'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "web_contents::tests::what_viz_tells"]
+
+[[mutant]]
+name = "Viz's report names another reason"
+file = "crates/browser/src/bad_message.rs"
+from = '''            FrameSinkBadMessage::UnknownFrameSink => Self::UnknownFrameSink,'''
+to = '''            FrameSinkBadMessage::UnknownFrameSink => Self::SharedImagesPastLimit,'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "web_contents::tests::what_viz_tells"]
+
+[[mutant]]
+name = "the GPU message fuzzer drops Viz's reports"
+file = "crates/browser/tests/it/gpu_message_fuzz.rs"
+from = '''                (None, event @ ContentsEvent::BadMessage { .. }) => self.tab.take(event),'''
+to = '''                (None, ContentsEvent::BadMessage { .. }) => {}'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_message_fuzz::"]
+
+# --- protocol: the grants over a GPU process's channel ---
+
+[[mutant]]
+name = "a renderer process's shared image crosses as one the browser trusts"
+file = "crates/protocol/src/gpu_channel.rs"
+from = '''                shared_image(Some(from), frame_sink_id, mailbox, size, pixels)?,'''
+to = '''                shared_image(None, frame_sink_id, mailbox, size, pixels.clone()).map(|_| from)
+                    .and_then(|_| shared_image(None, frame_sink_id, mailbox, size, pixels))?,'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "boundary::"]
+
+[[mutant]]
+name = "a renderer process's shared image is read as one the browser trusts"
+file = "crates/protocol/src/gpu_channel.rs"
+from = '''                    Some(from) => VizMsg::FrameSinkFrom(from, frame_sink_id, msg),'''
+to = '''                    Some(_) => VizMsg::FrameSink(frame_sink_id, msg),'''
+test = ["cargo", "test", "-q", "-p", "protocol", "--test", "it", "boundary::"]
+
+# --- shell: headless's own Viz ---
+
+[[mutant]]
+name = "headless takes a renderer process's messages unchecked"
+file = "crates/shell/src/headless.rs"
+from = '''                    let msg = match grants.check(msg) {'''
+to = '''                    let msg = match viz::Checked::Take(msg) {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "site_per_process::"]

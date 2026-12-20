@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -26,8 +26,8 @@ use protocol::renderer::{
 };
 use protocol::request::{RequestIds, RequestOwner, RequestRoute, Responder};
 use protocol::viz::{
-    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CompositorFrameSinkSender, EmbedToken,
-    FrameSinkClient, FrameSinkId, InvalidFrameSinkMsg, ToSink, VizMsg, VizSender,
+    ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkSender, EmbedToken,
+    FrameSinkClient, FrameSinkId, SinkGrant, ToSink, VizMsg, VizSender,
 };
 use protocol::{
     DedicatedWorkerToken, DevToolsFrameToken, LocalFrameToken, PageToken, RemoteFrameToken,
@@ -127,230 +127,149 @@ impl Forwarding {
     }
 }
 
-/// Per-parent-sink surface embedding authorization held by the browser and
-/// checked on the IO thread for every `CompositorFrame` submitted by a
-/// renderer process.
-///
-/// Distinguishes:
-/// - `active`: currently authorized `child_sink -> EmbedToken` pairs;
-/// - `revoked`: recently revoked `(child_sink, EmbedToken)` pairs that may
-///   still appear in an in-flight frame racing with an asynchronous child
-///   detach, swap, or crash. Those are allowed past the IO thread (Viz
-///   silently skips rendering them via its live `FrameSinkHierarchy`), and
-///   reclaimed once the parent submits a frame whose `embed_epoch`
-///   acknowledges the revocation.
-#[derive(Default)]
-struct ParentEmbedAuth {
-    active: HashMap<FrameSinkId, EmbedToken>,
-    revoked: protocol::retirement::RetiredSet<(FrameSinkId, EmbedToken)>,
-    overflowed: bool,
-}
-
-/// Decision returned by [`SinkAuth::validate_message`] on the IO thread.
+/// The epochs of a renderer process's sinks' revocations ran out (after
+/// `u64::MAX` of them): the process can't be let go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SinkDecision {
-    /// Forward the validated message to Viz.
-    Forward,
-    /// Silently drop an in-flight message targeting a recently retired sink
-    /// without forwarding to Viz or terminating the renderer.
-    DropRetired,
-}
+pub(crate) struct EpochsExhausted;
 
-/// The `FrameSinkId`s granted by the browser to a renderer process's local
-/// roots and the child surfaces each local root sink is authorized to embed.
+/// What one sink of a renderer process may embed, as the browser told Viz:
+/// to number its revocations, which the sink's frames say they were drawn
+/// after (`CompositorFrameMetadata::embed_epoch`).
 #[derive(Default)]
-pub(crate) struct SinkAuth {
-    owned: HashSet<FrameSinkId>,
-    /// Mapping from each live local root token in this renderer process to its
-    /// granted `FrameSinkId`, so releasing the local root retires the matching
-    /// sink under the same `frame_lifecycle_epoch`.
-    local_root_sinks: HashMap<LocalFrameToken, FrameSinkId>,
-    /// Recently retired sinks awaiting `AckFrameLifecycleEpoch(epoch)` after
-    /// `DestroyLocalRoot` -> `CompositorTask::Shutdown`. While present,
-    /// in-flight `ToSink` messages are silently dropped on the IO thread
-    /// instead of reaching Viz or false-killing an honest compositor.
-    retired_owned: protocol::retirement::RetiredSet<FrameSinkId>,
-    retired_owned_overflowed: bool,
-    embeds: HashMap<FrameSinkId, ParentEmbedAuth>,
+struct GrantedEmbeds {
+    active: HashMap<FrameSinkId, EmbedToken>,
+    /// The latest revocation's number: 0 before any.
+    epoch: u64,
 }
 
-impl SinkAuth {
-    pub(crate) fn add_owned(&mut self, sink: FrameSinkId) {
-        self.owned.insert(sink);
-        let _ = self.retired_owned.remove(&sink);
+impl GrantedEmbeds {
+    /// The next revocation's number.
+    fn next_epoch(&mut self) -> Result<u64, EpochsExhausted> {
+        self.epoch = self.epoch.checked_add(1).ok_or(EpochsExhausted)?;
+        Ok(self.epoch)
+    }
+}
+
+/// What the browser let a renderer process's sinks do (`Process` mode),
+/// which Viz checks the process's messages for its sinks by
+/// ([`SinkGrant`]): each change is told Viz as it is made, before the
+/// renderer is told what it allows, by the way the renderer's messages
+/// take to Viz, so Viz has it first. Kept here, on the UI thread, are only
+/// what the changes are made from: the sink each local root draws into,
+/// to retire it with the local root, and what each sink may embed, to
+/// number the revocations.
+struct GrantedSinks {
+    viz: VizSender,
+    process: ChildProcessId,
+    local_root_sinks: HashMap<LocalFrameToken, FrameSinkId>,
+    embeds: HashMap<FrameSinkId, GrantedEmbeds>,
+}
+
+impl GrantedSinks {
+    fn new(viz: VizSender, process: ChildProcessId) -> Self {
+        Self {
+            viz,
+            process,
+            local_root_sinks: HashMap::new(),
+            embeds: HashMap::new(),
+        }
     }
 
-    pub(crate) fn add_local_root_sink(&mut self, local_root: LocalFrameToken, sink: FrameSinkId) {
+    fn tell(&self, grant: SinkGrant) {
+        // Viz gone: the browser is ending, and hears it from Viz's host.
+        if let Err(error) = self.viz.send(VizMsg::Grant(self.process, grant)) {
+            tracing::debug!(?error, ?grant, "a grant for Viz after it went");
+        }
+    }
+
+    fn add_local_root_sink(&mut self, local_root: LocalFrameToken, sink: FrameSinkId) {
         self.local_root_sinks.insert(local_root, sink);
-        self.add_owned(sink);
+        self.tell(SinkGrant::Own(sink));
     }
 
-    /// Moves `sink` out of `owned` into `retired_owned` and revokes all of its
-    /// embed grants. When `epoch` is `Some(e)`, the sink is reclaimed once the
-    /// renderer sends `AckFrameLifecycleEpoch(>= e)`; when `None` (process
-    /// teardown with no `DestroyLocalRoot` ack expected), it stays retired for
-    /// the remainder of the unloading process's life so in-flight frames are
-    /// dropped without reaching Viz.
-    pub(crate) fn retire_owned(&mut self, sink: FrameSinkId, epoch: Option<u64>) {
-        if !self.owned.remove(&sink) {
-            return;
-        }
-        self.revoke_all_embeds(sink);
-        let retired = match epoch {
-            Some(0) => Err(protocol::retirement::RetiredOverflow {
-                len: self.retired_owned.len(),
-                capacity: self.retired_owned.capacity(),
-            }),
-            Some(epoch) => self.retired_owned.try_retire_at_with(epoch, sink, ()),
-            None => self.retired_owned.try_retire(sink).map(|_| ()),
-        };
-        if retired.is_err() {
-            self.retired_owned_overflowed = true;
-        }
-    }
-
-    pub(crate) fn retire_local_root_sink(
-        &mut self,
-        local_root: LocalFrameToken,
-        epoch: Option<u64>,
-    ) {
+    /// Retires the sink `local_root` drew into: what the process sent for
+    /// it before it heard is dropped, till it acknowledges `epoch` (with
+    /// none, as long as the process lives). A sink's number is never given
+    /// again, so what it could embed goes with it.
+    fn retire_local_root_sink(&mut self, local_root: LocalFrameToken, epoch: Option<u64>) {
         if let Some(sink) = self.local_root_sinks.remove(&local_root) {
-            self.retire_owned(sink, epoch);
+            self.embeds.remove(&sink);
+            self.tell(SinkGrant::Retire { sink, epoch });
         }
     }
 
-    /// Reclaims sinks retired at or before `epoch` once the renderer has
-    /// acknowledged `DestroyLocalRoot` after shutting down its compositor.
-    pub(crate) fn ack_retired_owned(&mut self, epoch: u64) {
-        if self.retired_owned_overflowed {
-            return;
-        }
-        let _ = self.retired_owned.ack_up_to(epoch);
-        self.embeds
-            .retain(|sink, _| self.owned.contains(sink) || self.retired_owned.contains(sink));
-    }
-
-    pub(crate) fn grant_embed(
+    fn grant_embed(
         &mut self,
         parent: FrameSinkId,
         child: FrameSinkId,
         token: EmbedToken,
-    ) -> Result<u64, protocol::retirement::RetiredOverflow> {
+    ) -> Result<u64, EpochsExhausted> {
         let entry = self.embeds.entry(parent).or_default();
-        if let Some(old) = entry.active.insert(child, token)
-            && old != token
-            && let Err(err) = entry.revoked.try_retire((child, old))
-        {
-            entry.overflowed = true;
-            return Err(err);
-        }
-        let _ = entry.revoked.remove(&(child, token));
-        Ok(entry.revoked.current_epoch())
+        // Another token's surfaces of `child` are revoked.
+        let epoch = match entry.active.get(&child) {
+            Some(old) if *old != token => entry.next_epoch()?,
+            _ => entry.epoch,
+        };
+        entry.active.insert(child, token);
+        self.tell(SinkGrant::Embed {
+            parent,
+            child,
+            token,
+            epoch,
+        });
+        Ok(epoch)
     }
 
-    pub(crate) fn revoke_embed(
+    fn revoke_embed(
         &mut self,
         parent: FrameSinkId,
         child: FrameSinkId,
-    ) -> Result<Option<u64>, protocol::retirement::RetiredOverflow> {
+    ) -> Result<Option<u64>, EpochsExhausted> {
         let Some(entry) = self.embeds.get_mut(&parent) else {
             return Ok(None);
         };
-        let Some(old) = entry.active.remove(&child) else {
+        if entry.active.remove(&child).is_none() {
             return Ok(None);
+        }
+        let epoch = entry.next_epoch()?;
+        self.tell(SinkGrant::RevokeEmbed {
+            parent,
+            child,
+            epoch,
+        });
+        Ok(Some(epoch))
+    }
+
+    fn revoke_all_embeds(&mut self, parent: FrameSinkId) -> Result<(), EpochsExhausted> {
+        let Some(entry) = self.embeds.get_mut(&parent) else {
+            return Ok(());
         };
-        match entry.revoked.try_retire((child, old)) {
-            Ok(epoch) => Ok(Some(epoch)),
-            Err(err) => {
-                entry.overflowed = true;
-                Err(err)
-            }
+        if entry.active.is_empty() {
+            return Ok(());
         }
-    }
-
-    pub(crate) fn revoke_all_embeds(&mut self, parent: FrameSinkId) {
-        if let Some(entry) = self.embeds.get_mut(&parent) {
-            let drained: Vec<_> = entry.active.drain().map(|pair| (pair, ())).collect();
-            if entry.revoked.try_retire_batch_with(drained).is_err() {
-                entry.overflowed = true;
-            }
-        }
-    }
-
-    fn validate_message(
-        &mut self,
-        frame_sink_id: FrameSinkId,
-        msg: &CompositorFrameSinkMsg,
-    ) -> Result<SinkDecision, BadMessageReason> {
-        if self.retired_owned_overflowed {
-            return Err(BadMessageReason::UnknownFrameSink);
-        }
-        if !self.owned.contains(&frame_sink_id) {
-            if self.retired_owned.contains(&frame_sink_id) {
-                return Ok(SinkDecision::DropRetired);
-            }
-            return Err(BadMessageReason::UnknownFrameSink);
-        }
-        if let CompositorFrameSinkMsg::SubmitCompositorFrame { frame, .. } = msg {
-            let embed_epoch = frame.metadata.embed_epoch;
-            if let Some(entry) = self.embeds.get_mut(&frame_sink_id) {
-                if entry.overflowed || entry.revoked.ack(embed_epoch).is_err() {
-                    return Err(BadMessageReason::FrameSink(
-                        InvalidFrameSinkMsg::EmbedsSurface,
-                    ));
-                }
-            } else if embed_epoch != 0 {
-                return Err(BadMessageReason::FrameSink(
-                    InvalidFrameSinkMsg::EmbedsSurface,
-                ));
-            }
-            let entry = self.embeds.get(&frame_sink_id);
-            for surface in frame
-                .embedded_surfaces()
-                .chain(frame.hit_test_surfaces())
-                .chain(frame.activation_dependency_surfaces())
-            {
-                let child = surface.frame_sink_id;
-                let token = surface.local_surface_id.embed_token;
-                let active_ok = entry.is_some_and(|e| e.active.get(&child) == Some(&token));
-                let revoked_ok = entry.is_some_and(|e| e.revoked.contains(&(child, token)));
-                if !active_ok && !revoked_ok {
-                    return Err(BadMessageReason::FrameSink(
-                        InvalidFrameSinkMsg::EmbedsSurface,
-                    ));
-                }
-            }
-        }
-        Ok(SinkDecision::Forward)
+        entry.active.clear();
+        let epoch = entry.next_epoch()?;
+        self.tell(SinkGrant::RevokeAllEmbeds { parent, epoch });
+        Ok(())
     }
 }
 
-/// Shared IO-thread view of a renderer process's owned sinks and authorized
-/// embedded child surfaces.
-pub(crate) type ViewSinks = Arc<Mutex<SinkAuth>>;
-
-/// Validates a renderer's `ToSink` message before forwarding to Viz: first
-/// validates the `CompositorFrameSinkMsg` payload, then verifies the named
-/// `FrameSinkId` was granted to this renderer (returning `Ok(None)` to drop
-/// in-flight messages for a recently retired sink) and every embedded
-/// `Material::Surface` matches an authorized (or recently revoked in-flight)
-/// `(child_sink, embed_token)` pair.
-fn check_frame_sink(
-    view_sinks: &ViewSinks,
-    to_sink: ToSink,
-) -> Result<Option<(FrameSinkId, CompositorFrameSinkMsg)>, BadMessageReason> {
-    to_sink
-        .msg
-        .check(true)
-        .map_err(BadMessageReason::FrameSink)?;
-    match view_sinks
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .validate_message(to_sink.frame_sink_id, &to_sink.msg)?
-    {
-        SinkDecision::Forward => Ok(Some((to_sink.frame_sink_id, to_sink.msg))),
-        SinkDecision::DropRetired => Ok(None),
+impl Drop for GrantedSinks {
+    /// The browser let go of the process (its host is gone): Viz lets go
+    /// of what it was let do once its channel is over too, as what it sent
+    /// before may still be on its way.
+    fn drop(&mut self) {
+        self.tell(SinkGrant::HostGone);
     }
+}
+
+/// A renderer process's message to its sink, as the browser's IO thread
+/// reads it: checked can be right (`CompositorFrameSinkMsg::check`, as
+/// Chromium's mojo traits check a frame as it is read), then on to Viz,
+/// which checks it is for a sink of the process's own and embeds only
+/// what the browser let it ([`SinkGrant`]).
+fn check_frame_sink(to_sink: &ToSink) -> Result<(), BadMessageReason> {
+    to_sink.msg.check(true).map_err(BadMessageReason::FrameSink)
 }
 
 /// The browser's IO thread for its child processes (`BrowserThread::IO`):
@@ -372,11 +291,11 @@ pub(crate) fn io_thread() -> Option<&'static LoopHandle<Channel>> {
 
 /// The IO thread's side of a renderer process's channel: what it sends
 /// the browser goes to the object that checks it, and what it sends Viz
-/// is validated against the sinks granted to this renderer.
+/// is checked can be right and goes on to Viz as the process's.
 struct ChannelHost {
     /// None once the channel is over.
     host: Option<IoThreadHost>,
-    view_sinks: ViewSinks,
+    process: ChildProcessId,
     viz: VizSender,
 }
 
@@ -398,14 +317,10 @@ impl Handler<Channel> for ChannelHost {
                 let _span = trace_event::trace_event!("Receive", message = %Named(&to_sink.msg));
                 // Checked here, as it is read, as Chromium's mojo traits
                 // check a frame: what can't be right is the renderer's bad
-                // message, and Viz never has it. Embedded child surfaces must
-                // match an authorized `(child_sink, embed_token)` pair.
-                match check_frame_sink(&self.view_sinks, to_sink) {
-                    Ok(Some((frame_sink_id, msg))) => relay_to_viz(&self.viz, frame_sink_id, msg),
-                    Ok(None) => {
-                        // In-flight frame for a retired local root sink: drop
-                        // silently without forwarding to Viz.
-                    }
+                // message, and Viz never has it. Whose sink it is, and what
+                // it may embed, Viz checks.
+                match check_frame_sink(&to_sink) {
+                    Ok(()) => relay_to_viz(&self.viz, self.process, to_sink),
                     Err(reason) => {
                         tracing::warn!(?reason, "a renderer's message to Viz was refused");
                         if let Some(host) = &self.host {
@@ -422,6 +337,13 @@ impl Handler<Channel> for ChannelHost {
     fn gone(&mut self, gone: Gone) {
         tracing::debug!(?gone, "a renderer's channel is over");
         if let Some(host) = self.host.take() {
+            // After the last of its messages for Viz, on the same way.
+            if let Err(error) = self
+                .viz
+                .send(VizMsg::Grant(self.process, SinkGrant::ChannelGone))
+            {
+                tracing::debug!(?error, "a renderer's channel over after Viz went");
+            }
             match gone {
                 // Over for what the renderer sent: a bad message as any
                 // other, which the tab ends the renderer for (it may well
@@ -456,10 +378,11 @@ impl Handler<Channel> for ChannelHost {
 /// renderer sends the browser is then a bad message while Viz is a process
 /// of its own. With Viz threads of the browser's process, the message is
 /// moved, as it always will be.
-fn relay_to_viz(viz: &VizSender, frame_sink_id: FrameSinkId, msg: CompositorFrameSinkMsg) {
+fn relay_to_viz(viz: &VizSender, process: ChildProcessId, to_sink: ToSink) {
     let _span = trace_event::trace_event!("RelayToViz");
+    let ToSink { frame_sink_id, msg } = to_sink;
     // Viz gone: the browser is ending, and hears it from Viz's host.
-    if let Err(error) = viz.send(VizMsg::FrameSink(frame_sink_id, msg)) {
+    if let Err(error) = viz.send(VizMsg::FrameSinkFrom(process, frame_sink_id, msg)) {
         tracing::debug!(
             ?error,
             ?frame_sink_id,
@@ -879,8 +802,8 @@ pub struct RenderProcessHost {
     /// so UI-thread `SharedWorker` termination can abort worker sockets
     /// without waiting for an IPC round-trip.
     websockets: crate::websocket::WebSockets,
-    /// The `FrameSinkId`s granted to this renderer process (`Process` mode).
-    view_sinks: Option<ViewSinks>,
+    /// What its sinks may do, as Viz was told (`Process` mode).
+    granted_sinks: Option<GrantedSinks>,
     /// The site of the documents it holds, from the first one with one
     /// that committed in it (Chromium's `SiteInstance`'s `SiteInfo`, which
     /// its process is locked to): none before. A navigation to another
@@ -2344,7 +2267,7 @@ impl RenderProcessHost {
             }
         };
         let mut detached = None;
-        let mut view_sinks = None;
+        let mut granted_sinks = None;
         let (to_renderer, to_compositor, renderer_thread, io_thread, terminator, child) =
             match launcher {
                 RendererLauncher::InProcess(script_engine) => {
@@ -2430,16 +2353,16 @@ impl RenderProcessHost {
                     );
                     let pender_set = link.set_pender(pender);
                     debug_assert!(pender_set, "a new channel has no pender");
-                    let sinks: ViewSinks = Arc::new(Mutex::new(SinkAuth::default()));
+                    let process = RendererId(renderer_id).child_process_id();
+                    granted_sinks = Some(GrantedSinks::new(viz.clone(), process));
                     io.serve(
                         endpoint,
                         ChannelHost {
                             host: Some(host(to_renderer.clone())),
-                            view_sinks: sinks.clone(),
+                            process,
                             viz,
                         },
                     );
-                    view_sinks = Some(sinks);
                     let to_compositor = CompositorSender::over(link.clone());
                     (
                         to_renderer,
@@ -2483,7 +2406,7 @@ impl RenderProcessHost {
             names,
             loads,
             websockets,
-            view_sinks,
+            granted_sinks,
             site_info: None,
             script_engine: None,
             responsiveness: Responsiveness::default(),
@@ -2498,7 +2421,7 @@ impl RenderProcessHost {
     /// Grants `init.frame_sink_id` to this renderer process, sends
     /// `RendererMsg::CreateLocalRoot`, and returns a [`RendererHandle`] bound
     /// to `init.local_root`.
-    pub fn create_local_root(&self, init: LocalRootInit) -> RendererHandle {
+    pub fn create_local_root(&mut self, init: LocalRootInit) -> RendererHandle {
         #[cfg(test)]
         notify_create_local_root_for_testing(&init);
         let handle = self.add_local_root_sink(init.local_root, init.frame_sink_id);
@@ -2527,40 +2450,35 @@ impl RenderProcessHost {
     /// `CreateNewWindow`), returning a [`RendererHandle`] bound to `local_root`
     /// without sending `CreateLocalRoot`.
     pub(crate) fn add_local_root_sink(
-        &self,
+        &mut self,
         local_root: LocalFrameToken,
         frame_sink_id: FrameSinkId,
     ) -> RendererHandle {
-        if let Some(view_sinks) = &self.view_sinks {
-            view_sinks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .add_local_root_sink(local_root, frame_sink_id);
+        if let Some(granted) = &mut self.granted_sinks {
+            granted.add_local_root_sink(local_root, frame_sink_id);
         }
         self.handle_for(local_root)
     }
 
-    /// Retires the `FrameSinkId` owned by `local_root` so the IO thread stops
-    /// forwarding frames for it to Viz immediately, keeping it in
-    /// `retired_owned` until `AckFrameLifecycleEpoch(epoch)` reclaims it.
-    pub(crate) fn retire_local_root_sink(&self, local_root: LocalFrameToken, epoch: Option<u64>) {
-        if let Some(view_sinks) = &self.view_sinks {
-            view_sinks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retire_local_root_sink(local_root, epoch);
+    /// Retires the `FrameSinkId` owned by `local_root`: Viz drops what the
+    /// renderer sent for it before it heard, till the renderer acknowledges
+    /// `epoch` (`AckFrameLifecycleEpoch`), and takes nothing more for it.
+    pub(crate) fn retire_local_root_sink(
+        &mut self,
+        local_root: LocalFrameToken,
+        epoch: Option<u64>,
+    ) {
+        if let Some(granted) = &mut self.granted_sinks {
+            granted.retire_local_root_sink(local_root, epoch);
         }
     }
 
-    /// Reclaims `SinkAuth::retired_owned` entries retired at or before `epoch`
-    /// once the renderer acknowledges `DestroyLocalRoot` after compositor
-    /// shutdown.
+    /// Lets Viz forget the sinks retired at or before `epoch`, once the
+    /// renderer has acknowledged `DestroyLocalRoot` after shutting down
+    /// its compositor.
     pub(crate) fn ack_retired_sinks(&self, epoch: u64) {
-        if let Some(view_sinks) = &self.view_sinks {
-            view_sinks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ack_retired_owned(epoch);
+        if let Some(granted) = &self.granted_sinks {
+            granted.tell(SinkGrant::AckRetired(epoch));
         }
     }
 
@@ -2568,45 +2486,37 @@ impl RenderProcessHost {
     /// `token` in its `CompositorFrame`s, returning the parent sink's latest
     /// `embed_epoch` barrier to send to the parent renderer.
     pub(crate) fn grant_embed(
-        &self,
+        &mut self,
         parent: FrameSinkId,
         child: FrameSinkId,
         token: EmbedToken,
-    ) -> Result<u64, protocol::retirement::RetiredOverflow> {
-        match &self.view_sinks {
-            Some(view_sinks) => view_sinks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .grant_embed(parent, child, token),
+    ) -> Result<u64, EpochsExhausted> {
+        match &mut self.granted_sinks {
+            Some(granted) => granted.grant_embed(parent, child, token),
             None => Ok(0),
         }
     }
 
-    /// Revokes `parent`'s authorization to embed `child`, retaining the old
-    /// `(child, token)` in `revoked` until `parent` submits a frame carrying
-    /// the returned `embed_epoch` barrier so asynchronous teardown (or scrolling
+    /// Revokes `parent`'s authorization to embed `child`, which Viz keeps
+    /// letting `parent`'s frames embed until one carries the returned
+    /// `embed_epoch` barrier, so asynchronous teardown (or scrolling
     /// off-screen and back) never false-kills `parent`.
     pub(crate) fn revoke_embed(
-        &self,
+        &mut self,
         parent: FrameSinkId,
         child: FrameSinkId,
-    ) -> Result<Option<u64>, protocol::retirement::RetiredOverflow> {
-        match &self.view_sinks {
-            Some(view_sinks) => view_sinks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .revoke_embed(parent, child),
+    ) -> Result<Option<u64>, EpochsExhausted> {
+        match &mut self.granted_sinks {
+            Some(granted) => granted.revoke_embed(parent, child),
             None => Ok(None),
         }
     }
 
     /// Revokes every active child surface authorization held by `parent`.
-    pub(crate) fn revoke_all_embeds(&self, parent: FrameSinkId) {
-        if let Some(view_sinks) = &self.view_sinks {
-            view_sinks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .revoke_all_embeds(parent);
+    pub(crate) fn revoke_all_embeds(&mut self, parent: FrameSinkId) -> Result<(), EpochsExhausted> {
+        match &mut self.granted_sinks {
+            Some(granted) => granted.revoke_all_embeds(parent),
+            None => Ok(()),
         }
     }
 
@@ -11388,100 +11298,36 @@ pub(crate) mod tests {
         assert!(forwarded.try_recv().is_err());
     }
 
+    /// What the IO thread reads of a renderer's for Viz that can't be right
+    /// whatever Viz holds is refused there; whose sink it is, and what it
+    /// may embed, isn't looked at: Viz checks that.
     #[test]
-    fn check_frame_sink_accepts_granted_sinks_and_refuses_unknown_or_bad_messages() {
-        let granted = FrameSinkId {
-            client_id: 2,
-            sink_id: 1,
+    fn what_cant_be_right_is_refused_as_it_is_read() {
+        use protocol::viz::{
+            CompositorFrame, CompositorFrameMetadata, CompositorFrameSinkMsg, CompositorRenderPass,
+            DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, DrawQuad, HitTestFlags, HitTestRegion,
+            HitTestRegionList, InvalidFrameSinkMsg, LocalSurfaceId,
+            MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, MAX_HIT_TEST_REGIONS,
+            Material, RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
         };
-        let unknown = FrameSinkId {
+        // A sink no one granted: not this check's to refuse.
+        let sink = FrameSinkId {
             client_id: 2,
             sink_id: 9,
         };
-        let mut auth = SinkAuth::default();
-        auth.add_owned(granted);
-        let sinks: ViewSinks = Arc::new(Mutex::new(auth));
-
-        let ok = check_frame_sink(
-            &sinks,
-            ToSink {
-                frame_sink_id: granted,
-                msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+        let surface = SurfaceId {
+            frame_sink_id: FrameSinkId {
+                client_id: 3,
+                sink_id: 1,
             },
-        );
-        assert!(matches!(
-            ok,
-            Ok(Some((sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true)))) if sink == granted
-        ));
-
-        let ungranted = check_frame_sink(
-            &sinks,
-            ToSink {
-                frame_sink_id: unknown,
-                msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+            local_surface_id: LocalSurfaceId {
+                parent_sequence_number: 1,
+                child_sequence_number: 0,
+                embed_token: EmbedToken([0xAA; 16]),
             },
-        );
-        assert_eq!(ungranted.err(), Some(BadMessageReason::UnknownFrameSink));
-
-        // Payload validation runs even on a granted sink (mismatched pixel
-        // length for a shared image is invalid).
-        let bad_payload = check_frame_sink(
-            &sinks,
-            ToSink {
-                frame_sink_id: granted,
-                msg: CompositorFrameSinkMsg::CreateSharedImage {
-                    mailbox: protocol::viz::Mailbox(1),
-                    size: gfx::Size::new(2, 2),
-                    pixels: protocol::RegionBuffer::from(bytes::Bytes::from(vec![0; 15])),
-                },
-            },
-        );
-        assert!(matches!(bad_payload, Err(BadMessageReason::FrameSink(_))));
-    }
-
-    #[test]
-    fn sink_auth_enforces_embed_token_and_prunes_revoked_after_clean_frame() {
-        use protocol::viz::{
-            CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
-            LocalSurfaceId, Material, RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
         };
-
-        let parent = FrameSinkId {
-            client_id: 2,
-            sink_id: 1,
-        };
-        let child = FrameSinkId {
-            client_id: 3,
-            sink_id: 1,
-        };
-        let other_child = FrameSinkId {
-            client_id: 4,
-            sink_id: 1,
-        };
-        let token_a = EmbedToken([0xAA; 16]);
-        let token_b = EmbedToken([0xBB; 16]);
-        let forged_token = EmbedToken([0xFF; 16]);
-
-        let frame_with = |embedded: Option<(FrameSinkId, EmbedToken)>,
-                          embed_epoch: u64|
-         -> CompositorFrameSinkMsg {
+        let frame = |deps: Vec<SurfaceId>, deadline: u32, regions: Vec<HitTestRegion>| {
             let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
-            let material = match embedded {
-                Some((sink, token)) => Material::Surface {
-                    surface_range: SurfaceRange::single(SurfaceId {
-                        frame_sink_id: sink,
-                        local_surface_id: LocalSurfaceId {
-                            parent_sequence_number: 1,
-                            child_sequence_number: 0,
-                            embed_token: token,
-                        },
-                    }),
-                    default_background_color: gfx::Color::TRANSPARENT,
-                },
-                None => Material::SolidColor {
-                    color: gfx::Color::WHITE,
-                },
-            };
             CompositorFrameSinkMsg::SubmitCompositorFrame {
                 local_surface_id: LocalSurfaceId::default(),
                 frame: CompositorFrame {
@@ -11489,7 +11335,8 @@ pub(crate) mod tests {
                         device_scale_factor: 1.0,
                         frame_token: 1,
                         root_background_color: gfx::Color::WHITE,
-                        embed_epoch,
+                        activation_dependencies: deps,
+                        deadline_in_frames: deadline,
                         ..Default::default()
                     },
                     resource_list: Vec::new(),
@@ -11504,267 +11351,9 @@ pub(crate) mod tests {
                         quad_list: vec![DrawQuad {
                             rect: area,
                             shared_quad_state: 0,
-                            material,
-                        }],
-                    }],
-                    hit_test: None,
-                },
-            }
-        };
-
-        let mut auth = SinkAuth::default();
-        auth.add_owned(parent);
-        let sinks: ViewSinks = Arc::new(Mutex::new(auth));
-
-        // Never-authorized surface is rejected immediately.
-        let denied = check_frame_sink(
-            &sinks,
-            ToSink {
-                frame_sink_id: parent,
-                msg: frame_with(Some((child, token_a)), 0),
-            },
-        );
-        assert_eq!(
-            denied.err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-
-        // Authorizing (child, token_a) permits exact match only.
-        assert_eq!(
-            sinks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .grant_embed(parent, child, token_a),
-            Ok(0)
-        );
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_a)), 0),
-                }
-            )
-            .is_ok()
-        );
-        // Wrong EmbedToken for authorized child is rejected.
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((child, forged_token)), 0),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-        // Wrong child sink with authorized token is rejected.
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((other_child, token_a)), 0),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-
-        // Rotating token_a -> token_b keeps token_a in `revoked` until the
-        // parent acknowledges `epoch_rot` via `CompositorFrameMetadata.embed_epoch`.
-        let epoch_rot = sinks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .grant_embed(parent, child, token_b)
-            .unwrap();
-        assert_eq!(epoch_rot, 1);
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_a)), 0),
-                }
-            )
-            .is_ok(),
-            "in-flight frame with just-rotated token must not false-kill parent"
-        );
-        // Scrolling the iframe off-screen (frames with no child surface) while
-        // still at embed_epoch 0 must NOT prematurely prune token_a.
-        for _ in 0..5 {
-            assert!(
-                check_frame_sink(
-                    &sinks,
-                    ToSink {
-                        frame_sink_id: parent,
-                        msg: frame_with(None, 0),
-                    }
-                )
-                .is_ok()
-            );
-        }
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_a)), 0),
-                }
-            )
-            .is_ok(),
-            "scrolling off-screen and back before embed_epoch ack must stay valid"
-        );
-        // Once the parent acks `epoch_rot`, token_b works and token_a is reclaimed.
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_b)), epoch_rot),
-                }
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_a)), epoch_rot),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-
-        // Revoking child allows in-flight frames at `epoch_rot` (even across
-        // off-screen frames) until the parent acks `epoch_rev`.
-        let epoch_rev = sinks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .revoke_embed(parent, child)
-            .unwrap()
-            .unwrap();
-        assert_eq!(epoch_rev, 2);
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(None, epoch_rot),
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_b)), epoch_rot),
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(None, epoch_rev),
-                }
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(Some((child, token_b)), epoch_rev),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-
-        // Forged future embed_epoch is rejected as a bad message.
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with(None, epoch_rev + 1),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-    }
-
-    #[test]
-    fn sink_auth_validates_hit_test_region_surfaces_and_limits() {
-        use protocol::viz::{
-            CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, HitTestFlags,
-            HitTestRegion, HitTestRegionList, LocalSurfaceId, MAX_HIT_TEST_REGIONS, Material,
-            RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
-        };
-
-        let parent = FrameSinkId {
-            client_id: 7,
-            sink_id: 1,
-        };
-        let child = FrameSinkId {
-            client_id: 8,
-            sink_id: 1,
-        };
-        let spoofed = FrameSinkId {
-            client_id: 99,
-            sink_id: 1,
-        };
-        let token_a = EmbedToken([0x41; 16]);
-        let wrong_token = EmbedToken([0x99; 16]);
-
-        let frame_with_hit_test = |regions: Vec<HitTestRegion>, embed_epoch: u64| {
-            let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
-            CompositorFrameSinkMsg::SubmitCompositorFrame {
-                local_surface_id: LocalSurfaceId::default(),
-                frame: CompositorFrame {
-                    metadata: CompositorFrameMetadata {
-                        device_scale_factor: 1.0,
-                        frame_token: 1,
-                        root_background_color: gfx::Color::WHITE,
-                        embed_epoch,
-                        ..Default::default()
-                    },
-                    resource_list: Vec::new(),
-                    render_pass_list: vec![CompositorRenderPass {
-                        filters: Vec::new(),
-                        backdrop_filters: Vec::new(),
-                        backdrop_filter_bounds: None,
-                        id: RenderPassId(1),
-                        output_rect: area,
-                        damage_rect: area,
-                        shared_quad_state_list: vec![SharedQuadState::default()],
-                        quad_list: vec![DrawQuad {
-                            rect: area,
-                            shared_quad_state: 0,
-                            material: Material::SolidColor {
-                                color: gfx::Color::WHITE,
+                            material: Material::Surface {
+                                surface_range: SurfaceRange::single(surface),
+                                default_background_color: gfx::Color::TRANSPARENT,
                             },
                         }],
                     }],
@@ -11776,334 +11365,182 @@ pub(crate) mod tests {
                 },
             }
         };
-        let region_for = |sink: FrameSinkId, token: EmbedToken| HitTestRegion {
-            surface_range: SurfaceRange::single(SurfaceId {
-                frame_sink_id: sink,
-                local_surface_id: LocalSurfaceId {
-                    parent_sequence_number: 1,
-                    child_sequence_number: 0,
-                    embed_token: token,
-                },
-            }),
+        let region = HitTestRegion {
+            surface_range: SurfaceRange::single(surface),
             flags: HitTestFlags::CHILD_SURFACE,
             rect: gfx::RectF::new(0.0, 0.0, 50.0, 50.0),
             transform: gfx::Transform::IDENTITY,
             sorting_context_id: 0,
         };
-
-        let mut auth = SinkAuth::default();
-        auth.add_owned(parent);
-        let _ = auth.grant_embed(parent, child, token_a).unwrap();
-        let sinks: ViewSinks = Arc::new(Mutex::new(auth));
-
-        // Authorized hit-test region without a Material::Surface (e.g. opacity: 0) succeeds.
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(child, token_a)], 0),
-                }
-            )
-            .is_ok()
-        );
-
-        // Unauthorized child FrameSinkId in hit_test is rejected with BadMessage.
+        let checked = |msg| {
+            check_frame_sink(&ToSink {
+                frame_sink_id: sink,
+                msg,
+            })
+        };
+        let default_deadline = DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES;
         assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(spoofed, token_a)], 0),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
+            checked(CompositorFrameSinkMsg::SetNeedsBeginFrame(true)),
+            Ok(())
+        );
+        assert_eq!(
+            checked(frame(vec![surface], default_deadline, vec![region])),
+            Ok(())
+        );
+        assert_eq!(
+            checked(CompositorFrameSinkMsg::CreateSharedImage {
+                mailbox: protocol::viz::Mailbox(1),
+                size: gfx::Size::new(2, 2),
+                pixels: protocol::RegionBuffer::from(bytes::Bytes::from(vec![0; 15])),
+            }),
+            Err(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::SharedImagePixels
             ))
         );
-
-        // Wrong EmbedToken in hit_test is rejected with BadMessage.
         assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(child, wrong_token)], 0),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-
-        // Oversized hit_test list is rejected before reaching Viz.
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_hit_test(
-                        vec![region_for(child, token_a); MAX_HIT_TEST_REGIONS + 1],
-                        0,
-                    ),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
+            checked(frame(
+                Vec::new(),
+                default_deadline,
+                vec![region; MAX_HIT_TEST_REGIONS + 1]
+            )),
+            Err(BadMessageReason::FrameSink(
                 InvalidFrameSinkMsg::HitTestRegions
             ))
         );
-
-        // Revoked child stays permitted for in-flight hit_test frames until acked.
-        let epoch_rev = sinks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .revoke_embed(parent, child)
-            .unwrap()
-            .unwrap();
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(child, token_a)], 0),
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_hit_test(Vec::new(), epoch_rev),
-                }
-            )
-            .is_ok()
+        assert_eq!(
+            checked(frame(
+                vec![surface; MAX_ACTIVATION_DEPENDENCIES + 1],
+                default_deadline,
+                Vec::new()
+            )),
+            Err(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::InvalidActivationSync
+            ))
         );
         assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_hit_test(vec![region_for(child, token_a)], epoch_rev),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
+            checked(frame(
+                vec![surface],
+                MAX_ACTIVATION_DEADLINE_IN_FRAMES + 1,
+                Vec::new()
+            )),
+            Err(BadMessageReason::FrameSink(
+                InvalidFrameSinkMsg::InvalidActivationSync
             ))
         );
     }
 
+    /// The browser tells Viz what a renderer process's sinks may do as it
+    /// changes, and numbers the revocations of what one may embed, one
+    /// after another for each sink, as Viz takes them: another token of a
+    /// child's, the child's taken away, or all of them; letting a sink
+    /// embed what it may already numbers nothing, nor does taking away
+    /// what it may not. A sink retired goes with what it could embed.
     #[test]
-    fn sink_auth_validates_activation_dependencies_and_limits() {
-        use protocol::viz::{
-            CompositorFrame, CompositorFrameMetadata, CompositorRenderPass,
-            DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, DrawQuad, LocalSurfaceId,
-            MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, Material, RenderPassId,
-            SharedQuadState, SurfaceId,
+    fn the_browser_numbers_what_it_tells_viz_a_process_s_sinks_may_embed() {
+        let process = ChildProcessId(4);
+        let (viz, told) = crossbeam_channel::unbounded();
+        let mut granted = GrantedSinks::new(VizSender::from(viz), process);
+        let told = || -> Vec<SinkGrant> {
+            told.try_iter()
+                .map(|msg| match msg {
+                    VizMsg::Grant(p, grant) if p == process => grant,
+                    msg => panic!("not a grant of the process's: {msg:?}"),
+                })
+                .collect()
         };
-
+        let root = LocalFrameToken([0x11; 16]);
         let parent = FrameSinkId {
-            client_id: 11,
+            client_id: 5,
             sink_id: 1,
         };
         let child = FrameSinkId {
-            client_id: 12,
+            client_id: 6,
             sink_id: 1,
         };
-        let spoofed = FrameSinkId {
-            client_id: 88,
+        let other = FrameSinkId {
+            client_id: 7,
             sink_id: 1,
         };
-        let token_a = EmbedToken([0x51; 16]);
-        let wrong_token = EmbedToken([0x52; 16]);
+        let (a, b) = (EmbedToken([0xAA; 16]), EmbedToken([0xBB; 16]));
+        granted.add_local_root_sink(root, parent);
+        assert_eq!(told(), [SinkGrant::Own(parent)]);
 
-        let dep_for = |sink: FrameSinkId, token: EmbedToken| SurfaceId {
-            frame_sink_id: sink,
-            local_surface_id: LocalSurfaceId {
-                parent_sequence_number: 2,
-                child_sequence_number: 0,
-                embed_token: token,
-            },
+        assert_eq!(granted.grant_embed(parent, child, a), Ok(0));
+        assert_eq!(granted.grant_embed(parent, child, a), Ok(0), "again");
+        assert_eq!(
+            granted.grant_embed(parent, child, b),
+            Ok(1),
+            "another token"
+        );
+        assert_eq!(
+            granted.grant_embed(parent, other, a),
+            Ok(1),
+            "another child"
+        );
+        let embed = |child, token, epoch| SinkGrant::Embed {
+            parent,
+            child,
+            token,
+            epoch,
         };
-        let frame_with_deps = |deps: Vec<SurfaceId>, deadline: u32, embed_epoch: u64| {
-            let area = gfx::RectF::new(0.0, 0.0, 100.0, 100.0);
-            CompositorFrameSinkMsg::SubmitCompositorFrame {
-                local_surface_id: LocalSurfaceId::default(),
-                frame: CompositorFrame {
-                    metadata: CompositorFrameMetadata {
-                        device_scale_factor: 1.0,
-                        frame_token: 1,
-                        root_background_color: gfx::Color::WHITE,
-                        activation_dependencies: deps,
-                        deadline_in_frames: deadline,
-                        embed_epoch,
-                        ..Default::default()
-                    },
-                    resource_list: Vec::new(),
-                    render_pass_list: vec![CompositorRenderPass {
-                        filters: Vec::new(),
-                        backdrop_filters: Vec::new(),
-                        backdrop_filter_bounds: None,
-                        id: RenderPassId(1),
-                        output_rect: area,
-                        damage_rect: area,
-                        shared_quad_state_list: vec![SharedQuadState::default()],
-                        quad_list: vec![DrawQuad {
-                            rect: area,
-                            shared_quad_state: 0,
-                            material: Material::SolidColor {
-                                color: gfx::Color::WHITE,
-                            },
-                        }],
-                    }],
-                    hit_test: None,
-                },
-            }
-        };
-
-        let mut auth = SinkAuth::default();
-        auth.add_owned(parent);
-        let _ = auth.grant_embed(parent, child, token_a).unwrap();
-        let sinks: ViewSinks = Arc::new(Mutex::new(auth));
-
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_deps(
-                        vec![dep_for(child, token_a)],
-                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
-                        0,
-                    ),
-                }
-            )
-            .is_ok()
-        );
-        // Spoofed sink or wrong EmbedToken in activation_dependencies is rejected.
         assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_deps(
-                        vec![dep_for(spoofed, token_a)],
-                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
-                        0,
-                    ),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_deps(
-                        vec![dep_for(child, wrong_token)],
-                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
-                        0,
-                    ),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
-        );
-        // Protocol caps are enforced before SinkAuth.
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_deps(
-                        vec![dep_for(child, token_a); MAX_ACTIVATION_DEPENDENCIES + 1],
-                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
-                        0,
-                    ),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::InvalidActivationSync
-            ))
-        );
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_deps(
-                        vec![dep_for(child, token_a)],
-                        MAX_ACTIVATION_DEADLINE_IN_FRAMES + 1,
-                        0,
-                    ),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::InvalidActivationSync
-            ))
+            told(),
+            [
+                embed(child, a, 0),
+                embed(child, a, 0),
+                embed(child, b, 1),
+                embed(other, a, 1)
+            ]
         );
 
-        // Revoked child stays permitted for in-flight dependency frames until acked.
-        let epoch_rev = sinks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .revoke_embed(parent, child)
+        assert_eq!(granted.revoke_embed(parent, child), Ok(Some(2)));
+        assert_eq!(granted.revoke_embed(parent, child), Ok(None), "again");
+        assert_eq!(
+            granted.revoke_embed(other, child),
+            Ok(None),
+            "no such parent"
+        );
+        assert_eq!(
+            told(),
+            [SinkGrant::RevokeEmbed {
+                parent,
+                child,
+                epoch: 2
+            }]
+        );
+        assert_eq!(granted.revoke_all_embeds(parent), Ok(()));
+        assert_eq!(granted.revoke_all_embeds(parent), Ok(()), "none left");
+        assert_eq!(granted.revoke_all_embeds(other), Ok(()), "no such parent");
+        assert_eq!(told(), [SinkGrant::RevokeAllEmbeds { parent, epoch: 3 }]);
+        assert_eq!(granted.grant_embed(parent, child, a), Ok(3));
+        let _ = told();
+
+        // The numbers run out after `u64::MAX`: not one is given again.
+        granted.embeds.get_mut(&parent).unwrap().epoch = u64::MAX;
+        assert_eq!(granted.grant_embed(parent, child, b), Err(EpochsExhausted));
+        assert_eq!(granted.revoke_embed(parent, child), Err(EpochsExhausted));
+        granted
+            .embeds
+            .get_mut(&parent)
             .unwrap()
-            .unwrap();
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_deps(
-                        vec![dep_for(child, token_a)],
-                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
-                        0,
-                    ),
-                }
-            )
-            .is_ok()
-        );
-        assert!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_deps(Vec::new(), 0, epoch_rev),
-                }
-            )
-            .is_ok()
-        );
+            .active
+            .insert(child, a);
+        assert_eq!(granted.revoke_all_embeds(parent), Err(EpochsExhausted));
+        assert_eq!(told(), []);
+
+        granted.retire_local_root_sink(root, Some(9));
+        granted.retire_local_root_sink(root, Some(10));
         assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: parent,
-                    msg: frame_with_deps(
-                        vec![dep_for(child, token_a)],
-                        DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES,
-                        epoch_rev,
-                    ),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::FrameSink(
-                InvalidFrameSinkMsg::EmbedsSurface
-            ))
+            told(),
+            [SinkGrant::Retire {
+                sink: parent,
+                epoch: Some(9)
+            }],
+            "once"
         );
+        assert!(granted.embeds.is_empty());
+        drop(granted);
+        assert_eq!(told(), [SinkGrant::HostGone]);
     }
 
     #[test]
@@ -12414,114 +11851,6 @@ pub(crate) mod tests {
             }
             other => panic!("expected forwarded DidCommitSameDocumentNavigation, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn sink_auth_retires_owned_sink_drops_inflight_and_rejects_post_ack() {
-        let root_a = LocalFrameToken([0x11; 16]);
-        let root_b = LocalFrameToken([0x22; 16]);
-        let sink_a = FrameSinkId {
-            client_id: 3,
-            sink_id: 1,
-        };
-        let sink_b = FrameSinkId {
-            client_id: 3,
-            sink_id: 2,
-        };
-        let mut auth = SinkAuth::default();
-        auth.add_local_root_sink(root_a, sink_a);
-        auth.add_local_root_sink(root_b, sink_b);
-        let sinks: ViewSinks = Arc::new(Mutex::new(auth));
-
-        // Active sinks forward to Viz.
-        assert!(matches!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: sink_a,
-                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
-                }
-            ),
-            Ok(Some((sink, _))) if sink == sink_a
-        ));
-
-        // Retiring root_a at epoch 1 drops in-flight frames silently (never
-        // forwarding to Viz, never bad-messaging) while keeping root_b active.
-        sinks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retire_local_root_sink(root_a, Some(1));
-        assert!(matches!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: sink_a,
-                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
-                }
-            ),
-            Ok(None)
-        ));
-        assert!(matches!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: sink_b,
-                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
-                }
-            ),
-            Ok(Some((sink, _))) if sink == sink_b
-        ));
-        // Malformed payloads are still rejected even for a retired sink.
-        assert!(matches!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: sink_a,
-                    msg: CompositorFrameSinkMsg::CreateSharedImage {
-                        mailbox: protocol::viz::Mailbox(1),
-                        size: gfx::Size::new(2, 2),
-                        pixels: protocol::RegionBuffer::from(bytes::Bytes::from(vec![0; 1])),
-                    },
-                }
-            ),
-            Err(BadMessageReason::FrameSink(_))
-        ));
-
-        // Once AckFrameLifecycleEpoch(1) arrives, sink_a is reclaimed and any
-        // further message naming it triggers BadMessageReason::UnknownFrameSink.
-        sinks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ack_retired_owned(1);
-        assert_eq!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: sink_a,
-                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
-                }
-            )
-            .err(),
-            Some(BadMessageReason::UnknownFrameSink)
-        );
-
-        // Process-teardown retirement (epoch = None, e.g. last root leaving or
-        // entering fallback_sink) immediately stops forwarding to Viz without
-        // false-killing in-flight frames.
-        sinks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retire_local_root_sink(root_b, None);
-        assert!(matches!(
-            check_frame_sink(
-                &sinks,
-                ToSink {
-                    frame_sink_id: sink_b,
-                    msg: CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
-                }
-            ),
-            Ok(None)
-        ));
     }
 
     #[test]

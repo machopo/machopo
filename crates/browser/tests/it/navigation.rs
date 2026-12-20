@@ -48,6 +48,36 @@ pub(crate) fn viz_tells_the_browser(host: &Weak<Sender<ContentsEvent>>, msg: Viz
     }
 }
 
+/// Viz's queue as a test that plays Viz has it: what renderer processes
+/// send their sinks is checked as Viz checks it (`viz::SinkGrants`), on a
+/// thread of its own and in the order it was sent; what is taken comes
+/// out of the queue returned, as the sink's (`VizMsg::FrameSink`), and what
+/// Viz would tell the browser of a message refused goes to `told`.
+pub(crate) fn checked_by_viz(
+    sent: Receiver<VizMsg>,
+    told: impl Fn(VizHostMsg) + Send + 'static,
+) -> Receiver<VizMsg> {
+    let (taken_tx, taken) = unbounded();
+    std::thread::Builder::new()
+        .name("CheckingViz".into())
+        .spawn(move || {
+            let mut grants = viz::SinkGrants::default();
+            for msg in sent {
+                match grants.check(msg) {
+                    viz::Checked::Take(msg) => {
+                        if taken_tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                    viz::Checked::Drop => {}
+                    viz::Checked::Refuse(msg) => told(msg),
+                }
+            }
+        })
+        .expect("a thread to check Viz's messages on");
+    taken
+}
+
 impl Deref for TestTab {
     type Target = WebContents;
 
@@ -323,10 +353,18 @@ pub(crate) fn tab_with_renderer_flags(
     Receiver<VizMsg>,
     BeginFrameSource,
 ) {
-    let (viz_tx, viz_rx) = unbounded::<VizMsg>();
+    let (viz_tx, viz_sent) = unbounded::<VizMsg>();
     let (host_tx, host_rx) = unbounded();
     let host_tx = Arc::new(host_tx);
     let viz_host = Arc::downgrade(&host_tx);
+    // Only a renderer process's messages are Viz's to check: a renderer in
+    // the browser's process has its messages taken as they are sent.
+    let viz_rx = if matches!(launcher, browser::RendererLauncher::Process { .. }) {
+        let viz_host = viz_host.clone();
+        checked_by_viz(viz_sent, move |msg| viz_tells_the_browser(&viz_host, msg))
+    } else {
+        viz_sent
+    };
     let mut hosts = RenderProcessHosts::new();
     let contents = WebContents::new(
         TabId(TAB_IDS.get_next()),

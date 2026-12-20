@@ -1355,6 +1355,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
     let viz_host = host_tx.clone();
+    let viz_rx = crate::site_per_process::CheckedByViz::new(viz_rx, viz_host.clone());
     let partition = StoragePartition::new(
         &Profile::in_memory(),
         NetworkContextParams {
@@ -1394,7 +1395,7 @@ fn run_shared_worker_multi_tab_scenario(launcher: browser::RendererLauncher) {
     /// Viz, faked: `BeginFrame`s to each registered sink, and each frame's
     /// token told to the browser.
     struct FakeViz {
-        rx: Receiver<VizMsg>,
+        rx: crate::site_per_process::CheckedByViz,
         host: Sender<(Option<TabId>, ContentsEvent)>,
         begin_frames: BeginFrameSource,
         sinks: HashSet<protocol::viz::FrameSinkId>,
@@ -2061,6 +2062,7 @@ fn dedicated_worker_raf_pauses_when_hidden_and_stops_on_terminate() {
     let (viz_tx, viz_rx) = unbounded::<VizMsg>();
     let (host_tx, host_rx): (_, Receiver<(Option<TabId>, ContentsEvent)>) = unbounded();
     let viz_host = host_tx.clone();
+    let viz_rx = crate::site_per_process::CheckedByViz::new(viz_rx, viz_host.clone());
     let partition = StoragePartition::new(
         &Profile::in_memory(),
         NetworkContextParams {

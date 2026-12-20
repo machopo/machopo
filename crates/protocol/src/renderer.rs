@@ -1462,7 +1462,7 @@ pub enum RendererMsg {
     /// Advances a parent local root's embed-revocation barrier `embed_epoch`
     /// after an embedded child sink was detached or swapped back to local, so
     /// the next committed `CompositorFrame` reclaims the retired grant in
-    /// `SinkAuth`. Routed to the parent's `local_root`.
+    /// Viz. Routed to the parent's `local_root`.
     SetEmbedEpoch { embed_epoch: u64 },
     /// `CommitNavigation`: the browser has the response's head and the
     /// start of its body, and frame `frame` should show it.

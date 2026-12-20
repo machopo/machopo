@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::viz::{
     ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, DisplayMsg,
-    FrameSinkClient, FrameSinkId, MAX_SHARED_IMAGE_BYTES, Mailbox, VizInit, VizMsg,
+    FrameSinkClient, FrameSinkId, MAX_SHARED_IMAGE_BYTES, Mailbox, SinkGrant, VizInit, VizMsg,
 };
 use crate::{BoundedSharedBuffer, MaxWireLen};
 
@@ -111,9 +111,16 @@ pub enum ToGpu {
     /// A client's message to its sink, but a shared image's pixels.
     /// @boundary size=bounded(89MiB); retain=viz-surface; auth=browser
     FrameSink(FrameSinkId, CompositorFrameSinkMsg),
-    /// `CompositorFrameSinkMsg::CreateSharedImage`, from the sink.
+    /// `VizMsg::FrameSinkFrom`: a renderer process's message to its sink,
+    /// but a shared image's pixels.
+    /// @boundary size=bounded(89MiB); retain=viz-surface; auth=browser
+    FrameSinkFrom(ChildProcessId, FrameSinkId, CompositorFrameSinkMsg),
+    /// `CompositorFrameSinkMsg::CreateSharedImage`, from the sink: of a
+    /// renderer process's (`from`), which Viz checks as it checks
+    /// `FrameSinkFrom`, or of a client the browser trusts.
     /// @boundary size=bounded(256KiB); retain=viz-surface; auth=browser
     CreateSharedImage {
+        from: Option<ChildProcessId>,
         frame_sink_id: FrameSinkId,
         mailbox: Mailbox,
         size: gfx::Size,
@@ -131,6 +138,8 @@ pub enum ToGpu {
         parent: FrameSinkId,
         child: FrameSinkId,
     },
+    /// `VizMsg::Grant`: what the browser lets a renderer process do.
+    Grant(ChildProcessId, SinkGrant),
 }
 
 impl ToGpu {
@@ -138,6 +147,15 @@ impl ToGpu {
     /// which stays; `None` for a shared image whose pixels are more than a
     /// tile's, which no compositor makes, and which doesn't cross.
     pub fn from_viz_msg(msg: VizMsg) -> Option<(Self, Option<(FrameSinkId, FrameSinkClient)>)> {
+        let shared_image = |from, frame_sink_id, mailbox, size, pixels| {
+            Some(Self::CreateSharedImage {
+                from,
+                frame_sink_id,
+                mailbox,
+                size,
+                pixels: BoundedSharedBuffer::try_new(pixels).ok()?,
+            })
+        };
         Some(match msg {
             VizMsg::FrameSink(
                 frame_sink_id,
@@ -147,15 +165,24 @@ impl ToGpu {
                     pixels,
                 },
             ) => (
-                Self::CreateSharedImage {
-                    frame_sink_id,
+                shared_image(None, frame_sink_id, mailbox, size, pixels)?,
+                None,
+            ),
+            VizMsg::FrameSinkFrom(
+                from,
+                frame_sink_id,
+                CompositorFrameSinkMsg::CreateSharedImage {
                     mailbox,
                     size,
-                    pixels: BoundedSharedBuffer::try_new(pixels).ok()?,
+                    pixels,
                 },
+            ) => (
+                shared_image(Some(from), frame_sink_id, mailbox, size, pixels)?,
                 None,
             ),
             VizMsg::FrameSink(sink, msg) => (Self::FrameSink(sink, msg), None),
+            VizMsg::FrameSinkFrom(from, sink, msg) => (Self::FrameSinkFrom(from, sink, msg), None),
+            VizMsg::Grant(process, grant) => (Self::Grant(process, grant), None),
             VizMsg::Display(msg) => (Self::Display(msg), None),
             VizMsg::RegisterFrameSinkId(sink, process, client) => (
                 Self::RegisterFrameSinkId(sink, process),
@@ -177,19 +204,25 @@ impl ToGpu {
     pub fn into_viz_msg(self, client: impl FnOnce(FrameSinkId) -> FrameSinkClient) -> VizMsg {
         match self {
             Self::FrameSink(sink, msg) => VizMsg::FrameSink(sink, msg),
+            Self::FrameSinkFrom(from, sink, msg) => VizMsg::FrameSinkFrom(from, sink, msg),
             Self::CreateSharedImage {
+                from,
                 frame_sink_id,
                 mailbox,
                 size,
                 pixels,
-            } => VizMsg::FrameSink(
-                frame_sink_id,
-                CompositorFrameSinkMsg::CreateSharedImage {
+            } => {
+                let msg = CompositorFrameSinkMsg::CreateSharedImage {
                     mailbox,
                     size,
                     pixels: pixels.into_buffer().into(),
-                },
-            ),
+                };
+                match from {
+                    Some(from) => VizMsg::FrameSinkFrom(from, frame_sink_id, msg),
+                    None => VizMsg::FrameSink(frame_sink_id, msg),
+                }
+            }
+            Self::Grant(process, grant) => VizMsg::Grant(process, grant),
             Self::Display(msg) => VizMsg::Display(msg),
             Self::RegisterFrameSinkId(sink, process) => {
                 VizMsg::RegisterFrameSinkId(sink, process, client(sink))

@@ -499,9 +499,10 @@ pub struct CompositorFrameMetadata {
     /// before forcing activation (`0` activates immediately; default
     /// [`DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES`]).
     pub deadline_in_frames: u32,
-    /// Monotonic embed-revocation ack barrier echoed back to the browser's
-    /// `SinkAuth` so retired `(child_sink, embed_token)` grants are reclaimed
-    /// only after the compositor activates a frame that no longer embeds them.
+    /// Monotonic embed-revocation ack barrier, the browser's number, echoed
+    /// back to Viz so the `(child_sink, embed_token)` grants the browser
+    /// revoked are let go only after the compositor activates a frame that
+    /// no longer embeds them.
     pub embed_epoch: u64,
 }
 
@@ -777,7 +778,7 @@ const _: () = assert!(TILE_IMAGES_PER_PROCESS <= MAX_RESOURCES);
 /// `SharedImageStub` validates a shared image's pixels): the client's bad
 /// message. What depends on Viz (a shared image it no longer has after a
 /// lost device, a sink no longer registered) isn't one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum InvalidFrameSinkMsg {
     /// A frame without a render pass.
     NoRenderPass,
@@ -1018,7 +1019,7 @@ impl CompositorFrame {
 pub enum CompositorFrameSinkMsg {
     /// A frame, in answer to a `BeginFrame` (the browser's own UI submits
     /// without one).
-    /// @boundary size=bounded(89MiB); retain=viz-surface; auth=view-sinks
+    /// @boundary size=bounded(89MiB); retain=viz-surface; auth=sink-grants
     SubmitCompositorFrame {
         local_surface_id: LocalSurfaceId,
         frame: CompositorFrame,
@@ -1045,7 +1046,7 @@ pub enum CompositorFrameSinkMsg {
     /// at most ([`MAX_SHARED_IMAGE_BYTES`]): a client waits for a region
     /// rather than send them any other way, so what Viz has yet to take of
     /// a renderer's pixels is never more than the regions it was given.
-    /// @boundary size=region(256KiB); retain=viz-surface; auth=view-sinks
+    /// @boundary size=region(256KiB); retain=viz-surface; auth=sink-grants
     CreateSharedImage {
         mailbox: Mailbox,
         size: Size,
@@ -1295,11 +1296,10 @@ pub enum VizHostMsg {
     /// sees the new regions.
     /// @boundary size=bounded(676KiB); retain=none; auth=gpu-process
     AggregatedHitTestRegionListUpdated(AggregatedHitTestRegions),
-    /// The sink's process asked Viz for more shared images than it may
-    /// have, which its compositor, keeping to its own tile memory, never
-    /// does (Chromium's `mojo::ReportBadMessage`): the browser ends the
-    /// process it has that sink in.
-    BadMessage(FrameSinkId),
+    /// A renderer process sent Viz what it can't have sent
+    /// (Chromium's `mojo::ReportBadMessage`): the browser ends it. Viz
+    /// takes nothing more of it.
+    BadMessage(ChildProcessId, FrameSinkBadMessage),
     /// The copy the request with this number asked for, of the next frame
     /// drawn; `None` if the output can't be read back, or is larger than a
     /// copy may be ([`MAX_COPY_OUTPUT_BYTES`]; Chromium's
@@ -1316,6 +1316,23 @@ pub enum VizHostMsg {
     /// takes a new one (Chromium's `GpuHostImpl::DidInitialize`).
     /// @boundary size=bounded(5KiB); retain=none; auth=gpu-process
     GpuInfo(GpuInfo),
+}
+
+/// Why Viz refused a renderer process's message
+/// ([`VizHostMsg::BadMessage`]), as the browser's reasons for ending a
+/// renderer name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum FrameSinkBadMessage {
+    /// For a sink the browser never let the process have, or let go of
+    /// after the process said it was done with it ([`SinkGrant`]).
+    UnknownFrameSink,
+    /// What it says can't be right: a surface embedded the browser didn't
+    /// let the frame's sink embed, or a revocation the frame says it was
+    /// drawn after that the browser never made.
+    Invalid(InvalidFrameSinkMsg),
+    /// More shared images than it may have, which its compositor, keeping
+    /// to its own tile memory, never asks for.
+    SharedImagesPastLimit,
 }
 
 /// `viz::CopyOutputResult`: the output as drawn, in physical pixels.
@@ -1356,12 +1373,73 @@ pub struct GpuInfo {
     pub backend: GpuText,
 }
 
+/// What the browser lets a renderer process's frame sinks do, or no
+/// longer: Viz checks what the process sends for its sinks
+/// ([`VizMsg::FrameSinkFrom`]) by these, and what doesn't keep to them is
+/// the process's bad message (Chromium's Viz needs no such grants: each
+/// sink has a pipe of its own, which the browser hands Viz, and a surface
+/// is embedded by an unguessable token alone).
+///
+/// The browser sends one before it tells the renderer what it allows, by
+/// the way the renderer's messages take to Viz, so Viz has it first. The
+/// epochs are the browser's: a frame that says it was drawn before one
+/// (`CompositorFrameMetadata::embed_epoch`) may still embed what that
+/// revoked, as it may have been on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum SinkGrant {
+    /// A local root of the process draws into `sink` from now on.
+    Own(FrameSinkId),
+    /// The local root that drew into `sink` is gone: what the process sent
+    /// for it before it heard is dropped, till it acknowledges the local
+    /// root's lifecycle `epoch` (with none, as long as the process lives:
+    /// it is ending), and what it sends for it after is its bad message.
+    Retire {
+        sink: FrameSinkId,
+        epoch: Option<u64>,
+    },
+    /// The process acknowledged the local roots gone up to this lifecycle
+    /// epoch: their sinks are let go.
+    AckRetired(u64),
+    /// `parent`'s frames may embed `child`'s surfaces of `token`; what
+    /// `parent` could embed of `child` under another token it may no more
+    /// as of `epoch`.
+    Embed {
+        parent: FrameSinkId,
+        child: FrameSinkId,
+        token: EmbedToken,
+        epoch: u64,
+    },
+    /// `parent`'s frames may embed `child`'s surfaces no more, as of
+    /// `epoch`.
+    RevokeEmbed {
+        parent: FrameSinkId,
+        child: FrameSinkId,
+        epoch: u64,
+    },
+    /// `parent`'s frames may embed none of what they could, as of `epoch`.
+    RevokeAllEmbeds { parent: FrameSinkId, epoch: u64 },
+    /// The browser let go of the process: it grants nothing more.
+    HostGone,
+    /// The process's channel to the browser is over: nothing more it sent
+    /// the browser comes. With [`Self::HostGone`], what it was let do goes.
+    ChannelGone,
+}
+
 /// Everything the Viz thread receives. In Chromium these arrive on separate
 /// mojo pipes; here they share one channel so the Viz thread has a single
 /// place to block.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum VizMsg {
+    /// A client's message to its sink, from a client the browser trusts:
+    /// its own compositor, or a renderer in its process.
     FrameSink(FrameSinkId, CompositorFrameSinkMsg),
+    /// A renderer process's message to one of its sinks, which the
+    /// browser checked can be right (`CompositorFrameSinkMsg::check`):
+    /// Viz takes it as the sink's if the browser let the process have the
+    /// sink and embed what it embeds ([`SinkGrant`]).
+    FrameSinkFrom(ChildProcessId, FrameSinkId, CompositorFrameSinkMsg),
+    /// What the browser lets a renderer process do, or no longer.
+    Grant(ChildProcessId, SinkGrant),
     Display(DisplayMsg),
     /// `HostFrameSinkManager::RegisterFrameSinkId`, from the browser: a new
     /// client (a tab's renderer) may submit frames for this sink and ask
@@ -1545,8 +1623,8 @@ pub enum NoRegion {
 
 /// A renderer's message to one of its local roots' sinks as it crosses its
 /// channel (`to_browser::FRAME_SINK`): the sink the browser bound that
-/// local root to, checked against the renderer's `ViewSinks` allowlist on
-/// the browser's IO thread.
+/// local root to. The browser's IO thread checks it can be right; Viz,
+/// that the sink is the process's and embeds what the browser let it.
 #[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct ToSink {
     pub frame_sink_id: FrameSinkId,

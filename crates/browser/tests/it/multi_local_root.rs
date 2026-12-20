@@ -115,8 +115,11 @@ struct MultiSinkViz {
 }
 
 impl MultiSinkViz {
-    fn start() -> Self {
-        let (tx, rx) = unbounded::<VizMsg>();
+    /// Viz, which tells the browser by `told` what it refuses of a
+    /// renderer process's.
+    fn start(told: impl Fn(VizHostMsg) + Send + 'static) -> Self {
+        let (tx, sent) = unbounded::<VizMsg>();
+        let rx = crate::navigation::checked_by_viz(sent, told);
         let colors: Arc<Mutex<HashMap<FrameSinkId, [u8; 4]>>> = Arc::default();
         let frame_counts: Arc<Mutex<HashMap<FrameSinkId, usize>>> = Arc::default();
         let clients: Arc<Mutex<HashMap<FrameSinkId, FrameSinkClient>>> = Arc::default();
@@ -234,12 +237,17 @@ struct SharedBrowser {
 impl SharedBrowser {
     fn new(launcher: RendererLauncher) -> Self {
         let (events_tx, events_rx) = unbounded();
+        let viz_host = events_tx.clone();
         Self {
             hosts: RenderProcessHosts::new(),
             tabs: HashMap::new(),
             events_tx,
             events_rx,
-            viz: MultiSinkViz::start(),
+            viz: MultiSinkViz::start(move |msg| {
+                if let Some(event) = browser::viz_host_event(msg) {
+                    let _ = viz_host.send(event);
+                }
+            }),
             partition: in_memory(),
             launcher,
             next_tab: 100,
@@ -610,7 +618,10 @@ fn run_viz_tells_the_renderer_process_of_images_not_made(launcher: RendererLaunc
     }
     assert!(!browser.tab(tab_a).is_crashed());
 
-    browser.viz_tells_the_browser(VizHostMsg::BadMessage(sinks[1]));
+    browser.viz_tells_the_browser(VizHostMsg::BadMessage(
+        browser.tab(tab_b).renderer_id().child_process_id(),
+        protocol::viz::FrameSinkBadMessage::SharedImagesPastLimit,
+    ));
     browser.wait_for(|b, _| b.tab(tab_a).is_crashed() && b.tab(tab_b).is_crashed());
     assert!(browser.close_tab(tab_a));
     assert!(browser.close_tab(tab_b));
@@ -882,7 +893,8 @@ fn shared_process_crash_notifies_both_tabs_multi_process() {
 }
 
 fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
-    let viz = MultiSinkViz::start();
+    // What Viz would refuse of the renderer's ends the test's Viz.
+    let viz = MultiSinkViz::start(|msg| panic!("Viz refused: {msg:?}"));
     let (msg_tx, msg_rx) = unbounded::<(Option<LocalFrameToken>, RendererHostMsg)>();
     let mut host = RenderProcessHost::launch(
         default_flags(),

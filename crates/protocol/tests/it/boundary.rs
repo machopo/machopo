@@ -131,7 +131,20 @@ fn what_viz_tells_the_client_and_the_browser_round_trips() {
         VizHostMsg::AggregatedHitTestRegionListUpdated(
             AggregatedHitTestRegions::new(std::sync::Arc::from([region, region])).unwrap(),
         ),
-        VizHostMsg::BadMessage(sink),
+        VizHostMsg::BadMessage(
+            protocol::viz::ChildProcessId(4),
+            protocol::viz::FrameSinkBadMessage::UnknownFrameSink,
+        ),
+        VizHostMsg::BadMessage(
+            protocol::viz::ChildProcessId(4),
+            protocol::viz::FrameSinkBadMessage::Invalid(
+                protocol::viz::InvalidFrameSinkMsg::EmbedsSurface,
+            ),
+        ),
+        VizHostMsg::BadMessage(
+            protocol::viz::ChildProcessId(4),
+            protocol::viz::FrameSinkBadMessage::SharedImagesPastLimit,
+        ),
         VizHostMsg::CopyOutputResult(
             CopyOutputRequestId(7),
             CopyOutputResult::new(gfx::Size::new(2, 1), vec![1, 2, 3, 4, 5, 6, 7, 8]),
@@ -289,10 +302,72 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
                 && pixels.as_bytes().is_some_and(|bytes| bytes[..] == [1; 8])
     ));
     assert_eq!((kept, made), (None, None));
+    // A renderer process's, its pixels as bytes too, and still its.
+    let process = protocol::viz::ChildProcessId(6);
+    let (msg, kept, made) = across(VizMsg::FrameSinkFrom(
+        process,
+        sink,
+        CompositorFrameSinkMsg::CreateSharedImage {
+            mailbox: Mailbox(9),
+            size: gfx::Size::new(1, 2),
+            pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[1; 8])),
+        },
+    ));
+    assert!(matches!(
+        msg,
+        VizMsg::FrameSinkFrom(p, s, CompositorFrameSinkMsg::CreateSharedImage { mailbox: Mailbox(9), size, pixels })
+            if p == process
+                && s == sink
+                && size == gfx::Size::new(1, 2)
+                && pixels.as_bytes().is_some_and(|bytes| bytes[..] == [1; 8])
+    ));
+    assert_eq!((kept, made), (None, None));
+    let grants = [
+        protocol::viz::SinkGrant::Own(sink),
+        protocol::viz::SinkGrant::Retire {
+            sink,
+            epoch: Some(3),
+        },
+        protocol::viz::SinkGrant::Retire { sink, epoch: None },
+        protocol::viz::SinkGrant::AckRetired(3),
+        protocol::viz::SinkGrant::Embed {
+            parent: sink,
+            child: other,
+            token: protocol::viz::EmbedToken([7; 16]),
+            epoch: 2,
+        },
+        protocol::viz::SinkGrant::RevokeEmbed {
+            parent: sink,
+            child: other,
+            epoch: 3,
+        },
+        protocol::viz::SinkGrant::RevokeAllEmbeds {
+            parent: sink,
+            epoch: 4,
+        },
+        protocol::viz::SinkGrant::HostGone,
+        protocol::viz::SinkGrant::ChannelGone,
+    ];
+    for grant in grants {
+        let (msg, kept, made) = across(VizMsg::Grant(process, grant));
+        assert!(
+            matches!(msg, VizMsg::Grant(p, g) if p == process && g == grant),
+            "{grant:?}"
+        );
+        assert_eq!((kept, made), (None, None));
+    }
     for (msg, expected) in [
         (
             VizMsg::FrameSink(sink, CompositorFrameSinkMsg::SetNeedsBeginFrame(true)),
             "FrameSink",
+        ),
+        (
+            VizMsg::FrameSinkFrom(
+                process,
+                sink,
+                CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
+            ),
+            "FrameSinkFrom",
         ),
         (
             VizMsg::Display(DisplayMsg::RequestCopyOfOutput(CopyOutputRequestId(3))),

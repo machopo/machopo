@@ -6,8 +6,8 @@ use gfx::Size;
 use protocol::SharedBuffer;
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
-    CopyOutputRequestId, CopyOutputResult, FrameSinkClient, FrameSinkId, GpuInfo, LocalSurfaceId,
-    Mailbox, SharedImageLimits, VizHostMsg, pixels_fit,
+    CopyOutputRequestId, CopyOutputResult, FrameSinkBadMessage, FrameSinkClient, FrameSinkId,
+    GpuInfo, LocalSurfaceId, Mailbox, SharedImageLimits, VizHostMsg, pixels_fit,
 };
 
 /// A shared image as its renderer keeps it (its texture): what Viz's table
@@ -35,14 +35,14 @@ pub enum TellClient {
     /// draws nothing of it), or what its process was told still stands.
     Nothing,
     /// Its process asked for more than it may have: the browser ends it.
-    BadMessage,
+    BadMessage(ChildProcessId),
     /// There was no memory for it: its process's compositors let their
     /// tiles go and raster them again.
     ContextLost,
 }
 
 impl TellClient {
-    /// Tells the clients, by their ends, what they are to hear of `sink`'s
+    /// Tells the clients, by their ends, what they are to hear of an
     /// image: a context lost, every sink of its process (`process`, as
     /// [`Display::sinks_in_process_of`] gives them), as its images are all
     /// counted together; what the browser is to hear instead (a bad
@@ -51,12 +51,14 @@ impl TellClient {
     #[must_use]
     pub fn tell<'a>(
         self,
-        sink: FrameSinkId,
         process: impl IntoIterator<Item = &'a FrameSinkClient>,
     ) -> Option<VizHostMsg> {
         match self {
             Self::Nothing => None,
-            Self::BadMessage => Some(VizHostMsg::BadMessage(sink)),
+            Self::BadMessage(process) => Some(VizHostMsg::BadMessage(
+                process,
+                FrameSinkBadMessage::SharedImagesPastLimit,
+            )),
             Self::ContextLost => {
                 for client in process {
                     client.send(CompositorFrameSinkClientMsg::ContextLost);
@@ -532,7 +534,7 @@ impl DisplayCore {
             NotMade::Invalid => TellClient::Nothing,
             NotMade::PastProcessLimit(process) => {
                 if self.usage.tell(process, Told::BadMessage) {
-                    TellClient::BadMessage
+                    TellClient::BadMessage(process)
                 } else {
                     TellClient::Nothing
                 }
@@ -1757,7 +1759,7 @@ mod tests {
         );
         assert_eq!(
             made(&mut display, TAB, 2, PIXEL, 4),
-            TellClient::BadMessage,
+            TellClient::BadMessage(ChildProcessId(1)),
             "images"
         );
         assert_eq!(
@@ -1781,7 +1783,7 @@ mod tests {
         let big = Size::new(4, 4);
         assert_eq!(
             made(&mut display, OTHER, 2, big, 64),
-            TellClient::BadMessage,
+            TellClient::BadMessage(ChildProcessId(2)),
             "bytes"
         );
     }

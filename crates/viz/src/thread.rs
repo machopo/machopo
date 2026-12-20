@@ -35,6 +35,7 @@ use protocol::viz::{
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::display::{DisplayCore, SharedImageFailure, SharedImageHandle};
+use crate::sink_auth::{Checked, SinkGrants};
 use crate::{
     AggregatedFrame, BeginFrameSource, CopyFailure, DirectRenderer, DisplayScheduler,
     OwnedAggregatedFrame,
@@ -186,6 +187,42 @@ fn wait_for_event(
         }
     } else {
         WakeEvent::Timeout
+    }
+}
+
+/// `msg` as Viz takes it, checked ([`SinkGrants::check`]): none if it is
+/// dropped, what the browser is to hear of told it.
+fn take(grants: &mut SinkGrants, msg: VizMsg, host: &FrameSinkManagerClient) -> Option<VizMsg> {
+    match grants.check(msg) {
+        Checked::Take(msg) => Some(msg),
+        Checked::Drop => None,
+        Checked::Refuse(told) => {
+            host(told);
+            None
+        }
+    }
+}
+
+/// Viz's queue is closed: the browser is gone.
+struct Closed;
+
+/// The next message of Viz's queue it takes ([`take`]), without waiting:
+/// none if there is none.
+fn next_taken(
+    rx: &Receiver<VizMsg>,
+    grants: &mut SinkGrants,
+    host: &FrameSinkManagerClient,
+) -> Result<Option<VizMsg>, Closed> {
+    loop {
+        match rx.try_recv() {
+            Ok(msg) => {
+                if let Some(msg) = take(grants, msg, host) {
+                    return Ok(Some(msg));
+                }
+            }
+            Err(TryRecvError::Empty) => return Ok(None),
+            Err(TryRecvError::Disconnected) => return Err(Closed),
+        }
     }
 }
 
@@ -440,6 +477,9 @@ where
             let mut scheduler = DisplayScheduler::new();
             let mut begin_frames = BeginFrameSource::new();
             let mut next_shared_image_id: SequenceNumber<u64> = SequenceNumber::starting_at(1);
+            // What renderer processes may send their sinks: this thread's
+            // alone, as the messages it checks are.
+            let mut grants = SinkGrants::default();
 
             // The clients' ends, for what Viz tells each besides its
             // `BeginFrame`s: this thread's alone (`CrGpuMain` gets a copy of
@@ -495,7 +535,7 @@ where
                         failure,
                     );
                     let process = core.sinks_in_process_of(sink);
-                    if let Some(msg) = tell.tell(sink, process.filter_map(|s| clients.get(&s))) {
+                    if let Some(msg) = tell.tell(process.filter_map(|s| clients.get(&s))) {
                         host(msg);
                     }
                 }
@@ -539,7 +579,7 @@ where
                 let mut first_viz: Option<VizMsg> = None;
 
                 match wait_for_event(&rx, &from_gpu, vsync.external_receiver(), wait) {
-                    WakeEvent::Viz(msg) => first_viz = Some(msg),
+                    WakeEvent::Viz(msg) => first_viz = take(&mut grants, msg, &host),
                     WakeEvent::Gpu(msg) => handle_gpu_msg(msg, &mut scheduler, &mut core, &clients),
                     WakeEvent::VSync(tick) => external_tick = Some(tick),
                     WakeEvent::VSyncDisconnected => {
@@ -566,11 +606,11 @@ where
                 // resizes into one aggregation / draw).
                 let mut shared_images_queued = false;
                 let mut hit_test_dirty = false;
-                let mut next = first_viz.or_else(|| match rx.try_recv() {
-                    Ok(m) => Some(m),
-                    Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => Some(VizMsg::Display(DisplayMsg::Shutdown)),
-                });
+                let mut next = match first_viz {
+                    Some(msg) => Some(msg),
+                    None => next_taken(&rx, &mut grants, &host)
+                        .unwrap_or(Some(VizMsg::Display(DisplayMsg::Shutdown))),
+                };
                 while let Some(msg) = next.take() {
                     // A client's message, as this thread takes it.
                     let _span = match &msg {
@@ -642,7 +682,7 @@ where
                                     }
                                     let process = core.sinks_in_process_of(sink);
                                     if let Some(msg) =
-                                        tell.tell(sink, process.filter_map(|s| clients.get(&s)))
+                                        tell.tell(process.filter_map(|s| clients.get(&s)))
                                     {
                                         host(msg);
                                     }
@@ -677,6 +717,9 @@ where
                             core.request_copy_of_output(request);
                         }
                         VizMsg::Display(DisplayMsg::Shutdown) => break 'run,
+                        // Checked as they were taken: a renderer process's
+                        // message is taken as its sink's, a grant kept.
+                        VizMsg::FrameSinkFrom(..) | VizMsg::Grant(..) => {}
                         VizMsg::RegisterFrameSinkId(sink, process, client) => {
                             core.add_frame_sink(sink, process);
                             clients.insert(sink, client.clone());
@@ -712,10 +755,9 @@ where
                             }
                         }
                     }
-                    next = match rx.try_recv() {
-                        Ok(m) => Some(m),
-                        Err(TryRecvError::Empty) => None,
-                        Err(TryRecvError::Disconnected) => break 'run,
+                    next = match next_taken(&rx, &mut grants, &host) {
+                        Ok(next) => next,
+                        Err(Closed) => break 'run,
                     };
                 }
                 if hit_test_dirty {
@@ -898,10 +940,12 @@ mod tests {
 
     /// The browser's way, taking what Viz tells it of each sink to what a
     /// test is listening with for that sink, as the browser's UI thread
-    /// takes it to whose the sink is; hit-test regions to `on_hit_test`.
+    /// takes it to whose the sink is, and of each process to what is
+    /// listening for that process; hit-test regions to `on_hit_test`.
     #[derive(Clone, Default)]
     struct Hearing {
         sinks: Arc<Mutex<HashMap<FrameSinkId, FrameSinkManagerClient>>>,
+        processes: Arc<Mutex<HashMap<ChildProcessId, FrameSinkManagerClient>>>,
         hit_test: Arc<Mutex<Option<FrameSinkManagerClient>>>,
         /// What Viz tells the browser of no sink but hit tests: copies, its
         /// GPU.
@@ -914,9 +958,11 @@ mod tests {
             Arc::new(move |msg| {
                 let listener = match &msg {
                     VizHostMsg::FirstSurfaceActivation(sink)
-                    | VizHostMsg::FrameTokenChanged(sink, _, _)
-                    | VizHostMsg::BadMessage(sink) => {
+                    | VizHostMsg::FrameTokenChanged(sink, _, _) => {
                         hearing.sinks.lock().unwrap().get(sink).cloned()
+                    }
+                    VizHostMsg::BadMessage(process, _) => {
+                        hearing.processes.lock().unwrap().get(process).cloned()
                     }
                     VizHostMsg::AggregatedHitTestRegionListUpdated(_) => {
                         hearing.hit_test.lock().unwrap().clone()
@@ -934,6 +980,18 @@ mod tests {
         /// Listens for what Viz tells the browser of `sink`.
         fn on(&self, sink: FrameSinkId, listener: impl Fn(VizHostMsg) + Send + Sync + 'static) {
             self.sinks.lock().unwrap().insert(sink, Arc::new(listener));
+        }
+
+        /// Listens for what Viz tells the browser of `process`.
+        fn on_process(
+            &self,
+            process: ChildProcessId,
+            listener: impl Fn(VizHostMsg) + Send + Sync + 'static,
+        ) {
+            self.processes
+                .lock()
+                .unwrap()
+                .insert(process, Arc::new(listener));
         }
 
         /// Listens for `sink`'s frame tokens alone.
@@ -1148,6 +1206,80 @@ mod tests {
         assert_eq!(made.load(Ordering::Relaxed), 1);
     }
 
+    /// What a renderer process sends its sinks is checked as the thread
+    /// takes it, whether it woke the thread or was waiting behind what did:
+    /// for a sink the browser let the process have, it is the sink's; for
+    /// another, the browser hears of the process's bad message, and nothing
+    /// more of the process is taken.
+    #[test]
+    fn the_thread_takes_a_renderer_process_s_messages_as_it_was_let() {
+        let process = ChildProcessId(3);
+        let tab = FrameSinkId {
+            client_id: 4,
+            sink_id: 1,
+        };
+        let other = FrameSinkId {
+            client_id: 5,
+            sink_id: 1,
+        };
+        let image = |mailbox| CompositorFrameSinkMsg::CreateSharedImage {
+            mailbox: Mailbox(mailbox),
+            size: Size::new(1, 1),
+            pixels: protocol::RegionBuffer::from(bytes::Bytes::from_static(&[0; 4])),
+        };
+        // The first message wakes the thread; the others are behind it.
+        let run = |queued: Vec<VizMsg>| {
+            let made = Arc::new(AtomicU32::new(0));
+            let (tx, rx) = unbounded();
+            for msg in queued {
+                tx.send(msg).unwrap();
+            }
+            tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+            let hearing = Hearing::default();
+            let (told_tx, told) = unbounded();
+            hearing.on_process(process, move |msg| told_tx.send(msg).unwrap());
+            let renderer = Making(made.clone());
+            let thread = spawn_viz_compositor_thread(
+                rx,
+                VizInit {
+                    root_frame_sink: tab,
+                    shared_image_limits: Default::default(),
+                },
+                hearing.host(),
+                move || Ok(renderer),
+            )
+            .unwrap();
+            thread.join().unwrap();
+            (
+                made.load(Ordering::Relaxed),
+                told.try_iter().collect::<Vec<_>>(),
+            )
+        };
+        let unknown = VizHostMsg::BadMessage(
+            process,
+            protocol::viz::FrameSinkBadMessage::UnknownFrameSink,
+        );
+        assert_eq!(
+            run(vec![
+                VizMsg::RegisterFrameSinkId(tab, process, deaf()),
+                VizMsg::Grant(process, protocol::viz::SinkGrant::Own(tab)),
+                VizMsg::FrameSinkFrom(process, tab, image(1)),
+                VizMsg::FrameSinkFrom(process, other, image(2)),
+                VizMsg::FrameSinkFrom(process, tab, image(3)),
+            ]),
+            (1, vec![unknown.clone()])
+        );
+        assert_eq!(
+            run(vec![VizMsg::FrameSinkFrom(
+                process,
+                tab,
+                CompositorFrameSinkMsg::SetNeedsBeginFrame(true)
+            )]),
+            (0, vec![unknown]),
+            "woken by it"
+        );
+    }
+
     /// Makes shared images as [`Making`] does, but the GPU has no memory
     /// for the first.
     struct FirstOutOfMemory {
@@ -1175,19 +1307,9 @@ mod tests {
         }
     }
 
-    /// What a client's process is told, in order: by its end, and by the
-    /// browser (which `hearing` stands for) of its `sink`.
-    fn telling(
-        hearing: &Hearing,
-        sink: FrameSinkId,
-        told: &crossbeam_channel::Sender<&'static str>,
-    ) -> FrameSinkClient {
-        let (lost, bad) = (told.clone(), told.clone());
-        hearing.on(sink, move |msg| {
-            if msg == VizHostMsg::BadMessage(sink) {
-                bad.send("bad message").unwrap();
-            }
-        });
+    /// What a client is told by its end.
+    fn telling(told: &crossbeam_channel::Sender<&'static str>) -> FrameSinkClient {
+        let lost = told.clone();
         FrameSinkClient::new(move |msg| {
             if msg == CompositorFrameSinkClientMsg::ContextLost {
                 lost.send("context lost").unwrap();
@@ -1256,6 +1378,13 @@ mod tests {
         let (to_tab, tab_told) = unbounded();
         let (to_subframe, subframe_told) = unbounded();
         let (to_other, other_told) = unbounded();
+        // What the browser is told of each process.
+        let mut processes_told = Vec::new();
+        for process in [ChildProcessId(1), ChildProcessId(2)] {
+            let (to_process, told) = unbounded();
+            hearing.on_process(process, move |msg| to_process.send(msg).unwrap());
+            processes_told.push(told);
+        }
         tx.send(VizMsg::RegisterFrameSinkId(
             root,
             ChildProcessId::BROWSER,
@@ -1265,19 +1394,19 @@ mod tests {
         tx.send(VizMsg::RegisterFrameSinkId(
             TAB,
             ChildProcessId(1),
-            telling(&hearing, TAB, &to_tab),
+            telling(&to_tab),
         ))
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             SUBFRAME,
             ChildProcessId(1),
-            telling(&hearing, SUBFRAME, &to_subframe),
+            telling(&to_subframe),
         ))
         .unwrap();
         tx.send(VizMsg::RegisterFrameSinkId(
             OTHER,
             ChildProcessId(2),
-            telling(&hearing, OTHER, &to_other),
+            telling(&to_other),
         ))
         .unwrap();
         // None on the GPU: its room is the next's.
@@ -1293,12 +1422,20 @@ mod tests {
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
         assert_eq!(made.load(Ordering::Relaxed), 1);
-        assert_eq!(tab_told.try_iter().collect::<Vec<_>>(), ["bad message"]);
+        assert_eq!(tab_told.try_iter().count(), 0);
+        assert_eq!(
+            processes_told[0].try_iter().collect::<Vec<_>>(),
+            [VizHostMsg::BadMessage(
+                ChildProcessId(1),
+                protocol::viz::FrameSinkBadMessage::SharedImagesPastLimit
+            )]
+        );
         assert_eq!(
             subframe_told.try_iter().collect::<Vec<_>>(),
             ["context lost"]
         );
         assert_eq!(other_told.try_iter().collect::<Vec<_>>(), ["context lost"]);
+        assert_eq!(processes_told[1].try_iter().count(), 0);
     }
 
     /// Takes a new device at the draw after it loses one, whose number is
