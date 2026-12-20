@@ -27,9 +27,12 @@
 ### macOS
 
 - 通道的一端是「這一端的 receive right」加「通往對方的 send right」；`Channel::from_rights(rights, peer_pid)` 已經是「別的 process 給的兩個 right 變成一端」（child 從 rendezvous 拿到之後用它）。
-- 現在通道的 handle 型別是 `SendRight`，收到 receive right 會丟掉（那則訊息的 handle 就比它說的少，核心拒絕）。訊息層（`platform/macos/message.rs`）搬得動兩種 right（rendezvous 在用）。要改的是通道層：handle 改成兩種 right 都能放；region 和檔案只收 send right，一端收一個 receive 加一個 send。
+- 原本通道的 handle 型別是 `SendRight`，收到 receive right 會丟掉（那則訊息的 handle 就比它說的少，核心拒絕）。訊息層（`platform/macos/message.rs`）搬得動兩種 right（rendezvous 在用）。改的是通道層：handle 改成兩種 right 都能放（`Right`）；region 和檔案只收 send right，一端收一個 receive 加一個 send。
 - host 建一對：兩個 port、各一個 send right，交叉配成兩端，四個 right 都搬出去，host 手上不留。
-- 認對方：現在一開始照 pid，第一則訊息到了之後記下整個 audit token。兩個 child 互相不知道對方的 pid，由 host 寫在值裡（child 信任 host）。
+- 認對方：現在一開始照 pid，第一則訊息到了之後記下整個 audit token。兩個 child 互相不知道對方的 pid。原本打算由 host 寫在值裡；2026-12-20 改成收的一端記下第一則訊息的 audit token（`README.md` 的已決定的事項第 6 條）。
+- **Chromium 的做法**（2026-12-20 讀 `mojo/core/channel_mac.cc`）：handle 都用搬的（send right 是 `MACH_MSG_TYPE_MOVE_SEND`、receive right 是 `MACH_MSG_TYPE_MOVE_RECEIVE`）；送的時候 timeout 是 0，`MACH_SEND_TIMED_OUT` 時留著送的緩衝區（裡面是整則退回的訊息），排一次重送、下次先送它，right 不拿回來；其餘的失敗 `mach_msg_destroy`。對方是誰：`ReceiveHandshake` 記下 handshake 那則訊息的 audit token（`MACH_RCV_TRAILER_AUDIT`），之後的訊息整個 `memcmp`，不是它的丟掉（留記錄、不關通道），沒有預期的 pid。【沒查證】一端從訊息裡來時怎麼認對方（那段沒讀到）。
+- **佇列滿時的 receive right**：send right 送的是複本（`COPY_SEND`），送失敗時 kernel 把訊息退回成收到的樣子、每個 right 多一個計數，`mach_msg_destroy` 放掉多出來的（K6）。receive right 只能搬，送的那一刻就離開這個 process，退回時名字可能不同；照現在的寫法會被 `mach_msg_destroy` 毀掉，重送時 handle 少一個，收的一端的核心把它當成壞訊息、關掉 host 對它的通道。所以從退回的訊息裡拿回來（已決定的事項第 5 條）。
+- **對方已經不在的一端**：`Channel::new` 登記 dead-name 時，對方的 port 已經死了就失敗（`tell_when_dead` 回 `false`，現在 `from_rights` 遇到 host 已經不在時就是這樣）。host 送出一端之後馬上丟掉另一端（`an_end_never_sent_is_its_peer_gone`）時常常是這樣（已決定的事項第 7 條）。
 - 通知（dead-name、no-senders）由拿到 right 的那一端自己登記，`from_rights` 現在就是這樣。
 
 ### Windows
@@ -54,7 +57,7 @@ K4（對方不在了一定會知道）和 K5（通道的另一端只有對方）
 | --- | --- | --- | --- |
 | host 建好、還沒送 | host 的兩個 fd | host 的四個 right | host 的兩個 handle |
 | 在 host 的佇列裡（還沒寫出去） | host 的 fd；通道結束時佇列丟掉，fd 關掉 | host 的 right；同左 | host 的 handle；同左 |
-| 寫出去了、child 還沒讀 | kernel 在那則訊息裡拿著；child 的 socket 關掉時跟著放掉【沒查證：要一個測試】 | 在 child 的 port 的佇列裡；port 死掉時訊息連同 right 被毀掉【沒查證：要一個測試】 | 已經複製進 child 的 process，process 結束時關掉；寫入沒發出去時 host 從 child 裡關掉（現在對 region 的做法） |
+| 寫出去了、child 還沒讀 | kernel 在那則訊息裡拿著；child 的 socket 關掉時跟著放掉（`an_end_that_a_child_never_read_is_its_peer_gone`，第 1 段在 Linux 上通過） | 在 child 的 port 的佇列裡；port 死掉時訊息連同 right 被毀掉。child 還沒向 rendezvous 拿它的 port 就結束時，port 在 host 的 rendezvous 裡，host 說了 `child_gone` 才放掉（同一個測試，2026-12-20 在 macOS 上；測試原本沒說 `child_gone`，等了 20 秒） | 已經複製進 child 的 process，process 結束時關掉；寫入沒發出去時 host 從 child 裡關掉（現在對 region 的做法） |
 | child 讀到、變成通道 | child 的 | child 的 | child 的 |
 | child 讀到、沒變成通道（值被丟掉） | `ChannelEnd` drop 時關掉 | 同左 | 同左 |
 
@@ -78,6 +81,8 @@ K5：一端只經過 host 的兩條通道過去，每條通道的另一端只有
 
 ## 沒確認的
 
-- 寫出去了、child 還沒讀就結束時，Linux 和 macOS 的 kernel 會放掉訊息裡的 fd 和 right（上表標的兩格）。
-- macOS 的通道層 handle 改成兩種 right 之後，「收到的 receive right 不是 handle，放掉」那條規則的測試要怎麼改（現在有測試守著它）。
-- 一則訊息最多 16 個 handle：一端在 macOS 上佔兩個、Windows 上能附的那一端佔兩個（pipe 和對方的 process handle），夠用，但要寫進上限的說明。
+原本列的三件都確認了：
+
+- 寫出去了、child 還沒讀就結束時，Linux 和 macOS 的 kernel 會放掉訊息裡的 fd 和 right：上表那兩格，各有測試。
+- macOS 的通道層 handle 改成兩種 right 之後，「收到的 receive right 不是 handle，放掉」的測試換成 `a_receive_right_is_a_handle_but_no_region_nor_file`：receive right 照順序到、是送的那個 port，但 map 不成 region、變不成檔案（2026-12-20）。
+- 一則訊息最多 16 個 handle：一端在 macOS 上佔兩個、Windows 上能附的那一端佔兩個，寫進了 `crates/ipc/README.md` 的 `channel_end`。

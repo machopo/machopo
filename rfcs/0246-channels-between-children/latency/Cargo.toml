@@ -1,8 +1,8 @@
 # A measurement for RFC 0246, not part of machopo's workspace: how long a
 # message takes between two children over a channel their host gave them,
 # and over their channels to the host, which hands each message on; and
-# how many bytes go each way in a second. Linux only for now (the platform
-# that makes channels' ends). Copy machopo's Cargo.lock here first, so the
+# how many bytes go each way in a second, on any platform whose channels
+# cross in messages. Copy machopo's Cargo.lock here first, so the
 # versions are its own:
 #   cp ../../../Cargo.lock . && CARGO_TARGET_DIR=../../../target/prototypes cargo run --release
 [workspace]

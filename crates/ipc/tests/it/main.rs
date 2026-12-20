@@ -16,7 +16,7 @@ mod end_in_message;
 mod endpoint;
 mod endpoint_fuzz;
 // Wherever a platform makes channels' ends.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod ends_between_children;
 mod file_in_message;
 mod frame_fuzz;

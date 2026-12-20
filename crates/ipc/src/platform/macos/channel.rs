@@ -15,7 +15,10 @@
 //! peer's are taken (by its pid at first, then by the whole audit token
 //! its first message came with), and a notification only when the kernel
 //! sent it. A message with a notification's id from anyone else is
-//! nothing.
+//! nothing. An end that crossed in a message ([`PendingEnd`]) knows no
+//! pid of its peer's: whoever sends first is the peer, by its audit token
+//! (as Chromium's `ChannelMac` takes the sender of its handshake), as
+//! nobody else was given a right to its port.
 
 use std::fs::File;
 use std::io;
@@ -25,6 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mach2::notify::{MACH_NOTIFY_DEAD_NAME, MACH_NOTIFY_NO_SENDERS, MACH_NOTIFY_SEND_POSSIBLE};
+use mach2::port::MACH_PORT_NULL;
 
 use super::fileport;
 use super::memory::{self, Mapping};
@@ -98,6 +102,11 @@ pub fn child_gone(pid: u32) {
 enum Peer {
     /// Its pid, until its first message says more.
     Pid(i32),
+    /// Whoever sends first: of an end that crossed in a message, whose
+    /// port's one send right the host made went to the peer alone.
+    /// Anyone else sending first had the right from the peer, which
+    /// could send the same itself.
+    First,
     /// The audit token its first message came with: every later one
     /// comes with the same.
     Known(Sender),
@@ -118,6 +127,10 @@ struct End {
     /// Where a message is put together: one writer at a time (the
     /// channel's own lock sees to that).
     sending: Mutex<Buffer>,
+    /// The peer was gone before this was an end (of one that crossed in
+    /// a message): the kernel was asked nothing about it, and its waiter
+    /// tells so as the first thing.
+    born_gone: bool,
 }
 
 /// A channel's end.
@@ -159,6 +172,10 @@ impl Channel {
     }
 
     fn new(ours: ReceiveRight, theirs: SendRight, peer_pid: u32) -> Option<Self> {
+        Self::with_peer(ours, theirs, Peer::Pid(peer_pid.cast_signed()))
+    }
+
+    fn with_peer(ours: ReceiveRight, theirs: SendRight, peer: Peer) -> Option<Self> {
         // A port holds five messages unless told otherwise. The peer's
         // port dying, and the last right to this one going, are each the
         // peer gone: both are told to this end's port.
@@ -170,28 +187,55 @@ impl Channel {
                 port: ours.name(),
                 theirs: Mutex::new(Some(theirs)),
                 ours: Mutex::new(Some(ours)),
-                peer: Mutex::new(Peer::Pid(peer_pid.cast_signed())),
+                peer: Mutex::new(peer),
                 sending: Mutex::new(Buffer::with_out_of_line(INLINE_MAX, longest_message())),
+                born_gone: false,
+            }))
+        })
+    }
+
+    /// The end an end that crossed in a message is: whoever sends first
+    /// is its peer. One the kernel can't be asked about (its peer's port
+    /// is dead already) is an end whose peer is gone, which its waiter
+    /// tells so at once, as a socket whose peer is gone reads its end at
+    /// once: its rights are let go here, and it sends nothing.
+    fn arrived(end: PendingEnd) -> Self {
+        Self::with_peer(end.ours, end.theirs, Peer::First).unwrap_or_else(|| {
+            Self(Arc::new(End {
+                port: MACH_PORT_NULL,
+                theirs: Mutex::new(None),
+                ours: Mutex::new(None),
+                peer: Mutex::new(Peer::First),
+                sending: Mutex::new(Buffer::for_body(0)),
+                born_gone: true,
             }))
         })
     }
 }
 
-impl Transport for Channel {
-    type Handle = SendRight;
+/// An end of a channel on its way to be one ([`Platform::End`]): its
+/// port, and the right to its peer's.
+#[derive(Debug)]
+pub struct PendingEnd {
+    ours: ReceiveRight,
+    theirs: SendRight,
+}
 
-    fn write(&self, bytes: &[u8], handles: &mut Vec<SendRight>) -> Result<usize, WriteError> {
+impl Transport for Channel {
+    // A send right (a region's memory entry, a file's fileport, a right
+    // to the peer's port of an end), or the port of an end.
+    type Handle = Right;
+
+    fn write(&self, bytes: &[u8], handles: &mut Vec<Right>) -> Result<usize, WriteError> {
         let theirs = lock(&self.0.theirs);
         let Some(to) = theirs.as_ref() else {
             return Err(WriteError::Closed);
         };
         let mut buffer = lock(&self.0.sending);
+        // Sent, the handles are the message's (and out of the vector);
+        // not, each is still this end's, there.
         match message::try_send(&mut buffer, to, MESSAGE_ID, bytes, handles) {
-            Ok(()) => {
-                // The message has copies: these were this end's.
-                handles.clear();
-                Ok(bytes.len())
-            }
+            Ok(()) => Ok(bytes.len()),
             Err(SendError::TimedOut) => {
                 // The peer's queue is full: the kernel is asked to say
                 // when it has room (at once, if room came meanwhile).
@@ -217,52 +261,85 @@ impl Platform for Channel {
     // The reader's entry, made with the region: what an entry may do is
     // its own from its making, so it waits for nothing but its turn.
     type Lane = SendRight;
-    // No channel's ends cross on this platform yet: there is none to
-    // be.
-    type End = std::convert::Infallible;
+    type End = PendingEnd;
 
-    fn map(&self, handle: SendRight, len: usize, writable: bool) -> Option<Mapping> {
+    // A region is a memory entry: a port is none.
+    fn map(&self, handle: Right, len: usize, writable: bool) -> Option<Mapping> {
+        let Right::Send(handle) = handle else {
+            return None;
+        };
         memory::map(&handle, len, writable)
     }
 
-    fn create_lane(&self, len: usize) -> Option<(Mapping, SendRight, SendRight)> {
-        memory::create_lane(len)
+    fn create_lane(&self, len: usize) -> Option<(Mapping, Right, SendRight)> {
+        let (mapping, writer, reader) = memory::create_lane(len)?;
+        Some((mapping, Right::Send(writer), reader))
     }
 
-    fn lane_reader(&self, lane: SendRight) -> Option<SendRight> {
-        Some(lane)
+    fn lane_reader(&self, lane: SendRight) -> Option<Right> {
+        Some(Right::Send(lane))
     }
 
-    fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, SendRight)> {
-        memory::create(len, peer_writes)
+    fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, Right)> {
+        let (mapping, handle) = memory::create(len, peer_writes)?;
+        Some((mapping, Right::Send(handle)))
     }
 
     // A descriptor isn't a port: the file goes as a port that stands for
     // it, open as it is here (to read).
-    fn send_file(&self, file: File) -> Option<SendRight> {
-        fileport::make_port(&file)
+    fn send_file(&self, file: File) -> Option<Right> {
+        fileport::make_port(&file).map(Right::Send)
     }
 
     // The host's word for what it is (as for a region's); a right that
     // isn't a fileport makes no file.
-    fn file(&self, handle: SendRight) -> Option<File> {
+    fn file(&self, handle: Right) -> Option<File> {
+        let Right::Send(handle) = handle else {
+            return None;
+        };
         fileport::make_file(&handle)
     }
 
-    fn ends(&self, _other: &Self) -> Option<(Self::End, Self::End)> {
-        None
+    // Two ports, each with the one send right made to it, crossed: a
+    // port and the right to the other's is an end. All four rights leave
+    // with the two ends, none kept here; nothing of the two peers' goes
+    // in them (each takes whoever sends first for its peer).
+    fn ends(&self, _other: &Self) -> Option<(PendingEnd, PendingEnd)> {
+        let attaching = ReceiveRight::new()?;
+        let plain = ReceiveRight::new()?;
+        let to_attaching = attaching.make_send()?;
+        let to_plain = plain.make_send()?;
+        Some((
+            PendingEnd {
+                ours: attaching,
+                theirs: to_plain,
+            },
+            PendingEnd {
+                ours: plain,
+                theirs: to_attaching,
+            },
+        ))
     }
 
-    fn send_end(&self, end: Self::End) -> Option<Vec<SendRight>> {
-        match end {}
+    // The port moves, and the right to the peer's goes as a copy, let go
+    // here once sent.
+    fn send_end(&self, end: PendingEnd) -> Option<Vec<Right>> {
+        Some(vec![Right::Receive(end.ours), Right::Send(end.theirs)])
     }
 
-    fn end(&self, _handles: Vec<SendRight>) -> Option<Self::End> {
-        None
+    // A port, then a right to another, as `from_rights` asks of an end.
+    fn end(&self, handles: Vec<Right>) -> Option<PendingEnd> {
+        let mut handles = handles.into_iter();
+        let (Some(Right::Receive(ours)), Some(Right::Send(theirs)), None) =
+            (handles.next(), handles.next(), handles.next())
+        else {
+            return None;
+        };
+        Some(PendingEnd { ours, theirs })
     }
 
-    fn channel(end: Self::End) -> Self {
-        match end {}
+    fn channel(end: PendingEnd) -> Self {
+        Self::arrived(end)
     }
 
     fn shut(&self) {
@@ -296,6 +373,9 @@ pub struct PortWaiter {
     /// For the one message a wait receives.
     buffer: Buffer,
     channels: Vec<(Key, Arc<End>)>,
+    /// The channels whose peer was gone before they were ends, still to
+    /// be told so: none of them has a port in the set.
+    born_gone: Vec<Key>,
 }
 
 impl Waiter<Channel> for PortWaiter {
@@ -313,6 +393,7 @@ impl Waiter<Channel> for PortWaiter {
             }),
             buffer: Buffer::with_out_of_line(INLINE_MAX, longest_message()),
             channels: Vec::new(),
+            born_gone: Vec::new(),
         })
     }
 
@@ -322,11 +403,23 @@ impl Waiter<Channel> for PortWaiter {
             wake.woken.store(true, Ordering::SeqCst);
             // To a wake port already full the flag is enough: the IO
             // thread isn't waiting.
-            let _ = message::try_send(&mut lock(&wake.buffer), &wake.to, WAKE_ID, &[], &[]);
+            let _ = message::try_send(
+                &mut lock(&wake.buffer),
+                &wake.to,
+                WAKE_ID,
+                &[],
+                &mut Vec::new(),
+            );
         })
     }
 
     fn add(&mut self, key: Key, channel: &Channel) -> bool {
+        // Nothing comes of it but the word that its peer is gone, which
+        // the next wait gives.
+        if channel.0.born_gone {
+            self.born_gone.push(key);
+            return true;
+        }
         // What came to the port before now is still in it: it is
         // received once the port is in the set.
         let added = lock(&channel.0.ours)
@@ -340,13 +433,17 @@ impl Waiter<Channel> for PortWaiter {
 
     fn remove(&mut self, key: Key) {
         self.channels.retain(|(served, _)| *served != key);
+        self.born_gone.retain(|served| *served != key);
     }
 
-    fn wait<R>(&mut self, then: impl FnOnce(Waited<'_, SendRight>) -> R) -> R {
+    fn wait<R>(&mut self, then: impl FnOnce(Waited<'_, Right>) -> R) -> R {
         let mut handles = Vec::new();
         let (key, event, received) = loop {
             if self.wake.woken.swap(false, Ordering::SeqCst) {
                 return then(Waited::Interrupted);
+            }
+            if let Some(key) = self.born_gone.pop() {
+                break (key, Event::PeerGone, None);
             }
             let received = match message::receive(&mut self.buffer, self.set.name(), None) {
                 Ok(received) => received,
@@ -386,6 +483,7 @@ impl Waiter<Channel> for PortWaiter {
             let mut peer = lock(&end.peer);
             let is_peer = match &*peer {
                 Peer::Pid(pid) => received.sender.pid() == *pid,
+                Peer::First => true,
                 Peer::Known(sender) => received.sender == *sender,
             };
             // Another process's, or not one of the core's messages (one
@@ -404,14 +502,10 @@ impl Waiter<Channel> for PortWaiter {
                 handles: &mut handles,
             });
         };
-        for right in std::mem::take(&mut received.rights) {
-            // A handle is a send right. A receive right is let go: the
-            // message then has fewer handles than it says, which the
-            // core refuses.
-            if let Right::Send(right) = right {
-                handles.push(right);
-            }
-        }
+        // Each right is a handle, which what it is for takes only if it
+        // is of its kind: a region and a file only a send right, an end
+        // only a port and a send right.
+        handles.append(&mut received.rights);
         // The bytes are lent where they are: in the buffer, or in the
         // memory the message brought, which is unmapped after.
         then(Waited::Channel {
@@ -526,7 +620,7 @@ mod tests {
         within(|| {
             let (host, mut child) = ends();
             let (mapping, handle) = memory::create(INLINE_MAX, false).unwrap();
-            let mut handles = vec![handle];
+            let mut handles = vec![Right::Send(handle)];
             assert_eq!(host.channel.write(b"with a region", &mut handles), Ok(13));
             assert!(handles.is_empty());
             let Served { channel, waiter } = &mut child;
@@ -675,7 +769,7 @@ mod tests {
             assert_eq!(written, 1024, "a port made as long as one can be");
             // A handle refused with its message is still the writer's.
             let (_mapping, handle) = memory::create(INLINE_MAX, false).unwrap();
-            let mut handles = vec![handle];
+            let mut handles = vec![Right::Send(handle)];
             assert_eq!(
                 host.channel.write(b"refused", &mut handles),
                 Err(WriteError::WouldBlock)
@@ -737,10 +831,11 @@ mod tests {
     }
 
     #[test]
-    fn a_receive_right_isnt_a_handle() {
+    fn a_receive_right_is_a_handle_but_no_region_nor_file() {
         within(|| {
-            let (mut end, _peers, to_ours) = end_by_hand();
+            let (end, _peers, to_ours) = end_by_hand();
             let carried = ReceiveRight::new().unwrap();
+            let to_carried = carried.make_send().unwrap();
             let region = memory::create(INLINE_MAX, false).unwrap().1;
             let mut buffer = Buffer::for_body(64);
             let rights = vec![Right::Send(region), Right::Receive(carried)];
@@ -754,7 +849,70 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert_eq!(end.next(), read(b"two rights", 1), "the send right alone");
+            let Served {
+                channel,
+                mut waiter,
+            } = end;
+            let handles = waiter.wait(|waited| match waited {
+                Waited::Channel {
+                    event: Event::Read,
+                    bytes,
+                    handles,
+                    ..
+                } if bytes == b"two rights" => std::mem::take(handles),
+                _ => panic!("the message"),
+            });
+            let [Right::Send(_), Right::Receive(_)] = &handles[..] else {
+                panic!("both, in their order: {handles:?}");
+            };
+            // The port that was sent is this task's now, and its alone.
+            drop(handles);
+            assert!(!to_carried.tell_when_dead(&ReceiveRight::new().unwrap()));
+            // What only a send right is, a port isn't.
+            let port = || Right::Receive(ReceiveRight::new().unwrap());
+            assert!(channel.map(port(), INLINE_MAX, false).is_none());
+            assert!(channel.file(port()).is_none());
+        });
+    }
+
+    #[test]
+    fn an_end_whose_peer_went_before_it_was_one_hears_so_first() {
+        within(|| {
+            let (host, _child) = ends();
+            let (attaching, plain) = host.channel.ends(&host.channel).unwrap();
+            drop(attaching);
+            let mut plain = Served::new(Channel::channel(plain));
+            assert_eq!(plain.next().unwrap().0, Event::PeerGone);
+            assert_eq!(plain.write(b"to nobody"), Err(WriteError::Closed));
+            // No longer served before the wait, it is nothing: the next
+            // wait is another channel's.
+            let (attaching, gone) = host.channel.ends(&host.channel).unwrap();
+            drop(attaching);
+            let gone = Channel::channel(gone);
+            let own = std::process::id();
+            let (live, rights) = Channel::pair(own).unwrap();
+            let peer = Channel::from_rights(rights, own).unwrap();
+            peer.write(b"still", &mut Vec::new()).unwrap();
+            let mut waiter = PortWaiter::new().unwrap();
+            assert!(waiter.add(KEY, &gone));
+            assert!(waiter.add(8, &live));
+            waiter.remove(KEY);
+            let next = waiter.wait(|waited| match waited {
+                Waited::Interrupted => None,
+                Waited::Channel { key, event, .. } => Some((key, event)),
+            });
+            assert_eq!(next, Some((8, Event::Read)));
+            // Ends whose peers are there talk, both ways, and one let go
+            // is heard by the other.
+            let (attaching, plain) = host.channel.ends(&host.channel).unwrap();
+            let mut attaching = Served::new(Channel::channel(attaching));
+            let mut plain = Served::new(Channel::channel(plain));
+            assert_eq!(attaching.write(b"hi"), Ok(2));
+            assert_eq!(plain.next(), read(b"hi", 0));
+            assert_eq!(plain.write(b"back"), Ok(4));
+            assert_eq!(attaching.next(), read(b"back", 0));
+            drop(attaching);
+            assert_eq!(plain.next().unwrap().0, Event::PeerGone);
         });
     }
 

@@ -29,7 +29,7 @@ use mach2::message::{
     MACH_SEND_MSG, MACH_SEND_TIMED_OUT, MACH_SEND_TIMEOUT, audit_token_t, mach_msg,
     mach_msg_destroy, mach_msg_header_t, mach_msg_return_t, mach_msg_type_name_t,
 };
-use mach2::port::{MACH_PORT_NULL, mach_port_t};
+use mach2::port::{MACH_PORT_DEAD, MACH_PORT_NULL, mach_port_t};
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
 
@@ -539,15 +539,18 @@ fn parse(words: &[u32], out_of_line: usize) -> Option<Parsed> {
 }
 
 /// Sends one message to `to` without waiting, its body out of line when
-/// it is longer than the buffer holds inline, and with a copy of each of
-/// `rights`: sent or not, the rights given stay the caller's.
-/// [`SendError::TimedOut`] says the port's queue is full.
+/// it is longer than the buffer holds inline, and with `rights`: a copy
+/// of each send right, and each receive right moved (it has no copy).
+/// Sent, the rights are the message's, and the vector is emptied. Not
+/// sent, every one is still the caller's, in the vector in its order;
+/// a receive right maybe under another name, the one the kernel gave it
+/// back by. [`SendError::TimedOut`] says the port's queue is full.
 pub fn try_send(
     buffer: &mut Buffer,
     to: &SendRight,
     id: i32,
     body: &[u8],
-    rights: &[SendRight],
+    rights: &mut Vec<Right>,
 ) -> Result<(), SendError> {
     let inline = body.len() <= buffer.body;
     if rights.len() > MAX_RIGHTS || (!inline && body.len() > buffer.out_of_line) {
@@ -573,13 +576,18 @@ pub fn try_send(
     ]);
     if complex {
         words.push(u32::try_from(descriptors).map_err(|_| SendError::TooLarge)?);
-        for right in rights {
-            // A copy: the caller's own right is its own whatever comes of
-            // the send.
+        for right in rights.iter() {
+            // A send right copied: the caller's own is its own whatever
+            // comes of the send. A receive right moved, which a send that
+            // fails gives back (`take_back`).
+            let (name, disposition) = match right {
+                Right::Send(right) => (right.name(), MACH_MSG_TYPE_COPY_SEND),
+                Right::Receive(right) => (right.name(), MACH_MSG_TYPE_MOVE_RECEIVE),
+            };
             words.extend([
-                right.name(),
+                name,
                 0,
-                (MACH_MSG_TYPE_COPY_SEND << 16) | (MACH_MSG_PORT_DESCRIPTOR << 24),
+                (disposition << 16) | (MACH_MSG_PORT_DESCRIPTOR << 24),
             ]);
         }
         if !inline {
@@ -638,9 +646,10 @@ pub fn try_send(
     }
     let header = buffer.words.as_mut_ptr().cast::<mach_msg_header_t>();
     // SAFETY: the buffer holds a whole message of `size` bytes, aligned
-    // as a header is; the rights it names are the caller's, copied; the
-    // memory it names is `body`, alive for the call, which the kernel
-    // copies (on write) and leaves mapped here.
+    // as a header is; the rights it names are the caller's, send rights
+    // copied and receive rights moved; the memory it names is `body`,
+    // alive for the call, which the kernel copies (on write) and leaves
+    // mapped here.
     let result = unsafe {
         mach_msg(
             header,
@@ -653,12 +662,30 @@ pub fn try_send(
         )
     };
     match result {
-        MACH_MSG_SUCCESS => Ok(()),
+        MACH_MSG_SUCCESS => {
+            for right in rights.drain(..) {
+                match right {
+                    // The message took a copy.
+                    Right::Send(right) => drop(right),
+                    // Moved: the name is no longer this task's to let go.
+                    Right::Receive(right) => {
+                        let _ = right.into_raw();
+                    }
+                }
+            }
+            Ok(())
+        }
         failed => {
+            take_back(&mut buffer.words, rights);
+            let header = buffer.words.as_mut_ptr().cast::<mach_msg_header_t>();
             // SAFETY: a send that fails hands the message back as if it
             // had been received: a reference more to each right it named
-            // and its memory mapped anew. This lets go of exactly those,
-            // and leaves what the caller holds as it was.
+            // and its memory mapped anew. One that fails before the
+            // kernel took anything (the port is dead) leaves the message
+            // as it was, and this lets go of nothing a copy names. The
+            // receive rights are out of it (`take_back`): this lets go of
+            // exactly the rest, and leaves what the caller holds as it
+            // was.
             unsafe { mach_msg_destroy(header) };
             Err(if failed == MACH_SEND_TIMED_OUT {
                 SendError::TimedOut
@@ -666,6 +693,48 @@ pub fn try_send(
                 SendError::Kernel(failed)
             })
         }
+    }
+}
+
+/// After a send that failed: each receive right the message in `words`
+/// was to move, back in `rights` in its place, under the name the
+/// message has for it now, and out of the message (its name there made
+/// null, which `mach_msg_destroy` passes over). The kernel handed a
+/// message it took and didn't send back as if received, each right it
+/// moved named anew in this task; one it never took (its port dead) is
+/// as it was, the right under the name it had. A right the kernel
+/// couldn't name again (the name in the message is null or dead) is
+/// gone, and leaves the vector: that send fails otherwise than with a
+/// full queue, and the channel is over.
+fn take_back(words: &mut [u32], rights: &mut Vec<Right>) {
+    for (at, right) in std::mem::take(rights).into_iter().enumerate() {
+        let right = match right {
+            Right::Send(right) => right,
+            Right::Receive(right) => {
+                // Whether it is still this task's, and by what name, the
+                // message says.
+                let _ = right.into_raw();
+                // The descriptors follow the header and their count, one
+                // a right, in the vector's order; at most `MAX_RIGHTS` of
+                // them, which the buffer holds.
+                let place = HEADER_WORDS
+                    .saturating_add(1)
+                    .saturating_add(at.saturating_mul(PORT_DESCRIPTOR_WORDS));
+                let Some(name) = words.get_mut(place) else {
+                    continue;
+                };
+                let name = std::mem::replace(name, MACH_PORT_NULL);
+                if name != MACH_PORT_NULL && name != MACH_PORT_DEAD {
+                    // SAFETY: a receive right of this task's that nothing
+                    // else lets go: the caller's, or the one the kernel
+                    // made of it as it handed the message back, and no
+                    // longer the message's (its name there is null).
+                    rights.push(Right::Receive(unsafe { ReceiveRight::from_raw(name) }));
+                }
+                continue;
+            }
+        };
+        rights.push(Right::Send(right));
     }
 }
 
@@ -1011,7 +1080,7 @@ mod tests {
             let body: Vec<u8> = (0..len)
                 .map(|i| (i as u8).wrapping_mul(13).wrapping_add(5))
                 .collect();
-            try_send(&mut buffer, &to, ID, &body, &[]).unwrap();
+            try_send(&mut buffer, &to, ID, &body, &mut Vec::new()).unwrap();
             let received = receive_one(&mut buffer, &receive);
             assert!(buffer.body(&received) == &body[..], "{len} bytes");
             assert_eq!(
@@ -1023,7 +1092,13 @@ mod tests {
         }
         // Longer than this end sends at all.
         assert_eq!(
-            try_send(&mut buffer, &to, ID, &vec![0; (1 << 20) + 1], &[]),
+            try_send(
+                &mut buffer,
+                &to,
+                ID,
+                &vec![0; (1 << 20) + 1],
+                &mut Vec::new()
+            ),
             Err(SendError::TooLarge)
         );
     }
@@ -1033,7 +1108,7 @@ mod tests {
         let (receive, to) = port();
         let mut buffer = Buffer::with_out_of_line(64, 1 << 20);
         let mut body = vec![1u8; 200_000];
-        try_send(&mut buffer, &to, ID, &body, &[]).unwrap();
+        try_send(&mut buffer, &to, ID, &body, &mut Vec::new()).unwrap();
         // The sender writes over them after: the receiver's are its own.
         body.fill(2);
         let received = receive_one(&mut buffer, &receive);
@@ -1050,20 +1125,20 @@ mod tests {
         let mut sending = Buffer::with_out_of_line(64, 1 << 20);
         let body = vec![7u8; 300_000];
         // A buffer that takes none.
-        try_send(&mut sending, &to, ID, &body, &[]).unwrap();
+        try_send(&mut sending, &to, ID, &body, &mut Vec::new()).unwrap();
         let mut inline_only = Buffer::for_body(64);
         assert_eq!(
             super::receive(&mut inline_only, receive.name(), SOON).unwrap_err(),
             ReceiveError::Malformed
         );
         // One that takes less; exactly as much is taken.
-        try_send(&mut sending, &to, ID, &body, &[]).unwrap();
+        try_send(&mut sending, &to, ID, &body, &mut Vec::new()).unwrap();
         let mut smaller = Buffer::with_out_of_line(64, 299_999);
         assert_eq!(
             super::receive(&mut smaller, receive.name(), SOON).unwrap_err(),
             ReceiveError::Malformed
         );
-        try_send(&mut sending, &to, ID, &body, &[]).unwrap();
+        try_send(&mut sending, &to, ID, &body, &mut Vec::new()).unwrap();
         let mut exact = Buffer::with_out_of_line(64, 300_000);
         let received = receive_one(&mut exact, &receive);
         assert_eq!(exact.body(&received).len(), 300_000);
@@ -1099,9 +1174,9 @@ mod tests {
         let before = virtual_size();
         // 2 GiB in all, received and dropped, then refused.
         for _ in 0..64 {
-            try_send(&mut buffer, &to, ID, &body, &[]).unwrap();
+            try_send(&mut buffer, &to, ID, &body, &mut Vec::new()).unwrap();
             drop(receive_one(&mut buffer, &receive));
-            try_send(&mut buffer, &to, ID, &body, &[]).unwrap();
+            try_send(&mut buffer, &to, ID, &body, &mut Vec::new()).unwrap();
             let mut refusing = Buffer::for_body(64);
             assert_eq!(
                 super::receive(&mut refusing, receive.name(), SOON).unwrap_err(),
@@ -1118,16 +1193,16 @@ mod tests {
         let (carried_port, carried) = port();
         let mut buffer = Buffer::with_out_of_line(64, 16 << 20);
         let mut filled = 0;
-        while try_send(&mut buffer, &to, ID, b"fill", &[]).is_ok() {
+        while try_send(&mut buffer, &to, ID, b"fill", &mut Vec::new()).is_ok() {
             filled += 1;
             assert!(filled < 10_000);
         }
         let body = vec![9u8; 16 << 20];
-        let rights = [carried];
+        let mut rights = vec![Right::Send(carried)];
         let before = virtual_size();
         for _ in 0..64 {
             assert_eq!(
-                try_send(&mut buffer, &to, ID, &body, &rights),
+                try_send(&mut buffer, &to, ID, &body, &mut rights),
                 Err(SendError::TimedOut)
             );
         }
@@ -1135,21 +1210,22 @@ mod tests {
         // it gave back are kept.
         let grew = virtual_size().saturating_sub(before);
         assert!(grew < 256 << 20, "the address space grew by {grew} bytes");
+        assert_eq!(rights.len(), 1);
         assert!(
             !no_senders(&carried_port),
             "the caller's right is still its own"
         );
-        // With room, the same call goes, and the right is still the
-        // caller's after: the receiver has one of its own.
+        // With room, the same call goes, and the caller's right goes
+        // after: the receiver has one of its own.
         while super::receive(&mut buffer, receive.name(), Some(Duration::from_millis(20))).is_ok() {
         }
-        assert_eq!(try_send(&mut buffer, &to, ID, &body, &rights), Ok(()));
+        assert_eq!(try_send(&mut buffer, &to, ID, &body, &mut rights), Ok(()));
+        assert!(rights.is_empty());
         let mut received = receive_one(&mut buffer, &receive);
         assert!(buffer.body(&received) == &body[..]);
         let Some(Right::Send(theirs)) = received.rights.pop() else {
             panic!("a send right");
         };
-        drop(rights);
         assert!(
             !no_senders(&carried_port),
             "the receiver's is one of its own"
@@ -1159,6 +1235,103 @@ mod tests {
         assert!(no_senders(&carried_port));
     }
 
+    /// Whether a message sent with `to` comes to `port`: the port is
+    /// alive, and `port` is its receive right.
+    fn reaches(port: &ReceiveRight, to: &SendRight) -> bool {
+        let mut buffer = Buffer::for_body(64);
+        try_send(&mut buffer, to, ID, b"here", &mut Vec::new()).is_ok()
+            && super::receive(&mut buffer, port.name(), SOON)
+                .is_ok_and(|received| buffer.body(&received) == b"here")
+    }
+
+    /// Whether the port `to` is a right to is dead.
+    fn dead(to: &SendRight) -> bool {
+        !to.tell_when_dead(&ReceiveRight::new().unwrap())
+    }
+
+    #[test]
+    fn a_receive_right_a_full_queue_refused_is_the_callers_again_and_goes_later() {
+        let (receive, to) = port();
+        let (_region_port, region) = port();
+        let carried = ReceiveRight::new().unwrap();
+        let to_carried = carried.make_send().unwrap();
+        let mut buffer = Buffer::with_out_of_line(64, 16 << 20);
+        while try_send(&mut buffer, &to, ID, b"fill", &mut Vec::new()).is_ok() {}
+        // Moved out of this task and handed back each time, under
+        // whatever name the kernel gives it: it is the same port, and
+        // the caller's alone.
+        let mut rights = vec![Right::Send(region), Right::Receive(carried)];
+        for _ in 0..64 {
+            assert_eq!(
+                try_send(&mut buffer, &to, ID, b"an end", &mut rights),
+                Err(SendError::TimedOut)
+            );
+            let [Right::Send(_), Right::Receive(carried)] = &rights[..] else {
+                panic!("a send right, then a receive right: {rights:?}");
+            };
+            assert!(reaches(carried, &to_carried));
+        }
+        // With room, it goes: the receiver has the port, the caller
+        // nothing of it.
+        while super::receive(&mut buffer, receive.name(), Some(Duration::from_millis(20))).is_ok() {
+        }
+        assert_eq!(
+            try_send(&mut buffer, &to, ID, b"an end", &mut rights),
+            Ok(())
+        );
+        assert!(rights.is_empty());
+        let mut received = receive_one(&mut buffer, &receive);
+        assert_eq!(buffer.body(&received), b"an end");
+        let Some(Right::Receive(theirs)) = received.rights.pop() else {
+            panic!("a receive right");
+        };
+        assert!(reaches(&theirs, &to_carried));
+        drop(theirs);
+        assert!(dead(&to_carried), "nobody else held the port");
+    }
+
+    #[test]
+    fn a_receive_right_handed_back_is_under_the_name_the_message_says() {
+        let (_receive, to) = port();
+        let mut buffer = Buffer::for_body(64);
+        while try_send(&mut buffer, &to, ID, b"fill", &mut Vec::new()).is_ok() {}
+        // With no other right to its port in this task, its name goes
+        // with it each time; the one it comes back under is the
+        // kernel's.
+        let mut rights = vec![Right::Receive(ReceiveRight::new().unwrap())];
+        for _ in 0..16 {
+            assert_eq!(
+                try_send(&mut buffer, &to, ID, b"an end", &mut rights),
+                Err(SendError::TimedOut)
+            );
+            let [Right::Receive(carried)] = &rights[..] else {
+                panic!("the receive right: {rights:?}");
+            };
+            let to_carried = carried.make_send().expect("a receive right of this task's");
+            assert!(reaches(carried, &to_carried));
+        }
+    }
+
+    #[test]
+    fn a_receive_right_a_dead_port_wasnt_sent_is_still_the_callers() {
+        let (receive, to) = port();
+        drop(receive);
+        let carried = ReceiveRight::new().unwrap();
+        let to_carried = carried.make_send().unwrap();
+        let mut buffer = Buffer::for_body(64);
+        let mut rights = vec![Right::Receive(carried)];
+        assert!(matches!(
+            try_send(&mut buffer, &to, ID, b"to nobody", &mut rights),
+            Err(SendError::Kernel(_))
+        ));
+        let [Right::Receive(carried)] = &rights[..] else {
+            panic!("the receive right: {rights:?}");
+        };
+        assert!(reaches(carried, &to_carried));
+        drop(rights);
+        assert!(dead(&to_carried), "let go once, here");
+    }
+
     #[test]
     fn the_kernel_says_when_a_full_port_has_room_and_when_a_port_dies() {
         use super::super::port::PortSet;
@@ -1166,7 +1339,7 @@ mod tests {
         let (receive, to) = port();
         let notify = ReceiveRight::new().unwrap();
         let mut buffer = Buffer::for_body(64);
-        while try_send(&mut buffer, &to, ID, b"fill", &[]).is_ok() {}
+        while try_send(&mut buffer, &to, ID, b"fill", &mut Vec::new()).is_ok() {}
         assert!(to.tell_when_sendable(&notify));
         let quiet = Some(Duration::from_millis(50));
         assert_eq!(
@@ -1179,12 +1352,15 @@ mod tests {
             (told.id, told.sender.pid()),
             (mach2::notify::MACH_NOTIFY_SEND_POSSIBLE, 0)
         );
-        assert_eq!(try_send(&mut buffer, &to, ID, b"room", &[]), Ok(()));
+        assert_eq!(
+            try_send(&mut buffer, &to, ID, b"room", &mut Vec::new()),
+            Ok(())
+        );
         // A queue made as long as one can be holds many more.
         let (long, to_long) = port();
         assert!(long.raise_queue_limit());
         let mut held = 0;
-        while try_send(&mut buffer, &to_long, ID, b"fill", &[]).is_ok() {
+        while try_send(&mut buffer, &to_long, ID, b"fill", &mut Vec::new()).is_ok() {
             held += 1;
             assert!(held < 10_000);
         }
@@ -1211,7 +1387,7 @@ mod tests {
         );
         to.dead_name_told();
         assert!(matches!(
-            try_send(&mut buffer, &to, ID, b"", &[]),
+            try_send(&mut buffer, &to, ID, b"", &mut Vec::new()),
             Err(SendError::Kernel(_))
         ));
     }

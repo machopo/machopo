@@ -1,7 +1,7 @@
 # RFC 0246：child 之間的通道
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 4 條）
+- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 4 條；第 5 到 7 條 2026-12-20）
 - 細節：`details.md`
 - 進度和驗收：`progress.md`
 
@@ -83,12 +83,12 @@ io.join(endpoint, handler);
 
 ### 平台層
 
-`Platform` 多一個型別 `End`（平台的一端）和四個函式（一端和 handle 之間的兩個照 `send_file`、`file` 的樣子）：建一對（`ends`，要兩條通道當參數：平台要的東西在它們身上，macOS 是對方是誰，Windows 是 child 的 process handle；host 經過 `Link::channel_ends` 叫，只在兩條通道在這一端都能附 handle 時）、一端變成要附的 handle（`send_end`）、收到的 handle 變回一端（`end`）、一端變成通道（`channel`）。原本寫的是兩個函式加上 host 一個建一對的函式；2026-12-19 實作時建一對也放進 `Platform`（它要的就是兩條通道的平台），一端變成通道另成一個函式：macOS 的一端是兩個 right，和通道不是同一個型別。
+`Platform` 多一個型別 `End`（平台的一端）和四個函式（一端和 handle 之間的兩個照 `send_file`、`file` 的樣子）：建一對（`ends`，要兩條通道當參數：平台要的東西在它們身上，Windows 是 child 的 process handle，Linux 和 macOS 不用（macOS 原本打算從它們拿對方是誰，2026-12-20 改成收的一端自己認：已決定的事項第 6 條）；host 經過 `Link::channel_ends` 叫，只在兩條通道在這一端都能附 handle 時）、一端變成要附的 handle（`send_end`）、收到的 handle 變回一端（`end`）、一端變成通道（`channel`）。原本寫的是兩個函式加上 host 一個建一對的函式；2026-12-19 實作時建一對也放進 `Platform`（它要的就是兩條通道的平台），一端變成通道另成一個函式：macOS 的一端是兩個 right，和通道不是同一個型別。
 
 | 平台 | 一端是什麼 | 怎麼交 | 收的一端怎麼確認 |
 | --- | --- | --- | --- |
 | Linux | 一對 Unix stream socket 的一個 fd | 跟著訊息的 `SCM_RIGHTS` | 是 `AF_UNIX` 的 stream socket（`inherited` 現在的檢查） |
-| macOS | 一個 receive right 加一個通往對方的 send right | 兩個 right 跟著訊息（訊息層已經搬得動 receive right，通道層的 handle 現在只有 send right，要改） | right 的種類和個數；對方是誰由 host 說，第一則訊息之後記下 audit token（現在的做法） |
+| macOS | 一個 receive right 加一個通往對方的 send right | 兩個 right 跟著訊息：通道層的 handle 改成兩種 right 都能放；receive right 用搬的，送不出去時從 kernel 退回的訊息拿回來（已決定的事項第 5 條） | right 的種類和個數；對方是第一則訊息的 audit token，之後只認它（第 6 條；原本寫的是由 host 說）；對方已經不在的一端一開始就聽到對方不在了（第 7 條） |
 | Windows | named pipe 的一端；能附的那一端另外帶著對方的 process handle（只有 `PROCESS_DUP_HANDLE`），用它把 handle 複製過去（已決定的事項第 4 條） | host 複製進 child，數值寫在表頭（現在的做法）；能附的一端是兩個 handle | 是 pipe（`inherited` 現在的檢查）；process handle 照 I5 信任 host（只有 `PROCESS_DUP_HANDLE` 時問不出它是不是 process） |
 
 Windows 的通道在平台層本來就不對稱（host 那一端的寫入有表頭，child 那一端沒有），所以一端是哪一種由它自己帶著：帶著對方的 process handle 的那一端照 host 那一端寫和讀，另一端照 child 那一端。
@@ -107,13 +107,13 @@ Windows 的通道在平台層本來就不對稱（host 那一端的寫入有表�
 - **codec 和端點**：`ChannelEnd` 只被這條通道的 codec 序列化、只送一次、不能附的一端送不出去（照 `file_in_message.rs` 的樣子）；`endpoint` fuzzer 的輸入加上這種 handle（沒有權限的一端留不下 handle 的性質照舊）。
 - **Miri**：核心和 codec 的單元測試照舊在 Miri 底下。
 - **mutation test**：每個階段新的檢查。
-- **量測**：`bench.py ipc --against` 確認現有的路沒有變慢；另外量一次「兩個 child 直連」和「經過 host 轉送」同一串訊息的延遲和吞吐量，補上 RFC 0245 第 3 條當時沒有的數字（寫進 `progress.md`，不改那一條的決定）。
+- **量測**：`bench.py ipc --against` 確認現有的路沒有變慢；另外量一次「兩個 child 直連」和「經過 host 轉送」同一串訊息的延遲和吞吐量，補上 RFC 0245 第 3 條當時沒有的數字（寫進 `progress.md`，不改那一條的決定）。第 2 階段在 macOS 上也量一次（2026-12-20 確認：Mach 訊息和 out-of-line 記憶體的成本和 socket 不同，macOS 的 GPU process 也走這條路）。
 - 只靠審查的：K5 對「同一個使用者的其他 process」的部分（現有的缺口，不變）。
 
 ### 分階段
 
 1. **核心和 Linux**：`ChannelEnd`、codec、`Platform` 的新函式、Linux 的實作、共用的跨 process 測試、fuzzer、`soundness.md`、量測。macOS 和 Windows 先回「這個平台沒有」（送不出去），測試在那兩個平台上略過。
-2. **macOS**：通道層的 handle 改成收得下 receive right；建一對、交接、認對方。
+2. **macOS**：通道層的 handle 改成收得下 receive right；建一對、交接、認對方。2026-12-20 整個在 macOS 的機器上寫和跑（同第 3 階段：到那台機器上時直接在那裡寫），開始時定了已決定的事項第 5 到 7 條。
 3. **Windows**：pipe 的一端當 handle；能附的那一端帶著對方的 process handle（已決定的事項第 4 條）。2026-12-19 整個在 Windows 的機器上寫和跑（第 3 條原本打算在 Linux 上寫、到 Windows 上跑；這一段的程式少，到 Windows 的機器上時直接在那裡寫）。
 
 每個階段開始前只定那一階段的事。第 2、3 階段的程式可以在 Linux 上寫、對那個 target 做型別檢查（`cargo check --target`，2026-12-19 試過兩個 target 都過），但測試要在那個平台上跑過（已決定的事項第 3 條）。
@@ -149,6 +149,12 @@ Windows 的通道在平台層本來就不對稱（host 那一端的寫入有表�
 3. **三個階段都在 Linux 的機器上寫，macOS 和 Windows 的測試到那個平台的機器上跑**：第 2、3 階段的程式在這台寫、對那個 target 做型別檢查（`cargo check -p ipc --tests --target`）；那個平台的機器拉 branch，跑那個平台的測試和 mutation test，跑出來的問題回報或就地修。每個階段的 `progress.md` 寫明在哪台機器上跑過，沒跑過的階段不算做完；第 1 階段做完可以先 merge。GPU process 那一份開始前三個平台都要跑過。不選另外兩個階段整個交給那個平台的機器：平台層的介面要三個平台一起看才定得準（一端在 Linux 是一個 fd、macOS 是兩個 right、Windows 能附的那一端可能多一個 process handle），只對著 Linux 定的話多半要回頭改。不選只做 Linux：GPU process 只能先在 Linux 上做。為什麼不能只寫「沒有跑」：CI 不跑 macOS 和 Windows 的平台層（`crates/ipc/soundness.md` 的「還守不住的」），而這份改的是帶 `unsafe` 的平台層，K4、K5 有幾格要靠測試確認 kernel 的行為。代價：第 2、3 階段寫完要等另外兩台機器跑過才能收尾。
 
 4. **Windows 上能附的那一端帶著對方的 process handle**（2026-12-19 確認，第 3 階段開始時）：host 建一對時把另一個 child 的 process handle（只有 `PROCESS_DUP_HANDLE`，host 對每個 child 本來就留著一個）複製一份，和 pipe 的一端一起放進給能附的一端的值；拿到它的 child 在那條通道上照 host 現在的做法，把 handle 複製進對方、數值寫在表頭。不選由 host 代為複製（Chromium 的做法，`details.md` 的「Windows」）：拿能附的一端的 child 要先把 handle 交給 host，那就是第 2 條不做的「child 往 host 附 handle」（Windows 上 child 寫的位元組現在沒有表頭，host 沒有把位元組變成 handle 的程式，要改，動到 I4）；Browser 多一個解析 child 輸入的地方（哪條通道、哪幾個 handle、交給誰）；收的一端要把兩條通道來的東西對起來、等齊了才交給核心；帶 handle 的訊息要等 Browser 的 IO thread。也不選這個階段先不做 Windows：違反第 3 條「GPU process 那一份開始前三個平台都要跑過」。代價：只有 `PROCESS_DUP_HANDLE` 也拿得到對方的全部權限（2026-12-19 在 Windows 11 上實測：複製對方的 pseudo handle，拿到的 handle 結束得了它），所以在 Windows 上，拿能附的一端的 child 能完全控制另一個。renderer 本來就信任 GPU process（RFC 0245 第 3 條，被攻破時能讓 renderer 出記憶體錯誤），這裡把它在 Windows 上變成直接的；OS 的權限沒有升級（renderer 的 sandbox 比 GPU process 的緊），多出來的是讀得到每個連著它的 renderer 的資料。差別只在平台層裡面：之後要換成 host 代為複製（GPU process 那一份設計 child 往 host 附 handle 時），`ChannelEnd`、`Link::channel_ends` 和用它們的程式都不用改。
+
+2026-12-20 確認（第 2 階段開始時）：
+
+5. **macOS 上一端的 receive right 用搬的，送不出去時從 kernel 退回的訊息拿回來**：send right 現在送的是複本，receive right 沒有複本，送的那一刻就離開這個 process。對方的佇列滿時 kernel 把訊息退回成收到的樣子（K6 靠的同一個行為），`try_send` 照退回的訊息上寫的名字把它包回來、放回原位，核心照舊重送。不選 Chromium 的做法（`ChannelMac` 的 right 都用搬的，佇列滿時留著整則退回的訊息、下次原樣再送，2026-12-20 讀 `mojo/core/channel_mac.cc`）：machopo 的約定是平台層送不出去時 handle 還給核心、由核心重送，平台層也留一則的話 `Transport::write` 的約定和核心的佇列都要改。也不選一端改走 host 的 rendezvous server：rendezvous 每個 process 只答一次、child 要另外去拿，一端在路上時 host 拿著（K4 那一格要 host 說），和另外兩個平台「一端是訊息裡的值」不同。代價：`try_send` 多一段 `unsafe`，論證靠 kernel 退回的行為（實測、有測試守著）；送成功時留在 vector 裡的那個 receive right 的名字已經不是這個 process 的，只能忘掉、不能放掉。
+6. **macOS 上從訊息來的一端，對方是第一則訊息的 audit token**：不比 pid，第一則核心的訊息（kernel 的通知另外認）不管誰送的都收下、記下 audit token，之後只收它的。這個 port 唯一的 send right 是 host 建的、跟著對方那一端過去，host 不留；搶先送的人只能是從對方拿到 right 的，對方自己也送得出一樣的東西，被搶先只害到對方自己那一條。Chromium 一樣（`ChannelMac` 記下 handshake 那則訊息的 audit token、之後整個比對，不比預期的 pid）。不選 host 把對方的 pid 寫進值：codec 寫的「第一個、幾個」要多一個平台的欄位，三個平台的 `send_end`、`end` 都要改，pid 還會被重用。不選 host 寫 audit token：同樣的改法，而且 host 收到 child 的第一則訊息之前不知道它的 token。代價：第一則訊息到之前少一層「pid 不對就不收」。原本寫的是「對方是誰由 host 說」。
+7. **macOS 上對方已經不在的一端，變成一開始就聽到對方不在了的通道**：變成通道時向 kernel 登記「對方的 port 死掉時說」，對方的 port 已經死了的話登記失敗；照樣建通道、記著對方不在了（寫入回 `Closed`），IO thread 加入它時第一件事就是「對方不在了」，handler 聽到 `PeerClosed`，和 Linux（socket 讀到結尾）、Windows（pipe 讀失敗）一樣，三個平台共用的測試（`an_end_never_sent_is_its_peer_gone`）不用放寬。不選建成已經結束的通道（`join` 加不進去時 handler 聽到的是 `Closed`，三個平台不一致）；不選 `Platform::channel` 回 `Option`（三個平台都要改，`into_channel` 的 `None` 多一個意思，用的人要另外處理）；不選不理登記的失敗、只靠「沒有人送得到這一端的 port」的通知（對方的 port 死了卻還拿著通往這一端的 right 時永遠聽不到，K4 多一個例外）。代價：`PortWaiter` 多一個「加入時對方就不在了」的小佇列，不在熱路徑上。
 
 ## 待決定
 

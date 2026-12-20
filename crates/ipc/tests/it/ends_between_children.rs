@@ -179,11 +179,20 @@ fn maps_to_write(channel: &Channel) -> i32 {
 /// What the attaching child sends the other: a text, large bytes, and a
 /// pipe's bytes, the last fed from a thread of its own.
 fn ask(peer: Link<Channel>) {
-    peer.send(0, &Msg::Text("hello".into())).unwrap();
-    peer.send(0, &Msg::Body(pattern(BODY_LEN, 1))).unwrap();
+    // The other child may be gone before all of it went (one that isn't
+    // ours goes once it mapped the first region): the rest isn't sent.
+    if peer.send(0, &Msg::Text("hello".into())).is_err()
+        || peer.send(0, &Msg::Body(pattern(BODY_LEN, 1))).is_err()
+    {
+        return;
+    }
     let (mut source, consumer) = data_pipe::create(128 * KIB);
-    let pipe = peer.open_pipe(consumer).unwrap();
-    peer.send(0, &Msg::Stream { pipe }).unwrap();
+    let Ok(pipe) = peer.open_pipe(consumer) else {
+        return;
+    };
+    if peer.send(0, &Msg::Stream { pipe }).is_err() {
+        return;
+    }
     thread::spawn(move || {
         let stream = pattern(STREAM_LEN, 2);
         let mut at = 0;
@@ -352,11 +361,16 @@ fn a_child_killed_is_heard_by_the_other_whose_host_channel_goes_on() {
 fn an_end_that_a_child_never_read_is_its_peer_gone() {
     // Sent to a child that reads nothing and is killed: whether the end
     // was still in the host's queue, in the kernel's, or the child's,
-    // the other child hears its peer gone.
+    // the other child hears its peer gone. Where a child's own end waits
+    // for it at its host (macOS's rendezvous), one killed before it took
+    // it has what was sent to it there till the host says the child is
+    // gone, as a host does once it sees it exit.
     let mut deaf = start("deaf");
     let b = start("plain");
     connect(&deaf, &b);
     deaf.child.kill().unwrap();
+    deaf.child.wait().unwrap();
+    platform::child_gone(deaf.child.id());
     assert_eq!(b.next(), (0, text("peer PeerClosed")));
     b.link.close();
     assert_eq!(exit_code(b), 0);
@@ -371,6 +385,11 @@ fn an_end_never_sent_is_its_peer_gone() {
     b.link.send(0, &ToChild::Connect(to_b)).unwrap();
     drop(to_a);
     assert_eq!(b.next(), (0, text("peer PeerClosed")));
+    // The child never sent an end has its host's channel as before (and
+    // has taken its own end, which on macOS it can't once its host's is
+    // gone).
+    a.link.send(0, &ToChild::Text("still".into())).unwrap();
+    assert_eq!(a.next(), (0, text("echo still")));
     a.link.close();
     b.link.close();
     assert_eq!(exit_code(a), 0);

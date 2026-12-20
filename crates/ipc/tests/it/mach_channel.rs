@@ -1,21 +1,24 @@
 //! What only macOS's channel has, between real processes (what every
 //! platform's has is in `process_channel.rs`): the kernel's
 //! notifications, which a child can forge the ids of; bodies out of
-//! line, which a child can make longer than any message; and the audit
-//! token, by which a message from another process is nothing.
+//! line, which a child can make longer than any message; the audit
+//! token, by which a message from another process is nothing; and a
+//! channel's end that crosses in a message, a port and a right to
+//! another.
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
-use ipc::core::channel::Gone;
+use ipc::core::channel::{Gone, Transport};
 use ipc::core::frame::Encoder;
+use ipc::endpoint::{Event, Platform};
 use ipc::platform::macos::channel::{Channel, MESSAGE_ID};
 use ipc::platform::macos::message::{self, Buffer};
 use ipc::platform::macos::port::{ReceiveRight, Right, SendRight};
 use ipc::platform::macos::rendezvous::{self, Server};
 
 use super::process_channel::{
-    Host, KIB, OTHER, PEER_CLOSED, ROLE, SETUP, SOON, command, frame, text,
+    Alone, Host, KIB, OTHER, PEER_CLOSED, ROLE, SETUP, SOON, command, frame, text,
 };
 
 /// The rights of the child's end, for a child that sends Mach messages
@@ -38,8 +41,9 @@ fn child() {
     };
     let outcome = raw_rights().map_or(SETUP, |(mine, to_host)| {
         let mut buffer = Buffer::with_out_of_line(64 * KIB, 256 << 20);
-        let mut send =
-            |id: i32, body: &[u8]| message::try_send(&mut buffer, &to_host, id, body, &[]).is_ok();
+        let mut send = |id: i32, body: &[u8]| {
+            message::try_send(&mut buffer, &to_host, id, body, &mut Vec::new()).is_ok()
+        };
         match role.as_str() {
             // Messages with the ids of the kernel's notifications, and
             // one of no id the channel knows, each with a body that
@@ -55,6 +59,16 @@ fn child() {
             }
             // More out of line than any message of the core's is long.
             "huge" => assert!(send(MESSAGE_ID, &vec![0u8; (128 << 20) + 64 * KIB])),
+            // What would be the next good message, to the port of an end
+            // whose peer is another process.
+            "another" => {
+                let mut encoder = Encoder::new();
+                let _ = frame(&mut encoder, 1, &text("first"), 0);
+                assert!(send(
+                    MESSAGE_ID,
+                    &frame(&mut encoder, 1, &text("from another"), 0)
+                ));
+            }
             _ => return SETUP,
         }
         wait_for_the_host_to_go(&mine)
@@ -120,4 +134,74 @@ fn messages_from_a_process_that_isnt_the_peer_are_nothing() {
     host.child.kill().unwrap();
     let (gone, _) = host.end();
     assert_eq!(gone, Gone::PeerClosed);
+}
+
+#[test]
+fn an_end_that_crosses_is_a_port_and_a_right_to_another() {
+    let (channel, _rights) = Channel::pair(std::process::id()).unwrap();
+    let (attaching, plain) = channel.ends(&channel).unwrap();
+    // Each goes as its port, then the right to the other's.
+    let attaching = channel.send_end(attaching).unwrap();
+    let plain = channel.send_end(plain).unwrap();
+    for rights in [&attaching, &plain] {
+        assert!(
+            matches!(&rights[..], [Right::Receive(_), Right::Send(_)]),
+            "{rights:?}"
+        );
+    }
+    // What isn't a port and then a right, alone, is none.
+    let port = || Right::Receive(ReceiveRight::new().unwrap());
+    let right = || Right::Send(ReceiveRight::new().unwrap().make_send().unwrap());
+    for handles in [
+        vec![],
+        vec![port()],
+        vec![right()],
+        vec![right(), port()],
+        vec![port(), port()],
+        vec![right(), right()],
+        vec![port(), right(), right()],
+    ] {
+        assert!(channel.end(handles).is_none());
+    }
+    // What is, is the end it was: what one writes, the other reads, and
+    // one let go is heard by the other.
+    let attaching = Channel::channel(channel.end(attaching).unwrap());
+    let plain = Channel::channel(channel.end(plain).unwrap());
+    let mut reading = Alone::new(&plain);
+    assert_eq!(attaching.write(b"hi", &mut Vec::new()), Ok(2));
+    assert_eq!(reading.next(None), (Event::Read, None));
+    drop(attaching);
+    assert_eq!(reading.next(None), (Event::PeerGone, None));
+}
+
+#[test]
+fn an_end_from_a_message_takes_whoever_sends_first_for_its_peer() {
+    let (channel, _rights) = Channel::pair(std::process::id()).unwrap();
+    let (attaching, plain) = channel.ends(&channel).unwrap();
+    let mut rights = channel.send_end(attaching).unwrap().into_iter();
+    let (Some(Right::Receive(attaching)), Some(Right::Send(to_plain)), None) =
+        (rights.next(), rights.next(), rights.next())
+    else {
+        panic!("an end's two rights");
+    };
+    let child = command("mach_channel::child", "another").spawn().unwrap();
+    let host = Host::over(Channel::channel(plain), child);
+    // This process sends first: it is the peer from now on.
+    let mut buffer = Buffer::for_body(64 * KIB);
+    let first = frame(&mut Encoder::new(), 1, &text("first"), 0);
+    assert!(message::try_send(&mut buffer, &to_plain, MESSAGE_ID, &first, &mut Vec::new()).is_ok());
+    assert_eq!(host.next(), (1, text("first")));
+    // Another process given the same right sends what would be the next
+    // good message: it is nothing, and ends nothing.
+    Server::global().unwrap().register(
+        host.child.id(),
+        vec![Right::Receive(attaching), Right::Send(to_plain)],
+    );
+    assert_eq!(
+        host.got.recv_timeout(Duration::from_millis(700)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    assert!(!host.io.is_finished());
+    host.link.close();
+    assert_eq!(host.end(), (Gone::Closed, PEER_CLOSED));
 }
