@@ -55,12 +55,17 @@ impl LogEntry {
         }
     }
 
-    /// A message the browser has for a frame of document `url`, at
-    /// `level` (`source` `other`), now: Blink's `LocalFrame::
-    /// AddMessageToConsole`, which names the document and line 0.
-    pub(crate) fn of_browser(level: &'static str, text: String, url: String) -> Self {
+    /// A message the browser has for a frame of document `url`, of `source`
+    /// at `level`, now: Blink's `LocalFrame::AddMessageToConsole`, which names
+    /// the document and line 0.
+    pub(crate) fn of_browser(
+        source: &'static str,
+        level: &'static str,
+        text: String,
+        url: String,
+    ) -> Self {
         Self {
-            source: "other",
+            source,
             level,
             text,
             url,

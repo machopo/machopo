@@ -2148,3 +2148,275 @@ fn inline_eval_and_base_violations_are_reported_with_their_samples() {
         "report-only, no 'report-sample': {ep:?}"
     );
 }
+
+#[test]
+fn mixed_content_enforces_subframes_ancestors_oopif_autoupgrade_forms_and_file() {
+    use net::test_server::TestServer;
+
+    let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../third_party/wpt/tools/certs");
+    let ca = std::fs::read(certs.join("cacert.pem")).expect("wpt ca cert");
+    let leaf = std::fs::read(certs.join("web-platform.test.pem")).expect("wpt leaf cert");
+    let key = std::fs::read(certs.join("web-platform.test.key")).expect("wpt leaf key");
+
+    let https_partition = || {
+        let mut params = NetworkContextParams {
+            user_agent: browser::user_agent(),
+            host_resolver_rules: HostMappingRules::parse(
+                "MAP *.test 127.0.0.1, MAP *.localhost 127.0.0.1",
+            )
+            .expect("host mapping parses"),
+            ..Default::default()
+        };
+        params.add_trust_anchors_pem(&ca).expect("ca parses");
+        StoragePartition::new(&Profile::in_memory(), params).expect("partition starts")
+    };
+
+    // Valid 1x1 red PNG for verifying autoupgraded image fetches.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let insecure = server(&[
+        ("/frame", ServerRoute::ok("text/html", "<p>insecure</p>")),
+        (
+            "/submit",
+            ServerRoute::ok("text/html", "<title>submitted</title>"),
+        ),
+        (
+            "/oopif-child",
+            ServerRoute::ok("text/html", "<title>oopif</title>"),
+        ),
+        (
+            "/outer-http",
+            ServerRoute::ok("text/html", "<p>placeholder</p>"),
+        ),
+    ]);
+    let insecure_frame = insecure.url_for_host("insecure.test", "/frame");
+    let insecure_submit = insecure.url_for_host("insecure.test", "/submit");
+    let localhost_oopif = insecure.url_for_host("a.localhost", "/oopif-child");
+
+    let https_placeholder = TestServer::start_https(
+        [
+            ("/pic.png".to_owned(), ServerRoute::ok("image/png", PNG_1X1)),
+            (
+                "/pic-blocked.png".to_owned(),
+                ServerRoute::ok("image/png", PNG_1X1),
+            ),
+            (
+                "/redir-insecure".to_owned(),
+                ServerRoute::redirect(302, &insecure_frame),
+            ),
+            (
+                "/mid-https".to_owned(),
+                ServerRoute::ok("text/html", "<iframe srcdoc='<p>grandchild</p>'></iframe>"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &leaf,
+        &key,
+    )
+    .expect("https server starts");
+    let https_port = url::Url::parse(&https_placeholder.url("/"))
+        .unwrap()
+        .port()
+        .unwrap();
+
+    // Build main HTTPS pages referencing the exact ports.
+    let secure_page_html = format!(
+        "<!DOCTYPE html>\
+         <iframe src='{insecure_frame}'></iframe>\
+         <iframe src='/redir-insecure'></iframe>\
+         <img src='http://web-platform.test:{https_port}/pic.png' \
+              onload=\"document.title='IMG_OK'\" onerror=\"document.title='IMG_ERR'\">"
+    );
+    let block_all_html = format!(
+        "<!DOCTYPE html>\
+         <iframe src='{localhost_oopif}'></iframe>\
+         <img src='http://web-platform.test:{https_port}/pic-blocked.png'>"
+    );
+    let form_html = format!(
+        "<!DOCTYPE html>\
+         <form id='f' action='{insecure_submit}' method='GET'></form>\
+         <script>document.getElementById('f').submit();</script>"
+    );
+    let https = TestServer::start_https(
+        [
+            (
+                "/secure".to_owned(),
+                ServerRoute::ok("text/html", secure_page_html),
+            ),
+            (
+                "/block-all".to_owned(),
+                ServerRoute::ok("text/html", block_all_html)
+                    .with_header(CSP, "block-all-mixed-content"),
+            ),
+            ("/form".to_owned(), ServerRoute::ok("text/html", form_html)),
+            (
+                "/redir-insecure".to_owned(),
+                ServerRoute::redirect(302, &insecure_frame),
+            ),
+            (
+                "/mid-https".to_owned(),
+                ServerRoute::ok("text/html", "<iframe srcdoc='<p>grandchild</p>'></iframe>"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &leaf,
+        &key,
+    )
+    .expect("main https server starts");
+    let mid_https_url = https.url_for_host("web-platform.test", "/mid-https");
+    let outer_http_server = server(&[(
+        "/outer",
+        ServerRoute::ok(
+            "text/html",
+            format!("<iframe src='{mid_https_url}'></iframe>"),
+        ),
+    )]);
+
+    // 1. Subframe Mixed Content (direct & redirect) blocked with error page,
+    // while `no-cors` `<img>` autoupgrades to HTTPS (preserving custom port) and loads.
+    let mut tabs = Tabs::new();
+    let mut tab = tabs.tab_in(0, https_partition());
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &https.url_for_host("web-platform.test", "/secure"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        let t = &*tabs[0];
+        let c0_opaque = child(t, 0)
+            .and_then(|f| t.frame_tree().origin(f))
+            .is_some_and(|o| !o.is_tuple());
+        let c1_opaque = child(t, 1)
+            .and_then(|f| t.frame_tree().origin(f))
+            .is_some_and(|o| !o.is_tuple());
+        t.title() == "IMG_OK" && c0_opaque && c1_opaque
+    });
+    assert!(
+        https_placeholder
+            .requests()
+            .iter()
+            .any(|r| r.target == "/pic.png"),
+        "autoupgraded image must hit HTTPS server"
+    );
+    assert!(
+        insecure.requests().iter().all(|r| r.target != "/frame"),
+        "blocked mixed-content iframes must never touch insecure.test: {:?}",
+        insecure.requests()
+    );
+    let root = tab.frame_tree().root();
+    assert!(
+        tab.frame_tree()
+            .policy_container(root)
+            .prohibits_mixed_security_contexts
+    );
+
+    // 2. Cross-origin OOPIF inherits `block-all-mixed-content` from parent,
+    // and `block-all-mixed-content` disables `<img>` autoupgrading.
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &https.url_for_host("web-platform.test", "/block-all"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        child(tabs[0], 0).and_then(|f| tabs[0].frame_tree().url(f))
+            == Some(localhost_oopif.as_str())
+    });
+    let oopif = child(&tab, 0).expect("oopif child");
+    assert!(
+        tab.frame_tree()
+            .policy_container(oopif)
+            .insecure_requests_policy
+            .blocks_all_mixed_content(),
+        "cross-origin OOPIF must inherit block-all-mixed-content"
+    );
+    assert!(
+        https_placeholder
+            .requests()
+            .iter()
+            .all(|r| r.target != "/pic-blocked.png"),
+        "block-all-mixed-content must prevent image autoupgrade"
+    );
+
+    // 3. 3-level ancestor OR vs secure-context AND:
+    // http://insecure.test -> https://web-platform.test -> about:srcdoc
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &outer_http_server.url_for_host("insecure.test", "/outer"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        let Some(mid) = child(tabs[0], 0) else {
+            return false;
+        };
+        let Some(&grand) = tabs[0].frame_tree().children(mid).first() else {
+            return false;
+        };
+        tabs[0].frame_tree().url(grand) == Some("about:srcdoc")
+    });
+    let outer_root = tab.frame_tree().root();
+    let mid = child(&tab, 0).expect("mid https frame");
+    let grand = tab.frame_tree().children(mid)[0];
+    assert!(
+        !tab.frame_tree()
+            .policy_container(outer_root)
+            .prohibits_mixed_security_contexts
+    );
+    assert!(
+        !tab.frame_tree().policy_container(mid).is_web_secure_context,
+        "https child in http top-level is NOT a secure context (AND)"
+    );
+    assert!(
+        tab.frame_tree()
+            .policy_container(mid)
+            .prohibits_mixed_security_contexts,
+        "https child in http top-level DOES prohibit mixed contexts (OR)"
+    );
+    assert!(
+        !tab.frame_tree()
+            .policy_container(grand)
+            .is_web_secure_context
+    );
+    assert!(
+        tab.frame_tree()
+            .policy_container(grand)
+            .prohibits_mixed_security_contexts,
+        "srcdoc grandchild under https middle frame MUST prohibit mixed contexts (OR)"
+    );
+
+    // 4. Top-level mixed form submission from HTTPS to HTTP is NOT blocked.
+    tabs.load(
+        0,
+        &mut [&mut tab],
+        &https.url_for_host("web-platform.test", "/form"),
+    );
+    pump_until(&mut [&mut tab], &mut tabs.hosts, &tabs.events, &|tabs| {
+        let root = tabs[0].frame_tree().root();
+        tabs[0]
+            .frame_tree()
+            .url(root)
+            .is_some_and(|u| u.starts_with(insecure_submit.as_str()))
+    });
+
+    // 5. Top-level `file:` page does NOT prohibit mixed security contexts.
+    let tmp = std::env::temp_dir().join(format!("machopo-mixed-file-{}.html", std::process::id()));
+    std::fs::write(&tmp, "<!DOCTYPE html><title>file</title>").expect("write temp file");
+    let file_url = net::file_url(&tmp).expect("file url");
+    tabs.load(0, &mut [&mut tab], file_url.as_str());
+    let file_root = tab.frame_tree().root();
+    assert!(
+        !tab.frame_tree()
+            .policy_container(file_root)
+            .prohibits_mixed_security_contexts,
+        "top-level file: document must not prohibit mixed security contexts"
+    );
+    let _ = std::fs::remove_file(&tmp);
+}

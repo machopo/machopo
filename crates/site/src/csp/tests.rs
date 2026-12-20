@@ -2375,6 +2375,64 @@ fn sandbox_directive_parses_tokens_reports_invalid_and_unions_policies() {
     assert_eq!(sandbox_flags_of(&[report_only, meta]), F::NONE);
 }
 
+#[test]
+fn insecure_requests_policy_of_unions_enforced_directives_and_ignores_report_only() {
+    use crate::mixed_content::InsecureRequestPolicy as P;
+
+    let own = SelfSource::new("https", "a.example", Some(443));
+    let none = Policy::parse(
+        "img-src 'self'",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    );
+    let block_header = Policy::parse(
+        "block-all-mixed-content",
+        Disposition::Enforce,
+        Delivery::Header,
+        &own,
+    );
+    let upgrade_meta = Policy::parse(
+        "upgrade-insecure-requests",
+        Disposition::Enforce,
+        Delivery::Meta,
+        &own,
+    );
+    let block_report_only = Policy::parse(
+        "block-all-mixed-content",
+        Disposition::Report,
+        Delivery::Header,
+        &own,
+    );
+    let upgrade_report_only = Policy::parse(
+        "upgrade-insecure-requests",
+        Disposition::Report,
+        Delivery::Header,
+        &own,
+    );
+
+    assert_eq!(
+        insecure_requests_policy_of(std::slice::from_ref(&none)),
+        P::LEAVE_INSECURE_REQUESTS_ALONE
+    );
+    assert_eq!(
+        insecure_requests_policy_of(&[block_report_only, upgrade_report_only]),
+        P::LEAVE_INSECURE_REQUESTS_ALONE
+    );
+    assert_eq!(
+        insecure_requests_policy_of(std::slice::from_ref(&block_header)),
+        P::BLOCK_ALL_MIXED_CONTENT
+    );
+    assert_eq!(
+        insecure_requests_policy_of(std::slice::from_ref(&upgrade_meta)),
+        P::UPGRADE_INSECURE_REQUESTS
+    );
+    assert_eq!(
+        insecure_requests_policy_of(&[none, block_header, upgrade_meta]),
+        P::BLOCK_ALL_MIXED_CONTENT | P::UPGRADE_INSECURE_REQUESTS
+    );
+}
+
 /// A hash source's digest, as the content's would be.
 fn digest_of(source: &str) -> Hash {
     parse_hash(source).unwrap()

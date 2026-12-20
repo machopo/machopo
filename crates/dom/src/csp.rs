@@ -33,6 +33,16 @@ use crate::{
     WorkerGlobalScope, names, sites,
 };
 
+/// Why a DOM-side security check refused an outgoing request before it reached
+/// the network service, so DevTools reports the exact `blockedReason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// Refused by Content Security Policy (`blockedReason: "csp"`).
+    Csp,
+    /// Refused by Mixed Content Level 2 (`blockedReason: "mixed-content"`).
+    MixedContent,
+}
+
 /// Whose policies a request is asked of, and where what they refuse is
 /// told (CSP3's violation's global object; Blink's `ExecutionContext`,
 /// whose `ExecutionContextCSPDelegate` dispatches the event): a document,
@@ -153,6 +163,9 @@ pub struct PendingCspReport {
     pub origin: String,
     /// Document referrer policy applied to `report-uri` POST requests.
     pub referrer_policy: ReferrerPolicy,
+    /// Whether the reporting document or worker prohibits mixed security
+    /// contexts (for Mixed Content checks on `report-uri` POSTs).
+    pub prohibits_mixed_security_contexts: bool,
     /// Parsed `report-to` endpoint name, if any (takes precedence over
     /// `report_uris` per CSP3 §5.5.2).
     pub report_to: Option<String>,
@@ -210,6 +223,7 @@ pub struct SecurityPolicyViolationEventData {
 pub struct SentRequest {
     pub document: NodeId,
     pub destination: RequestDestination,
+    pub resource_kind: site::mixed_content::ResourceKind,
     pub metadata: FetchMetadata,
     pub url: String,
 }
@@ -224,6 +238,7 @@ impl crate::Dom {
             return Some(SentRequest {
                 document: image.document,
                 destination: RequestDestination::Image,
+                resource_kind: site::mixed_content::ResourceKind::Image,
                 metadata: FetchMetadata::default(),
                 url: image.key.url,
             });
@@ -232,6 +247,7 @@ impl crate::Dom {
             return Some(SentRequest {
                 document: script.document,
                 destination: RequestDestination::Script,
+                resource_kind: site::mixed_content::ResourceKind::Script,
                 metadata: script.metadata,
                 url: script.url,
             });
@@ -240,14 +256,23 @@ impl crate::Dom {
             return Some(SentRequest {
                 document: sheet.document,
                 destination: RequestDestination::Style,
+                resource_kind: site::mixed_content::ResourceKind::Style,
                 metadata: sheet.metadata,
                 url: sheet.url,
             });
         }
         let fetch = self.sent_fetch(request_id)?;
+        let resource_kind = if fetch.is_xhr {
+            site::mixed_content::ResourceKind::Xhr
+        } else if fetch.is_beacon {
+            site::mixed_content::ResourceKind::Beacon
+        } else {
+            site::mixed_content::ResourceKind::Fetch
+        };
         Some(SentRequest {
             document: fetch.document,
             destination: RequestDestination::Empty,
+            resource_kind,
             metadata: FetchMetadata::default(),
             url: fetch.url,
         })
@@ -272,6 +297,164 @@ impl<'gc> Cx<'_, 'gc> {
             CspHolder::Document(document) => self.document_content_security_policies(document),
             CspHolder::Worker(global) => self.worker_global_content_security_policies(global),
         }
+    }
+
+    fn mixed_content_prohibits(&self, at: CspContext<'gc>) -> bool {
+        match at.0 {
+            CspHolder::Document(document) => {
+                self.document_prohibits_mixed_security_contexts(document)
+            }
+            CspHolder::Worker(global) => {
+                self.worker_global_prohibits_mixed_security_contexts(global)
+            }
+        }
+    }
+
+    fn mixed_content_policy(
+        &self,
+        at: CspContext<'gc>,
+    ) -> site::mixed_content::InsecureRequestPolicy {
+        match at.0 {
+            CspHolder::Document(document) => self.document_insecure_requests_policy(document),
+            CspHolder::Worker(global) => self.worker_global_insecure_requests_policy(global),
+        }
+    }
+
+    fn mixed_content_context_url(&self, at: CspContext<'gc>) -> (Option<NodeId>, String) {
+        match at.0 {
+            CspHolder::Document(document) => (
+                Some(self.node_id(document)),
+                self.document_url(document)
+                    .map(|url| url.to_string())
+                    .unwrap_or_default(),
+            ),
+            CspHolder::Worker(global) => (None, self.worker_global_url(global).to_string()),
+        }
+    }
+
+    /// Mixed Content Level 2 §4.2: autoupgrades an eligible `http:` request
+    /// (currently `no-cors` images on non-IP hosts when `block-all-mixed-content`
+    /// is not set), logging a security console warning and returning the
+    /// upgraded URL; otherwise returns `url` unchanged. Runs before CSP per
+    /// Fetch §4.1.
+    pub fn autoupgrade_mixed_content_url(
+        &self,
+        at: CspContext<'gc>,
+        kind: site::mixed_content::ResourceKind,
+        is_no_cors: bool,
+        url: &str,
+    ) -> String {
+        let prohibits = self.mixed_content_prohibits(at);
+        if !prohibits {
+            return url.to_owned();
+        }
+        let Ok(parsed) = Url::parse(url) else {
+            return url.to_owned();
+        };
+        if !site::mixed_content::should_autoupgrade_mixed_content(
+            prohibits,
+            kind,
+            is_no_cors,
+            &parsed,
+            self.mixed_content_policy(at),
+        ) {
+            return url.to_owned();
+        }
+        let Some(upgraded) = site::mixed_content::upgrade_insecure_url(&parsed) else {
+            return url.to_owned();
+        };
+        let (document, page_url) = self.mixed_content_context_url(at);
+        let text = site::mixed_content::autoupgraded_message(&page_url, kind, &parsed);
+        self.add_console_note(ConsoleNote {
+            document,
+            source: ConsoleSource::Security,
+            level: ConsoleLevel::Warning,
+            text,
+            url: page_url,
+            line: None,
+        });
+        upgraded.into()
+    }
+
+    /// Silent check whether [`Self::autoupgrade_mixed_content_url`] would
+    /// rewrite `url` for `document`, returning the upgraded URL without
+    /// emitting a console warning.
+    pub fn mixed_content_would_autoupgrade(
+        &self,
+        document: NodeRef<'gc>,
+        kind: site::mixed_content::ResourceKind,
+        is_no_cors: bool,
+        url: &str,
+    ) -> Option<String> {
+        let prohibits = self.document_prohibits_mixed_security_contexts(document);
+        if !prohibits {
+            return None;
+        }
+        let parsed = Url::parse(url).ok()?;
+        if !site::mixed_content::should_autoupgrade_mixed_content(
+            prohibits,
+            kind,
+            is_no_cors,
+            &parsed,
+            self.document_insecure_requests_policy(document),
+        ) {
+            return None;
+        }
+        site::mixed_content::upgrade_insecure_url(&parsed).map(String::from)
+    }
+
+    /// Mixed Content Level 2 §4.3: returns `false` and logs a security console
+    /// error when `at` prohibits mixed security contexts and `url` is a
+    /// blockable mixed content URL. Runs after CSP per Fetch §4.1.
+    pub fn mixed_content_allows_request(
+        &self,
+        at: CspContext<'gc>,
+        kind: site::mixed_content::ResourceKind,
+        url: &str,
+    ) -> bool {
+        if !self.mixed_content_prohibits(at) {
+            return true;
+        }
+        let Ok(parsed) = Url::parse(url) else {
+            return true;
+        };
+        if !site::mixed_content::is_blocked_mixed_content(true, &parsed) {
+            return true;
+        }
+        let (document, page_url) = self.mixed_content_context_url(at);
+        let text = site::mixed_content::blocked_message(&page_url, kind, &parsed);
+        self.add_console_note(ConsoleNote {
+            document,
+            source: ConsoleSource::Security,
+            level: ConsoleLevel::Error,
+            text,
+            url: page_url,
+            line: None,
+        });
+        false
+    }
+
+    /// Silent check whether [`Self::mixed_content_allows_request`] would allow
+    /// `url` in `document`, without emitting a console error.
+    pub fn mixed_content_would_allow_request(&self, document: NodeRef<'gc>, url: &str) -> bool {
+        if !self.document_prohibits_mixed_security_contexts(document) {
+            return true;
+        }
+        let Ok(parsed) = Url::parse(url) else {
+            return true;
+        };
+        !site::mixed_content::is_blocked_mixed_content(true, &parsed)
+    }
+
+    /// Mixed Content Level 2 §4.3 redirect check: runs after
+    /// [`Self::csp_allows_redirect`] on a post-upgrade redirect target URL.
+    pub fn mixed_content_allows_redirect(
+        &self,
+        at: CspContext<'gc>,
+        kind: site::mixed_content::ResourceKind,
+        new_url: &str,
+    ) -> bool {
+        self.mixed_content_allows_request(at, kind, new_url)
     }
 
     /// Whether `at`'s policies let it ask for `url`, a `destination`'s
@@ -1005,6 +1188,7 @@ impl<'gc> Cx<'_, 'gc> {
                         base_url,
                         origin,
                         referrer_policy,
+                        prohibits_mixed_security_contexts: self.mixed_content_prohibits(at),
                         report_to: violation.report_to,
                         report_uris: violation.report_uris,
                         fields,
@@ -1152,6 +1336,13 @@ impl<'gc> Cx<'_, 'gc> {
                 .collect()
         };
         if !added.is_empty() {
+            let added_insecure = site::csp::insecure_requests_policy_of(&added);
+            if added_insecure
+                != site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE
+            {
+                let next = self.document_insecure_requests_policy(document) | added_insecure;
+                self.set_document_insecure_requests_policy(document, next);
+            }
             let policies: Arc<[Policy]> = current.iter().cloned().chain(added).collect();
             self.set_document_content_security_policies(document, policies);
         }

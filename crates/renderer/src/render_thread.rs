@@ -826,6 +826,28 @@ impl ThreadState {
                 if !matches!(target.scheme(), "http" | "https") {
                     continue;
                 }
+                if site::mixed_content::is_blocked_mixed_content(
+                    report.prohibits_mixed_security_contexts,
+                    &target,
+                ) {
+                    let page_url = report.fields.document_url.clone();
+                    let text = site::mixed_content::blocked_message(
+                        &page_url,
+                        site::mixed_content::ResourceKind::Report,
+                        &target,
+                    );
+                    dom.read(|cx| {
+                        cx.add_console_note(dom::ConsoleNote {
+                            document: report.document,
+                            source: dom::ConsoleSource::Security,
+                            level: dom::ConsoleLevel::Error,
+                            text,
+                            url: page_url,
+                            line: None,
+                        });
+                    });
+                    continue;
+                }
                 let Ok(mut request) =
                     ResourceRequest::try_new(target.as_str(), RequestDestination::Report)
                 else {
@@ -3066,6 +3088,8 @@ impl RenderThread {
                 frame_name,
                 cross_origin_isolated,
                 is_secure_context,
+                prohibits_mixed_security_contexts,
+                insecure_requests_policy,
                 origin_agent_cluster,
                 origin_source,
                 referrer,
@@ -3127,6 +3151,8 @@ impl RenderThread {
                     sandbox_flags,
                     cross_origin_isolated,
                     is_secure_context,
+                    prohibits_mixed_security_contexts,
+                    insecure_requests_policy,
                     origin_agent_cluster,
                     script_engine,
                     frame_name: frame_name.map(protocol::BoundedFrameName::into_inner),
@@ -3163,9 +3189,14 @@ impl RenderThread {
                     active.report_csp_violations(frame, &violations);
                 }
             }
-            RendererMsg::AddMessageToConsole { frame, level, text } => {
+            RendererMsg::AddMessageToConsole {
+                frame,
+                source,
+                level,
+                text,
+            } => {
                 if let Some(mut active) = local_root.and_then(|r| self.active_root(r)) {
-                    active.add_message_to_console(frame, level, text);
+                    active.add_message_to_console(frame, source, level, text);
                 }
             }
             RendererMsg::DeliverReport {
@@ -3255,8 +3286,8 @@ impl RenderThread {
                     // the browser refused would: by the response its
                     // kind waits for.
                     if let Some(mut active) = active
-                        && !active.did_receive_redirect(request_id, &redirect)
-                        && let Some(refusal) = self.thread.request_urls.refusal(request_id)
+                        && let Some(code) = active.did_receive_redirect(request_id, &redirect)
+                        && let Some(refusal) = self.thread.request_urls.refusal(request_id, code)
                     {
                         return self.handle_message(local_root, refusal);
                     }
@@ -4094,6 +4125,8 @@ impl ActiveRoot<'_> {
             sandbox_flags,
             cross_origin_isolated,
             is_secure_context,
+            prohibits_mixed_security_contexts,
+            insecure_requests_policy,
             origin_agent_cluster,
             script_engine,
             frame_name,
@@ -4156,6 +4189,8 @@ impl ActiveRoot<'_> {
                 sandbox_flags,
                 cross_origin_isolated,
                 is_secure_context,
+                prohibits_mixed_security_contexts,
+                insecure_requests_policy,
                 origin_agent_cluster,
                 script_engine,
                 frame_name.as_deref(),
@@ -4194,6 +4229,8 @@ impl ActiveRoot<'_> {
                     sandbox: sandbox_flags,
                     cross_origin_isolated,
                     is_secure_context,
+                    prohibits_mixed_security_contexts,
+                    insecure_requests_policy,
                     origin_agent_cluster,
                     referrer: &referrer,
                     referrer_policy,
@@ -4285,6 +4322,8 @@ impl ActiveRoot<'_> {
         sandbox: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
         is_secure_context: bool,
+        prohibits_mixed_security_contexts: bool,
+        insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
         origin_agent_cluster: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
@@ -4323,6 +4362,8 @@ impl ActiveRoot<'_> {
             sandbox,
             cross_origin_isolated,
             is_secure_context,
+            prohibits_mixed_security_contexts,
+            insecure_requests_policy,
             origin_agent_cluster,
             script_engine,
             frame_name,
@@ -4652,8 +4693,12 @@ impl ActiveRoot<'_> {
     /// `ResourceLoader::WillFollowRedirect` asks `CanRequest` of the new
     /// URL): the browser's load is stopped, and the caller ends the
     /// request as refused.
-    fn did_receive_redirect(&mut self, request_id: u64, redirect: &RedirectInfo) -> bool {
-        if !self.csp_allows_redirect(request_id, redirect) {
+    fn did_receive_redirect(
+        &mut self,
+        request_id: u64,
+        redirect: &RedirectInfo,
+    ) -> Option<protocol::network::NetErrorCode> {
+        if let Some(code) = self.redirect_refusal(request_id, redirect) {
             // Refused whether or not the browser hears: one that is gone
             // has no load left to stop.
             match self.root.to_browser.send(RendererHostMsg::CancelResource {
@@ -4663,7 +4708,7 @@ impl ActiveRoot<'_> {
             }) {
                 Ok(()) | Err(_) => {}
             }
-            return false;
+            return Some(code);
         }
         self.root.network_agent.did_redirect(request_id, redirect);
         #[expect(
@@ -4674,18 +4719,18 @@ impl ActiveRoot<'_> {
             request_id,
             worker: None,
         });
-        true
+        None
     }
 
-    /// Whether the policies of the document that sent request
-    /// `request_id` let it go on to where `redirect` leads, by what the
-    /// request is for and carries (`Dom::sent_request`; a font's, by the
-    /// document whose face asked for it first: the documents of an origin
-    /// share it). The kinds no directive is asked of yet go on.
-    fn csp_allows_redirect(&mut self, request_id: u64, redirect: &RedirectInfo) -> bool {
-        let Some(engine) = self.engine.as_mut() else {
-            return true;
-        };
+    /// Evaluates Fetch §4.1 redirect security policies (CSP first, then Mixed
+    /// Content Level 2) for the document that sent `request_id`, returning the
+    /// refusing `NetErrorCode` when blocked.
+    fn redirect_refusal(
+        &mut self,
+        request_id: u64,
+        redirect: &RedirectInfo,
+    ) -> Option<protocol::network::NetErrorCode> {
+        let engine = self.engine.as_mut()?;
         let dom = engine.dom_mut();
         let sent = dom.sent_request(request_id).or_else(|| {
             let fonts = self.thread.web_fonts.borrow();
@@ -4693,23 +4738,27 @@ impl ActiveRoot<'_> {
             Some(dom::SentRequest {
                 document,
                 destination: site::csp::RequestDestination::Font,
+                resource_kind: site::mixed_content::ResourceKind::Font,
                 metadata: site::csp::FetchMetadata::default(),
                 url: url.to_owned(),
             })
-        });
-        let Some(sent) = sent else {
-            return true;
-        };
+        })?;
         dom.mutate(|cx| {
-            cx.node_by_id(sent.document).is_none_or(|document| {
-                cx.csp_allows_redirect(
-                    dom::CspContext::document(document),
-                    sent.destination,
-                    &sent.metadata,
-                    &sent.url,
-                    &redirect.new_url,
-                )
-            })
+            let document = cx.node_by_id(sent.document)?;
+            let at = dom::CspContext::document(document);
+            if !cx.csp_allows_redirect(
+                at,
+                sent.destination,
+                &sent.metadata,
+                &sent.url,
+                &redirect.new_url,
+            ) {
+                Some(protocol::network::NetErrorCode::BlockedByCsp)
+            } else if !cx.mixed_content_allows_redirect(at, sent.resource_kind, &redirect.new_url) {
+                Some(protocol::network::NetErrorCode::BlockedByMixedContent)
+            } else {
+                None
+            }
         })
     }
 
@@ -4725,6 +4774,7 @@ impl ActiveRoot<'_> {
                     error.code,
                     protocol::network::NetErrorCode::BlockedByOrb
                         | protocol::network::NetErrorCode::BlockedByCsp
+                        | protocol::network::NetErrorCode::BlockedByMixedContent
                 ) =>
             {
                 return;
@@ -5784,6 +5834,9 @@ mod tests {
             frame_name: None,
             cross_origin_isolated: false,
             is_secure_context: false,
+            prohibits_mixed_security_contexts: false,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             origin_agent_cluster: true,
             origin_source: None,
             referrer: String::new(),

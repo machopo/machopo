@@ -1,0 +1,204 @@
+# Stage 1 mutation test spec for RFC 0249 (Mixed Content Level 2 + block-all-mixed-content).
+# Working file while RFC 0249 is in progress; removed on RFC completion.
+timeout = 300
+
+[[mutant]]
+name = "site_cryptographic_scheme_only"
+file = "crates/site/src/mixed_content.rs"
+from = '''pub fn prohibits_mixed_security_contexts_for_url(url: &Url) -> bool {
+    matches!(url.scheme(), "https" | "wss")
+}'''
+to = '''pub fn prohibits_mixed_security_contexts_for_url(url: &Url) -> bool {
+    crate::is_potentially_trustworthy_origin(&url.origin())
+}'''
+test = ["cargo", "test", "-p", "site", "--lib", "mixed_content"]
+
+[[mutant]]
+name = "site_autoupgrade_requires_no_cors"
+file = "crates/site/src/mixed_content.rs"
+from = '''    prohibits_mixed
+        && kind.is_upgradeable()
+        && is_no_cors
+        && url.scheme() == "http"'''
+to = '''    prohibits_mixed
+        && kind.is_upgradeable()
+        && true
+        && url.scheme() == "http"'''
+test = ["cargo", "test", "-p", "site", "--lib", "mixed_content"]
+
+[[mutant]]
+name = "site_autoupgrade_respects_block_all"
+file = "crates/site/src/mixed_content.rs"
+from = '''        && !is_ip_address_host(url)
+        && !policy.blocks_all_mixed_content()'''
+to = '''        && !is_ip_address_host(url)
+        && true'''
+test = ["cargo", "test", "-p", "site", "--lib", "mixed_content"]
+
+[[mutant]]
+name = "site_autoupgrade_excludes_raw_ip"
+file = "crates/site/src/mixed_content.rs"
+from = '''        && !crate::is_potentially_trustworthy_url(url)
+        && !is_ip_address_host(url)'''
+to = '''        && !crate::is_potentially_trustworthy_url(url)
+        && true'''
+test = ["cargo", "test", "-p", "site", "--lib", "mixed_content"]
+
+[[mutant]]
+name = "site_autoupgrade_excludes_trustworthy"
+file = "crates/site/src/mixed_content.rs"
+from = '''        && url.scheme() == "http"
+        && !crate::is_potentially_trustworthy_url(url)'''
+to = '''        && url.scheme() == "http"
+        && true'''
+test = ["cargo", "test", "-p", "site", "--lib", "mixed_content"]
+
+[[mutant]]
+name = "site_blocked_exempts_trustworthy"
+file = "crates/site/src/mixed_content.rs"
+from = '''    if !prohibits_mixed {
+        return false;
+    }
+    if crate::is_potentially_trustworthy_url(url) {
+        return false;
+    }'''
+to = '''    if !prohibits_mixed {
+        return false;
+    }
+    if false {
+        return false;
+    }'''
+test = ["cargo", "test", "-p", "site", "--lib", "mixed_content"]
+
+[[mutant]]
+name = "site_csp_policy_enforce_only"
+file = "crates/site/src/csp.rs"
+from = '''    use crate::mixed_content::InsecureRequestPolicy;
+    policies
+        .iter()
+        .filter(|policy| policy.disposition == Disposition::Enforce)'''
+to = '''    use crate::mixed_content::InsecureRequestPolicy;
+    policies
+        .iter()
+        .filter(|_| true)'''
+test = ["cargo", "test", "-p", "site", "--lib", "csp::tests"]
+
+[[mutant]]
+name = "net_hop_blocks_mixed_content"
+file = "crates/net/src/url_loader.rs"
+from = '''        if crate::security::is_mixed_content_for_context(
+            prohibits_mixed_security_contexts,
+            &wire_url,
+        ) {'''
+to = '''        if false && crate::security::is_mixed_content_for_context(
+            prohibits_mixed_security_contexts,
+            &wire_url,
+        ) {'''
+test = ["cargo", "test", "-p", "net", "--test", "it", "mixed_content"]
+
+[[mutant]]
+name = "net_redirect_autoupgrade_requires_nocors"
+file = "crates/net/src/url_loader.rs"
+from = '''                site::mixed_content::ResourceKind::Image,
+                request.mode == protocol::network::RequestMode::NoCors,
+                next,'''
+to = '''                site::mixed_content::ResourceKind::Image,
+                true,
+                next,'''
+test = ["cargo", "test", "-p", "net", "--test", "it", "mixed_content"]
+
+[[mutant]]
+name = "dom_image_autoupgrades_nocors"
+file = "crates/dom/src/image.rs"
+from = '''        let effective_url = self.autoupgrade_mixed_content_url(
+            at,
+            site::mixed_content::ResourceKind::Image,
+            key.cors.is_none(),
+            &key.url,
+        );'''
+to = '''        let effective_url = self.autoupgrade_mixed_content_url(
+            at,
+            site::mixed_content::ResourceKind::Image,
+            false,
+            &key.url,
+        );'''
+test = ["cargo", "test", "-p", "dom", "--test", "it", "mixed_content"]
+
+[[mutant]]
+name = "dom_image_blocks_mixed_content"
+file = "crates/dom/src/image.rs"
+from = '''        ) || !self.mixed_content_allows_request(
+            at,
+            site::mixed_content::ResourceKind::Image,
+            &fetch_key.url,
+        ) {'''
+to = '''        ) || false {'''
+test = ["cargo", "test", "-p", "dom", "--test", "it", "mixed_content"]
+
+[[mutant]]
+name = "dom_meta_updates_insecure_policy"
+file = "crates/dom/src/csp.rs"
+from = '''                let next = self.document_insecure_requests_policy(document) | added_insecure;
+                self.set_document_insecure_requests_policy(document, next);'''
+to = '''                let _next = self.document_insecure_requests_policy(document) | added_insecure;'''
+test = ["cargo", "test", "-p", "dom", "--test", "it", "mixed_content"]
+
+[[mutant]]
+name = "renderer_web_fonts_blocks_mixed_content"
+file = "crates/renderer/src/web_fonts.rs"
+from = '''                    if let Some(page_url) = self.prohibits_mixed.get(&document)
+                        && let Ok(parsed) = url::Url::parse(&url)
+                        && site::mixed_content::is_blocked_mixed_content(true, &parsed)'''
+to = '''                    if let Some(page_url) = self.prohibits_mixed.get(&document)
+                        && let Ok(parsed) = url::Url::parse(&url)
+                        && false'''
+test = ["cargo", "test", "-p", "renderer", "--lib", "mixed_content"]
+
+[[mutant]]
+name = "renderer_worker_redirect_blocks_mixed_content"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        if !engine.csp_allows_redirect(destination, &asked, url) {
+            Some(NetErrorCode::BlockedByCsp)
+        } else if !engine.mixed_content_allows_redirect(kind, url) {
+            Some(NetErrorCode::BlockedByMixedContent)'''
+to = '''        if !engine.csp_allows_redirect(destination, &asked, url) {
+            Some(NetErrorCode::BlockedByCsp)
+        } else if false {
+            Some(NetErrorCode::BlockedByMixedContent)'''
+test = ["cargo", "test", "-p", "renderer", "--lib", "mixed_content"]
+
+[[mutant]]
+name = "renderer_document_redirect_blocks_mixed_content"
+file = "crates/renderer/src/render_thread.rs"
+from = '''            } else if !cx.mixed_content_allows_redirect(at, sent.resource_kind, &redirect.new_url) {
+                Some(protocol::network::NetErrorCode::BlockedByMixedContent)'''
+to = '''            } else if false {
+                Some(protocol::network::NetErrorCode::BlockedByMixedContent)'''
+test = ["cargo", "test", "-p", "shell", "--test", "it", "mixed_content"]
+
+[[mutant]]
+name = "browser_commit_ancestor_or_not_and"
+file = "crates/browser/src/web_contents.rs"
+from = '''        document.policy_container.prohibits_mixed_security_contexts =
+            own_or_inherited_prohibits_mixed || parent_prohibits_mixed;'''
+to = '''        document.policy_container.prohibits_mixed_security_contexts =
+            own_or_inherited_prohibits_mixed && parent_secure;'''
+test = ["cargo", "test", "-p", "browser", "--test", "it", "mixed_content"]
+
+[[mutant]]
+name = "browser_commit_inherits_parent_insecure_policy"
+file = "crates/browser/src/web_contents.rs"
+from = '''            parent_insecure_policy | inherited_insecure_policy | own_insecure_policy'''
+to = '''            inherited_insecure_policy | own_insecure_policy'''
+test = ["cargo", "test", "-p", "browser", "--test", "it", "mixed_content"]
+
+[[mutant]]
+name = "browser_subframe_check_enforced"
+file = "crates/browser/src/web_contents.rs"
+from = '''        if !site::mixed_content::is_blocked_mixed_content(true, &parsed_target) {
+            return false;
+        }'''
+to = '''        if true {
+            return false;
+        }'''
+test = ["cargo", "test", "-p", "browser", "--test", "it", "mixed_content"]

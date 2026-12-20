@@ -1170,6 +1170,9 @@ struct GlobalHost {
     /// from inside a call of its engine's). Shared with its global, which
     /// has them for its life.
     content_security_policies: Arc<[site::csp::Policy]>,
+    /// Whether this worker prohibits mixed security contexts, checked on
+    /// redirects of synchronous loads (`importScripts`, sync XHR).
+    prohibits_mixed_security_contexts: bool,
     /// Its creator's, which its module worker's static imports are asked
     /// of; shared with its loop, which asks them of their redirects.
     outside_csp: Rc<OutsideCsp>,
@@ -1190,6 +1193,7 @@ struct GlobalHost {
 /// which ask it before a static import is sent and at its redirects.
 struct OutsideCsp {
     policies: Arc<[site::csp::Policy]>,
+    prohibits_mixed_security_contexts: bool,
     tell: OutsideCspTell,
 }
 
@@ -1236,6 +1240,18 @@ impl OutsideCsp {
             self.tell(violations);
         }
         allowed
+    }
+
+    /// Whether its creator's Mixed Content context allows a static module
+    /// import to `url`.
+    fn allows_mixed_content(&self, url: &str) -> bool {
+        if !self.prohibits_mixed_security_contexts {
+            return true;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return true;
+        };
+        !site::mixed_content::is_blocked_mixed_content(true, &parsed)
     }
 
     fn tell(&self, violations: Vec<site::csp::Violation>) {
@@ -1363,6 +1379,15 @@ impl GlobalHost {
                             let error = NetError::new(NetErrorCode::BlockedByCsp, url);
                             break SyncLoad::Done(Box::new(Err(error)));
                         }
+                        if self.prohibits_mixed_security_contexts
+                            && url::Url::parse(&redirect.new_url).is_ok_and(|next| {
+                                site::mixed_content::is_blocked_mixed_content(true, &next)
+                            })
+                        {
+                            refused = true;
+                            let error = NetError::new(NetErrorCode::BlockedByMixedContent, url);
+                            break SyncLoad::Done(Box::new(Err(error)));
+                        }
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "legacy unhandled send result"
@@ -1433,14 +1458,14 @@ impl GlobalHost {
     /// Module request `request_id` for `url`, which a policy refused
     /// before it was sent: after the tasks posted before, it fails as the
     /// browser refusing it would have answered (`ERR_BLOCKED_BY_CSP`).
-    fn refuse_module(&self, request_id: u64, url: &url::Url, outside: bool) {
+    fn refuse_module(&self, request_id: u64, url: &url::Url, outside: bool, code: NetErrorCode) {
         let fetch = ModuleFetch {
             url: url.as_str().to_owned(),
             outside,
         };
         let earlier = self.module_fetches.borrow_mut().insert(request_id, fetch);
         debug_assert!(earlier.is_none(), "request {request_id} sent twice");
-        let error = NetError::new(NetErrorCode::BlockedByCsp, url.as_str());
+        let error = NetError::new(code, url.as_str());
         post_task(
             &self.tasks,
             WorkerTask::Browser(Box::new(crate::loader::load_failure(
@@ -1551,9 +1576,10 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
     }
 
     /// After the tasks posted before, it fails as the browser refusing it
-    /// would have answered (`ERR_BLOCKED_BY_CSP`): a non-streaming one's
-    /// (beacon or SRI `fetch()`) whole, the others' as their stream's end.
-    fn refuse_fetch(&self, request: &dom::FetchRequest) {
+    /// would have answered (`ERR_BLOCKED_BY_CSP` or `ERR_BLOCKED_BY_CLIENT`):
+    /// a non-streaming one's (beacon or SRI `fetch()`) whole, the others' as
+    /// their stream's end.
+    fn refuse_fetch(&self, request: &dom::FetchRequest, reason: dom::RefusalReason) {
         if self.shared.stopping() {
             return;
         }
@@ -1570,7 +1596,7 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
             },
         );
         debug_assert!(earlier.is_none(), "request {request_id} sent twice");
-        let error = NetError::new(NetErrorCode::BlockedByCsp, request.url.clone());
+        let error = NetError::new(crate::loader::refusal_code(reason), request.url.clone());
         post_task(
             &self.tasks,
             WorkerTask::Browser(Box::new(crate::loader::load_failure(
@@ -1635,9 +1661,20 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         };
         // A static import of its graph, its creator's policies' before it
         // is sent (its `import()`'s were its realm's, in its DOM).
-        if outside && !self.outside_csp.allows(url.as_str(), url.as_str(), false) {
-            self.refuse_module(request_id, url, outside);
-            return request_id;
+        if outside {
+            if !self.outside_csp.allows(url.as_str(), url.as_str(), false) {
+                self.refuse_module(request_id, url, outside, NetErrorCode::BlockedByCsp);
+                return request_id;
+            }
+            if !self.outside_csp.allows_mixed_content(url.as_str()) {
+                self.refuse_module(
+                    request_id,
+                    url,
+                    outside,
+                    NetErrorCode::BlockedByMixedContent,
+                );
+                return request_id;
+            }
         }
         let fetch = ModuleFetch {
             url: url.as_str().to_owned(),
@@ -1686,12 +1723,12 @@ impl dom_api::WorkerGlobalHost for GlobalHost {
         request_id
     }
 
-    fn refuse_module_fetch(&self, url: &url::Url) -> u64 {
+    fn refuse_module_fetch(&self, url: &url::Url, reason: dom::RefusalReason) -> u64 {
         let request_id = self.next_request_id();
         if self.shared.stopping() {
             return request_id;
         }
-        self.refuse_module(request_id, url, false);
+        self.refuse_module(request_id, url, false, crate::loader::refusal_code(reason));
         request_id
     }
 
@@ -1977,8 +2014,14 @@ fn run(thread: WorkerThread) {
         &start.owner_content_security_policies,
     );
     let content_security_policies = Arc::clone(&worker_content_security_policies);
+    let worker_prohibits_mixed = start.owner_prohibits_mixed_security_contexts
+        || (!matches!(url.scheme(), "blob" | "about" | "data")
+            && site::mixed_content::prohibits_mixed_security_contexts_for_url(&url));
+    let worker_insecure_requests_policy = start.owner_insecure_requests_policy
+        | site::csp::insecure_requests_policy_of(&worker_content_security_policies);
     let outside_csp = Rc::new(OutsideCsp {
         policies: Arc::clone(&start.owner_content_security_policies),
+        prohibits_mixed_security_contexts: start.owner_prohibits_mixed_security_contexts,
         tell: OutsideCspTell::Owner {
             owner,
             scheduler: scheduler.clone(),
@@ -2008,6 +2051,7 @@ fn run(thread: WorkerThread) {
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
         content_security_policies,
+        prohibits_mixed_security_contexts: worker_prohibits_mixed,
         outside_csp: Rc::clone(&outside_csp),
         blob_urls: RefCell::new(HashSet::new()),
         idb_throttle: Rc::clone(&idb_throttle),
@@ -2095,6 +2139,8 @@ fn run(thread: WorkerThread) {
             // prevents resolving an untrustworthy cross-origin blob).
             is_secure_context: start.owner_is_secure_context
                 && (url.scheme() == "blob" || site::is_potentially_trustworthy_url(&url)),
+            prohibits_mixed_security_contexts: worker_prohibits_mixed,
+            insecure_requests_policy: worker_insecure_requests_policy,
             agent_cluster: (*start.owner_agent_cluster).clone(),
             referrer_policy: worker_referrer_policy,
             content_security_policies: worker_content_security_policies,
@@ -2315,8 +2361,12 @@ fn run_shared(thread: SharedWorkerThread) {
     let worker_content_security_policies: Arc<[site::csp::Policy]> =
         init.content_security_policies.to_site().into();
     let content_security_policies = Arc::clone(&worker_content_security_policies);
+    let outside_prohibits_mixed = init.prohibits_mixed_security_contexts
+        || url::Url::parse(&init.owner_origin)
+            .is_ok_and(|u| site::mixed_content::prohibits_mixed_security_contexts_for_url(&u));
     let outside_csp = Rc::new(OutsideCsp {
         policies: init.owner_content_security_policies.to_site().into(),
+        prohibits_mixed_security_contexts: outside_prohibits_mixed,
         tell: OutsideCspTell::Browser {
             to_browser: to_browser.clone(),
             worker: token,
@@ -2342,6 +2392,7 @@ fn run_shared(thread: SharedWorkerThread) {
         xhr_streams: xhr_streams.clone(),
         module_fetches: module_fetches.clone(),
         content_security_policies,
+        prohibits_mixed_security_contexts: init.prohibits_mixed_security_contexts,
         outside_csp: Rc::clone(&outside_csp),
         blob_urls: RefCell::new(HashSet::new()),
         idb_throttle: Rc::clone(&idb_throttle),
@@ -2424,6 +2475,8 @@ fn run_shared(thread: SharedWorkerThread) {
             module: init.module,
             cross_origin_isolated: init.cross_origin_isolated,
             is_secure_context: init.is_secure_context,
+            prohibits_mixed_security_contexts: init.prohibits_mixed_security_contexts,
+            insecure_requests_policy: init.insecure_requests_policy,
             // Each SharedWorker lives in its own unique agent cluster, shared
             // only with its own nested dedicated workers.
             agent_cluster: dom::AgentCluster::unique(),
@@ -3319,32 +3372,53 @@ fn worker_redirect_received(
     url: &str,
 ) {
     // What it asked for, whether its graph's static import (its creator's
-    // policies'), whether it is a `fetch()`/XHR (`Empty` destination), and
-    // whether its response streams.
-    let fetch = fetches
-        .borrow()
-        .get(&request_id)
-        .map(|fetch| (fetch.url.clone(), false, true, fetch.streaming));
-    let asked = fetch.or_else(|| {
-        module_fetches
-            .borrow()
-            .get(&request_id)
-            .map(|module| (module.url.clone(), module.outside, false, false))
+    // policies'), whether it is a `fetch()`/XHR (`Empty` destination), whether
+    // its response streams, and its Mixed Content resource kind.
+    let fetch = fetches.borrow().get(&request_id).map(|fetch| {
+        let kind = if fetch.is_xhr {
+            site::mixed_content::ResourceKind::Xhr
+        } else {
+            site::mixed_content::ResourceKind::Fetch
+        };
+        (fetch.url.clone(), false, true, fetch.streaming, kind)
     });
-    let Some((asked, outside, is_fetch, streaming)) = asked else {
+    let asked = fetch.or_else(|| {
+        module_fetches.borrow().get(&request_id).map(|module| {
+            (
+                module.url.clone(),
+                module.outside,
+                false,
+                false,
+                site::mixed_content::ResourceKind::Script,
+            )
+        })
+    });
+    let Some((asked, outside, is_fetch, streaming, kind)) = asked else {
         return;
     };
-    let allowed = if outside {
-        outside_csp.allows(&asked, url, true)
+    let refused_code = if outside {
+        if !outside_csp.allows(&asked, url, true) {
+            Some(NetErrorCode::BlockedByCsp)
+        } else if !outside_csp.allows_mixed_content(url) {
+            Some(NetErrorCode::BlockedByMixedContent)
+        } else {
+            None
+        }
     } else {
         let destination = if is_fetch {
             site::csp::RequestDestination::Empty
         } else {
             site::csp::RequestDestination::Script
         };
-        engine.csp_allows_redirect(destination, &asked, url)
+        if !engine.csp_allows_redirect(destination, &asked, url) {
+            Some(NetErrorCode::BlockedByCsp)
+        } else if !engine.mixed_content_allows_redirect(kind, url) {
+            Some(NetErrorCode::BlockedByMixedContent)
+        } else {
+            None
+        }
     };
-    let msg = if allowed {
+    let msg = if refused_code.is_none() {
         RendererHostMsg::FollowRedirect {
             request_id,
             worker: Some(worker_token),
@@ -3361,8 +3435,8 @@ fn worker_redirect_received(
     match to_browser.send(msg) {
         Ok(()) | Err(_) => {}
     }
-    if !allowed {
-        let error = NetError::new(NetErrorCode::BlockedByCsp, asked);
+    if let Some(code) = refused_code {
+        let error = NetError::new(code, asked);
         post_task(
             tasks,
             WorkerTask::Browser(Box::new(crate::loader::load_failure(
@@ -3784,6 +3858,9 @@ mod tests {
             module: None,
             owner_cross_origin_isolated: false,
             owner_is_secure_context: false,
+            owner_prohibits_mixed_security_contexts: false,
+            owner_insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
             owner_referrer: None,
             owner_referrer_policy: dom::ReferrerPolicy::Default,
@@ -3822,6 +3899,9 @@ mod tests {
             body_pipe: None,
             cross_origin_isolated: false,
             is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             referrer_policy: protocol::network::ReferrerPolicy::Default,
             owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
             response_referrer_policy: None,
@@ -4001,8 +4081,10 @@ mod tests {
             xhr_streams: Rc::default(),
             module_fetches: Rc::default(),
             content_security_policies: Arc::default(),
+            prohibits_mixed_security_contexts: false,
             outside_csp: Rc::new(OutsideCsp {
                 policies: Arc::default(),
+                prohibits_mixed_security_contexts: false,
                 tell: OutsideCspTell::Owner {
                     owner: Owner::Main,
                     scheduler: scheduler.clone(),
@@ -4280,6 +4362,7 @@ mod tests {
         let mut host = worker_host(&renderer.scheduler, to_browser);
         host.outside_csp = Rc::new(OutsideCsp {
             policies: policies("worker-src 'self'", site::csp::Disposition::Enforce),
+            prohibits_mixed_security_contexts: false,
             tell: OutsideCspTell::Owner {
                 owner: Owner::Main,
                 scheduler: renderer.scheduler.clone(),
@@ -4356,6 +4439,7 @@ mod tests {
         let worker = SharedWorkerToken([7; 16]);
         let shared = OutsideCsp {
             policies: policies("worker-src 'self'", site::csp::Disposition::Report),
+            prohibits_mixed_security_contexts: false,
             tell: OutsideCspTell::Browser {
                 to_browser: to_browser.into(),
                 worker,
@@ -4419,6 +4503,7 @@ mod tests {
         let host = worker_host(&renderer.scheduler, to_browser);
         let outside = OutsideCsp {
             policies: policies("worker-src 'self'", site::csp::Disposition::Enforce),
+            prohibits_mixed_security_contexts: false,
             tell: OutsideCspTell::Owner {
                 owner: Owner::Main,
                 scheduler: renderer.scheduler.clone(),
@@ -4594,6 +4679,9 @@ mod tests {
             module: None,
             owner_cross_origin_isolated: false,
             owner_is_secure_context: true,
+            owner_prohibits_mixed_security_contexts: true,
+            owner_insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
             owner_referrer: None,
             owner_referrer_policy: dom::ReferrerPolicy::Default,
@@ -4676,12 +4764,12 @@ mod tests {
             crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
         let host = worker_host(&renderer.scheduler, to_browser);
         let mut request = fetch_request(false);
-        host.refuse_fetch(&request);
+        host.refuse_fetch(&request, dom::RefusalReason::Csp);
         request.is_beacon = true;
-        host.refuse_fetch(&request);
+        host.refuse_fetch(&request, dom::RefusalReason::Csp);
         let mut sri_request = fetch_request(false);
         sri_request.integrity = "sha256-KHIDZcXnR2oBHk9DrAA+5fFiR6JjudYjqoXtMR1zvzk=".into();
-        host.refuse_fetch(&sri_request);
+        host.refuse_fetch(&sri_request, dom::RefusalReason::Csp);
         assert_eq!(browser.try_iter().count(), 0);
         let blocked = |error: &NetError| error.code == NetErrorCode::BlockedByCsp;
         assert!(matches!(
@@ -4865,6 +4953,9 @@ mod tests {
             module: None,
             owner_cross_origin_isolated: false,
             owner_is_secure_context: true,
+            owner_prohibits_mixed_security_contexts: true,
+            owner_insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             owner_agent_cluster: Box::new(dom::AgentCluster::unique()),
             owner_referrer: None,
             owner_referrer_policy: dom::ReferrerPolicy::Default,
@@ -4876,5 +4967,99 @@ mod tests {
         // Nested worker inside a SharedWorker legitimately carries `loader: 0`
         // paired with `parent_worker: Some(WorkerToken::Shared(_))`.
         assert_eq!(WorkerLoaders::Worker(0).of(&make_start(None)), Some(0));
+    }
+
+    #[test]
+    fn worker_redirects_enforce_mixed_content_after_csp() {
+        #[derive(Default)]
+        struct MixedRedirects;
+        impl WorkerEngine for MixedRedirects {
+            idle_engine!();
+
+            fn mixed_content_allows_redirect(
+                &mut self,
+                _: site::mixed_content::ResourceKind,
+                url: &str,
+            ) -> bool {
+                !url.starts_with("http://insecure.example/")
+            }
+        }
+
+        let (_to_renderer, _compositor, renderer) = crate::task_queue::channel();
+        let (to_browser, browser) =
+            crossbeam_channel::unbounded::<protocol::renderer::Routed<RendererHostMsg>>();
+        let host = worker_host(&renderer.scheduler, to_browser);
+        let outside = OutsideCsp {
+            policies: Arc::default(),
+            prohibits_mixed_security_contexts: true,
+            tell: OutsideCspTell::Owner {
+                owner: Owner::Main,
+                scheduler: renderer.scheduler.clone(),
+                id: 9,
+            },
+        };
+        let fetches = RefCell::new(HashMap::from([(
+            1,
+            WorkerFetch {
+                id: 1,
+                keepalive: false,
+                is_xhr: false,
+                url: "https://a.example/f".to_owned(),
+            },
+        )]));
+        let modules = RefCell::new(HashMap::from([(
+            2,
+            ModuleFetch {
+                url: "https://a.example/s.js".to_owned(),
+                outside: true,
+            },
+        )]));
+        let mut engine = MixedRedirects;
+        let token = host.token;
+        worker_redirect_received(
+            &mut engine,
+            &host.tasks,
+            &fetches,
+            &modules,
+            &outside,
+            &host.to_browser,
+            token,
+            1,
+            "http://insecure.example/f",
+        );
+        worker_redirect_received(
+            &mut engine,
+            &host.tasks,
+            &fetches,
+            &modules,
+            &outside,
+            &host.to_browser,
+            token,
+            2,
+            "http://insecure.example/s.js",
+        );
+        let cancels = browser
+            .try_iter()
+            .filter(|routed| matches!(routed.msg, RendererHostMsg::CancelResource { .. }))
+            .count();
+        assert_eq!(cancels, 2);
+        let first = host.tasks.try_next(|_| true);
+        assert!(matches!(
+            first,
+            Some(WorkerTask::Browser(msg)) if matches!(
+                &*msg,
+                RendererMsg::ResourceComplete { status, .. }
+                    if status.error.as_ref().is_some_and(|e| e.code == NetErrorCode::BlockedByMixedContent)
+            )
+        ));
+        let second = host.tasks.try_next(|_| true);
+        assert!(matches!(
+            second,
+            Some(WorkerTask::Browser(msg)) if matches!(
+                &*msg,
+                RendererMsg::ResourceResponse { result: Err(e), .. }
+                    if e.code == NetErrorCode::BlockedByMixedContent
+            )
+        ));
     }
 }

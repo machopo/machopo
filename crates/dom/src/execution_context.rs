@@ -244,6 +244,34 @@ impl<'gc> Cx<'_, 'gc> {
             })
     }
 
+    /// Whether `context` prohibits mixed security contexts (Mixed Content
+    /// Level 2 §3.1): its worker global's, or its document's.
+    pub fn context_prohibits_mixed_security_contexts(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+    ) -> bool {
+        if let Some(global) = context.worker.get(self.gc) {
+            return self.worker_global_prohibits_mixed_security_contexts(global);
+        }
+        self.context_document(context)
+            .is_some_and(|document| self.document_prohibits_mixed_security_contexts(document))
+    }
+
+    /// `context`'s effective `InsecureRequestPolicy`: its worker global's, or
+    /// its document's.
+    pub fn context_insecure_requests_policy(
+        &self,
+        context: Gc<'gc, ExecutionContext>,
+    ) -> site::mixed_content::InsecureRequestPolicy {
+        if let Some(global) = context.worker.get(self.gc) {
+            return self.worker_global_insecure_requests_policy(global);
+        }
+        self.context_document(context).map_or(
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            |document| self.document_insecure_requests_policy(document),
+        )
+    }
+
     /// `context`'s API URL character encoding (HTML's): its global's
     /// document's encoding for a window, and UTF-8 for a worker.
     pub fn context_encoding(

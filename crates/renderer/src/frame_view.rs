@@ -2477,10 +2477,19 @@ impl FrameView {
         let origin_key = crate::web_fonts::origin_key_for(cx, doc_ref);
         // What its faces' sources are asked of as they are tried, in
         // layout and canvas text too, where no `Cx` is.
-        self.web_fonts.borrow_mut().set_content_security_policies(
+        let mut web_fonts = self.web_fonts.borrow_mut();
+        web_fonts.set_content_security_policies(
             self.document_node,
             cx.document_content_security_policies(doc_ref),
         );
+        web_fonts.set_mixed_content_context(
+            self.document_node,
+            cx.document_prohibits_mixed_security_contexts(doc_ref),
+            cx.document_url(doc_ref)
+                .map(|url| url.to_string())
+                .unwrap_or_default(),
+        );
+        drop(web_fonts);
         let font_rules = style.document_font_faces();
         // The images the backgrounds styled since show: those the list of
         // available images has drawn, the others fetched (Blink's style
@@ -5031,13 +5040,19 @@ impl dom_api::FontLoadingHost for Frame {
         let origin = cx.node_by_id(document).map_or(
             crate::web_fonts::FontOriginKey::Opaque(document),
             |doc| {
-                self.view
-                    .web_fonts()
-                    .borrow_mut()
-                    .set_content_security_policies(
-                        document,
-                        cx.document_content_security_policies(doc),
-                    );
+                let mut web_fonts = self.view.web_fonts().borrow_mut();
+                web_fonts.set_content_security_policies(
+                    document,
+                    cx.document_content_security_policies(doc),
+                );
+                web_fonts.set_mixed_content_context(
+                    document,
+                    cx.document_prohibits_mixed_security_contexts(doc),
+                    cx.document_url(doc)
+                        .map(|url| url.to_string())
+                        .unwrap_or_default(),
+                );
+                drop(web_fonts);
                 crate::web_fonts::origin_key_for(cx, doc)
             },
         );

@@ -484,6 +484,9 @@ pub(crate) mod tests {
             body_pipe,
             cross_origin_isolated: false,
             is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             referrer_policy: protocol::network::ReferrerPolicy::Default,
             owner_referrer_policy: protocol::network::ReferrerPolicy::Default,
             response_referrer_policy: None,

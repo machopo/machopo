@@ -107,8 +107,13 @@ pub trait LoadSink {
     /// Content Security Policy refused: never sent, the host gives a
     /// network error back in a task of its own, as for one that went
     /// nowhere. Nothing by default.
-    fn refuse_fetch(&mut self, frame: crate::FrameId, request: &dom::FetchRequest) {
-        let _ = (frame, request);
+    fn refuse_fetch(
+        &mut self,
+        frame: crate::FrameId,
+        request: &dom::FetchRequest,
+        reason: dom::RefusalReason,
+    ) {
+        let _ = (frame, request, reason);
     }
 
     /// Performs a synchronous `XMLHttpRequest` fetch on behalf of `frame`,
@@ -174,8 +179,9 @@ pub trait LoadSink {
         frame: crate::FrameId,
         document: dom::NodeId,
         url: &str,
+        reason: dom::RefusalReason,
     ) -> Option<u64> {
-        let _ = (frame, document, url);
+        let _ = (frame, document, url, reason);
         None
     }
 
@@ -2692,6 +2698,10 @@ pub struct WorkerGlobalParams {
     pub cross_origin_isolated: bool,
     /// Whether this worker's realm is a secure context (W3C Secure Contexts).
     pub is_secure_context: bool,
+    /// Whether this worker's realm prohibits mixed security contexts.
+    pub prohibits_mixed_security_contexts: bool,
+    /// Effective `block-all-mixed-content` / `upgrade-insecure-requests` policy.
+    pub insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     /// Its agent cluster: its owner's, whatever its own origin.
     pub agent_cluster: dom::AgentCluster,
     /// This worker global scope's resolved policy container referrer policy
@@ -2999,6 +3009,17 @@ pub trait WorkerEngine {
         url: &str,
     ) -> bool {
         let _ = (destination, asked, url);
+        true
+    }
+
+    /// Whether Mixed Content Level 2 lets the worker follow a redirect to
+    /// `url`, logging a security console error when blocked.
+    fn mixed_content_allows_redirect(
+        &mut self,
+        kind: site::mixed_content::ResourceKind,
+        url: &str,
+    ) -> bool {
+        let _ = (kind, url);
         true
     }
 

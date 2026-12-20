@@ -447,6 +447,26 @@ impl ConsoleMessageLevel {
     }
 }
 
+/// A console message's source (`blink::mojom::ConsoleMessageSource`), carried
+/// on [`RendererMsg::AddMessageToConsole`] so browser-emitted Mixed Content
+/// diagnostics appear under `"security"` while existing browser notices keep
+/// `"other"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum ConsoleMessageSource {
+    Other,
+    Security,
+}
+
+impl ConsoleMessageSource {
+    /// DevTools' `Log.LogEntry`'s `source`.
+    pub fn devtools_name(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::Security => "security",
+        }
+    }
+}
+
 /// Which storage an area is of: `localStorage`'s (the profile's) or
 /// `sessionStorage`'s (the tab's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
@@ -1114,6 +1134,13 @@ pub struct SharedWorkerInit {
     /// Whether the worker global scope is a secure context
     /// (`self.isSecureContext`; W3C Secure Contexts).
     pub is_secure_context: bool,
+    /// Whether the worker prohibits mixed security contexts (W3C Mixed Content
+    /// Level 2 §4.2).
+    pub prohibits_mixed_security_contexts: bool,
+    /// Active enforced insecure-request policy (`block-all-mixed-content` /
+    /// `upgrade-insecure-requests`; Chromium's
+    /// `blink::mojom::InsecureRequestPolicy`).
+    pub insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     /// Effective referrer policy of the worker's policy container (HTML's
     /// "create a policy container from a fetch response" / "run a worker").
     pub referrer_policy: crate::network::ReferrerPolicy,
@@ -1532,6 +1559,14 @@ pub enum RendererMsg {
         /// browser from its URL (or inherited policy container for local
         /// schemes) and every ancestor frame in the tree.
         is_secure_context: bool,
+        /// Whether the document prohibits mixed security contexts (W3C Mixed
+        /// Content Level 2 §4.2: the document itself or any ancestor frame is
+        /// potentially trustworthy, computed browser-side as an ancestor OR).
+        prohibits_mixed_security_contexts: bool,
+        /// Active enforced insecure-request policy (`block-all-mixed-content` /
+        /// `upgrade-insecure-requests`), inherited across frames including
+        /// cross-origin OOPIFs and unioned with the document's own enforced CSP.
+        insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
         /// The document's agent cluster is origin-keyed (`window.originAgentCluster`;
         /// HTML's `originAgentCluster`, Blink's `GetAgentClusterKey().IsOriginKeyed()`),
         /// as the browser decided for its browsing instance from its origin,
@@ -1583,13 +1618,14 @@ pub enum RendererMsg {
     /// A message the browser has for `frame`'s console (Chromium's
     /// `RenderFrameHost::AddMessageToConsole`, which
     /// `blink::mojom::LocalFrame::AddMessageToConsole` carries): written
-    /// into the page's log as of the frame's document (its URL, line 0;
-    /// `source` `other`). The browser sends one about a navigation after
+    /// into the page's log as of the frame's document (its URL, line 0, and
+    /// `source`). The browser sends one about a navigation after
     /// its commit, so it is of the document that committed. One for a
     /// frame the renderer no longer has is dropped.
     /// @boundary size=legacy-unbounded; auth=browser->renderer
     AddMessageToConsole {
         frame: crate::LocalFrameToken,
+        source: ConsoleMessageSource,
         level: ConsoleMessageLevel,
         #[wire_len(legacy_unbounded)]
         text: String,

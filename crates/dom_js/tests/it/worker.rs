@@ -76,14 +76,14 @@ impl WorkerGlobalHost for Host {
         self.0.borrow_mut().fetches.push(request.clone());
     }
 
-    fn refuse_fetch(&self, request: &dom::FetchRequest) {
+    fn refuse_fetch(&self, request: &dom::FetchRequest, _: dom::RefusalReason) {
         self.0
             .borrow_mut()
             .asked
             .push(format!("refuse {}", request.url));
     }
 
-    fn refuse_module_fetch(&self, url: &url::Url) -> u64 {
+    fn refuse_module_fetch(&self, url: &url::Url, _: dom::RefusalReason) -> u64 {
         let mut sent = self.0.borrow_mut();
         sent.asked.push(format!("refuse module {url}"));
         // Past the numbers of those it asked for.
@@ -205,6 +205,10 @@ fn worker_with(
             module,
             cross_origin_isolated: false,
             is_secure_context: dom_api::is_url_potentially_trustworthy(url.as_str()),
+            prohibits_mixed_security_contexts:
+                site::mixed_content::prohibits_mixed_security_contexts_for_url(&url),
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
             referrer_policy: dom::ReferrerPolicy::Default,
             content_security_policies,
@@ -616,6 +620,9 @@ fn a_workers_global_has_its_policies_and_hands_them_to_the_workers_it_starts() {
             module: false,
             cross_origin_isolated: false,
             is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
             referrer_policy: dom::ReferrerPolicy::Default,
             content_security_policies: policies.clone(),
@@ -1593,6 +1600,9 @@ fn workers_expose_is_secure_context_and_random_uuid_by_flag() {
                     module: false,
                     cross_origin_isolated: false,
                     is_secure_context: secure,
+                    prohibits_mixed_security_contexts: secure,
+                    insecure_requests_policy:
+                        site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
                     agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                     referrer_policy: dom::ReferrerPolicy::Default,
                     content_security_policies: std::sync::Arc::default(),
@@ -1632,6 +1642,9 @@ fn dedicated_worker_animation_frames_semantics_and_shared_worker_omission() {
             module: false,
             cross_origin_isolated: false,
             is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             agent_cluster: dom::AgentCluster::unique(),
             referrer_policy: dom::ReferrerPolicy::Default,
             content_security_policies: std::sync::Arc::default(),

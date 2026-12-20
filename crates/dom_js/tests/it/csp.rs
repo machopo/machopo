@@ -1908,3 +1908,290 @@ fn an_about_blank_iframes_base_is_asked_of_its_parents_policies() {
     );
     assert_eq!(crate::frames::log(&mut engine), "true");
 }
+
+#[test]
+fn mixed_content_blocks_active_subresources_and_autoupgrades_nocors_images() {
+    #[derive(Default)]
+    struct CountingWorkerHost {
+        started: RefCell<usize>,
+        refused: RefCell<usize>,
+        started_shared: RefCell<usize>,
+        refused_shared: RefCell<usize>,
+    }
+    struct CountingOwner(Rc<CountingWorkerHost>);
+    impl dom_api::WorkerHost for CountingOwner {
+        fn start_worker(&self, _: dom_api::WorkerStart) -> u64 {
+            let mut n = self.0.started.borrow_mut();
+            *n += 1;
+            *n as u64
+        }
+        fn refuse_worker(&self) -> u64 {
+            let mut n = self.0.refused.borrow_mut();
+            *n += 1;
+            100 + *n as u64
+        }
+        fn start_shared_worker(&self, _: dom_api::SharedWorkerStart) -> Option<u64> {
+            let mut n = self.0.started_shared.borrow_mut();
+            *n += 1;
+            Some(*n as u64)
+        }
+        fn refuse_shared_worker(&self, _: dom_api::SharedWorkerStart) -> Option<u64> {
+            let mut n = self.0.refused_shared.borrow_mut();
+            *n += 1;
+            Some(200 + *n as u64)
+        }
+        fn post_to_worker(&self, _: u64, _: dom::SerializedMessage) {}
+        fn terminate_worker(&self, _: u64) {}
+    }
+
+    let (mut page, _told) = page("https://example.test/dir/page.html");
+    let doc = document(&mut page);
+    page.engine
+        .dom_mut()
+        .mutate(|cx| cx.set_document_prohibits_mixed_security_contexts(doc.get(cx.gc), true));
+    let sink = crate::fetch::Sink::on(&mut page);
+    let sources = Rc::new(RefCell::new(Vec::new()));
+    let sockets = Rc::new(RefCell::new(Vec::new()));
+    let workers = Rc::new(CountingWorkerHost::default());
+    page.engine
+        .set_worker_host(Box::new(CountingOwner(workers.clone())));
+    {
+        let sources = sources.clone();
+        page.engine
+            .dom_mut()
+            .set_event_source_submitter(Box::new(move |command| {
+                sources.borrow_mut().push(command);
+            }));
+        let sockets = sockets.clone();
+        page.engine
+            .dom_mut()
+            .set_websocket_submitter(Box::new(move |command| {
+                sockets.borrow_mut().push(command);
+            }));
+    }
+
+    page.eval(
+        "fetch('http://insecure.test/f').catch(() => {}); \
+         fetch('https://other.test/ok').catch(() => {}); \
+         var x = new XMLHttpRequest(); x.open('GET', 'http://insecure.test/x'); x.send(); \
+         navigator.sendBeacon('http://insecure.test/b', 'data'); \
+         var s = new XMLHttpRequest(); s.open('GET', 'http://insecure.test/sync', false); \
+         try { s.send(); } catch (e) { log.push('sync:' + e.name); } \
+         new EventSource('http://insecure.test/es'); \
+         new WebSocket('ws://insecure.test/ws'); \
+         new WebSocket('wss://insecure.test/ws'); \
+         new Worker('http://insecure.test/w.js'); \
+         new SharedWorker('http://insecure.test/sw.js'); \
+         var sc = document.createElement('script'); sc.src = 'http://insecure.test/s.js'; document.head.appendChild(sc); \
+         img('http://insecure.test/auto.png'); \
+         var ci = new Image(); ci.crossOrigin = 'anonymous'; ci.onerror = () => log.push('cors-err'); ci.src = 'http://insecure.test/cors.png'; \
+         img('http://192.0.2.1/ip.png'); \
+         0",
+    );
+
+    let _ = turn(&mut page);
+
+    let recorded: Vec<String> = sink
+        .take()
+        .into_iter()
+        .map(|sent| match sent {
+            crate::fetch::Sent::Fetch(request, _) => format!("sent {}", request.url),
+            crate::fetch::Sent::RefusedFetch(request) => format!("refused-fetch {}", request.url),
+            crate::fetch::Sent::Refused(url) => format!("refused-sub {}", url),
+            crate::fetch::Sent::Image(url, _, _) => format!("img {url}"),
+            other => format!("other {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            "refused-fetch http://insecure.test/f",
+            "sent https://other.test/ok",
+            "refused-fetch http://insecure.test/x",
+            "refused-fetch http://insecure.test/b",
+            "refused-sub http://insecure.test/s.js",
+            "img https://insecure.test/auto.png",
+        ]
+    );
+    let es_cmds: Vec<_> = sources
+        .take()
+        .into_iter()
+        .map(|cmd| match cmd {
+            dom::EventSourceCommand::Refused { reason, .. } => reason,
+            other => panic!("expected refused EventSource, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(es_cmds, [dom::RefusalReason::MixedContent]);
+    let ws_cmds: Vec<_> = sockets
+        .take()
+        .into_iter()
+        .map(|cmd| match cmd {
+            dom::WebSocketCommand::Refused { .. } => "refused".to_owned(),
+            dom::WebSocketCommand::Open { url, .. } => format!("open {url}"),
+            other => panic!("unexpected ws cmd {other:?}"),
+        })
+        .collect();
+    assert_eq!(ws_cmds, ["refused", "open wss://insecure.test/ws"]);
+    assert_eq!(*workers.started.borrow(), 0);
+    assert_eq!(*workers.refused.borrow(), 1);
+    assert_eq!(*workers.started_shared.borrow(), 0);
+    assert_eq!(*workers.refused_shared.borrow(), 1);
+
+    // Mixed Content produces zero `securitypolicyviolation` events.
+    let events = log(&mut page);
+    assert!(
+        !events.contains("enforce"),
+        "unexpected CSP event: {events}"
+    );
+    assert!(events.contains("sync:NetworkError"), "{events}");
+    assert!(events.contains("cors-err"), "{events}");
+    assert!(events.contains("error http://192.0.2.1/ip.png"), "{events}");
+
+    let notes = console(&mut page);
+    assert!(
+        notes
+            .iter()
+            .any(|(level, text)| *level == dom::ConsoleLevel::Warning
+                && text.contains("http://insecure.test/auto.png")
+                && text.contains("automatically upgraded")),
+        "missing autoupgrade warning: {notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .filter(|(level, _)| *level == dom::ConsoleLevel::Error)
+            .count()
+            >= 10,
+        "expected security errors for every blocked resource: {notes:?}"
+    );
+
+    // Dynamic `<meta http-equiv="Content-Security-Policy" content="block-all-mixed-content">`
+    // immediately disables autoupgrading for subsequent `no-cors` images.
+    page.eval("meta('block-all-mixed-content'); img('http://insecure.test/after-meta.png'); 0");
+    let _ = turn(&mut page);
+    assert!(sink.take().is_empty());
+    assert_eq!(log(&mut page), "error http://insecure.test/after-meta.png");
+    let after_notes = console(&mut page);
+    assert_eq!(after_notes.len(), 1);
+    assert_eq!(after_notes[0].0, dom::ConsoleLevel::Error);
+    assert!(
+        after_notes[0]
+            .1
+            .contains("http://insecure.test/after-meta.png")
+    );
+}
+
+#[test]
+fn mixed_content_blocks_worker_import_scripts_fetch_and_dynamic_import() {
+    use dom_api::{
+        ClassicScript, EngineSettings, WorkerEngine, WorkerGlobalHost, WorkerGlobalParams,
+    };
+
+    #[derive(Default)]
+    struct WorkerRec {
+        refused_fetches: RefCell<Vec<(String, dom::RefusalReason)>>,
+        refused_modules: RefCell<Vec<(String, dom::RefusalReason)>>,
+        imported: RefCell<Vec<String>>,
+    }
+    struct RecHost(Rc<WorkerRec>);
+    impl WorkerGlobalHost for RecHost {
+        fn post_to_owner(&self, _: dom::SerializedMessage) {}
+        fn close(&self) {}
+        fn report_error(&self, _: dom_api::WorkerError) {}
+        fn fetch_script(&self, url: &url::Url) -> dom_api::FetchedScript {
+            self.0.imported.borrow_mut().push(url.to_string());
+            dom_api::FetchedScript::default()
+        }
+        fn start_fetch(&self, _: &dom::FetchRequest) {
+            panic!("insecure fetch must not start");
+        }
+        fn refuse_fetch(&self, request: &dom::FetchRequest, reason: dom::RefusalReason) {
+            self.0
+                .refused_fetches
+                .borrow_mut()
+                .push((request.url.clone(), reason));
+        }
+        fn cancel_fetch(&self, _: u64) {}
+        fn start_module_fetch(
+            &self,
+            _: &url::Url,
+            _: dom::ScriptCors,
+            _: bool,
+            _: Option<&url::Url>,
+            _: dom::ReferrerPolicy,
+        ) -> u64 {
+            panic!("insecure dynamic import must not start");
+        }
+        fn refuse_module_fetch(&self, url: &url::Url, reason: dom::RefusalReason) -> u64 {
+            let mut m = self.0.refused_modules.borrow_mut();
+            m.push((url.to_string(), reason));
+            100 + m.len() as u64
+        }
+        fn register_blob_url(&self, _: &str, _: &dom::BlobData) {}
+        fn revoke_blob_url(&self, _: &str) {}
+    }
+
+    let mut engine = dom_js::V8WorkerEngine::new(
+        EngineSettings { web_tests: true },
+        dom::WorkerKind::Dedicated,
+    );
+    let rec = Rc::new(WorkerRec::default());
+    let url = url::Url::parse("https://example.test/w.js").unwrap();
+    engine.create_global(
+        WorkerGlobalParams {
+            url: url.clone(),
+            origin: url.origin(),
+            name: String::new(),
+            time_origin: std::time::Instant::now(),
+            user_agent: "Machopo/1".to_owned(),
+            webdriver: false,
+            module: false,
+            cross_origin_isolated: false,
+            is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
+            referrer_policy: dom::ReferrerPolicy::Default,
+            content_security_policies: Arc::default(),
+        },
+        Box::new(RecHost(rec.clone())),
+    );
+    engine.run_classic_script(&ClassicScript {
+        source: "var res = []; \
+                 try { importScripts('http://insecure.test/s.js'); res.push('ok'); } catch (e) { res.push(e.name); } \
+                 fetch('http://insecure.test/data').catch(() => {}); \
+                 import('http://insecure.test/m.js').catch(() => {}); \
+                 testRunner.reportHarnessResults(res.join(','));",
+        url: url.as_str(),
+        base_url: None,
+        line: 1,
+        muted: false,
+        use_credentials: false,
+        referrer_policy: dom::ReferrerPolicy::Default,
+        nonce: "",
+        parser_inserted: false,
+    });
+    assert!(rec.imported.borrow().is_empty());
+    assert_eq!(
+        *rec.refused_fetches.borrow(),
+        [(
+            "http://insecure.test/data".to_owned(),
+            dom::RefusalReason::MixedContent
+        )]
+    );
+    assert_eq!(
+        *rec.refused_modules.borrow(),
+        [(
+            "http://insecure.test/m.js".to_owned(),
+            dom::RefusalReason::MixedContent
+        )]
+    );
+    let notes = engine.take_console_notes();
+    assert_eq!(notes.len(), 3);
+    assert!(
+        notes.iter().all(
+            |n| n.source == dom::ConsoleSource::Security && n.level == dom::ConsoleLevel::Error
+        )
+    );
+}

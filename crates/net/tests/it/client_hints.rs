@@ -50,11 +50,8 @@ fn fetch_with(
         network,
         request,
         LoadOptions {
-            upload_body: None,
             client_hints,
-            top_frame: None,
-            redirect_check: None,
-            coep_reporting: None,
+            ..LoadOptions::default()
         },
         move |result| {
             let _ = tx.send(result);

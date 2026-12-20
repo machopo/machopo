@@ -951,10 +951,15 @@ impl MainThreadScheduler {
     }
 
     /// The network error of request `request_id`, for `url`, which its
-    /// document's Content Security Policy refused before it was sent:
+    /// document's CSP or Mixed Content policy refused before it was sent:
     /// after the browser's messages posted before, as the browser refusing
-    /// it would have answered (`ERR_BLOCKED_BY_CSP`).
-    pub(crate) fn post_request_refused(&self, request_id: u64, url: &str) {
+    /// it would have answered.
+    pub(crate) fn post_request_refused(
+        &self,
+        request_id: u64,
+        url: &str,
+        code: protocol::network::NetErrorCode,
+    ) {
         self.post_best_effort(
             TaskQueue::Browser,
             MainThreadTask::Browser {
@@ -962,10 +967,7 @@ impl MainThreadScheduler {
                 msg: Box::new(RendererMsg::ResourceResponse {
                     request_id,
                     worker: None,
-                    result: Err(protocol::network::NetError::new(
-                        protocol::network::NetErrorCode::BlockedByCsp,
-                        url,
-                    )),
+                    result: Err(protocol::network::NetError::new(code, url)),
                 }),
             },
         );

@@ -151,8 +151,14 @@ impl ThenScript for SendScriptRoot {
             // Its document's or its worker's Content Security Policy
             // refuses it before it blocks: a network error, never sent.
             let allowed = host.mutate(|cx| {
-                cx.xhr_context(self.xhr.get(cx.gc))
-                    .is_none_or(|context| cx.csp_allows_fetch(context, &self.request))
+                cx.xhr_context(self.xhr.get(cx.gc)).is_none_or(|context| {
+                    cx.csp_allows_fetch(context, &self.request)
+                        && cx.mixed_content_allows_fetch(
+                            context,
+                            site::mixed_content::ResourceKind::Xhr,
+                            &self.request,
+                        )
+                })
             });
             let answer = if allowed {
                 host.fetch_xhr_sync(&self.request, timeout)

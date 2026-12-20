@@ -418,6 +418,12 @@ impl SharedWorkerService {
                     top_frame: None,
                     redirect_check,
                     coep_reporting: None,
+                    prohibits_mixed_security_contexts: owner_params
+                        .policy_container
+                        .prohibits_mixed_security_contexts,
+                    insecure_requests_policy: owner_params
+                        .policy_container
+                        .insecure_requests_policy,
                 },
                 AtRedirects::Follow,
                 script_client,
@@ -544,6 +550,35 @@ impl SharedWorkerService {
                 .is_ok_and(|url| site::is_potentially_trustworthy_url(&url));
         let worker_is_secure_context =
             owner_params.policy_container.is_web_secure_context && blob_secure && url_secure;
+        let parsed_response_url = url::Url::parse(&response.head.url).ok();
+        let worker_prohibits_mixed = if is_blob {
+            blob_maker
+                .as_ref()
+                .unwrap_or(&owner_params.policy_container)
+                .prohibits_mixed_security_contexts
+        } else if is_data_url || parsed_response_url.as_ref().map(url::Url::scheme) == Some("about")
+        {
+            owner_params
+                .policy_container
+                .prohibits_mixed_security_contexts
+        } else {
+            parsed_response_url
+                .as_ref()
+                .is_some_and(site::mixed_content::prohibits_mixed_security_contexts_for_url)
+        };
+        let worker_inherited_insecure_policy = if is_blob {
+            blob_maker
+                .as_ref()
+                .unwrap_or(&owner_params.policy_container)
+                .insecure_requests_policy
+        } else if is_data_url || parsed_response_url.as_ref().map(url::Url::scheme) == Some("about")
+        {
+            owner_params.policy_container.insecure_requests_policy
+        } else {
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE
+        };
+        let worker_insecure_requests_policy = worker_inherited_insecure_policy
+            | site::csp::insecure_requests_policy_of(&content_security_policies);
 
         let opaque = is_data_url || !owner_params.origin.is_tuple();
         let (worker_origin, worker_storage_key, worker_isolation, cross_origin_isolated) = if opaque
@@ -653,6 +688,8 @@ impl SharedWorkerService {
                     .report_only_reporting_endpoint,
                 referrer_policy,
                 is_web_secure_context: worker_is_secure_context,
+                prohibits_mixed_security_contexts: worker_prohibits_mixed,
+                insecure_requests_policy: worker_insecure_requests_policy,
                 content_security_policies,
                 opener_policy: owner_params.policy_container.opener_policy,
                 ..Default::default()
@@ -685,6 +722,8 @@ impl SharedWorkerService {
                 body_pipe,
                 cross_origin_isolated,
                 is_secure_context: worker_is_secure_context,
+                prohibits_mixed_security_contexts: worker_prohibits_mixed,
+                insecure_requests_policy: worker_insecure_requests_policy,
                 referrer_policy,
                 owner_referrer_policy: owner_params.policy_container.referrer_policy,
                 response_referrer_policy,

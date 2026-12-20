@@ -51,6 +51,10 @@ fn worker_eval(kind: dom::WorkerKind, url: &str, expr: &str) -> String {
             module: false,
             cross_origin_isolated: false,
             is_secure_context: dom_api::is_url_potentially_trustworthy(parsed.as_str()),
+            prohibits_mixed_security_contexts:
+                site::mixed_content::prohibits_mixed_security_contexts_for_url(&parsed),
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             agent_cluster: dom::AgentCluster::origin_keyed(0, parsed.origin()),
             referrer_policy: dom::ReferrerPolicy::Default,
             content_security_policies: std::sync::Arc::default(),

@@ -100,6 +100,7 @@ pub struct CspReportUriRequest {
     pub origin: Origin,
     pub trusted: TrustedParams,
     pub referrer_policy: ReferrerPolicy,
+    pub prohibits_mixed_security_contexts: bool,
     pub payload: String,
 }
 
@@ -635,6 +636,8 @@ async fn send_batch_request(
         &deps.internal_tx,
         &client_hints,
         None,
+        false,
+        site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
         &request,
         upload_body,
         crate::Redirects::follow(),
@@ -686,6 +689,8 @@ fn spawn_csp_report_uri(req: CspReportUriRequest, deps: UploadDeps) {
             &deps.internal_tx,
             &client_hints,
             None,
+            req.prohibits_mixed_security_contexts,
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             &request,
             upload_body,
             crate::Redirects::follow(),
@@ -714,6 +719,7 @@ pub(crate) fn classify_http_status(status: u16) -> UploadOutcome {
 pub(crate) fn classify_net_error(code: NetErrorCode) -> UploadOutcome {
     match code {
         NetErrorCode::BlockedByClient
+        | NetErrorCode::BlockedByMixedContent
         | NetErrorCode::InvalidUrl
         | NetErrorCode::UnknownUrlScheme
         | NetErrorCode::Aborted => UploadOutcome::PermanentFailure,
@@ -828,6 +834,10 @@ mod tests {
     fn classify_net_error_distinguishes_permanent_and_transient() {
         assert_eq!(
             classify_net_error(NetErrorCode::BlockedByClient),
+            UploadOutcome::PermanentFailure
+        );
+        assert_eq!(
+            classify_net_error(NetErrorCode::BlockedByMixedContent),
             UploadOutcome::PermanentFailure
         );
         assert_eq!(

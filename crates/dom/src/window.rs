@@ -1782,6 +1782,49 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// Whether `document` prohibits mixed security contexts (Mixed Content
+    /// Level 2 §3.1).
+    pub fn document_prohibits_mixed_security_contexts(&self, document: NodeRef<'gc>) -> bool {
+        self.document_data(document)
+            .is_some_and(|data| data.prohibits_mixed_security_contexts.get())
+    }
+
+    /// Sets whether `document` prohibits mixed security contexts.
+    pub fn set_document_prohibits_mixed_security_contexts(
+        &self,
+        document: NodeRef<'gc>,
+        prohibits: bool,
+    ) {
+        self.ensure_document_data(document)
+            .prohibits_mixed_security_contexts
+            .set(prohibits);
+    }
+
+    /// `document`'s effective `InsecureRequestPolicy` (`block-all-mixed-content`
+    /// and `upgrade-insecure-requests`).
+    pub fn document_insecure_requests_policy(
+        &self,
+        document: NodeRef<'gc>,
+    ) -> site::mixed_content::InsecureRequestPolicy {
+        self.document_data(document).map_or(
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            |data| data.into_ref().insecure_requests_policy.get().get(),
+        )
+    }
+
+    /// Sets `document`'s effective `InsecureRequestPolicy`.
+    pub fn set_document_insecure_requests_policy(
+        &self,
+        document: NodeRef<'gc>,
+        policy: site::mixed_content::InsecureRequestPolicy,
+    ) {
+        self.ensure_document_data(document)
+            .into_ref()
+            .insecure_requests_policy
+            .get()
+            .set(policy);
+    }
+
     /// Whether `feature` is enabled in `document`'s Permissions Policy without
     /// cloning the policy structure.
     pub fn document_allows_feature(
@@ -2281,6 +2324,10 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
         referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
         permissions_policy: LocalExternal::new(RefCell::new(None)),
         content_security_policies: LocalExternal::new(RefCell::new(Arc::default())),
+        prohibits_mixed_security_contexts: Cell::new(false),
+        insecure_requests_policy: LocalExternal::new(Cell::new(
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+        )),
         permissions_policy_object: None,
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),

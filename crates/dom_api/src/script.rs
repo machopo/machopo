@@ -728,26 +728,37 @@ pub fn send_script_fetches_for(
             }),
         };
         origin.referrer_policy = fetch.request.referrer_policy;
-        let allowed = dom.read(|cx| {
-            cx.node_by_id(fetch.document).is_none_or(|document| {
-                cx.csp_allows_request(
-                    dom::CspContext::document(document),
-                    site::csp::RequestDestination::Script,
-                    &fetch.request.metadata,
-                    &fetch.request.url,
-                )
-            })
+        let refusal = dom.read(|cx| {
+            let document = cx.node_by_id(fetch.document)?;
+            let at = dom::CspContext::document(document);
+            if !cx.csp_allows_request(
+                at,
+                site::csp::RequestDestination::Script,
+                &fetch.request.metadata,
+                &fetch.request.url,
+            ) {
+                Some(dom::RefusalReason::Csp)
+            } else if !cx.mixed_content_allows_request(
+                at,
+                site::mixed_content::ResourceKind::Script,
+                &fetch.request.url,
+            ) {
+                Some(dom::RefusalReason::MixedContent)
+            } else {
+                None
+            }
         });
-        let sent = if allowed {
-            sink.start_script_fetch(
+        let sent = match refusal {
+            None => sink.start_script_fetch(
                 frame,
                 fetch.document,
                 &fetch.request,
                 request_origin.as_deref(),
                 &origin,
-            )
-        } else {
-            sink.refuse_subresource(frame, fetch.document, &fetch.request.url)
+            ),
+            Some(reason) => {
+                sink.refuse_subresource(frame, fetch.document, &fetch.request.url, reason)
+            }
         };
         if let Some(request_id) = sent {
             dom.note_script_sent(

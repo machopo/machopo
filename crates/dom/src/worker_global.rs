@@ -50,6 +50,10 @@ pub struct WorkerGlobalScope {
     /// response's, or its owner's for a script of a local scheme. Shared
     /// with the workers it starts, on their own threads.
     content_security_policies: LocalExternal<RefCell<Arc<[site::csp::Policy]>>>,
+    /// Whether this worker global scope prohibits mixed security contexts.
+    prohibits_mixed_security_contexts: Cell<bool>,
+    /// Effective `block-all-mixed-content` / `upgrade-insecure-requests` policy.
+    insecure_requests_policy: LocalExternal<Cell<site::mixed_content::InsecureRequestPolicy>>,
     /// Parsed `OffscreenCanvas` 2D `font` strings cached per worker
     /// (Blink's `CanvasFontCache`).
     pub(crate) canvas_fonts: External<Cell<Option<Box<crate::canvas::CanvasFontCache>>>>,
@@ -96,6 +100,10 @@ impl<'gc> Cx<'_, 'gc> {
                 closing: Cell::new(false),
                 referrer_policy: LocalExternal::new(Cell::new(crate::ReferrerPolicy::Default)),
                 content_security_policies: LocalExternal::new(RefCell::new(Arc::default())),
+                prohibits_mixed_security_contexts: Cell::new(false),
+                insecure_requests_policy: LocalExternal::new(Cell::new(
+                    site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+                )),
                 canvas_fonts: External::new(Cell::new(None)),
                 location: None,
                 navigator: None,
@@ -188,6 +196,40 @@ impl<'gc> Cx<'_, 'gc> {
             .content_security_policies
             .get()
             .borrow_mut() = policies;
+    }
+
+    /// Whether `global` prohibits mixed security contexts.
+    pub fn worker_global_prohibits_mixed_security_contexts(
+        &self,
+        global: Gc<'gc, WorkerGlobalScope>,
+    ) -> bool {
+        global.prohibits_mixed_security_contexts.get()
+    }
+
+    /// Sets whether `global` prohibits mixed security contexts.
+    pub fn set_worker_global_prohibits_mixed_security_contexts(
+        &self,
+        global: Gc<'gc, WorkerGlobalScope>,
+        prohibits: bool,
+    ) {
+        global.prohibits_mixed_security_contexts.set(prohibits);
+    }
+
+    /// `global`'s effective `InsecureRequestPolicy`.
+    pub fn worker_global_insecure_requests_policy(
+        &self,
+        global: Gc<'gc, WorkerGlobalScope>,
+    ) -> site::mixed_content::InsecureRequestPolicy {
+        global.into_ref().insecure_requests_policy.get().get()
+    }
+
+    /// Sets `global`'s effective `InsecureRequestPolicy`.
+    pub fn set_worker_global_insecure_requests_policy(
+        &self,
+        global: Gc<'gc, WorkerGlobalScope>,
+        policy: site::mixed_content::InsecureRequestPolicy,
+    ) {
+        global.into_ref().insecure_requests_policy.get().set(policy);
     }
 
     /// Whether `WorkerGlobalScope.close()` has set HTML's closing flag.

@@ -54,7 +54,13 @@ impl LoadSink for Sink {
         Some(self.next)
     }
 
-    fn refuse_subresource(&mut self, _: FrameId, _: NodeId, url: &str) -> Option<u64> {
+    fn refuse_subresource(
+        &mut self,
+        _: FrameId,
+        _: NodeId,
+        url: &str,
+        _: dom::RefusalReason,
+    ) -> Option<u64> {
         self.refused_by_policy.push(url.to_owned());
         self.next += 1;
         Some(self.next)
@@ -461,4 +467,51 @@ fn a_sheet_its_documents_policy_refuses_is_handed_over_refused() {
                 .starts_with("Loading the stylesheet 'https://other.test/b.css' violates")),
         "{told:?}"
     );
+}
+
+#[test]
+fn mixed_content_refuses_insecure_stylesheet() {
+    let mut dom = Dom::new();
+    let document = page(&mut dom);
+    dom.mutate(|cx| {
+        cx.set_document_prohibits_mixed_security_contexts(document.get(cx.gc), true);
+        let head = head(cx, &document);
+        link(
+            cx,
+            head,
+            &[
+                ("rel", "stylesheet"),
+                ("href", "https://example.test/ok.css"),
+            ],
+            true,
+        );
+        link(
+            cx,
+            head,
+            &[
+                ("rel", "stylesheet"),
+                ("href", "http://insecure.test/bad.css"),
+            ],
+            true,
+        );
+    });
+    let mut sink = Sink::default();
+    let mut layout = Layout { width: 800.0 };
+    dom_api::send_sheet_fetches(
+        &mut dom,
+        Some(&mut layout),
+        &mut sink,
+        FrameId(1),
+        None,
+        &document,
+    );
+    let sent: Vec<&str> = sink.sheets.iter().map(|(url, ..)| url.as_str()).collect();
+    assert_eq!(sent, ["https://example.test/ok.css"]);
+    assert_eq!(sink.refused_by_policy, ["http://insecure.test/bad.css"]);
+    let notes = dom.take_console_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].source, dom::ConsoleSource::Security);
+    assert_eq!(notes[0].level, dom::ConsoleLevel::Error);
+    assert!(notes[0].text.contains("http://insecure.test/bad.css"));
+    assert!(notes[0].text.contains("stylesheet"));
 }

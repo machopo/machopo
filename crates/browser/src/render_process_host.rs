@@ -768,6 +768,10 @@ impl RendererHandle {
                 frame_name: params.frame_name,
                 cross_origin_isolated: params.cross_origin_isolated,
                 is_secure_context: params.is_secure_context,
+                prohibits_mixed_security_contexts: document
+                    .policy_container
+                    .prohibits_mixed_security_contexts,
+                insecure_requests_policy: document.policy_container.insecure_requests_policy,
                 origin_agent_cluster: params.origin_agent_cluster,
                 origin_source,
                 referrer: document.referrer,
@@ -1084,6 +1088,13 @@ struct Worker {
     referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
     /// Its Content Security Policies, set alongside `embedder_policy`.
     content_security_policies: Arc<OnceLock<Arc<[site::csp::Policy]>>>,
+    /// Whether this worker is a secure context, set alongside `embedder_policy`.
+    is_web_secure_context: Arc<OnceLock<bool>>,
+    /// Whether this worker prohibits mixed security contexts, set alongside `embedder_policy`.
+    prohibits_mixed_security_contexts: Arc<OnceLock<bool>>,
+    /// Effective `block-all-mixed-content` / `upgrade-insecure-requests` policy,
+    /// set alongside `embedder_policy`.
+    insecure_requests_policy: Arc<OnceLock<site::mixed_content::InsecureRequestPolicy>>,
     /// Its own Reporting API v1 source parsed from the worker main script's
     /// `Reporting-Endpoints` header (never inherited from its creator).
     reporting_source: Arc<OnceLock<Option<net::ReportingSourceId>>>,
@@ -1147,6 +1158,9 @@ impl Worker {
             embedder_policy: Arc::new(OnceLock::new()),
             referrer_policy: Arc::new(OnceLock::new()),
             content_security_policies: Arc::new(OnceLock::new()),
+            is_web_secure_context: Arc::new(OnceLock::new()),
+            prohibits_mixed_security_contexts: Arc::new(OnceLock::new()),
+            insecure_requests_policy: Arc::new(OnceLock::new()),
             reporting_source: Arc::new(OnceLock::new()),
             script_url: Arc::new(OnceLock::new()),
         }
@@ -1176,6 +1190,15 @@ impl Worker {
         let content_security_policies = Arc::new(OnceLock::from(
             params.policy_container.content_security_policies.clone(),
         ));
+        let is_web_secure_context = Arc::new(OnceLock::from(
+            params.policy_container.is_web_secure_context,
+        ));
+        let prohibits_mixed_security_contexts = Arc::new(OnceLock::from(
+            params.policy_container.prohibits_mixed_security_contexts,
+        ));
+        let insecure_requests_policy = Arc::new(OnceLock::from(
+            params.policy_container.insecure_requests_policy,
+        ));
         let reporting_source = Arc::new(OnceLock::from(params.reporting_source));
         let script_url = Arc::new(OnceLock::from(params.document_url.clone()));
         Self {
@@ -1187,6 +1210,9 @@ impl Worker {
             embedder_policy,
             referrer_policy,
             content_security_policies,
+            is_web_secure_context,
+            prohibits_mixed_security_contexts,
+            insecure_requests_policy,
             reporting_source,
             script_url,
         }
@@ -1251,7 +1277,25 @@ impl Worker {
                 .policy_container
                 .opener_policy_report_only_reporting_endpoint
                 .clone(),
-            is_web_secure_context: self.params.policy_container.is_web_secure_context,
+            is_web_secure_context: self
+                .is_web_secure_context
+                .get()
+                .copied()
+                .unwrap_or(self.params.policy_container.is_web_secure_context),
+            prohibits_mixed_security_contexts: self
+                .prohibits_mixed_security_contexts
+                .get()
+                .copied()
+                .unwrap_or(
+                    self.params
+                        .policy_container
+                        .prohibits_mixed_security_contexts,
+                ),
+            insecure_requests_policy: self
+                .insecure_requests_policy
+                .get()
+                .copied()
+                .unwrap_or(self.params.policy_container.insecure_requests_policy),
         }
     }
 
@@ -1372,6 +1416,9 @@ struct WorkerScriptCheck {
     embedder_policy: Arc<OnceLock<net::cross_origin_embedder_policy::EmbedderPolicy>>,
     referrer_policy: Arc<OnceLock<protocol::network::ReferrerPolicy>>,
     content_security_policies: Arc<OnceLock<Arc<[site::csp::Policy]>>>,
+    is_web_secure_context: Arc<OnceLock<bool>>,
+    prohibits_mixed_security_contexts: Arc<OnceLock<bool>>,
+    insecure_requests_policy: Arc<OnceLock<site::mixed_content::InsecureRequestPolicy>>,
     script_url: Arc<OnceLock<String>>,
     reporting: Option<WorkerReportingRegistration>,
     owner_reporting: Option<WorkerOwnerReporting>,
@@ -1570,9 +1617,53 @@ impl WorkerScriptCheck {
                 ),
             )
         })?;
+        let is_blob = is_blob_url(&head.url);
+        let parsed_url = url::Url::parse(&head.url).ok();
+        let is_local = is_blob
+            || matches!(
+                parsed_url.as_ref().map(url::Url::scheme),
+                Some("about" | "data")
+            );
+        let blob_secure = !is_blob
+            || self
+                .blob_maker
+                .as_ref()
+                .is_none_or(|maker| maker.is_web_secure_context);
+        let url_secure = is_blob
+            || parsed_url
+                .as_ref()
+                .is_some_and(site::is_potentially_trustworthy_url);
+        let worker_is_secure = self.owner.is_web_secure_context && blob_secure && url_secure;
+        let blob_prohibits = is_blob
+            && self
+                .blob_maker
+                .as_ref()
+                .is_some_and(|maker| maker.prohibits_mixed_security_contexts);
+        let url_prohibits = !is_local
+            && parsed_url
+                .as_ref()
+                .is_some_and(site::mixed_content::prohibits_mixed_security_contexts_for_url);
+        let worker_prohibits_mixed =
+            self.owner.prohibits_mixed_security_contexts || blob_prohibits || url_prohibits;
+        let blob_insecure_policy = if is_blob {
+            self.blob_maker.as_ref().map_or(
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+                |maker| maker.insecure_requests_policy,
+            )
+        } else {
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE
+        };
+        let worker_insecure_policy = self.owner.insecure_requests_policy
+            | blob_insecure_policy
+            | site::csp::insecure_requests_policy_of(&policies);
         self.embedder_policy.get_or_init(|| policy);
         self.referrer_policy.get_or_init(|| referrer_policy);
         self.content_security_policies.get_or_init(|| policies);
+        self.is_web_secure_context.get_or_init(|| worker_is_secure);
+        self.prohibits_mixed_security_contexts
+            .get_or_init(|| worker_prohibits_mixed);
+        self.insecure_requests_policy
+            .get_or_init(|| worker_insecure_policy);
         self.script_url
             .get_or_init(|| strip_url_for_reporting_str(&head.url));
         if let Some(reg) = &self.reporting {
@@ -1664,6 +1755,10 @@ struct CheckedRequest {
     /// COEP reporting metadata when the requesting document or worker carries
     /// enforced or report-only COEP (`None` on non-COEP contexts).
     coep_reporting: Option<CheckedCoepReporting>,
+    /// Whether the requesting document or worker prohibits mixed security contexts.
+    prohibits_mixed_security_contexts: bool,
+    /// Authoritative `block-all-mixed-content` / `upgrade-insecure-requests` policy.
+    insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
 }
 
 /// Snapshot of a requesting document or worker's COEP reporting metadata
@@ -1824,6 +1919,10 @@ fn check_request(
             top_level_credentials: (!opaque).then_some(params.top_level_credentials).flatten(),
             content_security_policies: params.policy_container.content_security_policies,
             coep_reporting,
+            prohibits_mixed_security_contexts: params
+                .policy_container
+                .prohibits_mixed_security_contexts,
+            insecure_requests_policy: params.policy_container.insecure_requests_policy,
         }));
     }
     let params = loaders
@@ -1868,6 +1967,10 @@ fn check_request(
             .flatten(),
         content_security_policies: Arc::clone(&params.policy_container.content_security_policies),
         coep_reporting,
+        prohibits_mixed_security_contexts: params
+            .policy_container
+            .prohibits_mixed_security_contexts,
+        insecure_requests_policy: params.policy_container.insecure_requests_policy,
     }))
 }
 
@@ -2737,6 +2840,8 @@ impl RenderProcessHost {
             .params
             .get_mut(&loader)
         {
+            params.policy_container.insecure_requests_policy |=
+                site::csp::insecure_requests_policy_of(&policies);
             params.policy_container.content_security_policies = policies;
         }
     }
@@ -4710,6 +4815,11 @@ impl IoThreadHost {
                             embedder_policy: known.embedder_policy.clone(),
                             referrer_policy: known.referrer_policy.clone(),
                             content_security_policies: known.content_security_policies.clone(),
+                            is_web_secure_context: known.is_web_secure_context.clone(),
+                            prohibits_mixed_security_contexts: known
+                                .prohibits_mixed_security_contexts
+                                .clone(),
+                            insecure_requests_policy: known.insecure_requests_policy.clone(),
                             script_url: known.script_url.clone(),
                             reporting: Some(WorkerReportingRegistration {
                                 network: self.network.clone(),
@@ -4736,6 +4846,14 @@ impl IoThreadHost {
                                 top_frame: Some(created.owner_params.top_frame),
                                 redirect_check: None,
                                 coep_reporting: None,
+                                prohibits_mixed_security_contexts: created
+                                    .owner_params
+                                    .policy_container
+                                    .prohibits_mixed_security_contexts,
+                                insecure_requests_policy: created
+                                    .owner_params
+                                    .policy_container
+                                    .insecure_requests_policy,
                             },
                             Some(check),
                             Arc::clone(
@@ -5394,6 +5512,8 @@ impl IoThreadHost {
                 top_frame: Some(checked.top_frame),
                 redirect_check: None,
                 coep_reporting,
+                prohibits_mixed_security_contexts: checked.prohibits_mixed_security_contexts,
+                insecure_requests_policy: checked.insecure_requests_policy,
             },
             checked.content_security_policies,
         );
@@ -5550,7 +5670,11 @@ impl IoThreadHost {
                                     params.trusted.clone()
                                 };
                                 trusted.initiator = Some(origin_lock(&origin));
-                                Ok(Some((origin, trusted)))
+                                Ok(Some((
+                                    origin,
+                                    trusted,
+                                    params.policy_container.prohibits_mixed_security_contexts,
+                                )))
                             }
                         } else if loader != 0 && !loaders.params.contains_key(&loader) {
                             Err(BadMessageReason::UnknownLoader)
@@ -5562,7 +5686,11 @@ impl IoThreadHost {
                         let origin = params.origin.clone();
                         let mut trusted = params.trusted.clone();
                         trusted.initiator = Some(origin_lock(&origin));
-                        Ok(Some((origin, trusted)))
+                        Ok(Some((
+                            origin,
+                            trusted,
+                            params.policy_container.prohibits_mixed_security_contexts,
+                        )))
                     } else {
                         Err(BadMessageReason::UnknownLoader)
                     }
@@ -5572,7 +5700,7 @@ impl IoThreadHost {
                 let answer = self.responder_of(socket_id, worker);
                 match authorized {
                     Ok(None) => self.websockets.retire_and_answer_failed(answer, worker),
-                    Ok(Some((origin, trusted))) => {
+                    Ok(Some((origin, trusted, prohibits_mixed_security_contexts))) => {
                         let top_frame_origin = trusted
                             .top_frame_site
                             .as_deref()
@@ -5586,6 +5714,7 @@ impl IoThreadHost {
                             protocols,
                             origin,
                             top_frame_origin,
+                            prohibits_mixed_security_contexts,
                             trusted,
                         )
                     }
@@ -6462,6 +6591,9 @@ pub(crate) mod tests {
                 embedder_policy: Arc::new(OnceLock::new()),
                 referrer_policy: Arc::new(OnceLock::new()),
                 content_security_policies: Arc::new(OnceLock::new()),
+                is_web_secure_context: Arc::new(OnceLock::new()),
+                prohibits_mixed_security_contexts: Arc::new(OnceLock::new()),
+                insecure_requests_policy: Arc::new(OnceLock::new()),
                 script_url: Arc::new(OnceLock::new()),
                 reporting: None,
                 owner_reporting: None,
@@ -6900,6 +7032,9 @@ pub(crate) mod tests {
             embedder_policy: Arc::new(OnceLock::new()),
             referrer_policy: Arc::new(OnceLock::new()),
             content_security_policies: Arc::new(OnceLock::new()),
+            is_web_secure_context: Arc::new(OnceLock::new()),
+            prohibits_mixed_security_contexts: Arc::new(OnceLock::new()),
+            insecure_requests_policy: Arc::new(OnceLock::new()),
             script_url: Arc::new(OnceLock::new()),
             reporting: None,
             owner_reporting: None,
@@ -9500,6 +9635,9 @@ pub(crate) mod tests {
                 embedder_policy: embedder_policy.clone(),
                 referrer_policy: referrer_policy.clone(),
                 content_security_policies: Arc::new(OnceLock::new()),
+                is_web_secure_context: Arc::new(OnceLock::new()),
+                prohibits_mixed_security_contexts: Arc::new(OnceLock::new()),
+                insecure_requests_policy: Arc::new(OnceLock::new()),
                 script_url: Arc::new(OnceLock::new()),
                 reporting: None,
                 owner_reporting: None,

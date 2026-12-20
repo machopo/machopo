@@ -504,6 +504,9 @@ fn exposed_and_functional_in_dedicated_and_shared_workers_even_when_insecure() {
                 module: false,
                 cross_origin_isolated: false,
                 is_secure_context: false,
+                prohibits_mixed_security_contexts: false,
+                insecure_requests_policy:
+                    site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
                 agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                 referrer_policy: dom::ReferrerPolicy::Default,
                 content_security_policies: std::sync::Arc::default(),

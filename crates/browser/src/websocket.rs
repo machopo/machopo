@@ -77,6 +77,7 @@ impl WebSockets {
         protocols: BoundedWebSocketProtocols,
         origin: Origin,
         top_frame_origin: Option<Origin>,
+        prohibits_mixed_security_contexts: bool,
         trusted: protocol::network::TrustedParams,
     ) -> Result<(), BadMessageReason> {
         let Ok(protocols) = protocols.decode() else {
@@ -118,6 +119,7 @@ impl WebSockets {
                 protocols,
                 origin,
                 top_frame_origin,
+                prohibits_mixed_security_contexts,
                 trusted,
             },
             Box::new(ToRenderer {

@@ -512,6 +512,7 @@ fn csp_report_uri_same_origin_cookies_cross_origin_no_cookies_no_preflight_and_n
         origin: parsed_a.origin(),
         trusted: first_party_trusted(&site_a),
         referrer_policy: ReferrerPolicy::Default,
+        prohibits_mixed_security_contexts: false,
         payload: r#"{"csp-report":{"effective-directive":"img-src"}}"#.to_owned(),
     });
 
@@ -521,6 +522,7 @@ fn csp_report_uri_same_origin_cookies_cross_origin_no_cookies_no_preflight_and_n
         origin: parsed_a.origin(),
         trusted: first_party_trusted(&site_a),
         referrer_policy: ReferrerPolicy::Default,
+        prohibits_mixed_security_contexts: false,
         payload: r#"{"csp-report":{"effective-directive":"frame-ancestors"}}"#.to_owned(),
     });
 
@@ -530,6 +532,7 @@ fn csp_report_uri_same_origin_cookies_cross_origin_no_cookies_no_preflight_and_n
         origin: parsed_b.origin(),
         trusted: first_party_trusted(&site_a),
         referrer_policy: ReferrerPolicy::Default,
+        prohibits_mixed_security_contexts: false,
         payload: r#"{"csp-report":{"effective-directive":"img-src"}}"#.to_owned(),
     });
 

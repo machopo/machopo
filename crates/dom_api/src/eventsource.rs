@@ -88,18 +88,31 @@ fn build_connect_command<'gc>(
     } else {
         dom::ReferrerPolicy::Default
     };
-    // Its document's or its worker's Content Security Policy
-    // (`connect-src`), as it is made and as it reconnects (Blink's
+    // Its document's or its worker's Content Security Policy (`connect-src`)
+    // and Mixed Content Level 2, as it is made and as it reconnects (Blink's
     // `EventSource::Connect`).
-    if cx.csp_context(context).is_some_and(|at| {
-        !cx.csp_allows_request(
+    if let Some(at) = cx.csp_context(context) {
+        if !cx.csp_allows_request(
             at,
             site::csp::RequestDestination::Empty,
             &site::csp::FetchMetadata::default(),
             &url,
-        )
-    }) {
-        return EventSourceCommand::Refused { connection_id };
+        ) {
+            return EventSourceCommand::Refused {
+                connection_id,
+                reason: dom::RefusalReason::Csp,
+            };
+        }
+        if !cx.mixed_content_allows_request(
+            at,
+            site::mixed_content::ResourceKind::EventSource,
+            &url,
+        ) {
+            return EventSourceCommand::Refused {
+                connection_id,
+                reason: dom::RefusalReason::MixedContent,
+            };
+        }
     }
     EventSourceCommand::Connect {
         connection_id,
@@ -722,6 +735,7 @@ mod tests {
         for fatal in [
             NetErrorCode::Aborted,
             NetErrorCode::BlockedByClient,
+            NetErrorCode::BlockedByMixedContent,
             NetErrorCode::UnsafePort,
             NetErrorCode::AccessDenied,
             NetErrorCode::UnknownUrlScheme,

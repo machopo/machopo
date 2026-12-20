@@ -251,6 +251,11 @@ fn create_worker_realm<'s>(
                 global,
                 params.content_security_policies,
             );
+            cx.set_worker_global_prohibits_mixed_security_contexts(
+                global,
+                params.prohibits_mixed_security_contexts,
+            );
+            cx.set_worker_global_insecure_requests_policy(global, params.insecure_requests_policy);
             wrap_new_object(&mut no_gc, cx, proxy, dom::ObjectRef::WorkerGlobal(global));
             Persistent::new(cx.gc, global)
         })
@@ -946,6 +951,19 @@ impl WorkerEngine for V8WorkerEngine {
                 asked,
                 url,
             )
+        })
+    }
+
+    fn mixed_content_allows_redirect(
+        &mut self,
+        kind: site::mixed_content::ResourceKind,
+        url: &str,
+    ) -> bool {
+        let Some(global) = self.global.clone() else {
+            return true;
+        };
+        self.state().dom.mutate(|cx| {
+            cx.mixed_content_allows_redirect(dom::CspContext::worker(global.get(cx.gc)), kind, url)
         })
     }
 

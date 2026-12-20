@@ -2008,6 +2008,8 @@ impl FrameTree {
             .chain(added.into_iter().map(Policy::without_errors))
             .collect();
         node.policy_container.content_security_policies = std::sync::Arc::clone(&policies);
+        node.policy_container.insecure_requests_policy |=
+            site::csp::insecure_requests_policy_of(&policies);
         Ok(node.current_loader.map(|(renderer, loader)| AddedPolicies {
             renderer,
             loader,
@@ -3975,6 +3977,7 @@ mod tests {
             cancellation_window: false,
             held: None,
             csp: Vec::new(),
+            mixed_form: None,
         };
         assert!(tree.set_navigation(root, pending).is_ok());
         let child = tree
@@ -4482,6 +4485,7 @@ mod tests {
                 storage_access_inherit_origin: None,
                 current_url_credentials: None,
                 csp: Vec::new(),
+                mixed_form: None,
             };
         assert!(
             tree.set_navigation(root, make_nav(10, 1, local(0), 7))
@@ -5148,6 +5152,7 @@ mod tests {
             cancellation_window: false,
             held: None,
             csp: Vec::new(),
+            mixed_form: None,
         };
 
         tree.set_navigation(

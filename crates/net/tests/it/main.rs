@@ -23,6 +23,7 @@ mod event_source;
 mod http_cache;
 mod keepalive;
 mod load;
+mod mixed_content;
 mod redirects;
 mod referrer;
 mod reporting;

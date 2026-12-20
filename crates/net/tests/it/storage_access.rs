@@ -840,6 +840,7 @@ fn websocket_handshake_sends_storage_access_header_and_samesite_none_cookie() {
                 protocols: Vec::new(),
                 origin: origin.clone(),
                 top_frame_origin: Some(top_origin.clone()),
+                prohibits_mixed_security_contexts: false,
                 trusted: third_party_params(b_origin, a_origin, a_origin, has_storage_access),
             },
             Box::new(move |ev: WebSocketClientEvent| {
@@ -976,6 +977,7 @@ fn origin_scoping_hop_kinds_and_header_origin_redirect_rules() {
             protocols: Vec::new(),
             origin: Url::parse(a_origin_1).unwrap().origin(),
             top_frame_origin: Some(Url::parse(b_origin).unwrap().origin()),
+            prohibits_mixed_security_contexts: false,
             trusted: third_party_params(b_origin, a_origin_1, a_origin_1, true),
         },
         Box::new(move |ev: WebSocketClientEvent| {

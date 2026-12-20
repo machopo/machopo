@@ -172,6 +172,7 @@ fn blocks_websocket_connections_to_blocked_loopback_ports() {
                 protocols: Vec::new(),
                 origin: Origin::Tuple("http".into(), url::Host::Domain("evil.test".into()), 80),
                 top_frame_origin: None,
+                prohibits_mixed_security_contexts: false,
                 trusted: TrustedParams::default(),
             },
             Box::new(move |ev: WebSocketClientEvent| {

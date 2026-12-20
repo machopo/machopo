@@ -49,6 +49,10 @@ pub struct WorkerStart {
     pub owner_cross_origin_isolated: bool,
     /// Whether the realm that created this worker is a secure context.
     pub owner_is_secure_context: bool,
+    /// Whether the realm that created this worker prohibits mixed security contexts.
+    pub owner_prohibits_mixed_security_contexts: bool,
+    /// Effective `InsecureRequestPolicy` of the realm that created this worker.
+    pub owner_insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     /// The agent cluster of the realm that made it, which a dedicated
     /// worker's agent is in (Blink's: its creator's `GetAgentClusterID`);
     /// boxed, so that a start stays small.
@@ -166,8 +170,8 @@ pub trait WorkerGlobalHost {
     /// A `fetch()`'s request the worker's policies refused, never sent: it
     /// fails as one the browser refused would, in a task of the worker's.
     /// Nothing by default (a host that sends none).
-    fn refuse_fetch(&self, request: &dom::FetchRequest) {
-        let _ = request;
+    fn refuse_fetch(&self, request: &dom::FetchRequest, reason: dom::RefusalReason) {
+        let _ = (request, reason);
     }
 
     /// The `fetch()` numbered `id` aborted: its request cancelled, if it is
@@ -205,8 +209,8 @@ pub trait WorkerGlobalHost {
     /// as one the browser refused would, in a task of the worker's
     /// (`WorkerEngine::module_fetched`). 0 by default (a host that fetches
     /// none, whose number never comes).
-    fn refuse_module_fetch(&self, url: &Url) -> u64 {
-        let _ = url;
+    fn refuse_module_fetch(&self, url: &Url, reason: dom::RefusalReason) -> u64 {
+        let _ = (url, reason);
         0
     }
 
@@ -390,7 +394,13 @@ pub(crate) fn construct<'gc, O: OpFront>(
             format!("Failed to construct 'Worker': The URL '{script_url}' is invalid."),
         )
     })?;
-    let allowed = csp_allows_worker(cx, context, &url);
+    let allowed = csp_allows_worker(cx, context, &url)
+        && mixed_content_allows_worker(
+            cx,
+            context,
+            site::mixed_content::ResourceKind::Worker,
+            &url,
+        );
     let owner_origin = cx.context_origin(context);
     let owner_document = cx.context_document_id(context);
     let owner_referrer = if owner_origin.as_ref().is_some_and(url::Origin::is_tuple) {
@@ -415,6 +425,9 @@ pub(crate) fn construct<'gc, O: OpFront>(
         module,
         owner_cross_origin_isolated: cx.context_cross_origin_isolated(context),
         owner_is_secure_context: cx.context_is_secure_context(context),
+        owner_prohibits_mixed_security_contexts: cx
+            .context_prohibits_mixed_security_contexts(context),
+        owner_insecure_requests_policy: cx.context_insecure_requests_policy(context),
         owner_agent_cluster: Box::new(cx.context_agent_cluster(context)),
         owner_referrer,
         owner_referrer_policy,
@@ -451,6 +464,16 @@ fn csp_allows_worker<'gc>(
             url.as_str(),
         )
     })
+}
+
+fn mixed_content_allows_worker<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    context: Gc<'gc, ExecutionContext>,
+    kind: site::mixed_content::ResourceKind,
+    url: &Url,
+) -> bool {
+    cx.csp_context(context)
+        .is_none_or(|at| cx.mixed_content_allows_request(at, kind, url.as_str()))
 }
 
 /// `new SharedWorker(scriptURL, options)`: converts `options` (a string worker
@@ -503,7 +526,13 @@ pub(crate) fn construct_shared<'gc, O: OpFront>(
             format!("Failed to construct 'SharedWorker': The URL '{script_url}' is invalid."),
         )
     })?;
-    let allowed = csp_allows_worker(cx, context, &url);
+    let allowed = csp_allows_worker(cx, context, &url)
+        && mixed_content_allows_worker(
+            cx,
+            context,
+            site::mixed_content::ResourceKind::SharedWorker,
+            &url,
+        );
     let owner_document = cx.context_document_id(context);
     let owner_loader = owner_document
         .and_then(|document| cx.node_by_id(document))
@@ -681,10 +710,15 @@ pub(crate) fn import_scripts<H: ScriptHost>(
         // (Blink's `WorkerClassicScriptLoader` asks its fetch context's,
         // the worker's).
         let allowed = host.mutate(|cx| {
+            let at = dom::CspContext::worker(this.get(cx.gc));
             cx.csp_allows_request(
-                dom::CspContext::worker(this.get(cx.gc)),
+                at,
                 site::csp::RequestDestination::Script,
                 &site::csp::FetchMetadata::default(),
+                url.as_str(),
+            ) && cx.mixed_content_allows_request(
+                at,
+                site::mixed_content::ResourceKind::Script,
                 url.as_str(),
             )
         });

@@ -653,7 +653,7 @@ fn a_fetch_a_policy_refuses_is_queued_as_refused_and_told() {
             .into_iter()
             .map(|request| match request {
                 FetchHostRequest::Start(start) => format!("start {}", start.id),
-                FetchHostRequest::Refused(refused) => format!("refused {}", refused.id),
+                FetchHostRequest::Refused(refused, _) => format!("refused {}", refused.id),
                 FetchHostRequest::Cancel(id) => format!("cancel {id}"),
             })
             .collect();
@@ -819,9 +819,10 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
             is_beacon: false,
         },
     );
-    let sent = |destination, metadata, url: &str| SentRequest {
+    let sent = |destination, resource_kind, metadata, url: &str| SentRequest {
         document,
         destination,
+        resource_kind,
         metadata,
         url: url.into(),
     };
@@ -829,6 +830,7 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
         dom.sent_request(1),
         Some(sent(
             RequestDestination::Image,
+            site::mixed_content::ResourceKind::Image,
             FetchMetadata::default(),
             "https://a.test/i.png"
         ))
@@ -837,6 +839,7 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
         dom.sent_request(2),
         Some(sent(
             RequestDestination::Script,
+            site::mixed_content::ResourceKind::Script,
             carried,
             "https://a.test/s.js"
         ))
@@ -845,6 +848,7 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
         dom.sent_request(3),
         Some(sent(
             RequestDestination::Style,
+            site::mixed_content::ResourceKind::Style,
             FetchMetadata {
                 nonce: "def".into(),
                 parser_inserted: false,
@@ -857,9 +861,169 @@ fn a_sent_requests_redirects_are_asked_by_what_it_is_for() {
         dom.sent_request(4),
         Some(sent(
             RequestDestination::Empty,
+            site::mixed_content::ResourceKind::Xhr,
             FetchMetadata::default(),
             "https://a.test/data"
         ))
     );
     assert_eq!(dom.sent_request(5), None);
+}
+
+#[test]
+fn mixed_content_images_autoupgrade_before_csp_and_respect_block_all_and_cors() {
+    use dom::RefusalReason;
+    use site::mixed_content::InsecureRequestPolicy;
+
+    let mut dom = crate::run::dom();
+    let (doc, head, img_ok) = dom.mutate(|cx| {
+        let doc = document(cx, &[("img-src https:", Disposition::Enforce)]);
+        let html = cx.create_element(doc, QualName::html("html"));
+        let head = cx.create_element(doc, QualName::html("head"));
+        let body = cx.create_element(doc, QualName::html("body"));
+        let _ = cx.append_child(doc, html);
+        let _ = cx.append_child(html, head);
+        let _ = cx.append_child(html, body);
+        cx.set_document_prohibits_mixed_security_contexts(doc, true);
+        let element = img(cx, doc, "http://cdn.test/a.png");
+        let _ = cx.append_child(body, element);
+        (cx.root(doc), cx.root(head), cx.root(element))
+    });
+
+    // 1. Plain `no-cors` <img> autoupgrades before CSP (`img-src https:` passes),
+    // logs a Security Warning, fetches over https://, and preserves original currentSrc.
+    dom.mutate(run_updates);
+    let fetches = dom.take_image_fetches();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(fetches[0].key.url, "https://cdn.test/a.png");
+    let notes = dom.take_console_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].source, ConsoleSource::Security);
+    assert_eq!(notes[0].level, ConsoleLevel::Warning);
+    assert!(notes[0].text.contains("automatically upgraded"));
+
+    // Complete fetch and confirm element matches upgraded fetch key while keeping original URL.
+    dom.mutate(|cx| cx.image_fetched_for(&fetches[0].key, Some(image()), true));
+    dom.read(|cx| {
+        let element = img_ok.get(cx.gc);
+        assert_eq!(
+            cx.image_request(element).map(|(_, url)| url),
+            Some("http://cdn.test/a.png".to_owned())
+        );
+        assert!(matches!(
+            cx.image_state(element),
+            Some(ImageState::Loaded(_))
+        ));
+    });
+
+    // 2. `<img crossorigin="anonymous">` and raw IP are NOT autoupgraded and are blocked.
+    dom.mutate(|cx| {
+        let document = doc.get(cx.gc);
+        let cors_img = cx.create_element(document, QualName::html("img"));
+        cx.set_attribute(cors_img, "crossorigin", "anonymous");
+        cx.set_attribute(cors_img, "src", "http://cdn.test/cors.png");
+
+        let ip_img = img(cx, document, "http://192.0.2.1/ip.png");
+        let _ = ip_img;
+        run_updates(cx);
+    });
+    assert!(fetched_urls(&dom).is_empty());
+    let notes = dom.take_console_notes();
+    assert!(notes.iter().all(|n| n.source == ConsoleSource::Security));
+    assert!(notes.iter().all(|n| n.level == ConsoleLevel::Error));
+
+    // 3. CSS background-image autoupgrades to https:// and `cached_image_for` finds it under http://.
+    let doc_id = dom.read(|cx| cx.node_id(doc.get(cx.gc)));
+    let bg_res = dom.mutate(|cx| {
+        cx.background_image_with_policy(
+            "http://cdn.test/bg.png",
+            doc_id,
+            None,
+            dom::ReferrerPolicy::Default,
+        )
+    });
+    assert!(matches!(bg_res, Ok(None)));
+    let bg_fetches = dom.take_image_fetches();
+    assert_eq!(bg_fetches.len(), 1);
+    assert_eq!(bg_fetches[0].key.url, "https://cdn.test/bg.png");
+    dom.mutate(|cx| cx.image_fetched_for(&bg_fetches[0].key, Some(image()), true));
+    assert!(dom.read(|cx| {
+        cx.cached_image_for(doc.get(cx.gc), "http://cdn.test/bg.png", None)
+            .is_some()
+    }));
+    let _ = dom.take_console_notes();
+
+    // 4. `<meta http-equiv="Content-Security-Policy" content="block-all-mixed-content">`
+    // updates `insecure_requests_policy` and blocks subsequent `no-cors` images & backgrounds.
+    dom.mutate(|cx| {
+        let document = doc.get(cx.gc);
+        let meta = cx.create_element(document, QualName::html("meta"));
+        cx.set_attribute(meta, "http-equiv", "Content-Security-Policy");
+        cx.set_attribute(meta, "content", "block-all-mixed-content");
+        let _ = cx.append_child(head.get(cx.gc), meta);
+        assert!(
+            cx.document_insecure_requests_policy(document)
+                .blocks_all_mixed_content()
+        );
+
+        // Clear img-src so only Mixed Content blocks it.
+        cx.set_document_content_security_policies(document, Arc::default());
+        cx.set_document_insecure_requests_policy(
+            document,
+            InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT,
+        );
+
+        let _blocked = img(cx, document, "http://cdn.test/blocked.png");
+        run_updates(cx);
+    });
+    assert!(fetched_urls(&dom).is_empty());
+    let bg_blocked = dom.mutate(|cx| {
+        cx.background_image_with_policy(
+            "http://cdn.test/bg-blocked.png",
+            doc_id,
+            None,
+            dom::ReferrerPolicy::Default,
+        )
+    });
+    assert!(bg_blocked.is_err());
+    let notes = dom.take_console_notes();
+    assert_eq!(notes.len(), 2);
+    assert!(
+        notes
+            .iter()
+            .all(|n| n.source == ConsoleSource::Security && n.level == ConsoleLevel::Error)
+    );
+
+    // 5. Fetch refusal distinguishes CSP vs MixedContent reasons (Fetch §4.1: CSP first).
+    let (csp_reason, mixed_reason) = dom.mutate(|cx| {
+        let document = doc.get(cx.gc);
+        let window = cx.window_of(document).unwrap();
+        let context = cx.window_context(window);
+        let own = SelfSource::new("https", "example.test", Some(443));
+        let policies: Arc<[Policy]> = vec![Policy::parse(
+            "connect-src http://allowed-by-csp.test",
+            Disposition::Enforce,
+            Delivery::Header,
+            &own,
+        )]
+        .into();
+        cx.set_document_content_security_policies(document, policies);
+        cx.request_fetch(
+            context,
+            fetch_request(10, Some(doc_id), "http://denied-by-csp.test/a"),
+        );
+        cx.request_fetch(
+            context,
+            fetch_request(11, Some(doc_id), "http://allowed-by-csp.test/b"),
+        );
+        let reqs = cx.take_fetch_requests();
+        match reqs.as_slice() {
+            [
+                FetchHostRequest::Refused(_, r1),
+                FetchHostRequest::Refused(_, r2),
+            ] => (*r1, *r2),
+            other => panic!("expected two Refused requests, got {other:?}"),
+        }
+    });
+    assert_eq!(csp_reason, RefusalReason::Csp);
+    assert_eq!(mixed_reason, RefusalReason::MixedContent);
 }

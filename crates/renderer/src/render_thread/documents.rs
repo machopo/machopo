@@ -200,6 +200,10 @@ pub(super) struct ChildCommit<'a> {
     /// Its realm is a secure context, as the browser worked it out across the
     /// full ancestor chain.
     pub(super) is_secure_context: bool,
+    /// Whether this document prohibits mixed security contexts.
+    pub(super) prohibits_mixed_security_contexts: bool,
+    /// Effective `block-all-mixed-content` / `upgrade-insecure-requests` policy.
+    pub(super) insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     /// Its agent cluster is origin-keyed, as the browser decided for its
     /// browsing instance.
     pub(super) origin_agent_cluster: bool,
@@ -236,6 +240,8 @@ fn set_document_metadata(
     referrer_policy: protocol::network::ReferrerPolicy,
     permissions_policy: DocumentPermissionsPolicy<'_>,
     content_security_policies: Arc<[site::csp::Policy]>,
+    prohibits_mixed_security_contexts: bool,
+    insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
 ) {
     let essence = mime_type
         .split(';')
@@ -266,6 +272,11 @@ fn set_document_metadata(
         // that gets them says (the browser's copy keeps no errors).
         cx.note_csp_parse_errors(document, &content_security_policies);
         cx.set_document_content_security_policies(document, content_security_policies);
+        cx.set_document_prohibits_mixed_security_contexts(
+            document,
+            prohibits_mixed_security_contexts,
+        );
+        cx.set_document_insecure_requests_policy(document, insecure_requests_policy);
     });
 }
 
@@ -477,6 +488,8 @@ impl ActiveRoot<'_> {
         sandbox: protocol::sandbox::SandboxFlags,
         cross_origin_isolated: bool,
         is_secure_context: bool,
+        prohibits_mixed_security_contexts: bool,
+        insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
         origin_agent_cluster: bool,
         script_engine: ScriptEngineKind,
         frame_name: Option<&str>,
@@ -643,6 +656,8 @@ impl ActiveRoot<'_> {
             referrer_policy,
             DocumentPermissionsPolicy::Wire(permissions_policy),
             Arc::clone(content_security_policies),
+            prohibits_mixed_security_contexts,
+            insecure_requests_policy,
         );
         // Where its entry is in the session history, and its state.
         engine.set_session_history(
@@ -1296,6 +1311,7 @@ impl ActiveRoot<'_> {
     pub(super) fn add_message_to_console(
         &mut self,
         token: LocalFrameToken,
+        source: protocol::renderer::ConsoleMessageSource,
         level: protocol::renderer::ConsoleMessageLevel,
         text: String,
     ) {
@@ -1308,6 +1324,7 @@ impl ActiveRoot<'_> {
         self.root
             .log_agent
             .add(super::log_agent::LogEntry::of_browser(
+                source.devtools_name(),
                 level.devtools_name(),
                 text,
                 url.to_string(),
@@ -1869,12 +1886,16 @@ impl ActiveRoot<'_> {
             child_referrer_policy,
             child_permissions_policy,
             child_content_security_policies,
+            child_prohibits_mixed,
+            child_insecure_requests_policy,
         ) = match &navigation {
             Some(navigation) => (
                 navigation.referrer.to_owned(),
                 navigation.referrer_policy,
                 DocumentPermissionsPolicy::Wire(navigation.permissions_policy),
                 Arc::clone(navigation.content_security_policies),
+                navigation.prohibits_mixed_security_contexts,
+                navigation.insecure_requests_policy,
             ),
             None => self
                 .root
@@ -1892,6 +1913,8 @@ impl ActiveRoot<'_> {
                                 cx.document_permissions_policy(doc),
                             ),
                             cx.document_content_security_policies(doc),
+                            cx.document_prohibits_mixed_security_contexts(doc),
+                            cx.document_insecure_requests_policy(doc),
                         )
                     })
                 })
@@ -1903,6 +1926,8 @@ impl ActiveRoot<'_> {
                             site::PermissionsPolicy::default_for_opaque(),
                         ),
                         Arc::default(),
+                        false,
+                        site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
                     )
                 }),
         };
@@ -2019,6 +2044,8 @@ impl ActiveRoot<'_> {
             child_referrer_policy,
             child_permissions_policy,
             child_content_security_policies,
+            child_prohibits_mixed,
+            child_insecure_requests_policy,
         );
         // Where its entry is in the session history (every frame's), and
         // its item's state.
@@ -5022,14 +5049,22 @@ impl ActiveRoot<'_> {
         // What the documents' policies refused of their faces' sources,
         // told to each (its console and its `securitypolicyviolation`).
         let violations = self.thread.web_fonts.borrow_mut().take_csp_violations();
+        let mixed_notes = self
+            .thread
+            .web_fonts
+            .borrow_mut()
+            .take_mixed_content_notes();
         if let Some(engine) = self.engine.as_mut()
-            && !violations.is_empty()
+            && (!violations.is_empty() || !mixed_notes.is_empty())
         {
             engine.dom_mut().mutate(|cx| {
                 for (document, violations) in violations {
                     if let Some(document) = cx.node_by_id(document) {
                         cx.report_csp_violations(dom::CspContext::document(document), violations);
                     }
+                }
+                for note in mixed_notes {
+                    cx.add_console_note(note);
                 }
             });
         }
@@ -7502,10 +7537,10 @@ impl RendererLoadSink {
     /// Request `request_id`, for `url`, which its document's Content
     /// Security Policy refused: in the table as one sent, it fails as the
     /// browser refusing it would, in a task of its own.
-    fn refuse(&self, request_id: u64, url: &str) {
+    fn refuse(&self, request_id: u64, url: &str, code: protocol::network::NetErrorCode) {
         self.request_urls
             .sent_by_sink(request_id, self.local_root, false);
-        self.scheduler.post_request_refused(request_id, url);
+        self.scheduler.post_request_refused(request_id, url, code);
     }
 }
 
@@ -7597,14 +7632,20 @@ impl dom_api::LoadSink for RendererLoadSink {
         Some(request_id)
     }
 
-    fn refuse_fetch(&mut self, _: FrameId, request: &dom::FetchRequest) {
+    fn refuse_fetch(&mut self, _: FrameId, request: &dom::FetchRequest, _: dom::RefusalReason) {
         self.scheduler
             .post_fetch_failed(self.local_root, request.id);
     }
 
-    fn refuse_subresource(&mut self, _: FrameId, _: dom::NodeId, url: &str) -> Option<u64> {
+    fn refuse_subresource(
+        &mut self,
+        _: FrameId,
+        _: dom::NodeId,
+        url: &str,
+        reason: dom::RefusalReason,
+    ) -> Option<u64> {
         let request_id = self.scheduler.next_request_id();
-        self.refuse(request_id, url);
+        self.refuse(request_id, url, crate::loader::refusal_code(reason));
         Some(request_id)
     }
 

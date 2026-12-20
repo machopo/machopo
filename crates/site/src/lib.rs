@@ -19,6 +19,7 @@
 pub mod csp;
 pub mod image_mime;
 pub mod mime;
+pub mod mixed_content;
 pub mod permissions_policy;
 mod referrer_policy;
 pub mod reporting;

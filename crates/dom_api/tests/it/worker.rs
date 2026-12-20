@@ -103,6 +103,9 @@ fn a_worker_starts_its_worker() {
             module: None,
             owner_cross_origin_isolated: false,
             owner_is_secure_context: false,
+            owner_prohibits_mixed_security_contexts: false,
+            owner_insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             owner_agent_cluster: Box::new(cluster),
             owner_referrer: Some("https://example.test/dir/page.html".to_owned()),
             owner_referrer_policy: dom::ReferrerPolicy::StrictOriginWhenCrossOrigin,

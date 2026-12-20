@@ -38,6 +38,16 @@ pub struct PolicyContainer {
     /// top-level document's URL is potentially trustworthy, as it commits.
     /// A dedicated worker's is its owner's.
     pub is_web_secure_context: bool,
+    /// Whether this context prohibits mixed security contexts (W3C Mixed
+    /// Content Level 2 §4.2): true when the document/worker itself or any
+    /// ancestor frame is potentially trustworthy (ancestor chain OR, unlike
+    /// [`Self::is_web_secure_context`] which is an ancestor AND).
+    pub prohibits_mixed_security_contexts: bool,
+    /// Active enforced insecure-request policy (`block-all-mixed-content` /
+    /// `upgrade-insecure-requests`; Chromium's
+    /// `blink::mojom::InsecureRequestPolicy`), inherited across child frames
+    /// (including cross-origin OOPIFs), local schemes, and dedicated workers.
+    pub insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     /// Its Content Security Policies (Chromium's `PolicyContainerPolicies::
     /// content_security_policies`), within the limits a document carries
     /// (`site::csp::fit`). The list never changes: a `<meta>`'s policy

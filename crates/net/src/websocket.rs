@@ -173,6 +173,9 @@ pub struct WebSocketOpenParams {
     /// Authoritative top-level document origin, when known, used for Mixed
     /// Content Level 2 ancestor checks.
     pub top_frame_origin: Option<Origin>,
+    /// Whether the requesting context prohibits mixed security contexts
+    /// (Mixed Content Level 2 §3.1, OR'd across all ancestors).
+    pub prohibits_mixed_security_contexts: bool,
     /// Trusted cookie and initiator isolation metadata from the caller's loader.
     pub trusted: TrustedParams,
 }
@@ -713,6 +716,10 @@ pub(crate) async fn run_connection(
         return;
     };
     if is_blocked_port(port)
+        || crate::security::is_mixed_content_for_context(
+            job.open.prohibits_mixed_security_contexts,
+            &job.open.url,
+        )
         || is_mixed_content_websocket(
             &job.open.origin,
             job.open.top_frame_origin.as_ref(),
@@ -1212,7 +1219,10 @@ mod tests {
             &ws_remote
         ));
         assert!(!is_mixed_content_websocket(&http_origin, None, &ws_remote));
-        assert!(is_mixed_content_websocket(
+        // Plain `http://localhost` does not restrict mixed content in Chromium,
+        // Firefox, or WebKit (`DoesOriginSchemeRestrictMixedContent`,
+        // w3c/webappsec-mixed-content#73).
+        assert!(!is_mixed_content_websocket(
             &localhost_http,
             None,
             &ws_remote
@@ -1452,6 +1462,7 @@ mod tests {
                 protocols: vec!["chat".to_owned(), "superchat".to_owned()],
                 origin: http_origin_url.origin(),
                 top_frame_origin: Some(http_origin_url.origin()),
+                prohibits_mixed_security_contexts: false,
                 trusted: trusted.clone(),
             },
             Box::new(move |ev| {
@@ -1563,6 +1574,7 @@ mod tests {
                 protocols: Vec::new(),
                 origin: http_url.origin(),
                 top_frame_origin: Some(http_url.origin()),
+                prohibits_mixed_security_contexts: false,
                 trusted: trusted.clone(),
             },
             Box::new(move |ev| {
@@ -1607,6 +1619,7 @@ mod tests {
                     protocols: Vec::new(),
                     origin: origin.clone(),
                     top_frame_origin: Some(origin),
+                    prohibits_mixed_security_contexts: false,
                     trusted: TrustedParams::default(),
                 },
                 Box::new(move |ev| {
@@ -1657,6 +1670,7 @@ mod tests {
                 protocols: Vec::new(),
                 origin: origin.clone(),
                 top_frame_origin: Some(origin),
+                prohibits_mixed_security_contexts: false,
                 trusted: TrustedParams::default(),
             },
             Box::new(move |ev| {
@@ -1756,6 +1770,7 @@ mod tests {
                 protocols: Vec::new(),
                 origin: origin.clone(),
                 top_frame_origin: Some(origin),
+                prohibits_mixed_security_contexts: false,
                 trusted: TrustedParams::default(),
             },
             Box::new(move |ev| {
@@ -1812,6 +1827,7 @@ mod tests {
                 protocols: Vec::new(),
                 origin: origin.clone(),
                 top_frame_origin: Some(origin),
+                prohibits_mixed_security_contexts: false,
                 trusted: TrustedParams::default(),
             },
             Box::new(move |ev| {
@@ -1876,6 +1892,7 @@ mod tests {
                 protocols: Vec::new(),
                 origin: origin.clone(),
                 top_frame_origin: Some(origin),
+                prohibits_mixed_security_contexts: false,
                 trusted: TrustedParams::default(),
             },
             Box::new(RefuseOpen(refused_tx)),
@@ -1964,6 +1981,7 @@ mod tests {
                 protocols: Vec::new(),
                 origin: origin.clone(),
                 top_frame_origin: Some(origin),
+                prohibits_mixed_security_contexts: false,
                 trusted: TrustedParams::default(),
             },
             Box::new(move |ev| {
@@ -2031,6 +2049,7 @@ mod tests {
                     protocols: Vec::new(),
                     origin: origin.clone(),
                     top_frame_origin: Some(origin.clone()),
+                    prohibits_mixed_security_contexts: false,
                     trusted: TrustedParams::default(),
                 },
                 Box::new(move |ev| {
@@ -2123,6 +2142,7 @@ mod tests {
                     protocols: Vec::new(),
                     origin: origin.clone(),
                     top_frame_origin: Some(origin.clone()),
+                    prohibits_mixed_security_contexts: false,
                     trusted: TrustedParams::default(),
                 },
                 Box::new(Recorder(tx)),
@@ -2208,6 +2228,7 @@ mod tests {
                     protocols: Vec::new(),
                     origin: origin.clone(),
                     top_frame_origin: Some(origin.clone()),
+                    prohibits_mixed_security_contexts: false,
                     trusted: TrustedParams::default(),
                 },
                 Box::new(Recorder(tx)),

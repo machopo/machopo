@@ -169,7 +169,7 @@ fn blocks_bad_ports_mixed_content_and_marks_cors_errors() {
         None,
     );
     let err = fetch_sync(&network, mixed).unwrap_err();
-    assert_eq!(err.code, NetErrorCode::BlockedByClient);
+    assert_eq!(err.code, NetErrorCode::BlockedByMixedContent);
 
     // Mixed content via top_frame_site on opaque initiator.
     let mut mixed_top = es_request("http://remote.example:8080/events", "null", None);
@@ -178,12 +178,12 @@ fn blocks_bad_ports_mixed_content_and_marks_cors_errors() {
         ..TrustedParams::default()
     });
     let err = fetch_sync(&network, mixed_top).unwrap_err();
-    assert_eq!(err.code, NetErrorCode::BlockedByClient);
+    assert_eq!(err.code, NetErrorCode::BlockedByMixedContent);
 
     // Mixed content enforced on redirect hop too (https initiator -> loopback -> insecure remote).
     let mixed_redirect = es_request(&srv.url("/to-insecure"), "https://secure.example", None);
     let err = fetch_sync(&network, mixed_redirect).unwrap_err();
-    assert_eq!(err.code, NetErrorCode::BlockedByClient);
+    assert_eq!(err.code, NetErrorCode::BlockedByMixedContent);
 
     // Cross-origin without ACAO returns Failed with is_cors_error = true.
     let cors_fail = es_request(&srv.url("/no-cors"), "https://other.example", None);

@@ -86,7 +86,8 @@
     - 非導覽請求或子 frame 導覽 → `true`。
     - 頂層／新分頁導覽 → 查 `navigations_set` 是否包含目標的 `(host, port)`。
 - **Mixed Content 阻擋判定與訊息**：
-  - `is_blocked_mixed_content(prohibits_mixed_security_contexts, destination, mode, url, policy) -> bool`：當 `prohibits_mixed_security_contexts` 且 `!site::is_potentially_trustworthy_url(url)` 時，除了依 Mixed Content Level 2 不阻擋的例外（如非 loopback IP 位址圖片的最終策略待第 1 階段對 WPT 確認）一律阻擋。
+  - `is_blocked_mixed_content(prohibits_mixed_security_contexts, destination, mode, url, policy) -> bool`：當 `prohibits_mixed_security_contexts` 且 `!site::is_potentially_trustworthy_url(url)` 時，一律阻擋（包含非 loopback 裸 IP 圖片因跳過自動升級後落入未升級的非可信資源，以及 `RequestDestination::Report` 的 `report-uri` POST；已決定的事項第 7、8 條）。
+  - `prohibits_mixed_security_contexts_for_url(url: &Url) -> bool` 與 `prohibits_mixed_security_contexts_for_origin(origin: &url::Origin) -> bool`：比照 Chromium `DoesOriginSchemeRestrictMixedContent`／Blink `SchemeRegistry::ShouldTreatURLSchemeAsRestrictingMixedContent`、Firefox 與 Safari（`w3c/webappsec-mixed-content#73`），僅加密 scheme（`https:`／`wss:`）的文件或 origin 本身啟用 Mixed Content 限制；純 `http://localhost`／`http://127.0.0.1` 與頂層 `file:` 頁回傳 `false`（原本初版以 `is_potentially_trustworthy_origin` 實作，於 `browser::cross_origin_isolation::secure_context_propagates_across_ancestor_chain_sandbox_local_schemes_and_workers` 實測時發現 `http://a.localhost` 內嵌 `http://insecure.test` iframe 會被誤擋，而三家瀏覽器與 WPT `secure-contexts/` 皆僅對 `https:` 限制 Mixed Content；`http://localhost`／loopback 作為目標端仍由 `is_blocked_mixed_content` 豁免）。
   - Console 訊息格式化函式對齊 Chromium `MixedContentChecker` 原文（區分 blocked、auto-upgraded 與 mixed form warning）。
 
 ### 2. 安全狀態儲存與跨行程繼承
@@ -98,10 +99,10 @@
 - **Browser 端計算與繼承（`crates/browser/src/frame_tree.rs`、`web_contents.rs`、`navigation_controller.rs`）**：
   - **`prohibits_mixed_security_contexts`（祖先鏈 OR）**：
     - 在 `WebContents::commit` 中與 `is_web_secure_context` 並排計算：
-      - 一般文件（非錯誤頁、非 local scheme）：`site::is_potentially_trustworthy_url(&url) || parent_prohibits_mixed`（其中 `file:` 依實測對照 Chromium 處理）。
+      - 一般文件（非錯誤頁、非 local scheme）：`site::mixed_content::prohibits_mixed_security_contexts_for_url(&url) || parent_prohibits_mixed`（僅 `https:`／`wss:` 本身為 `true`，純 `http://localhost`／`http://127.0.0.1` 與頂層 `file:` 為 `false`）。
       - local scheme（`about:blank`/`srcdoc`/`blob:`/`data:`）：`inherited.prohibits_mixed_security_contexts || parent_prohibits_mixed`。
       - 錯誤頁：`parent_prohibits_mixed`。
-    - 因為每層皆 OR `parent_prohibits_mixed`，任意深度（含 `http → https → srcdoc`）都精確反映「自己或任一祖先為 potentially trustworthy」。
+    - 因為每層皆 OR `parent_prohibits_mixed`，任意深度（含 `http → https → srcdoc`）都精確反映「自己或任一祖先為加密來源（`https:`／`wss:`）」。
   - **`insecure_requests_policy` 與 `upgrade_insecure_navigations_set`（含跨源 OOPIF 繼承）**：
     - 子 `<iframe>` commit（**不論同源或跨源**）：先繼承父 frame 的 `insecure_requests_policy` 與 `upgrade_insecure_navigations_set`，再疊加自身回應 CSP（或 local scheme 繼承的 CSP）；若自身 CSP 啟用 `UPGRADE_INSECURE_REQUESTS` 且具 tuple origin，把自身 `(host, port)` 加入集合。
     - 頂層頁與 `window.open`：不從 opener 繼承 HTTP(S) 新文件的 `upgrade-insecure-requests`（初始 `about:blank` 與 local scheme 仍隨 `PolicyContainer` 繼承）。
@@ -243,16 +244,17 @@
    - 理由：獨立 `NetErrorCode` 變體可讓 DevTools 精確回報 `"mixed-content"` 而不誤標共用 `BlockedByClient` 的 loopback port／embedded credentials 封鎖且零欄位膨脹；分 3 階段使每段審查與 mutation test 範圍適中，且兩項功能到位後於第 3 階段一次納管 WPT 不必反覆修改暫時性 `.ini`。
    - 不選 `5B`（併為 2 階段）：第 1 階段同時跨 8 個 crate 與大量導覽／繼承邏輯，單次審查與突變範圍過大。
 
+- **`1-1A`、`1-2A`、`1-3A`（2026-12-20，第 1 階段確認）**：
+  7. **`1-1A` — 非 loopback 裸 IP 圖片不自動升級後直接阻擋，且僅加密 scheme（`https:`／`wss:`）啟用 `prohibits_mixed_security_contexts`**：對齊 Mixed Content Level 2 §4.2–4.3、Chromium `DoesOriginSchemeRestrictMixedContent`、Firefox 與 WebKit（`w3c/webappsec-mixed-content#73`）：本機 `file:` HTML 與純 `http://localhost`／`http://127.0.0.1` 頁面不阻擋內嵌 `http:` 資源，`https:` 頁面內的 `127.0.0.1`／`[::1]`／`localhost` 目標仍視為 potentially trustworthy 豁免（排除 `1-1B`）。
+  8. **`1-2A` — `block-all-mixed-content` 僅於 Enforce policy 生效關閉圖片自動升級，且 `report-uri` POST 視為 blockable 受 Mixed Content 阻擋**：Report-Only 的 `block-all-mixed-content` 維持解析不報錯、不阻擋也不關自動升級（對齊 Chromium `kBlockAllMixedContent`）；`report-uri`（`RequestDestination::Report`）在 `prohibits_mixed_security_contexts` 且目標非可信 `http:` 時阻擋（對齊 Fetch §4.1 與 Chromium；排除 `1-2B`）。
+  9. **`1-3A` — `RendererMsg::AddMessageToConsole` 擴充 1-byte `ConsoleMessageSource`（`Other`／`Security`）**：Browser 側擋下子框 Mixed Content（送給 parent）與頂層 Mixed Form 警告（送給 initiator）傳 `Security`，既有 `X-Frame-Options` 等維持 `Other`（不破壞既有 `devtools_log` 預期），讓兩端 Mixed Content 在 DevTools `Log.entryAdded` 統一為 `"source": "security"`（排除 `1-3B`）。
+
 ## 待決定
 
-開始實作前的大設計選擇皆已確認（已決定的事項第 1 到 6 條）。
+開始實作前的大設計選擇與第 1 階段細部選擇皆已確認（已決定的事項第 1 到 9 條）。
 
-各階段開始前再定的細部事項（屆時對照規範原文與 WPT 實測決定）：
+後續各階段開始前再定的細部事項（屆時對照規範原文與 WPT 實測決定）：
 
-- **第 1 階段開始前**：
-  - 非 loopback IP 位址圖片（如 `http://192.168.1.1/a.png`）不自動升級後是依 Mixed Content Level 2 阻擋還是作為 optionally-blockable 放行並警告；`file:` 頂層頁是否視為 `prohibits_mixed_security_contexts`。
-  - `Content-Security-Policy-Report-Only: block-all-mixed-content` 的 console／報告行為，以及 CSP `report-uri` POST 是否受 Mixed Content 阻擋。
-  - `RendererMsg::AddMessageToConsole` 是否擴充 `ConsoleSource`（讓 Browser 擋下的子框 Mixed Content 與 `X-Frame-Options` 等能以 `source: "security"` 進入 `LogAgent`）。
 - **第 2 階段開始前**：
   - `upgrade-insecure-requests` 對 `http://localhost`／`http://127.0.0.1`（potentially trustworthy URL）是否跳過升級（對照 W3C Upgrade Insecure Requests §4.1 與 WPT `upgrade-insecure-requests/` 實測）。
   - `UpgradeInsecureNavigationsSet` 的鍵值正規化細節（預設埠 `80`/`443` 與非預設埠的配對規則）與跨源 `<iframe>` 動態 `<meta>` 更新是否需透過 `FrameReplicationState` 即時推播給已存在的子 OOPIF。

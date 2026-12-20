@@ -1001,6 +1001,9 @@ fn run_two_local_roots_under_one_page_token(launcher: RendererLauncher) {
             frame_name: None,
             cross_origin_isolated: false,
             is_secure_context: false,
+            prohibits_mixed_security_contexts: false,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             origin_agent_cluster: true,
             origin_source: None,
             referrer: String::new(),

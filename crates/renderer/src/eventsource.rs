@@ -188,10 +188,13 @@ impl EventSourceManager {
             }
             // Its document's policy refused it as it was asked for (told
             // to the console then): it fails, and isn't tried again.
-            EventSourceCommand::Refused { connection_id } => {
+            EventSourceCommand::Refused {
+                connection_id,
+                reason,
+            } => {
                 self.push_local_failure(
                     connection_id,
-                    NetError::new(NetErrorCode::BlockedByCsp, ""),
+                    NetError::new(crate::loader::refusal_code(reason), ""),
                 );
             }
             EventSourceCommand::Cancel { connection_id } => {

@@ -1010,6 +1010,14 @@ pub(crate) fn open_new_window<H: ScriptHost>(
             new_document,
             cx.document_content_security_policies(opener_doc),
         );
+        cx.set_document_prohibits_mixed_security_contexts(
+            new_document,
+            cx.document_prohibits_mixed_security_contexts(opener_doc),
+        );
+        cx.set_document_insecure_requests_policy(
+            new_document,
+            cx.document_insecure_requests_policy(opener_doc),
+        );
         if let Some(base) = creator_base_url {
             cx.set_about_base_url(new_document, base);
         }

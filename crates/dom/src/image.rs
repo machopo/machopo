@@ -137,6 +137,9 @@ impl Image {
 struct ImageRequest {
     state: ImageRequestState,
     url: String,
+    /// Post-autoupgrade network/cache URL when Mixed Content autoupgrading
+    /// rewrote `url` (`None` when the fetch URL matches `url`).
+    fetch_url: Option<String>,
     cors: Option<ScriptCors>,
     origin: Option<ImageOriginKey>,
     origin_clean: bool,
@@ -173,6 +176,7 @@ impl ImageRequest {
         Self {
             state,
             url,
+            fetch_url: None,
             cors,
             origin,
             origin_clean,
@@ -185,6 +189,12 @@ impl ImageRequest {
 
     fn matches_key(&self, key: &ImageCacheKey) -> bool {
         self.url == key.url && self.cors == key.cors && self.origin.as_ref() == Some(&key.origin)
+    }
+
+    fn matches_fetch_key(&self, key: &ImageCacheKey) -> bool {
+        self.fetch_url.as_deref().unwrap_or(&self.url) == key.url
+            && self.cors == key.cors
+            && self.origin.as_ref() == Some(&key.origin)
     }
 
     /// Its image's natural size over its density, rounded: what layout
@@ -251,7 +261,7 @@ impl Requests {
 
     /// Whether a request of its waits for the image at `key`.
     fn wait_for(&self, key: &ImageCacheKey) -> bool {
-        self.waited().any(|request| request.matches_key(key))
+        self.waited().any(|request| request.matches_fetch_key(key))
     }
 
     /// The keys of the images its requests wait for.
@@ -259,7 +269,10 @@ impl Requests {
         self.waited()
             .filter_map(|request| {
                 Some(ImageCacheKey {
-                    url: request.url.clone(),
+                    url: request
+                        .fetch_url
+                        .clone()
+                        .unwrap_or_else(|| request.url.clone()),
                     cors: request.cors,
                     origin: request.origin.clone()?,
                 })
@@ -965,11 +978,23 @@ impl<'gc> Cx<'_, 'gc> {
                 .and_then(Result::ok)
                 .map(|url| self.image_cache_key(document, url, cors))
         };
-        // One its document's policies refuse isn't taken from the list
-        // here: its request, made in the microtask, is refused there (and
-        // told once).
+        // One its document's policies refuse or autoupgrade isn't taken from
+        // the list here: its request, made in the microtask, is upgraded or
+        // refused there (and told once).
         let listed = selected.clone().filter(|key| {
-            self.csp_would_allow_request(document, site::csp::RequestDestination::Image, &key.url)
+            self.mixed_content_would_autoupgrade(
+                document,
+                site::mixed_content::ResourceKind::Image,
+                key.cors.is_none(),
+                &key.url,
+            )
+            .is_none()
+                && self.mixed_content_would_allow_request(document, &key.url)
+                && self.csp_would_allow_request(
+                    document,
+                    site::csp::RequestDestination::Image,
+                    &key.url,
+                )
         });
         let available = listed
             .as_ref()
@@ -1525,26 +1550,58 @@ impl<'gc> Cx<'_, 'gc> {
         loader: Gc<'gc, ImageLoader>,
         key: ImageCacheKey,
     ) {
-        // Its document's policies first: the list of available images is
-        // every document's of this DOM, and what one was allowed another
-        // may not be. A refused request is a broken image, as one whose
+        // Fetch §4.1 order before consulting the shared list of available
+        // images: (1) Mixed Content Level 2 autoupgrade, (2) CSP, (3) Mixed
+        // Content block. A refused request is a broken image, as one whose
         // load failed.
+        let at = crate::CspContext::document(self.document_of(element));
+        let effective_url = self.autoupgrade_mixed_content_url(
+            at,
+            site::mixed_content::ResourceKind::Image,
+            key.cors.is_none(),
+            &key.url,
+        );
+        let fetch_key =
+            if effective_url != key.url {
+                self.with_requests(loader, |requests| {
+                    if let Some(pending) = requests.pending.as_mut().filter(|r| {
+                        r.matches_key(&key) && r.state == ImageRequestState::Unavailable
+                    }) {
+                        pending.fetch_url = Some(effective_url.clone());
+                    } else if requests.current.matches_key(&key)
+                        && requests.current.state == ImageRequestState::Unavailable
+                    {
+                        requests.current.fetch_url = Some(effective_url.clone());
+                    }
+                });
+                ImageCacheKey {
+                    url: effective_url,
+                    cors: key.cors,
+                    origin: key.origin,
+                }
+            } else {
+                key
+            };
         if !self.csp_allows_request(
-            crate::CspContext::document(self.document_of(element)),
+            at,
             site::csp::RequestDestination::Image,
             &site::csp::FetchMetadata::default(),
-            &key.url,
+            &fetch_key.url,
+        ) || !self.mixed_content_allows_request(
+            at,
+            site::mixed_content::ResourceKind::Image,
+            &fetch_key.url,
         ) {
-            self.image_request_done(element, loader, &key, None, true);
+            self.image_request_done(element, loader, &fetch_key, None, true);
             return;
         }
-        match self.take_available_image(&key, element) {
+        match self.take_available_image(&fetch_key, element) {
             Some((image, origin_clean)) => {
-                self.image_request_done(element, loader, &key, Some(image), origin_clean);
+                self.image_request_done(element, loader, &fetch_key, Some(image), origin_clean);
             }
             None => {
                 self.set_delaying(loader, element, true);
-                self.wait_for_image(element, key);
+                self.wait_for_image(element, fetch_key);
                 self.set_needs_reattach(element);
             }
         }
@@ -1611,25 +1668,39 @@ impl<'gc> Cx<'_, 'gc> {
         referrer_policy: crate::ReferrerPolicy,
     ) -> Result<Option<Image>, RefusedByPolicy> {
         let doc = self.node_by_id(document);
-        // Its document's policies before the list of available images, as
-        // an element's request's: the list is every document's of this
-        // DOM.
-        if let Some(doc) = doc
-            && !self.csp_allows_request(
-                crate::CspContext::document(doc),
+        // Fetch §4.1 order before consulting the shared list of available
+        // images: autoupgrade `no-cors` CSS background images, then check CSP,
+        // then Mixed Content.
+        let effective_url = if let Some(doc) = doc {
+            let at = crate::CspContext::document(doc);
+            let upgraded = self.autoupgrade_mixed_content_url(
+                at,
+                site::mixed_content::ResourceKind::Image,
+                true,
+                url,
+            );
+            if !self.csp_allows_request(
+                at,
                 site::csp::RequestDestination::Image,
                 &site::csp::FetchMetadata::default(),
-                url,
-            )
-        {
-            return Err(RefusedByPolicy);
-        }
+                &upgraded,
+            ) || !self.mixed_content_allows_request(
+                at,
+                site::mixed_content::ResourceKind::Image,
+                &upgraded,
+            ) {
+                return Err(RefusedByPolicy);
+            }
+            upgraded
+        } else {
+            url.to_owned()
+        };
         let doc_policy = doc
             .map(|doc| self.document_referrer_policy(doc))
             .unwrap_or_default();
         let effective_policy = referrer_policy.or_fallback(doc_policy).effective();
         let key = ImageCacheKey {
-            url: url.to_owned(),
+            url: effective_url,
             cors: None,
             origin: self.image_origin_key_by_id(document),
         };
@@ -1675,7 +1746,15 @@ impl<'gc> Cx<'_, 'gc> {
         url: &str,
         cors: Option<ScriptCors>,
     ) -> Option<Image> {
-        let key = self.image_cache_key(document, url.to_owned(), cors);
+        let effective_url = self
+            .mixed_content_would_autoupgrade(
+                document,
+                site::mixed_content::ResourceKind::Image,
+                cors.is_none(),
+                url,
+            )
+            .unwrap_or_else(|| url.to_owned());
+        let key = self.image_cache_key(document, effective_url, cors);
         self.available_image(&key).map(|(image, _)| image)
     }
 
@@ -1688,7 +1767,15 @@ impl<'gc> Cx<'_, 'gc> {
         url: &str,
         cors: Option<ScriptCors>,
     ) -> bool {
-        let key = self.image_cache_key(document, url.to_owned(), cors);
+        let effective_url = self
+            .mixed_content_would_autoupgrade(
+                document,
+                site::mixed_content::ResourceKind::Image,
+                cors.is_none(),
+                url,
+            )
+            .unwrap_or_else(|| url.to_owned());
+        let key = self.image_cache_key(document, effective_url, cors);
         matches!(
             self.changes.images.borrow().entries.get(&key),
             Some(CacheEntry::Loading(_))
@@ -1779,7 +1866,7 @@ impl<'gc> Cx<'_, 'gc> {
         let load = image.is_some();
         let done = self.with_requests(loader, |requests| {
             let waiting = |request: &ImageRequest| {
-                request.matches_key(key) && request.state == ImageRequestState::Unavailable
+                request.matches_fetch_key(key) && request.state == ImageRequestState::Unavailable
             };
             let finished = |request: &mut ImageRequest| {
                 request.state = if load {

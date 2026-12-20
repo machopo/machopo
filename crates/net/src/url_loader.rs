@@ -206,6 +206,8 @@ pub(crate) async fn load(
     reporting_internal: &tokio::sync::mpsc::Sender<crate::reporting::ReportingInternalEvent>,
     client_hints: &crate::client_hints::ClientHintContext,
     coep_reporting: Option<&crate::reporting::CoepReportingContext>,
+    prohibits_mixed_security_contexts: bool,
+    insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     request: &ResourceRequest,
     mut upload_body: Option<crate::blob_source::UploadBody>,
     mut redirects: Redirects<'_>,
@@ -336,6 +338,18 @@ pub(crate) async fn load(
             return Err(NetError::new(
                 NetErrorCode::UnsafePort,
                 format!("{wire_url}: unsafe port"),
+            ));
+        }
+        // Mixed Content Level 2 §4.3: block insecure HTTP hops when the
+        // requesting context prohibits mixed security contexts (after any
+        // redirect upgrade and CSP redirect check on the previous hop).
+        if crate::security::is_mixed_content_for_context(
+            prohibits_mixed_security_contexts,
+            &wire_url,
+        ) {
+            return Err(NetError::new(
+                NetErrorCode::BlockedByMixedContent,
+                format!("{wire_url}: mixed content"),
             ));
         }
         if is_event_source {
@@ -776,10 +790,22 @@ pub(crate) async fn load(
             }
         }
         match redirect_target(&url, &raw)? {
-            Some(next) => {
+            Some(mut next) => {
                 // Followed, so its body isn't read: the cache keeps it as it
                 // is (`DoneReading`).
                 raw.body.done_reading();
+                // Fetch §4.1 steps 2-3: upgrade insecure redirect targets
+                // before CORS tainting, browser CSP redirect checks, or
+                // notifying the renderer so every downstream check sees the
+                // effective target URL.
+                if let Some(upgraded) = maybe_upgrade_redirect_url(
+                    request,
+                    prohibits_mixed_security_contexts,
+                    insecure_requests_policy,
+                    &next,
+                )? {
+                    next = upgraded;
+                }
                 if still_permanent && matches!(raw.status, 301 | 308) {
                     permanent_redirect_url = Some(next.to_string());
                 } else {
@@ -1269,11 +1295,46 @@ fn check_event_source_security(request: &ResourceRequest, target: &Url) -> Resul
         && crate::security::is_mixed_content(&origin, top_frame_origin.as_ref(), target)
     {
         return Err(NetError::new(
-            NetErrorCode::BlockedByClient,
+            NetErrorCode::BlockedByMixedContent,
             format!("{target}: mixed content"),
         ));
     }
     Ok(())
+}
+
+/// Applies explicit `upgrade-insecure-requests` (`request.upgrade_if_insecure`)
+/// or Mixed Content Level 2 §4.2 image autoupgrading to a redirect target URL.
+fn maybe_upgrade_redirect_url(
+    request: &ResourceRequest,
+    prohibits_mixed_security_contexts: bool,
+    insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
+    next: &Url,
+) -> Result<Option<Url>, NetError> {
+    if next.scheme() != "http" {
+        return Ok(None);
+    }
+    let should_upgrade = request.upgrade_if_insecure
+        || (request.destination == RequestDestination::Image
+            && site::mixed_content::should_autoupgrade_mixed_content(
+                prohibits_mixed_security_contexts,
+                site::mixed_content::ResourceKind::Image,
+                request.mode == protocol::network::RequestMode::NoCors,
+                next,
+                insecure_requests_policy,
+            ));
+    if !should_upgrade {
+        return Ok(None);
+    }
+    let Some(upgraded) = site::mixed_content::upgrade_insecure_url(next) else {
+        return Ok(None);
+    };
+    if upgraded.as_str().len() > protocol::MAX_URL_BYTES {
+        return Err(NetError::new(
+            NetErrorCode::InvalidUrl,
+            "upgraded redirect URL exceeds maximum length",
+        ));
+    }
+    Ok(Some(upgraded))
 }
 
 /// The final response: its head, once its type is known from `Content-Type`.

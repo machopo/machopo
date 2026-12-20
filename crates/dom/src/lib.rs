@@ -56,7 +56,7 @@ mod console;
 mod csp;
 pub use console::{ConsoleLevel, ConsoleNote, ConsoleSource};
 pub use csp::{
-    AddedContentSecurityPolicies, CspContext, PendingCspReport, ScriptPlace,
+    AddedContentSecurityPolicies, CspContext, PendingCspReport, RefusalReason, ScriptPlace,
     SecurityPolicyViolationEventData, SecurityPolicyViolationEventValues, SentRequest,
 };
 mod crypto;
@@ -724,6 +724,13 @@ pub struct DocumentData {
     /// `about:blank`, a `javascript:` URL's) and the workers it starts,
     /// on their own threads, share it, and may outlive this one.
     content_security_policies: LocalExternal<RefCell<Arc<[site::csp::Policy]>>>,
+    /// Whether this document prohibits mixed security contexts (Mixed Content
+    /// Level 2 §3.1, OR'd across ancestors; excludes top-level `file:`).
+    prohibits_mixed_security_contexts: Cell<bool>,
+    /// Effective `block-all-mixed-content` / `upgrade-insecure-requests` policy
+    /// (inherited across child frames including cross-origin OOPIFs and updated
+    /// monotonically by `<meta>` CSP pragmas).
+    insecure_requests_policy: LocalExternal<Cell<site::mixed_content::InsecureRequestPolicy>>,
     /// Its `[SameObject]` `document.permissionsPolicy` JS reflector, lazily
     /// allocated on first access.
     pub(crate) permissions_policy_object: Member<crate::PermissionsPolicy>,

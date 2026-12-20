@@ -52,8 +52,8 @@ use crate::navigation_controller::{
     HistoryLoad, NavigationController, NavigationType, SavedHistoryState,
 };
 use crate::navigation_request::{
-    BeginSource, CspReporter, DocumentLoad, HeldCommit, Loading, NavigationCsp, NavigationRequest,
-    NavigationResponse,
+    BeginSource, CspReporter, DocumentLoad, HeldCommit, Loading, MixedFormCheck, NavigationCsp,
+    NavigationRequest, NavigationResponse,
 };
 use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::render_process_host::{
@@ -908,6 +908,8 @@ pub struct InitiatorState {
     origin: CommittedOrigin,
     sandbox: protocol::sandbox::SandboxFlags,
     policy_container: net::policy_container::PolicyContainer,
+    /// Initiator's document URL, for Mixed Content console warnings.
+    url: Option<String>,
     /// Authoritative candidate referrer URL from the initiator's `FrameTree`
     /// (walking past `about:srcdoc`), `None` if suppressed (`noreferrer`) or
     /// unavailable.
@@ -2275,6 +2277,7 @@ impl WebContents {
                     origin: params.initiator.clone(),
                     sandbox: protocol::sandbox::SandboxFlags::NONE,
                     policy_container: params.policy_container.clone(),
+                    url: None,
                     referrer: params.referrer.clone(),
                     reporter: params.reporter,
                 }),
@@ -2870,6 +2873,7 @@ impl WebContents {
             origin: self.frame_tree.committed_origin(node)?,
             sandbox: self.frame_tree.sandbox(node),
             policy_container: self.frame_tree.policy_container(node),
+            url: self.frame_tree.url(node).map(str::to_owned),
             referrer: self.frame_tree.referrer_url(node),
             reporter: self.csp_reporter_elsewhere(node),
         })
@@ -4509,6 +4513,7 @@ impl WebContents {
                     storage_access_inherit_origin: None,
                     current_url_credentials: None,
                     csp: Vec::new(),
+                    mixed_form: None,
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(before);
@@ -4671,6 +4676,9 @@ impl WebContents {
         let current_url_credentials =
             crate::render_process_host::EmbeddedCredentials::from_url_str(&url);
         let csp_outcome = self.check_navigation_csp(hosts, &csp, &url, &url, false);
+        let mixed_form = (asked.form_submission && main_frame)
+            .then(|| self.navigation_mixed_form(asked.initiator, asked.elsewhere.as_ref()))
+            .flatten();
         let has_begin = asked.begin.is_some();
         let navigation = NavigationRequest {
             id: navigation_id,
@@ -4695,6 +4703,7 @@ impl WebContents {
             storage_access_inherit_origin,
             current_url_credentials,
             csp,
+            mixed_form: mixed_form.clone(),
         };
         match self.frame_tree.set_navigation(frame, navigation) {
             Ok(Some(before)) => self.replaced(before),
@@ -4733,6 +4742,11 @@ impl WebContents {
                     request.url
                 ),
             ))
+        } else if self.check_subframe_mixed_content(hosts, frame, &request.url) {
+            Some(NetError::new(
+                NetErrorCode::BlockedByMixedContent,
+                format!("{}: mixed content", request.url),
+            ))
         } else if broken_upload {
             Some(NetError::new(
                 NetErrorCode::Failed,
@@ -4752,6 +4766,9 @@ impl WebContents {
             );
             return;
         }
+        if let Some(mixed_form) = &mixed_form {
+            self.warn_if_mixed_form(hosts, mixed_form, &request.url);
+        }
         // A blob URL's blob, as it is now: looked up at once, then loaded as
         // a response of any other scheme (`BlobURLLoaderFactory`).
         let load = if is_blob {
@@ -4767,6 +4784,7 @@ impl WebContents {
                     top_frame: None,
                     redirect_check: None,
                     coep_reporting: None,
+                    ..net::LoadOptions::default()
                 },
                 net::AtRedirects::Wait,
                 client,
@@ -6591,19 +6609,62 @@ impl WebContents {
         // `data:`), its inherited creator/parent policy container is — and its
         // parent frame (hence every ancestor up to the top-level frame) is also
         // a secure context.
-        let own_or_inherited = if is_local_scheme(&document.url) {
+        let parsed_doc_url = url::Url::parse(&document.url).ok();
+        let doc_is_local = is_local_scheme(&document.url);
+        let own_or_inherited = if doc_is_local {
             document.policy_container.is_web_secure_context
         } else {
-            url::Url::parse(&document.url)
-                .is_ok_and(|url| site::is_potentially_trustworthy_url(&url))
+            parsed_doc_url
+                .as_ref()
+                .is_some_and(site::is_potentially_trustworthy_url)
         };
-        let parent_secure = self.frame_tree.parent(frame).is_none_or(|parent| {
-            self.frame_tree
-                .policy_container(parent)
-                .is_web_secure_context
-        });
+        let parent_pc = self
+            .frame_tree
+            .parent(frame)
+            .map(|parent| self.frame_tree.policy_container(parent));
+        let parent_secure = parent_pc
+            .as_ref()
+            .is_none_or(|parent| parent.is_web_secure_context);
         document.policy_container.is_web_secure_context =
             !document.error_page && own_or_inherited && parent_secure;
+        // Mixed Content Level 2 §3.1: `prohibits_mixed_security_contexts` is
+        // OR'd across ancestors (unlike `is_web_secure_context`, which is AND),
+        // and excludes top-level `file:` documents.
+        let parent_prohibits_mixed = parent_pc
+            .as_ref()
+            .is_some_and(|parent| parent.prohibits_mixed_security_contexts);
+        let own_or_inherited_prohibits_mixed = if document.error_page {
+            false
+        } else if doc_is_local {
+            document.policy_container.prohibits_mixed_security_contexts
+        } else {
+            parsed_doc_url
+                .as_ref()
+                .is_some_and(site::mixed_content::prohibits_mixed_security_contexts_for_url)
+        };
+        document.policy_container.prohibits_mixed_security_contexts =
+            own_or_inherited_prohibits_mixed || parent_prohibits_mixed;
+        // Mixed Content §5 / Upgrade Insecure Requests §3.1: child frames
+        // (including cross-origin OOPIFs) inherit their parent's
+        // `insecure_requests_policy` and union it with local-scheme inheritance
+        // and their own enforced CSP directives.
+        let parent_insecure_policy = parent_pc.as_ref().map_or(
+            site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            |parent| parent.insecure_requests_policy,
+        );
+        document.policy_container.insecure_requests_policy = if document.error_page {
+            parent_insecure_policy
+        } else {
+            let inherited_insecure_policy = if doc_is_local {
+                document.policy_container.insecure_requests_policy
+            } else {
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE
+            };
+            let own_insecure_policy = site::csp::insecure_requests_policy_of(
+                &document.policy_container.content_security_policies,
+            );
+            parent_insecure_policy | inherited_insecure_policy | own_insecure_policy
+        };
         // A document of a local scheme (but `about:srcdoc`, its parent's
         // again) keeps its policy container in its history item, for a
         // traversal to it.
@@ -7252,7 +7313,22 @@ impl WebContents {
                 navigation.csp = checks;
                 match outcome {
                     NavigationCspOutcome::Allowed => {
-                        navigation.load.follow_redirect();
+                        let mixed_form = navigation.mixed_form.clone();
+                        if self.check_subframe_mixed_content(hosts, frame, &redirect.new_url) {
+                            let error = NetError::new(
+                                NetErrorCode::BlockedByMixedContent,
+                                format!("{}: mixed content", redirect.new_url),
+                            );
+                            return self.fail_at_redirect(frame, navigation_id, redirect, error);
+                        }
+                        if let Some(mixed_form) = &mixed_form {
+                            self.warn_if_mixed_form(hosts, mixed_form, &redirect.new_url);
+                        }
+                        if let Some(navigation) =
+                            self.frame_tree.navigation_mut(frame, navigation_id)
+                        {
+                            navigation.load.follow_redirect();
+                        }
                         return;
                     }
                     NavigationCspOutcome::FormRefused => {
@@ -7643,11 +7719,19 @@ impl WebContents {
                     if !matches!(target_url.scheme(), "http" | "https") {
                         continue;
                     }
+                    let report_prohibits_mixed =
+                        site::mixed_content::prohibits_mixed_security_contexts_for_url(url)
+                            || self.frame_tree.parent(frame).is_some_and(|parent| {
+                                self.frame_tree
+                                    .policy_container(parent)
+                                    .prohibits_mixed_security_contexts
+                            });
                     network.send_csp_report_uri(net::CspReportUriRequest {
                         target_url,
                         origin: framed_origin.clone(),
                         trusted: trusted.clone(),
                         referrer_policy: response_referrer_policy,
+                        prohibits_mixed_security_contexts: report_prohibits_mixed,
                         payload: payload.clone(),
                     });
                 }
@@ -7889,6 +7973,156 @@ impl WebContents {
         );
     }
 
+    /// Snapshots initiator mixed-form context for a top-level or new-window
+    /// form submission so initial requests and redirects to insecure endpoints
+    /// emit a security console warning on the initiator.
+    fn navigation_mixed_form(
+        &self,
+        initiator: Option<FrameTreeNodeId>,
+        elsewhere: Option<&InitiatorState>,
+    ) -> Option<MixedFormCheck> {
+        match (initiator, elsewhere) {
+            (Some(initiator), _) => {
+                if !self
+                    .frame_tree
+                    .policy_container(initiator)
+                    .prohibits_mixed_security_contexts
+                {
+                    return None;
+                }
+                let initiator_url = self
+                    .frame_tree
+                    .url(initiator)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.frame_tree
+                            .origin(initiator)
+                            .map(url::Origin::ascii_serialization)
+                    })
+                    .unwrap_or_else(|| "about:blank".to_owned());
+                Some(MixedFormCheck {
+                    initiator_url,
+                    reporter: self.csp_reporter(initiator),
+                })
+            }
+            (None, Some(elsewhere)) => {
+                if !elsewhere.policy_container.prohibits_mixed_security_contexts {
+                    return None;
+                }
+                let initiator_url = elsewhere
+                    .url
+                    .clone()
+                    .or_else(|| elsewhere.referrer.clone())
+                    .unwrap_or_else(|| elsewhere.origin.origin.ascii_serialization());
+                Some(MixedFormCheck {
+                    initiator_url,
+                    reporter: elsewhere.reporter,
+                })
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// Mixed Content Level 2 §4.3 for subframe navigations: blocks insecure
+    /// child-frame navigations when the parent prohibits mixed security
+    /// contexts and logs a security console error on the parent frame.
+    fn check_subframe_mixed_content(
+        &self,
+        hosts: &RenderProcessHosts,
+        frame: FrameTreeNodeId,
+        target_url: &str,
+    ) -> bool {
+        let Some(parent) = self.frame_tree.parent(frame) else {
+            return false;
+        };
+        if !self
+            .frame_tree
+            .policy_container(parent)
+            .prohibits_mixed_security_contexts
+        {
+            return false;
+        }
+        let Ok(parsed_target) = url::Url::parse(target_url) else {
+            return false;
+        };
+        if !site::mixed_content::is_blocked_mixed_content(true, &parsed_target) {
+            return false;
+        }
+        let parent_url = self.frame_tree.url(parent).unwrap_or("about:blank");
+        let text = site::mixed_content::blocked_message(
+            parent_url,
+            site::mixed_content::ResourceKind::Iframe,
+            &parsed_target,
+        );
+        if let Some(reporter) = self.csp_reporter(parent) {
+            self.tell_console_message(
+                hosts,
+                reporter,
+                protocol::renderer::ConsoleMessageSource::Security,
+                protocol::renderer::ConsoleMessageLevel::Error,
+                text,
+            );
+        }
+        true
+    }
+
+    /// Emits a security console warning on a top-level form's initiator when
+    /// it targets an insecure endpoint (without blocking the navigation).
+    fn warn_if_mixed_form(
+        &self,
+        hosts: &RenderProcessHosts,
+        mixed_form: &MixedFormCheck,
+        target_url: &str,
+    ) {
+        let Ok(parsed_target) = url::Url::parse(target_url) else {
+            return;
+        };
+        if !site::mixed_content::is_blocked_mixed_content(true, &parsed_target) {
+            return;
+        }
+        let Some(reporter) = mixed_form.reporter else {
+            return;
+        };
+        let text = site::mixed_content::mixed_form_warning_message(
+            &mixed_form.initiator_url,
+            &parsed_target,
+        );
+        self.tell_console_message(
+            hosts,
+            reporter,
+            protocol::renderer::ConsoleMessageSource::Security,
+            protocol::renderer::ConsoleMessageLevel::Warning,
+            text,
+        );
+    }
+
+    /// Sends a browser-originated console message to `reporter`'s frame,
+    /// unless that frame has already committed a different document.
+    fn tell_console_message(
+        &self,
+        hosts: &RenderProcessHosts,
+        reporter: CspReporter,
+        source: protocol::renderer::ConsoleMessageSource,
+        level: protocol::renderer::ConsoleMessageLevel,
+        text: String,
+    ) {
+        if let Some((frame, document)) = reporter.document
+            && self.frame_tree.document_sequence(frame) != Some(document)
+        {
+            return;
+        }
+        let Some(host) = hosts.host_by_id(reporter.renderer) else {
+            return;
+        };
+        host.handle_for(reporter.local_root)
+            .send(RendererMsg::AddMessageToConsole {
+                frame: reporter.frame,
+                source,
+                level,
+                text,
+            });
+    }
+
     /// The browser's `messages` for `frame`'s console, errors, after what
     /// it committed (Chromium's `SendDeferredConsoleMessages`).
     fn add_messages_to_console(&self, frame: FrameTreeNodeId, messages: Vec<String>) {
@@ -7902,6 +8136,7 @@ impl WebContents {
         for text in messages {
             host.handle.send(RendererMsg::AddMessageToConsole {
                 frame: host.local_token,
+                source: protocol::renderer::ConsoleMessageSource::Other,
                 level: protocol::renderer::ConsoleMessageLevel::Error,
                 text,
             });

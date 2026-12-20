@@ -46,6 +46,11 @@ pub(super) struct NavigationCommit {
     /// Its realm is a secure context (W3C Secure Contexts), as the browser
     /// worked it out across the full ancestor chain.
     pub(super) is_secure_context: bool,
+    /// Whether this document prohibits mixed security contexts (Mixed Content
+    /// Level 2 §3.1, OR'd across ancestors).
+    pub(super) prohibits_mixed_security_contexts: bool,
+    /// Effective `block-all-mixed-content` / `upgrade-insecure-requests` policy.
+    pub(super) insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     /// Its agent cluster is origin-keyed, as the browser decided for its
     /// browsing instance.
     pub(super) origin_agent_cluster: bool,

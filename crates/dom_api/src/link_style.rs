@@ -142,25 +142,35 @@ pub fn send_sheet_fetches(
             parser_inserted: false,
             integrity: Vec::new(),
         };
-        let allowed = dom.read(|cx| {
-            cx.csp_allows_request(
-                dom::CspContext::document(document.get(cx.gc)),
+        let refusal = dom.read(|cx| {
+            let at = dom::CspContext::document(document.get(cx.gc));
+            if !cx.csp_allows_request(
+                at,
                 site::csp::RequestDestination::Style,
                 &metadata,
                 url.as_str(),
-            )
+            ) {
+                Some(dom::RefusalReason::Csp)
+            } else if !cx.mixed_content_allows_request(
+                at,
+                site::mixed_content::ResourceKind::Style,
+                url.as_str(),
+            ) {
+                Some(dom::RefusalReason::MixedContent)
+            } else {
+                None
+            }
         });
-        let sent = if allowed {
-            sink.start_sheet_fetch(
+        let sent = match refusal {
+            None => sink.start_sheet_fetch(
                 frame,
                 document_id,
                 url.as_str(),
                 link.cors,
                 request_origin.as_deref(),
                 &origin,
-            )
-        } else {
-            sink.refuse_subresource(frame, document_id, url.as_str())
+            ),
+            Some(reason) => sink.refuse_subresource(frame, document_id, url.as_str(), reason),
         };
         let Some(request_id) = sent else {
             dom.mutate(|cx| cx.note_load_failed(document.get(cx.gc), url.to_string()));

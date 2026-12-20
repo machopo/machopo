@@ -1100,3 +1100,121 @@ fn sri_failures_log_security_console_entries_for_script_stylesheet_and_fetch() {
         })
     );
 }
+
+#[test]
+fn mixed_content_logs_security_source_for_browser_subframe_and_renderer_subresources() {
+    let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../third_party/wpt/tools/certs");
+    let ca_path = certs.join("cacert.pem");
+    let leaf = std::fs::read(certs.join("web-platform.test.pem")).expect("wpt leaf cert");
+    let key = std::fs::read(certs.join("web-platform.test.key")).expect("wpt leaf key");
+    let html = "<!DOCTYPE html>\
+                <iframe src=\"http://insecure.example/frame\"></iframe>\
+                <img src=\"http://insecure.example/pic.png\">\
+                <script>\
+                  fetch('http://insecure.example/api').catch(() => {});\
+                  fetch('/hop-fetch').catch(() => {});\
+                </script>";
+    let server = net::test_server::TestServer::start_https(
+        [
+            ("/".to_owned(), Route::ok("text/html", html)),
+            (
+                "/hop-fetch".to_owned(),
+                Route::redirect(302, "http://insecure.example/redirected"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &leaf,
+        &key,
+    )
+    .expect("https test server starts");
+    let ca_str = ca_path.to_str().expect("utf-8 ca path");
+    let machopo = Machopo::start_with(&[
+        "--host-resolver-rules",
+        "MAP *.test 127.0.0.1",
+        "--additional-trust-anchors",
+        ca_str,
+    ]);
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Log.enable", json!({}));
+    load(&mut page, &server.url_for_host("web-platform.test", "/"));
+
+    let mut seen: Vec<Value> = entries(&mut page);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let has_iframe = seen.iter().any(|e| {
+            e["source"] == "security"
+                && e["level"] == "error"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("http://insecure.example/frame"))
+        });
+        let has_fetch = seen.iter().any(|e| {
+            e["source"] == "security"
+                && e["level"] == "error"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("http://insecure.example/api"))
+        });
+        let has_redirect = seen.iter().any(|e| {
+            e["source"] == "security"
+                && e["level"] == "error"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("http://insecure.example/redirected"))
+        });
+        let has_img_upgrade = seen.iter().any(|e| {
+            e["source"] == "security"
+                && e["level"] == "warning"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("automatically upgraded"))
+        });
+        if has_iframe && has_fetch && has_redirect && has_img_upgrade {
+            break;
+        }
+        seen.push(next_entry(&mut page));
+    }
+
+    assert!(
+        seen.iter().any(|e| {
+            e["source"] == "security"
+                && e["level"] == "error"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("http://insecure.example/frame"))
+        }),
+        "expected browser subframe mixed-content security error: {seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|e| {
+            e["source"] == "security"
+                && e["level"] == "error"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("http://insecure.example/api"))
+        }),
+        "expected renderer fetch mixed-content security error: {seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|e| {
+            e["source"] == "security"
+                && e["level"] == "error"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("http://insecure.example/redirected"))
+        }),
+        "expected renderer redirect mixed-content security error: {seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|e| {
+            e["source"] == "security"
+                && e["level"] == "warning"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("automatically upgraded"))
+        }),
+        "expected renderer image autoupgrade security warning: {seen:#?}"
+    );
+}

@@ -21,12 +21,23 @@ pub fn is_blocked_port(port: u16) -> bool {
 }
 
 /// Whether fetching or connecting to `target` from `(origin, top_frame_origin)`
-/// violates Mixed Content Level 2: any potentially trustworthy context or
-/// ancestor blocks insecure targets unless `target` itself is potentially
-/// trustworthy (e.g. `https:`, `wss:`, `localhost`, `*.localhost`, loopback).
+/// violates Mixed Content Level 2 (Chromium's
+/// `DoesOriginSchemeRestrictMixedContent`): any cryptographic (`https:`/`wss:`)
+/// context or ancestor blocks insecure targets unless `target` itself is
+/// potentially trustworthy (e.g. `https:`, `wss:`, `localhost`, `*.localhost`,
+/// loopback).
 #[must_use]
 pub fn is_mixed_content(origin: &Origin, top_frame_origin: Option<&Origin>, target: &Url) -> bool {
-    let caller_trustworthy = site::is_potentially_trustworthy_origin(origin)
-        || top_frame_origin.is_some_and(site::is_potentially_trustworthy_origin);
-    caller_trustworthy && !site::is_potentially_trustworthy_url(target)
+    let prohibits = site::mixed_content::prohibits_mixed_security_contexts_for_origin(origin)
+        || top_frame_origin
+            .is_some_and(site::mixed_content::prohibits_mixed_security_contexts_for_origin);
+    is_mixed_content_for_context(prohibits, target)
+}
+
+/// Whether fetching or connecting to `target` from a context whose
+/// `prohibits_mixed_security_contexts` flag is `prohibits_mixed` violates
+/// Mixed Content Level 2 (evaluated after any URL upgrade step).
+#[must_use]
+pub fn is_mixed_content_for_context(prohibits_mixed: bool, target: &Url) -> bool {
+    site::mixed_content::is_blocked_mixed_content(prohibits_mixed, target)
 }

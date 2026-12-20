@@ -106,35 +106,45 @@ impl ModuleHost for Host<'_, '_, '_, '_> {
                 // queued: one refused fails as one that couldn't be had. Its
                 // module worker's graph's static imports its host asks of its
                 // creator's (`worker-src`; HTML's outside settings).
-                let allowed = delays_load
-                    || state.worker_realm.as_ref().is_none_or(|realm| {
+                let refusal = if delays_load {
+                    None
+                } else {
+                    state.worker_realm.as_ref().and_then(|realm| {
                         let global = realm.global.clone();
                         state.dom.mutate(|cx| {
-                            cx.csp_allows_request(
-                                dom::CspContext::worker(global.get(cx.gc)),
+                            let at = dom::CspContext::worker(global.get(cx.gc));
+                            if !cx.csp_allows_request(
+                                at,
                                 site::csp::RequestDestination::Script,
                                 metadata,
                                 url.as_str(),
-                            )
+                            ) {
+                                Some(dom::RefusalReason::Csp)
+                            } else if !cx.mixed_content_allows_request(
+                                at,
+                                site::mixed_content::ResourceKind::Script,
+                                url.as_str(),
+                            ) {
+                                Some(dom::RefusalReason::MixedContent)
+                            } else {
+                                None
+                            }
                         })
-                    });
-                return state
-                    .caches
-                    .worker_global_host
-                    .as_deref()
-                    .map_or(0, |host| {
-                        if allowed {
-                            host.start_module_fetch(
-                                url,
-                                credentials,
-                                delays_load,
-                                importer,
-                                referrer_policy,
-                            )
-                        } else {
-                            host.refuse_module_fetch(url)
-                        }
-                    });
+                    })
+                };
+                return state.caches.worker_global_host.as_deref().map_or(
+                    0,
+                    |host| match refusal {
+                        None => host.start_module_fetch(
+                            url,
+                            credentials,
+                            delays_load,
+                            importer,
+                            referrer_policy,
+                        ),
+                        Some(reason) => host.refuse_module_fetch(url, reason),
+                    },
+                );
             }
         };
         let (state, _) = self.scope.state_mut();

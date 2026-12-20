@@ -498,6 +498,9 @@ fn structured_clone_blobs_sab_wasm_and_cross_agent_cluster_messageerror() {
             module: false,
             cross_origin_isolated: true,
             is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             agent_cluster: dom::AgentCluster::unique(),
             referrer_policy: dom::ReferrerPolicy::Default,
             content_security_policies: std::sync::Arc::default(),
@@ -624,6 +627,9 @@ fn detached_iframe_and_closing_worker_eligibility() {
                 module: false,
                 cross_origin_isolated: false,
                 is_secure_context: false,
+                prohibits_mixed_security_contexts: false,
+                insecure_requests_policy:
+                    site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
                 agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                 referrer_policy: dom::ReferrerPolicy::Default,
                 content_security_policies: std::sync::Arc::default(),

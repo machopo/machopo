@@ -201,6 +201,11 @@ pub struct ResourceRequest {
     /// (with an `ipc::data_pipe::Consumer`) and `RendererMsg::ResourceComplete`
     /// instead of a single whole-body `RendererMsg::ResourceResponse`.
     pub stream_response: bool,
+    /// Upgrade insecure `http:` redirect targets to `https:` in `net`
+    /// (Chromium's `network::ResourceRequest::upgrade_if_insecure`): set when
+    /// the request is governed by `upgrade-insecure-requests` or Mixed Content
+    /// Level 2 autoupgrading.
+    pub upgrade_if_insecure: bool,
     /// Set for WHATWG HTML `EventSource` requests; validated strictly by the
     /// browser before allowing CORS-preflight-exempt `Last-Event-ID` delivery
     /// and long-lived idle streaming.
@@ -675,6 +680,7 @@ impl ResourceRequest {
             keepalive: false,
             use_cors_preflight: false,
             stream_response: false,
+            upgrade_if_insecure: false,
             event_source: None,
             trusted: None,
         }
@@ -1142,9 +1148,13 @@ pub enum NetErrorCode {
     /// A renderer's opaque response that is plainly HTML, XML or JSON,
     /// which it may not have (opaque response blocking).
     BlockedByOrb,
-    /// Blocked locally by a client security policy such as Mixed Content Level 2
-    /// or a blocked local control-server port (Chromium's `ERR_BLOCKED_BY_CLIENT`).
+    /// Blocked locally by a client security policy such as a blocked local
+    /// control-server port or embedded credentials (Chromium's
+    /// `ERR_BLOCKED_BY_CLIENT`).
     BlockedByClient,
+    /// Blocked by Mixed Content Level 2 (Chromium's `ERR_BLOCKED_BY_CLIENT`
+    /// with DevTools `blockedReason: "mixed-content"`).
+    BlockedByMixedContent,
     /// Blocked because the target URL uses a Fetch §2.9 restricted bad port
     /// (Chromium's `ERR_UNSAFE_PORT`).
     UnsafePort,
@@ -1182,7 +1192,7 @@ impl NetErrorCode {
             Self::CertDateInvalid => "ERR_CERT_DATE_INVALID",
             Self::BlockedByResponse => "ERR_BLOCKED_BY_RESPONSE",
             Self::BlockedByOrb => "ERR_BLOCKED_BY_ORB",
-            Self::BlockedByClient => "ERR_BLOCKED_BY_CLIENT",
+            Self::BlockedByClient | Self::BlockedByMixedContent => "ERR_BLOCKED_BY_CLIENT",
             Self::UnsafePort => "ERR_UNSAFE_PORT",
             Self::CertCommonNameInvalid => "ERR_CERT_COMMON_NAME_INVALID",
             Self::CertInvalid => "ERR_CERT_INVALID",
@@ -1316,6 +1326,7 @@ impl NetError {
                     .map_or("other", BlockedByResponseReason::devtools_name),
             ),
             NetErrorCode::BlockedByCsp => Some("csp"),
+            NetErrorCode::BlockedByMixedContent => Some("mixed-content"),
             _ => None,
         }
     }
@@ -1501,6 +1512,22 @@ mod net_error_tests {
     fn a_load_a_policy_refused_is_named_and_given_its_reason() {
         let refused = NetError::new(NetErrorCode::BlockedByCsp, "");
         assert_eq!(NetErrorCode::BlockedByCsp.name(), "ERR_BLOCKED_BY_CSP");
+        assert_eq!(
+            NetErrorCode::BlockedByMixedContent.name(),
+            "ERR_BLOCKED_BY_CLIENT"
+        );
+        assert_eq!(
+            NetError::new(NetErrorCode::BlockedByMixedContent, "").error_text(),
+            "net::ERR_BLOCKED_BY_CLIENT"
+        );
+        assert_eq!(
+            NetError::new(NetErrorCode::BlockedByMixedContent, "").devtools_blocked_reason(),
+            Some("mixed-content")
+        );
+        let default_req =
+            ResourceRequest::try_new("https://example.test/resource", RequestDestination::Empty)
+                .unwrap();
+        assert!(!default_req.upgrade_if_insecure);
         assert_eq!(NetErrorCode::UnsafePort.name(), "ERR_UNSAFE_PORT");
         assert_eq!(
             NetError::new(NetErrorCode::UnsafePort, "").devtools_blocked_reason(),

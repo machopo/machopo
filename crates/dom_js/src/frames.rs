@@ -566,7 +566,9 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
             match fetch {
                 dom::FetchHostRequest::Start(request) => host.start_fetch(&request),
                 dom::FetchHostRequest::Cancel(id) => host.cancel_fetch(id),
-                dom::FetchHostRequest::Refused(request) => host.refuse_fetch(&request),
+                dom::FetchHostRequest::Refused(request, reason) => {
+                    host.refuse_fetch(&request, reason)
+                }
             }
         }
         return;
@@ -601,7 +603,7 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                     );
                 }
             }
-            dom::FetchHostRequest::Refused(request) => {
+            dom::FetchHostRequest::Refused(request, reason) => {
                 let Some((frame, local_root, _)) = resolve_fetch_target(state, &request) else {
                     continue;
                 };
@@ -610,7 +612,7 @@ pub(crate) fn send_fetches(scope: &mut Scope<'_, '_, '_>) {
                     .local_root_data_mut(local_root)
                     .and_then(|data| data.load_sink.as_mut())
                 {
-                    sink.refuse_fetch(frame, &request);
+                    sink.refuse_fetch(frame, &request, reason);
                 }
             }
             dom::FetchHostRequest::Cancel(id) => {

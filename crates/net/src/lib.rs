@@ -212,6 +212,12 @@ pub struct LoadOptions {
     /// Browser-internal COEP CORP reporting metadata for subresource loads
     /// initiated by a document or worker with enforced or report-only COEP.
     pub coep_reporting: Option<Box<CoepReportingContext>>,
+    /// Whether the requesting context prohibits mixed security contexts
+    /// (Mixed Content Level 2 §3.1, OR'd across ancestors).
+    pub prohibits_mixed_security_contexts: bool,
+    /// Authoritative `block-all-mixed-content` / `upgrade-insecure-requests`
+    /// policy for redirect upgrading in `url_loader`.
+    pub insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
 }
 
 struct Load {
@@ -221,6 +227,8 @@ struct Load {
     top_frame: Option<TopFrameId>,
     redirect_check: Option<RedirectCheck>,
     coep_reporting: Option<Box<CoepReportingContext>>,
+    prohibits_mixed_security_contexts: bool,
+    insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 }
@@ -763,6 +771,8 @@ impl NetworkContext {
                             job.client_hints,
                             job.redirect_check,
                             job.coep_reporting,
+                            job.prohibits_mixed_security_contexts,
+                            job.insecure_requests_policy,
                             job.listener,
                             job.state.clone(),
                         );
@@ -894,10 +904,7 @@ impl NetworkContext {
             request,
             LoadOptions {
                 upload_body,
-                client_hints: ClientHintContext::default(),
-                top_frame: None,
-                redirect_check: None,
-                coep_reporting: None,
+                ..LoadOptions::default()
             },
             at_redirects,
             client,
@@ -937,6 +944,8 @@ impl NetworkContext {
             top_frame: options.top_frame,
             redirect_check: options.redirect_check,
             coep_reporting: options.coep_reporting,
+            prohibits_mixed_security_contexts: options.prohibits_mixed_security_contexts,
+            insecure_requests_policy: options.insecure_requests_policy,
             listener,
             state: state.clone(),
         });
@@ -1469,6 +1478,8 @@ async fn run(
     client_hints: ClientHintContext,
     redirect_check: Option<RedirectCheck>,
     coep_reporting: Option<Box<reporting::CoepReportingContext>>,
+    prohibits_mixed_security_contexts: bool,
+    insecure_requests_policy: site::mixed_content::InsecureRequestPolicy,
     listener: Listener,
     state: Arc<Mutex<LoadState>>,
 ) {
@@ -1493,6 +1504,8 @@ async fn run(
             &reporting_internal,
             &client_hints,
             coep_reporting.as_deref(),
+            prohibits_mixed_security_contexts,
+            insecure_requests_policy,
             &request,
             upload_body,
             redirects,

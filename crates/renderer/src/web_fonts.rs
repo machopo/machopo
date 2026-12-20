@@ -549,6 +549,13 @@ pub(crate) struct WebFontStore {
     /// Violations of them found since the renderer last took them
     /// (`take_csp_violations`), to tell each document.
     csp_violations: Vec<(NodeId, Vec<site::csp::Violation>)>,
+    /// Documents that prohibit mixed security contexts, mapped to their URL
+    /// for Mixed Content console errors when `@font-face` / `FontFace` tries
+    /// an insecure remote source.
+    prohibits_mixed: NodeIdHashMap<String>,
+    /// Mixed Content security console notes queued during font candidate
+    /// selection, drained by `start_font_fetches`.
+    mixed_content_notes: Vec<dom::ConsoleNote>,
     next_face_id: SequenceNumber<u64>,
     next_decode_id: SequenceNumber<u64>,
     next_snapshot_id: SequenceNumber<u64>,
@@ -574,6 +581,8 @@ impl Default for WebFontStore {
             pending_recheck_load: false,
             policies: NodeIdHashMap::default(),
             csp_violations: Vec::new(),
+            prohibits_mixed: NodeIdHashMap::default(),
+            mixed_content_notes: Vec::new(),
             next_face_id: SequenceNumber::starting_at(1),
             next_decode_id: SequenceNumber::starting_at(1),
             next_snapshot_id: SequenceNumber::starting_at(1),
@@ -645,6 +654,7 @@ impl WebFontStore {
             || !self.pending_rules_synced.is_empty()
             || !self.pending_status_changes.is_empty()
             || !self.csp_violations.is_empty()
+            || !self.mixed_content_notes.is_empty()
             || self.pending_recheck_load
     }
 
@@ -666,6 +676,27 @@ impl WebFontStore {
     /// by document, in the order found.
     pub(crate) fn take_csp_violations(&mut self) -> Vec<(NodeId, Vec<site::csp::Violation>)> {
         std::mem::take(&mut self.csp_violations)
+    }
+
+    /// Updates whether `document` prohibits mixed security contexts (and its
+    /// URL for console reporting) before evaluating font sources.
+    pub(crate) fn set_mixed_content_context(
+        &mut self,
+        document: NodeId,
+        prohibits: bool,
+        document_url: String,
+    ) {
+        if prohibits {
+            self.prohibits_mixed.insert(document, document_url);
+        } else {
+            self.prohibits_mixed.remove(&document);
+        }
+    }
+
+    /// Drains Mixed Content console errors queued during font candidate
+    /// selection.
+    pub(crate) fn take_mixed_content_notes(&mut self) -> Vec<dom::ConsoleNote> {
+        std::mem::take(&mut self.mixed_content_notes)
     }
 
     /// The document whose policies request `request_id`'s redirects are
@@ -1389,6 +1420,9 @@ impl WebFontStore {
         let removed = self.documents.remove(&document).is_some();
         self.policies.remove(&document);
         self.csp_violations.retain(|(owner, _)| *owner != document);
+        self.prohibits_mixed.remove(&document);
+        self.mixed_content_notes
+            .retain(|note| note.document != Some(document));
         self.font_api_active.remove(&document);
         self.pending_rules_synced.remove(&document);
         self.pending_status_changes
@@ -1581,6 +1615,27 @@ impl WebFontStore {
                                 continue;
                             }
                         }
+                    }
+                    // Mixed Content Level 2 §4.3 after CSP (`font-src`) and
+                    // before consulting the shared font cache.
+                    if let Some(page_url) = self.prohibits_mixed.get(&document)
+                        && let Ok(parsed) = url::Url::parse(&url)
+                        && site::mixed_content::is_blocked_mixed_content(true, &parsed)
+                    {
+                        let text = site::mixed_content::blocked_message(
+                            page_url,
+                            site::mixed_content::ResourceKind::Font,
+                            &parsed,
+                        );
+                        self.mixed_content_notes.push(dom::ConsoleNote {
+                            document: Some(document),
+                            source: dom::ConsoleSource::Security,
+                            level: dom::ConsoleLevel::Error,
+                            text,
+                            url: page_url.clone(),
+                            line: None,
+                        });
+                        continue;
                     }
                     let key = FontCacheKey {
                         url,
@@ -2799,5 +2854,31 @@ mod tests {
         let id_other2 = store.sync_css_connected(d_other2)[0].runtime_id;
         store.activate_faces(d_other2, &[id_other2], &origin_b, now, |_| None);
         assert!(store.take_queued_fetches_matching(|_| true).is_empty());
+    }
+
+    #[test]
+    fn mixed_content_skips_insecure_font_candidate_and_queues_security_note() {
+        let mut store = WebFontStore::default();
+        let now = Instant::now();
+        let origin = FontOriginKey::Tuple("https://a.example".to_owned());
+        let rules = parse_rules(
+            r#"@font-face { font-family: Mixed; src: url("http://insecure.example/a.ttf"), url("https://a.example/b.ttf"); }"#,
+        );
+        let document = doc(30);
+        store.sync_rules(document, rules);
+        store.set_mixed_content_context(document, true, "https://a.example/index.html".to_owned());
+        let ids = face_ids(&store, document);
+        store.activate_faces(document, &ids, &origin, now, |_| None);
+
+        let queued = store.take_queued_fetches_matching(|_| true);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].key.url, "https://a.example/b.ttf");
+        let notes = store.take_mixed_content_notes();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].document, Some(document));
+        assert_eq!(notes[0].source, dom::ConsoleSource::Security);
+        assert_eq!(notes[0].level, dom::ConsoleLevel::Error);
+        assert!(notes[0].text.contains("http://insecure.example/a.ttf"));
+        assert!(notes[0].text.contains("font"));
     }
 }

@@ -285,10 +285,10 @@ pub enum FetchHostRequest {
     /// The request of the fetch the number names, aborted: cancelled, if
     /// it went.
     Cancel(u64),
-    /// A request its document's Content Security Policy refused (told to
+    /// A request its document's CSP or Mixed Content policy refused (told to
     /// its console as it was asked for): never sent, its fetch fails as
     /// one the network failed would (Fetch's main fetch, a network error).
-    Refused(FetchRequest),
+    Refused(FetchRequest, crate::RefusalReason),
 }
 
 /// A `fetch()`'s request that the host sent (`Dom::note_fetch_sent`): its
@@ -843,16 +843,35 @@ impl<'gc> Cx<'_, 'gc> {
         })
     }
 
+    /// Whether Mixed Content Level 2 lets `request` proceed in `context`.
+    pub fn mixed_content_allows_fetch(
+        &self,
+        context: Gc<'gc, crate::ExecutionContext>,
+        kind: site::mixed_content::ResourceKind,
+        request: &FetchRequest,
+    ) -> bool {
+        self.csp_context(context)
+            .is_none_or(|at| self.mixed_content_allows_request(at, kind, &request.url))
+    }
+
     /// A request of `context`'s for the host, queued; one its Content
-    /// Security Policy refuses (`connect-src`) as refused, never sent
-    /// (Blink's `FetchManager::Loader::Start` asks as `fetch()` is
-    /// called).
+    /// Security Policy (`connect-src`) or Mixed Content policy refuses is
+    /// recorded as refused, never sent (Blink's `FetchManager::Loader::Start`).
     pub fn request_fetch(&self, context: Gc<'gc, crate::ExecutionContext>, request: FetchRequest) {
-        let request = if self.csp_allows_fetch(context, &request) {
+        let kind = if request.is_xhr {
+            site::mixed_content::ResourceKind::Xhr
+        } else if request.is_beacon {
+            site::mixed_content::ResourceKind::Beacon
+        } else {
+            site::mixed_content::ResourceKind::Fetch
+        };
+        let request = if !self.csp_allows_fetch(context, &request) {
+            FetchHostRequest::Refused(request, crate::RefusalReason::Csp)
+        } else if !self.mixed_content_allows_fetch(context, kind, &request) {
+            FetchHostRequest::Refused(request, crate::RefusalReason::MixedContent)
+        } else {
             self.asked_for_load(crate::StackAsker::Fetch(request.id));
             FetchHostRequest::Start(request)
-        } else {
-            FetchHostRequest::Refused(request)
         };
         self.queue_fetch_request(request);
     }

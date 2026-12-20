@@ -139,20 +139,27 @@ impl RequestUrls {
     }
 
     /// What the browser would have sent had it refused request
-    /// `request_id`, in flight, for its sender's Content Security Policy
-    /// (`NetErrorCode::BlockedByCsp`), as [`Self::failure`] has it: the
-    /// renderer checks where a redirect leads itself. None for one not in
+    /// `request_id`, in flight, with `code` (`NetErrorCode::BlockedByCsp` or
+    /// `NetErrorCode::BlockedByMixedContent`), as [`Self::failure`] has it:
+    /// the renderer checks where a redirect leads itself. None for one not in
     /// flight.
-    pub(crate) fn refusal(&self, request_id: u64) -> Option<RendererMsg> {
+    pub(crate) fn refusal(&self, request_id: u64, code: NetErrorCode) -> Option<RendererMsg> {
         let requests = self.0.borrow();
         let record = requests.get(&request_id)?;
-        let error = NetError::new(
-            NetErrorCode::BlockedByCsp,
-            record.url.clone().unwrap_or_default(),
-        );
+        let error = NetError::new(code, record.url.clone().unwrap_or_default());
         Some(load_failure(request_id, None, record.streaming, error))
     }
+}
 
+/// Maps a DOM-side request refusal reason to its corresponding `NetErrorCode`.
+pub(crate) fn refusal_code(reason: dom::RefusalReason) -> NetErrorCode {
+    match reason {
+        dom::RefusalReason::Csp => NetErrorCode::BlockedByCsp,
+        dom::RefusalReason::MixedContent => NetErrorCode::BlockedByMixedContent,
+    }
+}
+
+impl RequestUrls {
     /// Which local root sent `request_id`, while it is still in flight.
     pub(crate) fn owner(&self, request_id: u64) -> Option<LocalFrameToken> {
         self.0

@@ -112,6 +112,10 @@ pub(crate) fn construct<'gc, O: OpFront>(
             site::csp::RequestDestination::Empty,
             &site::csp::FetchMetadata::default(),
             &url,
+        ) || !cx.mixed_content_allows_request(
+            at,
+            site::mixed_content::ResourceKind::WebSocket,
+            &url,
         )
     });
     let (ws, socket_id) = cx.create_websocket(context, url.clone(), origin);

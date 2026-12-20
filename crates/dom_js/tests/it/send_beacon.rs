@@ -443,6 +443,9 @@ fn worker_has_no_send_beacon_and_enforces_keepalive_quota() {
                 module: false,
                 cross_origin_isolated: false,
                 is_secure_context: true,
+                prohibits_mixed_security_contexts: true,
+                insecure_requests_policy:
+                    site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
                 agent_cluster: dom::AgentCluster::origin_keyed(0, parsed.origin()),
                 referrer_policy: dom::ReferrerPolicy::Default,
                 content_security_policies: std::sync::Arc::default(),

@@ -241,6 +241,7 @@ impl_fixed_wire_len! {
     gfx::ScrollBehaviorOption => 1,
     gfx::ScrollIntoViewParams => 4,
     site::ReferrerPolicy => 1,
+    site::mixed_content::InsecureRequestPolicy => 1,
     site::sandbox::SandboxFlags => 5,
     ipc::TimeTicks => 15,
     ipc::data_pipe::Consumer => 5,
@@ -1178,6 +1179,11 @@ mod tests {
             },
         );
         assert_tight_bound("site::ReferrerPolicy", &site::ReferrerPolicy::UnsafeUrl);
+        assert_tight_bound(
+            "site::mixed_content::InsecureRequestPolicy",
+            &(site::mixed_content::InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT
+                | site::mixed_content::InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS),
+        );
         assert!(
             encoded_len(&site::sandbox::SandboxFlags::ALL)
                 <= site::sandbox::SandboxFlags::MAX_WIRE_LEN

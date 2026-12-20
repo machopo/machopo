@@ -53,6 +53,15 @@ pub(crate) struct NavigationCsp {
     pub(crate) reporter: Option<CspReporter>,
 }
 
+/// Top-level or new-window form submission from a context that prohibits
+/// mixed security contexts, kept across redirects so any insecure endpoint
+/// emits a security console warning on the initiator.
+#[derive(Debug, Clone)]
+pub(crate) struct MixedFormCheck {
+    pub(crate) initiator_url: String,
+    pub(crate) reporter: Option<CspReporter>,
+}
+
 /// Which renderer asked for a navigation (`BeginNavigation`), the token
 /// (`Local` or `Remote`) that renderer used for the target frame, its own
 /// number for it (`begin_id`, the renderer's one count's), and what answers
@@ -166,6 +175,10 @@ pub(crate) struct NavigationRequest {
     /// What each of its redirects is asked of, as it was as it started (a
     /// child frame's `frame-src`, a form's `form-action`).
     pub(crate) csp: Vec<NavigationCsp>,
+    /// Present for a top-level/new-window form submission initiated from a
+    /// context that prohibits mixed security contexts, so redirects to
+    /// insecure targets emit a security console warning on the initiator.
+    pub(crate) mixed_form: Option<MixedFormCheck>,
 }
 
 /// A navigation's commit, ready but held till its cancellation window

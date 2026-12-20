@@ -1442,3 +1442,66 @@ fn devtools_reloads_the_page() {
     );
     assert_ne!(sent["loaderId"], loader, "a new document");
 }
+
+#[test]
+fn mixed_content_reports_mixed_content_blocked_reason_for_subframe_and_redirects() {
+    let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../third_party/wpt/tools/certs");
+    let ca_path = certs.join("cacert.pem");
+    let leaf = std::fs::read(certs.join("web-platform.test.pem")).expect("wpt leaf cert");
+    let key = std::fs::read(certs.join("web-platform.test.key")).expect("wpt leaf key");
+    let html = "<!DOCTYPE html>\
+                <iframe src=\"http://insecure.example/frame\"></iframe>\
+                <script>\
+                  fetch('/hop-fetch').catch(() => {});\
+                  const x = new XMLHttpRequest();\
+                  x.open('GET', '/hop-sync', false);\
+                  try { x.send(); } catch (_) {}\
+                </script>";
+    let server = net::test_server::TestServer::start_https(
+        [
+            ("/".to_owned(), Route::ok("text/html", html)),
+            (
+                "/hop-fetch".to_owned(),
+                Route::redirect(302, "http://insecure.example/data"),
+            ),
+            (
+                "/hop-sync".to_owned(),
+                Route::redirect(302, "http://insecure.example/sync"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        &leaf,
+        &key,
+    )
+    .expect("https test server starts");
+    let ca_str = ca_path.to_str().expect("utf-8 ca path");
+    let machopo = Machopo::start_with(&[
+        "--host-resolver-rules",
+        "MAP *.test 127.0.0.1",
+        "--additional-trust-anchors",
+        ca_str,
+    ]);
+    let (mut page, _) = page(&machopo);
+    page.call(None, "Network.enable", json!({}));
+    load(&mut page, &server.url_for_host("web-platform.test", "/"));
+
+    let events = network_events(&mut page, 4);
+    for target in [
+        "http://insecure.example/frame",
+        &server.url_for_host("web-platform.test", "/hop-fetch"),
+        &server.url_for_host("web-platform.test", "/hop-sync"),
+    ] {
+        let id = id_of(&events, target);
+        let failed = of(&events, "Network.loadingFailed", &id);
+        assert_eq!(
+            (&failed["errorText"], &failed["blockedReason"]),
+            (
+                &json!("net::ERR_BLOCKED_BY_CLIENT"),
+                &json!("mixed-content")
+            ),
+            "{target}: {failed}"
+        );
+    }
+}

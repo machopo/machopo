@@ -208,6 +208,9 @@ fn window_origin_agent_cluster_reflects_commit_and_is_absent_on_worker() {
             module: false,
             cross_origin_isolated: false,
             is_secure_context: true,
+            prohibits_mixed_security_contexts: true,
+            insecure_requests_policy:
+                site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
             referrer_policy: dom::ReferrerPolicy::Default,
             content_security_policies: std::sync::Arc::default(),

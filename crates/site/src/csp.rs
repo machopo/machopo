@@ -937,6 +937,31 @@ pub fn sandbox_flags_of(policies: &[Policy]) -> crate::sandbox::SandboxFlags {
         })
 }
 
+/// Union of the enforced [`crate::mixed_content::InsecureRequestPolicy`]
+/// directives (`block-all-mixed-content` and `upgrade-insecure-requests`)
+/// across `policies`. Report-only policies never alter the enforced bitmask.
+#[must_use]
+pub fn insecure_requests_policy_of(
+    policies: &[Policy],
+) -> crate::mixed_content::InsecureRequestPolicy {
+    use crate::mixed_content::InsecureRequestPolicy;
+    policies
+        .iter()
+        .filter(|policy| policy.disposition == Disposition::Enforce)
+        .fold(
+            InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
+            |mut acc, policy| {
+                if policy.value(Directive::BlockAllMixedContent).is_some() {
+                    acc |= InsecureRequestPolicy::BLOCK_ALL_MIXED_CONTENT;
+                }
+                if policy.value(Directive::UpgradeInsecureRequests).is_some() {
+                    acc |= InsecureRequestPolicy::UPGRADE_INSECURE_REQUESTS;
+                }
+                acc
+            },
+        )
+}
+
 /// The policy that stands for one a document can't carry: nothing loads,
 /// nothing runs, no form is sent. Refusing more than was asked is the one
 /// way to fail that lets nothing through.

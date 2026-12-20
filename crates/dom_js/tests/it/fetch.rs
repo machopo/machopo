@@ -80,13 +80,19 @@ impl LoadSink for Sink {
         dom_api::SyncXhrOutcome::NetworkError.into()
     }
 
-    fn refuse_fetch(&mut self, _: FrameId, request: &dom::FetchRequest) {
+    fn refuse_fetch(&mut self, _: FrameId, request: &dom::FetchRequest, _: dom::RefusalReason) {
         self.0
             .borrow_mut()
             .push(Sent::RefusedFetch(request.clone()));
     }
 
-    fn refuse_subresource(&mut self, _: FrameId, _: dom::NodeId, url: &str) -> Option<u64> {
+    fn refuse_subresource(
+        &mut self,
+        _: FrameId,
+        _: dom::NodeId,
+        url: &str,
+        _: dom::RefusalReason,
+    ) -> Option<u64> {
         let mut sent = self.0.borrow_mut();
         sent.push(Sent::Refused(url.to_owned()));
         Some(u64::try_from(sent.len()).expect("fewer than 2^64 requests"))

@@ -160,6 +160,9 @@ fn secure_context_gates_subtle_interfaces_and_digest_in_workers() {
                     module: false,
                     cross_origin_isolated: false,
                     is_secure_context: secure,
+                    prohibits_mixed_security_contexts: secure,
+                    insecure_requests_policy:
+                        site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
                     agent_cluster: dom::AgentCluster::origin_keyed(0, url.origin()),
                     referrer_policy: dom::ReferrerPolicy::Default,
                     content_security_policies: std::sync::Arc::default(),
