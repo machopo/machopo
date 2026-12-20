@@ -87,6 +87,11 @@ impl V8Engine {
         self.state().frames.sent_frame_policies_len()
     }
 
+    #[doc(hidden)]
+    pub fn pending_promises(&mut self) -> usize {
+        self.state().when_defined.len()
+    }
+
     fn state(&mut self) -> &mut State {
         bindings::isolate_state_mut::<State>(self.data.isolate()).expect("the engine's DOM")
     }

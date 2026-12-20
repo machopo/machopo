@@ -173,6 +173,9 @@ impl dom_api::FrameHost for Host<'_> {
         drop_scripts_of(self.wasm, self.dom, self.set, self.scripts, &[frame]);
     }
 
+    /// A guest's promises are none of the DOM's numbered ones.
+    fn forget_promises(&mut self, _: &[u64]) {}
+
     /// A guest is handed no window of another process: no wrapper to make.
     fn make_remote_window_proxy(&mut self, _: &Persistent<dom::RemoteWindow>, _: Option<&()>) {}
 

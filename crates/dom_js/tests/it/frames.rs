@@ -389,6 +389,55 @@ fn an_iframes_policy_sent_goes_with_its_frame() {
     assert_eq!(engine.sent_frame_policies(), 0);
 }
 
+/// A window that goes leaves no promise of its own pending in the engine:
+/// a `whenDefined` of a name never defined, as its frame navigates away,
+/// its iframe is removed or its local root goes. A promise asked after of
+/// its registry, still held, is kept, and stays.
+#[test]
+fn a_window_gone_leaves_no_pending_promise() {
+    let mut engine = engine();
+    let before = engine.pending_promises();
+    run(
+        &mut engine,
+        "var f = document.body.appendChild(document.createElement('iframe'));
+         f.contentWindow.customElements.whenDefined('x-never');
+         var g = document.body.appendChild(document.createElement('iframe'));
+         var held = g.contentWindow.customElements;
+         held.whenDefined('x-never');
+         f.src = 'https://other.test/';",
+    );
+    assert_eq!(engine.pending_promises(), before + 2);
+    engine.take_frame_requests();
+    let frame = crate::child_frames(&mut engine)[0];
+    drop(
+        engine
+            .create_window(frame, "https://other.test/", Instant::now())
+            .expect("its frame"),
+    );
+    let navigated_from = engine.pending_promises();
+    run(&mut engine, "g.remove();");
+    assert_eq!(
+        (navigated_from, engine.pending_promises()),
+        (before + 1, before),
+        "navigated from, then removed"
+    );
+    run(
+        &mut engine,
+        "var log = [held.whenDefined('x-never') === held.whenDefined('x-never')];",
+    );
+    assert_eq!(log(&mut engine), "true");
+    assert_eq!(engine.pending_promises(), before + 1);
+    run(&mut engine, "customElements.whenDefined('x-never');");
+    assert_eq!(engine.pending_promises(), before + 2);
+    let top = engine.top_frame();
+    drop(engine.destroy_local_root(top));
+    assert_eq!(
+        engine.pending_promises(),
+        before + 1,
+        "its local root gone, but for the one asked of a window gone"
+    );
+}
+
 /// A document may have its origin from another (an `about:blank` from
 /// its initiator, as its host commits it), as that one has it:
 /// from another origin's, it is of that origin, in the DOM and in V8; from

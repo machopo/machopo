@@ -504,6 +504,24 @@ impl<'gc> Cx<'_, 'gc> {
         taken
     }
 
+    /// The numbers of every pending `whenDefined` promise of `window`'s
+    /// registry, taken: the window goes, and they with it, never settled
+    /// (Blink's, WebKit's and Gecko's go with the registry holding them).
+    /// None if script never asked for its registry.
+    pub fn take_all_when_defined(&self, window: Gc<'gc, Window>) -> Vec<u64> {
+        let Some(registry) = window.custom_elements.get(self.gc) else {
+            return Vec::new();
+        };
+        let Some(list) = registry.when_defined.get(self.gc) else {
+            return Vec::new();
+        };
+        registry.when_defined.set(self.gc, None);
+        (0..list.len())
+            .filter_map(|index| list.get(self.gc, index))
+            .map(|pending| pending.id.get())
+            .collect()
+    }
+
     /// `registry`'s pending `whenDefined(name)` promise's number, if there
     /// is one.
     pub fn when_defined(

@@ -286,12 +286,29 @@ fn unload_frame<H: FrameHost>(host: &mut H, frame: FrameId) {
     host.mutate(|cx| cx.change_unload_counter(document.get(cx.gc), false));
 }
 
+/// The windows of `documents` go: the promises their registries keep
+/// pending (`whenDefined`'s) with them, never settled, the engine
+/// forgetting what it kept to settle them by (`FrameHost::forget_promises`).
+fn forget_promises_of_windows<H: FrameHost>(host: &mut H, documents: &[NodeRoot]) {
+    let promises: Vec<u64> = host.mutate(|cx| {
+        documents
+            .iter()
+            .filter_map(|document| cx.window_of(document.get(cx.gc)))
+            .flat_map(|window| cx.take_all_when_defined(window))
+            .collect()
+    });
+    if !promises.is_empty() {
+        host.forget_promises(&promises);
+    }
+}
+
 /// The frames of `gone` (what the DOM took out of its tree, `detach_frame`'s
 /// list) below local root `local_root`, out of the engine's records too:
-/// their workers terminated, the openers that were their windows cleared,
-/// their loads' host told, and their realms gone. `local_root`'s client
-/// hears of those of `direct` (`Frames::take_gone`). The records, for
-/// what the caller hands on of them.
+/// their workers terminated, their windows' pending promises forgotten,
+/// the openers that were their windows cleared, their loads' host told,
+/// and their realms gone. `local_root`'s client hears of those of
+/// `direct` (`Frames::take_gone`). The records, for what the caller hands
+/// on of them.
 pub fn frames_gone<H: FrameHost>(
     host: &mut H,
     local_root: FrameId,
@@ -313,6 +330,7 @@ pub fn frames_gone<H: FrameHost>(
             resolve_fs.extend(cx.take_pending_fullscreen_promises(document.get(cx.gc)));
         }
     });
+    forget_promises_of_windows(host, &documents);
     if !reject_fs.is_empty() {
         host.settle_promises(
             &reject_fs,
@@ -351,8 +369,9 @@ pub fn frames_gone<H: FrameHost>(
 
 /// Local root `root` goes, with every frame below it (Blink's
 /// `LocalFrame::Detach` of a local root as its `WebFrameWidget` closes):
-/// their records out, their workers terminated, their documents discarded
-/// and the root's frame out of the DOM's tree, the openers that were
+/// their records out, their workers terminated, their windows' pending
+/// promises forgotten, their documents discarded and the root's frame
+/// out of the DOM's tree, the openers that were
 /// their windows cleared, their loads' host told, and what the engine
 /// kept for the root gone. No `unload` fires: the browser asked for that
 /// before, if it was to. The frames' records, for what the caller hands
@@ -364,6 +383,7 @@ pub fn destroy_local_root<H: FrameHost>(
     let (data, removed) = host.with_frames(|frames, dom| frames.remove_local_root(dom, root))?;
     let documents: Vec<NodeRoot> = removed.iter().map(|frame| frame.document.clone()).collect();
     host.terminate_workers(&documents);
+    forget_promises_of_windows(host, &documents);
     host.with_frames(|frames, dom| {
         dom.mutate(|cx| {
             // Every frame below goes with it, its document discarded;
@@ -1289,7 +1309,8 @@ pub fn install_new_document<H: FrameHost>(
     if !is_root && before.is_some() {
         discard_descendants(host, frame);
     }
-    if before.is_some() {
+    if let Some(before) = &before {
+        forget_promises_of_windows(host, std::slice::from_ref(before));
         host.realm_left(frame, is_root);
     }
     // A local root's first document, where its frame was a proxy

@@ -120,8 +120,8 @@ pub(crate) struct State {
     /// `decode()`'s), by the number the DOM keeps for each
     /// (`Cx::add_when_defined`, `Cx::image_decode`): V8's handles,
     /// which the DOM's heap can't hold but as an object's (a resolver
-    /// isn't one V8 lets be cast back to). A registry gone with a promise
-    /// pending leaves it here, as a window's going does now.
+    /// isn't one V8 lets be cast back to). A window that goes takes its
+    /// registry's pending `whenDefined` out (`FrameHost::forget_promises`).
     pub(crate) when_defined: rustc_hash::FxHashMap<u64, v8::Global<v8::PromiseResolver>>,
     /// Resolvers for in-flight `FontFaceSet.prototype.load()` aggregate
     /// promises, keyed by `next_font_load_promise` because `v8::PromiseResolver`

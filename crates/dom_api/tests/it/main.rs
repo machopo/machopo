@@ -1369,6 +1369,10 @@ impl dom_api::FrameHost for TestHost<'_, '_> {
         self.hook(format!("left {} {is_local_root}", frame.0));
     }
 
+    fn forget_promises(&mut self, promises: &[u64]) {
+        self.hook(format!("forget {promises:?}"));
+    }
+
     fn make_remote_window_proxy(
         &mut self,
         _: &elise::Persistent<dom::RemoteWindow>,

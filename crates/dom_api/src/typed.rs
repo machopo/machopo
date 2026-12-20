@@ -3800,6 +3800,12 @@ pub trait FrameHost: ScriptHost {
     /// scripts of a document whose scripts aren't a realm's are dropped.
     fn realm_left(&mut self, frame: crate::FrameId, is_local_root: bool);
 
+    /// The promises numbered `promises`, of windows that went (their
+    /// registries' pending `whenDefined`), are never to be settled: what
+    /// the engine kept to settle them by goes, and with it the realm it
+    /// held.
+    fn forget_promises(&mut self, promises: &[u64]);
+
     /// Remote window `window` is made: its global proxy too, that of
     /// `replaced` if it took a frame's place here (the engine's own of
     /// that frame's record), so that the window script holds stays the

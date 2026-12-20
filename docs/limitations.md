@@ -392,6 +392,7 @@
   - slot 有 named 和 manual assignment（`HTMLSlotElement`、`assignedNodes()`、`assignedElements()`、`assign()`、`assignedSlot`、`Element.slot`）、`slotchange` 和經過 slot 的事件路徑。沒有 declarative shadow DOM（`getHTML()` 的 `serializableShadowRoots` 照樣不序列化 shadow root）。
 - custom element 有 registry（`customElements` 的 `define`、`get`、`getName`、`whenDefined`、`upgrade`）、建構（`new X()`、`createElement`、`createElementNS` 當場呼叫建構子）、upgrade、四種生命週期 callback（`[CEReactions]` 的成員回來之前呼叫）和 `:defined`。和 Chrome 不同、還沒有的：
   - 主文件的 parser 碰到已經定義的名稱時不同步建構：照舊建成 undefined 的元素，插進 document 時排 upgrade，在 parser 那一步之後的 microtask 才 upgrade（Chrome 在 parser 裡就呼叫建構子），建構子和 `connectedCallback` 晚於後面的元素的 parse。module script 和 `defer` 的 script 定義的元素（Speedometer 的都是）兩者一樣，都是 upgrade。
+  - window 走掉之後，別的 window 還拿著它的 `customElements`、對它呼叫 `whenDefined` 一個一直沒定義的名稱時，那個 promise 的 resolver 留在 engine 裡到 renderer 結束（Chrome、Safari、Firefox 的跟著 registry 一起放）。window 還在時要的，跟著 window 走掉一起放（不 settle，三家也是）。
   - `createElementNS` 帶 prefix 的名稱（`p:x-foo`）建構出來的元素沒有 prefix（HTML 在建構之後設；`dom` 的元素名稱建立之後不變）。
   - `HTMLElement` 的建構子在檢查 `new.target` 有沒有定義之前，已經讀過它的 `prototype`：V8 呼叫 API function 當建構子時，先照 `new.target.prototype` 建好 receiver 才呼叫 callback（只有 `prototype` 的 getter 看得出差別）。
   - 沒有 customized built-in element（`define` 的 `extends` 是 `NotSupportedError`，`is` 不理；Safari 也不做）、`ElementInternals`（`attachInternals()`）和 form-associated custom element（`formAssociated` 和表單的 callback 照樣讀、檢查，但不用）、scoped registry（`new CustomElementRegistry()`）。

@@ -96,6 +96,13 @@ impl dom_api::FrameHost for Host<'_, '_, '_, '_> {
         crate::frames::realm_left(self.scope, frame, is_local_root);
     }
 
+    fn forget_promises(&mut self, promises: &[u64]) {
+        let (state, _) = self.scope.state_mut();
+        for promise in promises {
+            state.when_defined.remove(promise);
+        }
+    }
+
     fn make_remote_window_proxy(
         &mut self,
         window: &Persistent<dom::RemoteWindow>,
