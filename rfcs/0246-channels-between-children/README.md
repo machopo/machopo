@@ -1,19 +1,20 @@
 # RFC 0246：child 之間的通道
 
 - 開始日期：2026-12-19
-- 狀態：🚧 已排程：2026-12-19（已決定的事項第 1 到 4 條；第 5 到 7 條 2026-12-20）
+- 狀態：✅ 已完成：2026-12-20（已決定的事項第 1 到 7 條；三段都完成，各在它的平台上跑過）
+- 路線圖：RFC 0245 的 C（`../0245-gpu-process-roadmap/roadmap.md`）
 - 細節：`details.md`
 - 進度和驗收：`progress.md`
 
 ## 摘要
 
-[RFC 0245](../0245-gpu-process-roadmap/README.md) 路線圖的 C。`ipc` 的通道現在只在 host（Browser）和它的每個 child 之間，child 之間的訊息都經過 host。這份讓 host 建一條通道、把兩端各放進一則訊息交給它的兩個 child，兩個 child 從此直接講話；其中一端是能附 handle 的一端（建共用記憶體的那一端），另一端不是，和 host 對 child 的通道一樣。GPU process 之後就用它接每個 renderer（RFC 0245 的已決定的事項第 3 條），這份只做 `ipc` 這一層，不動 `browser` 和 `renderer`。
+[RFC 0245](../0245-gpu-process-roadmap/README.md) 路線圖的 C。`ipc` 的通道原本只在 host（Browser）和它的每個 child 之間，child 之間的訊息都經過 host。這份讓 host 建一條通道、把兩端各放進一則訊息交給它的兩個 child，兩個 child 從此直接講話；其中一端是能附 handle 的一端（建共用記憶體的那一端），另一端不是，和 host 對 child 的通道一樣。GPU process 之後就用它接每個 renderer（RFC 0245 的已決定的事項第 3 條），這份只做 `ipc` 這一層，不動 `browser` 和 `renderer`：現在還沒有程式建這種通道。
 
-通道的一端是訊息裡的一個值（照「檔案跟著訊息走」的做法），不是核心的 control 訊息（已決定的事項第 1 條）：核心的協定不變，改的是 codec 認得一種新的值、平台層多幾個函式、`soundness.md` 多一種信任。分三個階段，一個平台一個，都在 Linux 的機器上寫，macOS 和 Windows 的測試到那個平台的機器上跑過才算做完（第 3 條）。
+通道的一端是訊息裡的一個值（照「檔案跟著訊息走」的做法），不是核心的 control 訊息（已決定的事項第 1 條）：核心的協定不變，改的是 codec 認得一種新的值、平台層多幾個函式、`soundness.md` 多一種信任。分三個階段，一個平台一個，每個平台的測試都在那個平台的機器上跑過（第 3 條）。直連的來回一趟大約是經過 host 轉送的一半（Linux 和 macOS 都量了，`progress.md` 的「量測」）。
 
 ## 動機
 
-現況（`details.md` 的「現在的樣子」）：
+做之前（`details.md` 的「做之前的樣子」）：
 
 - 通道只在 host 和 child 之間。child 拿它那一端只有啟動時那一次（Linux 是環境變數指的 fd，macOS 是 rendezvous，Windows 是繼承的 handle）。
 - child 之間要講話有兩條路：訊息由 host 轉送；大的內容寫進通道（lane）的 region，host 轉送時只帶編號。每一則訊息都經過 host 的 IO thread。
@@ -42,28 +43,30 @@ GPU process 要收每個 renderer 的 frame、回 `BeginFrame`，之後還有 GP
 從用 `ipc` 的人的角度（之後的 GPU process）：
 
 ```rust
-// host（Browser）：兩個都是它的 child
-let (attaching, plain) = ipc::channel_end::pair(&to_gpu, &to_renderer)?;
+// host（Browser）：兩個都是它的 child，兩條通道在這一端都能附 handle
+let (attaching, plain) = to_gpu.channel_ends(&to_renderer).expect("the host attaches on both");
 to_gpu.send(destination, &ConnectClient { client, end: attaching })?;
 to_renderer.send(destination, &ConnectGpu { end: plain })?;
 
 // GPU process：收到訊息的值裡就是它的那一端
 let ConnectClient { client, end } = received.decode()?;
-let (link, endpoint) = ipc::endpoint::endpoint(end.into_channel()?, Config {
+let channel = end.into_channel().expect("an end becomes a channel once");
+let (link, endpoint) = ipc::endpoint::endpoint(channel, Config {
     may_attach: true,
     peer_may_attach: false,
     ..config
 });
-io.join(endpoint, handler);
+io.serve(endpoint, handler);
 
 // renderer：一樣，設定是不能附的一端
 let ConnectGpu { end } = received.decode()?;
-let (link, endpoint) = ipc::endpoint::endpoint(end.into_channel()?, Config {
+let channel = end.into_channel().expect("an end becomes a channel once");
+let (link, endpoint) = ipc::endpoint::endpoint(channel, Config {
     may_attach: false,
     peer_may_attach: true,
     ..config
 });
-io.join(endpoint, handler);
+io.serve(endpoint, handler);
 ```
 
 - 之後這條通道和 host 對 child 的通道沒有差別：`send`、region、data pipe、`SharedBuffer` 都照舊，GPU process 站在 host 的位置。
@@ -83,12 +86,12 @@ io.join(endpoint, handler);
 
 ### 平台層
 
-`Platform` 多一個型別 `End`（平台的一端）和四個函式（一端和 handle 之間的兩個照 `send_file`、`file` 的樣子）：建一對（`ends`，要兩條通道當參數：平台要的東西在它們身上，Windows 是 child 的 process handle，Linux 和 macOS 不用（macOS 原本打算從它們拿對方是誰，2026-12-20 改成收的一端自己認：已決定的事項第 6 條）；host 經過 `Link::channel_ends` 叫，只在兩條通道在這一端都能附 handle 時）、一端變成要附的 handle（`send_end`）、收到的 handle 變回一端（`end`）、一端變成通道（`channel`）。原本寫的是兩個函式加上 host 一個建一對的函式；2026-12-19 實作時建一對也放進 `Platform`（它要的就是兩條通道的平台），一端變成通道另成一個函式：macOS 的一端是兩個 right，和通道不是同一個型別。
+`Platform` 多一個型別 `End`（平台的一端）和四個函式（一端和 handle 之間的兩個照 `send_file`、`file` 的樣子）：建一對（`ends`，要兩條通道當參數：平台要的東西在它們身上，Windows 是 child 的 process handle，Linux 和 macOS 不用；host 經過 `Link::channel_ends` 叫，只在兩條通道在這一端都能附 handle 時）、一端變成要附的 handle（`send_end`）、收到的 handle 變回一端（`end`）、一端變成通道（`channel`）。草稿寫的是兩個函式加上 host 一個建一對的函式；2026-12-19 實作時建一對也放進 `Platform`（它要的就是兩條通道的平台），一端變成通道另成一個函式：macOS 的一端是兩個 right，和通道不是同一個型別。
 
 | 平台 | 一端是什麼 | 怎麼交 | 收的一端怎麼確認 |
 | --- | --- | --- | --- |
 | Linux | 一對 Unix stream socket 的一個 fd | 跟著訊息的 `SCM_RIGHTS` | 是 `AF_UNIX` 的 stream socket（`inherited` 現在的檢查） |
-| macOS | 一個 receive right 加一個通往對方的 send right | 兩個 right 跟著訊息：通道層的 handle 改成兩種 right 都能放；receive right 用搬的，送不出去時從 kernel 退回的訊息拿回來（已決定的事項第 5 條） | right 的種類和個數；對方是第一則訊息的 audit token，之後只認它（第 6 條；原本寫的是由 host 說）；對方已經不在的一端一開始就聽到對方不在了（第 7 條） |
+| macOS | 一個 receive right 加一個通往對方的 send right | 兩個 right 跟著訊息：通道層的 handle 改成兩種 right 都能放；receive right 用搬的，送不出去時從 kernel 退回的訊息拿回來（已決定的事項第 5 條） | right 的種類和個數（一個 receive 加一個 send）；對方是第一則訊息的 audit token，之後只認它（第 6 條）；對方已經不在的一端一開始就聽到對方不在了（第 7 條） |
 | Windows | named pipe 的一端；能附的那一端另外帶著對方的 process handle（只有 `PROCESS_DUP_HANDLE`），用它把 handle 複製過去（已決定的事項第 4 條） | host 複製進 child，數值寫在表頭（現在的做法）；能附的一端是兩個 handle | 是 pipe（`inherited` 現在的檢查）；process handle 照 I5 信任 host（只有 `PROCESS_DUP_HANDLE` 時問不出它是不是 process） |
 
 Windows 的通道在平台層本來就不對稱（host 那一端的寫入有表頭，child 那一端沒有），所以一端是哪一種由它自己帶著：帶著對方的 process handle 的那一端照 host 那一端寫和讀，另一端照 child 那一端。
@@ -102,21 +105,21 @@ Windows 的通道在平台層本來就不對稱（host 那一端的寫入有表�
 
 ### 測試
 
-- **跨 process**（`crates/ipc/tests/it/ends_between_children.rs`，三個平台共用，host 和 child 用 `process_channel.rs` 的；2026-12-19 改成另一個檔案：`process_channel.rs` 是一個 host 對一個 child 的，這裡的每個測試是一個 host 加兩個 child，角色也不同）：host 加兩個 child，一個拿能附的一端。兩個 child 互送訊息（小的、放進 region 的、data pipe）；拿能附的一端的建 region、另一個只能讀或只能寫它給的；不能附的一端附 handle 是壞訊息、只關那一條；一個 child 結束或被 kill，另一個聽到、host 的通道照常；一端沒送出去、或收的 child 沒拿就結束，另一端聽到；host 結束時兩個 child 都聽到（各自和 host 的通道）；不是通道的 handle（檔案）變不成一端。
+- **跨 process**（`crates/ipc/tests/it/ends_between_children.rs`，三個平台共用，host 和 child 用 `process_channel.rs` 的；草稿寫的是放進 `process_channel.rs`，2026-12-19 改成另一個檔案：那裡是一個 host 對一個 child 的，這裡的每個測試是一個 host 加兩個 child，角色也不同）：host 加兩個 child，一個拿能附的一端。兩個 child 互送訊息（小的、放進 region 的、data pipe）；拿能附的一端的建 region、另一個只能讀或只能寫它給的；不能附的一端附 handle 是壞訊息、只關那一條；一個 child 結束或被 kill，另一個聽到、host 的通道照常；一端沒送出去、或收的 child 沒拿就結束，另一端聽到；host 結束時兩個 child 都聽到（各自和 host 的通道）；不是通道的 handle（檔案）變不成一端。macOS 上 child 的那一端是向 host 的 rendezvous 拿的，測試要照 Browser 的做法在 child 結束時說 `child_gone`、在關掉和 child 的通道之前等它拿到（2026-12-20 第一次在 macOS 上跑時兩個測試因此不穩定，`progress.md` 的「找到的問題」）。
 - **每個平台自己的**（`linux_channel.rs`、`mach_channel.rs`；Windows 的在 `src/platform/windows/channel.rs` 的單元測試）：一端跟著訊息過去之後送的一方手上沒有；收到的一端的檢查。Windows 的原本打算放在 `windows_channel.rs`，2026-12-19 改到單元測試：要兩條「child 是這個 process」的 host 的通道，拿這個 process 的 handle 要 `unsafe`，整合測試裡沒有 `unsafe`；單元測試已經有這樣的通道和兩端在同一個 process 裡的 waiter。
 - **codec 和端點**：`ChannelEnd` 只被這條通道的 codec 序列化、只送一次、不能附的一端送不出去（照 `file_in_message.rs` 的樣子）；`endpoint` fuzzer 的輸入加上這種 handle（沒有權限的一端留不下 handle 的性質照舊）。
-- **Miri**：核心和 codec 的單元測試照舊在 Miri 底下。
-- **mutation test**：每個階段新的檢查。
-- **量測**：`bench.py ipc --against` 確認現有的路沒有變慢；另外量一次「兩個 child 直連」和「經過 host 轉送」同一串訊息的延遲和吞吐量，補上 RFC 0245 第 3 條當時沒有的數字（寫進 `progress.md`，不改那一條的決定）。第 2 階段在 macOS 上也量一次（2026-12-20 確認：Mach 訊息和 out-of-line 記憶體的成本和 socket 不同，macOS 的 GPU process 也走這條路）。
-- 只靠審查的：K5 對「同一個使用者的其他 process」的部分（現有的缺口，不變）。
+- **Miri**：核心和 codec 的單元測試照舊在 Miri 底下；`end_in_message.rs`（`local` 上的 codec 和端點）加進 Miri 的清單。
+- **mutation test**：每個階段新的檢查，在那個平台上跑。
+- **量測**：`bench.py ipc --against` 確認現有的路沒有變慢；另外量「兩個 child 直連」和「經過 host 轉送」同一串訊息的延遲和吞吐量（`latency/`），補上 RFC 0245 第 3 條當時沒有的數字（寫進 `progress.md`，不改那一條的決定）。Linux 和 macOS 都量（2026-12-20 確認：Mach 訊息和 out-of-line 記憶體的成本和 socket 不同，macOS 的 GPU process 也走這條路）；Windows 的讀寫的路只改了欄位的名字，沒有量。
+- 只靠審查的：K5 對「同一個使用者的其他 process」的部分（現有的缺口，不變）；macOS 上送出去的 receive right 只忘掉、不放掉（放掉只在別條 thread 剛好拿到同一個名字時有影響，測試排不出來，`docs/test-gaps.md`）。
 
 ### 分階段
 
-1. **核心和 Linux**：`ChannelEnd`、codec、`Platform` 的新函式、Linux 的實作、共用的跨 process 測試、fuzzer、`soundness.md`、量測。macOS 和 Windows 先回「這個平台沒有」（送不出去），測試在那兩個平台上略過。
-2. **macOS**：通道層的 handle 改成收得下 receive right；建一對、交接、認對方。2026-12-20 整個在 macOS 的機器上寫和跑（同第 3 階段：到那台機器上時直接在那裡寫），開始時定了已決定的事項第 5 到 7 條。
-3. **Windows**：pipe 的一端當 handle；能附的那一端帶著對方的 process handle（已決定的事項第 4 條）。2026-12-19 整個在 Windows 的機器上寫和跑（第 3 條原本打算在 Linux 上寫、到 Windows 上跑；這一段的程式少，到 Windows 的機器上時直接在那裡寫）。
+1. **核心和 Linux**（2026-12-19，在 Linux 上）：`ChannelEnd`、codec、`Platform` 的新函式、Linux 的實作、共用的跨 process 測試、fuzzer、`soundness.md`、量測。那時 macOS 和 Windows 回「這個平台沒有」（送不出去），測試在那兩個平台上略過；兩個 target 的型別檢查（`cargo check --target`）都過。
+2. **macOS**（2026-12-20，在 macOS 上）：通道層的 handle 改成收得下 receive right；建一對、交接、認對方。開始時定了已決定的事項第 5 到 7 條。
+3. **Windows**（2026-12-19，在 Windows 上）：pipe 的一端當 handle；能附的那一端帶著對方的 process handle。開始時定了已決定的事項第 4 條。
 
-每個階段開始前只定那一階段的事。第 2、3 階段的程式可以在 Linux 上寫、對那個 target 做型別檢查（`cargo check --target`，2026-12-19 試過兩個 target 都過），但測試要在那個平台上跑過（已決定的事項第 3 條）。
+每個階段開始前只定那一階段的事。第 3 條原本打算第 2、3 階段在 Linux 上寫、到那個平台上跑；那兩段的程式少，最後都是到那台機器上時直接在那裡寫和跑。
 
 ## 缺點
 
